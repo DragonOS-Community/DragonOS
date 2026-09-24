@@ -320,4 +320,6 @@ normal/mmap_fixed_address
 normal/rlimit_data
 normal/fork_mapping_holes
 
-normal/ext4_truncate_delalloc
+normal/ext4_truncate_dirty
+normal/ext4_truncate_synced
+normal/ext4_truncate_remounted

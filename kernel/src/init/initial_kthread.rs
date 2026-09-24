@@ -116,6 +116,7 @@ fn kenrel_init_freeable() -> Result<(), SystemError> {
     crate::filesystem::page_cache::init_read_completion_queue();
     crate::filesystem::page_cache::init_writeback_executor()?;
     crate::security::keys::object::init();
+    crate::filesystem::vfs::mount::init_shutdown_workqueue();
     crate::perf::release::init();
     return Ok(());
 }

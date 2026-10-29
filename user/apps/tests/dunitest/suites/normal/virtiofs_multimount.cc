@@ -1,10 +1,11 @@
 #include <gtest/gtest.h>
 
 #include <fcntl.h>
+// Parse glibc's mount flag enum before linux/mount.h defines MS_* macros.
+#include <sys/mount.h>
 #include <linux/mount.h>
 #include <sched.h>
 #include <sys/mman.h>
-#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>

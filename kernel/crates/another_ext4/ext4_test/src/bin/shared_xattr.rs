@@ -76,15 +76,40 @@ fn seed(path: &str, metadata_csum: bool, single_attribute: bool) {
     } else {
         "^has_journal,^orphan_file,^metadata_csum_seed,^metadata_csum"
     };
-    fs::File::create(path)
-        .unwrap()
-        .set_len(16 * 1024 * 1024)
-        .unwrap();
-    assert!(Command::new("mkfs.ext4")
-        .args(["-q", "-F", "-b", "4096", "-I", "256", "-O", features, path])
-        .status()
-        .unwrap()
-        .success());
+    let mkfs = |features: &str| {
+        fs::File::create(path)
+            .unwrap()
+            .set_len(16 * 1024 * 1024)
+            .unwrap();
+        Command::new("mkfs.ext4")
+            .env("LC_ALL", "C")
+            .args(["-q", "-F", "-b", "4096", "-I", "256", "-O", features, path])
+            .output()
+            .expect("failed to execute mkfs.ext4")
+    };
+    let mut output = mkfs(features);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !output.status.success()
+        && stderr.contains("Invalid filesystem option set:")
+        && stderr.contains("orphan_file")
+    {
+        // Ubuntu 22.04's e2fsprogs 1.46.5 cannot name orphan_file, even to
+        // disable it. Such releases cannot enable it either; retain every
+        // other feature requirement when retrying on a fresh image.
+        let legacy_features = features
+            .split(',')
+            .filter(|feature| *feature != "^orphan_file")
+            .collect::<Vec<_>>()
+            .join(",");
+        output = mkfs(&legacy_features);
+    }
+    assert!(
+        output.status.success(),
+        "mkfs.ext4 failed for {path} ({}):\n{}{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
     for name in ["a", "b", "c"] {
         debugfs(path, &format!("write /dev/null /{name}"));
     }
@@ -490,5 +515,44 @@ fn main() {
         assert_eq!(failures, 0, "shared xattr regression failures");
         boundary_cases(true);
         boundary_cases(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check_seed_features(metadata_csum: bool) {
+        let dir = std::env::temp_dir().join(format!(
+            "shared-xattr-seed-{}-{metadata_csum}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("fixture.img");
+        let path = path.to_str().unwrap();
+        seed(path, metadata_csum, false);
+
+        let features = read_at(path, 1024 + 0x5c, 12);
+        let compat = u32::from_le_bytes(features[0..4].try_into().unwrap());
+        let incompat = u32::from_le_bytes(features[4..8].try_into().unwrap());
+        let ro_compat = u32::from_le_bytes(features[8..12].try_into().unwrap());
+        assert_eq!(compat & 0x1004, 0, "no journal or orphan file");
+        assert_eq!(incompat & 0x2000, 0, "no metadata checksum seed");
+        assert_eq!(ro_compat & 0x400 != 0, metadata_csum);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn seed_with_metadata_checksums() {
+        check_seed_features(true);
+    }
+
+    #[test]
+    fn seed_without_metadata_checksums() {
+        check_seed_features(false);
     }
 }

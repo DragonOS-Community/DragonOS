@@ -27,6 +27,8 @@ Before starting, you need a computer running Linux or MacOS with an X86-64 proce
 
 For Linux distributions, it is recommended to use newer ones like Ubuntu 22, Debian, or Arch Linux, as they have more up-to-date repository software versions, which can save you a lot of trouble.
 
+User-space builds must remain compatible with Ubuntu 22.04's e2fsprogs 1.46.5. Filesystem fixture generators must handle unsupported optional feature names without dropping required on-disk features or suppressing unrelated errors.
+
 ### 1.1 Downloading DragonOS Source Code
 
 Using HTTPS clone:

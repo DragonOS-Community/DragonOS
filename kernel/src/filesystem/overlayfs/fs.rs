@@ -581,6 +581,16 @@ impl FileSystem for OverlayFS {
     fn super_block(&self) -> SuperBlock {
         self.super_block.clone()
     }
+
+    fn statfs(&self, _inode: &Arc<dyn IndexNode>) -> Result<SuperBlock, SystemError> {
+        // Capacity belongs to the overlay root's backing filesystem, even when
+        // the queried inode is still backed by a lower layer.
+        let (backing, _) = self.root_inode.current_realdata_inode()?;
+        let mut stats = backing.fs().statfs(&backing)?;
+        stats.magic = self.super_block.magic;
+        stats.namelen = self.super_block.namelen;
+        Ok(stats)
+    }
 }
 
 impl OverlayFS {

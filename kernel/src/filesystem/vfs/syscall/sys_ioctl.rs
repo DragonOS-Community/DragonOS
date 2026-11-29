@@ -14,7 +14,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::process::ProcessManager;
-use crate::syscall::user_access::{UserBufferReader, UserBufferWriter};
+use crate::syscall::user_buffer::UserBuffer;
 
 // 通用文件描述符ioctl命令常量
 const FIONBIO: u32 = 0x5421; // Set/clear non-blocking i/o
@@ -141,9 +141,12 @@ impl SysIoctlHandle {
         }
 
         // 从用户空间读取int值
-        let user_reader =
-            UserBufferReader::new(data as *const i32, core::mem::size_of::<i32>(), true)?;
-        let value = user_reader.buffer_protected(0)?.read_one::<i32>(0)?;
+        let user_reader = UserBuffer::new_protected(
+            data as *mut i32,
+            core::mem::size_of::<i32>(),
+            true,
+        )?;
+        let value = user_reader.read_one::<i32>(0)?;
 
         // 获取当前文件标志
         let mut flags = file.flags();
@@ -166,9 +169,12 @@ impl SysIoctlHandle {
         }
 
         // 从用户空间读取int值
-        let user_reader =
-            UserBufferReader::new(data as *const i32, core::mem::size_of::<i32>(), true)?;
-        let value = user_reader.buffer_protected(0)?.read_one::<i32>(0)?;
+        let user_reader = UserBuffer::new_protected(
+            data as *mut i32,
+            core::mem::size_of::<i32>(),
+            true,
+        )?;
+        let value = user_reader.read_one::<i32>(0)?;
 
         set_file_fasync(file, fd, value != 0, FAsyncHandlerPolicy::Required)?;
         Ok(0)
@@ -182,9 +188,12 @@ impl SysIoctlHandle {
         }
 
         // 从用户空间读取pid值
-        let user_reader =
-            UserBufferReader::new(data as *const i32, core::mem::size_of::<i32>(), true)?;
-        let pid_value = user_reader.buffer_protected(0)?.read_one::<i32>(0)?;
+        let user_reader = UserBuffer::new_protected(
+            data as *mut i32,
+            core::mem::size_of::<i32>(),
+            true,
+        )?;
+        let pid_value = user_reader.read_one::<i32>(0)?;
 
         file.set_owner(pid_value)?;
         Ok(0)
@@ -200,11 +209,12 @@ impl SysIoctlHandle {
         let value_to_write = file.owner();
 
         // 将pid值写入用户空间
-        let mut user_writer =
-            UserBufferWriter::new(data as *mut i32, core::mem::size_of::<i32>(), true)?;
-        user_writer
-            .buffer_protected(0)?
-            .write_one(0, &value_to_write)?;
+        let mut user_writer = UserBuffer::new_protected(
+            data as *mut i32,
+            core::mem::size_of::<i32>(),
+            true,
+        )?;
+        user_writer.write_one(0, &value_to_write)?;
 
         Ok(0)
     }

@@ -894,11 +894,9 @@ impl MntNamespace {
                 }
             };
 
-        let mut ns_common = self.ns_common.clone();
-        ns_common.level += 1;
         let committed_mounts = Arc::new(AtomicU32::new(copied_count));
         let new_mntns = Arc::new_cyclic(|self_ref| Self {
-            ns_common,
+            ns_common: NsCommon::new(self.ns_common.level() + 1, NamespaceType::Mount),
             self_ref: self_ref.clone(),
             _user_ns: user_ns,
             anonymous: false,

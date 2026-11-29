@@ -108,6 +108,26 @@ void Isolated(void (*body)()) {
 }
 #define DATA_TEST(name) void name(); TEST(RlimitData, name) { Isolated(name); } void name()
 
+DATA_TEST(PrlimitUpdatesSoftLimitAndReturnsPreviousValue) {
+    struct rlimit initial{};
+    ASSERT_EQ(getrlimit(RLIMIT_DATA, &initial), 0);
+    struct rlimit next = initial;
+    if (initial.rlim_cur == RLIM_INFINITY) {
+        next.rlim_cur = 1ULL << 30;
+    } else if (initial.rlim_cur > 0) {
+        --next.rlim_cur;
+    }
+    struct rlimit old{};
+    ASSERT_EQ(prlimit(0, RLIMIT_DATA, &next, &old), 0);
+    EXPECT_EQ(old.rlim_cur, initial.rlim_cur);
+    EXPECT_EQ(old.rlim_max, initial.rlim_max);
+
+    struct rlimit observed{};
+    ASSERT_EQ(prlimit(0, RLIMIT_DATA, nullptr, &observed), 0);
+    EXPECT_EQ(observed.rlim_cur, next.rlim_cur);
+    EXPECT_EQ(observed.rlim_max, next.rlim_max);
+}
+
 DATA_TEST(PrivateWritableAndRwxConsumeLimit) {
     size_t baseline = DataBytes();
     ASSERT_NE(baseline, SIZE_MAX);

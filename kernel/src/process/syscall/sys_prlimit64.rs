@@ -6,7 +6,7 @@ use crate::{
         resource::{RLimit64, RLimitID},
         ProcessManager, RawPid,
     },
-    syscall::user_access::{UserBufferReader, UserBufferWriter},
+    syscall::user_buffer::UserBuffer,
 };
 use alloc::vec::Vec;
 use system_error::SystemError;
@@ -64,22 +64,7 @@ impl Syscall for SysPrlimit64 {
 
 syscall_table_macros::declare_syscall!(SYS_PRLIMIT64, SysPrlimit64);
 
-/// # 设置资源限制
-///
-/// TODO: 目前暂时不支持设置资源限制，只提供读取默认值的功能
-///
-/// ## 参数
-///
-/// - pid: 进程号
-/// - resource: 资源类型
-/// - new_limit: 新的资源限制
-/// - old_limit: 旧的资源限制
-///
-/// ## 返回值
-///
-/// - 成功，0
-/// - 如果old_limit不为NULL，则返回旧的资源限制到old_limit
-///
+/// Read or update a resource limit, optionally returning its previous value.
 pub fn do_prlimit64(
     pid: RawPid,
     resource: usize,
@@ -89,7 +74,7 @@ pub fn do_prlimit64(
     let resource = RLimitID::try_from(resource)?;
     let mut writer = None;
     if !old_limit.is_null() {
-        writer = Some(UserBufferWriter::new(
+        writer = Some(UserBuffer::new_protected(
             old_limit,
             core::mem::size_of::<RLimit64>(),
             true,
@@ -107,18 +92,18 @@ pub fn do_prlimit64(
     // serialized update that replaces it. This keeps prlimit(old, new)
     // coherent when another thread in the group updates a shared limit.
     let old_value = if !new_limit.is_null() {
-        // 从用户拷贝新值
-        let reader = UserBufferReader::new(new_limit, core::mem::size_of::<RLimit64>(), true)?;
-        let newval = reader.read_one_from_user::<RLimit64>(0)?;
-        // 应用到目标进程
-        target.set_rlimit(resource, newval)?
+        let reader = UserBuffer::new_protected(
+            new_limit.cast_mut(),
+            core::mem::size_of::<RLimit64>(),
+            true,
+        )?;
+        target.set_rlimit(resource, reader.read_one::<RLimit64>(0)?)?
     } else {
         target.get_rlimit(resource)
     };
 
     if let Some(mut writer) = writer {
-        let rlimit = writer.buffer::<RLimit64>(0)?;
-        rlimit[0] = old_value;
+        writer.write_one(0, &old_value)?;
     }
 
     Ok(0)

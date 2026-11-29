@@ -23,7 +23,7 @@ use crate::{
     time::{
         sleep::nanosleep,
         syscall::{posix_clock_now, PosixClockID},
-        Instant, PosixTimeSpec,
+        PosixTimeSpec,
     },
 };
 
@@ -1235,11 +1235,11 @@ pub enum RestartBlockData {
 }
 
 impl RestartBlockData {
-    pub fn new_poll(pollfd_ptr: VirtAddr, nfds: u32, timeout_instant: Option<Instant>) -> Self {
+    pub fn new_poll(pollfd_ptr: VirtAddr, nfds: u32, deadline: Option<PosixTimeSpec>) -> Self {
         Self::Poll(PollRestartBlockData {
             pollfd_ptr,
             nfds,
-            timeout_instant,
+            deadline,
         })
     }
 
@@ -1260,7 +1260,7 @@ impl RestartBlockData {
 pub struct PollRestartBlockData {
     pub pollfd_ptr: VirtAddr,
     pub nfds: u32,
-    pub timeout_instant: Option<Instant>,
+    pub deadline: Option<PosixTimeSpec>,
 }
 
 fn ktime_now(clockid: PosixClockID) -> Result<PosixTimeSpec, SystemError> {

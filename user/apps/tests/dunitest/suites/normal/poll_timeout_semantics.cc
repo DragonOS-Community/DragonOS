@@ -4,12 +4,16 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/select.h>
+#include <sys/syscall.h>
+#include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
 
 #include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 
 namespace {
 
@@ -144,6 +148,87 @@ TEST(PollTimeoutSemantics, PendingSignalWinsOverZeroTimeout) {
     EXPECT_EQ(ppoll(&fd, 1, &timeout, &temporary_mask), -1);
     EXPECT_EQ(errno, EINTR);
     EXPECT_EQ(fd.revents, 0);
+}
+
+constexpr time_t kLongTimeoutSeconds = static_cast<time_t>(1LL << 61);
+
+void ArmReadinessTimer(int fd) {
+    struct itimerspec timer {};
+    timer.it_value.tv_nsec = 200000000;
+    ASSERT_EQ(timerfd_settime(fd, 0, &timer, nullptr), 0) << errno;
+}
+
+TEST(PollTimeoutSemantics, RawPpollLongTimeoutWaitsAndPreservesRemainingBudget) {
+    FdGuard fd(timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC));
+    ASSERT_GE(fd.Get(), 0) << errno;
+    for (const time_t seconds : {kLongTimeoutSeconds, std::numeric_limits<time_t>::max()}) {
+        SCOPED_TRACE(seconds);
+        ASSERT_NO_FATAL_FAILURE(ArmReadinessTimer(fd.Get()));
+
+        struct pollfd ready {fd.Get(), POLLIN, 0};
+        struct timespec timeout {seconds, 1000000};
+        ASSERT_EQ(syscall(SYS_ppoll, &ready, 1, &timeout, nullptr, 0), 1) << errno;
+        EXPECT_EQ(ready.revents, POLLIN);
+        if (seconds == kLongTimeoutSeconds) {
+            EXPECT_GE(timeout.tv_sec, seconds - 10);
+        } else {
+            // Absolute time64 saturation still leaves a vast finite budget.
+            EXPECT_GT(timeout.tv_sec, kLongTimeoutSeconds);
+        }
+        EXPECT_LT(timeout.tv_sec, seconds);
+
+        std::uint64_t expirations;
+        ASSERT_EQ(read(fd.Get(), &expirations, sizeof(expirations)),
+                  static_cast<ssize_t>(sizeof(expirations)));
+    }
+}
+
+TEST(PollTimeoutSemantics, RawPselectLongTimeoutWaitsAndPreservesRemainingBudget) {
+    FdGuard fd(timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC));
+    ASSERT_GE(fd.Get(), 0) << errno;
+    ASSERT_LT(fd.Get(), FD_SETSIZE);
+    ASSERT_NO_FATAL_FAILURE(ArmReadinessTimer(fd.Get()));
+
+    fd_set read_fds;
+    FD_ZERO(&read_fds);
+    FD_SET(fd.Get(), &read_fds);
+    struct timespec timeout {kLongTimeoutSeconds, 0};
+    ASSERT_EQ(syscall(SYS_pselect6, fd.Get() + 1, &read_fds, nullptr, nullptr, &timeout, nullptr), 1)
+        << errno;
+    EXPECT_TRUE(FD_ISSET(fd.Get(), &read_fds));
+    EXPECT_GE(timeout.tv_sec, kLongTimeoutSeconds - 10);
+    EXPECT_LT(timeout.tv_sec, kLongTimeoutSeconds);
+}
+
+TEST(PollTimeoutSemantics, RawPpollLongTimeoutCanBeInterruptedWithoutDescriptors) {
+    SignalStateGuard signals(SIGALRM, RecordAlarm);
+    ASSERT_TRUE(signals.Ready()) << errno;
+    alarm_fired = 0;
+
+    struct timespec timeout {kLongTimeoutSeconds, 0};
+    alarm(1);
+    errno = 0;
+    const auto result = syscall(SYS_ppoll, nullptr, 0, &timeout, nullptr, 0);
+    const int error = errno;
+    alarm(0);
+
+    EXPECT_EQ(result, -1);
+    EXPECT_EQ(error, EINTR);
+    EXPECT_EQ(alarm_fired, 1);
+    EXPECT_GE(timeout.tv_sec, kLongTimeoutSeconds - 10);
+    EXPECT_LT(timeout.tv_sec, kLongTimeoutSeconds);
+}
+
+TEST(PollTimeoutSemantics, PpollPreservesPositiveSubmillisecondBudget) {
+    const struct timespec timeout {0, 900000};
+    struct timespec before {}, after {};
+    ASSERT_EQ(clock_gettime(CLOCK_MONOTONIC, &before), 0);
+    ASSERT_EQ(ppoll(nullptr, 0, &timeout, nullptr), 0) << errno;
+    ASSERT_EQ(clock_gettime(CLOCK_MONOTONIC, &after), 0);
+
+    const auto elapsed_ns =
+        (after.tv_sec - before.tv_sec) * 1000000000LL + after.tv_nsec - before.tv_nsec;
+    EXPECT_GE(elapsed_ns, 450000);
 }
 
 } // namespace

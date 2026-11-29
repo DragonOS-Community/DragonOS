@@ -2,7 +2,7 @@ use crate::arch::interrupt::TrapFrame;
 use crate::arch::ipc::signal::SigSet;
 use crate::arch::syscall::nr::SYS_PPOLL;
 use crate::filesystem::poll::{
-    do_sys_poll, poll_select_finish, poll_select_set_timeout, read_pollfds_from_user,
+    do_sys_poll, poll_select_deadline, poll_select_finish, read_pollfds_from_user,
     write_pollfds_revents_to_user, PollFd, PollTimeType,
 };
 use crate::ipc::signal::set_user_sigmask;
@@ -12,7 +12,7 @@ use crate::process::ProcessManager;
 use crate::syscall::table::FormattedSyscallParam;
 use crate::syscall::table::Syscall;
 use crate::syscall::user_access::UserBufferReader;
-use crate::time::{Instant, PosixTimeSpec};
+use crate::time::PosixTimeSpec;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::mem::size_of;
@@ -143,7 +143,7 @@ pub fn do_ppoll(
         return Err(SystemError::EFAULT);
     }
 
-    let mut timeout_ts: Option<Instant> = None;
+    let mut deadline = None;
     let mut sigmask: Option<SigSet> = None;
     let pollfd_ptr = VirtAddr::new(pollfd_ptr);
 
@@ -166,18 +166,10 @@ pub fn do_ppoll(
         )?;
         let ts: PosixTimeSpec = tsreader.buffer_protected(0)?.read_one::<PosixTimeSpec>(0)?;
 
-        // 根据 Linux 6.6 标准验证 timespec
-        // 1. tv_sec 必须非负
-        if ts.tv_sec < 0 {
+        if !ts.is_valid_timeout() {
             return Err(SystemError::EINVAL);
         }
-        // 2. tv_nsec 必须在 [0, 999999999] 范围内（规范化检查）
-        if ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
-            return Err(SystemError::EINVAL);
-        }
-
-        let timeout_ms = ts.as_millis_saturating_u64();
-        timeout_ts = Some(poll_select_set_timeout(timeout_ms).ok_or(SystemError::EINVAL)?);
+        deadline = Some(poll_select_deadline(ts));
     }
 
     if let Some(mut sigmask) = sigmask {
@@ -186,19 +178,19 @@ pub fn do_ppoll(
 
     // nfds == 0 时，直接进入等待逻辑，不需要用户缓冲区
     let r: Result<usize, SystemError> = if nfds == 0 {
-        do_sys_poll(&mut [], timeout_ts)
+        do_sys_poll(&mut [], deadline)
     } else {
         use crate::syscall::user_access::UserBufferWriter;
         let mut poll_fds_writer =
             UserBufferWriter::new(pollfd_ptr.as_ptr::<PollFd>(), pollfds_len, true)?;
         let mut user_buf = poll_fds_writer.buffer_protected(0)?;
         let mut poll_fds = read_pollfds_from_user(&mut user_buf, nfds as usize)?;
-        let mut r = do_sys_poll(&mut poll_fds, timeout_ts);
+        let mut r = do_sys_poll(&mut poll_fds, deadline);
         if let Err(e) = write_pollfds_revents_to_user(&mut user_buf, &poll_fds) {
             r = Err(e);
         }
         r
     };
 
-    return poll_select_finish(timeout_ts, timespec_ptr, PollTimeType::TimeSpec, r);
+    return poll_select_finish(deadline, timespec_ptr, PollTimeType::TimeSpec, r);
 }

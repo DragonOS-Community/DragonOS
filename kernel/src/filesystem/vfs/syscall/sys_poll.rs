@@ -1,7 +1,7 @@
 use crate::arch::interrupt::TrapFrame;
 use crate::arch::syscall::nr::SYS_POLL;
 use crate::filesystem::poll::{
-    do_sys_poll, poll_select_set_timeout, read_pollfds_from_user, write_pollfds_revents_to_user,
+    do_sys_poll, poll_select_deadline, read_pollfds_from_user, write_pollfds_revents_to_user,
     PollFd, RestartFnPoll,
 };
 use crate::ipc::signal::{RestartBlock, RestartBlockData};
@@ -11,7 +11,7 @@ use crate::process::ProcessManager;
 use crate::syscall::table::FormattedSyscallParam;
 use crate::syscall::table::Syscall;
 use crate::syscall::user_access::UserBufferWriter;
-use crate::time::Instant;
+use crate::time::{PosixTimeSpec, NSEC_PER_MSEC};
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use system_error::SystemError;
@@ -119,10 +119,11 @@ pub fn do_poll(pollfd_ptr: usize, nfds: u32, timeout_ms: i32) -> Result<usize, S
 
     let pollfd_ptr = VirtAddr::new(pollfd_ptr);
 
-    let mut timeout: Option<Instant> = None;
-    if timeout_ms >= 0 {
-        timeout = poll_select_set_timeout(timeout_ms as u64);
-    }
+    let timeout = (timeout_ms >= 0).then(|| {
+        poll_select_deadline(PosixTimeSpec::from_ns(
+            timeout_ms as u64 * NSEC_PER_MSEC as u64,
+        ))
+    });
 
     // nfds == 0 时，直接进入等待逻辑，不需要用户缓冲区
     if nfds == 0 {

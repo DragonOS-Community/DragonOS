@@ -214,6 +214,40 @@ pub(super) fn write_primary_with_sync(
     })
 }
 
+pub(super) fn fallocate(
+    inode: &OvlInode,
+    mode: i32,
+    offset: usize,
+    len: usize,
+    attrib: &mut vfs::AttribStageObserver<'_>,
+    data: crate::libs::mutex::MutexGuard<FilePrivateData>,
+) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
+    let fs = inode.overlay_fs()?;
+    fs.require_upper()?;
+
+    let caller = crate::process::ProcessManager::current_cred();
+    let _privilege_guard = inode.content_privilege_lock.lock();
+    let (backing_file, backing_is_upper) = backing_file_for_io(inode, data)?;
+    if !backing_is_upper {
+        return Err(SystemError::EIO.into());
+    }
+    let backing_inode = backing_file.inode();
+    let _content_guard = fs.content_lock(&backing_inode)?.lock();
+    {
+        let mut publish = || attrib.commit();
+        let mut stage = vfs::WritePrivilegeStage::new(&mut publish);
+        super::metadata::prepare_primary_write_locked(
+            &backing_inode,
+            &fs.backing_cred,
+            &caller,
+            &mut stage,
+        )?;
+    }
+    crate::process::ProcessManager::with_current_credentials(fs.backing_cred.clone(), || {
+        vfs::vcore::vfs_fallocate_file(backing_file, mode, offset, len)
+    })
+}
+
 pub(super) fn sync_file(
     inode: &OvlInode,
     datasync: bool,

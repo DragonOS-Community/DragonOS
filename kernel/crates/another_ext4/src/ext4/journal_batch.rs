@@ -11,7 +11,7 @@ use super::journal_transaction::{
     CachePublisher, CommitError, JournalTransactionCore, MetadataBlockSource, StagedBlock,
     Transaction, TransactionCoreRef,
 };
-use super::MetadataMutationWaker;
+use super::{MetadataMutationWaker, ShortSpinLock};
 use crate::constants::BLOCK_SIZE;
 use crate::ext4_defs::{Block, BlockDevice};
 use crate::prelude::*;
@@ -152,7 +152,7 @@ struct State {
 pub struct JournalBatchCore {
     journal: JournalTransactionCore,
     capacity: usize,
-    state: spin::Mutex<State>,
+    state: ShortSpinLock<State>,
     waker: spin::Once<Arc<dyn MetadataMutationWaker>>,
 }
 
@@ -204,7 +204,7 @@ impl JournalBatchCore {
         Ok(Self {
             journal,
             capacity: low,
-            state: spin::Mutex::new(State {
+            state: ShortSpinLock::new(State {
                 running,
                 retired,
                 spare: Some(Arc::new(Frozen {

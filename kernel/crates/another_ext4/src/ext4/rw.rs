@@ -358,7 +358,8 @@ impl Ext4 {
         self.prepare_stats.record_inode_io();
         let inode_ref = InodeRef::new(inode_id, Box::new(block.read_offset_as(offset)));
         // Populate cache
-        self.inode_cache.lock().insert(inode_ref.clone());
+        let cached = inode_ref.clone();
+        self.inode_cache.lock().insert(cached);
         Ok(inode_ref)
     }
 

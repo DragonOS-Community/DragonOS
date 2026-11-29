@@ -78,6 +78,8 @@ struct VsockStreamInner {
     recv_shutdown: bool,
     /// 对端发送方向已关闭（本端可读到 EOF）
     peer_send_shutdown: bool,
+    /// 对端接收方向已关闭（本端写入会返回 EPIPE）
+    peer_recv_shutdown: bool,
     /// 对端连接已关闭
     peer_closed: bool,
     /// 本地回环连接时，对端 socket 的弱引用
@@ -104,6 +106,7 @@ impl Default for VsockStreamInner {
             send_shutdown: false,
             recv_shutdown: false,
             peer_send_shutdown: false,
+            peer_recv_shutdown: false,
             peer_closed: false,
             peer_socket: None,
             connection_id: None,
@@ -469,9 +472,8 @@ impl VsockStreamSocket {
     /// 判断 recv 阻塞等待条件是否满足。
     fn can_recv(&self) -> bool {
         let inner = self.inner.lock();
-        // 故意不检查 recv_shutdown：本端 SHUT_RD 由 try_recv_once 直接返回 EOF，
-        // 不应把 recv_shutdown 本身当作“有数据可读”事件。
         !inner.recv_buf.is_empty()
+            || inner.recv_shutdown
             || inner.peer_send_shutdown
             || inner.peer_closed
             || inner.state == VsockStreamState::Closed
@@ -492,6 +494,7 @@ impl VsockStreamSocket {
             || inner.pending_error.is_some()
             || inner.peer_closed
             || inner.send_shutdown
+            || inner.peer_recv_shutdown
     }
 
     /// 判断 connect 阻塞等待条件是否满足。
@@ -572,6 +575,7 @@ impl VsockStreamSocket {
         inner.pending_error = None;
         inner.peer_closed = false;
         inner.peer_send_shutdown = false;
+        inner.peer_recv_shutdown = false;
         inner.send_shutdown = false;
         inner.recv_shutdown = false;
         inner.remote_writable = true;
@@ -615,8 +619,7 @@ impl VsockStreamSocket {
     /// 处理“对端接收方向关闭”事件。
     fn on_peer_recv_shutdown(&self) {
         let mut inner = self.inner.lock();
-        inner.send_shutdown = true;
-        inner.remote_writable = false;
+        inner.peer_recv_shutdown = true;
         drop(inner);
         self.notify_io();
     }
@@ -664,6 +667,7 @@ impl VsockStreamSocket {
                 inner.connection_id = Some(connection_id);
                 inner.peer_closed = false;
                 inner.peer_send_shutdown = false;
+                inner.peer_recv_shutdown = false;
                 inner.pending_error = None;
                 inner.send_shutdown = false;
                 inner.recv_shutdown = false;
@@ -789,6 +793,7 @@ impl VsockStreamSocket {
             client_inner.connection_id = Some(client_connection_id);
             client_inner.peer_closed = false;
             client_inner.peer_send_shutdown = false;
+            client_inner.peer_recv_shutdown = false;
             client_inner.send_shutdown = false;
             client_inner.recv_shutdown = false;
             client_inner.pending_error = None;
@@ -803,8 +808,9 @@ impl VsockStreamSocket {
 
         // 将子连接投递给监听者；失败时必须回滚 connected 表与端口引用。
         if let Err(error) = listener.enqueue_accepted(accepted.clone()) {
-            self.space.unregister_connected(server_connection_id);
-            self.space.unregister_connected(client_connection_id);
+            self.space
+                .unregister_connected(server_connection_id, &accepted);
+            self.space.unregister_connected(client_connection_id, self);
             self.space.release_port(peer.port);
             {
                 let mut client_inner = self.inner.lock();
@@ -848,7 +854,7 @@ impl VsockStreamSocket {
             if inner.peer_closed {
                 return Err(SystemError::EPIPE);
             }
-            if inner.send_shutdown {
+            if inner.send_shutdown || inner.peer_recv_shutdown {
                 return Err(SystemError::EPIPE);
             }
             (
@@ -947,7 +953,11 @@ impl Socket for VsockStreamSocket {
             events.insert(EP::EPOLLRDHUP);
         }
 
-        if !inner.recv_buf.is_empty() || inner.peer_send_shutdown || inner.peer_closed {
+        if !inner.recv_buf.is_empty()
+            || inner.recv_shutdown
+            || inner.peer_send_shutdown
+            || inner.peer_closed
+        {
             events.insert(EP::EPOLLIN | EP::EPOLLRDNORM);
         }
 
@@ -959,7 +969,10 @@ impl Socket for VsockStreamSocket {
             events.insert(EP::EPOLLOUT | EP::EPOLLWRNORM | EP::EPOLLWRBAND);
         }
 
-        if inner.peer_closed || inner.state == VsockStreamState::Closed {
+        if inner.peer_closed
+            || inner.state == VsockStreamState::Closed
+            || (inner.send_shutdown && (inner.recv_shutdown || inner.peer_send_shutdown))
+        {
             events.insert(EP::EPOLLHUP);
         }
 
@@ -1117,7 +1130,7 @@ impl Socket for VsockStreamSocket {
         }
 
         if let Some(connection_id) = connection_id {
-            self.space.unregister_connected(connection_id);
+            self.space.unregister_connected(connection_id, self);
         }
 
         if let (Some(local), Some(peer)) = (local, peer_endpoint) {
@@ -1620,14 +1633,14 @@ fn handle_transport_request_event(local: VsockEndpoint, peer: VsockEndpoint) {
     }
     space.register_connected(connection_id, Arc::downgrade(&child));
 
-    if let Err(error) = listener.enqueue_accepted(child) {
+    if let Err(error) = listener.enqueue_accepted(child.clone()) {
         log::warn!(
             "vsock: enqueue accepted child failed for request local={:?} peer={:?}: {:?}",
             local,
             peer,
             error
         );
-        space.unregister_connected(connection_id);
+        space.unregister_connected(connection_id, &child);
         space.release_port(local.port);
         let _ = transport_reset(local, peer);
     }
@@ -1721,6 +1734,9 @@ fn handle_transport_shutdown_event(
     let space = global_vsock_space();
     let connection_id = ConnectionId::new(local, peer);
     if let Some(socket) = space.find_connected(connection_id) {
+        if send_shutdown && recv_shutdown {
+            space.unregister_connected(connection_id, &socket);
+        }
         socket.on_transport_shutdown(send_shutdown, recv_shutdown);
     }
 }
@@ -1738,7 +1754,7 @@ fn handle_transport_reset_event(local: VsockEndpoint, peer: VsockEndpoint) {
     let space = global_vsock_space();
     let connection_id = ConnectionId::new(local, peer);
     if let Some(socket) = space.find_connected(connection_id) {
-        space.unregister_connected(connection_id);
+        space.unregister_connected(connection_id, &socket);
         socket.on_peer_reset(SystemError::ECONNRESET);
         return;
     }

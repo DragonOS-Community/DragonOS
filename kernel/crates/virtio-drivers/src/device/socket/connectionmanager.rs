@@ -1,6 +1,6 @@
 use super::{
-    protocol::VsockAddr, vsock::ConnectionInfo, DisconnectReason, SocketError, VirtIOSocket,
-    VsockEvent, VsockEventType,
+    protocol::VsockAddr, vsock::ConnectionInfo, DisconnectReason, ShutdownFlags, SocketError,
+    VirtIOSocket, VsockEvent, VsockEventType,
 };
 use crate::{transport::Transport, Hal, Result};
 use alloc::{boxed::Box, vec::Vec};
@@ -21,7 +21,7 @@ const PER_CONNECTION_BUFFER_CAPACITY: usize = 1024;
 /// ```
 /// # use virtio_drivers::{Error, Hal};
 /// # use virtio_drivers::transport::Transport;
-/// use virtio_drivers::device::socket::{VirtIOSocket, VsockAddr, VsockConnectionManager};
+/// use virtio_drivers::device::socket::{VirtIOSocket, VsockAddr, VsockConnectionManager, ShutdownFlags};
 ///
 /// # fn example<HalImpl: Hal, T: Transport>(transport: T) -> Result<(), Error> {
 /// let mut socket = VsockConnectionManager::new(VirtIOSocket::<HalImpl, _>::new(transport)?);
@@ -36,7 +36,7 @@ const PER_CONNECTION_BUFFER_CAPACITY: usize = 1024;
 ///
 /// socket.send(remote_address, local_port, "Hello world".as_bytes())?;
 ///
-/// socket.shutdown(remote_address, local_port)?;
+/// socket.shutdown(remote_address, local_port, ShutdownFlags::all())?;
 /// # Ok(())
 /// # }
 /// ```
@@ -50,9 +50,15 @@ pub struct VsockConnectionManager<H: Hal, T: Transport> {
 struct Connection {
     info: ConnectionInfo,
     buffer: RingBuffer,
-    /// The peer sent a SHUTDOWN request, but we haven't yet responded with a RST because there is
-    /// still data in the buffer.
-    peer_requested_shutdown: bool,
+    local_shutdown: ShutdownFlags,
+    peer_shutdown: ShutdownFlags,
+    close_after_read: Option<CloseAction>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum CloseAction {
+    Remove,
+    AcknowledgeShutdown,
 }
 
 impl Connection {
@@ -62,7 +68,9 @@ impl Connection {
         Self {
             info,
             buffer: RingBuffer::new(PER_CONNECTION_BUFFER_CAPACITY),
-            peer_requested_shutdown: false,
+            local_shutdown: ShutdownFlags::empty(),
+            peer_shutdown: ShutdownFlags::empty(),
+            close_after_read: None,
         }
     }
 }
@@ -165,7 +173,7 @@ impl<H: Hal, T: Transport> VsockConnectionManager<H, T> {
                 Ok(Some(event))
             })?;
 
-            let Some(event) = result else {
+            let Some(mut event) = result else {
                 if consumed {
                     // Ignoring a packet does not mean that the RX queue is empty.
                     continue;
@@ -177,7 +185,7 @@ impl<H: Hal, T: Transport> VsockConnectionManager<H, T> {
             let (connection_index, connection) =
                 get_connection_for_event(connections, &event, guest_cid).unwrap();
 
-            match event.event_type {
+            let close = match event.event_type {
                 VsockEventType::ConnectionRequest => {
                     if self.listening_ports.contains(&event.destination.port) {
                         self.driver.accept(&connection.info)?;
@@ -189,21 +197,31 @@ impl<H: Hal, T: Transport> VsockConnectionManager<H, T> {
                         // No need to pass the request on to the client, as we've already rejected it.
                         continue;
                     }
+                    None
                 }
-                VsockEventType::Connected => {}
-                VsockEventType::Disconnected { reason } => {
-                    // Wait until client reads all data before removing connection.
-                    if connection.buffer.is_empty() {
-                        if reason == DisconnectReason::Shutdown {
-                            self.driver.force_close(&connection.info)?;
-                        }
-                        self.connections.swap_remove(connection_index);
-                    } else {
-                        connection.peer_requested_shutdown = true;
+                VsockEventType::Connected => None,
+                VsockEventType::Shutdown(directions) => {
+                    if directions.is_empty() {
+                        continue;
                     }
+                    connection.peer_shutdown |= directions;
+                    event.event_type = VsockEventType::Shutdown(connection.peer_shutdown);
+                    connection
+                        .peer_shutdown
+                        .is_all()
+                        .then_some(CloseAction::AcknowledgeShutdown)
+                }
+                VsockEventType::Disconnected { .. } => {
+                    if connection.local_shutdown.is_all() {
+                        event.event_type = VsockEventType::Disconnected {
+                            reason: DisconnectReason::ShutdownComplete,
+                        };
+                    }
+                    Some(CloseAction::Remove)
                 }
                 VsockEventType::Received { .. } => {
                     // Already copied the buffer in the callback above.
+                    None
                 }
                 VsockEventType::CreditRequest => {
                     // If the peer requested credit, send an update.
@@ -211,7 +229,17 @@ impl<H: Hal, T: Transport> VsockConnectionManager<H, T> {
                     // No need to pass the request on to the client, we've already handled it.
                     continue;
                 }
-                VsockEventType::CreditUpdate => {}
+                VsockEventType::CreditUpdate => None,
+            };
+            if let Some(action) = close {
+                if connection.buffer.is_empty() {
+                    if let CloseAction::AcknowledgeShutdown = action {
+                        self.driver.force_close(&connection.info)?;
+                    }
+                    self.connections.swap_remove(connection_index);
+                } else {
+                    connection.close_after_read = Some(action);
+                }
             }
 
             return Ok(Some(event));
@@ -227,11 +255,13 @@ impl<H: Hal, T: Transport> VsockConnectionManager<H, T> {
 
         connection.info.done_forwarding(bytes_read);
 
-        // If buffer is now empty and the peer requested shutdown, finish shutting down the
-        // connection.
-        if connection.peer_requested_shutdown && connection.buffer.is_empty() {
-            self.driver.force_close(&connection.info)?;
-            self.connections.swap_remove(connection_index);
+        if connection.buffer.is_empty() {
+            if let Some(action) = connection.close_after_read {
+                if let CloseAction::AcknowledgeShutdown = action {
+                    self.driver.force_close(&connection.info)?;
+                }
+                self.connections.swap_remove(connection_index);
+            }
         }
 
         Ok(bytes_read)
@@ -268,10 +298,16 @@ impl<H: Hal, T: Transport> VsockConnectionManager<H, T> {
     /// This returns as soon as the request is sent; you should wait until `poll` returns a
     /// `VsockEventType::Disconnected` event if you want to know that the peer has acknowledged the
     /// shutdown.
-    pub fn shutdown(&mut self, destination: VsockAddr, src_port: u32) -> Result {
+    pub fn shutdown(
+        &mut self,
+        destination: VsockAddr,
+        src_port: u32,
+        directions: ShutdownFlags,
+    ) -> Result {
         let (_, connection) = get_connection(&mut self.connections, destination, src_port)?;
-
-        self.driver.shutdown(&connection.info)
+        self.driver.shutdown(&connection.info, directions)?;
+        connection.local_shutdown |= directions;
+        Ok(())
     }
 
     /// Forcibly closes the connection without waiting for the peer.
@@ -420,6 +456,7 @@ mod tests {
         for op in [
             VirtioVsockOp::Rst,
             VirtioVsockOp::CreditRequest,
+            VirtioVsockOp::Shutdown,
             VirtioVsockOp::Request,
         ] {
             queued_data_after_internal_packet(op, true);
@@ -456,7 +493,7 @@ mod tests {
             op: op.into(),
             src_cid: peer.cid.into(),
             dst_cid: 66.into(),
-            src_port: if op == VirtioVsockOp::CreditRequest {
+            src_port: if matches!(op, VirtioVsockOp::CreditRequest | VirtioVsockOp::Shutdown) {
                 peer.port
             } else {
                 peer.port + 1
@@ -493,7 +530,7 @@ mod tests {
                 device.write_to_queue::<QUEUE_SIZE>(RX_QUEUE_IDX, &data);
             }
         }
-        let response = if op == VirtioVsockOp::Rst {
+        let response = if matches!(op, VirtioVsockOp::Rst | VirtioVsockOp::Shutdown) {
             None
         } else {
             let device_state = state.clone();
@@ -642,6 +679,22 @@ mod tests {
 
             println!("Host sending");
 
+            let control = VirtioVsockHdr {
+                op: VirtioVsockOp::Shutdown.into(),
+                src_cid: host_cid.into(),
+                dst_cid: guest_cid.into(),
+                src_port: host_port.into(),
+                dst_port: guest_port.into(),
+                flags: ShutdownFlags::RECEIVE.bits().into(),
+                buf_alloc: 50.into(),
+                fwd_cnt: (hello_from_guest.len() as u32).into(),
+                ..Default::default()
+            };
+            state
+                .lock()
+                .unwrap()
+                .write_to_queue::<QUEUE_SIZE>(RX_QUEUE_IDX, control.as_bytes());
+
             // Send a response.
             let mut response = vec![0; size_of::<VirtioVsockHdr>() + hello_from_host.len()];
             VirtioVsockHdr {
@@ -663,30 +716,41 @@ mod tests {
                 .unwrap()
                 .write_to_queue::<QUEUE_SIZE>(RX_QUEUE_IDX, &response);
 
-            // Expect a shutdown.
-            State::wait_until_queue_notified(&state, TX_QUEUE_IDX);
-            assert_eq!(
-                VirtioVsockHdr::read_from(
-                    state
-                        .lock()
-                        .unwrap()
-                        .read_from_queue::<QUEUE_SIZE>(TX_QUEUE_IDX)
-                        .as_slice()
-                )
-                .unwrap(),
-                VirtioVsockHdr {
-                    op: VirtioVsockOp::Shutdown.into(),
-                    src_cid: guest_cid.into(),
-                    dst_cid: host_cid.into(),
-                    src_port: guest_port.into(),
-                    dst_port: host_port.into(),
-                    len: 0.into(),
-                    socket_type: SocketType::Stream.into(),
-                    flags: 0.into(),
-                    buf_alloc: 1024.into(),
-                    fwd_cnt: (hello_from_host.len() as u32).into(),
-                }
-            );
+            // Expect two calls to close different directions.
+            for direction in [ShutdownFlags::SEND, ShutdownFlags::RECEIVE] {
+                State::wait_until_queue_notified(&state, TX_QUEUE_IDX);
+                assert_eq!(
+                    VirtioVsockHdr::read_from(
+                        state
+                            .lock()
+                            .unwrap()
+                            .read_from_queue::<QUEUE_SIZE>(TX_QUEUE_IDX)
+                            .as_slice()
+                    )
+                    .unwrap(),
+                    VirtioVsockHdr {
+                        op: VirtioVsockOp::Shutdown.into(),
+                        src_cid: guest_cid.into(),
+                        dst_cid: host_cid.into(),
+                        src_port: guest_port.into(),
+                        dst_port: host_port.into(),
+                        len: 0.into(),
+                        socket_type: SocketType::Stream.into(),
+                        flags: direction.bits().into(),
+                        buf_alloc: 1024.into(),
+                        fwd_cnt: (hello_from_host.len() as u32).into(),
+                    }
+                );
+            }
+            let acknowledgement = VirtioVsockHdr {
+                op: VirtioVsockOp::Rst.into(),
+                flags: 0.into(),
+                ..control
+            };
+            state
+                .lock()
+                .unwrap()
+                .write_to_queue::<QUEUE_SIZE>(RX_QUEUE_IDX, acknowledgement.as_bytes());
         });
 
         socket.connect(host_address, guest_port).unwrap();
@@ -709,6 +773,10 @@ mod tests {
         socket
             .send(host_address, guest_port, "Hello from guest".as_bytes())
             .unwrap();
+        assert_eq!(
+            socket.wait_for_event().unwrap().event_type,
+            VsockEventType::Shutdown(ShutdownFlags::RECEIVE)
+        );
         println!("Guest waiting to receive.");
         assert_eq!(
             socket.wait_for_event().unwrap(),
@@ -737,7 +805,19 @@ mod tests {
             &buffer[0..hello_from_host.len()],
             hello_from_host.as_bytes()
         );
-        socket.shutdown(host_address, guest_port).unwrap();
+        for direction in [ShutdownFlags::SEND, ShutdownFlags::RECEIVE] {
+            socket
+                .shutdown(host_address, guest_port, direction)
+                .unwrap();
+        }
+
+        assert_eq!(
+            socket.wait_for_event().unwrap().event_type,
+            VsockEventType::Disconnected {
+                reason: DisconnectReason::ShutdownComplete,
+            }
+        );
+        assert!(socket.connections.is_empty());
 
         handle.join().unwrap();
     }

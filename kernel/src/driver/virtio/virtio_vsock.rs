@@ -7,7 +7,8 @@ use core::{
 
 use system_error::SystemError;
 use virtio_drivers::device::socket::{
-    DisconnectReason, SocketError, VirtIOSocket, VsockAddr, VsockConnectionManager, VsockEventType,
+    DisconnectReason, ShutdownFlags, SocketError, VirtIOSocket, VsockAddr, VsockConnectionManager,
+    VsockEventType,
 };
 use virtio_drivers::Error as VirtioError;
 
@@ -140,13 +141,16 @@ impl VsockTransport for VirtioVsockTransport {
         send_shutdown: bool,
         recv_shutdown: bool,
     ) -> Result<(), SystemError> {
-        if !send_shutdown && !recv_shutdown {
+        let mut directions = ShutdownFlags::empty();
+        directions.set(ShutdownFlags::SEND, send_shutdown);
+        directions.set(ShutdownFlags::RECEIVE, recv_shutdown);
+        if directions.is_empty() {
             return Ok(());
         }
         let mut manager = self.manager.lock();
         manager
             .0
-            .shutdown(Self::endpoint_to_vsock_addr(peer), local.port)
+            .shutdown(Self::endpoint_to_vsock_addr(peer), local.port, directions)
             .map_err(map_vsock_error)
     }
 
@@ -192,6 +196,16 @@ impl VsockTransport for VirtioVsockTransport {
                         kind: VsockTransportEventKind::Response,
                     });
                 }
+                VsockEventType::Shutdown(directions) => {
+                    events.push(VsockTransportEvent {
+                        local,
+                        peer,
+                        kind: VsockTransportEventKind::Shutdown {
+                            send_shutdown: directions.contains(ShutdownFlags::SEND),
+                            recv_shutdown: directions.contains(ShutdownFlags::RECEIVE),
+                        },
+                    });
+                }
                 VsockEventType::Disconnected { reason } => match reason {
                     DisconnectReason::Reset => {
                         events.push(VsockTransportEvent {
@@ -200,7 +214,7 @@ impl VsockTransport for VirtioVsockTransport {
                             kind: VsockTransportEventKind::Rst,
                         });
                     }
-                    DisconnectReason::Shutdown => {
+                    DisconnectReason::ShutdownComplete => {
                         events.push(VsockTransportEvent {
                             local,
                             peer,

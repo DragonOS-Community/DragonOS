@@ -112,6 +112,17 @@ impl VirtioVsockHdr {
     }
 }
 
+bitflags! {
+    /// Directions closed by the sender of a SHUTDOWN packet.
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct ShutdownFlags: u32 {
+        /// The sender will no longer receive data.
+        const RECEIVE = 1;
+        /// The sender will no longer send data.
+        const SEND = 2;
+    }
+}
+
 /// Socket address.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct VsockAddr {

@@ -264,8 +264,16 @@ impl VsockSpace {
     ///
     /// # 参数
     /// - `id`: 连接键（local, peer）
-    pub fn unregister_connected(&self, id: ConnectionId) {
-        self.inner.lock().connected.remove(&id);
+    /// - `socket`: 当前关闭的套接字，避免清除复用连接键的新连接
+    pub fn unregister_connected(&self, id: ConnectionId, socket: &VsockStreamSocket) {
+        let mut inner = self.inner.lock();
+        if inner
+            .connected
+            .get(&id)
+            .is_some_and(|registered| core::ptr::eq(registered.as_ptr(), socket))
+        {
+            inner.connected.remove(&id);
+        }
     }
 
     /// 查找“已连接”套接字。

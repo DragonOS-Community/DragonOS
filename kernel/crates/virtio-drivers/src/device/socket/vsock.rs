@@ -2,7 +2,9 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 use super::error::SocketError;
-use super::protocol::{Feature, VirtioVsockConfig, VirtioVsockHdr, VirtioVsockOp, VsockAddr};
+use super::protocol::{
+    Feature, ShutdownFlags, VirtioVsockConfig, VirtioVsockHdr, VirtioVsockOp, VsockAddr,
+};
 use crate::hal::Hal;
 use crate::queue::VirtQueue;
 use crate::transport::Transport;
@@ -138,15 +140,15 @@ impl VsockEvent {
                 header.check_data_is_empty()?;
                 VsockEventType::CreditUpdate
             }
-            VirtioVsockOp::Rst | VirtioVsockOp::Shutdown => {
+            VirtioVsockOp::Rst => {
                 header.check_data_is_empty()?;
-                trace!("Disconnected from the peer");
-                let reason = if op == VirtioVsockOp::Rst {
-                    DisconnectReason::Reset
-                } else {
-                    DisconnectReason::Shutdown
-                };
-                VsockEventType::Disconnected { reason }
+                VsockEventType::Disconnected {
+                    reason: DisconnectReason::Reset,
+                }
+            }
+            VirtioVsockOp::Shutdown => {
+                header.check_data_is_empty()?;
+                VsockEventType::Shutdown(ShutdownFlags::from_bits_truncate(header.flags.get()))
             }
             VirtioVsockOp::Rw => VsockEventType::Received {
                 length: header.len() as usize,
@@ -176,11 +178,10 @@ pub struct VsockBufferStatus {
 /// The reason why a vsock connection was closed.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum DisconnectReason {
-    /// The peer has either closed the connection in response to our shutdown request, or forcibly
-    /// closed it of its own accord.
+    /// The peer reset the connection.
     Reset,
-    /// The peer asked to shut down the connection.
-    Shutdown,
+    /// The peer acknowledged shutdown of both local directions.
+    ShutdownComplete,
 }
 
 /// Details of the type of an event received from a VirtIO socket.
@@ -190,6 +191,8 @@ pub enum VsockEventType {
     ConnectionRequest,
     /// The connection was successfully established.
     Connected,
+    /// The peer closed the indicated directions.
+    Shutdown(ShutdownFlags),
     /// The connection was closed.
     Disconnected {
         /// The reason for the disconnection.
@@ -402,9 +405,14 @@ impl<H: Hal, T: Transport> VirtIOSocket<H, T> {
     /// This returns as soon as the request is sent; you should wait until `poll` returns a
     /// `VsockEventType::Disconnected` event if you want to know that the peer has acknowledged the
     /// shutdown.
-    pub fn shutdown(&mut self, connection_info: &ConnectionInfo) -> Result {
+    pub fn shutdown(
+        &mut self,
+        connection_info: &ConnectionInfo,
+        directions: ShutdownFlags,
+    ) -> Result {
         let header = VirtioVsockHdr {
             op: VirtioVsockOp::Shutdown.into(),
+            flags: directions.bits().into(),
             ..connection_info.new_header(self.guest_cid)
         };
         self.send_packet_to_tx_queue(&header, &[])

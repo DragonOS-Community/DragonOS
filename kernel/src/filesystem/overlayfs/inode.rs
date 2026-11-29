@@ -678,6 +678,18 @@ impl IndexNode for OvlInode {
         )
     }
 
+    fn fallocate_file(
+        &self,
+        mode: i32,
+        offset: usize,
+        len: usize,
+        _lock_owner: u64,
+        attrib: &mut vfs::AttribStageObserver<'_>,
+        data: crate::libs::mutex::MutexGuard<FilePrivateData>,
+    ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
+        file::fallocate(self, mode, offset, len, attrib, data)
+    }
+
     fn sync_file(
         &self,
         datasync: bool,

@@ -3955,6 +3955,69 @@ TEST(OverlayFsSemantics, CopyUpPreservesRawAclCapabilityAndAncestorMetadata) {
     expect_xattr(merged_file, "security.capability", capability, sizeof(capability));
 }
 
+struct ScopedFallocateFd {
+    int value;
+
+    ~ScopedFallocateFd() {
+        if (value >= 0) {
+            close(value);
+        }
+    }
+};
+
+TEST(OverlayFsSemantics, FallocateUsesUpperFileAndPreservesLower) {
+    if (!root_supports_ext4_xattrs()) {
+        GTEST_SKIP() << "requires the ext4 rootfs backing";
+    }
+
+    ScopedOverlayEnv scoped("overlayfs_fallocate", "/root");
+    const auto& env = scoped.env;
+    prepare_overlay_env(env);
+    const std::string lower_file = join_path(env.lower, "file");
+    const std::string upper_file = join_path(env.upper, "file");
+    const std::string merged_file = join_path(env.merged, "file");
+    ASSERT_EQ(0, write_text(lower_file, "lower")) << strerror(errno);
+    ASSERT_TRUE(setup_overlay_env(env)) << strerror(errno);
+
+    int fd = open(merged_file.c_str(), O_RDONLY | O_CLOEXEC);
+    ASSERT_GE(fd, 0) << strerror(errno);
+    errno = 0;
+    EXPECT_EQ(-1, fallocate(fd, 0, 0, 4096));
+    EXPECT_EQ(EBADF, errno);
+    ASSERT_EQ(0, close(fd)) << strerror(errno);
+    EXPECT_FALSE(path_exists(upper_file));
+
+    const ScopedFallocateFd writable{open(merged_file.c_str(), O_RDWR | O_CLOEXEC)};
+    fd = writable.value;
+    ASSERT_GE(fd, 0) << strerror(errno);
+    ASSERT_EQ(2, lseek(fd, 2, SEEK_SET)) << strerror(errno);
+    constexpr off_t range = 16 * 4096;
+    ASSERT_EQ(0, ftruncate(fd, range)) << strerror(errno);
+    struct stat before = {}, after = {}, upper = {};
+    ASSERT_EQ(0, fstat(fd, &before)) << strerror(errno);
+    ASSERT_EQ(0, fallocate(fd, 0, 0, range)) << strerror(errno);
+    ASSERT_EQ(0, fstat(fd, &after)) << strerror(errno);
+    EXPECT_EQ(range, after.st_size);
+    EXPECT_GT(after.st_blocks, before.st_blocks);
+    EXPECT_EQ(2, lseek(fd, 0, SEEK_CUR));
+    std::array<char, 5> data = {};
+    ASSERT_EQ(static_cast<ssize_t>(data.size()), pread(fd, data.data(), data.size(), 0));
+    EXPECT_EQ("lower", std::string(data.data(), data.size()));
+
+    ASSERT_EQ(0, fallocate(fd, FALLOC_FL_KEEP_SIZE, range, 4096)) << strerror(errno);
+    ASSERT_EQ(0, fstat(fd, &after)) << strerror(errno);
+    EXPECT_EQ(range, after.st_size);
+    ASSERT_EQ(0, fallocate(fd, FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE, 0, 4096))
+        << strerror(errno);
+    ASSERT_EQ(static_cast<ssize_t>(data.size()), pread(fd, data.data(), data.size(), 0));
+    const std::array<char, 5> zeros = {};
+    EXPECT_EQ(zeros, data);
+
+    ASSERT_EQ(0, stat(upper_file.c_str(), &upper)) << strerror(errno);
+    EXPECT_EQ(range, upper.st_size);
+    EXPECT_EQ("lower", read_text(lower_file));
+}
+
 TEST(OverlayFsSemantics, ContentMutationRemovesCopiedUpFileCapability) {
     if (geteuid() != 0) {
         GTEST_SKIP() << "requires root for security xattr coverage";
@@ -3968,7 +4031,7 @@ TEST(OverlayFsSemantics, ContentMutationRemovesCopiedUpFileCapability) {
     prepare_overlay_env(env);
     const unsigned char capability[] = {
         0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-    const char* names[] = {"write", "truncate", "chown"};
+    const char* names[] = {"write", "truncate", "chown", "fallocate"};
     for (const char* name : names) {
         std::string lower_file = join_path(env.lower, name);
         ASSERT_EQ(0, write_text(lower_file, "lower")) << strerror(errno);
@@ -3986,6 +4049,11 @@ TEST(OverlayFsSemantics, ContentMutationRemovesCopiedUpFileCapability) {
     ASSERT_EQ(0, close(fd)) << strerror(errno);
     ASSERT_EQ(0, truncate(join_path(env.merged, names[1]).c_str(), 3)) << strerror(errno);
     ASSERT_EQ(0, chown(join_path(env.merged, names[2]).c_str(), 1000, 1001)) << strerror(errno);
+    {
+        const ScopedFallocateFd file{open(join_path(env.merged, names[3]).c_str(), O_RDWR | O_CLOEXEC)};
+        ASSERT_GE(file.value, 0) << strerror(errno);
+        ASSERT_EQ(0, fallocate(file.value, 0, 0, 4096)) << strerror(errno);
+    }
 
     for (const char* name : names) {
         std::string lower_file = join_path(env.lower, name);

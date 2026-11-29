@@ -33,6 +33,8 @@ mod orphan;
 mod truncate;
 pub use truncate::StartedSizeChange;
 mod rw;
+mod short_lock;
+use short_lock::ShortSpinLock;
 mod xattr;
 mod xattr_reclaim;
 
@@ -401,14 +403,14 @@ pub struct Ext4 {
     /// The superblock is loaded once at mount time and updated
     /// in memory whenever it is written to disk.
     // Keep the 1 KiB image out of Ext4 values moved through mount/recovery.
-    cached_super_block: Box<spin::Mutex<SuperBlock>>,
+    cached_super_block: Box<ShortSpinLock<SuperBlock>>,
     /// Cached block group descriptors. Loaded at mount time.
     /// Index is block group id.
-    cached_block_groups: Vec<spin::Mutex<BlockGroupDesc>>,
+    cached_block_groups: Vec<ShortSpinLock<BlockGroupDesc>>,
     /// Sorted, merged half-open ranges occupied by primary ext4 metadata.
     system_metadata_ranges: Vec<(PBlockId, PBlockId)>,
     /// LRU-ish inode cache. Avoids repeated disk reads for frequently accessed inodes.
-    inode_cache: spin::Mutex<InodeCache>,
+    inode_cache: ShortSpinLock<InodeCache>,
     /// Global allocation lock and delayed-allocation budget. Protects
     /// block/inode bitmap operations, free-block counters, and outstanding
     /// delayed-allocation claims from concurrent modification.
@@ -671,7 +673,7 @@ impl Ext4 {
 
     fn build_system_metadata_ranges(
         sb: &SuperBlock,
-        groups: &[spin::Mutex<BlockGroupDesc>],
+        groups: &[ShortSpinLock<BlockGroupDesc>],
     ) -> Result<Vec<(PBlockId, PBlockId)>> {
         let desc_per_block = BLOCK_SIZE as u64 / sb.desc_size() as u64;
         let gdt_blocks = (sb.block_group_count() as u64).div_ceil(desc_per_block);
@@ -789,7 +791,7 @@ impl Ext4 {
     fn read_validated_block_groups(
         device: &dyn BlockDevice,
         sb: &SuperBlock,
-    ) -> Result<Vec<spin::Mutex<BlockGroupDesc>>> {
+    ) -> Result<Vec<ShortSpinLock<BlockGroupDesc>>> {
         Self::validate_super_block(sb)?;
         let bg_count = sb.block_group_count();
         let desc_per_block = BLOCK_SIZE as u32 / sb.desc_size() as u32;
@@ -817,7 +819,7 @@ impl Ext4 {
             let block = device.read_block(block_id as PBlockId)?;
             let desc = block.read_offset_as::<BlockGroupDesc>(offset as usize);
             Self::validate_block_group(sb, bgid, &desc, metadata_csum, inode_table_blocks)?;
-            groups.push(spin::Mutex::new(desc));
+            groups.push(ShortSpinLock::new(desc));
         }
         Ok(groups)
     }
@@ -861,7 +863,7 @@ impl Ext4 {
             return_error!(ErrCode::EINVAL, "Can't find ext4 filesystem");
         }
         let cached_super_block =
-            Box::try_new(spin::Mutex::new(sb)).map_err(|_| Ext4Error::new(ErrCode::ENOMEM))?;
+            Box::try_new(ShortSpinLock::new(sb)).map_err(|_| Ext4Error::new(ErrCode::ENOMEM))?;
         log::debug!("Load Ext4 Superblock: {:?}", sb);
         let cached_block_groups = Self::read_validated_block_groups(block_device.as_ref(), &sb)?;
         let system_metadata_ranges = Self::build_system_metadata_ranges(&sb, &cached_block_groups)?;
@@ -877,7 +879,7 @@ impl Ext4 {
             cached_super_block,
             cached_block_groups,
             system_metadata_ranges,
-            inode_cache: spin::Mutex::new(InodeCache::new(INODE_CACHE_SIZE)),
+            inode_cache: ShortSpinLock::new(InodeCache::new(INODE_CACHE_SIZE)),
             alloc_lock: spin::Mutex::new(AllocationState::new()?),
             namespace_lock: spin::Mutex::new(()),
             metadata_mutation_barrier: MetadataMutationGate::new(),

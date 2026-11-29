@@ -7,6 +7,7 @@
 #![allow(dead_code)] // Activated only after every production metadata writer uses handles.
 
 use super::journal_batch::{retire, reusable, reuse_restart, JournalBatchCore, RetiredRange};
+use super::ShortSpinLock;
 use crate::constants::BLOCK_SIZE;
 use crate::ext4_defs::{Block, BlockDevice};
 use crate::jbd2::{
@@ -152,7 +153,7 @@ pub struct CommitError {
 pub struct JournalTransactionCore {
     writer: AtomicBool,
     poison: AtomicU8,
-    context: spin::Mutex<JournalContext>,
+    context: ShortSpinLock<JournalContext>,
 }
 
 /// Synchronous nojournal transaction backend.
@@ -235,7 +236,7 @@ impl JournalTransactionCore {
         Ok(Self {
             writer: AtomicBool::new(false),
             poison: AtomicU8::new(CLEAN),
-            context: spin::Mutex::new(context),
+            context: ShortSpinLock::new(context),
         })
     }
 

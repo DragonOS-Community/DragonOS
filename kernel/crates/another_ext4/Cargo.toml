@@ -9,6 +9,7 @@ log = "0.4"
 spin = "0.9"
 
 [features]
+dragonos-kernel = []
 fuser_root_inode = []
 # Exposes host recovery and fault-injection API surface solely to the
 # integration harness.

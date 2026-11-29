@@ -296,6 +296,66 @@ TEST(ProcMountExports, AnotherProcMountAlsoReportsRootInodeOne) {
     EXPECT_EQ(0, WEXITSTATUS(status)) << "isolated procfs mount check failed";
 }
 
+TEST(ProcMountExports, MountNamespaceCopyHasNewIdentity) {
+    constexpr char kMountNamespace[] = "/proc/self/ns/mnt";
+    struct stat original = {};
+    ASSERT_EQ(0, stat(kMountNamespace, &original)) << strerror(errno);
+
+    const pid_t child = fork();
+    ASSERT_GE(child, 0) << strerror(errno);
+    if (child == 0) {
+        const int inherited_fd = open(kMountNamespace, O_RDONLY | O_CLOEXEC);
+        struct stat inherited = {};
+        if (inherited_fd < 0 || fstat(inherited_fd, &inherited) != 0 ||
+            inherited.st_ino != original.st_ino) {
+            _exit(1);
+        }
+        if (unshare(CLONE_NEWNS) != 0) {
+            _exit(errno == EPERM && !running_on_dragonos() ? 77 : 2);
+        }
+
+        struct stat copied = {};
+        if (stat(kMountNamespace, &copied) != 0 || copied.st_ino == inherited.st_ino) {
+            _exit(3);
+        }
+        const int copied_fd = open(kMountNamespace, O_RDONLY | O_CLOEXEC);
+        struct stat copied_handle = {};
+        if (copied_fd < 0 || fstat(copied_fd, &copied_handle) != 0 ||
+            copied_handle.st_ino != copied.st_ino) {
+            _exit(4);
+        }
+        char link[64] = {};
+        char expected[64] = {};
+        if (readlink(kMountNamespace, link, sizeof(link) - 1) < 0) {
+            _exit(5);
+        }
+        snprintf(expected, sizeof(expected), "mnt:[%llu]",
+                 static_cast<unsigned long long>(copied.st_ino));
+        if (strcmp(link, expected) != 0) {
+            _exit(6);
+        }
+
+        struct stat retained = {};
+        _exit(fstat(inherited_fd, &retained) == 0 && retained.st_ino == inherited.st_ino ? 0 : 7);
+    }
+
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    ASSERT_EQ(child, waited) << strerror(errno);
+    ASSERT_TRUE(WIFEXITED(status));
+    if (WEXITSTATUS(status) == 77) {
+        GTEST_SKIP() << "host cannot create an isolated mount namespace";
+    }
+    EXPECT_EQ(0, WEXITSTATUS(status)) << "mount namespace identity check failed in child";
+
+    struct stat still_original = {};
+    ASSERT_EQ(0, stat(kMountNamespace, &still_original)) << strerror(errno);
+    EXPECT_EQ(original.st_ino, still_original.st_ino);
+}
+
 TEST(ProcMountExports, ProcMountsSymlinkTarget) {
     char target[256] = {};
     const ssize_t len = readlink("/proc/mounts", target, sizeof(target) - 1);

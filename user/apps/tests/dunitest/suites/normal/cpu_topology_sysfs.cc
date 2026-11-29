@@ -1,5 +1,9 @@
 #include <gtest/gtest.h>
 
+#if defined(__x86_64__)
+#include <cpuid.h>
+#endif
+
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -78,6 +82,38 @@ void ExpectMask(const std::string& path, const std::vector<int>& cpus) {
 }
 
 }  // namespace
+
+TEST(CpuTopologySysfs, Sse3FlagMatchesCpuid) {
+#if defined(__x86_64__)
+    unsigned int eax, ebx, ecx, edx;
+    ASSERT_TRUE(__get_cpuid(1, &eax, &ebx, &ecx, &edx));
+    const bool supports_sse3 = (ecx & bit_SSE3) != 0;
+
+    // The x86 test guests expose a homogeneous virtual CPU model.
+    std::string cpuinfo;
+    ASSERT_TRUE(ReadFile("/proc/cpuinfo", &cpuinfo));
+    std::istringstream lines(cpuinfo);
+    std::string line;
+    while (std::getline(lines, line)) {
+        const auto colon = line.find(':');
+        if (colon == std::string::npos || line.find_last_not_of(" \t", colon - 1) != 4 ||
+            line.compare(0, 5, "flags") != 0) {
+            continue;
+        }
+        std::istringstream tokens(line.substr(colon + 1));
+        std::string token;
+        bool reports_pni = false;
+        while (tokens >> token) {
+            reports_pni |= token == "pni";
+        }
+        EXPECT_EQ(reports_pni, supports_sse3);
+        return;
+    }
+    ADD_FAILURE() << "no flags field in /proc/cpuinfo";
+#else
+    GTEST_SKIP() << "SSE3 flags are specific to x86";
+#endif
+}
 
 TEST(CpuTopologySysfs, PresentAndTopologyAbi) {
     const std::string root = "/sys/devices/system/cpu/";

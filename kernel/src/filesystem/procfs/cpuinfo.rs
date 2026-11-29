@@ -266,6 +266,9 @@ fn generate_cpu_info(cpu_id: crate::smp::cpu::ProcessorId) -> String {
             if feature_info.has_sse2() {
                 flags.push("sse2");
             }
+            if feature_info.has_sse3() {
+                flags.push("pni");
+            }
             if feature_info.has_ss() {
                 flags.push("ss");
             }

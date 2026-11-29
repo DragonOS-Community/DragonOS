@@ -15,6 +15,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/statvfs.h>
 #include <sys/sysmacros.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -3955,15 +3956,88 @@ TEST(OverlayFsSemantics, CopyUpPreservesRawAclCapabilityAndAncestorMetadata) {
     expect_xattr(merged_file, "security.capability", capability, sizeof(capability));
 }
 
-struct ScopedFallocateFd {
+struct ScopedOverlayFd {
     int value;
 
-    ~ScopedFallocateFd() {
+    ~ScopedOverlayFd() {
         if (value >= 0) {
             close(value);
         }
     }
 };
+
+TEST(OverlayFsSemantics, StatfsReportsLiveCapacityFromOverlayRootBacking) {
+    const std::string root = "/tmp/overlayfs_statfs_" + std::to_string(getpid());
+    const std::string first = join_path(root, "first");
+    const std::string second = join_path(root, "second");
+    const std::string upper = join_path(first, "u");
+    const std::string work = join_path(first, "w");
+    const std::string merged = join_path(root, "m");
+    ScopedCustomMount cleanup(root, "");
+    ScopedCustomMount first_mount(first, first);
+    ScopedCustomMount second_mount(second, second);
+
+    ASSERT_EQ(0, ensure_dir(root.c_str()));
+    ASSERT_EQ(0, ensure_dir(first.c_str()));
+    ASSERT_EQ(0, ensure_dir(second.c_str()));
+    ASSERT_EQ(0, ensure_dir(merged.c_str()));
+    ASSERT_EQ(0, mount("tmpfs", first.c_str(), "tmpfs", 0, "size=4M")) << strerror(errno);
+    first_mount.mounted = true;
+    ASSERT_EQ(0, mount("tmpfs", second.c_str(), "tmpfs", 0, "size=8M")) << strerror(errno);
+    second_mount.mounted = true;
+    ASSERT_EQ(0, ensure_dir(upper.c_str()));
+    ASSERT_EQ(0, ensure_dir(work.c_str()));
+    ASSERT_EQ(0, write_text(join_path(second, "lower-file"), "lower"));
+
+    struct statfs upper_stats = {};
+    struct statfs lower_stats = {};
+    ASSERT_EQ(0, statfs(upper.c_str(), &upper_stats));
+    ASSERT_EQ(0, statfs(second.c_str(), &lower_stats));
+    ASSERT_NE(upper_stats.f_blocks, lower_stats.f_blocks);
+
+    {
+        ScopedCustomMount overlay("", merged);
+        const std::string options = "lowerdir=" + second + ",upperdir=" + upper + ",workdir=" + work;
+        ASSERT_EQ(0, mount("overlay", merged.c_str(), "overlay", 0, options.c_str()))
+            << strerror(errno);
+        overlay.mounted = true;
+        struct statfs stats = {};
+        ASSERT_EQ(0, statfs(merged.c_str(), &stats));
+        EXPECT_EQ(0x794c7630, stats.f_type);
+        EXPECT_EQ(upper_stats.f_blocks, stats.f_blocks);
+        EXPECT_EQ(0UL, stats.f_flags & ST_RDONLY);
+
+        ScopedOverlayFd file{open(join_path(merged, "lower-file").c_str(), O_RDONLY | O_CLOEXEC)};
+        ASSERT_GE(file.value, 0) << strerror(errno);
+        struct statfs by_fd = {};
+        ASSERT_EQ(0, fstatfs(file.value, &by_fd));
+        EXPECT_EQ(stats.f_type, by_fd.f_type);
+        EXPECT_EQ(stats.f_blocks, by_fd.f_blocks);
+        EXPECT_EQ(stats.f_bavail, by_fd.f_bavail);
+
+        const std::string payload(64 * 1024, 'a');
+        ASSERT_EQ(0, write_text(join_path(merged, "new-file"), payload.c_str()));
+        struct statfs after = {};
+        ASSERT_EQ(0, statfs(merged.c_str(), &after));
+        EXPECT_LT(after.f_bfree, stats.f_bfree);
+        ASSERT_EQ(0, statfs(upper.c_str(), &upper_stats));
+        EXPECT_EQ(upper_stats.f_bfree, after.f_bfree);
+        EXPECT_EQ(upper_stats.f_bavail, after.f_bavail);
+        EXPECT_EQ(upper_stats.f_files, after.f_files);
+        EXPECT_EQ(upper_stats.f_ffree, after.f_ffree);
+    }
+
+    ScopedCustomMount overlay("", merged);
+    const std::string options = "lowerdir=" + second + ":" + first;
+    ASSERT_EQ(0, mount("overlay", merged.c_str(), "overlay", MS_RDONLY, options.c_str()))
+        << strerror(errno);
+    overlay.mounted = true;
+    struct statfs stats = {};
+    ASSERT_EQ(0, statfs(merged.c_str(), &stats));
+    EXPECT_EQ(0x794c7630, stats.f_type);
+    EXPECT_EQ(lower_stats.f_blocks, stats.f_blocks);
+    EXPECT_NE(0UL, stats.f_flags & ST_RDONLY);
+}
 
 TEST(OverlayFsSemantics, FallocateUsesUpperFileAndPreservesLower) {
     if (!root_supports_ext4_xattrs()) {
@@ -3987,7 +4061,7 @@ TEST(OverlayFsSemantics, FallocateUsesUpperFileAndPreservesLower) {
     ASSERT_EQ(0, close(fd)) << strerror(errno);
     EXPECT_FALSE(path_exists(upper_file));
 
-    const ScopedFallocateFd writable{open(merged_file.c_str(), O_RDWR | O_CLOEXEC)};
+    const ScopedOverlayFd writable{open(merged_file.c_str(), O_RDWR | O_CLOEXEC)};
     fd = writable.value;
     ASSERT_GE(fd, 0) << strerror(errno);
     ASSERT_EQ(2, lseek(fd, 2, SEEK_SET)) << strerror(errno);
@@ -4050,7 +4124,7 @@ TEST(OverlayFsSemantics, ContentMutationRemovesCopiedUpFileCapability) {
     ASSERT_EQ(0, truncate(join_path(env.merged, names[1]).c_str(), 3)) << strerror(errno);
     ASSERT_EQ(0, chown(join_path(env.merged, names[2]).c_str(), 1000, 1001)) << strerror(errno);
     {
-        const ScopedFallocateFd file{open(join_path(env.merged, names[3]).c_str(), O_RDWR | O_CLOEXEC)};
+        const ScopedOverlayFd file{open(join_path(env.merged, names[3]).c_str(), O_RDWR | O_CLOEXEC)};
         ASSERT_GE(file.value, 0) << strerror(errno);
         ASSERT_EQ(0, fallocate(file.value, 0, 0, 4096)) << strerror(errno);
     }

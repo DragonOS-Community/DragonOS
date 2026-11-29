@@ -7,7 +7,7 @@ use crate::{
     process::ProcessManager,
     syscall::user_access::UserBufferWriter,
     syscall::user_buffer::UserBuffer,
-    time::{syscall::PosixTimeval, Duration, Instant, PosixTimeSpec},
+    time::{syscall::PosixTimeval, timekeeping::monotonic_now, PosixTimeSpec, NSEC_PER_SEC},
 };
 
 use super::vfs::file::{File, FileFlags};
@@ -202,7 +202,7 @@ impl<'a> PollAdapter<'a> {
         Ok(())
     }
 
-    fn poll_all_fds(&mut self, timeout: Option<Instant>) -> Result<usize, SystemError> {
+    fn poll_all_fds(&mut self, timeout: Option<PosixTimeSpec>) -> Result<usize, SystemError> {
         // No epoll registration can mean either an immediate result (for example,
         // POLLNVAL) or no wait source at all (for example, all negative fds).
         if self.added_fds.is_empty() {
@@ -227,12 +227,12 @@ impl<'a> PollAdapter<'a> {
             Some(PosixTimeSpec::default()) // polling sentinel
         } else {
             timeout.map(|end| {
-                if end <= Instant::now() {
-                    // Preserve the original nonblocking/past-budget sentinel
-                    // and its ready/signal ordering, without restarting time.
+                if end.is_empty() || WaitTimeout::deadline_reached(end) {
+                    // Preserve the nonblocking ready/signal ordering for an
+                    // exhausted budget, including time spent registering FDs.
                     PosixTimeSpec::default()
                 } else {
-                    instant_deadline(end)
+                    end
                 }
             })
         };
@@ -273,7 +273,7 @@ impl<'a> PollAdapter<'a> {
 
 pub fn do_sys_poll(
     poll_fds: &mut [PollFd],
-    timeout: Option<Instant>,
+    timeout: Option<PosixTimeSpec>,
 ) -> Result<usize, SystemError> {
     // 特殊处理: nfds=0 时，直接进入可中断等待
     // 这种情况下只等待超时或信号，不需要创建 epoll
@@ -292,13 +292,6 @@ pub fn do_sys_poll(
     Ok(nevents)
 }
 
-fn instant_deadline(end: Instant) -> PosixTimeSpec {
-    // Instant is an absolute monotonic microsecond value. Do not subtract now
-    // and add it again inside epoll: preparation consumes the original budget.
-    let ns = (end.total_micros().max(0) as u128 * 1_000).min(i64::MAX as u128) as u64;
-    PosixTimeSpec::from_ns(ns)
-}
-
 /// Handle a poll request with no ready result and no event source.
 ///
 /// 根据 Linux 语义：
@@ -306,8 +299,7 @@ fn instant_deadline(end: Instant) -> PosixTimeSpec {
 /// - 如果 timeout=0，且没有上述 signal，立即返回 0
 /// - 如果 timeout>0，等待指定时间后返回 0
 /// - 如果 timeout=-1(None)，无限等待直到被信号中断，返回 ERESTARTNOHAND
-fn poll_wait_timeout_only(timeout: Option<Instant>) -> Result<usize, SystemError> {
-    let deadline = timeout.map(instant_deadline);
+fn poll_wait_timeout_only(deadline: Option<PosixTimeSpec>) -> Result<usize, SystemError> {
     let mut wait_pair = None;
     let mut timer: Option<WaitTimeout> = None;
     loop {
@@ -344,14 +336,37 @@ fn poll_wait_timeout_only(timeout: Option<Instant>) -> Result<usize, SystemError
     }
 }
 
-/// 计算超时的时刻
-pub fn poll_select_set_timeout(timeout_ms: u64) -> Option<Instant> {
-    Some(Instant::now() + Duration::from_millis(timeout_ms))
+fn poll_time_nanos(time: PosixTimeSpec) -> i128 {
+    i128::from(time.tv_sec) * NSEC_PER_SEC as i128 + i128::from(time.tv_nsec)
+}
+
+fn poll_time_from_nanos(nanos: i128) -> PosixTimeSpec {
+    let nanos = nanos.max(0);
+    let secs = nanos / NSEC_PER_SEC as i128;
+    match i64::try_from(secs) {
+        Ok(tv_sec) => PosixTimeSpec {
+            tv_sec,
+            tv_nsec: (nanos % NSEC_PER_SEC as i128) as i64,
+        },
+        Err(_) => PosixTimeSpec {
+            tv_sec: i64::MAX,
+            tv_nsec: 0,
+        },
+    }
+}
+
+/// Keep a full time64 budget for userspace writeback. The wait engine caps
+/// its timer separately at KTIME_MAX.
+pub(crate) fn poll_select_deadline(timeout: PosixTimeSpec) -> PosixTimeSpec {
+    if timeout.is_empty() {
+        return timeout;
+    }
+    poll_time_from_nanos(poll_time_nanos(monotonic_now()) + poll_time_nanos(timeout))
 }
 
 /// 参考 https://code.dragonos.org.cn/xref/linux-6.1.9/fs/select.c#298
 pub fn poll_select_finish(
-    end_time: Option<Instant>,
+    end_time: Option<PosixTimeSpec>,
     user_time_ptr: usize,
     poll_time_type: PollTimeType,
     mut result: Result<usize, SystemError>,
@@ -369,15 +384,11 @@ pub fn poll_select_finish(
 
     // todo: 处理sticky timeouts
 
-    if end_time.is_none() {
+    let Some(end_time) = end_time else {
         return result;
-    }
+    };
 
-    let end_time = end_time.unwrap();
-
-    let ts = Instant::now();
-    let duration = end_time.saturating_sub(ts);
-    let rts: PosixTimeSpec = duration.into();
+    let rts = poll_time_from_nanos(poll_time_nanos(end_time) - poll_time_nanos(monotonic_now()));
 
     match poll_time_type {
         PollTimeType::TimeSpec => {
@@ -528,7 +539,7 @@ impl RestartFn for RestartFnPoll {
                 UserBufferWriter::new(d.pollfd_ptr.as_ptr::<PollFd>(), len, true)?;
             let mut user_buf = poll_fds_writer.buffer_protected(0)?;
             let mut poll_fds = read_pollfds_from_user(&mut user_buf, d.nfds as usize)?;
-            let mut r = do_sys_poll(&mut poll_fds, d.timeout_instant);
+            let mut r = do_sys_poll(&mut poll_fds, d.deadline);
             if let Err(e) = write_pollfds_revents_to_user(&mut user_buf, &poll_fds) {
                 r = Err(e);
             }

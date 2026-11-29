@@ -6,13 +6,13 @@ use crate::arch::syscall::nr::SYS_SELECT;
 use crate::{
     filesystem::{
         epoll::EPollEventType,
-        poll::{do_sys_poll, poll_select_finish, PollFd, PollTimeType},
+        poll::{do_sys_poll, poll_select_deadline, poll_select_finish, PollFd, PollTimeType},
     },
     syscall::{
         table::{FormattedSyscallParam, Syscall},
         user_access::{UserBufferReader, UserBufferWriter},
     },
-    time::{syscall::PosixTimeval, Instant},
+    time::{syscall::PosixTimeval, PosixTimeSpec},
 };
 // Maximum number of file descriptors in a set
 const FD_SETSIZE: usize = 1024;
@@ -55,7 +55,7 @@ pub fn common_sys_select(
     //     "common_sys_select called with nfds = {}, readfds_addr = {:#x}, writefds_addr = {:#x}, exceptfds_addr = {:#x}, timeout_ptr = {:#x}",
     //     nfds, readfds_addr, writefds_addr, exceptfds_addr, timeout_ptr
     // );
-    let mut end_time: Option<Instant> = None;
+    let mut end_time = None;
     if timeout_ptr != 0 {
         let tsreader = UserBufferReader::new(
             timeout_ptr as *const PosixTimeval,
@@ -67,19 +67,15 @@ pub fn common_sys_select(
         if ts.tv_sec < 0 || ts.tv_usec < 0 {
             return Err(SystemError::EINVAL);
         }
-        // select accepts non-normalized positive microseconds. Preserve the
-        // existing millisecond granularity without overflowing on native long
-        // inputs; cap only at the deadline representation's natural limit.
+        // select accepts non-normalized positive microseconds.
         let seconds = ts
             .tv_sec
             .checked_add(ts.tv_usec / 1_000_000)
             .ok_or(SystemError::EINVAL)?;
-        let timeout_us =
-            seconds as i128 * 1_000_000 + (ts.tv_usec % 1_000_000 / 1000 * 1000) as i128;
-        let deadline_us = Instant::now().total_micros() as i128 + timeout_us;
-        end_time = Some(Instant::from_micros(
-            deadline_us.min(i64::MAX as i128) as i64
-        ));
+        end_time = Some(poll_select_deadline(PosixTimeSpec {
+            tv_sec: seconds,
+            tv_nsec: ts.tv_usec % 1_000_000 * 1000,
+        }));
     }
     let result = do_sys_select(
         nfds as isize,
@@ -97,7 +93,7 @@ pub(super) fn do_sys_select(
     readfds_addr: *const FdSet,
     writefds_addr: *const FdSet,
     exceptfds_addr: *const FdSet,
-    timeout: Option<Instant>,
+    timeout: Option<PosixTimeSpec>,
 ) -> Result<usize, SystemError> {
     if nfds < 0 || nfds as usize > FD_SETSIZE {
         return Err(SystemError::EINVAL);
@@ -155,7 +151,7 @@ fn do_select(
     mut readfds: Option<&mut FdSet>,
     mut writefds: Option<&mut FdSet>,
     mut exceptfds: Option<&mut FdSet>,
-    timeout: Option<Instant>,
+    timeout: Option<PosixTimeSpec>,
 ) -> Result<usize, SystemError> {
     let mut poll_fds = {
         let mut poll_fds = Vec::with_capacity(nfds);

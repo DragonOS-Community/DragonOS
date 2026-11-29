@@ -6,7 +6,7 @@ use system_error::SystemError;
 use crate::{
     arch::{ipc::signal::SigSet, syscall::nr::SYS_PSELECT6},
     filesystem::{
-        poll::{poll_select_finish, poll_select_set_timeout, PollTimeType},
+        poll::{poll_select_deadline, poll_select_finish, PollTimeType},
         vfs::syscall::sys_select::{do_sys_select, FdSet},
     },
     ipc::signal::set_user_sigmask,
@@ -15,7 +15,7 @@ use crate::{
         table::{FormattedSyscallParam, Syscall},
         user_access::UserBufferReader,
     },
-    time::{Instant, PosixTimeSpec, NSEC_PER_SEC},
+    time::PosixTimeSpec,
 };
 
 /// MaskWithSize结构，用于pselect6系统调用
@@ -74,7 +74,7 @@ impl Syscall for SysPselect6 {
         }
 
         // 处理timeout参数（timespec）
-        let mut end_time: Option<Instant> = None;
+        let mut end_time = None;
         if timeout_ptr != 0 {
             let tsreader = UserBufferReader::new(
                 timeout_ptr as *const PosixTimeSpec,
@@ -83,22 +83,10 @@ impl Syscall for SysPselect6 {
             )?;
             let ts = tsreader.buffer_protected(0)?.read_one::<PosixTimeSpec>(0)?;
 
-            // 验证timeout参数
-            // 1. 检查是否为负值
-            if ts.tv_sec < 0 || ts.tv_nsec < 0 {
+            if !ts.is_valid_timeout() {
                 return Err(SystemError::EINVAL);
             }
-            // 2. 检查tv_nsec是否在有效范围内 [0, NSEC_PER_SEC - 1]
-            // 如果tv_nsec >= NSEC_PER_SEC，说明timeout未规范化，应该返回EINVAL
-            if ts.tv_nsec >= NSEC_PER_SEC as i64 {
-                return Err(SystemError::EINVAL);
-            }
-
-            // 计算超时时间（毫秒）
-            let timeout_ms = ts.as_millis();
-            if timeout_ms >= 0 {
-                end_time = poll_select_set_timeout(timeout_ms as u64);
-            }
+            end_time = Some(poll_select_deadline(ts));
         }
 
         // 设置信号掩码

@@ -7,8 +7,8 @@ use core::{
 
 use system_error::SystemError;
 use virtio_drivers::device::socket::{
-    DisconnectReason, ShutdownFlags, SocketError, VirtIOSocket, VsockAddr, VsockConnectionManager,
-    VsockEventType,
+    ConnectionToken, DisconnectReason, ShutdownFlags, SocketError, VirtIOSocket, VsockAddr,
+    VsockConnectionManager, VsockEventType,
 };
 use virtio_drivers::Error as VirtioError;
 
@@ -101,11 +101,16 @@ impl VsockTransport for VirtioVsockTransport {
         true
     }
 
-    fn connect(&self, local: VsockEndpoint, peer: VsockEndpoint) -> Result<(), SystemError> {
+    fn connect(
+        &self,
+        token: ConnectionToken,
+        local: VsockEndpoint,
+        peer: VsockEndpoint,
+    ) -> Result<(), SystemError> {
         let mut manager = self.manager.lock();
         manager
             .0
-            .connect(Self::endpoint_to_vsock_addr(peer), local.port)
+            .connect_with_token(Self::endpoint_to_vsock_addr(peer), local.port, token)
             .map_err(map_vsock_error)
     }
 
@@ -119,25 +124,19 @@ impl VsockTransport for VirtioVsockTransport {
         Ok(())
     }
 
-    fn send(
-        &self,
-        local: VsockEndpoint,
-        peer: VsockEndpoint,
-        buffer: &[u8],
-    ) -> Result<usize, SystemError> {
+    fn send(&self, token: ConnectionToken, buffer: &[u8]) -> Result<usize, SystemError> {
         // virtio-drivers send() 是原子的：要么所有字节都进入队列，要么返回错误。
         let mut manager = self.manager.lock();
         manager
             .0
-            .send(Self::endpoint_to_vsock_addr(peer), local.port, buffer)
+            .send_owned(token, buffer)
             .map_err(map_vsock_error)?;
         Ok(buffer.len())
     }
 
     fn shutdown(
         &self,
-        local: VsockEndpoint,
-        peer: VsockEndpoint,
+        token: ConnectionToken,
         send_shutdown: bool,
         recv_shutdown: bool,
     ) -> Result<(), SystemError> {
@@ -150,22 +149,19 @@ impl VsockTransport for VirtioVsockTransport {
         let mut manager = self.manager.lock();
         manager
             .0
-            .shutdown(Self::endpoint_to_vsock_addr(peer), local.port, directions)
+            .shutdown_owned(token, directions)
             .map_err(map_vsock_error)
     }
 
-    fn reset(&self, local: VsockEndpoint, peer: VsockEndpoint) -> Result<(), SystemError> {
+    fn reset(&self, token: ConnectionToken) -> Result<(), SystemError> {
         let mut manager = self.manager.lock();
-        manager
-            .0
-            .force_close(Self::endpoint_to_vsock_addr(peer), local.port)
-            .map_err(map_vsock_error)
+        manager.0.force_close_owned(token).map_err(map_vsock_error)
     }
 
     fn poll_events(&self) -> Result<Vec<VsockTransportEvent>, SystemError> {
         let mut manager = self.manager.lock();
         let mut events = Vec::new();
-        while let Some(event) = manager.0.poll().map_err(map_vsock_error)? {
+        while let Some((token, event)) = manager.0.poll_with_token().map_err(map_vsock_error)? {
             let Some(local) = Self::event_addr_to_endpoint(event.destination) else {
                 log::warn!(
                     "drop vsock event with invalid destination cid={}",
@@ -184,6 +180,7 @@ impl VsockTransport for VirtioVsockTransport {
             match event.event_type {
                 VsockEventType::ConnectionRequest => {
                     events.push(VsockTransportEvent {
+                        token,
                         local,
                         peer,
                         kind: VsockTransportEventKind::Request,
@@ -191,6 +188,7 @@ impl VsockTransport for VirtioVsockTransport {
                 }
                 VsockEventType::Connected => {
                     events.push(VsockTransportEvent {
+                        token,
                         local,
                         peer,
                         kind: VsockTransportEventKind::Response,
@@ -198,6 +196,7 @@ impl VsockTransport for VirtioVsockTransport {
                 }
                 VsockEventType::Shutdown(directions) => {
                     events.push(VsockTransportEvent {
+                        token,
                         local,
                         peer,
                         kind: VsockTransportEventKind::Shutdown {
@@ -209,6 +208,7 @@ impl VsockTransport for VirtioVsockTransport {
                 VsockEventType::Disconnected { reason } => match reason {
                     DisconnectReason::Reset => {
                         events.push(VsockTransportEvent {
+                            token,
                             local,
                             peer,
                             kind: VsockTransportEventKind::Rst,
@@ -216,6 +216,7 @@ impl VsockTransport for VirtioVsockTransport {
                     }
                     DisconnectReason::ShutdownComplete => {
                         events.push(VsockTransportEvent {
+                            token,
                             local,
                             peer,
                             kind: VsockTransportEventKind::Shutdown {
@@ -248,6 +249,7 @@ impl VsockTransport for VirtioVsockTransport {
                                 }
                             }
                             events.push(VsockTransportEvent {
+                                token,
                                 local,
                                 peer,
                                 kind: VsockTransportEventKind::Rw { data },
@@ -265,6 +267,7 @@ impl VsockTransport for VirtioVsockTransport {
                 }
                 VsockEventType::CreditRequest => {
                     events.push(VsockTransportEvent {
+                        token,
                         local,
                         peer,
                         kind: VsockTransportEventKind::CreditRequest,
@@ -272,6 +275,7 @@ impl VsockTransport for VirtioVsockTransport {
                 }
                 VsockEventType::CreditUpdate => {
                     events.push(VsockTransportEvent {
+                        token,
                         local,
                         peer,
                         kind: VsockTransportEventKind::CreditUpdate,

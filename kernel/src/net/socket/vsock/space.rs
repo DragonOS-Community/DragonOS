@@ -27,7 +27,7 @@ struct VsockSpaceInner {
     // 监听套接字表：key 为本地端点。
     listeners: BTreeMap<VsockEndpoint, Weak<VsockStreamSocket>>,
     // 连接中套接字表：key 为本地端点。
-    connecting: BTreeMap<VsockEndpoint, Weak<VsockStreamSocket>>,
+    connecting: BTreeMap<ConnectionId, Weak<VsockStreamSocket>>,
     // 已连接套接字表：key 为 (local, peer)。
     connected: BTreeMap<ConnectionId, Weak<VsockStreamSocket>>,
 }
@@ -214,36 +214,36 @@ impl VsockSpace {
     /// 注册“连接中”套接字。
     ///
     /// # 参数
-    /// - `local`: 本地端点
+    /// - `id`: 本次连接标识
     /// - `socket`: 套接字弱引用
-    pub fn register_connecting(&self, local: VsockEndpoint, socket: Weak<VsockStreamSocket>) {
-        self.inner.lock().connecting.insert(local, socket);
+    pub fn register_connecting(&self, id: ConnectionId, socket: Weak<VsockStreamSocket>) {
+        self.inner.lock().connecting.insert(id, socket);
     }
 
     /// 注销“连接中”套接字。
     ///
     /// # 参数
-    /// - `local`: 本地端点
-    pub fn unregister_connecting(&self, local: VsockEndpoint) {
-        self.inner.lock().connecting.remove(&local);
+    /// - `id`: 本次连接标识
+    pub fn unregister_connecting(&self, id: ConnectionId) {
+        self.inner.lock().connecting.remove(&id);
     }
 
     /// 查找“连接中”套接字。
     ///
     /// # 参数
-    /// - `local`: 本地端点
+    /// - `id`: 本次连接标识
     ///
     /// # 返回
     /// - `Some(socket)`：找到有效连接中 socket
     /// - `None`：未找到或弱引用已失效
-    pub fn find_connecting(&self, local: VsockEndpoint) -> Option<Arc<VsockStreamSocket>> {
+    pub fn find_connecting(&self, id: ConnectionId) -> Option<Arc<VsockStreamSocket>> {
         let mut guard = self.inner.lock();
-        let socket = guard.connecting.get(&local).cloned();
+        let socket = guard.connecting.get(&id).cloned();
         match socket {
             Some(weak) => match weak.upgrade() {
                 Some(socket) => Some(socket),
                 None => {
-                    guard.connecting.remove(&local);
+                    guard.connecting.remove(&id);
                     None
                 }
             },
@@ -303,7 +303,7 @@ impl VsockSpace {
     ///
     /// # 返回
     /// - `(local, socket)` 列表，仅包含仍然有效的强引用
-    pub fn take_all_connecting(&self) -> Vec<(VsockEndpoint, Arc<VsockStreamSocket>)> {
+    pub fn take_all_connecting(&self) -> Vec<(ConnectionId, Arc<VsockStreamSocket>)> {
         let mut guard = self.inner.lock();
         let connecting = core::mem::take(&mut guard.connecting);
         let mut sockets = Vec::new();

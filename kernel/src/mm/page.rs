@@ -2782,6 +2782,32 @@ impl<Arch: MemoryManagementArch> PageTable<Arch> {
             self.level - 1,
         ));
     }
+
+    unsafe fn visit_base_page_mappings(
+        &self,
+        mut start: VirtAddr,
+        end: VirtAddr,
+        visit: &mut impl FnMut(VirtAddr, PhysAddr),
+    ) {
+        let entry_span = 1usize << (self.level * Arch::PAGE_ENTRY_SHIFT + Arch::PAGE_SHIFT);
+        while start < end {
+            let index = self
+                .index_of(start)
+                .expect("range must lie within the table");
+            let base = self.entry_base(index).expect("invalid page table index");
+            let next = (base + entry_span).min(end);
+            let entry = self.entry(index).expect("invalid page table index");
+            if let Ok(paddr) = entry.address() {
+                if self.level == 0 {
+                    visit(start, paddr);
+                } else if !Arch::entry_is_leaf(self.level, entry.flags().data()) {
+                    let child = Self::new(base, paddr, self.level - 1);
+                    child.visit_base_page_mappings(start, next, visit);
+                }
+            }
+            start = next;
+        }
+    }
 }
 
 /// 页表项
@@ -4225,6 +4251,24 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
         let paddr = entry.address().ok()?;
         let flags = entry.flags();
         return Some((paddr, flags));
+    }
+
+    /// Visit resident base-page mappings in a user interval, including
+    /// software-resident entries such as PROT_NONE. Missing subtrees and
+    /// higher-level leaves are skipped.
+    ///
+    /// # Safety
+    /// The endpoints must define a non-wrapping, page-aligned user interval.
+    /// The caller must keep the page-table topology and mapped PFNs stable
+    /// throughout the walk, including in the callback.
+    pub(crate) unsafe fn visit_user_base_page_mappings(
+        &self,
+        start: VirtAddr,
+        end: VirtAddr,
+        mut visit: impl FnMut(VirtAddr, PhysAddr),
+    ) {
+        self.table()
+            .visit_base_page_mappings(start, end, &mut visit);
     }
 
     /// 取消虚拟地址的映射，释放页面，并返回页表项刷新器

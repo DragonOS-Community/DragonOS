@@ -649,34 +649,25 @@ impl LockedVMA {
             fragment_guard.vm_flags = guard.vm_flags;
         }
 
-        // Reassign the anon_vma of the physical pages in the before and after VMAs
+        // Transfer reverse mappings only for resident pages in the fragments.
         let page_manager_guard = page_manager_lock();
-        if let Some(before) = before.clone() {
-            let virt_iter = before.lock().region.iter_pages();
-            for frame in virt_iter {
-                if let Some((paddr, _)) = utable.translate(frame.virt_address()) {
+        for fragment in [&before, &after].into_iter().flatten() {
+            let region = *fragment.lock().region();
+            let mut mapped = false;
+            // The user's MM write transaction keeps the page tables and PFNs
+            // stable while the old VMA's page references are reassigned.
+            unsafe {
+                utable.visit_user_base_page_mappings(region.start(), region.end(), |_, paddr| {
                     if let PresentPfn::Managed(page) =
                         Self::classify_present_pfn(&page_manager_guard, paddr, *guard.vm_flags())
                     {
-                        let mut page_guard = page.write();
-                        page_guard.replace_vma_for_split(self, before.clone());
+                        page.write().replace_vma_for_split(self, fragment.clone());
                     }
-                    before.lock().mapped = true;
-                }
+                    mapped = true;
+                });
             }
-        }
-        if let Some(after) = after.clone() {
-            let virt_iter = after.lock().region.iter_pages();
-            for frame in virt_iter {
-                if let Some((paddr, _)) = utable.translate(frame.virt_address()) {
-                    if let PresentPfn::Managed(page) =
-                        Self::classify_present_pfn(&page_manager_guard, paddr, *guard.vm_flags())
-                    {
-                        let mut page_guard = page.write();
-                        page_guard.replace_vma_for_split(self, after.clone());
-                    }
-                    after.lock().mapped = true;
-                }
+            if mapped {
+                fragment.lock().mapped = true;
             }
         }
 

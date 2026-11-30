@@ -196,6 +196,32 @@ TEST(MmapTruncateCow, LastPrivateFileCowMappingSurvivesParentUnmap) {
     EXPECT_EQ(0, byte);  // Neither private write may change the backing file.
 }
 
+TEST(MmapTruncateCow, SparseProtectionSplitKeepsResidentSidePages) {
+    const size_t ps = PageSize();
+    const size_t stride = 3 * 1024 * 1024;
+    const size_t length = 2 * stride + ps;
+    auto* mapping = static_cast<char*>(
+        mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    ASSERT_NE(mapping, MAP_FAILED) << strerror(errno);
+    struct ScopedMap {
+        char* address;
+        size_t length;
+        ~ScopedMap() { munmap(address, length); }
+    } cleanup{mapping, length};
+
+    mapping[0] = 'L';
+    mapping[2 * stride] = 'R';
+    ASSERT_EQ(0, mprotect(mapping, length, PROT_NONE)) << strerror(errno);
+    ASSERT_EQ(0, mprotect(mapping + stride, ps, PROT_READ | PROT_WRITE)) << strerror(errno);
+    mapping[stride] = 'M';
+
+    ASSERT_EQ(0, mprotect(mapping, ps, PROT_READ)) << strerror(errno);
+    ASSERT_EQ(0, mprotect(mapping + 2 * stride, ps, PROT_READ)) << strerror(errno);
+    EXPECT_EQ('L', mapping[0]);
+    EXPECT_EQ('M', mapping[stride]);
+    EXPECT_EQ('R', mapping[2 * stride]);
+}
+
 TEST(MmapTruncateCow, AnonymousChildCowDoesNotInheritParentMlock) {
     const size_t length = PageSize() * 4;
     auto* bytes = static_cast<volatile char*>(

@@ -23,10 +23,16 @@ awk '$1 == "inactive_file" {print $2}' memory.stat
         command += f"sed -n 's/^0:://p' /proc/{int(browser_pid)}/cgroup\n"
     fields = sandbox.commands.run(command, timeout=10).stdout.splitlines()
     root, member, current, peak, maximum, inactive, *browser = fields
-    if not PurePosixPath(root).is_absolute() or len(browser) != int(browser_pid is not None):
+    mount_root = PurePosixPath(root)
+    if not mount_root.is_absolute() or ".." in mount_root.parts:
+        raise ValueError("invalid cgroup mount root")
+    if len(browser) != int(browser_pid is not None):
         raise ValueError("invalid cgroup sample")
-    if not all(PurePosixPath(path).is_relative_to(root) for path in [member, *browser]):
-        raise ValueError("inconsistent cgroup membership")
+    for path in (member, *browser):
+        location = PurePosixPath(path)
+        # Procfs uses parent components for tasks outside the namespace root.
+        if ".." in location.parts or not location.is_relative_to(mount_root):
+            raise ValueError("inconsistent cgroup membership")
     return {
         "cgroup_root": root,
         "command_cgroup": member,

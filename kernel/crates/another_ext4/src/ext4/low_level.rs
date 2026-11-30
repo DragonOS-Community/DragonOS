@@ -5966,29 +5966,35 @@ mod tests {
 
     #[test]
     fn setxattr_initializes_new_block_without_reading_previous_contents() {
-        let (block_device, fs) = load_failing_test_fs();
-        block_device.fill_block(TEST_XATTR_BLOCK, 0xa5);
-        block_device.fail_once_on_read(TEST_XATTR_BLOCK);
+        for warm_cache in [false, true] {
+            let (block_device, fs) = load_failing_test_fs();
+            block_device.fill_block(TEST_XATTR_BLOCK, 0xa5);
+            if warm_cache {
+                // Reusing a cached home must replace its previous owner's image.
+                assert_eq!(fs.read_block(TEST_XATTR_BLOCK).unwrap().data[0], 0xa5);
+            }
+            block_device.fail_once_on_read(TEST_XATTR_BLOCK);
 
-        fs.setxattr_with_flags(2, b"user.initialized", b"value", false, false)
-            .unwrap();
+            fs.setxattr_with_flags(2, b"user.initialized", b"value", false, false)
+                .unwrap();
 
-        // The injected read error is still armed: initializing a fresh claim
-        // must never need its prior disk contents.
-        assert!(block_device.fail_reads.lock().contains(&TEST_XATTR_BLOCK));
-        assert_allocation_state(&fs, &block_device, true, TEST_INITIAL_FREE_BLOCKS - 1);
-        assert_eq!(block_device.disk_inode_xattr_block(), TEST_XATTR_BLOCK);
-        assert!(!fs.metadata_mutations_terminal());
-        assert_eq!(
-            block_device
-                .read_block(TEST_XATTR_BLOCK)
-                .unwrap_err()
-                .code(),
-            ErrCode::EIO
-        );
-        let mut value = [0; 5];
-        assert_eq!(fs.getxattr(2, b"user.initialized", &mut value).unwrap(), 5);
-        assert_eq!(&value, b"value");
+            // The injected read error is still armed: initializing a fresh claim
+            // must never need its prior disk contents.
+            assert!(block_device.fail_reads.lock().contains(&TEST_XATTR_BLOCK));
+            assert_allocation_state(&fs, &block_device, true, TEST_INITIAL_FREE_BLOCKS - 1);
+            assert_eq!(block_device.disk_inode_xattr_block(), TEST_XATTR_BLOCK);
+            assert!(!fs.metadata_mutations_terminal());
+            assert_eq!(
+                block_device
+                    .read_block(TEST_XATTR_BLOCK)
+                    .unwrap_err()
+                    .code(),
+                ErrCode::EIO
+            );
+            let mut value = [0; 5];
+            assert_eq!(fs.getxattr(2, b"user.initialized", &mut value).unwrap(), 5);
+            assert_eq!(&value, b"value");
+        }
     }
 
     #[test]

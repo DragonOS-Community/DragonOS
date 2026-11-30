@@ -325,7 +325,7 @@ impl Ext4 {
         let before_inode = (|| {
             // B: complete, checksum-correct new image must be durable before
             // any inode can make it reachable.
-            self.block_device.write_block(&candidate)?;
+            self.write_block(&candidate)?;
             self.block_device.flush()?;
             let mut root = self.transaction_start(1)?;
             root.stage(inode_home, inode_image)?;

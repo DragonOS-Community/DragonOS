@@ -4,8 +4,8 @@
 #[path = "../block_file.rs"]
 #[allow(dead_code)]
 mod block_file;
-use another_ext4::{BlockDevice, Ext4, InodeMode, SetAttr, BLOCK_SIZE, EXT4_ROOT_INO};
-use block_file::{CrashBlockFile, SimulatedPowerLoss};
+use another_ext4::{Block, BlockDevice, Ext4, InodeMode, SetAttr, BLOCK_SIZE, EXT4_ROOT_INO};
+use block_file::{CrashBlockFile, CrashDeviceOperation, SimulatedPowerLoss};
 use std::{fs, path::Path, process::Command, sync::Arc};
 
 fn mkfs(path: &str) {
@@ -102,6 +102,29 @@ fn assert_reachable_allocated(path: &str) {
     fsck(path, false);
 }
 
+fn seed_unwritten_storage(path: &str, device: &CrashBlockFile, file: &str, logical: usize) {
+    let output = Command::new("debugfs")
+        .args(["-R", &format!("bmap {file} {logical}"), path])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let address = String::from_utf8(output.stdout).unwrap();
+    let home: u64 = address.split_whitespace().next().unwrap().parse().unwrap();
+    assert_ne!(home, 0, "preallocated data should have a physical block");
+    assert!(
+        !device
+            .operations()
+            .contains(&CrashDeviceOperation::Write(home)),
+        "reservation wrote the unwritten data block"
+    );
+    // Exercise logical zeros and partial conversion with nonzero storage
+    // contents, independently of the fixture's initial disk contents.
+    device
+        .write_block(&Block::new(home, Box::new([0xa5; BLOCK_SIZE])))
+        .unwrap();
+    device.flush().unwrap();
+}
+
 fn functional(path: &str) {
     mkfs(path);
     let device = Arc::new(CrashBlockFile::new(path));
@@ -109,7 +132,9 @@ fn functional(path: &str) {
     let file = fs
         .create(EXT4_ROOT_INO, "range", InodeMode::FILE | InodeMode::ALL_RW)
         .unwrap();
+    device.reset_operation_log();
     allocate(&fs, file, 17, 130 * BLOCK_SIZE);
+    seed_unwritten_storage(path, &device, "/range", 65);
     assert_eq!(fs.getattr(file).unwrap().size, 0);
     assert_eq!(fs.getattr(file).unwrap().blocks, 131 * 8);
     allocate(&fs, file, 17, 130 * BLOCK_SIZE);
@@ -122,6 +147,12 @@ fn functional(path: &str) {
         },
     )
     .unwrap();
+    let mut unread = [0xff; BLOCK_SIZE];
+    assert_eq!(
+        fs.read(file, 65 * BLOCK_SIZE, &mut unread).unwrap(),
+        BLOCK_SIZE
+    );
+    assert!(unread.iter().all(|byte| *byte == 0));
     fs.write(file, 65 * BLOCK_SIZE + 13, b"middle").unwrap();
     let mut contents = vec![0xff; 131 * BLOCK_SIZE];
     fs.read(file, 0, &mut contents).unwrap();
@@ -241,10 +272,45 @@ fn functional(path: &str) {
     .unwrap();
     assert_eq!(fs.getattr(temporary.ino).unwrap().blocks, 0);
     fs.reclaim_inode(reclaim).unwrap();
+    let prepared = fs
+        .create(
+            EXT4_ROOT_INO,
+            "prepared",
+            InodeMode::FILE | InodeMode::ALL_RW,
+        )
+        .unwrap();
+    let offset = 13;
+    let payload = b"buffered";
+    let end = offset + payload.len();
+    device.reset_operation_log();
+    // A single block uses the small-range buffered preparation path.
+    fs.prepare_buffered_write(prepared, offset, payload.len(), end as u64, None)
+        .unwrap();
+    seed_unwritten_storage(path, &device, "/prepared", 0);
+    fs.setattr(
+        prepared,
+        SetAttr {
+            size: Some(BLOCK_SIZE as u64),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        fs.write_data_only_with_completed_end(prepared, offset, payload, end as u64)
+            .unwrap(),
+        payload.len()
+    );
     device.flush().unwrap();
     fs.shutdown_writable().unwrap();
     drop(fs);
     fsck(path, true);
+    let reopened = Ext4::load_writable(device).unwrap();
+    let mut expected = [0; BLOCK_SIZE];
+    expected[offset..end].copy_from_slice(payload);
+    let mut actual = [0xff; BLOCK_SIZE];
+    assert_eq!(reopened.read(prepared, 0, &mut actual).unwrap(), BLOCK_SIZE);
+    assert_eq!(actual, expected);
+    reopened.shutdown_writable().unwrap();
     println!("Direct KEEP/unwritten conversion/repeated punch/1500 fragmented extents/multilevel tree collapse: PASS");
 }
 
@@ -322,7 +388,20 @@ fn fault_matrix(base: &str, working: &str, kind: &str) {
     let fs = Ext4::load_writable(device.clone()).unwrap();
     device.reset_operation_log();
     operation(&fs, file, kind).unwrap();
-    let operations = device.operations().len();
+    let persistence = device.operations();
+    if kind == "allocate" {
+        // Replacing an external extent node requires flushes for ownership,
+        // the private node image, the inode root and old node retirement.
+        assert_eq!(
+            persistence
+                .iter()
+                .filter(|op| **op == CrashDeviceOperation::Flush)
+                .count(),
+            4,
+            "{persistence:?}"
+        );
+    }
+    let operations = persistence.len();
     if kind == "truncate" {
         eprintln!("truncate persistence sequence: {:?}", device.operations());
     }

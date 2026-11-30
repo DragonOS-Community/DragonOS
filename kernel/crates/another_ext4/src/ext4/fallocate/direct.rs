@@ -39,10 +39,8 @@ struct Prepared {
     inode: InodeRef,
     nodes: Vec<NodeImage>,
     claims: Vec<PBlockId>,
-    zeros: Vec<PBlockId>,
     retire: Vec<PBlockId>,
     removed_data: Option<(PBlockId, u32)>,
-    zero_image: Box<[u8; BLOCK_SIZE]>,
 }
 
 fn reserved<T>(capacity: usize) -> Result<Vec<T>> {
@@ -297,7 +295,6 @@ impl Ext4 {
         );
         let mut trace = ExtentEditTrace::new()?;
         let mut claims = reserved(DATA_BATCH + 2 * TREE_BATCH)?;
-        let mut zeros = reserved(DATA_BATCH)?;
         let mut retire = reserved(2 * TREE_BATCH)?;
         let mut nodes = reserved(TREE_BATCH)?;
         let mut locations = reserved(TREE_BATCH)?;
@@ -308,8 +305,9 @@ impl Ext4 {
                     let home =
                         self.transaction_alloc_metadata_block(transaction, inode.id, None)?;
                     claims.push(home);
-                    zeros.push(home);
                     let mut extent = Extent::new(first + delta as u32, home, 1);
+                    // Reads produce logical zero until the write path persists a
+                    // complete block and publishes its initialized extent.
                     extent.mark_unwritten();
                     self.transaction_insert_allocated_extent_traced(
                         transaction,
@@ -419,15 +417,12 @@ impl Ext4 {
             .and_then(|blocks| blocks.checked_sub(removed_count))
             .ok_or_else(|| Ext4Error::new(ErrCode::EIO))?;
         inode.inode.set_fs_block_count(blocks);
-        let zero_image = try_filled_bytes(0)?;
         Ok(Prepared {
             inode,
             nodes,
             claims,
-            zeros,
             retire,
             removed_data,
-            zero_image,
         })
     }
 
@@ -468,19 +463,12 @@ impl Ext4 {
         // been cleared, nor any inode or old tree block published.
         self.finish_direct_phase(ownership)?;
         let before_root: Result<Transaction<'_>> = (|| {
-            let needs_image_flush =
-                !prepared.zeros.is_empty() || prepared.nodes.iter().any(|node| node.reachable);
-            let mut zero = Block::new(0, prepared.zero_image);
-            for home in &prepared.zeros {
-                zero.id = *home;
-                self.block_device.write_block(&zero)?;
+            let mut wrote_node = false;
+            for node in prepared.nodes.into_iter().filter(|node| node.reachable) {
+                self.write_block(&Block::new(node.home, node.image))?;
+                wrote_node = true;
             }
-            for node in prepared.nodes {
-                if node.reachable {
-                    self.write_block(&Block::new(node.home, node.image))?;
-                }
-            }
-            if needs_image_flush {
+            if wrote_node {
                 self.block_device.flush()?;
             }
             let mut root = self.transaction_start(1)?;

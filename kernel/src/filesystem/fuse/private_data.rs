@@ -50,6 +50,7 @@ pub struct FuseOpenPrivateData {
 
 #[derive(Debug, Clone, Copy)]
 pub struct FuseOpenIoConfig {
+    pub direct_io_allow_mmap: bool,
     pub async_read: bool,
     pub auto_inval_data: bool,
     pub writeback_cache: bool,
@@ -156,6 +157,12 @@ pub struct FuseWritebackHandle {
 }
 
 impl FuseOpenPrivateData {
+    pub fn allows_cached_mmap(&self, flags: crate::mm::VmFlags) -> bool {
+        self.fopen_flags & super::protocol::FOPEN_DIRECT_IO == 0
+            || !flags.contains(crate::mm::VmFlags::VM_MAYSHARE)
+            || self.io_config.direct_io_allow_mmap
+    }
+
     pub fn set_open_flags(&mut self, flags: FileFlags) {
         let bits = flags.bits();
         self.open_flags = bits;

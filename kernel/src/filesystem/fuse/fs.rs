@@ -29,10 +29,7 @@ use super::{
     conn::FuseConn,
     inode::FuseNode,
     private_data::{FuseFilePrivateData, FuseOpenLifetime},
-    protocol::{
-        fuse_read_struct, FuseStatfsOut, FOPEN_DIRECT_IO, FUSE_ATTR_SUBMOUNT, FUSE_ROOT_ID,
-        FUSE_STATFS,
-    },
+    protocol::{fuse_read_struct, FuseStatfsOut, FUSE_ATTR_SUBMOUNT, FUSE_ROOT_ID, FUSE_STATFS},
     stats,
 };
 
@@ -794,22 +791,16 @@ impl FileSystem for FuseFS {
             return VmFaultReason::VM_FAULT_SIGBUS;
         };
 
-        let (node, fh, file_flags, fopen_flags, lifetime) = {
+        let (node, fh, file_flags, lifetime) = {
             let data = file.private_data.lock();
             let FilePrivateData::Fuse(FuseFilePrivateData::File(p)) = &*data else {
                 return VmFaultReason::VM_FAULT_SIGBUS;
             };
-            (
-                p.node.clone(),
-                p.fh,
-                p.open_flags,
-                p.fopen_flags,
-                p.lifetime.clone(),
-            )
+            if !p.allows_cached_mmap(vm_flags) {
+                return VmFaultReason::VM_FAULT_SIGBUS;
+            }
+            (p.node.clone(), p.fh, p.open_flags, p.lifetime.clone())
         };
-        if (fopen_flags & FOPEN_DIRECT_IO) != 0 && vm_flags.contains(VmFlags::VM_MAYSHARE) {
-            return VmFaultReason::VM_FAULT_SIGBUS;
-        }
 
         let Some(page_index) = pfm.backing_pgoff() else {
             return VmFaultReason::VM_FAULT_SIGBUS;
@@ -895,7 +886,7 @@ impl FileSystem for FuseFS {
             let FilePrivateData::Fuse(FuseFilePrivateData::File(p)) = &*data else {
                 return VmFaultReason::VM_FAULT_SIGBUS;
             };
-            if (p.fopen_flags & FOPEN_DIRECT_IO) != 0 && vm_flags.contains(VmFlags::VM_MAYSHARE) {
+            if !p.allows_cached_mmap(vm_flags) {
                 return VmFaultReason::VM_FAULT_SIGBUS;
             }
             p.node.clone()

@@ -6859,8 +6859,9 @@ fail:
     return -1;
 }
 
-static int ext_test_direct_io_mmap_policy() {
+static int ext_test_direct_io_mmap_policy(bool allow_shared) {
     const char *mp = "/tmp/test_fuse_direct_mmap";
+    const uint32_t direct_io_allow_mmap_flags2 = 1U << (36 - 32);
     char path[256];
     int f = -1;
     void *addr = MAP_FAILED;
@@ -6870,6 +6871,7 @@ static int ext_test_direct_io_mmap_policy() {
     struct direct_mmap_shared_state {
         volatile int stop;
         volatile int init_done;
+        volatile uint32_t init_flags2;
         volatile uint32_t open_out_flags;
         volatile unsigned char first_byte;
         volatile uint32_t open_count;
@@ -6914,6 +6916,9 @@ static int ext_test_direct_io_mmap_policy() {
         child_args.stop = &shared->stop;
         child_args.init_done = &shared->init_done;
         child_args.stop_on_destroy = 1;
+        child_args.enable_write_ops = allow_shared;
+        child_args.init_in_flags2 = &shared->init_flags2;
+        child_args.init_out_flags2_override = allow_shared ? direct_io_allow_mmap_flags2 : 0;
         child_args.open_count = &shared->open_count;
         child_args.read_count = &shared->read_count;
         child_args.read_fhs = shared->read_fhs;
@@ -6960,23 +6965,53 @@ static int ext_test_direct_io_mmap_policy() {
     shared->open_out_flags = FOPEN_DIRECT_IO;
     shared->first_byte = 'Z';
 
-    f = open(path, O_RDONLY);
+    f = open(path, allow_shared ? O_RDWR : O_RDONLY);
     if (f < 0) {
         printf("[FAIL] direct open(%s): %s (errno=%d)\n", path, strerror(errno), errno);
         goto fail;
     }
 
-    errno = 0;
-    addr = mmap(NULL, 4096, PROT_READ, MAP_SHARED, f, 0);
-    if (addr != MAP_FAILED) {
-        printf("[FAIL] direct_io MAP_SHARED unexpectedly succeeded\n");
+    if (allow_shared) {
+        if (!(shared->init_flags2 & direct_io_allow_mmap_flags2)) {
+            printf("[FAIL] kernel did not offer direct-I/O shared mmap\n");
+            goto fail;
+        }
+        addr = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, f, 0);
+        if (addr == MAP_FAILED || ((volatile char *)addr)[0] != 'Z') {
+            printf("[FAIL] shared mmap or first fault errno=%d\n", errno);
+            goto fail;
+        }
+        shared->first_byte = 0;
+        ((volatile char *)addr)[0] = 'A';
+        if (pread(f, &warm, 1, 0) != 1 || warm != 'A') {
+            printf("[FAIL] direct read missed mapped write\n");
+            goto fail;
+        }
+        if (pwrite(f, "Z", 1, 0) != 1 || ((volatile char *)addr)[0] != 'Z') {
+            printf("[FAIL] shared mapping missed direct write\n");
+            goto fail;
+        }
+        close(f);
+        f = -1;
+        ((volatile char *)addr)[0] = 'B';
+        if (msync(addr, 4096, MS_SYNC) != 0) {
+            printf("[FAIL] shared mmap writeback after close errno=%d\n", errno);
+            goto fail;
+        }
+        f = open(path, O_RDONLY);
+        if (f < 0 || pread(f, &warm, 1, 0) != 1 || warm != 'B') {
+            printf("[FAIL] independent direct read after close got=%d errno=%d\n", warm, errno);
+            goto fail;
+        }
         munmap(addr, 4096);
         addr = MAP_FAILED;
-        goto fail;
-    }
-    if (errno != ENODEV) {
-        printf("[FAIL] direct_io MAP_SHARED errno=%d expected=%d\n", errno, ENODEV);
-        goto fail;
+    } else {
+        errno = 0;
+        addr = mmap(NULL, 4096, PROT_READ, MAP_SHARED, f, 0);
+        if (addr != MAP_FAILED || errno != ENODEV) {
+            printf("[FAIL] direct_io MAP_SHARED expected ENODEV, errno=%d\n", errno);
+            goto fail;
+        }
     }
 
     addr = mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, f, 0);
@@ -6984,12 +7019,14 @@ static int ext_test_direct_io_mmap_policy() {
         printf("[FAIL] direct_io MAP_PRIVATE mmap: %s (errno=%d)\n", strerror(errno), errno);
         goto fail;
     }
+    close(f);
+    f = -1;
     c = ((volatile char *)addr)[0];
-    if (c != 'Z') {
+    if (c != (allow_shared ? 'B' : 'Z')) {
         printf("[FAIL] direct_io MAP_PRIVATE first byte got=%d\n", c);
         goto fail;
     }
-    if (shared->open_count != 2 || shared->read_count != 2 || shared->read_fhs[1] != 801) {
+    if (!allow_shared && (shared->open_count != 2 || shared->read_count != 2 || shared->read_fhs[1] != 801)) {
         printf("[FAIL] direct mmap counters open=%u read=%u fh0=%llu fh1=%llu\n",
                shared->open_count, shared->read_count, (unsigned long long)shared->read_fhs[0],
                (unsigned long long)shared->read_fhs[1]);
@@ -6998,8 +7035,6 @@ static int ext_test_direct_io_mmap_policy() {
 
     munmap(addr, 4096);
     addr = MAP_FAILED;
-    close(f);
-    f = -1;
     umount(mp);
     shared->stop = 1;
     close(fd);
@@ -11538,7 +11573,11 @@ TEST(FuseExtended, DirectIoWriteInvalidatesCachedRead) {
 }
 
 TEST(FuseExtended, DirectIoMmapPolicy) {
-    ASSERT_EQ(0, ext_test_direct_io_mmap_policy());
+    ASSERT_EQ(0, ext_test_direct_io_mmap_policy(false));
+}
+
+TEST(FuseExtended, NegotiatedDirectIoSharedMmap) {
+    ASSERT_EQ(0, ext_test_direct_io_mmap_policy(true));
 }
 
 TEST(FuseExtended, SharedWritableMmapMsyncWriteback) {

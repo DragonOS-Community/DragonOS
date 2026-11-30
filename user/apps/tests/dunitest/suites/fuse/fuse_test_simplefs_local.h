@@ -836,6 +836,7 @@ struct fuse_daemon_args {
     uint64_t entry_valid_sec;
     uint64_t attr_valid_sec;
     uint32_t init_out_flags_override;
+    uint32_t init_out_flags2_override;
     uint32_t init_out_max_write_override;
     uint16_t init_out_max_pages_override;
     uint32_t init_out_max_readahead_override;
@@ -1012,7 +1013,7 @@ static inline int fuse_handle_one(struct fuse_daemon_args *a, const unsigned cha
             init_flags = FUSE_INIT_EXT | FUSE_MAX_PAGES;
         }
         out.flags = init_flags;
-        out.flags2 = 0;
+        out.flags2 = in->flags2 & a->init_out_flags2_override;
         out.max_write = a->init_out_max_write_override ? a->init_out_max_write_override : 4096;
         out.max_pages = a->init_out_max_pages_override ? a->init_out_max_pages_override : 32;
         out.max_readahead = a->init_out_max_readahead_override;

@@ -401,18 +401,11 @@ impl IndexNode for FuseNode {
             return Err(SystemError::EINVAL.into());
         }
 
-        let fopen_flags = {
-            let data = file.private_data.lock();
-            let FilePrivateData::Fuse(FuseFilePrivateData::File(p)) = &*data else {
-                return Err(SystemError::EINVAL.into());
-            };
-            p.fopen_flags
+        let data = file.private_data.lock();
+        let FilePrivateData::Fuse(FuseFilePrivateData::File(open)) = &*data else {
+            return Err(SystemError::EINVAL.into());
         };
-
-        if (fopen_flags & FOPEN_DIRECT_IO) != 0
-            && !self.dax_active()
-            && vm_flags.contains(crate::mm::VmFlags::VM_MAYSHARE)
-        {
+        if !open.allows_cached_mmap(vm_flags) && !self.dax_active() {
             return Err(SystemError::ENODEV.into());
         }
 
@@ -446,18 +439,17 @@ impl IndexNode for FuseNode {
             return Err(SystemError::EINVAL.into());
         }
 
-        let fopen_flags = {
+        let direct_io = {
             let data = file.private_data.lock();
-            let FilePrivateData::Fuse(FuseFilePrivateData::File(p)) = &*data else {
+            let FilePrivateData::Fuse(FuseFilePrivateData::File(open)) = &*data else {
                 return Err(SystemError::EINVAL.into());
             };
-            p.fopen_flags
-        };
-
-        if (fopen_flags & FOPEN_DIRECT_IO) != 0 && !self.dax_active() {
-            if vm_flags.contains(crate::mm::VmFlags::VM_MAYSHARE) {
+            if !open.allows_cached_mmap(vm_flags) && !self.dax_active() {
                 return Err(SystemError::ENODEV.into());
             }
+            open.fopen_flags & FOPEN_DIRECT_IO != 0
+        };
+        if direct_io && !self.dax_active() {
             self.invalidate_clean_page_cache()?;
         }
 

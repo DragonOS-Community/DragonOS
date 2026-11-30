@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import suppress
+from http.client import HTTPException
 import json
 from pathlib import Path
 import signal
@@ -50,6 +51,8 @@ def read_http(http, url, timeout, limit):
             if len(body) > limit:
                 raise ValueError("response exceeds size limit")
             return body
+    except HTTPException as error:
+        raise OSError(f"HTTP protocol error: {error}") from error
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)

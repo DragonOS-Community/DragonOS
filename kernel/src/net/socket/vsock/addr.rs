@@ -1,3 +1,5 @@
+pub use virtio_drivers::device::socket::ConnectionToken;
+
 /// Vsock 端点地址，由 `(cid, port)` 唯一标识。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct VsockEndpoint {
@@ -26,12 +28,17 @@ impl VsockEndpoint {
 pub struct ConnectionId {
     pub local: VsockEndpoint,
     pub peer: VsockEndpoint,
+    pub token: Option<ConnectionToken>,
 }
 
 impl ConnectionId {
     /// 构造一个有方向的连接键。
     pub const fn new(local: VsockEndpoint, peer: VsockEndpoint) -> Self {
-        Self { local, peer }
+        Self {
+            local,
+            peer,
+            token: None,
+        }
     }
 
     /// 返回镜像方向的连接键。
@@ -39,6 +46,7 @@ impl ConnectionId {
         Self {
             local: self.peer,
             peer: self.local,
+            token: self.token,
         }
     }
 }

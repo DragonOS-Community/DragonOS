@@ -5,12 +5,13 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use crate::libs::rwlock::RwLock;
 use system_error::SystemError;
 
-use super::addr::VsockEndpoint;
+use super::addr::{ConnectionToken, VsockEndpoint};
 
 /// transport 层上报到 vsock 语义层的事件集合。
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct VsockTransportEvent {
+    pub token: ConnectionToken,
     pub local: VsockEndpoint,
     pub peer: VsockEndpoint,
     pub kind: VsockTransportEventKind,
@@ -91,7 +92,12 @@ pub trait VsockTransport: Send + Sync {
     ///
     /// # 返回
     /// - 默认返回 `ENODEV`（表示未实现）
-    fn connect(&self, _local: VsockEndpoint, _peer: VsockEndpoint) -> Result<(), SystemError> {
+    fn connect(
+        &self,
+        _token: ConnectionToken,
+        _local: VsockEndpoint,
+        _peer: VsockEndpoint,
+    ) -> Result<(), SystemError> {
         Err(SystemError::ENODEV)
     }
 
@@ -114,26 +120,19 @@ pub trait VsockTransport: Send + Sync {
     /// 发送数据到远端。
     ///
     /// # 参数
-    /// - `_local`: 本地端点
-    /// - `_peer`: 远端端点
+    /// - 连接标识只关联本次远端连接
     /// - `_buffer`: 待发送数据
     ///
     /// # 返回
     /// - 默认返回 `ENODEV`（表示未实现）
-    fn send(
-        &self,
-        _local: VsockEndpoint,
-        _peer: VsockEndpoint,
-        _buffer: &[u8],
-    ) -> Result<usize, SystemError> {
+    fn send(&self, _token: ConnectionToken, _buffer: &[u8]) -> Result<usize, SystemError> {
         Err(SystemError::ENODEV)
     }
 
     /// 对远端连接执行 shutdown 协商。
     ///
     /// # 参数
-    /// - `_local`: 本地端点
-    /// - `_peer`: 远端端点
+    /// - 连接标识只关联本次远端连接
     /// - `_send_shutdown`: 是否关闭发送方向
     /// - `_recv_shutdown`: 是否关闭接收方向
     ///
@@ -141,8 +140,7 @@ pub trait VsockTransport: Send + Sync {
     /// - 默认返回 `Ok(())`，表示不强制要求后端实现
     fn shutdown(
         &self,
-        _local: VsockEndpoint,
-        _peer: VsockEndpoint,
+        _token: ConnectionToken,
         _send_shutdown: bool,
         _recv_shutdown: bool,
     ) -> Result<(), SystemError> {
@@ -153,7 +151,7 @@ pub trait VsockTransport: Send + Sync {
     ///
     /// # 返回
     /// - 默认返回 `ENODEV`（表示未实现）
-    fn reset(&self, _local: VsockEndpoint, _peer: VsockEndpoint) -> Result<(), SystemError> {
+    fn reset(&self, _token: ConnectionToken) -> Result<(), SystemError> {
         Err(SystemError::ENODEV)
     }
 
@@ -287,9 +285,13 @@ pub fn transport_local_cid() -> u32 {
 ///
 /// # 返回
 /// - 未注册后端时返回 `ENODEV`
-pub fn transport_connect(local: VsockEndpoint, peer: VsockEndpoint) -> Result<(), SystemError> {
+pub fn transport_connect(
+    token: ConnectionToken,
+    local: VsockEndpoint,
+    peer: VsockEndpoint,
+) -> Result<(), SystemError> {
     let transport = ready_backend()?;
-    transport.connect(local, peer)
+    transport.connect(token, local, peer)
 }
 
 /// 调用传输后端在本地端口开启监听。
@@ -315,34 +317,27 @@ pub fn transport_unlisten(local: VsockEndpoint) -> Result<(), SystemError> {
 /// 调用传输后端发送数据。
 ///
 /// # 参数
-/// - `local`: 本地端点
-/// - `peer`: 远端端点
+/// - 连接标识只关联本次远端连接
 /// - `buffer`: 待发送数据
 ///
 /// # 返回
 /// - 未注册后端时返回 `ENODEV`
-pub fn transport_send(
-    local: VsockEndpoint,
-    peer: VsockEndpoint,
-    buffer: &[u8],
-) -> Result<usize, SystemError> {
-    ready_backend()?.send(local, peer, buffer)
+pub fn transport_send(token: ConnectionToken, buffer: &[u8]) -> Result<usize, SystemError> {
+    ready_backend()?.send(token, buffer)
 }
 
 /// 调用传输后端执行 shutdown。
 ///
 /// # 参数
-/// - `local`: 本地端点
-/// - `peer`: 远端端点
+/// - 连接标识只关联本次远端连接
 /// - `send_shutdown`: 关闭发送方向
 /// - `recv_shutdown`: 关闭接收方向
 pub fn transport_shutdown(
-    local: VsockEndpoint,
-    peer: VsockEndpoint,
+    token: ConnectionToken,
     send_shutdown: bool,
     recv_shutdown: bool,
 ) -> Result<(), SystemError> {
-    ready_backend()?.shutdown(local, peer, send_shutdown, recv_shutdown)
+    ready_backend()?.shutdown(token, send_shutdown, recv_shutdown)
 }
 
 #[allow(dead_code)]
@@ -350,8 +345,8 @@ pub fn transport_shutdown(
 ///
 /// # 返回
 /// - 未注册后端时返回 `ENODEV`
-pub fn transport_reset(local: VsockEndpoint, peer: VsockEndpoint) -> Result<(), SystemError> {
-    ready_backend()?.reset(local, peer)
+pub fn transport_reset(token: ConnectionToken) -> Result<(), SystemError> {
+    ready_backend()?.reset(token)
 }
 
 #[allow(dead_code)]

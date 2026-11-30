@@ -26,7 +26,9 @@ use crate::net::socket::common::{write_i32_getsockopt, EPollItems, ShutdownBit};
 use crate::net::socket::endpoint::Endpoint;
 use crate::net::socket::{RecvFromAddrBehavior, Socket, SocketInodeMetadata, PMSG, PSO, PSOL};
 
-use super::addr::{ConnectionId, VsockEndpoint, VMADDR_CID_ANY, VMADDR_CID_LOCAL, VMADDR_PORT_ANY};
+use super::addr::{
+    ConnectionId, ConnectionToken, VsockEndpoint, VMADDR_CID_ANY, VMADDR_CID_LOCAL, VMADDR_PORT_ANY,
+};
 use super::global::global_vsock_space;
 use super::space::VsockSpace;
 use super::transport::{
@@ -519,9 +521,9 @@ impl VsockStreamSocket {
     }
 
     /// 在 connect 失败后回滚到 `Bound`，并记住失败错误码。
-    fn rollback_connect_to_bound(&self, error: SystemError) {
+    fn rollback_connect_to_bound(&self, id: ConnectionId, error: SystemError) {
         let mut inner = self.inner.lock();
-        if inner.state == VsockStreamState::Connecting {
+        if inner.state == VsockStreamState::Connecting && inner.connection_id == Some(id) {
             inner.state = VsockStreamState::Bound;
             inner.peer = None;
             inner.connection_id = None;
@@ -544,7 +546,7 @@ impl VsockStreamSocket {
     /// - 对不合法状态返回对应错误（如 `EISCONN`/`EALREADY`/`EBADF`）
     /// - 若尚未绑定，则自动分配临时端口
     /// - 成功后状态迁移为 `Connecting`
-    fn prepare_connect(&self, peer: VsockEndpoint) -> Result<VsockEndpoint, SystemError> {
+    fn prepare_connect(&self, peer: VsockEndpoint) -> Result<ConnectionId, SystemError> {
         let mut inner = self.inner.lock();
         match inner.state {
             VsockStreamState::Connected => return Err(SystemError::EISCONN),
@@ -567,9 +569,14 @@ impl VsockStreamSocket {
             local
         };
 
+        let id = ConnectionId {
+            local,
+            peer,
+            token: (peer.cid != local.cid).then(ConnectionToken::allocate),
+        };
         inner.state = VsockStreamState::Connecting;
         inner.peer = Some(peer);
-        inner.connection_id = None;
+        inner.connection_id = Some(id);
         inner.peer_socket = None;
         inner.recv_buf.clear();
         inner.pending_error = None;
@@ -581,7 +588,7 @@ impl VsockStreamSocket {
         inner.remote_writable = true;
         inner.assert_state_invariants();
 
-        Ok(local)
+        Ok(id)
     }
 
     /// 将已建立的子连接放入监听套接字的 accept 队列。
@@ -661,7 +668,12 @@ impl VsockStreamSocket {
     fn on_transport_response(&self, peer: VsockEndpoint, connection_id: ConnectionId) -> bool {
         let updated = {
             let mut inner = self.inner.lock();
-            if inner.state == VsockStreamState::Connecting {
+            if inner.state == VsockStreamState::Connecting
+                && inner.connection_id == Some(connection_id)
+            {
+                self.space.unregister_connecting(connection_id);
+                self.space
+                    .register_connected(connection_id, self.self_ref.clone());
                 inner.state = VsockStreamState::Connected;
                 inner.peer = Some(peer);
                 inner.connection_id = Some(connection_id);
@@ -725,10 +737,10 @@ impl VsockStreamSocket {
     }
 
     /// 处理连接阶段的 transport RESET 事件。
-    fn on_transport_connect_reset(&self, error: SystemError) -> bool {
+    fn on_transport_connect_reset(&self, id: ConnectionId, error: SystemError) -> bool {
         let updated = {
             let mut inner = self.inner.lock();
-            if inner.state == VsockStreamState::Connecting {
+            if inner.state == VsockStreamState::Connecting && inner.connection_id == Some(id) {
                 inner.state = VsockStreamState::Bound;
                 inner.peer = None;
                 inner.connection_id = None;
@@ -827,23 +839,9 @@ impl VsockStreamSocket {
         Ok(())
     }
 
-    /// 处理跨 CID 的远端连接建立。
-    ///
-    /// # 参数
-    /// - `local`: 本地端点
-    /// - `peer`: 远端端点
-    ///
-    /// # 行为
-    /// - 调用 `transport_connect` 发起远端连接请求
-    /// - 连接完成由后续 `Response/Rst` 事件驱动状态迁移
-    fn connect_remote(&self, local: VsockEndpoint, peer: VsockEndpoint) -> Result<(), SystemError> {
-        // 远端路径完全交由 transport 后端处理。
-        transport_connect(local, peer)
-    }
-
     /// 尝试执行一次发送。
     fn try_send_once(&self, buffer: &[u8]) -> Result<usize, SystemError> {
-        let (local, peer, peer_socket) = {
+        let (token, peer_socket) = {
             let mut inner = self.inner.lock();
             if inner.state != VsockStreamState::Connected {
                 return Err(SystemError::ENOTCONN);
@@ -858,8 +856,7 @@ impl VsockStreamSocket {
                 return Err(SystemError::EPIPE);
             }
             (
-                inner.local.ok_or(SystemError::ENOTCONN)?,
-                inner.peer.ok_or(SystemError::ENOTCONN)?,
+                inner.connection_id.and_then(|id| id.token),
                 inner.peer_socket.clone(),
             )
         };
@@ -885,7 +882,7 @@ impl VsockStreamSocket {
         }
 
         // 远端路径：委托 transport。
-        match transport_send(local, peer, buffer) {
+        match transport_send(token.ok_or(SystemError::ENOTCONN)?, buffer) {
             Ok(n) => {
                 self.set_remote_writable_hint(true, false);
                 Ok(n)
@@ -1075,7 +1072,6 @@ impl Socket for VsockStreamSocket {
         let (
             local,
             was_listener,
-            peer_endpoint,
             peer_socket,
             peer_was_closed,
             close_state,
@@ -1090,7 +1086,6 @@ impl Socket for VsockStreamSocket {
 
             let local = inner.local;
             let was_listener = inner.state == VsockStreamState::Listening;
-            let peer_endpoint = inner.peer;
             let peer_socket = inner.peer_socket.take();
             let peer_was_closed = inner.peer_closed;
             let close_state = inner.state;
@@ -1105,7 +1100,6 @@ impl Socket for VsockStreamSocket {
             (
                 local,
                 was_listener,
-                peer_endpoint,
                 peer_socket,
                 peer_was_closed,
                 close_state,
@@ -1116,8 +1110,6 @@ impl Socket for VsockStreamSocket {
         };
 
         if let Some(local) = local {
-            // 先注销全局空间中的索引，再释放端口引用。
-            self.space.unregister_connecting(local);
             if was_listener {
                 self.space.unregister_listener(local);
                 if let Err(error) = transport_unlisten(local) {
@@ -1130,45 +1122,36 @@ impl Socket for VsockStreamSocket {
         }
 
         if let Some(connection_id) = connection_id {
+            self.space.unregister_connecting(connection_id);
             self.space.unregister_connected(connection_id, self);
         }
 
-        if let (Some(local), Some(peer)) = (local, peer_endpoint) {
-            if peer.cid != local.cid {
-                match close_state {
-                    // 连接尚未完成时主动发送 RST，避免对端半连接残留。
-                    VsockStreamState::Connecting => {
-                        if let Err(error) = transport_reset(local, peer) {
-                            log::warn!(
-                                "vsock close: failed to reset connecting {:?}->{:?}: {:?}",
-                                local,
-                                peer,
-                                error
-                            );
-                        }
-                    }
-                    // 已连接远端 close：优先 SHUTDOWN，失败时回退 RST。
+        if let Some(id) = connection_id {
+            if let Some(token) = id.token {
+                let reset = match close_state {
+                    VsockStreamState::Connecting => true,
                     VsockStreamState::Connected if !peer_was_closed => {
-                        if let Err(error) = transport_shutdown(local, peer, true, true) {
-                            if error != SystemError::ENODEV {
+                        match transport_shutdown(token, true, true) {
+                            Ok(()) | Err(SystemError::ENODEV | SystemError::ENOTCONN) => false,
+                            Err(error) => {
                                 log::warn!(
-                                    "vsock close: shutdown failed for {:?}->{:?}: {:?}, try reset",
-                                    local,
-                                    peer,
+                                    "vsock close: shutdown failed for {:?}: {:?}, resetting",
+                                    id,
                                     error
                                 );
-                                if let Err(reset_error) = transport_reset(local, peer) {
-                                    log::warn!(
-                                        "vsock close: reset fallback failed for {:?}->{:?}: {:?}",
-                                        local,
-                                        peer,
-                                        reset_error
-                                    );
-                                }
+                                true
                             }
                         }
                     }
-                    _ => {}
+                    _ => false,
+                };
+                if reset {
+                    match transport_reset(token) {
+                        Ok(()) | Err(SystemError::ENOTCONN) => {}
+                        Err(error) => {
+                            log::warn!("vsock close: reset failed for {:?}: {:?}", id, error)
+                        }
+                    }
                 }
             }
         }
@@ -1209,24 +1192,34 @@ impl Socket for VsockStreamSocket {
         }
 
         let peer = Self::normalize_connect_peer(endpoint)?;
-        let local = self.prepare_connect(peer)?;
+        let id = self.prepare_connect(peer)?;
+        let local = id.local;
 
         // 同 CID 本地直连仍是同步完成路径。
-        if peer.cid == Self::local_cid() {
+        if id.token.is_none() {
             let result = self.connect_local(local, peer);
             if let Err(error) = result {
-                self.rollback_connect_to_bound(error.clone());
+                self.rollback_connect_to_bound(id, error.clone());
                 return Err(error);
             }
             return Ok(());
         }
 
         // 远端连接期间在 connecting 表登记，等待 transport 事件推进状态。
-        self.space.register_connecting(local, self.self_ref.clone());
-        if let Err(error) = self.connect_remote(local, peer) {
-            self.space.unregister_connecting(local);
-            self.rollback_connect_to_bound(error.clone());
-            return Err(error);
+        {
+            let inner = self.inner.lock();
+            if inner.connection_id != Some(id) || inner.state != VsockStreamState::Connecting {
+                return Err(SystemError::ECONNABORTED);
+            }
+            self.space.register_connecting(id, self.self_ref.clone());
+            if let Err(error) =
+                transport_connect(id.token.ok_or(SystemError::ENOTCONN)?, local, peer)
+            {
+                self.space.unregister_connecting(id);
+                drop(inner);
+                self.rollback_connect_to_bound(id, error.clone());
+                return Err(error);
+            }
         }
 
         if self.is_nonblock() {
@@ -1472,7 +1465,7 @@ impl Socket for VsockStreamSocket {
     /// - 远端连接会尝试通知 transport
     /// - 监听 socket（未连接）返回 `ENOTCONN`
     fn shutdown(&self, how: ShutdownBit) -> Result<(), SystemError> {
-        let (local, peer, peer_socket, notify_peer_send_shutdown, notify_peer_recv_shutdown) = {
+        let (token, peer_socket, notify_peer_send_shutdown, notify_peer_recv_shutdown) = {
             let mut inner = self.inner.lock();
             match inner.state {
                 VsockStreamState::Connected | VsockStreamState::Closed => {}
@@ -1489,8 +1482,7 @@ impl Socket for VsockStreamSocket {
             }
 
             (
-                inner.local,
-                inner.peer,
+                inner.connection_id.and_then(|id| id.token),
                 inner.peer_socket.clone(),
                 how.is_send_shutdown(),
                 how.is_recv_shutdown(),
@@ -1507,8 +1499,8 @@ impl Socket for VsockStreamSocket {
             }
         }
 
-        if let (Some(local), Some(peer)) = (local, peer) {
-            let _ = transport_shutdown(local, peer, how.is_send_shutdown(), how.is_recv_shutdown());
+        if let Some(token) = token {
+            let _ = transport_shutdown(token, how.is_send_shutdown(), how.is_recv_shutdown());
         }
 
         self.notify_io();
@@ -1587,10 +1579,11 @@ impl Socket for VsockStreamSocket {
 /// - 若无监听者则发送 RST
 /// - 为请求构造子连接并压入监听 socket 的 accept 队列
 /// - 资源分配失败时执行回滚并发送 RST
-fn handle_transport_request_event(local: VsockEndpoint, peer: VsockEndpoint) {
+fn handle_transport_request_event(token: ConnectionToken, connection_id: ConnectionId) {
+    let ConnectionId { local, peer, .. } = connection_id;
     let space = global_vsock_space();
     let Some(listener) = space.find_listener(local) else {
-        let _ = transport_reset(local, peer);
+        let _ = transport_reset(token);
         return;
     };
 
@@ -1603,7 +1596,7 @@ fn handle_transport_request_event(local: VsockEndpoint, peer: VsockEndpoint) {
                 peer,
                 error
             );
-            let _ = transport_reset(local, peer);
+            let _ = transport_reset(token);
             return;
         }
     };
@@ -1615,11 +1608,10 @@ fn handle_transport_request_event(local: VsockEndpoint, peer: VsockEndpoint) {
             peer,
             error
         );
-        let _ = transport_reset(local, peer);
+        let _ = transport_reset(token);
         return;
     }
 
-    let connection_id = ConnectionId::new(local, peer);
     {
         let mut child_inner = child.inner.lock();
         child_inner.state = VsockStreamState::Connected;
@@ -1642,7 +1634,7 @@ fn handle_transport_request_event(local: VsockEndpoint, peer: VsockEndpoint) {
         );
         space.unregister_connected(connection_id, &child);
         space.release_port(local.port);
-        let _ = transport_reset(local, peer);
+        let _ = transport_reset(token);
     }
 }
 
@@ -1655,21 +1647,18 @@ fn handle_transport_request_event(local: VsockEndpoint, peer: VsockEndpoint) {
 /// # 行为
 /// - 若命中 `connecting` 套接字，则将状态推进到 `Connected`
 /// - 更新全局连接表并触发 I/O 唤醒
-fn handle_transport_response_event(local: VsockEndpoint, peer: VsockEndpoint) {
+fn handle_transport_response_event(token: ConnectionToken, connection_id: ConnectionId) {
+    let ConnectionId { local, peer, .. } = connection_id;
     let space = global_vsock_space();
-    let connection_id = ConnectionId::new(local, peer);
     if let Some(socket) = space.find_connected(connection_id) {
         socket.on_transport_credit_progress_quiet();
         socket.notify_io();
         return;
     }
 
-    if let Some(socket) = space.find_connecting(local) {
-        if !socket.on_transport_response(peer, connection_id) {
-            return;
-        }
-        space.unregister_connecting(local);
-        space.register_connected(connection_id, Arc::downgrade(&socket));
+    if let Some(socket) = space.find_connecting(connection_id) {
+        socket.on_transport_response(peer, connection_id);
+
         return;
     }
 
@@ -1678,7 +1667,7 @@ fn handle_transport_response_event(local: VsockEndpoint, peer: VsockEndpoint) {
         peer,
         local
     );
-    if let Err(error) = transport_reset(local, peer) {
+    if let Err(error) = transport_reset(token) {
         log::warn!(
             "vsock: failed to reset orphan response {:?}->{:?}: {:?}",
             peer,
@@ -1697,9 +1686,9 @@ fn handle_transport_response_event(local: VsockEndpoint, peer: VsockEndpoint) {
 ///
 /// # 行为
 /// - 将数据写入对应连接的接收缓冲区
-fn handle_transport_data_event(local: VsockEndpoint, peer: VsockEndpoint, data: Vec<u8>) {
+fn handle_transport_data_event(connection_id: ConnectionId, data: Vec<u8>) {
+    let ConnectionId { local, peer, .. } = connection_id;
     let space = global_vsock_space();
-    let connection_id = ConnectionId::new(local, peer);
     match space.find_connected(connection_id) {
         Some(socket) => {
             socket.on_transport_data(local, peer, &data);
@@ -1726,13 +1715,11 @@ fn handle_transport_data_event(local: VsockEndpoint, peer: VsockEndpoint, data: 
 /// # 行为
 /// - 将半关闭/关闭状态同步到对应 socket
 fn handle_transport_shutdown_event(
-    local: VsockEndpoint,
-    peer: VsockEndpoint,
+    connection_id: ConnectionId,
     send_shutdown: bool,
     recv_shutdown: bool,
 ) {
     let space = global_vsock_space();
-    let connection_id = ConnectionId::new(local, peer);
     if let Some(socket) = space.find_connected(connection_id) {
         if send_shutdown && recv_shutdown {
             space.unregister_connected(connection_id, &socket);
@@ -1750,26 +1737,24 @@ fn handle_transport_shutdown_event(
 /// # 行为
 /// - 若为已连接套接字，标记对端关闭
 /// - 若为连接中套接字，回滚到 `Bound`
-fn handle_transport_reset_event(local: VsockEndpoint, peer: VsockEndpoint) {
+fn handle_transport_reset_event(connection_id: ConnectionId) {
     let space = global_vsock_space();
-    let connection_id = ConnectionId::new(local, peer);
     if let Some(socket) = space.find_connected(connection_id) {
         space.unregister_connected(connection_id, &socket);
         socket.on_peer_reset(SystemError::ECONNRESET);
         return;
     }
 
-    if let Some(socket) = space.find_connecting(local) {
-        if socket.on_transport_connect_reset(SystemError::ECONNRESET) {
-            space.unregister_connecting(local);
+    if let Some(socket) = space.find_connecting(connection_id) {
+        if socket.on_transport_connect_reset(connection_id, SystemError::ECONNRESET) {
+            space.unregister_connecting(connection_id);
         }
     }
 }
 
 /// 处理 transport 层上报的 credit 更新事件。
-fn handle_transport_credit_event(local: VsockEndpoint, peer: VsockEndpoint) {
+fn handle_transport_credit_event(connection_id: ConnectionId) {
     let space = global_vsock_space();
-    let connection_id = ConnectionId::new(local, peer);
     if let Some(socket) = space.find_connected(connection_id) {
         socket.on_transport_credit_progress();
     }
@@ -1785,30 +1770,33 @@ fn handle_transport_credit_event(local: VsockEndpoint, peer: VsockEndpoint) {
 /// - `CreditRequest/CreditUpdate` 会推进发送可写状态并唤醒等待者
 pub(super) fn dispatch_transport_events(events: Vec<VsockTransportEvent>) {
     for event in events {
-        let local = event.local;
-        let peer = event.peer;
+        let id = ConnectionId {
+            local: event.local,
+            peer: event.peer,
+            token: Some(event.token),
+        };
         match event.kind {
             VsockTransportEventKind::Request => {
-                handle_transport_request_event(local, peer);
+                handle_transport_request_event(event.token, id);
             }
             VsockTransportEventKind::Response => {
-                handle_transport_response_event(local, peer);
+                handle_transport_response_event(event.token, id);
             }
             VsockTransportEventKind::Rw { data } => {
-                handle_transport_data_event(local, peer, data);
+                handle_transport_data_event(id, data);
             }
             VsockTransportEventKind::Shutdown {
                 send_shutdown,
                 recv_shutdown,
             } => {
-                handle_transport_shutdown_event(local, peer, send_shutdown, recv_shutdown);
+                handle_transport_shutdown_event(id, send_shutdown, recv_shutdown);
             }
             VsockTransportEventKind::Rst => {
-                handle_transport_reset_event(local, peer);
+                handle_transport_reset_event(id);
             }
             VsockTransportEventKind::CreditUpdate | VsockTransportEventKind::CreditRequest => {
                 // 对端 credit 变化可能使 send 从 EAGAIN 恢复为可写，需要唤醒 poll/epoll。
-                handle_transport_credit_event(local, peer);
+                handle_transport_credit_event(id);
             }
         }
     }
@@ -1826,10 +1814,10 @@ pub(super) fn dispatch_transport_events(events: Vec<VsockTransportEvent>) {
 pub(super) fn handle_transport_fatal_error(error: SystemError) {
     let space = global_vsock_space();
 
-    for (_local, socket) in space.take_all_connecting() {
+    for (id, socket) in space.take_all_connecting() {
         {
             let mut inner = socket.inner.lock();
-            if inner.state == VsockStreamState::Connecting {
+            if inner.state == VsockStreamState::Connecting && inner.connection_id == Some(id) {
                 inner.state = VsockStreamState::Bound;
                 inner.peer = None;
                 inner.connection_id = None;

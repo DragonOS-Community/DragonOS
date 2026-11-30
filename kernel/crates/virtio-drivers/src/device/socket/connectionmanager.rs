@@ -7,10 +7,23 @@ use alloc::{boxed::Box, vec::Vec};
 use core::cmp::min;
 use core::convert::TryInto;
 use core::hint::spin_loop;
+use core::sync::atomic::{AtomicU64, Ordering};
 use log::trace;
 use zerocopy::FromZeroes;
 
 const PER_CONNECTION_BUFFER_CAPACITY: usize = 1024;
+
+/// Local identity of one connection attempt. It is never transmitted to the peer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct ConnectionToken(u64);
+
+impl ConnectionToken {
+    /// Reserve an identity before publishing a pending connection.
+    pub fn allocate() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 /// A higher level interface for VirtIO socket (vsock) devices.
 ///
@@ -48,6 +61,7 @@ pub struct VsockConnectionManager<H: Hal, T: Transport> {
 
 #[derive(Debug)]
 struct Connection {
+    token: ConnectionToken,
     info: ConnectionInfo,
     buffer: RingBuffer,
     local_shutdown: ShutdownFlags,
@@ -62,10 +76,11 @@ enum CloseAction {
 }
 
 impl Connection {
-    fn new(peer: VsockAddr, local_port: u32) -> Self {
+    fn new(peer: VsockAddr, local_port: u32, token: ConnectionToken) -> Self {
         let mut info = ConnectionInfo::new(peer, local_port);
         info.buf_alloc = PER_CONNECTION_BUFFER_CAPACITY.try_into().unwrap();
         Self {
+            token,
             info,
             buffer: RingBuffer::new(PER_CONNECTION_BUFFER_CAPACITY),
             local_shutdown: ShutdownFlags::empty(),
@@ -108,13 +123,24 @@ impl<H: Hal, T: Transport> VsockConnectionManager<H, T> {
     /// `VsockEventType::Connected` event indicating that the peer has accepted the connection
     /// before sending data.
     pub fn connect(&mut self, destination: VsockAddr, src_port: u32) -> Result {
+        self.connect_with_token(destination, src_port, ConnectionToken::allocate())
+    }
+
+    /// Connect on behalf of a caller which has already reserved its local identity.
+    pub fn connect_with_token(
+        &mut self,
+        destination: VsockAddr,
+        src_port: u32,
+        token: ConnectionToken,
+    ) -> Result {
         if self.connections.iter().any(|connection| {
-            connection.info.dst == destination && connection.info.src_port == src_port
+            connection.token == token
+                || (connection.info.dst == destination && connection.info.src_port == src_port)
         }) {
             return Err(SocketError::ConnectionExists.into());
         }
 
-        let new_connection = Connection::new(destination, src_port);
+        let new_connection = Connection::new(destination, src_port, token);
 
         self.driver.connect(&new_connection.info)?;
         trace!("Connection requested: {:?}", new_connection.info);
@@ -125,8 +151,20 @@ impl<H: Hal, T: Transport> VsockConnectionManager<H, T> {
     /// Sends the buffer to the destination.
     pub fn send(&mut self, destination: VsockAddr, src_port: u32, buffer: &[u8]) -> Result {
         let (_, connection) = get_connection(&mut self.connections, destination, src_port)?;
-
         self.driver.send(buffer, &mut connection.info)
+    }
+
+    /// Sends on the connection owned by the caller.
+    pub fn send_owned(&mut self, token: ConnectionToken, buffer: &[u8]) -> Result {
+        let index = self.owned_index(token)?;
+        self.driver.send(buffer, &mut self.connections[index].info)
+    }
+
+    fn owned_index(&self, token: ConnectionToken) -> Result<usize> {
+        self.connections
+            .iter()
+            .position(|c| c.token == token)
+            .ok_or(SocketError::NotConnected.into())
     }
 
     /// Polls the vsock device to receive data or other updates.
@@ -134,6 +172,11 @@ impl<H: Hal, T: Transport> VsockConnectionManager<H, T> {
     /// Handles internal control packets until an event is available or the RX queue is empty.
     /// `None` means the queue is empty; errors are returned without further polling.
     pub fn poll(&mut self) -> Result<Option<VsockEvent>> {
+        Ok(self.poll_with_token()?.map(|(_, event)| event))
+    }
+
+    /// Return the identity even when processing this event retires the connection.
+    pub fn poll_with_token(&mut self) -> Result<Option<(ConnectionToken, VsockEvent)>> {
         loop {
             let guest_cid = self.driver.guest_cid();
             let connections = &mut self.connections;
@@ -146,15 +189,22 @@ impl<H: Hal, T: Transport> VsockConnectionManager<H, T> {
                 // Skip events which don't match any connection we know about, unless they are a
                 // connection request.
                 let connection = if let Some((_, connection)) = connection {
+                    if let VsockEventType::ConnectionRequest = event.event_type {
+                        return Ok(None);
+                    }
                     connection
                 } else if let VsockEventType::ConnectionRequest = event.event_type {
                     // If the requested connection already exists or the CID isn't ours, ignore it.
-                    if connection.is_some() || event.destination.cid != guest_cid {
+                    if event.destination.cid != guest_cid {
                         return Ok(None);
                     }
                     // Add the new connection to our list, at least for now. It will be removed again
                     // below if we weren't listening on the port.
-                    connections.push(Connection::new(event.source, event.destination.port));
+                    connections.push(Connection::new(
+                        event.source,
+                        event.destination.port,
+                        ConnectionToken::allocate(),
+                    ));
                     connections.last_mut().unwrap()
                 } else {
                     return Ok(None);
@@ -185,6 +235,7 @@ impl<H: Hal, T: Transport> VsockConnectionManager<H, T> {
             let (connection_index, connection) =
                 get_connection_for_event(connections, &event, guest_cid).unwrap();
 
+            let token = connection.token;
             let close = match event.event_type {
                 VsockEventType::ConnectionRequest => {
                     if self.listening_ports.contains(&event.destination.port) {
@@ -242,7 +293,7 @@ impl<H: Hal, T: Transport> VsockConnectionManager<H, T> {
                 }
             }
 
-            return Ok(Some(event));
+            return Ok(Some((token, event)));
         }
     }
 
@@ -305,16 +356,39 @@ impl<H: Hal, T: Transport> VsockConnectionManager<H, T> {
         directions: ShutdownFlags,
     ) -> Result {
         let (_, connection) = get_connection(&mut self.connections, destination, src_port)?;
-        self.driver.shutdown(&connection.info, directions)?;
+        Self::shutdown_connection(&mut self.driver, connection, directions)
+    }
+
+    /// Shuts down only the connection owned by the caller.
+    pub fn shutdown_owned(&mut self, token: ConnectionToken, directions: ShutdownFlags) -> Result {
+        let index = self.owned_index(token)?;
+        Self::shutdown_connection(&mut self.driver, &mut self.connections[index], directions)
+    }
+
+    fn shutdown_connection(
+        driver: &mut VirtIOSocket<H, T>,
+        connection: &mut Connection,
+        directions: ShutdownFlags,
+    ) -> Result {
+        driver.shutdown(&connection.info, directions)?;
         connection.local_shutdown |= directions;
         Ok(())
     }
 
     /// Forcibly closes the connection without waiting for the peer.
     pub fn force_close(&mut self, destination: VsockAddr, src_port: u32) -> Result {
-        let (index, connection) = get_connection(&mut self.connections, destination, src_port)?;
+        let (index, _) = get_connection(&mut self.connections, destination, src_port)?;
+        self.force_close_at(index)
+    }
 
-        self.driver.force_close(&connection.info)?;
+    /// Resets only the connection owned by the caller.
+    pub fn force_close_owned(&mut self, token: ConnectionToken) -> Result {
+        let index = self.owned_index(token)?;
+        self.force_close_at(index)
+    }
+
+    fn force_close_at(&mut self, index: usize) -> Result {
+        self.driver.force_close(&self.connections[index].info)?;
 
         self.connections.swap_remove(index);
         Ok(())
@@ -488,7 +562,11 @@ mod tests {
         };
         let mut socket =
             VsockConnectionManager::new(VirtIOSocket::<FakeHal, _>::new(transport).unwrap());
-        socket.connections.push(Connection::new(peer, guest_port));
+        socket.connections.push(Connection::new(
+            peer,
+            guest_port,
+            ConnectionToken::allocate(),
+        ));
         let header = VirtioVsockHdr {
             op: op.into(),
             src_cid: peer.cid.into(),
@@ -753,7 +831,10 @@ mod tests {
                 .write_to_queue::<QUEUE_SIZE>(RX_QUEUE_IDX, acknowledgement.as_bytes());
         });
 
-        socket.connect(host_address, guest_port).unwrap();
+        let token = ConnectionToken::allocate();
+        socket
+            .connect_with_token(host_address, guest_port, token)
+            .unwrap();
         assert_eq!(
             socket.wait_for_event().unwrap(),
             VsockEvent {
@@ -771,7 +852,7 @@ mod tests {
         );
         println!("Guest sending");
         socket
-            .send(host_address, guest_port, "Hello from guest".as_bytes())
+            .send_owned(token, "Hello from guest".as_bytes())
             .unwrap();
         assert_eq!(
             socket.wait_for_event().unwrap().event_type,
@@ -806,9 +887,7 @@ mod tests {
             hello_from_host.as_bytes()
         );
         for direction in [ShutdownFlags::SEND, ShutdownFlags::RECEIVE] {
-            socket
-                .shutdown(host_address, guest_port, direction)
-                .unwrap();
+            socket.shutdown_owned(token, direction).unwrap();
         }
 
         assert_eq!(
@@ -818,6 +897,24 @@ mod tests {
             }
         );
         assert!(socket.connections.is_empty());
+
+        let successor = ConnectionToken::allocate();
+        socket
+            .connections
+            .push(Connection::new(host_address, guest_port, successor));
+        for result in [
+            socket.send_owned(token, b"data"),
+            socket.shutdown_owned(token, ShutdownFlags::all()),
+            socket.force_close_owned(token),
+        ] {
+            assert!(matches!(
+                result,
+                Err(crate::Error::SocketDeviceError(SocketError::NotConnected))
+            ));
+        }
+        let index = socket.owned_index(successor).unwrap();
+        assert!(socket.connections[index].local_shutdown.is_empty());
+        assert!(socket.connections[index].buffer.is_empty());
 
         handle.join().unwrap();
     }

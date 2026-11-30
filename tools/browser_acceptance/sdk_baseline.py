@@ -59,34 +59,69 @@ def measure(template, fixture):
         stage = "after_restore"
         result["samples"][stage] = sample(sandbox)
         stage = "browser"
+        operations = {}
+        clock = time.monotonic()
+        timeline = {"start_unix_s": time.time(), "offsets_s": operations}
+        result["browser_timing"] = timeline
+
+        def mark(operation):
+            operations[operation] = time.monotonic() - clock
+
+        def record_failure(exc):
+            timeline["end_s"] = time.monotonic() - clock
+            result["failed_operation"] = next(reversed(operations), "playwright_start")
+            result["operation_error_type"] = f"{type(exc).__module__}.{type(exc).__qualname__}"
+
         def timeout_browser(_signum, _frame):
+            timeline["deadline_expired"] = True
             raise TimeoutError("browser deadline exceeded")
 
         previous = signal.signal(signal.SIGALRM, timeout_browser)
         signal.alarm(60)
         try:
+            mark("playwright_start")
             with sync_playwright() as playwright:
-                browser = playwright.chromium.connect_over_cdp(
-                    f"https://{sandbox.get_host(9000)}/cdp?", timeout=20_000
-                )
-                session = browser.new_browser_cdp_session()
-                processes = session.send("SystemInfo.getProcessInfo")["processInfo"]
-                pid = next(p["id"] for p in processes if p["type"] == "browser")
-                context = browser.new_context()
-                page = context.new_page()
-                page.set_default_timeout(15_000)
-                page.set_content(fixture)
-                page.get_by_role("button", name="Run").click()
-                page.get_by_role("button", name="Clicked").wait_for()
-                if not page.screenshot().startswith(b"\x89PNG\r\n\x1a\n"):
-                    raise ValueError("invalid screenshot")
-                stage = "after_click_screenshot"
-                result["samples"][stage] = sample(sandbox, pid)
-                stage = "close_context"
-                context.close()
+                try:
+                    mark("connect_over_cdp")
+                    browser = playwright.chromium.connect_over_cdp(
+                        f"https://{sandbox.get_host(9000)}/cdp?", timeout=20_000
+                    )
+                    mark("browser_process_info")
+                    session = browser.new_browser_cdp_session()
+                    processes = session.send("SystemInfo.getProcessInfo")["processInfo"]
+                    pid = next(p["id"] for p in processes if p["type"] == "browser")
+                    mark("new_context")
+                    context = browser.new_context()
+                    mark("new_page")
+                    page = context.new_page()
+                    page.set_default_timeout(15_000)
+                    mark("set_content")
+                    page.set_content(fixture)
+                    mark("click")
+                    page.get_by_role("button", name="Run").click()
+                    mark("wait_for_clicked")
+                    page.get_by_role("button", name="Clicked").wait_for()
+                    mark("screenshot")
+                    if not page.screenshot().startswith(b"\x89PNG\r\n\x1a\n"):
+                        raise ValueError("invalid screenshot")
+                    stage = "after_click_screenshot"
+                    mark("after_click_sample")
+                    result["samples"][stage] = sample(sandbox, pid)
+                    stage = "close_context"
+                    mark("close_context")
+                    context.close()
+                except Exception as exc:
+                    record_failure(exc)
+                    raise
+                mark("playwright_stop")
+        except Exception as exc:
+            if "failed_operation" not in result:
+                record_failure(exc)
+            raise
         finally:
             signal.alarm(0)
             signal.signal(signal.SIGALRM, previous)
+            timeline.setdefault("end_s", time.monotonic() - clock)
         stage = "before_kill"
         result["samples"][stage] = sample(sandbox, pid)
     except Exception as exc:

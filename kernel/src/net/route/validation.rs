@@ -30,9 +30,6 @@ pub(super) fn validate_entry_on_iface(
     iface: &Arc<dyn Iface>,
     route: RouteEntry,
 ) -> Result<(), SystemError> {
-    // Linux's IPv4 inet_rtm_newroute does not reject RTA_SRC selectors; an
-    // unhandled attribute is ignored and the route is still created. Accept
-    // and store it rather than failing with EOPNOTSUPP.
     let ipv6 = !is_ipv4(route.destination.address());
     let reject = ipv6 && super::is_ipv6_reject_or_throw(route.kind);
     let supported = if ipv6 {

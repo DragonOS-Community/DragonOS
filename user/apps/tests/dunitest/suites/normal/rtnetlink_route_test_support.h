@@ -62,11 +62,14 @@ struct RouteSpec {
     std::optional<uint32_t> preferred_source;
     uint8_t tos = 0;
     uint32_t route_flags = 0;
+    std::optional<uint32_t> source;
+    uint8_t source_prefix_len = 0;
 };
 
 struct DumpedRoute {
     uint32_t dst = 0;
     uint8_t prefix_len = 0;
+    uint8_t source_prefix_len = 0;
     uint8_t table = RT_TABLE_UNSPEC;
     uint32_t oif = 0;
     std::optional<uint32_t> gateway;
@@ -200,6 +203,10 @@ int SendRouteRequest(int fd, uint16_t type, uint16_t flags, const RouteSpec& rou
 
     rtm->rtm_family = AF_INET;
     rtm->rtm_dst_len = route.prefix_len;
+    rtm->rtm_src_len = route.source_prefix_len;
+    if (route.source.has_value()) {
+        AddAttr(nlh, sizeof(buf), RTA_SRC, &*route.source, sizeof(*route.source));
+    }
     rtm->rtm_tos = route.tos;
     rtm->rtm_table = route.table;
     rtm->rtm_protocol = route.protocol;
@@ -301,6 +308,7 @@ std::vector<DumpedRoute> DumpRoutes(int fd, uint32_t seq, uint32_t route_flags =
             auto* route_msg = reinterpret_cast<rtmsg*>(NLMSG_DATA(msg));
             DumpedRoute route = {};
             route.prefix_len = route_msg->rtm_dst_len;
+            route.source_prefix_len = route_msg->rtm_src_len;
             route.table = route_msg->rtm_table;
             route.protocol = route_msg->rtm_protocol;
             route.scope = route_msg->rtm_scope;

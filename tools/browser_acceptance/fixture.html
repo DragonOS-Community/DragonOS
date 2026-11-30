@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>DragonOS browser acceptance</title>
+<style>
+  body { min-height: 100vh; margin: 0; color: white; background: rgb(64, 80, 128); }
+  body.changed { background: rgb(48, 112, 80); }
+</style>
+<h1>DragonOS browser acceptance</h1>
+<button type="button">Run</button>
+<script>
+  const button = document.querySelector('button');
+  window.inputEvents = [];
+  button.addEventListener('click', () => { button.textContent = 'Clicked'; });
+  document.addEventListener('pointermove', () => inputEvents.push('motion'), { once: true });
+  document.addEventListener('click', () => {
+    inputEvents.push('click');
+    document.body.classList.add('changed');
+  });
+  document.addEventListener('keydown', event => inputEvents.push(event.key));
+</script>
+</html>

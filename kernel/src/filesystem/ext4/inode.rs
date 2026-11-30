@@ -6702,8 +6702,14 @@ impl LockedExt4Inode {
         } else if attr.ftype == FileType::RegularFile && fs.delalloc_mapper_authority.is_some() {
             Arc::new(Ext4PageCacheBackend::new(Arc::downgrade(&inode)))
         } else {
-            Arc::new(AsyncPageCacheBackend::new(
-                Arc::downgrade(&inode) as Weak<dyn IndexNode>
+            let batch_pages = if attr.ftype == FileType::RegularFile {
+                super::gendisk::EXT4_BLOCKS_PER_BULK_IO
+            } else {
+                1
+            };
+            Arc::new(AsyncPageCacheBackend::with_write_batch_pages(
+                Arc::downgrade(&inode) as Weak<dyn IndexNode>,
+                batch_pages,
             ))
         };
         let page_cache = PageCache::new_file(

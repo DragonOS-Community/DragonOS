@@ -1115,15 +1115,45 @@ pub enum PageCacheWritebackSnapshotPhase {
 #[derive(Debug)]
 pub struct AsyncPageCacheBackend {
     inode: Weak<dyn IndexNode>,
+    write_batch_pages: usize,
 }
 
 impl AsyncPageCacheBackend {
     pub fn new(inode: Weak<dyn IndexNode>) -> Self {
-        Self { inode }
+        Self::with_write_batch_pages(inode, 1)
+    }
+
+    pub(crate) fn with_write_batch_pages(
+        inode: Weak<dyn IndexNode>,
+        write_batch_pages: usize,
+    ) -> Self {
+        Self {
+            inode,
+            write_batch_pages,
+        }
     }
 }
 
 impl PageCacheBackend for AsyncPageCacheBackend {
+    fn write_batch_pages(&self) -> Result<usize, SystemError> {
+        Ok(self.write_batch_pages)
+    }
+
+    fn write_pages(&self, start_index: usize, data: &[u8]) -> Result<(), SystemError> {
+        let offset = start_index
+            .checked_mul(MMArch::PAGE_SIZE)
+            .ok_or(SystemError::EOVERFLOW)?;
+        let written = self
+            .inode
+            .upgrade()
+            .ok_or(SystemError::EIO)?
+            .write_sync(offset, data)?;
+        if written != data.len() {
+            return Err(SystemError::EIO);
+        }
+        Ok(())
+    }
+
     fn read_page(&self, index: usize, buf: &mut [u8]) -> Result<usize, SystemError> {
         let inode = self.inode.upgrade().ok_or(SystemError::EIO)?;
         inode.read_sync(index * MMArch::PAGE_SIZE, buf)

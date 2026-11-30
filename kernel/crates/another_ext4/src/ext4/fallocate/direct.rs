@@ -22,7 +22,8 @@ enum Edit {
         end: LBlockId,
     },
     PublishWritten {
-        logical: LBlockId,
+        first: LBlockId,
+        end: LBlockId,
         completed_end: u64,
     },
 }
@@ -261,34 +262,26 @@ impl Ext4 {
     }
 
     /// Caller owns the exclusive metadata gate and inode mutation lock, and
-    /// has durably written the complete physical block image. Publish only
-    /// that block's conversion together with its actual completed byte EOF.
-    pub(in crate::ext4) fn direct_publish_written_block_locked(
+    /// has durably written the physical block images. Publish
+    /// the conversion together with the actual completed byte EOF.
+    pub(in crate::ext4) fn direct_publish_written_range_locked(
         &self,
         inode: &mut InodeRef,
-        logical: LBlockId,
+        first: LBlockId,
+        end: LBlockId,
         completed_end: u64,
     ) -> Result<()> {
-        let start = u64::from(logical) * BLOCK_SIZE as u64;
-        if completed_end <= start || completed_end > start + BLOCK_SIZE as u64 {
+        if first >= end || completed_end.div_ceil(BLOCK_SIZE as u64) != u64::from(end) {
             return Err(Ext4Error::new(ErrCode::EINVAL));
         }
-        let extent = self
-            .allocated_extent_at_or_after(inode, logical, None)?
-            .ok_or_else(|| Ext4Error::new(ErrCode::ENOENT))?;
-        if extent.start_lblock() > logical {
-            return Err(Ext4Error::new(ErrCode::ENOENT));
-        }
-        if extent.is_unwritten() || completed_end > inode.inode.size() {
-            self.direct_range_edit_locked(
-                inode,
-                Edit::PublishWritten {
-                    logical,
-                    completed_end,
-                },
-            )?;
-        }
-        Ok(())
+        self.direct_range_edit_locked(
+            inode,
+            Edit::PublishWritten {
+                first,
+                end,
+                completed_end,
+            },
+        )
     }
 
     fn prepare_direct_range(
@@ -351,23 +344,24 @@ impl Ext4 {
                 }
             }
             Edit::PublishWritten {
-                logical,
+                first,
+                end,
                 completed_end,
             } => {
                 let extent = self
-                    .allocated_extent_at_or_after(&inode, logical, Some(transaction))?
+                    .allocated_extent_at_or_after(&inode, first, Some(transaction))?
                     .ok_or_else(|| Ext4Error::new(ErrCode::ENOENT))?;
-                if extent.start_lblock() > logical {
+                if extent.start_lblock() > first
+                    || u64::from(end)
+                        > u64::from(extent.start_lblock()) + u64::from(extent.block_count())
+                {
                     return Err(Ext4Error::new(ErrCode::ENOENT));
                 }
                 if extent.is_unwritten() {
-                    let end = logical
-                        .checked_add(1)
-                        .ok_or_else(|| Ext4Error::new(ErrCode::EFBIG))?;
                     for home in self.transaction_splice_allocated_extent_traced(
                         transaction,
                         &mut inode,
-                        logical,
+                        first,
                         end,
                         true,
                         Some(&mut trace),

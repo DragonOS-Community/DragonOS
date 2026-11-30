@@ -39,7 +39,7 @@ use crate::time::Duration;
 use crate::process::namespace::net_namespace::NetNamespace;
 use crate::{
     filesystem::vfs::file::File,
-    net::socket::unix::{current_ucred, nobody_ucred, write_peercred_option, PeerCred, UCred},
+    net::socket::unix::{nobody_ucred, write_peercred_option, SocketCred, UCred},
     process::ProcessManager,
     syscall::user_access::UserBufferReader,
 };
@@ -59,7 +59,7 @@ struct DatagramMessage {
     ///
     /// Present when explicitly provided via sendmsg SCM_CREDENTIALS or when
     /// credentials were auto-attached at send time due to SO_PASSCRED.
-    creds: Option<UCred>,
+    creds: Option<SocketCred>,
     /// 发送方地址
     sender_addr: Option<UnixEndpointBound>,
     /// 发送端 SO_SNDBUF 记账的长度
@@ -72,7 +72,7 @@ struct DatagramRecvMeta {
     orig_len: usize,
     sender_addr: Option<UnixEndpointBound>,
     rights: Vec<Arc<File>>,
-    creds: Option<UCred>,
+    creds: Option<SocketCred>,
 }
 
 impl DatagramMessage {
@@ -80,7 +80,7 @@ impl DatagramMessage {
         data: Vec<u8>,
         sender_addr: Option<UnixEndpointBound>,
         rights: Vec<Arc<File>>,
-        creds: Option<UCred>,
+        creds: Option<SocketCred>,
     ) -> Self {
         let sender_accounted_len = data.len();
         Self {
@@ -100,7 +100,7 @@ struct Inner {
     local_addr: Option<UnixBinding>,
     /// 连接的对端地址（用于 connect 后的 send）
     peer_addr: Option<UnixEndpointBound>,
-    peer_cred: Option<PeerCred>,
+    peer_cred: Option<SocketCred>,
     closed: bool,
     /// 接收队列 - 保存接收到的数据报
     recv_queue: VecDeque<DatagramMessage>,
@@ -292,7 +292,7 @@ impl UnixDatagramSocket {
     pub fn new_pair(is_nonblocking: bool) -> Result<(Arc<Self>, Arc<Self>), SystemError> {
         let socket_a = Self::new(is_nonblocking);
         let socket_b = Self::new(is_nonblocking);
-        let peer_cred = PeerCred::current();
+        let peer_cred = SocketCred::peer();
 
         let netns = socket_a.netns.clone();
 
@@ -485,7 +485,7 @@ impl UnixDatagramSocket {
             || self.passcred.load(Ordering::Acquire)
             || target_socket.passcred.load(Ordering::Acquire);
         let creds = if attach_creds {
-            Some(current_ucred())
+            Some(SocketCred::sender())
         } else {
             None
         };
@@ -609,7 +609,7 @@ impl UnixDatagramSocket {
                 orig_len,
                 sender_addr: msg.sender_addr.clone(),
                 rights: msg.rights.clone(),
-                creds: msg.creds,
+                creds: msg.creds.clone(),
             }));
         }
 
@@ -967,7 +967,9 @@ impl Socket for UnixDatagramSocket {
             let full_data_len = core::mem::size_of::<UCred>();
             let cred_copy_len = core::cmp::min(data_avail, full_data_len);
 
-            let cred_to_send = creds.unwrap_or_else(nobody_ucred);
+            let cred_to_send = creds
+                .as_ref()
+                .map_or_else(nobody_ucred, SocketCred::visible);
             let cred_bytes: &[u8] = unsafe {
                 core::slice::from_raw_parts(
                     (&cred_to_send as *const UCred) as *const u8,

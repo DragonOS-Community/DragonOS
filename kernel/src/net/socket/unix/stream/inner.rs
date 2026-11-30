@@ -8,7 +8,7 @@ use crate::net::socket::endpoint::Endpoint;
 use crate::net::socket::recv_buffer::{ReceiveAttempt, RecvBuffer};
 use crate::net::socket::unix::ring_buffer::{RbConsumer, RbProducer, RingBuffer};
 use crate::net::socket::unix::stream::UnixStreamSocket;
-use crate::net::socket::unix::{PeerCred, UCred};
+use crate::net::socket::unix::SocketCred;
 use crate::net::socket::unix::{UnixBinding, UnixEndpoint, UnixEndpointBound, UnixSocketType};
 use crate::net::socket::Socket;
 use crate::process::namespace::net_namespace::NetNamespace;
@@ -28,7 +28,7 @@ pub(in crate::net) const UNIX_STREAM_DEFAULT_BUF_SIZE: usize = 65536;
 #[derive(Debug, Clone)]
 pub(super) struct StreamRecvmsgMeta {
     pub(super) copy_len: usize,
-    pub(super) scm_cred: Option<UCred>,
+    pub(super) scm_cred: Option<SocketCred>,
     pub(super) scm_rights: Vec<Arc<File>>,
 }
 
@@ -44,7 +44,7 @@ pub(super) struct SeqpacketRecvMeta {
     pub(super) copy_len: usize,
     pub(super) orig_len: usize,
     pub(super) truncated: bool,
-    pub(super) scm_cred: Option<UCred>,
+    pub(super) scm_cred: Option<SocketCred>,
     pub(super) scm_rights: Vec<Arc<File>>,
 }
 
@@ -297,7 +297,7 @@ impl Connected {
         buf: &[u8],
         is_seqpacket: bool,
         sndbuf_limit: usize,
-        cred: Option<UCred>,
+        cred: Option<SocketCred>,
         rights: &[Arc<File>],
     ) -> Result<(usize, Wrapping<usize>, usize), SystemError> {
         let is_empty = buf.is_empty();
@@ -639,7 +639,7 @@ impl Connected {
     }
 
     #[allow(dead_code)]
-    pub(super) fn peek_scm_at_head(&self) -> Option<(Option<UCred>, Vec<Arc<File>>)> {
+    pub(super) fn peek_scm_at_head(&self) -> Option<(Option<SocketCred>, Vec<Arc<File>>)> {
         let guard = self.reader.lock();
         let head = guard.head();
         guard.peek_scm_at(head)
@@ -768,11 +768,11 @@ impl Listener {
         self.addr.address().into()
     }
 
-    pub fn listen(&self, backlog: usize, peer_cred: PeerCred) {
+    pub fn listen(&self, backlog: usize, peer_cred: SocketCred) {
         self.backlog.set_backlog(backlog, peer_cred);
     }
 
-    pub(super) fn peer_cred(&self) -> PeerCred {
+    pub(super) fn peer_cred(&self) -> SocketCred {
         self.backlog.peer_cred()
     }
 
@@ -888,7 +888,7 @@ pub(super) struct ListenerConfig {
     pub(super) sndbuf_effective: usize,
     pub(super) rcvbuf_effective: usize,
     pub(super) netns: Arc<NetNamespace>,
-    pub(super) peer_cred: PeerCred,
+    pub(super) peer_cred: SocketCred,
 }
 
 /// Parameters for creating a new backlog entry
@@ -917,7 +917,7 @@ pub(super) struct Backlog {
     rcvbuf_effective: AtomicUsize,
     incoming_conns: Mutex<Option<VecDeque<Arc<UnixStreamSocket>>>>,
     /// Updated under incoming_conns to serialize relisten with connect.
-    peer_cred: Mutex<PeerCred>,
+    peer_cred: Mutex<SocketCred>,
     /// Connectors wait for queue capacity, independently of accept's readability waiters.
     connect_wait_queue: WaitQueue,
     listener: Weak<UnixStreamSocket>,
@@ -1054,7 +1054,7 @@ impl Backlog {
         }
     }
 
-    fn set_backlog(&self, backlog: usize, peer_cred: PeerCred) {
+    fn set_backlog(&self, backlog: usize, peer_cred: SocketCred) {
         let _queue = self.incoming_conns.lock();
         *self.peer_cred.lock() = peer_cred;
         let old_backlog = self.backlog.swap(backlog, Ordering::Relaxed);
@@ -1066,7 +1066,7 @@ impl Backlog {
         }
     }
 
-    fn peer_cred(&self) -> PeerCred {
+    fn peer_cred(&self) -> SocketCred {
         self.peer_cred.lock().clone()
     }
 
@@ -1109,7 +1109,7 @@ impl Backlog {
         &self,
         init: Init,
         client_socket: Arc<UnixStreamSocket>,
-        client_cred: PeerCred,
+        client_cred: SocketCred,
         is_seqpacket: bool,
         client_sndbuf_effective: usize,
         client_rcvbuf_effective: usize,

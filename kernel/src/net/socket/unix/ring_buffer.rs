@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize};
 use inherit_methods_macro::inherit_methods;
 use system_error::SystemError;
 
-use super::UCred;
+use super::SocketCred;
 
 #[derive(Debug, Clone)]
 struct ScmRecord {
@@ -21,7 +21,7 @@ struct ScmRecord {
     start: Wrapping<usize>,
     /// Length in bytes of this record's payload in the stream.
     len: usize,
-    cred: Option<UCred>,
+    cred: Option<SocketCred>,
     rights: Vec<Arc<File>>,
 }
 
@@ -35,7 +35,7 @@ impl ScmRecord {
 #[derive(Debug, Clone)]
 pub(super) struct StreamRecvmsgPlan {
     pub(super) bytes: usize,
-    pub(super) cred: Option<UCred>,
+    pub(super) cred: Option<SocketCred>,
     pub(super) rights: Vec<Arc<File>>,
     pub(super) rights_start: Option<Wrapping<usize>>,
 }
@@ -141,11 +141,11 @@ impl<T: Pod> RingBuffer<T> {
             .load(core::sync::atomic::Ordering::Acquire)
     }
 
-    pub fn push_scm_at(
+    fn push_scm_at(
         &self,
         offset: Wrapping<usize>,
         len: usize,
-        cred: Option<UCred>,
+        cred: Option<SocketCred>,
         rights: Vec<Arc<File>>,
     ) {
         if len == 0 {
@@ -160,11 +160,11 @@ impl<T: Pod> RingBuffer<T> {
         });
     }
 
-    pub fn peek_scm_at(&self, offset: Wrapping<usize>) -> Option<(Option<UCred>, Vec<Arc<File>>)> {
+    fn peek_scm_at(&self, offset: Wrapping<usize>) -> Option<(Option<SocketCred>, Vec<Arc<File>>)> {
         let q = self.scm_queue.lock();
         q.front()
             .filter(|r| r.start <= offset && r.end() > offset)
-            .map(|r| (r.cred, r.rights.clone()))
+            .map(|r| (r.cred.clone(), r.rights.clone()))
     }
 
     pub fn next_scm_offset_after(&self, offset: Wrapping<usize>) -> Option<Wrapping<usize>> {
@@ -256,7 +256,7 @@ impl<T: Pod> RingBuffer<T> {
             };
         };
 
-        let base_cred = if want_creds { q[i].cred } else { None };
+        let base_cred = if want_creds { q[i].cred.clone() } else { None };
         if max == 0 {
             let rights = q[i].rights.clone();
             let rights_start = (!rights.is_empty()).then_some(q[i].start);
@@ -501,10 +501,10 @@ impl<T: Pod, R: Deref<Target = RingBuffer<T>>> Producer<T, R> {
     /// Publish a stream chunk and its ancillary metadata as one visible unit.
     /// The consumer takes buffer.read before scm_queue, so preserve that lock
     /// order and advance tail only after both bytes and metadata are ready.
-    pub fn push_slice_with_scm(
+    pub(super) fn push_slice_with_scm(
         &mut self,
         items: &[T],
-        scm: Option<(Option<UCred>, Vec<Arc<File>>)>,
+        scm: Option<(Option<SocketCred>, Vec<Arc<File>>)>,
     ) -> Option<()> {
         let rb = &self.ring_buffer;
         let nitems = items.len();
@@ -815,7 +815,10 @@ impl<T: Pod, R: Deref<Target = RingBuffer<T>>> Consumer<T, R> {
         self.ring_buffer.set_recv_shutdown()
     }
 
-    pub fn peek_scm_at(&self, offset: Wrapping<usize>) -> Option<(Option<UCred>, Vec<Arc<File>>)> {
+    pub(super) fn peek_scm_at(
+        &self,
+        offset: Wrapping<usize>,
+    ) -> Option<(Option<SocketCred>, Vec<Arc<File>>)> {
         self.ring_buffer.peek_scm_at(offset)
     }
 

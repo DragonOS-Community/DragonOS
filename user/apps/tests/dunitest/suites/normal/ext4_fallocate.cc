@@ -71,6 +71,26 @@ protected:
     size_t block_ = 0, page_ = 0, unit_ = 0;
 };
 
+TEST_F(Ext4FallocateTest, BufferedReadOfLeadingHoleAcrossRemount) {
+    Fd fd(open(path_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600));
+    ASSERT_GE(fd.get(), 0);
+    std::vector<char> expected(12 * block_, 0);
+    // Six disjoint extents exceed the four extent slots in the inode.
+    for (size_t block = 1; block < 12; block += 2) {
+        char* data = expected.data() + block * block_;
+        std::fill_n(data, block_, static_cast<char>(block));
+        ASSERT_EQ(static_cast<ssize_t>(block_), pwrite(fd.get(), data, block_, block * block_));
+        ASSERT_EQ(0, fsync(fd.get()));
+    }
+    fd.close_now();
+    ASSERT_NO_FATAL_FAILURE(loop_.Unmount());
+    ASSERT_NO_FATAL_FAILURE(loop_.Mount());
+    Fd reopened(open(path_.c_str(), O_RDONLY));
+    ASSERT_GE(reopened.get(), 0);
+    ASSERT_NO_FATAL_FAILURE(contents(reopened.get(), std::vector<char>(block_, 0)));
+    ASSERT_NO_FATAL_FAILURE(contents(reopened.get(), expected));
+}
+
 TEST_F(Ext4FallocateTest, KeepSizeReallyReservesBlocksAndExposesZeroesWithoutGrowth) {
     Fd fd(open(path_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600)); ASSERT_GE(fd.get(), 0);
     const auto before = status(fd.get());

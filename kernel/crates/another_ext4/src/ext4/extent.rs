@@ -1784,7 +1784,7 @@ impl Ext4 {
         iblock: LBlockId,
         transaction: Option<&super::journal_transaction::Transaction<'_>>,
     ) -> Result<PBlockId> {
-        let path = self.find_extent_from_view(inode_ref, iblock, transaction)?;
+        let path = self.find_allocated_path(inode_ref, iblock, transaction)?;
         // Leaf is the last element of the path
         let leaf = path.last().ok_or(format_error!(
             ErrCode::EIO,
@@ -1806,6 +1806,9 @@ impl Ext4 {
                 inode_ref.inode.extent_root()
             };
             let ex = ex_node.extent_at(index);
+            if ex.is_unwritten() {
+                return Err(Ext4Error::new(ErrCode::ENOENT));
+            }
             let pblock = ex.start_pblock() + (iblock - ex.start_lblock()) as PBlockId;
             self.ensure_valid_pblock(inode_ref.id, pblock, "extent data block")?;
             self.validate_data_blocks(pblock, 1)?;
@@ -2616,7 +2619,9 @@ impl Ext4 {
             // Insertion before the first key belongs to the first subtree.
             let index = node.search_extent_index(logical).unwrap_or(0);
             let depth = node.header().depth();
-            let child = node.extent_index_at(index).leaf();
+            let entry = node.extent_index_at(index);
+            let separator = entry.start_lblock();
+            let child = entry.leaf();
             path.push(ExtentSearchStep::new(home, Ok(index)));
             self.ensure_valid_pblock(inode.id, child, "physical extent child")?;
             image = self.read_extent_block_from_view(inode, child, transaction)?;
@@ -2624,6 +2629,16 @@ impl Ext4 {
             self.validate_extent_node(inode.id, &node)?;
             if node.header().depth() + 1 != depth || node.header().entries_count() == 0 {
                 return Err(Ext4Error::new(ErrCode::EIO));
+            }
+            if logical < separator {
+                let first = if depth == 1 {
+                    node.extent_at(0).start_lblock()
+                } else {
+                    node.extent_index_at(0).start_lblock()
+                };
+                if first != separator {
+                    return Err(Ext4Error::new(ErrCode::EIO));
+                }
             }
             home = child;
         }
@@ -2972,6 +2987,41 @@ impl Ext4 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scalar_lookup_before_first_external_extent() {
+        let mut data = [0; BLOCK_SIZE];
+        let mut leaf = ExtentNodeMut::from_bytes(&mut data);
+        leaf.init(0, 0);
+        leaf.insert_extent(&Extent::new(1, 50, 1), 0).unwrap();
+        let mut unwritten = Extent::new(3, 52, 1);
+        unwritten.mark_unwritten();
+        leaf.insert_extent(&unwritten, 1).unwrap();
+        let fs = make_test_fs_with_device(Arc::new(PlanBlockDevice {
+            base: StubBlockDevice::with_block_count(100),
+            blocks: BTreeMap::from([(10, Block::new(10, Box::new(data)))]),
+        }));
+        let mut inode = make_read_inode((4 * BLOCK_SIZE) as u64, &[]);
+        let mut root = inode.inode.extent_root_mut();
+        root.init(1, 0);
+        root.insert_extent_index(&ExtentIndex::new(1, 10), 0)
+            .unwrap();
+        assert_eq!(
+            fs.extent_query(&inode, 0).unwrap_err().code(),
+            ErrCode::ENOENT
+        );
+        assert_eq!(fs.extent_query(&inode, 1).unwrap(), 50);
+        assert_eq!(
+            fs.extent_query(&inode, 3).unwrap_err().code(),
+            ErrCode::ENOENT
+        );
+
+        let mut root = inode.inode.extent_root_mut();
+        root.init(1, 0);
+        root.insert_extent_index(&ExtentIndex::new(2, 10), 0)
+            .unwrap();
+        assert_eq!(fs.extent_query(&inode, 1).unwrap_err().code(), ErrCode::EIO);
+    }
 
     #[test]
     fn cyclic_extent_children_fail_all_tree_walks() {

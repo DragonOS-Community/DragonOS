@@ -36,9 +36,7 @@ use inner::{Connected, Init, Inner, ListenerConfig, StreamReadOutcome};
 use system_error::SystemError;
 
 use crate::filesystem::vfs::iov::IoVecs;
-use crate::net::socket::unix::{
-    current_ucred, nobody_ucred, write_peercred_option, PeerCred, UCred,
-};
+use crate::net::socket::unix::{nobody_ucred, write_peercred_option, SocketCred, UCred};
 use crate::process::namespace::net_namespace::NetNamespace;
 use crate::process::ProcessManager;
 use crate::syscall::user_access::UserBufferReader;
@@ -127,7 +125,7 @@ pub struct UnixStreamSocket {
     /// Peer socket for socket pairs (used for SIGIO notification)
     peer: Mutex<Option<Weak<UnixStreamSocket>>>,
     /// Connection-time identity of the other Unix endpoint.
-    peer_cred: Mutex<Option<PeerCred>>,
+    peer_cred: Mutex<Option<SocketCred>>,
 
     is_nonblocking: AtomicBool,
     is_seqpacket: bool,
@@ -331,7 +329,7 @@ impl UnixStreamSocket {
 
     pub fn new_pair(is_nonblocking: bool, is_seqpacket: bool) -> (Arc<Self>, Arc<Self>) {
         let (conn_a, conn_b) = Connected::new_pair(None, None);
-        let peer_cred = PeerCred::current();
+        let peer_cred = SocketCred::peer();
         let netns = ProcessManager::current_netns();
         let socket_a = Self::new_connected(conn_a, is_nonblocking, is_seqpacket, netns.clone());
         let socket_b = Self::new_connected(conn_b, is_nonblocking, is_seqpacket, netns);
@@ -372,7 +370,7 @@ impl UnixStreamSocket {
     fn try_send_with_meta(
         &self,
         buffer: &[u8],
-        cred: Option<UCred>,
+        cred: Option<SocketCred>,
         rights: &[Arc<crate::filesystem::vfs::file::File>],
     ) -> Result<(usize, Wrapping<usize>, usize), SystemError> {
         let is_seqpacket = self.is_seqpacket;
@@ -404,7 +402,7 @@ impl UnixStreamSocket {
                     .expect("UnixStreamSocket self_weak upgrade failed");
                 let snd = self.sndbuf.load(Ordering::Relaxed);
                 let rcv = self.rcvbuf.load(Ordering::Relaxed);
-                let client_cred = PeerCred::current();
+                let client_cred = SocketCred::peer();
                 match backlog.push_incoming(init, this, client_cred, self.is_seqpacket, snd, rcv) {
                     Ok(connected) => (Inner::Connected(connected), Ok(())),
                     Err((init, err)) => (Inner::Init(init), Err(err)),
@@ -521,7 +519,7 @@ impl UnixStreamSocket {
         &self,
         buffer: &[u8],
         flags: socket::PMSG,
-        cred: Option<UCred>,
+        cred: Option<SocketCred>,
         rights: &[Arc<crate::filesystem::vfs::file::File>],
     ) -> Result<(usize, Wrapping<usize>, usize), SystemError> {
         // Linux: zero-length send on stream sockets succeeds immediately.
@@ -549,7 +547,7 @@ impl UnixStreamSocket {
         loop {
             let pending = &buffer[total_sent..];
             let chunk_rights = if total_sent == 0 { rights } else { &[] };
-            match self.try_send_with_meta(pending, cred, chunk_rights) {
+            match self.try_send_with_meta(pending, cred.clone(), chunk_rights) {
                 Ok((sent, start, written_len)) => {
                     if sent == 0 {
                         if self.is_seqpacket && written_len != 0 {
@@ -778,7 +776,7 @@ impl Socket for UnixStreamSocket {
     fn listen(&self, backlog: usize) -> Result<(), SystemError> {
         const SOMAXCONN: usize = 4096;
         let backlog = backlog.min(SOMAXCONN);
-        let peer_cred = PeerCred::current();
+        let peer_cred = SocketCred::peer();
 
         let mut writer = self.inner.write();
 
@@ -1222,7 +1220,13 @@ impl Socket for UnixStreamSocket {
                         } else {
                             copy_len
                         };
-                        break (copy_len, truncated, ret_len, meta.scm_cred, meta.scm_rights);
+                        break (
+                            copy_len,
+                            truncated,
+                            ret_len,
+                            meta.scm_cred.filter(|_| want_creds).map(|c| c.visible()),
+                            meta.scm_rights,
+                        );
                     }
                     Ok(ReceiveAttempt::Ready(None)) => {
                         msg.msg_flags = 0;
@@ -1254,7 +1258,13 @@ impl Socket for UnixStreamSocket {
                 match result {
                     Ok(StreamReadOutcome::Data(meta)) => {
                         let n = meta.copy_len;
-                        break (n, false, n, meta.scm_cred, meta.scm_rights);
+                        break (
+                            n,
+                            false,
+                            n,
+                            meta.scm_cred.map(|c| c.visible()),
+                            meta.scm_rights,
+                        );
                     }
                     Ok(StreamReadOutcome::Eof) => {
                         if self.take_pending_reset() {
@@ -1361,7 +1371,7 @@ impl Socket for UnixStreamSocket {
             .unwrap_or(false);
         let auto_attach =
             self.passcred.load(core::sync::atomic::Ordering::Relaxed) || peer_passcred;
-        let cred = auto_attach.then(current_ucred);
+        let cred = auto_attach.then(SocketCred::sender);
         let result = self.send_with_timeout(buffer, _flags, cred, &[]);
 
         // If send succeeded, notify peer's fasync_items for SIGIO
@@ -1457,7 +1467,7 @@ impl Socket for UnixStreamSocket {
             .unwrap_or(false);
         let auto_attach =
             self.passcred.load(core::sync::atomic::Ordering::Relaxed) || peer_passcred;
-        let cred = (force_creds || auto_attach).then(current_ucred);
+        let cred = (force_creds || auto_attach).then(SocketCred::sender);
 
         // Stream chunks and seqpacket records publish bytes and SCM together.
         let (sent, _, written_len) = self.send_with_timeout(&buf, _flags, cred, &rights_files)?;

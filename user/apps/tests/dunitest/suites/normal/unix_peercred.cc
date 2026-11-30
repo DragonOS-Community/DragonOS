@@ -240,6 +240,63 @@ TEST(UnixPeerCred, LengthAndFaultSemantics) {
     close(pair[1]);
 }
 
+// A queued message retains the sender identity, even when the caller that
+// peeks or consumes it uses a different PID namespace.
+bool MessageFrom(int fd, int flags, pid_t expected) {
+    char byte;
+    iovec iov{&byte, sizeof(byte)};
+    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(ucred))]{};
+    msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof(control);
+    if (recvmsg(fd, &msg, flags | MSG_DONTWAIT) != 1) return false;
+    auto* hdr = CMSG_FIRSTHDR(&msg);
+    if (!hdr || hdr->cmsg_level != SOL_SOCKET || hdr->cmsg_type != SCM_CREDENTIALS ||
+        hdr->cmsg_len != CMSG_LEN(sizeof(ucred))) return false;
+    ucred cred{};
+    memcpy(&cred, CMSG_DATA(hdr), sizeof(cred));
+    return cred.pid == expected && cred.uid == getuid() && cred.gid == getgid();
+}
+
+TEST(UnixMessageCred, PeekAndReceiveInDifferentPidNamespaces) {
+    for (int type : {SOCK_STREAM, SOCK_SEQPACKET, SOCK_DGRAM}) {
+        SCOPED_TRACE(type);
+        pid_t worker = fork();
+        ASSERT_GE(worker, 0);
+        if (worker == 0) {
+            if (unshare(CLONE_NEWPID) != 0)
+                _exit(errno == EPERM || errno == ENOSYS ? 77 : 1);
+            int pair[2];
+            int enabled = 1;
+            if (socketpair(AF_UNIX, type, 0, pair) != 0 ||
+                setsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &enabled, sizeof(enabled)) != 0)
+                _exit(2);
+            pid_t sender = fork();
+            if (sender < 0) _exit(3);
+            if (sender == 0) {
+                char byte = 'x';
+                _exit(write(pair[1], &byte, 1) == 1 && MessageFrom(pair[0], MSG_PEEK, getpid())
+                          ? 0 : 4);
+            }
+            int status;
+            if (waitpid(sender, &status, 0) != sender || !WIFEXITED(status))
+                _exit(5);
+            if (WEXITSTATUS(status) != 0) _exit(WEXITSTATUS(status));
+            if (!MessageFrom(pair[0], 0, sender)) _exit(6);
+            close(pair[0]);
+            close(pair[1]);
+            _exit(0);
+        }
+        int status;
+        ASSERT_EQ(worker, waitpid(worker, &status, 0));
+        ASSERT_TRUE(WIFEXITED(status));
+        if (WEXITSTATUS(status) == 77) GTEST_SKIP() << "CLONE_NEWPID unavailable";
+        EXPECT_EQ(0, WEXITSTATUS(status));
+    }
+}
+
 TEST(UnixPeerCred, PeerOutsidePidNamespaceIsInvisible) {
     int pair[2];
     ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, pair));

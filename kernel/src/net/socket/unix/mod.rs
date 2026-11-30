@@ -86,23 +86,30 @@ pub struct UCred {
     pub gid: u32,
 }
 
-/// Identity fixed when a Unix peer relationship is established. Holding the
-/// PID object, rather than the task, keeps namespace identity after exit.
-#[derive(Debug, Clone)]
-pub(super) struct PeerCred {
+/// Identity captured at connection or send time and projected for the reader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SocketCred {
     pid: Option<Arc<Pid>>,
-    euid: Kuid,
-    egid: Kgid,
+    uid: Kuid,
+    gid: Kgid,
 }
 
-impl PeerCred {
-    pub(super) fn current() -> Self {
-        let pcb = ProcessManager::current_pcb();
+impl SocketCred {
+    fn peer() -> Self {
         let cred = ProcessManager::current_cred();
+        Self::capture(cred.euid, cred.egid)
+    }
+
+    fn sender() -> Self {
+        let cred = ProcessManager::current_cred();
+        Self::capture(cred.uid, cred.gid)
+    }
+
+    fn capture(uid: Kuid, gid: Kgid) -> Self {
         Self {
-            pid: pcb.task_pid_ptr(PidType::TGID),
-            euid: cred.euid,
-            egid: cred.egid,
+            pid: ProcessManager::current_pcb().task_pid_ptr(PidType::TGID),
+            uid,
+            gid,
         }
     }
 
@@ -115,20 +122,20 @@ impl PeerCred {
                 .pid
                 .as_ref()
                 .map_or(0, |pid| pid.pid_nr_ns(&pid_ns).data() as i32),
-            uid: from_kuid_munged(&user_ns, self.euid),
-            gid: from_kgid_munged(&user_ns, self.egid),
+            uid: from_kuid_munged(&user_ns, self.uid),
+            gid: from_kgid_munged(&user_ns, self.gid),
         }
     }
 }
 
-pub(super) fn write_peercred_option(value: &mut [u8], peer: Option<&PeerCred>) -> usize {
+pub(super) fn write_peercred_option(value: &mut [u8], peer: Option<&SocketCred>) -> usize {
     let cred = peer.map_or(
         UCred {
             pid: 0,
             uid: u32::MAX,
             gid: u32::MAX,
         },
-        PeerCred::visible,
+        SocketCred::visible,
     );
     let bytes = [
         cred.pid.to_ne_bytes(),
@@ -140,17 +147,6 @@ pub(super) fn write_peercred_option(value: &mut [u8], peer: Option<&PeerCred>) -
         *dst = src;
     }
     len
-}
-
-/// Return current task credentials used for unix-domain SCM_CREDENTIALS.
-pub fn current_ucred() -> UCred {
-    let pcb = ProcessManager::current_pcb();
-    let cred = ProcessManager::current_cred();
-    UCred {
-        pid: pcb.raw_tgid().data() as i32,
-        uid: cred.uid.data() as u32,
-        gid: cred.gid.data() as u32,
-    }
 }
 
 /// Linux behavior used by gVisor tests when credentials were not attached at send time.

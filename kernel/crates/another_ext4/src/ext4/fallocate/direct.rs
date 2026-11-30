@@ -483,8 +483,7 @@ impl Ext4 {
             }
             for node in prepared.nodes {
                 if node.reachable {
-                    self.block_device
-                        .write_block(&Block::new(node.home, node.image))?;
+                    self.write_block(&Block::new(node.home, node.image))?;
                 }
             }
             if needs_image_flush {

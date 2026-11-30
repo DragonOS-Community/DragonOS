@@ -262,6 +262,14 @@ impl ParsedRouteRequest {
                 RouteAttr::Dst(bytes) => {
                     parsed.destination = parse_cidr(bytes, segment.body().dst_len, family)?;
                 }
+                // IPv4 route mutations validate RTA_SRC but rtm_to_fib_config
+                // does not use it (or rtm_src_len) to construct the route.
+                RouteAttr::Src(bytes)
+                    if family == AddressFamily::INet
+                        && segment.header().type_ != CSegmentType::GETROUTE as u16 =>
+                {
+                    parse_ip(bytes, family)?;
+                }
                 RouteAttr::Src(bytes) => {
                     parsed.source = Some(parse_cidr(bytes, segment.body().src_len, family)?);
                 }
@@ -471,7 +479,9 @@ fn validate_prefix_lengths(request: &RouteSegment) -> Result<(), SystemError> {
         AddressFamily::INet6 => 128,
         _ => return Err(SystemError::EAFNOSUPPORT),
     };
-    if request.body().dst_len > max || request.body().src_len > max {
+    if request.body().dst_len > max
+        || (request.body().family == AddressFamily::INet6 && request.body().src_len > max)
+    {
         return Err(SystemError::EINVAL);
     }
     Ok(())

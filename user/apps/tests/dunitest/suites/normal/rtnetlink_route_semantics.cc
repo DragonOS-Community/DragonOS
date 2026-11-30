@@ -636,6 +636,48 @@ TEST(RtnetlinkRouteSemantics, ManualIpv6PrefixLifetimeIsIndependentOfAddressObje
     EXPECT_EQ(WEXITSTATUS(status), 0);
 }
 
+TEST(RtnetlinkRouteSemantics, Ipv4RouteMutationsIgnoreSourcePrefix) {
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        [] {
+            ASSERT_EQ(unshare(CLONE_NEWNET), 0);
+            FdGuard fd(OpenRouteSocket());
+            ASSERT_GE(fd.Get(), 0);
+            const auto lo = if_nametoindex("lo");
+            ASSERT_NE(lo, 0u);
+            uint32_t seq = 0;
+            ASSERT_EQ(SetLinkUp(fd.Get(), lo, true, ++seq), 0);
+            const auto local = Ipv4("192.0.2.1");
+            ASSERT_EQ(SendAddrRequest(fd.Get(), RTM_NEWADDR, NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
+                                      lo, "192.0.2.1", 32, ++seq), 0);
+            RouteSpec route = MakeIpv4Route("198.51.100.0", 24, lo);
+            route.source = local;
+            route.source_prefix_len = 32;
+            constexpr auto ack = NLM_F_REQUEST | NLM_F_ACK;
+            constexpr auto add = ack | NLM_F_CREATE | NLM_F_EXCL;
+            ASSERT_EQ(SendRouteRequest(fd.Get(), RTM_NEWROUTE, add, route, ++seq), 0);
+            auto dumped = FindRoute(fd.Get(), route, ++seq);
+            ASSERT_TRUE(dumped.has_value());
+            EXPECT_EQ(dumped->source_prefix_len, 0);
+            EXPECT_TRUE(LookupIpv4Route(fd.Get(), "198.51.100.1", ++seq).has_value());
+            EXPECT_TRUE(LookupIpv4Route(fd.Get(), "198.51.100.1", ++seq, std::nullopt, local).has_value());
+            route.source = Ipv4("203.0.113.9");
+            EXPECT_FALSE(LookupIpv4Route(fd.Get(), "198.51.100.1", ++seq, std::nullopt,
+                                         route.source).has_value());
+            route.source_prefix_len = 33;
+            EXPECT_EQ(SendRouteRequest(fd.Get(), RTM_NEWROUTE, add, route, ++seq), EEXIST);
+            EXPECT_EQ(SendRouteRequest(fd.Get(), RTM_DELROUTE, ack, route, ++seq), 0);
+            EXPECT_FALSE(FindRoute(fd.Get(), route, ++seq).has_value());
+        }();
+        _exit(testing::Test::HasFailure() ? 1 : 0);
+    }
+    int status = 0;
+    ASSERT_EQ(waitpid(child, &status, 0), child);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
 TEST(RtnetlinkRouteSemantics, Ipv6RouteMutationsSelectTheExactSourcePrefix) {
     const pid_t child = fork();
     ASSERT_GE(child, 0) << ErrnoString(errno);

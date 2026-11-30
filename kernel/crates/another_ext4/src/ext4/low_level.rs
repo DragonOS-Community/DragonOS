@@ -3779,7 +3779,7 @@ impl Ext4 {
         while cursor < data.len() {
             let logical = ((offset + cursor) / BLOCK_SIZE) as LBlockId;
             let within = (offset + cursor) % BLOCK_SIZE;
-            let count = min(BLOCK_SIZE - within, data.len() - cursor);
+            let mut count = min(BLOCK_SIZE - within, data.len() - cursor);
             let result = (|| {
                 if allocate {
                     self.ensure_blocks_for_write_range_locked(&mut inode, offset + cursor, count)?;
@@ -3792,6 +3792,33 @@ impl Ext4 {
                     .start_pblock()
                     .checked_add(u64::from(logical - extent.start_lblock()))
                     .ok_or_else(|| Ext4Error::new(ErrCode::EIO))?;
+                // Preallocated nojournal writeback can initialize complete blocks from
+                // one extent with a single ordered publication. Partial blocks retain
+                // the zero-fill/read-modify-write path below.
+                if !allocate && !self.uses_journal() && extent.is_unwritten() && within == 0 {
+                    let extent_left = extent.block_count() - (logical - extent.start_lblock());
+                    let blocks = (data.len() - cursor) / BLOCK_SIZE;
+                    let blocks = blocks
+                        .min(extent_left as usize)
+                        .min(DIRECT_RANGE_MAX_BLOCKS);
+                    if blocks > 1 {
+                        self.validate_data_blocks(home, blocks as u64)?;
+                        count = blocks * BLOCK_SIZE;
+                        self.block_device
+                            .write_blocks(home, &data[cursor..cursor + count])?;
+                        self.block_device.flush()?;
+                        let next = logical
+                            .checked_add(blocks as u32)
+                            .ok_or_else(|| Ext4Error::new(ErrCode::EFBIG))?;
+                        self.direct_publish_written_range_locked(
+                            &mut inode,
+                            logical,
+                            next,
+                            (offset + cursor + count) as u64,
+                        )?;
+                        return Ok(());
+                    }
+                }
                 self.validate_data_blocks(home, 1)?;
                 let actual_end = if completed_end.is_some() {
                     (offset + cursor + count) as u64
@@ -3841,7 +3868,14 @@ impl Ext4 {
                     if let Some(transaction) = transaction.take() {
                         self.finish_range_transaction(transaction)?;
                     } else {
-                        self.direct_publish_written_block_locked(&mut inode, logical, actual_end)?;
+                        self.direct_publish_written_range_locked(
+                            &mut inode,
+                            logical,
+                            logical
+                                .checked_add(1)
+                                .ok_or_else(|| Ext4Error::new(ErrCode::EFBIG))?,
+                            actual_end,
+                        )?;
                     }
                 }
                 Ok(())

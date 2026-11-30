@@ -135,6 +135,36 @@ fn functional(path: &str) {
     assert!(contents[65 * BLOCK_SIZE + 19..]
         .iter()
         .all(|byte| *byte == 0));
+    // A hole ends the completed prefix even when later blocks are allocated.
+    let sparse = fs
+        .create(
+            EXT4_ROOT_INO,
+            "batch-prefix",
+            InodeMode::FILE | InodeMode::ALL_RW,
+        )
+        .unwrap();
+    allocate(&fs, sparse, 0, 3 * BLOCK_SIZE);
+    allocate(&fs, sparse, 4 * BLOCK_SIZE, 3 * BLOCK_SIZE);
+    let payload = vec![0xa3; 5 * BLOCK_SIZE];
+    assert_eq!(
+        fs.write_data_only_with_completed_end(sparse, 0, &payload, payload.len() as u64)
+            .unwrap(),
+        3 * BLOCK_SIZE
+    );
+    let offset = 4 * BLOCK_SIZE;
+    let tail = &payload[..2 * BLOCK_SIZE + 13];
+    let eof = offset + tail.len();
+    assert_eq!(
+        fs.write_data_only_with_completed_end(sparse, offset, tail, eof as u64)
+            .unwrap(),
+        tail.len()
+    );
+    assert_eq!(fs.getattr(sparse).unwrap().size, eof as u64);
+    let mut sparse_data = vec![0xff; eof];
+    assert_eq!(fs.read(sparse, 0, &mut sparse_data).unwrap(), eof);
+    assert_eq!(&sparse_data[..3 * BLOCK_SIZE], &payload[..3 * BLOCK_SIZE]);
+    assert!(sparse_data[3 * BLOCK_SIZE..offset].iter().all(|b| *b == 0));
+    assert_eq!(&sparse_data[offset..], tail);
     fs.punch_block_range(file, 1, 130).unwrap();
     fs.punch_block_range(file, 1, 130).unwrap();
     // Ext4 may retain a sparse external tree after a middle removal; its
@@ -220,6 +250,12 @@ fn functional(path: &str) {
 
 fn operation(fs: &Ext4, file: u32, kind: &str) -> Result<(), another_ext4::Ext4Error> {
     match kind {
+        "batch" | "batch-in-eof" => {
+            let data = vec![0x7c; 4 * BLOCK_SIZE];
+            let n = fs.write_data_only_with_completed_end(file, 0, &data, data.len() as u64)?;
+            assert_eq!(n, data.len());
+            Ok(())
+        }
         "allocate" => fs
             .preallocate_range_batch(file, 3 * BLOCK_SIZE, BLOCK_SIZE)
             .map(|_| ()),
@@ -247,10 +283,14 @@ fn fault_matrix(base: &str, working: &str, kind: &str) {
     let file = fs
         .create(EXT4_ROOT_INO, "fault", InodeMode::FILE | InodeMode::ALL_RW)
         .unwrap();
-    for logical in (0..16).step_by(2) {
-        allocate(&fs, file, logical * BLOCK_SIZE, BLOCK_SIZE);
+    if matches!(kind, "batch" | "batch-in-eof") {
+        allocate(&fs, file, 0, 4 * BLOCK_SIZE);
+    } else {
+        for logical in (0..16).step_by(2) {
+            allocate(&fs, file, logical * BLOCK_SIZE, BLOCK_SIZE);
+        }
     }
-    if kind != "extend" {
+    if !matches!(kind, "extend" | "batch") {
         fs.setattr(
             file,
             SetAttr {
@@ -266,7 +306,7 @@ fn fault_matrix(base: &str, working: &str, kind: &str) {
     }
     if kind == "tailgrow" {
         fs.write(file, 0, &[0x51; 17]).unwrap();
-    } else if kind != "convert" && kind != "extend" {
+    } else if !matches!(kind, "convert" | "extend" | "batch" | "batch-in-eof") {
         for logical in (0..16).step_by(2) {
             fs.write(file, logical * BLOCK_SIZE, &vec![0x51; BLOCK_SIZE])
                 .unwrap();
@@ -390,6 +430,29 @@ fn fault_matrix(base: &str, working: &str, kind: &str) {
             fsck(working, false);
             continue;
         }
+        if kind == "batch-in-eof" {
+            let mut data = vec![0xff; 16 * BLOCK_SIZE];
+            assert_eq!(mounted.read(file, 0, &mut data).unwrap(), data.len());
+            let (converted, untouched) = data.split_at(4 * BLOCK_SIZE);
+            assert!(converted.iter().all(|b| *b == 0) || converted.iter().all(|b| *b == 0x7c));
+            assert!(untouched.iter().all(|b| *b == 0));
+            drop(mounted);
+            fsck(working, false);
+            continue;
+        }
+        if kind == "batch" {
+            let size = mounted.getattr(file).unwrap().size as usize;
+            assert!(
+                size == 0 || size == 4 * BLOCK_SIZE,
+                "partial publication at {point}"
+            );
+            let mut data = vec![0; size];
+            assert_eq!(mounted.read(file, 0, &mut data).unwrap(), size);
+            assert!(data.iter().all(|byte| *byte == 0x7c));
+            drop(mounted);
+            fsck(working, false);
+            continue;
+        }
         if kind == "extend" {
             let size = mounted.getattr(file).unwrap().size as usize;
             assert!(
@@ -470,7 +533,14 @@ fn main() {
     } else {
         functional(functional_image.to_str().unwrap());
         for kind in [
-            "allocate", "punch", "convert", "extend", "tailgrow", "truncate",
+            "allocate",
+            "punch",
+            "convert",
+            "extend",
+            "tailgrow",
+            "truncate",
+            "batch",
+            "batch-in-eof",
         ] {
             fault_matrix(base.to_str().unwrap(), working.to_str().unwrap(), kind);
         }

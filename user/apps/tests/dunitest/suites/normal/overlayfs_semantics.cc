@@ -703,6 +703,60 @@ TEST(OverlayFsSemantics, SymlinkCopiesUpLowerOnlyParent) {
     EXPECT_EQ("target", read_symlink_target(merged_link));
 }
 
+TEST(OverlayFsSemantics, MergedDirectoryReportsOneLink) {
+    ScopedOverlayEnv scoped("overlay_dir_nlink");
+    const auto& env = scoped.env;
+    prepare_overlay_env(env);
+    ASSERT_EQ(0, mkdir(join_path(env.lower, "child").c_str(), 0755));
+    ASSERT_TRUE(setup_overlay_env(env)) << strerror(errno);
+
+    struct stat st = {};
+    ASSERT_EQ(0, stat(env.merged.c_str(), &st));
+    EXPECT_EQ(1u, st.st_nlink);
+    const int fd = open(env.merged.c_str(), O_RDONLY | O_DIRECTORY);
+    ASSERT_GE(fd, 0);
+    EXPECT_EQ(0, fstat(fd, &st));
+    EXPECT_EQ(1u, st.st_nlink);
+    struct statx sx = {};
+    EXPECT_EQ(0, statx(fd, "", AT_EMPTY_PATH, STATX_NLINK, &sx));
+    EXPECT_NE(0u, sx.stx_mask & STATX_NLINK);
+    EXPECT_EQ(1u, sx.stx_nlink);
+    EXPECT_EQ(0, close(fd));
+
+    struct stat lower = {};
+    ASSERT_EQ(0, stat(join_path(env.lower, "child").c_str(), &lower));
+    ASSERT_EQ(0, stat(join_path(env.merged, "child").c_str(), &st));
+    EXPECT_EQ(lower.st_nlink, st.st_nlink);
+
+    const int child_fd = open(join_path(env.merged, "child").c_str(), O_RDONLY | O_DIRECTORY);
+    ASSERT_GE(child_fd, 0);
+    EXPECT_EQ(0, chmod(join_path(env.merged, "child").c_str(), 0700));
+    EXPECT_EQ(0, fstat(child_fd, &st));
+    EXPECT_EQ(1u, st.st_nlink);
+    EXPECT_EQ(0, close(child_fd));
+}
+
+TEST(OverlayFsSemantics, ReadOnlyMergedDirectoryReportsOneLinkThroughAnotherOverlay) {
+    ScopedOverlayEnv inner("overlay_dir_nlink_inner");
+    prepare_overlay_env(inner.env);
+    ASSERT_EQ(0, mkdir(join_path(inner.env.upper, "shared").c_str(), 0755));
+    ASSERT_EQ(0, mkdir(join_path(inner.env.lower, "shared").c_str(), 0755));
+    std::string options = "lowerdir=" + inner.env.upper + ":" + inner.env.lower;
+    ASSERT_EQ(0, mount("overlay", inner.env.merged.c_str(), "overlay", 0, options.c_str()))
+        << strerror(errno);
+    struct stat st = {};
+    ASSERT_EQ(0, stat(join_path(inner.env.merged, "shared").c_str(), &st));
+    EXPECT_EQ(1u, st.st_nlink);
+
+    ScopedOverlayEnv outer("overlay_dir_nlink_outer");
+    prepare_overlay_env(outer.env);
+    options = "lowerdir=" + inner.env.merged + ":" + outer.env.lower;
+    ASSERT_EQ(0, mount("overlay", outer.env.merged.c_str(), "overlay", 0, options.c_str()))
+        << strerror(errno);
+    ASSERT_EQ(0, stat(join_path(outer.env.merged, "shared").c_str(), &st));
+    EXPECT_EQ(1u, st.st_nlink);
+}
+
 TEST(OverlayFsSemantics, SymlinkRejectsReadOnlyLowerOnlyMount) {
     ScopedOverlayEnv scoped("overlay_symlink_readonly");
     const auto& env = scoped.env;

@@ -1302,17 +1302,6 @@ impl PageFaultHandler {
         let vma = pfm.vma();
         let address = pfm.address();
         let mm = pfm.mm().clone();
-        {
-            let _pt_edit = mm.page_table_edit();
-            let mapper = &mut pfm.mapper;
-            if mapper.get_table(address, 0).is_none() {
-                match mapper.try_allocate_table(address, 0, Some(&pfm.creator_object)) {
-                    Ok(Some(_)) => {}
-                    Ok(None) => return VmFaultReason::VM_FAULT_OOM,
-                    Err(failure) => return pfm.fail_charge(failure),
-                }
-            }
-        }
         let vma_guard = vma.lock();
         let vma_region = *vma_guard.region();
         drop(vma_guard);

@@ -737,6 +737,7 @@ struct fuse_daemon_args {
     volatile uint32_t *access_count;
     volatile uint32_t *lookup_count;
     volatile uint32_t *getattr_count;
+    unsigned int dir_getattrs_before_failure;
     volatile uint32_t *flush_count;
     volatile uint32_t *write_count_at_flush;
     volatile uint32_t *last_flush_uid;
@@ -1080,6 +1081,11 @@ static inline int fuse_handle_one(struct fuse_daemon_args *a, const unsigned cha
         if (a->getattr_count)
             (*a->getattr_count)++;
         struct simplefs_node *node = simplefs_find_node(&a->fs, h->nodeid);
+        if (node && node->is_dir && h->nodeid != 1 &&
+            __atomic_load_n(&a->dir_getattrs_before_failure, __ATOMIC_RELAXED) &&
+            __atomic_sub_fetch(&a->dir_getattrs_before_failure, 1, __ATOMIC_RELAXED) == 0) {
+            return fuse_write_reply(a->fd, h->unique, -ENOENT, NULL, 0);
+        }
         if (!node) {
             return fuse_write_reply(a->fd, h->unique, -ENOENT, NULL, 0);
         }

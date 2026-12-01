@@ -1491,8 +1491,16 @@ impl FuseConn {
     }
 
     fn allow_current_process(&self, cred: &crate::process::cred::Cred) -> bool {
-        let g = self.lock_inner();
+        Self::allows_cred(&self.lock_inner(), cred)
+    }
 
+    pub(crate) fn permits_cached_lookup(&self) -> bool {
+        let cred = ProcessManager::current_cred();
+        let g = self.lock_inner();
+        g.connected && g.mounted && !g.teardown_started && Self::allows_cred(&g, &cred)
+    }
+
+    fn allows_cred(g: &FuseConnInner, cred: &crate::process::cred::Cred) -> bool {
         if !g.mounted {
             return true;
         }

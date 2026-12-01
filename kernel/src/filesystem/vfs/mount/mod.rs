@@ -5760,7 +5760,10 @@ impl MountFSInode {
 
     /// Filesystem backing lookup, like Linux lookup_one_unlocked: obtain a
     /// dentry on this mount without traversing overmounts or triggering autofs.
-    pub(crate) fn lookup_backing(&self, name: &str) -> Result<Arc<dyn IndexNode>, SystemError> {
+    pub(crate) fn lookup_backing_name(
+        &self,
+        name: &str,
+    ) -> Result<Option<Arc<dyn IndexNode>>, SystemError> {
         if name.is_empty()
             || name == "."
             || name == ".."
@@ -5768,8 +5771,13 @@ impl MountFSInode {
         {
             return Err(SystemError::EACCES);
         }
-        self.do_find_with_policy(name, MountLookupPolicy::Backing, false)
-            .map(|inode| inode as Arc<dyn IndexNode>)
+        Self::lookup_child_from_base(
+            self.self_ref.upgrade().ok_or(SystemError::ENOENT)?,
+            name,
+            MountLookupPolicy::Backing,
+            false,
+        )
+        .map(|child| child.map(|inode| inode as Arc<dyn IndexNode>))
     }
 
     /// Resolve a component from an already selected mount/dentry (dirfd, cwd,
@@ -5853,6 +5861,15 @@ impl MountFSInode {
         policy: MountLookupPolicy,
         cache_only: bool,
     ) -> Result<Arc<MountFSInode>, SystemError> {
+        Self::lookup_child_from_base(base, name, policy, cache_only)?.ok_or(SystemError::ENOENT)
+    }
+
+    fn lookup_child_from_base(
+        base: Arc<MountFSInode>,
+        name: &str,
+        policy: MountLookupPolicy,
+        cache_only: bool,
+    ) -> Result<Option<Arc<MountFSInode>>, SystemError> {
         let no_xdev = policy == MountLookupPolicy::Reject;
         let (inner_inode, mount_inode) = {
             let _children_guard = if cache_only {
@@ -5878,6 +5895,15 @@ impl MountFSInode {
                 base.mount_fs
                     .inner_filesystem
                     .cached_find_in_view(&base.dentry.inode, name)?
+            } else if policy == MountLookupPolicy::Backing {
+                let Some(child) = base
+                    .mount_fs
+                    .inner_filesystem
+                    .lookup_backing_name(&base.dentry.inode, name)?
+                else {
+                    return Ok(None);
+                };
+                child
             } else {
                 base.mount_fs
                     .inner_filesystem
@@ -5897,7 +5923,7 @@ impl MountFSInode {
             (inner_inode, mount_inode)
         };
         if policy == MountLookupPolicy::Backing {
-            return Ok(mount_inode);
+            return Ok(Some(mount_inode));
         }
         // FUSE automount may acquire the global mount topology lock; never hold
         // the dentry namespace read lock across that operation.
@@ -5915,7 +5941,9 @@ impl MountFSInode {
                 crate::filesystem::fuse::fs::fuse_try_automount_submount(&fuse_node, &mount_inode)?;
             }
         }
-        mount_inode.follow_component_mounts(no_xdev, cache_only)
+        mount_inode
+            .follow_component_mounts(no_xdev, cache_only)
+            .map(Some)
     }
 
     /// Apply mount traversal only after selecting a pathname component. A

@@ -41,6 +41,102 @@ use super::super::{
 use super::FuseNode;
 
 impl FuseNode {
+    pub(crate) fn lookup_name(
+        &self,
+        name: &[u8],
+    ) -> Result<Option<Arc<dyn IndexNode>>, SystemError> {
+        self.check_not_stale()?;
+        self.ensure_dir()?;
+        if name == b"." {
+            let this = self.self_ref.upgrade().ok_or(SystemError::ENOENT)?;
+            return Ok(Some(this));
+        }
+        if name == b".." {
+            return self.parent().map(Some);
+        }
+
+        let utf8_name = core::str::from_utf8(name).ok();
+        if let Some(name) = utf8_name {
+            if let Some(child) = self.lookup_cached_child(name) {
+                return Ok(Some(child));
+            }
+        }
+
+        let request_epoch = self.conn.sample_attr_epoch();
+        let payload = match self.request_name_bytes(FUSE_LOOKUP, self.nodeid, name) {
+            Ok(payload) => payload,
+            Err(err) => {
+                if let Some(name) = utf8_name {
+                    self.invalidate_lookup_cache(name);
+                }
+                if err == SystemError::ENOENT {
+                    return Ok(None);
+                }
+                return Err(err);
+            }
+        };
+        let entry: FuseEntryOut = fuse_read_struct(&payload)?;
+        if entry.nodeid == 0 {
+            return Ok(None);
+        }
+        let md = Self::metadata_from_valid_entry(&entry, SystemError::ENOENT, None).inspect_err(
+            |_| {
+                let _ = self.conn.queue_forget(entry.nodeid, 1);
+            },
+        )?;
+        if entry.nodeid == self.nodeid {
+            let _ = self.conn.queue_forget(entry.nodeid, 1);
+            return Err(SystemError::EIO);
+        }
+
+        let mut consumed = false;
+        let result = (|| {
+            let fs = self.fs.upgrade().ok_or(SystemError::ENOENT)?;
+            let parent = self.self_ref.upgrade().ok_or(SystemError::ENOENT)?;
+            let child = fs.get_or_create_node_with_generation(
+                entry.nodeid,
+                Some(parent),
+                Some(md.clone()),
+                Some(entry.generation),
+                1,
+                entry.attr.flags,
+            )?;
+            consumed = true;
+            Ok(child)
+        })();
+        let child = match result {
+            Ok(child) => child,
+            Err(err) => {
+                if entry.nodeid != 0 && !consumed {
+                    let _ = self.conn.queue_forget(entry.nodeid, 1);
+                }
+                return Err(err);
+            }
+        };
+        if let Some(name) = utf8_name {
+            child.set_dname(name);
+        }
+        child.set_lookup_attr_flags(entry.attr.flags);
+        child.merge_cached_metadata_from_daemon(
+            md,
+            entry.attr_valid,
+            entry.attr_valid_nsec,
+            request_epoch,
+            entry.attr.flags,
+        );
+        if let Some(name) = utf8_name {
+            self.cache_lookup_child(
+                name,
+                &child,
+                entry.generation,
+                entry.entry_valid,
+                entry.entry_valid_nsec,
+            );
+        }
+        self.advise_readdirplus();
+        Ok(Some(child))
+    }
+
     /// Called under setattr_lock by both public xattr removal and primary writes.
     fn removexattr_locked(
         &self,
@@ -1407,92 +1503,7 @@ impl IndexNode for FuseNode {
     }
 
     fn find_bytes(&self, name: &[u8]) -> Result<Arc<dyn IndexNode>, SystemError> {
-        self.check_not_stale()?;
-        self.ensure_dir()?;
-        if name == b"." {
-            let this = self.self_ref.upgrade().ok_or(SystemError::ENOENT)?;
-            return Ok(this);
-        }
-        if name == b".." {
-            return self.parent();
-        }
-
-        let utf8_name = core::str::from_utf8(name).ok();
-        if let Some(name) = utf8_name {
-            if let Some(child) = self.lookup_cached_child(name) {
-                return Ok(child);
-            }
-        }
-
-        let request_epoch = self.conn.sample_attr_epoch();
-        let payload = match self.request_name_bytes(FUSE_LOOKUP, self.nodeid, name) {
-            Ok(payload) => payload,
-            Err(err) => {
-                if let Some(name) = utf8_name {
-                    self.invalidate_lookup_cache(name);
-                }
-                return Err(err);
-            }
-        };
-        let entry: FuseEntryOut = fuse_read_struct(&payload)?;
-        let md = Self::metadata_from_valid_entry(&entry, SystemError::ENOENT, None).inspect_err(
-            |_| {
-                if entry.nodeid != 0 {
-                    let _ = self.conn.queue_forget(entry.nodeid, 1);
-                }
-            },
-        )?;
-        if entry.nodeid == self.nodeid {
-            let _ = self.conn.queue_forget(entry.nodeid, 1);
-            return Err(SystemError::EIO);
-        }
-
-        let mut consumed = false;
-        let result = (|| {
-            let fs = self.fs.upgrade().ok_or(SystemError::ENOENT)?;
-            let parent = self.self_ref.upgrade().ok_or(SystemError::ENOENT)?;
-            let child = fs.get_or_create_node_with_generation(
-                entry.nodeid,
-                Some(parent),
-                Some(md.clone()),
-                Some(entry.generation),
-                1,
-                entry.attr.flags,
-            )?;
-            consumed = true;
-            Ok(child)
-        })();
-        let child = match result {
-            Ok(child) => child,
-            Err(err) => {
-                if entry.nodeid != 0 && !consumed {
-                    let _ = self.conn.queue_forget(entry.nodeid, 1);
-                }
-                return Err(err);
-            }
-        };
-        if let Some(name) = utf8_name {
-            child.set_dname(name);
-        }
-        child.set_lookup_attr_flags(entry.attr.flags);
-        child.merge_cached_metadata_from_daemon(
-            md,
-            entry.attr_valid,
-            entry.attr_valid_nsec,
-            request_epoch,
-            entry.attr.flags,
-        );
-        if let Some(name) = utf8_name {
-            self.cache_lookup_child(
-                name,
-                &child,
-                entry.generation,
-                entry.entry_valid,
-                entry.entry_valid_nsec,
-            );
-        }
-        self.advise_readdirplus();
-        Ok(child)
+        self.lookup_name(name)?.ok_or(SystemError::ENOENT)
     }
 
     fn parent(&self) -> Result<Arc<dyn IndexNode>, SystemError> {

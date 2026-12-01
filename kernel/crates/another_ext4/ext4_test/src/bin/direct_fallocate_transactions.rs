@@ -141,6 +141,7 @@ fn functional(path: &str) {
     assert_eq!(fs.getattr(file).unwrap().blocks, 131 * 8);
     allocate(&fs, file, 17, 130 * BLOCK_SIZE);
     assert_eq!(fs.getattr(file).unwrap().blocks, 131 * 8);
+    device.reset_operation_log();
     fs.setattr(
         file,
         SetAttr {
@@ -149,6 +150,12 @@ fn functional(path: &str) {
         },
     )
     .unwrap();
+    // Growing from an aligned EOF into unwritten extents only updates the
+    // inode. The earlier allocation already established block ownership.
+    assert!(matches!(
+        device.operations().as_slice(),
+        [CrashDeviceOperation::Write(_)]
+    ));
     let mut unread = [0xff; BLOCK_SIZE];
     assert_eq!(
         fs.read(file, 65 * BLOCK_SIZE, &mut unread).unwrap(),

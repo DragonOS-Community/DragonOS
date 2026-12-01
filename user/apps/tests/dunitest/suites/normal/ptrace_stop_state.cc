@@ -1295,6 +1295,47 @@ TEST(PtraceStopState, InterruptCannotLoseRunnableToPipeSleepTransition) {
     close(release[1]);
 }
 
+TEST(PtraceStopState, InterruptAndResumeSignalSuspend) {
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        struct sigaction action {};
+        action.sa_handler = [](int) {};
+        sigemptyset(&action.sa_mask);
+        sigset_t blocked, temporary;
+        sigemptyset(&blocked);
+        sigaddset(&blocked, SIGUSR1);
+        sigaddset(&blocked, SIGUSR2);
+        sigemptyset(&temporary);
+        sigaddset(&temporary, SIGUSR2);
+        if (sigaction(SIGUSR1, &action, nullptr) ||
+            sigprocmask(SIG_BLOCK, &blocked, nullptr)) _exit(1);
+        // A signal already queued under the old mask must interrupt the first wait.
+        if (raise(SIGUSR2) || raise(SIGUSR1) || sigsuspend(&temporary) != -1 || errno != EINTR) _exit(3);
+        if (sigsuspend(&temporary) != -1 || errno != EINTR) _exit(4);
+        sigset_t current;
+        if (sigprocmask(SIG_SETMASK, nullptr, &current) ||
+            sigismember(&current, SIGUSR1) != 1) _exit(5);
+        if (syscall(SYS_rt_sigsuspend, &temporary, 0) != -1 || errno != EINVAL) _exit(2);
+        _exit(0);
+    }
+    ChildGuard guard(child);
+    ASSERT_TRUE(WaitForTaskState(child, "S"));
+    ASSERT_EQ(0, ptrace_call(PTRACE_SEIZE, child, 0, 0));
+    ASSERT_EQ(0, ptrace_call(PTRACE_INTERRUPT, child, 0, 0));
+    int status = 0;
+    ASSERT_TRUE(WaitPidUntil(child, &status, 0));
+    ASSERT_TRUE(WIFSTOPPED(status));
+    ASSERT_EQ(SIGTRAP | (kPtraceEventStop << 8), status >> 8);
+    ASSERT_EQ(0, ptrace_call(PTRACE_DETACH, child, 0, 0));
+    ASSERT_TRUE(WaitForTaskState(child, "S"));
+    ASSERT_EQ(0, kill(child, SIGUSR1));
+    ASSERT_TRUE(WaitPidUntil(child, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(0, WEXITSTATUS(status));
+    guard.Release();
+}
+
 TEST(PtraceStopState, InterruptEscapesBlockingNetlinkReceive) {
     int ready[2] = {};
     int release[2] = {};

@@ -1,8 +1,10 @@
 use syscall_table_macros::declare_syscall;
 use system_error::SystemError;
 
-use crate::arch::ipc::signal::SigSet;
+use crate::arch::ipc::signal::{SigSet, Signal};
 use crate::arch::syscall::nr::SYS_RT_SIGSUSPEND;
+use crate::arch::CurrentIrqArch;
+use crate::exception::InterruptArch;
 use crate::ipc::signal::set_user_sigmask;
 use crate::process::ProcessManager;
 use crate::sched::{schedule, SchedMode};
@@ -28,7 +30,7 @@ impl Syscall for SysRtSigSuspend {
     ) -> Result<usize, system_error::SystemError> {
         let sigsetsize = args[1];
         if sigsetsize != size_of::<SigSet>() {
-            return Err(SystemError::EFAULT);
+            return Err(SystemError::EINVAL);
         }
 
         let reader = UserBufferReader::new(
@@ -48,12 +50,15 @@ impl Syscall for SysRtSigSuspend {
         set_user_sigmask(&mut mask);
         log::trace!("Process enter rt_sigsuspend, new mask: {mask:?}");
         loop {
-            if pcb.has_pending_signal_fast() && pcb.has_pending_not_masked_signal() {
+            let irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
+            ProcessManager::mark_sleep(true)?;
+            if Signal::signal_pending_state(true, false, &pcb) {
+                ProcessManager::undo_mark_sleep();
                 return Err(SystemError::ERESTARTNOHAND);
             }
+            drop(irq_guard);
             schedule(SchedMode::SM_NONE);
         }
-        // unreachable!("rt_sigsuspend always return EINTR");
     }
 
     fn entry_format(

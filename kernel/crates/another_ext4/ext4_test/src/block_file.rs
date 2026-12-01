@@ -84,6 +84,7 @@ pub struct CrashBlockFile {
     volatile: Mutex<BTreeMap<u64, Box<[u8; BLOCK_SIZE]>>>,
     operations: Mutex<Vec<CrashDeviceOperation>>,
     operation_index: AtomicUsize,
+    reliable_flush: bool,
     crash_at: AtomicUsize,
     fail_at: AtomicUsize,
     write_through: std::sync::atomic::AtomicBool,
@@ -101,9 +102,17 @@ impl CrashBlockFile {
             volatile: Mutex::new(BTreeMap::new()),
             operations: Mutex::new(Vec::new()),
             operation_index: AtomicUsize::new(0),
+            reliable_flush: true,
             crash_at: AtomicUsize::new(usize::MAX),
             fail_at: AtomicUsize::new(usize::MAX),
             write_through: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    pub fn without_reliable_flush(path: &str) -> Self {
+        Self {
+            reliable_flush: false,
+            ..Self::new(path)
         }
     }
 
@@ -234,6 +243,6 @@ impl BlockDevice for CrashBlockFile {
     }
 
     fn supports_reliable_flush(&self) -> bool {
-        true
+        self.reliable_flush
     }
 }

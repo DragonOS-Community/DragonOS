@@ -1,6 +1,7 @@
-//! Nojournal range changes use ownership -> private nodes -> inode root ->
-//! retirement ordering. Only affected paths are copied; unchanged subtrees keep
-//! their existing homes. This is ordering safety, not crash-atomic journalling.
+//! Nojournal range changes flush private nodes and their ownership before the
+//! inode root, then retire the superseded blocks. Only affected paths are
+//! copied. Unchanged subtrees keep their existing homes. The phases order
+//! persistence but do not make a complete operation crash atomic.
 use super::PreallocationProgress;
 use crate::ext4::low_level::DIRECT_RANGE_MAX_BLOCKS;
 use crate::ext4::{extent::ExtentEditTrace, journal_transaction::Transaction, Ext4};
@@ -505,18 +506,24 @@ impl Ext4 {
         ownership: Transaction<'_>,
         mut prepared: Prepared,
     ) -> Result<()> {
-        // A: only allocation ownership images remain. No old bitmap bit has
-        // been cleared, nor any inode or old tree block published.
+        // The old root cannot reference these newly claimed homes. Write their
+        // images privately; the allocation metadata flush below also orders
+        // them before the inode publishes its new root.
+        for node in prepared.nodes.into_iter().filter(|node| node.reachable) {
+            if !self.block_device.supports_reliable_flush() {
+                return Err(Ext4Error::new(ErrCode::ENOTSUP));
+            }
+            debug_assert!(prepared.claims.contains(&node.home));
+            let result = self
+                .block_device
+                .write_block(&Block::new(node.home, node.image));
+            if self.metadata_cache.invalidate(node.home) {
+                self.metadata_mutation_barrier.notify_progress();
+            }
+            result?;
+        }
         self.finish_direct_phase(ownership)?;
         let before_root: Result<Transaction<'_>> = (|| {
-            let mut wrote_node = false;
-            for node in prepared.nodes.into_iter().filter(|node| node.reachable) {
-                self.write_block(&Block::new(node.home, node.image))?;
-                wrote_node = true;
-            }
-            if wrote_node {
-                self.block_device.flush()?;
-            }
             let mut root = self.transaction_start(1)?;
             self.transaction_stage_inode_with_csum(&mut root, &mut prepared.inode)?;
             Ok(root)

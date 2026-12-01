@@ -4,7 +4,35 @@ use crate::filesystem::vfs::VmaOpenRollback;
 use crate::libs::resource_wait::ResourceMutex;
 use crate::mm::mmu_gather::PAGE_BATCH;
 
-const UNMAP_SCAN_BATCH: usize = 256;
+use core::ops::ControlFlow;
+
+/// The caller serializes PTE edits (or exclusively owns the dying mm). Finish
+/// the walk before clearing any entry: whole-VMA unmap can unlink leaf tables.
+fn collect_unmap_batch<'a>(
+    mapper: &PageMapper,
+    cursor: &mut VirtAddr,
+    end: VirtAddr,
+    slots: &'a mut [(VirtAddr, PhysAddr); PAGE_BATCH],
+) -> &'a [(VirtAddr, PhysAddr)] {
+    let mut count = 0;
+    let result = unsafe {
+        mapper.visit_user_base_page_mappings(*cursor, end, |virt, phys| {
+            slots[count] = (virt, phys);
+            count += 1;
+            if count == slots.len() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+    };
+    *cursor = if result.is_break() {
+        slots[count - 1].0 + MMArch::PAGE_SIZE
+    } else {
+        end
+    };
+    &slots[..count]
+}
 
 /// Keep registry owners and this transaction's TLB pin together until all
 /// registry/Page guards have gone. No allocation is needed for the batch.
@@ -378,21 +406,20 @@ impl LockedVMA {
             )
         };
 
-        let mut pages = region.pages();
-        loop {
+        let mut cursor = region.start();
+        let mut slots = [(VirtAddr::new(0), PhysAddr::new(0)); PAGE_BATCH];
+        while cursor < region.end() {
+            let batch = collect_unmap_batch(mapper, &mut cursor, region.end(), &mut slots);
+            if batch.is_empty() {
+                break;
+            }
             let mut pending: [Option<UnmappedPage>; PAGE_BATCH] = core::array::from_fn(|_| None);
             let mut used = 0;
-            let mut scanned = 0;
             {
                 let mut page_manager_guard = page_manager_lock();
-                while used < PAGE_BATCH && scanned < UNMAP_SCAN_BATCH {
-                    let Some(page) = pages.next() else { break };
-                    scanned += 1;
-                    if mapper.translate(page.virt_address()).is_none() {
-                        continue;
-                    }
+                for &(virt, _) in batch {
                     let (paddr, old_flags, flush) =
-                        unsafe { mapper.unmap_phys_gather(page.virt_address(), true, tlb) }
+                        unsafe { mapper.unmap_phys_gather(virt, true, tlb) }
                             .expect("Failed to unmap, beacuse of some page is not mapped");
 
                     // Remove the current VMA from anon_vma
@@ -400,7 +427,7 @@ impl LockedVMA {
                         Self::classify_present_pfn(&page_manager_guard, paddr, vm_flags)
                     else {
                         unsafe { flush.ignore() };
-                        tlb.accumulate_range(page.virt_address());
+                        tlb.accumulate_range(virt);
                         continue;
                     };
                     pending[used] = Some(self.unmap_managed_page(
@@ -413,13 +440,10 @@ impl LockedVMA {
 
                     // Local PTE cleared; no immediate invlpg. Final TLB invalidation is performed uniformly by MmuGather.
                     unsafe { flush.ignore() };
-                    tlb.accumulate_range(page.virt_address());
+                    tlb.accumulate_range(virt);
                 }
             }
             Self::retire_unmapped_batch(&mut pending[..used], mm.as_ref(), tlb);
-            if scanned == 0 {
-                break;
-            }
         }
 
         // When the VMA corresponds to a shared file write mapping, wake up the dirty page writeback thread
@@ -453,21 +477,18 @@ impl LockedVMA {
             .and_then(|file| file.inode().page_cache());
         drop(self_guard);
 
-        let mut pages = intersection.pages();
-        loop {
+        let mut cursor = intersection.start();
+        let mut slots = [(VirtAddr::new(0), PhysAddr::new(0)); PAGE_BATCH];
+        while cursor < intersection.end() {
+            let batch = collect_unmap_batch(mapper, &mut cursor, intersection.end(), &mut slots);
+            if batch.is_empty() {
+                break;
+            }
             let mut pending: [Option<UnmappedPage>; PAGE_BATCH] = core::array::from_fn(|_| None);
             let mut used = 0;
-            let mut scanned = 0;
             {
                 let mut page_manager_guard = page_manager_lock();
-                while used < PAGE_BATCH && scanned < UNMAP_SCAN_BATCH {
-                    let Some(page) = pages.next() else { break };
-                    scanned += 1;
-                    let virt = page.virt_address();
-                    let Some((paddr, _)) = mapper.translate(virt) else {
-                        continue;
-                    };
-
+                for &(virt, paddr) in batch {
                     let PresentPfn::Managed(page_arc) =
                         Self::classify_present_pfn(&page_manager_guard, paddr, vm_flags)
                     else {
@@ -526,9 +547,6 @@ impl LockedVMA {
                 }
             }
             Self::retire_unmapped_batch(&mut pending[..used], mm.as_ref(), tlb);
-            if scanned == 0 {
-                break;
-            }
         }
     }
 
@@ -657,14 +675,21 @@ impl LockedVMA {
             // The user's MM write transaction keeps the page tables and PFNs
             // stable while the old VMA's page references are reassigned.
             unsafe {
-                utable.visit_user_base_page_mappings(region.start(), region.end(), |_, paddr| {
-                    if let PresentPfn::Managed(page) =
-                        Self::classify_present_pfn(&page_manager_guard, paddr, *guard.vm_flags())
-                    {
-                        page.write().replace_vma_for_split(self, fragment.clone());
-                    }
-                    mapped = true;
-                });
+                let _ = utable.visit_user_base_page_mappings(
+                    region.start(),
+                    region.end(),
+                    |_, paddr| {
+                        if let PresentPfn::Managed(page) = Self::classify_present_pfn(
+                            &page_manager_guard,
+                            paddr,
+                            *guard.vm_flags(),
+                        ) {
+                            page.write().replace_vma_for_split(self, fragment.clone());
+                        }
+                        mapped = true;
+                        ControlFlow::Continue(())
+                    },
+                );
             }
             if mapped {
                 fragment.lock().mapped = true;

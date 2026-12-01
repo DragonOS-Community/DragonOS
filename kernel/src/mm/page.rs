@@ -4,7 +4,7 @@ use core::{
     hash::{Hash, Hasher},
     marker::PhantomData,
     mem,
-    ops::Add,
+    ops::{Add, ControlFlow},
     sync::atomic::{compiler_fence, AtomicUsize, Ordering},
 };
 use system_error::SystemError;
@@ -2787,8 +2787,8 @@ impl<Arch: MemoryManagementArch> PageTable<Arch> {
         &self,
         mut start: VirtAddr,
         end: VirtAddr,
-        visit: &mut impl FnMut(VirtAddr, PhysAddr),
-    ) {
+        visit: &mut impl FnMut(VirtAddr, PhysAddr) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         let entry_span = 1usize << (self.level * Arch::PAGE_ENTRY_SHIFT + Arch::PAGE_SHIFT);
         while start < end {
             let index = self
@@ -2799,14 +2799,15 @@ impl<Arch: MemoryManagementArch> PageTable<Arch> {
             let entry = self.entry(index).expect("invalid page table index");
             if let Ok(paddr) = entry.address() {
                 if self.level == 0 {
-                    visit(start, paddr);
+                    visit(start, paddr)?;
                 } else if !Arch::entry_is_leaf(self.level, entry.flags().data()) {
                     let child = Self::new(base, paddr, self.level - 1);
-                    child.visit_base_page_mappings(start, next, visit);
+                    child.visit_base_page_mappings(start, next, visit)?;
                 }
             }
             start = next;
         }
+        ControlFlow::Continue(())
     }
 }
 
@@ -4265,10 +4266,10 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
         &self,
         start: VirtAddr,
         end: VirtAddr,
-        mut visit: impl FnMut(VirtAddr, PhysAddr),
-    ) {
+        mut visit: impl FnMut(VirtAddr, PhysAddr) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
         self.table()
-            .visit_base_page_mappings(start, end, &mut visit);
+            .visit_base_page_mappings(start, end, &mut visit)
     }
 
     /// 取消虚拟地址的映射，释放页面，并返回页表项刷新器

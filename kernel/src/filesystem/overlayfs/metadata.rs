@@ -499,7 +499,7 @@ pub(super) fn load_origin(
 pub(super) fn metadata(inode: &OvlInode) -> Result<Metadata, SystemError> {
     let fs = inode.overlay_fs()?;
     ProcessManager::with_current_credentials(fs.backing_cred.clone(), || {
-        let (real_inode, _) = inode.current_realdata_inode()?;
+        let (real_inode, has_upper) = inode.current_realdata_inode()?;
         let mut metadata = real_inode.metadata()?;
         let origin = inode.origin();
 
@@ -516,10 +516,10 @@ pub(super) fn metadata(inode: &OvlInode) -> Result<Metadata, SystemError> {
             metadata.inode_id = origin.inode_id;
         }
 
-        let real_dir_count =
-            inode.lower_inodes.len() + usize::from(inode.upper_inode.lock().is_some());
+        let real_dir_count = inode.lower_inodes.len() + usize::from(has_upper);
         if inode.file_type == FileType::Dir && real_dir_count > 1 {
             metadata.nlinks = 1;
+            metadata.flags.insert(InodeFlags::S_DIR_NLINK_ONE);
         }
         Ok(metadata)
     })

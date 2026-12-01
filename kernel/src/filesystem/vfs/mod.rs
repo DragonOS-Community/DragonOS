@@ -682,6 +682,8 @@ bitflags! {
         const S_SYSCTL_READONLY = (1 << 18);
         /// Linux proc sysctl DAC uses global effective IDs, not fsuid/caps.
         const S_PROC_SYSCTL = (1 << 19);
+        /// A directory link count of one is authoritative for stat.
+        const S_DIR_NLINK_ONE = (1 << 20);
     }
 }
 

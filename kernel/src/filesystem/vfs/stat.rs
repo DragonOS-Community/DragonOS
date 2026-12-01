@@ -17,7 +17,7 @@ use alloc::sync::Arc;
 use super::{
     fcntl::AtFlags,
     syscall::{PosixStatx, PosixStatxMask, StxAttributes},
-    IndexNode, InodeMode,
+    IndexNode, InodeFlags, InodeMode,
 };
 
 #[derive(Clone)]
@@ -230,9 +230,8 @@ pub fn vfs_getattr(
     // Derive directory link count dynamically only when metadata has no reliable value.
     if metadata.file_type == crate::filesystem::vfs::FileType::Dir {
         // Zero is authoritative for an unlinked-but-live directory.  Only the
-        // legacy/default value one means the filesystem did not provide a
-        // usable directory link count and needs VFS derivation.
-        if metadata.nlinks == 1 {
+        // unmarked legacy value one needs VFS derivation.
+        if metadata.nlinks == 1 && !metadata.flags.contains(InodeFlags::S_DIR_NLINK_ONE) {
             if let Ok(entries) = inode.list() {
                 let mut subdir_links = 0usize;
                 for name in entries {

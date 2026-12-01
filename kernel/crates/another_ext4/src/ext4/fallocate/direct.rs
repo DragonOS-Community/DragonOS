@@ -387,13 +387,18 @@ impl Ext4 {
                 let extent = self
                     .allocated_extent_at_or_after(&inode, first, Some(transaction))?
                     .ok_or_else(|| Ext4Error::new(ErrCode::ENOENT))?;
-                if extent.start_lblock() > first
-                    || u64::from(end)
-                        > u64::from(extent.start_lblock()) + u64::from(extent.block_count())
-                {
+                if extent.start_lblock() > first {
                     return Err(Ext4Error::new(ErrCode::ENOENT));
                 }
-                if extent.is_unwritten() {
+                if end - extent.start_lblock() > extent.block_count() {
+                    self.initialize_unwritten_leaf_range(
+                        transaction,
+                        &mut inode,
+                        first,
+                        end,
+                        &mut trace,
+                    )?;
+                } else if extent.is_unwritten() {
                     for home in self.transaction_splice_allocated_extent_traced(
                         transaction,
                         &mut inode,

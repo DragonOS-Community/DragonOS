@@ -550,6 +550,20 @@ fn fault_matrix(base: &str, working: &str, kind: &str) {
     drop(fs);
     fsck(base, true);
     fs::copy(base, working).unwrap();
+    if kind == "allocate" {
+        let device = Arc::new(CrashBlockFile::without_reliable_flush(working));
+        let fs = Ext4::load_writable_with_options(device.clone(), false).unwrap();
+        device.reset_operation_log();
+        // An existing mapping needs no persistence. A hole that requires
+        // a private leaf must reject the device before writing that leaf.
+        fs.preallocate_range_batch(file, 0, BLOCK_SIZE).unwrap();
+        assert_eq!(
+            operation(&fs, file, kind).unwrap_err().code(),
+            another_ext4::ErrCode::ENOTSUP
+        );
+        assert!(device.operations().is_empty());
+        fs.shutdown_writable().unwrap();
+    }
     let device = Arc::new(CrashBlockFile::new(working));
     device.set_write_through(true);
     let fs = Ext4::load_writable(device.clone()).unwrap();
@@ -557,27 +571,27 @@ fn fault_matrix(base: &str, working: &str, kind: &str) {
     operation(&fs, file, kind).unwrap();
     let persistence = device.operations();
     if matches!(kind, "allocate" | "allocate-range") {
-        // Replacing an external extent node requires flushes for ownership,
-        // the private node image, the inode root and old node retirement.
+        // The private node image and its ownership share a flush before the
+        // separate inode root publication and old node retirement.
         assert_eq!(
             persistence
                 .iter()
                 .filter(|op| **op == CrashDeviceOperation::Flush)
                 .count(),
-            4,
+            3,
             "{persistence:?}"
         );
     }
     let root_flush = if kind == "fragmented-batch" {
-        // Payload, COW ownership, new leaf, inode root and retirement.
+        // Payload, new leaf with its ownership, inode root and retirement.
         let flushes: Vec<_> = persistence
             .iter()
             .enumerate()
             .filter_map(|(i, op)| (*op == CrashDeviceOperation::Flush).then_some(i))
             .collect();
-        assert_eq!(flushes.len(), 5, "{persistence:?}");
-        assert_eq!(flushes[3], flushes[2] + 2, "expected one root write");
-        Some(flushes[3])
+        assert_eq!(flushes.len(), 4, "{persistence:?}");
+        assert_eq!(flushes[2], flushes[1] + 2, "expected one root write");
+        Some(flushes[2])
     } else {
         None
     };

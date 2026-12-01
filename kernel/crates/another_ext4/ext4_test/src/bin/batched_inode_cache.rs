@@ -89,6 +89,10 @@ fn main() {
     );
     resume_tx.send(()).unwrap();
     assert_eq!(reader.join().unwrap().uid, 0);
+    // mkfs places both the root and lost+found in the first inode-table block.
+    let neighbor = fs.lookup(EXT4_ROOT_INO, "lost+found").unwrap();
+    assert_eq!((neighbor - 1) / 16, (EXT4_ROOT_INO - 1) / 16);
+    let neighbor_uid = fs.getattr(neighbor).unwrap().uid;
     fs.setattr(
         EXT4_ROOT_INO,
         SetAttr {
@@ -97,6 +101,11 @@ fn main() {
         },
     )
     .unwrap();
+    assert!(fs.getattr_for_stat_cached(EXT4_ROOT_INO).unwrap().is_none());
+    assert_eq!(
+        fs.getattr_for_stat_cached(neighbor).unwrap().unwrap().uid,
+        neighbor_uid
+    );
     assert_eq!(fs.getattr(EXT4_ROOT_INO).unwrap().uid, 1234);
     let before = device.reads.load(Ordering::Relaxed);
     for _ in 0..100 {

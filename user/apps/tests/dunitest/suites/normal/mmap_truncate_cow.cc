@@ -222,6 +222,25 @@ TEST(MmapTruncateCow, SparseProtectionSplitKeepsResidentSidePages) {
     EXPECT_EQ('R', mapping[2 * stride]);
 }
 
+TEST(MmapTruncateCow, DiscardSparsePagesAcrossPageTablesAndBatchBoundary) {
+    const size_t ps = PageSize();
+    const size_t far = 4 * 1024 * 1024;
+    for (size_t count : {32u, 33u}) {
+        const size_t length = far + 2 * ps;
+        auto* mapping = static_cast<char*>(
+            mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        ASSERT_NE(mapping, MAP_FAILED);
+        for (size_t i = 0; i < count - 1; ++i) mapping[i * ps] = 'a';
+        mapping[far] = 'b';
+        mapping[far + ps] = 'c';
+        ASSERT_EQ(0, madvise(mapping, far + ps, MADV_DONTNEED));
+        for (size_t i = 0; i < count - 1; ++i) EXPECT_EQ(0, mapping[i * ps]);
+        EXPECT_EQ(0, mapping[far]);
+        EXPECT_EQ('c', mapping[far + ps]);
+        ASSERT_EQ(0, munmap(mapping, length));
+    }
+}
+
 TEST(MmapTruncateCow, AnonymousChildCowDoesNotInheritParentMlock) {
     const size_t length = PageSize() * 4;
     auto* bytes = static_cast<volatile char*>(

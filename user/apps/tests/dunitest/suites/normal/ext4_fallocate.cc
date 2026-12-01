@@ -378,6 +378,22 @@ TEST_F(Ext4FallocateTest, HoleInvalidatesSharedMappingButPreservesActualPrivateC
     EXPECT_GE(before.st_blocks - punched.st_blocks, static_cast<blkcnt_t>(unit_ / 512));
     EXPECT_EQ(0, memcmp(private_cow.get() + unit_, cow.data(), cow.size()));
 }
+TEST_F(Ext4FallocateTest, PunchContinuesPastAFullBatchOfPrivateCowPages) {
+    Fd fd(open(path_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600));
+    ASSERT_GE(fd.get(), 0);
+    const size_t length = unit_ * 33;
+    ASSERT_NO_FATAL_FAILURE(initialized(fd.get(), std::vector<char>(length, 'a')));
+    Mapping private_map(fd.get(), length, MAP_PRIVATE);
+    ASSERT_NE(MAP_FAILED, private_map.get());
+    for (size_t offset = 0; offset < 32 * page_; offset += page_)
+        private_map.get()[offset] = 'C';
+    ASSERT_EQ('a', private_map.get()[32 * page_]);
+    ASSERT_EQ(0, fallocate(fd.get(), kPunch, 0, length));
+    for (size_t offset = 0; offset < 32 * page_; offset += page_)
+        EXPECT_EQ('C', private_map.get()[offset]);
+    EXPECT_EQ(0, private_map.get()[32 * page_]);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {

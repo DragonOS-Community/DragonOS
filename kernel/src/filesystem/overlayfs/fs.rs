@@ -18,8 +18,9 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::hash::BuildHasher;
 use core::sync::atomic::{AtomicBool, Ordering};
-use hashbrown::HashMap;
+use hashbrown::{hash_map::DefaultHashBuilder, HashMap};
 use system_error::SystemError;
 
 const MAX_MOUNT_ANCESTOR_DEPTH: usize = vfs::MAX_PATHLEN;
@@ -484,6 +485,7 @@ pub(super) struct OverlayFS {
     ancestor_publications: Mutex<AncestorPublicationCache>,
     copy_up_locks: Vec<Mutex<()>>,
     ancestor_copy_up_locks: Vec<Mutex<()>>,
+    content_lock_hasher: DefaultHashBuilder,
     content_locks: Vec<Mutex<()>>,
 }
 
@@ -940,9 +942,7 @@ impl OverlayFS {
         inode: &Arc<dyn IndexNode>,
     ) -> Result<&Mutex<()>, SystemError> {
         let identity = RealInodeIdentity::from_inode(inode)?;
-        let mut hash = identity.filesystem as u64;
-        hash ^= (identity.dev_id as u64).rotate_left(21);
-        hash ^= (identity.inode_id.data() as u64).rotate_left(42);
+        let hash = self.content_lock_hasher.hash_one(identity);
         Ok(&self.content_locks[hash as usize % self.content_locks.len()])
     }
 
@@ -1297,6 +1297,7 @@ impl MountableFileSystem for OverlayFS {
                 ancestor_publications: Mutex::new(AncestorPublicationCache::default()),
                 copy_up_locks: (0..LOCK_STRIPE_COUNT).map(|_| Mutex::new(())).collect(),
                 ancestor_copy_up_locks: (0..LOCK_STRIPE_COUNT).map(|_| Mutex::new(())).collect(),
+                content_lock_hasher: DefaultHashBuilder::default(),
                 content_locks: (0..LOCK_STRIPE_COUNT).map(|_| Mutex::new(())).collect(),
             }
         });

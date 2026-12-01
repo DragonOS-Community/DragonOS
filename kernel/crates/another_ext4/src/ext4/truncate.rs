@@ -103,7 +103,11 @@ impl Ext4 {
         }
         let mut durable_intent = membership == LegacyOrphanMembership::LinkedTail;
         let result = (|| {
-            if self.uses_journal() {
+            // Growth has already initialized the old EOF edge. With no
+            // orphan to recover or blocks to retire, publishing the inode
+            // needs only the ordinary metadata commit.
+            let ordinary_growth = !cleanup && membership == LegacyOrphanMembership::Absent;
+            if self.uses_journal() || ordinary_growth {
                 let mut transaction = self.transaction_start(2)?;
                 if enroll {
                     let mut sb = self.transaction_read_super_block(&transaction)?;

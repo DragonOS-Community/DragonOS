@@ -51,6 +51,7 @@ const METADATA_CACHE_BLOCKS: usize = 1024;
 /// Simple fixed-size inode cache.
 /// When full, the entire cache is cleared (simple but effective for common workloads).
 struct InodeCache {
+    direct_write_inode: Option<InodeId>,
     entries: BTreeMap<InodeId, InodeRef>,
     max_size: usize,
 }
@@ -59,6 +60,7 @@ impl InodeCache {
     fn new(max_size: usize) -> Self {
         Self {
             entries: BTreeMap::new(),
+            direct_write_inode: None,
             max_size,
         }
     }

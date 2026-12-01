@@ -21,6 +21,19 @@ const DIRECT_RANGE_MIN_BLOCKS: usize = 4;
 pub(super) const DIRECT_RANGE_MAX_BLOCKS: usize = 256;
 const DIRECT_RANGE_ZERO_CHUNK_BLOCKS: usize = 8;
 
+/// Only a no-journal buffered-write allocation can publish this scope. Drop
+/// clears it under the snapshot lock before releasing exclusive ownership.
+struct DirectWriteAllocation<'a> {
+    fs: &'a Ext4,
+    _exclusive: super::MetadataMutationGuard<'a>,
+}
+
+impl Drop for DirectWriteAllocation<'_> {
+    fn drop(&mut self) {
+        self.fs.inode_cache.lock().direct_write_inode = None;
+    }
+}
+
 enum TransactionalRangePrepare {
     Handled,
     Unsupported,
@@ -2860,7 +2873,32 @@ impl Ext4 {
     /// in stat, without changing the on-disk i_blocks or exposing metadata
     /// reservations. Publication and its exact lease debit share this view.
     pub fn getattr_for_stat(&self, id: InodeId) -> Result<FileAttr> {
-        let _view = self.metadata_mutation_barrier.try_read_view()?;
+        let _view = match self.metadata_mutation_barrier.try_read_view() {
+            Ok(view) => view,
+            Err(error) if error.code() == ErrCode::EAGAIN && !self.uses_journal() => {
+                // The owner cannot change another inode or its identity. Direct
+                // mounts have no delayed-allocation reservations to account for.
+                let attr = {
+                    let Some(cache) = self.inode_cache.try_lock() else {
+                        return Err(error);
+                    };
+                    if cache.direct_write_inode.is_none_or(|writer| writer == id) {
+                        return Err(error);
+                    }
+                    let inode = cache
+                        .entries
+                        .get(&id)
+                        .filter(|inode| inode.inode.mode().bits() != 0)
+                        .ok_or(error)?;
+                    Self::file_attr(inode)
+                };
+                if self.metadata_mutations_terminal() {
+                    return Err(Ext4Error::new(ErrCode::EAGAIN));
+                }
+                return Ok(attr);
+            }
+            Err(error) => return Err(error),
+        };
         let inode = self.read_inode(id)?;
         if inode.inode.mode().bits() == 0 {
             return Err(Ext4Error::new(ErrCode::EINVAL));
@@ -3135,7 +3173,7 @@ impl Ext4 {
                 }
             }
         }
-        let _metadata_guard = self.lock_transactional_metadata_mutation()?;
+        let _allocation = self.lock_direct_write_allocation(id)?;
         let _mutation_guard = self.inode_mutation_locks[self.inode_mutation_lock_index(id)].lock();
         let mut inode = self.read_inode(id)?;
         if inode.inode.mode().bits() == 0 {
@@ -3143,6 +3181,16 @@ impl Ext4 {
         }
         self.reject_external_linked_tail_mutation(&inode)?;
         self.ensure_blocks_for_write_range_locked(&mut inode, offset, len)
+    }
+
+    fn lock_direct_write_allocation(&self, id: InodeId) -> Result<DirectWriteAllocation<'_>> {
+        debug_assert!(!self.uses_journal());
+        let exclusive = self.lock_transactional_metadata_mutation()?;
+        self.inode_cache.lock().direct_write_inode = Some(id);
+        Ok(DirectWriteAllocation {
+            fs: self,
+            _exclusive: exclusive,
+        })
     }
 
     /// Commit cached writeback metadata without allocating data blocks.
@@ -4849,7 +4897,35 @@ mod tests {
             fs.getattr_for_stat_cached(42).unwrap_err().code(),
             ErrCode::EAGAIN
         );
+        assert_eq!(fs.getattr_for_stat(42).unwrap_err().code(), ErrCode::EAGAIN);
         drop(mutation);
+        let mut target = Box::new(Inode::default());
+        target.set_mode(InodeMode::FILE);
+        fs.inode_cache.lock().insert(InodeRef::new(43, target));
+        fs.inode_cache
+            .lock()
+            .insert(InodeRef::new(45, Box::default()));
+        {
+            let _allocation = fs.lock_direct_write_allocation(43).unwrap();
+            assert_eq!(fs.getattr_for_stat(42).unwrap().blocks, 17);
+            assert_eq!(fs.getattr_for_stat(43).unwrap_err().code(), ErrCode::EAGAIN);
+            assert_eq!(fs.getattr_for_stat(44).unwrap_err().code(), ErrCode::EAGAIN);
+            assert_eq!(
+                fs.getattr_for_stat_cached(42).unwrap_err().code(),
+                ErrCode::EAGAIN
+            );
+            assert_eq!(fs.getattr_for_stat(45).unwrap_err().code(), ErrCode::EAGAIN);
+            {
+                let _cache = fs.inode_cache.lock();
+                assert_eq!(fs.getattr_for_stat(42).unwrap_err().code(), ErrCode::EAGAIN);
+            }
+            fs.fail_stop_mutations();
+            assert_eq!(fs.getattr_for_stat(42).unwrap_err().code(), ErrCode::EAGAIN);
+            assert_eq!(fs.getattr_for_stat(45).unwrap_err().code(), ErrCode::EAGAIN);
+            fs.inode_cache.lock().invalidate(42);
+            assert_eq!(fs.getattr_for_stat(42).unwrap_err().code(), ErrCode::EAGAIN);
+        }
+        assert!(fs.inode_cache.lock().direct_write_inode.is_none());
         assert_eq!(device.reads.load(Ordering::SeqCst), 0);
     }
 

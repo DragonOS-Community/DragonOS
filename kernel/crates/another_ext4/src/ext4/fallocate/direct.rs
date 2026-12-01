@@ -2,6 +2,7 @@
 //! retirement ordering. Only affected paths are copied; unchanged subtrees keep
 //! their existing homes. This is ordering safety, not crash-atomic journalling.
 use super::PreallocationProgress;
+use crate::ext4::low_level::DIRECT_RANGE_MAX_BLOCKS;
 use crate::ext4::{extent::ExtentEditTrace, journal_transaction::Transaction, Ext4};
 use crate::{constants::*, ext4_defs::*, prelude::*};
 
@@ -16,6 +17,7 @@ enum Edit {
     Allocate {
         first: LBlockId,
         count: usize,
+        contiguous: bool,
     },
     Punch {
         first: LBlockId,
@@ -39,6 +41,7 @@ struct Prepared {
     inode: InodeRef,
     nodes: Vec<NodeImage>,
     claims: Vec<PBlockId>,
+    allocated_data: Option<(PBlockId, u32)>,
     retire: Vec<PBlockId>,
     removed_data: Option<(PBlockId, u32)>,
 }
@@ -227,17 +230,30 @@ impl Ext4 {
         let limit = end
             .div_ceil(BLOCK_SIZE)
             .min(next.map_or(usize::MAX, |extent| extent.start_lblock() as usize));
-        let mut count = (limit - first as usize).min(DATA_BATCH);
+        let mut count = (limit - first as usize).min(DIRECT_RANGE_MAX_BLOCKS);
+        let mut contiguous = count > 1;
         loop {
             let mut ownership = self.transaction_start(PHASE_CREDITS)?;
-            match self.prepare_direct_range(inode, Edit::Allocate { first, count }, &mut ownership)
-            {
+            match self.prepare_direct_range(
+                inode,
+                Edit::Allocate {
+                    first,
+                    count,
+                    contiguous,
+                },
+                &mut ownership,
+            ) {
                 // Shrink only unpublished private preparation, never retry an
                 // operation after ownership or a new root has reached disk.
                 Err(error)
                     if count > 1 && matches!(error.code(), ErrCode::ENOSPC | ErrCode::E2BIG) =>
                 {
-                    count /= 2;
+                    if contiguous {
+                        contiguous = false;
+                        count = count.min(DATA_BATCH);
+                    } else {
+                        count /= 2;
+                    }
                 }
                 result => {
                     let prepared = result?;
@@ -299,13 +315,34 @@ impl Ext4 {
         let mut nodes = reserved(TREE_BATCH)?;
         let mut locations = reserved(TREE_BATCH)?;
         let mut removed_data = None;
+        let mut allocated_data = None;
         match edit {
-            Edit::Allocate { first, count } => {
-                for delta in 0..count {
-                    let home =
-                        self.transaction_alloc_metadata_block(transaction, inode.id, None)?;
-                    claims.push(home);
-                    let mut extent = Extent::new(first + delta as u32, home, 1);
+            Edit::Allocate {
+                first,
+                count,
+                contiguous,
+            } => {
+                let mut logical = first;
+                let end = first + count as u32;
+                while logical < end {
+                    let (home, blocks) = if contiguous {
+                        let blocks = end - logical;
+                        let range = self.transaction_alloc_range(
+                            transaction,
+                            inode.id,
+                            None,
+                            false,
+                            blocks,
+                        )?;
+                        allocated_data = Some((range.first, blocks));
+                        (range.first, blocks)
+                    } else {
+                        let home =
+                            self.transaction_alloc_metadata_block(transaction, inode.id, None)?;
+                        claims.push(home);
+                        (home, 1)
+                    };
+                    let mut extent = Extent::new(logical, home, blocks as u16);
                     // Reads produce logical zero until the write path persists a
                     // complete block and publishes its initialized extent.
                     extent.mark_unwritten();
@@ -315,6 +352,7 @@ impl Ext4 {
                         &extent,
                         Some(&mut trace),
                     )?;
+                    logical += blocks;
                 }
             }
             Edit::Punch { first, end } => {
@@ -412,7 +450,9 @@ impl Ext4 {
         let blocks = original
             .inode
             .fs_block_count()
-            .checked_add(claims.len() as u64)
+            .checked_add(
+                claims.len() as u64 + allocated_data.map_or(0, |(_, count)| u64::from(count)),
+            )
             .and_then(|blocks| blocks.checked_sub(retire.len() as u64))
             .and_then(|blocks| blocks.checked_sub(removed_count))
             .ok_or_else(|| Ext4Error::new(ErrCode::EIO))?;
@@ -421,6 +461,7 @@ impl Ext4 {
             inode,
             nodes,
             claims,
+            allocated_data,
             retire,
             removed_data,
         })
@@ -479,7 +520,10 @@ impl Ext4 {
             Ok(root) => root,
             Err(error) => {
                 // B never started: none of these claims can be reachable.
-                if self.direct_release_claims(&prepared.claims, None).is_err() {
+                if self
+                    .direct_release_claims(&prepared.claims, prepared.allocated_data)
+                    .is_err()
+                {
                     self.poison(ErrCode::EIO);
                 }
                 return Err(error);

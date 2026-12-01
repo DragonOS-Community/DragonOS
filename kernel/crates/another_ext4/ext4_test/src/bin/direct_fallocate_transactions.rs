@@ -133,7 +133,9 @@ fn functional(path: &str) {
         .create(EXT4_ROOT_INO, "range", InodeMode::FILE | InodeMode::ALL_RW)
         .unwrap();
     device.reset_operation_log();
-    allocate(&fs, file, 17, 130 * BLOCK_SIZE);
+    let length = 130 * BLOCK_SIZE;
+    let progress = fs.preallocate_range_batch(file, 17, length).unwrap();
+    assert_eq!(progress.next_offset, 17 + length);
     seed_unwritten_storage(path, &device, "/range", 65);
     assert_eq!(fs.getattr(file).unwrap().size, 0);
     assert_eq!(fs.getattr(file).unwrap().blocks, 131 * 8);
@@ -314,6 +316,45 @@ fn functional(path: &str) {
     println!("Direct KEEP/unwritten conversion/repeated punch/1500 fragmented extents/multilevel tree collapse: PASS");
 }
 
+// Leave enough free blocks in total, but no contiguous 64-block run.
+fn fragmented_allocation(path: &str) {
+    mkfs(path);
+    let fs = Ext4::load_writable(Arc::new(CrashBlockFile::new(path))).unwrap();
+    let create = |name| {
+        fs.create(EXT4_ROOT_INO, name, InodeMode::FILE | InodeMode::ALL_RW)
+            .unwrap()
+    };
+    let donor = create("donor");
+    let filler = create("filler");
+    let target = create("target");
+    allocate(&fs, donor, 0, 256 * BLOCK_SIZE);
+
+    let mut offset = 0;
+    loop {
+        let free = fs.super_block().unwrap().free_blocks_count();
+        if free <= 24 {
+            break;
+        }
+        let count = (free - 24).min(256) as usize;
+        offset = fs
+            .preallocate_range_batch(filler, offset, count * BLOCK_SIZE)
+            .unwrap()
+            .next_offset;
+    }
+    for logical in (1..255).step_by(2) {
+        fs.punch_block_range(donor, logical, logical + 1).unwrap();
+    }
+    let progress = fs
+        .preallocate_range_batch(target, 0, 64 * BLOCK_SIZE)
+        .unwrap();
+    assert_eq!(progress.next_offset, 64 * BLOCK_SIZE);
+    assert_eq!(fs.getattr(target).unwrap().size, 0);
+    assert!(fs.getattr(target).unwrap().blocks >= 64 * 8);
+    fs.shutdown_writable().unwrap();
+    drop(fs);
+    fsck(path, true);
+}
+
 fn operation(fs: &Ext4, file: u32, kind: &str) -> Result<(), another_ext4::Ext4Error> {
     match kind {
         "batch" | "batch-in-eof" => {
@@ -322,6 +363,9 @@ fn operation(fs: &Ext4, file: u32, kind: &str) -> Result<(), another_ext4::Ext4E
             assert_eq!(n, data.len());
             Ok(())
         }
+        "allocate-range" => fs
+            .preallocate_range_batch(file, 16 * BLOCK_SIZE, 4 * BLOCK_SIZE)
+            .map(|progress| assert_eq!(progress.next_offset, 20 * BLOCK_SIZE)),
         "allocate" => fs
             .preallocate_range_batch(file, 3 * BLOCK_SIZE, BLOCK_SIZE)
             .map(|_| ()),
@@ -389,7 +433,7 @@ fn fault_matrix(base: &str, working: &str, kind: &str) {
     device.reset_operation_log();
     operation(&fs, file, kind).unwrap();
     let persistence = device.operations();
-    if kind == "allocate" {
+    if matches!(kind, "allocate" | "allocate-range") {
         // Replacing an external extent node requires flushes for ownership,
         // the private node image, the inode root and old node retirement.
         assert_eq!(
@@ -610,9 +654,11 @@ fn main() {
     if args.get(1).is_some_and(|arg| arg == "--matrix") {
         fault_matrix(base.to_str().unwrap(), working.to_str().unwrap(), &args[2]);
     } else {
+        fragmented_allocation(functional_image.to_str().unwrap());
         functional(functional_image.to_str().unwrap());
         for kind in [
             "allocate",
+            "allocate-range",
             "punch",
             "convert",
             "extend",

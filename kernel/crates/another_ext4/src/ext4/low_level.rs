@@ -18,7 +18,7 @@ use crate::return_error;
 use core::cmp::min;
 
 const DIRECT_RANGE_MIN_BLOCKS: usize = 4;
-const DIRECT_RANGE_MAX_BLOCKS: usize = 256;
+pub(super) const DIRECT_RANGE_MAX_BLOCKS: usize = 256;
 const DIRECT_RANGE_ZERO_CHUNK_BLOCKS: usize = 8;
 
 enum TransactionalRangePrepare {

@@ -3795,29 +3795,50 @@ impl Ext4 {
                     .checked_add(u64::from(logical - extent.start_lblock()))
                     .ok_or_else(|| Ext4Error::new(ErrCode::EIO))?;
                 // Preallocated nojournal writeback can initialize complete blocks from
-                // one extent with a single ordered publication. Partial blocks retain
+                // a leaf with a single ordered publication. Partial blocks retain
                 // the zero-fill/read-modify-write path below.
                 if !allocate && !self.uses_journal() && extent.is_unwritten() && within == 0 {
                     let extent_left = extent.block_count() - (logical - extent.start_lblock());
-                    let blocks = (data.len() - cursor) / BLOCK_SIZE;
-                    let blocks = blocks
-                        .min(extent_left as usize)
-                        .min(DIRECT_RANGE_MAX_BLOCKS);
-                    if blocks > 1 {
-                        self.validate_data_blocks(home, blocks as u64)?;
-                        count = blocks * BLOCK_SIZE;
-                        self.block_device
-                            .write_blocks(home, &data[cursor..cursor + count])?;
-                        self.block_device.flush()?;
-                        let next = logical
-                            .checked_add(blocks as u32)
-                            .ok_or_else(|| Ext4Error::new(ErrCode::EFBIG))?;
-                        self.direct_publish_written_range_locked(
-                            &mut inode,
-                            logical,
-                            next,
-                            (offset + cursor + count) as u64,
-                        )?;
+                    let available =
+                        ((data.len() - cursor) / BLOCK_SIZE).min(DIRECT_RANGE_MAX_BLOCKS) as u32;
+                    let blocks = available.min(extent_left);
+                    let following = if logical == extent.start_lblock() && blocks < available {
+                        self.following_unwritten_extents(&inode, &extent, available - blocks)?
+                    } else {
+                        Vec::new()
+                    };
+                    if blocks > 1 || !following.is_empty() {
+                        self.validate_data_blocks(home, u64::from(blocks))?;
+                        let mut written = blocks as usize * BLOCK_SIZE;
+                        // The upper filesystem retries EAGAIN as metadata admission.
+                        // Once data I/O starts, propagate a terminal error instead.
+                        let publish = (|| {
+                            self.block_device
+                                .write_blocks(home, &data[cursor..cursor + written])?;
+                            for next in following {
+                                let start = cursor + written;
+                                written += next.block_count() as usize * BLOCK_SIZE;
+                                self.block_device.write_blocks(
+                                    next.start_pblock(),
+                                    &data[start..cursor + written],
+                                )?;
+                            }
+                            self.block_device.flush()?;
+                            self.direct_publish_written_range_locked(
+                                &mut inode,
+                                logical,
+                                logical + (written / BLOCK_SIZE) as u32,
+                                (offset + cursor + written) as u64,
+                            )
+                        })();
+                        publish.map_err(|error| {
+                            if error.code() == ErrCode::EAGAIN {
+                                Ext4Error::new(ErrCode::EIO)
+                            } else {
+                                error
+                            }
+                        })?;
+                        count = written;
                         return Ok(());
                     }
                 }

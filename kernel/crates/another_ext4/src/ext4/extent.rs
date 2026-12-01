@@ -2706,6 +2706,105 @@ impl Ext4 {
         Ok(None)
     }
 
+    /// Collect only the trailing complete unwritten mappings in this leaf.
+    /// The caller holds the mapping exclusion across selection and data I/O.
+    pub(super) fn following_unwritten_extents(
+        &self,
+        inode: &InodeRef,
+        first: &Extent,
+        mut remaining: u32,
+    ) -> Result<Vec<Extent>> {
+        let path = self.find_allocated_path(inode, first.start_lblock(), None)?;
+        let leaf = path.last().ok_or_else(|| Ext4Error::new(ErrCode::EIO))?;
+        let index = leaf.index.map_err(|_| Ext4Error::new(ErrCode::EIO))?;
+        let image = if leaf.pblock == 0 {
+            None
+        } else {
+            Some(self.read_extent_block_from_view(inode, leaf.pblock, None)?)
+        };
+        let node = image
+            .as_ref()
+            .map(|block| ExtentNode::from_bytes(&*block.data))
+            .unwrap_or_else(|| inode.inode.extent_root());
+        let mut logical = first.start_lblock() + first.block_count();
+        let mut following = Vec::new();
+        for slot in index + 1..usize::from(node.header().entries_count()) {
+            let extent = *node.extent_at(slot);
+            if extent.start_lblock() != logical
+                || !extent.is_unwritten()
+                || extent.block_count() > remaining
+            {
+                break;
+            }
+            self.validate_data_blocks(extent.start_pblock(), u64::from(extent.block_count()))?;
+            following
+                .try_reserve(1)
+                .map_err(|_| Ext4Error::new(ErrCode::ENOMEM))?;
+            following.push(extent);
+            remaining -= extent.block_count();
+            logical += extent.block_count();
+        }
+        Ok(following)
+    }
+
+    /// Complete mappings from a single leaf can change state without splitting
+    /// the node or changing its separator. Compact left merges in one pass.
+    pub(in crate::ext4) fn initialize_unwritten_leaf_range(
+        &self,
+        transaction: &mut super::journal_transaction::Transaction<'_>,
+        inode: &mut InodeRef,
+        first: LBlockId,
+        end: LBlockId,
+        trace: &mut ExtentEditTrace,
+    ) -> Result<()> {
+        let path = self.find_allocated_path(inode, first, Some(transaction))?;
+        trace.record_path(&path)?;
+        let leaf = path.last().ok_or_else(|| Ext4Error::new(ErrCode::EIO))?;
+        let start = leaf.index.map_err(|_| Ext4Error::new(ErrCode::ENOENT))?;
+        let mut metadata = super::rw::MetadataIo::transaction(self, transaction);
+        self.edit_extent_node(&mut metadata, inode, leaf.pblock, |node| {
+            let entries = usize::from(node.header().entries_count());
+            let mut dest = start;
+            let mut logical = first;
+            let mut src = start;
+            while logical < end {
+                if src == entries {
+                    return Err(Ext4Error::new(ErrCode::ENOENT));
+                }
+                let extent = *node.extent_at(src);
+                if extent.start_lblock() != logical
+                    || !extent.is_unwritten()
+                    || extent.block_count() > end - logical
+                {
+                    return Err(Ext4Error::new(ErrCode::EIO));
+                }
+                logical += extent.block_count();
+                src += 1;
+                let written = Extent::new(
+                    extent.start_lblock(),
+                    extent.start_pblock(),
+                    extent.block_count() as u16,
+                );
+                if dest > 0 && Extent::can_append(node.extent_at(dest - 1), &written) {
+                    let count = node.extent_at(dest - 1).block_count() + written.block_count();
+                    node.extent_mut_at(dest - 1).set_block_count(count);
+                } else {
+                    *node.extent_mut_at(dest) = written;
+                    dest += 1;
+                }
+            }
+            if dest == src {
+                return Ok(());
+            }
+            for slot in src..entries {
+                *node.extent_mut_at(dest) = *node.extent_at(slot);
+                dest += 1;
+            }
+            node.header_mut().set_entries_count(dest as u16);
+            Ok(())
+        })
+    }
+
     fn edit_extent_node<T>(
         &self,
         metadata: &mut super::rw::MetadataIo<'_, '_, '_>,

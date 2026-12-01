@@ -175,6 +175,57 @@ fn functional(path: &str) {
     assert!(contents[65 * BLOCK_SIZE + 19..]
         .iter()
         .all(|byte| *byte == 0));
+    // Initializing block 1 can merge it back into its initialized left
+    // sibling. Block 2 belongs to the same batch; block 3 follows the batch
+    // and must survive leaf compaction with its unwritten mapping intact.
+    let compact = fs
+        .create(
+            EXT4_ROOT_INO,
+            "compact",
+            InodeMode::FILE | InodeMode::ALL_RW,
+        )
+        .unwrap();
+    let spacer = fs
+        .create(EXT4_ROOT_INO, "spacer", InodeMode::FILE | InodeMode::ALL_RW)
+        .unwrap();
+    allocate(&fs, compact, 0, 2 * BLOCK_SIZE);
+    for index in 2..4 {
+        allocate(&fs, spacer, (index - 2) * BLOCK_SIZE, BLOCK_SIZE);
+        allocate(&fs, compact, index * BLOCK_SIZE, BLOCK_SIZE);
+    }
+    fs.setattr(
+        compact,
+        SetAttr {
+            size: Some((4 * BLOCK_SIZE) as u64),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    fs.write_data_only(compact, 0, &vec![1; BLOCK_SIZE])
+        .unwrap();
+    device.reset_operation_log();
+    assert_eq!(
+        fs.write_data_only(compact, BLOCK_SIZE, &vec![2; 2 * BLOCK_SIZE])
+            .unwrap(),
+        2 * BLOCK_SIZE
+    );
+    assert_eq!(
+        device
+            .operations()
+            .iter()
+            .filter(|op| **op == CrashDeviceOperation::Flush)
+            .count(),
+        2
+    );
+    let mut compacted = vec![0xff; 4 * BLOCK_SIZE];
+    assert_eq!(
+        fs.read(compact, 0, &mut compacted).unwrap(),
+        compacted.len()
+    );
+    for (page, expected) in compacted.chunks(BLOCK_SIZE).zip([1, 2, 2, 0]) {
+        assert!(page.iter().all(|byte| *byte == expected));
+    }
+    assert_eq!(fs.getattr(compact).unwrap().blocks, 32);
     // A hole ends the completed prefix even when later blocks are allocated.
     let sparse = fs
         .create(
@@ -312,6 +363,17 @@ fn functional(path: &str) {
     device.flush().unwrap();
     fs.shutdown_writable().unwrap();
     drop(fs);
+    let stat = Command::new("debugfs")
+        .args(["-R", "stat /compact", path])
+        .output()
+        .unwrap();
+    assert!(stat.status.success());
+    let output = String::from_utf8(stat.stdout).unwrap();
+    let extents = output.split_once("EXTENTS:").unwrap().1;
+    assert!(
+        extents.contains("(0-1):") && extents.contains("(2):") && extents.contains("(3[u]):"),
+        "{extents}"
+    );
     fsck(path, true);
     let reopened = Ext4::load_writable(device).unwrap();
     let mut expected = [0; BLOCK_SIZE];
@@ -370,6 +432,20 @@ fn operation(fs: &Ext4, file: u32, kind: &str) -> Result<(), another_ext4::Ext4E
             assert_eq!(n, data.len());
             Ok(())
         }
+        "fragmented-batch" => {
+            let mut data = vec![0; 4 * BLOCK_SIZE];
+            for (index, page) in data.chunks_mut(BLOCK_SIZE).enumerate() {
+                page.fill(0xa0 + index as u8);
+            }
+            let n = fs.write_data_only_with_completed_end(
+                file,
+                10 * BLOCK_SIZE,
+                &data,
+                (14 * BLOCK_SIZE) as u64,
+            )?;
+            assert_eq!(n, data.len());
+            Ok(())
+        }
         "allocate-range" => fs
             .preallocate_range_batch(file, 16 * BLOCK_SIZE, 4 * BLOCK_SIZE)
             .map(|progress| assert_eq!(progress.next_offset, 20 * BLOCK_SIZE)),
@@ -392,6 +468,29 @@ fn operation(fs: &Ext4, file: u32, kind: &str) -> Result<(), another_ext4::Ext4E
     }
 }
 
+fn check_fragmented_batch(mounted: &Ext4, file: u32, expected_visible: Option<bool>) {
+    let mut bytes = vec![0xff; 16 * BLOCK_SIZE];
+    assert_eq!(mounted.read(file, 0, &mut bytes).unwrap(), bytes.len());
+    let visible = bytes[10 * BLOCK_SIZE] != 0;
+    if let Some(expected) = expected_visible {
+        assert_eq!(visible, expected);
+    }
+    for (index, page) in bytes.chunks(BLOCK_SIZE).enumerate() {
+        let expected = if visible && (10..14).contains(&index) {
+            0xa0 + (index - 10) as u8
+        } else {
+            0
+        };
+        assert!(
+            page.iter().all(|b| *b == expected),
+            "fragmented publication on page {index}"
+        );
+    }
+    let neighbor = mounted.lookup(EXT4_ROOT_INO, "neighbor").unwrap();
+    assert_eq!(mounted.read(neighbor, 0, &mut bytes).unwrap(), bytes.len());
+    assert!(bytes.iter().all(|b| *b == 0x5a));
+}
+
 fn fault_matrix(base: &str, working: &str, kind: &str) {
     let mut needs_offline_repair = 0;
     mkfs(base);
@@ -400,7 +499,21 @@ fn fault_matrix(base: &str, working: &str, kind: &str) {
     let file = fs
         .create(EXT4_ROOT_INO, "fault", InodeMode::FILE | InodeMode::ALL_RW)
         .unwrap();
-    if matches!(kind, "batch" | "batch-in-eof") {
+    if kind == "fragmented-batch" {
+        let other = fs
+            .create(
+                EXT4_ROOT_INO,
+                "neighbor",
+                InodeMode::FILE | InodeMode::ALL_RW,
+            )
+            .unwrap();
+        for logical in 0..16 {
+            let pos = logical * BLOCK_SIZE;
+            allocate(&fs, file, pos, BLOCK_SIZE);
+            allocate(&fs, other, pos, BLOCK_SIZE);
+        }
+        fs.write(other, 0, &vec![0x5a; 16 * BLOCK_SIZE]).unwrap();
+    } else if matches!(kind, "batch" | "batch-in-eof") {
         allocate(&fs, file, 0, 4 * BLOCK_SIZE);
     } else {
         for logical in (0..16).step_by(2) {
@@ -423,7 +536,10 @@ fn fault_matrix(base: &str, working: &str, kind: &str) {
     }
     if kind == "tailgrow" {
         fs.write(file, 0, &[0x51; 17]).unwrap();
-    } else if !matches!(kind, "convert" | "extend" | "batch" | "batch-in-eof") {
+    } else if !matches!(
+        kind,
+        "convert" | "extend" | "batch" | "batch-in-eof" | "fragmented-batch"
+    ) {
         for logical in (0..16).step_by(2) {
             fs.write(file, logical * BLOCK_SIZE, &vec![0x51; BLOCK_SIZE])
                 .unwrap();
@@ -452,6 +568,19 @@ fn fault_matrix(base: &str, working: &str, kind: &str) {
             "{persistence:?}"
         );
     }
+    let root_flush = if kind == "fragmented-batch" {
+        // Payload, COW ownership, new leaf, inode root and retirement.
+        let flushes: Vec<_> = persistence
+            .iter()
+            .enumerate()
+            .filter_map(|(i, op)| (*op == CrashDeviceOperation::Flush).then_some(i))
+            .collect();
+        assert_eq!(flushes.len(), 5, "{persistence:?}");
+        assert_eq!(flushes[3], flushes[2] + 2, "expected one root write");
+        Some(flushes[3])
+    } else {
+        None
+    };
     let operations = persistence.len();
     if kind == "truncate" {
         eprintln!("truncate persistence sequence: {:?}", device.operations());
@@ -460,6 +589,11 @@ fn fault_matrix(base: &str, working: &str, kind: &str) {
     fs.shutdown_writable().unwrap();
     drop(fs);
     fsck(working, true);
+    if kind == "fragmented-batch" {
+        let mounted = Ext4::load_writable(Arc::new(CrashBlockFile::new(working))).unwrap();
+        check_fragmented_batch(&mounted, file, Some(true));
+        mounted.shutdown_writable().unwrap();
+    }
     for (point, power_loss) in (0..operations).flat_map(|point| [(point, false), (point, true)]) {
         fs::copy(base, working).unwrap();
         if power_loss {
@@ -556,6 +690,21 @@ fn fault_matrix(base: &str, working: &str, kind: &str) {
                 assert!(bytes[17..123].iter().all(|byte| *byte == 0));
                 assert_eq!(&bytes[123..], b"converted");
             }
+            drop(mounted);
+            fsck(working, false);
+            continue;
+        }
+        if let Some(flush) = root_flush {
+            // Before the root write, only the old leaf is reachable. After
+            // the root flush, a failed retirement must retain the new data.
+            let expected = if point < flush {
+                Some(false)
+            } else if point > flush {
+                Some(true)
+            } else {
+                None
+            };
+            check_fragmented_batch(&mounted, file, expected);
             drop(mounted);
             fsck(working, false);
             continue;
@@ -673,6 +822,7 @@ fn main() {
             "truncate",
             "batch",
             "batch-in-eof",
+            "fragmented-batch",
         ] {
             fault_matrix(base.to_str().unwrap(), working.to_str().unwrap(), kind);
         }

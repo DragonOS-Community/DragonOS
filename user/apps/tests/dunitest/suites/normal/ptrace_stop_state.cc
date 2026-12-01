@@ -1296,9 +1296,12 @@ TEST(PtraceStopState, InterruptCannotLoseRunnableToPipeSleepTransition) {
 }
 
 TEST(PtraceStopState, InterruptAndResumeSignalSuspend) {
+    int ready[2];
+    ASSERT_EQ(0, pipe(ready));
     const pid_t child = fork();
     ASSERT_GE(child, 0);
     if (child == 0) {
+        close(ready[0]);
         struct sigaction action {};
         action.sa_handler = [](int) {};
         sigemptyset(&action.sa_mask);
@@ -1312,6 +1315,7 @@ TEST(PtraceStopState, InterruptAndResumeSignalSuspend) {
             sigprocmask(SIG_BLOCK, &blocked, nullptr)) _exit(1);
         // A signal already queued under the old mask must interrupt the first wait.
         if (raise(SIGUSR2) || raise(SIGUSR1) || sigsuspend(&temporary) != -1 || errno != EINTR) _exit(3);
+        if (write(ready[1], "R", 1) != 1) _exit(6);
         if (sigsuspend(&temporary) != -1 || errno != EINTR) _exit(4);
         sigset_t current;
         if (sigprocmask(SIG_SETMASK, nullptr, &current) ||
@@ -1320,6 +1324,12 @@ TEST(PtraceStopState, InterruptAndResumeSignalSuspend) {
         _exit(0);
     }
     ChildGuard guard(child);
+    close(ready[1]);
+    char marker = 0;
+    const bool ready_to_suspend = ReadByteUntil(ready[0], &marker);
+    close(ready[0]);
+    ASSERT_TRUE(ready_to_suspend);
+    ASSERT_EQ('R', marker);
     ASSERT_TRUE(WaitForTaskState(child, "S"));
     ASSERT_EQ(0, ptrace_call(PTRACE_SEIZE, child, 0, 0));
     ASSERT_EQ(0, ptrace_call(PTRACE_INTERRUPT, child, 0, 0));

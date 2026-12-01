@@ -331,6 +331,19 @@ fn same_optional_inode(
 }
 
 fn same_inode(left: &Arc<dyn IndexNode>, right: &Arc<dyn IndexNode>) -> Result<bool, SystemError> {
+    // The current backing has already passed metadata revalidation in this
+    // lookup. A fresh mount wrapper can still refer to the exact cached path.
+    if Arc::ptr_eq(left, right) {
+        return Ok(true);
+    }
+    if let (Some(left), Some(right)) = (
+        (left.as_ref() as &dyn core::any::Any).downcast_ref::<MountFSInode>(),
+        (right.as_ref() as &dyn core::any::Any).downcast_ref::<MountFSInode>(),
+    ) {
+        if left.same_path_ref(right) {
+            return Ok(true);
+        }
+    }
     if !Arc::ptr_eq(&left.fs(), &right.fs()) {
         return Ok(false);
     }

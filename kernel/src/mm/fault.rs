@@ -1845,17 +1845,16 @@ impl PageFaultHandler {
         let mlocked = vma_guard.vm_flags().contains(VmFlags::VM_LOCKED);
 
         let mut map_flags = vma_guard.flags();
-        if is_private_cow {
-            // COW already produced a private page. Publish its write permission
-            // now instead of faulting and copying it again on the same write.
+        if flags.contains(FaultFlags::FAULT_FLAG_WRITE) {
+            // Private COW or shared page_mkwrite has completed. Publish the
+            // write permission now so the same store need not fault again.
             map_flags = map_flags
                 .set_write(vma_guard.vm_flags().contains(VmFlags::VM_WRITE))
                 .set_dirty(true);
-        } else if (is_private_file_vma
+        } else if is_private_file_vma
             || vma_guard
                 .vm_flags()
-                .contains(VmFlags::VM_SHARED | VmFlags::VM_WRITE))
-            && !flags.contains(FaultFlags::FAULT_FLAG_WRITE)
+                .contains(VmFlags::VM_SHARED | VmFlags::VM_WRITE)
         {
             map_flags = map_flags.set_write(false);
         }

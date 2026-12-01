@@ -254,8 +254,8 @@ TEST(PageFaultAccounting, AnonymousFirstFaultPreservesProtection) {
   }
 }
 
-// A cached private-file first write must install its new anonymous copy writable.
-TEST(PageFaultAccounting, PrivateFileFirstWriteNeedsOneFaultPerPage) {
+// Exercise a missing PTE backed by a page already resident in the file cache.
+void CheckFileFirstWrite(int map_type) {
   constexpr size_t kPages = 64;
   constexpr size_t kLength = kPages * kPageSize;
   std::vector<uint8_t> file_bytes(kLength, 0x31);
@@ -263,16 +263,22 @@ TEST(PageFaultAccounting, PrivateFileFirstWriteNeedsOneFaultPerPage) {
   void* target = MAP_FAILED;
   void* view = MAP_FAILED;
   void* scratch = MAP_FAILED;
-  char path[] = "/tmp/dunitest-private-fault-XXXXXX";
+  char path[] = "/tmp/dunitest-file-fault-XXXXXX";
   bool linked = false;
 
   // Fatal assertions leave this scope, then the common cleanup below runs.
   [&] {
-    fd = mkstemp(path);
-    ASSERT_GE(fd, 0) << strerror(errno);
-    linked = true;
-    ASSERT_EQ(0, unlink(path)) << strerror(errno);
-    linked = false;
+    if (map_type == MAP_SHARED) {
+      // Disk writeback can legitimately write-protect an already dirty PTE.
+      fd = syscall(SYS_memfd_create, "shared-first-write", 0);
+      ASSERT_GE(fd, 0) << strerror(errno);
+    } else {
+      fd = mkstemp(path);
+      ASSERT_GE(fd, 0) << strerror(errno);
+      linked = true;
+      ASSERT_EQ(0, unlink(path)) << strerror(errno);
+      linked = false;
+    }
     size_t done = 0;
     while (done < kLength) {
       const ssize_t n = pwrite(fd, file_bytes.data() + done, kLength - done, done);
@@ -285,7 +291,7 @@ TEST(PageFaultAccounting, PrivateFileFirstWriteNeedsOneFaultPerPage) {
     const auto* original = static_cast<volatile const uint8_t*>(view);
     // Populate the file cache and independent view before creating the target.
     for (size_t i = 0; i < kLength; ++i) ASSERT_EQ(0x31, original[i]);
-    target = mmap(nullptr, kLength, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    target = mmap(nullptr, kLength, PROT_READ | PROT_WRITE, map_type, fd, 0);
     ASSERT_NE(MAP_FAILED, target) << strerror(errno);
     ASSERT_EQ(0, madvise(target, kLength, MADV_NOHUGEPAGE)) << strerror(errno);
     scratch = mmap(nullptr, kLength, PROT_READ | PROT_WRITE,
@@ -309,7 +315,12 @@ TEST(PageFaultAccounting, PrivateFileFirstWriteNeedsOneFaultPerPage) {
     for (long result : results) ASSERT_EQ(0, result);
     EXPECT_EQ(0, usage[1].ru_minflt - usage[0].ru_minflt);
     EXPECT_EQ(0, usage[2].ru_minflt - usage[1].ru_minflt);
-    EXPECT_EQ(static_cast<long>(kPages), usage[3].ru_minflt - usage[2].ru_minflt);
+    const long first_write_faults = usage[3].ru_minflt - usage[2].ru_minflt;
+    if (map_type == MAP_PRIVATE) {
+      EXPECT_EQ(static_cast<long>(kPages), first_write_faults);
+    } else {
+      EXPECT_LE(first_write_faults, static_cast<long>(kPages));
+    }
     EXPECT_EQ(0, usage[4].ru_minflt - usage[3].ru_minflt);
     EXPECT_EQ(0, usage[4].ru_majflt - usage[0].ru_majflt);
     done = 0;
@@ -319,16 +330,18 @@ TEST(PageFaultAccounting, PrivateFileFirstWriteNeedsOneFaultPerPage) {
       ASSERT_GT(n, 0) << strerror(errno);
       done += static_cast<size_t>(n);
     }
-    bool isolated = true;
-    bool private_contents = true;
+    bool backing_contents = true;
+    bool mapped_contents = true;
     for (size_t i = 0; i < kLength; ++i) {
-      isolated = isolated && file_bytes[i] == 0x31 && original[i] == 0x31;
-      private_contents = private_contents &&
-          bytes[i] == (i % kPageSize == 0 ? 0xa5 : 0x31);
+      const uint8_t written = i % kPageSize == 0 ? 0xa5 : 0x31;
+      const uint8_t expected_backing = map_type == MAP_SHARED ? written : 0x31;
+      backing_contents = backing_contents && file_bytes[i] == expected_backing &&
+                         original[i] == expected_backing;
+      mapped_contents = mapped_contents && bytes[i] == written;
     }
-    EXPECT_TRUE(isolated);
-    EXPECT_TRUE(private_contents);
-    // Downgrading the newly writable private page must revoke write access.
+    EXPECT_TRUE(backing_contents);
+    EXPECT_TRUE(mapped_contents);
+    // Downgrading the newly writable page must revoke write access.
     ASSERT_EQ(0, mprotect(target, kLength, PROT_READ));
     const pid_t child = fork();
     if (child == 0) {
@@ -354,13 +367,21 @@ TEST(PageFaultAccounting, PrivateFileFirstWriteNeedsOneFaultPerPage) {
     ASSERT_EQ(0, mprotect(target, kLength, PROT_READ | PROT_WRITE));
     bytes[0] = 0x77;
     EXPECT_EQ(0x77, bytes[0]);
-    EXPECT_EQ(0x31, original[0]);
+    EXPECT_EQ(map_type == MAP_SHARED ? 0x77 : 0x31, original[0]);
   }();
   if (scratch != MAP_FAILED) EXPECT_EQ(0, munmap(scratch, kLength));
   if (target != MAP_FAILED) EXPECT_EQ(0, munmap(target, kLength));
   if (view != MAP_FAILED) EXPECT_EQ(0, munmap(view, kLength));
   if (fd >= 0) EXPECT_EQ(0, close(fd));
   if (linked) EXPECT_EQ(0, unlink(path));
+}
+
+TEST(PageFaultAccounting, PrivateFileFirstWriteNeedsOneFaultPerPage) {
+  CheckFileFirstWrite(MAP_PRIVATE);
+}
+
+TEST(PageFaultAccounting, SharedFileFirstWriteAvoidsSecondFault) {
+  CheckFileFirstWrite(MAP_SHARED);
 }
 
 TEST(PageFaultAccounting, AnonymousWriteUpdatesTaskAndVmstat) {

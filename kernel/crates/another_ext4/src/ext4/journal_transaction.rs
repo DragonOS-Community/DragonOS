@@ -701,10 +701,28 @@ impl Transaction<'_> {
                 false,
             );
         }
-        for staged in self.staged.values() {
-            if let Err(error) = write_bytes(device, staged.home, staged.bytes()) {
-                return self.fail(error, CommitFailure::CommitUncertain, true);
+        let mut next_home = None;
+        let mut run = 0;
+        let mut longest = 1;
+        for &home in self.staged.keys() {
+            run = if next_home == Some(home) { run + 1 } else { 1 };
+            longest = longest.max(run);
+            if longest == MAX_COALESCED_WRITE_BLOCKS {
+                break;
             }
+            next_home = home.checked_add(1);
+        }
+        let mut scratch = Vec::new();
+        // Coalescing is optional, including after an earlier phase became durable.
+        if longest > 1 && scratch.try_reserve_exact(longest * BLOCK_SIZE).is_err() {
+            longest = 1;
+        }
+        let images = self
+            .staged
+            .values()
+            .map(|block| (block.home, block.bytes()));
+        if let Err(error) = write_contiguous_blocks(device, images, &mut scratch, longest) {
+            return self.fail(error, CommitFailure::CommitUncertain, true);
         }
         if let Err(error) = device.flush() {
             return self.fail(error, CommitFailure::CommitUncertain, true);
@@ -1301,33 +1319,31 @@ fn write_contiguous_blocks<'a>(
     scratch: &mut Vec<u8>,
     max_blocks: usize,
 ) -> Result<()> {
-    debug_assert!(
-        max_blocks <= MAX_COALESCED_WRITE_BLOCKS && scratch.capacity() >= max_blocks * BLOCK_SIZE,
-        "journal write scratch must be reserved before the active tail"
-    );
-    scratch.clear();
-    let mut first: Option<PBlockId> = None;
-    let mut previous: Option<PBlockId> = None;
-
-    for (physical, image) in blocks {
-        let at_capacity = scratch.len() == max_blocks * BLOCK_SIZE;
-        let contiguous = previous.and_then(|previous| previous.checked_add(1)) == Some(physical);
-        if !scratch.is_empty() && (at_capacity || !contiguous) {
-            device.write_blocks(first.expect("non-empty run has a first block"), scratch)?;
-            scratch.clear();
-            first = None;
+    debug_assert!((1..=MAX_COALESCED_WRITE_BLOCKS).contains(&max_blocks));
+    debug_assert!(max_blocks == 1 || scratch.capacity() >= max_blocks * BLOCK_SIZE);
+    let mut blocks = blocks.into_iter().peekable();
+    while let Some((first, image)) = blocks.next() {
+        let mut last = first;
+        if max_blocks == 1
+            || blocks
+                .peek()
+                .is_none_or(|(next, _)| last.checked_add(1) != Some(*next))
+        {
+            device.write_blocks(first, image)?;
+            continue;
         }
-        if first.is_none() {
-            first = Some(physical);
-        }
-        debug_assert!(scratch.len() + BLOCK_SIZE <= scratch.capacity());
-        scratch.extend_from_slice(image);
-        previous = Some(physical);
-    }
-
-    if !scratch.is_empty() {
-        device.write_blocks(first.expect("non-empty run has a first block"), scratch)?;
         scratch.clear();
+        scratch.extend_from_slice(image);
+        while scratch.len() < max_blocks * BLOCK_SIZE {
+            let Some((physical, image)) =
+                blocks.next_if(|(next, _)| last.checked_add(1) == Some(*next))
+            else {
+                break;
+            };
+            scratch.extend_from_slice(image);
+            last = physical;
+        }
+        device.write_blocks(first, scratch)?;
     }
     Ok(())
 }
@@ -1494,6 +1510,32 @@ pub(super) mod tests {
         assert_eq!(publisher.1.load(Ordering::SeqCst), 1);
         assert_eq!(device.flushes.load(Ordering::SeqCst), 1);
         assert!(core.start(1).is_ok());
+    }
+
+    #[test]
+    fn ordered_direct_phase_partial_contiguous_write_never_publishes() {
+        let device = MemoryDevice::new();
+        device.partial_bulk_call.store(0, Ordering::SeqCst);
+        device.partial_bulk_prefix.store(1, Ordering::SeqCst);
+        let publisher = Publisher(AtomicUsize::new(0));
+        let core = DirectTransactionCore::new(128).unwrap();
+        let mut transaction = core.start(3).unwrap();
+        for home in [2, 3, 8] {
+            transaction
+                .stage(home, Box::new([home as u8; BLOCK_SIZE]))
+                .unwrap();
+        }
+        let error = transaction
+            .commit_direct_flush_before_publish(&device, &publisher)
+            .unwrap_err();
+        assert_eq!(error.failure, CommitFailure::CommitUncertain);
+        assert!(error.poisoned);
+        assert_eq!(&*device.bulk_writes.lock(), &[(2, 2)]);
+        assert_eq!(device.stable_block(2).unwrap()[0], 2);
+        assert!(device.stable_block(3).is_none());
+        assert_eq!(device.flushes.load(Ordering::SeqCst), 0);
+        assert_eq!(publisher.0.load(Ordering::SeqCst), 0);
+        assert_eq!(core.start(1).err().unwrap().code(), ErrCode::EROFS);
     }
 
     #[test]

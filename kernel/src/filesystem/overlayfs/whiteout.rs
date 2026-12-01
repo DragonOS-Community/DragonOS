@@ -7,11 +7,15 @@ use system_error::SystemError;
 pub(super) const WHITEOUT_DEV: DeviceNumber = DeviceNumber::new(Major::UNNAMED_MAJOR, 0);
 
 impl OvlInode {
+    pub(super) fn is_whiteout_metadata(metadata: &vfs::Metadata) -> bool {
+        metadata.file_type == FileType::CharDevice && metadata.raw_dev == WHITEOUT_DEV
+    }
+
     pub(super) fn is_whiteout_inode_checked(
         inode: &Arc<dyn IndexNode>,
     ) -> Result<bool, SystemError> {
         let metadata = inode.metadata()?;
-        Ok(metadata.file_type == FileType::CharDevice && metadata.raw_dev == WHITEOUT_DEV)
+        Ok(Self::is_whiteout_metadata(&metadata))
     }
 
     pub(super) fn is_whiteout_inode(inode: &Arc<dyn IndexNode>) -> bool {

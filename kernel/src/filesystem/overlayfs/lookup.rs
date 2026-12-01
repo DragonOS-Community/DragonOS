@@ -159,10 +159,10 @@ fn find_locked_revalidated(
     if let Some(ref upper) = *inode.upper_inode.lock() {
         match lookup_backing(upper, name) {
             Ok(found) => {
-                if OvlInode::is_whiteout_inode(&found) {
+                let metadata = found.metadata()?;
+                if OvlInode::is_whiteout_metadata(&metadata) {
                     return Err(SystemError::ENOENT);
                 }
-                let metadata = found.metadata()?;
                 upper_file_type = Some(metadata.file_type);
                 visible_nlinks = Some(metadata.nlinks);
                 upper_inode = Some(found);
@@ -170,10 +170,6 @@ fn find_locked_revalidated(
             Err(SystemError::ENOENT) => {}
             Err(err) => return Err(err),
         }
-    }
-
-    if inode.has_whiteout(name) {
-        return Err(SystemError::ENOENT);
     }
 
     let previous = cached
@@ -198,13 +194,13 @@ fn find_locked_revalidated(
             }
             match lookup_backing_name(lower, name) {
                 Ok(Some(found)) => {
-                    if OvlInode::is_whiteout_inode(&found) {
+                    let metadata = found.metadata()?;
+                    if OvlInode::is_whiteout_metadata(&metadata) {
                         if upper_inode.is_none() {
                             return Err(SystemError::ENOENT);
                         }
                         break;
                     }
-                    let metadata = found.metadata()?;
                     let lower_file_type = metadata.file_type;
                     if upper_inode.is_none() && visible_nlinks.is_none() {
                         lower_visible_file_type = Some(lower_file_type);

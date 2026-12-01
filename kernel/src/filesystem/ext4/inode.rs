@@ -4043,12 +4043,15 @@ impl LockedExt4Inode {
     ) -> Result<(), SystemError> {
         let mut offset = range.start;
         let end = range.end;
-        let mut image = another_ext4::Block::try_zeroed_data()?;
+        let mut tail_image = None;
         while offset < end {
             // MM locks and entry waits never nest inside size/io/mapping gates.
             let tail = (grow && size < end && !size.is_multiple_of(MMArch::PAGE_SIZE))
                 .then_some(size >> MMArch::PAGE_SHIFT);
             if let Some(index) = tail {
+                if tail_image.is_none() {
+                    tail_image = Some(another_ext4::Block::try_zeroed_data()?);
+                }
                 cache.unmap_mapping_pages(index, Some(index + 1))?;
             }
             let invalidate = cache.invalidate_write();
@@ -4073,13 +4076,16 @@ impl LockedExt4Inode {
             let _mapping = self.mapping_io.close_for_mutation();
             let _metadata = self.metadata_commit_lock.lock();
             if let Some(page) = page_guard.as_mut() {
+                let image = tail_image
+                    .as_mut()
+                    .expect("pinned EOF tail has a scratch block");
                 unsafe {
                     image.copy_from_slice(page.as_slice());
                 }
                 image[size % MMArch::PAGE_SIZE..].fill(0);
                 fs.retry_metadata_contention(|| {
                     fs.fs
-                        .write_existing_block_image(inode_num, tail.unwrap() as u32, &image)
+                        .write_existing_block_image(inode_num, tail.unwrap() as u32, image)
                 })?;
                 // Only after the existing initialized block is durably zeroed
                 // may the cache tail and the subsequently enlarged EOF appear.

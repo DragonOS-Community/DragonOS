@@ -576,10 +576,7 @@ impl PageCache {
         start_page_index: usize,
         end_page_index: usize,
     ) -> Vec<Arc<LockedVMA>> {
-        let _guard = self.i_mmap_read();
-        self.file_vmas
-            .lock_irqsave()
-            .collect_all()
+        self.collect_file_vmas()
             .into_iter()
             .filter(|vma| {
                 let guard = vma.lock();
@@ -597,9 +594,13 @@ impl PageCache {
         &self,
         page_range: Option<(usize, Option<usize>)>,
     ) -> (u64, Vec<Arc<LockedVMA>>) {
-        let _guard = self.i_mmap_read();
-        let seq = self.file_vma_seq();
-        let mut vmas = self.file_vmas.lock_irqsave().collect_all();
+        // Pin index members and sample their generation together. Range checks
+        // may sleep on an individual VMA, so perform them outside the index locks.
+        let (seq, mut vmas) = {
+            let _guard = self.i_mmap_read();
+            let vmas = self.file_vmas.lock_irqsave().collect_all();
+            (self.file_vma_seq(), vmas)
+        };
         if let Some((start_page_index, end_page_index_exclusive)) = page_range {
             vmas.retain(|vma| {
                 vma.file_pgoff_intersection(start_page_index, end_page_index_exclusive)

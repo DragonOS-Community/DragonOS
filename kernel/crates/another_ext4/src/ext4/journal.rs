@@ -540,12 +540,16 @@ impl Ext4 {
                 crate::ext4_defs::BlockGroupDesc::from_bytes(&image.bytes()[offset as usize..]);
         }
 
-        // Transactional inode and directory mutations must not leave value
-        // snapshots from before the checkpoint visible after commit.
-        self.inode_cache.lock().entries.retain(|inode_id, _| {
-            self.inode_disk_pos(*inode_id)
-                .map(|(block, _)| !blocks.contains_key(&block))
-                .unwrap_or(false)
+        // A published inode-table block also contains neighboring inodes.
+        // Keep resident values whose complete on-disk slot is still current.
+        self.inode_cache.lock().entries.retain(|inode_id, cached| {
+            let Ok((home, offset)) = self.inode_disk_pos(*inode_id) else {
+                return false;
+            };
+            blocks.get(&home).is_none_or(|image| {
+                let slot = cached.inode.to_bytes();
+                image.bytes()[offset..offset + slot.len()] == *slot
+            })
         });
     }
 }

@@ -64,8 +64,8 @@ impl Ext4 {
             })
     }
 
-    /// Advance through an existing allocation or allocate exactly one missing
-    /// physical block. Return only after publication and after releasing locks.
+    /// Skip an allocated extent or reserve a bounded prefix of the next hole.
+    /// On success the returned offset includes only published allocations.
     pub fn preallocate_range_batch(
         &self,
         id: InodeId,

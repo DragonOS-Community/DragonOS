@@ -3101,10 +3101,7 @@ impl Ext4 {
             return self.ensure_blocks_for_write_range_locked(&mut inode, offset, len);
         }
         if self.supports_direct_range_stage() {
-            // Classify the request under a compatible direct guard first.
-            // Unsupported small, overwrite, sparse, and oversized writes can
-            // continue through the legacy allocator without ever contending
-            // for the exclusive transaction snapshot gate.
+            // Already mapped writes only need a compatible guard.
             {
                 let _metadata_guard = self.lock_direct_metadata_mutation()?;
                 let _mutation_guard =
@@ -3118,7 +3115,10 @@ impl Ext4 {
                     return Ok(());
                 }
             }
-            let outcome = {
+            // The allocation check validated a nonempty range. Trimming a
+            // mapped prefix can only reduce its logical block count.
+            let last_block = (offset + len - 1) / BLOCK_SIZE;
+            if last_block - offset / BLOCK_SIZE + 1 >= DIRECT_RANGE_MIN_BLOCKS {
                 let _metadata_guard = self.lock_transactional_metadata_mutation()?;
                 let _mutation_guard =
                     self.inode_mutation_locks[self.inode_mutation_lock_index(id)].lock();
@@ -3127,10 +3127,12 @@ impl Ext4 {
                     return_error!(ErrCode::EINVAL, "Invalid inode {}", id);
                 }
                 self.reject_external_linked_tail_mutation(&inode)?;
-                self.try_prepare_transactional_range(&mut inode, offset, len)?
-            };
-            if matches!(outcome, TransactionalRangePrepare::Handled) {
-                return Ok(());
+                if matches!(
+                    self.try_prepare_transactional_range(&mut inode, offset, len)?,
+                    TransactionalRangePrepare::Handled
+                ) {
+                    return Ok(());
+                }
             }
         }
         let _metadata_guard = self.lock_transactional_metadata_mutation()?;

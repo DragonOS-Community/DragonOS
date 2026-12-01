@@ -138,7 +138,7 @@ pub(super) struct DirVersion {
 struct DirStateData {
     generation: u64,
     readdir_cache: Option<(u64, Arc<Vec<DirectoryEntry>>)>,
-    lookup_cache: BTreeMap<String, Weak<OvlInode>>,
+    lookup_cache: BTreeMap<String, lookup::CachedLookup>,
     lookup_order: VecDeque<String>,
     backing_version: Option<Vec<DirVersion>>,
 }
@@ -189,30 +189,23 @@ impl DirState {
         data.readdir_cache = Some((generation, entries));
     }
 
-    pub(super) fn cached_lookup(
-        &self,
-        version: &[DirVersion],
-        name: &str,
-    ) -> Option<Arc<OvlInode>> {
+    pub(super) fn cached_lookup(&self, version: &[DirVersion], name: &str) -> lookup::CachedLookup {
         let mut data = self.data.lock();
         Self::revalidate(&mut data, version)
             .lookup_cache
             .get(name)
-            .and_then(Weak::upgrade)
+            .cloned()
+            .unwrap_or_default()
     }
 
-    pub(super) fn cache_lookup(&self, name: &str, inode: Arc<OvlInode>) {
-        if name == "." || name == ".." {
+    pub(super) fn cache_lookup(&self, name: &str, entry: lookup::CachedLookup) {
+        let mut data = self.data.lock();
+        if let Some(previous) = data.lookup_cache.get_mut(name) {
+            *previous = entry;
             return;
         }
-        let mut data = self.data.lock();
-        if data
-            .lookup_cache
-            .insert(name.to_string(), Arc::downgrade(&inode))
-            .is_none()
-        {
-            data.lookup_order.push_back(name.to_string());
-        }
+        data.lookup_cache.insert(name.to_string(), entry);
+        data.lookup_order.push_back(name.to_string());
         while data.lookup_cache.len() > LOOKUP_CACHE_CAPACITY {
             if let Some(oldest) = data.lookup_order.pop_front() {
                 data.lookup_cache.remove(&oldest);

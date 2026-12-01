@@ -321,6 +321,14 @@ impl Drop for VirtioFsFs {
 }
 
 impl FileSystem for VirtioFsFs {
+    fn lookup_backing_name(
+        &self,
+        inode: &Arc<dyn IndexNode>,
+        name: &str,
+    ) -> Result<Option<Arc<dyn IndexNode>>, SystemError> {
+        self.inner.lookup_backing_name(inode, name)
+    }
+
     fn shared_mount_superblock_state(&self, _flags: MountFlags) -> Option<Arc<SuperBlockState>> {
         Some(self.superblock.clone())
     }

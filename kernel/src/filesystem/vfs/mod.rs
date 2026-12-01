@@ -3643,6 +3643,16 @@ pub trait FileSystem: Any + Sync + Send + Debug {
         inode.find(name)
     }
 
+    /// None denotes a confirmed absent name. Errors from other lookup stages
+    /// retain their errno, including ENOENT.
+    fn lookup_backing_name(
+        &self,
+        inode: &Arc<dyn IndexNode>,
+        name: &str,
+    ) -> Result<Option<Arc<dyn IndexNode>>, SystemError> {
+        self.find_in_view(inode, name).map(Some)
+    }
+
     /// Cache-only mount-view lookup. The default must not bypass view-specific
     /// name resolution (for example sysfs network namespaces).
     fn cached_find_in_view(

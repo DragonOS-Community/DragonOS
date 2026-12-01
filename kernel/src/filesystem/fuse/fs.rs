@@ -700,6 +700,17 @@ impl MountableFileSystem for FuseFS {
 register_mountable_fs!(FuseFS, FUSEFSMAKER, "fuse");
 
 impl FileSystem for FuseFS {
+    fn lookup_backing_name(
+        &self,
+        inode: &Arc<dyn IndexNode>,
+        name: &str,
+    ) -> Result<Option<Arc<dyn IndexNode>>, SystemError> {
+        let Some(node) = inode.as_any_ref().downcast_ref::<FuseNode>() else {
+            return self.find_in_view(inode, name).map(Some);
+        };
+        node.lookup_name(name.as_bytes())
+    }
+
     fn page_cache_writeback_domain(&self) -> Option<&Arc<PageCacheWritebackDomain>> {
         Some(&self.writeback_domain)
     }

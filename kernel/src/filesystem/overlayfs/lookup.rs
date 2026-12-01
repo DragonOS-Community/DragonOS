@@ -1,21 +1,80 @@
 use super::inode::OvlInode;
+use crate::filesystem::fuse::inode::FuseNode;
+use crate::filesystem::vfs::mount::MountFSInode;
 use crate::filesystem::vfs::{FileType, IndexNode};
 use crate::libs::casting::DowncastArc;
-use alloc::sync::Arc;
+use crate::process::{
+    cred::Cred,
+    pid::{Pid, PidType},
+    ProcessManager,
+};
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use system_error::SystemError;
+
+/// A hint about absent lower bindings in this merged directory. Positive
+/// bindings and stopping entries (including whiteouts) are always revalidated.
+#[derive(Clone, Debug, Default)]
+pub(super) struct CachedLookup {
+    child: Weak<OvlInode>,
+    lower_misses: Option<LowerMisses>,
+}
+
+#[derive(Clone, Debug)]
+struct LowerMisses {
+    parent: Weak<OvlInode>,
+    caller: Weak<Pid>,
+    cred: Weak<Cred>,
+    slots: u64,
+}
+
+impl LowerMisses {
+    fn new(parent: &OvlInode, slots: u64) -> Option<Self> {
+        if slots == 0 {
+            return None;
+        }
+        let caller = ProcessManager::current_pcb().task_pid_ptr(PidType::TGID)?;
+        Some(Self {
+            parent: parent.self_ref.clone(),
+            caller: Arc::downgrade(&caller),
+            cred: Arc::downgrade(&ProcessManager::current_cred()),
+            slots,
+        })
+    }
+
+    fn applies(&self, parent: &OvlInode) -> bool {
+        self.parent.ptr_eq(&parent.self_ref)
+            && self.cred.as_ptr() == Arc::as_ptr(&ProcessManager::current_cred())
+            && ProcessManager::current_pcb()
+                .task_pid_ptr(PidType::TGID)
+                .is_some_and(|caller| self.caller.as_ptr() == Arc::as_ptr(&caller))
+    }
+}
+
+/// Only skip a name probe on a live FUSE lower, in the same lookup context.
+/// Other filesystems may resolve names from a caller-specific mount view.
+fn reusable_lower_miss(parent: &Arc<dyn IndexNode>) -> bool {
+    parent
+        .as_any_ref()
+        .downcast_ref::<FuseNode>()
+        .is_some_and(|node| node.check_not_stale().is_ok() && node.conn().permits_cached_lookup())
+}
 
 /// Backing layers use a dentry lookup, never a pathname walk through mounts.
 pub(super) fn lookup_backing(
     parent: &Arc<dyn IndexNode>,
     name: &str,
 ) -> Result<Arc<dyn IndexNode>, SystemError> {
-    match parent
-        .clone()
-        .downcast_arc::<crate::filesystem::vfs::mount::MountFSInode>()
-    {
-        Some(mounted) => mounted.lookup_backing(name),
-        None => parent.find(name),
+    lookup_backing_name(parent, name)?.ok_or(SystemError::ENOENT)
+}
+
+fn lookup_backing_name(
+    parent: &Arc<dyn IndexNode>,
+    name: &str,
+) -> Result<Option<Arc<dyn IndexNode>>, SystemError> {
+    match parent.clone().downcast_arc::<MountFSInode>() {
+        Some(mounted) => mounted.lookup_backing_name(name),
+        None => parent.find(name).map(Some),
     }
 }
 
@@ -117,12 +176,28 @@ fn find_locked_revalidated(
         return Err(SystemError::ENOENT);
     }
 
+    let previous = cached
+        .lower_misses
+        .as_ref()
+        .filter(|misses| misses.applies(inode));
+    let previous_slots = previous.map_or(0, |misses| misses.slots);
+    let mut missing_slots = 0;
     let mut lower_inodes = Vec::new();
     if matches!(upper_file_type, None | Some(FileType::Dir)) {
         let mut merge_dirs = upper_file_type == Some(FileType::Dir);
-        for lower in &inode.lower_inodes {
-            match lookup_backing(lower, name) {
-                Ok(found) => {
+        for (slot, lower) in inode.lower_inodes.iter().enumerate() {
+            // A bounded hint; additional layers always follow the normal path.
+            let bit = if slot < u64::BITS as usize {
+                1u64 << slot
+            } else {
+                0
+            };
+            if previous_slots & bit != 0 && reusable_lower_miss(lower) {
+                missing_slots |= bit;
+                continue;
+            }
+            match lookup_backing_name(lower, name) {
+                Ok(Some(found)) => {
                     if OvlInode::is_whiteout_inode(&found) {
                         if upper_inode.is_none() {
                             return Err(SystemError::ENOENT);
@@ -150,6 +225,11 @@ fn find_locked_revalidated(
                         break;
                     }
                 }
+                Ok(None) => {
+                    if bit != 0 && reusable_lower_miss(lower) {
+                        missing_slots |= bit;
+                    }
+                }
                 Err(SystemError::ENOENT) => {}
                 Err(err) => return Err(err),
             }
@@ -157,6 +237,17 @@ fn find_locked_revalidated(
     }
 
     if upper_inode.is_none() && lower_inodes.is_empty() {
+        if missing_slots != 0
+            && (missing_slots != previous_slots || cached.child.strong_count() != 0)
+        {
+            state.cache_lookup(
+                name,
+                CachedLookup {
+                    child: Weak::new(),
+                    lower_misses: LowerMisses::new(inode, missing_slots),
+                },
+            );
+        }
         return Err(SystemError::ENOENT);
     }
 
@@ -164,11 +255,20 @@ fn find_locked_revalidated(
         .or(lower_visible_file_type)
         .ok_or(SystemError::EIO)?;
 
-    if let Some(cached) = cached {
+    if let Some(cached) = cached.child.upgrade() {
         if cached.redirect == child_redirect
             && cached.file_type == file_type
             && same_backing_set(&cached, upper_inode.as_ref(), &lower_inodes)?
         {
+            if missing_slots != previous_slots {
+                state.cache_lookup(
+                    name,
+                    CachedLookup {
+                        child: Arc::downgrade(&cached),
+                        lower_misses: LowerMisses::new(inode, missing_slots),
+                    },
+                );
+            }
             return Ok(cached);
         }
     }
@@ -193,7 +293,13 @@ fn find_locked_revalidated(
         return find_locked_revalidated(inode, name, state, true);
     };
 
-    state.cache_lookup(name, child.clone());
+    state.cache_lookup(
+        name,
+        CachedLookup {
+            child: Arc::downgrade(&child),
+            lower_misses: LowerMisses::new(inode, missing_slots),
+        },
+    );
 
     Ok(child)
 }

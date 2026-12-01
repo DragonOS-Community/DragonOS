@@ -158,10 +158,11 @@ impl InnerAddressSpace {
 
                 // Create new VMA
                 let mut child_vma = vma_guard.clone_info_only();
+                // Registering the child takes the file mapping index write lock.
+                drop(vma_guard);
                 child_vma.vm_flags &= VmFlags::VM_LOCKED_CLEAR_MASK;
                 let new_vma = LockedVMA::try_new(child_vma, creator)?;
                 new_guard.mappings.insert_vma(new_vma.clone());
-                drop(vma_guard);
 
                 if let Some(sysv_shm) = sysv_shm {
                     if let Err(err) = sysv_shm.open_vma() {

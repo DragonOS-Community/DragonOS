@@ -646,13 +646,11 @@ fn allocate_registered_data_page_initialized_with_request(
     // The constructor takes ownership on success AND Arc allocation failure.
     raw.remaining = 0;
     let page = Page::try_new_with_charge_typed(paddr, page_type, flags, charge)?;
+    // Check spare capacity in the publication transaction. Only a full
+    // index needs capacity prepared after dropping the publication guards.
+    let mut manager_capacity: Option<HashMap<PhysAddr, Arc<Page>>> = None;
+    let mut lru_capacity: Option<PreparedPageLruCapacity> = None;
     loop {
-        let mut manager_capacity = prepare_manager_capacity()?;
-        let mut lru_capacity = if flags.contains(PageFlags::PG_LRU) {
-            prepare_lru_capacity()?
-        } else {
-            None
-        };
         let mut retired_manager = None;
         let mut retired_lru = None;
         let result = {
@@ -696,7 +694,7 @@ fn allocate_registered_data_page_initialized_with_request(
                         .as_ref()
                         .is_some_and(|reclaimer| reclaimer.lru.len() == reclaimer.lru.capacity())
                 {
-                    None // Capacity changed while preparing; retry unlocked.
+                    None // Prepare capacity outside the registry locks.
                 } else {
                     assert!(manager.phys2page.insert(paddr, page.clone()).is_none());
                     if let Some(reclaimer) = reclaimer.as_mut() {
@@ -713,12 +711,17 @@ fn allocate_registered_data_page_initialized_with_request(
         // owners. Never release them while either registry guard is live.
         drop(retired_lru);
         drop(retired_manager);
-        drop(lru_capacity);
-        drop(manager_capacity);
+        drop(lru_capacity.take());
+        drop(manager_capacity.take());
         match result {
             Some(Ok(())) => return Ok(page),
             Some(Err(error)) => return Err(error.into()),
-            None => {}
+            None => {
+                manager_capacity = prepare_manager_capacity()?;
+                if flags.contains(PageFlags::PG_LRU) {
+                    lru_capacity = prepare_lru_capacity()?;
+                }
+            }
         }
     }
 }

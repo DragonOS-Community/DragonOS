@@ -2,7 +2,7 @@
 set -euo pipefail
 
 dadk_bin=${1:-dadk}
-min_version=0.6.1
+min_version=0.6.2
 
 ready() {
     local output core

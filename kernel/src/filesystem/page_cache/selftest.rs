@@ -335,7 +335,9 @@ impl PageCacheBackend for BatchAdmissionBackend {
 }
 
 fn run_batch_admission_atomicity_selftest() -> Result<bool, SystemError> {
-    for conflict in [false, true] {
+    use crate::cgroup::memory::{object::ObjectAccount, MemoryAccount};
+
+    for (dma, conflict) in [(false, false), (false, true), (true, false), (true, true)] {
         let backend = Arc::new(BatchAdmissionBackend {
             cache: SpinLock::new(Weak::new()),
             calls: AtomicUsize::new(0),
@@ -351,12 +353,27 @@ fn run_batch_admission_atomicity_selftest() -> Result<bool, SystemError> {
         } else {
             SystemError::ENOSPC
         };
-        let error_matches = matches!(PageCacheReadBatchCompletion::reserve(&cache, 0, 3, None), Err(error) if error == expected);
-        let (prefix_missing, winner_present, suffix_missing) = {
+        let error_matches = if dma {
+            let owner = MemoryAccount::new(0, None)?;
+            let creator = ObjectAccount::new(&owner)?;
+            let result = cache
+                .manager
+                .try_reserve_read_dma(0, 3, false, &owner, &creator);
+            matches!(result, Err(MemoryAllocationError::System(error)) if error == expected)
+                && owner.current_pages() == 0
+                && owner
+                    .snapshot()
+                    .kernel_bytes
+                    .iter()
+                    .all(|bytes| *bytes == 0)
+        } else {
+            matches!(PageCacheReadBatchCompletion::reserve(&cache, 0, 3, None), Err(error) if error == expected)
+        };
+        let (prefix_missing, winner_state, suffix_missing) = {
             let inner = cache.inner.lock();
             (
                 inner.get_entry(0).is_none(),
-                inner.get_entry(1).is_some(),
+                inner.pages.get(&1).map(|entry| entry.is_read_ready()),
                 inner.get_entry(2).is_none(),
             )
         };
@@ -371,7 +388,7 @@ fn run_batch_admission_atomicity_selftest() -> Result<bool, SystemError> {
         let refunded = backend.live.load(Ordering::Acquire) == 0;
         if !(error_matches
             && prefix_missing
-            && winner_present == conflict
+            && winner_state == conflict.then_some(true)
             && suffix_missing
             && live_correct
             && conflict_correct

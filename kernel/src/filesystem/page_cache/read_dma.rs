@@ -293,16 +293,10 @@ impl PageCacheReadDmaReservation {
         }
     }
 
-    fn cleanup_unsubmitted_items(cache: &Arc<PageCache>, items: &[PageCacheReadDmaItem]) {
+    /// Preparation errors and failed batch publication leave all candidates
+    /// private. Only the physical-page and reclaim registrations need cleanup.
+    fn discard_unpublished_items(cache: &PageCache, items: &[PageCacheReadDmaItem]) {
         for item in items {
-            let mut inner = cache.inner.lock();
-            if matches!(inner.get_entry(item.descriptor.page_index), Some(current) if Arc::ptr_eq(&current, &item.entry))
-            {
-                inner.remove_entry(item.descriptor.page_index);
-                item.entry.set_state(PageState::Error);
-                item.entry.notify_waiters();
-            }
-            drop(inner);
             cache.discard_unlinked_page(&item.page);
         }
     }
@@ -399,20 +393,20 @@ impl PageCacheManager {
                 match cache.allocate_page_with_owner(page_cache_ref.clone(), page_index, owner) {
                     Ok(page) => page,
                     Err(error) => {
-                        PageCacheReadDmaReservation::cleanup_unsubmitted_items(&cache, &items);
+                        PageCacheReadDmaReservation::discard_unpublished_items(&cache, &items);
                         return Err(error);
                     }
                 };
             let paddr = page.phys_address();
             let Some(vaddr) = (unsafe { MMArch::phys_2_virt(paddr) }) else {
                 cache.discard_unlinked_page(&page);
-                PageCacheReadDmaReservation::cleanup_unsubmitted_items(&cache, &items);
+                PageCacheReadDmaReservation::discard_unpublished_items(&cache, &items);
                 return Err(SystemError::EFAULT.into());
             };
             let entry = match cache.prepare_entry(&page, PageState::Loading, creator) {
                 Ok(entry) => entry,
                 Err(error) => {
-                    PageCacheReadDmaReservation::cleanup_unsubmitted_items(&cache, &items);
+                    PageCacheReadDmaReservation::discard_unpublished_items(&cache, &items);
                     return Err(error);
                 }
             };
@@ -434,7 +428,7 @@ impl PageCacheManager {
             page_count,
             creator,
         ) {
-            PageCacheReadDmaReservation::cleanup_unsubmitted_items(&cache, &items);
+            PageCacheReadDmaReservation::discard_unpublished_items(&cache, &items);
             return Err(error);
         }
         for item in &items {

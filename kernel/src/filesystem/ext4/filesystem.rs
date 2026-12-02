@@ -7,7 +7,8 @@ use crate::{
     exception::workqueue::{Work, WorkQueue},
     filesystem::{
         ext4::inode::{
-            Ext4Inode, Ext4InodeLifecycle, Ext4InodeLifecycleState, Ext4InodeTimes, InodeDirtyState,
+            Ext4InlineMmapWrite, Ext4Inode, Ext4InodeLifecycle, Ext4InodeLifecycleState,
+            Ext4InodeTimes, InodeDirtyState,
         },
         page_cache::PageCacheWritebackDomain,
         vfs::{
@@ -22,6 +23,7 @@ use crate::{
     },
     libs::{
         mutex::Mutex,
+        rbtree::{PreparedNode, RBTree},
         rwsem::{RwSem, RwSemReadGuard, RwSemWriteGuard},
         spinlock::SpinLock,
         wait_queue::WaitQueue,
@@ -185,7 +187,7 @@ pub struct Ext4FileSystem {
     /// delayed mapper.  An inode is present exactly while it owns a live
     /// capability or mapper token.
     pub(super) delalloc_mapper_authority: Option<another_ext4::DelallocAppendMapperAuthority>,
-    delalloc_inodes: Mutex<BTreeMap<u32, Arc<LockedExt4Inode>>>,
+    delalloc_inodes: Mutex<RBTree<u32, Arc<LockedExt4Inode>>>,
     delalloc_wait: WaitQueue,
     delalloc_admission_open: AtomicBool,
 
@@ -435,16 +437,43 @@ impl FileSystem for Ext4FileSystem {
         let Some(inode) = inode_ref.as_any_ref().downcast_ref::<LockedExt4Inode>() else {
             return VmFaultReason::VM_FAULT_SIGBUS;
         };
+        if !inode.dax_enabled
+            && !self.is_read_only()
+            && self.fs.supports_cached_nojournal_inline_admission()
+            && MMArch::PAGE_SIZE == another_ext4::BLOCK_SIZE
+        {
+            let Some(page) = pfm.filemap_mkwrite_page() else {
+                return VmFaultReason::VM_FAULT_SIGBUS;
+            };
+            match inode.try_mmap_delalloc(page_index, page) {
+                Ok(Ext4InlineMmapWrite::Ready) => return pfm.complete_filemap_mkwrite(),
+                Ok(Ext4InlineMmapWrite::Eager) => {}
+                Ok(Ext4InlineMmapWrite::Retry(wait)) => {
+                    pfm.set_retry_wait(wait);
+                    return VmFaultReason::VM_FAULT_RETRY;
+                }
+                Err(SystemError::EAGAIN_OR_EWOULDBLOCK) => {
+                    let wait = match inode.mmap_write_retry_wait() {
+                        Ok(wait) => wait,
+                        Err(error) => return pfm.allocation_failure(error.into()),
+                    };
+                    pfm.set_retry_wait(wait);
+                    return VmFaultReason::VM_FAULT_RETRY;
+                }
+                Err(error) => return pfm.allocation_failure(error.into()),
+            }
+        }
         let prepare_guard = match inode.try_prepare_mmap_write(page_index) {
             Ok(guard) => guard,
             Err(SystemError::EAGAIN_OR_EWOULDBLOCK) => {
-                let Ok(wait) = inode.mmap_write_retry_wait() else {
-                    return VmFaultReason::VM_FAULT_SIGBUS;
+                let wait = match inode.mmap_write_retry_wait() {
+                    Ok(wait) => wait,
+                    Err(error) => return pfm.allocation_failure(error.into()),
                 };
                 pfm.set_retry_wait(wait);
                 return VmFaultReason::VM_FAULT_RETRY;
             }
-            Err(_) => return VmFaultReason::VM_FAULT_SIGBUS,
+            Err(error) => return pfm.allocation_failure(error.into()),
         };
         PageFaultHandler::filemap_page_mkwrite_with_stable_size(pfm, prepare_guard.file_size)
     }
@@ -610,8 +639,13 @@ impl Ext4FileSystem {
         }
     }
 
-    pub(super) fn delalloc_admission_open(&self) -> bool {
+    pub(super) fn supports_delalloc(&self) -> bool {
         self.delalloc_mapper_authority.is_some()
+            || (!self.is_read_only() && self.fs.supports_direct_range_stage())
+    }
+
+    pub(super) fn delalloc_admission_open(&self) -> bool {
+        self.supports_delalloc()
             && self.delalloc_admission_open.load(Ordering::Acquire)
             && self.lifecycle_error.lock().is_none()
     }
@@ -628,8 +662,46 @@ impl Ext4FileSystem {
         if owners.contains_key(&inode_num) {
             return Err(SystemError::EIO);
         }
-        owners.insert(inode_num, inode);
+        let entry = PreparedNode::try_new(inode_num, inode).map_err(|_| SystemError::ENOMEM)?;
+        owners.insert_prepared(entry);
         Ok(())
+    }
+
+    /// Keep admission and first Ready publication atomic with mount close.
+    /// Failed attempts never leave an empty entry visible to the drain.
+    pub(super) fn try_publish_delalloc_inode(
+        &self,
+        inode_num: u32,
+        inode: Arc<LockedExt4Inode>,
+        publish: impl FnOnce() -> Result<(), SystemError>,
+    ) -> Result<(), SystemError> {
+        let mut owners = self
+            .delalloc_inodes
+            .try_lock()
+            .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?;
+        let lifecycle = self
+            .lifecycle_error
+            .try_lock()
+            .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?;
+        if !self.delalloc_admission_open.load(Ordering::Acquire) || lifecycle.is_some() {
+            return Err(SystemError::EROFS);
+        }
+        drop(lifecycle);
+        if owners.contains_key(&inode_num) {
+            return Err(SystemError::EIO);
+        }
+        let entry = PreparedNode::try_new(inode_num, inode).map_err(|_| SystemError::ENOMEM)?;
+        publish()?;
+        owners.insert_prepared(entry);
+        Ok(())
+    }
+
+    /// Called only after dropping the address-space lock, and never while
+    /// holding another mount or inode lock.
+    pub(super) fn wait_mmap_admission_locks(&self) {
+        drop(self.delalloc_inodes.lock());
+        drop(self.lifecycle_error.lock());
+        drop(self.dirty_inodes.lock());
     }
 
     pub(super) fn unregister_delalloc_inode(&self, inode_num: u32) {
@@ -646,18 +718,26 @@ impl Ext4FileSystem {
         self.delalloc_admission_open.store(false, Ordering::Release);
     }
 
-    fn drain_registered_delalloc(&self) -> Result<(), SystemError> {
-        loop {
-            let owners: Vec<_> = self.delalloc_inodes.lock().values().cloned().collect();
-            if owners.is_empty() {
-                return Ok(());
-            }
-            for inode in owners {
-                inode.drain_delalloc_before_eager()?;
-            }
-            self.delalloc_wait
-                .wait_until(|| self.delalloc_inodes.lock().is_empty().then_some(()));
+    fn delalloc_inode_after(&self, previous: Option<u32>) -> Option<(u32, Arc<LockedExt4Inode>)> {
+        let owners = self.delalloc_inodes.lock();
+        match previous {
+            Some(previous) => owners.upper_bound(&previous),
+            None => owners.get_first(),
         }
+        .map(|(&inode_num, inode)| (inode_num, inode.clone()))
+    }
+
+    fn drain_registered_delalloc(&self) -> Result<(), SystemError> {
+        // Admission is closed. Reacquire the registry only to pin the next
+        // inode, so draining works even without space for a snapshot.
+        let mut previous = None;
+        while let Some((inode_num, inode)) = self.delalloc_inode_after(previous) {
+            previous = Some(inode_num);
+            inode.drain_delalloc_before_eager()?;
+        }
+        self.delalloc_wait
+            .wait_until(|| self.delalloc_inodes.lock().is_empty().then_some(()));
+        Ok(())
     }
 
     pub(super) fn terminalize_idle_delalloc_after_fail_stop(&self) {
@@ -669,16 +749,7 @@ impl Ext4FileSystem {
                 // so no new owner can appear behind the cursor. Hold only
                 // one existing Arc while entering inode locks; a full Vec
                 // snapshot could fail precisely when retiring after ENOMEM.
-                let next = {
-                    use core::ops::Bound::{Excluded, Unbounded};
-                    let owners = self.delalloc_inodes.lock();
-                    match previous {
-                        Some(previous) => owners.range((Excluded(previous), Unbounded)).next(),
-                        None => owners.first_key_value(),
-                    }
-                    .map(|(&inode_num, inode)| (inode_num, inode.clone()))
-                };
-                let Some((inode_num, inode)) = next else {
+                let Some((inode_num, inode)) = self.delalloc_inode_after(previous) else {
                     break;
                 };
                 previous = Some(inode_num);
@@ -1019,6 +1090,50 @@ impl Ext4FileSystem {
                 Ok(())
             },
         )
+    }
+
+    /// Fault admission already pins the inode and must not wait for the
+    /// metadata queue while holding an address-space write lock.
+    pub(super) fn try_mark_mmap_modified(
+        &self,
+        inode: &Arc<LockedExt4Inode>,
+        time: u32,
+    ) -> Result<(), SystemError> {
+        let mut dirty_inodes = self
+            .dirty_inodes
+            .try_lock()
+            .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?;
+        let mut guard = inode
+            .inner
+            .try_lock()
+            .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?;
+        let mtime = guard
+            .cached_mtime_version
+            .checked_add(1)
+            .ok_or(SystemError::EOVERFLOW)?;
+        let ctime = guard
+            .cached_ctime_version
+            .checked_add(1)
+            .ok_or(SystemError::EOVERFLOW)?;
+        if !guard
+            .dirty_state
+            .intersects(InodeDirtyState::QUEUED | InodeDirtyState::WRITEBACK)
+        {
+            dirty_inodes
+                .try_reserve(1)
+                .map_err(|_| SystemError::ENOMEM)?;
+            inode.retain(InodeRetentionKind::AsyncWork)?;
+            guard.dirty_state.insert(InodeDirtyState::QUEUED);
+            dirty_inodes.push(inode.clone());
+        }
+        guard.cached_times.mtime = time;
+        guard.cached_times.ctime = time;
+        guard.cached_mtime_version = mtime;
+        guard.cached_ctime_version = ctime;
+        guard
+            .dirty_state
+            .insert(InodeDirtyState::MTIME_DIRTY | InodeDirtyState::CTIME_DIRTY);
+        Ok(())
     }
 
     pub(super) fn mark_inode_atime_dirty(
@@ -1408,11 +1523,11 @@ impl Ext4FileSystem {
     }
 
     fn read_statfs_from_superblock(&self) -> Result<vfs::SuperBlock, SystemError> {
-        let ext4_sb = self.fs.super_block()?;
+        let (ext4_sb, bfree) =
+            self.retry_metadata_read_contention(|| self.fs.super_block_for_stat())?;
         let block_size = ext4_sb.block_size();
         let blocks = ext4_sb.block_count();
         let overhead_blocks = ext4_sb.clusters_to_blocks(ext4_sb.overhead_clusters() as u64);
-        let bfree = ext4_sb.free_blocks_count();
         let reserved = ext4_sb.reserved_blocks_count();
 
         let mut sb = vfs::SuperBlock::new(Magic::EXT4_MAGIC, block_size, 255);
@@ -1563,7 +1678,7 @@ impl Ext4FileSystem {
             mount_owner: owner,
             mount_state: Mutex::new(None),
             delalloc_mapper_authority,
-            delalloc_inodes: Mutex::new(BTreeMap::new()),
+            delalloc_inodes: Mutex::new(RBTree::new()),
             delalloc_wait: WaitQueue::default(),
             delalloc_admission_open: AtomicBool::new(true),
             delalloc_submit_lock: Mutex::new(()),

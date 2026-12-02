@@ -206,6 +206,8 @@ pub struct PageFaultMessage<'a> {
     page: Option<Arc<Page>>,
     /// PageCache entry pin held until the fault either installs a PTE/rmap or fails.
     page_pin: Option<PageCachePagePin>,
+    /// The filesystem has already published dirtiness for this fault page.
+    mkwrite_dirty_published: bool,
     /// 写时拷贝需要的页面
     cow_page: Option<Arc<Page>>,
     /// 缺页所属的地址空间。
@@ -249,6 +251,7 @@ impl<'a> PageFaultMessage<'a> {
             backing_pgoff,
             page: None,
             page_pin: None,
+            mkwrite_dirty_published: false,
             mapper,
             creator_object,
             data_account,
@@ -305,14 +308,24 @@ impl<'a> PageFaultMessage<'a> {
         self.backing_pgoff
     }
 
+    pub(crate) fn filemap_mkwrite_page(&self) -> Option<&Arc<Page>> {
+        self.page.as_ref()
+    }
+
+    pub(crate) fn complete_filemap_mkwrite(&mut self) -> VmFaultReason {
+        self.mkwrite_dirty_published = true;
+        VmFaultReason::empty()
+    }
+
     #[inline(always)]
     pub fn set_page(&mut self, page: Arc<Page>) {
         self.page = Some(page);
+        self.mkwrite_dirty_published = false;
     }
 
     /// Keep the exact cache entry live until PTE/rmap publication or rollback.
     pub(crate) fn set_page_pinned(&mut self, pin: PageCachePagePin) {
-        self.page = Some(pin.page());
+        self.set_page(pin.page());
         self.page_pin = Some(pin);
     }
 
@@ -601,6 +614,26 @@ impl PageFaultHandler {
                 | VmFaultReason::VM_FAULT_RETRY
                 | VmFaultReason::VM_FAULT_COMPLETED,
         )
+    }
+
+    fn mark_shared_fault_dirty(page: &Arc<Page>) -> Result<(), SystemError> {
+        let page_type = page.read().page_type().clone();
+        let PageType::File(info) = page_type else {
+            return Ok(());
+        };
+        let Some(cache) = info.page_cache.upgrade() else {
+            return Ok(());
+        };
+        let mut reservation = cache.prepare_page_dirty()?;
+        let mut page_locked = page.write();
+        page_locked.add_flags(PageFlags::PG_DIRTY);
+        if let Err(error) =
+            cache.mark_page_dirty_prepared_page_locked(info.index, &mut reservation, &page_locked)
+        {
+            page_locked.remove_flags(PageFlags::PG_DIRTY);
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn attach_fault_mapped_page(
@@ -1040,34 +1073,12 @@ impl PageFaultHandler {
             return ret;
         }
 
-        let cache_page = pfm.page.clone().expect("no cache_page in PageFaultMessage");
-
-        // 将pagecache页设为脏页，以便回收时能够回写
-        let page_type = { cache_page.read().page_type().clone() };
-        if let PageType::File(info) = page_type {
-            if let Some(page_cache) = info.page_cache.upgrade() {
-                let mut dirty_reservation = match page_cache.prepare_page_dirty() {
-                    Ok(reservation) => reservation,
-                    Err(_) => return VmFaultReason::VM_FAULT_SIGBUS,
-                };
-                // Keep the page lock through the PageCache dirty publication:
-                // writeback completion samples PG_DIRTY under the same lock,
-                // so a new shared-fault write cannot be merged into an older
-                // writeback incarnation in the flag-to-cache gap.
-                let mut page_locked = cache_page.write();
-                page_locked.add_flags(PageFlags::PG_DIRTY);
-                if page_cache
-                    .mark_page_dirty_prepared_page_locked(
-                        info.index,
-                        &mut dirty_reservation,
-                        &page_locked,
-                    )
-                    .is_err()
-                {
-                    page_locked.remove_flags(PageFlags::PG_DIRTY);
-                    return VmFaultReason::VM_FAULT_SIGBUS;
-                }
-            }
+        let cache_page = pfm
+            .page
+            .as_ref()
+            .expect("no cache_page in PageFaultMessage");
+        if !pfm.mkwrite_dirty_published && Self::mark_shared_fault_dirty(cache_page).is_err() {
+            return VmFaultReason::VM_FAULT_SIGBUS;
         }
         ret = ret.union(Self::finish_fault(pfm));
 
@@ -1175,6 +1186,11 @@ impl PageFaultHandler {
             }
         }
 
+        let mkwrite_dirty_published = pfm.mkwrite_dirty_published
+            && pfm
+                .page
+                .as_ref()
+                .is_some_and(|page| Arc::ptr_eq(page, &old_page));
         let _pt_edit = mm.page_table_edit();
         let data_account = pfm.data_account.clone();
         let mapper = &mut pfm.mapper;
@@ -1198,27 +1214,8 @@ impl PageFaultHandler {
             // 共享映射：原地升级 PTE 为可写，并标记脏。
             let table = mapper.get_table(address, 0).unwrap();
             let i = table.index_of(address).unwrap();
-            let page_type = { old_page.read().page_type().clone() };
-            if let PageType::File(info) = page_type {
-                if let Some(page_cache) = info.page_cache.upgrade() {
-                    let mut dirty_reservation = match page_cache.prepare_page_dirty() {
-                        Ok(reservation) => reservation,
-                        Err(_) => return VmFaultReason::VM_FAULT_SIGBUS,
-                    };
-                    let mut page_locked = old_page.write();
-                    page_locked.add_flags(PageFlags::PG_DIRTY);
-                    if page_cache
-                        .mark_page_dirty_prepared_page_locked(
-                            info.index,
-                            &mut dirty_reservation,
-                            &page_locked,
-                        )
-                        .is_err()
-                    {
-                        page_locked.remove_flags(PageFlags::PG_DIRTY);
-                        return VmFaultReason::VM_FAULT_SIGBUS;
-                    }
-                }
+            if !mkwrite_dirty_published && Self::mark_shared_fault_dirty(&old_page).is_err() {
+                return VmFaultReason::VM_FAULT_SIGBUS;
             }
             entry.set_flags(new_flags);
             table.set_entry(i, entry);
@@ -1725,7 +1722,7 @@ impl PageFaultHandler {
         }
 
         match page_cache.manager().prepare_page_mkwrite(page_index, &page) {
-            Ok(()) => {}
+            Ok(()) => pfm.mkwrite_dirty_published = true,
             Err(SystemError::EAGAIN_OR_EWOULDBLOCK) => {
                 if let Some(wait) = page_cache
                     .manager()

@@ -45,6 +45,7 @@ fifo_demo = []
 
 # 运行时依赖项
 [dependencies]
+dragonos-rbtree = { path = "crates/rbtree" }
 acpi = { git = "https://git.mirrors.dragonos.org.cn/DragonOS-Community/acpi-rs.git", rev = "1bbdc9767ac72725fa7bdbc53260b5b6baa2bce1" }
 aml = { git = "https://git.mirrors.dragonos.org.cn/DragonOS-Community/acpi-rs.git", rev = "1bbdc9767ac72725fa7bdbc53260b5b6baa2bce1" }
 asm_macros = { path = "crates/asm_macros" }

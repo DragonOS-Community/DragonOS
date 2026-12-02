@@ -23,6 +23,7 @@ EXT4_FIXTURE = $(BUILD_DIR)/fixtures/ext4_inode_identity.img
 EXT4_ORPHAN_FIXTURE = $(BUILD_DIR)/fixtures/ext4_orphan_recovery.img
 EXT4_SHARED_XATTR_FIXTURE = $(BUILD_DIR)/fixtures/ext4_shared_xattr.img
 EXT4_HOST_TEST_DIR = ../../../../kernel/crates/another_ext4/ext4_test
+EXT4_HOST_TREE_DIR = $(EXT4_HOST_TEST_DIR)/../../rbtree
 # 生成 ext4 fixture 的宿主辅助程序。默认通过 cargo 现场构建运行；
 # 无法在构建期运行 cargo 的环境（如 nix 沙箱）可通过 EXT4_HOST_TOOL_BIN_DIR 指定预先构建好的程序目录。
 ifdef EXT4_HOST_TOOL_BIN_DIR
@@ -30,7 +31,8 @@ ext4_host_tool = $(EXT4_HOST_TOOL_BIN_DIR)/$(1)
 ext4_host_tool_deps =
 else
 ext4_host_tool = cargo $(TOOLCHAIN) run --quiet --release --manifest-path $(EXT4_HOST_TEST_DIR)/Cargo.toml --bin $(1) --
-ext4_host_tool_deps = $(EXT4_HOST_TEST_DIR)/src/bin/$(1).rs $(EXT4_HOST_TEST_DIR)/src/block_file.rs $(EXT4_HOST_TEST_DIR)/Cargo.toml $(EXT4_HOST_TEST_DIR)/Cargo.lock $(EXT4_HOST_TEST_DIR)/../Cargo.toml $(wildcard $(EXT4_HOST_TEST_DIR)/../src/*.rs $(EXT4_HOST_TEST_DIR)/../src/*/*.rs $(EXT4_HOST_TEST_DIR)/../src/*/*/*.rs)
+ext4_host_tool_deps = $(EXT4_HOST_TEST_DIR)/src/bin/$(1).rs $(EXT4_HOST_TEST_DIR)/src/block_file.rs $(EXT4_HOST_TEST_DIR)/Cargo.toml $(EXT4_HOST_TEST_DIR)/Cargo.lock $(EXT4_HOST_TEST_DIR)/../Cargo.toml $(wildcard $(EXT4_HOST_TEST_DIR)/../src/*.rs $(EXT4_HOST_TEST_DIR)/../src/*/*.rs $(EXT4_HOST_TEST_DIR)/../src/*/*/*.rs) \
+	$(EXT4_HOST_TREE_DIR)/Cargo.toml $(EXT4_HOST_TREE_DIR)/src/lib.rs
 endif
 EXT4_UNINIT_FIXTURE = $(BUILD_DIR)/fixtures/ext4_uninit_bitmap.img
 FAT_STAT_FIXTURE = $(BUILD_DIR)/fixtures/fat_stat_blocks.img

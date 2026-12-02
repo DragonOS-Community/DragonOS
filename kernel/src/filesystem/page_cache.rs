@@ -88,8 +88,8 @@ use writeback::{
 pub use writeback::{
     AsyncPageCacheBackend, PageCacheBackend, PageCacheWritebackAdmissionOrder,
     PageCacheWritebackBindResult, PageCacheWritebackCancellationContext,
-    PageCacheWritebackCompletion, PageCacheWritebackDescriptor, PageCacheWritebackProgress,
-    PageCacheWritebackProgressOutcome, PageCacheWritebackSnapshotPhase,
+    PageCacheWritebackCompletion, PageCacheWritebackDescriptor, PageCacheWritebackFailure,
+    PageCacheWritebackProgress, PageCacheWritebackProgressOutcome, PageCacheWritebackSnapshotPhase,
     PageCacheWritebackSubmission, PageCacheWritebackSubmitResult,
 };
 
@@ -220,6 +220,15 @@ impl PageCacheDirtyCertificate {
 
     pub(crate) const fn dirty_incarnation(&self) -> u64 {
         self.dirty_incarnation
+    }
+
+    /// A new dirty incarnation may only inherit a same-page filesystem
+    /// promise when the original cache entry still owns its identity.
+    pub(crate) const fn succeeds(&self, previous: Self) -> bool {
+        self.cache_instance_id == previous.cache_instance_id
+            && self.entry_instance_id == previous.entry_instance_id
+            && self.page_index == previous.page_index
+            && self.dirty_incarnation > previous.dirty_incarnation
     }
 
     pub(crate) const fn kind(&self) -> PageCacheDirtyTransitionKind {
@@ -1725,12 +1734,11 @@ impl PageCacheManager {
         Some(Arc::new(PageWritebackRetryWait { entry }))
     }
 
-    fn prepare_page_mkwrite_publish(
+    pub fn prepare_page_mkwrite(
         &self,
         page_index: usize,
         page: &Arc<Page>,
-        retain_transition: bool,
-    ) -> Result<Option<PageCacheDirtyTransition>, SystemError> {
+    ) -> Result<(), SystemError> {
         let cache = self.upgrade()?;
 
         loop {
@@ -1789,35 +1797,111 @@ impl PageCacheManager {
                     // PG_DIRTY.  Once this flag is set there is no fallible
                     // path before the successor incarnation is published.
                     page_locked.add_flags(PageFlags::PG_DIRTY);
-                    let publication = PageCache::publish_prepared_front_dirty_locked(
+                    PageCache::publish_prepared_front_dirty_locked(
                         &mut inner,
                         page_index,
                         &current,
                         &mut reservation,
                     );
-                    return Ok(retain_transition
-                        .then(|| publication.into_transition(cache.instance_id, &current)));
+                    return Ok(());
                 }
             }
         }
     }
 
-    pub(crate) fn prepare_page_mkwrite_with_transition(
+    /// Publish a lease-backed mmap write without waiting for page I/O or
+    /// starting an unaccounted successor of a page already under writeback.
+    /// The filesystem must stabilize its admission across this handoff.
+    pub(crate) fn try_prepare_mkwrite_with_transition(
         &self,
         page_index: usize,
         page: &Arc<Page>,
+        expected: PageCacheExpectedDirtyTransition,
     ) -> Result<PageCacheDirtyTransition, SystemError> {
-        self.prepare_page_mkwrite_publish(page_index, page, true)?
-            .ok_or(SystemError::EIO)
+        self.try_prepare_mkwrite_with_admission(page_index, page, expected, || Ok(()))
+            .map(|(_, transition)| transition)
+            .map_err(|error| match error {
+                SystemError::EEXIST => SystemError::EAGAIN_OR_EWOULDBLOCK,
+                error => error,
+            })
     }
 
-    pub fn prepare_page_mkwrite(
+    /// Run the filesystem's nonblocking admission after all exact-page
+    /// checks and before dirtying. On rejection the cache stays unchanged.
+    pub(crate) fn try_prepare_mkwrite_with_admission<T>(
+        &self,
+        page_index: usize,
+        page: &Arc<Page>,
+        expected: PageCacheExpectedDirtyTransition,
+        admit: impl FnOnce() -> Result<T, SystemError>,
+    ) -> Result<(T, PageCacheDirtyTransition), SystemError> {
+        let cache = self.upgrade()?;
+        let mut page_guard = page.try_write().ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)?;
+        let mut inner = cache
+            .inner
+            .try_lock()
+            .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?;
+        let entry = inner
+            .get_entry(page_index)
+            .ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)?;
+        if !Arc::ptr_eq(&entry.page, page) {
+            return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
+        }
+        match entry.state() {
+            PageState::Loading | PageState::Writeback => {
+                return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
+            }
+            PageState::Error => return Err(SystemError::EIO),
+            PageState::UpToDate | PageState::Dirty => {}
+        }
+        if entry.state() == PageState::Dirty
+            && matches!(expected, PageCacheExpectedDirtyTransition::Start)
+        {
+            return Err(SystemError::EEXIST);
+        }
+        cache.validate_expected_dirty_locked(&inner, page_index, &entry, expected)?;
+        let had_retention = inner.dirty_retention.is_some();
+        cache.ensure_dirty_retention_locked(&mut inner)?;
+        let admitted = match admit() {
+            Ok(admitted) => admitted,
+            Err(error) => {
+                let retention = if had_retention {
+                    None
+                } else {
+                    PageCache::take_idle_dirty_retention_locked(&mut inner)
+                };
+                drop(inner);
+                drop(page_guard);
+                drop(retention);
+                return Err(error);
+            }
+        };
+        page_guard.add_flags(PageFlags::PG_DIRTY);
+        let transition =
+            PageCache::publish_front_dirty_locked(&mut inner.dirty_pages, page_index, &entry)
+                .into_transition(cache.instance_id, &entry);
+        Ok((admitted, transition))
+    }
+
+    /// Wait outside AddressSpace::write() for the page/cache preconditions
+    /// tested by try_prepare_mkwrite_with_admission.
+    pub(crate) fn wait_mkwrite_admission(
         &self,
         page_index: usize,
         page: &Arc<Page>,
     ) -> Result<(), SystemError> {
-        self.prepare_page_mkwrite_publish(page_index, page, false)
-            .map(|_| ())
+        let cache = self.upgrade()?;
+        drop(page.write());
+        let entry = cache.inner.lock().get_entry(page_index);
+        if let Some(entry) = entry.filter(|entry| Arc::ptr_eq(&entry.page, page)) {
+            if entry.state() == PageState::Loading {
+                entry.wait_ready()?;
+            }
+            if entry.state() == PageState::Writeback {
+                Self::wait_writeback_entry(entry)?;
+            }
+        }
+        Ok(())
     }
 
     pub fn pages_count(&self) -> Result<usize, SystemError> {
@@ -4124,7 +4208,10 @@ impl PageCache {
     }
 
     fn detach_dirty_retention_if_idle(&self) -> Option<InodeRetentionGuard> {
-        let mut inner = self.inner.lock();
+        Self::take_idle_dirty_retention_locked(&mut self.inner.lock())
+    }
+
+    fn take_idle_dirty_retention_locked(inner: &mut InnerPageCache) -> Option<InodeRetentionGuard> {
         if inner.dirty_preparations == 0
             && inner.dirty_pages.is_empty()
             && inner.writeback_pages.is_empty()
@@ -5033,24 +5120,7 @@ impl PageCache {
             return Err(SystemError::ESTALE.into());
         }
 
-        match expected {
-            PageCacheExpectedDirtyTransition::Start => {
-                if inner.dirty_pages.contains(&item.page_index)
-                    || matches!(current.state(), PageState::Dirty | PageState::Writeback)
-                {
-                    return Err(SystemError::EAGAIN_OR_EWOULDBLOCK.into());
-                }
-            }
-            PageCacheExpectedDirtyTransition::Merge(certificate) => {
-                if current.state() != PageState::Dirty
-                    || !inner.dirty_pages.contains(&item.page_index)
-                    || current.current_dirty_certificate(self.instance_id, item.page_index)?
-                        != certificate
-                {
-                    return Err(SystemError::EAGAIN_OR_EWOULDBLOCK.into());
-                }
-            }
-        }
+        self.validate_expected_dirty_locked(&inner, item.page_index, &current, expected)?;
 
         unsafe {
             page_guard.as_slice_mut()[item.page_offset..item.page_offset + item.sub_len]
@@ -5066,6 +5136,33 @@ impl PageCache {
         on_published(publication.into_transition(self.instance_id, &current));
         copies.rollback = false;
         Ok(ret)
+    }
+
+    fn validate_expected_dirty_locked(
+        &self,
+        inner: &InnerPageCache,
+        page_index: usize,
+        entry: &PageEntry,
+        expected: PageCacheExpectedDirtyTransition,
+    ) -> Result<(), SystemError> {
+        match expected {
+            PageCacheExpectedDirtyTransition::Start => {
+                if inner.dirty_pages.contains(&page_index)
+                    || matches!(entry.state(), PageState::Dirty | PageState::Writeback)
+                {
+                    return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
+                }
+            }
+            PageCacheExpectedDirtyTransition::Merge(certificate) => {
+                if entry.state() != PageState::Dirty
+                    || !inner.dirty_pages.contains(&page_index)
+                    || entry.current_dirty_certificate(self.instance_id, page_index)? != certificate
+                {
+                    return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn prepare_write_copies(

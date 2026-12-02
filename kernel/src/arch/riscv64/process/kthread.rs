@@ -88,7 +88,7 @@ pub(super) unsafe extern "C" fn kernel_thread_bootstrap_stage1() {
             ld a0, {off_status}(sp)
             csrw {csr_status}, a0
             mv a0, a2
-            j {stage2_func}
+            tail {stage2_func}
         "
     ),
         csr_status = const CSR_SSTATUS,
@@ -121,10 +121,6 @@ pub(super) unsafe extern "C" fn kernel_thread_bootstrap_stage1() {
         off_t4 = const offset_of!(TrapFrame, t4),
         off_t5 = const offset_of!(TrapFrame, t5),
         off_t6 = const offset_of!(TrapFrame, t6),
-        stage2_func = sym jump_to_stage2
+        stage2_func = sym kernel_thread_bootstrap_stage2
     );
-}
-
-fn jump_to_stage2(ptr: *const KernelThreadCreateInfo) {
-    unsafe { kernel_thread_bootstrap_stage2(ptr) };
 }

@@ -39,7 +39,11 @@ private:
 class Ext4FallocateTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        ASSERT_NO_FATAL_FAILURE(loop_.SetUp());
+        ASSERT_NO_FATAL_FAILURE(MountFixture("ext4_inode_identity.img"));
+    }
+
+    void MountFixture(const char* fixture) {
+        ASSERT_NO_FATAL_FAILURE(loop_.SetUp(fixture));
         ASSERT_NO_FATAL_FAILURE(loop_.Mount());
         struct statfs fs {}; ASSERT_EQ(0, statfs(loop_.mount_point().c_str(), &fs));
         ASSERT_GT(fs.f_bsize, 0); block_ = fs.f_bsize;
@@ -179,6 +183,38 @@ TEST_F(Ext4FallocateTest, AlignedHoleReleasesBlocksWithoutChangingSizeOrOutsideD
     EXPECT_EQ(punched.st_blocks, status(fd.get()).st_blocks);
     EXPECT_EQ(before.st_size, status(fd.get()).st_size);
     ASSERT_NO_FATAL_FAILURE(contents(fd.get(), expected));
+}
+
+class Ext4NojournalFallocateTest : public Ext4FallocateTest {
+protected:
+    void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(MountFixture("ext4_shared_xattr.img"));
+    }
+};
+
+TEST_F(Ext4NojournalFallocateTest, FillSparsePartialTailThenAppendAcrossRemount) {
+    Fd fd(open(path_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600));
+    ASSERT_GE(fd.get(), 0);
+    constexpr size_t old_eof = 37;
+    ASSERT_EQ(0, ftruncate(fd.get(), old_eof));
+    ASSERT_EQ(0, fsync(fd.get()));
+
+    ASSERT_EQ(1, pwrite(fd.get(), "a", 1, 17));
+    EXPECT_EQ(static_cast<off_t>(old_eof), status(fd.get()).st_size);
+    ASSERT_EQ(1, pwrite(fd.get(), "b", 1, old_eof));
+    std::vector<char> expected(old_eof + 1, 0);
+    expected[17] = 'a';
+    expected[old_eof] = 'b';
+    ASSERT_NO_FATAL_FAILURE(contents(fd.get(), expected));
+    ASSERT_EQ(0, fsync(fd.get()));
+
+    fd.close_now();
+    ASSERT_NO_FATAL_FAILURE(loop_.Unmount());
+    ASSERT_NO_FATAL_FAILURE(loop_.Mount());
+    Fd reopened(open(path_.c_str(), O_RDONLY));
+    ASSERT_GE(reopened.get(), 0);
+    EXPECT_EQ(static_cast<off_t>(expected.size()), status(reopened.get()).st_size);
+    ASSERT_NO_FATAL_FAILURE(contents(reopened.get(), expected));
 }
 
 TEST_F(Ext4FallocateTest, TruncateGrowthPreservesPendingPartialAppend) {

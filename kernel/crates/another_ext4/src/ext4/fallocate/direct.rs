@@ -4,6 +4,7 @@
 //! persistence but do not make a complete operation crash atomic.
 use super::PreallocationProgress;
 use crate::ext4::low_level::DIRECT_RANGE_MAX_BLOCKS;
+use crate::ext4::DelallocLease;
 use crate::ext4::{extent::ExtentEditTrace, journal_transaction::Transaction, Ext4};
 use crate::{constants::*, ext4_defs::*, prelude::*};
 
@@ -12,6 +13,28 @@ const TREE_BATCH: usize = 128;
 // Each bounded claim can touch bitmap, descriptor and superblock homes. Tree
 // edits additionally stage their private node and the one inode-table home.
 const PHASE_CREDITS: usize = (DATA_BATCH + 2 * TREE_BATCH) * 4 + 1;
+
+/// One promised hole in a nojournal inline extent root.
+#[derive(Debug)]
+pub struct NojournalInlineReservation {
+    lease: DelallocLease,
+    owner: (InodeId, u32),
+    logical: LBlockId,
+}
+
+fn inline_free_entries(inode: &InodeRef) -> Result<usize> {
+    let root = inode.inode.extent_root();
+    let header = root.header();
+    if !header.check_magic() || usize::from(header.max_entries_count()) > root.entry_capacity() {
+        return Err(Ext4Error::new(ErrCode::EIO));
+    }
+    if header.depth() != 0 {
+        return Err(Ext4Error::new(ErrCode::ENOTSUP));
+    }
+    usize::from(header.max_entries_count())
+        .checked_sub(usize::from(header.entries_count()))
+        .ok_or_else(|| Ext4Error::new(ErrCode::EIO))
+}
 
 #[derive(Clone, Copy)]
 enum Edit {
@@ -114,6 +137,301 @@ fn relocate(node: &mut ExtentNodeMut<'_>, locations: &[(PBlockId, PBlockId)]) {
 }
 
 impl Ext4 {
+    /// Evict just the inode-table home so a test device can inject a read
+    /// failure while staging the root after the ownership flush.
+    #[cfg(feature = "test-api")]
+    pub fn test_evict_nojournal_inode_table(&self, inode_id: InodeId) -> Result<PBlockId> {
+        let (home, _) = self.inode_disk_pos(inode_id)?;
+        if self.metadata_cache.invalidate(home) {
+            self.metadata_mutation_barrier.notify_progress();
+        }
+        Ok(home)
+    }
+
+    /// Promise capacity before dirtying a new logical block. The caller owns
+    /// the VFS inode lifetime and must drain earlier promises before changing
+    /// its extent geometry. A cold inode lookup can perform metadata I/O.
+    pub fn reserve_nojournal_inline_block(
+        &self,
+        inode_id: InodeId,
+        logical: LBlockId,
+    ) -> Result<NojournalInlineReservation> {
+        self.reserve_nojournal_inline_block_inner(inode_id, logical, false)?
+            .ok_or_else(|| Ext4Error::new(ErrCode::EIO))
+    }
+
+    /// Try the same admission using only a resident inode image. A cache miss
+    /// returns None. Contended metadata or allocation locks return EAGAIN.
+    pub fn try_reserve_nojournal_inline_block_cached(
+        &self,
+        inode_id: InodeId,
+        logical: LBlockId,
+    ) -> Result<Option<NojournalInlineReservation>> {
+        self.reserve_nojournal_inline_block_inner(inode_id, logical, true)
+    }
+
+    /// Warm the resident inode and wait out the lower admission locks.
+    /// The fault caller must release its address-space guard first.
+    pub fn wait_nojournal_inline_admission(&self, inode: InodeId) -> Result<()> {
+        self.ensure_mutable()?;
+        let _metadata = self.lock_direct_metadata_mutation()?;
+        let _inode = self.inode_mutation_locks[self.inode_mutation_lock_index(inode)].lock();
+        self.read_inode(inode)?;
+        let _allocation = self.alloc_lock.lock();
+        self.read_super_block_cached();
+        self.ensure_mutable()
+    }
+
+    fn reserve_nojournal_inline_block_inner(
+        &self,
+        inode_id: InodeId,
+        logical: LBlockId,
+        cached_only: bool,
+    ) -> Result<Option<NojournalInlineReservation>> {
+        if cached_only {
+            if matches!(
+                self.metadata_mode,
+                crate::ext4::MetadataMutationMode::ReadOnly
+            ) {
+                return Err(Ext4Error::new(ErrCode::EROFS));
+            }
+            let poisoned = self
+                .poisoned
+                .try_lock()
+                .ok_or_else(|| Ext4Error::new(ErrCode::EAGAIN))?;
+            if let Some(code) = *poisoned {
+                return Err(Ext4Error::new(code));
+            }
+        } else {
+            self.ensure_mutable()?;
+        }
+        let supported = if cached_only {
+            self.direct_mount_reliable_flush
+        } else {
+            self.supports_direct_range_stage()
+        };
+        if !supported {
+            return Err(Ext4Error::new(ErrCode::ENOTSUP));
+        }
+        if logical == MAX_BLOCKS {
+            return Err(Ext4Error::new(ErrCode::EFBIG));
+        }
+        let _mutation = self.lock_direct_metadata_mutation()?;
+        let _inode_mutation = self.inode_mutation_locks[self.inode_mutation_lock_index(inode_id)]
+            .try_lock()
+            .ok_or_else(|| Ext4Error::new(ErrCode::EAGAIN))?;
+        let (owner, free_entries) = if cached_only {
+            let cache = self
+                .inode_cache
+                .try_lock()
+                .ok_or_else(|| Ext4Error::new(ErrCode::EAGAIN))?;
+            let Some(inode) = cache.entries.get(&inode_id) else {
+                return Ok(None);
+            };
+            self.inline_hole_capacity(inode, logical)?
+        } else {
+            self.inline_hole_capacity(&self.read_inode(inode_id)?, logical)?
+        };
+        let lease = self.reserve_inline_block_locked(owner, logical, free_entries, cached_only)?;
+        Ok(Some(NojournalInlineReservation {
+            lease,
+            owner,
+            logical,
+        }))
+    }
+
+    fn inline_hole_capacity(
+        &self,
+        inode: &InodeRef,
+        logical: LBlockId,
+    ) -> Result<((InodeId, u32), usize)> {
+        self.validate_range_inode(inode)?;
+        let free_entries = inline_free_entries(inode)?;
+        let root = inode.inode.extent_root();
+        self.validate_extent_node(inode.id, &root)?;
+        if root.search_allocated_extent(logical).is_ok() {
+            return Err(Ext4Error::new(ErrCode::EEXIST));
+        }
+        Ok(((inode.id, inode.inode.generation()), free_entries))
+    }
+
+    /// Cancel an unconsumed promise or abandon it after fail-stop. A clean
+    /// gate collision leaves it live for retry. A promise already settled on
+    /// this mount can be cancelled again.
+    pub fn cancel_nojournal_inline_block(
+        &self,
+        reservation: &mut NojournalInlineReservation,
+    ) -> Result<()> {
+        let lease = &mut reservation.lease;
+        if !lease.belongs_to_mount(self.delalloc_mount_generation()) {
+            return Err(Ext4Error::new(ErrCode::EINVAL));
+        }
+        if !lease.active {
+            return Ok(());
+        }
+        if !self.metadata_mutations_terminal() {
+            match self.release_delalloc_lease_batch(&mut [lease]) {
+                Ok(()) => return Ok(()),
+                Err(error) if !self.metadata_mutations_terminal() => return Err(error),
+                Err(_) => {}
+            }
+        }
+        self.abandon_delalloc_lease_after_fail_stop(lease)
+    }
+
+    /// Publish sorted logical holes from full, EOF-zeroed page snapshots. The
+    /// VFS owns the writeback claim and keeps the inode stable until return.
+    /// It supplies an EOF whose dependencies are durable or present in this
+    /// batch. The optional old EOF image contains the full initialized page.
+    /// Extending through a mapped old EOF without this image requires proof
+    /// that all newly visible bytes in that page already hold the right data.
+    /// On a recoverable error the same promises remain live for retry. A
+    /// caller giving up after any error must cancel its promises.
+    pub fn write_nojournal_inline_blocks(
+        &self,
+        inode_id: InodeId,
+        pages: &mut [(&[u8; BLOCK_SIZE], &mut NojournalInlineReservation)],
+        expected_durable_end: u64,
+        old_tail: Option<&[u8; BLOCK_SIZE]>,
+        durable_end: u64,
+    ) -> Result<()> {
+        self.ensure_mutable()?;
+        if !self.supports_direct_range_stage() {
+            return Err(Ext4Error::new(ErrCode::ENOTSUP));
+        }
+        let _mutation = self.lock_transactional_metadata_mutation()?;
+        let _inode_mutation = self.inode_mutation_locks[self.inode_mutation_lock_index(inode_id)]
+            .try_lock()
+            .ok_or_else(|| Ext4Error::new(ErrCode::EAGAIN))?;
+        let mut inode = self.read_inode(inode_id)?;
+        self.validate_range_inode(&inode)?;
+        let old_end = inode.inode.size();
+        if old_end != expected_durable_end {
+            return Err(Ext4Error::new(ErrCode::EAGAIN));
+        }
+        if pages.len() > inline_free_entries(&inode)? {
+            return Err(Ext4Error::new(ErrCode::ENOTSUP));
+        }
+        if durable_end.div_ceil(BLOCK_SIZE as u64) > u64::from(MAX_BLOCKS) {
+            return Err(Ext4Error::new(ErrCode::EFBIG));
+        }
+        let owner = (inode_id, inode.inode.generation());
+        let mount = self.delalloc_mount_generation();
+        if pages.is_empty()
+            || durable_end < old_end
+            || pages
+                .windows(2)
+                .any(|pair| pair[0].1.logical >= pair[1].1.logical)
+            || pages.iter().any(|(_, reservation)| {
+                reservation.owner != owner
+                    || !reservation.lease.active
+                    || !reservation.lease.belongs_to_mount(mount)
+                    || u64::from(reservation.logical) * BLOCK_SIZE as u64 >= durable_end
+            })
+        {
+            return Err(Ext4Error::new(ErrCode::EINVAL));
+        }
+        let tail_home = if old_tail.is_some() {
+            if old_end.is_multiple_of(BLOCK_SIZE as u64) || durable_end <= old_end {
+                return Err(Ext4Error::new(ErrCode::EINVAL));
+            }
+            let logical = LBlockId::try_from(old_end / BLOCK_SIZE as u64)
+                .map_err(|_| Ext4Error::new(ErrCode::EFBIG))?;
+            let extent = self
+                .allocated_extent_at_or_after(&inode, logical, None)?
+                .filter(|extent| extent.start_lblock() <= logical && !extent.is_unwritten())
+                .ok_or_else(|| Ext4Error::new(ErrCode::EINVAL))?;
+            Some(extent.start_pblock() + u64::from(logical - extent.start_lblock()))
+        } else {
+            None
+        };
+        let mut claims = reserved(pages.len())?;
+        let mut debits = reserved(pages.len())?;
+        let mut ownership = self.transaction_start(pages.len() * 3 + 1)?;
+        let prepared = (|| {
+            let mut candidate = InodeRef::new(
+                inode_id,
+                Box::try_new(inode.inode.as_ref().clone())
+                    .map_err(|_| Ext4Error::new(ErrCode::ENOMEM))?,
+            );
+            for (_, reservation) in pages.iter() {
+                let (range, debit) = self.transaction_alloc_delalloc_range(
+                    &mut ownership,
+                    inode_id,
+                    None,
+                    false,
+                    1,
+                    &reservation.lease,
+                )?;
+                debits.push(debit);
+                claims.push(range.first);
+                let extent = Extent::new(reservation.logical, range.first, 1);
+                self.transaction_insert_allocated_extent(&mut ownership, &mut candidate, &extent)?;
+            }
+            let blocks = inode
+                .inode
+                .fs_block_count()
+                .checked_add(claims.len() as u64)
+                .ok_or_else(|| Ext4Error::new(ErrCode::EIO))?;
+            candidate.inode.set_fs_block_count(blocks);
+            candidate.inode.set_size(durable_end);
+            ownership.take_direct_image(self.inode_disk_pos(inode_id)?.0)?;
+            if let (Some(home), Some(data)) = (tail_home, old_tail) {
+                self.block_device
+                    .write_block(&Block::new(home, try_copy_bytes(data)?))?;
+            }
+            for (&home, (data, _)) in claims.iter().zip(pages.iter()) {
+                self.block_device
+                    .write_block(&Block::new(home, try_copy_bytes(data)?))?;
+            }
+            Ok(candidate)
+        })();
+        let result = match prepared {
+            Ok(candidate) => self.execute_direct_range(
+                &mut inode,
+                ownership,
+                Prepared {
+                    inode: candidate,
+                    nodes: Vec::new(),
+                    claims,
+                    allocated_data: None,
+                    retire: Vec::new(),
+                    removed_data: None,
+                },
+            ),
+            Err(error) => {
+                ownership.abort();
+                Err(error)
+            }
+        };
+        let restore = result.is_err() && !self.metadata_mutations_terminal();
+        let mut settlement_error = None;
+        for (debit, (_, reservation)) in debits.into_iter().zip(pages.iter_mut()) {
+            let settlement = if restore {
+                self.rollback_delalloc_allocation(debit)
+            } else {
+                self.commit_delalloc_allocation(debit, &mut reservation.lease)
+            };
+            if let Err(error) = settlement {
+                self.poison(ErrCode::EIO);
+                settlement_error.get_or_insert(error);
+            }
+        }
+        if self.metadata_mutations_terminal() {
+            for (_, reservation) in pages
+                .iter_mut()
+                .filter(|(_, reservation)| reservation.lease.active)
+            {
+                if let Err(error) =
+                    self.abandon_delalloc_lease_after_fail_stop(&mut reservation.lease)
+                {
+                    settlement_error.get_or_insert(error);
+                }
+            }
+        }
+        settlement_error.map_or(result, Err)
+    }
+
     /// Caller holds the metadata mutation gate and inode mutation lock.
     /// Establish the forward link before publishing the list head. The inode
     /// still carries its old size until the separate size publication phase.
@@ -523,26 +841,23 @@ impl Ext4 {
             result?;
         }
         self.finish_direct_phase(ownership)?;
-        let before_root: Result<Transaction<'_>> = (|| {
+        let publish_root = (|| {
             let mut root = self.transaction_start(1)?;
             self.transaction_stage_inode_with_csum(&mut root, &mut prepared.inode)?;
-            Ok(root)
+            self.finish_direct_phase(root)
         })();
-        let root = match before_root {
-            Ok(root) => root,
-            Err(error) => {
-                // B never started: none of these claims can be reachable.
-                if self
+        if let Err(error) = publish_root {
+            // If a root write was attempted, the phase has fail-stopped.
+            // Otherwise the new allocations are still unreachable.
+            if !self.metadata_mutations_terminal()
+                && self
                     .direct_release_claims(&prepared.claims, prepared.allocated_data)
                     .is_err()
-                {
-                    self.poison(ErrCode::EIO);
-                }
-                return Err(error);
+            {
+                self.poison(ErrCode::EIO);
             }
-        };
-        // B: uncertain write/flush retains BOTH old and new ownership.
-        self.finish_direct_phase(root)?;
+            return Err(error);
+        }
         *inode = prepared.inode;
         // C: reload committed allocation metadata, then retire only unreachable
         // old paths/data and any newly allocated node detached during planning.

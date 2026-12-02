@@ -8,6 +8,7 @@ use crate::ext4_defs::*;
 use crate::format_error;
 use crate::prelude::*;
 use crate::return_error;
+use dragonos_rbtree::PreparedNode;
 
 pub(super) struct RangeAllocation {
     pub first: PBlockId,
@@ -65,13 +66,11 @@ const TRANSACTION_RANGE_MAX_GROUP_PROBES: u32 = 4;
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl AllocationState {
-    pub(super) fn inode_reserved_data_blocks(
+    fn inode_claims(
         &self,
         inode: InodeId,
         generation: u32,
-    ) -> Result<u64> {
-        // 只遍历该 inode 的 claim 区间，未绑定 inode 的 claim 不计入（与全表
-        // 扫描版本语义一致：旧实现按 inode_owner 过滤）。
+    ) -> impl Iterator<Item = (&(InodeId, u32, DelallocReservationId), &u64)> {
         let start = (
             inode,
             generation,
@@ -80,23 +79,24 @@ impl AllocationState {
                 serial: 0,
             },
         );
-        let end = (
-            inode,
-            generation,
-            DelallocReservationId {
-                mount_generation: u64::MAX,
-                serial: u64::MAX,
-            },
-        );
-        self.inode_delalloc_data
-            .range(start..=end)
+        self.inode_delalloc_data.range_from(&start).take_while(
+            move |((id, owner_generation, _), _)| *id == inode && *owner_generation == generation,
+        )
+    }
+
+    pub(super) fn inode_reserved_data_blocks(
+        &self,
+        inode: InodeId,
+        generation: u32,
+    ) -> Result<u64> {
+        self.inode_claims(inode, generation)
             .try_fold(0u64, |total, (_, blocks)| {
                 total
                     .checked_add(*blocks)
                     .ok_or_else(|| Ext4Error::new(ErrCode::ERANGE))
             })
     }
-    fn total_reserved_blocks(&self) -> Result<u64> {
+    pub(super) fn total_reserved_blocks(&self) -> Result<u64> {
         self.reserved_data_blocks
             .checked_add(self.reserved_metadata_blocks)
             .ok_or_else(|| {
@@ -119,12 +119,9 @@ impl AllocationState {
             )
         })?;
         if blocks > available {
-            return_error!(
-                ErrCode::ENOSPC,
-                "Insufficient unreserved space: {} blocks requested with {} blocks reserved",
-                blocks,
-                reserved
-            );
+            // Ordinary capacity rejection must not allocate a diagnostic,
+            // including when the caller is admitting a write fault.
+            return Err(Ext4Error::new(ErrCode::ENOSPC));
         }
         Ok(())
     }
@@ -134,6 +131,16 @@ impl AllocationState {
         free_blocks: u64,
         data_blocks: u64,
         metadata_blocks: u64,
+    ) -> Result<DelallocReservation> {
+        self.reserve_delalloc_claim(free_blocks, data_blocks, metadata_blocks, None)
+    }
+
+    fn reserve_delalloc_claim(
+        &mut self,
+        free_blocks: u64,
+        data_blocks: u64,
+        metadata_blocks: u64,
+        inline: Option<((InodeId, u32), LBlockId)>,
     ) -> Result<DelallocReservation> {
         let requested = data_blocks.checked_add(metadata_blocks).ok_or_else(|| {
             format_error!(ErrCode::ERANGE, "Delayed-allocation reservation overflows")
@@ -172,20 +179,29 @@ impl AllocationState {
         // an insertion collision would prove memory corruption rather than a
         // recoverable allocation miss.  The mount generation also prevents a
         // handle from one Ext4 instance matching a claim in another instance.
-        if self
-            .delalloc_claims
-            .insert(
-                id,
-                DelallocClaim {
-                    inode_owner: None,
-                    data_blocks,
-                    metadata_blocks,
-                    inflight_consumptions: 0,
-                },
-            )
-            .is_some()
-        {
+        if self.delalloc_claims.contains_key(&id) {
             return_error!(ErrCode::EIO, "Duplicate delayed-allocation reservation id");
+        }
+        let claim = PreparedNode::try_new(
+            id,
+            DelallocClaim {
+                inode_owner: inline.map(|(owner, _)| owner),
+                inline_block: inline.map(|(_, block)| block),
+                data_blocks,
+                metadata_blocks,
+                inflight_consumptions: 0,
+            },
+        )
+        .map_err(|_| Ext4Error::new(ErrCode::ENOMEM))?;
+        let inode_entry = inline
+            .map(|((inode, generation), _)| {
+                PreparedNode::try_new((inode, generation, id), data_blocks)
+                    .map_err(|_| Ext4Error::new(ErrCode::ENOMEM))
+            })
+            .transpose()?;
+        self.delalloc_claims.insert_prepared(claim);
+        if let Some(inode_entry) = inode_entry {
+            self.inode_delalloc_data.insert_prepared(inode_entry);
         }
         self.next_delalloc_reservation_serial = next_serial;
         self.reserved_data_blocks = new_data_total;
@@ -402,15 +418,18 @@ impl AllocationState {
                 )
             })?,
         };
-        let old_consumption = self.delalloc_consumptions.insert(
+        let consumption_entry = PreparedNode::try_new(
             consumption_serial,
             DelallocConsumptionRecord {
                 reservation,
                 use_kind,
                 blocks,
             },
-        );
-        debug_assert!(old_consumption.is_none());
+        )
+        .map_err(|_| Ext4Error::new(ErrCode::ENOMEM))?;
+        debug_assert!(!self.delalloc_consumptions.contains_key(&consumption_serial));
+        self.delalloc_consumptions
+            .insert_prepared(consumption_entry);
         let claim = self
             .delalloc_claims
             .get_mut(&reservation)
@@ -822,8 +841,7 @@ impl Ext4 {
             offset,
             expected_durable_eof_before,
         )?;
-        allocation.set_claim_inode_owner(lease.id, Some((inode_id, inode_generation)));
-        Ok(())
+        allocation.set_claim_inode_owner(lease.id, Some((inode_id, inode_generation)))
     }
     /// Apply one clean delayed-allocation capacity mutation.
     ///
@@ -838,8 +856,23 @@ impl Ext4 {
         &self,
         mutation: impl FnOnce(&mut AllocationState) -> Result<T>,
     ) -> Result<T> {
-        let mut allocation = self.alloc_lock.lock();
-        let poisoned = self.poisoned.lock();
+        self.mutate_delalloc_ledger(false, mutation)
+    }
+
+    fn mutate_delalloc_ledger<T>(
+        &self,
+        try_only: bool,
+        mutation: impl FnOnce(&mut AllocationState) -> Result<T>,
+    ) -> Result<T> {
+        let busy = || Ext4Error::new(ErrCode::EAGAIN);
+        let (mut allocation, poisoned) = if try_only {
+            (
+                self.alloc_lock.try_lock().ok_or_else(busy)?,
+                self.poisoned.try_lock().ok_or_else(busy)?,
+            )
+        } else {
+            (self.alloc_lock.lock(), self.poisoned.lock())
+        };
         if let Some(code) = *poisoned {
             return Err(Ext4Error::new(code));
         }
@@ -941,6 +974,38 @@ impl Ext4 {
         let free_blocks = self.read_super_block_cached().free_blocks_count();
         self.mutate_clean_delalloc_ledger(|allocation| {
             allocation.reserve_delalloc(free_blocks, data_blocks, metadata_blocks)
+        })
+    }
+
+    /// Caller holds the inode mutation lock and a metadata gate guard.
+    /// Each distinct hole can use one block and one inline entry.
+    pub(in crate::ext4) fn reserve_inline_block_locked(
+        &self,
+        owner: (InodeId, u32),
+        logical: LBlockId,
+        free_entries: usize,
+        try_only: bool,
+    ) -> Result<DelallocLease> {
+        self.mutate_delalloc_ledger(try_only, |allocation| {
+            let free_blocks = if try_only {
+                self.cached_super_block
+                    .try_lock()
+                    .ok_or_else(|| Ext4Error::new(ErrCode::EAGAIN))?
+                    .free_blocks_count()
+            } else {
+                self.read_super_block_cached().free_blocks_count()
+            };
+            let mut pending = 0;
+            for ((_, _, id), _) in allocation.inode_claims(owner.0, owner.1) {
+                if allocation.delalloc_claims[id].inline_block == Some(logical) {
+                    return Err(Ext4Error::new(ErrCode::EEXIST));
+                }
+                pending += 1;
+            }
+            if pending >= free_entries {
+                return Err(Ext4Error::new(ErrCode::ENOTSUP));
+            }
+            allocation.reserve_delalloc_claim(free_blocks, 1, 0, Some((owner, logical)))
         })
     }
 
@@ -2718,6 +2783,30 @@ mod allocation_tests {
     use crate::ErrCode;
 
     #[test]
+    fn inline_claim_allocation_failure_keeps_budget_and_inode_index() {
+        let mut state = AllocationState::new().unwrap();
+        for fail_after in 0..2 {
+            let fault = crate::test_allocator::FailureScope::new(fail_after);
+            let failed = state.reserve_delalloc_claim(2, 1, 0, Some(((12, 4), 7)));
+            drop(fault);
+
+            assert_eq!(failed.unwrap_err().code(), ErrCode::ENOMEM);
+            assert_eq!(state.total_reserved_blocks().unwrap(), 0);
+            assert_eq!(state.inode_reserved_data_blocks(12, 4).unwrap(), 0);
+            assert_eq!(state.next_delalloc_reservation_serial, 1);
+            assert!(state.delalloc_claims.is_empty());
+        }
+
+        let mut lease = state
+            .reserve_delalloc_claim(2, 1, 0, Some(((12, 4), 7)))
+            .unwrap();
+        assert_eq!(state.inode_reserved_data_blocks(12, 4).unwrap(), 1);
+        state.release_delalloc_batch(&mut [&mut lease]).unwrap();
+        assert_eq!(state.total_reserved_blocks().unwrap(), 0);
+        assert!(state.inode_delalloc_data.is_empty());
+    }
+
+    #[test]
     fn delayed_reservation_blocks_unreserved_allocation_until_released() {
         let mut state = AllocationState::new().unwrap();
         let mut reservation = state.reserve_delalloc(8, 5, 2).unwrap();
@@ -2743,9 +2832,15 @@ mod allocation_tests {
         let mut first = state.reserve_delalloc(100, 3, 7).unwrap();
         let mut second = state.reserve_delalloc(100, 2, 5).unwrap();
         let mut other = state.reserve_delalloc(100, 4, 0).unwrap();
-        state.set_claim_inode_owner(first.id, Some((12, 4)));
-        state.set_claim_inode_owner(second.id, Some((12, 4)));
-        state.set_claim_inode_owner(other.id, Some((12, 3)));
+        state
+            .set_claim_inode_owner(first.id, Some((12, 4)))
+            .unwrap();
+        state
+            .set_claim_inode_owner(second.id, Some((12, 4)))
+            .unwrap();
+        state
+            .set_claim_inode_owner(other.id, Some((12, 3)))
+            .unwrap();
         assert_eq!(state.inode_reserved_data_blocks(12, 4).unwrap(), 5);
         assert_eq!(state.inode_reserved_data_blocks(13, 4).unwrap(), 0);
         assert_eq!(state.inode_reserved_data_blocks(12, 3).unwrap(), 4);

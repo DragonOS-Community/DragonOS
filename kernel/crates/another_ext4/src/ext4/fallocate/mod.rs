@@ -4,6 +4,7 @@
 mod direct;
 use super::{journal_transaction::CommitFailure, rw::MetadataIo, Ext4};
 use crate::{constants::*, ext4_defs::*, prelude::*};
+pub use direct::NojournalInlineReservation;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PreallocationProgress {

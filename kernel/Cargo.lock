@@ -71,6 +71,7 @@ name = "another_ext4"
 version = "0.1.0"
 dependencies = [
  "bitflags 2.9.1",
+ "dragonos-rbtree",
  "log",
  "spin 0.9.8",
 ]
@@ -497,6 +498,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fea41bba32d969b513997752735605054bc0dfa92b4c56bf1189f2e174be7a10"
 
 [[package]]
+name = "dragonos-rbtree"
+version = "0.1.0"
+dependencies = [
+ "log",
+]
+
+[[package]]
 name = "dragonos_kernel"
 version = "0.4.0"
 dependencies = [
@@ -515,6 +523,7 @@ dependencies = [
  "defer",
  "derive_builder",
  "device-output-buffer",
+ "dragonos-rbtree",
  "driver_base_macros",
  "elf",
  "fdt",

@@ -42,10 +42,12 @@ let
     pname = "dunitest-ext4-host-tools";
     version = "0.1.0";
 
-    # ext4_test depends on its parent crate through `path = ".."`
-    src = ../../../../kernel/crates/another_ext4;
-    cargoRoot = "ext4_test";
-    buildAndTestSubdir = "ext4_test";
+    # Keep the relative paths from ext4_test to another_ext4 and rbtree.
+    src = lib.sourceByRegex ../../../../kernel/crates [
+      "^(another_ext4|rbtree)(/.*)?$"
+    ];
+    cargoRoot = "another_ext4/ext4_test";
+    buildAndTestSubdir = "another_ext4/ext4_test";
     cargoLock = {
       lockFile = ../../../../kernel/crates/another_ext4/ext4_test/Cargo.lock;
     };

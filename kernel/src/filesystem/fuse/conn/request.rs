@@ -234,13 +234,22 @@ impl FuseConn {
         nodeid: u64,
         payload: &[u8],
     ) -> Result<FuseReply, SystemError> {
-        if opcode != FUSE_INIT {
-            let cred = ProcessManager::current_cred();
-            if !self.allow_current_process(&cred) {
-                return Err(SystemError::EACCES);
-            }
-            self.wait_initialized()?;
-        }
+        self.request_with_guard(opcode, nodeid, payload, |_| Ok(()))
+    }
+
+    pub(in crate::filesystem::fuse) fn request_with_guard<G>(
+        &self,
+        opcode: u32,
+        nodeid: u64,
+        payload: &[u8],
+        acquire: impl FnOnce(u64) -> Result<G, SystemError>,
+    ) -> Result<FuseReply, SystemError> {
+        let _guard = if opcode != FUSE_INIT {
+            self.check_allow_current_process()?;
+            Some(acquire(self.wait_initialized()?)?)
+        } else {
+            None
+        };
         let pending = self.enqueue_request(opcode, nodeid, payload)?;
         self.wait_request_complete(opcode, pending)
     }

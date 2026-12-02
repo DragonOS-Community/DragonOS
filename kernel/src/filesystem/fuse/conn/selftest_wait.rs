@@ -28,6 +28,7 @@ enum Case {
     CreditInterrupted,
     CreditOrdinarySignal,
     InitOrdinarySignal,
+    InitDirectoryLookup,
     RequestInterrupted,
     RequestFatalQueued,
     RequestForcedFatal,
@@ -110,6 +111,26 @@ fn case(
     background.configure(1, 1);
     let mut credit = background.acquire(false)?;
     let conn = FuseConn::new_for_virtiofs(8192, 8192);
+    // Use the same initially valid root attributes as a newly mounted FUSE fs.
+    let directory = matches!(kind, Case::InitDirectoryLookup).then(|| {
+        use crate::filesystem::{
+            fuse::inode::FuseNode,
+            vfs::{FileType, Metadata},
+        };
+        FuseNode::new(
+            Weak::new(),
+            conn.clone(),
+            1,
+            1,
+            None,
+            Some(Metadata {
+                file_type: FileType::Dir,
+                ..Metadata::default()
+            }),
+            0,
+        )
+    });
+    let worker_directory = directory.clone();
     let (pending, dispatched) = if kind.request() {
         {
             let mut inner = conn.lock_inner();
@@ -190,10 +211,12 @@ fn case(
                 let ok = {
                     // Protocol interruption constructs an INTERRUPT packet;
                     // raw waits below separately verify heap-denied sleeping.
-                    let allow_allocations = kind.request() || matches!(kind, Case::InitOrdinarySignal);
+                    let allow_allocations = kind.request() || matches!(kind, Case::InitOrdinarySignal | Case::InitDirectoryLookup);
                     let _scope = denial::Scope::enter(!allow_allocations);
                     let before = allow_allocations || denial::probe_denied();
-                    let outcome = if matches!(kind, Case::InitOrdinarySignal) {
+                    let outcome = if let Some(dir) = &worker_directory {
+                        matches!(dir.lookup_name(b"cold"), Err(SystemError::ENOTCONN))
+                    } else if matches!(kind, Case::InitOrdinarySignal) {
                         worker_conn.wait_initialized().is_ok()
                     } else if kind.request() {
                         let result = worker_conn.wait_request_result(
@@ -290,7 +313,7 @@ fn case(
                     publisher_pending.wait_key()
                 };
                 let slept = poll(|| {
-                    (if matches!(kind, Case::InitOrdinarySignal) {
+                    (if matches!(kind, Case::InitOrdinarySignal | Case::InitDirectoryLookup) {
                         !publisher_conn.init_wait.is_empty()
                     } else {
                         resource_wait::is_waiting_for_resource_for_test(&target, key)
@@ -314,6 +337,16 @@ fn case(
                     }
                     Case::CreditConfigured => publisher_background.configure(2, 2),
                     Case::CreditDisconnected => publisher_background.disconnect(),
+                    Case::InitDirectoryLookup => {
+                        // The worker is sleeping on INIT. No lookup may own the
+                        // directory lock until the daemon has negotiated its flags.
+                        let available = directory
+                            .as_ref()
+                            .unwrap()
+                            .directory_request_lock_available();
+                        publisher_observed.store(slept && available, Ordering::Release);
+                        publisher_conn.disconnect_requests();
+                    }
                     Case::InitOrdinarySignal => {
                         if Signal::SIGUSR1
                             .send_signal_info_to_pcb(None, target.clone(), PidType::PID)
@@ -546,6 +579,7 @@ pub(super) fn run() -> Result<bool, SystemError> {
         Case::CreditInterrupted,
         Case::CreditOrdinarySignal,
         Case::InitOrdinarySignal,
+        Case::InitDirectoryLookup,
         Case::RequestInterrupted,
         Case::RequestFatalQueued,
         Case::RequestForcedFatal,

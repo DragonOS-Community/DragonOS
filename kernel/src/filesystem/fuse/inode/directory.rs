@@ -21,10 +21,23 @@ use super::{FuseLookupCacheEntry, FuseNode};
 impl FuseNode {
     const FUSE_NAME_MAX: usize = 1024;
 
-    pub(super) fn with_directory_request<T>(&self, request: impl FnOnce() -> T) -> T {
-        let _guard = (!self.conn.has_init_flag(FUSE_PARALLEL_DIROPS))
-            .then(|| self.directory_request_lock.lock());
-        request()
+    pub(super) fn directory_request(
+        &self,
+        opcode: u32,
+        payload: &[u8],
+    ) -> Result<super::FuseReply, SystemError> {
+        self.conn
+            .request_with_guard(opcode, self.nodeid, payload, |flags| {
+                let guard =
+                    (flags & FUSE_PARALLEL_DIROPS == 0).then(|| self.directory_request_lock.lock());
+                self.check_not_stale()?;
+                Ok(guard)
+            })
+    }
+
+    #[cfg(feature = "mm_selftest")]
+    pub(in crate::filesystem::fuse) fn directory_request_lock_available(&self) -> bool {
+        self.directory_request_lock.try_lock().is_ok()
     }
 
     pub(super) fn use_readdirplus(&self, offset: u64) -> bool {

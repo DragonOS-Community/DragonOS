@@ -1456,10 +1456,15 @@ impl FuseNode {
         name: &[u8],
     ) -> Result<FuseReply, SystemError> {
         self.check_not_stale()?;
+        self.conn()
+            .request(opcode, nodeid, &Self::name_payload(name))
+    }
+
+    fn name_payload(name: &[u8]) -> Vec<u8> {
         let mut payload = Vec::with_capacity(name.len() + 1);
         payload.extend_from_slice(name);
         payload.push(0);
-        self.conn().request(opcode, nodeid, &payload)
+        payload
     }
 
     fn pack_struct_and_name_payload<T: Copy>(inarg: &T, name: &str) -> Vec<u8> {

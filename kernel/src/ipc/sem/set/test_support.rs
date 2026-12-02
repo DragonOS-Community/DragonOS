@@ -33,10 +33,12 @@ pub(in crate::ipc::sem) fn sem_values(manager: &SemManager, id: SemId) -> Vec<i3
 }
 
 pub(in crate::ipc::sem) fn test_ipc_ns() -> Arc<IpcNamespace> {
-    INIT_IPC_NAMESPACE.copy_ipc_ns(
-        &CloneFlags::CLONE_NEWIPC,
-        INIT_IPC_NAMESPACE.user_ns.clone(),
-    )
+    INIT_IPC_NAMESPACE
+        .copy_ipc_ns(
+            &CloneFlags::CLONE_NEWIPC,
+            INIT_IPC_NAMESPACE.user_ns.clone(),
+        )
+        .unwrap()
 }
 
 pub(in crate::ipc::sem) fn test_pcb_with_group(

@@ -27,10 +27,12 @@ fn test_pcb_with_group() -> Arc<ProcessControlBlock> {
 }
 
 fn second_test_ipc_ns() -> Arc<IpcNamespace> {
-    INIT_IPC_NAMESPACE.copy_ipc_ns(
-        &CloneFlags::CLONE_NEWIPC,
-        INIT_IPC_NAMESPACE.user_ns.clone(),
-    )
+    INIT_IPC_NAMESPACE
+        .copy_ipc_ns(
+            &CloneFlags::CLONE_NEWIPC,
+            INIT_IPC_NAMESPACE.user_ns.clone(),
+        )
+        .unwrap()
 }
 
 #[test]

@@ -374,24 +374,18 @@ pub struct ShmManager {
     total_pages: usize,
 }
 
-impl Default for ShmManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl ShmManager {
     const IPC_READ: u32 = 0o4;
     const IPC_WRITE: u32 = 0o2;
     const IPC_EXEC: u32 = 0o1;
 
-    pub fn new() -> Self {
-        ShmManager {
-            id_allocator: ShmIpcIdAllocator::new(PosixShmMetaInfo::SHMMNI).unwrap(),
+    pub(crate) fn try_new() -> Result<Self, SystemError> {
+        Ok(Self {
+            id_allocator: ShmIpcIdAllocator::new(PosixShmMetaInfo::SHMMNI)?,
             id2shm: HashMap::new(),
             key2id: HashMap::new(),
             total_pages: 0,
-        }
+        })
     }
 
     pub fn page_count_for_size(size: usize) -> Result<usize, SystemError> {

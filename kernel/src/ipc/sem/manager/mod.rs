@@ -30,23 +30,22 @@ pub struct SemManager {
     total_sems: usize,
 }
 
-impl Default for SemManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl SemManager {
     pub(super) const IPC_READ: u32 = 0o4;
     pub(super) const IPC_WRITE: u32 = 0o2;
 
-    pub fn new() -> Self {
-        SemManager {
-            id_allocator: IpcIdAllocator::new(SEMMNI).unwrap(),
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
+        Self::try_new().unwrap()
+    }
+
+    pub(crate) fn try_new() -> Result<Self, SystemError> {
+        Ok(Self {
+            id_allocator: IpcIdAllocator::new(SEMMNI)?,
             id2sem: HashMap::new(),
             key2id: HashMap::new(),
             total_sems: 0,
-        }
+        })
     }
 
     pub(super) fn get_by_semid_checked(&self, id: SemId) -> Result<&KernelSemSet, SystemError> {

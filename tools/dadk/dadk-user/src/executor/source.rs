@@ -570,7 +570,7 @@ impl ArchiveSource {
         //创建临时目录
         std::fs::create_dir(path).map_err(|e| e.to_string())?;
         info!("downloading {:?}, url: {:?}", archive_name, self.url);
-        FileUtils::download_file(&self.url, path).map_err(|e| e.to_string())?;
+        FileUtils::download_file(&self.url, path).map_err(|e| format!("{e:#}"))?;
         //下载成功，开始尝试解压
         info!("download {:?} finished, start unzip", archive_name);
         let archive_file = ArchiveFile::new(&path.join(archive_name));

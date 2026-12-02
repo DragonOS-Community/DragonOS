@@ -235,6 +235,74 @@ void* sibling_exec_thread(void* arg) {
 
 }  // namespace
 
+TEST(SyscallTracepoint, OpenatRecordsItsOwnCalls) {
+    char root[128] = {};
+    snprintf(root, sizeof(root), "/tmp/openat_trace_%d", getpid());
+    ASSERT_EQ(0, mkdir(root, 0755)) << strerror(errno);
+    DebugfsMount guard(root);
+    ASSERT_TRUE(mount_debugfs(root));
+    guard.mark_mounted();
+
+    const std::string trace = std::string(root) + "/tracing/trace";
+    const std::string enable = std::string(root) + "/tracing/events/syscalls/sys_enter_openat/enable";
+    ASSERT_TRUE(write_file(trace.c_str(), "0"));
+    const int control = open(enable.c_str(), O_WRONLY);
+    ASSERT_GE(control, 0) << strerror(errno);
+    const int dir = open("/dev", O_RDONLY | O_DIRECTORY);
+    if (dir < 0) {
+        close(control);
+        FAIL() << "cannot open /dev: " << strerror(errno);
+    }
+    guard.arm_enable(enable.c_str());
+
+    EXPECT_EQ(1, write(control, "1", 1));
+    long fd = syscall(SYS_openat, dir, "null", O_RDONLY, 0);
+    EXPECT_GE(fd, 0) << strerror(errno);
+    if (fd >= 0) close(static_cast<int>(fd));
+    EXPECT_EQ(-1, syscall(SYS_openat, -1, "null", O_RDONLY, 0));
+    EXPECT_EQ(EBADF, errno);
+#ifdef SYS_open
+    fd = syscall(SYS_open, "/dev/null", O_RDONLY, 0);
+    EXPECT_GE(fd, 0) << strerror(errno);
+    if (fd >= 0) close(static_cast<int>(fd));
+#endif
+#ifdef SYS_creat
+    char legacy_path[128] = {};
+    snprintf(legacy_path, sizeof(legacy_path), "/tmp/openat_trace_legacy_%d", getpid());
+    TemporaryPath legacy_file(legacy_path);
+    fd = syscall(SYS_creat, legacy_path, 0600);
+    EXPECT_GE(fd, 0) << strerror(errno);
+    if (fd >= 0) close(static_cast<int>(fd));
+#endif
+    EXPECT_EQ(1, write(control, "0", 1));
+    fd = syscall(SYS_openat, dir, "null", O_RDONLY, 0);
+    EXPECT_GE(fd, 0) << strerror(errno);
+    if (fd >= 0) close(static_cast<int>(fd));
+    close(dir);
+    close(control);
+
+    const std::string tid = "-" + std::to_string(syscall(SYS_gettid)) + " ";
+    const std::string expected = "sys_enter_openat(dfd: " + std::to_string(dir) + ",";
+    const std::string records = read_all(trace.c_str());
+    int count = 0;
+    bool saw_dir = false;
+    bool saw_invalid = false;
+    for (size_t begin = 0; begin < records.size();) {
+        const size_t end = records.find('\n', begin);
+        const std::string line = records.substr(begin, end - begin);
+        if (line.find(tid) != std::string::npos && line.find("sys_enter_openat(") != std::string::npos) {
+            ++count;
+            saw_dir |= line.find(expected) != std::string::npos;
+            saw_invalid |= line.find("sys_enter_openat(dfd: -1,") != std::string::npos;
+        }
+        if (end == std::string::npos) break;
+        begin = end + 1;
+    }
+    EXPECT_EQ(2, count);
+    EXPECT_TRUE(saw_dir);
+    EXPECT_TRUE(saw_invalid);
+}
+
 // 事件文件存在且 format 含全部字段。
 TEST(SchedProcessExecTp, EventFilesExist) {
     char root[128] = {};

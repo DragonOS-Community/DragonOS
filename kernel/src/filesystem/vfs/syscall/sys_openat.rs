@@ -11,6 +11,7 @@ use crate::filesystem::vfs::MAX_PATHLEN;
 use crate::syscall::table::FormattedSyscallParam;
 use crate::syscall::table::Syscall;
 use crate::syscall::user_access::vfs_check_and_clone_cstr;
+use crate::unsafe_define_event_trace;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
@@ -46,6 +47,7 @@ impl Syscall for SysOpenatHandle {
         let path_ptr = Self::path(args);
         let o_flags = Self::o_flags(args);
         let mode = Self::mode(args);
+        trace_sys_enter_openat(dirfd, path_ptr, o_flags, mode);
         let path = vfs_check_and_clone_cstr(path_ptr, Some(MAX_PATHLEN))?
             .into_string()
             .map_err(|_| SystemError::EINVAL)?;
@@ -89,3 +91,33 @@ impl SysOpenatHandle {
 }
 
 syscall_table_macros::declare_syscall!(SYS_OPENAT, SysOpenatHandle);
+
+// SAFETY: sys_enter_openat is emitted from syscall process context and is not
+// reachable from x86 NMI/MCE handlers.
+unsafe_define_event_trace!(
+    sys_enter_openat,
+    TP_system(syscalls),
+    TP_PROTO(dfd: i32, path:*const u8, o_flags: u32, mode: u32),
+    TP_STRUCT__entry{
+        dfd: i32,
+        path: u64,
+        o_flags: u32,
+        mode: u32,
+    },
+    TP_fast_assign{
+        dfd: dfd,
+        path: path as u64,
+        o_flags: o_flags,
+        mode: mode,
+    },
+    TP_ident(__entry),
+    TP_printk({
+        format!(
+            "dfd: {}, path: {:#x}, o_flags: {:?}, mode: {:?}",
+            __entry.dfd,
+            __entry.path,
+            __entry.o_flags,
+            __entry.mode
+        )
+    })
+);

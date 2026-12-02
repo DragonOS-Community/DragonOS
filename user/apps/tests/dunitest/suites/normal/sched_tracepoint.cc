@@ -31,25 +31,33 @@ namespace {
 
 constexpr char kHelperExec[] = "--sched-tp-helper-exit0";
 
-// 读 path 全部内容（非阻塞，读到 EOF 为止）。
-std::string read_all(const char* path) {
+std::string read_to_eof(int fd, size_t chunk) {
+    std::string out;
+    char buf[256];
+    if (chunk > sizeof(buf)) {
+        chunk = sizeof(buf);
+    }
+    while (true) {
+        const ssize_t n = read(fd, buf, chunk);
+        EXPECT_GE(n, 0) << strerror(errno);
+        if (n <= 0) {
+            break;
+        }
+        out.append(buf, static_cast<size_t>(n));
+    }
+    return out;
+}
+
+std::string read_all(const char* path, size_t chunk = 256) {
     int fd = open(path, O_RDONLY);
     EXPECT_GE(fd, 0) << "open(" << path << ") failed: errno=" << errno << " ("
                      << strerror(errno) << ")";
     if (fd < 0) {
         return {};
     }
-    std::string out;
-    char buf[256];
-    while (true) {
-        ssize_t n = read(fd, buf, sizeof(buf));
-        if (n <= 0) {
-            break;
-        }
-        out.append(buf, static_cast<size_t>(n));
-    }
+    std::string result = read_to_eof(fd, chunk);
     close(fd);
-    return out;
+    return result;
 }
 
 // 向 path 写 data，返回是否写成功。
@@ -420,6 +428,49 @@ TEST(SyscallTracepoint, TextRecordsKeepSourceCpuAndTime) {
     EXPECT_EQ(0, close(pipe));
     ASSERT_GT(size, 0) << strerror(errno);
     EXPECT_EQ(first, matching_lines(std::string(buf, static_cast<size_t>(size))));
+}
+
+TEST(SyscallTracepoint, SnapshotSupportsArbitraryReadSizesAndOffsets) {
+    char root[128] = {};
+    snprintf(root, sizeof(root), "/tmp/openat_snapshot_trace_%d", getpid());
+    ASSERT_EQ(0, mkdir(root, 0755)) << strerror(errno);
+    DebugfsMount guard(root);
+    ASSERT_TRUE(mount_debugfs(root));
+    guard.mark_mounted();
+    const std::string tracing = std::string(root) + "/tracing";
+    const std::string trace = tracing + "/trace";
+    const std::string enable = tracing + "/events/syscalls/sys_enter_openat/enable";
+    ASSERT_TRUE(write_file(trace.c_str(), "0"));
+    guard.arm_enable(enable.c_str());
+    ASSERT_TRUE(write_file(enable.c_str(), "1"));
+    for (int i = 0; i < 64; ++i) {
+        const long fd = syscall(SYS_openat, AT_FDCWD, "/dev/null", O_RDONLY, 0);
+        ASSERT_GE(fd, 0) << strerror(errno);
+        ASSERT_EQ(0, close(static_cast<int>(fd)));
+    }
+    ASSERT_TRUE(write_file(enable.c_str(), "0"));
+
+    const std::string reference = read_all(trace.c_str());
+    ASSERT_GT(reference.size(), 4096u);
+    ASSERT_NE(std::string::npos, reference.find("sys_enter_openat("));
+    for (size_t chunk : {1, 7}) {
+        EXPECT_EQ(reference, read_all(trace.c_str(), chunk)) << "chunk=" << chunk;
+    }
+
+    const int fd = open(trace.c_str(), O_RDONLY | O_CLOEXEC);
+    ASSERT_GE(fd, 0) << strerror(errno);
+    EXPECT_TRUE(write_file(trace.c_str(), "0"));
+    char sample[7] = {};
+    constexpr off_t offset = 900;
+    EXPECT_EQ(static_cast<ssize_t>(sizeof(sample)), pread(fd, sample, sizeof(sample), offset));
+    EXPECT_EQ(reference.substr(offset, sizeof(sample)), std::string(sample, sizeof(sample)));
+    EXPECT_EQ(0, lseek(fd, 0, SEEK_CUR));
+    EXPECT_EQ(offset, lseek(fd, offset, SEEK_SET));
+    EXPECT_EQ(reference.substr(offset), read_to_eof(fd, 7));
+    EXPECT_EQ(0, lseek(fd, 0, SEEK_SET));
+    EXPECT_EQ(reference, read_to_eof(fd, 256));
+    EXPECT_EQ(0, close(fd));
+    EXPECT_EQ(std::string::npos, read_all(trace.c_str()).find("sys_enter_openat("));
 }
 
 TEST(SyscallTracepoint, WriteFormatsFixedArgumentArray) {

@@ -27,7 +27,7 @@ pub use trace_pipe::{
 
 pub(crate) use trace_pipe::{TraceEntryParser, TracePipeOps, TraceStamp};
 
-use crate::libs::spinlock::{SpinLock, SpinLockGuard};
+use crate::libs::spinlock::SpinLock;
 
 #[derive(Debug)]
 pub struct TracePointMap(BTreeMap<u32, &'static TracePoint>);
@@ -56,20 +56,20 @@ impl DerefMut for TracePointMap {
 #[derive(Debug)]
 pub struct TracingEventsManager {
     subsystems: SpinLock<BTreeMap<String, Arc<EventsSubsystem>>>,
-    map: SpinLock<TracePointMap>,
+    map: TracePointMap,
 }
 
 impl TracingEventsManager {
     fn new(map: TracePointMap) -> Self {
         Self {
             subsystems: SpinLock::new(BTreeMap::new()),
-            map: SpinLock::new(map),
+            map,
         }
     }
 
-    /// Get the tracepoint map
-    pub fn tracepoint_map(&self) -> SpinLockGuard<'_, TracePointMap> {
-        self.map.lock()
+    /// Get the event IDs registered during initialization.
+    pub fn tracepoint_map(&self) -> &TracePointMap {
+        &self.map
     }
 
     /// Create a subsystem by name
@@ -265,7 +265,7 @@ extern "C" {
 pub fn global_init_events() -> Result<TracingEventsManager, SystemError> {
     point::tracepoint_srcu_init()?;
     static TRACE_POINT_ID: AtomicUsize = AtomicUsize::new(0);
-    let events_manager = TracingEventsManager::new(TracePointMap::new());
+    let mut events_manager = TracingEventsManager::new(TracePointMap::new());
     let tracepoint_data_start = _tracepoint as usize as *mut CommonTracePointMeta;
     let tracepoint_data_end = _etracepoint as usize as *mut CommonTracePointMeta;
     log::info!(
@@ -280,13 +280,12 @@ pub fn global_init_events() -> Result<TracingEventsManager, SystemError> {
 
     log::info!("tracepoint_data_len: {}", tracepoint_data_len);
 
-    let mut tracepoint_map = events_manager.tracepoint_map();
     for tracepoint_meta in tracepoint_data {
         let tracepoint = tracepoint_meta.trace_point;
         tracepoint.init_callbacks(tracepoint_meta.print_func, Box::new(()))?;
         let id = TRACE_POINT_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         tracepoint.set_id(id as u32);
-        tracepoint_map.insert(id as u32, tracepoint);
+        events_manager.map.insert(id as u32, tracepoint);
         log::info!(
             "tracepoint registered: {}:{}",
             tracepoint.system(),
@@ -297,6 +296,5 @@ pub fn global_init_events() -> Result<TracingEventsManager, SystemError> {
         let event_info = TracePointInfo::new(tracepoint);
         subsys.create_event(tracepoint.name(), event_info);
     }
-    drop(tracepoint_map); // Release the lock on the tracepoint map
     Ok(events_manager)
 }

@@ -27,6 +27,7 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <vector>
@@ -38,6 +39,7 @@
 namespace {
 
 // Field numbers of /proc/<pid>/stat, 1-based as documented in proc(5).
+constexpr int kFieldStartTime = 22;
 constexpr int kFieldExitSignal = 38;
 constexpr int kFieldProcessor = 39;
 constexpr int kFieldRtPriority = 40;
@@ -282,6 +284,50 @@ TEST(ProcStatSchedFields, LayoutMatchesLinux) {
         EXPECT_EQ(std::string::npos, raw.find(" \n"))
             << "stat must not end with a trailing space: " << raw;
     }
+}
+
+TEST(ProcStatSchedFields, StartTimeUsesBootClockForEachTask) {
+    const long hz = sysconf(_SC_CLK_TCK);
+    ASSERT_GT(hz, 0);
+    const auto ticks = [hz](const timespec& ts) {
+        return ts.tv_sec * static_cast<long long>(hz) + ts.tv_nsec * hz / 1000000000LL;
+    };
+
+    StatLine leader;
+    ASSERT_TRUE(ReadStatAt("/proc/self/stat", &leader));
+    const long long leader_start = Field(leader, kFieldStartTime);
+
+    // Cross a USER_HZ tick even if the test process just started.
+    timespec before = {};
+    ASSERT_EQ(0, clock_gettime(CLOCK_BOOTTIME, &before));
+    timespec delay {0, 1000000000L / hz + 1};
+    while (nanosleep(&delay, &delay) != 0) {
+        ASSERT_EQ(EINTR, errno);
+    }
+    ASSERT_EQ(0, clock_gettime(CLOCK_BOOTTIME, &before));
+    ASSERT_GT(ticks(before), leader_start);
+
+    StatLine thread_stat;
+    pthread_t thread;
+    ASSERT_EQ(0, pthread_create(&thread, nullptr, [](void* arg) -> void* {
+        auto* stat = static_cast<StatLine*>(arg);
+        char path[96];
+        snprintf(path, sizeof(path), "/proc/self/task/%d/stat", Gettid());
+        ReadStatAt(path, stat);
+        return nullptr;
+    }, &thread_stat));
+    ASSERT_EQ(0, pthread_join(thread, nullptr));
+    timespec after = {};
+    ASSERT_EQ(0, clock_gettime(CLOCK_BOOTTIME, &after));
+
+    ASSERT_EQ(kFieldCount, FieldCount(thread_stat));
+    const long long thread_start = Field(thread_stat, kFieldStartTime);
+    EXPECT_GE(thread_start, ticks(before));
+    EXPECT_LE(thread_start, ticks(after));
+
+    StatLine now;
+    ASSERT_TRUE(ReadStatAt("/proc/self/stat", &now));
+    EXPECT_EQ(leader_start, Field(now, kFieldStartTime));
 }
 
 // Linux emits 0 for these fields unconditionally, which makes them position
@@ -582,7 +628,47 @@ TEST(ProcStatSchedFields, CommWithSpacesKeepsPositions) {
     EXPECT_GE(Field(stat, kFieldProcessor), 0);
 }
 
+TEST(ProcStatSchedFields, StartTimeSurvivesNonLeaderExec) {
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        StatLine leader;
+        if (!ReadStatAt("/proc/self/stat", &leader)) _exit(10);
+        std::string expected = std::to_string(Field(leader, kFieldStartTime));
+
+        // Give the worker a different birth tick so losing the leader value
+        // at the handoff cannot accidentally satisfy the post-exec check.
+        timespec delay {0, 30000000};
+        while (nanosleep(&delay, &delay) != 0) {
+            if (errno != EINTR) _exit(11);
+        }
+
+        pthread_t worker;
+        if (pthread_create(&worker, nullptr, [](void* arg) -> void* {
+            const auto& expected = *static_cast<const std::string*>(arg);
+            StatLine stat;
+            if (!ReadStatForThread(Gettid(), &stat)) _exit(12);
+            if (Field(stat, kFieldStartTime) <= std::stoll(expected)) _exit(13);
+            execl("/proc/self/exe", "proc_stat_sched_fields_test", "--expect-starttime",
+                  expected.c_str(), static_cast<char*>(nullptr));
+            _exit(14);
+        }, &expected) != 0) _exit(15);
+        pthread_join(worker, nullptr);
+        _exit(16);
+    }
+
+    int status = 0;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(0, WEXITSTATUS(status));
+}
+
 int main(int argc, char** argv) {
+    if (argc == 3 && strcmp(argv[1], "--expect-starttime") == 0) {
+        StatLine stat;
+        return ReadStatAt("/proc/self/stat", &stat)
+                && Field(stat, kFieldStartTime) == std::stoll(argv[2]) ? 0 : 17;
+    }
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
 }

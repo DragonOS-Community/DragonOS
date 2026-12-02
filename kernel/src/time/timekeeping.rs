@@ -527,9 +527,12 @@ pub fn monotonic_raw_now() -> PosixTimeSpec {
     ns_to_timespec(tk.raw_ns() as i128)
 }
 
+pub(crate) fn boottime_ns() -> u64 {
+    timekeeper().inner.read_irqsave().boottime_ns()
+}
+
 pub fn boottime_now() -> PosixTimeSpec {
-    let tk = timekeeper().inner.read_irqsave();
-    ns_to_timespec(tk.boottime_ns() as i128)
+    ns_to_timespec(boottime_ns() as i128)
 }
 
 pub fn realtime_coarse() -> PosixTimeSpec {

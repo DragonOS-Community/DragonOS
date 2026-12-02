@@ -385,6 +385,68 @@ fn functional(path: &str) {
     println!("Direct KEEP/unwritten conversion/repeated punch/1500 fragmented extents/multilevel tree collapse: PASS");
 }
 
+fn eager_range_preparation(path: &str) {
+    mkfs(path);
+    let device = Arc::new(CrashBlockFile::new(path));
+    let fs = Ext4::load_writable(device.clone()).unwrap();
+    let size = 8 * BLOCK_SIZE;
+    for (name, offset, len, separated, flushes) in [
+        ("single", 0, BLOCK_SIZE, false, 2),
+        ("adjacent", 0, 2 * BLOCK_SIZE, false, 2),
+        ("separated", 0, 3 * BLOCK_SIZE, true, 4),
+        ("unaligned", 17, BLOCK_SIZE, false, 2),
+    ] {
+        let file = fs
+            .create(EXT4_ROOT_INO, name, InodeMode::FILE | InodeMode::ALL_RW)
+            .unwrap();
+        fs.setattr(
+            file,
+            SetAttr {
+                size: Some(size as u64),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        if separated {
+            allocate(&fs, file, BLOCK_SIZE, BLOCK_SIZE);
+            let marker = [0x5a; BLOCK_SIZE];
+            assert_eq!(
+                fs.write_data_only(file, BLOCK_SIZE, &marker).unwrap(),
+                BLOCK_SIZE
+            );
+        }
+        device.reset_operation_log();
+        fs.prepare_buffered_write(file, offset, len, size as u64, None)
+            .unwrap();
+        assert_eq!(
+            device
+                .operations()
+                .iter()
+                .filter(|op| matches!(op, CrashDeviceOperation::Flush))
+                .count(),
+            flushes,
+            "{name}"
+        );
+        let covered_blocks = (offset + len).div_ceil(BLOCK_SIZE) - offset / BLOCK_SIZE;
+        let attr = fs.getattr_for_stat(file).unwrap();
+        assert_eq!(attr.size, size as u64);
+        assert_eq!(attr.blocks, (covered_blocks * (BLOCK_SIZE / 512)) as u64);
+        let mut bytes = vec![0xff; size];
+        assert_eq!(fs.read(file, 0, &mut bytes).unwrap(), size);
+        if separated {
+            assert!(bytes[BLOCK_SIZE..2 * BLOCK_SIZE]
+                .iter()
+                .all(|byte| *byte == 0x5a));
+            bytes[BLOCK_SIZE..2 * BLOCK_SIZE].fill(0);
+        }
+        assert!(bytes.iter().all(|byte| *byte == 0));
+    }
+    fs.shutdown_writable().unwrap();
+    drop(fs);
+    drop(device);
+    fsck(path, true);
+}
+
 // Leave enough free blocks in total, but no contiguous 64-block run.
 fn fragmented_allocation(path: &str) {
     mkfs(path);
@@ -396,6 +458,7 @@ fn fragmented_allocation(path: &str) {
     let donor = create("donor");
     let filler = create("filler");
     let target = create("target");
+    let eager = create("eager");
     allocate(&fs, donor, 0, 256 * BLOCK_SIZE);
 
     let mut offset = 0;
@@ -419,6 +482,18 @@ fn fragmented_allocation(path: &str) {
     assert_eq!(progress.next_offset, 64 * BLOCK_SIZE);
     assert_eq!(fs.getattr(target).unwrap().size, 0);
     assert!(fs.getattr(target).unwrap().blocks >= 64 * 8);
+    let eager_len = 32 * BLOCK_SIZE;
+    fs.setattr(
+        eager,
+        SetAttr {
+            size: Some(eager_len as u64),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    fs.prepare_buffered_write(eager, 0, eager_len, eager_len as u64, None)
+        .unwrap();
+    assert!(fs.getattr_for_stat(eager).unwrap().blocks >= 32 * 8);
     fs.shutdown_writable().unwrap();
     drop(fs);
     fsck(path, true);
@@ -824,6 +899,7 @@ fn main() {
     if args.get(1).is_some_and(|arg| arg == "--matrix") {
         fault_matrix(base.to_str().unwrap(), working.to_str().unwrap(), &args[2]);
     } else {
+        eager_range_preparation(functional_image.to_str().unwrap());
         fragmented_allocation(functional_image.to_str().unwrap());
         functional(functional_image.to_str().unwrap());
         for kind in [

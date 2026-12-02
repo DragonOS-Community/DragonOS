@@ -374,7 +374,8 @@ impl<K: Ord + Clone + Debug, V: Clone + Debug> NodePtr<K, V> {
 /// It is required that the keys implement the [`Ord`] traits.
 /// # Examples
 /// ```rust
-/// use rbtree::RBTree;
+/// use dragonos_rbtree::RBTree;
+/// use log::debug;
 /// // type inference lets us omit an explicit type signature (which
 /// // would be `RBTree<&str, &str>` in this example).
 /// let mut book_reviews = RBTree::new();
@@ -415,7 +416,7 @@ impl<K: Ord + Clone + Debug, V: Clone + Debug> NodePtr<K, V> {
 ///
 /// // A `RBTree` with fixed list of elements can be initialized from an array:
 ///  ```
-/// use rbtree::RBTree;
+/// use dragonos_rbtree::RBTree;
 ///  let timber_resources: RBTree<&str, i32> =
 ///  [("Norway", 100),
 ///   ("Denmark", 50),
@@ -546,7 +547,7 @@ impl<K: Ord + Debug, V: Debug> Extend<(K, V)> for RBTree<K, V> {
 /// provide the rbtree all keys
 /// # Examples
 /// ```
-/// use rbtree::RBTree;
+/// use dragonos_rbtree::RBTree;
 /// let mut m = RBTree::new();
 /// for i in 1..6 {
 ///     m.insert(i, i);
@@ -590,7 +591,7 @@ impl<'a, K: Ord + Debug, V: Debug> Iterator for Keys<'a, K, V> {
 /// provide the rbtree all values order by key
 /// # Examples
 /// ```
-/// use rbtree::RBTree;
+/// use dragonos_rbtree::RBTree;
 /// let mut m = RBTree::new();
 /// m.insert(2, 5);
 /// m.insert(1, 6);
@@ -635,7 +636,7 @@ impl<'a, K: Ord + Debug, V: Debug> Iterator for Values<'a, K, V> {
 /// provide the rbtree all values and it can be modify
 /// # Examples
 /// ```
-/// use rbtree::RBTree;
+/// use dragonos_rbtree::RBTree;
 /// let mut m = RBTree::new();
 /// for i in 0..32 {
 ///     m.insert(i, i);
@@ -747,7 +748,7 @@ impl<K: Ord + Debug, V: Debug> DoubleEndedIterator for IntoIter<K, V> {
 /// provide iter ref for RBTree
 /// # Examples
 /// ```
-/// use rbtree::RBTree;
+/// use dragonos_rbtree::RBTree;
 /// let mut m = RBTree::new();
 /// for i in 0..32 {
 ///     m.insert(i, i * 2);
@@ -819,7 +820,7 @@ impl<'a, K: Ord + Debug + 'a, V: Debug + 'a> DoubleEndedIterator for Iter<'a, K,
 /// provide iter mut ref for RBTree
 /// # Examples
 /// ```
-/// use rbtree::RBTree;
+/// use dragonos_rbtree::RBTree;
 /// let mut m = RBTree::new();
 /// for i in 0..32 {
 ///     m.insert(i, i);
@@ -1019,7 +1020,7 @@ impl<K: Ord + Debug, V: Debug> RBTree<K, V> {
     /// replace value if key exist, if not exist insert it.
     /// # Examples
     /// ```
-    /// use rbtree::RBTree;
+    /// use dragonos_rbtree::RBTree;
     /// let mut m = RBTree::new();
     /// assert_eq!(m.len(), 0);
     /// m.insert(2, 4);
@@ -1293,7 +1294,7 @@ impl<K: Ord + Debug, V: Debug> RBTree<K, V> {
     /// clear all red back tree elements.
     /// # Examples
     /// ```
-    /// use rbtree::RBTree;
+    /// use dragonos_rbtree::RBTree;
     /// let mut m = RBTree::new();
     /// for i in 0..6 {
     ///     m.insert(i, i);

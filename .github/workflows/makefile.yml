@@ -26,6 +26,7 @@ jobs:
               - 'kernel/**'
             ext4_tool:
               - 'kernel/crates/another_ext4/**'
+              - 'kernel/crates/rbtree/**'
               - '.github/workflows/makefile.yml'
 
   ext4-fuse-test:

@@ -1,18 +1,6 @@
 //! Host tests execute the production tree, including prepared publication and
 //! detached retirement. They do not model kernel locks or IRQ scheduling.
-#![feature(allocator_api)]
-extern crate alloc;
-extern crate self as log;
-#[macro_export]
-macro_rules! debug {
-    ($($argument:tt)*) => {{ let _ = core::format_args!($($argument)*); }};
-}
-#[path = "../../kernel/src/libs/rbtree.rs"]
-pub mod rbtree_impl;
-mod libs {
-    pub use crate::rbtree_impl as rbtree;
-}
-
+use dragonos_rbtree::{PreparedNode, RBTree};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
@@ -40,7 +28,6 @@ static ALLOCATOR: CountedAllocator = CountedAllocator;
 
 #[test]
 fn prepared_publication_lookup_and_detachment_allocate_nothing() {
-    use rbtree_impl::{PreparedNode, RBTree};
     let nodes: Vec<_> = (0..1024)
         .map(|key| PreparedNode::try_new(key, key * 2).unwrap())
         .collect();
@@ -76,9 +63,9 @@ fn detached_storage_is_freed_before_its_value_receipt() {
             );
         }
     }
-    let mut node = rbtree_impl::PreparedNode::try_new(7, Receipt { allocation: 0 }).unwrap();
+    let mut node = PreparedNode::try_new(7, Receipt { allocation: 0 }).unwrap();
     node.value_mut().allocation = LAST_ALLOCATED.with(Cell::get);
-    let mut tree = rbtree_impl::RBTree::new();
+    let mut tree = RBTree::new();
     tree.insert_prepared(node);
     drop(tree.extract(&7).unwrap().into_pair());
 }

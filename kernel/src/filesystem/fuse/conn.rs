@@ -1532,13 +1532,13 @@ impl FuseConn {
         Ok(())
     }
 
-    fn wait_initialized(&self) -> Result<(), SystemError> {
+    fn wait_initialized(&self) -> Result<u64, SystemError> {
         self.init_wait.wait_until_killable(|| {
             let g = self.lock_inner();
             if !g.connected {
                 Some(Err(SystemError::ENOTCONN))
             } else {
-                g.initialized.then_some(Ok(()))
+                g.initialized.then_some(Ok(g.init.flags))
             }
         })?
     }

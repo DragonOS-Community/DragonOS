@@ -63,7 +63,8 @@ impl FuseNode {
         }
 
         let request_epoch = self.conn.sample_attr_epoch();
-        let payload = match self.request_name_bytes(FUSE_LOOKUP, self.nodeid, name) {
+        let reply = self.directory_request(FUSE_LOOKUP, &Self::name_payload(name));
+        let payload = match reply {
             Ok(payload) => payload,
             Err(err) => {
                 if let Some(name) = utf8_name {
@@ -1452,20 +1453,17 @@ impl IndexNode for FuseNode {
                     FUSE_READDIR
                 };
                 let request_epoch = self.conn.sample_attr_epoch();
-                let payload =
-                    match self
-                        .conn()
-                        .request(opcode, self.nodeid, fuse_pack_struct(&read_in))
-                    {
-                        Ok(v) => v,
-                        Err(SystemError::ENOSYS) if use_readdirplus => {
-                            self.conn.disable_readdirplus();
-                            requested_offsets.remove(&offset);
-                            use_readdirplus = false;
-                            continue;
-                        }
-                        Err(e) => return Err(e),
-                    };
+                let reply = self.directory_request(opcode, fuse_pack_struct(&read_in));
+                let payload = match reply {
+                    Ok(v) => v,
+                    Err(SystemError::ENOSYS) if use_readdirplus => {
+                        self.conn.disable_readdirplus();
+                        requested_offsets.remove(&offset);
+                        use_readdirplus = false;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
                 if payload.is_empty() {
                     break;
                 }

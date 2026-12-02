@@ -74,7 +74,7 @@ impl FileOps for OomScoreFileOps {
         // `single_open()`: one fd sees one oom_score record.
         proc_snapshot_operation(operation, data, || {
             let pcb = self.target_process()?;
-            let score = crate::mm::oom::proc_oom_score(&pcb);
+            let score = crate::mm::oom::proc_oom_score(&pcb)?;
             Ok(format!("{}\n", score).into_bytes())
         })
     }

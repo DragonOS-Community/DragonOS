@@ -3043,20 +3043,23 @@ impl Ext4 {
                 offset,
                 len
             ))?;
-            let start_iblock = (offset / BLOCK_SIZE) as LBlockId;
-            let end_iblock = ((end - 1) / BLOCK_SIZE) as LBlockId;
-            let requested_blocks = end_iblock
-                .checked_sub(start_iblock)
-                .and_then(|blocks| blocks.checked_add(1))
-                .and_then(|blocks| usize::try_from(blocks).ok())
-                .ok_or_else(|| Ext4Error::new(ErrCode::EFBIG))?;
+            let start_iblock = LBlockId::try_from(offset / BLOCK_SIZE)
+                .map_err(|_| Ext4Error::new(ErrCode::EFBIG))?;
+            let end_iblock = LBlockId::try_from((end - 1) / BLOCK_SIZE)
+                .map_err(|_| Ext4Error::new(ErrCode::EFBIG))?;
+            if end_iblock == MAX_BLOCKS {
+                return Err(Ext4Error::new(ErrCode::EFBIG));
+            }
+            let requested_blocks = (end_iblock - start_iblock + 1) as usize;
             self.prepare_stats.record_requested(requested_blocks);
-            for iblock in start_iblock..=end_iblock {
+            let mut iblock = start_iblock;
+            while iblock <= end_iblock {
                 if self
                     .allocated_extent_at_or_after(inode, iblock, None)?
                     .is_some_and(|extent| extent.start_lblock() <= iblock)
                 {
                     self.prepare_stats.record_mapped();
+                    iblock += 1;
                     continue;
                 }
                 self.prepare_stats.record_missing();
@@ -3065,12 +3068,20 @@ impl Ext4 {
                         self.transaction_start(self.range_transaction_credits(inode, false)?)?;
                     self.transaction_extent_query_or_create(&mut transaction, inode, iblock)?;
                     self.finish_range_transaction(transaction)?;
+                    iblock += 1;
                 } else {
-                    self.direct_preallocate_range_batch_locked(
+                    // Limit the batch to this hole using the same direct
+                    // preallocation and publication path as fallocate.
+                    let batch_start = iblock as usize * BLOCK_SIZE;
+                    let progress = self.direct_preallocate_range_batch_locked(
                         inode,
-                        iblock as usize * BLOCK_SIZE,
-                        BLOCK_SIZE,
+                        batch_start,
+                        end - batch_start,
                     )?;
+                    let next = progress.next_offset.div_ceil(BLOCK_SIZE) as LBlockId;
+                    self.prepare_stats
+                        .record_missing_blocks((next - iblock - 1) as usize);
+                    iblock = next;
                 }
             }
             Ok(())

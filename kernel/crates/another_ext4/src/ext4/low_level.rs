@@ -255,6 +255,8 @@ pub enum DelallocAppendBlockSubmitOutcome {
     Published(u64),
     RetryableNotPublished(ErrCode),
     Terminal(ErrCode),
+    /// The lease was retired because an earlier journal commit failed.
+    JournalAborted,
 }
 
 /// Attributes that can be set on an inode via `setattr`.
@@ -1665,7 +1667,11 @@ impl Ext4 {
                 for reservation in reservations.iter_mut() {
                     reservation.lease.deactivate();
                 }
-                return DelallocAppendBlockSubmitOutcome::Terminal(error.code());
+                return if error.is_journal_abort() {
+                    DelallocAppendBlockSubmitOutcome::JournalAborted
+                } else {
+                    DelallocAppendBlockSubmitOutcome::Terminal(error.code())
+                };
             }
             return DelallocAppendBlockSubmitOutcome::RetryableNotPublished(error.code());
         }
@@ -1684,6 +1690,7 @@ impl Ext4 {
                 if reservations
                     .iter()
                     .any(|reservation| !reservation.lease.active)
+                    || error.is_journal_abort()
                     || self.poisoned.lock().is_some() =>
             {
                 for reservation in reservations.iter_mut() {
@@ -1691,7 +1698,11 @@ impl Ext4 {
                         reservation.lease.deactivate();
                     }
                 }
-                DelallocAppendBlockSubmitOutcome::Terminal(error.code())
+                if error.is_journal_abort() {
+                    DelallocAppendBlockSubmitOutcome::JournalAborted
+                } else {
+                    DelallocAppendBlockSubmitOutcome::Terminal(error.code())
+                }
             }
             Err(error) if is_delalloc_contract_error(error.code()) => {
                 self.poison(ErrCode::EIO);
@@ -2144,6 +2155,9 @@ impl Ext4 {
             }
             DelallocAppendBlockSubmitOutcome::RetryableNotPublished(error)
             | DelallocAppendBlockSubmitOutcome::Terminal(error) => Err(Ext4Error::new(error)),
+            DelallocAppendBlockSubmitOutcome::JournalAborted => {
+                Err(Ext4Error::journal_aborted(ErrCode::EIO))
+            }
         }
     }
 

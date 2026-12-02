@@ -58,6 +58,7 @@ pub enum ErrCode {
 /// error used in this crate
 pub struct Ext4Error {
     code: ErrCode,
+    journal_aborted: bool,
     message: Option<String>,
 }
 
@@ -79,6 +80,7 @@ impl Ext4Error {
     pub const fn new(code: ErrCode) -> Self {
         Ext4Error {
             code,
+            journal_aborted: false,
             message: None,
         }
     }
@@ -86,12 +88,26 @@ impl Ext4Error {
     pub const fn with_message(code: ErrCode, message: String) -> Self {
         Ext4Error {
             code,
+            journal_aborted: false,
             message: Some(message),
         }
     }
 
     pub const fn code(&self) -> ErrCode {
         self.code
+    }
+
+    pub(crate) const fn journal_aborted(code: ErrCode) -> Self {
+        Self {
+            code,
+            journal_aborted: true,
+            message: None,
+        }
+    }
+
+    /// The operation was rejected by an earlier journal commit failure.
+    pub const fn is_journal_abort(&self) -> bool {
+        self.journal_aborted
     }
 }
 

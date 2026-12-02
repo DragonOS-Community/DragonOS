@@ -19,7 +19,7 @@ use crate::{
         file::File,
         mount::{MountFS, MountFlags, SuperBlockState},
         FilePrivateData, FileSystem, FileSystemMakerData, FsCreationContext, FsInfo, IndexNode,
-        MountableFileSystem, SuperBlock, VmaOpenRollback, FSMAKER,
+        MountableFileSystem, SuperBlock, VmaOpenRollback, WritebackError, FSMAKER,
     },
     libs::mutex::Mutex,
     mm::{
@@ -343,7 +343,7 @@ impl FileSystem for VirtioFsFs {
         self.inner.page_cache_writeback_domain()
     }
 
-    fn quiesce_page_cache_producers(&self) -> Result<(), SystemError> {
+    fn quiesce_page_cache_producers(&self) -> Result<(), WritebackError> {
         self.inner.quiesce_page_cache_producers()
     }
 

@@ -1451,7 +1451,7 @@ struct ClaimedDelallocEntry {
 }
 
 impl Ext4DelayedSubmission {
-    fn finish_durable(&mut self) -> Result<(), SystemError> {
+    fn finish_durable(&mut self) -> Result<(), vfs::WritebackError> {
         {
             let mut guard = self.inode.inner.lock();
             for entry in self.entries.iter() {
@@ -1647,9 +1647,9 @@ impl Ext4DelayedSubmission {
         Ok(PageCacheWritebackSubmitResult::Completed)
     }
 
-    fn finish_completed(&mut self) -> Result<(), SystemError> {
+    fn finish_completed(&mut self) -> Result<(), vfs::WritebackError> {
         if self.entries.is_empty() {
-            return Err(SystemError::EIO);
+            return Err(SystemError::EIO.into());
         }
         let entries = core::mem::take(&mut self.entries);
         let empty_cleanup = {
@@ -1664,7 +1664,7 @@ impl Ext4DelayedSubmission {
                 drop(_io);
                 self.entries = entries;
                 self.finish_terminal();
-                return Err(SystemError::EIO);
+                return Err(SystemError::EIO.into());
             }
             let becomes_empty = guard.delalloc.production.entries.len() == entries.len();
             if becomes_empty && guard.delalloc.production.queue_operation.is_none() {
@@ -1672,7 +1672,7 @@ impl Ext4DelayedSubmission {
                 drop(_io);
                 self.entries = entries;
                 self.finish_terminal();
-                return Err(SystemError::EIO);
+                return Err(SystemError::EIO.into());
             }
             let admission = if becomes_empty {
                 if guard.delalloc.production.admission_closed == usize::MAX {
@@ -1680,7 +1680,7 @@ impl Ext4DelayedSubmission {
                     drop(_io);
                     self.entries = entries;
                     self.finish_terminal();
-                    return Err(SystemError::EIO);
+                    return Err(SystemError::EIO.into());
                 }
                 guard.delalloc.production.admission_closed += 1;
                 Some(ProductionDelallocAdmissionGuard { inode: &self.inode })
@@ -1718,6 +1718,31 @@ impl Ext4DelayedSubmission {
         }
         drop(entries);
         Ok(())
+    }
+
+    fn record_terminal_mapping_error(&self, error: SystemError) {
+        self.canonical_page_cache()
+            .record_terminal_writeback_error(error);
+    }
+
+    fn finish_journal_rejected(&mut self) -> PageCacheWritebackSubmitResult {
+        self.fs.record_journal_writeback_failure();
+        self.record_terminal_mapping_error(SystemError::EIO);
+        self.finish_terminal();
+        self.progress
+            .publish(PageCacheWritebackProgressOutcome::FailedRecorded(
+                SystemError::EIO,
+            ));
+        PageCacheWritebackSubmitResult::FailedRecorded(SystemError::EIO)
+    }
+
+    fn canonical_page_cache(&self) -> Arc<PageCache> {
+        self.inode
+            .inner
+            .lock()
+            .page_cache
+            .clone()
+            .expect("a claimed writeback owns the canonical page cache")
     }
 
     fn finish_terminal(&mut self) {
@@ -1762,20 +1787,38 @@ impl Ext4DelayedSubmission {
 
 impl Ext4JournalCompletion for Ext4DelayedSubmission {
     fn complete(mut self: Box<Self>, result: Result<(), SystemError>) {
-        let result = result.and_then(|()| self.finish_durable());
-        if let Err(error) = &result {
-            self.finish_terminal();
-            self.progress
-                .publish(PageCacheWritebackProgressOutcome::Failed(error.clone()));
-        }
+        let result = result
+            .map_err(vfs::WritebackError::SuperblockReported)
+            .and_then(|()| self.finish_durable());
         let completion = self
             .completion
             .take()
             .expect("accepted writeback owns completion");
-        // Completion can synchronously enter PageCache and release retention.
-        // Drop filesystem claim state before entering that independent domain.
-        drop(self);
-        completion.complete(result);
+        if let Err(error) = result {
+            // A claimed writeback keeps the inode and its canonical cache
+            // alive. Record the failure before a dependent ticket is notified,
+            // including when PageCache has not registered the batch yet.
+            match &error {
+                vfs::WritebackError::SuperblockReported(_) => {
+                    self.record_terminal_mapping_error(SystemError::EIO);
+                }
+                vfs::WritebackError::Unreported(error) => {
+                    self.canonical_page_cache()
+                        .record_writeback_error_with_superblock(error.clone());
+                }
+            }
+            let error = SystemError::from(error);
+            self.finish_terminal();
+            let progress = self.progress.clone();
+            drop(self);
+            completion.complete_recorded_failure(error.clone());
+            progress.publish(PageCacheWritebackProgressOutcome::FailedRecorded(error));
+        } else {
+            // Completion can release retention and enter PageCache. Drop
+            // filesystem claim state before entering that independent domain.
+            drop(self);
+            completion.complete(Ok(()));
+        }
     }
 }
 
@@ -1813,9 +1856,20 @@ impl PageCacheWritebackSubmission for Ext4EagerSubmission {
             drop(admission);
             return Ok(PageCacheWritebackSubmitResult::Deferred(progress));
         }
-        let written = self
+        let written = match self
             .inode
-            .write_eager_data_admitted(offset, data, completed_end, false)?;
+            .write_eager_data_admitted(offset, data, completed_end, false)
+        {
+            Ok(written) => written,
+            Err(vfs::WritebackError::SuperblockReported(error)) => {
+                self.inode
+                    .page_cache()
+                    .expect("a claimed writeback owns the canonical page cache")
+                    .record_terminal_writeback_error(SystemError::EIO);
+                return Ok(PageCacheWritebackSubmitResult::FailedRecorded(error));
+            }
+            Err(vfs::WritebackError::Unreported(error)) => return Err(error),
+        };
         if written != data.len() {
             return Err(SystemError::EIO);
         }
@@ -1877,13 +1931,16 @@ impl PageCacheWritebackSubmission for Ext4DelayedSubmission {
                     self.completion = Some(PageCacheWritebackCompletion::new());
                     Some(reservation)
                 }
-                Err(SystemError::ENOMEM) => {
+                Err(vfs::WritebackError::SuperblockReported(_)) => {
+                    return Ok(self.finish_journal_rejected());
+                }
+                Err(vfs::WritebackError::Unreported(SystemError::ENOMEM)) => {
                     self.restore_ready(false)?;
                     self.progress
                         .publish(PageCacheWritebackProgressOutcome::Progress);
                     return Err(SystemError::ENOMEM);
                 }
-                Err(error) => {
+                Err(vfs::WritebackError::Unreported(error)) => {
                     self.finish_terminal();
                     self.progress
                         .publish(PageCacheWritebackProgressOutcome::Failed(error.clone()));
@@ -1902,7 +1959,7 @@ impl PageCacheWritebackSubmission for Ext4DelayedSubmission {
             return Err(SystemError::EROFS);
         };
         let outcome =
-            (|| -> Result<another_ext4::DelallocAppendBlockSubmitOutcome, SystemError> {
+            (|| -> Result<another_ext4::DelallocAppendBlockSubmitOutcome, vfs::WritebackError> {
                 let mut publications = Vec::new();
                 let mut reservations = Vec::new();
                 publications
@@ -1933,7 +1990,7 @@ impl PageCacheWritebackSubmission for Ext4DelayedSubmission {
                         || entry.pending.certificate != Some(certificates[index])
                         || data_end > data.len()
                     {
-                        return Err(SystemError::EIO);
+                        return Err(SystemError::EIO.into());
                     }
                     publications.push(another_ext4::DelallocAppendBlockPublication {
                         payload: &data[data_start..data_end],
@@ -1944,7 +2001,7 @@ impl PageCacheWritebackSubmission for Ext4DelayedSubmission {
                     let ProductionDelallocReservation::Append(reservation) =
                         &mut entry.pending.reservation
                     else {
-                        return Err(SystemError::EIO);
+                        return Err(SystemError::EIO.into());
                     };
                     reservations.push(reservation);
                 }
@@ -1979,11 +2036,17 @@ impl PageCacheWritebackSubmission for Ext4DelayedSubmission {
                         // Preserve the exact claimed pages, reservations and
                         // pool while sleeping on the filesystem-wide owner
                         // which can actually make this transaction runnable.
-                        match self.fs.prepare_metadata_writer_wait()? {
+                        match self
+                            .fs
+                            .prepare_metadata_writer_wait()
+                            .map_err(|error| self.fs.metadata_writeback_error(error))?
+                        {
                             another_ext4::MetadataWriterRetry::Retry => continue,
                             another_ext4::MetadataWriterRetry::Wait { observed, intent } => {
                                 writer_wait = intent;
-                                self.fs.wait_metadata_mutation_progress(observed)?;
+                                self.fs
+                                    .wait_metadata_mutation_progress_raw(observed)
+                                    .map_err(|error| self.fs.metadata_writeback_error(error))?;
                             }
                         }
                         continue;
@@ -1994,13 +2057,16 @@ impl PageCacheWritebackSubmission for Ext4DelayedSubmission {
             })();
         let outcome = match outcome {
             Ok(outcome) => outcome,
-            Err(SystemError::ENOMEM) => {
+            Err(vfs::WritebackError::SuperblockReported(_)) => {
+                return Ok(self.finish_journal_rejected());
+            }
+            Err(vfs::WritebackError::Unreported(SystemError::ENOMEM)) => {
                 self.restore_ready(false)?;
                 self.progress
                     .publish(PageCacheWritebackProgressOutcome::Progress);
                 return Err(SystemError::ENOMEM);
             }
-            Err(error) => {
+            Err(vfs::WritebackError::Unreported(error)) => {
                 self.finish_terminal();
                 self.progress
                     .publish(PageCacheWritebackProgressOutcome::Failed(error.clone()));
@@ -2049,6 +2115,9 @@ impl PageCacheWritebackSubmission for Ext4DelayedSubmission {
                 self.progress
                     .publish(PageCacheWritebackProgressOutcome::Progress);
                 Err(another_ext4::Ext4Error::new(error).into())
+            }
+            another_ext4::DelallocAppendBlockSubmitOutcome::JournalAborted => {
+                Ok(self.finish_journal_rejected())
             }
             another_ext4::DelallocAppendBlockSubmitOutcome::Terminal(_) => {
                 self.finish_terminal();
@@ -2139,27 +2208,16 @@ impl PageCacheBackend for Ext4PageCacheBackend {
             .div_ceil(MMArch::PAGE_SIZE as u64) as usize
     }
 
-    fn write_batch_pages(&self) -> Result<usize, SystemError> {
-        let inode = self.inode()?;
-        let fs = inode.inner.lock().concret_fs();
-        if let Some(authority) = fs.delalloc_mapper_authority.as_ref() {
-            fs.fs
-                .max_delalloc_append_batch_blocks_authorized(authority)
-                .map_err(SystemError::from)
-        } else {
-            Ok(super::gendisk::EXT4_BLOCKS_PER_BULK_IO)
-        }
-    }
-
     fn write_batch_pages_from(&self, first_index: usize) -> Result<usize, SystemError> {
-        let max = self.write_batch_pages()?.min(64);
         let inode = self.inode()?;
         let first_offset = first_index
             .checked_mul(MMArch::PAGE_SIZE)
             .ok_or(SystemError::EOVERFLOW)?;
         let guard = inode.inner.lock();
+        let fs = guard.concret_fs();
+        let max = fs.writeback_batch_pages.clone()?.min(64);
         let Some((&head_offset, _)) = guard.delalloc.production.head() else {
-            return Ok(if guard.concret_fs().delalloc_mapper_authority.is_some() {
+            return Ok(if fs.delalloc_mapper_authority.is_some() {
                 1
             } else {
                 max
@@ -2263,6 +2321,15 @@ impl PageCacheBackend for Ext4PageCacheBackend {
             .try_reserve_exact(descriptor_pages)
             .map_err(|_| SystemError::ENOMEM)?;
         let mut guard = inode.inner.lock();
+        // Fail-stop may have retired the reservation before this claim
+        // acquired the inode lock. Report its cause before matching tokens.
+        if let Some(error) = guard
+            .concret_fs()
+            .writeback_domain
+            .terminal_writeback_error()
+        {
+            return Ok(PageCacheWritebackBindResult::DomainFailed(error));
+        }
         let head_matches = guard
             .delalloc
             .production
@@ -3587,6 +3654,7 @@ impl IndexNode for LockedExt4Inode {
         self.flush_frozen_metadata(snapshot)?;
         let fs = self.inner.lock().concret_fs();
         fs.finish_sync_durability_boundary()
+            .map_err(SystemError::from)
     }
 
     fn datasync(&self) -> Result<(), SystemError> {
@@ -3608,6 +3676,7 @@ impl IndexNode for LockedExt4Inode {
         self.flush_frozen_metadata(snapshot)?;
         let fs = self.inner.lock().concret_fs();
         fs.finish_sync_durability_boundary()
+            .map_err(SystemError::from)
     }
 
     fn sync_file(
@@ -3652,10 +3721,12 @@ impl IndexNode for LockedExt4Inode {
         };
         self.flush_frozen_metadata(snapshot)?;
         let fs = self.inner.lock().concret_fs();
-        fs.finish_sync_durability_boundary().map_err(Into::into)
+        fs.finish_sync_durability_boundary()
+            .map_err(SystemError::from)
+            .map_err(Into::into)
     }
 
-    fn write_inode(&self, _wbc: &vfs::WritebackControl) -> Result<(), SystemError> {
+    fn write_inode(&self, _wbc: &vfs::WritebackControl) -> Result<(), vfs::WritebackError> {
         self.flush_metadata(false)
     }
 
@@ -5273,7 +5344,9 @@ impl LockedExt4Inode {
                 PageCacheRangeResult::Ready(()) => {}
             }
             let _size = self.size_lock.read();
-            return self.write_eager_data_admitted(offset, bytes, end, true);
+            return self
+                .write_eager_data_admitted(offset, bytes, end, true)
+                .map_err(SystemError::from);
         }
     }
 
@@ -5296,6 +5369,7 @@ impl LockedExt4Inode {
         let _delalloc_admission = self.close_production_delalloc_admission()?;
         self.drain_delalloc_before_eager()?;
         self.write_eager_data_admitted(offset, buf, completed_end, false)
+            .map_err(SystemError::from)
     }
 
     /// The caller keeps delayed admission closed and has established an
@@ -5307,7 +5381,7 @@ impl LockedExt4Inode {
         buf: &[u8],
         completed_end: usize,
         allocate: bool,
-    ) -> Result<usize, SystemError> {
+    ) -> Result<usize, vfs::WritebackError> {
         let _io_guard = self.io_lock.lock();
         let _metadata_commit = self.metadata_commit_lock.lock();
         let (fs, inode_num) = {
@@ -5315,29 +5389,32 @@ impl LockedExt4Inode {
             (guard.concret_fs(), guard.inner_inode_num)
         };
         let file_type = fs
-            .retry_metadata_read_contention(|| fs.fs.getattr(inode_num))?
+            .retry_metadata_writeback(|| fs.fs.getattr(inode_num), false)?
             .ftype;
         match file_type {
-            FileType::Directory => Err(SystemError::EISDIR),
-            FileType::Unknown => Err(SystemError::EROFS),
+            FileType::Directory => Err(SystemError::EISDIR.into()),
+            FileType::Unknown => Err(SystemError::EROFS.into()),
             // Replay data without rewriting a stale extent-tree inode snapshot.
             FileType::RegularFile => {
-                let written = fs.retry_metadata_contention(|| {
-                    if allocate {
-                        // Foreground DIO may initialize holes and extend EOF.
-                        fs.fs.write(inode_num, offset, buf)
-                    } else {
-                        // Background replay never acquires mapper authority.
-                        fs.fs.write_data_only_with_completed_end(
-                            inode_num,
-                            offset,
-                            buf,
-                            completed_end as u64,
-                        )
-                    }
-                })?;
+                let written = fs.retry_metadata_writeback(
+                    || {
+                        if allocate {
+                            // Foreground DIO may initialize holes and extend EOF.
+                            fs.fs.write(inode_num, offset, buf)
+                        } else {
+                            // Background replay never acquires mapper authority.
+                            fs.fs.write_data_only_with_completed_end(
+                                inode_num,
+                                offset,
+                                buf,
+                                completed_end as u64,
+                            )
+                        }
+                    },
+                    true,
+                )?;
                 if written > buf.len() {
-                    return Err(SystemError::EIO);
+                    return Err(SystemError::EIO.into());
                 }
                 if written != 0 {
                     let actual_end = offset.checked_add(written).ok_or(SystemError::EOVERFLOW)?;
@@ -5348,7 +5425,7 @@ impl LockedExt4Inode {
                 }
                 Ok(written)
             }
-            _ => Err(SystemError::EINVAL),
+            _ => Err(SystemError::EINVAL.into()),
         }
     }
 
@@ -5712,7 +5789,7 @@ impl LockedExt4Inode {
         reservation: Option<&mut ProductionDelallocReservation>,
         mut cleanup: EmptyDelallocCleanup<'_>,
         terminal_only: bool,
-    ) -> Result<(), SystemError> {
+    ) -> Result<(), vfs::WritebackError> {
         let mut reservation = reservation;
         let authority = fs.delalloc_mapper_authority.as_ref();
         let result = if terminal_only {
@@ -5720,14 +5797,20 @@ impl LockedExt4Inode {
         } else {
             (|| {
                 if let Some(reservation) = reservation.as_deref_mut() {
-                    fs.retry_metadata_contention(|| reservation.cancel(fs, cleanup.pool.as_mut()))?;
+                    fs.retry_metadata_writeback(
+                        || reservation.cancel(fs, cleanup.pool.as_mut()),
+                        true,
+                    )?;
                 }
                 if let Some(authority) = authority {
                     let pool = cleanup.pool.as_mut().ok_or(SystemError::EIO)?;
-                    fs.retry_metadata_contention(|| {
-                        fs.fs
-                            .release_delalloc_extent_node_pool_authorized(authority, pool)
-                    })?;
+                    fs.retry_metadata_writeback(
+                        || {
+                            fs.fs
+                                .release_delalloc_extent_node_pool_authorized(authority, pool)
+                        },
+                        true,
+                    )?;
                 }
                 Ok(())
             })()
@@ -5752,10 +5835,8 @@ impl LockedExt4Inode {
         }
         drop(cleanup.owner.take());
         drop(cleanup);
-        // An unrelated thread may have fail-stopped the mount before this
-        // helper entered.  Empty pool release remains a successful no-op in
-        // that state, so sample the terminal state after releasing the local
-        // admission guard to ensure the remaining idle registry is drained.
+        // Another thread may have fail-stopped the mount before cleanup.
+        // After the local admission guard is gone, drain any idle owners.
         if fs.fs.metadata_mutations_terminal() {
             // The current bundle no longer owns inode locks, admission, or a
             // registry entry.  Only now is it safe to drain other idle
@@ -6214,6 +6295,7 @@ impl LockedExt4Inode {
                             cleanup,
                             false,
                         )
+                        .map_err(SystemError::from)
                     } else {
                         let result = self.cancel_delalloc_reservation(&fs, &mut reservation);
                         drop(admission.take());
@@ -6339,12 +6421,14 @@ impl LockedExt4Inode {
                         // never remove the unknown owner by key.
                         fs.fail_stop_lifecycle();
                     }
-                    let cleanup_result = self.finish_empty_delalloc_cleanup(
-                        &fs,
-                        Some(&mut pending.reservation),
-                        cleanup,
-                        duplicate_owner,
-                    );
+                    let cleanup_result = self
+                        .finish_empty_delalloc_cleanup(
+                            &fs,
+                            Some(&mut pending.reservation),
+                            cleanup,
+                            duplicate_owner,
+                        )
+                        .map_err(SystemError::from);
                     drop(pending);
                     cleanup_result?;
                     return Err(error.into());
@@ -6516,6 +6600,7 @@ impl LockedExt4Inode {
                             cleanup,
                             false,
                         )
+                        .map_err(SystemError::from)
                     } else {
                         let result =
                             self.cancel_delalloc_reservation(&fs, &mut pending.reservation);
@@ -6579,6 +6664,11 @@ impl LockedExt4Inode {
     }
 
     pub(super) fn drain_delalloc_before_eager(&self) -> Result<(), SystemError> {
+        self.drain_delalloc_for_writeback()
+            .map_err(SystemError::from)
+    }
+
+    pub(super) fn drain_delalloc_for_writeback(&self) -> Result<(), vfs::WritebackError> {
         let fs = self.inner.lock().concret_fs();
         let mut journal_sync = None;
         loop {
@@ -6616,9 +6706,7 @@ impl LockedExt4Inode {
             if journal_sync.is_none() {
                 journal_sync = fs.begin_journal_sync();
             }
-            page_cache
-                .manager()
-                .writeback_range(first_page, last_page)?;
+            page_cache.manager().sync_data(first_page, last_page)?;
         }
     }
 
@@ -6795,11 +6883,8 @@ impl LockedExt4Inode {
                         }
                         Err(error) => return Err((error, handle)),
                     };
-                    if fs.wait_metadata_mutation_progress(observed).is_err() {
-                        return Err((
-                            another_ext4::Ext4Error::new(another_ext4::ErrCode::EIO),
-                            handle,
-                        ));
+                    if let Err(error) = fs.wait_metadata_mutation_progress_raw(observed) {
+                        return Err((error, handle));
                     }
                 }
             }
@@ -7284,19 +7369,19 @@ impl LockedExt4Inode {
         Ok(())
     }
 
-    pub(super) fn run_deferred_eviction(self: &Arc<Self>) -> Result<(), SystemError> {
+    pub(super) fn run_deferred_eviction(self: &Arc<Self>) -> Result<(), vfs::WritebackError> {
         // Final reclaim is also a size/extent publisher.  Close the narrow
         // delayed-append front and materialise its exact head before taking
         // the lifecycle to Freeing or discarding PageCache state.
         let _delalloc_admission = self.close_production_delalloc_admission()?;
-        self.drain_delalloc_before_eager()?;
+        self.drain_delalloc_for_writeback()?;
         let fs = self.inner.lock().concret_fs();
         let tombstone = match fs.begin_freeing(self) {
             Ok(tombstone) => tombstone,
             Err(error) => {
                 *self.eviction_scheduled.lock() = false;
                 self.retention.abort_freeing();
-                return Err(error);
+                return Err(error.into());
             }
         };
         // Serialize the final capability decision with final unlink/relink.
@@ -7318,7 +7403,7 @@ impl LockedExt4Inode {
             if let Err(error) = page_cache.truncate(0) {
                 *self.pending_reclaim.lock() = Some(handle);
                 let _ = fs.poison_freeing(tombstone, error.clone());
-                return Err(error);
+                return Err(error.into());
             }
         }
         match Self::reclaim_with_metadata_contention_retry(&fs, handle) {
@@ -7329,8 +7414,12 @@ impl LockedExt4Inode {
             }
             Err((error, handle)) => {
                 *self.pending_reclaim.lock() = Some(handle);
-                let error = SystemError::from(error);
-                let _ = fs.poison_freeing(tombstone, error.clone());
+                let error = fs.metadata_writeback_error(error);
+                let errno = match &error {
+                    vfs::WritebackError::SuperblockReported(errno)
+                    | vfs::WritebackError::Unreported(errno) => errno,
+                };
+                let _ = fs.poison_freeing(tombstone, errno.clone());
                 Err(error)
             }
         }
@@ -7431,10 +7520,10 @@ impl LockedExt4Inode {
         Ok(())
     }
 
-    pub(super) fn flush_metadata(&self, datasync: bool) -> Result<(), SystemError> {
+    fn flush_metadata(&self, datasync: bool) -> Result<(), vfs::WritebackError> {
         let _operation = self.begin_operation()?;
         let _delalloc_admission = self.close_production_delalloc_admission()?;
-        self.drain_delalloc_before_eager()?;
+        self.drain_delalloc_for_writeback()?;
         let _io_guard = self.io_lock.lock();
         let _metadata_commit = self.metadata_commit_lock.lock();
         let (
@@ -7496,10 +7585,13 @@ impl LockedExt4Inode {
         } else {
             None
         };
-        fs.retry_metadata_contention(|| {
-            fs.fs
-                .commit_inode_metadata(inode_num, size, atime, mtime, ctime)
-        })?;
+        fs.retry_metadata_writeback(
+            || {
+                fs.fs
+                    .commit_inode_metadata(inode_num, size, atime, mtime, ctime)
+            },
+            true,
+        )?;
 
         let mut guard = self.inner.lock();
         if !datasync && atime_dirty {

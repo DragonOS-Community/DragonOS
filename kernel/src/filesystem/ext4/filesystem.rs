@@ -66,7 +66,7 @@ struct Ext4EvictionQueueState {
     next_epoch: u64,
     completed_epoch: u64,
     sealed: bool,
-    error: Option<SystemError>,
+    error: Option<vfs::WritebackError>,
 }
 
 lazy_static! {
@@ -187,6 +187,7 @@ pub struct Ext4FileSystem {
     /// delayed mapper.  An inode is present exactly while it owns a live
     /// capability or mapper token.
     pub(super) delalloc_mapper_authority: Option<another_ext4::DelallocAppendMapperAuthority>,
+    pub(super) writeback_batch_pages: Result<usize, SystemError>,
     delalloc_inodes: Mutex<RBTree<u32, Arc<LockedExt4Inode>>>,
     delalloc_wait: WaitQueue,
     delalloc_admission_open: AtomicBool,
@@ -354,7 +355,7 @@ impl FileSystem for Ext4FileSystem {
         Some(&self.writeback_domain)
     }
 
-    fn quiesce_page_cache_producers(&self) -> Result<(), SystemError> {
+    fn quiesce_page_cache_producers(&self) -> Result<(), vfs::WritebackError> {
         if self._mount_options.read_only {
             return Ok(());
         }
@@ -487,7 +488,7 @@ impl FileSystem for Ext4FileSystem {
         PageFaultHandler::filemap_map_pages(pfm, start_pgoff, end_pgoff)
     }
 
-    fn sync_fs(&self, wait: bool) -> Result<(), SystemError> {
+    fn sync_fs(&self, wait: bool) -> Result<(), vfs::WritebackError> {
         let _sync_request = wait.then(|| self.begin_journal_sync());
         let flush_result = self.flush_dirty_inodes();
         let eviction_epoch = wait.then(|| {
@@ -504,10 +505,11 @@ impl FileSystem for Ext4FileSystem {
         } else {
             flush_result
         };
+        result?;
         if wait {
-            result.and_then(|_| self.finish_sync_durability_boundary())
+            self.finish_sync_durability_boundary()
         } else {
-            result
+            Ok(())
         }
     }
 
@@ -528,7 +530,7 @@ impl FileSystem for Ext4FileSystem {
         EvictionEpoch::new(queue.next_epoch)
     }
 
-    fn drain_evictions_through(&self, epoch: EvictionEpoch) -> Result<(), SystemError> {
+    fn drain_evictions_through(&self, epoch: EvictionEpoch) -> Result<(), vfs::WritebackError> {
         self.eviction_wait
             .wait_until(|| {
                 let queue = self.eviction_queue.lock();
@@ -554,7 +556,7 @@ impl Ext4FileSystem {
             .journal
             .as_ref()
             .map_or(Ok(()), |journal| journal.shutdown(self));
-        if let Err(error) = flush.and(drained) {
+        if let Err(error) = flush.map_err(SystemError::from).and(drained) {
             log::error!("ext4: final journal drain failed: {:?}", error);
             self.fail_stop_lifecycle();
             self.terminalize_idle_delalloc_after_fail_stop();
@@ -566,16 +568,32 @@ impl Ext4FileSystem {
     }
 
     pub(super) fn wait_metadata_mutation_progress(&self, observed: u64) -> Result<(), SystemError> {
-        if self.fs.metadata_mutations_terminal() || self.lifecycle_error.lock().is_some() {
-            return Err(SystemError::EIO);
+        self.wait_metadata_mutation_progress_raw(observed)
+            .map_err(SystemError::from)
+    }
+
+    pub(super) fn wait_metadata_mutation_progress_raw(
+        &self,
+        observed: u64,
+    ) -> Result<(), another_ext4::Ext4Error> {
+        let rejection = || {
+            self.fs.metadata_mutation_rejection().or_else(|| {
+                self.lifecycle_error
+                    .lock()
+                    .is_some()
+                    .then(|| another_ext4::Ext4Error::new(another_ext4::ErrCode::EIO))
+            })
+        };
+        if let Some(error) = rejection() {
+            return Err(error);
         }
         if self.fs.metadata_mutation_generation() != observed {
             return Ok(());
         }
 
         self.metadata_mutation_wait.wait_queue.wait_until_io(|| {
-            if self.fs.metadata_mutations_terminal() || self.lifecycle_error.lock().is_some() {
-                Some(Err(SystemError::EIO))
+            if let Some(error) = rejection() {
+                Some(Err(error))
             } else if self.fs.metadata_mutation_generation() != observed {
                 Some(Ok(()))
             } else {
@@ -589,6 +607,35 @@ impl Ext4FileSystem {
         operation: impl FnMut() -> core::result::Result<T, another_ext4::Ext4Error>,
     ) -> Result<T, SystemError> {
         self.retry_metadata_operation(operation, true)
+            .map_err(SystemError::from)
+    }
+
+    pub(super) fn retry_metadata_writeback<T>(
+        &self,
+        operation: impl FnMut() -> Result<T, another_ext4::Ext4Error>,
+        writer: bool,
+    ) -> Result<T, vfs::WritebackError> {
+        self.retry_metadata_operation(operation, writer)
+            .map_err(|error| self.metadata_writeback_error(error))
+    }
+
+    pub(super) fn metadata_writeback_error(
+        &self,
+        error: another_ext4::Ext4Error,
+    ) -> vfs::WritebackError {
+        if error.is_journal_abort() {
+            // Lower may expose the terminal rejection before the disk worker
+            // has copied it to the domain. Use the same one-time publication.
+            self.record_journal_writeback_failure();
+            vfs::WritebackError::SuperblockReported(SystemError::from(error))
+        } else {
+            SystemError::from(error).into()
+        }
+    }
+
+    pub(super) fn record_journal_writeback_failure(&self) {
+        self.writeback_domain
+            .record_terminal_writeback_error(SystemError::EIO);
     }
 
     /// Writer retries distinguish live blocking owners from the failed
@@ -604,13 +651,14 @@ impl Ext4FileSystem {
         operation: impl FnMut() -> core::result::Result<T, another_ext4::Ext4Error>,
     ) -> Result<T, SystemError> {
         self.retry_metadata_operation(operation, false)
+            .map_err(SystemError::from)
     }
 
     fn retry_metadata_operation<T>(
         &self,
         mut operation: impl FnMut() -> core::result::Result<T, another_ext4::Ext4Error>,
         writer: bool,
-    ) -> Result<T, SystemError> {
+    ) -> Result<T, another_ext4::Ext4Error> {
         let mut writer_wait = None;
         loop {
             let observed = self.fs.metadata_mutation_generation();
@@ -632,9 +680,9 @@ impl Ext4FileSystem {
                     } else {
                         observed
                     };
-                    self.wait_metadata_mutation_progress(observed)?;
+                    self.wait_metadata_mutation_progress_raw(observed)?;
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(error),
             }
         }
     }
@@ -727,13 +775,13 @@ impl Ext4FileSystem {
         .map(|(&inode_num, inode)| (inode_num, inode.clone()))
     }
 
-    fn drain_registered_delalloc(&self) -> Result<(), SystemError> {
+    fn drain_registered_delalloc(&self) -> Result<(), vfs::WritebackError> {
         // Admission is closed. Reacquire the registry only to pin the next
         // inode, so draining works even without space for a snapshot.
         let mut previous = None;
         while let Some((inode_num, inode)) = self.delalloc_inode_after(previous) {
             previous = Some(inode_num);
-            inode.drain_delalloc_before_eager()?;
+            inode.drain_delalloc_for_writeback()?;
         }
         self.delalloc_wait
             .wait_until(|| self.delalloc_inodes.lock().is_empty().then_some(()));
@@ -766,7 +814,7 @@ impl Ext4FileSystem {
     /// Linux ext4 performs the nojournal barrier after data and metadata
     /// writeback, rather than flushing every ordinary metadata transaction.
     /// Read-only and `nobarrier` mounts do not issue a device flush.
-    pub(super) fn finish_sync_durability_boundary(&self) -> Result<(), SystemError> {
+    pub(super) fn finish_sync_durability_boundary(&self) -> Result<(), vfs::WritebackError> {
         if self._mount_options.read_only {
             return Ok(());
         }
@@ -779,7 +827,8 @@ impl Ext4FileSystem {
             journal.wait_through(target)?;
         }
         if self._mount_options.write_barrier {
-            self.fs.flush_device().map_err(SystemError::from)
+            self.fs.flush_device().map_err(SystemError::from)?;
+            Ok(())
         } else {
             Ok(())
         }
@@ -1295,7 +1344,7 @@ impl Ext4FileSystem {
         }
     }
 
-    fn flush_dirty_inodes(&self) -> Result<(), SystemError> {
+    fn flush_dirty_inodes(&self) -> Result<(), vfs::WritebackError> {
         let dirty: Vec<Arc<LockedExt4Inode>> = {
             let mut guard = self.dirty_inodes.lock();
             if guard.is_empty() {
@@ -1346,16 +1395,18 @@ impl Ext4FileSystem {
                         );
                         guard.page_cache.clone()
                     };
-                    if let Some(page_cache) = page_cache {
+                    last_err = Err(if let Some(page_cache) = page_cache {
                         page_cache.record_writeback_error_with_superblock(error.clone());
-                    }
+                        vfs::WritebackError::SuperblockReported(error)
+                    } else {
+                        error.into()
+                    });
                     inode.release(InodeRetentionKind::AsyncWork);
-                    last_err = Err(error);
                     continue;
                 }
                 Err(error) => {
                     requeue.push(inode);
-                    last_err = Err(error);
+                    last_err = Err(error.into());
                     continue;
                 }
             };
@@ -1367,11 +1418,11 @@ impl Ext4FileSystem {
                 Ok(guard) => guard,
                 Err(error) => {
                     requeue.push(inode.clone());
-                    last_err = Err(error);
+                    last_err = Err(error.into());
                     continue;
                 }
             };
-            if let Err(error) = inode.drain_delalloc_before_eager() {
+            if let Err(error) = inode.drain_delalloc_for_writeback() {
                 requeue.push(inode.clone());
                 last_err = Err(error);
                 continue;
@@ -1431,7 +1482,7 @@ impl Ext4FileSystem {
                         } else {
                             Ok(None)
                         };
-                        size.and_then(|size| {
+                        size.map_err(vfs::WritebackError::from).and_then(|size| {
                             let mtime = if snapshot_dirty.contains(InodeDirtyState::MTIME_DIRTY) {
                                 Some(cached_times.mtime)
                             } else {
@@ -1447,13 +1498,16 @@ impl Ext4FileSystem {
                             } else {
                                 None
                             };
-                            fs.retry_metadata_contention(|| {
-                                fs.fs
-                                    .commit_inode_metadata(inode_num, size, atime, mtime, ctime)
-                            })
+                            fs.retry_metadata_writeback(
+                                || {
+                                    fs.fs
+                                        .commit_inode_metadata(inode_num, size, atime, mtime, ctime)
+                                },
+                                true,
+                            )
                         })
                     } else {
-                        Err(SystemError::EIO)
+                        Err(SystemError::EIO.into())
                     };
 
                     let mut guard = inode.inner.lock();
@@ -1630,6 +1684,14 @@ impl Ext4FileSystem {
         } else {
             fs.delalloc_append_mapper_authority().ok()
         };
+        // Journal geometry is fixed for this mount. Size writeback batches
+        // from that geometry, leaving live failure checks to claim and submit.
+        let writeback_batch_pages = match &delalloc_mapper_authority {
+            Some(authority) => fs
+                .max_delalloc_append_batch_blocks_authorized(authority)
+                .map_err(SystemError::from),
+            None => Ok(super::gendisk::EXT4_BLOCKS_PER_BULK_IO),
+        };
         let journal = fs
             .batch_progress()
             .map(|_| Ext4Journal::new(metadata_mutation_wait.clone()))
@@ -1678,6 +1740,7 @@ impl Ext4FileSystem {
             mount_owner: owner,
             mount_state: Mutex::new(None),
             delalloc_mapper_authority,
+            writeback_batch_pages,
             delalloc_inodes: Mutex::new(RBTree::new()),
             delalloc_wait: WaitQueue::default(),
             delalloc_admission_open: AtomicBool::new(true),

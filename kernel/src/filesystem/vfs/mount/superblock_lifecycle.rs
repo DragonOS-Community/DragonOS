@@ -6,6 +6,7 @@ use system_error::SystemError;
 
 use super::{FileSystem, MountFlags, SuperBlockState, UserNamespace};
 use crate::exception::workqueue::{schedule_work, Work};
+use crate::filesystem::vfs::WritebackError;
 
 /// A root held by a creation context participates in SB lifetime without
 /// making an existing mount busy. Mounts and contexts use the same pin count.
@@ -56,11 +57,9 @@ pub(super) fn finish_shutdown(fs: &Arc<dyn FileSystem>, sb_state: &Arc<SuperBloc
     fs.close_external_inode_admission();
     if let Err(err) = sync_filesystem_locked(fs, sb_state) {
         log::warn!("final superblock sync failed during umount: {:?}", err);
-        sb_state.record_wb_error(err);
     }
-    if let Err(err) = fs.quiesce_page_cache_producers() {
+    if let Err(err) = record_sync_error(sb_state, fs.quiesce_page_cache_producers()) {
         log::warn!("final page-cache producer quiesce failed: {:?}", err);
-        sb_state.record_wb_error(err);
     }
     if let Some(domain) = fs.page_cache_writeback_domain() {
         domain.close_background_admission();
@@ -84,9 +83,8 @@ pub(super) fn finish_shutdown(fs: &Arc<dyn FileSystem>, sb_state: &Arc<SuperBloc
         sb_state.record_wb_error(err);
     }
     let epoch = fs.seal_eviction_queue();
-    if let Err(err) = fs.drain_evictions_through(epoch) {
+    if let Err(err) = record_sync_error(sb_state, fs.drain_evictions_through(epoch)) {
         log::warn!("final superblock eviction drain failed: {:?}", err);
-        sb_state.record_wb_error(err);
     }
     sb_state.drain_fsnotify_objects_for_unmount();
     fs.on_umount();
@@ -133,7 +131,6 @@ pub(super) fn sync_inodes(
         for writeback in pending.drain(..) {
             if let Err(error) = writeback.finish() {
                 log::warn!("sync_inodes_of_mount: page cache sync failed: {:?}", error);
-                sb_state.record_wb_error(error.clone());
                 last_err = Err(error);
             }
         }
@@ -151,16 +148,32 @@ pub(super) fn sync_filesystem_locked(
         return Ok(());
     }
     let mut last_err = sync_inodes(fs, state);
-    if let Err(error) = fs.sync_fs(false) {
-        state.record_wb_error(error.clone());
-        return Err(error);
-    }
+    sync_fs(fs, state, false)?;
     if let Err(error) = sync_inodes(fs, state) {
         last_err = Err(error);
     }
-    if let Err(error) = fs.sync_fs(true) {
-        state.record_wb_error(error.clone());
-        return Err(error);
-    }
+    sync_fs(fs, state, true)?;
     last_err
+}
+
+pub(super) fn sync_fs(
+    fs: &Arc<dyn FileSystem>,
+    state: &SuperBlockState,
+    wait: bool,
+) -> Result<(), SystemError> {
+    record_sync_error(state, fs.sync_fs(wait))
+}
+
+fn record_sync_error(
+    state: &SuperBlockState,
+    result: Result<(), WritebackError>,
+) -> Result<(), SystemError> {
+    match result {
+        Ok(()) => Ok(()),
+        Err(WritebackError::SuperblockReported(error)) => Err(error),
+        Err(WritebackError::Unreported(error)) => {
+            state.record_wb_error(error.clone());
+            Err(error)
+        }
+    }
 }

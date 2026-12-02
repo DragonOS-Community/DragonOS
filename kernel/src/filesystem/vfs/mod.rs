@@ -2473,7 +2473,7 @@ pub trait IndexNode: Any + Sync + Send + Debug + CastFromSync {
     /// VFS 调用此方法将元数据持久化。
     ///
     /// 默认 no-op——procfs/sysfs/pipe/socket 等无磁盘元数据的 inode 不需要覆盖。
-    fn write_inode(&self, _wbc: &WritebackControl) -> Result<(), SystemError> {
+    fn write_inode(&self, _wbc: &WritebackControl) -> Result<(), WritebackError> {
         Ok(())
     }
 
@@ -3582,6 +3582,28 @@ impl WritebackControl {
 /// required by a bounded data-writeback wait. Dropping it ends the request.
 pub trait FileSystemSyncGuard: Send {}
 
+/// A filesystem writeback error and whether its source already updated the
+/// superblock's writeback error sequence.
+#[derive(Clone, Debug)]
+pub enum WritebackError {
+    Unreported(SystemError),
+    SuperblockReported(SystemError),
+}
+
+impl From<SystemError> for WritebackError {
+    fn from(error: SystemError) -> Self {
+        Self::Unreported(error)
+    }
+}
+
+impl From<WritebackError> for SystemError {
+    fn from(error: WritebackError) -> Self {
+        match error {
+            WritebackError::Unreported(error) | WritebackError::SuperblockReported(error) => error,
+        }
+    }
+}
+
 /// @brief 所有文件系统都应该实现的trait
 pub trait FileSystem: Any + Sync + Send + Debug {
     /// Admit the writable backing layers before VFS enters dentry or backend
@@ -3763,7 +3785,7 @@ pub trait FileSystem: Any + Sync + Send + Debug {
 
     /// Stop filesystem-private page-cache producers before the generic
     /// writeback domain is closed and retired.
-    fn quiesce_page_cache_producers(&self) -> Result<(), SystemError> {
+    fn quiesce_page_cache_producers(&self) -> Result<(), WritebackError> {
         Ok(())
     }
 
@@ -3778,7 +3800,7 @@ pub trait FileSystem: Any + Sync + Send + Debug {
     /// Filesystems that implement deferred eviction must also retain errors in
     /// their persistent writeback/error sequence; this call is not a
     /// destructive single-consumer error channel.
-    fn drain_evictions_through(&self, _epoch: EvictionEpoch) -> Result<(), SystemError> {
+    fn drain_evictions_through(&self, _epoch: EvictionEpoch) -> Result<(), WritebackError> {
         Ok(())
     }
 
@@ -3835,7 +3857,7 @@ pub trait FileSystem: Any + Sync + Send + Debug {
     fn on_umount(&self) {}
 
     /// super_operations.sync_fs 在 sync() 回写脏页后调用，刷新文件系统元数据。
-    fn sync_fs(&self, wait: bool) -> Result<(), SystemError> {
+    fn sync_fs(&self, wait: bool) -> Result<(), WritebackError> {
         let _ = wait;
         Ok(())
     }

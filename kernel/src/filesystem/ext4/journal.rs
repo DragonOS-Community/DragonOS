@@ -6,6 +6,7 @@
 
 use super::filesystem::Ext4FileSystem;
 use crate::{
+    filesystem::vfs::WritebackError,
     libs::{mutex::Mutex, wait_queue::WaitQueue},
     process::{
         kthread::{KernelThreadClosure, KernelThreadMechanism},
@@ -100,7 +101,7 @@ struct JournalState {
     in_flight: usize,
     durable: u64,
     error: Option<SystemError>,
-    error_reported: bool,
+    fail_stop_complete: bool,
     closed: bool,
     stopping: bool,
     sync_requests: usize,
@@ -188,7 +189,7 @@ impl Ext4Journal {
                 in_flight: 0,
                 durable: 0,
                 error: None,
-                error_reported: false,
+                fail_stop_complete: false,
                 closed: false,
                 stopping: false,
                 sync_requests: 0,
@@ -242,13 +243,13 @@ impl Ext4Journal {
         Ok(())
     }
 
-    fn try_reserve(self: &Arc<Self>) -> Option<Result<Ext4CompletionReservation, SystemError>> {
+    fn try_reserve(self: &Arc<Self>) -> Option<Result<Ext4CompletionReservation, WritebackError>> {
         let mut state = self.state.lock();
         if let Some(error) = state.error.clone() {
-            return Some(Err(error));
+            return Some(Err(WritebackError::SuperblockReported(error)));
         }
         if state.closed || state.stopping {
-            return Some(Err(SystemError::EROFS));
+            return Some(Err(SystemError::EROFS.into()));
         }
         let index = state
             .slots
@@ -267,7 +268,7 @@ impl Ext4Journal {
     /// even if every bounded PageCache worker is waiting for a reservation.
     pub(super) fn reserve_completion(
         self: &Arc<Self>,
-    ) -> Result<Ext4CompletionReservation, SystemError> {
+    ) -> Result<Ext4CompletionReservation, WritebackError> {
         if let Some(result) = self.try_reserve() {
             return result;
         }
@@ -311,16 +312,16 @@ impl Ext4Journal {
         self.wake.notify();
     }
 
-    pub(super) fn wait_through(&self, sequence: u64) -> Result<(), SystemError> {
+    pub(super) fn wait_through(&self, sequence: u64) -> Result<(), WritebackError> {
         self.request_commit();
         self.completion_wait.wait_until_io(|| {
             let state = self.state.lock();
             if let Some(error) = state.error.clone() {
-                Some(Err(error))
+                Some(Err(WritebackError::SuperblockReported(error)))
             } else if state.durable >= sequence {
                 Some(Ok(()))
             } else if state.stopping {
-                Some(Err(SystemError::EIO))
+                Some(Err(SystemError::EIO.into()))
             } else {
                 None
             }
@@ -339,10 +340,11 @@ impl Ext4Journal {
         self.completion_wait.wait_until_io(|| {
             let state = self.state.lock();
             // Even with no data-completion owners, a pure metadata failure
-            // must reach superblock errseq before the completion worker exits.
-            (state.in_flight == 0 && (state.error.is_none() || state.error_reported)).then_some(())
+            // must finish fail-stop processing before the completion worker exits.
+            (state.in_flight == 0 && (state.error.is_none() || state.fail_stop_complete))
+                .then_some(())
         });
-        result.and(self.stop_and_join())
+        result.map_err(SystemError::from).and(self.stop_and_join())
     }
 
     /// Also used for a factory/attachment failure before normal VFS teardown.
@@ -370,7 +372,12 @@ impl Ext4Journal {
         error.map_or(Ok(()), Err)
     }
 
-    fn observe(&self, durable: u64, failed: bool) {
+    fn observe(&self, fs: &Ext4FileSystem, durable: u64, failed: bool) {
+        // Waiters may return as soon as state.error is visible. Publish the
+        // superblock error before that point, independently of inode cleanup.
+        if failed {
+            fs.record_journal_writeback_failure();
+        }
         let changed = {
             let mut state = self.state.lock();
             let changed = state.durable != durable || (failed && state.error.is_none());
@@ -407,7 +414,7 @@ fn disk_loop(owner: Weak<Ext4Journal>, wake: Arc<JournalWake>) -> i32 {
             let Some(progress) = fs.fs.batch_progress() else {
                 return 0;
             };
-            journal.observe(progress.durable, progress.failed);
+            journal.observe(&fs, progress.durable, progress.failed);
             if progress.failed || progress.running_operations == 0 {
                 oldest = None;
             } else {
@@ -432,7 +439,7 @@ fn disk_loop(owner: Weak<Ext4Journal>, wake: Arc<JournalWake>) -> i32 {
                 oldest = None;
                 let result = fs.fs.commit_pending_batch();
                 let after = fs.fs.batch_progress().expect("mounted batch mode");
-                journal.observe(after.durable, result.is_err() || after.failed);
+                journal.observe(&fs, after.durable, result.is_err() || after.failed);
             }
             if progress.seal_requested {
                 // An active operation must release its token to make this
@@ -477,7 +484,7 @@ fn completion_loop(owner: Weak<Ext4Journal>, wake: Arc<WaitQueue>) -> i32 {
             if state.stopping {
                 return Some(None);
             }
-            let report = state.error.is_some() && !state.error_reported;
+            let report = state.error.is_some() && !state.fail_stop_complete;
             let index = state.slots.iter().position(|slot| match slot {
                 CompletionSlot::Pending { sequence, .. } => {
                     state.error.is_some() || *sequence <= state.durable
@@ -512,11 +519,10 @@ fn completion_loop(owner: Weak<Ext4Journal>, wake: Arc<WaitQueue>) -> i32 {
         if report_error {
             let filesystem = journal.filesystem.lock().upgrade();
             if let Some(fs) = filesystem {
-                fs.writeback_domain.record_writeback_error(SystemError::EIO);
                 fs.fail_stop_lifecycle();
             }
-            // Publish reporting completion only after errseq/lifecycle update.
-            journal.state.lock().error_reported = true;
+            // Publish cleanup completion only after the lifecycle update.
+            journal.state.lock().fail_stop_complete = true;
             journal.completion_wait.wake_all();
         }
         if let Some((index, context, result)) = ready {

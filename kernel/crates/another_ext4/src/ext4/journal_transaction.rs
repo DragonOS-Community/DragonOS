@@ -2124,13 +2124,24 @@ pub(super) mod tests {
             core.request_seal();
             let error = core.commit_pending(&device).unwrap_err();
             assert!(error.poisoned);
+            assert!(!error.error.is_journal_abort());
             assert!(core.progress().failed);
             assert_eq!(core.progress().accepted, 1);
             assert_eq!(core.progress().durable, 0);
             assert!(!core.block_range_reusable(20, 10).unwrap());
             assert_eq!(core.read_metadata(&device, 2).unwrap().data[0], 1);
-            assert_eq!(core.start(1).err().unwrap().code(), ErrCode::EROFS);
+            let rejection = core.start(1).err().unwrap();
+            assert_eq!(rejection.code(), ErrCode::EROFS);
+            assert!(rejection.is_journal_abort());
+            assert!(core.credits_fit(1).unwrap_err().is_journal_abort());
         }
+
+        let closed = JournalBatchCore::new(context(), 4).unwrap();
+        closed.close();
+        assert!(!closed.start(1).err().unwrap().is_journal_abort());
+        let stopped = JournalBatchCore::new(context(), 4).unwrap();
+        stopped.fail_stop();
+        assert!(!stopped.start(1).err().unwrap().is_journal_abort());
     }
 
     /// A device spy with no heap allocation, including after the first write.

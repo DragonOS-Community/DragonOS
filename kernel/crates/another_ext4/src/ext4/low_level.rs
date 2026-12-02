@@ -485,14 +485,16 @@ impl Ext4 {
             self.delalloc_projected_append_block_plan(&inode, offset, expected_durable_eof_before)?;
         let mut lease =
             self.reserve_delalloc_lease_in_direct_mutation_domain(1, metadata_blocks)?;
-        self.bind_delalloc_append_certificate(
+        if let Err(error) = self.bind_delalloc_append_certificate(
             &mut lease,
             id,
             inode.inode.generation(),
             offset,
             expected_durable_eof_before,
-        )
-        .expect("fresh delayed-allocation append lease must accept one certificate");
+        ) {
+            self.rollback_projected_delalloc_leases_in_direct_domain(&mut [&mut lease])?;
+            return Err(error);
+        }
         Ok(DelallocAppendBlockReservation::new(lease))
     }
 
@@ -640,10 +642,25 @@ impl Ext4 {
             (
                 inode.inode.generation(),
                 expected_lblock,
-                pool.projection.clone(),
+                pool.projection.try_clone()?,
             )
         };
-        let new_nodes = projection.append_nonmerge_at(expected_lblock, 1)?;
+        let new_nodes = usize::try_from(projection.append_nonmerge_at(expected_lblock, 1)?)
+            .map_err(|_| Ext4Error::new(ErrCode::EFBIG))?;
+        let after = projection.try_clone()?;
+        pool.leases
+            .try_reserve(new_nodes)
+            .map_err(|_| Ext4Error::new(ErrCode::ENOMEM))?;
+        let mut new_metadata = Vec::new();
+        new_metadata
+            .try_reserve_exact(new_nodes)
+            .map_err(|_| Ext4Error::new(ErrCode::ENOMEM))?;
+        let mut rollback_leases = Vec::new();
+        if new_nodes != 0 {
+            rollback_leases
+                .try_reserve_exact(new_nodes + 1)
+                .map_err(|_| Ext4Error::new(ErrCode::ENOMEM))?;
+        }
 
         let mut data_lease = self.reserve_delalloc_lease_in_direct_mutation_domain(1, 0)?;
         if let Err(error) = self.bind_delalloc_append_certificate(
@@ -660,21 +677,20 @@ impl Ext4 {
                 Err(cleanup_error) => Err(cleanup_error),
             };
         }
-        let mut new_metadata = Vec::new();
         for _ in 0..new_nodes {
             match self.reserve_delalloc_lease_in_direct_mutation_domain(0, 1) {
                 Ok(lease) => new_metadata.push(lease),
                 Err(error) => {
-                    let mut leases: Vec<&mut DelallocLease> = new_metadata.iter_mut().collect();
-                    leases.push(&mut data_lease);
-                    self.rollback_projected_delalloc_leases_in_direct_domain(&mut leases)?;
+                    rollback_leases.extend(new_metadata.iter_mut());
+                    rollback_leases.push(&mut data_lease);
+                    self.rollback_projected_delalloc_leases_in_direct_domain(&mut rollback_leases)?;
                     return Err(error);
                 }
             }
         }
         let checkpoint = DelallocPoolCheckpoint {
-            before: core::mem::replace(&mut pool.projection, projection.clone()),
-            after: projection,
+            before: core::mem::replace(&mut pool.projection, projection),
+            after,
             added_metadata_leases: new_metadata.len(),
         };
         pool.leases.extend(new_metadata);
@@ -4935,6 +4951,7 @@ mod tests {
                     .unwrap(),
             ),
             write_barrier: true,
+            direct_mount_reliable_flush: false,
             direct_restore_clean: false,
             inode_mutation_locks: (0..crate::ext4::INODE_MUTATION_LOCK_SHARDS)
                 .map(|_| spin::Mutex::new(()))
@@ -5500,8 +5517,13 @@ mod tests {
             .lock_direct_metadata_mutation()
             .expect("fixture must enter the direct domain");
 
-        fs.rollback_projected_delalloc_leases_in_direct_domain(&mut [&mut data, &mut metadata])
-            .expect("healthy in-domain rollback must release the whole local set");
+        let allocation_failure = crate::test_allocator::FailureScope::new(0);
+        let result =
+            fs.rollback_projected_delalloc_leases_in_direct_domain(&mut [&mut data, &mut metadata]);
+        let allocation_attempts = allocation_failure.attempts();
+        drop(allocation_failure);
+        result.expect("healthy in-domain rollback must release the whole local set");
+        assert_eq!(allocation_attempts, 0);
         assert!(!data.active);
         assert!(!metadata.active);
     }
@@ -5812,6 +5834,7 @@ mod tests {
         blocks: spin::Mutex<BTreeMap<PBlockId, Block>>,
         fail_reads: spin::Mutex<Vec<PBlockId>>,
         fail_writes: spin::Mutex<Vec<PBlockId>>,
+        flush_capability_queries: core::sync::atomic::AtomicUsize,
     }
 
     impl FailingBlockDevice {
@@ -5872,6 +5895,7 @@ mod tests {
                 blocks: spin::Mutex::new(blocks),
                 fail_reads: spin::Mutex::new(Vec::new()),
                 fail_writes: spin::Mutex::new(Vec::new()),
+                flush_capability_queries: core::sync::atomic::AtomicUsize::new(0),
             }
         }
 
@@ -5973,6 +5997,8 @@ mod tests {
             Ok(())
         }
         fn supports_reliable_flush(&self) -> bool {
+            self.flush_capability_queries
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             true
         }
     }
@@ -5982,6 +6008,67 @@ mod tests {
         let mut fs = Ext4::load(block_device.clone()).unwrap();
         fs.initialize_direct().unwrap();
         (block_device, fs)
+    }
+
+    #[test]
+    fn nojournal_inline_cached_admission_does_not_read_or_wait_for_capacity() {
+        let (device, fs) = load_failing_test_fs();
+        let inode_num = 2;
+        {
+            let mut blocks = device.blocks.lock();
+            let table = blocks.get_mut(&TEST_INODE_TABLE).unwrap();
+            let mut inode: Inode = table.read_offset_as(SB_GOOD_INODE_SIZE);
+            inode.extent_init();
+            table.write_offset_as(SB_GOOD_INODE_SIZE, &inode);
+        }
+        fs.inode_cache.lock().invalidate(inode_num);
+        fs.metadata_cache.invalidate(TEST_INODE_TABLE);
+        device.fail_once_on_read(TEST_INODE_TABLE);
+        assert!(fs
+            .try_reserve_nojournal_inline_block_cached(inode_num, 0)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            fs.reserve_nojournal_inline_block(inode_num, 0)
+                .unwrap_err()
+                .code(),
+            ErrCode::EIO,
+            "the cache-only miss must leave the injected device read unconsumed"
+        );
+
+        fs.getattr(inode_num).unwrap();
+        let capability_queries = || {
+            device
+                .flush_capability_queries
+                .load(core::sync::atomic::Ordering::Relaxed)
+        };
+        let before_queries = capability_queries();
+        {
+            let _busy = fs.alloc_lock.lock();
+            assert_eq!(
+                fs.try_reserve_nojournal_inline_block_cached(inode_num, 0)
+                    .unwrap_err()
+                    .code(),
+                ErrCode::EAGAIN,
+            );
+        }
+        let before = fs.super_block_for_stat().unwrap().1;
+        device.fail_once_on_read(TEST_INODE_TABLE);
+        let mut reservation = fs
+            .try_reserve_nojournal_inline_block_cached(inode_num, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs.super_block_for_stat().unwrap().1, before - 1);
+        assert_eq!(
+            fs.try_reserve_nojournal_inline_block_cached(inode_num, 0)
+                .unwrap_err()
+                .code(),
+            ErrCode::EEXIST,
+        );
+        fs.cancel_nojournal_inline_block(&mut reservation).unwrap();
+        assert_eq!(fs.super_block_for_stat().unwrap().1, before);
+        assert_eq!(device.fail_reads.lock().as_slice(), &[TEST_INODE_TABLE]);
+        assert_eq!(capability_queries(), before_queries);
     }
 
     fn assert_xattr_alloc_rolled_back(fs: &Ext4, block_device: &FailingBlockDevice) {

@@ -7,13 +7,14 @@ use core::{
     marker::PhantomData,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
+use dragonos_rbtree::{PreparedNode, RBTree};
 
 mod alloc;
 mod dir;
 mod extent;
 mod fallocate;
 pub use extent::{ReadPlan, ReadSegment};
-pub use fallocate::{ExistingBlockImageOutcome, PreallocationProgress};
+pub use fallocate::{ExistingBlockImageOutcome, NojournalInlineReservation, PreallocationProgress};
 mod high_level;
 mod metadata_cache;
 use metadata_cache::{MetadataBlockCache, PublicationPoint};
@@ -284,9 +285,10 @@ impl DelallocReservation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DelallocClaim {
-    /// Immutable append provenance, shared with the lease certificate. This
-    /// annotates the existing claim; it is not another reservation counter.
+    /// Inode provenance shared with the lease and indexed for stat.
     inode_owner: Option<(InodeId, u32)>,
+    /// Logical slot of a nojournal inline claim. Journal claims leave it unset.
+    inline_block: Option<LBlockId>,
     data_blocks: u64,
     metadata_blocks: u64,
     // Number of one-shot debit records which have changed this claim but have
@@ -321,15 +323,15 @@ pub(super) struct AllocationState {
     next_delalloc_consumption_serial: u64,
     reserved_data_blocks: u64,
     reserved_metadata_blocks: u64,
-    delalloc_claims: BTreeMap<DelallocReservationId, DelallocClaim>,
-    delalloc_consumptions: BTreeMap<u64, DelallocConsumptionRecord>,
+    delalloc_claims: RBTree<DelallocReservationId, DelallocClaim>,
+    delalloc_consumptions: RBTree<u64, DelallocConsumptionRecord>,
     /// 按 (inode, generation) 索引的延迟分配 claim 数据块。
     ///
     /// `stat_file_attr()` 每次都要知道某 inode 尚未落盘的保留块数。此前它对
     /// `delalloc_claims` 做全表扫描，容器解包/批量写时 claim 数量上升会让每次
     /// stat 变成 O(claims)，整体表现为数分钟级的容器启动延迟。
     /// 这里与 `delalloc_claims` 同步维护一份索引，查询退化为区间求和。
-    inode_delalloc_data: BTreeMap<(InodeId, u32, DelallocReservationId), u64>,
+    inode_delalloc_data: RBTree<(InodeId, u32, DelallocReservationId), u64>,
 }
 
 static NEXT_DELALLOC_MOUNT_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -354,9 +356,9 @@ impl AllocationState {
             next_delalloc_consumption_serial: 1,
             reserved_data_blocks: 0,
             reserved_metadata_blocks: 0,
-            delalloc_claims: BTreeMap::new(),
-            delalloc_consumptions: BTreeMap::new(),
-            inode_delalloc_data: BTreeMap::new(),
+            delalloc_claims: RBTree::new(),
+            delalloc_consumptions: RBTree::new(),
+            inode_delalloc_data: RBTree::new(),
         })
     }
 
@@ -369,20 +371,29 @@ impl AllocationState {
         &mut self,
         id: DelallocReservationId,
         owner: Option<(InodeId, u32)>,
-    ) {
-        let Some(claim) = self.delalloc_claims.get_mut(&id) else {
-            return;
-        };
+    ) -> Result<()> {
+        let claim = self
+            .delalloc_claims
+            .get_mut(&id)
+            .ok_or_else(|| Ext4Error::new(ErrCode::EINVAL))?;
         let previous = claim.inode_owner;
-        claim.inode_owner = owner;
-        let data_blocks = claim.data_blocks;
+        if previous == owner {
+            return Ok(());
+        }
+        let entry = owner
+            .map(|(inode, generation)| {
+                PreparedNode::try_new((inode, generation, id), claim.data_blocks)
+                    .map_err(|_| Ext4Error::new(ErrCode::ENOMEM))
+            })
+            .transpose()?;
         if let Some((inode, generation)) = previous {
             self.inode_delalloc_data.remove(&(inode, generation, id));
         }
-        if let Some((inode, generation)) = owner {
-            self.inode_delalloc_data
-                .insert((inode, generation, id), data_blocks);
+        if let Some(entry) = entry {
+            self.inode_delalloc_data.insert_prepared(entry);
         }
+        claim.inode_owner = owner;
+        Ok(())
     }
 
     /// claim 被移除时清理索引。
@@ -440,6 +451,9 @@ pub struct Ext4 {
     metadata_mode: MetadataMutationMode,
     /// Flush policy selected at mount. Journal mode currently requires this.
     write_barrier: bool,
+    /// Capability sampled before the direct mount becomes visible. Fault
+    /// admission must not reenter the device to query it while holding MM locks.
+    direct_mount_reliable_flush: bool,
     /// A Direct mount may restore VALID_FS only if it was set before mount.
     direct_restore_clean: bool,
     /// Serializes inode metadata and extent-tree mutations per inode shard.
@@ -887,6 +901,7 @@ impl Ext4 {
             delalloc_mapper_authority_issued: AtomicBool::new(false),
             metadata_mode: MetadataMutationMode::ReadOnly,
             write_barrier: true,
+            direct_mount_reliable_flush: false,
             direct_restore_clean: false,
             inode_mutation_locks,
             prepare_stats: PrepareStats::new(),
@@ -948,6 +963,22 @@ impl Ext4 {
     /// Returns the current on-disk superblock.
     pub fn super_block(&self) -> Result<SuperBlock> {
         Ok(self.read_super_block_cached())
+    }
+
+    /// A coherent statfs snapshot for direct mounts, with still-promised
+    /// space subtracted. Journal mounts keep their existing reporting.
+    pub fn super_block_for_stat(&self) -> Result<(SuperBlock, u64)> {
+        if !matches!(self.metadata_mode, MetadataMutationMode::Direct(_)) {
+            let sb = self.read_super_block_cached();
+            let free = sb.free_blocks_count();
+            return Ok((sb, free));
+        }
+        let _view = self.metadata_mutation_barrier.try_read_view()?;
+        let allocation = self.alloc_lock.lock();
+        let sb = self.read_super_block_cached();
+        let reserved = allocation.total_reserved_blocks()?;
+        let free = sb.free_blocks_count().saturating_sub(reserved);
+        Ok((sb, free))
     }
 
     #[inline]

@@ -15,9 +15,10 @@ use crate::{
             PageCacheWritebackAdmissionOrder, PageCacheWritebackBindResult,
             PageCacheWritebackCancellationContext, PageCacheWritebackCompletion,
             PageCacheWritebackDescriptor, PageCacheWritebackDispatchOutcome,
-            PageCacheWritebackProgress, PageCacheWritebackProgressOutcome,
-            PageCacheWritebackProtocol, PageCacheWritebackSnapshotPhase,
-            PageCacheWritebackSubmission, PageCacheWritebackSubmitResult,
+            PageCacheWritebackFailure, PageCacheWritebackProgress,
+            PageCacheWritebackProgressOutcome, PageCacheWritebackProtocol,
+            PageCacheWritebackSnapshotPhase, PageCacheWritebackSubmission,
+            PageCacheWritebackSubmitResult,
         },
         vfs::{
             self, syscall::RenameFlags, utils::DName, vcore::generate_inode_id, FilePrivateData,
@@ -29,11 +30,12 @@ use crate::{
     libs::{
         casting::DowncastArc,
         mutex::{Mutex, MutexGuard},
+        rbtree::{PreparedNode, PreparedNodeStorage, RBTree},
         rwsem::{RwSem, RwSemReadGuard, RwSemWriteGuard},
         spinlock::SpinLock,
         wait_queue::WaitQueue,
     },
-    mm::{fault::FaultRetryWait, MemoryManagementArch},
+    mm::{fault::FaultRetryWait, page::Page, MemoryManagementArch},
     process::{ProcessManager, RawPid},
     time::{PosixTimeSpec, TimeArch},
 };
@@ -94,12 +96,12 @@ pub(super) enum Ext4InodeLifecycleState {
 struct Ext4InodeLifecycleInner {
     state: Ext4InodeLifecycleState,
     active_operations: usize,
-    operation_owners: BTreeMap<RawPid, usize>,
+    operation_owners: RBTree<RawPid, usize>,
 }
 
 #[derive(Debug)]
 pub(super) struct Ext4InodeLifecycle {
-    inner: Mutex<Ext4InodeLifecycleInner>,
+    inner: SpinLock<Ext4InodeLifecycleInner>,
     link_mutation: Mutex<()>,
     wait_queue: WaitQueue,
 }
@@ -107,10 +109,10 @@ pub(super) struct Ext4InodeLifecycle {
 impl Ext4InodeLifecycle {
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
-            inner: Mutex::new(Ext4InodeLifecycleInner {
+            inner: SpinLock::new(Ext4InodeLifecycleInner {
                 state: Ext4InodeLifecycleState::Live,
                 active_operations: 0,
-                operation_owners: BTreeMap::new(),
+                operation_owners: RBTree::new(),
             }),
             link_mutation: Mutex::new(()),
             wait_queue: WaitQueue::default(),
@@ -163,8 +165,14 @@ impl Ext4InodeLifecycle {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or(SystemError::EOVERFLOW)?;
+        if let Some(depth) = inner.operation_owners.get_mut(&owner) {
+            *depth = owner_depth;
+        } else {
+            let entry =
+                PreparedNode::try_new(owner, owner_depth).map_err(|_| SystemError::ENOMEM)?;
+            inner.operation_owners.insert_prepared(entry);
+        }
         inner.active_operations = active_operations;
-        inner.operation_owners.insert(owner, owner_depth);
         Ok(Ext4InodeOperation {
             lifecycle: self.clone(),
             owner,
@@ -312,6 +320,56 @@ impl FaultRetryWait for Ext4MmapWriteRetryWait {
     }
 }
 
+pub(super) enum Ext4InlineMmapWrite {
+    Ready,
+    Eager,
+    Retry(Arc<dyn FaultRetryWait>),
+}
+
+#[derive(Debug)]
+enum Ext4InlineMmapWait {
+    Metadata {
+        fs: Arc<Ext4FileSystem>,
+        inode_num: u32,
+    },
+    Page {
+        fs: Arc<Ext4FileSystem>,
+        inode: Arc<LockedExt4Inode>,
+        cache: Arc<PageCache>,
+        index: usize,
+        page: Arc<Page>,
+    },
+}
+
+impl Ext4InlineMmapWait {
+    fn into_retry(self) -> Result<Ext4InlineMmapWrite, SystemError> {
+        let wait = Arc::try_new(self).map_err(|_| SystemError::ENOMEM)?;
+        Ok(Ext4InlineMmapWrite::Retry(wait))
+    }
+}
+
+impl FaultRetryWait for Ext4InlineMmapWait {
+    fn wait(&self) -> Result<(), MemoryAllocationError> {
+        match self {
+            Self::Metadata { fs, inode_num } => {
+                fs.retry_metadata_contention(|| fs.fs.wait_nojournal_inline_admission(*inode_num))
+            }
+            Self::Page {
+                fs,
+                inode,
+                cache,
+                index,
+                page,
+            } => {
+                fs.wait_mmap_admission_locks();
+                drop(inode.inner.lock());
+                cache.manager().wait_mkwrite_admission(*index, page)
+            }
+        }
+        .map_err(MemoryAllocationError::System)
+    }
+}
+
 pub(super) struct ProductionDelallocAdmissionGuard<'a> {
     inode: &'a LockedExt4Inode,
 }
@@ -403,7 +461,7 @@ struct DelallocInodeState {
 
 #[derive(Debug)]
 struct ProductionDelallocState {
-    entries: BTreeMap<usize, ProductionDelallocEntry>,
+    entries: RBTree<usize, ProductionDelallocEntry>,
     next_sequence: u64,
     next_claim_incarnation: u64,
     admission_closed: usize,
@@ -413,7 +471,7 @@ struct ProductionDelallocState {
 impl Default for ProductionDelallocState {
     fn default() -> Self {
         Self {
-            entries: BTreeMap::new(),
+            entries: RBTree::new(),
             next_sequence: 1,
             next_claim_incarnation: 0,
             admission_closed: 0,
@@ -440,20 +498,87 @@ enum ProductionDelallocEntryState {
 }
 
 #[derive(Debug)]
+enum ProductionDelallocReservation {
+    Append(another_ext4::DelallocAppendBlockReservation),
+    Inline(another_ext4::NojournalInlineReservation),
+}
+
+impl ProductionDelallocReservation {
+    fn cancel(
+        &mut self,
+        fs: &Ext4FileSystem,
+        pool: Option<&mut another_ext4::DelallocExtentNodePool>,
+    ) -> Result<(), another_ext4::Ext4Error> {
+        match self {
+            Self::Append(reservation) => {
+                let error = || another_ext4::Ext4Error::new(another_ext4::ErrCode::EIO);
+                let authority = fs.delalloc_mapper_authority.as_ref().ok_or_else(error)?;
+                fs.fs.cancel_projected_delalloc_append_block_authorized(
+                    authority,
+                    reservation,
+                    pool.ok_or_else(error)?,
+                )
+            }
+            Self::Inline(reservation) => fs.fs.cancel_nojournal_inline_block(reservation),
+        }
+    }
+
+    fn terminalize(&mut self, fs: &Ext4FileSystem) -> Result<(), SystemError> {
+        match self {
+            Self::Append(reservation) => {
+                let authority = fs
+                    .delalloc_mapper_authority
+                    .as_ref()
+                    .ok_or(SystemError::EIO)?;
+                fs.fs
+                    .terminalize_delalloc_append_block_authorized_after_fail_stop(
+                        authority,
+                        reservation,
+                    )?;
+            }
+            Self::Inline(reservation) => fs.fs.cancel_nojournal_inline_block(reservation)?,
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
 struct ProductionDelallocPending {
-    reservation: another_ext4::DelallocAppendBlockReservation,
+    reservation: ProductionDelallocReservation,
     certificate: Option<PageCacheDirtyCertificate>,
     offset: usize,
     durable_eof: u64,
+    /// An inline growth edge from the prior visible EOF to durable_eof.
+    inline_growth_from: Option<u64>,
     mtime: u32,
     ctime: u32,
     mtime_version: u64,
     ctime_version: u64,
 }
 
+impl ProductionDelallocPending {
+    fn accepts_ready_certificate(&self, certificate: PageCacheDirtyCertificate) -> bool {
+        self.certificate.is_some_and(|previous| {
+            certificate == previous
+                || (matches!(self.reservation, ProductionDelallocReservation::Inline(_))
+                    && certificate.succeeds(previous))
+        })
+    }
+}
+
 impl ProductionDelallocState {
+    fn has_inline_growth(&self) -> bool {
+        self.entries.values().any(|entry| match &entry.state {
+            ProductionDelallocEntryState::Prepared(pending)
+            | ProductionDelallocEntryState::Ready(pending) => pending.inline_growth_from.is_some(),
+            // A claimed prefix owns its original pending entries out of line.
+            // All new publishers already wait if the head is claimed.
+            ProductionDelallocEntryState::Claimed { .. } => false,
+        })
+    }
+
     fn head(&self) -> Option<(&usize, &ProductionDelallocEntry)> {
-        self.entries.first_key_value()
+        self.entries.get_first()
     }
 
     fn head_is_claimed(&self) -> bool {
@@ -473,7 +598,7 @@ impl ProductionDelallocState {
         let mut expected = first_offset;
         let mut last = None;
         let mut count = 0usize;
-        for (&offset, entry) in self.entries.range(first_offset..) {
+        for (&offset, entry) in self.entries.range_from(&first_offset) {
             if offset != expected || !matches!(entry.state, ProductionDelallocEntryState::Ready(_))
             {
                 break;
@@ -491,11 +616,19 @@ impl ProductionDelallocState {
 
 type DelallocProgressCallback = Arc<dyn Fn(PageCacheWritebackProgressOutcome) + Send + Sync>;
 
+enum Ext4DelallocProgressError {
+    Terminal(PageCacheWritebackProgressOutcome),
+    Retryable {
+        sequence: u64,
+        outcome: PageCacheWritebackProgressOutcome,
+    },
+}
+
 pub(super) struct Ext4DelallocProgress {
     sequence: AtomicU64,
     demand: AtomicBool,
     work_scheduled: AtomicBool,
-    terminal_error: Mutex<Option<SystemError>>,
+    last_error: Mutex<Option<Ext4DelallocProgressError>>,
     wait_queue: WaitQueue,
     callbacks: Mutex<Vec<DelallocProgressCallback>>,
 }
@@ -512,7 +645,7 @@ impl Ext4DelallocProgress {
             sequence: AtomicU64::new(1),
             demand: AtomicBool::new(false),
             work_scheduled: AtomicBool::new(false),
-            terminal_error: Mutex::new(None),
+            last_error: Mutex::new(None),
             wait_queue: WaitQueue::default(),
             callbacks: Mutex::new(Vec::new()),
         })
@@ -532,14 +665,55 @@ impl Ext4DelallocProgress {
     }
 
     fn publish(&self, outcome: PageCacheWritebackProgressOutcome) {
-        if let PageCacheWritebackProgressOutcome::Failed(error) = &outcome {
-            *self.terminal_error.lock() = Some(error.clone());
+        self.publish_outcome(outcome, false);
+    }
+
+    fn publish_outcome(&self, outcome: PageCacheWritebackProgressOutcome, retryable: bool) {
+        let callbacks = self.advance_outcome(&outcome, retryable, None);
+        self.notify_outcome(outcome, callbacks);
+    }
+
+    fn advance_outcome(
+        &self,
+        outcome: &PageCacheWritebackProgressOutcome,
+        retryable: bool,
+        expected_sequence: Option<u64>,
+    ) -> Option<Vec<DelallocProgressCallback>> {
+        let mut callbacks = self.callbacks.lock();
+        let mut last_error = self.last_error.lock();
+        let current = self.sequence.load(Ordering::Acquire);
+        if expected_sequence.is_some_and(|expected| current != expected) {
+            return None;
         }
-        self.sequence.fetch_add(1, Ordering::AcqRel);
-        self.wait_queue.wake_all();
-        let callbacks = core::mem::take(&mut *self.callbacks.lock());
-        for callback in callbacks {
-            callback(outcome.clone());
+        let sequence = current.wrapping_add(1);
+        if matches!(
+            outcome,
+            PageCacheWritebackProgressOutcome::Failed(_)
+                | PageCacheWritebackProgressOutcome::FailedRecorded(_)
+        ) {
+            if !retryable {
+                *last_error = Some(Ext4DelallocProgressError::Terminal(outcome.clone()));
+            } else if !matches!(*last_error, Some(Ext4DelallocProgressError::Terminal(_))) {
+                *last_error = Some(Ext4DelallocProgressError::Retryable {
+                    sequence,
+                    outcome: outcome.clone(),
+                });
+            }
+        }
+        self.sequence.store(sequence, Ordering::Release);
+        Some(core::mem::take(&mut *callbacks))
+    }
+
+    fn notify_outcome(
+        &self,
+        outcome: PageCacheWritebackProgressOutcome,
+        callbacks: Option<Vec<DelallocProgressCallback>>,
+    ) {
+        if let Some(callbacks) = callbacks {
+            self.wait_queue.wake_all();
+            for callback in callbacks {
+                callback(outcome.clone());
+            }
         }
     }
 
@@ -605,6 +779,7 @@ impl Ext4DelallocProgress {
                     }
                 })
             };
+            let observed = progress.sequence.load(Ordering::Acquire);
             let outcome = match head {
                 Some(Ext4DelallocProducerAction::Dispatch(
                     Some(page_cache),
@@ -623,10 +798,30 @@ impl Ext4DelallocProgress {
                 }
             };
 
-            // Publish terminal progress only after this producer has released
-            // its scheduling ownership and handed off any demand observed
-            // during the run. The producer permit remains held through this
-            // entire block; dormant callbacks never own a permit.
+            // A completed batch carries its error provenance through dispatch.
+            // An inline completion may already have notified these waiters.
+            let failure = match &outcome {
+                Ext4DelallocProducerRunOutcome::Dispatch(Err(error)) => Some((
+                    PageCacheWritebackProgressOutcome::Failed(error.clone()),
+                    false,
+                )),
+                Ext4DelallocProducerRunOutcome::Dispatch(Ok(
+                    PageCacheWritebackDispatchOutcome::FailedRecorded(error),
+                )) => Some((
+                    PageCacheWritebackProgressOutcome::FailedRecorded(error.clone()),
+                    true,
+                )),
+                _ => None,
+            }
+            .map(|(failure, recorded)| {
+                let fs = inode.inner.lock().concret_fs();
+                let nojournal = !fs.fs.uses_journal();
+                let retryable = nojournal && !fs.fs.metadata_mutations_terminal();
+                let expected = (nojournal && (retryable || recorded)).then_some(observed);
+                let callbacks = progress.advance_outcome(&failure, retryable, expected);
+                (failure, callbacks, retryable)
+            });
+
             if matches!(
                 &outcome,
                 Ext4DelallocProducerRunOutcome::Dispatch(Ok(
@@ -644,7 +839,8 @@ impl Ext4DelallocProgress {
                     PageCacheWritebackDispatchOutcome::Progress
                         | PageCacheWritebackDispatchOutcome::Deferred
                 )) | Ext4DelallocProducerRunOutcome::Passive
-            ) {
+            ) || failure.as_ref().is_some_and(|(_, _, retryable)| *retryable)
+            {
                 Self::schedule_if_demanded_admitted(&progress, &inode_weak, domain_io.derive());
             }
 
@@ -667,8 +863,12 @@ impl Ext4DelallocProgress {
                     // failure.
                     progress.publish(PageCacheWritebackProgressOutcome::Cancelled);
                 }
-                Ext4DelallocProducerRunOutcome::Dispatch(Err(error)) => {
-                    progress.publish(PageCacheWritebackProgressOutcome::Failed(error));
+                Ext4DelallocProducerRunOutcome::Dispatch(
+                    Err(_) | Ok(PageCacheWritebackDispatchOutcome::FailedRecorded(_)),
+                ) => {
+                    if let Some((failure, callbacks, _)) = failure {
+                        progress.notify_outcome(failure, callbacks);
+                    }
                 }
                 Ext4DelallocProducerRunOutcome::Passive => {}
             }
@@ -703,8 +903,17 @@ impl Debug for Ext4DelallocProgressTicket {
 
 impl Ext4DelallocProgressTicket {
     fn outcome_if_changed(&self) -> Option<PageCacheWritebackProgressOutcome> {
-        if let Some(error) = self.progress.terminal_error.lock().clone() {
-            return Some(PageCacheWritebackProgressOutcome::Failed(error));
+        let last_error = self.progress.last_error.lock();
+        match last_error.as_ref() {
+            Some(Ext4DelallocProgressError::Terminal(outcome)) => {
+                return Some(outcome.clone());
+            }
+            Some(Ext4DelallocProgressError::Retryable { sequence, outcome })
+                if (*sequence).wrapping_sub(self.observed) as i64 > 0 =>
+            {
+                return Some(outcome.clone());
+            }
+            _ => {}
         }
         (self.progress.sequence.load(Ordering::Acquire) != self.observed)
             .then_some(PageCacheWritebackProgressOutcome::Progress)
@@ -1326,15 +1535,122 @@ impl Ext4DelayedSubmission {
         Ok(())
     }
 
+    fn restore_inline_ready(&mut self, outcome: PageCacheWritebackProgressOutcome) -> bool {
+        let inode = self.inode.clone();
+        let callbacks = {
+            let _io = inode.io_lock.lock();
+            // Idle fail-stop retirement uses this same lock. If it
+            // already skipped our claim, we must retire it ourselves.
+            if self.fs.fs.metadata_mutations_terminal() {
+                return false;
+            }
+            if self.restore_ready(true).is_err() {
+                return false;
+            }
+            self.progress.advance_outcome(&outcome, true, None)
+        };
+        self.progress.notify_outcome(outcome, callbacks);
+        true
+    }
+
+    fn finish_inline_terminal(&mut self, outcome: PageCacheWritebackProgressOutcome) {
+        self.finish_terminal();
+        self.fs.terminalize_idle_delalloc_after_fail_stop();
+        self.progress.publish(outcome);
+    }
+
+    fn submit_inline(
+        &mut self,
+        descriptor: &PageCacheWritebackDescriptor,
+        data: &[u8],
+    ) -> Result<PageCacheWritebackSubmitResult, SystemError> {
+        const BLOCK_SIZE: usize = another_ext4::BLOCK_SIZE;
+        let result = (|| {
+            let mut pages = Vec::new();
+            pages
+                .try_reserve_exact(self.entries.len())
+                .map_err(|_| SystemError::ENOMEM)?;
+            let tail_bytes = data.len() % BLOCK_SIZE;
+            let tail = if tail_bytes == 0 {
+                None
+            } else {
+                let mut tail = Box::try_new([0; BLOCK_SIZE]).map_err(|_| SystemError::ENOMEM)?;
+                tail[..tail_bytes].copy_from_slice(&data[data.len() - tail_bytes..]);
+                Some(tail)
+            };
+            let inode_num = self.inode.inner.lock().inner_inode_num;
+            let _submit = self.fs.delalloc_submit_lock.lock();
+            let _metadata = self.inode.metadata_commit_lock.lock();
+            let old_eof = self
+                .fs
+                .retry_metadata_read_contention(|| self.fs.fs.getattr(inode_num))?
+                .size;
+            let mut eof = old_eof;
+            for entry in &self.entries {
+                let pending = &entry.pending;
+                if let Some(from) = pending.inline_growth_from {
+                    if from != eof
+                        || from < pending.offset as u64
+                        || from >= pending.durable_eof
+                        || pending.durable_eof - pending.offset as u64 > BLOCK_SIZE as u64
+                    {
+                        return Err(SystemError::EIO);
+                    }
+                    eof = pending.durable_eof;
+                } else if pending.durable_eof > eof {
+                    return Err(SystemError::EIO);
+                }
+            }
+            let certificates = descriptor.dirty_certificates();
+            for (index, entry) in self.entries.iter_mut().enumerate() {
+                let payload = data
+                    .get(index * BLOCK_SIZE..)
+                    .and_then(|rest| rest.get(..core::cmp::min(rest.len(), BLOCK_SIZE)))
+                    .filter(|payload| !payload.is_empty())
+                    .ok_or(SystemError::EIO)?;
+                let pending = &mut entry.pending;
+                if pending.offset / BLOCK_SIZE != descriptor.first_index() + index
+                    || pending.certificate != Some(certificates[index])
+                    || eof
+                        .saturating_sub(pending.offset as u64)
+                        .min(BLOCK_SIZE as u64)
+                        != payload.len() as u64
+                {
+                    return Err(SystemError::EIO);
+                }
+                let ProductionDelallocReservation::Inline(reservation) = &mut pending.reservation
+                else {
+                    return Err(SystemError::EIO);
+                };
+                let block = match payload.try_into() {
+                    Ok(block) => block,
+                    Err(_) => tail.as_deref().ok_or(SystemError::EIO)?,
+                };
+                pages.push((block, reservation));
+            }
+
+            self.fs.retry_metadata_contention(|| {
+                self.fs
+                    .fs
+                    .write_nojournal_inline_blocks(inode_num, &mut pages, old_eof, None, eof)
+            })
+        })();
+        result?;
+        self.finish_completed()?;
+        // Fail-stop cleanup can have skipped this inode while the
+        // submission still owned its Claimed entries.
+        if self.fs.fs.metadata_mutations_terminal() {
+            self.fs.terminalize_idle_delalloc_after_fail_stop();
+        }
+        self.progress
+            .publish(PageCacheWritebackProgressOutcome::Progress);
+        Ok(PageCacheWritebackSubmitResult::Completed)
+    }
+
     fn finish_completed(&mut self) -> Result<(), SystemError> {
         if self.entries.is_empty() {
             return Err(SystemError::EIO);
         }
-        let authority = self
-            .fs
-            .delalloc_mapper_authority
-            .as_ref()
-            .ok_or(SystemError::EIO)?;
         let entries = core::mem::take(&mut self.entries);
         let empty_cleanup = {
             let _io = self.inode.io_lock.lock();
@@ -1398,7 +1714,7 @@ impl Ext4DelayedSubmission {
         };
         if let Some(cleanup) = empty_cleanup {
             self.inode
-                .finish_empty_delalloc_cleanup(&self.fs, authority, None, cleanup, false)?;
+                .finish_empty_delalloc_cleanup(&self.fs, None, cleanup, false)?;
         }
         drop(entries);
         Ok(())
@@ -1416,32 +1732,19 @@ impl Ext4DelayedSubmission {
             )
         };
         self.fs.fail_stop_lifecycle();
+        for entry in &mut claimed {
+            let _ = entry.pending.reservation.terminalize(&self.fs);
+        }
+        // Consume detached nodes without allocating during fail-stop.
+        for (_, entry) in idle {
+            let mut pending = match entry.state {
+                ProductionDelallocEntryState::Prepared(pending)
+                | ProductionDelallocEntryState::Ready(pending) => pending,
+                ProductionDelallocEntryState::Claimed { .. } => continue,
+            };
+            let _ = pending.reservation.terminalize(&self.fs);
+        }
         if let Some(authority) = self.fs.delalloc_mapper_authority.as_ref() {
-            for entry in claimed.iter_mut() {
-                let _ = self
-                    .fs
-                    .fs
-                    .terminalize_delalloc_append_block_authorized_after_fail_stop(
-                        authority,
-                        &mut entry.pending.reservation,
-                    );
-            }
-            // Consume the detached nodes directly. Terminal retirement must
-            // also work when no allocation can succeed.
-            for (_, entry) in idle {
-                let mut pending = match entry.state {
-                    ProductionDelallocEntryState::Prepared(pending)
-                    | ProductionDelallocEntryState::Ready(pending) => pending,
-                    ProductionDelallocEntryState::Claimed { .. } => continue,
-                };
-                let _ = self
-                    .fs
-                    .fs
-                    .terminalize_delalloc_append_block_authorized_after_fail_stop(
-                        authority,
-                        &mut pending.reservation,
-                    );
-            }
             if let Some(mut pool) = self.inode.delalloc_pool.lock().take() {
                 let _ = self
                     .fs
@@ -1522,6 +1825,15 @@ impl PageCacheWritebackSubmission for Ext4EagerSubmission {
     fn cancel(self: Box<Self>, _context: PageCacheWritebackCancellationContext) {}
 }
 
+impl PageCacheWritebackFailure for Ext4DelayedSubmission {
+    fn error_recorded(mut self: Box<Self>, error: &SystemError) {
+        let outcome = PageCacheWritebackProgressOutcome::FailedRecorded(error.clone());
+        if !self.restore_inline_ready(outcome.clone()) {
+            self.finish_inline_terminal(outcome);
+        }
+    }
+}
+
 impl PageCacheWritebackSubmission for Ext4DelayedSubmission {
     fn submit(
         mut self: Box<Self>,
@@ -1540,6 +1852,21 @@ impl PageCacheWritebackSubmission for Ext4DelayedSubmission {
         {
             self.finish_terminal();
             return Err(SystemError::EIO);
+        }
+        if matches!(
+            self.entries[0].pending.reservation,
+            ProductionDelallocReservation::Inline(_)
+        ) {
+            return match self.submit_inline(descriptor, data) {
+                Ok(result) => Ok(result),
+                Err(error) if !self.entries.is_empty() => {
+                    Ok(PageCacheWritebackSubmitResult::Failed {
+                        error,
+                        notification: self,
+                    })
+                }
+                Err(error) => Err(error),
+            };
         }
         // Reserve bounded completion ownership before taking any mount,
         // inode or pool lock. Publication must never be followed by ENOMEM.
@@ -1614,7 +1941,12 @@ impl PageCacheWritebackSubmission for Ext4DelayedSubmission {
                         mtime: Some(entry.pending.mtime),
                         ctime: Some(entry.pending.ctime),
                     });
-                    reservations.push(&mut entry.pending.reservation);
+                    let ProductionDelallocReservation::Append(reservation) =
+                        &mut entry.pending.reservation
+                    else {
+                        return Err(SystemError::EIO);
+                    };
+                    reservations.push(reservation);
                 }
 
                 // All fallible descriptor preparation is complete before this
@@ -1732,6 +2064,14 @@ impl PageCacheWritebackSubmission for Ext4DelayedSubmission {
             context,
             PageCacheWritebackCancellationContext::BeforeSubmitWithAdmission
         );
+        if !admission_held && !self.fs.fs.uses_journal() {
+            if !self.restore_inline_ready(PageCacheWritebackProgressOutcome::Progress) {
+                self.finish_inline_terminal(PageCacheWritebackProgressOutcome::Failed(
+                    SystemError::EIO,
+                ));
+            }
+            return;
+        }
         if self.restore_ready(admission_held).is_err() {
             self.finish_terminal();
             self.progress
@@ -1802,13 +2142,13 @@ impl PageCacheBackend for Ext4PageCacheBackend {
     fn write_batch_pages(&self) -> Result<usize, SystemError> {
         let inode = self.inode()?;
         let fs = inode.inner.lock().concret_fs();
-        let authority = fs
-            .delalloc_mapper_authority
-            .as_ref()
-            .ok_or(SystemError::EROFS)?;
-        fs.fs
-            .max_delalloc_append_batch_blocks_authorized(authority)
-            .map_err(SystemError::from)
+        if let Some(authority) = fs.delalloc_mapper_authority.as_ref() {
+            fs.fs
+                .max_delalloc_append_batch_blocks_authorized(authority)
+                .map_err(SystemError::from)
+        } else {
+            Ok(super::gendisk::EXT4_BLOCKS_PER_BULK_IO)
+        }
     }
 
     fn write_batch_pages_from(&self, first_index: usize) -> Result<usize, SystemError> {
@@ -1819,7 +2159,11 @@ impl PageCacheBackend for Ext4PageCacheBackend {
             .ok_or(SystemError::EOVERFLOW)?;
         let guard = inode.inner.lock();
         let Some((&head_offset, _)) = guard.delalloc.production.head() else {
-            return Ok(1);
+            return Ok(if guard.concret_fs().delalloc_mapper_authority.is_some() {
+                1
+            } else {
+                max
+            });
         };
         if head_offset != first_offset {
             return Ok(1);
@@ -1938,11 +2282,13 @@ impl PageCacheBackend for Ext4PageCacheBackend {
                             ProductionDelallocEntryState::Ready(pending)
                                 if descriptor.first_index().checked_add(index)
                                     == Some(pending.offset / MMArch::PAGE_SIZE)
-                                    && pending.certificate == Some(*certificate)
+                                    && pending.accepts_ready_certificate(*certificate)
                         )
                     })
             });
         if batch_matches {
+            let submission =
+                Box::<Ext4DelayedSubmission>::try_new_uninit().map_err(|_| SystemError::ENOMEM)?;
             let incarnation = guard
                 .delalloc
                 .production
@@ -1961,37 +2307,37 @@ impl PageCacheBackend for Ext4PageCacheBackend {
                     .delalloc
                     .production
                     .entries
-                    .remove(&offset)
-                    .ok_or(SystemError::EIO)?;
-                let ProductionDelallocEntryState::Ready(pending) = entry.state else {
+                    .get_mut(&offset)
+                    .expect("preflight validated the delayed block");
+                let ProductionDelallocEntryState::Ready(pending) = &entry.state else {
                     unreachable!("validated delayed writeback entry changed under inode lock")
                 };
                 let durable_eof = pending.durable_eof;
+                let old = core::mem::replace(
+                    &mut entry.state,
+                    ProductionDelallocEntryState::Claimed {
+                        claim_incarnation: incarnation,
+                        certificate,
+                        durable_eof,
+                    },
+                );
+                let ProductionDelallocEntryState::Ready(mut pending) = old else {
+                    unreachable!()
+                };
+                // If the prior claim failed before publishing the mapping,
+                // a newer dirty incarnation of the same cache entry may
+                // reuse its original hole reservation.
+                pending.certificate = Some(certificate);
                 claimed.push(ClaimedDelallocEntry {
                     pending,
                     sequence: entry.sequence,
                 });
-                assert!(guard
-                    .delalloc
-                    .production
-                    .entries
-                    .insert(
-                        offset,
-                        ProductionDelallocEntry {
-                            sequence: entry.sequence,
-                            state: ProductionDelallocEntryState::Claimed {
-                                claim_incarnation: incarnation,
-                                certificate,
-                                durable_eof,
-                            },
-                        },
-                    )
-                    .is_none());
             }
             let fs = guard.concret_fs();
             drop(guard);
             let progress = inode.delalloc_progress.clone();
-            return Ok(PageCacheWritebackBindResult::Submission(Box::new(
+            let submission = Box::write(
+                submission,
                 Ext4DelayedSubmission {
                     inode,
                     fs,
@@ -2000,13 +2346,16 @@ impl PageCacheBackend for Ext4PageCacheBackend {
                     progress,
                     completion: None,
                 },
-            )));
+            );
+            return Ok(PageCacheWritebackBindResult::Submission(submission));
         }
 
         if let Some(entry) = guard.delalloc.production.entries.get(&descriptor_offset) {
             let matches_certificate = match &entry.state {
-                ProductionDelallocEntryState::Ready(pending)
-                | ProductionDelallocEntryState::Prepared(pending) => {
+                ProductionDelallocEntryState::Ready(pending) => {
+                    pending.accepts_ready_certificate(certificates[0])
+                }
+                ProductionDelallocEntryState::Prepared(pending) => {
                     pending.certificate == Some(certificates[0])
                 }
                 ProductionDelallocEntryState::Claimed {
@@ -2044,12 +2393,12 @@ impl PageCacheBackend for Ext4PageCacheBackend {
         {
             drop(guard);
             let operation = inode.begin_operation()?;
-            Ok(PageCacheWritebackBindResult::Submission(Box::new(
-                Ext4EagerSubmission {
-                    inode,
-                    _operation: operation,
-                },
-            )))
+            let submission = Box::try_new(Ext4EagerSubmission {
+                inode,
+                _operation: operation,
+            })
+            .map_err(|_| SystemError::ENOMEM)?;
+            Ok(PageCacheWritebackBindResult::Submission(submission))
         }
     }
 }
@@ -5360,64 +5709,36 @@ impl LockedExt4Inode {
     fn finish_empty_delalloc_cleanup(
         &self,
         fs: &Arc<Ext4FileSystem>,
-        authority: &another_ext4::DelallocAppendMapperAuthority,
-        mut reservation: Option<&mut another_ext4::DelallocAppendBlockReservation>,
+        reservation: Option<&mut ProductionDelallocReservation>,
         mut cleanup: EmptyDelallocCleanup<'_>,
         terminal_only: bool,
     ) -> Result<(), SystemError> {
-        let mut first_error = None;
-        let mut terminal = terminal_only;
-        let mut fail_stopped = terminal_only;
-
-        if !terminal {
-            match cleanup.pool.as_mut() {
-                Some(pool) => {
-                    if let Some(reservation) = reservation.as_deref_mut() {
-                        if let Err(error) = fs.retry_metadata_contention(|| {
-                            fs.fs.cancel_projected_delalloc_append_block_authorized(
-                                authority,
-                                reservation,
-                                pool,
-                            )
-                        }) {
-                            first_error = Some(error);
-                            terminal = true;
-                        }
-                    }
+        let mut reservation = reservation;
+        let authority = fs.delalloc_mapper_authority.as_ref();
+        let result = if terminal_only {
+            Ok(())
+        } else {
+            (|| {
+                if let Some(reservation) = reservation.as_deref_mut() {
+                    fs.retry_metadata_contention(|| reservation.cancel(fs, cleanup.pool.as_mut()))?;
                 }
-                None => {
-                    first_error = Some(SystemError::EIO);
-                    terminal = true;
+                if let Some(authority) = authority {
+                    let pool = cleanup.pool.as_mut().ok_or(SystemError::EIO)?;
+                    fs.retry_metadata_contention(|| {
+                        fs.fs
+                            .release_delalloc_extent_node_pool_authorized(authority, pool)
+                    })?;
                 }
-            }
-        }
+                Ok(())
+            })()
+        };
 
-        if terminal {
+        if terminal_only || result.is_err() {
             fs.fail_stop_lifecycle();
-            fail_stopped = true;
             if let Some(reservation) = reservation {
-                let _ = fs
-                    .fs
-                    .terminalize_delalloc_append_block_authorized_after_fail_stop(
-                        authority,
-                        reservation,
-                    );
+                let _ = reservation.terminalize(fs);
             }
-            if let Some(pool) = cleanup.pool.as_mut() {
-                let _ = fs
-                    .fs
-                    .terminalize_delalloc_extent_node_pool_authorized_after_fail_stop(
-                        authority, pool,
-                    );
-            }
-        } else if let Some(pool) = cleanup.pool.as_mut() {
-            if let Err(error) = fs.retry_metadata_contention(|| {
-                fs.fs
-                    .release_delalloc_extent_node_pool_authorized(authority, pool)
-            }) {
-                first_error = Some(error);
-                fs.fail_stop_lifecycle();
-                fail_stopped = true;
+            if let (Some(authority), Some(pool)) = (authority, cleanup.pool.as_mut()) {
                 let _ = fs
                     .fs
                     .terminalize_delalloc_extent_node_pool_authorized_after_fail_stop(
@@ -5435,15 +5756,14 @@ impl LockedExt4Inode {
         // helper entered.  Empty pool release remains a successful no-op in
         // that state, so sample the terminal state after releasing the local
         // admission guard to ensure the remaining idle registry is drained.
-        fail_stopped |= fs.fs.metadata_mutations_terminal();
-        if fail_stopped {
+        if fs.fs.metadata_mutations_terminal() {
             // The current bundle no longer owns inode locks, admission, or a
             // registry entry.  Only now is it safe to drain other idle
             // Prepared/Ready owners through the filesystem-wide fail-stop
             // terminalizer; claimed owners remain with their live submission.
             fs.terminalize_idle_delalloc_after_fail_stop();
         }
-        first_error.map_or(Ok(()), Err)
+        result
     }
 
     fn try_merge_delalloc_tail_segment(
@@ -5467,15 +5787,14 @@ impl LockedExt4Inode {
         let _invalidate = page_cache.invalidate_write();
         let _size = self.size_lock.read();
         let _io = self.io_lock.lock();
-        let (fs, sequence, certificate) = {
+        let (fs, sequence, certificate, inline_inode) = {
             let guard = self.inner.lock();
             if guard.delalloc.production.admission_closed != 0
                 || guard.cached_file_size != Some(offset as u64)
             {
                 return Ok(None);
             }
-            let Some((&tail_offset, tail)) = guard.delalloc.production.entries.last_key_value()
-            else {
+            let Some((&tail_offset, tail)) = guard.delalloc.production.entries.get_last() else {
                 return Ok(None);
             };
             if tail_offset != page_start {
@@ -5483,6 +5802,14 @@ impl LockedExt4Inode {
             }
             let ProductionDelallocEntryState::Ready(pending) = &tail.state else {
                 return Ok(None);
+            };
+            let inline_inode = if matches!(
+                pending.reservation,
+                ProductionDelallocReservation::Inline(_)
+            ) {
+                Some(guard.self_ref.upgrade().ok_or(SystemError::ESTALE)?)
+            } else {
+                None
             };
             let Some(certificate) = pending.certificate else {
                 return Err(SystemError::EIO.into());
@@ -5496,8 +5823,11 @@ impl LockedExt4Inode {
                 .cached_ctime_version
                 .checked_add(1)
                 .ok_or(SystemError::EOVERFLOW)?;
-            (guard.concret_fs(), tail.sequence, certificate)
+            (guard.concret_fs(), tail.sequence, certificate, inline_inode)
         };
+        if let Some(inode) = &inline_inode {
+            Ext4FileSystem::mark_inode_modified(inode, write_time)?;
+        }
         drop(_io);
         drop(_size);
 
@@ -5519,39 +5849,33 @@ impl LockedExt4Inode {
         match publication {
             Ok(written) if merged => {
                 let mut guard = self.inner.lock();
-                // Another metadata publisher may have advanced the version
-                // while PageCache held the page lock.  Recompute before
-                // moving the linear reservation out of the queue.  At this
-                // point merged bytes are already dirty, so an unexpected
-                // exhaustion is terminal rather than a recoverable partial
-                // queue mutation.
-                let Some(mtime_version) = guard.cached_mtime_version.checked_add(1) else {
-                    drop(guard);
-                    fs.fail_stop_lifecycle();
-                    self.delalloc_progress
-                        .publish(PageCacheWritebackProgressOutcome::Failed(SystemError::EIO));
-                    return Err(SystemError::EIO.into());
+                // Only the append mapper persists these versions. Inline
+                // admission already queued the timestamps before modifying
+                // the page, so it has no second fallible version update.
+                let versions = if inline_inode.is_none() {
+                    let Some(versions) = guard
+                        .cached_mtime_version
+                        .checked_add(1)
+                        .zip(guard.cached_ctime_version.checked_add(1))
+                    else {
+                        drop(guard);
+                        fs.fail_stop_lifecycle();
+                        self.delalloc_progress
+                            .publish(PageCacheWritebackProgressOutcome::Failed(SystemError::EIO));
+                        return Err(SystemError::EIO.into());
+                    };
+                    Some(versions)
+                } else {
+                    None
                 };
-                let Some(ctime_version) = guard.cached_ctime_version.checked_add(1) else {
-                    drop(guard);
-                    fs.fail_stop_lifecycle();
-                    self.delalloc_progress
-                        .publish(PageCacheWritebackProgressOutcome::Failed(SystemError::EIO));
-                    return Err(SystemError::EIO.into());
-                };
-                let entry = guard
-                    .delalloc
-                    .production
-                    .entries
-                    .remove(&page_start)
-                    .ok_or(SystemError::EIO)?;
-                let mut pending = match entry {
-                    ProductionDelallocEntry {
+                let pending = match guard.delalloc.production.entries.get_mut(&page_start) {
+                    Some(ProductionDelallocEntry {
                         sequence: current,
                         state: ProductionDelallocEntryState::Ready(pending),
-                    } if current == sequence && pending.certificate == Some(certificate) => pending,
-                    entry => {
-                        guard.delalloc.production.entries.insert(page_start, entry);
+                    }) if *current == sequence && pending.certificate == Some(certificate) => {
+                        pending
+                    }
+                    _ => {
                         drop(guard);
                         fs.fail_stop_lifecycle();
                         self.delalloc_progress
@@ -5560,22 +5884,19 @@ impl LockedExt4Inode {
                     }
                 };
                 pending.durable_eof = new_eof;
-                pending.mtime = write_time;
-                pending.ctime = write_time;
+                if let Some((mtime_version, ctime_version)) = versions {
+                    pending.mtime = write_time;
+                    pending.ctime = write_time;
+                    pending.mtime_version = mtime_version;
+                    pending.ctime_version = ctime_version;
+                    guard.cached_times.mtime = write_time;
+                    guard.cached_times.ctime = write_time;
+                    guard.cached_mtime_version = mtime_version;
+                    guard.cached_ctime_version = ctime_version;
+                } else {
+                    pending.inline_growth_from.get_or_insert(offset as u64);
+                }
                 guard.cached_file_size = Some(new_eof);
-                guard.cached_times.mtime = write_time;
-                guard.cached_times.ctime = write_time;
-                guard.cached_mtime_version = mtime_version;
-                guard.cached_ctime_version = ctime_version;
-                pending.mtime_version = guard.cached_mtime_version;
-                pending.ctime_version = guard.cached_ctime_version;
-                guard.delalloc.production.entries.insert(
-                    page_start,
-                    ProductionDelallocEntry {
-                        sequence,
-                        state: ProductionDelallocEntryState::Ready(pending),
-                    },
-                );
                 Ok(Some(written))
             }
             Ok(_) => {
@@ -5617,6 +5938,7 @@ impl LockedExt4Inode {
             let _io = self.io_lock.lock();
             let (
                 fs,
+                nojournal,
                 inode_num,
                 self_arc,
                 old_size,
@@ -5629,21 +5951,26 @@ impl LockedExt4Inode {
                 sequence,
             ) = {
                 let guard = self.inner.lock();
+                let fs = guard.concret_fs();
+                let nojournal = fs.delalloc_mapper_authority.is_none();
+                let conflicting_dirty = if nojournal {
+                    InodeDirtyState::SIZE_DIRTY
+                } else {
+                    InodeDirtyState::SIZE_DIRTY
+                        | InodeDirtyState::MTIME_DIRTY
+                        | InodeDirtyState::CTIME_DIRTY
+                };
                 if guard.delalloc.production.admission_closed != 0
-                    || guard.dirty_state.intersects(
-                        InodeDirtyState::SIZE_DIRTY
-                            | InodeDirtyState::MTIME_DIRTY
-                            | InodeDirtyState::CTIME_DIRTY,
-                    )
+                    || guard.dirty_state.intersects(conflicting_dirty)
+                    || !fs.delalloc_admission_open()
                 {
                     return Ok(None);
                 }
-                let fs = guard.concret_fs();
-                if !fs.delalloc_admission_open() {
-                    return Ok(None);
-                }
                 let old_size = guard.cached_file_size.ok_or(SystemError::EIO)?;
-                if old_size as usize > offset {
+                if (nojournal && new_eof > old_size && offset as u64 != old_size)
+                    || (!nojournal && old_size > offset as u64)
+                    || guard.delalloc.production.entries.contains_key(&page_start)
+                {
                     return Ok(None);
                 }
                 if guard.delalloc.production.head_is_claimed() {
@@ -5661,7 +5988,8 @@ impl LockedExt4Inode {
                     drop(_invalidate);
                     let wait_outcome = progress.wait_for_progress_interruptible();
                     match wait_outcome? {
-                        PageCacheWritebackProgressOutcome::Failed(error) => {
+                        PageCacheWritebackProgressOutcome::Failed(error)
+                        | PageCacheWritebackProgressOutcome::FailedRecorded(error) => {
                             return Err(error.into())
                         }
                         PageCacheWritebackProgressOutcome::Progress
@@ -5676,11 +6004,15 @@ impl LockedExt4Inode {
                         }
                     }
                 }
+                if nojournal && new_eof <= old_size && guard.delalloc.production.has_inline_growth()
+                {
+                    return Ok(None);
+                }
                 let expected_durable_eof_before = guard
                     .delalloc
                     .production
                     .entries
-                    .last_key_value()
+                    .get_last()
                     .map(|(_, entry)| match &entry.state {
                         ProductionDelallocEntryState::Prepared(pending)
                         | ProductionDelallocEntryState::Ready(pending) => pending.durable_eof,
@@ -5699,6 +6031,7 @@ impl LockedExt4Inode {
                     .ok_or(SystemError::EOVERFLOW)?;
                 (
                     fs,
+                    nojournal,
                     guard.inner_inode_num,
                     guard.self_ref.upgrade().ok_or(SystemError::ESTALE)?,
                     old_size,
@@ -5711,11 +6044,11 @@ impl LockedExt4Inode {
                     sequence,
                 )
             };
-            let authority = fs
-                .delalloc_mapper_authority
-                .as_ref()
-                .ok_or(SystemError::EOPNOTSUPP_OR_ENOTSUP)?;
-            if was_empty && self.delalloc_pool.lock().is_none() {
+            let node = PreparedNodeStorage::try_new().map_err(|_| SystemError::ENOMEM)?;
+            let authority = fs.delalloc_mapper_authority.as_ref();
+            if let Some(authority) =
+                authority.filter(|_| was_empty && self.delalloc_pool.lock().is_none())
+            {
                 // Pool creation snapshots the inode's current right spine
                 // under another_ext4's non-blocking direct-metadata gate.
                 // A concurrent journal owner (for example syncfs draining the
@@ -5756,16 +6089,24 @@ impl LockedExt4Inode {
                 }
             }
             let observed = fs.fs.metadata_mutation_generation();
-            let reservation_result = {
+            let reservation_result = if let Some(authority) = authority {
                 let mut slot = self.delalloc_pool.lock();
                 let pool = slot.as_mut().ok_or(SystemError::EIO)?;
-                fs.fs.reserve_delalloc_append_block_projected_authorized(
-                    authority,
-                    inode_num,
-                    page_start,
-                    expected_durable_eof_before,
-                    pool,
-                )
+                fs.fs
+                    .reserve_delalloc_append_block_projected_authorized(
+                        authority,
+                        inode_num,
+                        page_start,
+                        expected_durable_eof_before,
+                        pool,
+                    )
+                    .map(ProductionDelallocReservation::Append)
+            } else {
+                let logical = u32::try_from(page_start / MMArch::PAGE_SIZE)
+                    .map_err(|_| SystemError::EFBIG)?;
+                fs.fs
+                    .reserve_nojournal_inline_block(inode_num, logical)
+                    .map(ProductionDelallocReservation::Inline)
             };
             let reservation = match reservation_result {
                 Ok(reservation) => reservation,
@@ -5780,9 +6121,13 @@ impl LockedExt4Inode {
                     if matches!(
                         error.code(),
                         another_ext4::ErrCode::EINVAL | another_ext4::ErrCode::ENOTSUP
-                    ) =>
+                    ) || (nojournal
+                        && matches!(
+                            error.code(),
+                            another_ext4::ErrCode::EEXIST | another_ext4::ErrCode::ENOSPC
+                        )) =>
                 {
-                    if was_empty {
+                    if let Some(authority) = authority.filter(|_| was_empty) {
                         let admission = {
                             let mut guard = self.inner.lock();
                             self.close_production_delalloc_admission_locked(
@@ -5798,7 +6143,7 @@ impl LockedExt4Inode {
                     return Ok(None);
                 }
                 Err(error) => {
-                    if was_empty {
+                    if let Some(authority) = authority.filter(|_| was_empty) {
                         let admission = {
                             let mut guard = self.inner.lock();
                             self.close_production_delalloc_admission_locked(
@@ -5820,7 +6165,7 @@ impl LockedExt4Inode {
                     .delalloc
                     .production
                     .entries
-                    .last_key_value()
+                    .get_last()
                     .map(|(_, entry)| match &entry.state {
                         ProductionDelallocEntryState::Prepared(pending)
                         | ProductionDelallocEntryState::Ready(pending) => pending.durable_eof,
@@ -5865,17 +6210,12 @@ impl LockedExt4Inode {
                     let cleanup_result = if let Some(cleanup) = empty_cleanup {
                         self.finish_empty_delalloc_cleanup(
                             &fs,
-                            authority,
                             Some(&mut reservation),
                             cleanup,
                             false,
                         )
                     } else {
-                        let result = self.cancel_projected_delalloc_reservation(
-                            &fs,
-                            authority,
-                            &mut reservation,
-                        );
+                        let result = self.cancel_delalloc_reservation(&fs, &mut reservation);
                         drop(admission.take());
                         if result.is_err() {
                             fs.terminalize_idle_delalloc_after_fail_stop();
@@ -5897,26 +6237,38 @@ impl LockedExt4Inode {
                             .expect("first delayed entry preflighted its queue owner"),
                     );
                 }
-                guard.delalloc.production.entries.insert(
-                    page_start,
-                    ProductionDelallocEntry {
-                        sequence,
-                        state: ProductionDelallocEntryState::Prepared(ProductionDelallocPending {
-                            reservation,
-                            certificate: None,
-                            offset: page_start,
-                            durable_eof: new_eof,
-                            mtime: write_time,
-                            ctime: write_time,
-                            mtime_version,
-                            ctime_version,
-                        }),
-                    },
-                );
+                guard
+                    .delalloc
+                    .production
+                    .entries
+                    .insert_prepared(node.initialize(
+                        page_start,
+                        ProductionDelallocEntry {
+                            sequence,
+                            state: ProductionDelallocEntryState::Prepared(
+                                ProductionDelallocPending {
+                                    reservation,
+                                    certificate: None,
+                                    offset: page_start,
+                                    durable_eof: if nojournal {
+                                        old_size.max(new_eof)
+                                    } else {
+                                        new_eof
+                                    },
+                                    inline_growth_from:
+                                        (nojournal && new_eof > old_size).then_some(old_size),
+                                    mtime: write_time,
+                                    ctime: write_time,
+                                    mtime_version,
+                                    ctime_version,
+                                },
+                            ),
+                        },
+                    ));
                 sequence
             };
             if was_empty {
-                if let Err(error) = fs.register_delalloc_inode(inode_num, self_arc) {
+                if let Err(error) = fs.register_delalloc_inode(inode_num, self_arc.clone()) {
                     let detached = {
                         let mut guard = self.inner.lock();
                         let matches_generation = guard
@@ -5989,7 +6341,6 @@ impl LockedExt4Inode {
                     }
                     let cleanup_result = self.finish_empty_delalloc_cleanup(
                         &fs,
-                        authority,
                         Some(&mut pending.reservation),
                         cleanup,
                         duplicate_owner,
@@ -6000,17 +6351,26 @@ impl LockedExt4Inode {
                 }
             }
 
+            // Direct writeback only persists the mapping. Timestamp writeback
+            // remains with the ordinary inode metadata queue.
+            let times = if nojournal {
+                Ext4FileSystem::mark_inode_modified(&self_arc, write_time)
+            } else {
+                Ok(())
+            };
             drop(_io);
             drop(_size);
             let mut published = None;
-            let publication = page_cache.try_write_single_page_segment_with_transition(
-                offset,
-                buf,
-                PageCacheExpectedDirtyTransition::Start,
-                owner,
-                creator,
-                |transition| published = transition.certificate(),
-            );
+            let publication = times.map_err(MemoryAllocationError::from).and_then(|()| {
+                page_cache.try_write_single_page_segment_with_transition(
+                    offset,
+                    buf,
+                    PageCacheExpectedDirtyTransition::Start,
+                    owner,
+                    creator,
+                    |transition| published = transition.certificate(),
+                )
+            });
             let _size = self.size_lock.read();
             let _io = self.io_lock.lock();
             return match publication {
@@ -6049,25 +6409,34 @@ impl LockedExt4Inode {
                         .delalloc
                         .production
                         .entries
-                        .remove(&page_start)
+                        .get_mut(&page_start)
                         .expect("publication preflighted its prepared entry");
-                    let mut pending = match entry.state {
-                        ProductionDelallocEntryState::Prepared(pending) => pending,
-                        _ => unreachable!(),
-                    };
-                    pending.certificate = Some(certificate);
-                    guard.cached_file_size = Some(new_eof);
-                    guard.cached_times.mtime = write_time;
-                    guard.cached_times.ctime = write_time;
-                    guard.cached_mtime_version = pending.mtime_version;
-                    guard.cached_ctime_version = pending.ctime_version;
-                    guard.delalloc.production.entries.insert(
-                        page_start,
-                        ProductionDelallocEntry {
-                            sequence,
-                            state: ProductionDelallocEntryState::Ready(pending),
+                    let ProductionDelallocEntryState::Prepared(pending) = core::mem::replace(
+                        &mut entry.state,
+                        ProductionDelallocEntryState::Claimed {
+                            claim_incarnation: 0,
+                            certificate,
+                            durable_eof: new_eof,
                         },
-                    );
+                    ) else {
+                        unreachable!()
+                    };
+                    let mut pending = pending;
+                    pending.certificate = Some(certificate);
+                    let (mtime_version, ctime_version) =
+                        (pending.mtime_version, pending.ctime_version);
+                    entry.state = ProductionDelallocEntryState::Ready(pending);
+                    guard.cached_file_size = Some(if nojournal {
+                        old_size.max(new_eof)
+                    } else {
+                        new_eof
+                    });
+                    if !nojournal {
+                        guard.cached_times.mtime = write_time;
+                        guard.cached_times.ctime = write_time;
+                        guard.cached_mtime_version = mtime_version;
+                        guard.cached_ctime_version = ctime_version;
+                    }
                     Ok(Some(written))
                 }
                 Err(error) => {
@@ -6143,17 +6512,13 @@ impl LockedExt4Inode {
                     let cleanup_result = if let Some(cleanup) = empty_cleanup {
                         self.finish_empty_delalloc_cleanup(
                             &fs,
-                            authority,
                             Some(&mut pending.reservation),
                             cleanup,
                             false,
                         )
                     } else {
-                        let result = self.cancel_projected_delalloc_reservation(
-                            &fs,
-                            authority,
-                            &mut pending.reservation,
-                        );
+                        let result =
+                            self.cancel_delalloc_reservation(&fs, &mut pending.reservation);
                         drop(admission);
                         if result.is_err() {
                             fs.terminalize_idle_delalloc_after_fail_stop();
@@ -6175,29 +6540,19 @@ impl LockedExt4Inode {
         }
     }
 
-    fn cancel_projected_delalloc_reservation(
+    fn cancel_delalloc_reservation(
         &self,
-        fs: &Arc<Ext4FileSystem>,
-        authority: &another_ext4::DelallocAppendMapperAuthority,
-        reservation: &mut another_ext4::DelallocAppendBlockReservation,
+        fs: &Ext4FileSystem,
+        reservation: &mut ProductionDelallocReservation,
     ) -> Result<(), SystemError> {
         let result = fs.retry_metadata_contention(|| {
-            let mut slot = self.delalloc_pool.lock();
-            let pool = slot
-                .as_mut()
-                .ok_or_else(|| another_ext4::Ext4Error::new(another_ext4::ErrCode::EIO))?;
-            fs.fs
-                .cancel_projected_delalloc_append_block_authorized(authority, reservation, pool)
+            reservation.cancel(fs, self.delalloc_pool.lock().as_mut())
         });
-        if result.is_ok() {
-            return Ok(());
+        if result.is_err() {
+            fs.fail_stop_lifecycle();
+            reservation.terminalize(fs)?;
         }
-        fs.fail_stop_lifecycle();
-        let terminal = fs
-            .fs
-            .terminalize_delalloc_append_block_authorized_after_fail_stop(authority, reservation)
-            .map_err(SystemError::from);
-        terminal.and(result)
+        result
     }
 
     fn release_empty_delalloc_pool(
@@ -6300,8 +6655,8 @@ impl LockedExt4Inode {
                     .delalloc
                     .production
                     .entries
-                    .range(first_offset..=last_offset)
-                    .next_back()
+                    .at_or_before(&last_offset)
+                    .filter(|(&offset, _)| offset >= first_offset)
                 else {
                     break;
                 };
@@ -6374,20 +6729,15 @@ impl LockedExt4Inode {
                 let owner = guard.delalloc.production.queue_operation.take();
                 (inode_num, pending, owner)
             };
+        for (_, entry) in pending {
+            let mut pending = match entry.state {
+                ProductionDelallocEntryState::Prepared(pending)
+                | ProductionDelallocEntryState::Ready(pending) => pending,
+                ProductionDelallocEntryState::Claimed { .. } => unreachable!(),
+            };
+            let _ = pending.reservation.terminalize(fs);
+        }
         if let Some(authority) = fs.delalloc_mapper_authority.as_ref() {
-            for (_, entry) in pending {
-                let mut pending = match entry.state {
-                    ProductionDelallocEntryState::Prepared(pending)
-                    | ProductionDelallocEntryState::Ready(pending) => pending,
-                    ProductionDelallocEntryState::Claimed { .. } => unreachable!(),
-                };
-                let _terminalized = fs
-                    .fs
-                    .terminalize_delalloc_append_block_authorized_after_fail_stop(
-                        authority,
-                        &mut pending.reservation,
-                    );
-            }
             if let Some(mut pool) = self.delalloc_pool.lock().take() {
                 let _terminalized = fs
                     .fs
@@ -6699,25 +7049,24 @@ impl LockedExt4Inode {
         // the current generic admission callback would therefore form an
         // ABBA. Do not add an ext4 admission wrapper here until that split,
         // token lifecycle, and defer/progress protocol are complete.
-        let backend: Arc<dyn PageCacheBackend> = if attr.ftype == FileType::RegularFile
-            && fs.is_read_only()
-        {
-            Arc::new(Ext4ReadOnlyPageCacheBackend(Ext4PageCacheBackend::new(
-                Arc::downgrade(&inode),
-            )))
-        } else if attr.ftype == FileType::RegularFile && fs.delalloc_mapper_authority.is_some() {
-            Arc::new(Ext4PageCacheBackend::new(Arc::downgrade(&inode)))
-        } else {
-            let batch_pages = if attr.ftype == FileType::RegularFile {
-                super::gendisk::EXT4_BLOCKS_PER_BULK_IO
+        let backend: Arc<dyn PageCacheBackend> =
+            if attr.ftype == FileType::RegularFile && fs.is_read_only() {
+                Arc::new(Ext4ReadOnlyPageCacheBackend(Ext4PageCacheBackend::new(
+                    Arc::downgrade(&inode),
+                )))
+            } else if attr.ftype == FileType::RegularFile && fs.supports_delalloc() {
+                Arc::new(Ext4PageCacheBackend::new(Arc::downgrade(&inode)))
             } else {
-                1
+                let batch_pages = if attr.ftype == FileType::RegularFile {
+                    super::gendisk::EXT4_BLOCKS_PER_BULK_IO
+                } else {
+                    1
+                };
+                Arc::new(AsyncPageCacheBackend::with_write_batch_pages(
+                    Arc::downgrade(&inode) as Weak<dyn IndexNode>,
+                    batch_pages,
+                ))
             };
-            Arc::new(AsyncPageCacheBackend::with_write_batch_pages(
-                Arc::downgrade(&inode) as Weak<dyn IndexNode>,
-                batch_pages,
-            ))
-        };
         let page_cache = PageCache::new_file(
             Arc::downgrade(&inode) as Weak<dyn IndexNode>,
             backend,
@@ -7179,6 +7528,182 @@ impl LockedExt4Inode {
         Ok(())
     }
 
+    /// Admit an inline hole, or merge with the existing lease for this page.
+    /// The same I/O lock protects both handoff and writeback claim.
+    pub(super) fn try_mmap_delalloc(
+        &self,
+        index: usize,
+        page: &Arc<Page>,
+    ) -> Result<Ext4InlineMmapWrite, SystemError> {
+        let _size = self
+            .size_lock
+            .try_read()
+            .ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)?;
+        let _io = self
+            .io_lock
+            .try_lock()
+            .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?;
+        let offset = index
+            .checked_mul(MMArch::PAGE_SIZE)
+            .ok_or(SystemError::EFBIG)?;
+        let logical = u32::try_from(index).map_err(|_| SystemError::EFBIG)?;
+        let (fs, inode_num, file_size, cache, expected, sequence, empty) = {
+            let guard = self
+                .inner
+                .try_lock()
+                .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?;
+            let queue = &guard.delalloc.production;
+            if queue.admission_closed != 0 || queue.head_is_claimed() {
+                return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
+            }
+            if guard.dirty_state.contains(InodeDirtyState::SIZE_DIRTY) {
+                return Ok(Ext4InlineMmapWrite::Eager);
+            }
+            let Some(file_size) = guard.cached_file_size else {
+                return Ok(Ext4InlineMmapWrite::Eager);
+            };
+            if offset as u64 >= file_size {
+                return Err(SystemError::EFBIG);
+            }
+            let expected = match queue.entries.get(&offset) {
+                None if queue.has_inline_growth() => return Ok(Ext4InlineMmapWrite::Eager),
+                None => PageCacheExpectedDirtyTransition::Start,
+                Some(entry) => match &entry.state {
+                    ProductionDelallocEntryState::Ready(pending) => {
+                        PageCacheExpectedDirtyTransition::Merge(
+                            pending.certificate.ok_or(SystemError::EIO)?,
+                        )
+                    }
+                    _ => return Err(SystemError::EAGAIN_OR_EWOULDBLOCK),
+                },
+            };
+            (
+                guard.concret_fs(),
+                guard.inner_inode_num,
+                file_size,
+                guard.page_cache.clone().ok_or(SystemError::EIO)?,
+                expected,
+                queue.next_sequence,
+                queue.entries.is_empty(),
+            )
+        };
+        let next_sequence = sequence.checked_add(1).ok_or(SystemError::EOVERFLOW)?;
+        let inode = self
+            .retention_callback_self
+            .upgrade()
+            .ok_or(SystemError::ESTALE)?;
+        let mut operation = if empty {
+            Some(self.lifecycle.try_begin_operation()?)
+        } else {
+            None
+        };
+        let time = PosixTimeSpec::now().tv_sec.to_u32().unwrap_or(0);
+        if let Err(error) = fs.try_mark_mmap_modified(&inode, time) {
+            return if error == SystemError::EAGAIN_OR_EWOULDBLOCK {
+                Ext4InlineMmapWait::Page {
+                    fs,
+                    inode,
+                    cache,
+                    index,
+                    page: page.clone(),
+                }
+                .into_retry()
+            } else {
+                Err(error)
+            };
+        }
+
+        let mut metadata_retry = false;
+        let mut publish = || {
+            let ((mut guard, reservation), transition) = cache
+                .manager()
+                .try_prepare_mkwrite_with_admission(index, page, expected, || {
+                    let guard = self
+                        .inner
+                        .try_lock()
+                        .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?;
+                    let reservation = if matches!(expected, PageCacheExpectedDirtyTransition::Start)
+                    {
+                        let node =
+                            PreparedNodeStorage::try_new().map_err(|_| SystemError::ENOMEM)?;
+                        match fs
+                            .fs
+                            .try_reserve_nojournal_inline_block_cached(inode_num, logical)
+                        {
+                            Ok(Some(reservation)) => Some((node, reservation)),
+                            Ok(None) => {
+                                metadata_retry = true;
+                                return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
+                            }
+                            Err(error) => {
+                                metadata_retry = error.code() == another_ext4::ErrCode::EAGAIN;
+                                return Err(error.into());
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    Ok((guard, reservation))
+                })?;
+            let queue = &mut guard.delalloc.production;
+            if let Some((node, reservation)) = reservation {
+                queue.next_sequence = next_sequence;
+                if empty {
+                    queue.queue_operation = operation.take();
+                }
+                queue.entries.insert_prepared(node.initialize(
+                    offset,
+                    ProductionDelallocEntry {
+                        sequence,
+                        state: ProductionDelallocEntryState::Ready(ProductionDelallocPending {
+                            reservation: ProductionDelallocReservation::Inline(reservation),
+                            certificate: transition.certificate(),
+                            offset,
+                            durable_eof: file_size,
+                            inline_growth_from: None,
+                            // Direct writeback leaves time persistence to dirty_inodes.
+                            mtime: 0,
+                            ctime: 0,
+                            mtime_version: 0,
+                            ctime_version: 0,
+                        }),
+                    },
+                ));
+            }
+            Ok(())
+        };
+        let result = if empty {
+            fs.try_publish_delalloc_inode(inode_num, inode.clone(), publish)
+        } else {
+            publish()
+        };
+        match result {
+            Ok(()) => Ok(Ext4InlineMmapWrite::Ready),
+            Err(SystemError::EEXIST | SystemError::EOPNOTSUPP_OR_ENOTSUP | SystemError::ENOSPC) => {
+                Ok(Ext4InlineMmapWrite::Eager)
+            }
+            Err(SystemError::EAGAIN_OR_EWOULDBLOCK) if metadata_retry => {
+                Ext4InlineMmapWait::Metadata { fs, inode_num }.into_retry()
+            }
+            Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
+                if matches!(expected, PageCacheExpectedDirtyTransition::Merge(_)) =>
+            {
+                // A successor which races an old failed claim must use the
+                // producer to settle the lease before this fault retries.
+                Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
+            }
+            Err(SystemError::EAGAIN_OR_EWOULDBLOCK) => Ext4InlineMmapWait::Page {
+                fs,
+                inode,
+                cache,
+                index,
+                page: page.clone(),
+            }
+            .into_retry(),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Prepare the on-disk extent before a shared file VMA becomes writable.
     ///
     /// This is the ext4 counterpart of Linux `ext4_page_mkwrite()`: page-cache
@@ -7282,12 +7807,12 @@ impl LockedExt4Inode {
         // The file may own a MountFS wrapper; retain the underlying ext4 inode
         // through its own weak self reference rather than downcasting that Arc.
         let inode = self
-            .inner
-            .lock()
-            .self_ref
+            .retention_callback_self
             .upgrade()
             .ok_or(SystemError::ENOENT)?;
-        Ok(Arc::new(Ext4MmapWriteRetryWait { inode }))
+        let wait =
+            Arc::try_new(Ext4MmapWriteRetryWait { inode }).map_err(|_| SystemError::ENOMEM)?;
+        Ok(wait)
     }
 
     /// Called only after the fault consumer has released its MM guard. A
@@ -7337,6 +7862,39 @@ fn run_read_window_coverage_selftest() -> bool {
     }) && wholly_beyond_durable_eof
         .is_ok_and(|coverage| coverage.zero_extension(1) == Some((0, 1, 99)))
         && Ext4ReadWindowCoverage::new(1, 99, 100).is_err()
+}
+
+fn run_delalloc_progress_selftest() -> bool {
+    let progress = Ext4DelallocProgress::new();
+    let before = progress.ticket(Weak::new(), Weak::new());
+    let failure = PageCacheWritebackProgressOutcome::FailedRecorded(SystemError::EIO);
+    progress.publish_outcome(failure.clone(), true);
+    let after = progress.ticket(Weak::new(), Weak::new());
+    let stale = progress.advance_outcome(&failure, true, Some(before.observed));
+    let saw_failure = matches!(
+        before.outcome_if_changed(),
+        Some(PageCacheWritebackProgressOutcome::FailedRecorded(
+            SystemError::EIO
+        ))
+    );
+    let after_ignored_old_error = after.outcome_if_changed().is_none();
+    progress.publish(PageCacheWritebackProgressOutcome::Progress);
+    let saw_progress = matches!(
+        after.outcome_if_changed(),
+        Some(PageCacheWritebackProgressOutcome::Progress)
+    );
+    progress.publish(failure);
+    let terminal = progress.ticket(Weak::new(), Weak::new());
+    saw_failure
+        && after_ignored_old_error
+        && stale.is_none()
+        && saw_progress
+        && matches!(
+            terminal.outcome_if_changed(),
+            Some(PageCacheWritebackProgressOutcome::FailedRecorded(
+                SystemError::EIO
+            ))
+        )
 }
 
 pub(crate) fn run_lifecycle_selftests() -> String {
@@ -7390,6 +7948,11 @@ pub(crate) fn run_lifecycle_selftests() -> String {
     append(
         "read_window_eof_coverage",
         run_read_window_coverage_selftest(),
+    );
+
+    append(
+        "delalloc_retryable_error_generation",
+        run_delalloc_progress_selftest(),
     );
 
     if failures == 0 {

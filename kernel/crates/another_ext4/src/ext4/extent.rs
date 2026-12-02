@@ -273,6 +273,23 @@ impl RightSpineAppendPlan {
 }
 
 impl ExtentRightSpineProjection {
+    pub(super) fn try_clone(&self) -> Result<Self> {
+        fn copy_levels(levels: &[u16]) -> Result<Vec<u16>> {
+            let mut copy = Vec::new();
+            copy.try_reserve_exact(levels.len())
+                .map_err(|_| Ext4Error::new(ErrCode::ENOMEM))?;
+            copy.extend_from_slice(levels);
+            Ok(copy)
+        }
+        Ok(Self {
+            next_lblock: self.next_lblock,
+            counts: copy_levels(&self.counts)?,
+            capacities: copy_levels(&self.capacities)?,
+            external_capacity: self.external_capacity,
+            inline_root_capacity: self.inline_root_capacity,
+        })
+    }
+
     /// Advance a right-edge extent at or after the current mapped frontier.
     /// A logical gap is a sparse hole and consumes no extent-tree entry.
     pub(super) fn append_nonmerge_at(
@@ -314,6 +331,12 @@ impl ExtentRightSpineProjection {
                 if promoted_entries > self.external_capacity {
                     return Err(Ext4Error::new(ErrCode::EFBIG));
                 }
+                self.counts
+                    .try_reserve(1)
+                    .map_err(|_| Ext4Error::new(ErrCode::ENOMEM))?;
+                self.capacities
+                    .try_reserve(1)
+                    .map_err(|_| Ext4Error::new(ErrCode::ENOMEM))?;
                 self.counts[level] = promoted_entries;
                 self.capacities[level] = self.external_capacity;
                 self.counts.push(1);
@@ -2486,7 +2509,11 @@ impl Ext4 {
         Ok(())
     }
 
-    fn validate_extent_node(&self, inode_id: InodeId, ex_node: &ExtentNode) -> Result<()> {
+    pub(super) fn validate_extent_node(
+        &self,
+        inode_id: InodeId,
+        ex_node: &ExtentNode,
+    ) -> Result<()> {
         const MAX_EXTENT_DEPTH: u16 = 5;
         let header = ex_node.header();
         if !header.check_magic() {
@@ -2571,12 +2598,14 @@ impl Ext4 {
                         ));
                     }
                 }
-                let cur_end = cur_start.checked_add(cur_len).ok_or(format_error!(
-                    ErrCode::EIO,
-                    "extent end overflow at pos {} on inode {}",
-                    i,
-                    inode_id
-                ))?;
+                let cur_end = cur_start.checked_add(cur_len).ok_or_else(|| {
+                    format_error!(
+                        ErrCode::EIO,
+                        "extent end overflow at pos {} on inode {}",
+                        i,
+                        inode_id
+                    )
+                })?;
                 prev_end_lblock = Some(cur_end);
             }
         }
@@ -3311,6 +3340,7 @@ mod tests {
             delalloc_mapper_authority_issued: core::sync::atomic::AtomicBool::new(false),
             metadata_mode: crate::ext4::MetadataMutationMode::ReadOnly,
             write_barrier: true,
+            direct_mount_reliable_flush: false,
             direct_restore_clean: false,
             inode_mutation_locks: (0..crate::ext4::INODE_MUTATION_LOCK_SHARDS)
                 .map(|_| spin::Mutex::new(()))
@@ -3360,6 +3390,7 @@ mod tests {
             delalloc_mapper_authority_issued: core::sync::atomic::AtomicBool::new(false),
             metadata_mode: crate::ext4::MetadataMutationMode::ReadOnly,
             write_barrier: true,
+            direct_mount_reliable_flush: false,
             direct_restore_clean: false,
             inode_mutation_locks: (0..crate::ext4::INODE_MUTATION_LOCK_SHARDS)
                 .map(|_| spin::Mutex::new(()))

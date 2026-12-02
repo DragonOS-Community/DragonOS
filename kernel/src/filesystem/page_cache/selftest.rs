@@ -1560,6 +1560,19 @@ fn run_dirty_incarnation_selftest() -> Result<bool, SystemError> {
         }
     }
     page.write().remove_flags(PageFlags::PG_DIRTY);
+    let lease_writeback_rejected = matches!(
+        cache.manager().try_prepare_mkwrite_with_transition(
+            0,
+            &page,
+            PageCacheExpectedDirtyTransition::Start,
+        ),
+        Err(SystemError::EAGAIN_OR_EWOULDBLOCK),
+    ) && entry.dirty_incarnation() == first.dirty_incarnation()
+        && !page.read().flags().contains(PageFlags::PG_DIRTY)
+        && !cache.inner.lock().dirty_pages.contains(&0);
+    if !lease_writeback_rejected {
+        return Ok(false);
+    }
 
     // Hold the writer's page lock while an old completion is queued.  The
     // completion must remain blocked until the writer has both set PG_DIRTY
@@ -1801,10 +1814,30 @@ fn run_dirty_incarnation_entrypoint_selftest() -> Result<bool, SystemError> {
 
     let mkwrite_cache = PageCache::new_shmem(None, None);
     let mkwrite_page = mkwrite_cache.get_or_create_page_zero(0)?;
-    let mkwrite_transition = match mkwrite_cache
-        .manager()
-        .prepare_page_mkwrite_with_transition(0, &mkwrite_page)?
+    let manager = mkwrite_cache.manager();
+    let try_start = || {
+        manager.try_prepare_mkwrite_with_transition(
+            0,
+            &mkwrite_page,
+            PageCacheExpectedDirtyTransition::Start,
+        )
+    };
+    let retries_locked_page = {
+        let _page = mkwrite_page.read();
+        matches!(try_start(), Err(SystemError::EAGAIN_OR_EWOULDBLOCK))
+    };
+    let retries_locked_cache = {
+        let inner = mkwrite_cache.inner.lock();
+        matches!(try_start(), Err(SystemError::EAGAIN_OR_EWOULDBLOCK))
+            && !inner.dirty_pages.contains(&0)
+    };
+    if !retries_locked_page
+        || !retries_locked_cache
+        || mkwrite_page.read().flags().contains(PageFlags::PG_DIRTY)
     {
+        return Ok(false);
+    }
+    let mkwrite_transition = match try_start()? {
         PageCacheDirtyTransition::Started(incarnation) => incarnation,
         PageCacheDirtyTransition::Merged(_) => return Ok(false),
     };
@@ -1814,6 +1847,28 @@ fn run_dirty_incarnation_entrypoint_selftest() -> Result<bool, SystemError> {
         .get_entry(0)
         .ok_or(SystemError::EIO)?;
     let mkwrite_generation = mkwrite_transition.dirty_incarnation();
+    let mkwrite_requires_exact_generation = matches!(
+        manager.try_prepare_mkwrite_with_transition(
+            0,
+            &mkwrite_page,
+            PageCacheExpectedDirtyTransition::Start,
+        ),
+        Err(SystemError::EAGAIN_OR_EWOULDBLOCK),
+    ) && matches!(
+        manager.try_prepare_mkwrite_with_transition(
+            0,
+            &mkwrite_page,
+            PageCacheExpectedDirtyTransition::Merge(prepared_transition.certificate()),
+        ),
+        Err(SystemError::EAGAIN_OR_EWOULDBLOCK),
+    ) && matches!(
+        manager.try_prepare_mkwrite_with_transition(
+            0,
+            &mkwrite_page,
+            PageCacheExpectedDirtyTransition::Merge(mkwrite_transition.certificate()),
+        ),
+        Ok(PageCacheDirtyTransition::Merged(_)),
+    );
     let fused_merge = mkwrite_cache.manager().update_ready_page(0, 0, &[0x5a])?
         && mkwrite_entry.dirty_incarnation() == mkwrite_generation
         && mkwrite_cache
@@ -1912,6 +1967,7 @@ fn run_dirty_incarnation_entrypoint_selftest() -> Result<bool, SystemError> {
     Ok(prepared_ok
         && prepared_removed
         && fused_merge
+        && mkwrite_requires_exact_generation
         && mkwrite_removed
         && handoff_ok
         && handoff_removed

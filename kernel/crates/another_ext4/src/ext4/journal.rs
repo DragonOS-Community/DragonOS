@@ -147,6 +147,7 @@ impl Ext4 {
         self.metadata_mode = MetadataMutationMode::Direct(
             journal_transaction::DirectTransactionCore::new(target_blocks)?,
         );
+        self.direct_mount_reliable_flush = self.block_device.supports_reliable_flush();
         // Direct mode writes every staged home block synchronously and then
         // publishes the home-current images. That publication path is complete
         // without a journal, so the same read cache used by Batched mode can
@@ -178,7 +179,11 @@ impl Ext4 {
         )
     }
 
-    pub(super) fn supports_direct_range_stage(&self) -> bool {
+    pub fn supports_cached_nojournal_inline_admission(&self) -> bool {
+        self.direct_mount_reliable_flush
+    }
+
+    pub fn supports_direct_range_stage(&self) -> bool {
         matches!(self.metadata_mode, MetadataMutationMode::Direct(_))
             && self.block_device.supports_reliable_flush()
     }

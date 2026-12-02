@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -411,6 +413,93 @@ int child_default_unprivileged_cannot_set_negative_oom_score_adj() {
     return expect_current_score(0);
 }
 
+bool has_proc_owner(const char* path, uid_t uid, gid_t gid, mode_t mode) {
+    struct stat info {};
+    return stat(path, &info) == 0 && info.st_uid == uid && info.st_gid == gid &&
+           (info.st_mode & 0777) == mode;
+}
+
+int child_oom_score_owner_follows_dumpability() {
+    constexpr uid_t uid = 65534;
+    constexpr gid_t gid = 65534;
+    constexpr const char* score = "/proc/self/oom_score";
+    if (setresgid(gid, gid, gid) != 0 || setresuid(uid, uid, uid) != 0 ||
+        prctl(PR_SET_DUMPABLE, 1L) != 0) {
+        return 1;
+    }
+    if (!has_proc_owner(score, uid, gid, 0444) ||
+        !has_proc_owner(kOomScoreAdjPath, uid, gid, 0644) ||
+        write_oom_score_adj_errno(100) != 0 || expect_current_score(100) != 0) {
+        return 2;
+    }
+    int fd = open(kOomScoreAdjPath, O_WRONLY);
+    if (fd < 0) {
+        return 3;
+    }
+    const bool hidden = prctl(PR_SET_DUMPABLE, 0L) == 0 &&
+                        has_proc_owner(score, 0, 0, 0444) &&
+                        has_proc_owner(kOomScoreAdjPath, 0, 0, 0644) &&
+                        write_oom_score_adj_errno(200) == EACCES;
+    const bool existing_fd_can_write = hidden && write(fd, "200", 3) == 3;
+    close(fd);
+    if (!existing_fd_can_write || expect_current_score(200) != 0) {
+        return 4;
+    }
+    if (prctl(PR_SET_DUMPABLE, 1L) != 0 ||
+        !has_proc_owner(kOomScoreAdjPath, uid, gid, 0644)) {
+        return 5;
+    }
+    return write_oom_score_adj_errno(300) == 0 ? expect_current_score(300) : 6;
+}
+
+void* thread_check_oom_score_owner(void* arg) {
+    auto& result = *static_cast<int*>(arg);
+    constexpr uid_t uid = 65534;
+    constexpr gid_t gid = 65534;
+    // The raw syscalls change only this thread. libc wrappers update the
+    // entire thread group.
+    if (syscall(SYS_setresgid, gid, gid, gid) != 0 ||
+        syscall(SYS_setresuid, uid, uid, uid) != 0 ||
+        prctl(PR_SET_DUMPABLE, 1L) != 0) {
+        result = 1;
+        return nullptr;
+    }
+
+    const long tid = syscall(SYS_gettid);
+    char score[128];
+    char adjust[128];
+    snprintf(score, sizeof(score), "/proc/self/task/%ld/oom_score", tid);
+    snprintf(adjust, sizeof(adjust), "/proc/self/task/%ld/oom_score_adj", tid);
+    if (!has_proc_owner(score, uid, gid, 0444) ||
+        !has_proc_owner(adjust, uid, gid, 0644) ||
+        !has_proc_owner(kOomScoreAdjPath, 0, 0, 0644) ||
+        write_oom_score_adj_errno(400) != EACCES) {
+        result = 2;
+        return nullptr;
+    }
+    int fd = open(adjust, O_WRONLY);
+    if (fd < 0) {
+        result = 3;
+        return nullptr;
+    }
+    const bool written = write(fd, "400", 3) == 3;
+    close(fd);
+    result = written ? expect_current_score(400) : 4;
+    return nullptr;
+}
+
+int child_oom_score_owner_uses_named_thread() {
+    int result = 0;
+    pthread_t worker;
+    if (pthread_create(&worker, nullptr, thread_check_oom_score_owner, &result) != 0) {
+        return 1;
+    }
+    if (pthread_join(worker, nullptr) != 0) {
+        return 2;
+    }
+    return result;
+}
+
 struct ThreadForkOomArgs {
     int ready_write;
     int go_read;
@@ -608,6 +697,20 @@ TEST(OomScoreAdj, CapableWriteUpdatesMin) {
 TEST(OomScoreAdj, DefaultUnprivilegedCannotSetNegativeOomScoreAdj) {
     expect_child_success(child_default_unprivileged_cannot_set_negative_oom_score_adj,
                          "DefaultUnprivilegedCannotSetNegativeOomScoreAdj");
+}
+
+TEST(OomScoreAdj, ProcOwnerFollowsDumpability) {
+    if (geteuid() != 0) {
+        GTEST_SKIP() << "changing UID/GID requires root";
+    }
+    expect_child_success(child_oom_score_owner_follows_dumpability, "ProcOwnerFollowsDumpability");
+}
+
+TEST(OomScoreAdj, ProcOwnerUsesNamedThread) {
+    if (geteuid() != 0) {
+        GTEST_SKIP() << "changing UID/GID requires root";
+    }
+    expect_child_success(child_oom_score_owner_uses_named_thread, "ProcOwnerUsesNamedThread");
 }
 
 TEST(OomScoreAdj, NonLeaderForkCopiesLeaderOomScoreAdj) {

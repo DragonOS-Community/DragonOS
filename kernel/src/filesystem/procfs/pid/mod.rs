@@ -151,19 +151,25 @@ impl ProcPidTarget {
     }
 
     pub(super) fn owner_uid_gid(&self) -> Option<(usize, usize)> {
-        self.task_owner_uid_gid(true)
+        self.thread_group_leader()
+            .map(|task| Self::task_owner_uid_gid(&task, true))
+    }
+
+    pub(super) fn named_task_owner_uid_gid(&self) -> Option<(usize, usize)> {
+        self.task()
+            .map(|task| Self::task_owner_uid_gid(&task, true))
     }
 
     // Linux keeps world-readable/executable PID directories task-owned even
     // when ordinary files are root-owned for a non-dumpable task.
     fn directory_owner_uid_gid(&self) -> Option<(usize, usize)> {
-        self.task_owner_uid_gid(false)
+        self.thread_group_leader()
+            .map(|task| Self::task_owner_uid_gid(&task, false))
     }
 
-    fn task_owner_uid_gid(&self, check_dumpable: bool) -> Option<(usize, usize)> {
-        let pcb = self.thread_group_leader()?;
+    fn task_owner_uid_gid(pcb: &ProcessControlBlock, check_dumpable: bool) -> (usize, usize) {
         if pcb.is_kthread() {
-            return Some((0, 0));
+            return (0, 0);
         }
         // Keep owned snapshots, not exec_update_lock: exec holds its write
         // side while resolving paths such as /proc/self/fd/N.
@@ -174,21 +180,21 @@ impl ProcPidTarget {
         if check_dumpable {
             let mm = pcb.basic().user_vm();
             let Some(mm) = mm else {
-                return Some((0, 0));
+                return (0, 0);
             };
             if mm.dumpable() != crate::process::cred::SUID_DUMP_USER as u8 {
                 let ns = mm.user_ns();
-                return Some((
+                return (
                     crate::process::namespace::user_namespace::make_kuid(&ns, 0)
                         .map(|id| id.data())
                         .unwrap_or(0),
                     crate::process::namespace::user_namespace::make_kgid(&ns, 0)
                         .map(|id| id.data())
                         .unwrap_or(0),
-                ));
+                );
             }
         }
-        Some((cred.euid.data(), cred.egid.data()))
+        (cred.euid.data(), cred.egid.data())
     }
 
     /// Thread group id of this target in the view PID namespace.

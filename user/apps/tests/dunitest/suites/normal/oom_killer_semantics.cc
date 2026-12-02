@@ -16,6 +16,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <chrono>
+
 #include "cap_common.h"
 
 namespace {
@@ -53,9 +55,9 @@ int write_oom_score_adj_errno(int score) {
     return 0;
 }
 
-int read_oom_score_adj(int* out) {
+int read_oom_value(const char* path, int* out) {
     char buf[32] = {};
-    int fd = open(kOomScoreAdjPath, O_RDONLY);
+    int fd = open(path, O_RDONLY);
     if (fd < 0) {
         return errno;
     }
@@ -74,6 +76,10 @@ int read_oom_score_adj(int* out) {
     }
     *out = static_cast<int>(value);
     return 0;
+}
+
+int read_oom_score_adj(int* out) {
+    return read_oom_value(kOomScoreAdjPath, out);
 }
 
 int check_oom_score_adj_text_write(const char* text, size_t len, off_t offset,
@@ -711,6 +717,61 @@ TEST(OomScoreAdj, ProcOwnerUsesNamedThread) {
         GTEST_SKIP() << "changing UID/GID requires root";
     }
     expect_child_success(child_oom_score_owner_uses_named_thread, "ProcOwnerUsesNamedThread");
+}
+
+TEST(OomScoreAdj, ReportsLiveAddressSpaceAfterLeaderExit) {
+    expect_child_success([]() -> int {
+        if (write_oom_score_adj_errno(300) != 0) {
+            return 1;
+        }
+        pthread_t worker;
+        if (pthread_create(&worker, nullptr, [](void*) -> void* {
+                using Clock = std::chrono::steady_clock;
+                const auto deadline = Clock::now() + std::chrono::seconds(3);
+                while (true) {
+                    char stat[256] = {};
+                    FILE* file = fopen("/proc/self/stat", "r");
+                    if (file == nullptr) {
+                        _exit(2);
+                    }
+                    const bool read = fgets(stat, sizeof(stat), file) != nullptr;
+                    fclose(file);
+                    const char* command_end = strrchr(stat, ')');
+                    if (read && command_end != nullptr && strncmp(command_end, ") Z", 3) == 0) {
+                        break;
+                    }
+                    if (Clock::now() >= deadline) {
+                        _exit(3);
+                    }
+                    usleep(10000);
+                }
+
+                char thread_path[64];
+                snprintf(thread_path, sizeof(thread_path), "/proc/%ld/oom_score", syscall(SYS_gettid));
+                int leader_score = 0;
+                int thread_score = 0;
+                if (read_oom_value("/proc/self/oom_score", &leader_score) != 0 ||
+                    read_oom_value(thread_path, &thread_score) != 0 ||
+                    leader_score <= 0 || thread_score <= 0) {
+                    fprintf(stderr, "leader score=%d live thread score=%d\n", leader_score, thread_score);
+                    _exit(4);
+                }
+                int error = write_oom_score_adj_errno(-1000);
+                if (error == EACCES || error == EPERM) {
+                    _exit(0);
+                }
+                if (error != 0 || read_oom_value("/proc/self/oom_score", &leader_score) != 0 ||
+                    read_oom_value(thread_path, &thread_score) != 0 || leader_score != 0 || thread_score != 0) {
+                    _exit(5);
+                }
+                _exit(0);
+            }, nullptr) != 0) {
+            return 6;
+        }
+        // Exit just this thread without unwinding through the gtest harness.
+        syscall(SYS_exit, 0);
+        return 7;
+    }, "ReportsLiveAddressSpaceAfterLeaderExit");
 }
 
 TEST(OomScoreAdj, NonLeaderForkCopiesLeaderOomScoreAdj) {

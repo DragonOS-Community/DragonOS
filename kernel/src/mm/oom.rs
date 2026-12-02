@@ -13,7 +13,7 @@ use crate::{
         account_for_task, ChargeFailure, ChargeFailureReason, MemoryAccount, MemoryEvent,
     },
     libs::spinlock::SpinLock,
-    process::{ProcessControlBlock, ProcessFlags, ProcessManager, RawPid},
+    process::{pid::PidType, ProcessControlBlock, ProcessFlags, ProcessManager, RawPid},
 };
 
 use super::ucontext::AddressSpace;
@@ -225,19 +225,29 @@ fn scoped_badness(rss: usize, page_tables: usize, adj: i16, total_pages: isize) 
     pages.saturating_add((adj as isize).saturating_mul(total_pages / 1000))
 }
 
-pub fn proc_oom_score(pcb: &Arc<ProcessControlBlock>) -> usize {
+pub fn proc_oom_score(pcb: &Arc<ProcessControlBlock>) -> Result<usize, SystemError> {
     let leader = leader_of(pcb.clone());
     if is_global_init_or_kthread(&leader) || leader.is_active_vfork() {
-        return 0;
+        return Ok(0);
     }
 
     let oom_score_adj = pcb.sig_info_irqsave().oom_score_adj();
     if oom_score_adj == OOM_SCORE_ADJ_MIN {
-        return 0;
+        return Ok(0);
     }
 
-    let Some(mm) = pcb.basic().user_vm() else {
-        return 0;
+    let mut mm = pcb.basic().user_vm();
+    if mm.is_none() {
+        // The leader releases its mm on exit even while siblings still use it.
+        if let Some(tgid) = pcb.task_pid_ptr(PidType::TGID) {
+            mm = tgid
+                .try_tasks_snapshot(PidType::TGID)?
+                .iter()
+                .find_map(|task| task.basic().user_vm());
+        }
+    }
+    let Some(mm) = mm else {
+        return Ok(0);
     };
     let total_pages = total_system_pages();
     let badness = oom_score(&mm, oom_score_adj, total_pages);
@@ -245,7 +255,7 @@ pub fn proc_oom_score(pcb: &Arc<ProcessControlBlock>) -> usize {
         .saturating_add(badness.saturating_mul(1000) / total_pages)
         .saturating_mul(2)
         / 3;
-    score.clamp(0, 2000) as usize
+    Ok(score.clamp(0, 2000) as usize)
 }
 
 pub fn oom_kill_count() -> u64 {

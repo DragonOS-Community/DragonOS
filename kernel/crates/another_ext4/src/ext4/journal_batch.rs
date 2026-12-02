@@ -145,8 +145,24 @@ struct State {
     publishing: bool,
     committing: bool,
     seal_requested: bool,
-    failed: bool,
+    failure: Option<BatchFailure>,
     closed: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BatchFailure {
+    External,
+    Commit,
+}
+
+impl State {
+    fn rejection(&self, code: ErrCode) -> Option<Ext4Error> {
+        match self.failure {
+            Some(BatchFailure::Commit) => Some(Ext4Error::journal_aborted(code)),
+            Some(BatchFailure::External) => Some(Ext4Error::new(code)),
+            None => None,
+        }
+    }
 }
 
 pub struct JournalBatchCore {
@@ -222,7 +238,7 @@ impl JournalBatchCore {
                 publishing: false,
                 committing: false,
                 seal_requested: false,
-                failed: false,
+                failure: None,
                 closed: false,
             }),
             waker: spin::Once::new(),
@@ -240,15 +256,19 @@ impl JournalBatchCore {
     }
 
     pub fn is_poisoned(&self) -> bool {
-        self.state.lock().failed
+        self.state.lock().failure.is_some()
+    }
+
+    pub(super) fn rejection(&self, code: ErrCode) -> Option<Ext4Error> {
+        self.state.lock().rejection(code)
     }
 
     pub fn credits_fit(&self, credits: usize) -> Result<bool> {
         if credits == 0 {
             return Err(Ext4Error::new(ErrCode::EINVAL));
         }
-        if self.is_poisoned() {
-            return Err(Ext4Error::new(ErrCode::EROFS));
+        if let Some(error) = self.rejection(ErrCode::EROFS) {
+            return Err(error);
         }
         Ok(credits <= self.capacity)
     }
@@ -259,7 +279,7 @@ impl JournalBatchCore {
             && !state.committing
             && state.running.is_empty()
             && state.frozen.is_none()
-            && !state.failed
+            && state.failure.is_none()
     }
 
     pub fn progress(&self) -> BatchProgress {
@@ -273,7 +293,7 @@ impl JournalBatchCore {
             seal_requested: state.seal_requested,
             active_operation: state.active,
             publishing: state.publishing,
-            failed: state.failed,
+            failed: state.failure.is_some(),
             closed: state.closed,
             running_retirements: state.retired.len(),
             frozen_retirements: state.frozen.as_ref().map_or(0, |batch| batch.retired.len()),
@@ -308,7 +328,10 @@ impl JournalBatchCore {
             }));
         }
         let mut state = self.state.lock();
-        if state.failed || state.closed {
+        if let Some(error) = state.rejection(ErrCode::EROFS) {
+            return Err(error);
+        }
+        if state.closed {
             return Err(Ext4Error::new(ErrCode::EROFS));
         }
         if state.active || state.seal_requested {
@@ -365,7 +388,10 @@ impl JournalBatchCore {
             .map_err(|_| Ext4Error::new(ErrCode::ENOMEM))?;
         let sequence = {
             let mut state = self.state.lock();
-            if state.failed || state.closed {
+            if let Some(error) = state.rejection(ErrCode::EROFS) {
+                return Err(error);
+            }
+            if state.closed {
                 return Err(Ext4Error::new(ErrCode::EROFS));
             }
             if !state.active || staged.len() > state.reserved || retired.len() > state.reserved {
@@ -526,8 +552,14 @@ impl JournalBatchCore {
     }
 
     pub fn fail_stop(&self) {
+        self.mark_failed(BatchFailure::External);
+    }
+
+    fn mark_failed(&self, failure: BatchFailure) {
         let mut state = self.state.lock();
-        state.failed = true;
+        if state.failure.is_none() || failure == BatchFailure::Commit {
+            state.failure = Some(failure);
+        }
         state.generation = state.generation.wrapping_add(1);
         drop(state);
         self.wake();
@@ -560,7 +592,8 @@ impl JournalBatchCore {
     ) -> core::result::Result<Option<u64>, CommitError> {
         let (mut frozen, sequence) = {
             let mut state = self.state.lock();
-            if state.failed || state.committing || state.active || !state.seal_requested {
+            if state.failure.is_some() || state.committing || state.active || !state.seal_requested
+            {
                 return Ok(None);
             }
             if state.running.is_empty() {
@@ -588,7 +621,7 @@ impl JournalBatchCore {
         self.wake();
         let mut images = Vec::new();
         if images.try_reserve_exact(frozen.blocks.len()).is_err() {
-            self.fail_stop();
+            self.mark_failed(BatchFailure::Commit);
             return Err(CommitError {
                 error: Ext4Error::new(ErrCode::ENOMEM),
                 failure: super::journal_transaction::CommitFailure::BeforeCommit,
@@ -602,7 +635,7 @@ impl JournalBatchCore {
             // Even a pre-I/O allocation/format failure happened after live
             // acceptance. Retain both overlays, wake everyone, never retry
             // leases or report the accepted sequence as durable.
-            self.fail_stop();
+            self.mark_failed(BatchFailure::Commit);
             error.poisoned = true;
             return Err(error);
         }

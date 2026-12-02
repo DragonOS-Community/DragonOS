@@ -11,7 +11,8 @@ use crate::{
     filesystem::page_cache::PageCacheWritebackDomain,
     filesystem::vfs::{
         file::File, FilePrivateData, FileSystem, FileSystemMakerData, FileType, FsInfo, IndexNode,
-        InodeFlags, InodeId, InodeMode, Magic, Metadata, MountableFileSystem, SuperBlock, FSMAKER,
+        InodeFlags, InodeId, InodeMode, Magic, Metadata, MountableFileSystem, SuperBlock,
+        WritebackError, FSMAKER,
     },
     libs::{mutex::Mutex, rwsem::RwSem},
     mm::{
@@ -715,7 +716,7 @@ impl FileSystem for FuseFS {
         Some(&self.writeback_domain)
     }
 
-    fn quiesce_page_cache_producers(&self) -> Result<(), SystemError> {
+    fn quiesce_page_cache_producers(&self) -> Result<(), WritebackError> {
         self.writeback_domain.close_background_admission();
         self.conn.cancel_page_cache_reads(&self.writeback_domain);
         if !self.is_submount {

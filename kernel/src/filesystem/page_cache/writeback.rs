@@ -6,7 +6,10 @@ use super::{
     PageEntry, PageFlags, PageIoWaiter, PageState, SystemError, Vec, VecDeque, WaitQueue, Weak,
     Work, WorkQueue, WritebackControl, PAGECACHE_IO_WORKERS,
 };
-use crate::libs::resource_wait::{ResourceMutex, ResourceMutexGuard};
+use crate::{
+    filesystem::vfs::WritebackError,
+    libs::resource_wait::{ResourceMutex, ResourceMutexGuard},
+};
 
 static PAGE_CACHE_WRITEBACK_TAG_EPOCH: AtomicU64 = AtomicU64::new(1);
 const MAX_ASYNC_WRITEBACK_BATCHES: usize = PAGECACHE_IO_WORKERS * 2;
@@ -42,23 +45,38 @@ pub(crate) struct PageCacheDomainWriteback {
 
 impl PageCacheDomainWriteback {
     pub(crate) fn finish(self) -> Result<(), SystemError> {
+        // Wait for earlier accepted I/O even when this dispatch failed.
         let waited = self.started.range.wait_for_completion();
-        let error = self
-            .started
-            .error
-            .or_else(|| waited.err())
-            .or_else(|| self.cache.check_writeback_error_since(self.error_since));
-        if let Some(error) = error {
+        if let Some(error) = self.started.error {
+            // Dispatch either recorded the error or retired closed admission.
             return Err(error);
         }
-        self.inode
-            .write_inode(&WritebackControl::sync_all_for_sync())
-            .inspect_err(|error| {
-                self.cache
-                    .record_writeback_error_with_superblock(error.clone());
-            })
+        if let Err(error) = waited {
+            // Preserve the superblock reporting for a range-wait error.
+            // The mapping errseq query below only observes prior reports.
+            if let Some(domain) = self.cache.writeback_domain.as_ref().and_then(Weak::upgrade) {
+                domain.record_writeback_error(error.clone());
+            }
+            return Err(error);
+        }
+        if let Some(error) = self.cache.check_writeback_error_since(self.error_since) {
+            return Err(error);
+        }
+        write_inode_for_sync(&self.cache, &self.inode)
     }
 }
+
+fn write_inode_for_sync(cache: &PageCache, inode: &Arc<dyn IndexNode>) -> Result<(), SystemError> {
+    match inode.write_inode(&WritebackControl::sync_all_for_sync()) {
+        Ok(()) => Ok(()),
+        Err(WritebackError::SuperblockReported(error)) => Err(error),
+        Err(WritebackError::Unreported(error)) => {
+            cache.record_writeback_error_with_superblock(error.clone());
+            Err(error)
+        }
+    }
+}
+
 static ASYNC_WRITEBACK_BATCHES: AtomicUsize = AtomicUsize::new(0);
 static ASYNC_WRITEBACK_COMPLETIONS: AtomicU64 = AtomicU64::new(0);
 static ASYNC_WRITEBACK_WAIT: WaitQueue = WaitQueue::default();
@@ -582,10 +600,13 @@ pub enum PageCacheWritebackBindResult {
     Submission(Box<dyn PageCacheWritebackSubmission>),
     /// Leave every candidate Dirty and wait for the backend's producer.
     Deferred(Arc<dyn PageCacheWritebackProgress>),
+    /// The backend's writeback domain has already recorded this terminal
+    /// failure. Leave these pages Dirty and publish it once to the mapping.
+    DomainFailed(SystemError),
 }
 
 struct WritebackCompletionState {
-    result: Option<Result<(), SystemError>>,
+    result: Option<(Result<(), SystemError>, bool)>,
     batch: Option<ClaimedWritebackBatch>,
     registered: bool,
 }
@@ -615,22 +636,32 @@ impl PageCacheWritebackCompletion {
 
     /// Returns true only for the first terminal notification.
     pub fn complete(&self, result: Result<(), SystemError>) -> bool {
+        self.complete_inner(result, false)
+    }
+
+    /// Finish an accepted failure whose producer has already recorded the
+    /// mapping error and has handled its superblock notification.
+    pub(crate) fn complete_recorded_failure(&self, error: SystemError) -> bool {
+        self.complete_inner(Err(error), true)
+    }
+
+    fn complete_inner(&self, result: Result<(), SystemError>, recorded: bool) -> bool {
         let batch = {
             let mut state = self.state.lock();
             if state.result.is_some() {
                 return false;
             }
-            state.result = Some(result.clone());
+            state.result = Some((result.clone(), recorded));
             state.batch.take()
         };
         if let Some(batch) = batch {
-            PageCacheManager::finish_submitted_writeback(batch, result);
+            PageCacheManager::finish_submitted_writeback(batch, result, recorded);
         }
         true
     }
 
     fn register(&self, batch: ClaimedWritebackBatch) {
-        let result = {
+        let (result, recorded) = {
             let mut state = self.state.lock();
             assert!(!state.registered, "writeback completion registered twice");
             state.registered = true;
@@ -642,7 +673,7 @@ impl PageCacheWritebackCompletion {
                 }
             }
         };
-        PageCacheManager::finish_submitted_writeback(batch, result);
+        PageCacheManager::finish_submitted_writeback(batch, result, recorded);
     }
 }
 
@@ -685,12 +716,14 @@ pub(super) fn run_submitted_writeback_selftest() -> Result<bool, SystemError> {
         }
     }
 
-    for (early, redirty, failed, synchronous) in [
-        (true, false, false, false),
-        (false, false, false, false),
-        (false, true, false, false),
-        (false, false, true, false),
-        (false, false, true, true),
+    for (early, redirty, failed, synchronous, recorded) in [
+        (true, false, false, false, false),
+        (false, false, false, false, false),
+        (false, true, false, false, false),
+        (false, false, true, false, false),
+        (false, false, true, true, false),
+        (true, false, true, false, true),
+        (false, false, true, false, true),
     ] {
         let cache = PageCache::new_unowned(None, None);
         let page = cache.get_or_create_page_zero(0)?;
@@ -745,7 +778,25 @@ pub(super) fn run_submitted_writeback_selftest() -> Result<bool, SystemError> {
         }
         let completion = PageCacheWritebackCompletion::new();
         batch.submission = Some(Box::new(Submission(completion.clone())));
-        if early && !completion.complete(Ok(())) {
+        let mut seen = cache.sample_writeback_error();
+        let mut complete = || {
+            if recorded {
+                cache.record_terminal_writeback_error(SystemError::EIO);
+                // Make a second registration observable as a new errseq.
+                if cache.check_and_advance_writeback_error(&mut seen) != Some(SystemError::EIO) {
+                    return false;
+                }
+                cache.record_terminal_writeback_error(SystemError::EIO);
+                completion.complete_recorded_failure(SystemError::EIO)
+            } else {
+                completion.complete(if failed {
+                    Err(SystemError::EIO)
+                } else {
+                    Ok(())
+                })
+            }
+        };
+        if early && !complete() {
             return Ok(false);
         }
         if !matches!(
@@ -771,11 +822,7 @@ pub(super) fn run_submitted_writeback_selftest() -> Result<bool, SystemError> {
             if redirty {
                 page.write().add_flags(PageFlags::PG_DIRTY);
             }
-            if !completion.complete(if failed {
-                Err(SystemError::EIO)
-            } else {
-                Ok(())
-            }) {
+            if !complete() {
                 return Ok(false);
             }
         }
@@ -785,11 +832,20 @@ pub(super) fn run_submitted_writeback_selftest() -> Result<bool, SystemError> {
             PageState::UpToDate
         };
         if completion.complete(Ok(()))
+            || (recorded && cache.check_and_advance_writeback_error(&mut seen).is_some())
             || entry.state() != expected
             || !cache.tagged_writeback_submissions.lock().is_empty()
             || page.read().flags().contains(PageFlags::PG_ERROR) != failed
         {
             return Ok(false);
+        }
+        if recorded {
+            // A new writeback failure can have the same errno as the old
+            // journal termination and must remain independently observable.
+            cache.record_writeback_error_with_superblock(SystemError::EIO);
+            if cache.check_and_advance_writeback_error(&mut seen) != Some(SystemError::EIO) {
+                return Ok(false);
+            }
         }
     }
     Ok(true)
@@ -811,6 +867,8 @@ pub enum PageCacheWritebackSubmitResult {
         error: SystemError,
         notification: Box<dyn PageCacheWritebackFailure>,
     },
+    /// The producer already published the terminal failure to both errseqs.
+    FailedRecorded(SystemError),
 }
 
 pub trait PageCacheWritebackFailure: Send {
@@ -1502,10 +1560,9 @@ pub(super) enum WritebackClaimOutcome {
     NoBatch,
     Claimed(ClaimedWritebackBatch),
     Deferred(Arc<dyn PageCacheWritebackProgress>),
-    /// A batch entered Writeback, then PageCache completed it back to Dirty
-    /// and published this terminal error exactly once.  Callers which own a
-    /// frozen tagged generation must retire its remaining tags without
-    /// recording the error again.
+    /// The failed claim or batch has already published the error to the
+    /// mapping and superblock. Frozen generations must retire their
+    /// remaining tags without reporting it again.
     FailedRecorded(SystemError),
 }
 
@@ -1919,6 +1976,10 @@ impl PageCacheManager {
                             PageCacheWritebackProtocol::Token,
                             PageCacheWritebackBindResult::Deferred(progress),
                         ) => return Ok(WritebackClaimOutcome::Deferred(progress)),
+                        (_, PageCacheWritebackBindResult::DomainFailed(error)) => {
+                            cache.record_terminal_writeback_error(error.clone());
+                            return Ok(WritebackClaimOutcome::FailedRecorded(error));
+                        }
                         (
                             PageCacheWritebackProtocol::Legacy,
                             PageCacheWritebackBindResult::Submission(submission),
@@ -2053,14 +2114,22 @@ impl PageCacheManager {
         first_error.map_or(Ok(()), Err)
     }
 
-    fn finish_submitted_writeback(batch: ClaimedWritebackBatch, result: Result<(), SystemError>) {
+    fn finish_submitted_writeback(
+        batch: ClaimedWritebackBatch,
+        result: Result<(), SystemError>,
+        recorded: bool,
+    ) {
         let cache = batch.cache.clone();
         let epoch = batch.retry_writeback_tag;
         let first = batch.first_index;
         let last = batch.descriptor.last_index();
         // Publish page state and errseq before retiring the exact tagged
         // completion obligation. No filesystem or completion-state lock is held.
-        let _ = Self::complete_writeback_batch(batch, result);
+        let _ = if recorded {
+            Self::finish_writeback_batch_entries(batch, result)
+        } else {
+            Self::complete_writeback_batch(batch, result)
+        };
         Self::finish_tagged_writeback_submission(&cache, epoch, first, last);
     }
 
@@ -2316,6 +2385,10 @@ impl PageCacheManager {
                     submission_last,
                 );
                 debug_assert!(completion.is_err());
+                Ok(WritebackSubmitOutcome::Failed(error))
+            }
+            Ok(PageCacheWritebackSubmitResult::FailedRecorded(error)) => {
+                Self::finish_submitted_writeback(batch, Err(error.clone()), true);
                 Ok(WritebackSubmitOutcome::Failed(error))
             }
             Err(error) => {
@@ -3068,7 +3141,11 @@ impl PageCacheManager {
         self.sync_data_with_stable_size(start_index, end_index, file_size)
     }
 
-    fn sync_data(&self, start_index: usize, end_index: usize) -> Result<(), SystemError> {
+    pub(crate) fn sync_data(
+        &self,
+        start_index: usize,
+        end_index: usize,
+    ) -> Result<(), WritebackError> {
         let cache = self.upgrade()?;
         if !cache.supports_writeback() {
             return Ok(());
@@ -3082,7 +3159,9 @@ impl PageCacheManager {
                 match self.writeback_next_batch(&cache, &inode, start_index, end_index, None)? {
                     WritebackNextBatchOutcome::NoBatch => break,
                     WritebackNextBatchOutcome::Progress => continue,
-                    WritebackNextBatchOutcome::FailedRecorded(error) => return Err(error),
+                    WritebackNextBatchOutcome::FailedRecorded(error) => {
+                        return Err(WritebackError::SuperblockReported(error));
+                    }
                     WritebackNextBatchOutcome::Deferred(progress) => {
                         // `writeback_next_batch()` has completed the token
                         // transition and released all PageCache/admission
@@ -3090,13 +3169,15 @@ impl PageCacheManager {
                         // mapper which needs any of those locks to make its
                         // promised progress.
                         progress.arm();
-                        if let PageCacheWritebackProgressOutcome::Failed(error)
-                        | PageCacheWritebackProgressOutcome::FailedRecorded(error) =
-                            progress.wait_for_progress()
-                        {
-                            return Err(error);
+                        match progress.wait_for_progress() {
+                            PageCacheWritebackProgressOutcome::Failed(error) => {
+                                return Err(error.into());
+                            }
+                            PageCacheWritebackProgressOutcome::FailedRecorded(error) => {
+                                return Err(WritebackError::SuperblockReported(error));
+                            }
+                            _ => break,
                         }
-                        break;
                     }
                 }
             }
@@ -3126,15 +3207,9 @@ impl PageCacheManager {
             };
         self.sync_data(0, usize::MAX)?;
 
-        // 脏页写完后调 write_inode 回写元数据。
-        let wbc = WritebackControl::sync_all_for_sync();
-        if let Err(e) = sync_inode.write_inode(&wbc) {
-            log::warn!("write_inode failed: {:?}", e);
-            cache.record_writeback_error_with_superblock(e.clone());
-            return Err(e);
-        }
-
-        Ok(())
+        write_inode_for_sync(&cache, &sync_inode).inspect_err(|error| {
+            log::warn!("write_inode failed: {:?}", error);
+        })
     }
 
     /// Synchronize after the filesystem has already blocked new dirty-page
@@ -3156,12 +3231,7 @@ impl PageCacheManager {
             };
         self.sync_data_admitted(0, usize::MAX, file_size)?;
 
-        let wbc = WritebackControl::sync_all_for_sync();
-        if let Err(error) = sync_inode.write_inode(&wbc) {
-            cache.record_writeback_error_with_superblock(error.clone());
-            return Err(error);
-        }
-        Ok(())
+        write_inode_for_sync(&cache, &sync_inode)
     }
 
     /// Write and wait for every dirty or in-flight page in an inclusive range.
@@ -3171,6 +3241,7 @@ impl PageCacheManager {
     /// caller may issue a backend fsync request.
     pub fn sync_range(&self, start_index: usize, end_index: usize) -> Result<(), SystemError> {
         self.sync_data(start_index, end_index)
+            .map_err(SystemError::from)
     }
 
     /// Range counterpart of `sync_with_stable_size` for filesystem-private
@@ -3186,6 +3257,7 @@ impl PageCacheManager {
 
     pub fn writeback_range(&self, start_index: usize, end_index: usize) -> Result<(), SystemError> {
         self.sync_data(start_index, end_index)
+            .map_err(SystemError::from)
     }
 
     /// Try at most one batch and return without waiting for writeback progress.
@@ -3327,7 +3399,7 @@ impl PageCacheManager {
                         // A stable owner may have claimed a tagged raw batch.
                         // Snapshot failure must retire its submission record as
                         // well as complete the page/errseq state transition.
-                        Self::finish_submitted_writeback(batch, Err(error.clone()));
+                        Self::finish_submitted_writeback(batch, Err(error.clone()), false);
                         Err(error)
                     }
                 };
@@ -5116,6 +5188,7 @@ impl PageCacheManager {
 impl PageCacheManager {
     pub fn writeback_page(&self, page_index: usize) -> Result<(), SystemError> {
         self.sync_data(page_index, page_index)
+            .map_err(SystemError::from)
     }
 
     pub(super) fn wait_writeback_entry(entry: Arc<PageEntry>) -> Result<(), SystemError> {

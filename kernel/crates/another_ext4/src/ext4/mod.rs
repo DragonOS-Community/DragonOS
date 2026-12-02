@@ -990,7 +990,13 @@ impl Ext4 {
         if matches!(self.metadata_mode, MetadataMutationMode::ReadOnly) {
             return_error!(ErrCode::EROFS, "Filesystem was opened read-only");
         }
-        if let Some(code) = *self.poisoned.lock() {
+        let poison = *self.poisoned.lock();
+        if let Some(code) = poison {
+            if let MetadataMutationMode::Batched(core) = &self.metadata_mode {
+                if let Some(error) = core.rejection(code).filter(Ext4Error::is_journal_abort) {
+                    return Err(error);
+                }
+            }
             return_error!(code, "Filesystem is fail-stopped after a metadata error");
         }
         Ok(())
@@ -1039,8 +1045,8 @@ impl Ext4 {
     /// essential: an owner which already departed must result in Retry,
     /// rather than waiting for a notification which will never arrive.
     pub fn prepare_metadata_writer_retry(&self) -> Result<MetadataWriterRetry<'_>> {
-        if self.metadata_mutations_terminal() {
-            return Err(Ext4Error::new(ErrCode::EIO));
+        if let Some(error) = self.metadata_mutation_rejection() {
+            return Err(error);
         }
         let observed = self.metadata_mutation_generation();
         let intent = self.metadata_mutation_barrier.writer_wait()?;
@@ -1061,6 +1067,17 @@ impl Ext4 {
     pub fn metadata_mutations_terminal(&self) -> bool {
         self.poisoned.lock().is_some()
             || matches!(&self.metadata_mode, MetadataMutationMode::Batched(core) if core.is_poisoned())
+    }
+
+    /// The caller observed a terminal mutation state without starting I/O.
+    pub fn metadata_mutation_rejection(&self) -> Option<Ext4Error> {
+        let poisoned = self.poisoned.lock().is_some();
+        if let MetadataMutationMode::Batched(core) = &self.metadata_mode {
+            if let Some(error) = core.rejection(ErrCode::EIO) {
+                return Some(error);
+            }
+        }
+        poisoned.then(|| Ext4Error::new(ErrCode::EIO))
     }
 
     /// Host-only synchronization point immediately before fail-stop tries to

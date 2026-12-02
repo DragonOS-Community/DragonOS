@@ -3978,11 +3978,7 @@ impl MountFS {
             return Ok(());
         }
 
-        if let Err(e) = self.sync_fs(wait) {
-            self.record_wb_error(e.clone());
-            return Err(e);
-        }
-
+        superblock_lifecycle::sync_fs(&self.inner_filesystem, &sb_state, wait)?;
         Ok(())
     }
 
@@ -3996,11 +3992,7 @@ impl MountFS {
             return Ok(true);
         }
 
-        if let Err(e) = self.sync_fs(wait) {
-            self.record_wb_error(e.clone());
-            return Err(e);
-        }
-
+        superblock_lifecycle::sync_fs(&self.inner_filesystem, &sb_state, wait)?;
         Ok(true)
     }
 
@@ -6525,7 +6517,7 @@ impl IndexNode for MountFSInode {
             .sync_file_range(start, end, datasync, data)
     }
 
-    fn write_inode(&self, wbc: &super::WritebackControl) -> Result<(), SystemError> {
+    fn write_inode(&self, wbc: &super::WritebackControl) -> Result<(), super::WritebackError> {
         self.dentry.inode.write_inode(wbc)
     }
 
@@ -7749,7 +7741,7 @@ impl FileSystem for MountFS {
         self.inner_filesystem.map_pages(pfm, start_pgoff, end_pgoff)
     }
 
-    fn sync_fs(&self, wait: bool) -> Result<(), SystemError> {
+    fn sync_fs(&self, wait: bool) -> Result<(), super::WritebackError> {
         self.inner_filesystem.sync_fs(wait)
     }
 }

@@ -423,6 +423,7 @@ struct PageCacheWritebackDomainBinding {
 struct PageCacheWritebackDomainState {
     binding: Option<PageCacheWritebackDomainBinding>,
     admission: DomainAdmission,
+    terminal_writeback_error: Option<SystemError>,
     io_in_flight: usize,
     registrations_in_flight: usize,
 }
@@ -475,6 +476,7 @@ impl PageCacheWritebackDomain {
             state: SpinLock::new(PageCacheWritebackDomainState {
                 binding: None,
                 admission: DomainAdmission::Active,
+                terminal_writeback_error: None,
                 io_in_flight: 0,
                 registrations_in_flight: 0,
             }),
@@ -518,6 +520,9 @@ impl PageCacheWritebackDomain {
         let mut state = self.state.lock_irqsave();
         match state.binding.as_ref() {
             None if state.admission == DomainAdmission::Active => {
+                if let Some(error) = &state.terminal_writeback_error {
+                    superblock.record_wb_error(error.clone());
+                }
                 state.binding = Some(PageCacheWritebackDomainBinding {
                     owner: Arc::downgrade(owner),
                     superblock: Arc::downgrade(superblock),
@@ -608,6 +613,30 @@ impl PageCacheWritebackDomain {
         if let Some(superblock) = superblock {
             superblock.record_wb_error(error);
         }
+    }
+
+    /// Record the mounted owner's permanent writeback failure once. The
+    /// terminal state becomes visible only after the bound superblock errseq
+    /// is updated. If binding has not happened yet, bind publishes the event.
+    /// Read I/O and ordinary domain shutdown keep their own state.
+    pub(crate) fn record_terminal_writeback_error(&self, error: SystemError) {
+        let mut state = self.state.lock_irqsave();
+        if state.terminal_writeback_error.is_some() {
+            return;
+        }
+        let superblock = state
+            .binding
+            .as_ref()
+            .and_then(|binding| binding.superblock.upgrade());
+        if let Some(superblock) = &superblock {
+            superblock.record_wb_error(error.clone());
+        }
+        state.terminal_writeback_error = Some(error);
+        drop(state);
+    }
+
+    pub(crate) fn terminal_writeback_error(&self) -> Option<SystemError> {
+        self.state.lock_irqsave().terminal_writeback_error.clone()
     }
 
     pub fn close_background_admission(&self) {
@@ -817,6 +846,7 @@ pub struct PageCache {
     file_vma_seq: AtomicU64,
     file_vmas: SpinLock<FileVmaIndex>,
     writeback_error: ErrSeq,
+    terminal_writeback_error_recorded: SpinLock<bool>,
     unevictable: AtomicBool,
     kind: PageCacheKind,
     reclassify_lock: Mutex<()>,
@@ -2872,6 +2902,7 @@ impl PageCache {
             file_vma_seq: AtomicU64::new(0),
             file_vmas: SpinLock::new(FileVmaIndex::default()),
             writeback_error: ErrSeq::new(),
+            terminal_writeback_error_recorded: SpinLock::new(false),
             unevictable: AtomicBool::new(false),
             kind,
             reclassify_lock: Mutex::new(()),
@@ -2914,6 +2945,17 @@ impl PageCache {
 
     fn record_writeback_error(&self, error: SystemError) {
         self.writeback_error.set(error);
+    }
+
+    /// Publish this mapping's copy of its mounted owner's terminal writeback
+    /// failure. A subsequent accepted batch may report the same failure after
+    /// the first one has already been observed by an open file.
+    pub(crate) fn record_terminal_writeback_error(&self, error: SystemError) {
+        let mut recorded = self.terminal_writeback_error_recorded.lock_irqsave();
+        if !*recorded {
+            self.record_writeback_error(error);
+            *recorded = true;
+        }
     }
 
     /// Record a writeback error in the page cache mapping and, while it is

@@ -42,7 +42,7 @@ use crate::driver::base::device::device_number::DeviceNumber;
 use crate::filesystem::page_cache::{AsyncPageCacheBackend, PageCache, PageCacheWritebackDomain};
 use crate::filesystem::vfs::mount::filesystem_is_synchronous;
 use crate::filesystem::vfs::utils::DName;
-use crate::filesystem::vfs::{Magic, SpecialNodeData, SuperBlock};
+use crate::filesystem::vfs::{Magic, SpecialNodeData, SuperBlock, WritebackError};
 use crate::ipc::pipe::LockedPipeInode;
 use crate::libs::rwsem::RwSem;
 use crate::mm::allocation::MemoryAllocationError;
@@ -923,16 +923,16 @@ impl FileSystem for FATFileSystem {
         EvictionEpoch::new(queue.next)
     }
 
-    fn drain_evictions_through(&self, epoch: EvictionEpoch) -> Result<(), SystemError> {
+    fn drain_evictions_through(&self, epoch: EvictionEpoch) -> Result<(), WritebackError> {
         self.reclaim_wait
             .wait_until(|| {
                 let queue = self.reclaim_queue.lock();
                 (queue.completed >= epoch.value()).then(|| queue.error.clone())
             })
-            .map_or(Ok(()), Err)
+            .map_or(Ok(()), |error| Err(error.into()))
     }
 
-    fn sync_fs(&self, wait: bool) -> Result<(), SystemError> {
+    fn sync_fs(&self, wait: bool) -> Result<(), crate::filesystem::vfs::WritebackError> {
         if wait {
             let epoch = EvictionEpoch::new(self.reclaim_queue.lock().next);
             let reclaim_result = self.drain_evictions_through(epoch);
@@ -942,7 +942,9 @@ impl FileSystem for FATFileSystem {
             // A sticky reclamation error must not suppress durability for
             // other files whose writeback has already completed.
             let sync_result = self.storage.sync();
-            reclaim_result.and(info_result).and(sync_result)?;
+            reclaim_result
+                .and(info_result.map_err(WritebackError::from))
+                .and(sync_result.map_err(WritebackError::from))?;
         }
         Ok(())
     }

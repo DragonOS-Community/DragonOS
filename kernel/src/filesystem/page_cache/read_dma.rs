@@ -175,20 +175,10 @@ impl PageCacheReadDmaReservation {
     /// Publish a successfully completed payload. Bytes not written by the device
     /// are zeroed through the end of every reserved page before any page is made
     /// visible.
-    pub fn publish_completed(&self, payload_len: usize) -> Result<Vec<Arc<Page>>, SystemError> {
+    pub fn publish_completed(&self, payload_len: usize) -> Result<(), SystemError> {
         if self.state() != PageCacheReadDmaState::Completed || payload_len > self.payload_capacity()
         {
             return Err(SystemError::EINVAL);
-        }
-
-        // Completion cannot recover a quota or allocate under the cache lock.
-        // Prepare the returned owner list before editing any page/marker. The
-        // device has retired in Completed; a failed preparation can detach its
-        // Loading markers, while this reservation still pins the real frames.
-        let mut published = Vec::new();
-        if published.try_reserve_exact(self.items.len()).is_err() {
-            self.rollback_markers(SystemError::ENOMEM, true);
-            return Err(SystemError::ENOMEM);
         }
 
         for (position, item) in self.items.iter().enumerate() {
@@ -205,12 +195,12 @@ impl PageCacheReadDmaReservation {
 
         let inner = self.cache.inner.lock();
         for item in self.items.iter() {
-            let Some(current) = inner.get_entry(item.descriptor.page_index) else {
+            let Some(current) = inner.pages.get(&item.descriptor.page_index) else {
                 drop(inner);
                 self.rollback_markers(SystemError::EIO, true);
                 return Err(SystemError::EIO);
             };
-            if !Arc::ptr_eq(&current, &item.entry)
+            if !Arc::ptr_eq(current, &item.entry)
                 || !Arc::ptr_eq(&current.page, &item.page)
                 || current.state() != PageState::Loading
             {
@@ -221,16 +211,13 @@ impl PageCacheReadDmaReservation {
         }
 
         for item in self.items.iter() {
-            let current = inner
-                .get_entry(item.descriptor.page_index)
-                .expect("DMA reservation identity was validated under the same lock");
-            current.account_state_transition(PageState::Loading, PageState::UpToDate);
-            current.set_state(PageState::UpToDate);
-            published.push(item.page.clone());
-            current.notify_waiters();
+            item.entry
+                .account_state_transition(PageState::Loading, PageState::UpToDate);
+            item.entry.set_state(PageState::UpToDate);
+            item.entry.notify_waiters();
         }
         drop(inner);
-        Ok(published)
+        Ok(())
     }
 
     /// Complete the same reserved read through the bounded contiguous fallback.
@@ -238,7 +225,7 @@ impl PageCacheReadDmaReservation {
     /// No device has observed these pages while they are Prepared. Copy the one reply into the
     /// final candidate pages, then reuse the same tail-zeroing and identity-checked publication
     /// path as a direct DMA completion.
-    pub fn publish_contiguous(&self, payload: &[u8]) -> Result<Vec<Arc<Page>>, SystemError> {
+    pub fn publish_contiguous(&self, payload: &[u8]) -> Result<(), SystemError> {
         if payload.len() > self.payload_capacity() {
             return Err(SystemError::EINVAL);
         }

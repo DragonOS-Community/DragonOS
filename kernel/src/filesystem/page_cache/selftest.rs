@@ -263,6 +263,27 @@ fn run_detached_read_batch_completion_selftest() -> Result<bool, SystemError> {
     Ok(completed)
 }
 
+/// Completion validates the whole reservation before publishing any page.
+fn run_stale_dma_publication_selftest() -> Result<bool, SystemError> {
+    let cache = PageCache::new_unowned(None, None);
+    let original = cache.manager.reserve_read_dma(0, 2, false)?;
+    let removed = cache.inner.lock().remove_entry(1).ok_or(SystemError::EIO)?;
+    cache.discard_unlinked_page(&removed.page);
+    let replacement = cache.manager.reserve_read_dma(1, 1, false)?;
+    let replacement_entry = cache.inner.lock().get_entry(1).ok_or(SystemError::EIO)?;
+
+    // Model device completion without exposing any descriptors to a device.
+    original.mark_submitted()?;
+    original.mark_completed()?;
+    let rejected = original.publish_completed(0) == Err(SystemError::EIO);
+    let first_unpublished = !cache.fault_page_state(0).cached;
+    let replacement_kept = cache.inner.lock().get_entry(1).is_some_and(|entry| {
+        Arc::ptr_eq(&entry, &replacement_entry) && entry.state() == PageState::Loading
+    });
+    replacement.rollback(SystemError::EIO)?;
+    Ok(rejected && first_unpublished && replacement_kept && !cache.fault_page_state(1).cached)
+}
+
 /// Real backend admission runs before publication, including the failure at a
 /// later slot and a backend callback which installs a competing cache entry.
 /// No global allocator fault injection or production test hook is involved.
@@ -388,8 +409,7 @@ fn run_required_optional_dma_quota_selftest() -> Result<bool, SystemError> {
         .map_err(PageCache::legacy_allocation_error)?;
     let loading = cache.fault_page_state(0).cached && !cache.fault_page_state(0).ready;
     let payload = [0x5au8; MMArch::PAGE_SIZE];
-    let pages = required.publish_contiguous(&payload)?;
-    drop(pages);
+    required.publish_contiguous(&payload)?;
     drop(required);
     let ready = cache.fault_page_state(0).ready;
     let held = owner.current_pages();
@@ -3926,6 +3946,10 @@ pub(crate) fn run_accounting_debug_selftest() -> Result<alloc::string::String, S
         return Ok("status=fail stage=read_user_batch\n".into());
     }
 
+    if !run_stale_dma_publication_selftest()? {
+        return Ok("status=fail stage=stale_dma_publication\n".into());
+    }
+
     if !run_required_optional_dma_quota_selftest()? {
         return Ok("status=fail stage=required_optional_dma_quota\n".into());
     }
@@ -5960,7 +5984,7 @@ pub(crate) fn run_accounting_debug_selftest() -> Result<alloc::string::String, S
         ""
     };
     Ok(fdtable_layout_report + fsconfig_retry_report + "memcg_noio_reclaim=ok\n" + &alloc::format!(
-        "status=ok\ndirty_accounting_capability=ok\nresident_backing_writeback=ok\nsubpage_buffers=ok\nmemcg_as_body_lifetime=ok\nmemcg_vma_body_lifetime=ok\nmemcg_file_body_lifetime=ok\nfile_write_completion=ok\nlegacy_writev_completion=ok\ncustom_fill_fault_pin=ok\nfault_cache_snapshot=ok\nmemcg_page_state=ok\nmemcg_reclaim=ok\nmemcg_reclaim_scan_budget=ok\nregistry_churn=ok\nregistry_batch_retire=ok\nregistry_snapshot_lifetime=ok\nregistry_concurrent_snapshot=ok\nramfs_fallocate_range=ok\nramfs_truncate_metadata=ok\nwrite_prepare_rollback=ok\npreallocate_rollback=ok\nclean_unlink_liveness=ok\nwriteback_domain_lifecycle=ok\ndetached_read_batch_completion=ok\nread_user_batch=ok\npreallocated_batch_lifecycle=ok\nfile_membership=ok\nshmem_membership=ok\ndirty_membership=ok\ndirty_incarnation=ok\nremote_dirty_publish=ok\nwriteback_membership=ok\nwriteback_admission_order=ok\nwriteback_submission_token=ok\nwriteback_defer_progress=ok\nwriteback_budget_retry=ok\nsubmitted_writeback=ok\nfault_invalidate_retry_order=ok\ntag_scan_chunk_release=ok\nunevictable_membership=ok\ninflight_teardown=ok\nlate_completion=ok\nglobal_wiring=ok\nlayout=ok\nfile_drop_drift={file_drop_drift}\nshmem_drop_drift={shmem_drop_drift}\ndirty_drop_drift={dirty_drop_drift}\nwriteback_drop_drift={writeback_drop_drift}\nunevictable_drop_drift={unevictable_drop_drift}\nentry_size={entry_size}\nbaseline_size={baseline_size}\n"
+        "status=ok\ndirty_accounting_capability=ok\nresident_backing_writeback=ok\nsubpage_buffers=ok\nmemcg_as_body_lifetime=ok\nmemcg_vma_body_lifetime=ok\nmemcg_file_body_lifetime=ok\nfile_write_completion=ok\nlegacy_writev_completion=ok\ncustom_fill_fault_pin=ok\nfault_cache_snapshot=ok\nmemcg_page_state=ok\nmemcg_reclaim=ok\nmemcg_reclaim_scan_budget=ok\nregistry_churn=ok\nregistry_batch_retire=ok\nregistry_snapshot_lifetime=ok\nregistry_concurrent_snapshot=ok\nramfs_fallocate_range=ok\nramfs_truncate_metadata=ok\nwrite_prepare_rollback=ok\npreallocate_rollback=ok\nclean_unlink_liveness=ok\nwriteback_domain_lifecycle=ok\ndetached_read_batch_completion=ok\nread_user_batch=ok\nstale_dma_publication=ok\npreallocated_batch_lifecycle=ok\nfile_membership=ok\nshmem_membership=ok\ndirty_membership=ok\ndirty_incarnation=ok\nremote_dirty_publish=ok\nwriteback_membership=ok\nwriteback_admission_order=ok\nwriteback_submission_token=ok\nwriteback_defer_progress=ok\nwriteback_budget_retry=ok\nsubmitted_writeback=ok\nfault_invalidate_retry_order=ok\ntag_scan_chunk_release=ok\nunevictable_membership=ok\ninflight_teardown=ok\nlate_completion=ok\nglobal_wiring=ok\nlayout=ok\nfile_drop_drift={file_drop_drift}\nshmem_drop_drift={shmem_drop_drift}\ndirty_drop_drift={dirty_drop_drift}\nwriteback_drop_drift={writeback_drop_drift}\nunevictable_drop_drift={unevictable_drop_drift}\nentry_size={entry_size}\nbaseline_size={baseline_size}\n"
     ))
 }
 

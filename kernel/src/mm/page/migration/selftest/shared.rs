@@ -218,8 +218,7 @@ fn dma_reservation() -> Result<bool, SystemError> {
     let unchanged = before == cache.migration_test_snapshot(0);
     // No device was submitted by this selftest. Publishing zero initialized
     // payload exercises the real unread-tail initialization and Loading exit.
-    let published = reservation.publish_completed(0)?;
-    drop(published);
+    reservation.publish_completed(0)?;
     drop(reservation);
     let migrated = migrate_cached(&cache).is_ok();
     let page = cache.manager().peek_page(0).ok_or(SystemError::EFAULT)?;

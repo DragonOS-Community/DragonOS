@@ -1,4 +1,4 @@
-use bitmap::{traits::BitMapOps, StaticBitmap};
+use bitmap::{traits::BitMapOps, AllocBitmap};
 use system_error::SystemError;
 
 /// Linux-compatible SysV IPC id allocator.
@@ -7,8 +7,8 @@ use system_error::SystemError;
 /// The low bits address the object table, and the high bits distinguish stale
 /// userspace ids after an index is reused.
 #[derive(Debug)]
-pub struct FixedIpcIdAllocator<const CAPACITY: usize, const WORDS: usize> {
-    used: StaticBitmap<CAPACITY, WORDS>,
+pub struct FixedIpcIdAllocator<const CAPACITY: usize> {
+    used: AllocBitmap,
     max_ids: usize,
     next_idx: usize,
     seq: usize,
@@ -17,8 +17,8 @@ pub struct FixedIpcIdAllocator<const CAPACITY: usize, const WORDS: usize> {
     max_used_idx: Option<usize>,
 }
 
-pub type IpcIdAllocator = FixedIpcIdAllocator<32768, { bitmap::static_bitmap_size::<32768>() }>;
-pub type ShmIpcIdAllocator = FixedIpcIdAllocator<4096, { bitmap::static_bitmap_size::<4096>() }>;
+pub type IpcIdAllocator = FixedIpcIdAllocator<32768>;
+pub type ShmIpcIdAllocator = FixedIpcIdAllocator<4096>;
 
 #[derive(Debug, Clone, Copy)]
 pub struct IpcId {
@@ -27,23 +27,19 @@ pub struct IpcId {
     pub seq: usize,
 }
 
-impl<const CAPACITY: usize, const WORDS: usize> FixedIpcIdAllocator<CAPACITY, WORDS> {
+impl<const CAPACITY: usize> FixedIpcIdAllocator<CAPACITY> {
     pub const IPC_ID_INDEX_BITS: usize = 15;
     pub const IPC_ID_IDX_MASK: usize = (1usize << Self::IPC_ID_INDEX_BITS) - 1;
     pub const IPC_ID_SEQ_SHIFT: usize = Self::IPC_ID_INDEX_BITS;
     pub const IPC_ID_SEQ_MAX: usize = (i32::MAX as usize) >> Self::IPC_ID_SEQ_SHIFT;
 
     pub fn new(max_ids: usize) -> Result<Self, SystemError> {
-        if max_ids == 0
-            || max_ids > CAPACITY
-            || CAPACITY > Self::IPC_ID_IDX_MASK + 1
-            || WORDS != bitmap::static_bitmap_size::<CAPACITY>()
-        {
+        if max_ids == 0 || max_ids > CAPACITY || CAPACITY > Self::IPC_ID_IDX_MASK + 1 {
             return Err(SystemError::EINVAL);
         }
 
         Ok(Self {
-            used: StaticBitmap::new(),
+            used: AllocBitmap::try_new(max_ids).map_err(|_| SystemError::ENOMEM)?,
             max_ids,
             next_idx: 0,
             seq: 0,
@@ -157,7 +153,7 @@ mod tests {
             SystemError::EINVAL
         );
 
-        type InvalidAllocator = FixedIpcIdAllocator<64, 0>;
+        type InvalidAllocator = FixedIpcIdAllocator<32769>;
         assert_eq!(InvalidAllocator::new(64).unwrap_err(), SystemError::EINVAL);
     }
 

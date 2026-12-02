@@ -289,10 +289,13 @@ mod tests {
         let old_nsproxy = pcb.nsproxy();
         let old_group = pcb.ensure_sem_undo_group(&old_nsproxy.ipc_ns).unwrap();
         let mut new_inner = old_nsproxy.clone_inner();
-        new_inner.ipc_ns = old_nsproxy.ipc_ns.copy_ipc_ns(
-            &CloneFlags::CLONE_NEWIPC,
-            old_nsproxy.ipc_ns.user_ns.clone(),
-        );
+        new_inner.ipc_ns = old_nsproxy
+            .ipc_ns
+            .copy_ipc_ns(
+                &CloneFlags::CLONE_NEWIPC,
+                old_nsproxy.ipc_ns.user_ns.clone(),
+            )
+            .unwrap();
         let new_ipc_ns = new_inner.ipc_ns.clone();
         let fs_refs = lock_fs_refs_copy();
 

@@ -1,4 +1,5 @@
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
+use system_error::SystemError;
 
 use crate::ipc::sem::SemManager;
 use crate::ipc::shm::ShmManager;
@@ -16,7 +17,6 @@ lazy_static::lazy_static! {
 /// DragonOS IPC namespace
 pub struct IpcNamespace {
     ns_common: NsCommon,
-    self_ref: Weak<IpcNamespace>,
     /// Associated user namespace (used for permission checks)
     pub user_ns: Arc<UserNamespace>,
 
@@ -34,33 +34,36 @@ impl NamespaceOps for IpcNamespace {
 
 impl IpcNamespace {
     fn new_root() -> Arc<Self> {
-        Arc::new_cyclic(|weak_self| Self {
-            ns_common: NsCommon::new(0, NamespaceType::Ipc),
-            self_ref: weak_self.clone(),
-            user_ns: crate::process::namespace::user_namespace::INIT_USER_NAMESPACE.clone(),
-            shm: Mutex::new(ShmManager::new()),
-            sem: SpinLock::new(SemManager::new()),
+        Self::try_new(
+            0,
+            crate::process::namespace::user_namespace::INIT_USER_NAMESPACE.clone(),
+        )
+        .expect("failed to initialize root IPC namespace")
+    }
+
+    fn try_new(level: u32, user_ns: Arc<UserNamespace>) -> Result<Arc<Self>, SystemError> {
+        let shm = ShmManager::try_new()?;
+        let sem = SemManager::try_new()?;
+        Arc::try_new(Self {
+            ns_common: NsCommon::new(level, NamespaceType::Ipc),
+            user_ns,
+            shm: Mutex::new(shm),
+            sem: SpinLock::new(sem),
         })
+        .map_err(|_| SystemError::ENOMEM)
     }
 
     /// Copy or create an IPC namespace
     pub fn copy_ipc_ns(
-        &self,
+        self: &Arc<Self>,
         clone_flags: &crate::process::fork::CloneFlags,
         user_ns: Arc<UserNamespace>,
-    ) -> Arc<IpcNamespace> {
+    ) -> Result<Arc<Self>, SystemError> {
         use crate::process::fork::CloneFlags;
         if !clone_flags.contains(CloneFlags::CLONE_NEWIPC) {
-            return self.self_ref.upgrade().unwrap();
+            return Ok(self.clone());
         }
-        // Create an independent IPC namespace with separate SHM and semaphore spaces.
-        Arc::new_cyclic(|weak_self| IpcNamespace {
-            ns_common: NsCommon::new(self.ns_common.level + 1, NamespaceType::Ipc),
-            self_ref: weak_self.clone(),
-            user_ns,
-            shm: Mutex::new(ShmManager::new()),
-            sem: SpinLock::new(SemManager::new()),
-        })
+        Self::try_new(self.ns_common.level + 1, user_ns)
     }
 }
 

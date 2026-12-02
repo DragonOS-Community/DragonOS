@@ -14,12 +14,18 @@ use crate::{
 };
 
 use super::super::protocol::{
-    fuse_read_struct, FuseDirent, FuseDirentPlus, FuseEntryOut, FuseOpenOut,
+    fuse_read_struct, FuseDirent, FuseDirentPlus, FuseEntryOut, FuseOpenOut, FUSE_PARALLEL_DIROPS,
 };
 use super::{FuseLookupCacheEntry, FuseNode};
 
 impl FuseNode {
     const FUSE_NAME_MAX: usize = 1024;
+
+    pub(super) fn with_directory_request<T>(&self, request: impl FnOnce() -> T) -> T {
+        let _guard = (!self.conn.has_init_flag(FUSE_PARALLEL_DIROPS))
+            .then(|| self.directory_request_lock.lock());
+        request()
+    }
 
     pub(super) fn use_readdirplus(&self, offset: u64) -> bool {
         if !self.conn().use_readdirplus() {

@@ -289,6 +289,8 @@ pub struct FuseNode {
     cached_metadata: Mutex<Option<Metadata>>,
     page_cache: Mutex<Option<Arc<PageCache>>>,
     writeback_handles: Mutex<Vec<Arc<FuseWritebackHandle>>>,
+    /// Serializes directory RPCs when the daemon requires ordered directory operations.
+    directory_request_lock: Mutex<()>,
     lookup_cache: Mutex<LruCache<String, FuseLookupCacheEntry>>,
     /// Linux FUSE_I_INIT_RDPLUS equivalent for the first cache use of a child.
     readdirplus_init: AtomicBool,
@@ -378,6 +380,7 @@ impl FuseNode {
             cached_metadata: Mutex::new(cached),
             page_cache: Mutex::new(None),
             writeback_handles: Mutex::new(Vec::new()),
+            directory_request_lock: Mutex::new(()),
             lookup_cache: Mutex::new(LruCache::new(
                 NonZeroUsize::new(Self::LOOKUP_CACHE_MAX_ENTRIES).unwrap(),
             )),

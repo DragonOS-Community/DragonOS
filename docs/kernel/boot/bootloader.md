@@ -30,4 +30,4 @@ When the kernel boots, it automatically registers callbacks based on the type of
 
 - [GNU GRUB Manual 2.06](https://www.gnu.org/software/grub/manual/grub/grub.html)
 
-- [UEFI/Legacy Boot - yujianwu - DragonOS Community](https://bbs.dragonos.org/forum.php?mod=viewthread&tid=46)
+- [DragonStub](https://github.com/DragonOS-Community/DragonStub) - The EFI stub for the DragonOS kernel, based on the Linux EFI stub

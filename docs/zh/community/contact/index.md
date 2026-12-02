@@ -4,13 +4,15 @@
 
 社区公共邮箱：contact@DragonOS.org
 
-社区管理人员信息：https://community.dragonos.org/governance/staff-info.html
-
-开发交流QQ群： 115763565
+开发交流QQ群：一群 115763565（已满）、二群 476358494
 
 DragonOS官网： https://DragonOS.org
 
-了解开发动态、开发任务，请访问DragonOS的论坛： https://bbs.dragonos.org.cn
+Bilibili：https://space.bilibili.com/3546596807542790 （搜索“DragonOS开源社区”）
+
+微信公众号：DragonOS
+
+了解开发动态、参与讨论与任务认领，请前往DragonOS的GitHub仓库：https://github.com/DragonOS-Community/DragonOS
 
 ## 赞助及捐赠
 

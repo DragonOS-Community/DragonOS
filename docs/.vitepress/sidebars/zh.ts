@@ -270,9 +270,12 @@ export const zhSidebar = [
       items: [
       {
         text: '参与开发',
+        link: '/zh/community/code_contribution/',
         collapsed: true,
         items: [
-        { text: '如何参与贡献', link: 'https://community.dragonos.org/contributors/' },
+        { text: 'GitHub 工作流', link: '/zh/community/code_contribution/github-workflow' },
+        { text: 'Pull Request 指南', link: '/zh/community/code_contribution/pull-requests' },
+        { text: '行为准则', link: '/zh/community/code_contribution/code-of-conduct' },
         { text: 'Rust语言代码风格', link: '/zh/community/code_contribution/rust-coding-style' },
         { text: 'C语言代码风格', link: '/zh/community/code_contribution/c-coding-style' },
         { text: '代码提交规范', link: '/zh/community/code_contribution/conventional-commit' }

@@ -39,6 +39,13 @@ mkdir -p "$PACK"
 for tag in V0.4.0 V0.3.0 V0.2.0 V0.1.10 V0.1.9 V0.1.8 V0.1.7 V0.1.6 V0.1.5 V0.1.4 V0.1.3 V0.1.2 V0.1.1 V0.1.0; do
   if [[ -d "$OUT/_sphinx_build/html/$tag" ]]; then
     cp -a "$OUT/_sphinx_build/html/$tag" "$PACK/$tag"
+    # The DragonOS forum (bbs.dragonos.org.cn) has been shut down. The Sphinx theme
+    # puts a link to it in the footer of every page; drop that footer entry so a
+    # re-export does not bring the dead link back. Links inside page bodies are
+    # left untouched, like the pages frozen in archives/html/.
+    find "$PACK/$tag" -name '*.html' -print0 \
+      | xargs -0 -r sed -i \
+        -e 's# | 论坛 <a href="https://bbs\.dragonos\.org\.cn">https://bbs\.dragonos\.org\.cn</a>##'
   else
     echo "warning: missing $tag in sphinx-multiversion output" >&2
   fi

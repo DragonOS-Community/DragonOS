@@ -507,6 +507,22 @@ pub fn change_root_fs() -> Result<(), SystemError> {
     return Ok(());
 }
 
+impl crate::tracepoint::TraceEventField for InodeMode {
+    const SIZE: usize = core::mem::size_of::<u32>();
+    const ALIGN: usize = core::mem::align_of::<u32>();
+    const SIGNED: bool = false;
+    const TYPE_NAME: &'static str = "InodeMode";
+
+    fn write_ne(self, dst: &mut [u8]) -> bool {
+        <u32 as crate::tracepoint::TraceEventField>::write_ne(self.bits(), dst)
+    }
+
+    fn read_ne(src: &[u8]) -> Option<Self> {
+        let bits = <u32 as crate::tracepoint::TraceEventField>::read_ne(src)?;
+        Self::from_bits(bits)
+    }
+}
+
 // SAFETY: this VFS mkdir event is emitted from syscall process context and is
 // not reachable from x86 NMI/MCE handlers.
 unsafe_define_event_trace!(

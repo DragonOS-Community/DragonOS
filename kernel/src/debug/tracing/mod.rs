@@ -89,13 +89,6 @@ impl KernInodePrivateData {
 }
 
 impl KernFilePrivateData {
-    pub fn tracepipe(&mut self) -> Option<&mut crate::tracepoint::TracePipeSnapshot> {
-        return match self {
-            KernFilePrivateData::TracePipe(snapshot) => Some(snapshot),
-            _ => None,
-        };
-    }
-
     pub fn trace_saved_cmdlines(&mut self) -> Option<&mut TraceCmdLineCacheSnapshot> {
         return match self {
             KernFilePrivateData::TraceSavedCmdlines(cache) => Some(cache),

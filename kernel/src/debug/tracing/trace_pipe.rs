@@ -1,9 +1,10 @@
 use crate::filesystem::kernfs::callback::{KernCallbackData, KernFSCallback, KernFilePrivateData};
 use crate::filesystem::kernfs::{KernFSInodeArgs, KernInodeType};
+use crate::filesystem::vfs::file::FilePrivateData;
 use crate::filesystem::vfs::InodeMode;
 use crate::filesystem::vfs::PollStatus;
 use crate::libs::wait_queue::WaitQueue;
-use crate::tracepoint::{TraceEntryParser, TracePipeOps};
+use crate::tracepoint::{TraceCmdLineCache, TraceEntryParser, TracePipeOps};
 use alloc::string::String;
 use core::fmt::Debug;
 use system_error::SystemError;
@@ -13,14 +14,14 @@ fn common_trace_pipe_read(
     buf: &mut [u8],
 ) -> Result<usize, SystemError> {
     let manager = super::events::tracing_events_manager();
-    let tracepint_map = manager.tracepoint_map();
+    let tracepoint_map = manager.tracepoint_map();
     let trace_cmdline_cache = super::TRACE_CMDLINE_CACHE.lock();
     // read real trace data
     let mut copy_len = 0;
     let mut peek_flag = false;
     loop {
         if let Some(record) = trace_buf.peek() {
-            let record_str = TraceEntryParser::parse(&tracepint_map, &trace_cmdline_cache, record);
+            let record_str = TraceEntryParser::parse(tracepoint_map, &trace_cmdline_cache, record);
             if copy_len + record_str.len() > buf.len() {
                 break; // Buffer is full
             }
@@ -52,21 +53,32 @@ impl KernFSCallback for TraceCallBack {
 
     fn read(
         &self,
-        mut data: KernCallbackData,
+        data: KernCallbackData,
         buf: &mut [u8],
         offset: usize,
     ) -> Result<usize, SystemError> {
-        let pri_data = data.file_private_data_mut().as_mut().unwrap();
-        let snapshot = pri_data.tracepipe().unwrap();
-
-        let default_fmt_str = snapshot.default_fmt_str();
-        if offset >= default_fmt_str.len() {
-            common_trace_pipe_read(snapshot, buf)
-        } else {
-            let len = buf.len().min(default_fmt_str.len() - offset);
-            buf[..len].copy_from_slice(&default_fmt_str.as_bytes()[offset..offset + len]);
-            Ok(len)
+        if buf.is_empty() {
+            return Ok(0);
         }
+
+        let mut private_data = data.into_file_private_data();
+        let FilePrivateData::Kernfs(state) = &mut *private_data else {
+            return Err(SystemError::EINVAL);
+        };
+        if let Some(KernFilePrivateData::TracePipe(snapshot)) = state {
+            let tracepoints = super::events::tracing_events_manager().tracepoint_map();
+            let cmdlines = TraceCmdLineCache::try_copy(&super::TRACE_CMDLINE_CACHE)?;
+            let text = snapshot.format_text(tracepoints, &cmdlines)?;
+            *state = Some(KernFilePrivateData::DebugTextSnapshot(text));
+        }
+
+        let Some(KernFilePrivateData::DebugTextSnapshot(text)) = state else {
+            return Err(SystemError::EINVAL);
+        };
+        let remaining = text.as_bytes().get(offset..).unwrap_or_default();
+        let len = buf.len().min(remaining.len());
+        buf[..len].copy_from_slice(&remaining[..len]);
+        Ok(len)
     }
 
     fn write(

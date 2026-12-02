@@ -93,6 +93,14 @@ impl<'a> KernCallbackData<'a> {
         }
     }
 
+    /// Keep the open file state locked without retaining the inode state lock.
+    pub(crate) fn into_file_private_data(self) -> MutexGuard<'a, FilePrivateData> {
+        let Self {
+            file_private_data, ..
+        } = self;
+        file_private_data
+    }
+
     pub fn callback_read(&self, buf: &mut [u8], offset: usize) -> Result<usize, SystemError> {
         let private_data = self.private_data();
         if let Some(private_data) = private_data {

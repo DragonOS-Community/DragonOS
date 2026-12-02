@@ -1,10 +1,12 @@
 use crate::{
+    libs::spinlock::SpinLock,
     process::preempt::PreemptGuard,
     smp::core::smp_get_processor_id,
     time::Instant,
     tracepoint::{TraceEntry, TracePointMap},
 };
 use alloc::{format, string::String, vec::Vec};
+use system_error::SystemError;
 
 #[derive(Debug, Clone)]
 pub(crate) struct TraceStamp {
@@ -110,7 +112,7 @@ impl TracePipeSnapshot {
     }
 
     /// The formatted string representation to be used as a header for the trace pipe output.
-    pub fn default_fmt_str(&self) -> String {
+    fn default_fmt_str(&self) -> String {
         let show = "#
 #
 #                                _-----=> irqs-off/BH-disabled
@@ -129,23 +131,19 @@ impl TracePipeSnapshot {
             show
         )
     }
-}
-
-impl TracePipeOps for TracePipeSnapshot {
-    fn peek(&self) -> Option<&TraceRecord> {
-        self.0.first()
-    }
-
-    fn pop(&mut self) -> Option<TraceRecord> {
-        if self.0.is_empty() {
-            None
-        } else {
-            Some(self.0.remove(0))
+    pub(crate) fn format_text(
+        &self,
+        tracepoints: &TracePointMap,
+        cmdlines: &TraceCmdLineCache,
+    ) -> Result<String, SystemError> {
+        let mut text = self.default_fmt_str();
+        for record in &self.0 {
+            let line = TraceEntryParser::parse(tracepoints, cmdlines, record);
+            text.try_reserve(line.len())
+                .map_err(|_| SystemError::ENOMEM)?;
+            text.push_str(&line);
         }
-    }
-
-    fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        Ok(text)
     }
 }
 
@@ -218,6 +216,24 @@ impl TraceCmdLineCache {
     /// Create a snapshot of the current state of the command line cache.
     pub fn snapshot(&self) -> TraceCmdLineCacheSnapshot {
         TraceCmdLineCacheSnapshot::new(self.cmdline.clone())
+    }
+
+    /// Copy the names for a text reader. Grow the copy with the source unlocked.
+    pub(crate) fn try_copy(cache: &SpinLock<Self>) -> Result<Self, SystemError> {
+        let mut cmdline = Vec::new();
+        loop {
+            let source = cache.lock();
+            let len = source.cmdline.len();
+            if cmdline.capacity() >= len {
+                cmdline.extend_from_slice(&source.cmdline);
+                return Ok(Self {
+                    cmdline,
+                    max_record: source.max_record,
+                });
+            }
+            drop(source);
+            cmdline.try_reserve(len).map_err(|_| SystemError::ENOMEM)?;
+        }
     }
 }
 

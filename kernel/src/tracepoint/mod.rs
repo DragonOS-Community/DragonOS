@@ -22,9 +22,10 @@ pub use point::{
 };
 use system_error::SystemError;
 pub use trace_pipe::{
-    TraceCmdLineCache, TraceCmdLineCacheSnapshot, TraceEntryParser, TracePipeOps, TracePipeRaw,
-    TracePipeSnapshot,
+    TraceCmdLineCache, TraceCmdLineCacheSnapshot, TracePipeRaw, TracePipeSnapshot,
 };
+
+pub(crate) use trace_pipe::{TraceEntryParser, TracePipeOps, TraceStamp};
 
 use crate::libs::spinlock::{SpinLock, SpinLockGuard};
 

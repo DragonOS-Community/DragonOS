@@ -10,7 +10,7 @@ use crate::filesystem::kernfs::KernFSInode;
 use crate::filesystem::vfs::InodeMode;
 use crate::filesystem::vfs::PollStatus;
 use crate::libs::spinlock::SpinLock;
-use crate::tracepoint::{TraceCmdLineCacheSnapshot, TracePointInfo};
+use crate::tracepoint::{TraceCmdLineCacheSnapshot, TracePointInfo, TraceStamp};
 use alloc::string::ToString;
 use alloc::sync::Arc;
 use system_error::SystemError;
@@ -25,12 +25,7 @@ static TRACE_RAW_PIPE: SpinLock<crate::tracepoint::TracePipeRaw> =
 static TRACE_CMDLINE_CACHE: SpinLock<crate::tracepoint::TraceCmdLineCache> =
     SpinLock::new(crate::tracepoint::TraceCmdLineCache::new(128));
 
-pub fn trace_pipe_push_raw_record(record: &[u8]) {
-    // log::debug!("trace_pipe_push_raw_record: {}", record.len());
-    TRACE_RAW_PIPE.lock().push_event(record.to_vec());
-}
-
-pub fn trace_cmdline_push(pid: u32) {
+pub(crate) fn trace_pipe_record(pid: u32, payload: &[u8], stamp: TraceStamp) {
     let process = crate::process::ProcessManager::current_pcb();
     let binding = process.basic();
     let pname = binding
@@ -42,6 +37,10 @@ pub fn trace_cmdline_push(pid: u32) {
         .next_back()
         .unwrap_or("unknown");
     TRACE_CMDLINE_CACHE.lock().insert(pid, pname.to_string());
+    drop(binding);
+
+    let payload = payload.to_vec();
+    TRACE_RAW_PIPE.lock().push_event(payload, stamp);
 }
 
 #[allow(unused)]

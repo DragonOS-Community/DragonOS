@@ -1,24 +1,48 @@
 use crate::{
+    process::preempt::PreemptGuard,
     smp::core::smp_get_processor_id,
+    time::Instant,
     tracepoint::{TraceEntry, TracePointMap},
 };
 use alloc::{format, string::String, vec::Vec};
 
-pub trait TracePipeOps {
+#[derive(Debug, Clone)]
+pub(crate) struct TraceStamp {
+    micros: i64,
+    cpu: u32,
+}
+
+impl TraceStamp {
+    pub(crate) fn capture() -> Self {
+        let _preempt = PreemptGuard::new();
+        Self {
+            micros: Instant::now().total_micros(),
+            cpu: smp_get_processor_id().data(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct TraceRecord {
+    payload: Vec<u8>,
+    stamp: TraceStamp,
+}
+
+pub(crate) trait TracePipeOps {
     /// Returns the first event in the trace pipe buffer without removing it.
-    fn peek(&self) -> Option<&Vec<u8>>;
+    fn peek(&self) -> Option<&TraceRecord>;
 
     /// Remove and return the first event in the trace pipe buffer.
-    fn pop(&mut self) -> Option<Vec<u8>>;
+    fn pop(&mut self) -> Option<TraceRecord>;
 
     /// Whether the trace pipe buffer is empty.
     fn is_empty(&self) -> bool;
 }
 
-/// A raw trace pipe buffer that stores trace events as byte vectors.
+/// The live text trace buffer, with source metadata kept outside each event payload.
 pub struct TracePipeRaw {
     max_record: usize,
-    event_buf: Vec<Vec<u8>>,
+    event_buf: Vec<TraceRecord>,
 }
 
 impl TracePipeRaw {
@@ -41,11 +65,11 @@ impl TracePipeRaw {
     }
 
     /// Push a new event into the trace pipe buffer.
-    pub fn push_event(&mut self, event: Vec<u8>) {
+    pub(crate) fn push_event(&mut self, payload: Vec<u8>, stamp: TraceStamp) {
         if self.event_buf.len() >= self.max_record {
             self.event_buf.remove(0); // Remove the oldest record
         }
-        self.event_buf.push(event);
+        self.event_buf.push(TraceRecord { payload, stamp });
     }
 
     /// Clear the trace pipe buffer.
@@ -60,11 +84,11 @@ impl TracePipeRaw {
 }
 
 impl TracePipeOps for TracePipeRaw {
-    fn peek(&self) -> Option<&Vec<u8>> {
+    fn peek(&self) -> Option<&TraceRecord> {
         self.event_buf.first()
     }
 
-    fn pop(&mut self) -> Option<Vec<u8>> {
+    fn pop(&mut self) -> Option<TraceRecord> {
         if self.event_buf.is_empty() {
             None
         } else {
@@ -78,10 +102,10 @@ impl TracePipeOps for TracePipeRaw {
 }
 
 #[derive(Debug, Clone)]
-pub struct TracePipeSnapshot(Vec<Vec<u8>>);
+pub struct TracePipeSnapshot(Vec<TraceRecord>);
 
 impl TracePipeSnapshot {
-    pub fn new(event_buf: Vec<Vec<u8>>) -> Self {
+    fn new(event_buf: Vec<TraceRecord>) -> Self {
         Self(event_buf)
     }
 
@@ -108,11 +132,11 @@ impl TracePipeSnapshot {
 }
 
 impl TracePipeOps for TracePipeSnapshot {
-    fn peek(&self) -> Option<&Vec<u8>> {
+    fn peek(&self) -> Option<&TraceRecord> {
         self.0.first()
     }
 
-    fn pop(&mut self) -> Option<Vec<u8>> {
+    fn pop(&mut self) -> Option<TraceRecord> {
         if self.0.is_empty() {
             None
         } else {
@@ -261,15 +285,16 @@ mod cmdline_cache_tests {
     }
 }
 
-pub struct TraceEntryParser;
+pub(crate) struct TraceEntryParser;
 
 impl TraceEntryParser {
     /// Parse the trace entry and return a formatted string.
-    pub fn parse(
+    pub(crate) fn parse(
         tracepoint_map: &TracePointMap,
         cmdline_cache: &TraceCmdLineCache,
-        entry: &[u8],
+        record: &TraceRecord,
     ) -> String {
+        let entry = &record.payload;
         let trace_entry = unsafe { &*(entry.as_ptr() as *const TraceEntry) };
         let id = trace_entry.type_ as u32;
         let tracepoint = tracepoint_map.get(&id).expect("TracePoint not found");
@@ -277,21 +302,18 @@ impl TraceEntryParser {
         let offset = core::mem::size_of::<TraceEntry>();
         let str = fmt_func(&entry[offset..]);
 
-        let time = crate::time::Instant::now().total_micros() * 1000; // Convert to nanoseconds
-        let cpu_id = smp_get_processor_id().data();
-
         // Copy the packed field to a local variable to avoid unaligned reference
         let pid = trace_entry.pid;
         let pname = cmdline_cache.get(pid as u32).unwrap_or("<...>");
 
-        let secs = time / 1_000_000_000;
-        let usec_rem = time % 1_000_000_000 / 1000;
+        let secs = record.stamp.micros / 1_000_000;
+        let usec_rem = record.stamp.micros % 1_000_000;
 
         format!(
             "{:>16}-{:<7} [{:03}] {} {:5}.{:06}: {}({})\n",
             pname,
             pid,
-            cpu_id,
+            record.stamp.cpu,
             trace_entry.trace_print_lat_fmt(),
             secs,
             usec_rem,

@@ -190,11 +190,14 @@ macro_rules! unsafe_define_event_trace{
                 event_buf.extend_from_slice(dynamic_value);
                 event_buf.push(0);
 
+                let stamp = [<__ $name>].is_trace_pipe_enabled()
+                    .then($crate::tracepoint::TraceStamp::capture);
                 [<__ $name>].for_each_raw_callback(|callback| callback.call(&event_buf));
 
-                if [<__ $name>].is_trace_pipe_enabled() {
-                    $crate::debug::tracing::trace_cmdline_push(common_pid as u32);
-                    $crate::debug::tracing::trace_pipe_push_raw_record(&event_buf);
+                if let Some(stamp) =
+                    stamp.filter(|_| [<__ $name>].is_trace_pipe_enabled())
+                {
+                    $crate::debug::tracing::trace_pipe_record(common_pid as u32, &event_buf, stamp);
                 }
             }
 
@@ -392,11 +395,14 @@ macro_rules! unsafe_define_event_trace{
                     )
                 };
 
+                let stamp = [<__ $name>].is_trace_pipe_enabled()
+                    .then($crate::tracepoint::TraceStamp::capture);
                 [<__ $name>].for_each_raw_callback(|callback| callback.call(event_buf));
 
-                if [<__ $name>].is_trace_pipe_enabled() {
-                    $crate::debug::tracing::trace_cmdline_push(pid as u32);
-                    $crate::debug::tracing::trace_pipe_push_raw_record(event_buf);
+                if let Some(stamp) =
+                    stamp.filter(|_| [<__ $name>].is_trace_pipe_enabled())
+                {
+                    $crate::debug::tracing::trace_pipe_record(pid as u32, event_buf, stamp);
                 }
             }
 

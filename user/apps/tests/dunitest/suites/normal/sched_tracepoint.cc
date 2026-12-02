@@ -21,9 +21,11 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -312,6 +314,112 @@ TEST(SyscallTracepoint, OpenatRecordsItsOwnCalls) {
     EXPECT_EQ(2, count);
     EXPECT_TRUE(saw_dir);
     EXPECT_TRUE(saw_invalid);
+}
+
+TEST(SyscallTracepoint, TextRecordsKeepSourceCpuAndTime) {
+    cpu_set_t available;
+    ASSERT_EQ(0, sched_getaffinity(0, sizeof(available), &available)) << strerror(errno);
+    ScopedAffinity affinity_guard(available);
+    int source_cpu = -1;
+    int reader_cpu = -1;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, &available)) continue;
+        if (source_cpu < 0) {
+            source_cpu = cpu;
+        } else {
+            reader_cpu = cpu;
+            break;
+        }
+    }
+    ASSERT_GE(reader_cpu, 0) << "SMP acceptance requires at least two available CPUs";
+    auto pin = [](int cpu) {
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        CPU_SET(cpu, &mask);
+        return sched_setaffinity(0, sizeof(mask), &mask);
+    };
+
+    char root[128] = {};
+    snprintf(root, sizeof(root), "/tmp/openat_source_trace_%d", getpid());
+    ASSERT_EQ(0, mkdir(root, 0755)) << strerror(errno);
+    DebugfsMount guard(root);
+    ASSERT_TRUE(mount_debugfs(root));
+    guard.mark_mounted();
+    const std::string tracing = std::string(root) + "/tracing";
+    const std::string trace = tracing + "/trace";
+    const std::string enable = tracing + "/events/syscalls/sys_enter_openat/enable";
+    ASSERT_TRUE(write_file(trace.c_str(), "0"));
+    guard.arm_enable(enable.c_str());
+
+    ASSERT_EQ(0, pin(source_cpu));
+    ASSERT_TRUE(write_file(enable.c_str(), "1"));
+    const char path[] = "/dev/null";
+    timespec before[2] = {};
+    timespec after[2] = {};
+    for (int i = 0; i < 2; ++i) {
+        if (i > 0) {
+            const timespec interval = {0, 20'000'000};
+            ASSERT_EQ(0, nanosleep(&interval, nullptr));
+        }
+        ASSERT_EQ(0, clock_gettime(CLOCK_MONOTONIC, &before[i]));
+        const long fd = syscall(SYS_openat, AT_FDCWD, path, O_RDONLY, 0);
+        ASSERT_GE(fd, 0) << strerror(errno);
+        const int clock_result = clock_gettime(CLOCK_MONOTONIC, &after[i]);
+        EXPECT_EQ(0, close(static_cast<int>(fd)));
+        ASSERT_EQ(0, clock_result);
+    }
+    ASSERT_TRUE(write_file(enable.c_str(), "0"));
+    ASSERT_EQ(0, pin(reader_cpu));
+
+    const std::string tid = "-" + std::to_string(syscall(SYS_gettid)) + " ";
+    char event[96] = {};
+    snprintf(event, sizeof(event), "sys_enter_openat(dfd: %d, path: %#llx,", AT_FDCWD,
+             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(path)));
+    auto matching_lines = [&](const std::string& records) {
+        std::vector<std::string> lines;
+        for (size_t begin = 0; begin < records.size();) {
+            const size_t end = records.find('\n', begin);
+            const std::string line = records.substr(begin, end - begin);
+            if (line.find(tid) != std::string::npos && line.find(event) != std::string::npos) {
+                lines.push_back(line);
+            }
+            if (end == std::string::npos) break;
+            begin = end + 1;
+        }
+        return lines;
+    };
+    auto micros = [](const timespec& ts) {
+        return static_cast<long long>(ts.tv_sec) * 1'000'000 + ts.tv_nsec / 1000;
+    };
+
+    const auto first = matching_lines(read_all(trace.c_str()));
+    ASSERT_EQ(2u, first.size());
+    for (int i = 0; i < 2; ++i) {
+        const auto bracket = first[i].find('[');
+        ASSERT_NE(std::string::npos, bracket) << first[i];
+        int cpu = -1;
+        int fractional = -1;
+        long long seconds = -1;
+        ASSERT_EQ(3, sscanf(first[i].c_str() + bracket, "[%d] %*s %lld.%d:",
+                            &cpu, &seconds, &fractional)) << first[i];
+        const long long stamp = seconds * 1'000'000 + fractional;
+        EXPECT_EQ(source_cpu, cpu);
+        EXPECT_GE(stamp, micros(before[i]));
+        EXPECT_LE(stamp, micros(after[i]));
+    }
+
+    const timespec reader_delay = {0, 20'000'000};
+    ASSERT_EQ(0, nanosleep(&reader_delay, nullptr));
+    EXPECT_EQ(first, matching_lines(read_all(trace.c_str())));
+
+    // The events above are already queued; a live trace_pipe read has no EOF.
+    const int pipe = open((tracing + "/trace_pipe").c_str(), O_RDONLY);
+    ASSERT_GE(pipe, 0) << strerror(errno);
+    char buf[4096];
+    const ssize_t size = read(pipe, buf, sizeof(buf));
+    EXPECT_EQ(0, close(pipe));
+    ASSERT_GT(size, 0) << strerror(errno);
+    EXPECT_EQ(first, matching_lines(std::string(buf, static_cast<size_t>(size))));
 }
 
 TEST(SyscallTracepoint, WriteFormatsFixedArgumentArray) {

@@ -245,6 +245,12 @@ TEST(SyscallTracepoint, OpenatRecordsItsOwnCalls) {
 
     const std::string trace = std::string(root) + "/tracing/trace";
     const std::string enable = std::string(root) + "/tracing/events/syscalls/sys_enter_openat/enable";
+    const std::string format_path = std::string(root) + "/tracing/events/syscalls/sys_enter_openat/format";
+    const std::string format = read_all(format_path.c_str());
+    EXPECT_NE(std::string::npos, format.find("field: i32 dfd offset: 8; size: 4; signed: 1;"));
+    EXPECT_NE(std::string::npos, format.find("field: u64 path offset: 12; size: 8; signed: 0;"));
+    EXPECT_NE(std::string::npos, format.find("field: u32 o_flags offset: 20; size: 4; signed: 0;"));
+    EXPECT_NE(std::string::npos, format.find("field: u32 mode offset: 24; size: 4; signed: 0;"));
     ASSERT_TRUE(write_file(trace.c_str(), "0"));
     const int control = open(enable.c_str(), O_WRONLY);
     ASSERT_GE(control, 0) << strerror(errno);
@@ -255,8 +261,11 @@ TEST(SyscallTracepoint, OpenatRecordsItsOwnCalls) {
     }
     guard.arm_enable(enable.c_str());
 
+    const char leaf[] = "null";
+    constexpr int flags = O_RDONLY | O_CLOEXEC;
+    constexpr unsigned int mode = 0640;
     EXPECT_EQ(1, write(control, "1", 1));
-    long fd = syscall(SYS_openat, dir, "null", O_RDONLY, 0);
+    long fd = syscall(SYS_openat, dir, leaf, flags, mode);
     EXPECT_GE(fd, 0) << strerror(errno);
     if (fd >= 0) close(static_cast<int>(fd));
     EXPECT_EQ(-1, syscall(SYS_openat, -1, "null", O_RDONLY, 0));
@@ -282,7 +291,9 @@ TEST(SyscallTracepoint, OpenatRecordsItsOwnCalls) {
     close(control);
 
     const std::string tid = "-" + std::to_string(syscall(SYS_gettid)) + " ";
-    const std::string expected = "sys_enter_openat(dfd: " + std::to_string(dir) + ",";
+    char expected[160] = {};
+    snprintf(expected, sizeof(expected), "sys_enter_openat(dfd: %d, path: %#llx, o_flags: %d, mode: %u)",
+             dir, static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(leaf)), flags, mode);
     const std::string records = read_all(trace.c_str());
     int count = 0;
     bool saw_dir = false;
@@ -301,6 +312,33 @@ TEST(SyscallTracepoint, OpenatRecordsItsOwnCalls) {
     EXPECT_EQ(2, count);
     EXPECT_TRUE(saw_dir);
     EXPECT_TRUE(saw_invalid);
+}
+
+TEST(SyscallTracepoint, WriteFormatsFixedArgumentArray) {
+    char root[128] = {};
+    snprintf(root, sizeof(root), "/tmp/write_trace_%d", getpid());
+    ASSERT_EQ(0, mkdir(root, 0755)) << strerror(errno);
+    DebugfsMount guard(root);
+    ASSERT_TRUE(mount_debugfs(root));
+    guard.mark_mounted();
+
+    const std::string trace = std::string(root) + "/tracing/trace";
+    const std::string enable = std::string(root) + "/tracing/events/syscalls/sys_enter_write/enable";
+    ASSERT_TRUE(write_file(trace.c_str(), "0"));
+    const int input = open("/dev/null", O_WRONLY);
+    ASSERT_GE(input, 0) << strerror(errno);
+    guard.arm_enable(enable.c_str());
+    EXPECT_TRUE(write_file(enable.c_str(), "1"));
+    const char payload = 'x';
+    EXPECT_EQ(1, syscall(SYS_write, input, &payload, 1, 0, 0, 0));
+    EXPECT_EQ(0, close(input));
+    ASSERT_TRUE(write_file(enable.c_str(), "0"));
+
+    char args[160] = {};
+    snprintf(args, sizeof(args), "sys_enter_write(id: %ld, args: [%d, %llu, 1, 0, 0, 0])",
+             static_cast<long>(SYS_write), input,
+             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&payload)));
+    EXPECT_NE(std::string::npos, read_all(trace.c_str()).find(args));
 }
 
 // 事件文件存在且 format 含全部字段。

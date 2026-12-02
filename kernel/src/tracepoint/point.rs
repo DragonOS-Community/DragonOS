@@ -178,7 +178,7 @@ pub trait TracePointCallBackFunc: Send + Sync {
     fn call(&self, entry: &[u8]);
 }
 
-/// Scalar field types supported by dynamically-sized trace records.
+/// Field codec used by dynamic records and by fixed-record formatters.
 ///
 /// The codec writes fields explicitly instead of copying a Rust structure's
 /// object representation, so padding bytes never become part of the ABI.
@@ -219,6 +219,43 @@ macro_rules! impl_trace_event_field {
 }
 
 impl_trace_event_field!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+
+macro_rules! impl_trace_array_field {
+    ($item:ty, $len:expr) => {
+        impl TraceEventField for [$item; $len] {
+            const SIZE: usize = core::mem::size_of::<Self>();
+            const ALIGN: usize = core::mem::align_of::<Self>();
+            const SIGNED: bool = false;
+            const TYPE_NAME: &'static str = stringify!([$item; $len]);
+
+            fn write_ne(self, dst: &mut [u8]) -> bool {
+                dst.len() == Self::SIZE
+                    && self
+                        .into_iter()
+                        .zip(dst.chunks_exact_mut(<$item as TraceEventField>::SIZE))
+                        .all(|(field, bytes)| field.write_ne(bytes))
+            }
+
+            fn read_ne(src: &[u8]) -> Option<Self> {
+                if src.len() != Self::SIZE {
+                    return None;
+                }
+                let mut value = [0; $len];
+                for (field, bytes) in value
+                    .iter_mut()
+                    .zip(src.chunks_exact(<$item as TraceEventField>::SIZE))
+                {
+                    *field = <$item as TraceEventField>::read_ne(bytes)?;
+                }
+                Some(value)
+            }
+        }
+    };
+}
+
+impl_trace_array_field!(u8, 16);
+impl_trace_array_field!(u8, 64);
+impl_trace_array_field!(u64, 6);
 
 impl TracePoint {
     pub(crate) const fn new(

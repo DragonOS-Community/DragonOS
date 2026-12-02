@@ -351,20 +351,22 @@ macro_rules! unsafe_define_event_trace{
                 print_func:[<trace_default_ $name>],
             };
 
+            #[repr(C, packed)]
+            #[allow(non_camel_case_types)]
+            struct [<__ $name _PackedEntry>] {
+                $($entry: $entry_type,)*
+            }
+
             #[allow(unused,non_snake_case)]
             #[allow(clippy::redundant_field_names)]
             pub fn [<trace_default_ $name>](_data:&(dyn core::any::Any+Send+Sync), $($arg:$arg_type),* ){
                 #[repr(C, packed)]
-                struct Entry {
-                    $($entry: $entry_type,)*
-                }
-                #[repr(C, packed)]
                 struct FullEntry {
                     common: $crate::tracepoint::TraceEntry,
-                    entry: Entry,
+                    entry: [<__ $name _PackedEntry>],
                 }
 
-                let entry = Entry {
+                let entry = [<__ $name _PackedEntry>] {
                     $($assign: $value,)*
                 };
 
@@ -400,12 +402,20 @@ macro_rules! unsafe_define_event_trace{
 
             #[allow(unused,non_snake_case)]
             pub fn [<trace_fmt_ $name>](buf: &[u8]) -> alloc::string::String {
-                #[repr(C)]
                 struct Entry {
                     $($entry: $entry_type,)*
                 }
-                let $tp_ident = unsafe {
-                    &*(buf.as_ptr() as *const Entry)
+                let decode = || {
+                    Some(Entry {
+                        $($entry: {
+                            let offset = core::mem::offset_of!([<__ $name _PackedEntry>], $entry);
+                            let bytes = buf.get(offset..)?.get(..core::mem::size_of::<$entry_type>())?;
+                            <$entry_type as $crate::tracepoint::TraceEventField>::read_ne(bytes)?
+                        },)*
+                    })
+                };
+                let Some($tp_ident) = decode() else {
+                    return alloc::string::String::from("<invalid trace record>");
                 };
                 let fmt = format!("{}", $fmt_expr);
                 fmt
@@ -426,11 +436,11 @@ macro_rules! unsafe_define_event_trace{
                         _ => false,
                     }
                 }
-                let mut offset = 8;
                 $(
+                    let offset = core::mem::size_of::<$crate::tracepoint::TraceEntry>()
+                        + core::mem::offset_of!([<__ $name _PackedEntry>], $entry);
                     fmt.push_str(&format!("\tfield: {} {} offset: {}; size: {}; signed: {};\n",
                         stringify!($entry_type), stringify!($entry), offset, core::mem::size_of::<$entry_type>(), if is_signed::<$entry_type>() { 1 } else { 0 }));
-                    offset += core::mem::size_of::<$entry_type>();
                 )*
                 fmt.push_str(&format!("\nprint fmt: \"{}\"", stringify!($fmt_expr)));
                 fmt

@@ -616,6 +616,8 @@ fn de_thread(
 
         let _cpuset_guard = crate::cgroup::cpuset::lock();
         let membership_guard = crate::process::pid::pid_membership_lock();
+        // A non-leader exec keeps the process birth time when it takes the TGID.
+        current.set_start_boottime_ns(leader.start_boottime_ns());
         ProcessManager::exchange_tid_and_raw_pids(&current, leader);
 
         current

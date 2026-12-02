@@ -93,6 +93,7 @@ struct ProcStatSnapshot {
     priority: i64,
     nice: i64,
     num_threads: i64,
+    starttime: u64,
     vsize_bytes: u64,
     rss_pages: u64,
     /// Field 38: Linux `task_struct::exit_signal`.
@@ -202,7 +203,7 @@ fn generate_linux_proc_stat_line(snapshot: &ProcStatSnapshot) -> String {
     line.push_ll(snapshot.nice); // 19 nice
     line.push_ll(snapshot.num_threads); // 20 num_threads
     line.push_ull(0); // 21 itrealvalue (Linux always emits 0)
-    line.push_ull(0); // 22 starttime
+    line.push_ull(snapshot.starttime); // 22 starttime
     line.push_ull(snapshot.vsize_bytes); // 23 vsize
     line.push_ull(snapshot.rss_pages); // 24 rss
 
@@ -346,6 +347,7 @@ impl StatFileOps {
             priority,
             nice,
             num_threads,
+            starttime: ns_to_clock_t(pcb.start_boottime_ns()),
             vsize_bytes,
             rss_pages,
             exit_signal,

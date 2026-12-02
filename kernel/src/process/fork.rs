@@ -1064,6 +1064,9 @@ impl ProcessManager {
             let mut inherited_ptrace_session = None;
             let needs_oom_score_adj_sync = Self::needs_oom_score_adj_clone_vm_sync(&clone_flags);
             let publish_result: Result<(), SystemError> = loop {
+                // Retry paths can allocate before re-entering publication.
+                // Sample the new task's birth before acquiring the PID locks.
+                pcb.set_start_boottime_ns(crate::time::timekeeping::boottime_ns());
                 let oom_score_adj_guard =
                     needs_oom_score_adj_sync.then(ProcessManager::lock_oom_score_adj);
                 // Keep PGID/SID publication ordered before the relation lock, the

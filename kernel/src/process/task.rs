@@ -155,6 +155,8 @@ impl core::ops::DerefMut for ProcessControlBlock {
 /// before its objcg receipt; weak PID/stack links only retain the thin header.
 #[derive(Debug)]
 pub struct ProcessControlBlockData {
+    // Set before publication. Non-leader exec inherits the old leader's value.
+    start_boottime_ns: AtomicU64,
     pub(crate) memory_high_debt: AtomicU64,
     pub(crate) memory_high_wait: SpinLock<Option<Arc<crate::cgroup::memory::high::HighWait>>>,
     /// Temporary stacked-I/O allocation ownership, not cgroup membership.
@@ -707,6 +709,14 @@ impl ProcessControlBlock {
             .expect("idle scheduler preparation failed");
     }
 
+    pub(crate) fn start_boottime_ns(&self) -> u64 {
+        self.start_boottime_ns.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn set_start_boottime_ns(&self, ns: u64) {
+        self.start_boottime_ns.store(ns, Ordering::Relaxed);
+    }
+
     /// Returns whether the process is a kernel thread.
     ///
     /// # Returns
@@ -889,6 +899,7 @@ impl ProcessControlBlock {
             let arch_info = SpinLock::new(ArchPCBInfo::new(&kstack));
 
             let data = ProcessControlBlockData {
+                start_boottime_ns: AtomicU64::new(0),
                 pid: AtomicRawPid::new(raw_pid),
                 tgid: raw_pid,
                 thread_pid: RwLock::new(None),

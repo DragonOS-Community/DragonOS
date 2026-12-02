@@ -31,4 +31,4 @@ DragonOS对内核引导加载程序进行了抽象，体现为`BootCallbacks`这
 
 - [GNU GRUB Manual 2.06](https://www.gnu.org/software/grub/manual/grub/grub.html)
 
-- [UEFI/Legacy启动 - yujianwu - DragonOS社区](https://bbs.dragonos.org/forum.php?mod=viewthread&tid=46)
+- [DragonStub](https://github.com/DragonOS-Community/DragonStub) - DragonOS 的 EFI stub，基于 Linux EFI stub 实现

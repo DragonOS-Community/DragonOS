@@ -4,13 +4,15 @@
 
 Community Public Email: contact@DragonOS.org
 
-Community Management Staff Information: https://community.dragonos.org/governance/staff-info.html
-
-Development Discussion QQ Group: 115763565
+Development Discussion QQ Groups: Group 1 115763565 (full), Group 2 476358494
 
 DragonOS Official Website: https://DragonOS.org
 
-To learn about development updates and tasks, please visit the DragonOS forum: https://bbs.dragonos.org.cn
+Bilibili: https://space.bilibili.com/3546596807542790 (search for "DragonOS开源社区")
+
+WeChat Official Account: "DragonOS"
+
+To follow development updates, join discussions or claim tasks, please visit the DragonOS GitHub repository: https://github.com/DragonOS-Community/DragonOS
 
 ## Sponsorship and Donations
 

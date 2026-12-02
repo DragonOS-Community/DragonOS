@@ -3,9 +3,8 @@
   <h2>Lightweight Rust OS Kernel for the Agent Native Era</h2>
 
 <a href="https://dragonos.org"><img alt="Website" src="https://img.shields.io/badge/Website-DragonOS.org-4c69e4"></a>
-<a href="https://docs.dragonos.org"><img alt="Docs" src="https://img.shields.io/badge/Docs-docs.dragonos.org-2ea44f"></a>
+<a href="https://docs.dragonos.org.cn"><img alt="Docs" src="https://img.shields.io/badge/Docs-docs.dragonos.org.cn-2ea44f"></a>
 <a href="https://ci-dashboard.dragonos.org"><img alt="CI Dashboard" src="https://img.shields.io/badge/CI_Dashboard-Linux_Compatibility-orange"></a>
-<a href="https://bbs.dragonos.org.cn"><img alt="BBS" src="https://img.shields.io/badge/BBS-bbs.dragonos.org.cn-purple"></a>
 <a href="./LICENSE"><img alt="License: GPLv2" src="https://img.shields.io/badge/License-GPLv2-blue"></a>
 
 ---
@@ -29,11 +28,11 @@ DragonOS is a lightweight 64-bit operating system with an independent kernel bui
   - **Networking & Guest-Host Communication**: Independent IPv4 / IPv6 stack, NetNS, `veth`, software bridges, `nftables` / `conntrack`, and **VirtIO-VSOCK**.
   - **Observability & Elasticity**: eBPF, `kprobe`, `uprobe`, `tracepoint`, `perf_event_open`, along with `virtio-balloon` and OOM Killer / Reaper for cloud-native Guest environments.
 
-Explore the full list of capabilities in [Features](https://docs.dragonos.org/introduction/features.html#_genreal_features), or check live Linux compatibility metrics on the [DragonOS CI Dashboard](https://ci-dashboard.dragonos.org).
+Explore the full list of capabilities in [Features](https://docs.dragonos.org.cn/introduction/features.html#_genreal_features), or check live Linux compatibility metrics on the [DragonOS CI Dashboard](https://ci-dashboard.dragonos.org).
 
 ## 📰 Community News
 
-- **2025-12-22**: 🚀 **DragonOS 0.4.0 has been released!** Focused on Linux semantic alignment and container/cloud-native foundations, with major enhancements across I/O multiplexing, POSIX timers, `tmpfs`, mount propagation, and `procfs`. [Read the changelog →](https://docs.dragonos.org/community/ChangeLog/V0.4.x/V0.4.0.html)
+- **2025-12-22**: 🚀 **DragonOS 0.4.0 has been released!** Focused on Linux semantic alignment and container/cloud-native foundations, with major enhancements across I/O multiplexing, POSIX timers, `tmpfs`, mount propagation, and `procfs`. [Read the changelog →](https://docs.dragonos.org.cn/community/ChangeLog/V0.4.x/V0.4.0.html)
 - **2025-12-17**: ☁️ **DragonOS Playground is now live!** Experience DragonOS with zero configuration on the CNB platform with daily nightly builds! [Try it now →](https://cnb.cool/DragonOS-Community/playground)
 - **2025-11-20**: 🚀 DragonOS 0.3.0 has been released! Supports running Go programs directly!
 - **2025-11-18**: 📊 DragonOS CI Dashboard is now live! [Check out DragonOS Linux compatibility data →](https://ci-dashboard.dragonos.org)
@@ -54,21 +53,17 @@ Zero configuration, one-click launch on the CNB cloud-native platform—no local
 
 For local development, we recommend initializing your environment with `tools/bootstrap.sh`. You can also package your own applications and files by building a local Docker image and referencing it in a RootFS Manifest:
 
-- [Building DragonOS — DragonOS Documentation](https://docs.dragonos.org/introduction/build_system.html)
-- [Application Development & Deployment Guide (Docker RootFS Customization)](https://docs.dragonos.org/userland/appdev/)
+- [Building DragonOS — DragonOS Documentation](https://docs.dragonos.org.cn/introduction/build_system.html)
+- [Application Development & Deployment Guide (Docker RootFS Customization)](https://docs.dragonos.org.cn/userland/appdev/)
 
 ## 🤝 Want to Contribute?
 
-Read the [DragonOS Community Introduction Document] to learn how the community operates and how you can contribute.
-
-Feel free to browse issues, join discussions, or visit the DragonOS forum to stay updated on development progress: [https://bbs.dragonos.org.cn](https://bbs.dragonos.org.cn).
+Start with [Contributing to Development](https://docs.dragonos.org.cn/community/code_contribution/) in the documentation for the GitHub workflow, the pull request process and coding style. Then browse issues, join discussions or claim tasks in the [DragonOS repository](https://github.com/DragonOS-Community/DragonOS).
 
 ### Sites & Community
 
 - Official Website: **[DragonOS.org](https://dragonos.org)**
-- Documentation: **[docs.dragonos.org](https://docs.dragonos.org)**
-- Community Portal: **[community.dragonos.org](https://community.dragonos.org)**
-- Contributor Guide: [Contributor Guide](https://community.dragonos.org/contributors/#%E7%A4%BE%E5%8C%BA) (see also [Community Management Team], [SIGs], and [WGs])
+- Documentation: **[docs.dragonos.org.cn](https://docs.dragonos.org.cn)**
 - QQ Group: 476358494
 
 ## 🌟 Sponsors
@@ -104,8 +99,3 @@ This project is open-sourced under the **GPLv2** license. You are welcome to use
 <a href="https://github.com/DragonOS-Community/dragonos/graphs/contributors">
   <img src="https://contrib.rocks/image?repo=dragonos-community/dragonos" />
 </a>
-
-[DragonOS Community Introduction Document]: https://community.dragonos.org/
-[Community Management Team]: https://community.dragonos.org/governance/staff-info.html
-[SIGs]: https://community.dragonos.org/sigs/
-[WGs]: https://community.dragonos.org/wgs/

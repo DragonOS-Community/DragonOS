@@ -3,9 +3,8 @@
   <h2>面向 Agent Native 时代的轻量级 Rust 操作系统内核</h2>
 
 <a href="https://dragonos.org"><img alt="官网" src="https://img.shields.io/badge/%E5%AE%98%E7%BD%91-DragonOS.org-4c69e4"></a>
-<a href="https://docs.dragonos.org"><img alt="文档" src="https://img.shields.io/badge/%E6%96%87%E6%A1%A3-docs.dragonos.org-2ea44f"></a>
+<a href="https://docs.dragonos.org.cn"><img alt="文档" src="https://img.shields.io/badge/%E6%96%87%E6%A1%A3-docs.dragonos.org.cn-2ea44f"></a>
 <a href="https://ci-dashboard.dragonos.org"><img alt="CI Dashboard" src="https://img.shields.io/badge/CI_Dashboard-Linux_%E5%85%BC%E5%AE%B9%E6%80%A7-orange"></a>
-<a href="https://bbs.dragonos.org.cn"><img alt="BBS" src="https://img.shields.io/badge/BBS-bbs.dragonos.org.cn-purple"></a>
 <a href="./LICENSE"><img alt="License: GPLv2" src="https://img.shields.io/badge/License-GPLv2-blue"></a>
 
 ---
@@ -29,11 +28,11 @@ DragonOS 是一个面向 **Agent Native** 时代的轻量级 64 位独立内核�
   - **网络与 Guest-Host 通信**：独立 IPv4 / IPv6 协议栈、NetNS、`veth`、软件网桥、`nftables` / `conntrack` 以及 **VirtIO-VSOCK**。
   - **可观测性与弹性能力**：支持 eBPF、`kprobe`、`uprobe`、`tracepoint`、`perf_event_open`，以及 `virtio-balloon`、OOM Killer / Reaper 等云原生 Guest 机制。
 
-更多已实现功能请查看 [DragonOS 功能特性](https://docs.dragonos.org/zh/introduction/features.html#_genreal_features)，实时系统调用与 Linux 兼容性测试数据请访问 [DragonOS CI Dashboard](https://ci-dashboard.dragonos.org)。
+更多已实现功能请查看 [DragonOS 功能特性](https://docs.dragonos.org.cn/zh/introduction/features.html#_genreal_features)，实时系统调用与 Linux 兼容性测试数据请访问 [DragonOS CI Dashboard](https://ci-dashboard.dragonos.org)。
 
 ## 📰 社区新闻
 
-- **2025-12-22**: 🚀 **DragonOS 0.4.0 已发布！** 聚焦 Linux 语义对齐与容器/云原生基础能力，补强 I/O 多路复用、POSIX 定时器、`tmpfs`、挂载传播与 `procfs` 等核心特性。[查看更新日志 →](https://docs.dragonos.org/zh/community/ChangeLog/V0.4.x/V0.4.0.html)
+- **2025-12-22**: 🚀 **DragonOS 0.4.0 已发布！** 聚焦 Linux 语义对齐与容器/云原生基础能力，补强 I/O 多路复用、POSIX 定时器、`tmpfs`、挂载传播与 `procfs` 等核心特性。[查看更新日志 →](https://docs.dragonos.org.cn/zh/community/ChangeLog/V0.4.x/V0.4.0.html)
 - **2025-12-17**: ☁️ **DragonOS Playground 已上线！** 在 CNB 平台零配置一键体验 DragonOS，支持每日 nightly build 更新！[立即体验 →](https://cnb.cool/DragonOS-Community/playground)
 - **2025-11-20**: 🚀 DragonOS 0.3.0 已发布！支持 Go 程序直接运行！
 - **2025-11-18**: 📊 DragonOS CI Dashboard 已上线！[立刻查看 DragonOS 的 Linux 兼容性数据 →](https://ci-dashboard.dragonos.org)
@@ -54,21 +53,17 @@ DragonOS 是一个面向 **Agent Native** 时代的轻量级 64 位独立内核�
 
 本地开发推荐使用一键环境初始化脚本 `tools/bootstrap.sh`，也支持通过本地构建 Docker 镜像并配置 RootFS Manifest 来部署你自己的应用与文件：
 
-- [构建 DragonOS — DragonOS 文档](https://docs.dragonos.org/zh/introduction/build_system.html)
-- [应用开发与部署指南（Docker RootFS 定制）](https://docs.dragonos.org/zh/userland/appdev/)
+- [构建 DragonOS — DragonOS 文档](https://docs.dragonos.org.cn/zh/introduction/build_system.html)
+- [应用开发与部署指南（Docker RootFS 定制）](https://docs.dragonos.org.cn/zh/userland/appdev/)
 
 ## 🤝 参与开发
 
-仔细阅读 [DragonOS 社区介绍文档]，可以帮助你了解社区的运作方式以及如何参与贡献。
-
-欢迎查看 Issue 参与讨论与任务认领，或访问 DragonOS 论坛了解开发动态：[https://bbs.dragonos.org.cn](https://bbs.dragonos.org.cn)。
+请先阅读文档站中的 [参与开发](https://docs.dragonos.org.cn/zh/community/code_contribution/)，了解 GitHub 工作流、Pull Request 流程与代码风格；然后欢迎在 [DragonOS 仓库](https://github.com/DragonOS-Community/DragonOS) 中查看 Issue、参与 Discussions 讨论、认领任务。
 
 ### 常用站点与联系方式
 
 - 项目官网：**[DragonOS.org](https://dragonos.org)**
-- 文档站：**[docs.dragonos.org](https://docs.dragonos.org)**
-- 社区介绍文档：**[community.dragonos.org](https://community.dragonos.org)**
-- 贡献者指南：[贡献者指南](https://community.dragonos.org/contributors/#%E7%A4%BE%E5%8C%BA)（亦可通过 [社区管理团队]、[SIGs] 与 [WGs] 联系对应负责人）
+- 文档站：**[docs.dragonos.org.cn](https://docs.dragonos.org.cn)**
 - QQ 群：476358494
 
 ## 🌟 赞助商致谢
@@ -104,8 +99,3 @@ DragonOS 是一个面向 **Agent Native** 时代的轻量级 64 位独立内核�
 <a href="https://github.com/DragonOS-Community/dragonos/graphs/contributors">
   <img src="https://contrib.rocks/image?repo=dragonos-community/dragonos" />
 </a>
-
-[DragonOS 社区介绍文档]: https://community.dragonos.org/
-[社区管理团队]: https://community.dragonos.org/governance/staff-info.html
-[SIGs]: https://community.dragonos.org/sigs/
-[WGs]: https://community.dragonos.org/wgs/

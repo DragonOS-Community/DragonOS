@@ -121,7 +121,7 @@ cc = ["@Godones"]
 
 [assign]
 warn_non_default_branch = true
-contributing_url = "https://community.dragonos.org/contributors/"
+contributing_url = "https://docs.dragonos.org.cn/zh/community/code_contribution/"
 users_on_vacation = []
 
 [assign.adhoc_groups]

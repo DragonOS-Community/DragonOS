@@ -270,9 +270,12 @@ export const enSidebar = [
       items: [
       {
         text: 'Contribute',
+        link: '/community/code_contribution/',
         collapsed: true,
         items: [
-        { text: 'How to Contribute', link: 'https://community.dragonos.org/contributors/' },
+        { text: 'GitHub Workflow', link: '/community/code_contribution/github-workflow' },
+        { text: 'Pull Request Guide', link: '/community/code_contribution/pull-requests' },
+        { text: 'Code of Conduct', link: '/community/code_contribution/code-of-conduct' },
         { text: 'Rust Coding Style', link: '/community/code_contribution/rust-coding-style' },
         { text: 'C Coding Style', link: '/community/code_contribution/c-coding-style' },
         { text: 'Conventional Commit Guidelines', link: '/community/code_contribution/conventional-commit' }

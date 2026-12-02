@@ -73,7 +73,7 @@ macro_rules! new_sc_allocator {
             empty_slabs: PageList::new(),
             slabs: PageList::new(),
             full_count: 0,
-            // TODO: 优化free_limit的计算: https://bbs.dragonos.org.cn/t/topic/358
+            // TODO: 优化free_limit的计算（当前简单取 2 * obj_per_page）
             free_limit: 2 * obj_per_page,
             free_obj_count: 0,
         }

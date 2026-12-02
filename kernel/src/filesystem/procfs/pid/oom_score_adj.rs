@@ -51,6 +51,10 @@ impl OomScoreFileOps {
 }
 
 impl FileOps for OomScoreFileOps {
+    fn owner(&self) -> Option<(usize, usize)> {
+        self.target.named_task_owner_uid_gid()
+    }
+
     fn configure_open_file(&self, _data: &FilePrivateData, behavior: &mut OpenFileBehavior) {
         configure_readonly_seq_file(behavior);
     }
@@ -234,6 +238,10 @@ impl OomScoreAdjFileOps {
 impl FileOps for OomScoreAdjFileOps {
     const SEEK_KIND: crate::filesystem::procfs::template::ProcfsSeekKind =
         crate::filesystem::procfs::template::ProcfsSeekKind::Default;
+
+    fn owner(&self) -> Option<(usize, usize)> {
+        self.target.named_task_owner_uid_gid()
+    }
 
     fn write_callback(&self) -> Option<ProcWriteCallback<Self>> {
         Some(Self::write_at_with_position)

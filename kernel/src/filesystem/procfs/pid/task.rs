@@ -3,8 +3,13 @@
 //! 列出进程的所有线程，每个线程对应一个子目录 /proc/[pid]/task/[tid]
 
 use super::{
-    cgroup::CgroupFileOps, fd::FdDirOps, fdinfo::FdInfoDirOps, mem::MemFileOps,
-    oom_score_adj::OomScoreAdjFileOps, statm::StatmFileOps, status::StatusFileOps,
+    cgroup::CgroupFileOps,
+    fd::FdDirOps,
+    fdinfo::FdInfoDirOps,
+    mem::MemFileOps,
+    oom_score_adj::{OomScoreAdjFileOps, OomScoreFileOps},
+    statm::StatmFileOps,
+    status::StatusFileOps,
 };
 use crate::{
     filesystem::{
@@ -208,11 +213,8 @@ impl TidDirOps {
     )] = &[
         // Each entry resolves the task it renders on its own. `stat`/`status`/
         // `mem`/`ns`/`fd`/`fdinfo` render the task this node points at (`target.task()`),
-        // which is also the task whose fields they describe. `oom_score_adj` is
-        // a thread-group property that has to agree with
-        // `/proc/<pid>/oom_score_adj`, so it resolves the group leader instead.
-        // New entries must state which of the two they need rather than
-        // defaulting to one of them.
+        // which is also the task whose fields they describe. The OOM files use
+        // the named task for ownership and the group leader for score data.
         ("cgroup", |ops, parent| {
             CgroupFileOps::new_inode(ops.target.clone(), parent)
         }),
@@ -236,6 +238,9 @@ impl TidDirOps {
         }),
         ("fdinfo", |ops, parent| {
             FdInfoDirOps::new_inode(ops.target.clone(), parent)
+        }),
+        ("oom_score", |ops, parent| {
+            OomScoreFileOps::new_inode(ops.target.clone(), parent)
         }),
         ("oom_score_adj", |ops, parent| {
             OomScoreAdjFileOps::new_inode(ops.target.clone(), parent)

@@ -151,6 +151,7 @@ impl BinaryLoader for ShebangLoader {
         &'static self,
         _param: &mut ExecParam,
         _head_buf: &[u8],
+        _bytes_read: usize,
     ) -> Result<BinaryLoaderResult, ExecError> {
         // Shebang的实际处理在load_binary_file中完成
         // 这里不应该被直接调用

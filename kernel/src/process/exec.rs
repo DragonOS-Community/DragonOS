@@ -49,6 +49,7 @@ pub trait BinaryLoader: 'static + Debug {
         &'static self,
         param: &mut ExecParam,
         head_buf: &[u8],
+        bytes_read: usize,
     ) -> Result<BinaryLoaderResult, ExecError>;
 }
 
@@ -767,7 +768,7 @@ pub fn load_binary_file_with_context(
     // Read the file header to determine the file type.
     let mut head_buf = [0u8; 512];
     param.file_ref().lseek(SeekFrom::SeekSet(0))?;
-    let _bytes = param.file_ref().read(512, &mut head_buf)?;
+    let bytes_read = param.file_ref().read(head_buf.len(), &mut head_buf)?;
 
     // First, check if this is a shebang script.
     if SHEBANG_LOADER.probe(param, &head_buf).is_ok() {
@@ -822,7 +823,9 @@ pub fn load_binary_file_with_context(
     let loader: &&dyn BinaryLoader = loader.unwrap();
     assert!(param.vm().is_current());
 
-    let result: BinaryLoaderResult = loader.load(param, &head_buf).map_err(SystemError::from)?;
+    let result: BinaryLoaderResult = loader
+        .load(param, &head_buf, bytes_read)
+        .map_err(SystemError::from)?;
 
     Ok(LoadBinaryResult::Loaded(result))
 }

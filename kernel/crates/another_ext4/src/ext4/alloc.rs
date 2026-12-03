@@ -1969,6 +1969,8 @@ impl Ext4 {
             inode.set_gid(gid);
             match device {
                 Some((major, minor)) => inode.set_device(major, minor),
+                // FIFO and socket inodes have no data mapping on disk.
+                None if matches!(mode.file_type(), FileType::Fifo | FileType::Socket) => {}
                 None => inode.extent_init(),
             }
             let mut inode_ref = InodeRef::new(id, inode);

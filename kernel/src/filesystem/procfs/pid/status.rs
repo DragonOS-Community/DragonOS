@@ -114,10 +114,10 @@ impl StatusFileOps {
                 .to_owned(),
         );
 
-        // Ppid
+        // PPid
         pdata.append(
             &mut format!(
-                "\nPpid:\t{}",
+                "\nPPid:\t{}",
                 pcb.parent_pcb()
                     .and_then(|p| p.task_pid_ptr(PidType::TGID))
                     .map(|pid| pid.pid_nr_ns(view_pid_ns).data() as isize)

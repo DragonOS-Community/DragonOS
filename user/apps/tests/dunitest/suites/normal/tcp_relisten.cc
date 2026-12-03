@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <cerrno>
+#include <chrono>
 #include <climits>
 #include <cstring>
 #include <fcntl.h>
@@ -164,31 +165,52 @@ TEST_P(TcpRelisten, CancelPendingDuringShrink) {
         ASSERT_EQ(0, close(fd));
         for (int& owned : fds) if (owned == fd) owned = -1;
     }
-    ASSERT_EQ(1, send(survivor, "x", 1, MSG_NOSIGNAL));
-    int delivered = 0;
-    // Linux may still return a reset child from accept; DragonOS may already
-    // have reaped its slot. Neither outcome may discard the surviving child.
-    for (int i = 0; i < 3; ++i) {
-        pollfd p{listener, POLLIN, 0};
-        int ready = poll(&p, 1, i == 0 ? 2000 : 0);
-        ASSERT_GE(ready, 0);
-        if (ready == 0) break;
-        int child = accept4(listener, nullptr, nullptr, SOCK_NONBLOCK);
-        ASSERT_GE(child, 0) << strerror(errno);
-        fds.push_back(child);
-        p = {child, POLLIN, 0};
-        ASSERT_EQ(1, poll(&p, 1, 2000));
-        char byte = 0;
-        int count = recv(child, &byte, 1, 0);
-        if (count == 1) {
-            EXPECT_EQ('x', byte);
-            ++delivered;
-        } else {
-            EXPECT_TRUE(count == 0 || (count == -1 && errno == ECONNRESET));
+    // A reset may remove a pending child between poll and accept. Only a
+    // delivered marker proves that the corresponding connection survived.
+    int reset_children = 0;
+    auto receive_marker = [&](char expected) {
+        using namespace std::chrono;
+        const auto deadline = steady_clock::now() + seconds(2);
+        auto remaining_ms = [&] {
+            return static_cast<int>(ceil<milliseconds>(deadline - steady_clock::now()).count());
+        };
+        bool delivered = false;
+        for (;;) {
+            const int timeout = remaining_ms();
+            ASSERT_GT(timeout, 0) << "waiting for " << expected;
+            const int child = accept4(listener, nullptr, nullptr, SOCK_NONBLOCK);
+            if (child < 0) {
+                if (errno == ECONNABORTED) continue;
+                ASSERT_EQ(EAGAIN, errno) << strerror(errno);
+                // Drain immediately available reset children before starting
+                // a new connection against the zero backlog.
+                if (delivered) return;
+                pollfd p{listener, POLLIN, 0};
+                ASSERT_EQ(1, poll(&p, 1, timeout)) << "waiting for " << expected;
+                continue;
+            }
+            fds.push_back(child);
+            pollfd p{child, POLLIN, 0};
+            const int read_timeout = remaining_ms();
+            ASSERT_GT(read_timeout, 0);
+            ASSERT_EQ(1, poll(&p, 1, read_timeout));
+            char byte = 0;
+            const int count = recv(child, &byte, 1, 0);
+            if (count == 1) {
+                ASSERT_FALSE(delivered);
+                ASSERT_EQ(expected, byte);
+                delivered = true;
+            } else {
+                ASSERT_TRUE(count == 0 || (count == -1 && errno == ECONNRESET));
+                ASSERT_LE(++reset_children, 2);
+            }
         }
-    }
-    ASSERT_EQ(1, delivered);
-    AcceptAndExchange(Connect());
+    };
+    ASSERT_EQ(1, send(survivor, "x", 1, MSG_NOSIGNAL));
+    ASSERT_NO_FATAL_FAILURE(receive_marker('x'));
+    const int next = Connect();
+    ASSERT_EQ(1, send(next, "y", 1, MSG_NOSIGNAL));
+    ASSERT_NO_FATAL_FAILURE(receive_marker('y'));
 }
 
 TEST_P(TcpRelisten, ConnectedSocketStillRejectsListen) {

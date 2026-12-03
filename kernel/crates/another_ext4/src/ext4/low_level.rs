@@ -3031,11 +3031,13 @@ impl Ext4 {
         inode: &mut InodeRef,
         offset: usize,
         len: usize,
-    ) -> Result<()> {
+        allow_short: bool,
+    ) -> Result<usize> {
         if len == 0 {
-            return Ok(());
+            return Ok(0);
         }
         self.prepare_stats.record_call();
+        let mut prepared_end = offset;
         let result = (|| {
             let end = offset.checked_add(len).ok_or(format_error!(
                 ErrCode::EFBIG,
@@ -3060,6 +3062,7 @@ impl Ext4 {
                 {
                     self.prepare_stats.record_mapped();
                     iblock += 1;
+                    prepared_end = (iblock as usize * BLOCK_SIZE).min(end);
                     continue;
                 }
                 self.prepare_stats.record_missing();
@@ -3083,13 +3086,24 @@ impl Ext4 {
                         .record_missing_blocks((next - iblock - 1) as usize);
                     iblock = next;
                 }
+                prepared_end = (iblock as usize * BLOCK_SIZE).min(end);
             }
-            Ok(())
+            Ok(len)
         })();
         if result.is_err() {
             self.prepare_stats.record_failure();
         }
-        result
+        match result {
+            Err(error)
+                if allow_short && prepared_end > offset && error.code() == ErrCode::ENOSPC =>
+            {
+                // A failed commit can stop further mutation. Only publish a
+                // writable prefix after an ordinary allocation failure.
+                self.ensure_mutable()?;
+                Ok(prepared_end - offset)
+            }
+            other => other,
+        }
     }
 
     /// Ensure extents exist for the bytes that will actually be written.
@@ -3107,7 +3121,8 @@ impl Ext4 {
             return_error!(ErrCode::EINVAL, "Invalid inode {}", id);
         }
         self.reject_external_linked_tail_mutation(&inode)?;
-        self.ensure_blocks_for_write_range_locked(&mut inode, offset, len)
+        self.ensure_blocks_for_write_range_locked(&mut inode, offset, len, false)
+            .map(|_| ())
     }
 
     /// Prepare a buffered write by allocating only the written range.
@@ -3123,6 +3138,27 @@ impl Ext4 {
         _size: u64,
         _mtime: Option<u32>,
     ) -> Result<()> {
+        self.prepare_buffered_range(id, offset, len, false)
+            .map(|_| ())
+    }
+
+    /// Prepare as much of a buffered data write as space permits.
+    pub fn prepare_buffered_write_prefix(
+        &self,
+        id: InodeId,
+        offset: usize,
+        len: usize,
+    ) -> Result<usize> {
+        self.prepare_buffered_range(id, offset, len, true)
+    }
+
+    fn prepare_buffered_range(
+        &self,
+        id: InodeId,
+        offset: usize,
+        len: usize,
+        allow_short: bool,
+    ) -> Result<usize> {
         self.ensure_mutable()?;
         if self.uses_journal() {
             let _metadata_guard = self.lock_transactional_metadata_mutation()?;
@@ -3137,9 +3173,9 @@ impl Ext4 {
                 self.try_prepare_transactional_range(&mut inode, offset, len)?,
                 TransactionalRangePrepare::Handled
             ) {
-                return Ok(());
+                return Ok(len);
             }
-            return self.ensure_blocks_for_write_range_locked(&mut inode, offset, len);
+            return self.ensure_blocks_for_write_range_locked(&mut inode, offset, len, allow_short);
         }
         if self.supports_direct_range_stage() {
             // Already mapped writes only need a compatible guard.
@@ -3153,7 +3189,7 @@ impl Ext4 {
                 }
                 self.reject_external_linked_tail_mutation(&inode)?;
                 if self.write_range_is_allocated(&inode, offset, len, false)? {
-                    return Ok(());
+                    return Ok(len);
                 }
             }
             // The allocation check validated a nonempty range. Trimming a
@@ -3172,7 +3208,7 @@ impl Ext4 {
                     self.try_prepare_transactional_range(&mut inode, offset, len)?,
                     TransactionalRangePrepare::Handled
                 ) {
-                    return Ok(());
+                    return Ok(len);
                 }
             }
         }
@@ -3183,7 +3219,7 @@ impl Ext4 {
             return_error!(ErrCode::EINVAL, "Invalid inode {}", id);
         }
         self.reject_external_linked_tail_mutation(&inode)?;
-        self.ensure_blocks_for_write_range_locked(&mut inode, offset, len)
+        self.ensure_blocks_for_write_range_locked(&mut inode, offset, len, allow_short)
     }
 
     /// Commit cached writeback metadata without allocating data blocks.
@@ -3825,7 +3861,12 @@ impl Ext4 {
             let mut count = min(BLOCK_SIZE - within, data.len() - cursor);
             let result = (|| {
                 if allocate {
-                    self.ensure_blocks_for_write_range_locked(&mut inode, offset + cursor, count)?;
+                    self.ensure_blocks_for_write_range_locked(
+                        &mut inode,
+                        offset + cursor,
+                        count,
+                        false,
+                    )?;
                 }
                 let extent = self
                     .allocated_extent_at_or_after(&inode, logical, None)?

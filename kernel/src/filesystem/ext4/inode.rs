@@ -5222,22 +5222,16 @@ impl LockedExt4Inode {
             .prepare_stats_enabled()
             .then(CurrentTimeArch::get_cycles);
         let prepare_result = fs.retry_metadata_contention(|| {
-            fs.fs.prepare_buffered_write(
-                inode_num,
-                alloc_start,
-                alloc_len,
-                new_end as u64,
-                Some(time),
-            )
+            fs.fs
+                .prepare_buffered_write_prefix(inode_num, alloc_start, alloc_len)
         });
         if let Some(start) = stats_start {
             fs.fs
                 .record_prepare_elapsed_cycles(CurrentTimeArch::get_cycles().wrapping_sub(start));
         }
-        prepare_result?;
-
-        // 写入范围的磁盘块已就绪，现在安全写入 page cache。
-        let write_len = page_cache.try_write(offset, buf, owner, creator)?;
+        let prepared_end = alloc_start + prepare_result?;
+        let writable = (prepared_end - offset).min(buf.len());
+        let write_len = page_cache.try_write(offset, &buf[..writable], owner, creator)?;
         if write_len > 0 {
             let written_end = offset.checked_add(write_len).ok_or(SystemError::EFBIG)?;
             let current_file_size = core::cmp::max(old_file_size, written_end as u64);

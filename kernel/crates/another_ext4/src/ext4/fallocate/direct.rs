@@ -14,7 +14,7 @@ const TREE_BATCH: usize = 128;
 // edits additionally stage their private node and the one inode-table home.
 const PHASE_CREDITS: usize = (DATA_BATCH + 2 * TREE_BATCH) * 4 + 1;
 
-/// One promised hole in a nojournal inline extent root.
+/// One promised nojournal hole, including space for a private leaf when needed.
 #[derive(Debug)]
 pub struct NojournalInlineReservation {
     lease: DelallocLease,
@@ -220,7 +220,7 @@ impl Ext4 {
         let _inode_mutation = self.inode_mutation_locks[self.inode_mutation_lock_index(inode_id)]
             .try_lock()
             .ok_or_else(|| Ext4Error::new(ErrCode::EAGAIN))?;
-        let (owner, free_entries) = if cached_only {
+        let (owner, free_entries, external) = if cached_only {
             let cache = self
                 .inode_cache
                 .try_lock()
@@ -228,11 +228,29 @@ impl Ext4 {
             let Some(inode) = cache.entries.get(&inode_id) else {
                 return Ok(None);
             };
-            self.inline_hole_capacity(inode, logical)?
+            let (owner, slots) = self.inline_hole_capacity(inode, logical)?;
+            (owner, slots, false)
         } else {
-            self.inline_hole_capacity(&self.read_inode(inode_id)?, logical)?
+            let inode = self.read_inode(inode_id)?;
+            if inode.inode.extent_root().header().depth() == 1 {
+                self.validate_range_inode(&inode)?;
+                (
+                    (inode_id, inode.inode.generation()),
+                    self.external_hole_slots(&inode, logical)?,
+                    true,
+                )
+            } else {
+                let (owner, slots) = self.inline_hole_capacity(&inode, logical)?;
+                (owner, slots, false)
+            }
         };
-        let lease = self.reserve_inline_block_locked(owner, logical, free_entries, cached_only)?;
+        let lease = self.reserve_inline_block_locked(
+            owner,
+            logical,
+            free_entries,
+            u64::from(external),
+            cached_only,
+        )?;
         Ok(Some(NojournalInlineReservation {
             lease,
             owner,
@@ -309,7 +327,18 @@ impl Ext4 {
         if old_end != expected_durable_end {
             return Err(Ext4Error::new(ErrCode::EAGAIN));
         }
-        if pages.len() > inline_free_entries(&inode)? {
+        let external = inode.inode.extent_root().header().depth() == 1;
+        if external
+            && (durable_end != old_end
+                || old_tail.is_some()
+                || pages.len() > DATA_BATCH
+                || pages
+                    .iter()
+                    .any(|(_, r)| (u64::from(r.logical) + 1) * BLOCK_SIZE as u64 > old_end))
+        {
+            return Err(Ext4Error::new(ErrCode::ENOTSUP));
+        }
+        if !external && pages.len() > inline_free_entries(&inode)? {
             return Err(Ext4Error::new(ErrCode::ENOTSUP));
         }
         if durable_end.div_ceil(BLOCK_SIZE as u64) > u64::from(MAX_BLOCKS) {
@@ -345,9 +374,13 @@ impl Ext4 {
         } else {
             None
         };
-        let mut claims = reserved(pages.len())?;
+        let mut trace = external.then(ExtentEditTrace::new).transpose()?;
+        let mut retire = reserved(if external { pages.len() } else { 0 })?;
+        let mut metadata_debits = reserved(if external { pages.len() } else { 0 })?;
+        let mut claims = reserved(pages.len() * if external { 2 } else { 1 })?;
         let mut debits = reserved(pages.len())?;
-        let mut ownership = self.transaction_start(pages.len() * 3 + 1)?;
+        let mut ownership =
+            self.transaction_start(pages.len() * if external { 7 } else { 3 } + 1)?;
         let prepared = (|| {
             let mut candidate = InodeRef::new(
                 inode_id,
@@ -366,7 +399,12 @@ impl Ext4 {
                 debits.push(debit);
                 claims.push(range.first);
                 let extent = Extent::new(reservation.logical, range.first, 1);
-                self.transaction_insert_allocated_extent(&mut ownership, &mut candidate, &extent)?;
+                self.transaction_insert_allocated_extent_traced(
+                    &mut ownership,
+                    &mut candidate,
+                    &extent,
+                    trace.as_mut(),
+                )?;
             }
             let blocks = inode
                 .inode
@@ -375,7 +413,6 @@ impl Ext4 {
                 .ok_or_else(|| Ext4Error::new(ErrCode::EIO))?;
             candidate.inode.set_fs_block_count(blocks);
             candidate.inode.set_size(durable_end);
-            ownership.take_direct_image(self.inode_disk_pos(inode_id)?.0)?;
             if let (Some(home), Some(data)) = (tail_home, old_tail) {
                 self.block_device
                     .write_block(&Block::new(home, try_copy_bytes(data)?))?;
@@ -384,18 +421,41 @@ impl Ext4 {
                 self.block_device
                     .write_block(&Block::new(home, try_copy_bytes(data)?))?;
             }
-            Ok(candidate)
+            let nodes = if let Some(trace) = &trace {
+                if !trace.new_tree_homes.is_empty() || trace.touched_tree_homes.len() > pages.len()
+                {
+                    return Err(Ext4Error::new(ErrCode::EIO));
+                }
+                self.prepare_private_nodes(
+                    &mut candidate,
+                    &mut ownership,
+                    trace,
+                    &mut claims,
+                    &mut retire,
+                    |tx| {
+                        let lease = &pages[metadata_debits.len()].1.lease;
+                        let (range, debit) = self
+                            .transaction_alloc_delalloc_metadata_block(tx, inode_id, None, lease)?;
+                        metadata_debits.push(debit);
+                        Ok(range.first)
+                    },
+                )?
+            } else {
+                ownership.take_direct_image(self.inode_disk_pos(inode_id)?.0)?;
+                Vec::new()
+            };
+            Ok((candidate, nodes))
         })();
         let result = match prepared {
-            Ok(candidate) => self.execute_direct_range(
+            Ok((candidate, nodes)) => self.execute_direct_range(
                 &mut inode,
                 ownership,
                 Prepared {
                     inode: candidate,
-                    nodes: Vec::new(),
+                    nodes,
                     claims,
                     allocated_data: None,
-                    retire: Vec::new(),
+                    retire,
                     removed_data: None,
                 },
             ),
@@ -406,9 +466,24 @@ impl Ext4 {
         };
         let restore = result.is_err() && !self.metadata_mutations_terminal();
         let mut settlement_error = None;
-        for (debit, (_, reservation)) in debits.into_iter().zip(pages.iter_mut()) {
+        if restore {
+            for debit in metadata_debits.drain(..).rev() {
+                if let Err(error) = self.rollback_delalloc_allocation(debit) {
+                    self.poison(ErrCode::EIO);
+                    settlement_error.get_or_insert(error);
+                }
+            }
+        }
+        let mut metadata = metadata_debits.iter_mut();
+        for (mut debit, (_, reservation)) in debits.into_iter().zip(pages.iter_mut()) {
             let settlement = if restore {
                 self.rollback_delalloc_allocation(debit)
+            } else if external {
+                self.finalize_delalloc_append_block(
+                    &mut reservation.lease,
+                    &mut debit,
+                    metadata.next(),
+                )
             } else {
                 self.commit_delalloc_allocation(debit, &mut reservation.lease)
             };
@@ -631,8 +706,6 @@ impl Ext4 {
         let mut trace = ExtentEditTrace::new()?;
         let mut claims = reserved(DATA_BATCH + 2 * TREE_BATCH)?;
         let mut retire = reserved(2 * TREE_BATCH)?;
-        let mut nodes = reserved(TREE_BATCH)?;
-        let mut locations = reserved(TREE_BATCH)?;
         let mut removed_data = None;
         let mut allocated_data = None;
         match edit {
@@ -734,42 +807,15 @@ impl Ext4 {
                 inode.inode.set_size(inode.inode.size().max(completed_end));
             }
         }
-        for home in &trace.new_tree_homes {
-            unique_push(&mut claims, *home);
-        }
-        for home in &trace.touched_tree_homes {
-            let image = try_copy_bytes(&*transaction.read(self, *home)?)?;
-            nodes.push(NodeImage {
-                old: *home,
-                home: *home,
-                image,
-                reachable: false,
-            });
-        }
-        mark_reachable(&inode.inode.extent_root(), &mut nodes)?;
-        for node in &mut nodes {
-            if !node.reachable {
-                unique_push(&mut retire, node.old);
-            } else if !trace.new_tree_homes.contains(&node.old) {
-                node.home = self.transaction_alloc_metadata_block(transaction, inode.id, None)?;
-                unique_push(&mut claims, node.home);
-                unique_push(&mut retire, node.old);
-                locations.push((node.old, node.home));
-            }
-        }
-        relocate(&mut inode.inode.extent_root_mut(), &locations);
-        for node in &mut nodes {
-            if node.reachable {
-                relocate(&mut ExtentNodeMut::from_bytes(&mut *node.image), &locations);
-                Self::set_extent_block_checksum(
-                    self.read_super_block_cached().metadata_checksum_seed(),
-                    &inode,
-                    &mut node.image,
-                );
-            }
-            transaction.take_direct_image(node.old)?;
-        }
-        transaction.take_direct_image(self.inode_disk_pos(inode.id)?.0)?;
+        let id = inode.id;
+        let nodes = self.prepare_private_nodes(
+            &mut inode,
+            transaction,
+            &trace,
+            &mut claims,
+            &mut retire,
+            |tx| self.transaction_alloc_metadata_block(tx, id, None),
+        )?;
         let removed_count = removed_data.map_or(0, |(_, count)| u64::from(count));
         let blocks = original
             .inode
@@ -789,6 +835,58 @@ impl Ext4 {
             retire,
             removed_data,
         })
+    }
+
+    /// Move reachable modified nodes to private homes before publishing the root.
+    /// The caller supplies the allocator so a delayed write can spend its lease.
+    fn prepare_private_nodes(
+        &self,
+        inode: &mut InodeRef,
+        transaction: &mut Transaction<'_>,
+        trace: &ExtentEditTrace,
+        claims: &mut Vec<PBlockId>,
+        retire: &mut Vec<PBlockId>,
+        mut allocate_copy: impl FnMut(&mut Transaction<'_>) -> Result<PBlockId>,
+    ) -> Result<Vec<NodeImage>> {
+        let mut nodes = reserved(trace.touched_tree_homes.len())?;
+        let mut locations = reserved(trace.touched_tree_homes.len())?;
+        for home in &trace.new_tree_homes {
+            unique_push(claims, *home);
+        }
+        for home in &trace.touched_tree_homes {
+            let image = try_copy_bytes(&*transaction.read(self, *home)?)?;
+            nodes.push(NodeImage {
+                old: *home,
+                home: *home,
+                image,
+                reachable: false,
+            });
+        }
+        mark_reachable(&inode.inode.extent_root(), &mut nodes)?;
+        for node in &mut nodes {
+            if !node.reachable {
+                unique_push(retire, node.old);
+            } else if !trace.new_tree_homes.contains(&node.old) {
+                node.home = allocate_copy(transaction)?;
+                unique_push(claims, node.home);
+                unique_push(retire, node.old);
+                locations.push((node.old, node.home));
+            }
+        }
+        relocate(&mut inode.inode.extent_root_mut(), &locations);
+        for node in &mut nodes {
+            if node.reachable {
+                relocate(&mut ExtentNodeMut::from_bytes(&mut *node.image), &locations);
+                Self::set_extent_block_checksum(
+                    self.read_super_block_cached().metadata_checksum_seed(),
+                    inode,
+                    &mut node.image,
+                );
+            }
+            transaction.take_direct_image(node.old)?;
+        }
+        transaction.take_direct_image(self.inode_disk_pos(inode.id)?.0)?;
+        Ok(nodes)
     }
 
     fn direct_release_claims(

@@ -866,6 +866,20 @@ fn fault_matrix(base: &str, working: &str, kind: &str) {
     println!("Direct {kind}: {needs_offline_repair} checksum-rejected cuts required offline fsck; failed source images retained");
 }
 
+fn private_test_directory() -> std::path::PathBuf {
+    // A unique private directory, never an input filesystem or user image.
+    let directory = std::env::temp_dir().join(format!(
+        "ext4-direct-range-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir(&directory).unwrap();
+    directory
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     if args.get(1).is_some_and(|arg| arg == "--crash") {
@@ -883,22 +897,14 @@ fn main() {
         operation(&fs, args[4].parse().unwrap(), &args[3]).unwrap();
         panic!("armed persistence boundary was not reached");
     }
-    // A unique private directory, never an input filesystem or user image.
-    let directory = std::env::temp_dir().join(format!(
-        "ext4-direct-range-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    fs::create_dir(&directory).unwrap();
+    let directory = private_test_directory();
     let functional_image = directory.join("functional.img");
     let base = directory.join("base.img");
     let working = directory.join("working.img");
     if args.get(1).is_some_and(|arg| arg == "--matrix") {
         fault_matrix(base.to_str().unwrap(), working.to_str().unwrap(), &args[2]);
     } else {
+        check_external_leaf_credits(functional_image.to_str().unwrap());
         eager_range_preparation(functional_image.to_str().unwrap());
         fragmented_allocation(functional_image.to_str().unwrap());
         functional(functional_image.to_str().unwrap());
@@ -928,4 +934,73 @@ fn main() {
     } else {
         println!("Preserved fault evidence: {}", directory.display());
     }
+}
+
+#[test]
+fn external_holes_settle_shared_and_distinct_leaf_credits() {
+    let directory = private_test_directory();
+    let image = directory.join("holes.img");
+    check_external_leaf_credits(image.to_str().unwrap());
+    fs::remove_file(image).unwrap();
+    fs::remove_dir(directory).unwrap();
+}
+
+fn check_external_leaf_credits(path: &str) {
+    mkfs(path);
+    let mount = || Ext4::load_writable(Arc::new(CrashBlockFile::new(path))).unwrap();
+    let fs = mount();
+    let file = fs
+        .create(EXT4_ROOT_INO, "holes", InodeMode::FILE | InodeMode::ALL_RW)
+        .unwrap();
+    let size = 1000 * BLOCK_SIZE as u64;
+    fs.setattr(
+        file,
+        SetAttr {
+            size: Some(size),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // More extents than fit in a 4 KiB leaf. Release early slots so both
+    // leaves can accept new extents even when their data blocks cannot merge.
+    for i in 0..380 {
+        allocate(&fs, file, 2 * i * BLOCK_SIZE, BLOCK_SIZE);
+    }
+    for i in 3..12 {
+        fs.punch_block_range(file, 2 * i, 2 * i + 1).unwrap();
+    }
+
+    let free = fs.super_block_for_stat().unwrap().1;
+    let logical = [1, 3, 739, 741];
+    let mut reservations: Vec<_> = logical
+        .iter()
+        .map(|&block| fs.reserve_nojournal_inline_block(file, block).unwrap())
+        .collect();
+    assert_eq!(fs.super_block_for_stat().unwrap().1, free - 8);
+    let data = [
+        [11; BLOCK_SIZE],
+        [13; BLOCK_SIZE],
+        [17; BLOCK_SIZE],
+        [19; BLOCK_SIZE],
+    ];
+    let mut pages: Vec<_> = data.iter().zip(reservations.iter_mut()).collect();
+    fs.write_nojournal_inline_blocks(file, &mut pages, size, None, size)
+        .unwrap();
+    assert_eq!(fs.super_block_for_stat().unwrap().1, free - 4);
+    fs.shutdown_writable().unwrap();
+    drop(fs);
+
+    let fs = mount();
+    for (block, expected) in logical.into_iter().zip(data) {
+        let mut buffer = [0; BLOCK_SIZE];
+        assert_eq!(
+            fs.read(file, block as usize * BLOCK_SIZE, &mut buffer)
+                .unwrap(),
+            BLOCK_SIZE
+        );
+        assert_eq!(buffer, expected);
+    }
+    fs.shutdown_writable().unwrap();
+    drop(fs);
+    fsck(path, true);
 }

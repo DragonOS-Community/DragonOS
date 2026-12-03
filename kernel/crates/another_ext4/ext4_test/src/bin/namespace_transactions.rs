@@ -75,6 +75,10 @@ fn run(journal: bool) {
         .unwrap();
     assert_eq!(device.rdev, (259, 1234));
     assert_eq!(device.blocks, 0);
+    // Keep both special inodes linked for the on-disk e2fsck check below.
+    for (name, kind) in [("fifo", InodeMode::FIFO), ("socket", InodeMode::SOCKET)] {
+        fs.create(directory, name, kind | InodeMode::ALL_RW).unwrap();
+    }
 
     // Failure happens after inode staging; abort must not leak an allocated
     // zero-link inode or any directory/bitmap image to disk.

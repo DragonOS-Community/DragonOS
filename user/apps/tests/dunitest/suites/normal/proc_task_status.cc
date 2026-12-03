@@ -329,7 +329,7 @@ void Worker::Stop() {
 // Every listed field is also required to be present, so a field that disappears
 // from status.rs cannot silently turn this into a no-op comparison.
 const char* const kStableStatusFields[] = {
-    "Name",   "Pid",    "Tgid",    "Ppid",     "TracerPid",
+    "Name",   "Pid",    "Tgid",    "PPid",     "TracerPid",
     "FDSize", "Tty",    "Kthread", "priority", "NoNewPrivs",
     "Seccomp", "Seccomp_filters",
 };
@@ -470,7 +470,7 @@ TEST(ProcTaskStatus, NonLeaderThreadStatusDescribesThread) {
     // process view while the parent is alive. Re-parenting has to rewrite every
     // thread as well; that direction is covered by
     // ProcfsTaskSemantics.ThreadPpidFollowsGroupReparent.
-    EXPECT_EQ(Field(ParseStatus(proc_before), "Ppid"), Field(fields, "Ppid"));
+    EXPECT_EQ(std::to_string(getppid()), Field(fields, "PPid"));
 
     // The thread state must come from the worker (blocked), not from the leader.
     std::string proc_after;

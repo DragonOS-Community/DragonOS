@@ -12,7 +12,7 @@
 //      slice, so a mount created after an earlier slice is reported by a later
 //      one, and opening a fd pins the mount namespace and the root together;
 //   2. re-parenting a thread group rewrites the parent links of every thread,
-//      so /proc/<pid>/task/<tid>/status and /proc/<pid>/status agree on Ppid;
+//      so /proc/<pid>/task/<tid>/status and /proc/<pid>/status agree on PPid;
 //   3. /proc/<nr> resolves any task that still holds a PID link (Linux
 //      proc_pid_lookup() -> find_task_by_pid_ns()), while /proc *lists* group
 //      leaders only (Linux next_tgid()). Everything below such a directory
@@ -196,19 +196,8 @@ std::map<std::string, std::string> ParseStatus(const std::string& text) {
     return fields;
 }
 
-// Linux spells the field "PPid", DragonOS renders it as "Ppid"; both names must
-// resolve to the same value so the assertions below describe the semantics and
-// not the spelling.
 std::string Field(const std::map<std::string, std::string>& fields, const char* key) {
     auto it = fields.find(key);
-    if (it != fields.end()) {
-        return it->second;
-    }
-    if (strcmp(key, "Ppid") == 0) {
-        it = fields.find("PPid");
-    } else if (strcmp(key, "PPid") == 0) {
-        it = fields.find("Ppid");
-    }
     return it == fields.end() ? std::string() : it->second;
 }
 
@@ -1023,7 +1012,7 @@ struct GroupReparentReport {
 // /proc/<pid>/status reported the adopter.
 //
 // The parent is not put to sleep and hoped to still be there: it waits on a
-// pipe until the group has read the Ppid that names it and has its second
+// pipe until the group has read the PPid that names it and has its second
 // thread parked, so the observation cannot lose the race against the exit that
 // triggers the re-parenting.
 TEST(ProcfsTaskSemantics, ThreadPpidFollowsGroupReparent) {
@@ -1068,13 +1057,13 @@ TEST(ProcfsTaskSemantics, ThreadPpidFollowsGroupReparent) {
             std::string text;
             int read_err = 0;
             if (ReadWholePath("/proc/self/status", &text, &read_err)) {
-                rep.leader_ppid = strtol(Field(ParseStatus(text), "Ppid").c_str(), nullptr, 10);
+                rep.leader_ppid = strtol(Field(ParseStatus(text), "PPid").c_str(), nullptr, 10);
             } else {
                 rep.leader_ppid = -1;
             }
             read_err = 0;
             if (ReadWholePath(TaskStatusPath(getpid(), rep.worker_tid), &text, &read_err)) {
-                rep.thread_ppid = strtol(Field(ParseStatus(text), "Ppid").c_str(), nullptr, 10);
+                rep.thread_ppid = strtol(Field(ParseStatus(text), "PPid").c_str(), nullptr, 10);
             } else {
                 rep.thread_ppid = -read_err;
             }
@@ -1110,7 +1099,7 @@ TEST(ProcfsTaskSemantics, ThreadPpidFollowsGroupReparent) {
         << "the group was not re-parented, so this case observed nothing";
     EXPECT_EQ(rep.new_parent, rep.leader_ppid);
     EXPECT_EQ(rep.leader_ppid, rep.thread_ppid)
-        << "thread " << rep.worker_tid << " reports Ppid=" << rep.thread_ppid
+        << "thread " << rep.worker_tid << " reports PPid=" << rep.thread_ppid
         << " while the group leader reports " << rep.leader_ppid;
 }
 

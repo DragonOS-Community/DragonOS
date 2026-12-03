@@ -1000,6 +1000,9 @@ pub struct Ext4Inode {
     /// 缓存的文件大小，避免频繁调用 getattr/setattr。
     /// None 表示未初始化（第一次写时从磁盘读取并缓存）。
     pub(super) cached_file_size: Option<u64>,
+    /// Outer None means the canonical inode has not loaded its access ACL.
+    cached_access_acl: Option<Option<Arc<vfs::posix_acl::PosixAcl>>>,
+    cached_default_acl: Option<Option<Arc<vfs::posix_acl::PosixAcl>>>,
     /// Linux inode-style authoritative in-memory timestamps. They are loaded
     /// before the canonical inode is published; atime/mtime writeback is lazy.
     pub(super) cached_times: Ext4InodeTimes,
@@ -2503,7 +2506,9 @@ impl LockedExt4Inode {
             guard.cached_times,
             target_attr,
         );
-        vfs::permission::check_inode_delete(&parent, &victim, false, context)?;
+        vfs::permission::check_inode_delete_with_acl(&parent, &victim, false, context, || {
+            guard.access_acl()
+        })?;
         let self_arc = guard.self_ref.upgrade().ok_or(SystemError::ENOENT)?;
         let target = fs.get_or_create_inode(
             target_num,
@@ -2572,7 +2577,9 @@ impl LockedExt4Inode {
             guard.cached_times,
             target_attr,
         );
-        vfs::permission::check_inode_delete(&parent, &victim, true, context)?;
+        vfs::permission::check_inode_delete_with_acl(&parent, &victim, true, context, || {
+            guard.access_acl()
+        })?;
         if fs
             .retry_metadata_read_contention(|| concret_fs.listdir(target_num))?
             .len()
@@ -2756,7 +2763,9 @@ impl IndexNode for LockedExt4Inode {
         let _namespace = self.namespace_lock.lock();
         let parent_metadata = self.metadata()?;
         self.check_new_name_locked(name)?;
-        vfs::permission::check_parent_create(&parent_metadata, context, false)?;
+        vfs::permission::check_parent_create_with_acl(&parent_metadata, context, false, || {
+            self.access_acl()
+        })?;
         let init = vfs::permission::child_inode_init_with_context(
             &parent_metadata,
             file_type,
@@ -2764,9 +2773,13 @@ impl IndexNode for LockedExt4Inode {
             context,
         )?;
         let mut guard = self.inner.lock();
-        // another_ext4的高4位是文件类型，低12位是权限
-        let file_mode = InodeMode::from(file_type).union(init.mode);
-        let file_mode = another_ext4::InodeMode::from_bits_truncate(file_mode.bits() as u16);
+        let inherited = super::acl::Inherited::new(
+            guard.load_acl(true)?.as_deref(),
+            file_type,
+            init.mode,
+            context.requested_rwx,
+        )?;
+        let creation = inherited.creation(file_type, init.uid as u32, init.gid as u32);
         let fs = guard.concret_fs();
         let _reuse = fs.begin_allocation()?;
         let ext4 = &fs.fs;
@@ -2774,31 +2787,13 @@ impl IndexNode for LockedExt4Inode {
         // no fallible parent lookup remains after the namespace transaction.
         let self_arc = guard.self_ref.upgrade().ok_or(SystemError::ENOENT)?;
 
-        let attr = if file_type == vfs::FileType::Dir {
-            fs.retry_metadata_contention(|| {
-                ext4.mkdir_with_owner_and_attr(
-                    guard.inner_inode_num,
-                    name,
-                    file_mode,
-                    another_ext4::InodeOwner {
-                        uid: init.uid as u32,
-                        gid: init.gid as u32,
-                    },
-                )
-            })?
-        } else {
-            fs.retry_metadata_contention(|| {
-                ext4.create_with_owner_and_attr(
-                    guard.inner_inode_num,
-                    name,
-                    file_mode,
-                    another_ext4::InodeOwner {
-                        uid: init.uid as u32,
-                        gid: init.gid as u32,
-                    },
-                )
-            })?
-        };
+        let attr = fs.retry_metadata_contention(|| {
+            if file_type == vfs::FileType::Dir {
+                ext4.mkdir_initialized(guard.inner_inode_num, name, creation)
+            } else {
+                ext4.create_initialized(guard.inner_inode_num, name, creation)
+            }
+        })?;
 
         let dname = DName::from(name);
         let inode = fs.publish_allocated_inode(
@@ -2831,29 +2826,28 @@ impl IndexNode for LockedExt4Inode {
         let _io = self.io_lock.lock();
         let _namespace = self.namespace_lock.lock();
         let parent_metadata = self.metadata()?;
-        vfs::permission::check_parent_create(&parent_metadata, context, true)?;
+        vfs::permission::check_parent_create_with_acl(&parent_metadata, context, true, || {
+            self.access_acl()
+        })?;
         let init = vfs::permission::child_inode_init_with_context(
             &parent_metadata,
             vfs::FileType::File,
             mode,
             context,
         )?;
-        let guard = self.inner.lock();
+        let mut guard = self.inner.lock();
         let fs = guard.concret_fs();
         let _reuse = fs.begin_allocation()?;
         let self_arc = guard.self_ref.upgrade().ok_or(SystemError::ENOENT)?;
-        let file_mode = another_ext4::InodeMode::from_bits_truncate(
-            (InodeMode::S_IFREG | init.mode).bits() as u16,
-        );
+        let inherited = super::acl::Inherited::new(
+            guard.load_acl(true)?.as_deref(),
+            vfs::FileType::File,
+            init.mode,
+            context.requested_rwx,
+        )?;
+        let creation = inherited.creation(vfs::FileType::File, init.uid as u32, init.gid as u32);
         let (attr, reclaim) = fs.retry_metadata_contention(|| {
-            fs.fs.tmpfile_with_owner_and_attr(
-                guard.inner_inode_num,
-                file_mode,
-                another_ext4::InodeOwner {
-                    uid: init.uid as u32,
-                    gid: init.gid as u32,
-                },
-            )
+            fs.fs.tmpfile_initialized(guard.inner_inode_num, creation)
         })?;
         let dname = DName::from(format!("#{}", attr.ino));
         let inode =
@@ -2932,7 +2926,9 @@ impl IndexNode for LockedExt4Inode {
         let _namespace = self.namespace_lock.lock();
         let parent_metadata = self.metadata()?;
         self.check_new_name_locked(name)?;
-        vfs::permission::check_parent_create(&parent_metadata, context, false)?;
+        vfs::permission::check_parent_create_with_acl(&parent_metadata, context, false, || {
+            self.access_acl()
+        })?;
         let init = vfs::permission::child_inode_init_with_context(
             &parent_metadata,
             vfs::FileType::SymLink,
@@ -3512,7 +3508,9 @@ impl IndexNode for LockedExt4Inode {
             guard.cached_times,
             other_attr,
         );
-        vfs::permission::check_parent_create(&parent, context, false)?;
+        vfs::permission::check_parent_create_with_acl(&parent, context, false, || {
+            guard.access_acl()
+        })?;
         vfs::permission::check_inode_link_source(&source, context)?;
 
         fs.retry_metadata_contention(|| ext4.link(other_inode_num, inode_num, name))?;
@@ -3794,16 +3792,15 @@ impl IndexNode for LockedExt4Inode {
                             | SetMetadataMask::MTIME
                             | SetMetadataMask::CTIME,
                         None,
-                        |_, id, prepared| {
-                            fs.retry_metadata_contention(|| {
-                                fs.fs.setattr(
-                                    id,
-                                    another_ext4::SetAttr {
-                                        crtime: Some(to_ext4_time(&metadata.btime)),
-                                        ..*prepared
-                                    },
-                                )
-                            })
+                        |fs, id, prepared| {
+                            self.commit_setattr(
+                                fs,
+                                id,
+                                another_ext4::SetAttr {
+                                    crtime: Some(to_ext4_time(&metadata.btime)),
+                                    ..*prepared
+                                },
+                            )
                         },
                     )
                     .map_err(Into::into);
@@ -4162,13 +4159,36 @@ impl IndexNode for LockedExt4Inode {
         Ok(self.inner.lock().dname.clone())
     }
 
+    fn supports_posix_acl(&self) -> bool {
+        true
+    }
+
+    fn access_acl(&self) -> Result<Option<Arc<vfs::PosixAcl>>, SystemError> {
+        let _operation = self.begin_operation()?;
+        self.inner.lock().access_acl()
+    }
+
     fn getxattr(&self, name: &[u8], buf: &mut [u8]) -> Result<usize, SystemError> {
         let _operation = self.begin_operation()?;
-        let guard = self.inner.lock();
+        let mut guard = self.inner.lock();
+        if name == vfs::posix_acl::ACCESS {
+            return guard
+                .access_acl()?
+                .ok_or(SystemError::ENODATA)?
+                .write_xattr(buf);
+        }
         let fs = guard.concret_fs();
         let ext4 = &fs.fs;
         let inode_num = guard.inner_inode_num;
 
+        if name == vfs::posix_acl::DEFAULT {
+            return fs
+                .retry_metadata_read_contention(|| {
+                    ext4.with_xattr_value(inode_num, name, super::acl::from_disk)
+                })??
+                .ok_or(SystemError::ENODATA)?
+                .write_xattr(buf);
+        }
         fs.retry_metadata_read_contention(|| ext4.getxattr(inode_num, name, buf))
     }
 
@@ -4190,27 +4210,89 @@ impl IndexNode for LockedExt4Inode {
     ) -> Result<usize, crate::mm::allocation::MemoryAllocationError> {
         let _operation = self.begin_operation()?;
         let _size_change = self.size_change_lock.write();
+        let is_acl = vfs::posix_acl::is_acl(name);
+        // Namespace commits recheck the parent mode and access ACL under
+        // io_lock. Publish ACL changes in the same order as chmod/chown.
+        let _io = is_acl.then(|| self.io_lock.lock());
+        let _metadata_commit = is_acl.then(|| self.metadata_commit_lock.lock());
         let guard = self.inner.lock();
         let fs = guard.concret_fs();
         let inode_num = guard.inner_inode_num;
         let attr = fs.retry_metadata_read_contention(|| fs.fs.getattr(inode_num))?;
 
+        let metadata = Self::metadata_from_attr(
+            &fs,
+            guard.vfs_inode_id,
+            guard.cached_file_size,
+            guard.cached_times,
+            attr,
+        );
+        // size_change_lock serializes mode, ownership and ACL changes. A
+        // permission callback may consult this inode's cached access ACL.
+        drop(guard);
         if let Some(check) = check {
-            let metadata = Self::metadata_from_attr(
-                &fs,
-                guard.vfs_inode_id,
-                guard.cached_file_size,
-                guard.cached_times,
-                attr,
-            );
             check(&metadata)?;
-            if metadata.file_type == vfs::FileType::SymLink {
-                return Err(SystemError::EPERM.into());
-            }
-        } else if attr.ftype == FileType::SymLink {
+        }
+        if metadata.file_type == vfs::FileType::SymLink {
             return Err(SystemError::EPERM.into());
         }
-
+        if is_acl {
+            let acl = match mutation {
+                vfs::XattrMutation::Set(value, _) => vfs::posix_acl::PosixAcl::from_xattr(value)?,
+                vfs::XattrMutation::Remove => None,
+            };
+            let default = name == vfs::posix_acl::DEFAULT;
+            if default && metadata.file_type != vfs::FileType::Dir {
+                return if acl.is_some() {
+                    Err(SystemError::EACCES.into())
+                } else {
+                    Ok(0)
+                };
+            }
+            let cred = ProcessManager::current_cred();
+            if !cred.is_owner_or_capable(&metadata) {
+                return Err(SystemError::EPERM.into());
+            }
+            let mut perm = None;
+            let mut keep = true;
+            if let Some(acl) = acl.as_ref().filter(|_| !default) {
+                let (bits, extended) = acl.mode();
+                let mut mode = (metadata.mode.bits() as u16 & 0o7000) | bits;
+                if mode & 0o2000 != 0 && !cred.may_preserve_sgid(&metadata) {
+                    mode &= !0o2000;
+                }
+                perm = Some(another_ext4::InodeMode::from_bits_retain(mode));
+                keep = extended;
+            }
+            let disk = acl
+                .as_ref()
+                .filter(|_| keep)
+                .map(super::acl::to_disk)
+                .transpose()?;
+            let ctime = PosixTimeSpec::now().tv_sec.clamp(0, u32::MAX as i64) as u32;
+            let mut guard = self.inner.lock();
+            let version = guard
+                .cached_ctime_version
+                .checked_add(1)
+                .ok_or(SystemError::EOVERFLOW)?;
+            let changed = fs.retry_metadata_contention(|| {
+                fs.fs
+                    .set_acl(inode_num, default, disk.as_deref(), perm, ctime)
+            })?;
+            if default {
+                guard.cached_default_acl = Some(acl.map(Arc::new));
+            } else {
+                guard.cached_access_acl = Some(acl.filter(|_| keep).map(Arc::new));
+            }
+            if !changed {
+                return Ok(0);
+            }
+            guard.cached_times.ctime = ctime;
+            guard.cached_ctime_version = version;
+            guard.durable_ctime_version = version;
+            guard.dirty_state.remove(InodeDirtyState::CTIME_DIRTY);
+            return Ok(0);
+        }
         fs.retry_metadata_contention(|| match mutation {
             vfs::XattrMutation::Set(value, flags) => fs.fs.setxattr_with_flags(
                 inode_num,
@@ -4262,7 +4344,9 @@ impl IndexNode for LockedExt4Inode {
         let _namespace = self.namespace_lock.lock();
         let parent_metadata = self.metadata()?;
         self.check_new_name_locked(filename)?;
-        vfs::permission::check_parent_create(&parent_metadata, context, false)?;
+        vfs::permission::check_parent_create_with_acl(&parent_metadata, context, false, || {
+            self.access_acl()
+        })?;
         let init = vfs::permission::child_inode_init_with_context(
             &parent_metadata,
             file_type,
@@ -4287,42 +4371,29 @@ impl IndexNode for LockedExt4Inode {
             return Err(SystemError::ENOTDIR.into());
         }
 
-        // VFS InodeMode(u32) → another_ext4 InodeMode(u16)
-        let file_mode = another_ext4::InodeMode::from_bits_truncate(init.mode.bits() as u16);
-
-        // Create inode based on file type
-        let attr = if matches!(
+        let inherited = super::acl::Inherited::new(
+            guard.load_acl(true)?.as_deref(),
             file_type,
-            vfs::FileType::CharDevice | vfs::FileType::BlockDevice
-        ) {
-            // Character/block device: use mknod to store device number in i_block
-            fs.retry_metadata_contention(|| {
-                ext4.mknod_with_owner_and_attr(
+            init.mode,
+            context.requested_rwx,
+        )?;
+        let creation = inherited.creation(file_type, init.uid as u32, init.gid as u32);
+        let attr = fs.retry_metadata_contention(|| {
+            if matches!(
+                file_type,
+                vfs::FileType::CharDevice | vfs::FileType::BlockDevice
+            ) {
+                ext4.mknod_initialized(
                     inode_num,
                     filename,
-                    file_mode,
                     dev_t.major().data(),
                     dev_t.minor(),
-                    another_ext4::InodeOwner {
-                        uid: init.uid as u32,
-                        gid: init.gid as u32,
-                    },
+                    creation,
                 )
-            })?
-        } else {
-            // FIFO, Socket, etc.: use regular create (no device number needed)
-            fs.retry_metadata_contention(|| {
-                ext4.create_with_owner_and_attr(
-                    inode_num,
-                    filename,
-                    file_mode,
-                    another_ext4::InodeOwner {
-                        uid: init.uid as u32,
-                        gid: init.gid as u32,
-                    },
-                )
-            })?
-        };
+            } else {
+                ext4.create_initialized(inode_num, filename, creation)
+            }
+        })?;
 
         // Wrap as VFS inode and cache
         let dname = DName::from(filename);
@@ -4721,11 +4792,12 @@ impl LockedExt4Inode {
         let source = ext4_fs
             .get_or_create_inode(src_child_num, old_dname.clone(), None)?
             .metadata()?;
-        vfs::permission::check_inode_delete(
+        vfs::permission::check_inode_delete_with_acl(
             &self.metadata()?,
             &source,
             source.file_type == vfs::FileType::Dir,
             context,
+            || self.access_acl(),
         )?;
         if let Some(number) = dst_inode_num {
             let victim = ext4_fs
@@ -4736,14 +4808,20 @@ impl LockedExt4Inode {
             } else {
                 source.file_type == vfs::FileType::Dir
             };
-            vfs::permission::check_inode_delete(
+            vfs::permission::check_inode_delete_with_acl(
                 &target_locked.metadata()?,
                 &victim,
                 directory,
                 context,
+                || target_locked.access_acl(),
             )?;
         } else {
-            vfs::permission::check_parent_create(&target_locked.metadata()?, context, false)?;
+            vfs::permission::check_parent_create_with_acl(
+                &target_locked.metadata()?,
+                context,
+                false,
+                || target_locked.access_acl(),
+            )?;
         }
 
         // RENAME_EXCHANGE: 原子交换两个文件/目录
@@ -4782,13 +4860,26 @@ impl LockedExt4Inode {
         // before allocating a whiteout or modifying source/destination names.
         let whiteout_init = if flags.contains(RenameFlags::WHITEOUT) {
             let parent_metadata = self.metadata()?;
-            vfs::permission::check_parent_create(&parent_metadata, context, false)?;
-            Some(vfs::permission::child_inode_init_with_context(
+            vfs::permission::check_parent_create_with_acl(
                 &parent_metadata,
-                vfs::FileType::CharDevice,
-                InodeMode::S_IFCHR | InodeMode::from_bits_truncate(0o600),
                 context,
-            )?)
+                false,
+                || self.access_acl(),
+            )?;
+            let ty = vfs::FileType::CharDevice;
+            let init = vfs::permission::child_inode_init_with_context(
+                &parent_metadata,
+                ty,
+                InodeMode::S_IFCHR,
+                context,
+            )?;
+            let inherited = super::acl::Inherited::new(
+                self.inner.lock().load_acl(true)?.as_deref(),
+                ty,
+                init.mode,
+                Some(InodeMode::empty()),
+            )?;
+            Some((init, inherited))
         } else {
             None
         };
@@ -4839,8 +4930,9 @@ impl LockedExt4Inode {
 
         let mut resulting_whiteout = None;
         let mut replaced = None;
-        if flags.contains(RenameFlags::WHITEOUT) {
-            let whiteout_init = whiteout_init.as_ref().ok_or(SystemError::EIO)?;
+        if let Some((init, inherited)) = whiteout_init {
+            let creation =
+                inherited.creation(vfs::FileType::CharDevice, init.uid as u32, init.gid as u32);
             let mut temp_name = String::new();
             let mut whiteout_inode = None;
             let source_parent = self
@@ -4859,17 +4951,12 @@ impl LockedExt4Inode {
                 }
                 let allocation = ext4_fs.begin_allocation()?;
                 let whiteout_attr = ext4_fs.retry_metadata_contention(|| {
-                    ext4.mknod_with_owner_and_attr(
+                    ext4.mknod_initialized(
                         src_inode_num,
                         &candidate,
-                        another_ext4::InodeMode::CHARDEV
-                            | another_ext4::InodeMode::from_bits_retain(0o600),
                         WHITEOUT_DEV.major().data(),
                         WHITEOUT_DEV.minor(),
-                        another_ext4::InodeOwner {
-                            uid: whiteout_init.uid as u32,
-                            gid: whiteout_init.gid as u32,
-                        },
+                        creation,
                     )
                 })?;
                 whiteout_inode = match ext4_fs.publish_allocated_inode(
@@ -5423,6 +5510,31 @@ impl LockedExt4Inode {
         }
     }
 
+    fn commit_setattr(
+        &self,
+        fs: &Ext4FileSystem,
+        inode_num: u32,
+        attr: another_ext4::SetAttr,
+    ) -> Result<(), SystemError> {
+        if let Some(mode) = attr.mode {
+            let mut guard = self.inner.lock();
+            if let Some(acl) = guard.access_acl()? {
+                let acl = acl.with_mode(mode.bits())?.map(Arc::new).unwrap_or(acl);
+                // Old DragonOS images may have an equivalent ACL or the
+                // userspace encoding on disk, even when rwx is unchanged.
+                let (_, extended) = acl.mode();
+                let disk = extended.then(|| super::acl::to_disk(&acl)).transpose()?;
+                fs.retry_metadata_contention(|| {
+                    fs.fs
+                        .setattr_with_access_acl(inode_num, attr, disk.as_deref())
+                })?;
+                guard.cached_access_acl = Some(extended.then_some(acl));
+                return Ok(());
+            }
+        }
+        fs.retry_metadata_contention(|| fs.fs.setattr(inode_num, attr))
+    }
+
     /// Caller holds size_change_lock, io_lock and metadata_commit_lock after
     /// delalloc drain and has completed mapping/authorization checks.
     fn set_masked_metadata_locked(
@@ -5432,7 +5544,7 @@ impl LockedExt4Inode {
         size: Option<usize>,
     ) -> Result<(), SystemError> {
         self.set_masked_metadata_using(metadata, mask, size, |fs, inode_num, attr| {
-            fs.retry_metadata_contention(|| fs.fs.setattr(inode_num, *attr))
+            self.commit_setattr(fs, inode_num, *attr)
         })
     }
 
@@ -7241,6 +7353,32 @@ impl LockedExt4Inode {
 }
 
 impl Ext4Inode {
+    fn access_acl(&mut self) -> Result<Option<Arc<vfs::posix_acl::PosixAcl>>, SystemError> {
+        self.load_acl(false)
+    }
+
+    fn load_acl(&mut self, default: bool) -> Result<Option<Arc<vfs::PosixAcl>>, SystemError> {
+        let fs = self.concret_fs();
+        let (name, cache) = if default {
+            (vfs::posix_acl::DEFAULT, &mut self.cached_default_acl)
+        } else {
+            (vfs::posix_acl::ACCESS, &mut self.cached_access_acl)
+        };
+        if let Some(cached) = cache {
+            return Ok(cached.clone());
+        }
+        let acl = match fs.retry_metadata_read_contention(|| {
+            fs.fs
+                .with_xattr_value(self.inner_inode_num, name, super::acl::from_disk)
+        }) {
+            Ok(decoded) => decoded?.map(Arc::new),
+            Err(SystemError::ENODATA) => None,
+            Err(err) => return Err(err),
+        };
+        *cache = Some(acl.clone());
+        Ok(acl)
+    }
+
     fn concret_fs(&self) -> Arc<Ext4FileSystem> {
         self.fs_ptr
             .upgrade()
@@ -7265,6 +7403,8 @@ impl Ext4Inode {
             self_ref: Weak::new(), // 将在LockedExt4Inode::new()中设置
             special_node: None,
             cached_file_size: None,
+            cached_access_acl: None,
+            cached_default_acl: None,
             cached_times: times,
             cached_atime_version: 0,
             cached_mtime_version: 0,

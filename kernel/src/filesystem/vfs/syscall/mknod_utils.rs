@@ -15,6 +15,7 @@ pub(super) fn mknod_and_notify(
     parent: &Arc<dyn IndexNode>,
     name: &str,
     mode: InodeMode,
+    requested: InodeMode,
     dev: DeviceNumber,
 ) -> Result<(), SystemError> {
     // Match Linux vfs_mknod()'s ordering: parent/mount permissions precede
@@ -50,10 +51,14 @@ pub(super) fn mknod_and_notify(
     let notify = || fsnotify::fsnotify(FsEvent::CREATE, Some((parent, name)), None, 0);
     if let Some(mounted) = parent.clone().downcast_arc::<MountFSInode>() {
         super::super::file::File::recover_io(|| {
-            mounted.mknod_with_post_commit(name, mode, dev, notify)
+            mounted.mknod_with_post_commit(name, mode, requested, dev, notify)
         })
     } else {
-        super::super::file::File::recover_io(|| parent.mknod(name, mode, dev))?;
+        let context =
+            super::super::permission::InodeOpContext::legacy().with_creation_mode(requested);
+        super::super::file::File::recover_io(|| {
+            parent.mknod_with_context(name, mode, dev, &context)
+        })?;
         notify();
         Ok(())
     }

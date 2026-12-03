@@ -184,7 +184,7 @@ impl OvlInode {
                 return Err(err);
             }
 
-            if let Err(err) = metadata::copy_xattrs(lower_inode, &temp_inode) {
+            if let Err(err) = metadata::copy_xattrs(lower_inode, &temp_inode, metadata.file_type) {
                 let _ = Self::cleanup_workdir_temp_with_context(&workdir, &temp_name, context);
                 return Err(err);
             }
@@ -387,7 +387,7 @@ impl OvlInode {
         })?;
 
         let prepared: Result<_, crate::mm::allocation::MemoryAllocationError> = (|| {
-            metadata::copy_xattrs(lower, &temp)?;
+            metadata::copy_xattrs(lower, &temp, lower_metadata.file_type)?;
             let origin = metadata::prepare_origin(self, lower, &temp, &lower_metadata)?;
             Self::restore_copy_up_metadata(&temp, &lower_metadata)?;
             Ok(origin)
@@ -515,15 +515,19 @@ impl OvlInode {
         upper_inode: &Arc<dyn IndexNode>,
         lower_metadata: &Metadata,
     ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
-        let mut upper_metadata = upper_inode.metadata()?;
+        let mut mask = SetMetadataMask::UID
+            | SetMetadataMask::GID
+            | SetMetadataMask::ATIME
+            | SetMetadataMask::MTIME;
         if lower_metadata.file_type != FileType::SymLink {
-            upper_metadata.mode = lower_metadata.mode;
+            mask |= SetMetadataMask::MODE;
         }
-        upper_metadata.uid = lower_metadata.uid;
-        upper_metadata.gid = lower_metadata.gid;
-        upper_metadata.atime = lower_metadata.atime;
-        upper_metadata.mtime = lower_metadata.mtime;
-        upper_inode.set_metadata(&upper_metadata)
+        upper_inode.update_metadata_masked(&mut |current| {
+            let mut requested = current.clone();
+            vfs::merge_metadata_masked(&mut requested, lower_metadata, mask);
+            Ok((requested, mask))
+        })?;
+        Ok(())
     }
 
     fn restore_parent_timestamps(parent: &Arc<dyn IndexNode>, saved: &Metadata) {

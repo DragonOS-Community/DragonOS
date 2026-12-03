@@ -5,7 +5,10 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <linux/capability.h>
+#include <linux/posix_acl.h>
+#include <linux/posix_acl_xattr.h>
 #include <signal.h>
 #include <sched.h>
 #include <stdio.h>
@@ -3941,6 +3944,125 @@ TEST(OverlayFsSemantics, CallerPermissionsProtectTimestampsAndUserXattrs) {
     EXPECT_FALSE(path_exists(join_path(env.upper, "fifo")));
 }
 
+TEST(OverlayFsSemantics, WorkdirAclDoesNotOverrideDestinationOrCopyUpSource) {
+    if (geteuid() != 0 || !root_supports_ext4_xattrs()) {
+        GTEST_SKIP() << "requires ext4 ACLs and group ownership changes";
+    }
+
+    ScopedOverlayEnv scoped("overlayfs_workdir_acl", "/root");
+    const auto& env = scoped.env;
+    prepare_overlay_env(env);
+    const std::string parent = join_path(env.lower, "parent");
+    ASSERT_EQ(0, mkdir(parent.c_str(), 0770));
+    ASSERT_EQ(0, write_text(join_path(parent, "hidden"), "old"));
+    ASSERT_EQ(0, write_text(join_path(parent, "original"), "lower"));
+    ASSERT_EQ(0, chown(parent.c_str(), 34568, 34567));
+    ASSERT_EQ(0, chmod(parent.c_str(), 02770));
+
+    struct {
+        posix_acl_xattr_header header;
+        posix_acl_xattr_entry entries[5];
+    } acl = {{POSIX_ACL_XATTR_VERSION}, {
+        {ACL_USER_OBJ, 7, UINT32_MAX}, {ACL_USER, 6, 12345}, {ACL_GROUP_OBJ, 0, UINT32_MAX},
+        {ACL_MASK, 6, UINT32_MAX}, {ACL_OTHER, 0, UINT32_MAX}}};
+    constexpr char default_acl[] = "system.posix_acl_default";
+    constexpr char access_acl[] = "system.posix_acl_access";
+    ASSERT_EQ(0, setxattr(parent.c_str(), default_acl, &acl, sizeof(acl), 0));
+    auto work_acl = acl;
+    work_acl.entries[1].e_id = 23456;
+    ASSERT_EQ(0, setxattr(env.work.c_str(), default_acl, &work_acl, sizeof(work_acl), 0));
+    ASSERT_TRUE(setup_overlay_env(env)) << strerror(errno);
+
+    const std::string dir = join_path(env.merged, "parent");
+    const std::string recreated = join_path(dir, "hidden");
+    ASSERT_EQ(0, unlink(recreated.c_str()));
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        // Enter before dropping privileges because the fixture lives under /root.
+        if (chdir(dir.c_str()) || setgroups(0, nullptr) || setgid(34568) || setuid(34568)) {
+            _exit(1);
+        }
+        umask(0077);
+        int fd = open("hidden", O_CREAT | O_EXCL | O_RDWR, 0660);
+        _exit(fd >= 0 && close(fd) == 0 ? 0 : 2);
+    }
+    int status = 0;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(0, WEXITSTATUS(status));
+    struct stat st = {};
+    ASSERT_EQ(0, stat(recreated.c_str(), &st));
+    EXPECT_EQ(34568u, st.st_uid);
+    EXPECT_EQ(34567u, st.st_gid);
+    EXPECT_EQ(0660u, st.st_mode & 07777);
+    acl.entries[0].e_perm = 6;
+    expect_xattr(recreated, access_acl, &acl, sizeof(acl));
+
+    const std::string original = join_path(dir, "original");
+    int fd = open(original.c_str(), O_RDWR);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(0, close(fd));
+    EXPECT_EQ(-1, getxattr(original.c_str(), access_acl, nullptr, 0));
+    EXPECT_EQ(ENODATA, errno);
+    expect_xattr(env.work, default_acl, &work_acl, sizeof(work_acl));
+}
+
+TEST(OverlayFsSemantics, AccessAclUpdatesUseCallerGroupForSetgid) {
+    if (geteuid() != 0 || !root_supports_ext4_xattrs()) {
+        GTEST_SKIP() << "requires changing credentials on ext4";
+    }
+    ScopedOverlayEnv scoped("overlayfs_acl_sgid", "/root");
+    const auto& env = scoped.env;
+    prepare_overlay_env(env);
+    constexpr uid_t owner = 31001;
+    constexpr gid_t other_group = 31002;
+    constexpr char key[] = "system.posix_acl_access";
+    const struct {
+        posix_acl_xattr_header header;
+        posix_acl_xattr_entry entries[5];
+    } acl = {{POSIX_ACL_XATTR_VERSION}, {
+        {ACL_USER_OBJ, 7, UINT32_MAX}, {ACL_USER, 4, 11001}, {ACL_GROUP_OBJ, 5, UINT32_MAX},
+        {ACL_MASK, 5, UINT32_MAX}, {ACL_OTHER, 0, UINT32_MAX}}};
+
+    const struct { const char* name; gid_t group; bool remove; } cases[] = {
+        {"member-set", owner, false}, {"member-remove", owner, true},
+        {"other-set", other_group, false}, {"other-remove", other_group, true},
+    };
+    for (const auto& c : cases) {
+        const std::string path = join_path(env.lower, c.name);
+        ASSERT_EQ(0, write_text(path, "data"));
+        ASSERT_EQ(0, chown(path.c_str(), owner, c.group));
+        if (c.remove) {
+            ASSERT_EQ(0, setxattr(path.c_str(), key, &acl, sizeof(acl), 0));
+        }
+        ASSERT_EQ(0, chmod(path.c_str(), 02750));
+    }
+    ASSERT_TRUE(setup_overlay_env(env));
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        if (chdir(env.merged.c_str()) || setgroups(0, nullptr) || setgid(owner) || setuid(owner)) {
+            _exit(1);
+        }
+        for (const auto& c : cases) {
+            if (c.remove ? removexattr(c.name, key) : setxattr(c.name, key, &acl, sizeof(acl), 0)) {
+                _exit(2);
+            }
+        }
+        _exit(0);
+    }
+    int status = 0;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(0, WEXITSTATUS(status));
+    for (const auto& c : cases) {
+        struct stat st = {};
+        ASSERT_EQ(0, stat(join_path(env.merged, c.name).c_str(), &st));
+        EXPECT_EQ(c.group == owner ? 02750u : 0750u, st.st_mode & 07777) << c.name;
+    }
+}
+
 TEST(OverlayFsSemantics, CopyUpPreservesRawAclCapabilityAndAncestorMetadata) {
     if (geteuid() != 0) {
         GTEST_SKIP() << "requires root for ownership and security xattr coverage";
@@ -3970,9 +4092,14 @@ TEST(OverlayFsSemantics, CopyUpPreservesRawAclCapabilityAndAncestorMetadata) {
     ASSERT_EQ(0, utimensat(AT_FDCWD, lower_a.c_str(), a_times, 0));
     ASSERT_EQ(0, utimensat(AT_FDCWD, lower_b.c_str(), b_times, 0));
 
+    // A named entry and its mask require an access ACL on both filesystems.
     const unsigned char acl[] = {
-        2, 0, 0, 0, 1, 0, 7, 0, 0xff, 0xff, 0xff, 0xff,
-        4, 0, 5, 0, 0xff, 0xff, 0xff, 0xff, 0x20, 0, 5, 0, 0xff, 0xff, 0xff, 0xff};
+        2, 0, 0, 0,
+        1, 0, 7, 0, 0xff, 0xff, 0xff, 0xff,
+        2, 0, 4, 0, 0x39, 0x30, 0, 0,
+        4, 0, 5, 0, 0xff, 0xff, 0xff, 0xff,
+        0x10, 0, 5, 0, 0xff, 0xff, 0xff, 0xff,
+        0x20, 0, 5, 0, 0xff, 0xff, 0xff, 0xff};
     const unsigned char capability[] = {
         0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     ASSERT_EQ(0, setxattr(lower_a.c_str(), "user.ancestor", "a", 1, 0)) << strerror(errno);

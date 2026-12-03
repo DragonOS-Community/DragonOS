@@ -45,7 +45,7 @@ pub use low_level::{
     DelallocAppendBlockPublication, DelallocAppendBlockReservation,
     DelallocAppendBlockSubmitOutcome, DelallocAppendMapperAuthority, DelallocExtentNodePool,
 };
-pub use low_level::{InodeOwner, SetAttr};
+pub use low_level::{InodeCreation, InodeOwner, SetAttr};
 
 const METADATA_CACHE_BLOCKS: usize = 1024;
 

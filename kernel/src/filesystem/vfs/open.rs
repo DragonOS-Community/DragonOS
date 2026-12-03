@@ -538,6 +538,7 @@ pub(crate) fn do_sys_openat2(dirfd: i32, path: &str, how: OpenHow) -> Result<usi
                             mounted.create_file_with_post_commit(
                                 &filename,
                                 create_mode,
+                                how.mode,
                                 &create_flags,
                                 notify,
                             )
@@ -546,8 +547,15 @@ pub(crate) fn do_sys_openat2(dirfd: i32, path: &str, how: OpenHow) -> Result<usi
                         created_open = Some(opened);
                         inode
                     } else {
+                        let context = super::permission::InodeOpContext::legacy()
+                            .with_creation_mode(how.mode);
                         let inode = match File::recover_io(|| {
-                            parent_inode.create_and_open(&filename, create_mode, &create_flags)
+                            parent_inode.create_and_open_with_context(
+                                &filename,
+                                create_mode,
+                                &create_flags,
+                                &context,
+                            )
                         }) {
                             Ok(opened) => {
                                 let inode = opened.inode();
@@ -555,7 +563,12 @@ pub(crate) fn do_sys_openat2(dirfd: i32, path: &str, how: OpenHow) -> Result<usi
                                 inode
                             }
                             Err(SystemError::ENOSYS) => File::recover_io(|| {
-                                parent_inode.create(&filename, FileType::File, create_mode)
+                                parent_inode.create_with_context(
+                                    &filename,
+                                    FileType::File,
+                                    create_mode,
+                                    &context,
+                                )
                             })?,
                             Err(err) => return Err(err),
                         };
@@ -602,7 +615,8 @@ pub(crate) fn do_sys_openat2(dirfd: i32, path: &str, how: OpenHow) -> Result<usi
             )?;
             let umask = current.fs_struct().umask();
             let create_mode = apply_umask_for_create(how.mode, umask);
-            let tmpfile = inode.tmpfile(create_mode, &how.o_flags)?;
+            let context = super::permission::InodeOpContext::legacy().with_creation_mode(how.mode);
+            let tmpfile = inode.tmpfile_with_context(create_mode, &how.o_flags, &context)?;
             let (_, mount_guard, _directory_operation) = resolved.into_parts();
             let tmp_path = ResolvedPath::from_existing_mount(tmpfile.inode(), mount_guard)?;
             let (_, mount_guard, operation_guard) = tmp_path.into_parts();

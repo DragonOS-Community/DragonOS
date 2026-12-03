@@ -1,7 +1,7 @@
 use super::inode::OvlInode;
 use crate::filesystem::vfs::{
     merge_metadata_masked, permission::PermissionMask, FilePrivateData, FileType, IndexNode,
-    InodeFlags, InodeId, InodeMode, Metadata, SetMetadataMask, XattrFlags,
+    InodeFlags, InodeId, InodeMode, Metadata, SetMetadataMask, XattrFlags, XattrMutation,
 };
 use crate::libs::mutex::MutexGuard;
 use crate::mm::allocation::MemoryAllocationError;
@@ -18,8 +18,6 @@ const OVL_XATTR_PRIVATE_PREFIX: &[u8] = b"trusted.overlay.";
 const XATTR_USER_PREFIX: &[u8] = b"user.";
 const XATTR_TRUSTED_PREFIX: &[u8] = b"trusted.";
 const XATTR_SECURITY_PREFIX: &[u8] = b"security.";
-const XATTR_POSIX_ACL_ACCESS: &[u8] = b"system.posix_acl_access";
-const XATTR_POSIX_ACL_DEFAULT: &[u8] = b"system.posix_acl_default";
 const XATTR_SECURITY_CAPABILITY: &[u8] = b"security.capability";
 const XATTR_MAX_SIZE: usize = 65_536;
 const XATTR_READ_RETRIES: usize = 3;
@@ -170,14 +168,23 @@ fn check_xattr_mutation_permission(
         {
             return Err(SystemError::EPERM);
         }
-        return cred.inode_permission(&metadata, PermissionMask::MAY_WRITE.bits());
+        return inode.check_dac_permission(&metadata, PermissionMask::MAY_WRITE, None);
     }
-    if name == XATTR_POSIX_ACL_ACCESS || name == XATTR_POSIX_ACL_DEFAULT {
-        return (cred.fsuid.data() == metadata.uid || cred.has_capability(CAPFlags::CAP_FOWNER))
+    if crate::filesystem::vfs::posix_acl::is_acl(name) {
+        if !inode.supports_posix_acl() || metadata.file_type == FileType::SymLink {
+            return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
+        }
+        // Linux handles default ACLs on non-directories before the owner check.
+        if name == crate::filesystem::vfs::posix_acl::DEFAULT && metadata.file_type != FileType::Dir
+        {
+            return Ok(());
+        }
+        return cred
+            .is_owner_or_capable(&metadata)
             .then_some(())
             .ok_or(SystemError::EPERM);
     }
-    cred.inode_permission(&metadata, PermissionMask::MAY_WRITE.bits())
+    inode.check_dac_permission(&metadata, PermissionMask::MAY_WRITE, None)
 }
 
 fn check_xattr_read_permission(inode: &OvlInode, name: &[u8]) -> Result<(), SystemError> {
@@ -188,13 +195,11 @@ fn check_xattr_read_permission(inode: &OvlInode, name: &[u8]) -> Result<(), Syst
     if !matches!(metadata.file_type, FileType::File | FileType::Dir) {
         return Err(SystemError::ENODATA);
     }
-    ProcessManager::current_cred().inode_permission(&metadata, PermissionMask::MAY_READ.bits())
+    inode.check_dac_permission(&metadata, PermissionMask::MAY_READ, None)
 }
 
 fn must_copy_xattr(name: &[u8]) -> bool {
-    name == XATTR_POSIX_ACL_ACCESS
-        || name == XATTR_POSIX_ACL_DEFAULT
-        || name.starts_with(XATTR_SECURITY_PREFIX)
+    crate::filesystem::vfs::posix_acl::is_acl(name) || name.starts_with(XATTR_SECURITY_PREFIX)
 }
 
 pub(super) fn remove_security_capability(
@@ -302,6 +307,21 @@ impl XattrBuffer {
             .map_or(&[], |storage| &storage[..self.len])
     }
 
+    fn names(inode: &Arc<dyn IndexNode>) -> Result<Self, MemoryAllocationError> {
+        let mut names = Self::default();
+        match names.read(|buf| inode.listxattr(buf)) {
+            Ok(()) => Ok(names),
+            Err(MemoryAllocationError::System(err)) if is_unsupported(&err) => Ok(Self::default()),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn contains_name(&self, name: &[u8]) -> bool {
+        self.as_slice()
+            .split(|b| *b == 0)
+            .any(|entry| entry == name)
+    }
+
     fn read(
         &mut self,
         read: impl FnMut(&mut [u8]) -> Result<usize, SystemError>,
@@ -383,12 +403,19 @@ fn for_each_xattr_name<E: From<SystemError>>(
 pub(super) fn copy_xattrs(
     lower: &Arc<dyn IndexNode>,
     upper: &Arc<dyn IndexNode>,
+    file_type: FileType,
 ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
-    let mut list = XattrBuffer::default();
-    match list.read(|buf| lower.listxattr(buf)) {
-        Ok(()) => {}
-        Err(MemoryAllocationError::System(error)) if is_unsupported(&error) => return Ok(()),
-        Err(error) => return Err(error),
+    let list = XattrBuffer::names(lower)?;
+    // A private copy-up inode may have inherited ACLs from the workdir.
+    // Preserve the absence of these attributes on the source as well.
+    if file_type != FileType::SymLink {
+        let dest = XattrBuffer::names(upper)?;
+        for_each_xattr_name::<MemoryAllocationError>(dest.as_slice(), |name| {
+            if crate::filesystem::vfs::posix_acl::is_acl(name) && !list.contains_name(name) {
+                upper.removexattr(name)?;
+            }
+            Ok(())
+        })?;
     }
     let mut value = XattrBuffer::default();
     for_each_xattr_name::<MemoryAllocationError>(list.as_slice(), |name| {
@@ -405,6 +432,85 @@ pub(super) fn copy_xattrs(
             }
             Err(err) => Err(err),
         }
+    })
+}
+
+/// Initialize the private replacement from its destination parent before rename.
+pub(super) fn prepare_replacement(
+    overlay_parent: &OvlInode,
+    parent: &Arc<dyn IndexNode>,
+    temp: &Arc<dyn IndexNode>,
+    ty: FileType,
+    requested: InodeMode,
+    init: &crate::filesystem::vfs::permission::ChildInodeInit,
+) -> Result<(), MemoryAllocationError> {
+    use crate::filesystem::vfs::{posix_acl, PosixAcl};
+    let fs = overlay_parent.overlay_fs()?;
+    ProcessManager::with_current_credentials(fs.backing_cred.clone(), || {
+        let mut md = temp.metadata()?;
+        let mut mask = SetMetadataMask::empty();
+        if md.uid != init.uid {
+            md.uid = init.uid;
+            mask |= SetMetadataMask::UID;
+        }
+        if md.gid != init.gid {
+            md.gid = init.gid;
+            mask |= SetMetadataMask::GID;
+        }
+        if ty != FileType::SymLink {
+            let mut inherited = XattrBuffer::default();
+            let acl = match inherited.read(|buf| parent.getxattr(posix_acl::DEFAULT, buf)) {
+                Ok(()) => PosixAcl::from_xattr(inherited.as_slice())?,
+                Err(MemoryAllocationError::System(SystemError::ENODATA)) => None,
+                Err(MemoryAllocationError::System(err)) if is_unsupported(&err) => {
+                    // A mapped backing may list an ACL that it cannot translate.
+                    if XattrBuffer::names(parent)?.contains_name(posix_acl::DEFAULT) {
+                        return Err(err.into());
+                    }
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            let old_mode = md.mode;
+            md.mode = init.mode;
+            let mut access = None;
+            if let Some(default) = acl.as_ref() {
+                let (bits, extended) = default.creation_permissions(requested.bits() as u16);
+                md.mode = (init.mode & !InodeMode::S_IRWXUGO)
+                    | InodeMode::from_bits_truncate(bits as u32);
+                if extended {
+                    let masked = default.with_mode(bits)?;
+                    let acl = masked.as_ref().unwrap_or(default);
+                    let mut storage = allocate_xattr_storage(acl.write_xattr(&mut [])?)?;
+                    acl.write_xattr(&mut storage)?;
+                    access = Some(storage);
+                }
+            }
+            let names = XattrBuffer::names(temp)?;
+            for (name, value) in [
+                (posix_acl::ACCESS, access.as_deref()),
+                (
+                    posix_acl::DEFAULT,
+                    (ty == FileType::Dir && acl.is_some()).then(|| inherited.as_slice()),
+                ),
+            ] {
+                if let Some(value) = value {
+                    temp.setxattr(name, value, XattrFlags::empty())?;
+                } else if names.contains_name(name) {
+                    temp.removexattr(name)?;
+                }
+            }
+            if acl.is_some()
+                || !mask.is_empty()
+                || (old_mode ^ md.mode).intersects(InodeMode::S_IALLUGO)
+            {
+                mask |= SetMetadataMask::MODE;
+            }
+        }
+        if mask.is_empty() {
+            return Ok(());
+        }
+        temp.set_metadata_masked(&md, mask)
     })
 }
 
@@ -642,7 +748,7 @@ fn check_metadata_mutation_permission(
             return Ok(());
         }
         if mask.contains(SetMetadataMask::TIMES_BY_WRITE) {
-            return cred.inode_permission(&current, PermissionMask::MAY_WRITE.bits());
+            return inode.check_dac_permission(&current, PermissionMask::MAY_WRITE, None);
         }
         return Err(SystemError::EPERM);
     }
@@ -700,31 +806,6 @@ pub(super) fn getxattr(
     })
 }
 
-pub(super) fn setxattr(
-    inode: &OvlInode,
-    name: &[u8],
-    value: &[u8],
-    flags: XattrFlags,
-    check: Option<&crate::filesystem::vfs::XattrWriteCheck<'_>>,
-) -> Result<usize, crate::mm::allocation::MemoryAllocationError> {
-    if is_private_xattr(name) {
-        return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP.into());
-    }
-    if !caller_may_access_xattr(name) {
-        return Err(SystemError::EPERM.into());
-    }
-    let fs = inode.overlay_fs()?;
-    let _privilege_guard = inode.content_privilege_lock.lock();
-    check_xattr_mutation_permission(inode, name, check)?;
-    inode.copy_up_locked()?;
-    let upper = inode.upper_inode.lock().clone().ok_or(SystemError::EIO)?;
-    let _content_guard = fs.content_lock(&upper)?.lock();
-    check_xattr_mutation_permission(inode, name, check)?;
-    ProcessManager::with_current_credentials(fs.backing_cred.clone(), || {
-        upper.setxattr(name, value, flags)
-    })
-}
-
 pub(super) fn listxattr(inode: &OvlInode, buf: &mut [u8]) -> Result<usize, SystemError> {
     let may_list_trusted = ProcessManager::current_cred().has_capability(CAPFlags::CAP_SYS_ADMIN);
     let fs = inode.overlay_fs()?;
@@ -774,9 +855,10 @@ fn copy_visible_xattr_names(
     Ok(size)
 }
 
-pub(super) fn removexattr(
+pub(super) fn mutate_xattr(
     inode: &OvlInode,
     name: &[u8],
+    mutation: XattrMutation<'_>,
     check: Option<&crate::filesystem::vfs::XattrWriteCheck<'_>>,
 ) -> Result<usize, crate::mm::allocation::MemoryAllocationError> {
     if is_private_xattr(name) {
@@ -785,11 +867,32 @@ pub(super) fn removexattr(
     if !caller_may_access_xattr(name) {
         return Err(SystemError::EPERM.into());
     }
+    use crate::filesystem::vfs::{posix_acl, PosixAcl};
+    let is_acl = posix_acl::is_acl(name);
+    let mutation = match mutation {
+        XattrMutation::Set(value, _) if is_acl && PosixAcl::from_xattr(value)?.is_none() => {
+            XattrMutation::Remove
+        }
+        other => other,
+    };
     let fs = inode.overlay_fs()?;
     let _privilege_guard = inode.content_privilege_lock.lock();
     check_xattr_mutation_permission(inode, name, check)?;
-    let copied_up_for_remove = !inode.has_upper();
-    if copied_up_for_remove {
+    if name == posix_acl::DEFAULT && inode.file_type != FileType::Dir {
+        return match mutation {
+            XattrMutation::Remove => Ok(0),
+            XattrMutation::Set(_, _) => Err(SystemError::EACCES.into()),
+        };
+    }
+    let caller = ProcessManager::current_cred();
+    let access_acl = name == crate::filesystem::vfs::posix_acl::ACCESS;
+    let strip_sgid = |metadata: &Metadata| {
+        metadata.mode.contains(InodeMode::S_ISGID) && !caller.may_preserve_sgid(metadata)
+    };
+    let verify_lower_removal = matches!(mutation, XattrMutation::Remove)
+        && !inode.has_upper()
+        && !(access_acl && strip_sgid(&inode.metadata()?));
+    if verify_lower_removal {
         ProcessManager::with_current_credentials(fs.backing_cred.clone(), || {
             inode.current_realdata_inode()?.0.getxattr(name, &mut [])
         })?;
@@ -800,10 +903,22 @@ pub(super) fn removexattr(
     let _content_guard = fs.content_lock(&upper)?.lock();
     check_xattr_mutation_permission(inode, name, check)?;
     ProcessManager::with_current_credentials(fs.backing_cred.clone(), || {
+        if access_acl {
+            let mut metadata = upper.metadata()?;
+            if strip_sgid(&metadata) {
+                // ovl_set_acl decides SGID with the original caller, before
+                // applying the access ACL under the backing credentials.
+                metadata.mode.remove(InodeMode::S_ISGID);
+                upper.set_metadata_masked(&metadata, SetMetadataMask::MODE)?;
+            }
+        }
+        if let XattrMutation::Set(value, flags) = mutation {
+            return upper.setxattr(name, value, flags);
+        }
         match upper.removexattr(name) {
             Ok(size) => Ok(size),
             Err(crate::mm::allocation::MemoryAllocationError::System(err))
-                if copied_up_for_remove
+                if verify_lower_removal
                     && (err == SystemError::ENODATA || is_unsupported(&err)) =>
             {
                 // Optional lower xattrs may be intentionally discarded when the

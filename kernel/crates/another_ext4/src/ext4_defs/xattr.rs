@@ -6,7 +6,8 @@
 //! entry. The second place where extended attributes can be found is in the block
 //! pointed to by `inode.file_acl`.
 //!
-//! We only implement the seperate data block storage of extended attributes.
+//! Existing inode-body entries are updated in place when they fit; new names
+//! and growing values can be stored in an external block.
 
 use super::{crc::crc32, AsBytes, Block, MetadataChecksumSeed};
 use crate::constants::*;
@@ -182,6 +183,216 @@ pub fn validate_xattr_block_for_release(block: &[u8]) -> Option<(XattrHeader, bo
     Some((header, has_ea_inode))
 }
 
+/// Entry names and values share a bounded region. Disk value offsets are
+/// relative to the start of this slice: the block header for an external
+/// block, or the first entry for attributes stored inside an inode.
+pub(crate) struct XattrEntries<'a> {
+    data: &'a [u8],
+    first: usize,
+}
+
+impl<'a> XattrEntries<'a> {
+    pub(crate) fn from_inode_body(body: &'a [u8]) -> Result<Self> {
+        let data = body.strip_prefix(&XattrHeader::XATTR_MAGIC.to_le_bytes()[..]);
+        // An unused inode tail has no entry table or on-disk terminator.
+        let entries = Self {
+            data: data.unwrap_or(&[0; 4]),
+            first: 0,
+        };
+        entries.validate()?;
+        Ok(entries)
+    }
+
+    fn validate(&self) -> Result<()> {
+        let bad = || Ext4Error::new(ErrCode::EIO);
+        let mut offset = self.first;
+        let mut first_value = self.data.len();
+        while let Some(entry) = XattrEntry::read_at(self.data, offset)? {
+            if entry.value_inum == 0 && entry.value_size != 0 {
+                let start = entry.value_offset as usize;
+                let padded = xattr_value_storage_size(entry.value_size as usize).ok_or_else(bad)?;
+                if start & 3 != 0
+                    || start
+                        .checked_add(padded)
+                        .is_none_or(|end| end > self.data.len())
+                {
+                    return Err(bad());
+                }
+                first_value = first_value.min(start);
+            } else if entry.value_inum != 0 && entry.value_size == 0 {
+                return Err(bad());
+            }
+            offset += entry.used_size();
+        }
+        if offset + 4 > first_value {
+            return Err(bad());
+        }
+        Ok(())
+    }
+
+    /// Get a borrowed inline value. External EA inode values are unsupported.
+    pub(crate) fn get(&self, name: &[u8]) -> Result<Option<&'a [u8]>> {
+        let mut offset = self.first;
+        while let Some(entry) = XattrEntry::read_at(self.data, offset)? {
+            if entry.compare_name(name).is_eq() {
+                if entry.value_inum != 0 {
+                    return Err(Ext4Error::new(ErrCode::ENOTSUP));
+                }
+                let start = entry.value_offset as usize;
+                // Empty values do not require a meaningful disk offset.
+                return Ok(Some(if entry.value_size == 0 {
+                    &[]
+                } else {
+                    &self.data[start..start + entry.value_size as usize]
+                }));
+            }
+            offset += entry.used_size();
+        }
+        Ok(None)
+    }
+
+    fn check_repackable(&self) -> Result<()> {
+        let mut offset = self.first;
+        while let Some(entry) = XattrEntry::read_at(self.data, offset)? {
+            if entry.value_inum != 0 {
+                return Err(Ext4Error::new(ErrCode::ENOTSUP));
+            }
+            let next = offset + entry.used_size();
+            if entry.value_size != 0 {
+                let start = entry.value_offset as usize;
+                let end = start + xattr_value_storage_size(entry.value_size as usize).unwrap();
+                let mut later = next;
+                while let Some(other) = XattrEntry::read_at(self.data, later)? {
+                    if other.value_inum == 0 && other.value_size != 0 {
+                        let other_start = other.value_offset as usize;
+                        let other_end = other_start
+                            + xattr_value_storage_size(other.value_size as usize).unwrap();
+                        if start < other_end && other_start < end {
+                            return Err(Ext4Error::new(ErrCode::EIO));
+                        }
+                    }
+                    later += other.used_size();
+                }
+            }
+            offset = next;
+        }
+        Ok(())
+    }
+
+    /// Insert or repack an inode-body entry into a fresh candidate. Other
+    /// entries keep their order and namespace, including unknown namespaces.
+    /// The caller supplies the whole inode-body area, including its magic.
+    pub(crate) fn rewrite_body(
+        &self,
+        name: &[u8],
+        value: Option<&[u8]>,
+        body: &mut [u8],
+    ) -> Result<()> {
+        self.check_repackable()?;
+        let (magic, data) = body
+            .split_at_mut_checked(4)
+            .ok_or_else(|| Ext4Error::new(ErrCode::ENOSPC))?;
+        let mut next = 0;
+        let mut tail = data.len();
+        let mut found = false;
+        let mut write_entry = |mut entry: XattrEntry, bytes: &[u8]| -> Result<()> {
+            let storage = xattr_value_storage_size(bytes.len())
+                .ok_or_else(|| Ext4Error::new(ErrCode::ENOSPC))?;
+            tail = tail
+                .checked_sub(storage)
+                .ok_or_else(|| Ext4Error::new(ErrCode::ENOSPC))?;
+            if next + entry.used_size() + 4 > tail {
+                return Err(Ext4Error::new(ErrCode::ENOSPC));
+            }
+            entry.value_size = bytes.len() as u32;
+            entry.value_offset = if bytes.is_empty() { 0 } else { tail as u16 };
+            data[tail..tail + bytes.len()].copy_from_slice(bytes);
+            let encoded = entry.to_bytes();
+            data[next..next + encoded.len()].copy_from_slice(encoded);
+            next += entry.used_size();
+            Ok(())
+        };
+        let mut pos = self.first;
+        while let Some(mut entry) = XattrEntry::read_at(self.data, pos)? {
+            pos += entry.used_size();
+            let bytes = if entry.compare_name(name).is_eq() {
+                found = true;
+                let Some(value) = value else { continue };
+                entry.hash = 0;
+                value
+            } else if entry.value_size == 0 {
+                &[]
+            } else {
+                let start = usize::from(entry.value_offset);
+                &self.data[start..start + entry.value_size as usize]
+            };
+            write_entry(entry, bytes)?;
+        }
+        if let Some(value) = value.filter(|_| !found) {
+            write_entry(XattrEntry::new(name, value.len(), 0), value)?;
+        }
+        if next != 0 {
+            magic.copy_from_slice(&XattrHeader::XATTR_MAGIC.to_le_bytes());
+        }
+        Ok(())
+    }
+
+    fn contains_entry(&self, entry: &XattrEntry) -> Result<bool> {
+        let mut pos = self.first;
+        while let Some(other) = XattrEntry::read_at(self.data, pos)? {
+            if other.name_index == entry.name_index
+                && other.name_len == entry.name_len
+                && other.name[..other.name_len as usize] == entry.name[..entry.name_len as usize]
+            {
+                return Ok(true);
+            }
+            pos += other.used_size();
+        }
+        Ok(false)
+    }
+
+    /// Write NUL-separated names directly; an empty buffer is a size probe.
+    /// Validate and check total size before touching the caller's output.
+    pub(crate) fn list(&self, buf: &mut [u8]) -> Result<usize> {
+        self.list_except(buf, None)
+    }
+
+    fn list_except(&self, buf: &mut [u8], earlier: Option<&XattrEntries<'_>>) -> Result<usize> {
+        let names = |visit: &mut dyn FnMut(&[u8], &[u8])| -> Result<()> {
+            let mut pos = self.first;
+            while let Some(entry) = XattrEntry::read_at(self.data, pos)? {
+                pos += entry.used_size();
+                if let Some(prefix) = entry.prefix() {
+                    if let Some(first) = earlier {
+                        if first.contains_entry(&entry)? {
+                            continue;
+                        }
+                    }
+                    visit(prefix, &entry.name[..entry.name_len as usize]);
+                }
+            }
+            Ok(())
+        };
+        let mut total = 0;
+        names(&mut |prefix, suffix| total += prefix.len() + suffix.len() + 1)?;
+        if !buf.is_empty() {
+            if buf.len() < total {
+                return Err(Ext4Error::new(ErrCode::ERANGE));
+            }
+            let mut out = 0;
+            names(&mut |prefix, suffix| {
+                for bytes in [prefix, suffix] {
+                    buf[out..out + bytes.len()].copy_from_slice(bytes);
+                    out += bytes.len();
+                }
+                buf[out] = 0;
+                out += 1;
+            })?;
+        }
+        Ok(total)
+    }
+}
+
 /// Following the struct `XattrHeader` is an array of `XattrEntry`.
 #[repr(C)]
 #[derive(Debug)]
@@ -254,6 +465,36 @@ unsafe impl AsBytes for XattrEntry {
 }
 
 impl XattrEntry {
+    /// Decode one entry only after checking its variable-length disk bounds.
+    fn read_at(data: &[u8], offset: usize) -> Result<Option<XattrEntry>> {
+        let bad = || Ext4Error::new(ErrCode::EIO);
+        let marker = data
+            .get(offset..offset.checked_add(4).ok_or_else(bad)?)
+            .ok_or_else(bad)?;
+        if marker == [0; 4] {
+            return Ok(None);
+        }
+        let fixed_end = offset
+            .checked_add(size_of::<FakeXattrEntry>())
+            .ok_or_else(bad)?;
+        let fixed = data.get(offset..fixed_end).ok_or_else(bad)?;
+        let raw = FakeXattrEntry::from_bytes(fixed);
+        let end = fixed_end
+            .checked_add(raw.name_len as usize)
+            .ok_or_else(bad)?;
+        let name = data.get(fixed_end..end).ok_or_else(bad)?;
+        if name.contains(&0) {
+            return Err(bad());
+        }
+        let next = offset
+            .checked_add((size_of::<FakeXattrEntry>() + name.len()).div_ceil(4) * 4)
+            .ok_or_else(bad)?;
+        if next.checked_add(4).is_none_or(|end| end > data.len()) {
+            return Err(bad());
+        }
+        Ok(Some(XattrEntry::from_bytes(&data[offset..end])))
+    }
+
     /// Create a new xattr entry.
     pub fn new(name: &[u8], value_size: usize, value_offset: usize) -> Self {
         let mut name_bytes = [0u8; 255];
@@ -399,36 +640,8 @@ impl XattrBlock {
         true
     }
 
-    /// Decode one entry only after checking its variable-length disk bounds.
     fn entry_at(&self, offset: usize) -> Result<Option<XattrEntry>> {
-        let bad = || Ext4Error::new(ErrCode::EIO);
-        let marker = self
-            .0
-            .data
-            .get(offset..offset.checked_add(4).ok_or_else(bad)?)
-            .ok_or_else(bad)?;
-        if marker == [0; 4] {
-            return Ok(None);
-        }
-        let fixed_end = offset
-            .checked_add(size_of::<FakeXattrEntry>())
-            .ok_or_else(bad)?;
-        let fixed = self.0.data.get(offset..fixed_end).ok_or_else(bad)?;
-        let raw = FakeXattrEntry::from_bytes(fixed);
-        let end = fixed_end
-            .checked_add(raw.name_len as usize)
-            .ok_or_else(bad)?;
-        let name = self.0.data.get(fixed_end..end).ok_or_else(bad)?;
-        if name.contains(&0) {
-            return Err(bad());
-        }
-        let next = offset
-            .checked_add((size_of::<FakeXattrEntry>() + name.len()).div_ceil(4) * 4)
-            .ok_or_else(bad)?;
-        if next.checked_add(4).is_none_or(|end| end > BLOCK_SIZE) {
-            return Err(bad());
-        }
-        Ok(Some(XattrEntry::from_bytes(&self.0.data[offset..end])))
+        XattrEntry::read_at(&self.0.data[..], offset)
     }
 
     /// Validate once before accessing or moving table/value regions. No name
@@ -442,54 +655,19 @@ impl XattrBlock {
         {
             return Err(bad());
         }
-        let mut offset = size_of::<XattrHeader>();
-        let mut first_value = BLOCK_SIZE;
-        while let Some(entry) = self.entry_at(offset)? {
-            if entry.value_inum == 0 && entry.value_size != 0 {
-                let start = entry.value_offset as usize;
-                let padded = xattr_value_storage_size(entry.value_size as usize).ok_or_else(bad)?;
-                if start & 3 != 0 || start.checked_add(padded).is_none_or(|end| end > BLOCK_SIZE) {
-                    return Err(bad());
-                }
-                first_value = first_value.min(start);
-            } else if entry.value_inum != 0 && entry.value_size == 0 {
-                return Err(bad());
-            }
-            offset += entry.used_size();
+        self.entries().validate()
+    }
+
+    fn entries(&self) -> XattrEntries<'_> {
+        XattrEntries {
+            data: &self.0.data[..],
+            first: size_of::<XattrHeader>(),
         }
-        if offset + 4 > first_value {
-            return Err(bad());
-        }
-        Ok(())
     }
 
     pub(crate) fn validate_inline(&self) -> Result<()> {
         self.validate()?;
-        let mut offset = size_of::<XattrHeader>();
-        while let Some(entry) = self.entry_at(offset)? {
-            if entry.value_inum != 0 {
-                return Err(Ext4Error::new(ErrCode::ENOTSUP));
-            }
-            let next = offset + entry.used_size();
-            if entry.value_size != 0 {
-                let start = entry.value_offset as usize;
-                let end = start + xattr_value_storage_size(entry.value_size as usize).unwrap();
-                let mut later = next;
-                while let Some(other) = self.entry_at(later)? {
-                    if other.value_inum == 0 && other.value_size != 0 {
-                        let other_start = other.value_offset as usize;
-                        let other_end = other_start
-                            + xattr_value_storage_size(other.value_size as usize).unwrap();
-                        if start < other_end && other_start < end {
-                            return Err(Ext4Error::new(ErrCode::EIO));
-                        }
-                    }
-                    later += other.used_size();
-                }
-            }
-            offset = next;
-        }
-        Ok(())
+        self.entries().check_repackable()
     }
 
     pub fn is_empty(&self) -> Result<bool> {
@@ -497,63 +675,19 @@ impl XattrBlock {
         Ok(self.entry_at(size_of::<XattrHeader>())?.is_none())
     }
 
-    /// Get a borrowed inline value. External EA inode values are unsupported.
     pub fn get(&self, name: &[u8]) -> Result<Option<&[u8]>> {
         self.validate()?;
-        let mut offset = size_of::<XattrHeader>();
-        while let Some(entry) = self.entry_at(offset)? {
-            if entry.compare_name(name).is_eq() {
-                if entry.value_inum != 0 {
-                    return Err(Ext4Error::new(ErrCode::ENOTSUP));
-                }
-                let start = entry.value_offset as usize;
-                // Empty values do not require a meaningful disk offset.
-                return Ok(Some(if entry.value_size == 0 {
-                    &[]
-                } else {
-                    &self.0.data[start..start + entry.value_size as usize]
-                }));
-            }
-            offset += entry.used_size();
-        }
-        Ok(None)
+        self.entries().get(name)
     }
 
-    /// Write NUL-separated names directly; an empty buffer is a size probe.
-    /// Validate and check total size before touching the caller's output.
     pub fn list(&self, buf: &mut [u8]) -> Result<usize> {
         self.validate()?;
-        let mut total = 0usize;
-        let mut offset = size_of::<XattrHeader>();
-        while let Some(entry) = self.entry_at(offset)? {
-            if let Some(prefix) = entry.prefix() {
-                total = total
-                    .checked_add(prefix.len() + entry.name_len as usize + 1)
-                    .ok_or_else(|| Ext4Error::new(ErrCode::E2BIG))?;
-            }
-            offset += entry.used_size();
-        }
-        if buf.is_empty() {
-            return Ok(total);
-        }
-        if buf.len() < total {
-            return Err(Ext4Error::new(ErrCode::ERANGE));
-        }
-        offset = size_of::<XattrHeader>();
-        let mut written = 0;
-        while let Some(entry) = self.entry_at(offset)? {
-            if let Some(prefix) = entry.prefix() {
-                buf[written..written + prefix.len()].copy_from_slice(prefix);
-                written += prefix.len();
-                let suffix = &entry.name[..entry.name_len as usize];
-                buf[written..written + suffix.len()].copy_from_slice(suffix);
-                written += suffix.len();
-                buf[written] = 0;
-                written += 1;
-            }
-            offset += entry.used_size();
-        }
-        Ok(total)
+        self.entries().list(buf)
+    }
+
+    pub(crate) fn list_after(&self, body: &XattrEntries<'_>, buf: &mut [u8]) -> Result<usize> {
+        self.validate()?;
+        self.entries().list_except(buf, Some(body))
     }
 
     /// Insert a sorted entry, allocating its value from the free area's end.

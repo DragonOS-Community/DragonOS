@@ -752,6 +752,58 @@ impl IndexNode for OvlInode {
         self.fs.lock().upgrade().unwrap()
     }
 
+    fn supports_posix_acl(&self) -> bool {
+        self.workdir_inode()
+            .is_ok_and(|dir| dir.supports_posix_acl())
+            && self
+                .current_realdata_inode()
+                .is_ok_and(|(real, _)| real.supports_posix_acl())
+    }
+
+    fn access_acl(&self) -> Result<Option<Arc<vfs::PosixAcl>>, SystemError> {
+        let fs = self.overlay_fs()?;
+        crate::process::ProcessManager::with_current_credentials(fs.backing_cred.clone(), || {
+            self.current_realdata_inode()?.0.access_acl()
+        })
+    }
+
+    fn check_dac_permission(
+        &self,
+        metadata: &Metadata,
+        mask: vfs::permission::PermissionMask,
+        context: Option<&vfs::permission::InodeOpContext>,
+    ) -> Result<(), SystemError> {
+        use crate::process::ProcessManager;
+        use vfs::permission::{check_inode_permission, PermissionMask};
+
+        let fs = self.overlay_fs()?;
+        let (real, upper) = self.current_realdata_inode()?;
+        ProcessManager::current_cred().inode_permission_with_acl(
+            metadata,
+            mask.bits(),
+            context,
+            || {
+                ProcessManager::with_current_credentials(fs.backing_cred.clone(), || {
+                    real.access_acl()
+                })
+            },
+        )?;
+        let mut backing_mask = mask;
+        if !upper
+            && matches!(
+                metadata.file_type,
+                FileType::File | FileType::Dir | FileType::SymLink
+            )
+            && mask.contains(PermissionMask::MAY_WRITE)
+        {
+            backing_mask.remove(PermissionMask::MAY_WRITE | PermissionMask::MAY_APPEND);
+            backing_mask.insert(PermissionMask::MAY_READ);
+        }
+        ProcessManager::with_current_credentials(fs.backing_cred.clone(), || {
+            check_inode_permission(&real, &real.metadata()?, backing_mask)
+        })
+    }
+
     fn metadata(&self) -> Result<Metadata, SystemError> {
         self.load_origin_once()?;
         super::metadata::metadata(self)
@@ -868,14 +920,7 @@ impl IndexNode for OvlInode {
         mutation: crate::filesystem::vfs::XattrMutation<'_>,
         check: Option<&crate::filesystem::vfs::XattrWriteCheck<'_>>,
     ) -> Result<usize, crate::mm::allocation::MemoryAllocationError> {
-        use crate::filesystem::vfs::XattrMutation;
-
-        match mutation {
-            XattrMutation::Set(value, flags) => {
-                super::metadata::setxattr(self, name, value, flags, check)
-            }
-            XattrMutation::Remove => super::metadata::removexattr(self, name, check),
-        }
+        super::metadata::mutate_xattr(self, name, mutation, check)
     }
 
     fn remove_security_privileges(
@@ -925,7 +970,19 @@ impl IndexNode for OvlInode {
         name: &str,
         mode: vfs::InodeMode,
     ) -> Result<Arc<dyn IndexNode>, crate::mm::allocation::MemoryAllocationError> {
-        dir::mkdir(self, name, mode)
+        self.mkdir_with_context(name, mode, &vfs::permission::InodeOpContext::legacy())
+    }
+
+    fn mkdir_with_context(
+        &self,
+        name: &str,
+        mode: vfs::InodeMode,
+        context: &vfs::permission::InodeOpContext,
+    ) -> Result<Arc<dyn IndexNode>, crate::mm::allocation::MemoryAllocationError> {
+        if context.is_idmapped() {
+            return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP.into());
+        }
+        dir::mkdir(self, name, mode, context)
     }
 
     fn rmdir(&self, name: &str) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
@@ -969,7 +1026,25 @@ impl IndexNode for OvlInode {
         file_type: vfs::FileType,
         mode: vfs::InodeMode,
     ) -> Result<Arc<dyn IndexNode>, crate::mm::allocation::MemoryAllocationError> {
-        dir::create(self, name, file_type, mode)
+        self.create_with_context(
+            name,
+            file_type,
+            mode,
+            &vfs::permission::InodeOpContext::legacy(),
+        )
+    }
+
+    fn create_with_context(
+        &self,
+        name: &str,
+        file_type: vfs::FileType,
+        mode: vfs::InodeMode,
+        context: &vfs::permission::InodeOpContext,
+    ) -> Result<Arc<dyn IndexNode>, crate::mm::allocation::MemoryAllocationError> {
+        if context.is_idmapped() {
+            return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP.into());
+        }
+        dir::create(self, name, file_type, mode, context)
     }
 
     fn symlink(
@@ -1011,6 +1086,24 @@ impl IndexNode for OvlInode {
         mode: vfs::InodeMode,
         dev_t: DeviceNumber,
     ) -> Result<Arc<dyn IndexNode>, crate::mm::allocation::MemoryAllocationError> {
-        dir::mknod(self, filename, mode, dev_t)
+        self.mknod_with_context(
+            filename,
+            mode,
+            dev_t,
+            &vfs::permission::InodeOpContext::legacy(),
+        )
+    }
+
+    fn mknod_with_context(
+        &self,
+        filename: &str,
+        mode: vfs::InodeMode,
+        dev_t: DeviceNumber,
+        context: &vfs::permission::InodeOpContext,
+    ) -> Result<Arc<dyn IndexNode>, crate::mm::allocation::MemoryAllocationError> {
+        if context.is_idmapped() {
+            return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP.into());
+        }
+        dir::mknod(self, filename, mode, dev_t, context)
     }
 }

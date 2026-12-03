@@ -1431,6 +1431,17 @@ impl Ext4 {
         inode_id: InodeId,
         preferred_first: Option<PBlockId>,
     ) -> Result<PBlockId> {
+        Ok(self
+            .transaction_alloc_metadata_home(transaction, inode_id, preferred_first)?
+            .first)
+    }
+
+    pub(super) fn transaction_alloc_metadata_home(
+        &self,
+        transaction: &mut super::journal_transaction::Transaction<'_>,
+        inode_id: InodeId,
+        preferred_first: Option<PBlockId>,
+    ) -> Result<RangeAllocation> {
         let groups = self
             .transaction_read_super_block(transaction)?
             .block_group_count();
@@ -1447,7 +1458,7 @@ impl Ext4 {
             },
         )?;
         debug_assert!(consumption.is_none());
-        Ok(allocation.first)
+        Ok(allocation)
     }
 
     /// Materialise an already reserved delayed-allocation data range.

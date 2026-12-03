@@ -554,6 +554,12 @@ impl IndexNode for FuseNode {
         Ok(file.clone())
     }
 
+    fn supports_posix_acl(&self) -> bool {
+        // FUSE also supports passing ACL xattrs through to older daemons.
+        // The actual request may still be rejected by the daemon.
+        true
+    }
+
     fn getxattr(&self, name: &[u8], buf: &mut [u8]) -> Result<usize, SystemError> {
         self.check_not_stale()?;
         if self.conn.no_xattr(FUSE_GETXATTR) {

@@ -625,9 +625,14 @@ pub fn do_mkdir_at(
         );
     };
     if let Some(mounted) = current_inode.clone().downcast_arc::<MountFSInode>() {
-        super::file::File::recover_io(|| mounted.mkdir_with_post_commit(name, final_mode, notify))
+        super::file::File::recover_io(|| {
+            mounted.mkdir_with_post_commit(name, final_mode, mode, notify)
+        })
     } else {
-        let inode = super::file::File::recover_io(|| current_inode.mkdir(name, final_mode))?;
+        let context = super::permission::InodeOpContext::legacy().with_creation_mode(mode);
+        let inode = super::file::File::recover_io(|| {
+            current_inode.mkdir_with_context(name, final_mode, &context)
+        })?;
         notify();
         Ok(inode)
     }

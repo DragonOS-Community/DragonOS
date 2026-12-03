@@ -51,7 +51,8 @@ impl Syscall for SysMknodatHandle {
         //  are (mode & ~umask)." - mknod(2)
         let pcb = ProcessManager::current_pcb();
         let umask = pcb.fs_struct().umask();
-        let masked_perm = InodeMode::from_bits_truncate(perm_bits) & !umask;
+        let requested = InodeMode::from_bits_truncate(perm_bits);
+        let masked_perm = requested & !umask;
 
         // 组合文件类型和 umask 后的权限
         let mode = file_type | masked_perm;
@@ -76,7 +77,7 @@ impl Syscall for SysMknodatHandle {
         }
 
         // 在解析出的父目录上进行 mknod
-        super::mknod_utils::mknod_and_notify(&current_inode, name, mode, dev)?;
+        super::mknod_utils::mknod_and_notify(&current_inode, name, mode, requested, dev)?;
 
         Ok(0)
     }

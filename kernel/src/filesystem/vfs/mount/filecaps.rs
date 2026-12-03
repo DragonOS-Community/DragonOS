@@ -17,13 +17,6 @@ const REV2: u32 = 0x0200_0000;
 const REV3: u32 = 0x0300_0000;
 const EFFECTIVE: u32 = 1;
 
-pub(super) fn is_acl(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"system.posix_acl_access" | b"system.posix_acl_default"
-    )
-}
-
 pub(super) struct CapabilityValue {
     data: [u8; 24],
     len: usize,

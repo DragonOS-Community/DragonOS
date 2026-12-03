@@ -182,6 +182,252 @@ fn retry_contention(
         }
     }
 }
+/// e2fsprogs seeds both storage areas; check the resulting layout after
+/// publishing an inode-only edit and again after moving it to a block.
+// ext4 stores a four-byte header, short base entries and eight-byte named entries.
+fn disk_acl(users: u32) -> Vec<u8> {
+    let mut acl = 1u32.to_le_bytes().to_vec();
+    let mut entry = |tag: u16, perm: u16, id: Option<u32>| {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(perm.to_le_bytes());
+        if let Some(id) = id {
+            acl.extend(id.to_le_bytes());
+        }
+    };
+    entry(1, 7, None);
+    for uid in 10000..10000 + users {
+        entry(2, 4, Some(uid));
+    }
+    entry(4, 5, None);
+    entry(16, 5, None);
+    entry(32, 0, None);
+    acl
+}
+
+fn inherited_acl_creation(fs: &Ext4) {
+    use another_ext4::{InodeCreation, InodeOwner};
+    let mode = InodeMode::from_bits_retain(0o750);
+    let owner = InodeOwner { uid: 0, gid: 0 };
+    let packed = fs
+        .create(EXT4_ROOT_INO, "packed-xattr", InodeMode::FILE | mode)
+        .unwrap();
+    let payload = vec![0x61; 4020];
+    fs.setxattr(packed, b"user.packed", &payload).unwrap();
+    let blocks = fs.getattr(packed).unwrap().blocks;
+    let small = disk_acl(1);
+    fs.set_acl(packed, false, Some(&small), Some(mode), 100)
+        .unwrap();
+    assert_eq!(fs.getattr(packed).unwrap().blocks, blocks);
+    assert_eq!(get(fs, packed, b"user.packed").unwrap(), payload);
+    assert_eq!(get(fs, packed, b"system.posix_acl_access").unwrap(), small);
+
+    let acl = disk_acl(220);
+    for (name, kind) in [
+        ("fifo-acl", InodeMode::FIFO),
+        ("socket-acl", InodeMode::SOCKET),
+    ] {
+        let mut init = InodeCreation::new(kind | mode, owner);
+        init.access_acl = Some(&acl);
+        let attr = fs.create_initialized(EXT4_ROOT_INO, name, init).unwrap();
+        assert_eq!(get(fs, attr.ino, b"system.posix_acl_access").unwrap(), acl);
+    }
+    let mut init = InodeCreation::new(InodeMode::FILE | mode, owner);
+    init.access_acl = Some(&acl);
+    let before = fs.super_block().unwrap().free_inodes_count();
+    let free_blocks = fs.super_block().unwrap().free_blocks_count();
+    let (_, unlinked) = fs.tmpfile_initialized(EXT4_ROOT_INO, init).unwrap();
+    fs.reclaim_inode(unlinked).unwrap();
+    assert_eq!(fs.super_block().unwrap().free_blocks_count(), free_blocks);
+    assert_eq!(fs.super_block().unwrap().free_inodes_count(), before);
+    let (attr, _handle) = fs.tmpfile_initialized(EXT4_ROOT_INO, init).unwrap();
+    assert_eq!(fs.super_block().unwrap().free_inodes_count(), before - 1);
+    fs.link(attr.ino, EXT4_ROOT_INO, "linked-temp").unwrap();
+    assert_eq!(get(fs, attr.ino, b"system.posix_acl_access").unwrap(), acl);
+    for (name, users) in [("small-acl", 1), ("large-acl", 220), ("oversized-acl", 300)] {
+        let acl = disk_acl(users);
+        let create = InodeCreation {
+            access_acl: Some(&acl),
+            default_acl: Some(&acl),
+            ..InodeCreation::new(mode, owner)
+        };
+        let before = fs.super_block().unwrap().free_inodes_count();
+        let result = fs.mkdir_initialized(EXT4_ROOT_INO, name, create);
+        if users == 300 {
+            assert_eq!(result.err().unwrap().code(), ErrCode::ENOSPC);
+            assert_eq!(
+                fs.lookup(EXT4_ROOT_INO, name).unwrap_err().code(),
+                ErrCode::ENOENT
+            );
+            assert_eq!(fs.super_block().unwrap().free_inodes_count(), before);
+            fs.create_initialized(
+                EXT4_ROOT_INO,
+                name,
+                InodeCreation {
+                    default_acl: None,
+                    mode: mode | InodeMode::FILE,
+                    ..create
+                },
+            )
+            .unwrap();
+        } else {
+            result.unwrap();
+            let ino = fs.lookup(EXT4_ROOT_INO, name).unwrap();
+            assert_eq!(get(fs, ino, b"system.posix_acl_default").unwrap(), acl);
+        }
+        let ino = fs.lookup(EXT4_ROOT_INO, name).unwrap();
+        assert_eq!(get(fs, ino, b"system.posix_acl_access").unwrap(), acl);
+    }
+}
+
+fn check_direct_acl_publication(path: &str) {
+    use another_ext4::{InodeCreation, InodeOwner};
+    use block_file::{CrashBlockFile, CrashDeviceOperation};
+
+    let device = Arc::new(CrashBlockFile::new(path));
+    device.set_write_through(true);
+    let fs = Ext4::load_writable(device.clone()).unwrap();
+    let acl = disk_acl(220);
+    let mut create = InodeCreation::new(
+        InodeMode::FILE | InodeMode::from_bits_retain(0o750),
+        InodeOwner { uid: 0, gid: 0 },
+    );
+    create.access_acl = Some(&acl);
+    device.reset_operation_log();
+    fs.create_initialized(EXT4_ROOT_INO, "ordered-acl", create)
+        .unwrap();
+    let ops = device.operations();
+    fs.shutdown_writable().unwrap();
+    drop(fs);
+
+    let home = acl_block(path, "ordered-acl");
+    let index = ops
+        .iter()
+        .position(|op| *op == CrashDeviceOperation::Write(home))
+        .unwrap();
+    // A prior release must be durable before block reuse, and the completed
+    // xattr image must be durable before namespace publication.
+    assert!(ops[..index].contains(&CrashDeviceOperation::Flush));
+    assert_eq!(ops.get(index + 1), Some(&CrashDeviceOperation::Flush));
+    let imap = debugfs(path, "imap /ordered-acl");
+    let inode_table = imap
+        .split_once("located at block ")
+        .and_then(|(_, loc)| loc.split_once(','))
+        .and_then(|(block, _)| block.parse().ok())
+        .expect("debugfs should locate the child inode table");
+    let inode_write = CrashDeviceOperation::Write(inode_table);
+    assert!(!ops[..=index + 1].contains(&inode_write));
+    assert!(ops[index + 2..].contains(&inode_write));
+    assert!(fsck(path));
+}
+
+fn mixed_layout(metadata_csum: bool, journal: bool) {
+    let mixed = format!("mixed-{metadata_csum}-{journal}.img");
+    fs::File::create(&mixed).unwrap().set_len(32 << 20).unwrap();
+    let features = format!(
+        "^orphan_file,^metadata_csum_seed,{}metadata_csum,{}has_journal",
+        if metadata_csum { "" } else { "^" },
+        if journal { "" } else { "^" }
+    );
+    assert!(Command::new("mkfs.ext4")
+        .args(["-q", "-F", "-b", "4096", "-I", "256", "-O", &features, &mixed])
+        .status()
+        .unwrap()
+        .success());
+    debugfs(&mixed, "write /dev/null /mixed");
+    debugfs(&mixed, "set_inode_field /mixed extra_isize 16");
+    debugfs(&mixed, "ea_set /mixed user.local inline-value");
+    assert_eq!(acl_block(&mixed, "mixed"), 0);
+    let payload = format!("{mixed}.input");
+    fs::write(&payload, [0x45; 1000]).unwrap();
+    debugfs(&mixed, &format!("ea_set -f {payload} /mixed user.external"));
+    fs::remove_file(payload).unwrap();
+    assert_ne!(acl_block(&mixed, "mixed"), 0);
+    let fs = Ext4::load_writable(Arc::new(BlockFile::new(&mixed))).unwrap();
+    let a = fs.lookup(EXT4_ROOT_INO, "mixed").unwrap();
+    inherited_acl_creation(&fs);
+    // A mode-equivalent ACL is represented by the mode alone.
+    let acl_inode = fs
+        .create(
+            EXT4_ROOT_INO,
+            "acl",
+            InodeMode::FILE | InodeMode::from_bits_retain(0o600),
+        )
+        .unwrap();
+    let mode = InodeMode::from_bits_retain(0o755);
+    assert!(fs.set_acl(acl_inode, false, None, Some(mode), 101).unwrap());
+    assert!(!fs.set_acl(acl_inode, false, None, Some(mode), 102).unwrap());
+    let attr = fs.getattr(acl_inode).unwrap();
+    assert_eq!(attr.ctime, 101);
+    assert_eq!(attr.perm, mode);
+    assert_eq!(
+        get(&fs, acl_inode, b"system.posix_acl_access"),
+        Err(ErrCode::ENODATA)
+    );
+
+    assert_eq!(fs.getattr(a).unwrap().crtime, 0);
+    fs.setattr(
+        a,
+        another_ext4::SetAttr {
+            crtime: Some(123),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(get(&fs, a, b"user.local").unwrap(), b"inline-value");
+    let size = fs.listxattr(a, &mut []).unwrap();
+    let mut short = vec![0xa5; size - 1];
+    assert_eq!(
+        fs.listxattr(a, &mut short).unwrap_err().code(),
+        ErrCode::ERANGE
+    );
+    assert!(short.iter().all(|&byte| byte == 0xa5));
+    let mut names = vec![0; size];
+    assert_eq!(fs.listxattr(a, &mut names).unwrap(), size);
+    let mut names: Vec<_> = names[..size - 1].split(|&b| b == 0).collect();
+    names.sort_unstable();
+    assert_eq!(names, [b"user.external".as_slice(), b"user.local"]);
+    assert_eq!(
+        fs.setxattr_with_flags(a, b"user.local", b"new", true, false)
+            .unwrap_err()
+            .code(),
+        ErrCode::EEXIST
+    );
+    fs.setxattr_with_flags(a, b"user.local", b"new", false, true)
+        .unwrap();
+    assert_eq!(get(&fs, a, b"user.local").unwrap(), b"new");
+    assert_eq!(
+        fs.setxattr(a, b"user.local", &[0x42; 4096])
+            .unwrap_err()
+            .code(),
+        ErrCode::ENOSPC
+    );
+    assert_eq!(get(&fs, a, b"user.local").unwrap(), b"new");
+    assert_eq!(get(&fs, a, b"user.external").unwrap(), vec![0x45; 1000]);
+    fs.shutdown_writable().unwrap();
+    drop(fs);
+    assert_eq!(value(&mixed, "mixed", "user.local"), b"new");
+    assert!(fsck(&mixed));
+    let fs = Ext4::load_writable(Arc::new(BlockFile::new(&mixed))).unwrap();
+    fs.setxattr_with_flags(a, b"user.local", &[0x42; 900], false, true)
+        .unwrap();
+    fs.shutdown_writable().unwrap();
+    drop(fs);
+    assert_eq!(value(&mixed, "mixed", "user.local"), vec![0x42; 900]);
+    assert_eq!(value(&mixed, "mixed", "user.external"), vec![0x45; 1000]);
+    assert!(fsck(&mixed));
+    debugfs(&mixed, "ea_set /mixed user.remove small");
+    let fs = Ext4::load_writable(Arc::new(BlockFile::new(&mixed))).unwrap();
+    fs.removexattr(a, b"user.remove").unwrap();
+    assert_eq!(get(&fs, a, b"user.remove"), Err(ErrCode::ENODATA));
+    fs.shutdown_writable().unwrap();
+    drop(fs);
+    assert!(fsck(&mixed));
+    if !journal {
+        check_direct_acl_publication(&mixed);
+    }
+    fs::remove_file(mixed).unwrap();
+    println!("mixed-layout metadata_csum={metadata_csum} journal={journal}: PASS");
+}
 fn run(metadata_csum: bool) -> usize {
     let seed_path = format!("shared-xattr-seed-{metadata_csum}.img");
     seed(&seed_path, metadata_csum, false);
@@ -486,6 +732,11 @@ fn main() {
         );
     } else {
         assert_eq!(args.len(), 1);
+        for csum in [true, false] {
+            for journal in [false, true] {
+                mixed_layout(csum, journal);
+            }
+        }
         let failures = run(true) + run(false);
         assert_eq!(failures, 0, "shared xattr regression failures");
         boundary_cases(true);

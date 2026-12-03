@@ -215,6 +215,38 @@ impl Default for Inode {
 unsafe impl AsBytes for Inode {}
 
 impl Inode {
+    /// Attribute storage follows the extended inode fields in the disk record.
+    pub(crate) fn xattr_body(&self) -> Result<&[u8]> {
+        let extra = usize::from(self.extra_isize);
+        if extra == 0 {
+            return Ok(&[]);
+        }
+        if extra % 4 != 0 {
+            return Err(Ext4Error::new(ErrCode::EIO));
+        }
+        self.to_bytes()
+            .get(128 + extra..)
+            .ok_or_else(|| Ext4Error::new(ErrCode::EIO))
+    }
+
+    /// All fields of the on-disk inode are integers or byte arrays. The
+    /// caller has built the complete replacement of the validated tail.
+    pub(crate) fn replace_xattr_body(&mut self, body: &[u8]) -> Result<()> {
+        let current = self.xattr_body()?;
+        if body.len() != current.len() {
+            return Err(Ext4Error::new(ErrCode::EIO));
+        }
+        let offset = size_of::<Self>() - body.len();
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                body.as_ptr(),
+                (self as *mut Self).cast::<u8>().add(offset),
+                body.len(),
+            );
+        }
+        Ok(())
+    }
+
     const FLAG_EXTENTS: u32 = 0x00080000;
 
     pub fn mode(&self) -> InodeMode {
@@ -339,12 +371,24 @@ impl Inode {
         self.dtime = next;
     }
 
+    // On older inode layouts the same bytes may hold an xattr header.
+    fn stores_crtime(&self) -> bool {
+        core::mem::offset_of!(Self, crtime) + size_of::<u32>()
+            <= 128 + usize::from(self.extra_isize)
+    }
+
     pub fn crtime(&self) -> u32 {
-        self.crtime
+        if self.stores_crtime() {
+            self.crtime
+        } else {
+            0
+        }
     }
 
     pub fn set_crtime(&mut self, crtime: u32) {
-        self.crtime = crtime;
+        if self.stores_crtime() {
+            self.crtime = crtime;
+        }
     }
 
     /// Get the number of 512-byte blocks (`INODE_BLOCK_SIZE`) used by the inode.
@@ -556,12 +600,19 @@ impl InodeRef {
     pub fn set_checksum(&mut self, seed: MetadataChecksumSeed) {
         let checksum = self.calculated_checksum(seed);
         self.inode.osd2.l_checksum_lo = checksum as u16;
-        self.inode.checksum_hi = (checksum >> 16) as u16;
+        if self.inode.extra_isize >= 4 {
+            self.inode.checksum_hi = (checksum >> 16) as u16;
+        }
     }
 
     /// Return the checksum stored in the on-disk inode fields.
     pub fn checksum(&self) -> u32 {
-        self.inode.osd2.l_checksum_lo as u32 | ((self.inode.checksum_hi as u32) << 16)
+        let low = u32::from(self.inode.osd2.l_checksum_lo);
+        if self.inode.extra_isize >= 4 {
+            low | (u32::from(self.inode.checksum_hi) << 16)
+        } else {
+            low
+        }
     }
 
     /// Compute the Linux ext4 inode checksum without modifying the inode.
@@ -569,7 +620,9 @@ impl InodeRef {
         // Linux treats both checksum fields as zero while calculating CRC32C.
         let mut inode = self.inode.as_ref().clone();
         inode.osd2.l_checksum_lo = 0;
-        inode.checksum_hi = 0;
+        if inode.extra_isize >= 4 {
+            inode.checksum_hi = 0;
+        }
         let mut checksum = seed.crc32c(&self.id.to_le_bytes());
         checksum = crc32(checksum, &inode.generation.to_le_bytes());
         crc32(checksum, inode.to_bytes())
@@ -577,7 +630,13 @@ impl InodeRef {
 
     /// Verify the stored checksum against the inode identity and filesystem UUID.
     pub fn verify_checksum(&self, seed: MetadataChecksumSeed) -> bool {
-        self.checksum() == self.calculated_checksum(seed)
+        let expected = self.calculated_checksum(seed);
+        self.checksum()
+            == if self.inode.extra_isize >= 4 {
+                expected
+            } else {
+                expected & 0xffff
+            }
     }
 }
 

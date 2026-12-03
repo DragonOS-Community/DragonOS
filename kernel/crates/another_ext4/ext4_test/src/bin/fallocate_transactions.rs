@@ -626,11 +626,48 @@ fn space_pressure(batch: bool) {
         before.blocks,
         "failed allocation cannot leak staged claims"
     );
+    let offset = cursor - BLOCK_SIZE + 11;
+    assert_eq!(
+        retry(&fs, || fs.prepare_buffered_write_prefix(
+            file,
+            offset,
+            2 * BLOCK_SIZE
+        )),
+        cursor - offset,
+    );
+    assert_eq!(
+        fs.prepare_buffered_write(file, offset, 2 * BLOCK_SIZE, 0, None)
+            .unwrap_err()
+            .code(),
+        ErrCode::ENOSPC,
+    );
+    assert_eq!(
+        fs.prepare_buffered_write_prefix(file, cursor, BLOCK_SIZE)
+            .unwrap_err()
+            .code(),
+        ErrCode::ENOSPC,
+    );
     retry(&fs, || {
         fs.punch_block_range(
             file,
             (cursor / BLOCK_SIZE - 1) as u32,
             (cursor / BLOCK_SIZE) as u32,
+        )
+    });
+    drain(&fs);
+    assert_eq!(
+        retry(&fs, || fs.prepare_buffered_write_prefix(
+            file,
+            cursor,
+            2 * BLOCK_SIZE
+        )),
+        BLOCK_SIZE
+    );
+    retry(&fs, || {
+        fs.punch_block_range(
+            file,
+            (cursor / BLOCK_SIZE) as u32,
+            (cursor / BLOCK_SIZE + 1) as u32,
         )
     });
     drain(&fs);

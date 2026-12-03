@@ -984,6 +984,7 @@ impl Ext4 {
         owner: (InodeId, u32),
         logical: LBlockId,
         free_entries: usize,
+        metadata_blocks: u64,
         try_only: bool,
     ) -> Result<DelallocLease> {
         self.mutate_delalloc_ledger(try_only, |allocation| {
@@ -1005,7 +1006,12 @@ impl Ext4 {
             if pending >= free_entries {
                 return Err(Ext4Error::new(ErrCode::ENOTSUP));
             }
-            allocation.reserve_delalloc_claim(free_blocks, 1, 0, Some((owner, logical)))
+            allocation.reserve_delalloc_claim(
+                free_blocks,
+                1,
+                metadata_blocks,
+                Some((owner, logical)),
+            )
         })
     }
 

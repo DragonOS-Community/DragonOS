@@ -2636,9 +2636,20 @@ impl Ext4 {
         logical: LBlockId,
         transaction: Option<&super::journal_transaction::Transaction<'_>>,
     ) -> Result<Vec<ExtentSearchStep>> {
+        Ok(self
+            .find_allocated_path_with_leaf(inode, logical, transaction)?
+            .0)
+    }
+
+    fn find_allocated_path_with_leaf(
+        &self,
+        inode: &InodeRef,
+        logical: LBlockId,
+        transaction: Option<&super::journal_transaction::Transaction<'_>>,
+    ) -> Result<(Vec<ExtentSearchStep>, Option<Block>)> {
         let mut path = Vec::new();
         let mut home = 0;
-        let mut image;
+        let mut image = None;
         let mut node = inode.inode.extent_root();
         self.validate_extent_node(inode.id, &node)?;
         while node.header().depth() > 0 {
@@ -2653,8 +2664,9 @@ impl Ext4 {
             let child = entry.leaf();
             path.push(ExtentSearchStep::new(home, Ok(index)));
             self.ensure_valid_pblock(inode.id, child, "physical extent child")?;
-            image = self.read_extent_block_from_view(inode, child, transaction)?;
-            node = ExtentNode::from_bytes(&*image.data);
+            let block =
+                image.insert(self.read_extent_block_from_view(inode, child, transaction)?);
+            node = ExtentNode::from_bytes(&*block.data);
             self.validate_extent_node(inode.id, &node)?;
             if node.header().depth() + 1 != depth || node.header().entries_count() == 0 {
                 return Err(Ext4Error::new(ErrCode::EIO));
@@ -2675,7 +2687,26 @@ impl Ext4 {
             home,
             node.search_allocated_extent(logical),
         ));
-        Ok(path)
+        Ok((path, image))
+    }
+
+    /// Admission for a depth-one insertion which cannot split its leaf.
+    pub(super) fn external_hole_slots(&self, inode: &InodeRef, logical: LBlockId) -> Result<usize> {
+        if inode.inode.extent_root().header().depth() != 1
+            || (u64::from(logical) + 1) * BLOCK_SIZE as u64 > inode.inode.size()
+        {
+            return Err(Ext4Error::new(ErrCode::ENOTSUP));
+        }
+        let (path, image) = self.find_allocated_path_with_leaf(inode, logical, None)?;
+        let leaf = path.last().ok_or_else(|| Ext4Error::new(ErrCode::EIO))?;
+        if leaf.index.is_ok() {
+            return Err(Ext4Error::new(ErrCode::EEXIST));
+        }
+        let image = image.ok_or_else(|| Ext4Error::new(ErrCode::EIO))?;
+        let node = ExtentNode::from_bytes(&*image.data);
+        Ok(usize::from(
+            node.header().max_entries_count() - node.header().entries_count(),
+        ))
     }
 
     /// Physical coverage or the next allocation, without classifying unwritten
@@ -2686,13 +2717,8 @@ impl Ext4 {
         logical: LBlockId,
         transaction: Option<&super::journal_transaction::Transaction<'_>>,
     ) -> Result<Option<Extent>> {
-        let path = self.find_allocated_path(inode, logical, transaction)?;
+        let (path, image) = self.find_allocated_path_with_leaf(inode, logical, transaction)?;
         let leaf = path.last().ok_or_else(|| Ext4Error::new(ErrCode::EIO))?;
-        let image = if leaf.pblock == 0 {
-            None
-        } else {
-            Some(self.read_extent_block_from_view(inode, leaf.pblock, transaction)?)
-        };
         let node = image
             .as_ref()
             .map(|image| ExtentNode::from_bytes(&*image.data))

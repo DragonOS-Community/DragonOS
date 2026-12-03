@@ -217,6 +217,36 @@ TEST_F(Ext4NojournalFallocateTest, FillSparsePartialTailThenAppendAcrossRemount)
     ASSERT_NO_FATAL_FAILURE(contents(reopened.get(), expected));
 }
 
+TEST_F(Ext4NojournalFallocateTest, ExternalLeafHolesAndPartialTailSurviveRemount) {
+    Fd fd(open(path_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600));
+    ASSERT_GE(fd.get(), 0);
+    for (size_t i = 0; i < 5; ++i) {
+        ASSERT_EQ(0, fallocate(fd.get(), 0, 3 * i * unit_, unit_));
+    }
+    const off_t old_end = 14 * unit_ + 17;
+    ASSERT_EQ(0, ftruncate(fd.get(), old_end));
+    ASSERT_EQ(0, fsync(fd.get()));
+
+    std::vector<char> expected(old_end + 1, 0);
+    for (size_t i : {1u, 2u, 4u, 5u}) {
+        expected[i * unit_] = static_cast<char>('a' + i);
+        ASSERT_EQ(1, pwrite(fd.get(), &expected[i * unit_], 1, i * unit_));
+    }
+    expected[old_end - 1] = 'y';
+    expected[old_end] = 'z';
+    ASSERT_EQ(1, pwrite(fd.get(), "y", 1, old_end - 1));
+    ASSERT_EQ(1, pwrite(fd.get(), "z", 1, old_end));
+    ASSERT_EQ(0, fsync(fd.get()));
+    fd.close_now();
+
+    ASSERT_NO_FATAL_FAILURE(loop_.Unmount());
+    ASSERT_NO_FATAL_FAILURE(loop_.Mount());
+    Fd reopened(open(path_.c_str(), O_RDONLY));
+    ASSERT_GE(reopened.get(), 0);
+    EXPECT_EQ(old_end + 1, status(reopened.get()).st_size);
+    ASSERT_NO_FATAL_FAILURE(contents(reopened.get(), expected));
+}
+
 TEST_F(Ext4NojournalFallocateTest, SyncMixedMappedAndDelayedPagesAcrossRemount) {
     for (bool data_only : {false, true}) {
         SCOPED_TRACE(data_only);

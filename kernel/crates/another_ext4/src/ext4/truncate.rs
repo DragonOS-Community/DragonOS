@@ -91,7 +91,17 @@ impl Ext4 {
         }
         let cleanup = size <= previous_visible_size.max(inode.inode.size());
         let membership = self.legacy_orphan_membership(&inode)?;
-        if inode.inode.link_count() == 0 && membership != LegacyOrphanMembership::ZeroLink {
+        // Final unlink without a journal leaves the inode allocated until its
+        // reclaim handle is consumed, but does not add it to the orphan chain.
+        let unlisted_zero_link =
+            inode.inode.link_count() == 0 && membership != LegacyOrphanMembership::ZeroLink;
+        if unlisted_zero_link
+            && (self.uses_journal()
+                || membership != LegacyOrphanMembership::Absent
+                || inode.inode.next_orphan() != 0
+                || !self.inode_is_allocated(id)?
+                || !super::orphan::inode_checksum_valid(&self.read_super_block_cached(), &inode))
+        {
             return Err(Ext4Error::new(ErrCode::EIO));
         }
         let remove_orphan = cleanup && inode.inode.link_count() != 0;

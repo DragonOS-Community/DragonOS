@@ -677,6 +677,19 @@ impl OverlayFS {
                 }
             }
 
+            if file_type == FileType::Dir && candidate.is_none() {
+                if let Some((old_key, dir)) = self.find_copied_up_dir(&key)? {
+                    let mut cache = self.inode_cache.lock();
+                    if !cache.still_contains(&key, None)
+                        || !cache.still_contains(&old_key, Some(&dir))
+                    {
+                        continue;
+                    }
+                    cache.replace(key.clone(), dir.clone(), retain_fallback_dir);
+                    break dir;
+                }
+            }
+
             let replacement = {
                 let fallback_id = retain_fallback_dir.then(generate_inode_id);
                 // A cache hit already owns the canonical coordinator. Only
@@ -722,6 +735,36 @@ impl OverlayFS {
             );
         }
         Ok(Some(inode))
+    }
+
+    /// Copy-up attaches an upper to a live lower directory. A later lookup
+    /// with both layers must recover that directory even after name eviction.
+    fn find_copied_up_dir(
+        &self,
+        key: &OvlInodeCacheKey,
+    ) -> Result<Option<(OvlInodeCacheKey, Arc<OvlInode>)>, SystemError> {
+        let OvlInodeOrigin::Lower {
+            lower,
+            upper: Some(expected),
+        } = &key.origin
+        else {
+            return Ok(None);
+        };
+        let old_key = OvlInodeCacheKey {
+            redirect: key.redirect.clone(),
+            origin: OvlInodeOrigin::Lower {
+                lower: lower.clone(),
+                upper: None,
+            },
+        };
+        let previous = self.inode_cache.lock().lookup(&old_key);
+        let Some(dir) = previous else { return Ok(None) };
+        let installed = dir.upper_inode.lock().clone();
+        let identity = installed
+            .as_ref()
+            .map(RealInodeIdentity::from_inode)
+            .transpose()?;
+        Ok((identity == Some(*expected)).then_some((old_key, dir)))
     }
 
     pub(super) fn resolve_link_state(

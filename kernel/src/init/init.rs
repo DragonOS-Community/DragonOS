@@ -108,6 +108,8 @@ fn do_start_kernel() {
     kthread_init();
     setup_arch_post().expect("setup_arch_post failed");
     clocksource_boot_finish();
+    #[cfg(target_arch = "x86_64")]
+    crate::driver::clocksource::kvm_clock::init_boot_wall_clock();
     Futex::init();
     crate::bpf::init_bpf_system();
     crate::debug::jump_label::static_keys_init();

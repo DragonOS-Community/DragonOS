@@ -507,6 +507,26 @@ fn operation(fs: &Ext4, file: u32, kind: &str) -> Result<(), another_ext4::Ext4E
             assert_eq!(n, data.len());
             Ok(())
         }
+        "leaf-append" => {
+            let old = (16 * BLOCK_SIZE) as u64;
+            let mut head = fs.reserve_nojournal_append_block(file, 16)?;
+            let mut tail = fs.reserve_nojournal_append_block(file, 17)?;
+            let first = [0xa1; BLOCK_SIZE];
+            let mut last = [0; BLOCK_SIZE];
+            last[..13].fill(0xb2);
+            let result = fs.write_nojournal_inline_blocks(
+                file,
+                &mut [(&first, &mut head), (&last, &mut tail)],
+                old,
+                None,
+                old + BLOCK_SIZE as u64 + 13,
+            );
+            if result.is_err() {
+                fs.cancel_nojournal_inline_block(&mut head)?;
+                fs.cancel_nojournal_inline_block(&mut tail)?;
+            }
+            result
+        }
         "fragmented-batch" => {
             let mut data = vec![0; 4 * BLOCK_SIZE];
             for (index, page) in data.chunks_mut(BLOCK_SIZE).enumerate() {
@@ -766,6 +786,24 @@ fn fault_matrix(base: &str, working: &str, kind: &str) {
             fsck(working, false);
             continue;
         }
+        if kind == "leaf-append" {
+            let size = mounted.getattr(file).unwrap().size as usize;
+            let old = 16 * BLOCK_SIZE;
+            assert!(size == old || size == old + BLOCK_SIZE + 13);
+            let mut bytes = vec![0xff; size];
+            assert_eq!(mounted.read(file, 0, &mut bytes).unwrap(), size);
+            for (index, page) in bytes[..old].chunks_exact(BLOCK_SIZE).enumerate() {
+                let expected = if index % 2 == 0 { 0x51 } else { 0 };
+                assert!(page.iter().all(|&b| b == expected));
+            }
+            if size != old {
+                assert!(bytes[old..old + BLOCK_SIZE].iter().all(|&b| b == 0xa1));
+                assert!(bytes[old + BLOCK_SIZE..].iter().all(|&b| b == 0xb2));
+            }
+            drop(mounted);
+            fsck(working, false);
+            continue;
+        }
         if kind == "tailgrow" {
             let size = mounted.getattr(file).unwrap().size as usize;
             assert!(
@@ -919,6 +957,7 @@ fn main() {
             "batch",
             "batch-in-eof",
             "fragmented-batch",
+            "leaf-append",
         ] {
             fault_matrix(base.to_str().unwrap(), working.to_str().unwrap(), kind);
         }
@@ -971,6 +1010,22 @@ fn check_external_leaf_credits(path: &str) {
     }
 
     let free = fs.super_block_for_stat().unwrap().1;
+    // An append reservation promises capacity, not permission to expose
+    // intervening holes at writeback.
+    let mut skipped = fs.reserve_nojournal_append_block(file, 1001).unwrap();
+    let error = fs
+        .write_nojournal_inline_blocks(
+            file,
+            &mut [(&[5; BLOCK_SIZE], &mut skipped)],
+            size,
+            None,
+            size + (2 * BLOCK_SIZE) as u64,
+        )
+        .unwrap_err();
+    assert_eq!(error.code(), another_ext4::ErrCode::EINVAL);
+    fs.cancel_nojournal_inline_block(&mut skipped).unwrap();
+    assert_eq!(fs.getattr(file).unwrap().size, size);
+    assert_eq!(fs.super_block_for_stat().unwrap().1, free);
     let logical = [1, 3, 739, 741];
     let mut reservations: Vec<_> = logical
         .iter()
@@ -987,10 +1042,75 @@ fn check_external_leaf_credits(path: &str) {
     fs.write_nojournal_inline_blocks(file, &mut pages, size, None, size)
         .unwrap();
     assert_eq!(fs.super_block_for_stat().unwrap().1, free - 4);
+    // Fill a hole inside EOF and append a partial final page in one publish.
+    let old_hole = [0x61; BLOCK_SIZE];
+    let mut tail = [0; BLOCK_SIZE];
+    tail[..13].fill(0x62);
+    let mut hole_lease = fs.reserve_nojournal_inline_block(file, 999).unwrap();
+    let mut tail_lease = fs.reserve_nojournal_append_block(file, 1000).unwrap();
+    fs.write_nojournal_inline_blocks(
+        file,
+        &mut [(&old_hole, &mut hole_lease), (&tail, &mut tail_lease)],
+        size,
+        None,
+        size + 13,
+    )
+    .unwrap();
+    // A later claim cannot silently skip the mapped, partially visible tail.
+    let mut next = fs.reserve_nojournal_append_block(file, 1001).unwrap();
+    assert_eq!(
+        fs.write_nojournal_inline_blocks(
+            file,
+            &mut [(&old_hole, &mut next)],
+            size + 13,
+            None,
+            size + 2 * BLOCK_SIZE as u64
+        )
+        .unwrap_err()
+        .code(),
+        another_ext4::ErrCode::EINVAL
+    );
+    fs.cancel_nojournal_inline_block(&mut next).unwrap();
+    // A partially visible hole at the old EOF can be supplied as a whole
+    // page snapshot, preserving its leading zeros as new bytes become visible.
+    let partial = 1002 * BLOCK_SIZE;
+    fs.setattr(
+        file,
+        SetAttr {
+            size: Some((partial + 17) as u64),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut partial_page = [0x64; BLOCK_SIZE];
+    partial_page[..17].fill(0);
+    let mut partial_lease = fs.reserve_nojournal_append_block(file, 1002).unwrap();
+    fs.write_nojournal_inline_blocks(
+        file,
+        &mut [(&partial_page, &mut partial_lease)],
+        (partial + 17) as u64,
+        None,
+        (partial + BLOCK_SIZE) as u64,
+    )
+    .unwrap();
     fs.shutdown_writable().unwrap();
     drop(fs);
 
     let fs = mount();
+    assert_eq!(
+        fs.getattr(file).unwrap().size,
+        (partial + BLOCK_SIZE) as u64
+    );
+    let mut restored = [0xff; BLOCK_SIZE];
+    assert_eq!(fs.read(file, partial, &mut restored).unwrap(), BLOCK_SIZE);
+    assert_eq!(restored, partial_page);
+    let mut end = vec![0; BLOCK_SIZE + 13];
+    assert_eq!(
+        fs.read(file, 999 * BLOCK_SIZE, &mut end).unwrap(),
+        end.len()
+    );
+    assert_eq!(&end[..BLOCK_SIZE], &old_hole);
+    assert_eq!(&end[BLOCK_SIZE..], &tail[..13]);
     for (block, expected) in logical.into_iter().zip(data) {
         let mut buffer = [0; BLOCK_SIZE];
         assert_eq!(

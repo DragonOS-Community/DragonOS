@@ -6181,9 +6181,12 @@ impl LockedExt4Inode {
             } else {
                 let logical = u32::try_from(page_start / MMArch::PAGE_SIZE)
                     .map_err(|_| SystemError::EFBIG)?;
-                fs.fs
-                    .reserve_nojournal_inline_block(inode_num, logical)
-                    .map(ProductionDelallocReservation::Inline)
+                let reservation = if new_eof > old_size {
+                    fs.fs.reserve_nojournal_append_block(inode_num, logical)
+                } else {
+                    fs.fs.reserve_nojournal_inline_block(inode_num, logical)
+                };
+                reservation.map(ProductionDelallocReservation::Inline)
             };
             let reservation = match reservation_result {
                 Ok(reservation) => reservation,

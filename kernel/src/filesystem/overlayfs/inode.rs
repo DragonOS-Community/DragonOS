@@ -140,7 +140,17 @@ struct DirStateData {
     readdir_cache: Option<(u64, Arc<Vec<DirectoryEntry>>)>,
     lookup_cache: BTreeMap<String, lookup::CachedLookup>,
     lookup_order: VecDeque<String>,
+    // A name costs at least one unit, including all reserved context slots.
+    lookup_weight: usize,
     backing_version: Option<Vec<DirVersion>>,
+}
+
+impl DirStateData {
+    fn remove_lookup(&mut self, name: &str) {
+        if let Some(entry) = self.lookup_cache.remove(name) {
+            self.lookup_weight -= entry.weight();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -166,6 +176,7 @@ impl DirState {
             data.readdir_cache = None;
             data.lookup_cache.clear();
             data.lookup_order.clear();
+            data.lookup_weight = 0;
         }
         data
     }
@@ -189,27 +200,46 @@ impl DirState {
         data.readdir_cache = Some((generation, entries));
     }
 
-    pub(super) fn cached_lookup(&self, version: &[DirVersion], name: &str) -> lookup::CachedLookup {
+    pub(super) fn cached_lookup(
+        &self,
+        version: &[DirVersion],
+        name: &str,
+        context: Option<&lookup::LookupContext>,
+    ) -> (Weak<OvlInode>, u64) {
         let mut data = self.data.lock();
         Self::revalidate(&mut data, version)
             .lookup_cache
             .get(name)
-            .cloned()
+            .map(|entry| entry.for_context(context))
             .unwrap_or_default()
     }
 
-    pub(super) fn cache_lookup(&self, name: &str, entry: lookup::CachedLookup) {
+    pub(super) fn cache_lookup(
+        &self,
+        name: &str,
+        child: Weak<OvlInode>,
+        context: Option<lookup::LookupContext>,
+        slots: u64,
+    ) {
         let mut data = self.data.lock();
-        if let Some(previous) = data.lookup_cache.get_mut(name) {
-            *previous = entry;
-            return;
+        if let Some(entry) = data.lookup_cache.get_mut(name) {
+            let before = entry.weight();
+            entry.update(child, context, slots);
+            let after = entry.weight();
+            data.lookup_weight = data.lookup_weight - before + after;
+        } else {
+            let mut entry = lookup::CachedLookup::default();
+            entry.update(child, context, slots);
+            data.lookup_weight += entry.weight();
+            data.lookup_cache.insert(name.to_string(), entry);
+            data.lookup_order.push_back(name.to_string());
         }
-        data.lookup_cache.insert(name.to_string(), entry);
-        data.lookup_order.push_back(name.to_string());
-        while data.lookup_cache.len() > LOOKUP_CACHE_CAPACITY {
-            if let Some(oldest) = data.lookup_order.pop_front() {
-                data.lookup_cache.remove(&oldest);
-            }
+        while data.lookup_weight > LOOKUP_CACHE_CAPACITY {
+            let oldest = data
+                .lookup_order
+                .pop_front()
+                .expect("cached name in lookup FIFO");
+            data.remove_lookup(&oldest);
         }
     }
 
@@ -218,7 +248,7 @@ impl DirState {
         data.generation = data.generation.wrapping_add(1);
         data.readdir_cache = None;
         for name in names {
-            data.lookup_cache.remove(*name);
+            data.remove_lookup(name);
             data.lookup_order.retain(|cached| cached != name);
         }
     }

@@ -79,7 +79,11 @@ TEST_F(OverlayLowerLookup, RepeatedMissingNameSkipsLowerProbe) {
     ASSERT_EQ(child, waitpid(child, &status, 0));
     ASSERT_TRUE(WIFEXITED(status));
     ASSERT_EQ(0, WEXITSTATUS(status));
-    EXPECT_GT(static_cast<uint32_t>(lookups), first);
+    const uint32_t after_child = lookups;
+    EXPECT_GT(after_child, first);
+    ASSERT_EQ(-1, fstatat(dirfd, "missing", &st, 0));
+    ASSERT_EQ(ENOENT, errno);
+    EXPECT_EQ(after_child, static_cast<uint32_t>(lookups));
 }
 
 TEST_F(OverlayLowerLookup, ParentGetattrFailureDoesNotHideExistingChild) {

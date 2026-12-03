@@ -5101,6 +5101,7 @@ impl LockedExt4Inode {
                     &page_cache,
                     segment_offset,
                     &buf[delayed_written..delayed_written + segment_len],
+                    delayed_written + segment_len == buf.len(),
                     owner,
                     creator,
                 ) {
@@ -5989,6 +5990,7 @@ impl LockedExt4Inode {
         page_cache: &Arc<PageCache>,
         offset: usize,
         buf: &[u8],
+        last_segment: bool,
         owner: &Arc<MemoryAccount>,
         creator: &Arc<ObjectAccount>,
     ) -> Result<Option<usize>, MemoryAllocationError> {
@@ -6006,6 +6008,7 @@ impl LockedExt4Inode {
         let page_start = offset & !(MMArch::PAGE_SIZE - 1);
         let new_eof = offset.checked_add(buf.len()).ok_or(SystemError::EFBIG)? as u64;
         let write_time = PosixTimeSpec::now().tv_sec.to_u32().unwrap_or(0);
+        let mut drained_for_capacity = false;
         'admission: loop {
             let _invalidate = page_cache.invalidate_write();
             let _size = self.size_lock.read();
@@ -6189,6 +6192,27 @@ impl LockedExt4Inode {
                     drop(_size);
                     drop(_invalidate);
                     fs.wait_metadata_mutation_progress(observed)?;
+                    continue 'admission;
+                }
+                Err(error)
+                    if nojournal
+                        && last_segment
+                        && error.code() == another_ext4::ErrCode::ENOTSUP
+                        && !was_empty
+                        && !drained_for_capacity =>
+                {
+                    // Pending blocks each reserve an extent slot. Publishing
+                    // the queue can merge adjacent extents and free slots.
+                    // Keep the eager range allocator for multi-page suffixes.
+                    let admission = self.close_production_delalloc_admission_locked(
+                        &mut self.inner.lock().delalloc.production,
+                    )?;
+                    drop(_io);
+                    drop(_size);
+                    drop(_invalidate);
+                    self.drain_delalloc_before_eager()?;
+                    drop(admission);
+                    drained_for_capacity = true;
                     continue 'admission;
                 }
                 Err(error)

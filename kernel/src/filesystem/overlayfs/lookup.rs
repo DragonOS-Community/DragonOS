@@ -12,25 +12,29 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use system_error::SystemError;
 
-/// A hint about absent lower bindings in this merged directory. Positive
-/// bindings and stopping entries (including whiteouts) are always revalidated.
-#[derive(Clone, Debug, Default)]
+/// A shared name binding with caller-specific hints for absent lower layers.
+#[derive(Debug, Default)]
 pub(super) struct CachedLookup {
     child: Weak<OvlInode>,
-    lower_misses: Option<LowerMisses>,
+    misses: Vec<(LookupContext, u64)>,
 }
 
-#[derive(Clone, Debug)]
-struct LowerMisses {
+#[derive(Debug)]
+pub(super) struct LookupContext {
     parent: Weak<OvlInode>,
     caller: Weak<Pid>,
     cred: Weak<Cred>,
-    slots: u64,
 }
 
-impl LowerMisses {
-    fn new(parent: &OvlInode, slots: u64) -> Option<Self> {
-        if slots == 0 {
+impl LookupContext {
+    fn current(parent: &OvlInode) -> Option<Self> {
+        // Only live FUSE lowers in representable slots can publish hints.
+        if !parent
+            .lower_inodes
+            .iter()
+            .take(u64::BITS as usize)
+            .any(|lower| lower.as_any_ref().is::<FuseNode>())
+        {
             return None;
         }
         let caller = ProcessManager::current_pcb().task_pid_ptr(PidType::TGID)?;
@@ -38,16 +42,51 @@ impl LowerMisses {
             parent: parent.self_ref.clone(),
             caller: Arc::downgrade(&caller),
             cred: Arc::downgrade(&ProcessManager::current_cred()),
-            slots,
         })
     }
 
-    fn applies(&self, parent: &OvlInode) -> bool {
-        self.parent.ptr_eq(&parent.self_ref)
-            && self.cred.as_ptr() == Arc::as_ptr(&ProcessManager::current_cred())
-            && ProcessManager::current_pcb()
-                .task_pid_ptr(PidType::TGID)
-                .is_some_and(|caller| self.caller.as_ptr() == Arc::as_ptr(&caller))
+    fn matches(&self, other: &Self) -> bool {
+        self.parent.ptr_eq(&other.parent)
+            && self.caller.ptr_eq(&other.caller)
+            && self.cred.ptr_eq(&other.cred)
+    }
+
+    fn is_live(&self) -> bool {
+        self.parent.strong_count() != 0
+            && self.caller.strong_count() != 0
+            && self.cred.strong_count() != 0
+    }
+}
+
+impl CachedLookup {
+    pub(super) fn weight(&self) -> usize {
+        self.misses.capacity().max(1)
+    }
+
+    pub(super) fn for_context(&self, context: Option<&LookupContext>) -> (Weak<OvlInode>, u64) {
+        let slots = context
+            .and_then(|ctx| self.misses.iter().find(|(owner, _)| owner.matches(ctx)))
+            .map_or(0, |(_, slots)| *slots);
+        (self.child.clone(), slots)
+    }
+
+    pub(super) fn update(
+        &mut self,
+        child: Weak<OvlInode>,
+        context: Option<LookupContext>,
+        slots: u64,
+    ) {
+        self.child = child;
+        if let Some(context) = context {
+            self.misses
+                .retain(|(owner, _)| owner.is_live() && !owner.matches(&context));
+            if slots != 0 {
+                if self.misses.capacity() == 0 {
+                    self.misses.reserve_exact(1);
+                }
+                self.misses.push((context, slots));
+            }
+        }
     }
 }
 
@@ -150,7 +189,8 @@ fn find_locked_revalidated(
 ) -> Result<Arc<dyn IndexNode>, system_error::SystemError> {
     let child_redirect = inode.child_redirect(name);
     let version = inode.dir_version()?;
-    let cached = state.cached_lookup(&version, name);
+    let context = LookupContext::current(inode);
+    let (cached, previous_slots) = state.cached_lookup(&version, name, context.as_ref());
 
     let mut upper_inode = None;
     let mut upper_file_type = None;
@@ -172,11 +212,6 @@ fn find_locked_revalidated(
         }
     }
 
-    let previous = cached
-        .lower_misses
-        .as_ref()
-        .filter(|misses| misses.applies(inode));
-    let previous_slots = previous.map_or(0, |misses| misses.slots);
     let mut missing_slots = 0;
     let mut lower_inodes = Vec::new();
     if matches!(upper_file_type, None | Some(FileType::Dir)) {
@@ -233,16 +268,8 @@ fn find_locked_revalidated(
     }
 
     if upper_inode.is_none() && lower_inodes.is_empty() {
-        if missing_slots != 0
-            && (missing_slots != previous_slots || cached.child.strong_count() != 0)
-        {
-            state.cache_lookup(
-                name,
-                CachedLookup {
-                    child: Weak::new(),
-                    lower_misses: LowerMisses::new(inode, missing_slots),
-                },
-            );
+        if missing_slots != previous_slots || cached.strong_count() != 0 {
+            state.cache_lookup(name, Weak::new(), context, missing_slots);
         }
         return Err(SystemError::ENOENT);
     }
@@ -251,19 +278,13 @@ fn find_locked_revalidated(
         .or(lower_visible_file_type)
         .ok_or(SystemError::EIO)?;
 
-    if let Some(cached) = cached.child.upgrade() {
+    if let Some(cached) = cached.upgrade() {
         if cached.redirect == child_redirect
             && cached.file_type == file_type
             && same_backing_set(&cached, upper_inode.as_ref(), &lower_inodes)?
         {
             if missing_slots != previous_slots {
-                state.cache_lookup(
-                    name,
-                    CachedLookup {
-                        child: Arc::downgrade(&cached),
-                        lower_misses: LowerMisses::new(inode, missing_slots),
-                    },
-                );
+                state.cache_lookup(name, Arc::downgrade(&cached), context, missing_slots);
             }
             return Ok(cached);
         }
@@ -289,13 +310,7 @@ fn find_locked_revalidated(
         return find_locked_revalidated(inode, name, state, true);
     };
 
-    state.cache_lookup(
-        name,
-        CachedLookup {
-            child: Arc::downgrade(&child),
-            lower_misses: LowerMisses::new(inode, missing_slots),
-        },
-    );
+    state.cache_lookup(name, Arc::downgrade(&child), context, missing_slots);
 
     Ok(child)
 }

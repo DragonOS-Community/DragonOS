@@ -3752,6 +3752,65 @@ TEST(OverlayFsSemantics, CopyUpPreservesBinaryXattrNamesAcrossAllEntryPoints) {
     EXPECT_EQ(0, overlay_temp_entry_count(env.work));
 }
 
+void check_copy_up_directory_identity(bool through_descendant) {
+    if (geteuid() != 0) {
+        GTEST_SKIP() << "requires mount privileges";
+    }
+    constexpr int kSiblingCount = 300;
+    char root[] = "/tmp/overlayfs-directory-identity-XXXXXX";
+    ASSERT_NE(nullptr, mkdtemp(root));
+    ScopedCustomMount cleanup(root, "");
+    const auto lower = join_path(root, "lower");
+    const auto upper = join_path(root, "upper");
+    const auto work = join_path(root, "work");
+    const auto merged = join_path(root, "merged");
+    for (const auto& path : {lower, upper, work, merged}) {
+        ASSERT_EQ(0, mkdir(path.c_str(), 0755));
+    }
+    ScopedCustomMount lower_mount("", lower);
+    ASSERT_EQ(0, mount("tmpfs", lower.c_str(), "tmpfs", 0, nullptr)) << strerror(errno);
+    lower_mount.mounted = true;
+    ASSERT_EQ(0, mkdir(join_path(lower, "held").c_str(), 0755));
+    ASSERT_EQ(0, write_text(join_path(lower, "held/file"), "lower"));
+    for (int i = 0; i < kSiblingCount; ++i) {
+        ASSERT_EQ(0, write_text(lower + "/" + std::to_string(i), ""));
+    }
+    const auto options = "lowerdir=" + lower + ",upperdir=" + upper + ",workdir=" + work;
+    ScopedCustomMount overlay_mount("", merged);
+    ASSERT_EQ(0, mount("overlay", merged.c_str(), "overlay", 0, options.c_str())) << strerror(errno);
+    overlay_mount.mounted = true;
+    const auto held = join_path(merged, "held");
+    int dirfd = open(held.c_str(), O_DIRECTORY | O_RDONLY);
+    ASSERT_GE(dirfd, 0);
+    struct stat initial = {}, retained = {}, by_name = {};
+    EXPECT_EQ(0, fstat(dirfd, &initial));
+    if (through_descendant) {
+        EXPECT_EQ(0, chmod(join_path(held, "file").c_str(), 0600));
+        EXPECT_TRUE(path_exists(join_path(upper, "held/file")));
+    } else {
+        EXPECT_EQ(0, write_text(join_path(held, "new"), "copy-up"));
+        EXPECT_TRUE(path_exists(join_path(upper, "held/new")));
+    }
+    for (int i = 0; i < kSiblingCount; ++i) {
+        EXPECT_TRUE(path_exists(merged + "/" + std::to_string(i)));
+    }
+    EXPECT_EQ(0, fstat(dirfd, &retained));
+    EXPECT_EQ(0, stat(held.c_str(), &by_name));
+    EXPECT_EQ(initial.st_dev, retained.st_dev);
+    EXPECT_EQ(initial.st_ino, retained.st_ino);
+    EXPECT_EQ(retained.st_dev, by_name.st_dev);
+    EXPECT_EQ(retained.st_ino, by_name.st_ino);
+    EXPECT_EQ(0, close(dirfd));
+}
+
+TEST(OverlayFsSemantics, OpenDirectoryKeepsIdentityAcrossCopyUpAndLookupEviction) {
+    check_copy_up_directory_identity(false);
+}
+
+TEST(OverlayFsSemantics, OpenDirectoryKeepsIdentityAcrossDescendantCopyUpAndLookupEviction) {
+    check_copy_up_directory_identity(true);
+}
+
 TEST(OverlayFsSemantics, RemoveLowerXattrDroppedByUnsupportedUpperSucceeds) {
     if (!root_supports_ext4_xattrs()) {
         GTEST_SKIP() << "requires an ext4 lower and tmpfs upper";

@@ -112,8 +112,7 @@ impl OvlInode {
         fs.require_upper()?;
         let caller_cred = ProcessManager::current_cred();
         ProcessManager::with_current_credentials(fs.backing_cred.clone(), || {
-            let mut upper_inode = self.upper_inode.lock();
-            if upper_inode.is_some() {
+            if self.has_upper() {
                 return Ok(CopyUpOutcome::Existing);
             }
 
@@ -123,7 +122,7 @@ impl OvlInode {
             Self::adjust_metadata_for_truncate_copy_up(&mut metadata, copy_size, &caller_cred);
             if self.redirect.is_empty() {
                 let inode = self.upper_root_inode()?;
-                self.install_upper_inode(&mut upper_inode, inode)?;
+                self.install_upper_inode(&mut self.upper_inode.lock(), inode)?;
                 return Ok(CopyUpOutcome::Existing);
             }
 
@@ -134,6 +133,12 @@ impl OvlInode {
             // guards have already been released by ensure_upper_dir_path().
             let _ancestor_publish_guard = (metadata.file_type == FileType::Dir)
                 .then(|| fs.ancestor_copy_up_lock(&self.redirect).lock());
+            // A descendant can publish this directory while we prepare its
+            // parents. Both publishers acquire the ancestor stripe first.
+            let mut upper_inode = self.upper_inode.lock();
+            if upper_inode.is_some() {
+                return Ok(CopyUpOutcome::Existing);
+            }
             match super::lookup::lookup_backing(&parent_inode, name) {
                 Ok(existing)
                     if metadata.file_type == FileType::Dir
@@ -352,6 +357,19 @@ impl OvlInode {
         let fs = self.overlay_fs()?;
         let lowers = self.lower_dir_inodes(lower_path)?;
         let lower = &lowers[0];
+        let lower_metadata = lower.metadata()?;
+        // A first lookup can arrive between the scan below and rename. Keep
+        // the lower-only identity live so that lookup joins this publication.
+        let _lower_dir = fs
+            .intern_inode(
+                String::from(lower_path),
+                FileType::Dir,
+                None,
+                lowers.clone(),
+                true,
+                lower_metadata.nlinks,
+            )?
+            .ok_or(SystemError::ESTALE)?;
         let cached_dirs = fs.cached_lower_dirs(lower_path, &lowers)?;
         let mut cached_upper_guards = cached_dirs
             .iter()
@@ -380,7 +398,6 @@ impl OvlInode {
             Err(SystemError::ENOENT) => {}
             Err(err) => return Err(err.into()),
         }
-        let lower_metadata = lower.metadata()?;
         let parent_metadata = upper_parent.metadata()?;
         let (workdir, temp, temp_name) = self.create_workdir_temp(|workdir, temp_name| {
             workdir.mkdir(temp_name, lower_metadata.mode)

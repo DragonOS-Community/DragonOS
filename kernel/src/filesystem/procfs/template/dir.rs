@@ -130,6 +130,7 @@ impl<Ops: DirOps + 'static> IndexNode for ProcDir<Ops> {
         &self,
         metadata: &Metadata,
         mask: crate::filesystem::vfs::permission::PermissionMask,
+        _context: Option<&crate::filesystem::vfs::permission::InodeOpContext>,
     ) -> Result<(), SystemError> {
         self.inner.validate_inode()?;
         self.inner.check_dac_permission(metadata, mask)

@@ -2,11 +2,16 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
+#include <linux/posix_acl.h>
+#include <linux/posix_acl_xattr.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/xattr.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -117,6 +122,99 @@ std::vector<std::string> ExpectListContains(const char* path, const char* name) 
 }
 
 }  // namespace
+
+TEST(Ext4Xattr, NamedAccessAclControlsFileAndDirectoryOperations) {
+    if (geteuid() != 0) {
+        GTEST_SKIP() << "requires changing filesystem credentials";
+    }
+    char dir[] = "/root/dunitest_acl_open_XXXXXX";
+    ASSERT_NE(nullptr, mkdtemp(dir));
+    struct Fixture {
+        std::string file;
+        const char* dir;
+        ~Fixture() {
+            unlink(file.c_str());
+            unlink((std::string(dir) + "/renamed").c_str());
+            rmdir((std::string(dir) + "/child").c_str());
+            rmdir(dir);
+        }
+    } fixture{std::string(dir) + "/file", dir};
+    struct statfs fs = {};
+    ASSERT_EQ(0, statfs(dir, &fs));
+    if (fs.f_type != kExt4SuperMagic) {
+        GTEST_SKIP() << "requires ext4";
+    }
+    ASSERT_EQ(0, chmod(dir, 0755));
+    int fd = open(fixture.file.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(0, close(fd));
+    struct {
+        posix_acl_xattr_header header;
+        posix_acl_xattr_entry entries[5];
+    } acl = {{POSIX_ACL_XATTR_VERSION}, {
+        {ACL_USER_OBJ, 7, UINT32_MAX}, {ACL_USER, 6, 12345}, {ACL_GROUP_OBJ, 0, UINT32_MAX},
+        {ACL_MASK, 6, UINT32_MAX}, {ACL_OTHER, 0, UINT32_MAX}}};
+    constexpr char name[] = "system.posix_acl_access";
+    ASSERT_EQ(0, setxattr(fixture.file.c_str(), name, &acl, sizeof(acl), 0));
+    ASSERT_EQ(0, chmod(fixture.file.c_str(), 0640));
+    acl.entries[0].e_perm = 6;
+    acl.entries[3].e_perm = 4;
+    decltype(acl) actual = {};
+    ASSERT_EQ(static_cast<ssize_t>(sizeof(actual)),
+              getxattr(fixture.file.c_str(), name, &actual, sizeof(actual)));
+    EXPECT_EQ(0, memcmp(&acl, &actual, sizeof(acl)));
+    acl.entries[0].e_perm = acl.entries[1].e_perm = acl.entries[3].e_perm = 7;
+    ASSERT_EQ(0, setxattr(dir, name, &acl, sizeof(acl), 0));
+    pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        // Enter the fixture before dropping credentials so /root's search
+        // permissions do not determine the result.
+        if (chdir(dir) || setgroups(0, nullptr) || setgid(23456) || setuid(12345)) {
+            _exit(1);
+        }
+        int reader = open("file", O_RDONLY);
+        if (reader < 0 || close(reader)) {
+            _exit(2);
+        }
+        errno = 0;
+        if (open("file", O_WRONLY) != -1 || errno != EACCES) {
+            _exit(3);
+        }
+        if (mkdir("child", 0700) || rename("file", "renamed") ||
+            unlink("renamed") || rmdir("child")) {
+            _exit(4);
+        }
+        _exit(0);
+    }
+    int status = 0;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(0, WEXITSTATUS(status));
+}
+
+TEST(Ext4Xattr, ModeEquivalentAccessAclUpdatesModeWithoutStoringAnAttribute) {
+    TempFile file;
+    ASSERT_TRUE(file.valid()) << strerror(errno);
+    struct statfs fs = {};
+    ASSERT_EQ(0, fstatfs(file.fd(), &fs));
+    if (fs.f_type != kExt4SuperMagic) {
+        GTEST_SKIP() << "requires an ext4 backing";
+    }
+    const unsigned char acl[] = {
+        2, 0, 0, 0,
+        1, 0, 7, 0, 0xff, 0xff, 0xff, 0xff,
+        4, 0, 5, 0, 0xff, 0xff, 0xff, 0xff,
+        0x20, 0, 5, 0, 0xff, 0xff, 0xff, 0xff};
+    constexpr char name[] = "system.posix_acl_access";
+    ASSERT_EQ(0, fchmod(file.fd(), 0600));
+    ASSERT_EQ(0, fsetxattr(file.fd(), name, acl, sizeof(acl), XATTR_REPLACE)) << strerror(errno);
+    struct stat after = {};
+    ASSERT_EQ(0, stat(file.path(), &after));
+    EXPECT_EQ(0755u, after.st_mode & 07777);
+    EXPECT_EQ(-1, getxattr(file.path(), name, nullptr, 0));
+    EXPECT_EQ(ENODATA, errno);
+}
 
 TEST(Ext4Xattr, CreateReplaceFlagsAndFailurePreserveValue) {
     struct statfs st = {};

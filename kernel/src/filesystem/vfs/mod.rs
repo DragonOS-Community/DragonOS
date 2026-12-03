@@ -10,6 +10,8 @@ pub mod mount;
 pub mod mount_api;
 pub mod open;
 pub mod permission;
+pub(crate) mod posix_acl;
+pub use posix_acl::PosixAcl;
 pub mod posix_lock;
 pub(crate) mod read_buffer;
 pub mod stat;
@@ -2527,14 +2529,30 @@ pub trait IndexNode: Any + Sync + Send + Debug + CastFromSync {
         None
     }
 
+    /// Whether this inode implements POSIX ACL operations.
+    fn supports_posix_acl(&self) -> bool {
+        false
+    }
+
+    /// Filesystems with POSIX ACLs return the access ACL in filesystem ID space.
+    fn access_acl(&self) -> Result<Option<Arc<PosixAcl>>, SystemError> {
+        Ok(None)
+    }
+
     /// Filesystem-specific DAC policy. Mount and immutable checks remain in
     /// check_inode_permission(), outside this narrowly scoped override.
     fn check_dac_permission(
         &self,
         metadata: &Metadata,
         mask: PermissionMask,
+        context: Option<&crate::filesystem::vfs::permission::InodeOpContext>,
     ) -> Result<(), SystemError> {
-        ProcessManager::current_cred().inode_permission(metadata, mask.bits())
+        ProcessManager::current_cred().inode_permission_with_acl(
+            metadata,
+            mask.bits(),
+            context,
+            || self.access_acl(),
+        )
     }
 
     /// Authorize following a dynamic symlink without changing O_PATH|NOFOLLOW.

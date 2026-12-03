@@ -351,6 +351,9 @@ pub struct Transaction<'a> {
     staged: BTreeMap<PBlockId, StagedBlock>,
     retired: Vec<RetiredRange>,
     preserve_originals: bool,
+    // A new inode has at most one external xattr block. In direct mode its
+    // allocation and contents must be durable before the inode can point to it.
+    new_xattr_homes: Option<[PBlockId; 3]>,
     owns_writer: bool,
 }
 
@@ -367,6 +370,7 @@ impl Transaction<'_> {
             retired: Vec::new(),
             preserve_originals,
             owns_writer: true,
+            new_xattr_homes: None,
         }
     }
     /// Replace the final image for `home`.  Re-staging the same home block does
@@ -386,6 +390,29 @@ impl Transaction<'_> {
                 image,
             },
         );
+        Ok(())
+    }
+
+    pub(super) fn stage_new_xattr_block(
+        &mut self,
+        allocation: super::alloc::RangeAllocation,
+        image: Box<[u8; BLOCK_SIZE]>,
+    ) -> Result<()> {
+        let home = allocation.first;
+        self.stage(home, image)?;
+        if matches!(self.core, TransactionCoreRef::Direct(_)) {
+            let [bitmap, descriptor, _] = allocation.allocation_homes;
+            if self.new_xattr_homes.is_some()
+                || bitmap == home
+                || descriptor == home
+                || bitmap == descriptor
+                || !self.staged.contains_key(&bitmap)
+                || !self.staged.contains_key(&descriptor)
+            {
+                return Err(Ext4Error::new(ErrCode::EIO));
+            }
+            self.new_xattr_homes = Some([bitmap, descriptor, home]);
+        }
         Ok(())
     }
 
@@ -751,9 +778,38 @@ impl Transaction<'_> {
                 false,
             );
         }
+        if let Some([bitmap, descriptor, home]) = self.new_xattr_homes {
+            if !device.supports_reliable_flush() {
+                return self.fail(
+                    Ext4Error::new(ErrCode::ENOTSUP),
+                    CommitFailure::BeforeCommit,
+                    false,
+                );
+            }
+            // Persist the allocation (and any earlier release of this home)
+            // before overwriting it. The final superblock may already point
+            // at a new O_TMPFILE orphan and stays with the namespace.
+            let prepare = (|| {
+                for id in [bitmap, descriptor] {
+                    write_bytes(device, id, self.staged[&id].bytes())?;
+                }
+                device.flush()?;
+                write_bytes(device, home, self.staged[&home].bytes())?;
+                device.flush()
+            })();
+            if let Err(error) = prepare {
+                return self.fail(error, CommitFailure::CheckpointFailed, true);
+            }
+        }
         // BTreeMap iteration supplies a stable physical-block order without a
         // second allocation. It is deterministic, not crash atomic.
         for staged in self.staged.values() {
+            if self
+                .new_xattr_homes
+                .is_some_and(|homes| homes.contains(&staged.home))
+            {
+                continue;
+            }
             if let Err(error) = write_bytes(device, staged.home, staged.bytes()) {
                 return self.fail(error, CommitFailure::CheckpointFailed, true);
             }

@@ -4211,12 +4211,13 @@ impl MountFSInode {
         &self,
         filename: &str,
         mode: InodeMode,
+        requested: InodeMode,
         dev_t: DeviceNumber,
         post_commit: impl FnOnce(),
     ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
         let _writer = self.ensure_mount_writable()?;
         let _children_guard = self.dentry.children_gate.lock();
-        let operation = self.op_context();
+        let operation = self.op_context().with_creation_mode(requested);
         self.dentry
             .inode
             .mknod_with_context(filename, mode, dev_t, &operation)?;
@@ -4231,12 +4232,13 @@ impl MountFSInode {
         &self,
         name: &str,
         mode: InodeMode,
+        requested: InodeMode,
         flags: &FileFlags,
         post_commit: impl FnOnce(),
     ) -> Result<CreatedFile, crate::mm::allocation::MemoryAllocationError> {
         let _writer = self.ensure_mount_writable()?;
         let _children_guard = self.dentry.children_gate.lock();
-        let operation = self.op_context();
+        let operation = self.op_context().with_creation_mode(requested);
         let (inner_inode, preopened) = match self
             .dentry
             .inode
@@ -4278,6 +4280,7 @@ impl MountFSInode {
         &self,
         name: &str,
         mode: InodeMode,
+        requested: InodeMode,
         post_commit: impl FnOnce(),
     ) -> Result<Arc<dyn IndexNode>, crate::mm::allocation::MemoryAllocationError> {
         let _writer = self.ensure_mount_writable()?;
@@ -4287,7 +4290,7 @@ impl MountFSInode {
             Err(SystemError::ENOENT) => {}
             Err(error) => return Err(error.into()),
         }
-        let operation = self.op_context();
+        let operation = self.op_context().with_creation_mode(requested);
         let inner_inode = self
             .dentry
             .inode
@@ -4768,11 +4771,12 @@ impl MountFSInode {
                     .as_ref()
                     .ok_or(SystemError::ENOENT)?
                     .metadata()?;
-                super::permission::check_inode_delete(
+                super::permission::check_inode_delete_with_acl(
                     &self.dentry.inode.metadata()?,
                     &source_metadata,
                     source_metadata.file_type == FileType::Dir,
                     &operation,
+                    || self.dentry.inode.access_acl(),
                 )?;
                 if let Some(target) = target_child_inode.as_ref() {
                     let metadata = target.metadata()?;
@@ -4781,17 +4785,19 @@ impl MountFSInode {
                     } else {
                         source_metadata.file_type == FileType::Dir
                     };
-                    super::permission::check_inode_delete(
+                    super::permission::check_inode_delete_with_acl(
                         &target_inner.metadata()?,
                         &metadata,
                         directory,
                         &operation,
+                        || target_inner.access_acl(),
                     )?;
                 } else {
-                    super::permission::check_parent_create(
+                    super::permission::check_parent_create_with_acl(
                         &target_inner.metadata()?,
                         &operation,
                         false,
+                        || target_inner.access_acl(),
                     )?;
                 }
                 if let Some(pre_commit) = pre_commit {
@@ -6873,6 +6879,7 @@ impl IndexNode for MountFSInode {
             .ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)?
             .clone();
         let context = super::permission::InodeOpContext {
+            requested_rwx: None,
             cred: ProcessManager::initialized().then(ProcessManager::current_cred),
             idmap,
             fs_userns: self.mount_fs.super_block_state.owner_user_ns().clone(),
@@ -7129,12 +7136,29 @@ impl IndexNode for MountFSInode {
         file_type: FileType,
         mode: InodeMode,
     ) -> Result<Arc<dyn IndexNode>, crate::mm::allocation::MemoryAllocationError> {
+        self.create_with_context(
+            name,
+            file_type,
+            mode,
+            &super::permission::InodeOpContext::legacy(),
+        )
+    }
+
+    fn create_with_context(
+        &self,
+        name: &str,
+        file_type: FileType,
+        mode: InodeMode,
+        caller: &super::permission::InodeOpContext,
+    ) -> Result<Arc<dyn IndexNode>, crate::mm::allocation::MemoryAllocationError> {
+        let mut context = self.op_context();
+        context.requested_rwx = caller.requested_rwx;
         let _writer = self.ensure_mount_writable()?;
         let _children_guard = self.dentry.children_gate.lock();
-        let inner_inode =
-            self.dentry
-                .inode
-                .create_with_context(name, file_type, mode, &self.op_context())?;
+        let inner_inode = self
+            .dentry
+            .inode
+            .create_with_context(name, file_type, mode, &context)?;
         let _namespace_guard = self
             .mount_fs
             .super_block_state
@@ -7147,6 +7171,20 @@ impl IndexNode for MountFSInode {
             &parent,
             DName::from(name),
         )?);
+    }
+
+    fn mkdir_with_context(
+        &self,
+        name: &str,
+        mode: InodeMode,
+        caller: &super::permission::InodeOpContext,
+    ) -> Result<Arc<dyn IndexNode>, crate::mm::allocation::MemoryAllocationError> {
+        match self.find(name) {
+            Ok(inode) if inode.metadata()?.file_type == FileType::Dir => Ok(inode),
+            Ok(_) => Err(SystemError::EEXIST.into()),
+            Err(SystemError::ENOENT) => self.create_with_context(name, FileType::Dir, mode, caller),
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn create_and_open(
@@ -7192,12 +7230,23 @@ impl IndexNode for MountFSInode {
         mode: InodeMode,
         flags: &FileFlags,
     ) -> Result<super::UnlinkedFile, SystemError> {
+        self.tmpfile_with_context(mode, flags, &super::permission::InodeOpContext::legacy())
+    }
+
+    fn tmpfile_with_context(
+        &self,
+        mode: InodeMode,
+        flags: &FileFlags,
+        caller: &super::permission::InodeOpContext,
+    ) -> Result<super::UnlinkedFile, SystemError> {
+        let mut context = self.op_context();
+        context.requested_rwx = caller.requested_rwx;
         let _writer = self.ensure_mount_writable()?;
         let parent = self.self_ref.upgrade().ok_or(SystemError::ENOENT)?;
-        let mut unlinked =
-            self.dentry
-                .inode
-                .tmpfile_with_context(mode, flags, &self.op_context())?;
+        let mut unlinked = self
+            .dentry
+            .inode
+            .tmpfile_with_context(mode, flags, &context)?;
         let wrapped = Self::new_tmpfile(unlinked.inode(), &parent)?;
         unlinked.replace_inode(wrapped);
         unlinked.set_mount_writer(_writer);
@@ -7474,9 +7523,29 @@ impl IndexNode for MountFSInode {
         mode: InodeMode,
         dev_t: DeviceNumber,
     ) -> Result<Arc<dyn IndexNode>, crate::mm::allocation::MemoryAllocationError> {
+        self.mknod_with_context(
+            filename,
+            mode,
+            dev_t,
+            &super::permission::InodeOpContext::legacy(),
+        )
+    }
+
+    fn mknod_with_context(
+        &self,
+        filename: &str,
+        mode: InodeMode,
+        dev_t: DeviceNumber,
+        caller: &super::permission::InodeOpContext,
+    ) -> Result<Arc<dyn IndexNode>, crate::mm::allocation::MemoryAllocationError> {
+        let mut context = self.op_context();
+        context.requested_rwx = caller.requested_rwx;
         let _writer = self.ensure_mount_writable()?;
         let _children_guard = self.dentry.children_gate.lock();
-        let inner_inode = self.dentry.inode.mknod(filename, mode, dev_t)?;
+        let inner_inode = self
+            .dentry
+            .inode
+            .mknod_with_context(filename, mode, dev_t, &context)?;
         let _namespace_guard = self
             .mount_fs
             .super_block_state
@@ -7496,12 +7565,32 @@ impl IndexNode for MountFSInode {
         self.dentry.inode.is_magic_link()
     }
 
+    fn supports_posix_acl(&self) -> bool {
+        !self.op_context().is_idmapped() && self.dentry.inode.supports_posix_acl()
+    }
+
+    fn access_acl(&self) -> Result<Option<Arc<super::PosixAcl>>, SystemError> {
+        let Some(acl) = self.dentry.inode.access_acl()? else {
+            return Ok(None);
+        };
+        let Some(idmap) = self.mount_fs.idmap() else {
+            return Ok(Some(acl));
+        };
+        let projected =
+            acl.in_mount_view(&idmap, self.mount_fs.super_block_state.owner_user_ns())?;
+        Ok(Some(Arc::new(projected)))
+    }
+
     fn check_dac_permission(
         &self,
         metadata: &super::Metadata,
         mask: super::permission::PermissionMask,
+        _context: Option<&crate::filesystem::vfs::permission::InodeOpContext>,
     ) -> Result<(), SystemError> {
-        self.dentry.inode.check_dac_permission(metadata, mask)
+        let context = self.mount_fs.idmap().map(|_| self.op_context());
+        self.dentry
+            .inode
+            .check_dac_permission(metadata, mask, context.as_ref())
     }
 
     fn check_symlink_access(&self) -> Result<(), SystemError> {
@@ -7580,7 +7669,7 @@ impl IndexNode for MountFSInode {
 
     fn getxattr(&self, name: &[u8], buf: &mut [u8]) -> Result<usize, SystemError> {
         let context = self.op_context();
-        if context.is_idmapped() && filecaps::is_acl(name) {
+        if context.is_idmapped() && super::posix_acl::is_acl(name) {
             return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
         }
         if name == filecaps::NAME {
@@ -7603,7 +7692,7 @@ impl IndexNode for MountFSInode {
 
         let _writer = self.ensure_mount_writable()?;
         let context = self.op_context();
-        if context.is_idmapped() && filecaps::is_acl(name) {
+        if context.is_idmapped() && super::posix_acl::is_acl(name) {
             return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP.into());
         }
 

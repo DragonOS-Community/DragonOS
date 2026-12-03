@@ -1,7 +1,13 @@
 //! External xattr access, journal replacement and ordered nojournal ownership.
-use super::{journal_transaction::Transaction, Ext4, MetadataMutationMode};
+use super::{journal_transaction::Transaction, Ext4, MetadataMutationMode, SetAttr};
 use crate::ext4_defs::*;
 use crate::prelude::*;
+
+#[derive(Clone, Copy)]
+enum AclMetadata {
+    Set { perm: Option<InodeMode>, ctime: u32 },
+    Chmod(SetAttr),
+}
 
 impl Ext4 {
     /// Keep the inode's external block alive through its complete read. Direct
@@ -15,6 +21,14 @@ impl Ext4 {
         } else {
             self.lock_metadata_read_view()
         }
+    }
+
+    fn inode_xattr_body<'a>(&self, inode: &'a InodeRef) -> Result<XattrEntries<'a>> {
+        let bytes = inode.inode.xattr_body()?;
+        if !super::orphan::inode_checksum_valid(&self.read_super_block_cached(), inode) {
+            return Err(Ext4Error::new(ErrCode::EIO));
+        }
+        XattrEntries::from_inode_body(bytes)
     }
 
     fn xattr_checksum_seed(&self) -> Result<Option<MetadataChecksumSeed>> {
@@ -47,6 +61,49 @@ impl Ext4 {
         Ok(())
     }
 
+    pub(super) fn transaction_init_acls(
+        &self,
+        transaction: &mut Transaction<'_>,
+        child: &mut InodeRef,
+        init: super::InodeCreation<'_>,
+    ) -> Result<()> {
+        let mut external = None;
+        for (name, value) in [
+            (b"system.posix_acl_default".as_slice(), init.default_acl),
+            (b"system.posix_acl_access".as_slice(), init.access_acl),
+        ] {
+            let Some(value) = value else { continue };
+            let body = child.inode.xattr_body()?;
+            let mut scratch = [0u8; 128];
+            let dest = &mut scratch[..body.len()];
+            match XattrEntries::from_inode_body(body)?.rewrite_body(name, Some(value), dest) {
+                Ok(()) => child.inode.replace_xattr_body(dest)?,
+                Err(e) if e.code() == ErrCode::ENOSPC => {
+                    if external.is_none() {
+                        let mut block = XattrBlock::new(Block::new(0, try_filled_bytes(0)?));
+                        block.init();
+                        external = Some(block);
+                    }
+                    if !external.as_mut().unwrap().insert(name, value) {
+                        return Err(Ext4Error::new(ErrCode::ENOSPC));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if let Some(mut block) = external {
+            let allocation = self.transaction_alloc_metadata_home(transaction, child.id, None)?;
+            let home = allocation.first;
+            self.update_xattr_block_checksum(home, &mut block)?;
+            transaction.stage_new_xattr_block(allocation, block.block().data)?;
+            child.inode.set_xattr_block(home);
+            child
+                .inode
+                .set_fs_block_count(child.inode.fs_block_count() + 1);
+        }
+        Ok(())
+    }
+
     /// Get extended attribute of a file.
     ///
     /// # Params
@@ -63,9 +120,24 @@ impl Ext4 {
     ///
     /// `ENODATA` - the attribute does not exist
     pub fn getxattr(&self, inode: InodeId, name: &[u8], buf: &mut [u8]) -> Result<usize> {
+        self.with_xattr_value(inode, name, |value| copy_xattr_value(value, buf))?
+    }
+
+    /// Consume a borrowed attribute under one metadata read view. The callback
+    /// must not reenter the filesystem while the view is held.
+    pub fn with_xattr_value<T>(
+        &self,
+        inode: InodeId,
+        name: &[u8],
+        consume: impl FnOnce(&[u8]) -> T,
+    ) -> Result<T> {
         XattrEntry::validate_name(name)?;
         let _view = self.lock_xattr_read_view()?;
         let inode_ref = self.read_inode(inode)?;
+        let body = self.inode_xattr_body(&inode_ref)?;
+        if let Some(value) = body.get(name)? {
+            return Ok(consume(value));
+        }
         let home = inode_ref.inode.xattr_block();
         if home == 0 {
             return Err(Ext4Error::new(ErrCode::ENODATA));
@@ -75,13 +147,7 @@ impl Ext4 {
         let value = block
             .get(name)?
             .ok_or_else(|| Ext4Error::new(ErrCode::ENODATA))?;
-        if !buf.is_empty() {
-            if buf.len() < value.len() {
-                return Err(Ext4Error::new(ErrCode::ERANGE));
-            }
-            buf[..value.len()].copy_from_slice(value);
-        }
-        Ok(value.len())
+        Ok(consume(value))
     }
 
     /// Set extended attribute of a file.
@@ -115,7 +181,8 @@ impl Ext4 {
     ) -> Result<()> {
         self.ensure_mutable()?;
         XattrEntry::validate_name(name)?;
-        self.update_xattr(inode, name, Some(value), create, replace)
+        self.update_xattr(inode, name, Some(value), create, replace, None)
+            .map(|_| ())
     }
 
     /// Remove extended attribute of a file.
@@ -131,7 +198,56 @@ impl Ext4 {
     pub fn removexattr(&self, inode: InodeId, name: &[u8]) -> Result<()> {
         self.ensure_mutable()?;
         XattrEntry::validate_name(name)?;
-        self.update_xattr(inode, name, None, false, true)
+        self.update_xattr(inode, name, None, false, true, None)
+            .map(|_| ())
+    }
+
+    /// Publish an ACL and its corresponding mode and ctime under the same inode lock.
+    /// A mode-equivalent ACL can be absent in both the old and new states.
+    pub fn set_acl(
+        &self,
+        inode: InodeId,
+        default: bool,
+        value: Option<&[u8]>,
+        perm: Option<InodeMode>,
+        ctime: u32,
+    ) -> Result<bool> {
+        self.ensure_mutable()?;
+        let name: &[u8] = if default {
+            b"system.posix_acl_default"
+        } else {
+            b"system.posix_acl_access"
+        };
+        self.update_xattr(
+            inode,
+            name,
+            value,
+            false,
+            false,
+            Some(AclMetadata::Set { perm, ctime }),
+        )
+    }
+
+    /// Commit a non-size setattr and its corresponding access ACL together.
+    pub fn setattr_with_access_acl(
+        &self,
+        inode: InodeId,
+        attr: SetAttr,
+        value: Option<&[u8]>,
+    ) -> Result<()> {
+        self.ensure_mutable()?;
+        if attr.size.is_some() || attr.mode.is_none() {
+            return Err(Ext4Error::new(ErrCode::EINVAL));
+        }
+        self.update_xattr(
+            inode,
+            b"system.posix_acl_access",
+            value,
+            false,
+            false,
+            Some(AclMetadata::Chmod(attr)),
+        )
+        .map(|_| ())
     }
 
     /// List extended attributes of a file.
@@ -147,13 +263,28 @@ impl Ext4 {
     pub fn listxattr(&self, inode: InodeId, buf: &mut [u8]) -> Result<usize> {
         let _view = self.lock_xattr_read_view()?;
         let inode_ref = self.read_inode(inode)?;
+        let body = self.inode_xattr_body(&inode_ref)?;
         let home = inode_ref.inode.xattr_block();
         if home == 0 {
-            return Ok(0);
+            return body.list(buf);
         }
         let block = XattrBlock::new(self.read_block(home)?);
         self.verify_xattr_block_checksum(home, &block)?;
-        block.list(buf)
+        let body_size = body.list(&mut [])?;
+        if body_size == 0 {
+            return block.list(buf);
+        }
+        let total = body_size + block.list_after(&body, &mut [])?;
+        if buf.is_empty() {
+            return Ok(total);
+        }
+        if buf.len() < total {
+            return Err(Ext4Error::new(ErrCode::ERANGE));
+        }
+        let (inline, external) = buf.split_at_mut(body_size);
+        body.list(inline)?;
+        block.list_after(&body, external)?;
+        Ok(total)
     }
     /// External xattr replacement is one allocation/reference/inode operation.
     /// Shared Linux xattr blocks are copied, never changed through another
@@ -165,7 +296,8 @@ impl Ext4 {
         value: Option<&[u8]>,
         create: bool,
         replace: bool,
-    ) -> Result<()> {
+        acl: Option<AclMetadata>,
+    ) -> Result<bool> {
         let _metadata = self.lock_transactional_metadata_mutation()?;
         let _inode = self.inode_mutation_locks[self.inode_mutation_lock_index(inode_id)].lock();
         let mut inode = self.read_inode(inode_id)?;
@@ -175,27 +307,76 @@ impl Ext4 {
         }
         // At most: inode table, old/new xattr, bitmap, GDT and superblock.
         let mut transaction = self.transaction_start(6)?;
-        let (mut candidate, shared) = if old_home == 0 {
-            if replace || value.is_none() {
-                return Err(Ext4Error::new(ErrCode::ENODATA));
-            }
-            let mut block = XattrBlock::new(Block::new(0, try_filled_bytes(0)?));
-            block.init();
-            (block, false)
+        // Validate the on-disk inode before changing any checksummed fields.
+        let body = self.inode_xattr_body(&inode)?;
+        let raw_body = inode.inode.xattr_body()?;
+        let internal_value = body.get(name)?;
+        let in_body = internal_value.is_some();
+        // Read any external copy before changing the inode. Old writers
+        // unaware of inode-body xattrs could create the same name twice.
+        let (external, shared) = if old_home == 0 {
+            (None, false)
         } else {
             let (header, image) = self.transaction_read_xattr_block(&transaction, old_home)?;
-            let block = XattrBlock::new(image);
-            (block, header.refcount() > 1)
+            (Some(XattrBlock::new(image)), header.refcount() > 1)
         };
-        candidate.validate_inline()?;
-        let exists = candidate.get(name)?.is_some();
-        if exists && create {
+        let external_value = external
+            .as_ref()
+            .map(|block| block.get(name))
+            .transpose()?
+            .flatten();
+        let in_block = external_value.is_some();
+        if let Some(update) = acl {
+            if !(in_body && in_block) && internal_value.or(external_value) == value {
+                if matches!(update, AclMetadata::Set { perm, .. } if perm.is_none_or(|mode| mode.perm() == inode.inode.perm()))
+                {
+                    return Ok(false);
+                }
+                apply_acl_metadata(&mut inode, acl);
+                self.transaction_stage_inode_with_csum(&mut transaction, &mut inode)?;
+                return self.commit_xattr(transaction).map(|()| true);
+            }
+        }
+        if create && (in_body || in_block) {
             return Err(Ext4Error::new(ErrCode::EEXIST));
         }
-        if !exists && (replace || value.is_none()) {
+        if !in_body && !in_block && (replace || value.is_none()) {
             return Err(Ext4Error::new(ErrCode::ENODATA));
         }
-        if exists {
+        if in_body || (acl.is_some() && !in_block) {
+            let mut scratch = [0u8; 128];
+            let new_body = &mut scratch[..raw_body.len()];
+            if !in_block {
+                match body.rewrite_body(name, value, new_body) {
+                    Ok(()) => {
+                        inode.inode.replace_xattr_body(new_body)?;
+                        apply_acl_metadata(&mut inode, acl);
+                        self.transaction_stage_inode_with_csum(&mut transaction, &mut inode)?;
+                        return self.commit_xattr(transaction).map(|()| true);
+                    }
+                    Err(error) if error.code() == ErrCode::ENOSPC => {}
+                    // An unrelated EA inode prevents repacking the body, but
+                    // still permits adding the new ACL to an external block.
+                    Err(error) if !in_body && error.code() == ErrCode::ENOTSUP => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if in_body {
+                new_body.fill(0);
+                body.rewrite_body(name, None, new_body)?;
+                inode.inode.replace_xattr_body(new_body)?;
+            }
+        }
+        apply_acl_metadata(&mut inode, acl);
+        let mut candidate = if let Some(block) = external {
+            block.validate_inline()?;
+            block
+        } else {
+            let mut block = XattrBlock::new(Block::new(0, try_filled_bytes(0)?));
+            block.init();
+            block
+        };
+        if in_block {
             candidate.remove(name);
         }
         if let Some(value) = value {
@@ -207,23 +388,22 @@ impl Ext4 {
         if !self.uses_journal() {
             if empty {
                 transaction.abort();
-                return self.direct_detach_xattr_locked(&mut inode);
+                return self.direct_detach_xattr_locked(&mut inode).map(|()| true);
             }
-            return self.update_xattr_direct(transaction, inode, candidate, shared);
+            return self
+                .update_xattr_direct(
+                    transaction,
+                    inode,
+                    candidate,
+                    shared || in_body || acl.is_some(),
+                )
+                .map(|()| true);
         }
         if empty {
             if let Some(home) = self.transaction_release_xattr(&mut transaction, &mut inode)? {
                 self.transaction_dealloc_block_range(&mut transaction, home, 1)?;
             }
-            return self
-                .commit_metadata_operation(transaction)
-                .map(|_| ())
-                .map_err(|error| {
-                    if error.poisoned {
-                        self.poison(ErrCode::EIO);
-                    }
-                    error.error
-                });
+            return self.commit_xattr(transaction).map(|()| true);
         }
         let home = if old_home == 0 || shared {
             let home = self.transaction_alloc_metadata_block(&mut transaction, inode_id, None)?;
@@ -240,6 +420,9 @@ impl Ext4 {
             self.transaction_stage_inode_with_csum(&mut transaction, &mut inode)?;
             home
         } else {
+            if in_body || acl.is_some() {
+                self.transaction_stage_inode_with_csum(&mut transaction, &mut inode)?;
+            }
             old_home
         };
         let mut image = candidate.block();
@@ -250,13 +433,17 @@ impl Ext4 {
         let mut candidate = XattrBlock::new(image);
         self.update_xattr_block_checksum(home, &mut candidate)?;
         transaction.stage(home, candidate.block().data)?;
+        self.commit_xattr(transaction).map(|()| true)
+    }
+
+    fn commit_xattr(&self, transaction: Transaction<'_>) -> Result<()> {
         self.commit_metadata_operation(transaction)
             .map(|_| ())
-            .map_err(|error| {
-                if error.poisoned {
+            .map_err(|failure| {
+                if failure.poisoned {
                     self.poison(ErrCode::EIO);
                 }
-                error.error
+                failure.error
             })
     }
 
@@ -267,10 +454,10 @@ impl Ext4 {
         mut ownership: Transaction<'_>,
         mut inode: InodeRef,
         candidate: XattrBlock,
-        shared: bool,
+        replace_home: bool,
     ) -> Result<()> {
         let old_home = inode.inode.xattr_block();
-        let needs_home = old_home == 0 || shared;
+        let needs_home = old_home == 0 || replace_home;
         if needs_home && !self.block_device.supports_reliable_flush() {
             return Err(Ext4Error::new(ErrCode::ENOTSUP));
         }
@@ -298,15 +485,7 @@ impl Ext4 {
         let candidate = candidate.block();
         if !needs_home {
             ownership.stage(home, candidate.data)?;
-            return self
-                .commit_metadata_operation(ownership)
-                .map(|_| ())
-                .map_err(|error| {
-                    if error.poisoned {
-                        self.poison(ErrCode::EIO);
-                    }
-                    error.error
-                });
+            return self.commit_xattr(ownership);
         }
 
         // Prepare the complete new inode image before committing any claims.
@@ -355,5 +534,30 @@ impl Ext4 {
             self.direct_release_xattr_block_locked(old_home)?;
         }
         Ok(())
+    }
+}
+
+fn copy_xattr_value(value: &[u8], buf: &mut [u8]) -> Result<usize> {
+    if !buf.is_empty() {
+        let dest = buf
+            .get_mut(..value.len())
+            .ok_or_else(|| Ext4Error::new(ErrCode::ERANGE))?;
+        dest.copy_from_slice(value);
+    }
+    Ok(value.len())
+}
+
+fn apply_acl_metadata(inode: &mut InodeRef, update: Option<AclMetadata>) {
+    match update {
+        None => {}
+        Some(AclMetadata::Chmod(attr)) => Ext4::apply_setattr_fields(inode, &attr),
+        Some(AclMetadata::Set { perm, ctime }) => {
+            if let Some(perm) = perm {
+                inode
+                    .inode
+                    .set_mode((inode.inode.mode() & InodeMode::TYPE_MASK) | perm.perm());
+            }
+            inode.inode.set_ctime(ctime);
+        }
     }
 }

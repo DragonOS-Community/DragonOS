@@ -6,6 +6,7 @@ use crate::{
         vfs::{
             file::{File, FileFlags},
             permission::{check_inode_permission, PermissionMask},
+            posix_acl::{self, Tag},
             syscall::AtFlags,
             utils::user_path_at,
             FileType, IndexNode, InodeFlags, InodeMode, Metadata, XattrFlags, XattrMutation,
@@ -15,6 +16,7 @@ use crate::{
     mm::{allocation::MemoryAllocationError, VirtAddr},
     process::{
         cred::{capable, CAPFlags},
+        namespace::user_namespace::{make_kgid, make_kuid, map_id_up, INIT_USER_NAMESPACE},
         ProcessManager,
     },
     syscall::user_access::{
@@ -273,7 +275,30 @@ fn do_getxattr(
             size,
             XATTR_SIZE_MAX,
             allocate_xattr_buffer,
-            |buf| inode.getxattr(name.as_bytes(), buf),
+            |buf| {
+                let n = inode.getxattr(name.as_bytes(), buf)?;
+                if !buf.is_empty() && posix_acl::is_acl(name.as_bytes()) {
+                    let cred = ProcessManager::current_cred();
+                    if !Arc::ptr_eq(&cred.user_ns, &INIT_USER_NAMESPACE) {
+                        let ns = cred.user_ns.inner.lock();
+                        posix_acl::map_named_ids(
+                            buf.get_mut(..n).ok_or(SystemError::ERANGE)?,
+                            |tag, id| {
+                                Ok(map_id_up(
+                                    if tag == Tag::User {
+                                        &ns.uid_map
+                                    } else {
+                                        &ns.gid_map
+                                    },
+                                    id,
+                                )
+                                .unwrap_or(u32::MAX))
+                            },
+                        )?;
+                    }
+                }
+                Ok(n)
+            },
             |bytes| {
                 unsafe { copy_to_user_protected(VirtAddr::new(buf_ptr as usize), bytes) }
                     .map(|_| ())
@@ -331,7 +356,21 @@ pub(super) fn fd_setxattr(
     do_setxattr(inode, xattr)
 }
 
-fn do_setxattr(inode: Arc<dyn IndexNode>, xattr: SetxattrArgs) -> Result<usize, SystemError> {
+fn do_setxattr(inode: Arc<dyn IndexNode>, mut xattr: SetxattrArgs) -> Result<usize, SystemError> {
+    if posix_acl::is_acl(xattr.name.as_bytes()) {
+        let cred = ProcessManager::current_cred();
+        if !Arc::ptr_eq(&cred.user_ns, &INIT_USER_NAMESPACE) {
+            if let Some(value) = xattr.value.as_deref_mut() {
+                posix_acl::map_named_ids(value, |tag, id| {
+                    if tag == Tag::User {
+                        Ok(make_kuid(&cred.user_ns, id)?.data() as u32)
+                    } else {
+                        Ok(make_kgid(&cred.user_ns, id)?.data() as u32)
+                    }
+                })?;
+            }
+        }
+    }
     mutate_xattr(
         inode,
         xattr.name.as_bytes(),

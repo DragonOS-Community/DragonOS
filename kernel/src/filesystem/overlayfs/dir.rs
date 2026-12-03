@@ -9,14 +9,17 @@ pub(super) fn mkdir(
     inode: &OvlInode,
     name: &str,
     mode: vfs::InodeMode,
+    context: &vfs::permission::InodeOpContext,
 ) -> Result<Arc<dyn IndexNode>, crate::mm::allocation::MemoryAllocationError> {
     let state = inode.dir_state()?;
     let _mutation_guard = state.mutation_lock.lock();
     create_over_whiteout(
         inode,
         name,
-        |dir, temp_name| dir.mkdir(temp_name, mode),
+        |dir, temp_name| dir.mkdir_with_context(temp_name, mode, context),
         true,
+        Some((FileType::Dir, mode)),
+        context,
     )?;
     state.modified(&[name]);
     // Publish the merged namespace identity, never a raw upper/workdir inode.
@@ -214,6 +217,8 @@ pub(super) fn link(
             Ok(source_upper.clone())
         },
         false,
+        None,
+        &vfs::permission::InodeOpContext::legacy(),
     )
     .map(|_| ());
     if result.is_ok() {
@@ -231,14 +236,17 @@ pub(super) fn create(
     name: &str,
     file_type: vfs::FileType,
     mode: vfs::InodeMode,
+    context: &vfs::permission::InodeOpContext,
 ) -> Result<Arc<dyn IndexNode>, crate::mm::allocation::MemoryAllocationError> {
     let state = inode.dir_state()?;
     let _mutation_guard = state.mutation_lock.lock();
     create_over_whiteout(
         inode,
         name,
-        |dir, temp_name| dir.create(temp_name, file_type, mode),
+        |dir, temp_name| dir.create_with_context(temp_name, file_type, mode, context),
         file_type == FileType::Dir,
+        Some((file_type, mode)),
+        context,
     )?;
     state.modified(&[name]);
     // Publish the merged namespace identity, never a raw upper/workdir inode.
@@ -252,11 +260,14 @@ pub(super) fn symlink(
 ) -> Result<Arc<dyn IndexNode>, crate::mm::allocation::MemoryAllocationError> {
     let state = inode.dir_state()?;
     let _mutation_guard = state.mutation_lock.lock();
+    let context = vfs::permission::InodeOpContext::legacy();
     create_over_whiteout(
         inode,
         name,
         |dir, temp_name| dir.symlink(temp_name, target),
         false,
+        Some((FileType::SymLink, vfs::InodeMode::S_IRWXUGO)),
+        &context,
     )?;
     state.modified(&[name]);
     // The backing inode returned by create_over_whiteout may still be associated
@@ -269,6 +280,7 @@ pub(super) fn mknod(
     filename: &str,
     mode: vfs::InodeMode,
     dev_t: DeviceNumber,
+    context: &vfs::permission::InodeOpContext,
 ) -> Result<Arc<dyn IndexNode>, crate::mm::allocation::MemoryAllocationError> {
     let state = inode.dir_state()?;
     let _mutation_guard = state.mutation_lock.lock();
@@ -279,8 +291,10 @@ pub(super) fn mknod(
     create_over_whiteout(
         inode,
         filename,
-        |dir, temp_name| dir.mknod(temp_name, mode, dev_t),
+        |dir, temp_name| dir.mknod_with_context(temp_name, mode, dev_t, context),
         FileType::from(mode) == FileType::Dir,
+        Some((FileType::from(mode), mode)),
+        context,
     )?;
     state.modified(&[filename]);
     // Publish the merged namespace identity, never a raw upper/workdir inode.
@@ -298,6 +312,8 @@ fn create_over_whiteout<F>(
     name: &str,
     create_temp: F,
     is_dir: bool,
+    creation: Option<(FileType, vfs::InodeMode)>,
+    context: &vfs::permission::InodeOpContext,
 ) -> Result<Arc<dyn IndexNode>, crate::mm::allocation::MemoryAllocationError>
 where
     F: Fn(
@@ -316,41 +332,69 @@ where
         Err(err) => return Err(err.into()),
     }
 
-    let (workdir, _temp_inode, temp_name) = inode.create_workdir_temp(create_temp)?;
-    let commit_result = if is_dir {
-        workdir.move_to(
-            &temp_name,
+    // The caller creates in the merged parent. Only the backing operation
+    // needs access to the mount's private work directory.
+    use vfs::permission::{check_parent_create_with_acl, child_inode_init_with_context};
+    let parent = inode.metadata()?;
+    check_parent_create_with_acl(&parent, context, false, || inode.access_acl())?;
+    let fs = inode.overlay_fs()?;
+    use vfs::permission::{check_inode_permission, PermissionMask};
+    crate::process::ProcessManager::with_current_credentials(fs.backing_cred.clone(), || {
+        check_inode_permission(
             &upper_inode,
-            name,
-            vfs::syscall::RenameFlags::EXCHANGE,
+            &upper_inode.metadata()?,
+            PermissionMask::MAY_WRITE | PermissionMask::MAY_EXEC,
         )
+    })?;
+    let mut cred = fs.backing_cred.clone();
+    let attributes = if let Some((ty, mode)) = creation {
+        let init = child_inode_init_with_context(&parent, ty, mode, context)?;
+        let creator = Arc::make_mut(&mut cred);
+        creator.setfsuid(init.uid);
+        creator.setfsgid(init.gid);
+        Some((ty, context.requested_rwx.unwrap_or(mode), init))
     } else {
-        workdir.move_to(
-            &temp_name,
-            &upper_inode,
-            name,
-            vfs::syscall::RenameFlags::empty(),
-        )
+        None
     };
-
-    if let Err(err) = commit_result {
-        if let Err(cleanup_err) = OvlInode::cleanup_workdir_temp(&workdir, &temp_name) {
-            log::error!(
-                "overlayfs: failed to clean workdir temp {temp_name} after publish error {err:?}: {cleanup_err:?}"
-            );
+    crate::process::ProcessManager::with_current_credentials(cred, || {
+        let (workdir, temp_inode, temp_name) = inode.create_workdir_temp(create_temp)?;
+        let commit_result = (|| {
+            if let Some((file_type, requested, init)) = attributes {
+                super::metadata::prepare_replacement(
+                    inode,
+                    &upper_inode,
+                    &temp_inode,
+                    file_type,
+                    requested,
+                    &init,
+                )?;
+            }
+            let flags = if is_dir {
+                vfs::syscall::RenameFlags::EXCHANGE
+            } else {
+                vfs::syscall::RenameFlags::empty()
+            };
+            workdir.move_to(&temp_name, &upper_inode, name, flags)
+        })();
+        if let Err(err) = commit_result {
+            if let Err(cleanup_err) = OvlInode::cleanup_workdir_temp(&workdir, &temp_name) {
+                log::error!(
+                    "overlayfs: failed to clean workdir temp {temp_name} after publish error {err:?}: {cleanup_err:?}"
+                );
+            }
+            return Err(err);
         }
-        return Err(err);
-    }
 
-    if is_dir {
-        if let Err(err) = OvlInode::cleanup_workdir_temp(&workdir, &temp_name) {
-            log::error!(
-                "overlayfs: failed to clean detached workdir temp {temp_name} after publish: {err:?}"
-            );
+        if is_dir {
+            if let Err(err) = OvlInode::cleanup_workdir_temp(&workdir, &temp_name) {
+                log::error!(
+                    "overlayfs: failed to clean detached workdir temp {temp_name} after publish: {err:?}"
+                );
+            }
         }
-    }
 
-    super::lookup::lookup_backing(&upper_inode, name).map_err(Into::into)
+        super::lookup::lookup_backing(&upper_inode, name).map_err(Into::into)
+    })
 }
 
 fn is_dot_entry(name: &str) -> bool {

@@ -47,6 +47,8 @@ pub struct ChildInodeInit {
 /// retained here; namespace maps may be written after this snapshot is taken.
 #[derive(Clone)]
 pub struct InodeOpContext {
+    /// Requested rwx bits before umask, for filesystems inheriting a default ACL.
+    pub requested_rwx: Option<InodeMode>,
     pub cred: Option<Arc<Cred>>,
     pub idmap: Option<Arc<super::mount::idmap::MountIdmap>>,
     pub fs_userns: Arc<UserNamespace>,
@@ -55,10 +57,16 @@ pub struct InodeOpContext {
 impl InodeOpContext {
     pub fn legacy() -> Self {
         Self {
+            requested_rwx: None,
             cred: ProcessManager::initialized().then(ProcessManager::current_cred),
             idmap: None,
             fs_userns: INIT_USER_NAMESPACE.clone(),
         }
+    }
+
+    pub fn with_creation_mode(mut self, requested: InodeMode) -> Self {
+        self.requested_rwx = Some(requested & InodeMode::S_IRWXUGO);
+        self
     }
 
     pub fn is_idmapped(&self) -> bool {
@@ -175,6 +183,16 @@ pub fn check_inode_delete(
     directory: bool,
     context: &InodeOpContext,
 ) -> Result<(), SystemError> {
+    check_inode_delete_with_acl(parent, victim, directory, context, || Ok(None))
+}
+
+pub(crate) fn check_inode_delete_with_acl(
+    parent: &Metadata,
+    victim: &Metadata,
+    directory: bool,
+    context: &InodeOpContext,
+    access_acl: impl FnOnce() -> Result<Option<Arc<super::PosixAcl>>, SystemError>,
+) -> Result<(), SystemError> {
     let victim = context.view_metadata(victim);
     let parent = context.view_metadata(parent);
     if victim.uid == u32::MAX as usize || victim.gid == u32::MAX as usize {
@@ -184,9 +202,11 @@ pub fn check_inode_delete(
         return Err(SystemError::EPERM);
     }
     if let Some(cred) = &context.cred {
-        cred.inode_permission(
+        cred.inode_permission_with_acl(
             &parent,
             (PermissionMask::MAY_WRITE | PermissionMask::MAY_EXEC).bits(),
+            Some(context),
+            access_acl,
         )?;
         if parent.flags.contains(super::InodeFlags::S_APPEND) {
             return Err(SystemError::EPERM);
@@ -241,6 +261,15 @@ pub fn check_parent_create(
     context: &InodeOpContext,
     anonymous: bool,
 ) -> Result<(), SystemError> {
+    check_parent_create_with_acl(parent, context, anonymous, || Ok(None))
+}
+
+pub(crate) fn check_parent_create_with_acl(
+    parent: &Metadata,
+    context: &InodeOpContext,
+    anonymous: bool,
+    access_acl: impl FnOnce() -> Result<Option<Arc<super::PosixAcl>>, SystemError>,
+) -> Result<(), SystemError> {
     if parent.file_type != FileType::Dir {
         return Err(SystemError::ENOTDIR);
     }
@@ -271,9 +300,11 @@ pub fn check_parent_create(
     if parent.flags.contains(super::InodeFlags::S_IMMUTABLE) {
         return Err(SystemError::EPERM);
     }
-    cred.inode_permission(
+    cred.inode_permission_with_acl(
         &context.view_metadata(parent),
         (PermissionMask::MAY_WRITE | PermissionMask::MAY_EXEC).bits(),
+        Some(context),
+        access_acl,
     )
 }
 
@@ -309,6 +340,7 @@ mod idmap_tests {
         cred.groups.clear();
         cred.cap_effective = CAPFlags::CAP_EMPTY_SET;
         InodeOpContext {
+            requested_rwx: None,
             cred: Some(Arc::new(cred)),
             idmap: Some(Arc::new(super::super::mount::idmap::MountIdmap::new(owner))),
             fs_userns: INIT_USER_NAMESPACE.clone(),
@@ -473,6 +505,12 @@ mod idmap_tests {
         )
         .unwrap();
         assert!(!executable.mode.contains(InodeMode::S_ISGID));
+        // Group execute may already have been removed by umask at the syscall boundary.
+        context.requested_rwx = Some(InodeMode::S_IXGRP);
+        let masked =
+            child_inode_init_with_context(&parent, FileType::File, InodeMode::S_ISGID, &context)
+                .unwrap();
+        assert!(!masked.mode.contains(InodeMode::S_ISGID));
         let mut cred = (**context.cred.as_ref().unwrap()).clone();
         cred.fsgid = Kgid::new(9000);
         context.cred = Some(Arc::new(cred));
@@ -537,14 +575,15 @@ pub fn child_inode_init_with_context(
         caller_gid
     };
     let view = context.view_metadata(parent);
-    let in_group =
-        cred.fsgid.data() == view.gid || cred.groups.iter().any(|group| group.data() == view.gid);
     // Linux mode_strip_sgid uses the parent directory's mapped IDs.
     if file_type != FileType::Dir
         && parent_sgid
-        && mode.contains(InodeMode::S_ISGID | InodeMode::S_IXGRP)
-        && !in_group
-        && !cred.has_capability_wrt_inode_uidgid(&view, CAPFlags::CAP_FSETID)
+        && mode.contains(InodeMode::S_ISGID)
+        && context
+            .requested_rwx
+            .unwrap_or(mode)
+            .contains(InodeMode::S_IXGRP)
+        && !cred.may_preserve_sgid(&view)
     {
         mode.remove(InodeMode::S_ISGID);
     }
@@ -614,7 +653,7 @@ pub fn check_inode_permission(
         return check_device_inode_permission(metadata, mask);
     }
     match inode.try_fs().map(|fs| fs.permission_policy()) {
-        None | Some(FsPermissionPolicy::Dac) => inode.check_dac_permission(metadata, mask),
+        None | Some(FsPermissionPolicy::Dac) => inode.check_dac_permission(metadata, mask, None),
         Some(FsPermissionPolicy::Remote) => {
             if mask.contains(PermissionMask::MAY_EXEC)
                 && metadata.file_type == FileType::File
@@ -699,32 +738,42 @@ impl Cred {
     /// inode_permission(&metadata, &cred, MAY_EXEC)?;
     /// ```
     pub fn inode_permission(&self, metadata: &Metadata, mask: u32) -> Result<(), SystemError> {
+        self.inode_permission_with_acl(metadata, mask, None, || Ok(None))
+    }
+
+    pub(crate) fn inode_permission_with_acl(
+        &self,
+        metadata: &Metadata,
+        mask: u32,
+        context: Option<&InodeOpContext>,
+        access_acl: impl FnOnce() -> Result<Option<Arc<super::PosixAcl>>, SystemError>,
+    ) -> Result<(), SystemError> {
         if mask & PermissionMask::MAY_WRITE.bits() != 0
             && (metadata.uid == u32::MAX as usize || metadata.gid == u32::MAX as usize)
         {
             return Err(SystemError::EACCES);
         }
-        // 从 mode 中提取权限位
-        let file_mode = metadata.mode.bits();
-
-        // 确定要检查哪组权限位
-        let perm = if self.is_owner(metadata) {
-            // 所有者权限（第 6-8 位）
-            (file_mode & InodeMode::S_IRWXU.bits()) >> 6
-        } else if self.in_group(metadata) {
-            // 组权限（第 3-5 位）
-            (file_mode & InodeMode::S_IRWXG.bits()) >> 3
+        let mode = metadata.mode.bits();
+        let want = mask & PermissionMask::MAY_RWX.bits();
+        let permits = |bits: u32| want & !bits == 0;
+        let allowed = if self.is_owner(metadata) {
+            permits(mode >> 6)
         } else {
-            // 其他用户权限（第 0-2 位）
-            file_mode & InodeMode::S_IRWXO.bits()
+            let decision = if mode & InodeMode::S_IRWXG.bits() != 0 {
+                access_acl()?.map(|acl| acl.allows_non_owner(self, metadata, context, want as u16))
+            } else {
+                None
+            };
+            decision.unwrap_or_else(|| {
+                permits(if self.in_group(metadata) {
+                    mode >> 3
+                } else {
+                    mode
+                })
+            })
         };
-
-        // PermissionMask 的低 3 位已经是 Unix 权限位格式 (rwx)
-        let need = mask & PermissionMask::MAY_RWX.bits();
-
-        // 检查权限位是否满足请求
-        if (need & !perm) == 0 {
-            return Ok(()); // 通过普通检查，权限允许
+        if allowed {
+            return Ok(());
         }
 
         // 尝试 capability 覆盖（类似 Linux 的 capable_wrt_inode_uidgid）
@@ -769,6 +818,11 @@ impl Cred {
         };
         let inner = self.user_ns.inner.lock();
         map_id_up(&inner.uid_map, uid).is_some()
+    }
+
+    pub(crate) fn may_preserve_sgid(&self, metadata: &Metadata) -> bool {
+        self.in_group(metadata)
+            || self.has_capability_wrt_inode_uidgid(metadata, CAPFlags::CAP_FSETID)
     }
 
     /// 检查进程是否在 inode 的所属组中

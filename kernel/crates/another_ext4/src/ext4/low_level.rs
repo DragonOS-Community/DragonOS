@@ -286,6 +286,35 @@ pub struct InodeOwner {
     pub gid: u32,
 }
 
+/// Initial attributes published with the new inode's directory entry or orphan record.
+#[derive(Clone, Copy)]
+pub struct InodeCreation<'a> {
+    pub mode: InodeMode,
+    pub owner: InodeOwner,
+    pub access_acl: Option<&'a [u8]>,
+    pub default_acl: Option<&'a [u8]>,
+}
+
+impl InodeCreation<'_> {
+    pub fn new(mode: InodeMode, owner: InodeOwner) -> Self {
+        Self {
+            mode,
+            owner,
+            access_acl: None,
+            default_acl: None,
+        }
+    }
+
+    fn acl_credits(self) -> usize {
+        // External value block plus allocation bitmap, group descriptor and superblock.
+        if self.access_acl.is_some() || self.default_acl.is_some() {
+            4
+        } else {
+            0
+        }
+    }
+}
+
 impl SetAttr {
     /// Create a new SetAttr struct with all fields set to None.
     pub fn new() -> Self {
@@ -3319,6 +3348,17 @@ impl Ext4 {
         mode: InodeMode,
         owner: InodeOwner,
     ) -> Result<FileAttr> {
+        self.create_initialized(parent, name, InodeCreation::new(mode, owner))
+    }
+
+    pub fn create_initialized(
+        &self,
+        parent: InodeId,
+        name: &str,
+        init: InodeCreation<'_>,
+    ) -> Result<FileAttr> {
+        let mode = init.mode;
+        let owner = init.owner;
         self.ensure_mutable()?;
         let _metadata_guard = self.lock_transactional_metadata_mutation()?;
         let _namespace_guard = self.namespace_lock.lock();
@@ -3337,9 +3377,10 @@ impl Ext4 {
                 4
             },
         )?;
-        let mut transaction = self.transaction_start(credits)?;
+        let mut transaction = self.transaction_start(credits + init.acl_credits())?;
         let mut child =
             self.transaction_create_inode_with_owner(&mut transaction, mode, owner.uid, owner.gid)?;
+        self.transaction_init_acls(&mut transaction, &mut child, init)?;
         self.transaction_link_inode(&mut transaction, &mut parent, &mut child, name, false)?;
         self.commit_namespace_transaction(transaction)?;
         Ok(Self::file_attr(&child))
@@ -3353,6 +3394,16 @@ impl Ext4 {
         mode: InodeMode,
         owner: InodeOwner,
     ) -> Result<(FileAttr, InodeReclaimHandle)> {
+        self.tmpfile_initialized(parent, InodeCreation::new(mode, owner))
+    }
+
+    pub fn tmpfile_initialized(
+        &self,
+        parent: InodeId,
+        init: InodeCreation<'_>,
+    ) -> Result<(FileAttr, InodeReclaimHandle)> {
+        let mode = init.mode;
+        let owner = init.owner;
         self.ensure_mutable()?;
         let _metadata_guard = self.lock_transactional_metadata_mutation()?;
         let _namespace_guard = self.namespace_lock.lock();
@@ -3369,9 +3420,10 @@ impl Ext4 {
         if mode.file_type() != FileType::RegularFile {
             return_error!(ErrCode::EINVAL, "O_TMPFILE requires a regular inode");
         }
-        let mut transaction = self.transaction_start(8)?;
+        let mut transaction = self.transaction_start(8 + init.acl_credits())?;
         let mut child =
             self.transaction_create_inode_with_owner(&mut transaction, mode, owner.uid, owner.gid)?;
+        self.transaction_init_acls(&mut transaction, &mut child, init)?;
         debug_assert_eq!(child.inode.link_count(), 0);
         // Keep the orphan record even without a journal: otherwise a crash
         // after a successful O_TMPFILE open but before the last close would
@@ -3502,6 +3554,19 @@ impl Ext4 {
         minor: u32,
         owner: InodeOwner,
     ) -> Result<FileAttr> {
+        self.mknod_initialized(parent, name, major, minor, InodeCreation::new(mode, owner))
+    }
+
+    pub fn mknod_initialized(
+        &self,
+        parent: InodeId,
+        name: &str,
+        major: u32,
+        minor: u32,
+        init: InodeCreation<'_>,
+    ) -> Result<FileAttr> {
+        let mode = init.mode;
+        let owner = init.owner;
         self.ensure_mutable()?;
         let _metadata_guard = self.lock_transactional_metadata_mutation()?;
         let _namespace_guard = self.namespace_lock.lock();
@@ -3519,7 +3584,7 @@ impl Ext4 {
 
         // Create device inode (uses create_device_inode which sets device number)
         let credits = self.namespace_transaction_credits(&[&parent_ref], 4)?;
-        let mut transaction = self.transaction_start(credits)?;
+        let mut transaction = self.transaction_start(credits + init.acl_credits())?;
         let mut child = self.transaction_create_device_inode(
             &mut transaction,
             mode,
@@ -3528,6 +3593,7 @@ impl Ext4 {
             owner.uid,
             owner.gid,
         )?;
+        self.transaction_init_acls(&mut transaction, &mut child, init)?;
         self.transaction_link_inode(&mut transaction, &mut parent_ref, &mut child, name, false)?;
         self.commit_namespace_transaction(transaction)?;
 
@@ -4648,6 +4714,17 @@ impl Ext4 {
         mode: InodeMode,
         owner: InodeOwner,
     ) -> Result<FileAttr> {
+        self.mkdir_initialized(parent, name, InodeCreation::new(mode, owner))
+    }
+
+    pub fn mkdir_initialized(
+        &self,
+        parent: InodeId,
+        name: &str,
+        init: InodeCreation<'_>,
+    ) -> Result<FileAttr> {
+        let mode = init.mode;
+        let owner = init.owner;
         self.ensure_mutable()?;
         let _metadata_guard = self.lock_transactional_metadata_mutation()?;
         let _namespace_guard = self.namespace_lock.lock();
@@ -4660,9 +4737,10 @@ impl Ext4 {
         // Create file/directory
         let mode = mode & InodeMode::PERM_MASK | InodeMode::DIRECTORY;
         let credits = self.namespace_transaction_credits(&[&parent], 20)?;
-        let mut transaction = self.transaction_start(credits)?;
+        let mut transaction = self.transaction_start(credits + init.acl_credits())?;
         let mut child =
             self.transaction_create_inode_with_owner(&mut transaction, mode, owner.uid, owner.gid)?;
+        self.transaction_init_acls(&mut transaction, &mut child, init)?;
         let child_self = child.clone();
         self.transaction_dir_add(&mut transaction, &mut child, &child_self, ".")?;
         child.inode.set_link_count(1);

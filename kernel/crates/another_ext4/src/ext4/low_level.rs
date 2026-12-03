@@ -3377,7 +3377,7 @@ impl Ext4 {
         // after a successful O_TMPFILE open but before the last close would
         // permanently leak an inode which has no directory entry. Direct
         // mode still cannot guarantee multi-home crash atomicity.
-        let mut sb = self.read_super_block_cached();
+        let mut sb = self.transaction_read_super_block(&transaction)?;
         self.transaction_orphan_add_zero_link(&mut transaction, &mut child, &mut sb)?;
         self.commit_namespace_transaction(transaction)?;
         let attr = Self::file_attr(&child);

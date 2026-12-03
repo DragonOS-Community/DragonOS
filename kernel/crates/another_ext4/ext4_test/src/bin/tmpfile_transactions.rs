@@ -28,9 +28,11 @@ fn run(journal: bool) {
 
     let owner = InodeOwner { uid: 123, gid: 456 };
     let fs = Ext4::load_writable(Arc::new(BlockFile::new(path))).unwrap();
+    let initial_free = fs.super_block().unwrap().free_inodes_count();
     let (attr, _reclaim) = fs
         .tmpfile_with_owner_and_attr(EXT4_ROOT_INO, InodeMode::FILE | InodeMode::ALL_RW, owner)
         .unwrap();
+    assert_eq!(fs.super_block().unwrap().free_inodes_count(), initial_free - 1);
     assert_eq!(attr.links, 0);
     assert_eq!((attr.uid, attr.gid), (123, 456));
     fs.link(attr.ino, EXT4_ROOT_INO, "published").unwrap();
@@ -62,11 +64,13 @@ fn run(journal: bool) {
     assert_eq!(fs.getattr(replacement).unwrap().size, 0);
     fs.reclaim_inode(reclaim).unwrap();
 
+    let before_unpublished = fs.super_block().unwrap().free_inodes_count();
     let (unpublished, reclaim) = fs
         .tmpfile_with_owner_and_attr(EXT4_ROOT_INO, InodeMode::FILE | InodeMode::ALL_RW, owner)
         .unwrap();
     assert_eq!(unpublished.links, 0);
     fs.reclaim_inode(reclaim).unwrap();
+    assert_eq!(fs.super_block().unwrap().free_inodes_count(), before_unpublished);
     fs.shutdown_writable().unwrap();
     drop(fs);
 

@@ -2691,9 +2691,14 @@ impl Ext4 {
     }
 
     /// Admission for a depth-one insertion which cannot split its leaf.
-    pub(super) fn external_hole_slots(&self, inode: &InodeRef, logical: LBlockId) -> Result<usize> {
+    pub(super) fn external_hole_slots(
+        &self,
+        inode: &InodeRef,
+        logical: LBlockId,
+        append: bool,
+    ) -> Result<usize> {
         if inode.inode.extent_root().header().depth() != 1
-            || (u64::from(logical) + 1) * BLOCK_SIZE as u64 > inode.inode.size()
+            || (!append && (u64::from(logical) + 1) * BLOCK_SIZE as u64 > inode.inode.size())
         {
             return Err(Ext4Error::new(ErrCode::ENOTSUP));
         }

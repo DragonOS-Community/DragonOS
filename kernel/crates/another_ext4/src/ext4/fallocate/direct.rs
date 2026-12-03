@@ -156,7 +156,18 @@ impl Ext4 {
         inode_id: InodeId,
         logical: LBlockId,
     ) -> Result<NojournalInlineReservation> {
-        self.reserve_nojournal_inline_block_inner(inode_id, logical, false)?
+        self.reserve_nojournal_inline_block_inner(inode_id, logical, false, false)?
+            .ok_or_else(|| Ext4Error::new(ErrCode::EIO))
+    }
+
+    /// Reserve a page for buffered EOF growth. Writeback must present the
+    /// entire growth prefix before it can publish an external leaf and EOF.
+    pub fn reserve_nojournal_append_block(
+        &self,
+        inode_id: InodeId,
+        logical: LBlockId,
+    ) -> Result<NojournalInlineReservation> {
+        self.reserve_nojournal_inline_block_inner(inode_id, logical, false, true)?
             .ok_or_else(|| Ext4Error::new(ErrCode::EIO))
     }
 
@@ -167,7 +178,7 @@ impl Ext4 {
         inode_id: InodeId,
         logical: LBlockId,
     ) -> Result<Option<NojournalInlineReservation>> {
-        self.reserve_nojournal_inline_block_inner(inode_id, logical, true)
+        self.reserve_nojournal_inline_block_inner(inode_id, logical, true, false)
     }
 
     /// Warm the resident inode and wait out the lower admission locks.
@@ -187,6 +198,7 @@ impl Ext4 {
         inode_id: InodeId,
         logical: LBlockId,
         cached_only: bool,
+        append: bool,
     ) -> Result<Option<NojournalInlineReservation>> {
         if cached_only {
             if matches!(
@@ -236,7 +248,7 @@ impl Ext4 {
                 self.validate_range_inode(&inode)?;
                 (
                     (inode_id, inode.inode.generation()),
-                    self.external_hole_slots(&inode, logical)?,
+                    self.external_hole_slots(&inode, logical, append)?,
                     true,
                 )
             } else {
@@ -328,14 +340,7 @@ impl Ext4 {
             return Err(Ext4Error::new(ErrCode::EAGAIN));
         }
         let external = inode.inode.extent_root().header().depth() == 1;
-        if external
-            && (durable_end != old_end
-                || old_tail.is_some()
-                || pages.len() > DATA_BATCH
-                || pages
-                    .iter()
-                    .any(|(_, r)| (u64::from(r.logical) + 1) * BLOCK_SIZE as u64 > old_end))
-        {
+        if external && (old_tail.is_some() || pages.len() > DATA_BATCH) {
             return Err(Ext4Error::new(ErrCode::ENOTSUP));
         }
         if !external && pages.len() > inline_free_entries(&inode)? {
@@ -359,6 +364,26 @@ impl Ext4 {
             })
         {
             return Err(Ext4Error::new(ErrCode::EINVAL));
+        }
+        if external {
+            if durable_end > old_end {
+                // Each reservation owns a previously unmapped page. Require
+                // complete snapshots for every page exposing new bytes,
+                // including the old EOF page when it is partial.
+                let growth = old_end / BLOCK_SIZE as u64..durable_end.div_ceil(BLOCK_SIZE as u64);
+                let submitted = pages.iter().map(|(_, r)| u64::from(r.logical));
+                if !submitted
+                    .skip_while(|&block| block < growth.start)
+                    .eq(growth.clone())
+                {
+                    return Err(Ext4Error::new(ErrCode::EINVAL));
+                }
+            } else if pages
+                .iter()
+                .any(|(_, r)| (u64::from(r.logical) + 1) * BLOCK_SIZE as u64 > old_end)
+            {
+                return Err(Ext4Error::new(ErrCode::ENOTSUP));
+            }
         }
         let tail_home = if old_tail.is_some() {
             if old_end.is_multiple_of(BLOCK_SIZE as u64) || durable_end <= old_end {

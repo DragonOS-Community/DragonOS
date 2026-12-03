@@ -37,6 +37,31 @@ fn run(journal: bool) {
     assert_eq!(fs.lookup(EXT4_ROOT_INO, "published").unwrap(), attr.ino);
     assert_eq!(fs.getattr(attr.ino).unwrap().links, 1);
 
+    // Keep the reclaim handle live across the same allocation and size
+    // publication steps that fallocate uses on an unlinked open file.
+    let mode = InodeMode::FILE | InodeMode::ALL_RW;
+    let held = fs.create(EXT4_ROOT_INO, "held", mode).unwrap();
+    fs.write(held, 0, b"old").unwrap();
+    let reclaim = fs.unlink(EXT4_ROOT_INO, "held").unwrap().unwrap();
+    let replacement = fs.create(EXT4_ROOT_INO, "held", mode).unwrap();
+    assert_ne!(held, replacement);
+    fs.preallocate_range_batch(held, 4096, 4096).unwrap();
+    for size in [8192, 2, 4] {
+        fs.setattr(
+            held,
+            another_ext4::SetAttr {
+                size: Some(size),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+    let mut data = [0xff; 4];
+    assert_eq!(fs.read(held, 0, &mut data).unwrap(), data.len());
+    assert_eq!(&data, b"ol\0\0");
+    assert_eq!(fs.getattr(replacement).unwrap().size, 0);
+    fs.reclaim_inode(reclaim).unwrap();
+
     let (unpublished, reclaim) = fs
         .tmpfile_with_owner_and_attr(EXT4_ROOT_INO, InodeMode::FILE | InodeMode::ALL_RW, owner)
         .unwrap();

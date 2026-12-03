@@ -12,6 +12,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -66,6 +67,8 @@ Input input_for(const std::string& mode, const std::string& script = {}) {
     } else if (mode == "binary") {
         input.args.push_back(std::string("arg-\xff\x80", 6));
         input.env.push_back(std::string("KEY=\xfe\x81", 6));
+    } else if (mode == "path-arg-zero" || mode == "path-arg-zero-at") {
+        input.args = {".", std::string(kPrefix) + mode};
     } else if (mode == "long-arg-zero") {
         // argv[0] is opaque data, not a pathname. Exercise the entire legal
         // Linux string length without asking path resolution to copy it.
@@ -277,7 +280,11 @@ void run_case(const std::string& mode, const std::string& script = {}) {
             memcpy(ending, "end", 4);
             argv[1] = ending;
         }
-        execve(path.c_str(), argv.data(), envp.data());
+        if (mode == "path-arg-zero-at") {
+            syscall(SYS_execveat, AT_FDCWD, path.c_str(), argv.data(), envp.data(), 0);
+        } else {
+            execve(path.c_str(), argv.data(), envp.data());
+        }
         dprintf(STDERR_FILENO, "execve failed: %s\n", strerror(errno));
         _exit(127);
     }
@@ -361,6 +368,8 @@ TEST(ExecStringLayout, LargestLinuxArgumentString) { run_case("max-string"); }
 TEST(ExecStringLayout, ManyEmptyArgumentsAndEnvironmentEntries) { run_case("many-empty"); }
 TEST(ExecStringLayout, NonUtf8ArgumentsAndEnvironment) { run_case("binary"); }
 TEST(ExecStringLayout, LargestLinuxArgZeroIsOpaqueData) { run_case("long-arg-zero"); }
+TEST(ExecStringLayout, ExistingPathArgZeroIsOpaqueData) { run_case("path-arg-zero"); }
+TEST(ExecStringLayout, ExecveatExistingPathArgZeroIsOpaqueData) { run_case("path-arg-zero-at"); }
 TEST(ExecStringLayout, NonUtf8ArgZeroIsOpaqueData) { run_case("binary-arg-zero"); }
 TEST(ExecStringLayout, TerminatingNulAtProtectedPageBoundary) { run_case("page-edge"); }
 TEST(ExecStringLayout, ProcCmdlinePartialReadsAndForkSnapshot) { run_case("proc-snapshot"); }
@@ -418,6 +427,10 @@ int main(int argc, char** argv, char** envp) {
     std::string script;
     if (argc > 0 && strncmp(argv[0], kPrefix, sizeof(kPrefix) - 1) == 0) {
         mode = argv[0] + sizeof(kPrefix) - 1;
+    } else if (argc == 2 &&
+               (strcmp(argv[1], "dragonos-exec-layout-path-arg-zero") == 0 ||
+                strcmp(argv[1], "dragonos-exec-layout-path-arg-zero-at") == 0)) {
+        mode = argv[1] + sizeof(kPrefix) - 1;
     } else if (argc > 1 && strcmp(argv[1], kLongArgZeroMode) == 0) {
         mode = "long-arg-zero";
     } else if (argc > 1 && strcmp(argv[1], kBinaryArgZeroMode) == 0) {

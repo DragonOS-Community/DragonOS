@@ -5250,12 +5250,11 @@ impl LockedExt4Inode {
                 guard.cached_ctime_version = ctime_version;
                 guard.self_ref.upgrade().ok_or(SystemError::ENOENT)?
             };
-            Ext4FileSystem::mark_inode_dirty(
-                &self_arc,
-                InodeDirtyState::SIZE_DIRTY
-                    | InodeDirtyState::MTIME_DIRTY
-                    | InodeDirtyState::CTIME_DIRTY,
-            )?;
+            let mut dirty = InodeDirtyState::MTIME_DIRTY | InodeDirtyState::CTIME_DIRTY;
+            if current_file_size > old_file_size {
+                dirty |= InodeDirtyState::SIZE_DIRTY;
+            }
+            Ext4FileSystem::mark_inode_dirty(&self_arc, dirty)?;
         }
 
         Ok(write_len)

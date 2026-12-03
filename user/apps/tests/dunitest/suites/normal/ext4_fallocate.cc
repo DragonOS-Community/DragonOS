@@ -248,6 +248,58 @@ TEST_F(Ext4NojournalFallocateTest, SyncMixedMappedAndDelayedPagesAcrossRemount) 
     }
 }
 
+TEST_F(Ext4NojournalFallocateTest, OverwriteThenSharedHoleWriteAcrossRemount) {
+    Fd fd(open(path_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600));
+    ASSERT_GE(fd.get(), 0);
+    ASSERT_EQ(0, fallocate(fd.get(), 0, 0, unit_));
+    ASSERT_EQ(0, ftruncate(fd.get(), 3 * unit_));
+    ASSERT_EQ(0, fsync(fd.get()));
+
+    ASSERT_EQ(1, pwrite(fd.get(), "a", 1, 0));
+    {
+        Mapping shared(fd.get(), 3 * unit_, MAP_SHARED);
+        ASSERT_NE(MAP_FAILED, shared.get());
+        shared.get()[unit_] = 'b';
+        ASSERT_EQ(0, msync(shared.get() + unit_, unit_, MS_SYNC));
+    }
+    ASSERT_EQ(0, fsync(fd.get()));
+
+    fd.close_now();
+    ASSERT_NO_FATAL_FAILURE(loop_.Unmount());
+    ASSERT_NO_FATAL_FAILURE(loop_.Mount());
+    Fd reopened(open(path_.c_str(), O_RDONLY));
+    ASSERT_GE(reopened.get(), 0);
+    std::vector<char> expected(3 * unit_, 0);
+    expected[0] = 'a';
+    expected[unit_] = 'b';
+    EXPECT_EQ(static_cast<off_t>(expected.size()), status(reopened.get()).st_size);
+    ASSERT_NO_FATAL_FAILURE(contents(reopened.get(), expected));
+}
+
+TEST_F(Ext4NojournalFallocateTest, OverwritePreservesPendingGrowthAcrossRemount) {
+    Fd fd(open(path_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600));
+    ASSERT_GE(fd.get(), 0);
+    ASSERT_EQ(0, fallocate(fd.get(), 0, 0, unit_));
+    ASSERT_EQ(0, fsync(fd.get()));
+
+    ASSERT_EQ(1, pwrite(fd.get(), "g", 1, 3 * unit_));
+    ASSERT_EQ(1, pwrite(fd.get(), "a", 1, 0));
+    ASSERT_EQ(1, pwrite(fd.get(), "b", 1, unit_));
+    ASSERT_EQ(0, fdatasync(fd.get()));
+
+    fd.close_now();
+    ASSERT_NO_FATAL_FAILURE(loop_.Unmount());
+    ASSERT_NO_FATAL_FAILURE(loop_.Mount());
+    Fd reopened(open(path_.c_str(), O_RDONLY));
+    ASSERT_GE(reopened.get(), 0);
+    std::vector<char> expected(3 * unit_ + 1, 0);
+    expected[0] = 'a';
+    expected[unit_] = 'b';
+    expected[3 * unit_] = 'g';
+    EXPECT_EQ(static_cast<off_t>(expected.size()), status(reopened.get()).st_size);
+    ASSERT_NO_FATAL_FAILURE(contents(reopened.get(), expected));
+}
+
 TEST_F(Ext4FallocateTest, TruncateGrowthPreservesPendingPartialAppend) {
     Fd fd(open(path_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600)); ASSERT_GE(fd.get(), 0);
     ASSERT_NO_FATAL_FAILURE(initialized(fd.get(), std::vector<char>(37, 's')));

@@ -51,8 +51,7 @@ impl SysExecve {
             dirfd,
             path.to_str().map_err(|_| SystemError::EINVAL)?,
         );
-        let arguments =
-            ExecArguments::from_user(&name, argv as usize, envp as usize)?.resolve_arg0()?;
+        let arguments = ExecArguments::from_user(&name, argv as usize, envp as usize)?;
         Ok((path, arguments))
     }
 

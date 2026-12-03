@@ -384,35 +384,6 @@ impl ExecArguments {
             string_limit: self.string_limit,
         })
     }
-
-    /// Retain DragonOS's argv[0] symlink adjustment for actual bounded UTF-8
-    /// paths. Arbitrary long/non-UTF8 argv entries remain ordinary byte strings.
-    pub(crate) fn resolve_arg0(self) -> Result<Self, SystemError> {
-        use crate::filesystem::vfs::{MAX_PATHLEN, VFS_MAX_FOLLOW_SYMLINK_TIMES};
-        let first = self.args.ranges().next().expect("exec argv normalized");
-        if first.len() <= 1 || first.len() > MAX_PATHLEN {
-            return Ok(self);
-        }
-        let mut bytes = alloc::vec::Vec::new();
-        bytes
-            .try_reserve_exact(first.len())
-            .map_err(|_| SystemError::ENOMEM)?;
-        bytes.resize(first.len(), 0);
-        self.args.copy_range(0, &mut bytes);
-        let cstr = core::ffi::CStr::from_bytes_with_nul(&bytes).map_err(|_| SystemError::EINVAL)?;
-        let Ok(path) = cstr.to_str() else {
-            return Ok(self);
-        };
-        let root = ProcessManager::current_mntns().root_inode();
-        if let Ok(inode) = root.lookup_follow_symlink2(path, VFS_MAX_FOLLOW_SYMLINK_TIMES, false) {
-            if let Ok(real) = inode.absolute_path() {
-                if real.as_bytes() != path.as_bytes() {
-                    return self.rewrite(&[real.as_bytes()]);
-                }
-            }
-        }
-        Ok(self)
-    }
 }
 
 #[cfg(test)]

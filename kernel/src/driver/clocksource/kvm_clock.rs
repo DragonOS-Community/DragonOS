@@ -1,5 +1,8 @@
 use alloc::{sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::{
+    cell::UnsafeCell,
+    sync::atomic::{fence, AtomicBool, AtomicU32, Ordering},
+};
 
 use log::{info, warn};
 use system_error::SystemError;
@@ -8,7 +11,10 @@ use x86::msr::wrmsr;
 use crate::{
     arch::{
         kvm_para,
-        pvclock::{self, PvclockVcpuTimeInfo, PvclockVsyscallTimeInfo, PVCLOCK_TSC_STABLE_BIT},
+        pvclock::{
+            self, PvclockVcpuTimeInfo, PvclockVsyscallTimeInfo, PvclockWallClock,
+            PVCLOCK_TSC_STABLE_BIT,
+        },
         MMArch,
     },
     libs::spinlock::SpinLock,
@@ -24,7 +30,8 @@ use crate::{
             Clocksource, ClocksourceData, ClocksourceFlags, ClocksourceMask, ClocksourceUpdate,
             CycleNum,
         },
-        NSEC_PER_SEC,
+        timekeeping::do_settimeofday64,
+        PosixTimeSpec, NSEC_PER_SEC,
     },
 };
 
@@ -317,15 +324,60 @@ pub(crate) fn shutdown_current_cpu() {
     }
 }
 
-fn init_msrs() -> bool {
-    let (system_time, wall_clock) = match kvm_para::kvm_clock_msrs() {
-        Some(msrs) => msrs,
-        None => return false,
-    };
+// KVM retains the GPA. Alignment keeps the 12-byte ABI record within one page.
+#[repr(align(16))]
+struct SharedWallClock(UnsafeCell<PvclockWallClock>);
 
-    MSR_KVM_SYSTEM_TIME.store(system_time, Ordering::SeqCst);
-    let _ = wall_clock;
-    true
+// SAFETY: only the BSP issues the wall-clock MSR write, once during boot.
+// The record has static storage and is accessed through volatile raw reads.
+unsafe impl Sync for SharedWallClock {}
+
+static BOOT_WALL_CLOCK: SharedWallClock = SharedWallClock(UnsafeCell::new(PvclockWallClock {
+    version: 0,
+    sec: 0,
+    nsec: u32::MAX,
+}));
+
+/// Seed realtime once the boot timekeeper is using its selected clocksource.
+pub(crate) fn init_boot_wall_clock() {
+    if !KVM_CLOCK_READY.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some((_, msr)) = kvm_para::kvm_clock_msrs() {
+        if read_wall_clock(msr)
+            .and_then(|time| do_settimeofday64(time).ok())
+            .is_none()
+        {
+            warn!("kvm-clock: boot wall clock unavailable");
+        }
+    }
+}
+
+fn read_wall_clock(msr: u32) -> Option<PosixTimeSpec> {
+    let record = BOOT_WALL_CLOCK.0.get();
+    // SAFETY: the static record resides in directly mapped kernel memory.
+    let phys = unsafe { MMArch::virt_2_phys(VirtAddr::new(record as usize)) }?;
+    // SAFETY: the advertised wall-clock MSR takes an aligned GPA. KVM
+    // publishes the boot epoch synchronously when this MSR is written.
+    let (sec, nsec) = unsafe {
+        wrmsr(msr, phys.data() as u64);
+        let version = (&raw const (*record).version).read_volatile();
+        fence(Ordering::Acquire);
+        let sec = (&raw const (*record).sec).read_volatile();
+        let nsec = (&raw const (*record).nsec).read_volatile();
+        fence(Ordering::Acquire);
+        if version & 1 != 0 || version != (&raw const (*record).version).read_volatile() {
+            return None;
+        }
+        (sec, nsec)
+    };
+    if nsec >= NSEC_PER_SEC {
+        return None;
+    }
+    let epoch = u64::from(sec) * NSEC_PER_SEC as u64 + u64::from(nsec);
+    Some(PosixTimeSpec::from_ns(
+        epoch.checked_add(kvm_clock_read()?)?,
+    ))
 }
 
 fn update_tsc_khz_from_pvclock() {
@@ -346,9 +398,10 @@ pub fn kvmclock_init() -> bool {
         return false;
     }
 
-    if !init_msrs() {
+    let Some((system_time, _)) = kvm_para::kvm_clock_msrs() else {
         return false;
-    }
+    };
+    MSR_KVM_SYSTEM_TIME.store(system_time, Ordering::SeqCst);
 
     let mut committed_pages = match prepare_clock_pages_for_present_cpus() {
         Ok(committed) => committed,

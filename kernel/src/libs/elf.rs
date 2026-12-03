@@ -53,8 +53,12 @@ struct PreparedElf {
 }
 
 impl PreparedElf {
-    fn prepare(file: &File, header: FileHeader<AnyEndian>) -> Result<Self, SystemError> {
-        let headers = ElfLoader::read_program_headers(file, &header)?;
+    fn prepare(
+        file: &File,
+        header: FileHeader<AnyEndian>,
+        prefix: &[u8],
+    ) -> Result<Self, SystemError> {
+        let headers = ElfLoader::read_program_headers(file, &header, prefix)?;
         Ok(Self { header, headers })
     }
 
@@ -101,7 +105,7 @@ impl PreparedInterpreter {
         }
         // Linux load_elf_phdrs folds allocation/read failures into ELIBBAD for
         // an interpreter (and ENOEXEC for the main executable).
-        let elf = PreparedElf::prepare(&file, header).map_err(|_| bad())?;
+        let elf = PreparedElf::prepare(&file, header, &bytes).map_err(|_| bad())?;
         Ok(Self {
             _write_guard: guard,
             file,
@@ -713,10 +717,16 @@ impl ElfLoader {
     fn read_program_headers(
         file: &File,
         ehdr: &FileHeader<AnyEndian>,
+        prefix: &[u8],
     ) -> Result<Vec<u8>, SystemError> {
         let size = Self::program_headers_size(ehdr)?;
         let mut bytes = Self::zeroed_metadata(size)?;
-        if file.pread(ehdr.e_phoff as usize, size, &mut bytes)? != size {
+        // program_headers_size has checked the entire file range. Only reuse
+        // bytes actually read from this executable, excluding probe padding.
+        let offset = ehdr.e_phoff as usize;
+        if let Some(table) = prefix.get(offset..offset + size) {
+            bytes.copy_from_slice(table);
+        } else if file.pread(offset, size, &mut bytes)? != size {
             return Err(SystemError::ENOEXEC);
         }
         Ok(bytes)
@@ -757,6 +767,7 @@ impl BinaryLoader for ElfLoader {
         &'static self,
         param: &mut ExecParam,
         head_buf: &[u8],
+        bytes_read: usize,
     ) -> Result<BinaryLoaderResult, ExecError> {
         // 解析elf文件头
         let ehdr = Self::parse_ehdr(head_buf).map_err(|_| ExecError::NotExecutable)?;
@@ -773,8 +784,8 @@ impl BinaryLoader for ElfLoader {
 
         // debug!("to parse segments");
         // 加载ELF文件并映射到用户空间
-        let prepared =
-            PreparedElf::prepare(param.file_ref(), ehdr).map_err(|_| ExecError::NotExecutable)?;
+        let prepared = PreparedElf::prepare(param.file_ref(), ehdr, &head_buf[..bytes_read])
+            .map_err(|_| ExecError::NotExecutable)?;
         let ehdr = &prepared.header;
         let phdr_table = prepared.segments();
         let mut _gnu_property_data: Option<ProgramHeader> = None;

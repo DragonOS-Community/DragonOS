@@ -87,14 +87,14 @@ fn metadata_birth() -> bool {
             let _scope = denial::Scope::enter(true);
             let before = denial::rejected_count();
             let table = matches!(
-                PreparedElf::prepare(&file, header),
+                PreparedElf::prepare(&file, header, &bytes),
                 Err(SystemError::ENOMEM)
             );
             let path = matches!(ElfLoader::zeroed_metadata(32), Err(SystemError::ENOMEM));
             table && path && denial::rejected_count() >= before + 2
         };
         let header = ElfLoader::parse_ehdr(&bytes).map_err(|_| SystemError::ENOEXEC)?;
-        let prepared = PreparedElf::prepare(&file, header)?;
+        let prepared = PreparedElf::prepare(&file, header, &bytes)?;
         let cached = {
             let _scope = denial::Scope::enter(true);
             let before = denial::rejected_count();

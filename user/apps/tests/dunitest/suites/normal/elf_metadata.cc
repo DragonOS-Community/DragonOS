@@ -165,6 +165,22 @@ protected:
     }
 };
 TEST_F(ElfMetadata, ValidStaticImage) { expect(image(), 0); }
+TEST_F(ElfMetadata, ProgramHeadersAtProbeBoundary) {
+    // Eight ELF64 program headers end exactly at byte 512. Moving the
+    // same table one byte forward requires the full-table read path.
+    auto bytes = image(8);
+    expect(bytes, 0);
+    auto* header = reinterpret_cast<Elf64_Ehdr*>(bytes.data());
+    auto* table = bytes.data() + header->e_phoff;
+    memmove(table + 1, table, header->e_phnum * sizeof(Elf64_Phdr));
+    ++header->e_phoff;
+    expect(bytes, 0);
+}
+TEST_F(ElfMetadata, RejectsShortTableWithinProbeBuffer) {
+    auto bytes = image(8);
+    bytes.resize(sizeof(Elf64_Ehdr) + 8 * sizeof(Elf64_Phdr) - 1);
+    expect(bytes, ENOEXEC);
+}
 TEST_F(ElfMetadata, RejectsProgramHeadersLargerThanPage) { expect(image(74), ENOEXEC); }
 TEST_F(ElfMetadata, RejectsEmptyProgramHeadersBeforeCommit) {
     auto bytes = image();

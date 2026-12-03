@@ -2981,13 +2981,15 @@ impl PageCacheManager {
         end_index: usize,
         admitted: Option<&super::PageCacheDomainIoPermit>,
     ) -> Result<WritebackNextBatchOutcome, SystemError> {
-        match self.claim_next_batch_with_admission(
-            cache,
-            inode,
-            start_index,
-            end_index,
-            admitted,
-        )? {
+        let claim =
+            self.claim_next_batch_with_admission(cache, inode, start_index, end_index, admitted)?;
+        Self::submit_next_writeback_claim(claim)
+    }
+
+    fn submit_next_writeback_claim(
+        claim: WritebackClaimOutcome,
+    ) -> Result<WritebackNextBatchOutcome, SystemError> {
+        match claim {
             WritebackClaimOutcome::NoBatch => Ok(WritebackNextBatchOutcome::NoBatch),
             WritebackClaimOutcome::Deferred(progress) => {
                 Ok(WritebackNextBatchOutcome::Deferred(progress))
@@ -3260,13 +3262,12 @@ impl PageCacheManager {
             .map_err(SystemError::from)
     }
 
-    /// Try at most one batch and return without waiting for writeback progress.
+    /// Try one batch for a ready writeback dependency without waiting for progress.
     ///
-    /// Delayed-allocation progress workers use this entry point because the
-    /// ordinary `writeback_range()` is a synchronous consumer: waiting there
-    /// after the backend returns `Deferred` would make the producer wait on
-    /// its own progress ticket.
-    pub(crate) fn dispatch_writeback_once(
+    /// A frozen range may stop at an earlier page that depends on this batch.
+    /// If the dependency's first page is tagged, claim it in its original
+    /// epoch so that the frozen range still observes its submission.
+    pub(crate) fn dispatch_writeback_dependency_once(
         &self,
         start_index: usize,
         end_index: usize,
@@ -3277,7 +3278,27 @@ impl PageCacheManager {
             .inode()
             .and_then(|inode| inode.upgrade())
             .ok_or(SystemError::EIO)?;
-        match self.writeback_next_batch(&cache, &inode, start_index, end_index, Some(admitted))? {
+        let tagged_page = {
+            let inner = cache.inner.lock();
+            inner.pages.get(&start_index).and_then(|entry| {
+                let epoch = entry.writeback_tag();
+                (epoch != 0).then(|| (entry.clone(), epoch))
+            })
+        };
+        let outcome = if let Some((entry, epoch)) = tagged_page {
+            let claim = self.claim_tagged_batch_with_admission(
+                &cache,
+                &inode,
+                WritebackBatchRange::new(start_index, end_index),
+                &entry,
+                epoch,
+                Some(admitted),
+            )?;
+            Self::submit_next_writeback_claim(claim)?
+        } else {
+            self.writeback_next_batch(&cache, &inode, start_index, end_index, Some(admitted))?
+        };
+        match outcome {
             WritebackNextBatchOutcome::NoBatch => Ok(PageCacheWritebackDispatchOutcome::Idle),
             WritebackNextBatchOutcome::Progress => Ok(PageCacheWritebackDispatchOutcome::Progress),
             WritebackNextBatchOutcome::Deferred(_) => {
@@ -4737,8 +4758,8 @@ impl PageCacheManager {
                             // Do not overwrite an earlier caller's frozen
                             // generation.  That caller may currently be
                             // waiting for a deferred queue head; both ranges
-                            // can share the eventual writeback, but only the
-                            // owner of this epoch may drain it.
+                            // can share the eventual writeback. A dependency
+                            // producer must claim the page in its original epoch.
                             if entry.writeback_tag() == 0 {
                                 entry.set_writeback_tag(epoch);
                                 tagged_new = true;

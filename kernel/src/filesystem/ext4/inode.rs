@@ -788,7 +788,7 @@ impl Ext4DelallocProgress {
                 )) => Ext4DelallocProducerRunOutcome::Dispatch(
                     page_cache
                         .manager()
-                        .dispatch_writeback_once(first_page, last_page, &domain_io),
+                        .dispatch_writeback_dependency_once(first_page, last_page, &domain_io),
                 ),
                 Some(Ext4DelallocProducerAction::Dispatch(None, _, _)) | None => {
                     Ext4DelallocProducerRunOutcome::Cancelled

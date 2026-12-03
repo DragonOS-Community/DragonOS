@@ -16,7 +16,10 @@ use crate::{
             schedule_pagecache_io, PageCache, PageCacheBackend, PageCachePagePin,
             PageCacheReadDmaReservation, PageCacheWritebackAdmissionOrder,
         },
-        vfs::{file::FileFlags, FilePrivateData, FileType, IndexNode, Metadata, SetMetadataMask},
+        vfs::{
+            file::{File, FileFlags},
+            FilePrivateData, FileType, IndexNode, Metadata, SetMetadataMask,
+        },
     },
     libs::{mutex::Mutex, rwsem::RwSemWriteGuard},
     mm::{
@@ -1982,21 +1985,16 @@ impl FuseNode {
         clippy::too_many_arguments,
         reason = "Fault bounds, open identity and page owners are distinct inputs"
     )]
-    pub(crate) fn try_mmap_readahead_with_open(
+    pub(crate) fn try_fill_mmap_fault_with_open(
         &self,
         page_index: usize,
-        req_pages: usize,
-        ra_state: &mut FileReadaheadState,
+        readahead_file: Option<&File>,
         fh: u64,
         file_flags: u32,
         lifetime: Arc<FuseOpenLifetime>,
         owner: &Arc<MemoryAccount>,
         creator: &Arc<ObjectAccount>,
     ) -> Result<usize, MemoryAllocationError> {
-        if req_pages == 0 {
-            return Ok(0);
-        }
-
         let md = self.cached_metadata_snapshot().ok_or(SystemError::EIO)?;
         let file_size = md.size.max(0) as usize;
         self.resolve_pending_short_read_truncate(file_size)?;
@@ -2017,28 +2015,33 @@ impl FuseNode {
             return Err(SystemError::EIO.into());
         }
         let max_pages_by_conn = core::cmp::min(max_pages_by_read, io_config.max_pages);
-        let max_pages = core::cmp::max(
-            1,
-            core::cmp::min(
-                ra_state.ra_pages,
-                core::cmp::min(max_pages_by_conn, io_config.max_readahead_pages),
-            ),
-        );
-        // Keep mmap's existing 16-page starting/readaround window. The
-        // read() initial-size heuristic can shrink a one-page fault to only
-        // one or two pages under a small connection limit, adding READ trips.
-        // Only a miss immediately after the previous window grows it; random
-        // faults return to the base window. All connection limits still apply.
-        let follows_previous = ra_state.prev_index >= 0
-            && (ra_state.prev_index as usize)
-                .checked_add(1)
-                .is_some_and(|next| page_index == next);
-        let window_pages = if ra_state.size != 0 && follows_previous {
-            ReadaheadControl::get_next_ra_size(ra_state.size, max_pages)
+        let state = readahead_file.map(|file| (file, file.get_ra_state()));
+        let pages_to_read = if let Some((_, ra_state)) = &state {
+            let max_pages = core::cmp::max(
+                1,
+                core::cmp::min(
+                    ra_state.ra_pages,
+                    core::cmp::min(max_pages_by_conn, io_config.max_readahead_pages),
+                ),
+            );
+            // Keep mmap's existing 16-page starting/readaround window. The
+            // read() initial-size heuristic can shrink a one-page fault to only
+            // one or two pages under a small connection limit, adding READ trips.
+            // Only a miss immediately after the previous window grows it; random
+            // faults return to the base window. All connection limits still apply.
+            let follows_previous = ra_state.prev_index >= 0
+                && (ra_state.prev_index as usize)
+                    .checked_add(1)
+                    .is_some_and(|next| page_index == next);
+            let window_pages = if ra_state.size != 0 && follows_previous {
+                ReadaheadControl::get_next_ra_size(ra_state.size, max_pages)
+            } else {
+                16
+            };
+            core::cmp::min(max_pages, window_pages)
         } else {
-            16
+            1
         };
-        let pages_to_read = core::cmp::min(max_pages, core::cmp::max(window_pages, req_pages));
         let end_page = core::cmp::min(last_file_page + 1, page_index.saturating_add(pages_to_read));
 
         let file_ctx = FillPagesFileCtx {
@@ -2052,14 +2055,14 @@ impl FuseNode {
             &page_cache,
             page_index,
             end_page,
-            page_index.saturating_add(req_pages),
+            page_index.saturating_add(1),
             &file_ctx,
             owner,
             creator,
         )?;
         drop(_invalidate);
         if let Some(error) = delayed_error {
-            let demand_end = page_index.saturating_add(req_pages);
+            let demand_end = page_index.saturating_add(1);
             if !page_cache.is_range_ready(page_index, demand_end) {
                 return Err(error.into());
             }
@@ -2074,10 +2077,13 @@ impl FuseNode {
             }
         }
 
-        ra_state.start = page_index;
-        ra_state.size = end_page.saturating_sub(page_index);
-        ra_state.async_size = ra_state.size.saturating_sub(req_pages);
-        ra_state.prev_index = end_page.saturating_sub(1) as i64;
+        if let Some((file, mut ra_state)) = state {
+            ra_state.start = page_index;
+            ra_state.size = end_page.saturating_sub(page_index);
+            ra_state.async_size = ra_state.size.saturating_sub(1);
+            ra_state.prev_index = end_page.saturating_sub(1) as i64;
+            file.set_ra_state(ra_state)?;
+        }
 
         Ok(total_read)
     }

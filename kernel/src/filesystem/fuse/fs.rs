@@ -42,7 +42,8 @@ struct FuseMmapRetryWait {
     fh: u64,
     file_flags: u32,
     lifetime: Arc<FuseOpenLifetime>,
-    readahead: bool,
+    first_attempt: bool,
+    random_read: bool,
     data_account: Arc<MemoryAccount>,
     creator_object: Arc<ObjectAccount>,
 }
@@ -52,19 +53,17 @@ impl FaultRetryWait for FuseMmapRetryWait {
         // One attempt with this fault's captured target. Quota/offline returns
         // to the resource-lock-free outer, which recaptures the MM owner and
         // revalidates its VMA. Never retry forever against a retired CSS here.
-        if self.readahead {
-            let mut ra_state = self.file.get_ra_state();
-            self.node.try_mmap_readahead_with_open(
+        if self.first_attempt {
+            self.node.try_fill_mmap_fault_with_open(
                 self.page_index,
-                1,
-                &mut ra_state,
+                (!self.random_read).then_some(self.file.as_ref()),
                 self.fh,
                 self.file_flags,
                 self.lifetime.clone(),
                 &self.data_account,
                 &self.creator_object,
             )?;
-            self.file.set_ra_state(ra_state).map_err(Into::into)
+            Ok(())
         } else {
             self.node
                 .try_fault_page_with_open(
@@ -847,17 +846,16 @@ impl FileSystem for FuseFS {
                     fh,
                     file_flags,
                     lifetime,
-                    readahead: !pfm.flags().contains(FaultFlags::FAULT_FLAG_TRIED),
+                    first_attempt: !pfm.flags().contains(FaultFlags::FAULT_FLAG_TRIED),
+                    random_read: vm_flags.contains(VmFlags::VM_RAND_READ),
                     data_account: pfm.data_account().clone(),
                     creator_object: pfm.creator_object().clone(),
                 }));
                 return major_reason | VmFaultReason::VM_FAULT_RETRY;
             }
-            let mut ra_state = file.get_ra_state();
-            if let Err(error) = node.try_mmap_readahead_with_open(
+            if let Err(error) = node.try_fill_mmap_fault_with_open(
                 page_index,
-                1,
-                &mut ra_state,
+                (!vm_flags.contains(VmFlags::VM_RAND_READ)).then_some(file.as_ref()),
                 fh,
                 file_flags,
                 lifetime,
@@ -866,7 +864,6 @@ impl FileSystem for FuseFS {
             ) {
                 return major_reason | pfm.allocation_failure(error);
             }
-            let _ = file.set_ra_state(ra_state);
         }
 
         match node.try_fault_page_with_open(

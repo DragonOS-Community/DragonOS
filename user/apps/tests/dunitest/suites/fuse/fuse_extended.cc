@@ -6414,7 +6414,8 @@ static int ext_test_mmap_readaround_trace(size_t file_size, uint32_t max_read,
                                          uint16_t max_pages, uint32_t max_readahead,
                                          const mmap_readaround_range *ranges, size_t range_count,
                                          const mmap_readaround_request *requests,
-                                         size_t request_count) {
+                                         size_t request_count,
+                                         const mmap_readaround_range *random_advice = nullptr) {
     const char *mp = "/tmp/test_fuse_mmap_readaround";
     const size_t page_size = 4096;
     const size_t map_len = ((file_size + page_size - 1) / page_size) * page_size;
@@ -6489,6 +6490,13 @@ static int ext_test_mmap_readaround_trace(size_t file_size, uint32_t max_read,
     addr = mmap(NULL, map_len, PROT_READ, MAP_PRIVATE, f, 0);
     if (addr == MAP_FAILED) {
         printf("[FAIL] mmap(%s): %s (errno=%d)\n", path, strerror(errno), errno);
+        goto fail;
+    }
+
+    if (random_advice &&
+        madvise(static_cast<char *>(addr) + random_advice->first_page * page_size,
+                random_advice->page_count * page_size, MADV_RANDOM) != 0) {
+        perror("madvise(MADV_RANDOM)");
         goto fail;
     }
 
@@ -11546,6 +11554,18 @@ TEST(FuseExtended, MmapSequentialReadaroundGrowsToConnectionCap) {
 
 TEST(FuseExtended, MmapRandomReadaroundResetsWindow) {
     ASSERT_EQ(0, ext_test_mmap_random_readaround_resets_window());
+}
+
+TEST(FuseExtended, MmapRandomAdviceReadsDemandPagesOnly) {
+    // The advised VMA shares its open file with the normal prefix. Its
+    // cold faults must not advance or reset the prefix's sequential window.
+    const mmap_readaround_range advised = {64, 8};
+    const mmap_readaround_range ranges[] = {{0, 1}, {64, 1}, {64, 1}, {68, 1}, {16, 1}};
+    const mmap_readaround_request requests[] = {
+        {0, 16 * 4096}, {64 * 4096, 4096}, {68 * 4096, 4096}, {16 * 4096, 32 * 4096},
+    };
+    ASSERT_EQ(0, ext_test_mmap_readaround_trace(128 * 4096, 64 * 4096, 64, 64 * 4096,
+                                               ranges, 5, requests, 4, &advised));
 }
 
 TEST(FuseExtended, MmapReadaroundRespectsMaxRead) {

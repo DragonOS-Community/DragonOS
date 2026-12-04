@@ -315,7 +315,11 @@ impl<'a> ExtentNode<'a> {
     }
 
     pub fn entry_capacity(&self) -> usize {
-        (self.raw_data.len() - size_of::<ExtentHeader>()) / size_of::<Extent>()
+        Self::entry_capacity_for(self.raw_data.len())
+    }
+
+    pub(crate) const fn entry_capacity_for(node_size: usize) -> usize {
+        (node_size - size_of::<ExtentHeader>()) / size_of::<Extent>()
     }
 
     /// Get a immutable reference to the extent at a given position
@@ -508,8 +512,7 @@ impl<'a> ExtentNodeMut<'a> {
 
     /// Initialize the extent node
     pub fn init(&mut self, depth: u16, generation: u32) {
-        let max_entries_count =
-            (self.raw_data.len() - size_of::<ExtentHeader>()) / size_of::<Extent>();
+        let max_entries_count = ExtentNode::entry_capacity_for(self.raw_data.len());
         *self.header_mut() = ExtentHeader::new(0, max_entries_count as u16, depth, generation);
     }
 

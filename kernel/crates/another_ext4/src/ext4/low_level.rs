@@ -6215,6 +6215,112 @@ mod tests {
         assert_eq!(capability_queries(), before_queries);
     }
 
+    #[test]
+    fn nojournal_append_rejects_zero_capacity_inline_root() {
+        let (device, fs) = load_failing_test_fs();
+        {
+            let mut blocks = device.blocks.lock();
+            let table = blocks.get_mut(&TEST_INODE_TABLE).unwrap();
+            let mut inode: Inode = table.read_offset_as(SB_GOOD_INODE_SIZE);
+            inode.extent_init();
+            *inode.extent_root_mut().header_mut() = ExtentHeader::new(0, 0, 0, 0);
+            table.write_offset_as(SB_GOOD_INODE_SIZE, &inode);
+        }
+        fs.inode_cache.lock().invalidate(2);
+        fs.metadata_cache.invalidate(TEST_INODE_TABLE);
+
+        assert_eq!(
+            fs.reserve_nojournal_append_block(2, 0).unwrap_err().code(),
+            ErrCode::EIO,
+        );
+    }
+
+    #[test]
+    fn nojournal_append_promotes_full_root_and_keeps_later_page_promises() {
+        check_nojournal_append_promotion([5, 7, 9, 11], false);
+    }
+
+    #[test]
+    fn nojournal_append_can_promote_after_an_earlier_batch_merges() {
+        check_nojournal_append_promotion([7, 9, 11, 5], true);
+    }
+
+    fn check_nojournal_append_promotion(homes: [PBlockId; 4], merge_first: bool) {
+        let device = Arc::new(FailingBlockDevice::new());
+        {
+            let mut blocks = device.blocks.lock();
+            let table = blocks.get_mut(&TEST_INODE_TABLE).unwrap();
+            let mut inode: Inode = table.read_offset_as(SB_GOOD_INODE_SIZE);
+            inode.extent_init();
+            inode.set_size(4 * BLOCK_SIZE as u64);
+            inode.set_fs_block_count(4);
+            let mut root = inode.extent_root_mut();
+            for (logical, home) in homes.into_iter().enumerate() {
+                *root.fake_extent_mut_at(logical) = Extent::new(logical as u32, home, 1).into();
+            }
+            root.header_mut().set_entries_count(4);
+            table.write_offset_as(SB_GOOD_INODE_SIZE, &inode);
+            let bitmap = blocks.get_mut(&TEST_BLOCK_BITMAP).unwrap();
+            for home in homes.map(|home| home as usize) {
+                bitmap.data[home / 8] |= 1 << (home % 8);
+            }
+            let group = blocks.get_mut(&1).unwrap();
+            FailingBlockDevice::write_u16(group, 12, (TEST_INITIAL_FREE_BLOCKS - 4) as u16);
+            let superblock = blocks.get_mut(&0).unwrap();
+            FailingBlockDevice::write_u32(
+                superblock,
+                BASE_OFFSET + 12,
+                (TEST_INITIAL_FREE_BLOCKS - 4) as u32,
+            );
+        }
+        let mut fs = Ext4::load(device.clone()).unwrap();
+        fs.initialize_direct().unwrap();
+        let mut reservations: Vec<_> = (4..7)
+            .map(|logical| fs.reserve_nojournal_append_block(2, logical).unwrap())
+            .collect();
+        let data = [0x67; BLOCK_SIZE];
+        let batches: &[usize] = if merge_first { &[1, 1, 1] } else { &[2, 1] };
+        let mut written = 0;
+        for &count in batches {
+            let old_size = (4 + written) as u64 * BLOCK_SIZE as u64;
+            let mut pages: Vec<_> = reservations[written..written + count]
+                .iter_mut()
+                .map(|reservation| (&data, reservation))
+                .collect();
+            fs.write_nojournal_inline_blocks(
+                2,
+                &mut pages,
+                old_size,
+                None,
+                old_size + count as u64 * BLOCK_SIZE as u64,
+            )
+            .unwrap();
+            written += count;
+            let updated = fs.read_inode(2).unwrap();
+            let root = updated.inode.extent_root();
+            let header = root.header();
+            let promoted = !merge_first || written > 1;
+            assert_eq!(header.depth(), u16::from(promoted));
+            assert_eq!(header.entries_count(), if promoted { 1 } else { 4 });
+            assert_eq!(
+                updated.inode.fs_block_count(),
+                (4 + written) as u64 + u64::from(promoted),
+            );
+        }
+        assert_eq!(
+            fs.super_block_for_stat().unwrap().1,
+            TEST_INITIAL_FREE_BLOCKS - 8,
+        );
+        let mut read = [0; BLOCK_SIZE];
+        for logical in 4..7 {
+            assert_eq!(
+                fs.read(2, logical * BLOCK_SIZE, &mut read).unwrap(),
+                BLOCK_SIZE,
+            );
+            assert_eq!(read, data);
+        }
+    }
+
     fn assert_xattr_alloc_rolled_back(fs: &Ext4, block_device: &FailingBlockDevice) {
         assert!(!block_device.block_bitmap_bit_is_set(TEST_XATTR_BLOCK as usize));
         assert_eq!(block_device.bg_free_blocks(), TEST_INITIAL_FREE_BLOCKS);

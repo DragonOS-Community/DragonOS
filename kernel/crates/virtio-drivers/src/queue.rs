@@ -61,6 +61,8 @@ pub struct VirtQueue<H: Hal, const SIZE: usize> {
     desc_shadow: [Descriptor; SIZE],
     /// Our trusted copy of `avail.idx`.
     avail_idx: u16,
+    /// Last avail index checked for a driver-to-device EVENT_IDX notification.
+    last_kick_avail_idx: u16,
     last_used_idx: u16,
     /// Whether the `VIRTIO_F_EVENT_IDX` feature has been negotiated.
     event_idx: bool,
@@ -140,6 +142,7 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
             free_head: 0,
             desc_shadow,
             avail_idx: 0,
+            last_kick_avail_idx: 0,
             last_used_idx: 0,
             event_idx,
             dev_notify_enabled: true,
@@ -442,16 +445,21 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         prepared_used_idx != unsafe { (*self.used.as_ptr()).idx.load(Ordering::Acquire) }
     }
 
-    /// Returns whether the driver should notify the device after adding a new buffer to the
-    /// virtqueue.
+    /// Check whether the driver must notify the device after adding buffers.
     ///
-    /// This will be false if the device has supressed notifications.
-    pub fn should_notify(&self) -> bool {
+    /// Call at the end of each batch (fewer than 65536 additions) and notify
+    /// this queue if the check returns true. With EVENT_IDX, the check
+    /// consumes the published interval even if notification is suppressed.
+    pub fn should_notify(&mut self) -> bool {
         if self.event_idx {
-            // Safe because self.used points to a valid, aligned, initialised, dereferenceable, readable
-            // instance of UsedRing.
-            let avail_event = unsafe { (*self.used.as_ptr()).avail_event.load(Ordering::Acquire) };
-            self.avail_idx >= avail_event.wrapping_add(1)
+            // Publish avail.idx before sampling the device's notification request.
+            fence(Ordering::SeqCst);
+            let new = self.avail_idx;
+            let old = core::mem::replace(&mut self.last_kick_avail_idx, new);
+            // Safe because the used ring is valid and initialized, and the device
+            // writes avail_event independently.
+            let event = unsafe { (*self.used.as_ptr()).avail_event.load(Ordering::Acquire) };
+            new.wrapping_sub(event).wrapping_sub(1) < new.wrapping_sub(old)
         } else {
             // Safe because self.used points to a valid, aligned, initialised, dereferenceable, readable
             // instance of UsedRing.
@@ -1021,6 +1029,7 @@ pub(crate) fn fake_read_write_queue<const QUEUE_SIZE: usize>(
     descriptors: *const [Descriptor; QUEUE_SIZE],
     queue_driver_area: *const u8,
     queue_device_area: *mut u8,
+    event_idx: bool,
     handler: impl FnOnce(Vec<u8>) -> Vec<u8>,
 ) {
     use core::{ops::Deref, slice};
@@ -1038,7 +1047,8 @@ pub(crate) fn fake_read_write_queue<const QUEUE_SIZE: usize>(
         );
         // The fake device always uses descriptors in order, like VIRTIO_F_IN_ORDER, so
         // `used_ring.idx` marks the next descriptor we should take from the available ring.
-        let next_slot = (*used_ring).idx.load(Ordering::Acquire) & (QUEUE_SIZE as u16 - 1);
+        let used_idx = (*used_ring).idx.load(Ordering::Acquire);
+        let next_slot = used_idx & (QUEUE_SIZE as u16 - 1);
         let head_descriptor_index = (*available_ring).ring[next_slot as usize];
         let mut descriptor = &(*descriptors)[head_descriptor_index as usize];
 
@@ -1139,7 +1149,13 @@ pub(crate) fn fake_read_write_queue<const QUEUE_SIZE: usize>(
         // Mark the buffer as used.
         (*used_ring).ring[next_slot as usize].id = head_descriptor_index as u32;
         (*used_ring).ring[next_slot as usize].len = (input_length + output.len()) as u32;
-        (*used_ring).idx.fetch_add(1, Ordering::AcqRel);
+        let next_used = used_idx.wrapping_add(1);
+        if event_idx {
+            // The fake sleeps between requests. Arm the next kick before
+            // publishing this completion to the driver.
+            (*used_ring).avail_event.store(next_used, Ordering::Release);
+        }
+        (*used_ring).idx.store(next_used, Ordering::Release);
     }
 }
 
@@ -1620,6 +1636,63 @@ mod tests {
 
         // Check that the transport would not be notified.
         assert_eq!(queue.should_notify(), false);
+    }
+
+    #[test]
+    fn event_idx_notifies_for_batch_across_wrap() {
+        let inputs = [[41], [42], [43], [44]];
+        let mut config_space = ();
+        let mut transport = FakeTransport {
+            device_type: DeviceType::Block,
+            max_queue_size: 4,
+            device_features: Feature::RING_EVENT_IDX.bits(),
+            config_space: NonNull::from(&mut config_space),
+            state: Arc::new(Mutex::new(State {
+                queues: vec![QueueStatus::default()],
+                ..Default::default()
+            })),
+        };
+        let mut queue = VirtQueue::<FakeHal, 4>::new(&mut transport, 0, false, true).unwrap();
+        // Start near rollover without replaying all the earlier consumed buffers.
+        queue.avail_idx = u16::MAX - 1;
+        queue.last_kick_avail_idx = queue.avail_idx;
+        queue.last_used_idx = queue.avail_idx;
+        unsafe {
+            (*queue.avail.as_ptr())
+                .idx
+                .store(queue.avail_idx, Ordering::Release);
+            (*queue.used.as_ptr())
+                .idx
+                .store(queue.last_used_idx, Ordering::Release);
+            (*queue.used.as_ptr())
+                .avail_event
+                .store(queue.avail_idx, Ordering::Release);
+        }
+        assert!(!queue.should_notify());
+        unsafe {
+            queue.add(&[&inputs[0]], &mut []).unwrap();
+            queue.add(&[&inputs[1]], &mut []).unwrap();
+        }
+        assert_eq!(queue.avail_idx, 0);
+        assert!(queue.should_notify());
+        assert!(!queue.should_notify());
+
+        // The device asks for a later index. A suppressed check must consume
+        // the current batch, so a subsequently stale event cannot retrigger it.
+        unsafe {
+            (*queue.used.as_ptr())
+                .avail_event
+                .store(1, Ordering::Release);
+            queue.add(&[&inputs[2]], &mut []).unwrap();
+        }
+        assert!(!queue.should_notify());
+        unsafe {
+            (*queue.used.as_ptr())
+                .avail_event
+                .store(0, Ordering::Release);
+            queue.add(&[&inputs[3]], &mut []).unwrap();
+        }
+        assert!(!queue.should_notify());
     }
 
     /// Tests that the queue notifies the device about added buffers, if it hasn't suppressed

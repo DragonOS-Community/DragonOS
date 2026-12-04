@@ -1,12 +1,11 @@
-use crate::arch::{ipc::signal::Signal, syscall::nr::SYS_TRUNCATE};
+use crate::arch::syscall::nr::SYS_TRUNCATE;
 use crate::{
     arch::interrupt::TrapFrame,
     filesystem::vfs::{
         fcntl::AtFlags, permission::PermissionMask, utils::user_path_at, FileType, IndexNode,
         MAX_PATHLEN, VFS_MAX_FOLLOW_SYMLINK_TIMES,
     },
-    ipc::kill::send_signal_to_pid,
-    process::{resource::RLimitID, ProcessManager},
+    process::ProcessManager,
     syscall::{
         table::{FormattedSyscallParam, Syscall},
         user_access::vfs_check_and_clone_cstr,
@@ -17,7 +16,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use system_error::SystemError;
 
-use crate::filesystem::vfs::vcore::vfs_truncate;
+use crate::filesystem::vfs::vcore::{check_file_size_limit, vfs_truncate};
 
 /// # truncate(path, length)
 ///
@@ -61,12 +60,7 @@ impl Syscall for SysTruncateHandle {
 
         // RLIMIT_FSIZE enforcement for regular files
         if md.file_type == FileType::File {
-            let fsize_limit = ProcessManager::current_pcb().get_rlimit(RLimitID::Fsize);
-            if fsize_limit.rlim_cur != u64::MAX && length as u64 > fsize_limit.rlim_cur {
-                let _ =
-                    send_signal_to_pid(ProcessManager::current_pcb().raw_pid(), Signal::SIGXFSZ);
-                return Err(SystemError::EFBIG);
-            }
+            check_file_size_limit(length)?;
         }
 
         let mut recovery = crate::mm::allocation::AllocationRecoveryState::default();

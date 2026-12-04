@@ -2,6 +2,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +16,7 @@
 #include <unistd.h>
 
 #include <string>
+#include <thread>
 
 #ifndef __NR_fallocate
 #if defined(__x86_64__)
@@ -348,6 +351,91 @@ TEST(FallocateSemantics, RlimitFsizeBlocksGrowth) {
     EXPECT_EQ(before.st_mtim.tv_nsec, after.st_mtim.tv_nsec);
     EXPECT_EQ(before.st_ctim.tv_sec, after.st_ctim.tv_sec);
     EXPECT_EQ(before.st_ctim.tv_nsec, after.st_ctim.tv_nsec);
+}
+
+namespace {
+
+int CheckThreadDirectedFsize(int fd) {
+    alarm(8);
+    constexpr rlimit limit {64, 64};
+    sigset_t blocked;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGXFSZ);
+    if (signal(SIGXFSZ, SIG_DFL) == SIG_ERR ||
+        pthread_sigmask(SIG_BLOCK, &blocked, nullptr) != 0 ||
+        setrlimit(RLIMIT_FSIZE, &limit) != 0) {
+        return 1;
+    }
+
+    pthread_barrier_t barrier;
+    if (pthread_barrier_init(&barrier, nullptr, 2) != 0) {
+        return 2;
+    }
+    int writer_result = 0;
+    std::thread writer([&] {
+        if (RawFallocate(fd, 0, 0, 128) != -1 || errno != EFBIG) {
+            writer_result = 3;
+        }
+        pthread_barrier_wait(&barrier);
+        pthread_barrier_wait(&barrier);
+
+        // Only the writer should be able to consume the signal.
+        const timespec immediate {};
+        siginfo_t info {};
+        if (sigtimedwait(&blocked, &info, &immediate) != SIGXFSZ && writer_result == 0) {
+            writer_result = 4;
+        }
+        if (writer_result == 0 && (info.si_code != SI_USER || info.si_pid != getpid() ||
+                                   info.si_uid != getuid())) {
+            writer_result = 5;
+        }
+    });
+
+    pthread_barrier_wait(&barrier);
+    const timespec immediate {};
+    const bool leader_has_no_signal =
+        sigtimedwait(&blocked, nullptr, &immediate) == -1 && errno == EAGAIN;
+    pthread_barrier_wait(&barrier);
+    writer.join();
+    pthread_barrier_destroy(&barrier);
+    return leader_has_no_signal ? writer_result : 6;
+}
+
+int ChildExitCode(pid_t child) {
+    int status;
+    if (child < 0 || waitpid(child, &status, 0) != child || !WIFEXITED(status)) {
+        return 7;
+    }
+    return WEXITSTATUS(status);
+}
+
+}  // namespace
+
+TEST(FallocateSemantics, RlimitFsizeSignalsCallingThreadInPidNamespace) {
+    TempFile file;
+    ASSERT_TRUE(file.valid()) << strerror(errno);
+    const pid_t supervisor = fork();
+    ASSERT_GE(supervisor, 0);
+    if (supervisor == 0) {
+        if (unshare(CLONE_NEWPID) != 0) {
+            _exit(errno == EPERM || errno == EACCES ? 77 : 8);
+        }
+        const pid_t init = fork();
+        if (init == 0) {
+            // A namespace's PID 1 has special signal dispositions.
+            const pid_t test_process = fork();
+            if (test_process == 0) {
+                _exit(CheckThreadDirectedFsize(file.fd()));
+            }
+            _exit(ChildExitCode(test_process));
+        }
+        _exit(ChildExitCode(init));
+    }
+    const int result = ChildExitCode(supervisor);
+    if (result == 77) {
+        GTEST_SKIP() << "PID namespace creation requires privilege";
+    }
+    EXPECT_EQ(0, result);
 }
 
 int main(int argc, char** argv) {

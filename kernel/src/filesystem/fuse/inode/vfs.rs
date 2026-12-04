@@ -4,6 +4,7 @@ use core::{mem::size_of, sync::atomic::Ordering};
 use hashbrown::HashSet;
 use system_error::SystemError;
 
+use crate::cgroup::memory::io::MemoryIoSource;
 use crate::{
     arch::MMArch,
     filesystem::{
@@ -857,9 +858,7 @@ impl IndexNode for FuseNode {
             self.update_cached_metadata_for_open_io(cached_md, fh)?
         };
 
-        let task = crate::process::ProcessManager::current_pcb();
-        let owner = crate::cgroup::memory::account_for_task(&task);
-        let creator = crate::cgroup::memory::object_for_task(&task);
+        let (owner, creator) = MemoryIoSource::current_allocation_owners();
         self.try_read_cached_with_open(
             offset,
             len,
@@ -931,9 +930,7 @@ impl IndexNode for FuseNode {
         offset.checked_add(len).ok_or(SystemError::EOVERFLOW)?;
         let private_data = Self::fuse_file_private_snapshot(&data)?;
         drop(data);
-        let task = crate::process::ProcessManager::current_pcb();
-        let owner = crate::cgroup::memory::account_for_task(&task);
-        let creator = crate::cgroup::memory::object_for_task(&task);
+        let (owner, creator) = MemoryIoSource::current_allocation_owners();
 
         // One inode transaction spans all bounded chunks. User faults happen
         // before each chunk's writeback/invalidation/layout exclusion, so a

@@ -34,6 +34,16 @@ impl MemoryIoSource {
         }
     }
 
+    /// Resolve both owners for a new allocation from the same I/O source.
+    /// Only the page owner follows offline ancestors here.
+    pub(crate) fn current_allocation_owners() -> (Arc<MemoryAccount>, Arc<ObjectAccount>) {
+        Self::current().into_allocation_owners()
+    }
+
+    fn into_allocation_owners(self) -> (Arc<MemoryAccount>, Arc<ObjectAccount>) {
+        (Self::online_page_account(self.account), self.objects)
+    }
+
     /// Writeback uses the first page's existing memory receipt and entry's
     /// object receipt, analogous to Linux loop's first-bio memcg source.
     pub(crate) fn from_owners(account: &Arc<MemoryAccount>, objects: &Arc<ObjectAccount>) -> Self {
@@ -47,7 +57,10 @@ impl MemoryIoSource {
     /// route through its nearest online ancestor; ObjectAccount already has
     /// its own serialized offline reparenting protocol.
     pub(super) fn page_account(&self) -> Arc<MemoryAccount> {
-        let mut account = self.account.clone();
+        Self::online_page_account(self.account.clone())
+    }
+
+    fn online_page_account(mut account: Arc<MemoryAccount>) -> Arc<MemoryAccount> {
         while !account.is_online() {
             let Some(parent) = account.parent() else {
                 break;
@@ -143,7 +156,9 @@ mod tests {
         assert!(Arc::ptr_eq(&source.page_account(), &leaf));
         assert!(Arc::ptr_eq(&source.object_account(), &objects));
         leaf.offline();
-        assert!(Arc::ptr_eq(&source.page_account(), &parent));
+        let (page_owner, object_owner) = source.clone().into_allocation_owners();
+        assert!(Arc::ptr_eq(&page_owner, &parent));
+        assert!(Arc::ptr_eq(&object_owner, &objects));
         assert!(Arc::ptr_eq(old_page.account(), &leaf));
         parent.offline();
         assert!(Arc::ptr_eq(&source.page_account(), &root));

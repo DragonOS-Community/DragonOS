@@ -3,6 +3,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
 };
 
+use crate::cgroup::memory::io::MemoryIoSource;
 use crate::mm::allocator::heap::{self, AllocationCharge, HeapPlan, HeapPlanAllocator};
 use alloc::{
     boxed::Box,
@@ -1512,9 +1513,7 @@ impl PageCacheManager {
     /// On failure, discard only pages created here that have not been acquired,
     /// mapped or dirtied by another user; rollback is not a truncate operation.
     pub fn preallocate_range(&self, first: usize, last: usize) -> Result<(), SystemError> {
-        let task = crate::process::ProcessManager::current_pcb();
-        let owner = crate::cgroup::memory::account_for_task(&task);
-        let creator = crate::cgroup::memory::object_for_task(&task);
+        let (owner, creator) = MemoryIoSource::current_allocation_owners();
         self.try_preallocate_range(first, last, &owner, &creator)
             .map_err(PageCache::legacy_allocation_error)
     }
@@ -3534,10 +3533,7 @@ impl PageCache {
         page_index: usize,
         populate_backend: bool,
     ) -> Result<(Arc<PageEntry>, bool), SystemError> {
-        let owner =
-            crate::cgroup::memory::account_for_task(&crate::process::ProcessManager::current_pcb());
-        let creator =
-            crate::cgroup::memory::object_for_task(&crate::process::ProcessManager::current_pcb());
+        let (owner, creator) = MemoryIoSource::current_allocation_owners();
         self.try_get_or_create_entry_with_status(page_index, populate_backend, &owner, &creator)
             .map_err(Self::legacy_allocation_error)
     }
@@ -3731,9 +3727,7 @@ impl PageCache {
     }
 
     fn start_async_read(&self, page_index: usize) -> Result<(), SystemError> {
-        let task = crate::process::ProcessManager::current_pcb();
-        let owner = crate::cgroup::memory::account_for_task(&task);
-        let creator = crate::cgroup::memory::object_for_task(&task);
+        let (owner, creator) = MemoryIoSource::current_allocation_owners();
         self.try_start_async_read(page_index, &owner, &creator)
             .map_err(Self::legacy_allocation_error)
     }
@@ -3917,9 +3911,7 @@ impl PageCache {
     where
         F: FnOnce(usize, &mut [u8]) -> Result<usize, SystemError>,
     {
-        let task = crate::process::ProcessManager::current_pcb();
-        let owner = crate::cgroup::memory::account_for_task(&task);
-        let creator = crate::cgroup::memory::object_for_task(&task);
+        let (owner, creator) = MemoryIoSource::current_allocation_owners();
         self.try_get_or_create_page_with(page_index, &owner, &creator, fill)
             .map_err(Self::legacy_allocation_error)
     }
@@ -4018,9 +4010,7 @@ impl PageCache {
     where
         F: FnOnce(usize, &mut [u8]) -> Result<usize, SystemError>,
     {
-        let task = crate::process::ProcessManager::current_pcb();
-        let owner = crate::cgroup::memory::account_for_task(&task);
-        let creator = crate::cgroup::memory::object_for_task(&task);
+        let (owner, creator) = MemoryIoSource::current_allocation_owners();
         self.try_get_or_create_page_for_write_with(page_index, &owner, &creator, fill)
             .map_err(Self::legacy_allocation_error)
     }
@@ -4692,9 +4682,7 @@ impl PageCache {
     }
 
     pub fn read_pages(&self, start_page_index: usize, page_num: usize) -> Result<(), SystemError> {
-        let task = crate::process::ProcessManager::current_pcb();
-        let owner = crate::cgroup::memory::account_for_task(&task);
-        let creator = crate::cgroup::memory::object_for_task(&task);
+        let (owner, creator) = MemoryIoSource::current_allocation_owners();
         self.try_read_pages(start_page_index, page_num, &owner, &creator)
             .map_err(Self::legacy_allocation_error)
     }
@@ -4782,9 +4770,7 @@ impl PageCache {
 
     /// 两阶段读取：持锁收集拷贝项，解锁后拷贝到目标缓冲区，避免用户缺页导致自锁
     pub fn read(&self, offset: usize, buf: &mut [u8]) -> Result<usize, SystemError> {
-        let task = crate::process::ProcessManager::current_pcb();
-        let owner = crate::cgroup::memory::account_for_task(&task);
-        let creator = crate::cgroup::memory::object_for_task(&task);
+        let (owner, creator) = MemoryIoSource::current_allocation_owners();
         self.try_read(offset, buf, &owner, &creator)
             .map_err(Self::legacy_allocation_error)
     }
@@ -4947,9 +4933,7 @@ impl PageCache {
     }
 
     pub fn write(&self, offset: usize, buf: &[u8]) -> Result<usize, SystemError> {
-        let task = crate::process::ProcessManager::current_pcb();
-        let owner = crate::cgroup::memory::account_for_task(&task);
-        let creator = crate::cgroup::memory::object_for_task(&task);
+        let (owner, creator) = MemoryIoSource::current_allocation_owners();
         self.try_write(offset, buf, &owner, &creator)
             .map_err(Self::legacy_allocation_error)
     }
@@ -5098,9 +5082,7 @@ impl PageCache {
     where
         G: FnOnce(PageCacheDirtyTransition),
     {
-        let task = crate::process::ProcessManager::current_pcb();
-        let owner = crate::cgroup::memory::account_for_task(&task);
-        let creator = crate::cgroup::memory::object_for_task(&task);
+        let (owner, creator) = MemoryIoSource::current_allocation_owners();
         self.try_write_single_page_segment_with_transition(
             offset,
             buf,
@@ -5212,9 +5194,7 @@ impl PageCache {
         offset: usize,
         len: usize,
     ) -> Result<(PreparedWriteCopies<'_>, usize), SystemError> {
-        let task = crate::process::ProcessManager::current_pcb();
-        let owner = crate::cgroup::memory::account_for_task(&task);
-        let creator = crate::cgroup::memory::object_for_task(&task);
+        let (owner, creator) = MemoryIoSource::current_allocation_owners();
         self.try_prepare_write_copies(offset, len, &owner, &creator)
             .map_err(Self::legacy_allocation_error)
     }
@@ -5301,9 +5281,7 @@ impl PageCache {
     where
         F: FnOnce(usize) -> Result<(), SystemError>,
     {
-        let task = crate::process::ProcessManager::current_pcb();
-        let owner = crate::cgroup::memory::account_for_task(&task);
-        let creator = crate::cgroup::memory::object_for_task(&task);
+        let (owner, creator) = MemoryIoSource::current_allocation_owners();
         self.try_write_with_before_dirty(offset, buf, &owner, &creator, before_dirty)
             .map_err(Self::legacy_allocation_error)
     }

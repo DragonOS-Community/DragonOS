@@ -2883,12 +2883,8 @@ impl Ext4 {
     /// `EINVAL` if the inode-table entry is physically free.
     pub fn getattr(&self, id: InodeId) -> Result<FileAttr> {
         let _view = self.lock_metadata_read_view()?;
-        let inode = self.read_inode(id)?;
-        if inode.inode.mode().bits() == 0 {
-            return_error!(ErrCode::EINVAL, "Invalid inode {}", id);
-        }
-
-        Ok(Self::file_attr(&inode))
+        let (attr, _) = self.read_attr_snapshot(id)?;
+        Ok(attr)
     }
 
     /// Read validated on-disk flags without changing the shared FileAttr ABI.
@@ -2906,13 +2902,12 @@ impl Ext4 {
     /// block device: openat2(RESOLVE_CACHED) can retry without that flag.
     pub fn getattr_cached(&self, id: InodeId) -> Result<Option<FileAttr>> {
         let _view = self.lock_metadata_read_view()?;
-        let Some(inode) = self.inode_cache.lock().get(id) else {
-            return Ok(None);
-        };
-        if inode.inode.mode().bits() == 0 {
-            return_error!(ErrCode::EINVAL, "Invalid inode {}", id);
-        }
-        Ok(Some(Self::file_attr(&inode)))
+        self.inode_cache
+            .lock()
+            .get(id)
+            .map(Self::attr_snapshot)
+            .transpose()
+            .map(|snapshot| snapshot.map(|(attr, _)| attr))
     }
 
     /// Linux ext4_file_getattr includes still-unmaterialised data reservations
@@ -2920,48 +2915,53 @@ impl Ext4 {
     /// reservations. Publication and its exact lease debit share this view.
     pub fn getattr_for_stat(&self, id: InodeId) -> Result<FileAttr> {
         let _view = self.metadata_mutation_barrier.try_read_view()?;
-        let inode = self.read_inode(id)?;
-        if inode.inode.mode().bits() == 0 {
-            return Err(Ext4Error::new(ErrCode::EINVAL));
-        }
-        // read_inode has released its cache lock and all device I/O before
-        // taking the allocation ledger; never invert allocation/cache locks.
-        let allocation = self.alloc_lock.lock();
-        self.stat_file_attr(&inode, &allocation)
+        let (attr, generation) = self.read_attr_snapshot(id)?;
+        Self::stat_file_attr(attr, generation, &self.alloc_lock.lock())
     }
 
     /// Cache-only counterpart: every gate/lock is try-only and misses never
     /// fill an inode or reach the block device.
     pub fn getattr_for_stat_cached(&self, id: InodeId) -> Result<Option<FileAttr>> {
         let _view = self.metadata_mutation_barrier.try_read_view()?;
-        let inode = {
+        let snapshot = {
             let cache = self
                 .inode_cache
                 .try_lock()
                 .ok_or_else(|| Ext4Error::new(ErrCode::EAGAIN))?;
-            cache.get(id)
+            cache.get(id).map(Self::attr_snapshot).transpose()?
         };
-        let Some(inode) = inode else {
+        let Some((attr, generation)) = snapshot else {
             return Ok(None);
         };
-        if inode.inode.mode().bits() == 0 {
-            return Err(Ext4Error::new(ErrCode::EINVAL));
-        }
         let allocation = self
             .alloc_lock
             .try_lock()
             .ok_or_else(|| Ext4Error::new(ErrCode::EAGAIN))?;
-        self.stat_file_attr(&inode, &allocation).map(Some)
+        Self::stat_file_attr(attr, generation, &allocation).map(Some)
+    }
+
+    fn read_attr_snapshot(&self, id: InodeId) -> Result<(FileAttr, u32)> {
+        if let Some(snapshot) = self.inode_cache.lock().get(id).map(Self::attr_snapshot) {
+            return snapshot;
+        }
+        Self::attr_snapshot(&self.load_and_cache_inode(id)?)
+    }
+
+    // Extract owned fields before releasing the cache lock. The caller's
+    // metadata view spans this snapshot and any subsequent reservation lookup.
+    fn attr_snapshot(inode: &InodeRef) -> Result<(FileAttr, u32)> {
+        if inode.inode.mode().bits() == 0 {
+            return Err(Ext4Error::new(ErrCode::EINVAL));
+        }
+        Ok((Self::file_attr(inode), inode.inode.generation()))
     }
 
     fn stat_file_attr(
-        &self,
-        inode: &InodeRef,
+        mut attr: FileAttr,
+        generation: u32,
         allocation: &super::AllocationState,
     ) -> Result<FileAttr> {
-        let mut attr = Self::file_attr(inode);
-        let data_blocks =
-            allocation.inode_reserved_data_blocks(inode.id, inode.inode.generation())?;
+        let data_blocks = allocation.inode_reserved_data_blocks(attr.ino, generation)?;
         attr.blocks = data_blocks
             .checked_mul((BLOCK_SIZE / INODE_BLOCK_SIZE) as u64)
             .and_then(|sectors| attr.blocks.checked_add(sectors))

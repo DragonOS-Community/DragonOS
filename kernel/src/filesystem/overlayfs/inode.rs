@@ -22,6 +22,7 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::{String, ToString};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use system_error::SystemError;
 
 pub(super) struct OvlLinkMutation<'a> {
@@ -76,7 +77,6 @@ pub struct OvlInode {
     pub(super) upper_inode: Mutex<Option<Arc<dyn IndexNode>>>, // Read-write layer (upper)
     pub(super) lower_inodes: Vec<Arc<dyn IndexNode>>, // Read-only layer (lower, supports multi-layer)
     pub(super) backing_retentions: Mutex<Vec<InodeRetentionGuard>>,
-    pub(super) overlay_inode_id: Option<InodeId>,
     origin: Mutex<OriginState>,
     pub(super) content_privilege_lock: Mutex<()>,
     link_mutation_coordinator: Arc<LinkMutationCoordinator>,
@@ -84,7 +84,7 @@ pub struct OvlInode {
     /// identity/count seed; the shared heap object is created on the first
     /// lower-origin link-count mutation.
     link_state: Mutex<OvlLinkStateSlot>,
-    dir_state: Mutex<Option<Arc<DirState>>>,
+    pub(super) directory: Option<DirectoryInfo>,
     #[allow(dead_code)]
     pub(super) oe: Arc<OvlEntry>,
     pub(super) fs: Mutex<Weak<OverlayFS>>,
@@ -154,14 +154,25 @@ impl DirStateData {
 }
 
 #[derive(Debug)]
+pub(super) struct DirectoryInfo {
+    pub(super) inode_id: Option<InodeId>,
+    pub(super) state: Arc<DirState>,
+}
+
+#[derive(Debug)]
 pub(super) struct DirState {
+    pub(super) id: u64,
     pub(super) mutation_lock: Mutex<()>,
     data: Mutex<DirStateData>,
 }
 
 impl Default for DirState {
     fn default() -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        assert_ne!(id, 0, "overlay directory state identity exhausted");
         Self {
+            id,
             mutation_lock: Mutex::new(()),
             data: Mutex::new(DirStateData::default()),
         }
@@ -286,12 +297,12 @@ impl OvlInode {
         Ok(())
     }
 
-    pub fn new(
+    pub(super) fn new(
         redirect: String,
         file_type: FileType,
         upper: Option<Arc<dyn IndexNode>>,
         lower_inodes: Vec<Arc<dyn IndexNode>>,
-        overlay_inode_id: Option<InodeId>,
+        directory: Option<DirectoryInfo>,
         link_mutation_coordinator: Arc<LinkMutationCoordinator>,
         fifo: Option<Arc<crate::ipc::pipe::LockedPipeInode>>,
     ) -> Arc<Self> {
@@ -310,12 +321,11 @@ impl OvlInode {
             upper_inode: Mutex::new(upper),
             lower_inodes,
             backing_retentions: Mutex::new(backing_retentions),
-            overlay_inode_id,
             origin: Mutex::new(OriginState::Unchecked),
             content_privilege_lock: Mutex::new(()),
             link_mutation_coordinator,
             link_state: Mutex::new(OvlLinkStateSlot::Unseeded),
-            dir_state: Mutex::new(None),
+            directory,
             oe: Arc::new(OvlEntry::new()),
             fs: Mutex::new(Weak::default()),
         })
@@ -490,12 +500,10 @@ impl OvlInode {
         if !self.is_dir() {
             return Err(SystemError::ENOTDIR);
         }
-        if let Some(state) = self.dir_state.lock().clone() {
-            return Ok(state);
-        }
-        let state = self.overlay_fs()?.intern_dir_state(self)?;
-        let mut slot = self.dir_state.lock();
-        Ok(slot.get_or_insert_with(|| state.clone()).clone())
+        self.directory
+            .as_ref()
+            .map(|directory| directory.state.clone())
+            .ok_or(SystemError::EIO)
     }
 
     pub(super) fn dir_version(&self) -> Result<Vec<DirVersion>, SystemError> {

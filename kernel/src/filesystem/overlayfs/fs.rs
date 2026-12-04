@@ -1,7 +1,8 @@
 use super::config::OverlayMountData;
 use super::entry::OvlLayer;
-use super::inode::{DirState, OvlInode, OvlLinkState};
+use super::inode::{DirState, DirectoryInfo, OvlInode, OvlLinkState};
 use crate::driver::base::device::device_number::DeviceNumber;
+use crate::filesystem::fuse::inode::FuseNode;
 use crate::filesystem::vfs::mount::{MountFS, MountFSInode};
 use crate::filesystem::vfs::{
     self,
@@ -25,7 +26,11 @@ use system_error::SystemError;
 
 const MAX_MOUNT_ANCESTOR_DEPTH: usize = vfs::MAX_PATHLEN;
 const INODE_CACHE_PRUNE_INTERVAL: usize = 256;
-type LowerRoot = (String, Arc<dyn IndexNode>);
+struct LowerRoot {
+    path: String,
+    inode: Arc<dyn IndexNode>,
+    identity: DirBackingIdentity,
+}
 
 /// Path objects fixed when each fsconfig parameter is supplied. The resulting
 /// overlay filesystem retains its share of these pins until final shutdown.
@@ -85,13 +90,19 @@ fn backing_identity(inode: &dyn IndexNode) -> Result<vfs::InodeIdentity, SystemE
 
 impl RealInodeIdentity {
     pub(super) fn from_inode(inode: &Arc<dyn IndexNode>) -> Result<Self, SystemError> {
+        Ok(Self::from_observed(
+            inode,
+            backing_identity(inode.as_ref())?,
+        ))
+    }
+
+    fn from_observed(inode: &Arc<dyn IndexNode>, identity: vfs::InodeIdentity) -> Self {
         let fs = OverlayFS::canonical_backing_fs(inode);
-        let identity = backing_identity(inode.as_ref())?;
-        Ok(Self {
+        Self {
             filesystem: Arc::as_ptr(&fs) as *const () as usize,
             dev_id: identity.dev_id,
             inode_id: identity.inode_id,
-        })
+        }
     }
 }
 
@@ -143,10 +154,36 @@ struct OvlInodeCacheKey {
     origin: OvlInodeOrigin,
 }
 
+/// Identity of the directory owner, independent of an optional public inode number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DirBackingIdentity {
+    Physical(RealInodeIdentity),
+    Fuse(u64),
+    Overlay(u64),
+}
+
+impl DirBackingIdentity {
+    fn from_observed(
+        inode: &dyn IndexNode,
+        identity: RealInodeIdentity,
+    ) -> Result<Self, SystemError> {
+        let backing = inode.as_any_ref();
+        if let Some(node) = backing.downcast_ref::<FuseNode>() {
+            // A live FUSE node can report a different attr.ino on a later lookup.
+            return Ok(Self::Fuse(node.node_incarnation()));
+        }
+        if let Some(overlay) = backing.downcast_ref::<OvlInode>() {
+            let directory = overlay.directory.as_ref().ok_or(SystemError::EIO)?;
+            return Ok(Self::Overlay(directory.state.id));
+        }
+        Ok(Self::Physical(identity))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum DirIdentity {
-    Lower(Vec<RealInodeIdentity>),
-    Upper(RealInodeIdentity),
+    Lower(Vec<DirBackingIdentity>),
+    Upper(DirBackingIdentity),
 }
 
 #[derive(Debug, Default)]
@@ -691,7 +728,30 @@ impl OverlayFS {
             }
 
             let replacement = {
-                let fallback_id = retain_fallback_dir.then(generate_inode_id);
+                let directory = if file_type == FileType::Dir {
+                    let dir_identity = match &key.origin {
+                        OvlInodeOrigin::Lower { lower, .. } => {
+                            let identities = lower_inodes
+                                .iter()
+                                .zip(lower)
+                                .map(|(inode, identity)| {
+                                    DirBackingIdentity::from_observed(inode.as_ref(), *identity)
+                                })
+                                .collect::<Result<Vec<_>, _>>()?;
+                            DirIdentity::Lower(identities)
+                        }
+                        OvlInodeOrigin::Upper(identity) => {
+                            let upper = upper_inode.as_deref().ok_or(SystemError::EIO)?;
+                            DirIdentity::Upper(DirBackingIdentity::from_observed(upper, *identity)?)
+                        }
+                    };
+                    Some(DirectoryInfo {
+                        inode_id: retain_fallback_dir.then(generate_inode_id),
+                        state: self.dir_state_cache.lock().intern(dir_identity),
+                    })
+                } else {
+                    None
+                };
                 // A cache hit already owns the canonical coordinator. Only
                 // intern one when this lookup really needs a new inode; the
                 // cache comparison below decides which racing replacement is
@@ -712,7 +772,7 @@ impl OverlayFS {
                     file_type,
                     upper_inode.clone(),
                     lower_inodes.clone(),
-                    fallback_id,
+                    directory,
                     link_coordinator,
                     fifo,
                 );
@@ -940,27 +1000,6 @@ impl OverlayFS {
         right: &Arc<dyn IndexNode>,
     ) -> Result<bool, SystemError> {
         Self::same_mount_inode(left, right)
-    }
-
-    pub(super) fn intern_dir_state(&self, inode: &OvlInode) -> Result<Arc<DirState>, SystemError> {
-        let identity = if inode.lower_inodes.is_empty() {
-            DirIdentity::Upper(RealInodeIdentity::from_inode(
-                inode
-                    .upper_inode
-                    .lock()
-                    .as_ref()
-                    .ok_or(SystemError::ENOENT)?,
-            )?)
-        } else {
-            DirIdentity::Lower(
-                inode
-                    .lower_inodes
-                    .iter()
-                    .map(RealInodeIdentity::from_inode)
-                    .collect::<Result<Vec<_>, _>>()?,
-            )
-        };
-        Ok(self.dir_state_cache.lock().intern(identity))
     }
 
     fn redirect_lock_index(&self, redirect: &str) -> usize {
@@ -1207,10 +1246,22 @@ impl MountableFileSystem for OverlayFS {
                         .inode(),
                     None => root_inode.lookup(dir).map_err(|_| SystemError::EINVAL)?,
                 };
-                if lower_inode.metadata()?.file_type != FileType::Dir {
+                let metadata = lower_inode.metadata()?;
+                if metadata.file_type != FileType::Dir {
                     return Err(SystemError::EINVAL);
                 }
-                Ok((dir.clone(), lower_inode))
+                let identity = RealInodeIdentity::from_observed(
+                    &lower_inode,
+                    vfs::InodeIdentity {
+                        dev_id: metadata.dev_id,
+                        inode_id: metadata.inode_id,
+                    },
+                );
+                Ok(LowerRoot {
+                    path: dir.clone(),
+                    identity: DirBackingIdentity::from_observed(lower_inode.as_ref(), identity)?,
+                    inode: lower_inode,
+                })
             })
             .collect();
 
@@ -1219,14 +1270,13 @@ impl MountableFileSystem for OverlayFS {
         let lower_layers: Result<Vec<OvlLayer>, SystemError> = lower_roots
             .iter()
             .enumerate()
-            .map(|(i, (dir, lower_inode))| {
-                let lower_file_type = lower_inode.metadata()?.file_type;
+            .map(|(i, lower)| {
                 Ok(OvlLayer {
                     mnt: OvlInode::new(
-                        dir.clone(),
-                        lower_file_type,
+                        lower.path.clone(),
+                        FileType::Dir,
                         None,
-                        vec![lower_inode.clone()],
+                        vec![lower.inode.clone()],
                         None,
                         Arc::try_new(LinkMutationCoordinator::new())
                             .map_err(|_| SystemError::ENOMEM)?,
@@ -1261,7 +1311,8 @@ impl MountableFileSystem for OverlayFS {
                 return Err(SystemError::EINVAL);
             }
         }
-        for (i, (_, lower_inode)) in lower_roots.iter().enumerate() {
+        for (i, lower) in lower_roots.iter().enumerate() {
+            let lower_inode = &lower.inode;
             if let (Some(upper), Some(work)) = (&upper_inode, &workdir_inode) {
                 if Self::layer_is_same_or_descendant_of(lower_inode, upper)?
                     || Self::layer_is_same_or_descendant_of(lower_inode, work)?
@@ -1270,8 +1321,8 @@ impl MountableFileSystem for OverlayFS {
                 }
             }
 
-            for (_, other_lower_inode) in lower_roots.iter().skip(i + 1) {
-                if Self::layers_overlap_either_direction(lower_inode, other_lower_inode)? {
+            for other in lower_roots.iter().skip(i + 1) {
+                if Self::layers_overlap_either_direction(lower_inode, &other.inode)? {
                     return Err(SystemError::ELOOP);
                 }
             }
@@ -1288,24 +1339,34 @@ impl MountableFileSystem for OverlayFS {
         layers.extend(lower_layers);
 
         let reference_backing_fs =
-            Self::canonical_backing_fs(upper_inode.as_ref().unwrap_or(&lower_roots[0].1));
-        let samefs = lower_roots.iter().all(|(_, lower)| {
-            Arc::ptr_eq(&reference_backing_fs, &Self::canonical_backing_fs(lower))
+            Self::canonical_backing_fs(upper_inode.as_ref().unwrap_or(&lower_roots[0].inode));
+        let samefs = lower_roots.iter().all(|lower| {
+            Arc::ptr_eq(
+                &reference_backing_fs,
+                &Self::canonical_backing_fs(&lower.inode),
+            )
         });
         let write_mount = upper_inode
             .as_ref()
             .and_then(|upper| upper.fs().downcast_arc::<MountFS>())
             .map(|mount| mount.try_pin_external())
             .transpose()?;
+        let mut dir_state_cache = DirStateCache::default();
+        let root_state = dir_state_cache.intern(DirIdentity::Lower(
+            lower_roots.iter().map(|layer| layer.identity).collect(),
+        ));
         let root_inode = OvlInode::new(
             String::new(),
             FileType::Dir,
             upper_inode,
             lower_roots
                 .iter()
-                .map(|(_, lower_inode)| lower_inode.clone())
+                .map(|lower| lower.inode.clone())
                 .collect(),
-            (!samefs).then(generate_inode_id),
+            Some(DirectoryInfo {
+                inode_id: (!samefs).then(generate_inode_id),
+                state: root_state,
+            }),
             Arc::try_new(LinkMutationCoordinator::new()).map_err(|_| SystemError::ENOMEM)?,
             None,
         );
@@ -1336,7 +1397,7 @@ impl MountableFileSystem for OverlayFS {
                 inode_cache: Mutex::new(OvlInodeCache::default()),
                 link_state_cache: Mutex::new(OvlLinkStateCache::default()),
                 link_seed_connectors_present: AtomicBool::new(false),
-                dir_state_cache: Mutex::new(DirStateCache::default()),
+                dir_state_cache: Mutex::new(dir_state_cache),
                 ancestor_publications: Mutex::new(AncestorPublicationCache::default()),
                 copy_up_locks: (0..LOCK_STRIPE_COUNT).map(|_| Mutex::new(())).collect(),
                 ancestor_copy_up_locks: (0..LOCK_STRIPE_COUNT).map(|_| Mutex::new(())).collect(),

@@ -126,6 +126,7 @@ TEST_F(OverlayLowerLookup, UpperFileDoesNotRefreshShadowedLowerParent) {
     ASSERT_EQ(0, mknod((upper + "/masked").c_str(), S_IFCHR | 0600, makedev(0, 0)));
     ASSERT_EQ(0, mkdir((upper + "/merged-dir").c_str(), 0755));
     ASSERT_EQ(0, mkdir((lower + "/dir/merged-dir").c_str(), 0755));
+    ASSERT_EQ(0, fuseg_write_file((upper + "/merged-dir/upper-child").c_str(), "nested"));
 
     const auto options = "lowerdir=" + lower + "/dir,upperdir=" + upper + ",workdir=" + work;
     ASSERT_EQ(0, mount("overlay", merged.c_str(), "overlay", 0, options.c_str()));
@@ -133,8 +134,12 @@ TEST_F(OverlayLowerLookup, UpperFileDoesNotRefreshShadowedLowerParent) {
     dirfd = open(merged.c_str(), O_DIRECTORY | O_RDONLY);
     ASSERT_GE(dirfd, 0);
 
-    // Initialize the shared directory identity, but leave new-lookup cold.
     struct stat st{};
+    // Opening the parent FD must be enough to look up the first upper child.
+    __atomic_store_n(&daemon.dir_getattrs_before_failure, 1u, __ATOMIC_RELAXED);
+    const int first_result = fstatat(dirfd, "visible", &st, 0);
+    EXPECT_EQ(1u, __atomic_exchange_n(&daemon.dir_getattrs_before_failure, 0u, __ATOMIC_RELAXED));
+    EXPECT_EQ(0, first_result);
     ASSERT_EQ(0, fstatat(dirfd, "visible", &st, 0));
     ASSERT_EQ(5, st.st_size);
 
@@ -162,6 +167,15 @@ TEST_F(OverlayLowerLookup, UpperFileDoesNotRefreshShadowedLowerParent) {
     EXPECT_EQ(ENOENT, merged_error);
     ASSERT_EQ(0, fstatat(dirfd, "merged-dir", &st, 0));
     EXPECT_TRUE(S_ISDIR(st.st_mode));
+
+    const int nested = openat(dirfd, "merged-dir", O_DIRECTORY | O_RDONLY);
+    ASSERT_GE(nested, 0);
+    __atomic_store_n(&daemon.dir_getattrs_before_failure, 1u, __ATOMIC_RELAXED);
+    const int nested_result = fstatat(nested, "upper-child", &st, 0);
+    EXPECT_EQ(1u, __atomic_exchange_n(&daemon.dir_getattrs_before_failure, 0u, __ATOMIC_RELAXED));
+    EXPECT_EQ(0, nested_result);
+    if (nested_result == 0) EXPECT_EQ(6, st.st_size);
+    EXPECT_EQ(0, close(nested));
 
     // Lower lookups still refresh the version and propagate the injected ENOENT.
     __atomic_store_n(&daemon.dir_getattrs_before_failure, 1u, __ATOMIC_RELAXED);

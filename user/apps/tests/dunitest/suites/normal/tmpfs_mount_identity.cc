@@ -5,6 +5,10 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <linux/posix_acl.h>
+#include <linux/posix_acl_xattr.h>
+#include <endian.h>
+#include <sys/xattr.h>
 #include <sys/fsuid.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -529,6 +533,30 @@ TEST_F(TmpfsIdentityTest, InitialNamespaceCanChownAndWriteChildOwnedAnonymousFil
     ASSERT_EQ(SCM_RIGHTS, cmsg->cmsg_type);
     int fd;
     memcpy(&fd, CMSG_DATA(cmsg), sizeof(fd));
+    // The caller can express both IDs, but ACLs are stored in the
+    // filesystem owner's namespace. A rejected update must leave the ACL intact.
+    struct {
+        uint32_t version;
+        posix_acl_xattr_entry entries[6];
+    } acl{htole32(POSIX_ACL_XATTR_VERSION), {
+        {htole16(ACL_USER_OBJ), htole16(6), UINT32_MAX},
+        {htole16(ACL_USER), htole16(4), htole32(1234)},
+        {htole16(ACL_GROUP_OBJ), 0, UINT32_MAX},
+        {htole16(ACL_GROUP), htole16(4), htole32(2345)},
+        {htole16(ACL_MASK), htole16(4), UINT32_MAX},
+        {htole16(ACL_OTHER), 0, UINT32_MAX},
+    }};
+    const char* access_acl = "system.posix_acl_access";
+    EXPECT_EQ(0, fsetxattr(fd, access_acl, &acl, sizeof(acl), 0));
+    for (int index : {1, 3}) {
+        auto invalid = acl;
+        invalid.entries[index].e_id = htole32(9876);
+        EXPECT_EQ(-1, fsetxattr(fd, access_acl, &invalid, sizeof(invalid), 0));
+        EXPECT_EQ(EINVAL, errno);
+    }
+    decltype(acl) stored{};
+    EXPECT_EQ(static_cast<ssize_t>(sizeof(stored)), fgetxattr(fd, access_acl, &stored, sizeof(stored)));
+    EXPECT_EQ(0, memcmp(&acl, &stored, sizeof(acl)));
     EXPECT_EQ(0, fchown(fd, 6666, 7777));
     EXPECT_EQ(1, write(fd, "x", 1));
     struct stat st {};

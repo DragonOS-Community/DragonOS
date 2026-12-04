@@ -71,6 +71,7 @@ pub(crate) struct Entry {
     pub id: u32,
 }
 
+#[derive(Debug)]
 pub struct PosixAcl {
     entries: Vec<Entry>,
 }

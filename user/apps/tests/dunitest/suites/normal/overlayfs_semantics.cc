@@ -2463,6 +2463,9 @@ TEST(RenameAt2Semantics, WhiteoutRenamesAndLeavesCharZeroZero) {
     ASSERT_EQ(0, renameat2_call(old_path, new_path, RENAME_WHITEOUT)) << strerror(errno);
 
     EXPECT_TRUE(is_whiteout(old_path));
+    struct stat whiteout = {};
+    ASSERT_EQ(0, lstat(old_path.c_str(), &whiteout));
+    EXPECT_EQ(0u, whiteout.st_mode & 0777);
     EXPECT_EQ("old", read_text(new_path));
     umount(root.c_str());
     remove_recursive(root);

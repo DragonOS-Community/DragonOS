@@ -177,15 +177,6 @@ impl InodeOpContext {
 }
 
 /// Called under the backend's parent mutation lock, before removing a child.
-pub fn check_inode_delete(
-    parent: &Metadata,
-    victim: &Metadata,
-    directory: bool,
-    context: &InodeOpContext,
-) -> Result<(), SystemError> {
-    check_inode_delete_with_acl(parent, victim, directory, context, || Ok(None))
-}
-
 pub(crate) fn check_inode_delete_with_acl(
     parent: &Metadata,
     victim: &Metadata,
@@ -448,21 +439,23 @@ mod idmap_tests {
             gid: 4,
             ..Metadata::default()
         };
-        assert!(check_inode_delete(&parent, &victim, false, &context).is_ok());
+        assert!(
+            check_inode_delete_with_acl(&parent, &victim, false, &context, || Ok(None)).is_ok()
+        );
         victim.uid = 9;
         assert_eq!(
-            check_inode_delete(&parent, &victim, false, &context),
+            check_inode_delete_with_acl(&parent, &victim, false, &context, || Ok(None)),
             Err(SystemError::EPERM)
         );
         parent.flags.insert(super::super::InodeFlags::S_IMMUTABLE);
         victim.uid = 999;
         assert_eq!(
-            check_inode_delete(&parent, &victim, false, &context),
+            check_inode_delete_with_acl(&parent, &victim, false, &context, || Ok(None)),
             Err(SystemError::EOVERFLOW)
         );
         victim.uid = 3;
         assert_eq!(
-            check_inode_delete(&parent, &victim, false, &context),
+            check_inode_delete_with_acl(&parent, &victim, false, &context, || Ok(None)),
             Err(SystemError::EPERM)
         );
     }

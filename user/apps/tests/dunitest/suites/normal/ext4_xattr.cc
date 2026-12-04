@@ -3,11 +3,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <linux/magic.h>
 #include <linux/posix_acl.h>
 #include <linux/posix_acl_xattr.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <sys/xattr.h>
@@ -121,13 +123,10 @@ std::vector<std::string> ExpectListContains(const char* path, const char* name) 
     return names;
 }
 
-}  // namespace
-
-TEST(Ext4Xattr, NamedAccessAclControlsFileAndDirectoryOperations) {
+void CheckNamedAccessAcl(char* dir, long expected_fs) {
     if (geteuid() != 0) {
         GTEST_SKIP() << "requires changing filesystem credentials";
     }
-    char dir[] = "/root/dunitest_acl_open_XXXXXX";
     ASSERT_NE(nullptr, mkdtemp(dir));
     struct Fixture {
         std::string file;
@@ -141,8 +140,8 @@ TEST(Ext4Xattr, NamedAccessAclControlsFileAndDirectoryOperations) {
     } fixture{std::string(dir) + "/file", dir};
     struct statfs fs = {};
     ASSERT_EQ(0, statfs(dir, &fs));
-    if (fs.f_type != kExt4SuperMagic) {
-        GTEST_SKIP() << "requires ext4";
+    if (fs.f_type != expected_fs) {
+        GTEST_SKIP() << "requires the selected backing filesystem";
     }
     ASSERT_EQ(0, chmod(dir, 0755));
     int fd = open(fixture.file.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
@@ -191,6 +190,95 @@ TEST(Ext4Xattr, NamedAccessAclControlsFileAndDirectoryOperations) {
     ASSERT_EQ(child, waitpid(child, &status, 0));
     ASSERT_TRUE(WIFEXITED(status));
     EXPECT_EQ(0, WEXITSTATUS(status));
+}
+
+}  // namespace
+
+TEST(Ext4Xattr, NamedAccessAclControlsFileAndDirectoryOperations) {
+    char dir[] = "/root/dunitest_acl_open_XXXXXX";
+    CheckNamedAccessAcl(dir, kExt4SuperMagic);
+}
+
+class TmpfsXattr : public ::testing::Test {
+  protected:
+    char mountpoint_[64] = "/tmp/dunitest_tmpfs_acl_XXXXXX";
+    bool mounted_ = false;
+
+    void SetUp() override {
+        ASSERT_NE(nullptr, mkdtemp(mountpoint_));
+        ASSERT_EQ(0, mount("tmpfs", mountpoint_, "tmpfs", 0, nullptr));
+        mounted_ = true;
+    }
+    void TearDown() override {
+        if (mounted_) {
+            EXPECT_EQ(0, umount(mountpoint_));
+        }
+        rmdir(mountpoint_);
+    }
+};
+
+TEST_F(TmpfsXattr, NamedAccessAclControlsFileAndDirectoryOperations) {
+    std::string dir = std::string(mountpoint_) + "/open_XXXXXX";
+    CheckNamedAccessAcl(dir.data(), TMPFS_MAGIC);
+}
+
+TEST_F(TmpfsXattr, DefaultAclUsesRequestedModeAndSurvivesDirectoryInheritance) {
+    std::string pattern = std::string(mountpoint_) + "/default_XXXXXX";
+    char* path = pattern.data();
+    ASSERT_NE(nullptr, mkdtemp(path));
+    const std::string dir = std::string(path) + "/sub";
+    const std::string file = dir + "/report";
+    struct Cleanup {
+        const char* root;
+        const std::string& dir;
+        const std::string& file;
+        mode_t mask;
+        ~Cleanup() {
+            umask(mask);
+            unlink(file.c_str());
+            rmdir(dir.c_str());
+            rmdir(root);
+        }
+    } cleanup{path, dir, file, umask(0077)};
+    struct {
+        posix_acl_xattr_header header;
+        posix_acl_xattr_entry entries[5];
+    } acl = {{POSIX_ACL_XATTR_VERSION}, {
+        {ACL_USER_OBJ, 7, UINT32_MAX}, {ACL_USER, 7, 12345}, {ACL_GROUP_OBJ, 0, UINT32_MAX},
+        {ACL_MASK, 7, UINT32_MAX}, {ACL_OTHER, 0, UINT32_MAX}}};
+    constexpr char def[] = "system.posix_acl_default";
+    constexpr char access[] = "system.posix_acl_access";
+    ASSERT_EQ(0, setxattr(path, def, &acl, sizeof(acl), XATTR_REPLACE));
+    ASSERT_EQ(0, mkdir(dir.c_str(), 0770));
+    decltype(acl) actual = {};
+    ASSERT_EQ(sizeof(actual), getxattr(dir.c_str(), def, &actual, sizeof(actual)));
+    ASSERT_EQ(0, memcmp(&acl, &actual, sizeof(acl)));
+    int fd = open(file.c_str(), O_CREAT | O_EXCL | O_RDWR, 0640);
+    ASSERT_GE(fd, 0);
+    ASSERT_EQ(0, close(fd));
+    struct stat st = {};
+    ASSERT_EQ(0, stat(file.c_str(), &st));
+    EXPECT_EQ(0640u, st.st_mode & 0777);
+    acl.entries[0].e_perm = 6;
+    acl.entries[3].e_perm = 4;
+    ASSERT_EQ(sizeof(actual), getxattr(file.c_str(), access, &actual, sizeof(actual)));
+    EXPECT_EQ(0, memcmp(&acl, &actual, sizeof(acl)));
+    ExpectListContains(file.c_str(), access);
+    fd = open(dir.c_str(), O_TMPFILE | O_RDWR, 0640);
+    ASSERT_GE(fd, 0);
+    EXPECT_EQ(sizeof(actual), fgetxattr(fd, access, &actual, sizeof(actual)));
+    EXPECT_EQ(0, memcmp(&acl, &actual, sizeof(acl)));
+    EXPECT_EQ(0, close(fd));
+    const std::string symlink_path = dir + "/link";
+    ASSERT_EQ(0, symlink("report", symlink_path.c_str()));
+    errno = 0;
+    EXPECT_EQ(-1, lgetxattr(symlink_path.c_str(), access, nullptr, 0));
+    EXPECT_EQ(EOPNOTSUPP, errno);
+    EXPECT_EQ(0, unlink(symlink_path.c_str()));
+    ASSERT_EQ(0, removexattr(file.c_str(), access));
+    EXPECT_EQ(0, removexattr(file.c_str(), access));
+    EXPECT_EQ(-1, getxattr(file.c_str(), access, nullptr, 0));
+    EXPECT_EQ(ENODATA, errno);
 }
 
 TEST(Ext4Xattr, ModeEquivalentAccessAclUpdatesModeWithoutStoringAnAttribute) {

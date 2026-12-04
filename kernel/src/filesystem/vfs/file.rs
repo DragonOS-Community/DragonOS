@@ -1,7 +1,7 @@
 use core::{
     fmt,
     ops::{Deref, DerefMut},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 
 use crate::filesystem::fsnotify::{self, FsEvent};
@@ -811,6 +811,9 @@ impl DerefMut for File {
 pub struct FileData {
     /// 唯一 open file description id，用于 flock owner 标识。
     open_file_id: usize,
+    /// Sticky across unlocks. Final drop only needs to revisit the lock table
+    /// for open descriptions that have actually used it.
+    flock_table_used: AtomicBool,
     inode: Arc<dyn IndexNode>,
     /// Original pathname inode when open substitutes a runtime special inode
     /// (for example, a named FIFO's LockedPipeInode).  Linux keeps this
@@ -1770,6 +1773,7 @@ impl File {
 
         let f = storage.init(|epitems| FileData {
             open_file_id: alloc_open_file_id(),
+            flock_table_used: AtomicBool::new(false),
             fsnotify_path_inode: (!Arc::ptr_eq(&inode, &path_inode)).then_some(path_inode),
             inode,
             io_fs,
@@ -3723,6 +3727,7 @@ impl File {
 
         let res = storage.init(|epitems| FileData {
             open_file_id: alloc_open_file_id(),
+            flock_table_used: AtomicBool::new(false),
             inode: self.inode.clone(),
             fsnotify_path_inode: self.fsnotify_path_inode.clone(),
             io_fs: self.io_fs.clone(),
@@ -3765,6 +3770,10 @@ impl File {
     #[inline]
     pub fn open_file_id(&self) -> usize {
         self.open_file_id
+    }
+
+    pub(super) fn mark_flock_table_used(&self) {
+        self.flock_table_used.store(true, Ordering::Relaxed);
     }
 
     #[inline]
@@ -4127,7 +4136,9 @@ impl Drop for File {
             }
         }
 
-        super::flock::release_all_for_file(self);
+        if self.flock_table_used.load(Ordering::Relaxed) {
+            super::flock::release_all_for_file(self);
+        }
         if self.mode().contains(FileMode::FMODE_OPENED)
             && !self.mode().contains(FileMode::FMODE_PATH)
         {

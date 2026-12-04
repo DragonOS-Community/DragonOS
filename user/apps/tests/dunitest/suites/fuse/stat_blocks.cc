@@ -81,6 +81,7 @@ protected:
                     result = fuse_write_reply(fd_, header.unique, 0, &entry, sizeof(entry));
                 }
             } else if (header.opcode == FUSE_GETATTR) {
+                if (header.nodeid == 2) allocated_getattrs_.fetch_add(1);
                 fuse_attr_out out {}; out.attr = attr(header.nodeid);
                 result = fuse_write_reply(fd_, header.unique, 0, &out, sizeof(out));
             } else if (header.opcode == FUSE_FORGET || header.opcode == 42 /* FUSE_BATCH_FORGET */) {
@@ -116,11 +117,24 @@ protected:
     bool mounted_ = false;
     std::atomic<bool> stop_ {false};
     std::atomic<int> error_ {0};
+    std::atomic<unsigned> allocated_getattrs_ {0};
     std::thread server_;
 };
 TEST_F(FuseBlocks, DaemonBlocksAre512SectorsIndependentOfSizeAndBlksize) {
     ASSERT_NO_FATAL_FAILURE(check("allocated", 37, 1));
     ASSERT_NO_FATAL_FAILURE(check("sparse", 0, 1024 * 1024));
+}
+TEST_F(FuseBlocks, LastCloseOfUnlockedPathDoesNotRefreshAttributes) {
+    int fd = open((root_ + "/allocated").c_str(), O_PATH);
+    ASSERT_GE(fd, 0) << strerror(errno);
+    // Attribute TTL is zero. Check that a real refresh reaches the daemon.
+    const unsigned before_stat = allocated_getattrs_.load();
+    struct stat st {};
+    EXPECT_EQ(0, fstat(fd, &st));
+    const unsigned before_close = allocated_getattrs_.load();
+    EXPECT_GT(before_close, before_stat);
+    EXPECT_EQ(0, close(fd));
+    EXPECT_EQ(before_close, allocated_getattrs_.load());
 }
 } // namespace
 

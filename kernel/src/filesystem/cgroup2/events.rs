@@ -109,6 +109,14 @@ impl CgroupEventOpen {
                     return Err(SystemError::ENODEV);
                 }
             }
+            EventSource::Pids {
+                node,
+                generation: source_generation,
+            } => {
+                if !Arc::ptr_eq(cgroup, node) || *source_generation != generation {
+                    return Err(SystemError::ENODEV);
+                }
+            }
         }
         Ok(())
     }
@@ -119,40 +127,42 @@ impl CgroupEventOpen {
         ty: super::files::CgroupCoreFile,
         generation: u64,
     ) -> Result<(alloc::vec::Vec<u8>, u64), SystemError> {
-        let snapshot = {
-            let _update = crate::cgroup::lock();
-            self.check_source(cgroup, ty, generation)?;
-            match &self.source {
-                EventSource::Memory { account, local } => (Some(account.snapshot()), None, *local),
-                EventSource::Core(node) => (
-                    None,
-                    Some(crate::cgroup::freezer::snapshot_events(node)),
-                    false,
-                ),
-            }
-        };
         // Numeric capture and source identity are atomic under UPDATE; formatting
         // may allocate and must run after releasing it.
-        if let Some(memory) = snapshot.0 {
-            Ok((
-                crate::cgroup::memory::stats::format_events(&memory, snapshot.2)?,
-                if snapshot.2 {
+        let update = crate::cgroup::lock();
+        self.check_source(cgroup, ty, generation)?;
+        match &self.source {
+            EventSource::Memory { account, local } => {
+                let memory = account.snapshot();
+                drop(update);
+                let sequence = if *local {
                     memory.local_event_sequence
                 } else {
                     memory.event_sequence
-                },
-            ))
-        } else {
-            let (populated, frozen, sequence) = snapshot.1.expect("core event snapshot");
-            Ok((
-                alloc::format!(
-                    "populated {}\nfrozen {}\n",
-                    u8::from(populated),
-                    u8::from(frozen)
-                )
-                .into_bytes(),
-                sequence,
-            ))
+                };
+                Ok((
+                    crate::cgroup::memory::stats::format_events(&memory, *local)?,
+                    sequence,
+                ))
+            }
+            EventSource::Core(node) => {
+                let (populated, frozen, sequence) = crate::cgroup::freezer::snapshot_events(node);
+                drop(update);
+                Ok((
+                    alloc::format!(
+                        "populated {}\nfrozen {}\n",
+                        u8::from(populated),
+                        u8::from(frozen)
+                    )
+                    .into_bytes(),
+                    sequence,
+                ))
+            }
+            EventSource::Pids { node, .. } => {
+                let count = node.pids_events_max();
+                drop(update);
+                Ok((super::files::encode_pids_events(count), count))
+            }
         }
     }
 

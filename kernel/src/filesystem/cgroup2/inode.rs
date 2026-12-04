@@ -198,6 +198,10 @@ impl Cgroup2Inode {
                 })
             }
             CgroupCoreFile::Events => Some(super::event_notify::EventSource::Core(cgroup.clone())),
+            CgroupCoreFile::PidsEvents => Some(super::event_notify::EventSource::Pids {
+                node: cgroup.clone(),
+                generation: file_generation,
+            }),
             _ => None,
         };
         let seen = source.as_ref().map_or(0, |source| source.sequence());
@@ -253,7 +257,13 @@ impl Cgroup2Inode {
         if !self.event_admitted.load(Ordering::Acquire) {
             return None;
         }
-        let sequence = self.event_source.as_ref()?.sequence();
+        let source = self.event_source.as_ref()?;
+        // Reconciliation is lazy. An old pids.events inode can remain alive
+        // through a watcher even after the controller acquired a new generation.
+        if matches!(source, super::event_notify::EventSource::Pids { .. }) && !source.is_online() {
+            return None;
+        }
+        let sequence = source.sequence();
         if sequence == self.event_seen.load(Ordering::Acquire) {
             return None;
         }
@@ -772,17 +782,11 @@ impl IndexNode for Cgroup2Inode {
                 }
             };
             let read = if let Some((cgroup, ty, generation)) = file {
-                if matches!(
-                    ty,
-                    CgroupCoreFile::MemoryEvents
-                        | CgroupCoreFile::MemoryEventsLocal
-                        | CgroupCoreFile::Events
-                ) {
-                    let source = {
+                if let Some(source) = self.event_source.clone() {
+                    {
                         let _update = crate::cgroup::lock();
                         files::check_live_file(&cgroup, ty, generation)?;
-                        self.event_source.clone().ok_or(SystemError::ENODEV)?
-                    };
+                    }
                     super::CgroupReadState::Events(super::events::CgroupEventOpen::new(source)?)
                 } else if flags.access_flags() == FileFlags::O_WRONLY {
                     super::CgroupReadState::None

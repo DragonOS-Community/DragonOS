@@ -23,6 +23,10 @@ pub(super) enum EventSource {
         local: bool,
     },
     Core(Arc<CgroupNode>),
+    Pids {
+        node: Arc<CgroupNode>,
+        generation: u64,
+    },
 }
 
 impl EventSource {
@@ -30,6 +34,7 @@ impl EventSource {
         match self {
             Self::Memory { account, local } => account.event_sequence(*local),
             Self::Core(node) => node.core_events_sequence(),
+            Self::Pids { node, .. } => node.pids_events_max(),
         }
     }
 
@@ -37,6 +42,12 @@ impl EventSource {
         match self {
             Self::Memory { account, .. } => account.is_online(),
             Self::Core(node) => crate::cgroup::cgroup_root().is_online(node),
+            Self::Pids { node, generation } => super::files::check_live_file(
+                node,
+                super::files::CgroupCoreFile::PidsEvents,
+                *generation,
+            )
+            .is_ok(),
         }
     }
 
@@ -45,6 +56,7 @@ impl EventSource {
             Self::Memory { local: false, .. } => "memory.events",
             Self::Memory { local: true, .. } => "memory.events.local",
             Self::Core(_) => "cgroup.events",
+            Self::Pids { .. } => "pids.events",
         }
     }
 }

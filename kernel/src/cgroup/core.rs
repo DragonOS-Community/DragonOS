@@ -677,11 +677,12 @@ impl CgroupNode {
     }
 
     pub fn pids_events_max(&self) -> u64 {
-        self.pids_events_max.load(Ordering::Relaxed)
+        self.pids_events_max.load(Ordering::Acquire)
     }
 
     pub fn inc_pids_events_max(&self) {
-        self.pids_events_max.fetch_add(1, Ordering::Relaxed);
+        self.pids_events_max.fetch_add(1, Ordering::Release);
+        crate::mm::memory_notify::request_file_events();
     }
 
     pub fn subtree_task_count(&self) -> usize {

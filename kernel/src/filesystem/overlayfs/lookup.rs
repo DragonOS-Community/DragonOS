@@ -188,10 +188,6 @@ fn find_locked_revalidated(
     replace_stale: bool,
 ) -> Result<Arc<dyn IndexNode>, system_error::SystemError> {
     let child_redirect = inode.child_redirect(name);
-    let version = inode.dir_version()?;
-    let context = LookupContext::current(inode);
-    let (cached, previous_slots) = state.cached_lookup(&version, name, context.as_ref());
-
     let mut upper_inode = None;
     let mut upper_file_type = None;
     let mut lower_visible_file_type = None;
@@ -212,9 +208,19 @@ fn find_locked_revalidated(
         }
     }
 
+    // A non-directory upper entry already determines which object is visible.
+    // Only refresh directory versions when the lookup can consult lower layers.
+    let consult_lower = matches!(upper_file_type, None | Some(FileType::Dir));
+    let (version, context) = if consult_lower {
+        (Some(inode.dir_version()?), LookupContext::current(inode))
+    } else {
+        (None, None)
+    };
+    let (cached, previous_slots) = state.cached_lookup(version.as_deref(), name, context.as_ref());
+
     let mut missing_slots = 0;
     let mut lower_inodes = Vec::new();
-    if matches!(upper_file_type, None | Some(FileType::Dir)) {
+    if consult_lower {
         let mut merge_dirs = upper_file_type == Some(FileType::Dir);
         for (slot, lower) in inode.lower_inodes.iter().enumerate() {
             // A bounded hint; additional layers always follow the normal path.

@@ -202,13 +202,20 @@ impl DirState {
 
     pub(super) fn cached_lookup(
         &self,
-        version: &[DirVersion],
+        version: Option<&[DirVersion]>,
         name: &str,
         context: Option<&lookup::LookupContext>,
     ) -> (Weak<OvlInode>, u64) {
         let mut data = self.data.lock();
-        Self::revalidate(&mut data, version)
-            .lookup_cache
+        let context = if let Some(version) = version {
+            Self::revalidate(&mut data, version);
+            context
+        } else {
+            // The caller still verifies the backing identity of the weak child.
+            // Lower miss hints require a current directory version.
+            None
+        };
+        data.lookup_cache
             .get(name)
             .map(|entry| entry.for_context(context))
             .unwrap_or_default()

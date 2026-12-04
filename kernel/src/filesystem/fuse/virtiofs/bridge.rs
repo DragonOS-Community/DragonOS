@@ -814,14 +814,6 @@ impl VirtioFsBridgeContext {
         )
     }
 
-    fn choose_unblocked_request_slot(&mut self) -> Result<usize, SystemError> {
-        Self::choose_unblocked_request_slot_in(
-            &mut self.next_request_slot,
-            &self.request_blocked,
-            self.request_vqs.len(),
-        )
-    }
-
     fn choose_unblocked_request_slot_in(
         next_request_slot: &mut usize,
         request_blocked: &[QueueBlockState],
@@ -846,11 +838,13 @@ impl VirtioFsBridgeContext {
     fn pump_ordinary_requests(&mut self) -> Result<usize, SystemError> {
         let mut pumped = 0usize;
         for _ in 0..VIRTIOFS_PUMP_BUDGET {
-            if !self.conn.has_pending_ordinary_requests() {
-                break;
-            }
-
-            let slot = match self.choose_unblocked_request_slot() {
+            // Keep the rotation unchanged until a request is actually queued.
+            let mut next_request_slot = self.next_request_slot;
+            let slot = match Self::choose_unblocked_request_slot_in(
+                &mut next_request_slot,
+                &self.request_blocked,
+                self.request_vqs.len(),
+            ) {
                 Ok(slot) => slot,
                 Err(SystemError::EAGAIN_OR_EWOULDBLOCK) => break,
                 Err(e) => return Err(e),
@@ -875,6 +869,7 @@ impl VirtioFsBridgeContext {
                 noreply,
                 queue: QueueKind::Request(slot),
             })?;
+            self.next_request_slot = next_request_slot;
             pumped += 1;
         }
         stats::on_virtiofs_pump_batch(pumped);

@@ -799,7 +799,6 @@ struct FuseConnInner {
     no_interrupt: bool,
     max_write_cap: usize,
     max_pages_limit: usize,
-    separate_hiprio_pending: bool,
     teardown_started: bool,
     hiprio_pending: VecDeque<Arc<FuseRequest>>,
     pending: VecDeque<Arc<FuseRequest>>,
@@ -821,9 +820,16 @@ struct DaxCleanup {
     revoke_failed: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FuseRequestTransport {
+    Device,
+    VirtioFs,
+}
+
 /// FUSE connection object (roughly equivalent to Linux `struct fuse_conn`).
 #[derive(Debug)]
 pub struct FuseConn {
+    request_transport: FuseRequestTransport,
     inner: resource_wait::ResourceMutex<FuseConnInner>,
     next_unique: AtomicU64,
     attr_epoch: AtomicU64,
@@ -870,7 +876,7 @@ impl FuseConn {
         Self::new_with_max_write_cap(
             Self::max_write_cap_for_user_read_chunk(),
             Self::kernel_init_flags(),
-            false,
+            FuseRequestTransport::Device,
             None,
             None,
             DaxMountMode::Never,
@@ -925,7 +931,7 @@ impl FuseConn {
         Ok(Self::new_with_max_write_cap(
             cap,
             init_flags,
-            true,
+            FuseRequestTransport::VirtioFs,
             Some(max_reply_size),
             dax_allocator,
             dax_mode,
@@ -935,12 +941,13 @@ impl FuseConn {
     fn new_with_max_write_cap(
         max_write_cap: usize,
         init_flags: u64,
-        separate_hiprio_pending: bool,
+        request_transport: FuseRequestTransport,
         backend_reply_limit: Option<usize>,
         dax_allocator: Option<Arc<DaxRangeAllocator>>,
         dax_mode: DaxMountMode,
     ) -> Arc<Self> {
         Arc::new(Self {
+            request_transport,
             inner: resource_wait::ResourceMutex::new(FuseConnInner {
                 connected: true,
                 mounted: false,
@@ -966,7 +973,6 @@ impl FuseConn {
                 no_interrupt: false,
                 max_write_cap,
                 max_pages_limit: Self::MAX_MAX_PAGES,
-                separate_hiprio_pending,
                 teardown_started: false,
                 hiprio_pending: VecDeque::new(),
                 pending: VecDeque::new(),

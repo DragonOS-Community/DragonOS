@@ -25,7 +25,7 @@ use super::super::protocol::{
 use super::{
     stats, trace, FuseCompletionKind, FuseConn, FusePendingResult, FusePendingState,
     FuseReplyCapacity, FuseReplyCapacitySource, FuseReplyContract, FuseRequest, FuseRequestCred,
-    FuseWaitMode,
+    FuseRequestTransport, FuseWaitMode,
 };
 use crate::filesystem::fuse::reply::FuseReply;
 use crate::filesystem::{
@@ -759,6 +759,8 @@ impl FuseConn {
     ) -> Result<(), SystemError> {
         let req_len = req.bytes.len();
         let opcode = req.opcode;
+        let hiprio = self.request_transport == FuseRequestTransport::VirtioFs
+            && Self::is_high_priority_opcode(opcode);
         let no_reply = matches!(req.reply_contract, FuseReplyContract::NoReply);
         debug_assert_eq!(
             no_reply,
@@ -774,7 +776,7 @@ impl FuseConn {
             }
             // Reserve every fallible container before publishing either owner.
             // An error may retain spare capacity, but never a visible request.
-            if g.separate_hiprio_pending && Self::is_high_priority_opcode(opcode) {
+            if hiprio {
                 g.hiprio_pending
                     .try_reserve(1)
                     .map_err(|_| SystemError::ENOMEM)?;
@@ -790,7 +792,7 @@ impl FuseConn {
             // an owner before its acquisition is observable.
             req.stats_mark_queued();
             stats::on_fuse_request_queued(req_len, no_reply);
-            if g.separate_hiprio_pending && Self::is_high_priority_opcode(opcode) {
+            if hiprio {
                 g.hiprio_pending.push_back(req);
             } else {
                 g.pending.push_back(req);
@@ -802,12 +804,18 @@ impl FuseConn {
         }
 
         trace::trace_fuse_request_queue(unique, opcode, req_len as u64, no_reply as u8);
-        self.read_wait.wakeup(None);
-        self.wake_bridge(stats::VirtioFsBridgeWakeSource::Request);
-        let _ = EventPoll::wakeup_epoll(
-            &self.epitems,
-            EPollEventType::EPOLLIN | EPollEventType::EPOLLRDNORM,
-        );
+        match self.request_transport {
+            FuseRequestTransport::Device => {
+                self.read_wait.wakeup(None);
+                let _ = EventPoll::wakeup_epoll(
+                    &self.epitems,
+                    EPollEventType::EPOLLIN | EPollEventType::EPOLLRDNORM,
+                );
+            }
+            FuseRequestTransport::VirtioFs => {
+                self.wake_bridge(stats::VirtioFsBridgeWakeSource::Request);
+            }
+        }
         Ok(())
     }
 }

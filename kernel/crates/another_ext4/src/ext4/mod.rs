@@ -64,8 +64,8 @@ impl InodeCache {
         }
     }
 
-    fn get(&self, id: InodeId) -> Option<InodeRef> {
-        self.entries.get(&id).cloned()
+    fn get(&self, id: InodeId) -> Option<&InodeRef> {
+        self.entries.get(&id)
     }
 
     fn insert(&mut self, inode_ref: InodeRef) {

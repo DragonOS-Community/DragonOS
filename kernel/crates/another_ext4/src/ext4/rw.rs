@@ -349,14 +349,14 @@ impl Ext4 {
         // insert an older value after publication. Transaction-private reads
         // use MetadataIo::read_inode and deliberately bypass this cache.
         // Try cache first
-        if let Some(cached) = self.inode_cache.lock().get(inode_id) {
+        if let Some(cached) = self.inode_cache.lock().get(inode_id).cloned() {
             return Ok(cached);
         }
-        // Cache miss: read from disk
-        let (block_id, offset) = self.inode_disk_pos(inode_id)?;
-        let block = self.read_block(block_id)?;
-        self.prepare_stats.record_inode_io();
-        let inode_ref = InodeRef::new(inode_id, Box::new(block.read_offset_as(offset)));
+        self.load_and_cache_inode(inode_id)
+    }
+
+    pub(super) fn load_and_cache_inode(&self, inode_id: InodeId) -> Result<InodeRef> {
+        let inode_ref = self.read_inode_uncached(inode_id)?;
         // Populate cache
         let cached = inode_ref.clone();
         self.inode_cache.lock().insert(cached);

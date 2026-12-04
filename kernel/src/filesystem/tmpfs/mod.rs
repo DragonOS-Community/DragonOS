@@ -43,11 +43,13 @@ use system_error::SystemError;
 use super::vfs::{
     file::{File, FileFlags, FilePrivateData},
     mount::MountFlags,
+    permission::{self, InodeOpContext},
+    posix_acl::{self, PosixAcl},
     utils::DName,
     FileSystem, FsCreationContext, FsInfo, FsReconfigureRequest, FsconfigPreparedData, IndexNode,
     InodeFlags, InodeId, InodeMode, LinkMutationCoordinator, LinkRemovalOutcome, Metadata,
     MetadataUpdate, OpenFileBehavior, PostWriteSyncPolicy, RenameOutcome, SetMetadataMask,
-    SpecialNodeData,
+    SpecialNodeData, XattrMutation, XattrWriteCheck,
 };
 
 use linkme::distributed_slice;
@@ -162,8 +164,8 @@ fn tmpfs_move_entry_between_dirs(
             return Ok(RenameOutcome::NoOp);
         }
         tmpfs_check_rename(
-            &src_dir.metadata,
-            &dst_dir.metadata,
+            src_dir,
+            dst_dir,
             &inode_to_move,
             Some(&existing),
             true,
@@ -233,8 +235,8 @@ fn tmpfs_move_entry_between_dirs(
         }
 
         tmpfs_check_rename(
-            &src_dir.metadata,
-            &dst_dir.metadata,
+            src_dir,
+            dst_dir,
             &inode_to_move,
             Some(&existing),
             false,
@@ -272,14 +274,7 @@ fn tmpfs_move_entry_between_dirs(
         }
         existing_guard.metadata.ctime = PosixTimeSpec::now();
     } else {
-        tmpfs_check_rename(
-            &src_dir.metadata,
-            &dst_dir.metadata,
-            &inode_to_move,
-            None,
-            false,
-            context,
-        )?;
+        tmpfs_check_rename(src_dir, dst_dir, &inode_to_move, None, false, context)?;
     }
 
     if flags.contains(RenameFlags::WHITEOUT) {
@@ -313,20 +308,15 @@ fn tmpfs_move_entry_between_dirs(
 }
 
 fn tmpfs_check_rename(
-    source_parent: &Metadata,
-    target_parent: &Metadata,
+    source_parent: &TmpfsInode,
+    target_parent: &TmpfsInode,
     source: &Arc<LockedTmpfsInode>,
     target: Option<&Arc<LockedTmpfsInode>>,
     exchange: bool,
     context: &crate::filesystem::vfs::permission::InodeOpContext,
 ) -> Result<(), SystemError> {
     let source = source.0.lock().metadata.clone();
-    crate::filesystem::vfs::permission::check_inode_delete(
-        source_parent,
-        &source,
-        source.file_type == FileType::Dir,
-        context,
-    )?;
+    source_parent.check_delete(&source, source.file_type == FileType::Dir, context)?;
     if let Some(target) = target {
         let target = target.0.lock().metadata.clone();
         let directory = if exchange {
@@ -334,14 +324,9 @@ fn tmpfs_check_rename(
         } else {
             source.file_type == FileType::Dir
         };
-        crate::filesystem::vfs::permission::check_inode_delete(
-            target_parent,
-            &target,
-            directory,
-            context,
-        )
+        target_parent.check_delete(&target, directory, context)
     } else {
-        crate::filesystem::vfs::permission::check_parent_create(target_parent, context, false)
+        target_parent.check_create(context, false)
     }
 }
 
@@ -387,18 +372,14 @@ fn tmpfs_prepare_whiteout(
     name: &DName,
     context: &crate::filesystem::vfs::permission::InodeOpContext,
 ) -> Result<Arc<LockedTmpfsInode>, SystemError> {
-    crate::filesystem::vfs::permission::check_parent_create(&dir.metadata, context, false)?;
-    let init = crate::filesystem::vfs::permission::child_inode_init_with_context(
-        &dir.metadata,
-        FileType::CharDevice,
-        InodeMode::S_IFCHR | InodeMode::from_bits_truncate(0o600),
-        context,
-    )?;
+    dir.check_create(context, false)?;
+    let (init, acl) = dir.child_init(FileType::CharDevice, InodeMode::S_IFCHR, context)?;
     let now = PosixTimeSpec::now();
     let whiteout = Arc::try_new(LockedTmpfsInode::new(TmpfsInode {
         parent: dir.self_ref.clone(),
         self_ref: Weak::default(),
         children: BTreeMap::new(),
+        acl,
         page_cache: None,
         metadata: Metadata {
             dev_id: 0,
@@ -612,14 +593,7 @@ impl LockedTmpfsInode {
                     return Ok(RenameOutcome::NoOp);
                 }
 
-                tmpfs_check_rename(
-                    &dir.metadata,
-                    &dir.metadata,
-                    &inode_to_move,
-                    Some(&existing),
-                    true,
-                    context,
-                )?;
+                tmpfs_check_rename(&dir, &dir, &inode_to_move, Some(&existing), true, context)?;
 
                 let now = PosixTimeSpec::now();
                 dir.children.insert(old_key.clone(), existing.clone());
@@ -648,14 +622,7 @@ impl LockedTmpfsInode {
                     return Ok(RenameOutcome::NoOp);
                 }
 
-                tmpfs_check_rename(
-                    &dir.metadata,
-                    &dir.metadata,
-                    &inode_to_move,
-                    Some(&existing),
-                    false,
-                    context,
-                )?;
+                tmpfs_check_rename(&dir, &dir, &inode_to_move, Some(&existing), false, context)?;
 
                 let existing_type = existing.0.lock().metadata.file_type;
                 if old_type == FileType::Dir && existing_type != FileType::Dir {
@@ -690,14 +657,7 @@ impl LockedTmpfsInode {
                 }
                 existing_guard.metadata.ctime = PosixTimeSpec::now();
             } else {
-                tmpfs_check_rename(
-                    &dir.metadata,
-                    &dir.metadata,
-                    &inode_to_move,
-                    None,
-                    false,
-                    context,
-                )?;
+                tmpfs_check_rename(&dir, &dir, &inode_to_move, None, false, context)?;
             }
 
             if flags.contains(RenameFlags::WHITEOUT) {
@@ -906,6 +866,7 @@ pub struct TmpfsInode {
     self_ref: Weak<LockedTmpfsInode>,
     children: BTreeMap<DName, Arc<LockedTmpfsInode>>,
     page_cache: Option<Arc<PageCache>>,
+    acl: TmpfsAcl,
     metadata: Metadata,
     fs: Weak<Tmpfs>,
     special_node: Option<SpecialNodeData>,
@@ -915,12 +876,79 @@ pub struct TmpfsInode {
     tmpfile_linkable: bool,
 }
 
+#[derive(Debug, Default)]
+struct TmpfsAcl {
+    access: Option<Arc<PosixAcl>>,
+    default: Option<Arc<PosixAcl>>,
+}
+
+impl TmpfsInode {
+    fn check_create(&self, context: &InodeOpContext, anonymous: bool) -> Result<(), SystemError> {
+        permission::check_parent_create_with_acl(&self.metadata, context, anonymous, || {
+            Ok(self.acl.access.clone())
+        })
+    }
+
+    fn check_delete(
+        &self,
+        victim: &Metadata,
+        directory: bool,
+        context: &InodeOpContext,
+    ) -> Result<(), SystemError> {
+        permission::check_inode_delete_with_acl(&self.metadata, victim, directory, context, || {
+            Ok(self.acl.access.clone())
+        })
+    }
+
+    fn child_init(
+        &self,
+        ty: FileType,
+        mode: InodeMode,
+        context: &InodeOpContext,
+    ) -> Result<(permission::ChildInodeInit, TmpfsAcl), SystemError> {
+        let mut init =
+            permission::child_inode_init_with_context(&self.metadata, ty, mode, context)?;
+        let mut attrs = TmpfsAcl::default();
+        if let Some(parent) = self
+            .acl
+            .default
+            .as_ref()
+            .filter(|_| ty != FileType::SymLink)
+        {
+            let (bits, extended) = parent
+                .creation_permissions(context.requested_rwx.unwrap_or(init.mode).bits() as u16);
+            init.mode =
+                (init.mode & !InodeMode::S_IRWXUGO) | InodeMode::from_bits_truncate(bits as u32);
+            if extended {
+                attrs.access = Some(match parent.with_mode(bits)? {
+                    Some(masked) => Arc::new(masked),
+                    None => parent.clone(),
+                });
+            }
+            if ty == FileType::Dir {
+                attrs.default = Some(parent.clone());
+            }
+        }
+        Ok((init, attrs))
+    }
+
+    fn chmod_acl(&mut self, mode: InodeMode) -> Result<(), SystemError> {
+        if let Some(acl) = &self.acl.access {
+            if let Some(masked) = acl.with_mode(mode.bits() as u16)? {
+                self.acl.access = Some(Arc::new(masked));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl TmpfsInode {
     pub fn new() -> Self {
         Self {
             parent: Weak::default(),
             self_ref: Weak::default(),
             children: BTreeMap::new(),
+            acl: TmpfsAcl::default(),
             page_cache: None,
             metadata: Metadata {
                 dev_id: 0,
@@ -1418,6 +1446,7 @@ impl Tmpfs {
                 parent: Weak::default(),
                 self_ref: Weak::default(),
                 children: BTreeMap::new(),
+                acl: TmpfsAcl::default(),
                 page_cache: None,
                 metadata: Metadata {
                     dev_id: 0,
@@ -1618,12 +1647,7 @@ impl LockedTmpfsInode {
         let name = DName::from(name);
         let to_delete = inode.children.get(&name).ok_or(SystemError::ENOENT)?;
         let deleted_inode = to_delete.0.lock();
-        crate::filesystem::vfs::permission::check_inode_delete(
-            &inode.metadata,
-            &deleted_inode.metadata,
-            false,
-            context,
-        )?;
+        inode.check_delete(&deleted_inode.metadata, false, context)?;
 
         drop(deleted_inode);
 
@@ -1669,12 +1693,7 @@ impl LockedTmpfsInode {
         tmpfs_require_live_dir(&inode)?;
         let to_delete = inode.children.get(&name).ok_or(SystemError::ENOENT)?;
         let deleted_inode = to_delete.0.lock();
-        crate::filesystem::vfs::permission::check_inode_delete(
-            &inode.metadata,
-            &deleted_inode.metadata,
-            true,
-            context,
-        )?;
+        inode.check_delete(&deleted_inode.metadata, true, context)?;
 
         // 检查目录是否为空（排除 "." 和 ".."）
         if !deleted_inode.children.is_empty() {
@@ -1733,6 +1752,7 @@ impl LockedTmpfsInode {
             if let Some((metadata, mask)) = prepared {
                 if mask.contains(SetMetadataMask::MODE) {
                     self.check_exec_mode_change(inode.metadata.mode, metadata.mode)?;
+                    inode.chmod_acl(metadata.mode)?;
                 }
                 crate::filesystem::vfs::merge_metadata_masked(&mut inode.metadata, &metadata, mask);
                 applied = mask;
@@ -2114,6 +2134,123 @@ impl IndexNode for LockedTmpfsInode {
         self
     }
 
+    fn supports_posix_acl(&self) -> bool {
+        self.0.lock().metadata.file_type != FileType::SymLink
+    }
+
+    fn access_acl(&self) -> Result<Option<Arc<PosixAcl>>, SystemError> {
+        Ok(self.0.lock().acl.access.clone())
+    }
+
+    fn getxattr(&self, name: &[u8], buf: &mut [u8]) -> Result<usize, SystemError> {
+        let inode = self.0.lock();
+        if inode.metadata.file_type == FileType::SymLink {
+            return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
+        }
+        let attr = match name {
+            posix_acl::ACCESS => &inode.acl.access,
+            posix_acl::DEFAULT => &inode.acl.default,
+            _ => return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP),
+        };
+        attr.as_ref().ok_or(SystemError::ENODATA)?.write_xattr(buf)
+    }
+
+    fn listxattr(&self, buf: &mut [u8]) -> Result<usize, SystemError> {
+        let inode = self.0.lock();
+        let mut len = 0;
+        for (name, attr) in [
+            (posix_acl::ACCESS, &inode.acl.access),
+            (posix_acl::DEFAULT, &inode.acl.default),
+        ] {
+            if attr.is_some() {
+                let end = len + name.len();
+                if !buf.is_empty() {
+                    if end >= buf.len() {
+                        return Err(SystemError::ERANGE);
+                    }
+                    buf[len..end].copy_from_slice(name);
+                    buf[end] = 0;
+                }
+                len = end + 1;
+            }
+        }
+        Ok(len)
+    }
+
+    fn mutate_xattr(
+        &self,
+        name: &[u8],
+        mutation: XattrMutation<'_>,
+        check: Option<&XattrWriteCheck<'_>>,
+    ) -> Result<usize, MemoryAllocationError> {
+        if !posix_acl::is_acl(name) {
+            if let Some(check) = check {
+                check(&self.metadata()?)?;
+            }
+            return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP.into());
+        }
+        let _operation = self.1.write();
+        let metadata = self.0.lock().metadata.clone();
+        if let Some(check) = check {
+            check(&metadata)?;
+        }
+        if metadata.file_type == FileType::SymLink {
+            return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP.into());
+        }
+        let mut acl = match mutation {
+            XattrMutation::Set(value, _) => PosixAcl::from_xattr(value)?,
+            XattrMutation::Remove => None,
+        };
+        if name == posix_acl::DEFAULT && metadata.file_type != FileType::Dir {
+            return if acl.is_some() {
+                Err(SystemError::EACCES.into())
+            } else {
+                Ok(0)
+            };
+        }
+        let cred = ProcessManager::current_cred();
+        if !cred.is_owner_or_capable(&metadata) {
+            return Err(SystemError::EPERM.into());
+        }
+        if let Some(parsed) = &acl {
+            let fs = self.0.lock().fs.upgrade().ok_or(SystemError::EIO)?;
+            if !Arc::ptr_eq(&fs.owner_user_ns, &INIT_USER_NAMESPACE) {
+                let owner = fs.owner_user_ns.inner.lock();
+                for entry in parsed.entries() {
+                    let map = match entry.tag {
+                        posix_acl::Tag::User => &owner.uid_map,
+                        posix_acl::Tag::Group => &owner.gid_map,
+                        _ => continue,
+                    };
+                    if map_id_up(map, entry.id).is_none() {
+                        return Err(SystemError::EINVAL.into());
+                    }
+                }
+            }
+        }
+        let mut inode = self.0.lock();
+        if name == posix_acl::DEFAULT {
+            inode.acl.default = acl.map(Arc::new);
+        } else {
+            let mut mode = inode.metadata.mode;
+            if let Some(parsed) = &acl {
+                let (bits, extended) = parsed.mode();
+                mode = (mode & !InodeMode::S_IRWXUGO) | InodeMode::from_bits_truncate(bits as u32);
+                if !extended {
+                    acl = None;
+                }
+            }
+            if mode.contains(InodeMode::S_ISGID) && !cred.may_preserve_sgid(&metadata) {
+                mode.remove(InodeMode::S_ISGID);
+            }
+            self.check_exec_mode_change(inode.metadata.mode, mode)?;
+            inode.metadata.mode = mode;
+            inode.acl.access = acl.map(Arc::new);
+        }
+        inode.metadata.ctime = PosixTimeSpec::now();
+        Ok(0)
+    }
+
     fn metadata(&self) -> Result<Metadata, SystemError> {
         let (mut metadata, cache) = {
             let inode = self.0.lock();
@@ -2162,6 +2299,7 @@ impl IndexNode for LockedTmpfsInode {
         let _guard = self.1.write();
         let mut inode = self.0.lock();
         self.check_exec_mode_change(inode.metadata.mode, metadata.mode)?;
+        inode.chmod_acl(metadata.mode)?;
         inode.metadata.atime = metadata.atime;
         inode.metadata.mtime = metadata.mtime;
         inode.metadata.ctime = metadata.ctime;
@@ -2181,6 +2319,7 @@ impl IndexNode for LockedTmpfsInode {
         let mut inode = self.0.lock();
         if mask.contains(SetMetadataMask::MODE) {
             self.check_exec_mode_change(inode.metadata.mode, metadata.mode)?;
+            inode.chmod_acl(metadata.mode)?;
         }
         crate::filesystem::vfs::merge_metadata_masked(&mut inode.metadata, metadata, mask);
         Ok(())
@@ -2196,6 +2335,7 @@ impl IndexNode for LockedTmpfsInode {
         let mut inode = self.0.lock();
         if mask.contains(SetMetadataMask::MODE) {
             self.check_exec_mode_change(inode.metadata.mode, requested.mode)?;
+            inode.chmod_acl(requested.mode)?;
         }
         crate::filesystem::vfs::merge_metadata_masked(&mut inode.metadata, &requested, mask);
         Ok(mask)
@@ -2501,13 +2641,8 @@ impl IndexNode for LockedTmpfsInode {
         if parent.children.contains_key(&name) {
             return Err(SystemError::EEXIST.into());
         }
-        crate::filesystem::vfs::permission::check_parent_create(&parent.metadata, context, false)?;
-        let init = crate::filesystem::vfs::permission::child_inode_init_with_context(
-            &parent.metadata,
-            FileType::SymLink,
-            InodeMode::S_IRWXUGO,
-            context,
-        )?;
+        parent.check_create(context, false)?;
+        let (init, acl) = parent.child_init(FileType::SymLink, InodeMode::S_IRWXUGO, context)?;
 
         let now = PosixTimeSpec::now();
         let inline = target.len() < SHORT_SYMLINK_LEN;
@@ -2515,6 +2650,7 @@ impl IndexNode for LockedTmpfsInode {
             parent: parent.self_ref.clone(),
             self_ref: Weak::default(),
             children: BTreeMap::new(),
+            acl,
             page_cache: None,
             metadata: Metadata {
                 dev_id: 0,
@@ -2622,19 +2758,15 @@ impl IndexNode for LockedTmpfsInode {
         if inode.children.contains_key(&name) {
             return Err(SystemError::EEXIST.into());
         }
-        crate::filesystem::vfs::permission::check_parent_create(&inode.metadata, context, false)?;
-        let init = crate::filesystem::vfs::permission::child_inode_init_with_context(
-            &inode.metadata,
-            file_type,
-            mode,
-            context,
-        )?;
+        inode.check_create(context, false)?;
+        let (init, acl) = inode.child_init(file_type, mode, context)?;
 
         let now = PosixTimeSpec::now();
         let result: Arc<LockedTmpfsInode> = Arc::new(LockedTmpfsInode::new(TmpfsInode {
             parent: inode.self_ref.clone(),
             self_ref: Weak::default(),
             children: BTreeMap::new(),
+            acl,
             page_cache: None,
             metadata: Metadata {
                 dev_id: 0,
@@ -2708,13 +2840,8 @@ impl IndexNode for LockedTmpfsInode {
         let parent = self.0.lock();
         // O_TMPFILE creates no child name. Linux permits it through a dirfd
         // whose directory was removed after the fd was opened.
-        crate::filesystem::vfs::permission::check_parent_create(&parent.metadata, context, true)?;
-        let init = crate::filesystem::vfs::permission::child_inode_init_with_context(
-            &parent.metadata,
-            FileType::File,
-            mode,
-            context,
-        )?;
+        parent.check_create(context, true)?;
+        let (init, acl) = parent.child_init(FileType::File, mode, context)?;
         let now = PosixTimeSpec::now();
         let inode_id = generate_inode_id();
         let fs = parent.fs.clone();
@@ -2722,6 +2849,7 @@ impl IndexNode for LockedTmpfsInode {
             parent: parent.self_ref.clone(),
             self_ref: Weak::default(),
             children: BTreeMap::new(),
+            acl,
             page_cache: None,
             metadata: Metadata {
                 dev_id: 0,
@@ -2792,7 +2920,7 @@ impl IndexNode for LockedTmpfsInode {
             return Err(SystemError::EEXIST.into());
         }
 
-        crate::filesystem::vfs::permission::check_parent_create(&inode.metadata, context, false)?;
+        inode.check_create(context, false)?;
         crate::filesystem::vfs::permission::check_inode_link_source(
             &other_locked.metadata,
             context,
@@ -3032,19 +3160,15 @@ impl IndexNode for LockedTmpfsInode {
             FileType::Socket => FileType::Socket,
             _ => return Err(SystemError::EINVAL.into()),
         };
-        crate::filesystem::vfs::permission::check_parent_create(&inode.metadata, context, false)?;
-        let init = crate::filesystem::vfs::permission::child_inode_init_with_context(
-            &inode.metadata,
-            file_type,
-            mode,
-            context,
-        )?;
+        inode.check_create(context, false)?;
+        let (init, acl) = inode.child_init(file_type, mode, context)?;
 
         let now = PosixTimeSpec::now();
         let nod = Arc::new(LockedTmpfsInode::new(TmpfsInode {
             parent: inode.self_ref.clone(),
             self_ref: Weak::default(),
             children: BTreeMap::new(),
+            acl,
             page_cache: None,
             metadata: Metadata {
                 dev_id: 0,

@@ -75,13 +75,15 @@ impl ConnectionInfo {
     /// This should be called once received data has been passed to the client, so there is buffer
     /// space available for more.
     pub fn done_forwarding(&mut self, length: usize) {
-        self.fwd_cnt += length as u32;
+        self.fwd_cnt = self.fwd_cnt.wrapping_add(length as u32);
     }
 
     /// Returns the number of bytes of RX buffer space the peer has available to receive packet body
     /// data from us.
     fn peer_free(&self) -> u32 {
-        self.peer_buf_alloc - (self.tx_cnt - self.peer_fwd_cnt)
+        let in_flight = self.tx_cnt.wrapping_sub(self.peer_fwd_cnt);
+        // The peer may shrink its buffer below the number of bytes in flight.
+        self.peer_buf_alloc.saturating_sub(in_flight)
     }
 
     fn new_header(&self, src_cid: u64) -> VirtioVsockHdr {
@@ -349,7 +351,7 @@ impl<H: Hal, T: Transport> VirtIOSocket<H, T> {
             len: len.into(),
             ..connection_info.new_header(self.guest_cid)
         };
-        connection_info.tx_cnt += len;
+        connection_info.tx_cnt = connection_info.tx_cnt.wrapping_add(len);
         self.send_packet_to_tx_queue(&header, buffer)
     }
 
@@ -533,6 +535,47 @@ mod tests {
     use alloc::{sync::Arc, vec};
     use core::ptr::NonNull;
     use std::sync::Mutex;
+
+    #[test]
+    fn peer_credit_tracks_shrinking_receive_window() {
+        let mut connection = ConnectionInfo {
+            tx_cnt: 32,
+            ..Default::default()
+        };
+        let credit_update = |buffer_allocation, forward_count| VsockEvent {
+            source: VsockAddr { cid: 2, port: 1024 },
+            destination: VsockAddr { cid: 3, port: 2048 },
+            event_type: VsockEventType::CreditUpdate,
+            buffer_status: VsockBufferStatus {
+                buffer_allocation,
+                forward_count,
+            },
+        };
+
+        connection.update_for_event(&credit_update(64, 8));
+        assert_eq!(connection.peer_free(), 40);
+        connection.update_for_event(&credit_update(12, 8));
+        assert_eq!(connection.peer_free(), 0);
+        connection.update_for_event(&credit_update(12, 20));
+        assert_eq!(connection.peer_free(), 0);
+        connection.update_for_event(&credit_update(12, 25));
+        assert_eq!(connection.peer_free(), 5);
+    }
+
+    #[test]
+    fn credit_counters_wrap_at_protocol_width() {
+        let mut connection = ConnectionInfo {
+            peer_buf_alloc: 12,
+            tx_cnt: 3,
+            peer_fwd_cnt: u32::MAX - 1,
+            fwd_cnt: u32::MAX - 1,
+            ..Default::default()
+        };
+
+        assert_eq!(connection.peer_free(), 7);
+        connection.done_forwarding(4);
+        assert_eq!(connection.fwd_cnt, 2);
+    }
 
     #[test]
     fn config() {

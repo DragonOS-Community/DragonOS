@@ -1,3 +1,5 @@
+use crate::cgroup::memory::io::MemoryIoSource;
+
 use super::{
     schedule_read_completion, Arc, AtomicUsize, Box, MMArch, MemoryAccount, MemoryAllocationError,
     MemoryManagementArch, ObjectAccount, Ordering, Page, PageCache, PageCacheBackend,
@@ -48,9 +50,7 @@ impl PageCacheReadBatchCompletion {
         page_count: usize,
         domain_io: Option<PageCacheDomainIoPermit>,
     ) -> Result<Self, SystemError> {
-        let task = crate::process::ProcessManager::current_pcb();
-        let owner = crate::cgroup::memory::account_for_task(&task);
-        let creator = crate::cgroup::memory::object_for_task(&task);
+        let (owner, creator) = MemoryIoSource::current_allocation_owners();
         Self::try_reserve(cache, start_index, page_count, domain_io, &owner, &creator)
             .map_err(PageCache::legacy_allocation_error)
     }

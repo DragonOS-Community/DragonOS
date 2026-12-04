@@ -1,3 +1,5 @@
+use crate::cgroup::memory::io::MemoryIoSource;
+
 use super::{
     pc_stats, Arc, AtomicU64, AtomicU8, MMArch, ManuallyDrop, MemoryAccount, MemoryAllocationError,
     MemoryManagementArch, ObjectAccount, Ordering, Page, PageCache, PageCacheManager,
@@ -348,9 +350,7 @@ impl PageCacheManager {
         page_count: usize,
         track_direct_read_stats: bool,
     ) -> Result<PageCacheReadDmaReservation, SystemError> {
-        let task = crate::process::ProcessManager::current_pcb();
-        let owner = crate::cgroup::memory::account_for_task(&task);
-        let creator = crate::cgroup::memory::object_for_task(&task);
+        let (owner, creator) = MemoryIoSource::current_allocation_owners();
         self.try_reserve_read_dma(
             start_page_index,
             page_count,

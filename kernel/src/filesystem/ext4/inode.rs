@@ -1,6 +1,7 @@
 mod dax;
 mod direct_read;
 
+use crate::cgroup::memory::io::MemoryIoSource;
 use crate::cgroup::memory::{object::ObjectAccount, MemoryAccount};
 use crate::mm::allocation::MemoryAllocationError;
 use crate::{
@@ -2995,9 +2996,7 @@ impl IndexNode for LockedExt4Inode {
             // 这等同于 Linux 的 noatime 挂载选项，避免每次读取引发
             // read_inode + write_inode 的额外磁盘 I/O。
             drop(data);
-            let task = crate::process::ProcessManager::current_pcb();
-            let owner = crate::cgroup::memory::account_for_task(&task);
-            let creator = crate::cgroup::memory::object_for_task(&task);
+            let (owner, creator) = MemoryIoSource::current_allocation_owners();
             page_cache.try_read(offset, buf, &owner, &creator)
         } else {
             self.read_direct(offset, len, buf, data).map_err(Into::into)
@@ -3072,9 +3071,7 @@ impl IndexNode for LockedExt4Inode {
         };
         drop(data);
         let len = len.min(writer.len());
-        let task = crate::process::ProcessManager::current_pcb();
-        let owner = crate::cgroup::memory::account_for_task(&task);
-        let creator = crate::cgroup::memory::object_for_task(&task);
+        let (owner, creator) = MemoryIoSource::current_allocation_owners();
         let mut scratch = vfs::read_buffer::ReadScratch::default();
         let mut total = 0;
         while total < len {
@@ -3265,9 +3262,7 @@ impl IndexNode for LockedExt4Inode {
             return Ok(vfs::PrimaryWriteResult::new(0));
         }
         drop(data);
-        let task = crate::process::ProcessManager::current_pcb();
-        let owner = crate::cgroup::memory::account_for_task(&task);
-        let creator = crate::cgroup::memory::object_for_task(&task);
+        let (owner, creator) = MemoryIoSource::current_allocation_owners();
         let _operation = self.begin_operation()?;
         let size_change = self.size_change_lock.read();
         self.remove_write_privileges_locked(context, stage)?;

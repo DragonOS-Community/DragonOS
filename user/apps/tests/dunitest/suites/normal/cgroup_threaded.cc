@@ -8,6 +8,8 @@
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <sys/epoll.h>
+#include <sys/inotify.h>
 #include <sys/socket.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
@@ -18,6 +20,7 @@
 #include <time.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,6 +30,14 @@
 #include <vector>
 
 namespace {
+
+struct ScopedFd {
+  explicit ScopedFd(int fd) : value(fd) {}
+  ScopedFd(const ScopedFd&) = delete;
+  ScopedFd& operator=(const ScopedFd&) = delete;
+  ~ScopedFd() { if (value >= 0) close(value); }
+  int value;
+};
 
 std::string Read(const std::string& path, int* error = nullptr) {
   int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -590,6 +601,170 @@ TEST_F(ThreadedCgroup, PidsAncestorRejectionCountsInEffectiveGroup) {
   ASSERT_EQ(0, Write(root_ + "/pids.max", "max"));
   EXPECT_EQ(0, Command(1, 'F').error);
   EXPECT_EQ("max 2", Read(b_ + "/pids.events"));
+}
+
+void ExpectPidsDirectoryModify(int fd, int watch) {
+  pollfd directory_poll{fd, POLLIN, 0};
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  bool found = false;
+  while (!found && std::chrono::steady_clock::now() < deadline) {
+    auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now()).count();
+    if (remaining <= 0) break;
+    int status = poll(&directory_poll, 1, static_cast<int>(remaining));
+    if (status < 0 && errno == EINTR) continue;
+    ASSERT_GE(status, 0);
+    if (status == 0) break;
+    alignas(inotify_event) char bytes[1024];
+    auto received = read(fd, bytes, sizeof(bytes));
+    ASSERT_GT(received, 0);
+    size_t offset = 0;
+    while (offset + sizeof(inotify_event) <= static_cast<size_t>(received)) {
+      const auto* entry = reinterpret_cast<const inotify_event*>(bytes + offset);
+      offset += sizeof(inotify_event) + entry->len;
+      ASSERT_LE(offset, static_cast<size_t>(received));
+      if (entry->wd == watch && (entry->mask & IN_MODIFY) &&
+          entry->len >= sizeof("pids.events") &&
+          std::memcmp(entry->name, "pids.events", sizeof("pids.events")) == 0) {
+        found = true;
+        break;
+      }
+    }
+  }
+  EXPECT_TRUE(found);
+}
+
+TEST_F(ThreadedCgroup, PidsAncestorRejectionNotifiesEffectiveGroup) {
+  Enable("pids");
+  ASSERT_EQ(0, Write(root_ + "/cgroup.subtree_control", "+pids"));
+  Topology();
+  Start(b_);
+  ASSERT_FALSE(HasFatalFailure());
+  ASSERT_EQ(0, Write(root_ + "/pids.max", "3"));
+
+  const auto path = b_ + "/pids.events";
+  ScopedFd leaf(open(path.c_str(), O_RDONLY | O_CLOEXEC));
+  ScopedFd other(open(path.c_str(), O_RDONLY | O_CLOEXEC));
+  ScopedFd ancestor(open((root_ + "/pids.events").c_str(), O_RDONLY | O_CLOEXEC));
+  ScopedFd epoll(epoll_create1(EPOLL_CLOEXEC));
+  ScopedFd notify(inotify_init1(IN_NONBLOCK | IN_CLOEXEC));
+  ScopedFd directory_notify(inotify_init1(IN_NONBLOCK | IN_CLOEXEC));
+  ASSERT_GE(epoll.value, 0);
+  ASSERT_GE(notify.value, 0);
+  ASSERT_GE(directory_notify.value, 0);
+  const int watch = inotify_add_watch(notify.value, path.c_str(), IN_MODIFY);
+  const int directory_watch = inotify_add_watch(directory_notify.value, b_.c_str(), IN_MODIFY);
+  ASSERT_GE(watch, 0);
+  ASSERT_GE(directory_watch, 0);
+
+  char record[64];
+  for (int fd : {leaf.value, other.value, ancestor.value}) {
+    ASSERT_GE(fd, 0);
+    ASSERT_GT(pread(fd, record, sizeof(record), 0), 0);
+  }
+  for (int fd : {leaf.value, ancestor.value}) {
+    epoll_event entry{};
+    entry.events = EPOLLPRI;
+    entry.data.fd = fd;
+    ASSERT_EQ(0, epoll_ctl(epoll.value, EPOLL_CTL_ADD, fd, &entry));
+  }
+  epoll_event ready[2]{};
+  EXPECT_EQ(0, epoll_wait(epoll.value, ready, 2, 0));
+  ASSERT_EQ(EAGAIN, Command(1, 'F').error);
+  ASSERT_EQ(1, epoll_wait(epoll.value, ready, 2, 5000));
+  EXPECT_EQ(leaf.value, ready[0].data.fd);
+  EXPECT_NE(0u, ready[0].events & EPOLLPRI);
+
+  pollfd notify_poll{notify.value, POLLIN, 0};
+  ASSERT_EQ(1, poll(&notify_poll, 1, 5000));
+  inotify_event event{};
+  ASSERT_EQ(sizeof(event), read(notify.value, &event, sizeof(event)));
+  EXPECT_EQ(watch, event.wd);
+  EXPECT_NE(0u, event.mask & IN_MODIFY);
+
+  ExpectPidsDirectoryModify(directory_notify.value, directory_watch);
+
+  ssize_t size = pread(leaf.value, record, sizeof(record), 0);
+  ASSERT_GT(size, 0);
+  EXPECT_EQ("max 1\n", std::string(record, size));
+  EXPECT_EQ(0, epoll_wait(epoll.value, ready, 2, 0));
+  pollfd unread{other.value, POLLPRI, 0};
+  EXPECT_EQ(1, poll(&unread, 1, 0));
+  EXPECT_NE(0, unread.revents & POLLPRI);
+  ASSERT_EQ(0, Write(root_ + "/pids.max", "max"));
+  ASSERT_EQ(0, Command(1, 'F').error);
+  EXPECT_EQ(0, epoll_wait(epoll.value, ready, 2, 100));
+  EXPECT_EQ("max 1", Read(path));
+}
+
+TEST_F(ThreadedCgroup, PidsEventsCannotObserveTheNextControllerGeneration) {
+  Enable("pids");
+  ASSERT_EQ(0, Write(root_ + "/cgroup.subtree_control", "+pids"));
+  Topology();
+  ASSERT_FALSE(HasFatalFailure());
+  const auto path = b_ + "/pids.events";
+  ScopedFd old(open(path.c_str(), O_RDONLY | O_CLOEXEC));
+  ScopedFd old_notify(inotify_init1(IN_NONBLOCK | IN_CLOEXEC));
+  ASSERT_GE(old.value, 0);
+  ASSERT_GE(old_notify.value, 0);
+  ASSERT_GE(inotify_add_watch(old_notify.value, path.c_str(), IN_MODIFY), 0);
+  char record[64];
+  ASSERT_GT(pread(old.value, record, sizeof(record), 0), 0);
+
+  ASSERT_EQ(0, Write(root_ + "/cgroup.subtree_control", "-pids"));
+  ASSERT_EQ(0, Write(root_ + "/cgroup.subtree_control", "+pids"));
+  EXPECT_EQ(-1, pread(old.value, record, sizeof(record), 0));
+  EXPECT_EQ(ENODEV, errno);
+  pollfd revoked{old.value, POLLPRI, 0};
+  ASSERT_EQ(1, poll(&revoked, 1, 0));
+  EXPECT_NE(0, revoked.revents & POLLERR);
+
+  ScopedFd fresh_notify(inotify_init1(IN_NONBLOCK | IN_CLOEXEC));
+  ASSERT_GE(fresh_notify.value, 0);
+  ASSERT_GE(inotify_add_watch(fresh_notify.value, path.c_str(), IN_MODIFY), 0);
+  inotify_event event{};
+  while (read(old_notify.value, &event, sizeof(event)) == sizeof(event)) {
+    EXPECT_EQ(0u, event.mask & IN_MODIFY);
+  }
+  Start(b_);
+  ASSERT_FALSE(HasFatalFailure());
+  ASSERT_EQ(0, Write(b_ + "/pids.max", "3"));
+  ASSERT_EQ(EAGAIN, Command(1, 'F').error);
+  pollfd fresh{fresh_notify.value, POLLIN, 0};
+  ASSERT_EQ(1, poll(&fresh, 1, 5000));
+
+  ASSERT_EQ(sizeof(event), read(fresh_notify.value, &event, sizeof(event)));
+  EXPECT_NE(0u, event.mask & IN_MODIFY);
+  // The notifier may process the fresh inode before visiting the old one.
+  pollfd old_watch{old_notify.value, POLLIN, 0};
+  ASSERT_GE(poll(&old_watch, 1, 100), 0);
+  while (read(old_notify.value, &event, sizeof(event)) == sizeof(event)) {
+    EXPECT_EQ(0u, event.mask & IN_MODIFY);
+  }
+  EXPECT_EQ("max 1", Read(path));
+}
+
+TEST_F(ThreadedCgroup, PidsDirectoryWatchSurvivesControllerReenable) {
+  Enable("pids");
+  Topology();
+  Start(b_);
+  ASSERT_FALSE(HasFatalFailure());
+  ASSERT_EQ(0, Write(root_ + "/pids.max", "3"));
+  ScopedFd notifications(inotify_init1(IN_NONBLOCK | IN_CLOEXEC));
+  ASSERT_GE(notifications.value, 0);
+  const int watch = inotify_add_watch(notifications.value, b_.c_str(), IN_MODIFY);
+  ASSERT_GE(watch, 0);
+
+  ASSERT_EQ(0, Write(root_ + "/cgroup.subtree_control", "+pids"));
+  ASSERT_EQ(EAGAIN, Command(1, 'F').error);
+  ExpectPidsDirectoryModify(notifications.value, watch);
+
+  ASSERT_EQ(0, Write(root_ + "/cgroup.subtree_control", "-pids"));
+  ASSERT_EQ(0, Write(root_ + "/cgroup.subtree_control", "+pids"));
+  // No child-file lookup after re-enabling the controller.
+  ASSERT_EQ(EAGAIN, Command(1, 'F').error);
+  ExpectPidsDirectoryModify(notifications.value, watch);
+  EXPECT_EQ("max 1", Read(b_ + "/pids.events"));
 }
 
 TEST_F(ThreadedCgroup, ThreadedControllersAllowInternalTasksDomainControllersDoNot) {

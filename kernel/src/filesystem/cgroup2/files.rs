@@ -529,7 +529,7 @@ pub(super) fn read_file(
         CgroupCoreFile::MemorySwapEvents => memory_swap_events(),
         CgroupCoreFile::PidsCurrent => format!("{}\n", cgroup.pids_current_count()).into_bytes(),
         CgroupCoreFile::PidsMax => encode_pids_max(cgroup.pids_max()),
-        CgroupCoreFile::PidsEvents => format!("max {}\n", cgroup.pids_events_max()).into_bytes(),
+        CgroupCoreFile::PidsEvents => encode_pids_events(cgroup.pids_events_max()),
     })
 }
 
@@ -1058,6 +1058,10 @@ fn encode_pids_max(limit: Option<usize>) -> Vec<u8> {
         Some(v) => format!("{}\n", v).into_bytes(),
         None => b"max\n".to_vec(),
     }
+}
+
+pub(super) fn encode_pids_events(count: u64) -> Vec<u8> {
+    format!("max {count}\n").into_bytes()
 }
 
 fn parse_pids_max(input: &str) -> Result<Option<usize>, SystemError> {

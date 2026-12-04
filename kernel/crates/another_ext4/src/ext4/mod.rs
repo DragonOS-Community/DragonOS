@@ -14,7 +14,9 @@ mod dir;
 mod extent;
 mod fallocate;
 pub use extent::{ReadPlan, ReadSegment};
-pub use fallocate::{ExistingBlockImageOutcome, NojournalInlineReservation, PreallocationProgress};
+pub use fallocate::{
+    ExistingBlockImageOutcome, InodeTimeUpdate, NojournalInlineReservation, PreallocationProgress,
+};
 mod high_level;
 mod metadata_cache;
 use metadata_cache::{MetadataBlockCache, PublicationPoint};

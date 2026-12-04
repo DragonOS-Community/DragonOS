@@ -454,6 +454,58 @@ struct Ext4FrozenMetadata {
     ctime_version: u64,
 }
 
+impl Ext4FrozenMetadata {
+    fn capture(inode: &Ext4Inode, dirty: InodeDirtyState) -> Self {
+        Self {
+            fs: inode.concret_fs(),
+            inode_num: inode.inner_inode_num,
+            dirty,
+            cached_size: inode.cached_file_size,
+            cached_times: inode.cached_times,
+            atime_version: inode.cached_atime_version,
+            mtime_version: inode.cached_mtime_version,
+            ctime_version: inode.cached_ctime_version,
+        }
+    }
+
+    fn pending_times(&self, inode: &Ext4Inode) -> another_ext4::InodeTimeUpdate {
+        another_ext4::InodeTimeUpdate {
+            atime: (self.dirty.contains(InodeDirtyState::ATIME_DIRTY)
+                && inode.durable_atime_version < self.atime_version)
+                .then_some(self.cached_times.atime),
+            mtime: (self.dirty.contains(InodeDirtyState::MTIME_DIRTY)
+                && inode.durable_mtime_version < self.mtime_version)
+                .then_some(self.cached_times.mtime),
+            ctime: (self.dirty.contains(InodeDirtyState::CTIME_DIRTY)
+                && inode.durable_ctime_version < self.ctime_version)
+                .then_some(self.cached_times.ctime),
+        }
+    }
+
+    // The caller retains metadata_commit_lock across submission and this
+    // acknowledgement. Cached timestamps can advance during that submission.
+    fn confirm_times(&self, inode: &mut Ext4Inode, times: another_ext4::InodeTimeUpdate) {
+        if times.atime.is_some() {
+            inode.durable_atime_version = inode.durable_atime_version.max(self.atime_version);
+            if inode.cached_atime_version == self.atime_version {
+                inode.dirty_state.remove(InodeDirtyState::ATIME_DIRTY);
+            }
+        }
+        if times.mtime.is_some() {
+            inode.durable_mtime_version = inode.durable_mtime_version.max(self.mtime_version);
+            if inode.cached_mtime_version == self.mtime_version {
+                inode.dirty_state.remove(InodeDirtyState::MTIME_DIRTY);
+            }
+        }
+        if times.ctime.is_some() {
+            inode.durable_ctime_version = inode.durable_ctime_version.max(self.ctime_version);
+            if inode.cached_ctime_version == self.ctime_version {
+                inode.dirty_state.remove(InodeDirtyState::CTIME_DIRTY);
+            }
+        }
+    }
+}
+
 /// Inode-local state for production delayed-allocation writeback.
 #[derive(Debug, Default)]
 struct DelallocInodeState {
@@ -1633,13 +1685,24 @@ impl Ext4DelayedSubmission {
                 pages.push((block, reservation));
             }
 
+            let (snapshot, times) = {
+                let guard = self.inode.inner.lock();
+                let snapshot = Ext4FrozenMetadata::capture(&guard, guard.dirty_state);
+                let times = snapshot.pending_times(&guard);
+                (snapshot, times)
+            };
             self.fs.retry_metadata_contention(|| {
                 self.fs
                     .fs
-                    .write_nojournal_inline_blocks(inode_num, &mut pages, old_eof, None, eof)
-            })
+                    .write_nojournal_inline_blocks(inode_num, &mut pages, old_eof, None, eof, times)
+            })?;
+            snapshot.confirm_times(&mut self.inode.inner.lock(), times);
+            Ok::<_, SystemError>(times)
         })();
-        result?;
+        let times = result?;
+        if times.atime.is_some() || times.mtime.is_some() || times.ctime.is_some() {
+            self.inode.release_clean_metadata_queue_owner(&self.fs);
+        }
         self.finish_completed()?;
         // Fail-stop cleanup can have skipped this inode while the
         // submission still owned its Claimed entries.
@@ -7616,29 +7679,15 @@ impl LockedExt4Inode {
                     | InodeDirtyState::CTIME_DIRTY,
             );
         }
-        Ok(Ext4FrozenMetadata {
-            fs: guard.concret_fs(),
-            inode_num: guard.inner_inode_num,
-            dirty,
-            cached_size: guard.cached_file_size,
-            cached_times: guard.cached_times,
-            atime_version: guard.cached_atime_version,
-            mtime_version: guard.cached_mtime_version,
-            ctime_version: guard.cached_ctime_version,
-        })
+        Ok(Ext4FrozenMetadata::capture(&guard, dirty))
     }
 
     fn flush_frozen_metadata(&self, snapshot: Ext4FrozenMetadata) -> Result<(), SystemError> {
         let _io = self.io_lock.lock();
         let _metadata_commit = self.metadata_commit_lock.lock();
-        let (current_size, durable_atime_version, durable_mtime_version, durable_ctime_version) = {
+        let (current_size, times) = {
             let guard = self.inner.lock();
-            (
-                guard.cached_file_size,
-                guard.durable_atime_version,
-                guard.durable_mtime_version,
-                guard.durable_ctime_version,
-            )
+            (guard.cached_file_size, snapshot.pending_times(&guard))
         };
 
         // Cached SIZE_DIRTY is growth-only. A concurrent truncate commits
@@ -7651,46 +7700,23 @@ impl LockedExt4Inode {
             .then_some(snapshot.cached_size)
             .flatten()
             .filter(|frozen| current_size.is_some_and(|current| current >= *frozen));
-        let atime = (snapshot.dirty.contains(InodeDirtyState::ATIME_DIRTY)
-            && durable_atime_version < snapshot.atime_version)
-            .then_some(snapshot.cached_times.atime);
-        let mtime = (snapshot.dirty.contains(InodeDirtyState::MTIME_DIRTY)
-            && durable_mtime_version < snapshot.mtime_version)
-            .then_some(snapshot.cached_times.mtime);
-        let ctime = (snapshot.dirty.contains(InodeDirtyState::CTIME_DIRTY)
-            && durable_ctime_version < snapshot.ctime_version)
-            .then_some(snapshot.cached_times.ctime);
-
-        if size.is_some() || atime.is_some() || mtime.is_some() || ctime.is_some() {
+        if size.is_some() || times.atime.is_some() || times.mtime.is_some() || times.ctime.is_some()
+        {
             snapshot.fs.retry_metadata_contention(|| {
-                snapshot
-                    .fs
-                    .fs
-                    .commit_inode_metadata(snapshot.inode_num, size, atime, mtime, ctime)
+                snapshot.fs.fs.commit_inode_metadata(
+                    snapshot.inode_num,
+                    size,
+                    times.atime,
+                    times.mtime,
+                    times.ctime,
+                )
             })?;
         }
 
         let mut guard = self.inner.lock();
-        if atime.is_some() {
-            guard.durable_atime_version = guard.durable_atime_version.max(snapshot.atime_version);
-        }
-        if mtime.is_some() {
-            guard.durable_mtime_version = guard.durable_mtime_version.max(snapshot.mtime_version);
-        }
-        if ctime.is_some() {
-            guard.durable_ctime_version = guard.durable_ctime_version.max(snapshot.ctime_version);
-        }
+        snapshot.confirm_times(&mut guard, times);
         if size.is_some() && guard.cached_file_size == snapshot.cached_size {
             guard.dirty_state.remove(InodeDirtyState::SIZE_DIRTY);
-        }
-        if atime.is_some() && guard.cached_atime_version == snapshot.atime_version {
-            guard.dirty_state.remove(InodeDirtyState::ATIME_DIRTY);
-        }
-        if mtime.is_some() && guard.cached_mtime_version == snapshot.mtime_version {
-            guard.dirty_state.remove(InodeDirtyState::MTIME_DIRTY);
-        }
-        if ctime.is_some() && guard.cached_ctime_version == snapshot.ctime_version {
-            guard.dirty_state.remove(InodeDirtyState::CTIME_DIRTY);
         }
         drop(guard);
         self.release_clean_metadata_queue_owner(&snapshot.fs);
@@ -7930,7 +7956,7 @@ impl LockedExt4Inode {
                             offset,
                             durable_eof: file_size,
                             inline_growth_from: None,
-                            // Direct writeback leaves time persistence to dirty_inodes.
+                            // Direct writeback takes the inode timestamp snapshot at submission.
                             mtime: 0,
                             ctime: 0,
                             mtime_version: 0,

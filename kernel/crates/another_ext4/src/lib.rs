@@ -22,7 +22,7 @@ pub use ext4::StartedSizeChange;
 pub use ext4::{
     BatchProgress, DelallocAppendBlockPublication, DelallocAppendBlockReservation,
     DelallocAppendBlockSubmitOutcome, DelallocAppendMapperAuthority, DelallocExtentNodePool,
-    DelallocLease, ExistingBlockImageOutcome, Ext4, InodeCreation, InodeOwner,
+    DelallocLease, ExistingBlockImageOutcome, Ext4, InodeCreation, InodeOwner, InodeTimeUpdate,
     MetadataMutationWaker, MetadataWriterRetry, MetadataWriterWait, NojournalInlineReservation,
     PreallocationProgress, ReadPlan, ReadSegment, SetAttr,
 };

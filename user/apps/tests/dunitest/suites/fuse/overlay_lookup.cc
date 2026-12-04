@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include <string>
+#include <sys/sysmacros.h>
 #include <sys/wait.h>
 #include "fuse_gtest_common.h"
 
@@ -9,6 +10,7 @@ protected:
     std::string root, lower, empty, merged;
     int fuse_fd = -1, dirfd = -1;
     bool serving = false, fuse_mounted = false, overlay_mounted = false;
+    bool upper_mounted = false;
     pthread_t thread{};
     fuse_daemon_args daemon{};
     volatile int stop = 0, initialized = 0;
@@ -51,6 +53,7 @@ protected:
     void TearDown() override {
         if (dirfd >= 0) close(dirfd);
         if (overlay_mounted) EXPECT_EQ(0, umount(merged.c_str()));
+        if (upper_mounted) EXPECT_EQ(0, umount(empty.c_str()));
         if (fuse_mounted) EXPECT_EQ(0, umount(lower.c_str()));
         stop = 1;
         if (fuse_fd >= 0) close(fuse_fd);
@@ -106,6 +109,70 @@ TEST_F(OverlayLowerLookup, ParentGetattrFailureDoesNotHideExistingChild) {
         ASSERT_TRUE(S_ISREG(st.st_mode));
     }
 }
+TEST_F(OverlayLowerLookup, UpperFileDoesNotRefreshShadowedLowerParent) {
+    ASSERT_EQ(0, close(dirfd));
+    dirfd = -1;
+    ASSERT_EQ(0, umount(merged.c_str()));
+    overlay_mounted = false;
+
+    ASSERT_EQ(0, mount("tmpfs", empty.c_str(), "tmpfs", 0, nullptr));
+    upper_mounted = true;
+    const std::string upper = empty + "/upper", work = empty + "/work";
+    ASSERT_EQ(0, mkdir(upper.c_str(), 0755));
+    ASSERT_EQ(0, mkdir(work.c_str(), 0755));
+    ASSERT_EQ(0, fuseg_write_file((upper + "/visible").c_str(), "upper"));
+    ASSERT_EQ(0, fuseg_write_file((upper + "/new-lookup").c_str(), "second"));
+    ASSERT_EQ(0, fuseg_write_file((lower + "/dir/masked").c_str(), "lower"));
+    ASSERT_EQ(0, mknod((upper + "/masked").c_str(), S_IFCHR | 0600, makedev(0, 0)));
+    ASSERT_EQ(0, mkdir((upper + "/merged-dir").c_str(), 0755));
+    ASSERT_EQ(0, mkdir((lower + "/dir/merged-dir").c_str(), 0755));
+
+    const auto options = "lowerdir=" + lower + "/dir,upperdir=" + upper + ",workdir=" + work;
+    ASSERT_EQ(0, mount("overlay", merged.c_str(), "overlay", 0, options.c_str()));
+    overlay_mounted = true;
+    dirfd = open(merged.c_str(), O_DIRECTORY | O_RDONLY);
+    ASSERT_GE(dirfd, 0);
+
+    // Initialize the shared directory identity, but leave new-lookup cold.
+    struct stat st{};
+    ASSERT_EQ(0, fstatat(dirfd, "visible", &st, 0));
+    ASSERT_EQ(5, st.st_size);
+
+    __atomic_store_n(&daemon.dir_getattrs_before_failure, 1u, __ATOMIC_RELAXED);
+    const int upper_result = fstatat(dirfd, "new-lookup", &st, 0);
+    const int upper_error = errno;
+    const unsigned int lower_fault_pending = __atomic_exchange_n(
+        &daemon.dir_getattrs_before_failure, 0u, __ATOMIC_RELAXED);
+    EXPECT_EQ(0, upper_result) << strerror(upper_error);
+    if (upper_result == 0) EXPECT_EQ(6, st.st_size);
+    EXPECT_EQ(1u, lower_fault_pending);
+
+    __atomic_store_n(&daemon.dir_getattrs_before_failure, 1u, __ATOMIC_RELAXED);
+    const int masked_result = fstatat(dirfd, "masked", &st, 0);
+    const int masked_error = errno;
+    EXPECT_EQ(1u, __atomic_exchange_n(&daemon.dir_getattrs_before_failure, 0u, __ATOMIC_RELAXED));
+    EXPECT_EQ(-1, masked_result);
+    EXPECT_EQ(ENOENT, masked_error);
+
+    __atomic_store_n(&daemon.dir_getattrs_before_failure, 1u, __ATOMIC_RELAXED);
+    const int merged_result = fstatat(dirfd, "merged-dir", &st, 0);
+    const int merged_error = errno;
+    EXPECT_EQ(0u, __atomic_exchange_n(&daemon.dir_getattrs_before_failure, 0u, __ATOMIC_RELAXED));
+    EXPECT_EQ(-1, merged_result);
+    EXPECT_EQ(ENOENT, merged_error);
+    ASSERT_EQ(0, fstatat(dirfd, "merged-dir", &st, 0));
+    EXPECT_TRUE(S_ISDIR(st.st_mode));
+
+    // Lower lookups still refresh the version and propagate the injected ENOENT.
+    __atomic_store_n(&daemon.dir_getattrs_before_failure, 1u, __ATOMIC_RELAXED);
+    const int lower_result = fstatat(dirfd, "existing", &st, 0);
+    const int lower_error = errno;
+    EXPECT_EQ(0u, __atomic_exchange_n(&daemon.dir_getattrs_before_failure, 0u, __ATOMIC_RELAXED));
+    EXPECT_EQ(-1, lower_result);
+    EXPECT_EQ(ENOENT, lower_error);
+    EXPECT_EQ(0, fstatat(dirfd, "existing", &st, 0));
+}
+
 } // namespace
 
 int main(int argc, char **argv) {

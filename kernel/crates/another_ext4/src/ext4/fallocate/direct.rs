@@ -439,12 +439,10 @@ impl Ext4 {
             candidate.inode.set_fs_block_count(blocks);
             candidate.inode.set_size(durable_end);
             if let (Some(home), Some(data)) = (tail_home, old_tail) {
-                self.block_device
-                    .write_block(&Block::new(home, try_copy_bytes(data)?))?;
+                self.block_device.write_blocks(home, &data[..])?;
             }
             for (&home, (data, _)) in claims.iter().zip(pages.iter()) {
-                self.block_device
-                    .write_block(&Block::new(home, try_copy_bytes(data)?))?;
+                self.block_device.write_blocks(home, &data[..])?;
             }
             let nodes = if let Some(trace) = &trace {
                 if !trace.new_tree_homes.is_empty() || trace.touched_tree_homes.len() > pages.len()

@@ -2,10 +2,13 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/sched.h>
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <sys/ptrace.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -270,6 +273,49 @@ TEST(PidNamespaceExit, DetachesInitTraceesBeforeWaiting) {
 
 TEST(PidNamespaceExit, ConcurrentForkCannotEscapeShutdown) {
     for (int i = 0; i < 8; ++i) InNamespace(ForkRacesShutdown);
+}
+
+// The inherited procfs mount exposes the PID namespace of the test runner.
+TEST(PidNamespaceExit, ReapingChildPreservesSiblingWithOverlappingPid) {
+    InNamespace([] {
+        int ids[2];
+        Check(pipe(ids) == 0, 1);
+        pid_t first = fork();
+        Check(first >= 0, 2);
+        if (first == 0) {
+            close(ids[0]);
+            char link[32] = {};
+            Check(readlink("/proc/self", link, sizeof(link) - 1) > 0, 3);
+            pid_t outer_pid = 0;
+            Check(sscanf(link, "%d", &outer_pid) == 1, 4);
+            Check(write(ids[1], &outer_pid, sizeof(outer_pid)) == sizeof(outer_pid), 5);
+            _exit(0);
+        }
+        close(ids[1]);
+        pid_t requested = 0;
+        Check(read(ids[0], &requested, sizeof(requested)) == sizeof(requested), 6);
+        close(ids[0]);
+        Check(requested > 1 && requested != first, 7);
+        struct clone_args args = {};
+        args.set_tid = reinterpret_cast<uintptr_t>(&requested);
+        args.set_tid_size = 1;
+        args.exit_signal = SIGCHLD;
+        pid_t second = syscall(SYS_clone3, &args, sizeof(args));
+        if (second == 0) _exit(42);
+        Check(second == requested, 8);
+
+        siginfo_t info{};
+        Check(waitid(P_PID, second, &info, WEXITED | WNOWAIT) == 0, 9);
+        Reap(first);
+        int status = 0;
+        pid_t waited = waitpid(-1, &status, 0);
+        if (waited != second) {
+            dprintf(STDERR_FILENO, "waitpid(-1) returned %d, errno %d, expected child %d\n",
+                    waited, errno, second);
+            waitpid(second, nullptr, 0);
+        }
+        Check(waited == second && WIFEXITED(status) && WEXITSTATUS(status) == 42, 10);
+    });
 }
 
 TEST(PidNamespaceExit, WaitsForZombieOwnedByOuterParent) {

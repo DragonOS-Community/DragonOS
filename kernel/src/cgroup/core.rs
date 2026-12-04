@@ -103,6 +103,8 @@ pub struct CgroupNode {
     pub(super) freezer: super::freezer::NodeState,
     pids_max: RwLock<Option<usize>>,
     pids_events_max: AtomicU64,
+    // Directory watches survive controller resets, unlike pids.events files.
+    pids_event_sequence: AtomicU64,
     pids_account: Arc<super::pids_account::PidsAccount>,
     /// Inclusive live population, serialized by cgroup_accounting_lock.
     populated_tasks: AtomicUsize,
@@ -164,6 +166,7 @@ impl CgroupNode {
             freezer: super::freezer::NodeState::default(),
             pids_max: RwLock::new(None),
             pids_events_max: AtomicU64::new(0),
+            pids_event_sequence: AtomicU64::new(0),
             pids_account: super::pids_account::PidsAccount::try_new(None)
                 .expect("initial pids account allocation failed"),
             populated_tasks: AtomicUsize::new(0),
@@ -210,6 +213,7 @@ impl CgroupNode {
             freezer: super::freezer::NodeState::default(),
             pids_max: RwLock::new(None),
             pids_events_max: AtomicU64::new(0),
+            pids_event_sequence: AtomicU64::new(0),
             pids_account: super::pids_account::PidsAccount::try_new(Some(
                 parent.pids_account.clone(),
             ))?,
@@ -682,7 +686,12 @@ impl CgroupNode {
 
     pub fn inc_pids_events_max(&self) {
         self.pids_events_max.fetch_add(1, Ordering::Release);
+        self.pids_event_sequence.fetch_add(1, Ordering::Release);
         crate::mm::memory_notify::request_file_events();
+    }
+
+    pub(crate) fn pids_event_sequence(&self) -> u64 {
+        self.pids_event_sequence.load(Ordering::Acquire)
     }
 
     pub fn subtree_task_count(&self) -> usize {

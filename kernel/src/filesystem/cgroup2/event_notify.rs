@@ -16,6 +16,13 @@ use super::inode::Cgroup2Inode;
 
 pub(super) static INODES: WeakRegistry<Cgroup2Inode> = WeakRegistry::new();
 
+pub(super) struct Delivery {
+    pub(super) sequence: u64,
+    pub(super) name: &'static str,
+    pub(super) file: Option<Arc<Cgroup2Inode>>,
+    pub(super) directory: Option<Arc<Cgroup2Inode>>,
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum EventSource {
     Memory {
@@ -51,7 +58,7 @@ impl EventSource {
         }
     }
 
-    fn name(&self) -> &'static str {
+    pub(super) fn name(&self) -> &'static str {
         match self {
             Self::Memory { local: false, .. } => "memory.events",
             Self::Memory { local: true, .. } => "memory.events.local",
@@ -68,37 +75,35 @@ pub(crate) fn has_watchers() -> bool {
 pub(crate) fn notify() {
     INODES.for_each(
         |inode| {
-            let Some(source) = inode.event_source.as_ref() else {
-                return;
-            };
             let Some(fs) = inode.event_filesystem() else {
                 return;
             };
             let Some(delivery) = inode.event_delivery() else {
                 return;
             };
-            let (sequence, child, parent) = delivery;
-            let child: Arc<dyn IndexNode> = child;
-            let parent: Option<Arc<dyn IndexNode>> =
-                parent.map(|inode| inode as Arc<dyn IndexNode>);
             // Watch registration goes through MountFSInode, so bare dev_id=0
             // is not its object identity. This exact backend owns the same
             // canonical SB used by every bind/namespace projection.
-            let Ok(child_target) = fs.event_target(&child) else {
+            let target = |inode: Arc<Cgroup2Inode>| {
+                let inode: Arc<dyn IndexNode> = inode;
+                fs.event_target(&inode)
+            };
+            let Ok(file) = delivery.file.map(target).transpose() else {
                 return;
             };
-            let parent_target = parent
-                .as_ref()
-                .and_then(|parent| fs.event_target(parent).ok());
+            let directory = delivery.directory.and_then(|inode| target(inode).ok());
+            if file.is_none() && directory.is_none() {
+                return;
+            }
             fsnotify_targets(
                 FsEvent::MODIFY,
-                parent_target.as_ref().map(|parent| (parent, source.name())),
-                Some(&child_target),
+                directory.as_ref().map(|parent| (parent, delivery.name)),
+                file.as_ref(),
                 0,
                 false,
             );
             // A producer during delivery remains pending for the next pass.
-            inode.event_seen.store(sequence, Ordering::Release);
+            inode.event_seen.store(delivery.sequence, Ordering::Release);
         },
         |inode| inode.event_registration.load(Ordering::Acquire) != 0,
     );

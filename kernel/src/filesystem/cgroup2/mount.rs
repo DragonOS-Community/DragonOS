@@ -39,7 +39,7 @@ impl Cgroup2Fs {
         flags: MountFlags,
         owner: Arc<crate::process::namespace::user_namespace::UserNamespace>,
     ) -> Result<Arc<Self>, SystemError> {
-        let root_inode = Cgroup2Inode::new_dir(String::new(), root_cg);
+        let root_inode = Cgroup2Inode::new_dir(String::new(), root_cg)?;
         let superblock = Arc::try_new(
             crate::filesystem::vfs::mount::SuperBlockState::new_with_owner(flags, owner),
         )

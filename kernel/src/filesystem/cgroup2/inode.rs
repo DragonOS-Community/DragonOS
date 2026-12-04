@@ -65,13 +65,15 @@ enum Cgroup2InodeKind {
 }
 
 impl Cgroup2Inode {
-    pub(super) fn new_dir(name: String, cgroup: Arc<CgroupNode>) -> Arc<Self> {
+    pub(super) fn new_dir(name: String, cgroup: Arc<CgroupNode>) -> Result<Arc<Self>, SystemError> {
         let permissions = cgroup.file_permissions_instance("", 0o755);
-        Arc::new_cyclic(|weak| Self {
+        let has_pids_events = cgroup.parent().is_some();
+        let seen = cgroup.pids_event_sequence();
+        let inode = Arc::new_cyclic(|weak| Self {
             self_ref: weak.clone(),
             fs: RwSem::new(Weak::new()),
             event_source: None,
-            event_seen: AtomicU64::new(0),
+            event_seen: AtomicU64::new(seen),
             event_registration: AtomicUsize::new(0),
             event_admitted: AtomicBool::new(false),
             inner: SpinLock::new(Cgroup2InodeInner {
@@ -101,7 +103,11 @@ impl Cgroup2Inode {
                     children: HashMap::new(),
                 },
             }),
-        })
+        });
+        if has_pids_events {
+            Self::register_event_inode(&inode)?;
+        }
+        Ok(inode)
     }
 
     pub(super) fn set_fs(&self, fs: Weak<Cgroup2Fs>) {
@@ -245,30 +251,58 @@ impl Cgroup2Inode {
             }),
         });
         if inode.event_source.is_some() {
-            super::event_notify::INODES.register(&inode, |id| {
-                inode.event_registration.store(id, Ordering::Release)
-            })?;
+            Self::register_event_inode(&inode)?;
         }
         Ok(inode)
     }
 
-    pub(super) fn event_delivery(&self) -> Option<(u64, Arc<Self>, Option<Arc<Self>>)> {
+    fn register_event_inode(inode: &Arc<Self>) -> Result<(), SystemError> {
+        super::event_notify::INODES.register(inode, |id| {
+            inode.event_registration.store(id, Ordering::Release)
+        })
+    }
+
+    pub(super) fn event_delivery(&self) -> Option<super::event_notify::Delivery> {
         let _update = crate::cgroup::lock();
         if !self.event_admitted.load(Ordering::Acquire) {
             return None;
         }
-        let source = self.event_source.as_ref()?;
+        let seen = self.event_seen.load(Ordering::Acquire);
+        let Some(source) = self.event_source.as_ref() else {
+            // Directory watches survive replacement of the pids.events file.
+            // Deliver the named event even if the new file has not been looked up.
+            let cgroup = self.cgroup()?;
+            let sequence = cgroup.pids_event_sequence();
+            if sequence == seen || !cgroup_root().is_online(&cgroup) {
+                return None;
+            }
+            return Some(super::event_notify::Delivery {
+                sequence,
+                name: "pids.events",
+                file: None,
+                directory: Some(self.self_ref.upgrade()?),
+            });
+        };
         // Reconciliation is lazy. An old pids.events inode can remain alive
         // through a watcher even after the controller acquired a new generation.
-        if matches!(source, super::event_notify::EventSource::Pids { .. }) && !source.is_online() {
+        let pids = matches!(source, super::event_notify::EventSource::Pids { .. });
+        if pids && !source.is_online() {
             return None;
         }
         let sequence = source.sequence();
-        if sequence == self.event_seen.load(Ordering::Acquire) {
+        if sequence == seen {
             return None;
         }
-        let inner = self.inner.lock();
-        Some((sequence, self.self_ref.upgrade()?, inner.parent.upgrade()))
+        Some(super::event_notify::Delivery {
+            sequence,
+            name: source.name(),
+            file: Some(self.self_ref.upgrade()?),
+            directory: if pids {
+                None
+            } else {
+                self.inner.lock().parent.upgrade()
+            },
+        })
     }
 
     /// A notifier can outlive unmount's mark retirement. Pin the actual
@@ -290,6 +324,7 @@ impl Cgroup2Inode {
     /// Explicit cancellation is necessary even if the notifier temporarily
     /// upgraded a private inode and is waiting for the birth UPDATE guard.
     fn cancel_private_files(dir: &Arc<Self>) {
+        dir.cancel_event_registration();
         let children = {
             let mut inner = dir.inner.lock();
             match &mut inner.kind {
@@ -502,7 +537,7 @@ impl Cgroup2Inode {
         };
 
         let child_cgroup = parent_cgroup.child(name).ok_or(SystemError::ENOENT)?;
-        let child = Cgroup2Inode::new_dir(name.to_string(), child_cgroup);
+        let child = Cgroup2Inode::new_dir(name.to_string(), child_cgroup)?;
         Self::bind_private_child(parent, &child);
         let prepared = (|| {
             Self::sync_managed_files_locked(&child)?;
@@ -1049,7 +1084,7 @@ impl IndexNode for Cgroup2Inode {
                         ),
                     );
                 }
-                let child = Cgroup2Inode::new_dir(name.to_string(), node.clone());
+                let child = Cgroup2Inode::new_dir(name.to_string(), node.clone())?;
                 Self::bind_private_child(&this, &child);
                 let birth = (|| {
                     Self::sync_managed_files_locked(&child)?;

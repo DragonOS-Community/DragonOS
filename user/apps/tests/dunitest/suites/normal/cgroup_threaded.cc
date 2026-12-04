@@ -603,6 +603,37 @@ TEST_F(ThreadedCgroup, PidsAncestorRejectionCountsInEffectiveGroup) {
   EXPECT_EQ("max 2", Read(b_ + "/pids.events"));
 }
 
+void ExpectPidsDirectoryModify(int fd, int watch) {
+  pollfd directory_poll{fd, POLLIN, 0};
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  bool found = false;
+  while (!found && std::chrono::steady_clock::now() < deadline) {
+    auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now()).count();
+    if (remaining <= 0) break;
+    int status = poll(&directory_poll, 1, static_cast<int>(remaining));
+    if (status < 0 && errno == EINTR) continue;
+    ASSERT_GE(status, 0);
+    if (status == 0) break;
+    alignas(inotify_event) char bytes[1024];
+    auto received = read(fd, bytes, sizeof(bytes));
+    ASSERT_GT(received, 0);
+    size_t offset = 0;
+    while (offset + sizeof(inotify_event) <= static_cast<size_t>(received)) {
+      const auto* entry = reinterpret_cast<const inotify_event*>(bytes + offset);
+      offset += sizeof(inotify_event) + entry->len;
+      ASSERT_LE(offset, static_cast<size_t>(received));
+      if (entry->wd == watch && (entry->mask & IN_MODIFY) &&
+          entry->len >= sizeof("pids.events") &&
+          std::memcmp(entry->name, "pids.events", sizeof("pids.events")) == 0) {
+        found = true;
+        break;
+      }
+    }
+  }
+  EXPECT_TRUE(found);
+}
+
 TEST_F(ThreadedCgroup, PidsAncestorRejectionNotifiesEffectiveGroup) {
   Enable("pids");
   ASSERT_EQ(0, Write(root_ + "/cgroup.subtree_control", "+pids"));
@@ -651,34 +682,7 @@ TEST_F(ThreadedCgroup, PidsAncestorRejectionNotifiesEffectiveGroup) {
   EXPECT_EQ(watch, event.wd);
   EXPECT_NE(0u, event.mask & IN_MODIFY);
 
-  pollfd directory_poll{directory_notify.value, POLLIN, 0};
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  bool found = false;
-  while (!found && std::chrono::steady_clock::now() < deadline) {
-    auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-        deadline - std::chrono::steady_clock::now()).count();
-    if (remaining <= 0) break;
-    int status = poll(&directory_poll, 1, static_cast<int>(remaining));
-    if (status < 0 && errno == EINTR) continue;
-    ASSERT_GE(status, 0);
-    if (status == 0) break;
-    alignas(inotify_event) char bytes[1024];
-    auto received = read(directory_notify.value, bytes, sizeof(bytes));
-    ASSERT_GT(received, 0);
-    size_t offset = 0;
-    while (offset + sizeof(inotify_event) <= static_cast<size_t>(received)) {
-      const auto* entry = reinterpret_cast<const inotify_event*>(bytes + offset);
-      offset += sizeof(inotify_event) + entry->len;
-      ASSERT_LE(offset, static_cast<size_t>(received));
-      if (entry->wd == directory_watch && (entry->mask & IN_MODIFY) &&
-          entry->len >= sizeof("pids.events") &&
-          std::memcmp(entry->name, "pids.events", sizeof("pids.events")) == 0) {
-        found = true;
-        break;
-      }
-    }
-  }
-  EXPECT_TRUE(found);
+  ExpectPidsDirectoryModify(directory_notify.value, directory_watch);
 
   ssize_t size = pread(leaf.value, record, sizeof(record), 0);
   ASSERT_GT(size, 0);
@@ -738,6 +742,29 @@ TEST_F(ThreadedCgroup, PidsEventsCannotObserveTheNextControllerGeneration) {
     EXPECT_EQ(0u, event.mask & IN_MODIFY);
   }
   EXPECT_EQ("max 1", Read(path));
+}
+
+TEST_F(ThreadedCgroup, PidsDirectoryWatchSurvivesControllerReenable) {
+  Enable("pids");
+  Topology();
+  Start(b_);
+  ASSERT_FALSE(HasFatalFailure());
+  ASSERT_EQ(0, Write(root_ + "/pids.max", "3"));
+  ScopedFd notifications(inotify_init1(IN_NONBLOCK | IN_CLOEXEC));
+  ASSERT_GE(notifications.value, 0);
+  const int watch = inotify_add_watch(notifications.value, b_.c_str(), IN_MODIFY);
+  ASSERT_GE(watch, 0);
+
+  ASSERT_EQ(0, Write(root_ + "/cgroup.subtree_control", "+pids"));
+  ASSERT_EQ(EAGAIN, Command(1, 'F').error);
+  ExpectPidsDirectoryModify(notifications.value, watch);
+
+  ASSERT_EQ(0, Write(root_ + "/cgroup.subtree_control", "-pids"));
+  ASSERT_EQ(0, Write(root_ + "/cgroup.subtree_control", "+pids"));
+  // No child-file lookup after re-enabling the controller.
+  ASSERT_EQ(EAGAIN, Command(1, 'F').error);
+  ExpectPidsDirectoryModify(notifications.value, watch);
+  EXPECT_EQ("max 1", Read(b_ + "/pids.events"));
 }
 
 TEST_F(ThreadedCgroup, ThreadedControllersAllowInternalTasksDomainControllersDoNot) {

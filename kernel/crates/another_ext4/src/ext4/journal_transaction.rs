@@ -728,27 +728,11 @@ impl Transaction<'_> {
                 false,
             );
         }
-        let mut next_home = None;
-        let mut run = 0;
-        let mut longest = 1;
-        for &home in self.staged.keys() {
-            run = if next_home == Some(home) { run + 1 } else { 1 };
-            longest = longest.max(run);
-            if longest == MAX_COALESCED_WRITE_BLOCKS {
-                break;
-            }
-            next_home = home.checked_add(1);
-        }
-        let mut scratch = Vec::new();
-        // Coalescing is optional, including after an earlier phase became durable.
-        if longest > 1 && scratch.try_reserve_exact(longest * BLOCK_SIZE).is_err() {
-            longest = 1;
-        }
         let images = self
             .staged
             .values()
             .map(|block| (block.home, block.bytes()));
-        if let Err(error) = write_contiguous_blocks(device, images, &mut scratch, longest) {
+        if let Err(error) = write_private_blocks(device, images) {
             return self.fail(error, CommitFailure::CommitUncertain, true);
         }
         if let Err(error) = device.flush() {
@@ -1367,6 +1351,30 @@ fn update_superblock(
 fn write_bytes(device: &dyn BlockDevice, id: PBlockId, bytes: &[u8; BLOCK_SIZE]) -> Result<()> {
     let image = try_copy_bytes(bytes)?;
     device.write_block(&Block::new(id, image))
+}
+
+/// Write private block images in submission order, combining adjacent homes
+/// within the same persistence phase when a bounded scratch buffer is available.
+pub(super) fn write_private_blocks<'a>(
+    device: &dyn BlockDevice,
+    blocks: impl Iterator<Item = (PBlockId, &'a [u8; BLOCK_SIZE])> + Clone,
+) -> Result<()> {
+    let mut next_home = None;
+    let mut run = 0;
+    let mut longest = 1;
+    for (home, _) in blocks.clone() {
+        run = if next_home == Some(home) { run + 1 } else { 1 };
+        longest = longest.max(run);
+        if longest == MAX_COALESCED_WRITE_BLOCKS {
+            break;
+        }
+        next_home = home.checked_add(1);
+    }
+    let mut scratch = Vec::new();
+    if longest > 1 && scratch.try_reserve_exact(longest * BLOCK_SIZE).is_err() {
+        longest = 1;
+    }
+    write_contiguous_blocks(device, blocks, &mut scratch, longest)
 }
 
 fn write_contiguous_blocks<'a>(

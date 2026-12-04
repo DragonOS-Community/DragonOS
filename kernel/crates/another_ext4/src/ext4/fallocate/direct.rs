@@ -5,7 +5,11 @@
 use super::PreallocationProgress;
 use crate::ext4::low_level::DIRECT_RANGE_MAX_BLOCKS;
 use crate::ext4::DelallocLease;
-use crate::ext4::{extent::ExtentEditTrace, journal_transaction::Transaction, Ext4};
+use crate::ext4::{
+    extent::ExtentEditTrace,
+    journal_transaction::{write_private_blocks, Transaction},
+    Ext4,
+};
 use crate::{constants::*, ext4_defs::*, prelude::*};
 
 const DATA_BATCH: usize = 64;
@@ -25,7 +29,10 @@ pub struct NojournalInlineReservation {
 fn inline_free_entries(inode: &InodeRef) -> Result<usize> {
     let root = inode.inode.extent_root();
     let header = root.header();
-    if !header.check_magic() || usize::from(header.max_entries_count()) > root.entry_capacity() {
+    if !header.check_magic()
+        || header.max_entries_count() == 0
+        || usize::from(header.max_entries_count()) > root.entry_capacity()
+    {
         return Err(Ext4Error::new(ErrCode::EIO));
     }
     if header.depth() != 0 {
@@ -232,7 +239,7 @@ impl Ext4 {
         let _inode_mutation = self.inode_mutation_locks[self.inode_mutation_lock_index(inode_id)]
             .try_lock()
             .ok_or_else(|| Ext4Error::new(ErrCode::EAGAIN))?;
-        let (owner, free_entries, external) = if cached_only {
+        let (owner, inline_slots, available_slots) = if cached_only {
             let cache = self
                 .inode_cache
                 .try_lock()
@@ -241,26 +248,38 @@ impl Ext4 {
                 return Ok(None);
             };
             let (owner, slots) = self.inline_hole_capacity(inode, logical)?;
-            (owner, slots, false)
+            (owner, slots, slots)
         } else {
             let inode = self.read_inode(inode_id)?;
             if inode.inode.extent_root().header().depth() == 1 {
                 self.validate_range_inode(&inode)?;
                 (
                     (inode_id, inode.inode.generation()),
+                    0,
                     self.external_hole_slots(&inode, logical, append)?,
-                    true,
                 )
             } else {
                 let (owner, slots) = self.inline_hole_capacity(&inode, logical)?;
-                (owner, slots, false)
+                let root = inode.inode.extent_root();
+                let entries = usize::from(root.header().entries_count());
+                let at_right_edge = entries == 0 || {
+                    let last = root.extent_at(entries - 1);
+                    u64::from(logical)
+                        >= u64::from(last.start_lblock()) + u64::from(last.block_count())
+                };
+                let available_slots = if append && at_right_edge {
+                    ExtentNode::entry_capacity_for(BLOCK_SIZE) - entries
+                } else {
+                    slots
+                };
+                (owner, slots, available_slots)
             }
         };
         let lease = self.reserve_inline_block_locked(
             owner,
             logical,
-            free_entries,
-            u64::from(external),
+            inline_slots,
+            available_slots,
             cached_only,
         )?;
         Ok(Some(NojournalInlineReservation {
@@ -340,10 +359,9 @@ impl Ext4 {
             return Err(Ext4Error::new(ErrCode::EAGAIN));
         }
         let external = inode.inode.extent_root().header().depth() == 1;
-        if external && (old_tail.is_some() || pages.len() > DATA_BATCH) {
-            return Err(Ext4Error::new(ErrCode::ENOTSUP));
-        }
-        if !external && pages.len() > inline_free_entries(&inode)? {
+        let may_promote = !external && pages.len() > inline_free_entries(&inode)?;
+        let may_edit_leaf = external || may_promote;
+        if may_edit_leaf && (old_tail.is_some() || pages.len() > DATA_BATCH) {
             return Err(Ext4Error::new(ErrCode::ENOTSUP));
         }
         if durable_end.div_ceil(BLOCK_SIZE as u64) > u64::from(MAX_BLOCKS) {
@@ -365,7 +383,7 @@ impl Ext4 {
         {
             return Err(Ext4Error::new(ErrCode::EINVAL));
         }
-        if external {
+        if may_edit_leaf {
             if durable_end > old_end {
                 // Each reservation owns a previously unmapped page. Require
                 // complete snapshots for every page exposing new bytes,
@@ -378,9 +396,10 @@ impl Ext4 {
                 {
                     return Err(Ext4Error::new(ErrCode::EINVAL));
                 }
-            } else if pages
-                .iter()
-                .any(|(_, r)| (u64::from(r.logical) + 1) * BLOCK_SIZE as u64 > old_end)
+            } else if may_promote
+                || pages
+                    .iter()
+                    .any(|(_, r)| (u64::from(r.logical) + 1) * BLOCK_SIZE as u64 > old_end)
             {
                 return Err(Ext4Error::new(ErrCode::ENOTSUP));
             }
@@ -399,20 +418,20 @@ impl Ext4 {
         } else {
             None
         };
-        let mut trace = external.then(ExtentEditTrace::new).transpose()?;
-        let mut retire = reserved(if external { pages.len() } else { 0 })?;
-        let mut metadata_debits = reserved(if external { pages.len() } else { 0 })?;
-        let mut claims = reserved(pages.len() * if external { 2 } else { 1 })?;
+        let mut trace = may_edit_leaf.then(ExtentEditTrace::new).transpose()?;
+        let mut retire = reserved(if may_edit_leaf { pages.len() } else { 0 })?;
+        let mut metadata_debits = reserved(if may_edit_leaf { pages.len() } else { 0 })?;
+        let mut claims = reserved(pages.len() * if may_edit_leaf { 2 } else { 1 })?;
         let mut debits = reserved(pages.len())?;
         let mut ownership =
-            self.transaction_start(pages.len() * if external { 7 } else { 3 } + 1)?;
+            self.transaction_start(pages.len() * if may_edit_leaf { 7 } else { 3 } + 1)?;
         let prepared = (|| {
             let mut candidate = InodeRef::new(
                 inode_id,
                 Box::try_new(inode.inode.as_ref().clone())
                     .map_err(|_| Ext4Error::new(ErrCode::ENOMEM))?,
             );
-            for (_, reservation) in pages.iter() {
+            for (page, (_, reservation)) in pages.iter().enumerate() {
                 let (range, debit) = self.transaction_alloc_delalloc_range(
                     &mut ownership,
                     inode_id,
@@ -424,6 +443,31 @@ impl Ext4 {
                 debits.push(debit);
                 claims.push(range.first);
                 let extent = Extent::new(reservation.logical, range.first, 1);
+                let root = candidate.inode.extent_root();
+                if may_promote
+                    && root.header().depth() == 0
+                    && root.header().entries_count() == root.header().max_entries_count()
+                    && !Extent::can_append(
+                        root.extent_at(usize::from(root.header().entries_count()) - 1),
+                        &extent,
+                    )
+                {
+                    let (leaf, debit) = self.transaction_alloc_delalloc_metadata_block(
+                        &mut ownership,
+                        inode_id,
+                        None,
+                        &reservation.lease,
+                    )?;
+                    metadata_debits.push((page, debit));
+                    trace.as_mut().unwrap().record_new(leaf.first)?;
+                    self.stage_inline_extent_promotion(
+                        &mut ownership,
+                        &mut candidate,
+                        leaf.first,
+                        extent,
+                    )?;
+                    continue;
+                }
                 self.transaction_insert_allocated_extent_traced(
                     &mut ownership,
                     &mut candidate,
@@ -434,18 +478,21 @@ impl Ext4 {
             let blocks = inode
                 .inode
                 .fs_block_count()
-                .checked_add(claims.len() as u64)
+                .checked_add((claims.len() + metadata_debits.len()) as u64)
                 .ok_or_else(|| Ext4Error::new(ErrCode::EIO))?;
             candidate.inode.set_fs_block_count(blocks);
             candidate.inode.set_size(durable_end);
             if let (Some(home), Some(data)) = (tail_home, old_tail) {
                 self.block_device.write_blocks(home, &data[..])?;
             }
-            for (&home, (data, _)) in claims.iter().zip(pages.iter()) {
-                self.block_device.write_blocks(home, &data[..])?;
-            }
+            let data_images = claims
+                .iter()
+                .copied()
+                .zip(pages.iter().map(|(data, _)| *data));
+            write_private_blocks(self.block_device.as_ref(), data_images)?;
             let nodes = if let Some(trace) = &trace {
-                if !trace.new_tree_homes.is_empty() || trace.touched_tree_homes.len() > pages.len()
+                if trace.new_tree_homes.len() != metadata_debits.len()
+                    || trace.touched_tree_homes.len() > pages.len()
                 {
                     return Err(Ext4Error::new(ErrCode::EIO));
                 }
@@ -456,10 +503,13 @@ impl Ext4 {
                     &mut claims,
                     &mut retire,
                     |tx| {
-                        let lease = &pages[metadata_debits.len()].1.lease;
+                        // Only a pre-existing external node needs a private
+                        // copy. Its batch admission reserved a block per page.
+                        let page = metadata_debits.len();
+                        let lease = &pages[page].1.lease;
                         let (range, debit) = self
                             .transaction_alloc_delalloc_metadata_block(tx, inode_id, None, lease)?;
-                        metadata_debits.push(debit);
+                        metadata_debits.push((page, debit));
                         Ok(range.first)
                     },
                 )?
@@ -490,25 +540,26 @@ impl Ext4 {
         let restore = result.is_err() && !self.metadata_mutations_terminal();
         let mut settlement_error = None;
         if restore {
-            for debit in metadata_debits.drain(..).rev() {
+            for (_, debit) in metadata_debits.drain(..).rev() {
                 if let Err(error) = self.rollback_delalloc_allocation(debit) {
                     self.poison(ErrCode::EIO);
                     settlement_error.get_or_insert(error);
                 }
             }
         }
-        let mut metadata = metadata_debits.iter_mut();
-        for (mut debit, (_, reservation)) in debits.into_iter().zip(pages.iter_mut()) {
+        let mut metadata = metadata_debits.iter_mut().peekable();
+        for (page, (mut debit, (_, reservation))) in
+            debits.into_iter().zip(pages.iter_mut()).enumerate()
+        {
             let settlement = if restore {
                 self.rollback_delalloc_allocation(debit)
-            } else if external {
-                self.finalize_delalloc_append_block(
-                    &mut reservation.lease,
-                    &mut debit,
-                    metadata.next(),
-                )
             } else {
-                self.commit_delalloc_allocation(debit, &mut reservation.lease)
+                let leaf_debit = if metadata.peek().is_some_and(|(owner, _)| *owner == page) {
+                    metadata.next().map(|(_, debit)| debit)
+                } else {
+                    None
+                };
+                self.finalize_delalloc_append_block(&mut reservation.lease, &mut debit, leaf_debit)
             };
             if let Err(error) = settlement {
                 self.poison(ErrCode::EIO);

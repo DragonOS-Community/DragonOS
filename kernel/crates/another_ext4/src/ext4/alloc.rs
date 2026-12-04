@@ -978,13 +978,14 @@ impl Ext4 {
     }
 
     /// Caller holds the inode mutation lock and a metadata gate guard.
-    /// Each distinct hole can use one block and one inline entry.
+    /// Each hole can consume one extent slot. Once the private root's slots
+    /// are committed, reserve a private leaf block with each future page.
     pub(in crate::ext4) fn reserve_inline_block_locked(
         &self,
         owner: (InodeId, u32),
         logical: LBlockId,
-        free_entries: usize,
-        metadata_blocks: u64,
+        inline_slots: usize,
+        available_slots: usize,
         try_only: bool,
     ) -> Result<DelallocLease> {
         self.mutate_delalloc_ledger(try_only, |allocation| {
@@ -1003,13 +1004,13 @@ impl Ext4 {
                 }
                 pending += 1;
             }
-            if pending >= free_entries {
+            if pending >= available_slots {
                 return Err(Ext4Error::new(ErrCode::ENOTSUP));
             }
             allocation.reserve_delalloc_claim(
                 free_blocks,
                 1,
-                metadata_blocks,
+                u64::from(pending >= inline_slots),
                 Some((owner, logical)),
             )
         })

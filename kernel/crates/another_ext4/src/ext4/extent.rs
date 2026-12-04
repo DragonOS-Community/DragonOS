@@ -176,7 +176,7 @@ impl ExtentEditTrace {
         Ok(())
     }
 
-    fn record_new(&mut self, home: PBlockId) -> Result<()> {
+    pub(super) fn record_new(&mut self, home: PBlockId) -> Result<()> {
         Self::record(&mut self.new_tree_homes, home)?;
         Self::record(&mut self.touched_tree_homes, home)
     }
@@ -465,6 +465,55 @@ impl Ext4 {
         })
     }
 
+    /// Stage an append that moves a full inline root to a single private leaf.
+    /// The caller owns the leaf's allocation and accounts for its publication.
+    pub(super) fn stage_inline_extent_promotion(
+        &self,
+        transaction: &mut super::journal_transaction::Transaction<'_>,
+        inode: &mut InodeRef,
+        leaf_home: PBlockId,
+        extent: Extent,
+    ) -> Result<()> {
+        let root = inode.inode.extent_root();
+        self.validate_extent_node(inode.id, &root)?;
+        let header = root.header();
+        if header.depth() != 0
+            || header.entries_count() == 0
+            || header.entries_count() != header.max_entries_count()
+        {
+            return Err(Ext4Error::new(ErrCode::EINVAL));
+        }
+        let entries = usize::from(header.entries_count());
+        let last = root.extent_at(entries - 1);
+        if u64::from(extent.start_lblock())
+            < u64::from(last.start_lblock()) + u64::from(last.block_count())
+        {
+            return Err(Ext4Error::new(ErrCode::EINVAL));
+        }
+
+        let generation = header.generation();
+        let first_lblock = root.extent_at(0).start_lblock();
+        let image = self.transaction_block_for_update(transaction, leaf_home)?;
+        let mut leaf = ExtentNodeMut::from_bytes(image);
+        leaf.init(0, generation);
+        for index in 0..entries {
+            *leaf.fake_extent_mut_at(index) = (*root.extent_at(index)).into();
+        }
+        *leaf.fake_extent_mut_at(entries) = extent.into();
+        leaf.header_mut().set_entries_count((entries + 1) as u16);
+        Self::set_extent_block_checksum(
+            self.read_super_block_cached().metadata_checksum_seed(),
+            inode,
+            image,
+        );
+
+        let mut root = inode.inode.extent_root_mut();
+        root.init(1, generation);
+        root.header_mut().set_entries_count(1);
+        *root.extent_index_mut_at(0) = ExtentIndex::new(first_lblock, leaf_home);
+        Ok(())
+    }
+
     pub(super) fn stage_journaled_right_spine_append(
         &self,
         transaction: &mut super::journal_transaction::Transaction<'_>,
@@ -494,22 +543,7 @@ impl Ext4 {
                 let home = homes
                     .next()
                     .ok_or_else(|| Ext4Error::new(ErrCode::EINVAL))?;
-                let generation = root.header().generation();
-                let first_lblock = root.extent_at(0).start_lblock();
-                let old: Vec<Extent> = (0..entries).map(|index| *root.extent_at(index)).collect();
-                let image = self.transaction_block_for_update(transaction, home)?;
-                let mut leaf = ExtentNodeMut::from_bytes(image);
-                leaf.init(0, generation);
-                for (index, extent) in old.into_iter().enumerate() {
-                    *leaf.fake_extent_mut_at(index) = extent.into();
-                }
-                *leaf.fake_extent_mut_at(entries) = new_extent.into();
-                leaf.header_mut().set_entries_count((entries + 1) as u16);
-                Self::set_extent_block_checksum(seed, inode, image);
-                let mut root = inode.inode.extent_root_mut();
-                root.init(1, generation);
-                root.header_mut().set_entries_count(1);
-                *root.extent_index_mut_at(0) = ExtentIndex::new(first_lblock, home);
+                self.stage_inline_extent_promotion(transaction, inode, home, new_extent)?;
             }
         } else {
             let leaf_home = *plan
@@ -1038,44 +1072,7 @@ impl Ext4 {
             if leaf_home.is_some() {
                 return Err(Ext4Error::new(ErrCode::EINVAL));
             }
-            let (old_entries, generation, first_lblock, old_extents) = {
-                let root = inode.inode.extent_root();
-                self.validate_extent_node(inode.id, &root)?;
-                if root.header().depth() != 0
-                    || root.header().entries_count() != root.header().max_entries_count()
-                {
-                    return Err(Ext4Error::new(ErrCode::EINVAL));
-                }
-                let entries = root.header().entries_count() as usize;
-                let extents: Vec<Extent> =
-                    (0..entries).map(|index| *root.extent_at(index)).collect();
-                (
-                    entries,
-                    root.header().generation(),
-                    root.extent_at(0).start_lblock(),
-                    extents,
-                )
-            };
-
-            let image = self.transaction_block_for_update(transaction, new_leaf_home)?;
-            let mut leaf = ExtentNodeMut::from_bytes(image);
-            leaf.init(0, generation);
-            for (index, extent) in old_extents.into_iter().enumerate() {
-                *leaf.fake_extent_mut_at(index) = extent.into();
-            }
-            *leaf.fake_extent_mut_at(old_entries) = new_extent.into();
-            leaf.header_mut()
-                .set_entries_count((old_entries + 1) as u16);
-            Self::set_extent_block_checksum(
-                self.read_super_block_cached().metadata_checksum_seed(),
-                inode,
-                image,
-            );
-
-            let mut root = inode.inode.extent_root_mut();
-            root.init(1, generation);
-            root.header_mut().set_entries_count(1);
-            *root.extent_index_mut_at(0) = ExtentIndex::new(first_lblock, new_leaf_home);
+            self.stage_inline_extent_promotion(transaction, inode, new_leaf_home, new_extent)?;
             let blocks = inode
                 .inode
                 .fs_block_count()
@@ -1194,8 +1191,7 @@ impl Ext4 {
             return Err(Ext4Error::new(ErrCode::EIO));
         }
         let node = ExtentNode::from_bytes(image);
-        let expected_max =
-            (BLOCK_SIZE - core::mem::size_of::<ExtentHeader>()) / core::mem::size_of::<Extent>();
+        let expected_max = node.entry_capacity();
         if node.header().max_entries_count() as usize != expected_max {
             return Err(format_error!(
                 ErrCode::EIO,

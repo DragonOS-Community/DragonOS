@@ -284,8 +284,8 @@ fn parse_gtest_counts(log_path: &Path) -> Result<(usize, usize, usize, usize)> {
         let s = line.trim();
 
         let has_test_count = s.contains(" tests from ") || s.contains(" test from ");
-        if s.starts_with("[==========]") && has_test_count && s.contains(" ran.") {
-            if let Some(v) = first_usize_token(s) {
+        if has_test_count && s.contains(" ran.") {
+            if let Some(v) = parse_summary_counter_line(s, "[==========]") {
                 total = v;
             }
             continue;
@@ -309,19 +309,11 @@ fn parse_gtest_counts(log_path: &Path) -> Result<(usize, usize, usize, usize)> {
 }
 
 fn parse_summary_counter_line(line: &str, prefix: &str) -> Option<usize> {
-    if !line.starts_with(prefix) {
-        return None;
-    }
-    first_usize_token(line)
-}
-
-fn first_usize_token(s: &str) -> Option<usize> {
-    for token in s.split_whitespace() {
-        if let Ok(v) = token.parse::<usize>() {
-            return Some(v);
-        }
-    }
-    None
+    line.strip_prefix(prefix)?
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
 }
 
 fn sanitize_case_name(name: &str) -> String {
@@ -547,6 +539,17 @@ mod tests {
     use crate::manifest::TestSpec;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn gtest_counters_ignore_parameterized_case_details() {
+        for prefix in ["[  FAILED  ]", "[  SKIPPED ]"] {
+            let detail = format!("{prefix} Domains/Suite.Burst/Any6, where GetParam() = 3");
+            assert_eq!(parse_summary_counter_line(&detail, prefix), None);
+
+            let summary = format!("{prefix} 1 test, listed below:");
+            assert_eq!(parse_summary_counter_line(&summary, prefix), Some(1));
+        }
+    }
 
     #[test]
     fn gtest_precheck_timeout_is_bounded_but_not_too_aggressive() {

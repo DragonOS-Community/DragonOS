@@ -18,6 +18,14 @@ const TREE_BATCH: usize = 128;
 // edits additionally stage their private node and the one inode-table home.
 const PHASE_CREDITS: usize = (DATA_BATCH + 2 * TREE_BATCH) * 4 + 1;
 
+/// Timestamp updates carried by an existing inode image publication.
+#[derive(Clone, Copy, Default)]
+pub struct InodeTimeUpdate {
+    pub atime: Option<u32>,
+    pub mtime: Option<u32>,
+    pub ctime: Option<u32>,
+}
+
 /// One promised nojournal hole, including space for a private leaf when needed.
 #[derive(Debug)]
 pub struct NojournalInlineReservation {
@@ -343,6 +351,7 @@ impl Ext4 {
         expected_durable_end: u64,
         old_tail: Option<&[u8; BLOCK_SIZE]>,
         durable_end: u64,
+        times: InodeTimeUpdate,
     ) -> Result<()> {
         self.ensure_mutable()?;
         if !self.supports_direct_range_stage() {
@@ -482,6 +491,15 @@ impl Ext4 {
                 .ok_or_else(|| Ext4Error::new(ErrCode::EIO))?;
             candidate.inode.set_fs_block_count(blocks);
             candidate.inode.set_size(durable_end);
+            if let Some(atime) = times.atime {
+                candidate.inode.set_atime(atime);
+            }
+            if let Some(mtime) = times.mtime {
+                candidate.inode.set_mtime(mtime);
+            }
+            if let Some(ctime) = times.ctime {
+                candidate.inode.set_ctime(ctime);
+            }
             if let (Some(home), Some(data)) = (tail_home, old_tail) {
                 self.block_device.write_blocks(home, &data[..])?;
             }

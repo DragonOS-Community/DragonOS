@@ -520,6 +520,7 @@ fn operation(fs: &Ext4, file: u32, kind: &str) -> Result<(), another_ext4::Ext4E
                 old,
                 None,
                 old + BLOCK_SIZE as u64 + 13,
+                Default::default(),
             );
             if result.is_err() {
                 fs.cancel_nojournal_inline_block(&mut head)?;
@@ -1020,6 +1021,7 @@ fn check_external_leaf_credits(path: &str) {
             size,
             None,
             size + (2 * BLOCK_SIZE) as u64,
+            Default::default(),
         )
         .unwrap_err();
     assert_eq!(error.code(), another_ext4::ErrCode::EINVAL);
@@ -1039,7 +1041,7 @@ fn check_external_leaf_credits(path: &str) {
         [19; BLOCK_SIZE],
     ];
     let mut pages: Vec<_> = data.iter().zip(reservations.iter_mut()).collect();
-    fs.write_nojournal_inline_blocks(file, &mut pages, size, None, size)
+    fs.write_nojournal_inline_blocks(file, &mut pages, size, None, size, Default::default())
         .unwrap();
     assert_eq!(fs.super_block_for_stat().unwrap().1, free - 4);
     // Fill a hole inside EOF and append a partial final page in one publish.
@@ -1054,6 +1056,7 @@ fn check_external_leaf_credits(path: &str) {
         size,
         None,
         size + 13,
+        Default::default(),
     )
     .unwrap();
     // A later claim cannot silently skip the mapped, partially visible tail.
@@ -1064,7 +1067,8 @@ fn check_external_leaf_credits(path: &str) {
             &mut [(&old_hole, &mut next)],
             size + 13,
             None,
-            size + 2 * BLOCK_SIZE as u64
+            size + 2 * BLOCK_SIZE as u64,
+            Default::default(),
         )
         .unwrap_err()
         .code(),
@@ -1091,6 +1095,7 @@ fn check_external_leaf_credits(path: &str) {
         (partial + 17) as u64,
         None,
         (partial + BLOCK_SIZE) as u64,
+        Default::default(),
     )
     .unwrap();
     fs.shutdown_writable().unwrap();

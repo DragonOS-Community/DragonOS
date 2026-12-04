@@ -6293,10 +6293,18 @@ mod tests {
                 old_size,
                 None,
                 old_size + count as u64 * BLOCK_SIZE as u64,
+                crate::InodeTimeUpdate {
+                    atime: Some(50 + written as u32),
+                    mtime: Some(100 + written as u32),
+                    ctime: Some(200 + written as u32),
+                },
             )
             .unwrap();
-            written += count;
             let updated = fs.read_inode(2).unwrap();
+            assert_eq!(updated.inode.atime(), 50 + written as u32);
+            assert_eq!(updated.inode.mtime(), 100 + written as u32);
+            assert_eq!(updated.inode.ctime(), 200 + written as u32);
+            written += count;
             let root = updated.inode.extent_root();
             let header = root.header();
             let promoted = !merge_first || written > 1;

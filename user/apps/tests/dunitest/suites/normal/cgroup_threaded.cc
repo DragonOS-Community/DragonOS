@@ -559,6 +559,37 @@ TEST_F(ThreadedCgroup, PidsOverLimitMigrationAndForkAdmission) {
   Reply reply = Command(1, 'F');
   EXPECT_EQ(EAGAIN, reply.error);
   EXPECT_EQ("3", Read(root_ + "/pids.current"));
+  EXPECT_EQ("max 1", Read(b_ + "/pids.events"));
+  EXPECT_EQ("max 0", Read(root_ + "/pids.events"));
+}
+
+TEST_F(ThreadedCgroup, PidsAncestorRejectionCountsInEffectiveGroup) {
+  Enable("pids");
+  ASSERT_EQ(0, Write(root_ + "/cgroup.subtree_control", "+pids"));
+  Topology();
+  ASSERT_FALSE(HasFatalFailure());
+  const std::string child = Make(b_, "tool");
+  ASSERT_EQ(0, Write(child + "/cgroup.type", "threaded"));
+  ASSERT_EQ(-1, access((child + "/pids.events").c_str(), F_OK));
+  ASSERT_EQ(ENOENT, errno);
+
+  Start(b_);
+  ASSERT_FALSE(HasFatalFailure());
+  ASSERT_EQ(0, Write(root_ + "/pids.max", "3"));
+  EXPECT_EQ(EAGAIN, Command(1, 'F').error);
+  EXPECT_EQ("max 1", Read(b_ + "/pids.events"));
+  EXPECT_EQ("max 0", Read(root_ + "/pids.events"));
+
+  Move(1, child);
+  ASSERT_FALSE(HasFatalFailure());
+  EXPECT_EQ(EAGAIN, Command(1, 'F').error);
+  EXPECT_EQ("max 2", Read(b_ + "/pids.events"));
+  EXPECT_EQ("max 0", Read(root_ + "/pids.events"));
+  EXPECT_EQ("3", Read(root_ + "/pids.current"));
+
+  ASSERT_EQ(0, Write(root_ + "/pids.max", "max"));
+  EXPECT_EQ(0, Command(1, 'F').error);
+  EXPECT_EQ("max 2", Read(b_ + "/pids.events"));
 }
 
 TEST_F(ThreadedCgroup, ThreadedControllersAllowInternalTasksDomainControllersDoNot) {

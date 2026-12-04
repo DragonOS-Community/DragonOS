@@ -1736,6 +1736,9 @@ impl LockedTmpfsInode {
             let new_size = len;
             let prepared = request
                 .map(|(requested, mask, context)| {
+                    crate::filesystem::vfs::vcore::check_truncate_size_limit(len, mask, || {
+                        Ok(old_size as u64)
+                    })?;
                     crate::filesystem::vfs::vcore::prepare_backing_resize_metadata(
                         context,
                         &inode.metadata,

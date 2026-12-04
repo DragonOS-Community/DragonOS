@@ -1775,6 +1775,8 @@ pub trait IndexNode: Any + Sync + Send + Debug + CastFromSync {
     /// the default two-step implementation. Protocol and stacking
     /// filesystems should override this method to preserve their transaction
     /// and request-context semantics.
+    /// Backends with mutable EOF must override this method and check truncate
+    /// growth under their size-mutation lock.
     fn resize_with_metadata(
         &self,
         len: usize,
@@ -1782,6 +1784,9 @@ pub trait IndexNode: Any + Sync + Send + Debug + CastFromSync {
         metadata: &Metadata,
         mask: SetMetadataMask,
     ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
+        vcore::check_truncate_size_limit(len, mask, || {
+            self.metadata().map(|metadata| metadata.size.max(0) as u64)
+        })?;
         self.resize_with_lock_owner(len, lock_owner)?;
         let mut current = self.metadata()?;
         merge_metadata_masked(&mut current, metadata, mask);
@@ -1797,6 +1802,9 @@ pub trait IndexNode: Any + Sync + Send + Debug + CastFromSync {
         metadata: &Metadata,
         mask: SetMetadataMask,
     ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
+        vcore::check_truncate_size_limit(len, mask, || {
+            self.metadata().map(|metadata| metadata.size.max(0) as u64)
+        })?;
         self.resize_file(len, lock_owner, data)?;
         let mut current = self.metadata()?;
         merge_metadata_masked(&mut current, metadata, mask);

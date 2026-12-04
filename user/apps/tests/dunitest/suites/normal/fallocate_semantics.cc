@@ -161,13 +161,13 @@ bool TimespecAfter(const timespec& lhs, const timespec& rhs) {
     return lhs.tv_sec > rhs.tv_sec || (lhs.tv_sec == rhs.tv_sec && lhs.tv_nsec > rhs.tv_nsec);
 }
 
-class ScopedSignalIgnore {
+class ScopedSignalHandler {
   public:
-    explicit ScopedSignalIgnore(int signal) : signal_(signal) {
-        old_handler_ = ::signal(signal_, SIG_IGN);
+    explicit ScopedSignalHandler(int signal, sighandler_t handler = SIG_IGN) : signal_(signal) {
+        old_handler_ = ::signal(signal_, handler);
     }
 
-    ~ScopedSignalIgnore() {
+    ~ScopedSignalHandler() {
         if (old_handler_ != SIG_ERR) {
             ::signal(signal_, old_handler_);
         }
@@ -333,7 +333,7 @@ TEST(FallocateSemantics, RlimitFsizeBlocksGrowth) {
     TempFile file;
     ASSERT_TRUE(file.valid()) << "mkstemp failed: " << strerror(errno);
 
-    ScopedSignalIgnore ignore_sigxfsz(SIGXFSZ);
+    ScopedSignalHandler ignore_sigxfsz(SIGXFSZ);
     ScopedRlimit limit(RLIMIT_FSIZE, 64);
     ASSERT_TRUE(limit.valid()) << "setrlimit failed: " << strerror(errno);
 
@@ -354,6 +354,12 @@ TEST(FallocateSemantics, RlimitFsizeBlocksGrowth) {
 }
 
 namespace {
+
+volatile sig_atomic_t truncate_limit_signals = 0;
+
+void CountTruncateLimitSignal(int) {
+    truncate_limit_signals = truncate_limit_signals + 1;
+}
 
 int CheckThreadDirectedFsize(int fd) {
     alarm(8);
@@ -436,6 +442,40 @@ TEST(FallocateSemantics, RlimitFsizeSignalsCallingThreadInPidNamespace) {
         GTEST_SKIP() << "PID namespace creation requires privilege";
     }
     EXPECT_EQ(0, result);
+}
+
+TEST(FallocateSemantics, RlimitFsizeOnlyConstrainsTruncateGrowth) {
+    TempFile file;
+    ASSERT_TRUE(file.valid()) << strerror(errno);
+    ASSERT_EQ(0, ftruncate(file.fd(), 8192));
+    ASSERT_EQ(1, pwrite(file.fd(), "x", 1, 6143));
+
+    truncate_limit_signals = 0;
+    ScopedSignalHandler handler(SIGXFSZ, CountTruncateLimitSignal);
+    {
+        ScopedRlimit limit(RLIMIT_FSIZE, 4096);
+        ASSERT_TRUE(limit.valid()) << strerror(errno);
+        ASSERT_EQ(0, ftruncate(file.fd(), 7168));
+        ASSERT_EQ(0, truncate(file.path(), 6144));
+        ASSERT_EQ(0, truncate(file.path(), 6144));
+        EXPECT_EQ(0, truncate_limit_signals);
+
+        errno = 0;
+        EXPECT_EQ(-1, ftruncate(file.fd(), 9216));
+        EXPECT_EQ(EFBIG, errno);
+        EXPECT_EQ(1, truncate_limit_signals);
+
+        errno = 0;
+        EXPECT_EQ(-1, truncate(file.path(), 9216));
+        EXPECT_EQ(EFBIG, errno);
+        EXPECT_EQ(2, truncate_limit_signals);
+        EXPECT_EQ(6144, FileSize(file.fd()));
+    }
+    char prefix_tail = 0;
+    ASSERT_EQ(1, pread(file.fd(), &prefix_tail, 1, 6143));
+    EXPECT_EQ('x', prefix_tail);
+    EXPECT_EQ(0, truncate(file.path(), 9216));
+    EXPECT_EQ(9216, FileSize(file.fd()));
 }
 
 int main(int argc, char** argv) {

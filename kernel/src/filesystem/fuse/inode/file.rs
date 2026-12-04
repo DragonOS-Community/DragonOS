@@ -652,25 +652,27 @@ impl FuseNode {
     ) -> Result<(), SystemError> {
         self.check_not_stale()?;
         let _setattr_guard = self.setattr_lock.lock();
-        let old_size = self.cached_or_fetch_metadata()?.size.max(0) as usize;
+        self.cached_or_fetch_metadata()?;
+        let truncate_mask = truncate_metadata.map_or(SetMetadataMask::empty(), |(_, mask)| mask);
+        let check_limit = || self.stable_writeback_size().map(|size| size as u64);
+        // A denied growth should leave data and layout alone. Never run a
+        // GETATTR with the writeback barrier held.
+        crate::filesystem::vfs::vcore::check_truncate_size_limit(len, truncate_mask, || {
+            let _barrier = self.writeback_barrier.write();
+            check_limit()
+        })?;
         self.resolve_pending_short_read_truncate(len)?;
         // Drain once before taking the exclusive admission barrier to reduce
         // hold time, then drain again under the barrier to close the race with
         // buffered writes and page_mkwrite.
         self.sync_dirty_cached_pages()?;
-        let _barrier = if self.dax_active() && len != old_size {
-            if len < old_size {
-                self.dax_layout_write_for_truncate(len)?
-            } else {
-                // SETUPMAPPING covers a full DAX range. Growth only needs to
-                // serialize the daemon size change with EOF validation; it
-                // does not need O(n) REMOVEMAPPING of reusable ranges.
-                self.dax_layout_write()
-            }
-        } else {
-            self.writeback_barrier.write()
-        };
-        self.sync_dirty_cached_pages_admitted(&_barrier)?;
+        let mut barrier = self.writeback_barrier.write();
+        if self.dax_active() && len < self.stable_writeback_size()? {
+            drop(barrier);
+            barrier = self.dax_layout_write_for_truncate(len)?;
+        }
+        crate::filesystem::vfs::vcore::check_truncate_size_limit(len, truncate_mask, check_limit)?;
+        self.sync_dirty_cached_pages_admitted(&barrier)?;
         let mut valid = FATTR_SIZE;
         if lock_owner.is_some() {
             valid |= FATTR_LOCKOWNER;

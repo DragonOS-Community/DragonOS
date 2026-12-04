@@ -1,6 +1,6 @@
 use super::inode::OvlInode;
 use crate::filesystem::vfs::{
-    merge_metadata_masked, permission::PermissionMask, FilePrivateData, FileType, IndexNode,
+    self, merge_metadata_masked, permission::PermissionMask, FilePrivateData, FileType, IndexNode,
     InodeFlags, InodeId, InodeMode, Metadata, SetMetadataMask, XattrFlags, XattrMutation,
 };
 use crate::libs::mutex::MutexGuard;
@@ -638,7 +638,7 @@ pub(super) fn resize_with_lock_owner(
 ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
     let fs = inode.overlay_fs()?;
     let _privilege_guard = inode.content_privilege_lock.lock();
-    inode.copy_up_locked_for_truncate(len)?;
+    inode.copy_up_locked_for_truncate(len, SetMetadataMask::empty())?;
     let upper = inode.upper_inode.lock().clone().ok_or(SystemError::EIO)?;
     let _content_guard = fs.content_lock(&upper)?.lock();
     ProcessManager::with_current_credentials(fs.backing_cred.clone(), || {
@@ -692,10 +692,15 @@ pub(super) fn resize_with_metadata(
     let fs = inode.overlay_fs()?;
     let _privilege_guard = inode.content_privilege_lock.lock();
     check_metadata_mutation_permission(inode, requested, mask)?;
-    inode.copy_up_locked_for_truncate(len)?;
+    inode.copy_up_locked_for_truncate(len, mask)?;
     let upper = inode.upper_inode.lock().clone().ok_or(SystemError::EIO)?;
     let _content_guard = fs.content_lock(&upper)?.lock();
     check_metadata_mutation_permission(inode, requested, mask)?;
+    vfs::vcore::check_truncate_size_limit(len, mask, || {
+        ProcessManager::with_current_credentials(fs.backing_cred.clone(), || {
+            upper.metadata().map(|metadata| metadata.size.max(0) as u64)
+        })
+    })?;
     ProcessManager::with_current_credentials(fs.backing_cred.clone(), || {
         remove_security_capability(&upper)?;
         let mut upper_metadata = prepare_upper_metadata(&upper, requested, mask)?;
@@ -776,10 +781,15 @@ pub(super) fn resize_file_with_metadata(
     let fs = inode.overlay_fs()?;
     let _privilege_guard = inode.content_privilege_lock.lock();
     check_metadata_mutation_permission(inode, requested, mask)?;
-    inode.copy_up_locked_for_truncate(len)?;
+    inode.copy_up_locked_for_truncate(len, mask)?;
     let upper = inode.upper_inode.lock().clone().ok_or(SystemError::EIO)?;
     let _content_guard = fs.content_lock(&upper)?.lock();
     check_metadata_mutation_permission(inode, requested, mask)?;
+    vfs::vcore::check_truncate_size_limit(len, mask, || {
+        ProcessManager::with_current_credentials(fs.backing_cred.clone(), || {
+            upper.metadata().map(|metadata| metadata.size.max(0) as u64)
+        })
+    })?;
     ProcessManager::with_current_credentials(fs.backing_cred.clone(), || {
         remove_security_capability(&upper)?;
         let mut upper_metadata = prepare_upper_metadata(&upper, requested, mask)?;

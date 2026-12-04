@@ -551,6 +551,9 @@ impl LockedRamFSInode {
             let cache = inode.page_cache.clone().ok_or(SystemError::EIO)?;
             let mut applied = SetMetadataMask::empty();
             if let Some((requested, mask, context)) = request {
+                super::vfs::vcore::check_truncate_size_limit(len, mask, || {
+                    Ok(inode.metadata.size.max(0) as u64)
+                })?;
                 let (metadata, mask) = super::vfs::vcore::prepare_backing_resize_metadata(
                     context,
                     &inode.metadata,

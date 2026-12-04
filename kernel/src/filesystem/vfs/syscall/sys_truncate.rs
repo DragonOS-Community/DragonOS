@@ -2,8 +2,8 @@ use crate::arch::syscall::nr::SYS_TRUNCATE;
 use crate::{
     arch::interrupt::TrapFrame,
     filesystem::vfs::{
-        fcntl::AtFlags, permission::PermissionMask, utils::user_path_at, FileType, IndexNode,
-        MAX_PATHLEN, VFS_MAX_FOLLOW_SYMLINK_TIMES,
+        fcntl::AtFlags, permission::PermissionMask, utils::user_path_at, IndexNode, MAX_PATHLEN,
+        VFS_MAX_FOLLOW_SYMLINK_TIMES,
     },
     process::ProcessManager,
     syscall::{
@@ -16,7 +16,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use system_error::SystemError;
 
-use crate::filesystem::vfs::vcore::{check_file_size_limit, vfs_truncate};
+use crate::filesystem::vfs::vcore::vfs_truncate;
 
 /// # truncate(path, length)
 ///
@@ -57,11 +57,6 @@ impl Syscall for SysTruncateHandle {
             &md,
             PermissionMask::MAY_WRITE,
         )?;
-
-        // RLIMIT_FSIZE enforcement for regular files
-        if md.file_type == FileType::File {
-            check_file_size_limit(length)?;
-        }
 
         let mut recovery = crate::mm::allocation::AllocationRecoveryState::default();
         while let Err(error) = vfs_truncate(target.clone(), length) {

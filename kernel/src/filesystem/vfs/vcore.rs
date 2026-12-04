@@ -1040,9 +1040,30 @@ pub fn vfs_truncate_file<'a>(
 }
 
 pub fn check_file_size_limit(new_size: usize) -> Result<(), SystemError> {
-    let current_pcb = ProcessManager::current_pcb();
-    let fsize_limit = current_pcb.get_rlimit(RLimitID::Fsize);
-    if fsize_limit.rlim_cur != u64::MAX && new_size as u64 > fsize_limit.rlim_cur {
+    check_file_size_limit_if(new_size, || Ok(true))
+}
+
+/// Check a user truncate against the EOF protected by the filesystem's size lock.
+/// Only obtain EOF when it can change the limit decision.
+pub(crate) fn check_truncate_size_limit(
+    len: usize,
+    mask: SetMetadataMask,
+    current_size: impl FnOnce() -> Result<u64, SystemError>,
+) -> Result<(), SystemError> {
+    if mask.contains(SetMetadataMask::WRITE_SIDE_EFFECT) {
+        check_file_size_limit_if(len, || Ok(len as u64 > current_size()?))?;
+    }
+    Ok(())
+}
+
+fn check_file_size_limit_if(
+    new_size: usize,
+    applies: impl FnOnce() -> Result<bool, SystemError>,
+) -> Result<(), SystemError> {
+    let limit = ProcessManager::current_pcb()
+        .get_rlimit(RLimitID::Fsize)
+        .rlim_cur;
+    if new_size as u64 > limit && applies()? {
         return Err(file_size_limit_error());
     }
     Ok(())

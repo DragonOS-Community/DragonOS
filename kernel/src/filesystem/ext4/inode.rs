@@ -2633,6 +2633,11 @@ impl LockedExt4Inode {
         let lifecycle = self.lifecycle().clone();
         let _link_mutation = lifecycle.lock_link_mutation();
         let size_change = self.size_change_lock.write();
+        if let Some((_, mask, _)) = request {
+            vfs::vcore::check_truncate_size_limit(len, mask, || {
+                self.metadata().map(|metadata| metadata.size.max(0) as u64)
+            })?;
+        }
         let _delalloc_admission = self.close_production_delalloc_admission()?;
         self.drain_delalloc_before_eager()?;
         let (fs, inode_num) = {

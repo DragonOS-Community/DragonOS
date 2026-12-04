@@ -70,7 +70,7 @@ impl VirtioFsQueue {
         }
     }
 
-    pub(super) fn should_notify(&self) -> bool {
+    pub(super) fn should_notify(&mut self) -> bool {
         match self {
             Self::Q8(q) => q.should_notify(),
             Self::Q16(q) => q.should_notify(),

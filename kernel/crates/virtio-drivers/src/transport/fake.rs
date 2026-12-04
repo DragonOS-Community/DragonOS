@@ -1,5 +1,6 @@
 use super::{DeviceStatus, DeviceType, Transport};
 use crate::{
+    device::common::Feature,
     queue::{fake_read_write_queue, Descriptor},
     PhysAddr, Result,
 };
@@ -211,6 +212,7 @@ impl State {
             queue.descriptors as *const [Descriptor; QUEUE_SIZE],
             queue.driver_area as *const u8,
             queue.device_area as *mut u8,
+            self.driver_features & Feature::RING_EVENT_IDX.bits() != 0,
             |input| {
                 assert_eq!(input, Vec::new());
                 data.to_owned()
@@ -234,6 +236,7 @@ impl State {
             queue.descriptors as *const [Descriptor; QUEUE_SIZE],
             queue.driver_area as *const u8,
             queue.device_area as *mut u8,
+            self.driver_features & Feature::RING_EVENT_IDX.bits() != 0,
             |input| {
                 ret = Some(input);
                 Vec::new()
@@ -257,6 +260,7 @@ impl State {
             queue.descriptors as *const [Descriptor; QUEUE_SIZE],
             queue.driver_area as *const u8,
             queue.device_area as *mut u8,
+            self.driver_features & Feature::RING_EVENT_IDX.bits() != 0,
             handler,
         )
     }

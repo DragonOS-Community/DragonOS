@@ -24,7 +24,7 @@ use crate::{
         },
     },
     init::cmdline::kenrel_cmdline_param_manager,
-    ipc::kill::send_signal_to_pid,
+    ipc::signal::send_signal_to_current_thread,
     libs::mutex::MutexGuard,
     process::{
         cred::{CAPFlags, Cred},
@@ -1043,10 +1043,15 @@ pub fn check_file_size_limit(new_size: usize) -> Result<(), SystemError> {
     let current_pcb = ProcessManager::current_pcb();
     let fsize_limit = current_pcb.get_rlimit(RLimitID::Fsize);
     if fsize_limit.rlim_cur != u64::MAX && new_size as u64 > fsize_limit.rlim_cur {
-        let _ = send_signal_to_pid(current_pcb.raw_pid(), Signal::SIGXFSZ);
-        return Err(SystemError::EFBIG);
+        return Err(file_size_limit_error());
     }
     Ok(())
+}
+
+/// Report an RLIMIT_FSIZE violation to the thread performing the operation.
+pub(super) fn file_size_limit_error() -> SystemError {
+    let _ = send_signal_to_current_thread(Signal::SIGXFSZ);
+    SystemError::EFBIG
 }
 
 /// Generic resize-backed `fallocate(mode=0)` for real local regular files.

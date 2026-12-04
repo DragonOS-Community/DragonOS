@@ -1,10 +1,9 @@
-use crate::arch::ipc::signal::Signal;
 use crate::arch::syscall::nr::SYS_SPLICE;
 use crate::filesystem::fsnotify::FsEvent;
 use crate::filesystem::vfs::file::FileMode;
+use crate::filesystem::vfs::vcore::file_size_limit_error;
 use crate::filesystem::vfs::FileFlags;
 use crate::filesystem::vfs::{file::File, syscall::SpliceFlags, FileType};
-use crate::ipc::kill::send_signal_to_pid;
 use crate::ipc::pipe::PipeRuntime;
 use crate::process::resource::RLimitID;
 use crate::process::ProcessManager;
@@ -468,13 +467,7 @@ fn splice_write_limit(file: &File, position: usize, len: usize) -> Result<usize,
     }
     let limit = limit as usize;
     if position >= limit {
-        if let Err(error) = send_signal_to_pid(current.raw_pid(), Signal::SIGXFSZ) {
-            log::error!(
-                "Failed to send SIGXFSZ for RLIMIT_FSIZE violation: {:?}",
-                error
-            );
-        }
-        return Err(SystemError::EFBIG);
+        return Err(file_size_limit_error());
     }
     Ok(len.min(limit - position))
 }

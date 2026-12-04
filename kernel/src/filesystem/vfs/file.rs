@@ -34,7 +34,6 @@ use super::{
     DirectoryEntry, FileSystem, FileType, IndexNode, InodeId, Metadata, PrimaryWriteSource,
     SetMetadataMask, SpecialNodeData, WritePrivilegeStage,
 };
-use crate::{arch::ipc::signal::Signal, filesystem::vfs::InodeFlags, process::pid::PidPrivateData};
 use crate::{
     arch::MMArch,
     driver::{
@@ -59,7 +58,7 @@ use crate::{
         tmpfs::LockedTmpfsInode,
         vfs::FilldirContext,
     },
-    ipc::{kill::send_signal_to_pid, pipe::PipeFsPrivateData},
+    ipc::pipe::PipeFsPrivateData,
     libs::{casting::DowncastArc, errseq::ErrSeqValue, mutex::Mutex, rwsem::RwSem},
     mm::{
         page::PageFlags,
@@ -79,6 +78,7 @@ use crate::{
     },
     syscall::user_buffer::UserBuffer,
 };
+use crate::{filesystem::vfs::InodeFlags, process::pid::PidPrivateData};
 
 use crate::filesystem::vfs::InodeMode;
 
@@ -1163,11 +1163,7 @@ impl File {
 
         let limit = fsize_limit.rlim_cur as usize;
         if offset >= limit {
-            let _ = send_signal_to_pid(
-                current_pcb.raw_pid(),
-                crate::arch::ipc::signal::Signal::SIGXFSZ,
-            );
-            return Err(SystemError::EFBIG);
+            return Err(super::vcore::file_size_limit_error());
         }
 
         Ok(len.min(limit.saturating_sub(offset)))
@@ -3948,13 +3944,7 @@ impl File {
             return Err(SystemError::EINVAL);
         }
 
-        // RLIMIT_FSIZE 检查
-        let current_pcb = ProcessManager::current_pcb();
-        let fsize_limit = current_pcb.get_rlimit(RLimitID::Fsize);
-        if fsize_limit.rlim_cur != u64::MAX && len as u64 > fsize_limit.rlim_cur {
-            let _ = send_signal_to_pid(current_pcb.raw_pid(), Signal::SIGXFSZ);
-            return Err(SystemError::EFBIG);
-        }
+        super::vcore::check_file_size_limit(len)?;
 
         // 统一通过 VFS 封装，复用类型/只读检查，同时保留 fd 上下文。
         Self::recover_io(|| {

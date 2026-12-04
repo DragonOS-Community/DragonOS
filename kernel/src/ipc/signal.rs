@@ -17,7 +17,8 @@ use crate::{
     },
     mm::VirtAddr,
     process::{
-        pid::PidType, resource::RLimitID, ProcessControlBlock, ProcessFlags, ProcessManager, RawPid,
+        namespace::user_namespace::from_kuid_munged, pid::PidType, resource::RLimitID,
+        ProcessControlBlock, ProcessFlags, ProcessManager, RawPid,
     },
     syscall::user_access::UserBufferWriter,
     time::{
@@ -26,6 +27,24 @@ use crate::{
         PosixTimeSpec,
     },
 };
+
+/// Queue a normal thread-directed signal, as in Linux `send_sig(sig, current, 0)`.
+pub(crate) fn send_signal_to_current_thread(sig: Signal) -> Result<(), SystemError> {
+    let current = ProcessManager::current_pcb();
+    let sender = ProcessManager::current_cred();
+    let receiver = current.objective_cred();
+    let mut info = SigInfo::new(
+        sig,
+        0,
+        SigCode::User,
+        SigType::Kill {
+            pid: current.task_tgid_vnr().unwrap_or(RawPid::new(0)),
+            uid: from_kuid_munged(&receiver.user_ns, sender.uid),
+        },
+    );
+    sig.send_signal_info_to_pcb(Some(&mut info), current, PidType::PID)
+        .map(|_| ())
+}
 
 /// Send a kernel-originated signal to the current task.
 ///

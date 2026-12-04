@@ -3076,6 +3076,7 @@ impl dyn IndexNode {
         };
 
         let mut cursor = 0;
+        let mut next_directory_metadata = None;
         let mut symlink_follows_remaining = max_follow_times;
         // Allocate the PATH_MAX read buffer lazily and reuse it for the whole
         // walk. A symlink chain must not amplify allocator work per hop.
@@ -3086,7 +3087,10 @@ impl dyn IndexNode {
             // Reuse one metadata snapshot for the directory and permission
             // checks. Uncached FUSE/virtiofs attributes otherwise require
             // two GETATTR round trips for this path component.
-            let metadata = lookup_metadata(&result)?;
+            let metadata = match next_directory_metadata.take() {
+                Some(metadata) => metadata,
+                None => lookup_metadata(&result)?,
+            };
             if metadata.file_type != FileType::Dir {
                 return Err(SystemError::ENOTDIR.into());
             }
@@ -3123,7 +3127,10 @@ impl dyn IndexNode {
                 }
             }
 
-            let has_more_components = rest_path.split('/').any(|component| !component.is_empty());
+            let mut remaining_components = rest_path.split('/');
+            let next_component = remaining_components.next().unwrap_or_default();
+            let has_more_components = !next_component.is_empty()
+                || remaining_components.any(|component| !component.is_empty());
             // Keep the current directory owner aside until we know whether
             // this component exists.  It is both the owner returned for a
             // missing final component and the base restored for a relative
@@ -3183,7 +3190,8 @@ impl dyn IndexNode {
             if parent_ownership.is_some() {
                 ownership = Some(utils::ResolvedPath::new(inode.clone())?);
             }
-            let file_type = lookup_metadata(&inode)?.file_type;
+            let child_metadata = lookup_metadata(&inode)?;
+            let file_type = child_metadata.file_type;
             // 如果已经是路径的最后一个部分，并且不希望跟随最后的符号链接
             if !has_more_components && !follow_final_symlink && file_type == FileType::SymLink {
                 // Linux 语义：若 pathname 以 '/' 结尾，则必须解析为目录，
@@ -3384,6 +3392,15 @@ impl dyn IndexNode {
                 continue;
             }
 
+            // The next ordinary component searches the same directory,
+            // with no intervening lookup or redirection of the directory.
+            if !cache_only
+                && file_type == FileType::Dir
+                && !matches!(name, "." | "..")
+                && !matches!(next_component, "" | "." | "..")
+            {
+                next_directory_metadata = Some(child_metadata);
+            }
             result = inode;
         }
 

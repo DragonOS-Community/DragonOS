@@ -5969,16 +5969,18 @@ impl LockedExt4Inode {
             return Ok(None);
         }
         let page_start = offset & !(MMArch::PAGE_SIZE - 1);
-        let new_eof = offset.checked_add(buf.len()).ok_or(SystemError::EFBIG)? as u64;
+        let write_end = offset.checked_add(buf.len()).ok_or(SystemError::EFBIG)? as u64;
         let write_time = PosixTimeSpec::now().tv_sec.to_u32().unwrap_or(0);
         let _invalidate = page_cache.invalidate_write();
         let _size = self.size_lock.read();
         let _io = self.io_lock.lock();
-        let (fs, sequence, certificate, inline_inode) = {
+        let (fs, sequence, certificate, inline_inode, grows) = {
             let guard = self.inner.lock();
-            if guard.delalloc.production.admission_closed != 0
-                || guard.cached_file_size != Some(offset as u64)
-            {
+            let Some(eof) = guard.cached_file_size else {
+                return Ok(None);
+            };
+            let grows = write_end > eof;
+            if guard.delalloc.production.admission_closed != 0 || (grows && offset as u64 != eof) {
                 return Ok(None);
             }
             let Some((&tail_offset, tail)) = guard.delalloc.production.entries.get_last() else {
@@ -5990,6 +5992,10 @@ impl LockedExt4Inode {
             let ProductionDelallocEntryState::Ready(pending) = &tail.state else {
                 return Ok(None);
             };
+            // Keep the original reservation and commit order for an overwrite.
+            if !grows && write_end > pending.durable_eof {
+                return Ok(None);
+            }
             let inline_inode = if matches!(
                 pending.reservation,
                 ProductionDelallocReservation::Inline(_)
@@ -6010,7 +6016,13 @@ impl LockedExt4Inode {
                 .cached_ctime_version
                 .checked_add(1)
                 .ok_or(SystemError::EOVERFLOW)?;
-            (guard.concret_fs(), tail.sequence, certificate, inline_inode)
+            (
+                guard.concret_fs(),
+                tail.sequence,
+                certificate,
+                inline_inode,
+                grows,
+            )
         };
         if let Some(inode) = &inline_inode {
             Ext4FileSystem::mark_inode_modified(inode, write_time)?;
@@ -6070,7 +6082,12 @@ impl LockedExt4Inode {
                         return Err(SystemError::EIO.into());
                     }
                 };
-                pending.durable_eof = new_eof;
+                if grows {
+                    pending.durable_eof = write_end;
+                    if inline_inode.is_some() {
+                        pending.inline_growth_from.get_or_insert(offset as u64);
+                    }
+                }
                 if let Some((mtime_version, ctime_version)) = versions {
                     pending.mtime = write_time;
                     pending.ctime = write_time;
@@ -6080,10 +6097,10 @@ impl LockedExt4Inode {
                     guard.cached_times.ctime = write_time;
                     guard.cached_mtime_version = mtime_version;
                     guard.cached_ctime_version = ctime_version;
-                } else {
-                    pending.inline_growth_from.get_or_insert(offset as u64);
                 }
-                guard.cached_file_size = Some(new_eof);
+                if grows {
+                    guard.cached_file_size = Some(write_end);
+                }
                 Ok(Some(written))
             }
             Ok(_) => {

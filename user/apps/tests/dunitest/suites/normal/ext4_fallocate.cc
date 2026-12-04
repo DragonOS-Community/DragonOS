@@ -69,6 +69,36 @@ protected:
         ASSERT_EQ(static_cast<ssize_t>(bytes.size()), pwrite(fd, bytes.data(), bytes.size(), 0));
         ASSERT_EQ(0, fsync(fd));
     }
+    void CheckBufferedTailOverwriteAcrossRemount(bool grow_before_write) {
+        Fd fd(open(path_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600));
+        ASSERT_GE(fd.get(), 0);
+        if (grow_before_write) {
+            ASSERT_EQ(0, ftruncate(fd.get(), 20));
+        }
+        std::vector<char> expected(20, 'a');
+        ASSERT_EQ(20, pwrite(fd.get(), expected.data(), expected.size(), 0));
+        ASSERT_EQ(2, pwrite(fd.get(), "bc", 2, 20));
+        expected.insert(expected.end(), {'b', 'c'});
+        ASSERT_EQ(3, pwrite(fd.get(), "xyz", 3, 4));
+        std::copy_n("xyz", 3, expected.begin() + 4);
+        EXPECT_EQ(22, status(fd.get()).st_size);
+        ASSERT_NO_FATAL_FAILURE(contents(fd.get(), expected));
+        ASSERT_EQ(1, pwrite(fd.get(), "d", 1, 22));
+        expected.push_back('d');
+        // This write overlaps EOF and extends it without starting at EOF.
+        ASSERT_EQ(3, pwrite(fd.get(), "pqr", 3, 22));
+        expected.back() = 'p';
+        expected.insert(expected.end(), {'q', 'r'});
+        ASSERT_EQ(0, fsync(fd.get()));
+
+        fd.close_now();
+        ASSERT_NO_FATAL_FAILURE(loop_.Unmount());
+        ASSERT_NO_FATAL_FAILURE(loop_.Mount());
+        Fd reopened(open(path_.c_str(), O_RDONLY));
+        ASSERT_GE(reopened.get(), 0);
+        EXPECT_EQ(static_cast<off_t>(expected.size()), status(reopened.get()).st_size);
+        ASSERT_NO_FATAL_FAILURE(contents(reopened.get(), expected));
+    }
     static constexpr int kPunch = FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE;
     dunitest::LoopExt4 loop_;
     std::string path_;
@@ -191,6 +221,14 @@ protected:
         ASSERT_NO_FATAL_FAILURE(MountFixture("ext4_shared_xattr.img"));
     }
 };
+
+TEST_F(Ext4FallocateTest, BufferedTailOverwriteAcrossRemount) {
+    CheckBufferedTailOverwriteAcrossRemount(false);
+}
+
+TEST_F(Ext4NojournalFallocateTest, BufferedTailOverwriteAcrossRemount) {
+    CheckBufferedTailOverwriteAcrossRemount(true);
+}
 
 TEST_F(Ext4NojournalFallocateTest, FillSparsePartialTailThenAppendAcrossRemount) {
     Fd fd(open(path_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600));

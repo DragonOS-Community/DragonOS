@@ -1394,13 +1394,26 @@ pub fn cgroup_can_fork_in(node: &Arc<CgroupNode>, new_tasks: usize) -> Result<()
         if let Some(max) = cg.pids_max() {
             let used = cg.pids_current_count();
             if used.saturating_add(new_tasks) > max {
-                cg.inc_pids_events_max();
+                record_pids_fork_rejection(node);
                 return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
             }
         }
         cur = cg.parent();
     }
     Ok(())
+}
+
+fn record_pids_fork_rejection(node: &Arc<CgroupNode>) {
+    let mut group = node.clone();
+    while let Some(parent) = group.parent() {
+        if parent.subtree_controller_enabled("pids") {
+            // pids.events is local to the effective controller of the new
+            // task, including when an ancestor's limit rejected the fork.
+            group.inc_pids_events_max();
+            return;
+        }
+        group = parent;
+    }
 }
 
 #[allow(dead_code)]

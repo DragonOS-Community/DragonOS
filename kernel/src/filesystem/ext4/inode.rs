@@ -3434,20 +3434,20 @@ impl IndexNode for LockedExt4Inode {
         let _operation = self.begin_operation()?;
         let _namespace = self.namespace_lock.lock();
         let mut guard = self.inner.lock();
-        let dname = DName::from(name);
-        if let Some(child) = guard.children.get(&dname) {
+        if let Some(child) = guard.children.get(name) {
             let child = child.clone();
             let fs = guard.concret_fs();
             if fs.validate_inode(&child).is_ok() {
                 return Ok(child as Arc<dyn IndexNode>);
             }
-            guard.children.remove(&dname);
+            guard.children.remove(name);
         }
         let fs = guard.concret_fs();
         let next_inode =
             fs.retry_metadata_read_contention(|| fs.fs.lookup(guard.inner_inode_num, name))?;
         // 通过self_ref获取Arc<Self>，然后转换为Arc<dyn IndexNode>
         let self_arc = guard.self_ref.upgrade().ok_or(SystemError::ENOENT)?;
+        let dname = DName::from(name);
         let inode =
             fs.get_or_create_inode(next_inode, dname.clone(), Some(Arc::downgrade(&self_arc)))?;
         guard.children.insert(dname, inode.clone());
@@ -3466,7 +3466,7 @@ impl IndexNode for LockedExt4Inode {
             .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?;
         let child = guard
             .children
-            .get(&DName::from(name))
+            .get(name)
             .cloned()
             .ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)?;
         let fs = guard.concret_fs();

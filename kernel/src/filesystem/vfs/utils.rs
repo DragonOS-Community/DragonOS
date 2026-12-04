@@ -1,3 +1,4 @@
+use core::borrow::Borrow;
 use core::cmp::Ordering;
 use core::fmt::{self, Debug};
 use core::hash::Hash;
@@ -382,6 +383,12 @@ impl fmt::Display for DName {
 impl AsRef<str> for DName {
     fn as_ref(&self) -> &str {
         self.0.as_str()
+    }
+}
+
+impl Borrow<str> for DName {
+    fn borrow(&self) -> &str {
+        self.as_ref()
     }
 }
 

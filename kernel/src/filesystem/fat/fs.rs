@@ -2219,6 +2219,93 @@ impl LockedFATInode {
             return publish();
         }
     }
+
+    fn resize_impl(
+        &self,
+        len: usize,
+        mask: SetMetadataMask,
+    ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
+        let result: core::result::Result<_, system_error::SystemError> = (|| {
+            let _size_guard = self.1.write();
+            let mut guard: MutexGuard<FATInode> = self.0.lock();
+            let old_size = guard.metadata.size as usize;
+            crate::filesystem::vfs::vcore::check_truncate_size_limit(len, mask, || {
+                Ok(old_size as u64)
+            })?;
+            if (len as u64) > MAX_FILE_SIZE {
+                return Err(SystemError::EFBIG);
+            }
+            let fs: &Arc<FATFileSystem> = &guard.fs.upgrade().unwrap();
+            let page_cache = guard.page_cache.clone();
+
+            match &mut guard.inode_type {
+                FATDirEntry::File(file) | FATDirEntry::VolId(file) => {
+                    // 如果新的长度和旧的长度相同，那么就直接返回
+                    match len.cmp(&old_size) {
+                        Ordering::Equal => {
+                            return Ok(());
+                        }
+                        Ordering::Greater => {
+                            // 如果新的长度比旧的长度大，那么就在文件末尾添加空白
+                            let buf: Vec<u8> = vec![0u8; ZERO_BUF_SIZE];
+
+                            let mut remain_size = len - old_size;
+                            let mut offset = old_size;
+                            while remain_size > 0 {
+                                let write_size = core::cmp::min(remain_size, ZERO_BUF_SIZE);
+                                file.write(fs, &buf[..write_size], offset as u64)?;
+                                remain_size -= write_size;
+                                offset += write_size;
+                            }
+                            // Unlike ordinary/O_SYNC writes, resize and mode-0
+                            // fallocate do not pass through File post-write sync.
+                            // Match Linux fat_cont_expand() only for IS_SYNC.
+                            guard.synchronize_metadata();
+                            guard.metadata.size = len as i64;
+                            let inode_sync = guard.metadata.flags.contains(InodeFlags::S_SYNC);
+                            let fs = fs.clone();
+                            drop(guard);
+                            let mounted_fs: Arc<dyn FileSystem> = fs.clone();
+                            if inode_sync || filesystem_is_synchronous(&mounted_fs) {
+                                fs.storage.sync()?;
+                            }
+                            return Ok(());
+                        }
+                        Ordering::Less => {
+                            guard.metadata.size = len as i64;
+                            drop(guard);
+                            if let Some(page_cache) = page_cache {
+                                if let Err(error) = page_cache.manager().resize(len) {
+                                    self.0.lock().synchronize_metadata();
+                                    return Err(error);
+                                }
+                            }
+                            let mut guard: MutexGuard<FATInode> = self.0.lock();
+                            let fs: &Arc<FATFileSystem> = &guard.fs.upgrade().unwrap();
+                            match &mut guard.inode_type {
+                                FATDirEntry::File(file) | FATDirEntry::VolId(file) => {
+                                    let result = file.truncate(fs, len as u64);
+                                    guard.synchronize_metadata();
+                                    return result;
+                                }
+                                FATDirEntry::Dir(_) => return Err(SystemError::ENOSYS),
+                                FATDirEntry::UnInit => {
+                                    error!("FATFS: param: Inode_type uninitialized.");
+                                    return Err(SystemError::EROFS);
+                                }
+                            }
+                        }
+                    }
+                }
+                FATDirEntry::Dir(_) => return Err(SystemError::ENOSYS),
+                FATDirEntry::UnInit => {
+                    error!("FATFS: param: Inode_type uninitialized.");
+                    return Err(SystemError::EROFS);
+                }
+            }
+        })();
+        result.map_err(Into::into)
+    }
 }
 
 impl IndexNode for LockedFATInode {
@@ -2655,84 +2742,32 @@ impl IndexNode for LockedFATInode {
     }
 
     fn resize(&self, len: usize) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
-        let result: core::result::Result<_, system_error::SystemError> = (|| {
-            let _size_guard = self.1.write();
-            //检查是否超过fat支持的最大容量
-            if (len as u64) > MAX_FILE_SIZE {
-                return Err(SystemError::EFBIG);
-            }
-            let mut guard: MutexGuard<FATInode> = self.0.lock();
-            let fs: &Arc<FATFileSystem> = &guard.fs.upgrade().unwrap();
-            let old_size = guard.metadata.size as usize;
-            let page_cache = guard.page_cache.clone();
+        self.resize_impl(len, SetMetadataMask::empty())
+    }
 
-            match &mut guard.inode_type {
-                FATDirEntry::File(file) | FATDirEntry::VolId(file) => {
-                    // 如果新的长度和旧的长度相同，那么就直接返回
-                    match len.cmp(&old_size) {
-                        Ordering::Equal => {
-                            return Ok(());
-                        }
-                        Ordering::Greater => {
-                            // 如果新的长度比旧的长度大，那么就在文件末尾添加空白
-                            let buf: Vec<u8> = vec![0u8; ZERO_BUF_SIZE];
+    fn resize_with_metadata(
+        &self,
+        len: usize,
+        _lock_owner: u64,
+        metadata: &Metadata,
+        mask: SetMetadataMask,
+    ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
+        self.resize_impl(len, mask)?;
+        let mut current = self.metadata()?;
+        crate::filesystem::vfs::merge_metadata_masked(&mut current, metadata, mask);
+        self.set_metadata_masked(&current, mask)
+    }
 
-                            let mut remain_size = len - old_size;
-                            let mut offset = old_size;
-                            while remain_size > 0 {
-                                let write_size = core::cmp::min(remain_size, ZERO_BUF_SIZE);
-                                file.write(fs, &buf[..write_size], offset as u64)?;
-                                remain_size -= write_size;
-                                offset += write_size;
-                            }
-                            // Unlike ordinary/O_SYNC writes, resize and mode-0
-                            // fallocate do not pass through File post-write sync.
-                            // Match Linux fat_cont_expand() only for IS_SYNC.
-                            guard.synchronize_metadata();
-                            guard.metadata.size = len as i64;
-                            let inode_sync = guard.metadata.flags.contains(InodeFlags::S_SYNC);
-                            let fs = fs.clone();
-                            drop(guard);
-                            let mounted_fs: Arc<dyn FileSystem> = fs.clone();
-                            if inode_sync || filesystem_is_synchronous(&mounted_fs) {
-                                fs.storage.sync()?;
-                            }
-                            return Ok(());
-                        }
-                        Ordering::Less => {
-                            guard.metadata.size = len as i64;
-                            drop(guard);
-                            if let Some(page_cache) = page_cache {
-                                if let Err(error) = page_cache.manager().resize(len) {
-                                    self.0.lock().synchronize_metadata();
-                                    return Err(error);
-                                }
-                            }
-                            let mut guard: MutexGuard<FATInode> = self.0.lock();
-                            let fs: &Arc<FATFileSystem> = &guard.fs.upgrade().unwrap();
-                            match &mut guard.inode_type {
-                                FATDirEntry::File(file) | FATDirEntry::VolId(file) => {
-                                    let result = file.truncate(fs, len as u64);
-                                    guard.synchronize_metadata();
-                                    return result;
-                                }
-                                FATDirEntry::Dir(_) => return Err(SystemError::ENOSYS),
-                                FATDirEntry::UnInit => {
-                                    error!("FATFS: param: Inode_type uninitialized.");
-                                    return Err(SystemError::EROFS);
-                                }
-                            }
-                        }
-                    }
-                }
-                FATDirEntry::Dir(_) => return Err(SystemError::ENOSYS),
-                FATDirEntry::UnInit => {
-                    error!("FATFS: param: Inode_type uninitialized.");
-                    return Err(SystemError::EROFS);
-                }
-            }
-        })();
-        result.map_err(Into::into)
+    fn resize_file_with_metadata(
+        &self,
+        len: usize,
+        lock_owner: u64,
+        data: MutexGuard<FilePrivateData>,
+        metadata: &Metadata,
+        mask: SetMetadataMask,
+    ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
+        drop(data);
+        self.resize_with_metadata(len, lock_owner, metadata, mask)
     }
 
     fn fallocate_resize_atomic(

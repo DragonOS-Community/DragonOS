@@ -68,7 +68,7 @@ impl OvlInode {
 
         let fs = self.overlay_fs()?;
         let _copy_up_guard = fs.copy_up_lock(&self.redirect).lock();
-        self.copy_up_locked_with_size(copy_size, None)?;
+        self.copy_up_locked_with_size(copy_size, SetMetadataMask::empty(), None)?;
         Ok(())
     }
 
@@ -91,21 +91,25 @@ impl OvlInode {
     ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
         let fs = self.overlay_fs()?;
         let _copy_up_guard = fs.copy_up_lock(&self.redirect).lock();
-        self.copy_up_locked_with_size(None, context).map(|_| ())
+        self.copy_up_locked_with_size(None, SetMetadataMask::empty(), context)
+            .map(|_| ())
     }
 
     pub(super) fn copy_up_locked_for_truncate(
         &self,
         len: usize,
+        mask: SetMetadataMask,
     ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
         let fs = self.overlay_fs()?;
         let _copy_up_guard = fs.copy_up_lock(&self.redirect).lock();
-        self.copy_up_locked_with_size(Some(len), None).map(|_| ())
+        self.copy_up_locked_with_size(Some(len), mask, None)
+            .map(|_| ())
     }
 
     fn copy_up_locked_with_size(
         &self,
         copy_size: Option<usize>,
+        mask: SetMetadataMask,
         context: Option<&DentryMutationContext<'_>>,
     ) -> Result<CopyUpOutcome, crate::mm::allocation::MemoryAllocationError> {
         let fs = self.overlay_fs()?;
@@ -119,6 +123,15 @@ impl OvlInode {
             let lower_inode = self.lower_inodes.first().ok_or(SystemError::ENOENT)?;
 
             let mut metadata = lower_inode.metadata()?;
+            if let Some(len) = copy_size {
+                if mask.contains(SetMetadataMask::WRITE_SIDE_EFFECT) {
+                    ProcessManager::with_current_credentials(caller_cred.clone(), || {
+                        vfs::vcore::check_truncate_size_limit(len, mask, || {
+                            Ok(metadata.size.max(0) as u64)
+                        })
+                    })?;
+                }
+            }
             Self::adjust_metadata_for_truncate_copy_up(&mut metadata, copy_size, &caller_cred);
             if self.redirect.is_empty() {
                 let inode = self.upper_root_inode()?;

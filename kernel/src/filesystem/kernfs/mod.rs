@@ -419,7 +419,11 @@ impl IndexNode for KernFSInode {
         self.resize(len)?;
         // kernfs_iop_setattr still applies mode/timestamps while ignoring
         // size. Commit those side effects atomically, preserving virtual size.
-        merge_metadata_masked(&mut self.inner.write().metadata, metadata, mask);
+        let mut inode = self.inner.write();
+        super::vfs::vcore::check_truncate_size_limit(len, mask, || {
+            Ok(inode.metadata.size.max(0) as u64)
+        })?;
+        merge_metadata_masked(&mut inode.metadata, metadata, mask);
         Ok(())
     }
 

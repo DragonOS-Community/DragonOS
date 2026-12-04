@@ -3944,8 +3944,6 @@ impl File {
             return Err(SystemError::EINVAL);
         }
 
-        super::vcore::check_file_size_limit(len)?;
-
         // 统一通过 VFS 封装，复用类型/只读检查，同时保留 fd 上下文。
         Self::recover_io(|| {
             crate::filesystem::vfs::vcore::vfs_truncate_file(

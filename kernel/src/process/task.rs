@@ -2587,16 +2587,7 @@ impl Drop for ProcessControlBlock {
         // log::debug!("Drop ProcessControlBlock: pid: {}", self.raw_pid(),);
         self.__exit_signal();
         self.sighand().detach_task_ref();
-        // The new ProcFS is dynamic: process directories are created on demand
-        // when accessed. Explicit registration/deregistration of processes is no
-        // longer needed.
-        if let Some(ppcb) = self.parent_pcb.read_irqsave().upgrade() {
-            ppcb.children
-                .write_irqsave()
-                .retain(|pid| *pid != self.raw_pid());
-        }
-
-        // log::debug!("Drop pid: {:?}", self.pid());
+        // release() already unlinked a published child using its parent's PID namespace.
         drop(irq_guard);
     }
 }

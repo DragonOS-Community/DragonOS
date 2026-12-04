@@ -275,6 +275,7 @@ impl FlockManager {
     ) -> Result<(), SystemError> {
         let key = Self::key_from_file(file.as_ref())?;
         let owner = file.open_file_id();
+        file.mark_flock_table_used();
         let entry = self.get_or_create_entry(key);
 
         let result = match operation {

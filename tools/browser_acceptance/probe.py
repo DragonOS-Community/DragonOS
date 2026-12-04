@@ -81,10 +81,19 @@ def check_viewer(http, url, timeout):
         raise RuntimeError("expected the noVNC viewer page")
 
 
-def check_cdp(page, fixture_url, output):
+def first_document_viewport(page):
+    size = page.evaluate("window.initialViewport")
+    if not size or len(size) != 2 or min(size) <= 0:
+        raise RuntimeError(f"invalid viewport at first document script: {size}")
+    return {"initial_viewport": size}
+
+
+def check_cdp(page, fixture_url, output, on_document=None):
     response = page.goto(fixture_url)
     if response is None or response.status != 200 or page.title() != TITLE:
         raise RuntimeError("unexpected fixture response")
+    if on_document:
+        on_document(page)
     button = page.get_by_role("button", name="Run", exact=True)
     button.click()
     page.get_by_role("button", name="Clicked", exact=True).wait_for()
@@ -158,6 +167,8 @@ def run(args):
     results["cdp_connect"] = {"status": "blocked"}
     results["cdp_page"] = {"status": "blocked"}
     results["novnc_input"] = {"status": "blocked"}
+    if args.first_check:
+        results["first_" + args.first_check] = {"status": "blocked"}
     if version:
         results["cdp_discovery"]["browser"] = version["Browser"]
         with sync_playwright() as playwright:
@@ -172,7 +183,15 @@ def run(args):
                 if page:
                     try:
                         page.set_default_timeout(timeout_ms)
-                        stage("cdp_page", check_cdp, page, args.fixture_url, args.output_dir)
+                        if args.first_check == "blank":
+                            stage("first_blank", lambda: page.screenshot(path=args.output_dir / "first-blank.png"))
+                        def record_viewport(page):
+                            evidence = stage("first_document", first_document_viewport, page)
+                            if evidence:
+                                results["first_document"].update(evidence)
+
+                        stage("cdp_page", check_cdp, page, args.fixture_url, args.output_dir,
+                              record_viewport if args.first_check == "document" else None)
                         if results["cdp_page"]["status"] == "passed":
                             evidence = stage(
                                 "novnc_input", check_novnc,
@@ -191,6 +210,8 @@ def main():
     parser.add_argument("--base-url", required=True, help="guest browser demo HTTP origin")
     parser.add_argument("--fixture-url", required=True, help="fixture.html URL reachable from the guest")
     parser.add_argument("--output-dir", required=True, type=Path, help="new directory for results and PNGs")
+    parser.add_argument("--first-check", choices=("blank", "document"),
+                        help="check the first tab before interaction; run each case in a fresh guest")
     parser.add_argument("--timeout", default=20, type=int, help="discovery and browser action timeout in seconds")
     args = parser.parse_args()
     if args.timeout <= 0:

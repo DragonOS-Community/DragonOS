@@ -716,7 +716,14 @@ fn run_report(target: ProcessorId) -> String {
         let _ = writeln!(report, "{key}={}", if ok { "ok" } else { "fail" });
     }
     let mut diagnostic = String::new();
-    let multibatch = run(true, false, Mode::Normal, target, &mut diagnostic, 65);
+    let multibatch = run(
+        true,
+        false,
+        Mode::Normal,
+        target,
+        &mut diagnostic,
+        2 * crate::mm::mmu_gather::RETIREMENT_BATCH + 1,
+    );
     if !diagnostic.is_empty() {
         let _ = write!(
             report,

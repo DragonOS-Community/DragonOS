@@ -39,7 +39,8 @@ enum GatherTarget<'mm> {
     Inactive,
 }
 
-pub(crate) const PAGE_BATCH: usize = 32;
+// Limit the number of page references held across one synchronous shootdown.
+pub(crate) const RETIREMENT_BATCH: usize = 128;
 
 pub struct MmuGather<'mm> {
     /// Translation holders to invalidate before physical retirement.
@@ -59,7 +60,7 @@ pub struct MmuGather<'mm> {
     /// Whether page-table pages were freed (Linux freed_tables)
     freed_tables: bool,
     /// Accumulated physical pages pending release (dropped after flush_mmu_tlbonly)
-    pending_pages: [Option<Arc<Page>>; PAGE_BATCH],
+    pending_pages: [Option<Arc<Page>>; RETIREMENT_BATCH],
     pending_count: usize,
     pending_tables: DetachedUserTables,
     /// Stride shift (typically PAGE_SHIFT)
@@ -162,7 +163,7 @@ impl<'mm> MmuGather<'mm> {
     pub fn stash_page(&mut self, page: Arc<Page>) {
         self.pending_pages[self.pending_count] = Some(page);
         self.pending_count += 1;
-        if self.pending_count == PAGE_BATCH {
+        if self.pending_count == RETIREMENT_BATCH {
             self.flush_mmu_tlbonly();
             self.flush_mmu_free();
         }

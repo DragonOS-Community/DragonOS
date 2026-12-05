@@ -11,7 +11,7 @@ use crate::{
     },
     mm::{
         allocator::page_frame::{PageFrameCount, VirtPageFrame},
-        mmu_gather::MmuGather,
+        mmu_gather::{MmuGather, RETIREMENT_BATCH},
         page::{
             allocate_registered_data_page, detach_pages_from_manager_batched,
             detach_pages_from_reclaimer_batched, page_manager_lock, page_reclaimer_lock,
@@ -338,9 +338,9 @@ fn teardown(inactive: bool) -> Result<bool, SystemError> {
 }
 
 fn multibatch_teardown(mode: usize) -> Result<bool, SystemError> {
-    // Two complete 32-page gathers and a trailing page. Both tracked active
+    // Two complete retirement batches and a trailing page. Both tracked active
     // teardown and final-Arc inactive teardown must retire every real owner.
-    let count = 65;
+    let count = 2 * RETIREMENT_BATCH + 1;
     let mut f = Fixture::new(count, true)?;
     let generation = f.mm.tlb_gen.load(Ordering::SeqCst);
     match mode {
@@ -357,7 +357,13 @@ fn multibatch_teardown(mode: usize) -> Result<bool, SystemError> {
             return Ok(f.freed());
         }
     }
-    Ok(f.freed() && f.mm.tlb_gen.load(Ordering::SeqCst).wrapping_sub(generation) >= 3)
+    let flushes = f.mm.tlb_gen.load(Ordering::SeqCst).wrapping_sub(generation);
+    Ok(f.freed()
+        && if mode == 0 {
+            flushes == 3
+        } else {
+            flushes >= 3
+        })
 }
 
 /// Exercise natural MM teardown itself with the ordinary heap denied. The
@@ -365,7 +371,7 @@ fn multibatch_teardown(mode: usize) -> Result<bool, SystemError> {
 fn heap_denied_teardown(inactive: bool) -> Result<bool, SystemError> {
     use crate::mm::oom::denial;
 
-    let mut f = Fixture::new(65, true)?;
+    let mut f = Fixture::new(2 * RETIREMENT_BATCH + 1, true)?;
     let generation = f.mm.tlb_gen.load(Ordering::SeqCst);
     // Every fallible fixture allocation and replacement happens before denial.
     let old_mm = if inactive {

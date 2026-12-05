@@ -250,13 +250,15 @@ impl InnerAddressSpace {
                                 cow_flags
                             };
 
-                            if unsafe {
+                            let Some(flush) = (unsafe {
                                 new_mapper.try_map_phys(current, phys, child_flags, Some(creator))
-                            }?
-                            .is_none()
-                            {
+                            })?
+                            else {
                                 return Err(SystemError::ENOMEM.into());
-                            }
+                            };
+                            // The new child page table has never been loaded.
+                            // A local flush here would invalidate the current mm.
+                            unsafe { flush.ignore() };
                             if let PresentPfn::Managed(page) = pfn {
                                 page.write()
                                     .insert_vma(new_vma.clone(), current, new_vma_mlocked);

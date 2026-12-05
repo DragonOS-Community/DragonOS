@@ -25,6 +25,7 @@ use crate::{
     },
     libs::{
         mutex::Mutex,
+        resource_wait::ResourceMutex,
         rwsem::{RwSem, RwSemReadGuard, RwSemWriteGuard},
         wait_queue::WaitQueue,
     },
@@ -288,6 +289,8 @@ pub struct FuseNode {
     name: Mutex<Option<String>>,
     cached_metadata: Mutex<Option<Metadata>>,
     page_cache: Mutex<Option<Arc<PageCache>>>,
+    /// Serializes DMA page preparation up to publishing the Loading entries.
+    read_dma_prepare: ResourceMutex<()>,
     writeback_handles: Mutex<Vec<Arc<FuseWritebackHandle>>>,
     /// Serializes directory RPCs when the daemon requires ordered directory operations.
     directory_request_lock: Mutex<()>,
@@ -379,6 +382,7 @@ impl FuseNode {
             name: Mutex::new(None),
             cached_metadata: Mutex::new(cached),
             page_cache: Mutex::new(None),
+            read_dma_prepare: ResourceMutex::new(()),
             writeback_handles: Mutex::new(Vec::new()),
             directory_request_lock: Mutex::new(()),
             lookup_cache: Mutex::new(LruCache::new(

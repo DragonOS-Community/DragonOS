@@ -21,7 +21,7 @@ use crate::{
             FilePrivateData, FileType, IndexNode, Metadata, SetMetadataMask,
         },
     },
-    libs::{mutex::Mutex, rwsem::RwSemWriteGuard},
+    libs::{mutex::Mutex, resource_wait::ResourceMutexGuard, rwsem::RwSemWriteGuard},
     mm::{
         fault::FaultRetryWait,
         readahead::{FileReadaheadState, ReadaheadControl},
@@ -1576,18 +1576,24 @@ impl FuseNode {
                 // rolls back its exact Loading markers and page receipts.
                 Arc::try_new(target).map_err(|_| MemoryAllocationError::from(SystemError::ENOMEM))
             };
-            let candidate = match prepare_target(run_end) {
-                Err(_) if !speculative && run_end > demand_end_page => {
-                    // Preserve a single batched READ when its advisory pages
-                    // fit. TryOnly failure (including metadata or an advisory
-                    // conflict) has already retired the entire candidate;
-                    // retry only demand before exposing a foreground failure.
-                    // Optional admission must never send an otherwise fitting
-                    // fault into quota recovery/OOM.
-                    run_end = demand_end_page;
-                    prepare_target(run_end)
+            let candidate = {
+                let _prepare = if speculative {
+                    let Some(guard) = ResourceMutexGuard::try_lock(&self.read_dma_prepare) else {
+                        break;
+                    };
+                    guard
+                } else {
+                    ResourceMutexGuard::lock(&self.read_dma_prepare)
+                };
+                match prepare_target(run_end) {
+                    Err(_) if !speculative && run_end > demand_end_page => {
+                        // An advisory failure retired the entire candidate.
+                        // Retry demand alone before entering quota recovery.
+                        run_end = demand_end_page;
+                        prepare_target(run_end)
+                    }
+                    candidate => candidate,
                 }
-                candidate => candidate,
             };
             let target = match candidate {
                 Ok(target) => target,

@@ -28,7 +28,11 @@ pub(super) const MULTIBOOT2_ENTRY_MAGIC: u32 = multiboot2::MAGIC;
 static MB2_INFO: Lazy<BootInformation> = Lazy::new();
 const MB2_RAW_INFO_MAX_SIZE: usize = 4096;
 
-static mut MB2_RAW_INFO: [u8; MB2_RAW_INFO_MAX_SIZE] = [0u8; MB2_RAW_INFO_MAX_SIZE];
+#[repr(C, align(8))]
+struct AlignedBootInformation([u8; MB2_RAW_INFO_MAX_SIZE]);
+
+static mut MB2_RAW_INFO: AlignedBootInformation =
+    AlignedBootInformation([0; MB2_RAW_INFO_MAX_SIZE]);
 
 fn has_efi_context(boot_info: &BootInformation) -> bool {
     boot_info.efi_sdt32_tag().is_some()
@@ -317,16 +321,16 @@ pub(super) fn early_multiboot2_init(boot_magic: u32, boot_info: u64) -> Result<(
     let bi_ptr = boot_info as usize as *const BootInformationHeader;
     let bi_size = unsafe { (*bi_ptr).total_size() as usize };
     assert!(bi_size <= MB2_RAW_INFO_MAX_SIZE);
+    let raw_info = core::ptr::addr_of_mut!(MB2_RAW_INFO).cast::<u8>();
     unsafe {
-        core::ptr::copy_nonoverlapping(bi_ptr as *const u8, MB2_RAW_INFO.as_mut_ptr(), bi_size);
+        core::ptr::copy_nonoverlapping(bi_ptr.cast::<u8>(), raw_info, bi_size);
     }
 
-    let boot_info =
-        unsafe { BootInformation::load(MB2_RAW_INFO.as_mut_ptr() as *const BootInformationHeader) }
-            .inspect_err(|_| loop {
-                spin_loop();
-            })
-            .unwrap();
+    let boot_info = unsafe { BootInformation::load(raw_info.cast::<BootInformationHeader>()) }
+        .inspect_err(|_| loop {
+            spin_loop();
+        })
+        .unwrap();
 
     MB2_INFO.init(boot_info);
 

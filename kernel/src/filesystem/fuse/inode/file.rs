@@ -1642,6 +1642,12 @@ impl FuseNode {
                 break;
             };
             let read_ctx = BackgroundReadPagesCtx {
+                // The last foreground chunk leads straight to its own wait if
+                // there are no earlier requests to join.
+                wait_after_publish: async_read
+                    && !speculative
+                    && run_end == end_page
+                    && pending_reads.is_empty(),
                 destination: target.clone(),
                 node: self.self_ref.clone(),
                 start_page: run_start,

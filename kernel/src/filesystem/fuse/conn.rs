@@ -121,7 +121,7 @@ impl FuseBridgeWake {
         self.wait.wakeup(None);
     }
 
-    fn signal(&self, source: stats::VirtioFsBridgeWakeSource, trace_allowed: bool) {
+    fn signal(&self, source: stats::VirtioFsBridgeWakeSource, trace_allowed: bool, sync: bool) {
         if !self.active.load(Ordering::Acquire) {
             return;
         }
@@ -130,7 +130,7 @@ impl FuseBridgeWake {
         if trace_allowed {
             trace::trace_virtiofs_bridge_wake(source.trace_id());
         }
-        self.wait.wakeup(None);
+        self.wait.wake_one_with_hint(sync);
     }
 
     fn take_events(&self) -> u32 {
@@ -1339,11 +1339,11 @@ impl FuseConn {
     }
 
     pub fn wake_bridge(&self, source: stats::VirtioFsBridgeWakeSource) {
-        self.bridge_wake.signal(source, true);
+        self.bridge_wake.signal(source, true, false);
     }
 
     pub fn wake_bridge_irq_safe(&self, source: stats::VirtioFsBridgeWakeSource) {
-        self.bridge_wake.signal(source, false);
+        self.bridge_wake.signal(source, false, false);
     }
 
     pub fn mark_mounted(&self) -> Result<(), SystemError> {

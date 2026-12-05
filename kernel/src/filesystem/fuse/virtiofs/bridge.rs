@@ -1468,6 +1468,13 @@ impl VirtioFsBridgeContext {
         }
         inflight_stats_retire.publish_completion();
 
+        // A backend may ignore INTERRUPT. The original request still owns
+        // its completion, and a nonempty interrupt reply follows normal validation.
+        if opcode == FUSE_INTERRUPT && used_len == 0 {
+            self.response_pool.release(rsp_buf, true);
+            return Ok(true);
+        }
+
         if opcode == FUSE_DESTROY && used_len == 0 {
             let reusable = match self.conn.complete_destroy_without_reply(unique) {
                 Ok(()) => true,

@@ -29,7 +29,7 @@ fn vfs_writeback_thread_init() -> Result<(), SystemError> {
 fn vfs_writeback_thread() -> i32 {
     loop {
         for mount in list_unique_mounted_superblocks() {
-            if let Err(e) = mount.try_sync_fs_with_umount_read(false) {
+            if let Err(e) = mount.try_periodic_writeback() {
                 log::warn!("vfs_writeback: sync_fs failed: {:?}", e);
             }
         }

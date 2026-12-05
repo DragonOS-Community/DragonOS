@@ -171,6 +171,8 @@ pub struct Ext4FileSystem {
     /// 根 inode
     root_inode: Arc<LockedExt4Inode>,
 
+    /// Serializes ownership of detached metadata writeback batches.
+    metadata_writeback: Mutex<()>,
     /// 元数据（size/mtime）脏但尚未刷盘的 inode 列表。
     dirty_inodes: Mutex<Vec<Arc<LockedExt4Inode>>>,
 
@@ -488,9 +490,18 @@ impl FileSystem for Ext4FileSystem {
         PageFaultHandler::filemap_map_pages(pfm, start_pgoff, end_pgoff)
     }
 
+    fn periodic_writeback(&self) -> Result<(), vfs::WritebackError> {
+        // Linux checks periodically but expires dirty inodes after 30 seconds.
+        const DIRTY_EXPIRE_NS: u64 = 30_000_000_000;
+        let Some(cutoff) = crate::time::deadline::now_ns().checked_sub(DIRTY_EXPIRE_NS) else {
+            return Ok(());
+        };
+        self.flush_dirty_inodes(Some(cutoff))
+    }
+
     fn sync_fs(&self, wait: bool) -> Result<(), vfs::WritebackError> {
         let _sync_request = wait.then(|| self.begin_journal_sync());
-        let flush_result = self.flush_dirty_inodes();
+        let flush_result = self.flush_dirty_inodes(None);
         let eviction_epoch = wait.then(|| {
             // Capture after dirty metadata flush: releasing the last AsyncWork
             // owner can publish reclaim, and this sync boundary must include it.
@@ -549,7 +560,7 @@ impl Ext4FileSystem {
         if self._mount_options.read_only {
             return;
         }
-        let flush = self.flush_dirty_inodes();
+        let flush = self.flush_dirty_inodes(None);
         // Always drain/join, including a preceding metadata error. Published
         // completion owners cannot be discarded by an early-return error path.
         let drained = self
@@ -1179,9 +1190,10 @@ impl Ext4FileSystem {
         guard.cached_times.ctime = time;
         guard.cached_mtime_version = mtime;
         guard.cached_ctime_version = ctime;
-        guard
-            .dirty_state
-            .insert(InodeDirtyState::MTIME_DIRTY | InodeDirtyState::CTIME_DIRTY);
+        inode.mark_metadata_dirty(
+            &mut guard,
+            InodeDirtyState::MTIME_DIRTY | InodeDirtyState::CTIME_DIRTY,
+        );
         Ok(())
     }
 
@@ -1275,7 +1287,7 @@ impl Ext4FileSystem {
                 inode.release(InodeRetentionKind::AsyncWork);
                 return Err(error);
             }
-            guard.dirty_state.insert(dirty);
+            inode.mark_metadata_dirty(&mut guard, dirty);
             if should_queue {
                 guard.dirty_state.insert(InodeDirtyState::QUEUED);
             }
@@ -1344,18 +1356,56 @@ impl Ext4FileSystem {
         }
     }
 
-    fn flush_dirty_inodes(&self) -> Result<(), vfs::WritebackError> {
+    fn flush_dirty_inodes(&self, dirtied_before: Option<u64>) -> Result<(), vfs::WritebackError> {
+        // An explicit sync must join any pass which already owns queue entries.
+        let _writeback = if dirtied_before.is_some() {
+            let Ok(guard) = self.metadata_writeback.try_lock() else {
+                return Ok(());
+            };
+            guard
+        } else {
+            self.metadata_writeback.lock()
+        };
+        let mut single = None;
         let dirty: Vec<Arc<LockedExt4Inode>> = {
             let mut guard = self.dirty_inodes.lock();
             if guard.is_empty() {
                 return Ok(());
             }
-            core::mem::take(&mut *guard)
+            match dirtied_before {
+                Some(cutoff) => {
+                    let count = guard
+                        .iter()
+                        .filter(|inode| inode.metadata_due(cutoff))
+                        .count();
+                    if count == 0 {
+                        return Ok(());
+                    }
+                    if count == guard.len() {
+                        core::mem::take(&mut *guard)
+                    } else {
+                        let mut expired = Vec::new();
+                        if expired.try_reserve_exact(count).is_err() {
+                            // Still make progress under memory pressure.
+                            if let Some(idx) =
+                                guard.iter().position(|inode| inode.metadata_due(cutoff))
+                            {
+                                single = Some(guard.swap_remove(idx));
+                            }
+                        } else {
+                            expired
+                                .extend(guard.extract_if(.., |inode| inode.metadata_due(cutoff)));
+                        }
+                        expired
+                    }
+                }
+                None => core::mem::take(&mut *guard),
+            }
         };
 
         let mut last_err = Ok(());
         let mut requeue: Vec<Arc<LockedExt4Inode>> = Vec::new();
-        for inode in dirty {
+        for inode in dirty.into_iter().chain(single) {
             let mut should_requeue = false;
             let mut release_async_owner = false;
             let has_dirty_metadata = {
@@ -1363,6 +1413,11 @@ impl Ext4FileSystem {
                 let has_dirty = guard
                     .dirty_state
                     .intersects(InodeDirtyState::PERSISTENT_DIRTY);
+                if has_dirty && dirtied_before.is_some_and(|cutoff| !inode.metadata_due(cutoff)) {
+                    drop(guard);
+                    requeue.push(inode);
+                    continue;
+                }
                 if !has_dirty {
                     guard
                         .dirty_state
@@ -1701,6 +1756,7 @@ impl Ext4FileSystem {
         }
         let root_inode: Arc<LockedExt4Inode> =
             Arc::new_cyclic(|self_ref: &Weak<LockedExt4Inode>| LockedExt4Inode {
+                dirtied_at_ns: core::sync::atomic::AtomicU64::new(0),
                 dax_enabled: false,
                 inner: Mutex::new(Ext4Inode::new_mount_root(
                     self_ref.clone(),
@@ -1734,6 +1790,7 @@ impl Ext4FileSystem {
             dax_access,
             device_mount_holder: Mutex::new(Some(device_mount_holder)),
             root_inode,
+            metadata_writeback: Mutex::new(()),
             dirty_inodes: Mutex::new(Vec::new()),
             inode_table: Mutex::new(BTreeMap::new()),
             _mount_domain: mount_domain.clone(),

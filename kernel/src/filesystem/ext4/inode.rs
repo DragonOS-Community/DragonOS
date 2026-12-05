@@ -1085,6 +1085,8 @@ pub struct LockedExt4Inode {
     /// Fixed before publication; read-only mounts cannot change this policy.
     pub(super) dax_enabled: bool,
     pub(super) inner: Mutex<Ext4Inode>,
+    /// Written under inner on clean-to-dirty transitions; scanned without taking inner.
+    pub(super) dirtied_at_ns: AtomicU64,
     pub(super) io_lock: Mutex<()>,
     pub(super) mapping_io: Arc<Ext4MappingIoDomain>,
     /// Orders timestamp publication by VFS version across delayed mapper
@@ -7306,6 +7308,7 @@ impl LockedExt4Inode {
         let lifecycle = Ext4InodeLifecycle::new();
         let inode = Arc::new_cyclic(|self_ref| LockedExt4Inode {
             dax_enabled,
+            dirtied_at_ns: AtomicU64::new(0),
             inner: Mutex::new(Ext4Inode::new(
                 inode_num,
                 fs_ptr.clone(),
@@ -7429,6 +7432,23 @@ impl LockedExt4Inode {
                 vfs::FileType::File
             }
         }
+    }
+}
+
+impl LockedExt4Inode {
+    pub(super) fn mark_metadata_dirty(&self, guard: &mut Ext4Inode, dirty: InodeDirtyState) {
+        if !guard
+            .dirty_state
+            .intersects(InodeDirtyState::PERSISTENT_DIRTY)
+        {
+            self.dirtied_at_ns
+                .store(crate::time::deadline::now_ns(), Ordering::Release);
+        }
+        guard.dirty_state.insert(dirty);
+    }
+
+    pub(super) fn metadata_due(&self, cutoff: u64) -> bool {
+        self.dirtied_at_ns.load(Ordering::Acquire) <= cutoff
     }
 }
 

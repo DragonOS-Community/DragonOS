@@ -661,17 +661,19 @@ impl IndexNode for GenDisk {
         offset: i64,
         len: i64,
         advice: i32,
-    ) -> Result<usize, SystemError> {
-        let device = self.block_device()?;
-        let _noio = crate::cgroup::memory::io::MemoryIoScope::enter_noio();
-        let _gate = device.blkdev_meta().raw_cache_gate.write();
-        self.check_online()?;
-        if advice == 3 && self.byte_capacity()? != 0 {
-            self.raw_cache();
-        }
-        crate::mm::syscall::generic_fadvise(file, offset, len, advice, |_, first, last| {
-            self.sync_raw_cache_range_locked(first, last)
-        })
+    ) -> Option<Result<usize, SystemError>> {
+        Some((|| {
+            let device = self.block_device()?;
+            let _noio = crate::cgroup::memory::io::MemoryIoScope::enter_noio();
+            let _gate = device.blkdev_meta().raw_cache_gate.write();
+            self.check_online()?;
+            if advice == 3 && self.byte_capacity()? != 0 {
+                self.raw_cache();
+            }
+            crate::mm::syscall::generic_fadvise(file, offset, len, advice, |_, first, last| {
+                self.sync_raw_cache_range_locked(first, last)
+            })
+        })())
     }
 
     fn list(&self) -> Result<alloc::vec::Vec<alloc::string::String>, system_error::SystemError> {

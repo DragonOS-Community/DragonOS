@@ -352,6 +352,21 @@ pub(super) fn mmap_file(
         .mmap_file(&backing_file, start, len, offset, vm_flags)
 }
 
+pub(super) fn fadvise(
+    inode: &OvlInode,
+    file: &Arc<File>,
+    offset: i64,
+    len: i64,
+    advice: i32,
+) -> Result<usize, SystemError> {
+    let fs = inode.overlay_fs()?;
+    let (backing_file, _) = backing_file_for_io(inode, file.private_data.lock())
+        .map_err(crate::mm::allocation::MemoryAllocationError::into_errno)?;
+    crate::process::ProcessManager::with_current_credentials(fs.backing_cred.clone(), || {
+        crate::mm::syscall::fadvise_file(&backing_file, offset, len, advice)
+    })
+}
+
 fn open_flags_need_copy_up(file_type: FileType, flags: &FileFlags) -> bool {
     if file_type != FileType::File {
         return false;

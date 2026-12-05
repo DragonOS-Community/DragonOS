@@ -2710,14 +2710,16 @@ pub trait IndexNode: Any + Sync + Send + Debug + CastFromSync {
         None
     }
 
+    /// `None` selects the generic implementation. `Some` is the result of
+    /// a filesystem operation, including any error during delegation.
     fn fadvise(
         &self,
         _file: &Arc<File>,
         _offset: i64,
         _len: i64,
         _advise: i32,
-    ) -> Result<usize, SystemError> {
-        Err(SystemError::ENOSYS)
+    ) -> Option<Result<usize, SystemError>> {
+        None
     }
 }
 

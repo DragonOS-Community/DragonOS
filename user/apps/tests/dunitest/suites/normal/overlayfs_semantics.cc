@@ -4209,6 +4209,105 @@ struct ScopedOverlayFd {
     }
 };
 
+struct ScopedAdviceMapping {
+    void* address;
+    size_t length;
+
+    ~ScopedAdviceMapping() {
+        if (address != MAP_FAILED) {
+            munmap(address, length);
+        }
+    }
+
+    int resident() const {
+        unsigned char page = 0;
+        return mincore(address, length, &page) == 0 ? (page & 1) : -1;
+    }
+
+    void wait_until_resident() const {
+        for (unsigned i = 0; i < 100 && resident() == 0; ++i) {
+            usleep(10000);
+        }
+        ASSERT_EQ(1, resident());
+    }
+};
+
+TEST(OverlayFsSemantics, WillNeedUsesLowerFileCacheWithoutCopyUp) {
+    if (!root_supports_ext4_xattrs()) {
+        GTEST_SKIP() << "requires ext4 at /root";
+    }
+    ScopedOverlayEnv scoped("overlay_fadvise_lower", "/root");
+    const auto& env = scoped.env;
+    ASSERT_NO_FATAL_FAILURE(prepare_overlay_env(env));
+    const size_t page = getpagesize();
+    const std::string lower = join_path(env.lower, "cold");
+    const std::string upper = join_path(env.upper, "cold");
+    ASSERT_EQ(0, write_text(lower, std::string(page * 2, 'l').c_str()));
+    ASSERT_TRUE(setup_overlay_env(env)) << strerror(errno);
+    ScopedOverlayFd lower_fd{open(lower.c_str(), O_RDONLY)};
+    ScopedOverlayFd overlay_fd{open(join_path(env.merged, "cold").c_str(), O_RDONLY)};
+    ASSERT_GE(lower_fd.value, 0);
+    ASSERT_GE(overlay_fd.value, 0);
+    ASSERT_EQ(0, fsync(lower_fd.value));
+    ASSERT_EQ(0, posix_fadvise(lower_fd.value, 0, page, POSIX_FADV_DONTNEED));
+    ScopedAdviceMapping mapped{mmap(nullptr, page, PROT_READ, MAP_PRIVATE, lower_fd.value, 0), page};
+    ASSERT_NE(MAP_FAILED, mapped.address);
+    ASSERT_EQ(0, mapped.resident());
+
+    ASSERT_EQ(0, posix_fadvise(overlay_fd.value, 0, page, POSIX_FADV_WILLNEED));
+    ASSERT_NO_FATAL_FAILURE(mapped.wait_until_resident());
+    EXPECT_EQ('l', *static_cast<const char*>(mapped.address));
+    struct stat st = {};
+    EXPECT_EQ(-1, lstat(upper.c_str(), &st));
+    EXPECT_EQ(ENOENT, errno);
+
+    ScopedOverlayFd directory{open(env.merged.c_str(), O_RDONLY | O_DIRECTORY)};
+    ASSERT_GE(directory.value, 0);
+    EXPECT_EQ(0, posix_fadvise(directory.value, 0, page, POSIX_FADV_WILLNEED));
+    EXPECT_EQ(EINVAL, posix_fadvise(overlay_fd.value, 0, -1, POSIX_FADV_WILLNEED));
+}
+
+TEST(OverlayFsSemantics, WillNeedUsesCurrentBackingAfterCopyUp) {
+    if (!root_supports_ext4_xattrs()) {
+        GTEST_SKIP() << "requires ext4 at /root";
+    }
+    ScopedOverlayEnv scoped("overlay_fadvise_copyup", "/root");
+    const auto& env = scoped.env;
+    ASSERT_NO_FATAL_FAILURE(prepare_overlay_env(env));
+    const size_t page = getpagesize();
+    const std::string lower = join_path(env.lower, "file");
+    const std::string upper = join_path(env.upper, "file");
+    const std::string merged = join_path(env.merged, "file");
+    ASSERT_EQ(0, write_text(lower, std::string(page * 2, 'l').c_str()));
+    ASSERT_TRUE(setup_overlay_env(env)) << strerror(errno);
+    ScopedOverlayFd lower_fd{open(lower.c_str(), O_RDONLY)};
+    ScopedOverlayFd old_fd{open(merged.c_str(), O_RDONLY)};
+    ASSERT_GE(lower_fd.value, 0);
+    ASSERT_GE(old_fd.value, 0);
+    ScopedAdviceMapping old_mapping{mmap(nullptr, page, PROT_READ, MAP_PRIVATE, old_fd.value, 0), page};
+    ASSERT_NE(MAP_FAILED, old_mapping.address);
+
+    ScopedOverlayFd writer{open(merged.c_str(), O_WRONLY)};
+    ASSERT_GE(writer.value, 0);
+    ASSERT_EQ(1, pwrite(writer.value, "u", 1, 0));
+    ASSERT_EQ(0, fsync(writer.value));
+    ScopedOverlayFd upper_fd{open(upper.c_str(), O_RDONLY)};
+    ASSERT_GE(upper_fd.value, 0);
+    ASSERT_EQ(0, fsync(lower_fd.value));
+    ASSERT_EQ(0, posix_fadvise(lower_fd.value, 0, page, POSIX_FADV_DONTNEED));
+    ASSERT_EQ(0, posix_fadvise(upper_fd.value, 0, page, POSIX_FADV_DONTNEED));
+    ScopedAdviceMapping current{mmap(nullptr, page, PROT_READ, MAP_PRIVATE, upper_fd.value, 0), page};
+    ASSERT_NE(MAP_FAILED, current.address);
+    ASSERT_EQ(0, old_mapping.resident());
+    ASSERT_EQ(0, current.resident());
+
+    ASSERT_EQ(0, posix_fadvise(old_fd.value, 0, page, POSIX_FADV_WILLNEED));
+    ASSERT_NO_FATAL_FAILURE(current.wait_until_resident());
+    EXPECT_EQ(0, old_mapping.resident());
+    EXPECT_EQ('u', *static_cast<const char*>(current.address));
+    EXPECT_EQ('l', *static_cast<const char*>(old_mapping.address));
+}
+
 TEST(OverlayFsSemantics, StatfsReportsLiveCapacityFromOverlayRootBacking) {
     const std::string root = "/tmp/overlayfs_statfs_" + std::to_string(getpid());
     const std::string first = join_path(root, "first");

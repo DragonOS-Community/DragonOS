@@ -6536,8 +6536,8 @@ impl IndexNode for MountFSInode {
         offset: i64,
         len: i64,
         advise: i32,
-    ) -> Result<usize, SystemError> {
-        return self.dentry.inode.fadvise(file, offset, len, advise);
+    ) -> Option<Result<usize, SystemError>> {
+        self.dentry.inode.fadvise(file, offset, len, advise)
     }
 
     fn flush_file(

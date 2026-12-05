@@ -1570,6 +1570,7 @@ impl FuseNode {
                     run_start,
                     end - run_start,
                     track_direct_read_stats,
+                    speculative,
                     owner,
                     creator,
                 )?;

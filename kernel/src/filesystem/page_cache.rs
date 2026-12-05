@@ -2439,12 +2439,41 @@ impl PageEntry {
         }
     }
 
+    // Only detached speculative entries can carry this terminal value. Other
+    // cache users keep seeing Error through state(), without treating it as data.
+    const RETIRED_SPECULATIVE_READ: u8 = 5;
+
+    fn retire_speculative_read(&self) {
+        self.state
+            .store(Self::RETIRED_SPECULATIVE_READ, Ordering::Release);
+    }
+
+    /// False means the old speculative owner was removed. A demand fill must
+    /// rediscover the current owner rather than inherit that owner's error.
+    fn wait_ready_for_fill(&self) -> Result<bool, SystemError> {
+        let condition = || {
+            let state = self.state.load(Ordering::Acquire);
+            if state == Self::RETIRED_SPECULATIVE_READ {
+                return Some(Ok(false));
+            }
+            match Self::decode_state(state) {
+                PageState::Loading => None,
+                PageState::Error => Some(Err(SystemError::EIO)),
+                _ => Some(Ok(true)),
+            }
+        };
+        if let Some(result) = condition() {
+            return result;
+        }
+        self.wait_until(condition)
+    }
+
     fn wait_ready(&self) -> Result<Arc<Page>, SystemError> {
-        self.wait_until(|| match self.state() {
-            PageState::Loading => None,
-            PageState::Error => Some(Err(SystemError::EIO)),
-            _ => Some(Ok(self.page.clone())),
-        })
+        if self.wait_ready_for_fill()? {
+            Ok(self.page.clone())
+        } else {
+            Err(SystemError::EIO)
+        }
     }
 
     fn decode_state(value: u8) -> PageState {
@@ -3940,33 +3969,31 @@ impl PageCache {
     where
         F: FnOnce(usize, &mut [u8]) -> Result<usize, SystemError>,
     {
-        let (existing, page_cache_ref) = {
-            let guard = self.inner.lock();
-            let existing = guard.get_entry(page_index).map(|entry| {
-                let pin = entry.pin();
-                (entry, pin, false)
-            });
-            (existing, guard.page_cache_ref.clone())
-        };
-        let (entry, entry_pin, need_populate) = match existing {
-            Some(existing) => existing,
-            None => {
-                let page = self.allocate_page_with_owner(page_cache_ref, page_index, owner)?;
-                let prepared = self.prepare_entry(&page, PageState::Loading, creator)?;
-                self.publish_prepared_entry_pinned(page_index, &prepared, creator)?
+        let (entry, entry_pin) = loop {
+            let (existing, page_cache_ref) = {
+                let guard = self.inner.lock();
+                let existing = guard.get_entry(page_index).map(|entry| {
+                    let pin = entry.pin();
+                    (entry, pin, false)
+                });
+                (existing, guard.page_cache_ref.clone())
+            };
+            let (entry, entry_pin, need_populate) = match existing {
+                Some(existing) => existing,
+                None => {
+                    let page = self.allocate_page_with_owner(page_cache_ref, page_index, owner)?;
+                    let prepared = self.prepare_entry(&page, PageState::Loading, creator)?;
+                    self.publish_prepared_entry_pinned(page_index, &prepared, creator)?
+                }
+            };
+            if need_populate {
+                break (entry, entry_pin);
+            }
+            if entry.wait_ready_for_fill()? {
+                self.prepare_subpage_blocks(page_index, &entry, None)?;
+                return Ok(PageCachePagePin::new(entry.page.clone(), entry_pin));
             }
         };
-        if !need_populate {
-            let state = entry.state();
-            if state == PageState::Error {
-                return Err(SystemError::EIO.into());
-            }
-            if !state.is_ready() {
-                entry.wait_ready()?;
-            }
-            self.prepare_subpage_blocks(page_index, &entry, None)?;
-            return Ok(PageCachePagePin::new(entry.page.clone(), entry_pin));
-        }
         self.reconcile_entry_unevictable_for_insert(&entry);
 
         let populate_result = {

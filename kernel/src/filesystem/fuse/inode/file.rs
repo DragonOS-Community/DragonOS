@@ -4,7 +4,7 @@ use alloc::{
 };
 use core::{mem::size_of, sync::atomic::Ordering};
 
-use crate::cgroup::memory::{object::ObjectAccount, MemoryAccount};
+use crate::cgroup::memory::{io::MemoryIoSource, object::ObjectAccount, MemoryAccount};
 use crate::mm::allocation::MemoryAllocationError;
 use system_error::SystemError;
 
@@ -1759,6 +1759,51 @@ impl FuseNode {
         }
 
         Ok((total_read, truncate_eof, None))
+    }
+
+    pub(super) fn try_prefetch_file_range(
+        &self,
+        file: &File,
+        start_byte: usize,
+        end_byte: usize,
+    ) -> Result<(), MemoryAllocationError> {
+        self.check_not_stale()?;
+        let open = Self::fuse_file_private_snapshot(&file.private_data.lock())?;
+        let window = file
+            .get_ra_state()
+            .ra_pages
+            .min(open.io_config.max_readahead_pages);
+        if window == 0 {
+            return Ok(());
+        }
+        let cache = self.ensure_page_cache()?;
+        let _invalidate = cache.invalidate_read();
+        let Some(metadata) = self.cached_metadata_snapshot() else {
+            return Ok(());
+        };
+        let file_size = metadata.size.max(0) as usize;
+        if start_byte >= file_size
+            || (file_size as u64) > self.pending_short_read_eof.load(Ordering::Acquire)
+        {
+            // If attributes report regrowth beyond a pending short READ,
+            // demand I/O must finish the original truncation before filling.
+            return Ok(());
+        }
+        let first = start_byte >> MMArch::PAGE_SHIFT;
+        let last = end_byte.min(file_size - 1) >> MMArch::PAGE_SHIFT;
+        let end = (last + 1).min(first.saturating_add(window));
+        let file_ctx = FillPagesFileCtx {
+            file_size,
+            fh: open.fh,
+            file_flags: open.open_flags,
+            lifetime: open.lifetime.clone(),
+            io_config: open.io_config,
+        };
+        let (owner, creator) = MemoryIoSource::current_allocation_owners();
+        self.fill_page_cache_range_with_open(
+            &cache, first, end, first, &file_ctx, &owner, &creator,
+        )?;
+        Ok(())
     }
 
     #[expect(

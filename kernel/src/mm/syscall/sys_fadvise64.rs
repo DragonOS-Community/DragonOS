@@ -129,6 +129,20 @@ pub(crate) fn fadvise_file(
         })
 }
 
+/// Inclusive end of a validated advice range. A zero length has no upper bound.
+pub(crate) fn fadvise_end_byte(offset: i64, len: i64) -> Result<usize, SystemError> {
+    if offset < 0 || len < 0 {
+        return Err(SystemError::EINVAL);
+    }
+    if len == 0 {
+        return Ok(usize::MAX);
+    }
+    offset
+        .checked_add(len - 1)
+        .map(|end| end as usize)
+        .ok_or(SystemError::EINVAL)
+}
+
 /// Shared advice semantics for mappings whose owner supplies a stronger I/O
 /// admission or stable-size writeback protocol than the generic inode path.
 pub(crate) fn generic_fadvise(
@@ -139,16 +153,8 @@ pub(crate) fn generic_fadvise(
     sync_range: impl Fn(&PageCache, usize, usize) -> Result<(), SystemError>,
 ) -> Result<usize, SystemError> {
     let advice = PosixFadviseFlag::from_i32(advise)?;
-    if offset < 0 || len < 0 {
-        return Err(SystemError::EINVAL);
-    }
+    let endbyte = fadvise_end_byte(offset, len)?;
     let inode = file.inode();
-
-    let endbyte = if len == 0 {
-        usize::MAX
-    } else {
-        offset.checked_add(len - 1).ok_or(SystemError::EINVAL)? as usize
-    };
     // DAX accesses file data directly. Advice must neither populate the
     // partial-page cache nor invalidate the file's direct mappings.
     if inode.is_dax() {

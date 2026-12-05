@@ -385,11 +385,11 @@ impl VirtioFsInstance {
     fn wake_bridge_from_irq(&self) -> IrqReturn {
         let mut owned_irq = self.irq_is_msix;
         if let Some(irq_ack) = self.irq_ack.as_ref() {
-            let acked = irq_ack.ack_interrupt();
-            if !acked && !self.irq_is_msix {
+            // MSI-X identifies the device without a read-to-clear PCI ISR access.
+            owned_irq = owned_irq || irq_ack.ack_interrupt();
+            if !owned_irq {
                 return IrqReturn::NotHandled;
             }
-            owned_irq = acked || self.irq_is_msix;
         }
 
         let (session_id, conn) = {

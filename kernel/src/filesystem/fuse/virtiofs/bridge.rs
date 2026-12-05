@@ -1627,12 +1627,14 @@ impl VirtioFsBridgeContext {
         }
 
         let conn = self.conn.clone();
-        trace::trace_virtiofs_bridge_wait_enter(
-            self.has_internal_pending() as u8,
-            self.has_inflight() as u8,
-            self.has_completion_available() as u8,
-            self.has_queue_full_blocked() as u8,
-        );
+        if trace::virtiofs_bridge_wait_enter_enabled() {
+            trace::trace_virtiofs_bridge_wait_enter(
+                self.has_internal_pending() as u8,
+                self.has_inflight() as u8,
+                self.has_completion_available() as u8,
+                self.has_queue_full_blocked() as u8,
+            );
+        }
         stats::on_virtiofs_bridge_wait();
         let reason = conn.wait_bridge_until(|events| self.bridge_wait_exit_reason(&conn, events));
         let events = conn.take_bridge_wake_events();

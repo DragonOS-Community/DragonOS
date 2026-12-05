@@ -67,6 +67,11 @@ unsafe_define_event_trace!(
     })
 );
 
+#[inline(always)]
+pub(super) fn virtiofs_bridge_wait_enter_enabled() -> bool {
+    crate::maskable_static_branch_unlikely!(__virtiofs_bridge_wait_enter_KEY)
+}
+
 // SAFETY: this virtio-fs event is emitted by request processing, never NMI/MCE.
 unsafe_define_event_trace!(
     virtiofs_bridge_wait_exit,

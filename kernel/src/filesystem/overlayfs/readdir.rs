@@ -20,11 +20,11 @@ pub(super) fn list_entries(inode: &OvlInode) -> Result<Vec<DirectoryEntry>, Syst
     let dotdot_ino = inode.parent()?.metadata()?.inode_id.into() as u64;
     let state = inode.dir_state()?;
     let _guard = state.mutation_lock.lock();
-    list_entries_locked(inode, &state, Some((dot_ino, dotdot_ino)), true)
+    list_entries_locked(inode, &state, Some((dot_ino, dotdot_ino)))
 }
 
 pub(super) fn list_locked(inode: &OvlInode, state: &DirState) -> Result<Vec<String>, SystemError> {
-    list_entries_locked(inode, state, None, false)?
+    list_entries_locked(inode, state, None)?
         .into_iter()
         .map(|entry| String::from_utf8(entry.name).map_err(|_| SystemError::EIO))
         .collect()
@@ -34,11 +34,10 @@ fn list_entries_locked(
     inode: &OvlInode,
     state: &DirState,
     dot_inos: Option<(u64, u64)>,
-    cache_result: bool,
 ) -> Result<Vec<DirectoryEntry>, SystemError> {
     loop {
         let version = inode.dir_version()?;
-        if let Some(entries) = state.cached_readdir(&version) {
+        if let Some(entries) = state.cached_readdir(&version, inode, dot_inos) {
             return Ok((*entries).clone());
         }
 
@@ -100,8 +99,8 @@ fn list_entries_locked(
             continue;
         }
         let entries = Arc::new(mapped_entries);
-        if cache_result {
-            state.cache_readdir(&current_version, entries.clone());
+        if let Some(dot_inos) = dot_inos {
+            state.cache_readdir(&current_version, inode, dot_inos, entries.clone());
         }
         return Ok((*entries).clone());
     }

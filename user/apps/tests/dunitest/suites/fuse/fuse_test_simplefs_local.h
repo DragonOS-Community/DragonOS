@@ -738,6 +738,7 @@ struct fuse_daemon_args {
     volatile uint32_t *lookup_count;
     volatile uint32_t *getattr_count;
     unsigned int dir_getattrs_before_failure;
+    uint64_t dir_getattr_ino_delta;
     volatile uint32_t *flush_count;
     volatile uint32_t *write_count_at_flush;
     volatile uint32_t *last_flush_uid;
@@ -1092,6 +1093,9 @@ static inline int fuse_handle_one(struct fuse_daemon_args *a, const unsigned cha
         struct fuse_attr_out out;
         memset(&out, 0, sizeof(out));
         simplefs_fill_attr(node, &out.attr);
+        if (node->is_dir && h->nodeid != 1) {
+            out.attr.ino += __atomic_load_n(&a->dir_getattr_ino_delta, __ATOMIC_RELAXED);
+        }
         if (a->getattr_size_override && *a->getattr_size_override != UINT64_MAX) {
             out.attr.size = *a->getattr_size_override;
             out.attr.blocks = (out.attr.size + 511) / 512;

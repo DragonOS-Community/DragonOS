@@ -1,4 +1,6 @@
+#include <dirent.h>
 #include <gtest/gtest.h>
+#include <memory>
 #include <string>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
@@ -126,6 +128,7 @@ TEST_F(OverlayLowerLookup, UpperFileDoesNotRefreshShadowedLowerParent) {
     ASSERT_EQ(0, mknod((upper + "/masked").c_str(), S_IFCHR | 0600, makedev(0, 0)));
     ASSERT_EQ(0, mkdir((upper + "/merged-dir").c_str(), 0755));
     ASSERT_EQ(0, mkdir((lower + "/dir/merged-dir").c_str(), 0755));
+    ASSERT_EQ(0, fuseg_write_file((upper + "/merged-dir/upper-child").c_str(), "nested"));
 
     const auto options = "lowerdir=" + lower + "/dir,upperdir=" + upper + ",workdir=" + work;
     ASSERT_EQ(0, mount("overlay", merged.c_str(), "overlay", 0, options.c_str()));
@@ -133,8 +136,12 @@ TEST_F(OverlayLowerLookup, UpperFileDoesNotRefreshShadowedLowerParent) {
     dirfd = open(merged.c_str(), O_DIRECTORY | O_RDONLY);
     ASSERT_GE(dirfd, 0);
 
-    // Initialize the shared directory identity, but leave new-lookup cold.
     struct stat st{};
+    // Opening the parent FD must be enough to look up the first upper child.
+    __atomic_store_n(&daemon.dir_getattrs_before_failure, 1u, __ATOMIC_RELAXED);
+    const int first_result = fstatat(dirfd, "visible", &st, 0);
+    EXPECT_EQ(1u, __atomic_exchange_n(&daemon.dir_getattrs_before_failure, 0u, __ATOMIC_RELAXED));
+    EXPECT_EQ(0, first_result);
     ASSERT_EQ(0, fstatat(dirfd, "visible", &st, 0));
     ASSERT_EQ(5, st.st_size);
 
@@ -163,6 +170,15 @@ TEST_F(OverlayLowerLookup, UpperFileDoesNotRefreshShadowedLowerParent) {
     ASSERT_EQ(0, fstatat(dirfd, "merged-dir", &st, 0));
     EXPECT_TRUE(S_ISDIR(st.st_mode));
 
+    const int nested = openat(dirfd, "merged-dir", O_DIRECTORY | O_RDONLY);
+    ASSERT_GE(nested, 0);
+    __atomic_store_n(&daemon.dir_getattrs_before_failure, 1u, __ATOMIC_RELAXED);
+    const int nested_result = fstatat(nested, "upper-child", &st, 0);
+    EXPECT_EQ(1u, __atomic_exchange_n(&daemon.dir_getattrs_before_failure, 0u, __ATOMIC_RELAXED));
+    EXPECT_EQ(0, nested_result);
+    if (nested_result == 0) EXPECT_EQ(6, st.st_size);
+    EXPECT_EQ(0, close(nested));
+
     // Lower lookups still refresh the version and propagate the injected ENOENT.
     __atomic_store_n(&daemon.dir_getattrs_before_failure, 1u, __ATOMIC_RELAXED);
     const int lower_result = fstatat(dirfd, "existing", &st, 0);
@@ -171,6 +187,50 @@ TEST_F(OverlayLowerLookup, UpperFileDoesNotRefreshShadowedLowerParent) {
     EXPECT_EQ(-1, lower_result);
     EXPECT_EQ(ENOENT, lower_error);
     EXPECT_EQ(0, fstatat(dirfd, "existing", &st, 0));
+}
+
+static void ExpectDirectoryDots(DIR* stream, ino_t inode, ino_t parent) {
+    rewinddir(stream);
+    bool dot = false, dotdot = false;
+    while (const dirent* entry = readdir(stream)) {
+        if (strcmp(entry->d_name, ".") == 0) {
+            EXPECT_EQ(inode, entry->d_ino);
+            dot = true;
+        } else if (strcmp(entry->d_name, "..") == 0) {
+            EXPECT_EQ(parent, entry->d_ino);
+            dotdot = true;
+        }
+    }
+    EXPECT_TRUE(dot);
+    EXPECT_TRUE(dotdot);
+}
+
+TEST_F(OverlayLowerLookup, ReaddirKeepsDirectoryAliasInodeNumbers) {
+    ASSERT_EQ(0, mkdir((lower + "/dir/nested").c_str(), 0755));
+    struct stat parent{}, first_stat{}, second_stat{};
+    ASSERT_EQ(0, fstat(dirfd, &parent));
+
+    const auto close_directory = [](DIR* stream) { closedir(stream); };
+    int first_fd = openat(dirfd, "nested", O_DIRECTORY | O_RDONLY);
+    ASSERT_GE(first_fd, 0);
+    std::unique_ptr<DIR, decltype(close_directory)> first(fdopendir(first_fd), close_directory);
+    if (!first) close(first_fd);
+    ASSERT_NE(nullptr, first);
+    ASSERT_EQ(0, fstat(first_fd, &first_stat));
+
+    // Refresh attributes of the same live lower node with a different attr.ino.
+    __atomic_store_n(&daemon.dir_getattr_ino_delta, 1000, __ATOMIC_RELAXED);
+    int second_fd = openat(dirfd, "nested", O_DIRECTORY | O_RDONLY);
+    ASSERT_GE(second_fd, 0);
+    std::unique_ptr<DIR, decltype(close_directory)> second(fdopendir(second_fd), close_directory);
+    if (!second) close(second_fd);
+    ASSERT_NE(nullptr, second);
+    ASSERT_EQ(0, fstat(second_fd, &second_stat));
+    ASSERT_NE(first_stat.st_ino, second_stat.st_ino);
+
+    ExpectDirectoryDots(first.get(), first_stat.st_ino, parent.st_ino);
+    ExpectDirectoryDots(second.get(), second_stat.st_ino, parent.st_ino);
+    ExpectDirectoryDots(first.get(), first_stat.st_ino, parent.st_ino);
 }
 
 } // namespace

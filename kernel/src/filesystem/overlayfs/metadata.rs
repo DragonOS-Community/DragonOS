@@ -616,7 +616,11 @@ pub(super) fn metadata(inode: &OvlInode) -> Result<Metadata, SystemError> {
             }
         } else if inode.file_type == FileType::Dir {
             metadata.dev_id = 0;
-            metadata.inode_id = inode.overlay_inode_id.ok_or(SystemError::EIO)?;
+            metadata.inode_id = inode
+                .directory
+                .as_ref()
+                .and_then(|directory| directory.inode_id)
+                .ok_or(SystemError::EIO)?;
         } else if let Some(origin) = origin {
             metadata.dev_id = origin.dev_id;
             metadata.inode_id = origin.inode_id;

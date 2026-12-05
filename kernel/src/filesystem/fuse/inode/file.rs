@@ -1532,7 +1532,8 @@ impl FuseNode {
         );
         let mut total_read = 0usize;
         let truncate_eof = None;
-        let mut pending_reads = Vec::new();
+        let mut first_pending_read = None;
+        let mut remaining_pending_reads = Vec::new();
         let mut first_error = None;
         let observed_attr_version = self.attr_version();
         let mut submitted_requests = 0usize;
@@ -1647,7 +1648,7 @@ impl FuseNode {
                 wait_after_publish: async_read
                     && !speculative
                     && run_end == end_page
-                    && pending_reads.is_empty(),
+                    && first_pending_read.is_none(),
                 destination: target.clone(),
                 node: self.self_ref.clone(),
                 start_page: run_start,
@@ -1711,7 +1712,12 @@ impl FuseNode {
                     }
                 }
             } else if !speculative {
-                pending_reads.push((read_len, pending));
+                let read = (read_len, pending);
+                if first_pending_read.is_none() {
+                    first_pending_read = Some(read);
+                } else {
+                    remaining_pending_reads.push(read);
+                }
             }
             idx = run_end;
         }
@@ -1720,7 +1726,10 @@ impl FuseNode {
             end_page.saturating_sub(start_page),
             submitted_requests,
         );
-        for (read_len, pending) in pending_reads {
+        for (read_len, pending) in first_pending_read
+            .into_iter()
+            .chain(remaining_pending_reads)
+        {
             let result = self.conn().wait_background_read_pages(&pending);
             let result = match result {
                 Ok(result) => result,

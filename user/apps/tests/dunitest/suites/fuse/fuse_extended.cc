@@ -5364,7 +5364,7 @@ fail:
     return -1;
 }
 
-static int ext_test_cached_read_pipelines_requests() {
+static int ext_test_cached_read_pipelines_requests(size_t demand_size, bool reply_to_both) {
     const char *mp = "/tmp/test_fuse_read_pipeline";
     const size_t data_size = 64 * 1024;
     char *buf = NULL;
@@ -5390,7 +5390,7 @@ static int ext_test_cached_read_pipelines_requests() {
     args.init_out_flags_override = FUSE_INIT_EXT | FUSE_MAX_PAGES | FUSE_ASYNC_READ;
     args.hello_generated_size_override = data_size;
     args.read_count = &read_count;
-    args.defer_first_read_reply = 2;
+    args.defer_first_read_reply = reply_to_both ? 1 : 2;
     args.saw_pipelined_read = &saw_pipeline;
     pthread_t th;
     if (pthread_create(&th, NULL, fuse_daemon_thread, &args) != 0)
@@ -5404,9 +5404,9 @@ static int ext_test_cached_read_pipelines_requests() {
     buf = (char *)malloc(data_size);
     if (!buf)
         goto fail;
-    n = fuseg_read_file(path, buf, 4096);
-    ok = n == 4096 && (init_in_flags & FUSE_ASYNC_READ) != 0 && saw_pipeline && read_count >= 2;
-    for (size_t i = 0; ok && i < 4096; ++i)
+    n = fuseg_read_file(path, buf, demand_size);
+    ok = n == (int)demand_size && (init_in_flags & FUSE_ASYNC_READ) != 0 && saw_pipeline && read_count >= 2;
+    for (size_t i = 0; ok && i < demand_size; ++i)
         ok = buf[i] == (char)('A' + (i % 26));
     free(buf);
     umount(mp);
@@ -5570,8 +5570,8 @@ fail_no_thread:
     return -1;
 }
 
-static int ext_run_cached_read_sync_error_case(const char *mp, uint64_t error_offset,
-                                               int error_once, int case_kind) {
+static int ext_run_cached_read_error_case(const char *mp, uint64_t error_offset,
+                                               int error_once, int case_kind, bool async_read = false) {
     const size_t data_size = 64 * 1024;
     int result = -1;
     int file_fd = -1;
@@ -5596,6 +5596,8 @@ static int ext_run_cached_read_sync_error_case(const char *mp, uint64_t error_of
     args.stop_on_destroy = 1;
     args.init_in_flags = &init_in_flags;
     args.init_out_flags_override = FUSE_INIT_EXT | FUSE_MAX_PAGES;
+    if (async_read)
+        args.init_out_flags_override |= FUSE_ASYNC_READ;
     args.hello_generated_size_override = data_size;
     args.read_count = &read_count;
     args.read_offsets = read_offsets;
@@ -5620,6 +5622,10 @@ static int ext_run_cached_read_sync_error_case(const char *mp, uint64_t error_of
     errno = 0;
     first = pread(file_fd, buf, case_kind == 2 ? 4096 : 8192, 0);
     first_errno = errno;
+    if (async_read) {
+        result = first == -1 && first_errno == EIO ? 0 : -1;
+        goto out;
+    }
     if (case_kind == 2) {
         result = first == -1 && first_errno == EIO && read_count == 1 && read_offsets[0] == 0 ? 0
                                                                                            : -1;
@@ -5671,12 +5677,12 @@ fail_no_thread:
 }
 
 static int ext_test_cached_read_sync_error_semantics() {
-    if (ext_run_cached_read_sync_error_case("/tmp/test_fuse_read_eio_persistent", 4096, 0, 0)
+    if (ext_run_cached_read_error_case("/tmp/test_fuse_read_eio_persistent", 4096, 0, 0)
         != 0)
         return -1;
-    if (ext_run_cached_read_sync_error_case("/tmp/test_fuse_read_eio_once", 4096, 1, 1) != 0)
+    if (ext_run_cached_read_error_case("/tmp/test_fuse_read_eio_once", 4096, 1, 1) != 0)
         return -1;
-    return ext_run_cached_read_sync_error_case("/tmp/test_fuse_read_eio_first", 0, 0, 2);
+    return ext_run_cached_read_error_case("/tmp/test_fuse_read_eio_first", 0, 0, 2);
 }
 
 static int ext_test_cached_read_uses_open_fh_without_extra_open() {
@@ -11944,7 +11950,15 @@ TEST(FuseExtended, DevCloneAttachAndServe) {
 }
 
 TEST(FuseExtended, CachedReadPipelinesRequests) {
-    ASSERT_EQ(0, ext_test_cached_read_pipelines_requests());
+    ASSERT_EQ(0, ext_test_cached_read_pipelines_requests(4096, false));
+}
+
+TEST(FuseExtended, CachedReadPipelinesTwoDemandReplies) {
+    ASSERT_EQ(0, ext_test_cached_read_pipelines_requests(8192, true));
+}
+
+TEST(FuseExtended, CachedReadReportsSecondDemandError) {
+    ASSERT_EQ(0, ext_run_cached_read_error_case("/tmp/test_fuse_async_second_error", 4096, 1, 0, true));
 }
 
 TEST(FuseExtended, CachedReadWithoutAsyncIsSerial) {

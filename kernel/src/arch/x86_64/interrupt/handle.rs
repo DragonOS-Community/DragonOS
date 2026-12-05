@@ -16,10 +16,16 @@ unsafe extern "C" fn x86_64_do_irq(trap_frame: &mut TrapFrame, vector: u32) {
     if vector == super::ipi::IPI_NUM_STOP_CPU.data() && crate::debug::fatal::is_active() {
         crate::debug::fatal::halt_current_cpu();
     }
-    // swapgs
-
-    if trap_frame.is_from_user() {
+    let from_user = trap_frame.is_from_user();
+    if from_user {
         x86_64::registers::segmentation::GS::swap();
+    }
+    dispatch_irq(trap_frame, vector, from_user);
+}
+
+#[inline(always)]
+unsafe fn dispatch_irq(trap_frame: &mut TrapFrame, vector: u32, from_user: bool) {
+    if from_user {
         crate::rcu::user_exit();
     }
 

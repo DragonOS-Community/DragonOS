@@ -35,7 +35,7 @@ use crate::mm::{MemoryManagementArch, PageTableKind, PhysAddr, VirtAddr, VmFlags
 use system_error::SystemError;
 
 use core::arch::asm;
-use core::fmt::Debug;
+use core::{fmt::Debug, ops::Range};
 
 use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
 
@@ -260,7 +260,7 @@ impl MemoryManagementArch for X86_64MMArch {
         };
 
         // 复制内核的映射
-        for pml4_entry_no in MMArch::PAGE_KERNEL_INDEX..MMArch::PAGE_ENTRY_NUM {
+        for pml4_entry_no in Self::native_kernel_root_slots() {
             copy_mapping(pml4_entry_no);
         }
 
@@ -285,8 +285,7 @@ impl MemoryManagementArch for X86_64MMArch {
 
     const PAGE_ENTRY_MASK: usize = Self::PAGE_ENTRY_NUM - 1;
 
-    const PAGE_KERNEL_INDEX: usize = (Self::PHYS_OFFSET & Self::PAGE_ADDRESS_MASK)
-        >> (Self::PAGE_ADDRESS_SHIFT - Self::PAGE_ENTRY_SHIFT);
+    const PAGE_KERNEL_INDEX: usize = Self::PAGE_ENTRY_NUM / 2;
 
     const PAGE_NEGATIVE_MASK: usize = !((Self::PAGE_ADDRESS_SIZE) - 1);
 
@@ -547,6 +546,21 @@ const fn protection_map() -> [EntryFlags<MMArch>; 16] {
 }
 
 impl X86_64MMArch {
+    const fn native_kernel_root_slots() -> Range<usize> {
+        Self::PAGE_KERNEL_INDEX..Self::PAGE_ENTRY_NUM
+    }
+
+    const fn canonicalize(va: usize) -> usize {
+        let shift = usize::BITS as usize - Self::PAGE_ADDRESS_SHIFT;
+        (((va << shift) as isize) >> shift) as usize
+    }
+
+    const fn root_slot_base(index: usize) -> VirtAddr {
+        assert!(index < Self::PAGE_ENTRY_NUM);
+        let shift = Self::PAGE_ADDRESS_SHIFT - Self::PAGE_ENTRY_SHIFT;
+        VirtAddr::new(Self::canonicalize(index << shift))
+    }
+
     pub(crate) fn init_current_cpu_nxe() -> bool {
         if !raw_cpuid::CpuId::new()
             .get_extended_processor_and_feature_identifiers()
@@ -597,13 +611,24 @@ impl X86_64MMArch {
 impl VirtAddr {
     /// @brief 判断虚拟地址是否合法
     #[inline(always)]
-    pub fn is_canonical(self) -> bool {
-        let x = self.data() & X86_64MMArch::PHYS_OFFSET;
-        // 如果x为0，说明虚拟地址的高位为0，是合法的用户地址
-        // 如果x为PHYS_OFFSET，说明虚拟地址的高位全为1，是合法的内核地址
-        return x == 0 || x == X86_64MMArch::PHYS_OFFSET;
+    pub const fn is_canonical(self) -> bool {
+        self.data() == X86_64MMArch::canonicalize(self.data())
     }
 }
+
+const _: () = {
+    assert!(VirtAddr::new(0).is_canonical());
+    assert!(VirtAddr::new(0x0000_7fff_ffff_ffff).is_canonical());
+    assert!(!VirtAddr::new(0x0000_8000_0000_0000).is_canonical());
+    assert!(!VirtAddr::new(0xffff_7fff_ffff_ffff).is_canonical());
+    assert!(VirtAddr::new(0xffff_8000_0000_0000).is_canonical());
+    assert!(VirtAddr::new(usize::MAX).is_canonical());
+    assert!(X86_64MMArch::native_kernel_root_slots().start == 256);
+    assert!(X86_64MMArch::native_kernel_root_slots().end == 512);
+    assert!(X86_64MMArch::root_slot_base(255).data() == 0x0000_7f80_0000_0000);
+    assert!(X86_64MMArch::root_slot_base(256).data() == 0xffff_8000_0000_0000);
+    assert!(X86_64MMArch::root_slot_base(511).data() == 0xffff_ff80_0000_0000);
+};
 
 unsafe fn allocator_init() {
     let virt_offset = VirtAddr::new(page_align_up(BOOTSTRAP_MM_INFO.unwrap().start_brk));
@@ -672,13 +697,12 @@ unsafe fn allocator_init() {
         // high physical-address slots are visible in every address space.
         // These at most 256 bootstrap pages are permanent, not device-owned;
         // no leaf mappings are installed for RAM holes or device memory here.
-        let slot_size = 1usize << (MMArch::PAGE_ADDRESS_SHIFT - MMArch::PAGE_ENTRY_SHIFT);
-        for index in MMArch::PAGE_KERNEL_INDEX..MMArch::PAGE_ENTRY_NUM {
-            let address = MMArch::PHYS_OFFSET
-                .checked_add((index - MMArch::PAGE_KERNEL_INDEX) * slot_size)
-                .expect("Kernel page-table slot address overflow");
+        for index in X86_64MMArch::native_kernel_root_slots() {
             mapper
-                .prepare_kernel_subtree(VirtAddr::new(address), MMArch::PAGE_LEVELS - 2)
+                .prepare_kernel_subtree(
+                    X86_64MMArch::root_slot_base(index),
+                    MMArch::PAGE_LEVELS - 2,
+                )
                 .expect("Failed to prepare shared kernel page-table subtree");
         }
     }

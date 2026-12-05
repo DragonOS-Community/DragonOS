@@ -1,13 +1,8 @@
 #![allow(function_casts_as_integer)]
 
-use crate::{
-    arch::MMArch,
-    mm::{MemoryManagementArch, PhysAddr, VirtAddr},
-};
+use crate::mm::VirtAddr;
 
-extern "C" {
-    static mut IDT_Table: [usize; 0usize];
-}
+use super::super::init::native_bsp;
 macro_rules! save_all_regs {
     () => {
         "
@@ -582,11 +577,9 @@ pub unsafe fn set_system_intr_gate(irq: u32, ist: u8, vaddr: VirtAddr) {
     set_gate(idt_entry, 0xEE, ist, vaddr);
 }
 
-#[allow(static_mut_refs)]
 unsafe fn get_idt_entry(irq: u32) -> &'static mut [u64] {
     assert!(irq < 256);
-    let mut idt_vaddr =
-        MMArch::phys_2_virt(PhysAddr::new(&IDT_Table as *const usize as usize)).unwrap();
+    let mut idt_vaddr = native_bsp::idt_vaddr();
 
     idt_vaddr += irq as usize * 16;
 

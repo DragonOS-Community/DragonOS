@@ -261,8 +261,13 @@ pub(super) fn do_sys_reboot(
             return Err(SystemError::ENOSYS);
         }
         RebootCommand::Kexec => {
-            crate::init::kexec::kexec_core::kernel_kexec();
-            return Ok(());
+            #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+            return Err(SystemError::ENOSYS);
+            #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
+            {
+                crate::init::kexec::kexec_core::kernel_kexec();
+                return Ok(());
+            }
         }
     }
 }

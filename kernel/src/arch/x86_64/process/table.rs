@@ -8,10 +8,12 @@ use crate::{
         CurrentIrqArch,
     },
     exception::InterruptArch,
-    mm::{percpu::PerCpu, MemoryManagementArch, VirtAddr},
+    mm::{percpu::PerCpu, VirtAddr},
     process::ProcessManager,
     smp::core::smp_get_processor_id,
 };
+
+use super::super::init::native_bsp;
 
 // === 段选择子在GDT中的索引 ===
 /// kernel code segment selector
@@ -42,11 +44,6 @@ const _: () = assert!(GDT_ENTRY_COUNT <= u16::MAX as usize);
 static mut TSS_MANAGER: TSSManager = TSSManager {
     tss: [DragonOsTss::new(); PerCpu::MAX_CPU_NUM as usize],
 };
-
-extern "C" {
-    static mut GDT_Table: [u64; GDT_ENTRY_COUNT];
-    static GDT_END: u8;
-}
 
 /// 切换fs和gs段寄存器
 ///
@@ -146,7 +143,7 @@ impl TSSManager {
         }
 
         let (low, high) = unsafe {
-            let gdt = Self::gdt_virtual_base().data() as *const u64;
+            let gdt = native_bsp::gdt_vaddr().data() as *const u64;
             (
                 gdt.add(index).read_volatile(),
                 gdt.add(index + 1).read_volatile(),
@@ -173,21 +170,12 @@ impl TSSManager {
 
     #[inline]
     fn gdt_entry_count() -> usize {
-        let start = addr_of!(GDT_Table) as usize;
-        let end = addr_of!(GDT_END) as usize;
-        let bytes = end.checked_sub(start).expect("GDT_END precedes GDT_Table");
-        assert_eq!(bytes % core::mem::size_of::<u64>(), 0);
-        let entries = bytes / core::mem::size_of::<u64>();
+        let entries = native_bsp::gdt_entries();
         assert_eq!(
             entries, GDT_ENTRY_COUNT,
             "assembly and Rust GDT sizes differ"
         );
         entries
-    }
-
-    #[inline]
-    fn gdt_virtual_base() -> VirtAddr {
-        VirtAddr::new(addr_of!(GDT_Table) as usize + crate::arch::MMArch::PHYS_OFFSET)
     }
 
     /// 获取当前CPU的TSS
@@ -231,7 +219,7 @@ impl TSSManager {
         let entries = Self::gdt_entry_count();
         assert!((index as usize + 1) < entries);
         let gdt =
-            core::slice::from_raw_parts_mut(Self::gdt_virtual_base().data() as *mut u64, entries);
+            core::slice::from_raw_parts_mut(native_bsp::gdt_vaddr().data() as *mut u64, entries);
 
         let vaddr = vaddr.data() as u64;
         gdt[index as usize] = (limit & 0xffff)

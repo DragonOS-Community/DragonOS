@@ -54,6 +54,11 @@ impl CargoHandler {
     pub fn emit_features(features: &[Feature]) {
         for f in features.iter() {
             if f.enable() {
+                assert_ne!(
+                    f.name(),
+                    "pvm",
+                    "enable pvm through Cargo, not kernel.config"
+                );
                 println!("cargo:rustc-cfg=feature=\"{}\"", f.name());
             }
         }

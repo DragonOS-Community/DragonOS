@@ -1,5 +1,6 @@
 # 导入环境变量
 include ./env.mk
+include features.mk
 
 # Nix environment doesn't support rustup-style toolchain selection
 ifeq ($(USING_DRAGONOS_NIX_ENV),1)
@@ -27,7 +28,9 @@ ECHO:
 	@echo "$@"
 
 all:
+ifeq ($(pvm_build),)
 	$(MAKE) -C ../build-scripts all
+endif
 	$(MAKE) -C src all ARCH=$(ARCH) || (sh -c "echo 内核编译失败" && exit 1)
 
 
@@ -38,6 +41,7 @@ clean:
 fmt:
 	RUSTFLAGS="$(RUSTFLAGS)" cargo fmt --all $(FMT_CHECK)
 ifeq ($(ARCH), x86_64)
+	RUSTFLAGS="$(RUSTFLAGS)" cargo $(TOOLCHAIN) clippy -Zbuild-std=core,alloc,compiler_builtins --target x86_64-unknown-none
 	RUSTFLAGS="$(RUSTFLAGS)" cargo $(TOOLCHAIN) clippy -Zbuild-std=core,alloc,compiler_builtins --all-features --target x86_64-unknown-none
 endif
 

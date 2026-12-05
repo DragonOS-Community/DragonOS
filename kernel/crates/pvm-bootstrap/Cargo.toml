@@ -1,0 +1,15 @@
+[package]
+name = "pvm-bootstrap"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["staticlib"]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+panic = "abort"

@@ -11,10 +11,11 @@ crate-type = ["staticlib"]
 
 [workspace]
 members = ["crates/*"]
-exclude = ["crates/smoltcp"]
+exclude = ["crates/pvm-bootstrap", "crates/smoltcp"]
 
 [features]
 default = ["fatfs", "kvm", "fatfs-secure", "static_keys_test", "kstack_protect"]
+pvm = []
 # kvm
 kvm = []
 

@@ -9,6 +9,7 @@ pub mod fpu;
 pub mod init;
 pub mod interrupt;
 pub mod ipc;
+#[cfg(not(feature = "pvm"))]
 pub mod kexec;
 pub mod kprobe;
 pub mod kvm_para;
@@ -18,6 +19,9 @@ pub mod msi;
 pub mod pci;
 pub mod process;
 pub mod pvclock;
+#[cfg(feature = "pvm")]
+#[allow(dead_code)]
+pub(crate) mod pvm;
 pub mod rand;
 pub mod reboot;
 pub mod sched;
@@ -57,6 +61,7 @@ pub use crate::arch::vm::x86_kvm_ops as kvm_arch_ops;
 pub use crate::arch::vm::kvm_host::vcpu::X86VcpuArch as VirtCpuArch;
 pub use crate::arch::vm::kvm_host::KvmVcpuStat as VirtCpuStat;
 
+#[cfg(not(feature = "pvm"))]
 pub use crate::arch::kexec as KexecArch;
 
 pub fn panic_pre_work() {}

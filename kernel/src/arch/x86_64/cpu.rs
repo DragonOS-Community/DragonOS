@@ -9,10 +9,14 @@ use alloc::{
 use raw_cpuid::CpuId;
 use system_error::SystemError;
 use unified_init::macros::unified_init;
+#[cfg(not(feature = "pvm"))]
 use x86::msr::{rdmsr, IA32_APIC_BASE, IA32_X2APIC_APICID};
 
+#[cfg(not(feature = "pvm"))]
+use crate::arch::process::table::TSSManager;
+
 use crate::{
-    arch::{process::table::TSSManager, smp::SMP_BOOT_DATA},
+    arch::smp::SMP_BOOT_DATA,
     driver::base::kobject::{CommonKobj, DynamicKObjKType, KObject, KObjectManager},
     filesystem::{
         sysfs::{file::sysfs_emit_str, sysfs_instance, Attribute, SysFSOpsSupport},
@@ -26,6 +30,7 @@ use crate::{
 
 /// 获取当前CPU的逻辑编号
 #[inline]
+#[cfg(not(feature = "pvm"))]
 pub fn current_cpu_id() -> ProcessorId {
     if !SMP_BOOT_DATA.is_initialized() {
         return ProcessorId::new(0);
@@ -53,6 +58,12 @@ pub fn current_cpu_id() -> ProcessorId {
     );
 }
 
+#[inline]
+#[cfg(feature = "pvm")]
+pub fn current_cpu_id() -> ProcessorId {
+    ProcessorId::new(0)
+}
+
 /// 获取当前CPU的物理APIC ID
 #[inline]
 pub fn current_apic_physical_id() -> usize {
@@ -76,6 +87,7 @@ pub fn current_apic_physical_id() -> usize {
 }
 
 #[inline]
+#[cfg(not(feature = "pvm"))]
 fn current_x2apic_physical_id() -> Option<usize> {
     let apic_base = unsafe { rdmsr(IA32_APIC_BASE) };
     if (apic_base & (1 << 10)) == 0 {

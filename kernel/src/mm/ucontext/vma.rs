@@ -2,9 +2,11 @@ use super::*;
 use crate::cgroup::memory::{accounting::KernelByteKind, owned::OwnedBox};
 use crate::filesystem::vfs::VmaOpenRollback;
 use crate::libs::resource_wait::ResourceMutex;
-use crate::mm::mmu_gather::PAGE_BATCH;
 
 use core::ops::ControlFlow;
+
+// Keep each pass under the page registry lock small, independently of TLB retirement.
+const UNMAP_SCAN_BATCH: usize = 32;
 
 /// The caller serializes PTE edits (or exclusively owns the dying mm). Finish
 /// the walk before clearing any entry: whole-VMA unmap can unlink leaf tables.
@@ -12,7 +14,7 @@ fn collect_unmap_batch<'a>(
     mapper: &PageMapper,
     cursor: &mut VirtAddr,
     end: VirtAddr,
-    slots: &'a mut [(VirtAddr, PhysAddr); PAGE_BATCH],
+    slots: &'a mut [(VirtAddr, PhysAddr); UNMAP_SCAN_BATCH],
 ) -> &'a [(VirtAddr, PhysAddr)] {
     let mut count = 0;
     let result = unsafe {
@@ -407,13 +409,14 @@ impl LockedVMA {
         };
 
         let mut cursor = region.start();
-        let mut slots = [(VirtAddr::new(0), PhysAddr::new(0)); PAGE_BATCH];
+        let mut slots = [(VirtAddr::new(0), PhysAddr::new(0)); UNMAP_SCAN_BATCH];
         while cursor < region.end() {
             let batch = collect_unmap_batch(mapper, &mut cursor, region.end(), &mut slots);
             if batch.is_empty() {
                 break;
             }
-            let mut pending: [Option<UnmappedPage>; PAGE_BATCH] = core::array::from_fn(|_| None);
+            let mut pending: [Option<UnmappedPage>; UNMAP_SCAN_BATCH] =
+                core::array::from_fn(|_| None);
             let mut used = 0;
             {
                 let mut page_manager_guard = page_manager_lock();
@@ -478,13 +481,14 @@ impl LockedVMA {
         drop(self_guard);
 
         let mut cursor = intersection.start();
-        let mut slots = [(VirtAddr::new(0), PhysAddr::new(0)); PAGE_BATCH];
+        let mut slots = [(VirtAddr::new(0), PhysAddr::new(0)); UNMAP_SCAN_BATCH];
         while cursor < intersection.end() {
             let batch = collect_unmap_batch(mapper, &mut cursor, intersection.end(), &mut slots);
             if batch.is_empty() {
                 break;
             }
-            let mut pending: [Option<UnmappedPage>; PAGE_BATCH] = core::array::from_fn(|_| None);
+            let mut pending: [Option<UnmappedPage>; UNMAP_SCAN_BATCH] =
+                core::array::from_fn(|_| None);
             let mut used = 0;
             {
                 let mut page_manager_guard = page_manager_lock();

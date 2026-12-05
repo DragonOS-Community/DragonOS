@@ -111,14 +111,22 @@ pub fn do_fadvise(fd: i32, offset: i64, len: i64, advise: i32) -> Result<usize, 
         return Err(SystemError::EINVAL);
     }
 
-    let res = inode.fadvise(&file, offset, len, advise);
-    if res != Err(SystemError::ENOSYS) {
-        return res;
-    };
+    fadvise_file(&file, offset, len, advise)
+}
 
-    generic_fadvise(&file, offset, len, advise, |cache, first, last| {
-        cache.manager().writeback_range(first, last)
-    })
+pub(crate) fn fadvise_file(
+    file: &Arc<File>,
+    offset: i64,
+    len: i64,
+    advise: i32,
+) -> Result<usize, SystemError> {
+    file.inode()
+        .fadvise(file, offset, len, advise)
+        .unwrap_or_else(|| {
+            generic_fadvise(file, offset, len, advise, |cache, first, last| {
+                cache.manager().writeback_range(first, last)
+            })
+        })
 }
 
 /// Shared advice semantics for mappings whose owner supplies a stronger I/O
@@ -136,13 +144,16 @@ pub(crate) fn generic_fadvise(
     }
     let inode = file.inode();
 
-    // 后续需要考虑DAX和noop_backing_dev_info
-
     let endbyte = if len == 0 {
         usize::MAX
     } else {
         offset.checked_add(len - 1).ok_or(SystemError::EINVAL)? as usize
     };
+    // DAX accesses file data directly. Advice must neither populate the
+    // partial-page cache nor invalidate the file's direct mappings.
+    if inode.is_dax() {
+        return Ok(0);
+    }
 
     match advice {
         PosixFadviseFlag::Normal => {
@@ -160,15 +171,18 @@ pub(crate) fn generic_fadvise(
             let Some(page_cache) = inode.page_cache() else {
                 return Ok(0);
             };
+            if !file.supports_generic_readahead() {
+                return Ok(0);
+            }
             let start_page = (offset as usize) >> MMArch::PAGE_SHIFT;
             let end_page = endbyte >> MMArch::PAGE_SHIFT;
-            let page_num = end_page.saturating_sub(start_page).saturating_add(1);
+            let mut ra_state = file.get_ra_state();
+            let page_num = (end_page - start_page + 1).min(ra_state.ra_pages);
 
             let task = crate::process::ProcessManager::current_pcb();
             let owner = crate::cgroup::memory::account_for_task(&task);
             let creator = crate::cgroup::memory::object_for_task(&task);
             drop(task);
-            let mut ra_state = file.get_ra_state();
             match force_page_cache_readahead(
                 &page_cache,
                 &inode,
@@ -178,7 +192,7 @@ pub(crate) fn generic_fadvise(
                 &owner,
                 &creator,
             ) {
-                Ok(_) => file.set_ra_state(ra_state)?,
+                Ok(_) => {}
                 // Linux WILLNEED is advisory: failure to prefetch does not
                 // force OOM or make the subsequent required read succeed.
                 Err(
@@ -224,7 +238,7 @@ pub(crate) fn generic_fadvise(
                 // 再驱逐干净页
                 page_cache
                     .manager()
-                    .invalidate_range(start_index, end_index)?;
+                    .discard_clean_range_nowait(start_index, end_index)?;
             }
         }
     }

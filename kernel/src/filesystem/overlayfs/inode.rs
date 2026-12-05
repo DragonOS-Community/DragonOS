@@ -827,6 +827,16 @@ impl IndexNode for OvlInode {
         None
     }
 
+    fn fadvise(
+        &self,
+        file: &Arc<File>,
+        offset: i64,
+        len: i64,
+        advice: i32,
+    ) -> Option<Result<usize, SystemError>> {
+        (self.file_type == FileType::File).then(|| file::fadvise(self, file, offset, len, advice))
+    }
+
     fn fs(&self) -> Arc<dyn FileSystem> {
         self.fs.lock().upgrade().unwrap()
     }

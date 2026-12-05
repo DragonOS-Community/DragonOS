@@ -190,7 +190,7 @@ fn dma_reservation() -> Result<bool, SystemError> {
         let _invalidate = cache.invalidate_read();
         cache
             .manager()
-            .try_reserve_read_dma(0, 1, false, &account, &creator)
+            .try_reserve_read_dma(0, 1, false, false, &account, &creator)
             .map_err(|_| SystemError::ENOMEM)?
     };
     let descriptor = reservation

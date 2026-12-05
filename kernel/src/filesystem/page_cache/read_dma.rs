@@ -60,6 +60,7 @@ pub struct PageCacheReadDmaReservation {
     items: ManuallyDrop<Vec<PageCacheReadDmaItem>>,
     _stats_guard: ManuallyDrop<PageCacheReadDmaStatsGuard>,
     track_direct_read_stats: bool,
+    speculative: bool,
 }
 
 impl core::fmt::Debug for PageCacheReadDmaReservation {
@@ -286,7 +287,11 @@ impl PageCacheReadDmaReservation {
                 }
             };
             if removed {
-                item.entry.set_state(PageState::Error);
+                if self.speculative {
+                    item.entry.retire_speculative_read();
+                } else {
+                    item.entry.set_state(PageState::Error);
+                }
                 item.entry.notify_waiters();
                 if discard_pages {
                     self.cache.discard_unlinked_page(&item.page);
@@ -355,6 +360,7 @@ impl PageCacheManager {
             start_page_index,
             page_count,
             track_direct_read_stats,
+            false,
             &owner,
             &creator,
         )
@@ -366,6 +372,7 @@ impl PageCacheManager {
         start_page_index: usize,
         page_count: usize,
         track_direct_read_stats: bool,
+        speculative: bool,
         owner: &Arc<MemoryAccount>,
         creator: &Arc<ObjectAccount>,
     ) -> Result<PageCacheReadDmaReservation, MemoryAllocationError> {
@@ -442,6 +449,7 @@ impl PageCacheManager {
             items: ManuallyDrop::new(items),
             _stats_guard: ManuallyDrop::new(stats_guard),
             track_direct_read_stats,
+            speculative,
         })
     }
 }
@@ -460,7 +468,6 @@ impl PageCache {
         let Some(entry) = entry else {
             return Ok(false);
         };
-        let _ = entry.wait_ready()?;
-        Ok(true)
+        entry.wait_ready_for_fill()
     }
 }

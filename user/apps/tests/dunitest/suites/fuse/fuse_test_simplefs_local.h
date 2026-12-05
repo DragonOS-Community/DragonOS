@@ -739,6 +739,7 @@ struct fuse_daemon_args {
     volatile uint32_t *getattr_count;
     unsigned int dir_getattrs_before_failure;
     uint64_t dir_getattr_ino_delta;
+    uint64_t replace_dir_generation_nodeid;
     volatile uint32_t *flush_count;
     volatile uint32_t *write_count_at_flush;
     volatile uint32_t *last_flush_uid;
@@ -1072,6 +1073,9 @@ static inline int fuse_handle_one(struct fuse_daemon_args *a, const unsigned cha
         memset(&out, 0, sizeof(out));
         out.nodeid = child->nodeid;
         out.generation = child->generation;
+        if (child->nodeid == __atomic_load_n(&a->replace_dir_generation_nodeid, __ATOMIC_RELAXED)) {
+            out.generation++;
+        }
         out.entry_valid = a->entry_valid_sec;
         out.attr_valid = a->attr_valid_sec;
         simplefs_fill_attr(child, &out.attr);

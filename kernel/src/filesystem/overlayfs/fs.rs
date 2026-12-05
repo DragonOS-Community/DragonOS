@@ -699,8 +699,10 @@ impl OverlayFS {
             let candidate = self.inode_cache.lock().lookup(&key);
             if let Some(candidate) = candidate.as_ref() {
                 if candidate.has_upper() == expected_has_upper {
+                    let revalidation = candidate.revalidate_lower_directory();
                     let mut cache = self.inode_cache.lock();
                     if cache.still_contains(&key, Some(candidate)) {
+                        revalidation?;
                         cache.retain(candidate.clone(), retain_fallback_dir);
                         break candidate.clone();
                     }
@@ -716,12 +718,14 @@ impl OverlayFS {
 
             if file_type == FileType::Dir && candidate.is_none() {
                 if let Some((old_key, dir)) = self.find_copied_up_dir(&key)? {
+                    let revalidation = dir.revalidate_lower_directory();
                     let mut cache = self.inode_cache.lock();
                     if !cache.still_contains(&key, None)
                         || !cache.still_contains(&old_key, Some(&dir))
                     {
                         continue;
                     }
+                    revalidation?;
                     cache.replace(key.clone(), dir.clone(), retain_fallback_dir);
                     break dir;
                 }

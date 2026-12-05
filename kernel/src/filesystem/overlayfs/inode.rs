@@ -5,6 +5,7 @@ use super::fs::{
 use super::metadata::OvlOrigin;
 use super::{dir, file, lookup, readdir, rename};
 use crate::driver::base::device::device_number::DeviceNumber;
+use crate::filesystem::fuse::inode::FuseNode;
 use crate::filesystem::page_cache::PageCache;
 use crate::filesystem::vfs::file::{File, FileFlags, FilePrivateData};
 use crate::filesystem::vfs::syscall::RenameFlags;
@@ -582,6 +583,19 @@ impl OvlInode {
 
     pub(super) fn is_dir(&self) -> bool {
         self.file_type == FileType::Dir
+    }
+
+    /// A merged directory can still stat its upper after a lower FUSE node
+    /// has retired. Check the remembered lower before reusing the directory.
+    pub(super) fn revalidate_lower_directory(&self) -> Result<(), SystemError> {
+        if self.is_dir() {
+            for lower in &self.lower_inodes {
+                if let Some(node) = lower.as_any_ref().downcast_ref::<FuseNode>() {
+                    node.check_not_stale()?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn load_origin_once(&self) -> Result<(), SystemError> {

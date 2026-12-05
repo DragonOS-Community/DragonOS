@@ -18,6 +18,8 @@ protected:
     volatile int stop = 0, initialized = 0;
     volatile uint32_t lookups = 0;
 
+    void CheckMergedDirectoryReopen(bool copy_up, bool replace_lower);
+
     void SetUp() override {
         char pattern[] = "/tmp/overlay_lower_XXXXXX";
         ASSERT_NE(mkdtemp(pattern), nullptr);
@@ -231,6 +233,92 @@ TEST_F(OverlayLowerLookup, ReaddirKeepsDirectoryAliasInodeNumbers) {
     ExpectDirectoryDots(first.get(), first_stat.st_ino, parent.st_ino);
     ExpectDirectoryDots(second.get(), second_stat.st_ino, parent.st_ino);
     ExpectDirectoryDots(first.get(), first_stat.st_ino, parent.st_ino);
+}
+
+void OverlayLowerLookup::CheckMergedDirectoryReopen(bool copy_up, bool replace_lower) {
+    ASSERT_EQ(0, close(dirfd));
+    dirfd = -1;
+    ASSERT_EQ(0, umount(merged.c_str()));
+    overlay_mounted = false;
+
+    ASSERT_EQ(0, mount("tmpfs", empty.c_str(), "tmpfs", 0, nullptr));
+    upper_mounted = true;
+    const std::string upper = empty + "/upper", work = empty + "/work";
+    const std::string lower_child = lower + "/dir/nested";
+    ASSERT_EQ(0, mkdir(upper.c_str(), 0755));
+    ASSERT_EQ(0, mkdir(work.c_str(), 0755));
+    if (!copy_up) ASSERT_EQ(0, mkdir((upper + "/nested").c_str(), 0755));
+    ASSERT_EQ(0, mkdir(lower_child.c_str(), 0755));
+
+    const auto options = "lowerdir=" + lower + "/dir,upperdir=" + upper + ",workdir=" + work;
+    ASSERT_EQ(0, mount("overlay", merged.c_str(), "overlay", 0, options.c_str()));
+    overlay_mounted = true;
+    dirfd = open(merged.c_str(), O_DIRECTORY | O_RDONLY);
+    ASSERT_GE(dirfd, 0);
+
+    const auto close_directory = [](DIR* stream) { closedir(stream); };
+    std::unique_ptr<DIR, decltype(close_directory)> old_overlay(
+        opendir((merged + "/nested").c_str()), close_directory);
+    ASSERT_NE(nullptr, old_overlay);
+    std::unique_ptr<DIR, decltype(close_directory)> old_lower(
+        opendir(lower_child.c_str()), close_directory);
+    ASSERT_NE(nullptr, old_lower);
+    struct stat old_attr{};
+    ASSERT_EQ(0, fstat(::dirfd(old_lower.get()), &old_attr));
+    struct stat old_overlay_attr{};
+    ASSERT_EQ(0, fstat(::dirfd(old_overlay.get()), &old_overlay_attr));
+
+    if (copy_up) {
+        // Create through the already opened lower-only directory. This
+        // attaches an upper while preserving the original directory object.
+        const int child = openat(::dirfd(old_overlay.get()), "copied", O_CREAT | O_EXCL | O_WRONLY, 0600);
+        ASSERT_GE(child, 0);
+        ASSERT_EQ(0, close(child));
+        struct stat upper_attr{};
+        ASSERT_EQ(0, stat((upper + "/nested/copied").c_str(), &upper_attr));
+    }
+
+    // Change the parent version so reopening must revisit the directory lookup.
+    ASSERT_EQ(0, fuseg_write_file((merged + "/refresh").c_str(), "x"));
+    if (replace_lower) {
+        __atomic_store_n(&daemon.replace_dir_generation_nodeid, old_attr.st_ino, __ATOMIC_RELAXED);
+    }
+    std::unique_ptr<DIR, decltype(close_directory)> new_lower(
+        opendir(lower_child.c_str()), close_directory);
+    ASSERT_NE(nullptr, new_lower);
+    struct stat new_attr{};
+    ASSERT_EQ(0, fstat(::dirfd(new_lower.get()), &new_attr));
+    ASSERT_EQ(old_attr.st_ino, new_attr.st_ino);
+    if (replace_lower) {
+        ASSERT_EQ(-1, fstat(::dirfd(old_lower.get()), &old_attr));
+        ASSERT_EQ(ESTALE, errno);
+    }
+
+    errno = 0;
+    std::unique_ptr<DIR, decltype(close_directory)> reopened(
+        opendir((merged + "/nested").c_str()), close_directory);
+    const int error = errno;
+    if (replace_lower) {
+        EXPECT_EQ(nullptr, reopened);
+        EXPECT_EQ(ESTALE, error);
+    } else {
+        ASSERT_NE(nullptr, reopened);
+        struct stat reopened_attr{};
+        ASSERT_EQ(0, fstat(::dirfd(reopened.get()), &reopened_attr));
+        EXPECT_EQ(old_overlay_attr.st_ino, reopened_attr.st_ino);
+    }
+}
+
+TEST_F(OverlayLowerLookup, ReopenMergedDirectoryRejectsRetiredLower) {
+    CheckMergedDirectoryReopen(false, true);
+}
+
+TEST_F(OverlayLowerLookup, ReopenCopiedDirectoryRejectsRetiredLower) {
+    CheckMergedDirectoryReopen(true, true);
+}
+
+TEST_F(OverlayLowerLookup, ReopenCopiedDirectoryKeepsLiveLower) {
+    CheckMergedDirectoryReopen(true, false);
 }
 
 } // namespace

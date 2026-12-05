@@ -10,7 +10,7 @@ use crate::{
     filesystem::{
         page_cache::PageCache,
         vfs::{
-            file::{FileFlags, FileMode, PreopenedFile},
+            file::{File, FileFlags, FileMode, PreopenedFile},
             permission::PermissionMask,
             syscall::RenameFlags,
             utils::DName,
@@ -20,7 +20,10 @@ use crate::{
         },
     },
     libs::{casting::DowncastArc, mutex::MutexGuard},
-    mm::MemoryManagementArch,
+    mm::{
+        syscall::{fadvise_end_byte, PosixFadviseFlag},
+        MemoryManagementArch,
+    },
     time::PosixTimeSpec,
 };
 
@@ -782,6 +785,26 @@ impl IndexNode for FuseNode {
             }
             FuseFilePrivateData::Dev(_) => Ok(()),
         }
+    }
+
+    fn fadvise(
+        &self,
+        file: &Arc<File>,
+        offset: i64,
+        len: i64,
+        advise: i32,
+    ) -> Option<Result<usize, SystemError>> {
+        if advise != PosixFadviseFlag::WillNeed as i32 {
+            return None;
+        }
+        Some(fadvise_end_byte(offset, len).map(|end_byte| {
+            if !self.dax_active() {
+                // A hint must not pass cache admission or backend errors to
+                // the caller. The existing fill path retires failed pages.
+                let _ = self.try_prefetch_file_range(file, offset as usize, end_byte);
+            }
+            0
+        }))
     }
 
     fn read_at(

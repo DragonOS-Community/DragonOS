@@ -17,6 +17,7 @@ export CC=$(CCPREFIX)gcc
 export LD=$(CCPREFIX)ld
 export AS=$(CCPREFIX)as
 export NM=$(CCPREFIX)nm
+export READELF=$(CCPREFIX)readelf
 export AR=$(CCPREFIX)ar
 export OBJCOPY=$(CCPREFIX)objcopy
 

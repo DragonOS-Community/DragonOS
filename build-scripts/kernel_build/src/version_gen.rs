@@ -1,8 +1,8 @@
 use chrono::Utc;
 use std::env;
-use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
-use std::path::Path;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Seek, Write};
+use std::path::PathBuf;
 use std::process::Command;
 
 #[derive(Debug, serde::Serialize)]
@@ -20,17 +20,17 @@ struct KernelBuildInfo {
 }
 
 pub(super) fn generate_version() {
-    let out_dir = Path::new("./src/init/");
-    let version_file = Path::new(&out_dir).join("version_info.rs");
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo did not set OUT_DIR"));
+    let version_file = out_dir.join("version_info.rs");
 
     let build_info = collect_build_info();
 
     let rust_code = generate_rust_code(&build_info);
 
-    let mut file = File::create(&version_file).unwrap();
-    file.write_all(rust_code.as_bytes()).unwrap();
+    fs::write(&version_file, rust_code).expect("failed to write kernel version information");
 
     println!("cargo:rerun-if-changed=../");
+    println!("cargo:rerun-if-env-changed=DRAGONOS_ACTUAL_BUILD");
 }
 
 fn collect_build_info() -> KernelBuildInfo {
@@ -123,8 +123,7 @@ fn collect_build_info() -> KernelBuildInfo {
 
 fn generate_rust_code(build_info: &KernelBuildInfo) -> String {
     format!(
-        r#"#![allow(dead_code)]
-// Auto-generated version information file, do not modify
+        r#"// Auto-generated version information file, do not modify
 // Generated at: {}
 
 #[derive(Debug, Clone, Copy)]
@@ -180,55 +179,41 @@ pub const fn get_kernel_build_info() -> &'static KernelBuildInfo {{
 
 /// 获取构建计数器（可选择是否更新）
 fn get_build_count(increment: bool) -> u32 {
-    let counter_file = Path::new(".build_count");
-
-    // 尝试读取现有计数器
-    let count = if counter_file.exists() {
-        let mut file = File::open(&counter_file).unwrap();
-        let mut content = String::new();
-        file.read_to_string(&mut content).unwrap();
-        content.trim().parse().unwrap_or(0)
-    } else {
-        0
-    };
-
-    if increment {
-        // 增加计数器
-        let new_count = count + 1;
-
-        // 写入新值
-        let mut file = OpenOptions::new()
+    let mut file = if increment {
+        let file = OpenOptions::new()
+            .read(true)
             .write(true)
             .create(true)
-            .truncate(true)
-            .open(&counter_file)
-            .unwrap();
-
-        file.write_all(new_count.to_string().as_bytes()).unwrap();
-
-        // 将计数器文件添加到 .gitignore（如果还没添加）
-        let gitignore_path = Path::new(".gitignore");
-        if gitignore_path.exists() {
-            let mut gitignore_content = String::new();
-            if let Ok(mut gitignore_file) = File::open(gitignore_path) {
-                gitignore_file
-                    .read_to_string(&mut gitignore_content)
-                    .unwrap_or_default();
-            }
-
-            if !gitignore_content.lines().any(|line| line == ".build_count") {
-                if let Ok(mut gitignore_file) = OpenOptions::new().append(true).open(gitignore_path)
-                {
-                    writeln!(gitignore_file, "\n# Build counter\n.build_count").unwrap_or_default();
-                }
-            }
-        }
-
-        new_count
+            .truncate(false)
+            .open(".build_count")
+            .expect("failed to open kernel build counter");
+        file.lock().expect("failed to lock kernel build counter");
+        file
     } else {
-        // 如果只是读取，返回当前计数+1（用于显示）
-        count + 1
+        let file = match File::open(".build_count") {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::NotFound => return 1,
+            Err(error) => panic!("failed to open kernel build counter: {error}"),
+        };
+        file.lock_shared()
+            .expect("failed to lock kernel build counter for reading");
+        file
+    };
+
+    let mut content = String::new();
+    file.read_to_string(&mut content)
+        .expect("failed to read kernel build counter");
+    let next_count = content.trim().parse::<u32>().unwrap_or(0) + 1;
+    if increment {
+        let value = next_count.to_string();
+        file.rewind()
+            .expect("failed to rewind kernel build counter");
+        file.write_all(value.as_bytes())
+            .expect("failed to write kernel build counter");
+        file.set_len(value.len() as u64)
+            .expect("failed to resize kernel build counter");
     }
+    next_count
 }
 
 /// 获取或更新构建计数器

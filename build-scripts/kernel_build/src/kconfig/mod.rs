@@ -1,4 +1,4 @@
-use std::{fs, io::Write, path::PathBuf};
+use std::{env, fs, path::PathBuf};
 
 use toml::Value;
 
@@ -34,7 +34,7 @@ impl KConfigBuilder {
     }
 
     /// 生成最终编译配置文件D.config
-    fn make_compile_cfg(features: &Vec<Feature>) {
+    fn make_compile_cfg(features: &[Feature]) {
         let mut cfg_content = String::new();
         for f in features.iter() {
             if f.enable() {
@@ -44,9 +44,15 @@ impl KConfigBuilder {
             }
         }
 
-        let mut file = fs::File::create("D.config").expect("Failed to create file: D.config");
-        file.write_all(cfg_content.as_bytes())
-            .expect("Failed to write D.config");
+        let output = if crate::pvm_enabled() {
+            PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR must be set by Cargo"))
+                .join("D.config")
+        } else {
+            PathBuf::from("D.config")
+        };
+        fs::write(&output, cfg_content).unwrap_or_else(|error| {
+            panic!("failed to write {}: {error}", output.display());
+        });
     }
 
     /// 递归找所有模块下的d.config文件路径

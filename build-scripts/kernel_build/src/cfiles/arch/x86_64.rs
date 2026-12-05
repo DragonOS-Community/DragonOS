@@ -10,11 +10,14 @@ impl CFilesArch for X86_64CFilesArch {
     }
 
     fn setup_files(&self, _c: &mut Build, files: &mut HashSet<PathBuf>) {
-        // setup asm files
-        files.insert(PathBuf::from("src/arch/x86_64/asm/head.S"));
+        if crate::pvm_enabled() {
+            files.insert(PathBuf::from("src/arch/x86_64/pvm/entry.S"));
+        } else {
+            files.insert(PathBuf::from("src/arch/x86_64/asm/head.S"));
+            files.insert(PathBuf::from("src/arch/x86_64/asm/apu_boot.S"));
+            files.insert(PathBuf::from("src/arch/x86_64/asm/relocate_kernel_64.S"));
+        }
         files.insert(PathBuf::from("src/arch/x86_64/asm/entry.S"));
-        files.insert(PathBuf::from("src/arch/x86_64/asm/apu_boot.S"));
-        files.insert(PathBuf::from("src/arch/x86_64/asm/relocate_kernel_64.S"));
         files.insert(PathBuf::from("src/arch/x86_64/vm/vmx/vmenter.S"));
     }
 

@@ -1,5 +1,15 @@
 # 导入环境变量
 include env.mk
+include kernel/features.mk
+
+ifneq ($(pvm_build),)
+ifneq ($(MAKECMDGOALS),kernel)
+$(error PVM builds must use 'make kernel ARCH=x86_64 KERNEL_FEATURES=pvm' as a standalone target; native packaging and run targets cannot consume the PVM ELF)
+endif
+ifneq ($(ARCH),x86_64)
+$(error The pvm feature requires ARCH=x86_64)
+endif
+endif
 
 
 export ROOT_PATH=$(shell pwd)
@@ -84,7 +94,7 @@ prepare_rootfs_manifest:
 
 
 .PHONY: kernel
-kernel: prepare_rootfs_manifest
+kernel: $(if $(pvm_build),,prepare_rootfs_manifest)
 	mkdir -p bin/kernel/
 
 	$(MAKE) -C ./kernel all ARCH=$(ARCH) || (sh -c "echo 内核编译失败" && exit 1)

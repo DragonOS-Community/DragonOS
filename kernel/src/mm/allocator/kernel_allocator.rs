@@ -259,5 +259,11 @@ fn dealloc_debug_log(source: LogSource, layout: Layout, ptr: *mut u8) {
 #[cfg(target_os = "none")]
 #[alloc_error_handler]
 pub fn global_alloc_err_handler(layout: Layout) -> ! {
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    {
+        let _ = layout;
+        crate::arch::x86_64::pvm::early_allocation_failure();
+    }
+    #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
     crate::debug::fatal::allocation_failure(layout)
 }

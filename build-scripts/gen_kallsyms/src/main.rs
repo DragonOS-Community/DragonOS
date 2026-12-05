@@ -35,7 +35,7 @@ fn read_symbol(line: &str) -> Option<KernelSymbolEntry> {
     })
 }
 
-fn read_map() -> (Vec<KernelSymbolEntry>, u64, u64) {
+fn read_map(relative: bool) -> (Vec<KernelSymbolEntry>, u64, u64) {
     let mut symbol_table = Vec::new();
     let mut text_vaddr = 0;
     let mut etext_vaddr = 0;
@@ -47,9 +47,10 @@ fn read_map() -> (Vec<KernelSymbolEntry>, u64, u64) {
         }
         line = line.trim().to_string();
         if let Some(entry) = read_symbol(&line) {
-            if entry.symbol.starts_with("_text") {
+            if entry.symbol == "_text" || (!relative && entry.symbol.starts_with("_text")) {
                 text_vaddr = entry.vaddr;
-            } else if entry.symbol.starts_with("_etext") {
+            } else if entry.symbol == "_etext" || (!relative && entry.symbol.starts_with("_etext"))
+            {
                 etext_vaddr = entry.vaddr;
             }
             symbol_table.push(entry);
@@ -59,8 +60,17 @@ fn read_map() -> (Vec<KernelSymbolEntry>, u64, u64) {
     (symbol_table, text_vaddr, etext_vaddr)
 }
 
-fn generate_result(symbol_table: &[KernelSymbolEntry], text_vaddr: u64, etext_vaddr: u64) {
-    println!(".section .rodata\n");
+fn generate_result(
+    symbol_table: &[KernelSymbolEntry],
+    text_vaddr: u64,
+    etext_vaddr: u64,
+    relative: bool,
+) {
+    if relative {
+        println!(".section .rodata.pvm.kallsyms,\"a\",@progbits\n");
+    } else {
+        println!(".section .rodata\n");
+    }
     println!(".global kallsyms_address");
     println!(".align 8\n");
     println!("kallsyms_address:");
@@ -73,7 +83,12 @@ fn generate_result(symbol_table: &[KernelSymbolEntry], text_vaddr: u64, etext_va
             continue;
         }
 
-        println!("\t.quad\t{:#x}", entry.vaddr);
+        let address = if relative {
+            entry.vaddr - text_vaddr
+        } else {
+            entry.vaddr
+        };
+        println!("\t.quad\t{address:#x}");
         total_syms_to_write += 1;
         last_vaddr = entry.vaddr;
     }
@@ -117,6 +132,14 @@ fn generate_result(symbol_table: &[KernelSymbolEntry], text_vaddr: u64, etext_va
 }
 
 fn main() {
-    let (symbol_table, text_vaddr, etext_vaddr) = read_map();
-    generate_result(&symbol_table, text_vaddr, etext_vaddr);
+    let relative = match std::env::args().nth(1).as_deref() {
+        None => false,
+        Some("--relative") => true,
+        Some(argument) => panic!("unsupported kallsyms argument: {argument}"),
+    };
+    let (symbol_table, text_vaddr, etext_vaddr) = read_map(relative);
+    if relative {
+        assert!(text_vaddr != 0 && text_vaddr < etext_vaddr);
+    }
+    generate_result(&symbol_table, text_vaddr, etext_vaddr, relative);
 }

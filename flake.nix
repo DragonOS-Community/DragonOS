@@ -104,6 +104,7 @@
             rust-toolchain
             zlib
             gnumake
+            util-linux
             meson
             ninja
           ];

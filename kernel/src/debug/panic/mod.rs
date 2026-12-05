@@ -1,27 +1,36 @@
 pub mod hook;
+#[cfg(all(target_os = "none", not(all(target_arch = "x86_64", feature = "pvm"))))]
 use alloc::boxed::Box;
 use cfg_if::cfg_if;
+#[cfg(all(target_os = "none", not(all(target_arch = "x86_64", feature = "pvm"))))]
 use core::hint::spin_loop;
 
+#[cfg(all(target_os = "none", not(all(target_arch = "x86_64", feature = "pvm"))))]
 use log::error;
 
+#[cfg(all(target_os = "none", not(all(target_arch = "x86_64", feature = "pvm"))))]
 use crate::process;
 use system_error::SystemError;
 
 cfg_if! {
-    if #[cfg(target_os = "none")] {
-        use core::panic::PanicInfo;
+    if #[cfg(all(target_os = "none", not(all(target_arch = "x86_64", feature = "pvm"))))] {
         use core::sync::atomic::AtomicU8;
 
         static PANIC_COUNTER: AtomicU8 = AtomicU8::new(0);
     }
 }
 
+#[cfg(target_os = "none")]
+use core::panic::PanicInfo;
+
+#[cfg(all(target_os = "none", not(all(target_arch = "x86_64", feature = "pvm"))))]
 const MAX_PANIC_COUNT: u8 = 2;
 
+#[cfg(all(target_os = "none", not(all(target_arch = "x86_64", feature = "pvm"))))]
 #[derive(Debug)]
 struct PanicGuard;
 
+#[cfg(all(target_os = "none", not(all(target_arch = "x86_64", feature = "pvm"))))]
 impl PanicGuard {
     pub fn new() -> Self {
         crate::arch::panic_pre_work();
@@ -29,6 +38,7 @@ impl PanicGuard {
     }
 }
 
+#[cfg(all(target_os = "none", not(all(target_arch = "x86_64", feature = "pvm"))))]
 impl Drop for PanicGuard {
     fn drop(&mut self) {
         crate::arch::panic_post_work();
@@ -37,7 +47,7 @@ impl Drop for PanicGuard {
 
 /// 全局的panic处理函数
 ///
-#[cfg(target_os = "none")]
+#[cfg(all(target_os = "none", not(all(target_arch = "x86_64", feature = "pvm"))))]
 #[panic_handler]
 pub fn panic(info: &PanicInfo) -> ! {
     PANIC_COUNTER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -95,6 +105,12 @@ pub fn panic(info: &PanicInfo) -> ! {
             spin_loop();
         }
     }
+}
+
+#[cfg(all(target_os = "none", target_arch = "x86_64", feature = "pvm"))]
+#[panic_handler]
+fn panic(_: &PanicInfo) -> ! {
+    crate::arch::x86_64::pvm::early_panic();
 }
 
 /// The wrapper of `unwinding::panic::begin_panic`. If the panic is

@@ -8,8 +8,12 @@ pub mod cmdline_compat;
 pub mod init;
 pub mod initcall;
 pub mod initial_kthread;
+#[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
 pub mod kexec;
-pub mod version_info;
+#[allow(dead_code)]
+pub mod version_info {
+    include!(concat!(env!("OUT_DIR"), "/version_info.rs"));
+}
 
 #[cfg(feature = "initram")]
 pub mod initram;

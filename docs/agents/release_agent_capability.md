@@ -61,7 +61,7 @@
 
 6) 版本号与对外可见信息检查  
    - DragonOS 版本源：`kernel/Cargo.toml` 的 `version`（影响 uname / /proc/version / about）。  
-   - 构建脚本：`build-scripts/kernel_build/src/version_gen.rs` 自动生成 `kernel/src/init/version_info.rs`。  
+   - 构建脚本：`build-scripts/kernel_build/src/version_gen.rs` 在 Cargo 的 `OUT_DIR` 生成 `version_info.rs`，由 `kernel/src/init/mod.rs` 引用。
    - 校验：构建后在系统内执行 `uname -a`、`cat /proc/version`、`about`，确认 `dragonos-<VER>`。
 
 7) 验证与质量  

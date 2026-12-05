@@ -1,5 +1,6 @@
 use alloc::sync::Arc;
 use log::error;
+#[cfg(not(feature = "pvm"))]
 use system_error::SystemError;
 use x86::apic::ApicId;
 
@@ -177,6 +178,7 @@ pub fn send_ipi(kind: IpiKind, target: IpiTarget) {
 }
 
 /// 向目标CPU发送smp初始化IPI
+#[cfg(not(feature = "pvm"))]
 pub fn ipi_send_smp_init(target_cpu: ProcessorId) -> Result<(), SystemError> {
     if target_cpu.data() as usize >= SMP_BOOT_DATA.cpu_count() {
         return Err(SystemError::EINVAL);
@@ -210,6 +212,7 @@ pub fn ipi_send_smp_init(target_cpu: ProcessorId) -> Result<(), SystemError> {
 }
 
 /// 向目标CPU发送smp初始化IPI的deassert阶段
+#[cfg(not(feature = "pvm"))]
 pub fn ipi_send_smp_init_deassert(target_cpu: ProcessorId) -> Result<(), SystemError> {
     if target_cpu.data() as usize >= SMP_BOOT_DATA.cpu_count() {
         return Err(SystemError::EINVAL);
@@ -247,6 +250,7 @@ pub fn ipi_send_smp_init_deassert(target_cpu: ProcessorId) -> Result<(), SystemE
 /// ## 参数
 ///
 /// * `target_cpu` - 目标CPU
+#[cfg(not(feature = "pvm"))]
 pub fn ipi_send_smp_startup(target_cpu: ProcessorId) -> Result<(), SystemError> {
     if target_cpu.data() as usize >= SMP_BOOT_DATA.cpu_count() {
         return Err(SystemError::EINVAL);

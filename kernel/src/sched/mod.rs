@@ -213,6 +213,14 @@ pub fn select_task_rq(
             .unwrap_or(prev_cpu)
     };
 
+    if wake_flags.contains(WakeupFlags::WF_SYNC)
+        && pcb.sched_info().sched_class() == SchedClass::Fair
+        && cpu_allowed_and_online(allowed, current_cpu)
+        && rq_nr_running(current_cpu) == 1
+    {
+        return current_cpu;
+    }
+
     if pcb.flags().contains(ProcessFlags::KTHREAD)
         || pcb.sched_info().sched_class() != SchedClass::Fair
     {

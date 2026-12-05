@@ -751,6 +751,11 @@ impl WaitQueue {
     }
 
     pub fn wake_one(&self) -> bool {
+        self.wake_one_with_hint(false)
+    }
+
+    /// A synchronous waker expects to block as soon as publication completes.
+    pub(crate) fn wake_one_with_hint(&self, sync: bool) -> bool {
         loop {
             let next = {
                 let mut guard = self.inner.lock_irqsave();
@@ -772,7 +777,7 @@ impl WaitQueue {
             };
 
             let Some(waker) = next else { return false };
-            if waker.wake() {
+            if waker.wake_with_hint(sync) {
                 return true;
             }
         }
@@ -1053,6 +1058,10 @@ impl Waker {
     const STATE_CLOSED: u8 = 3;
 
     pub fn wake(&self) -> bool {
+        self.wake_with_hint(false)
+    }
+
+    fn wake_with_hint(&self, sync: bool) -> bool {
         loop {
             let state = self.data().state.load(Ordering::Acquire);
             match state {
@@ -1070,7 +1079,7 @@ impl Waker {
                         .is_ok()
                     {
                         if let Some(pcb) = self.data().target.upgrade() {
-                            let _ = ProcessManager::wakeup(&pcb);
+                            let _ = ProcessManager::wakeup_with_hint(&pcb, sync);
                         }
                         return true;
                     }
@@ -1088,7 +1097,7 @@ impl Waker {
                         .is_ok()
                     {
                         if let Some(pcb) = self.data().target.upgrade() {
-                            let _ = ProcessManager::wakeup(&pcb);
+                            let _ = ProcessManager::wakeup_with_hint(&pcb, sync);
                         }
                         return true;
                     }

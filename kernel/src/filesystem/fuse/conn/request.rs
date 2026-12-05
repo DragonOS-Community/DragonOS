@@ -58,6 +58,7 @@ pub(crate) enum FuseDaxRequestOutcome {
 
 /// Bundled context for a background read-pages request.
 pub(crate) struct BackgroundReadPagesCtx {
+    pub wait_after_publish: bool,
     pub destination: Arc<PageCacheReadDmaReservation>,
     pub node: alloc::sync::Weak<super::super::inode::FuseNode>,
     pub start_page: usize,
@@ -355,7 +356,12 @@ impl FuseConn {
             req_cred,
             FuseReplyRouting::ReadPages(ctx.destination),
         )?;
-        self.push_request(req, Some(pending.clone()), unique)?;
+        self.push_request_with_wait_hint(
+            req,
+            Some(pending.clone()),
+            unique,
+            ctx.wait_after_publish,
+        )?;
         Ok(Some(pending))
     }
 
@@ -757,6 +763,16 @@ impl FuseConn {
         pending_state: Option<Arc<FusePendingState>>,
         unique: u64,
     ) -> Result<(), SystemError> {
+        self.push_request_with_wait_hint(req, pending_state, unique, false)
+    }
+
+    fn push_request_with_wait_hint(
+        &self,
+        req: Arc<FuseRequest>,
+        pending_state: Option<Arc<FusePendingState>>,
+        unique: u64,
+        wait_after_publish: bool,
+    ) -> Result<(), SystemError> {
         let req_len = req.bytes.len();
         let opcode = req.opcode;
         let hiprio = self.request_transport == FuseRequestTransport::VirtioFs
@@ -813,7 +829,11 @@ impl FuseConn {
                 );
             }
             FuseRequestTransport::VirtioFs => {
-                self.wake_bridge(stats::VirtioFsBridgeWakeSource::Request);
+                self.bridge_wake.signal(
+                    stats::VirtioFsBridgeWakeSource::Request,
+                    true,
+                    wait_after_publish,
+                );
             }
         }
         Ok(())

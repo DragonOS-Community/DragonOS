@@ -63,6 +63,13 @@ enum SchedulerUpdate {
 impl ProcessManager {
     /// Wake up a process.
     pub fn wakeup(pcb: &Arc<ProcessControlBlock>) -> Result<(), SystemError> {
+        Self::wakeup_with_hint(pcb, false)
+    }
+
+    pub(crate) fn wakeup_with_hint(
+        pcb: &Arc<ProcessControlBlock>,
+        sync: bool,
+    ) -> Result<(), SystemError> {
         let _guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
         let state = pcb.sched_info().state();
         if !state.is_blocked() {
@@ -120,8 +127,9 @@ impl ProcessManager {
         // pi_lock already pins this affinity snapshot through enqueue. A
         // borrowed mask avoids allocating an AllocBitmap while waking an OOM
         // victim; it does not change the selection or locking protocol.
-        let target_cpu =
-            select_task_rq(pcb, prev_cpu, WakeupFlags::WF_TTWU, &pi_guard.cpus_allowed);
+        let mut flags = WakeupFlags::WF_TTWU;
+        flags.set(WakeupFlags::WF_SYNC, sync);
+        let target_cpu = select_task_rq(pcb, prev_cpu, flags, &pi_guard.cpus_allowed);
 
         if contributed_to_load || pcb.flags().contains(ProcessFlags::IN_IOWAIT) {
             let prev_rq = cpu_rq(prev_cpu.data() as usize);
@@ -134,7 +142,7 @@ impl ProcessManager {
             }
         }
 
-        enqueue_task_on_cpu(pcb, target_cpu, WakeupFlags::WF_TTWU, false);
+        enqueue_task_on_cpu(pcb, target_cpu, flags, false);
 
         Ok(())
     }

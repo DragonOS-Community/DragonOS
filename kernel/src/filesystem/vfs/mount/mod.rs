@@ -3982,7 +3982,7 @@ impl MountFS {
         Ok(())
     }
 
-    pub fn try_sync_fs_with_umount_read(&self, wait: bool) -> Result<bool, SystemError> {
+    pub(super) fn try_periodic_writeback(&self) -> Result<bool, SystemError> {
         let sb_state = self.super_block_state();
         let Some(_umount_guard) = sb_state.try_umount_read() else {
             return Ok(false);
@@ -3992,7 +3992,10 @@ impl MountFS {
             return Ok(true);
         }
 
-        superblock_lifecycle::sync_fs(&self.inner_filesystem, &sb_state, wait)?;
+        superblock_lifecycle::record_sync_error(
+            &sb_state,
+            self.inner_filesystem.periodic_writeback(),
+        )?;
         Ok(true)
     }
 
@@ -7828,6 +7831,10 @@ impl FileSystem for MountFS {
         end_pgoff: usize,
     ) -> VmFaultReason {
         self.inner_filesystem.map_pages(pfm, start_pgoff, end_pgoff)
+    }
+
+    fn periodic_writeback(&self) -> Result<(), super::WritebackError> {
+        self.inner_filesystem.periodic_writeback()
     }
 
     fn sync_fs(&self, wait: bool) -> Result<(), super::WritebackError> {

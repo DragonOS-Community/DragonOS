@@ -3905,6 +3905,11 @@ pub trait FileSystem: Any + Sync + Send + Debug {
         Ok(())
     }
 
+    /// Background aging pass. Explicit sync and unmount always use sync_fs.
+    fn periodic_writeback(&self) -> Result<(), WritebackError> {
+        self.sync_fs(false)
+    }
+
     unsafe fn fault(&self, _pfm: &mut PageFaultMessage) -> VmFaultReason {
         VmFaultReason::VM_FAULT_SIGBUS
     }

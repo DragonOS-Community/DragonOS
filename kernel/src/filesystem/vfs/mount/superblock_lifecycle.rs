@@ -164,7 +164,7 @@ pub(super) fn sync_fs(
     record_sync_error(state, fs.sync_fs(wait))
 }
 
-fn record_sync_error(
+pub(super) fn record_sync_error(
     state: &SuperBlockState,
     result: Result<(), WritebackError>,
 ) -> Result<(), SystemError> {

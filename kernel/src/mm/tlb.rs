@@ -286,7 +286,7 @@ static FLUSH_TLB_GLOBAL_LOCK: SpinLock<()> = SpinLock::new(());
 /// Claim and acknowledge using the IPI protocol, but invalidate hardware in
 /// full without accessing CPU-local mm state that the caller may be switching.
 #[cfg(target_arch = "x86_64")]
-fn service_pending_inbound_flush() {
+pub(crate) fn service_pending_inbound_flush() {
     // SpinLock's failed try-lock restores IRQ/preemption state before calling
     // the hook. Pin execution from CPU selection through flush and ack, just
     // as the IPI handler does, including when called with IRQs initially on.

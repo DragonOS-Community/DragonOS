@@ -313,11 +313,18 @@ pub(crate) fn attach_cpu_group(task: &Arc<ProcessControlBlock>, group: Option<Ar
             continue;
         }
         rq.update_rq_clock();
-        let fair = task.sched_info().sched_class() == SchedClass::Fair;
+        let class = task.sched_info().sched_class();
+        let fair = class == SchedClass::Fair;
         let queued = *task.sched_info().on_rq.lock_irqsave() == OnRq::Queued;
         let current = Arc::ptr_eq(&rq.current(), task);
-        if current && task.sched_info().sched_class() == SchedClass::Realtime {
-            super::realtime::RealtimeScheduler::update_bandwidth(rq, SchedClass::Realtime);
+        if current {
+            match class {
+                SchedClass::Stop => rq.account_stop_runtime(task),
+                SchedClass::Realtime => {
+                    super::realtime::RealtimeScheduler::update_bandwidth(rq, class)
+                }
+                SchedClass::Fair | SchedClass::Idle => {}
+            }
         }
         if unchanged {
             if current && fair {

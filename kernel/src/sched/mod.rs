@@ -533,6 +533,7 @@ pub struct CpuRunQueue {
     cfs_pelt_queues: pelt_list::PeltList,
 
     rt: realtime::RealtimeRunQueue,
+    runnable_stop: Option<Arc<ProcessControlBlock>>,
 
     clock_pelt: u64,
     lost_idle_time: u64,
@@ -572,6 +573,7 @@ impl CpuRunQueue {
             cfs: Arc::new(CfsRunQueue::new()),
             cfs_pelt_queues: pelt_list::PeltList::default(),
             rt: realtime::RealtimeRunQueue::new(),
+            runnable_stop: None,
             clock_pelt: 0,
             lost_idle_time: 0,
             clock_idle: 0,
@@ -636,6 +638,11 @@ impl CpuRunQueue {
         }
 
         match pcb.sched_info().sched_class() {
+            SchedClass::Stop => {
+                assert!(self.runnable_stop.is_none(), "duplicate stop task on rq");
+                self.runnable_stop = Some(pcb);
+                self.add_nr_running(1);
+            }
             SchedClass::Realtime => RealtimeScheduler::enqueue(self, pcb, flags),
             SchedClass::Fair => CompletelyFairScheduler::enqueue(self, pcb, flags),
             SchedClass::Idle => IdleScheduler::enqueue(self, pcb, flags),
@@ -666,10 +673,27 @@ impl CpuRunQueue {
         }
 
         match pcb.sched_info().sched_class() {
+            SchedClass::Stop => {
+                let queued = self.runnable_stop.take().expect("missing stop task on rq");
+                assert!(Arc::ptr_eq(&queued, &pcb));
+                self.sub_nr_running(1);
+            }
             SchedClass::Realtime => RealtimeScheduler::dequeue(self, pcb, flags),
             SchedClass::Fair => CompletelyFairScheduler::dequeue(self, pcb, flags),
             SchedClass::Idle => IdleScheduler::dequeue(self, pcb, flags),
         }
+    }
+
+    /// Stop tasks have no time slice or bandwidth budget. Charge actual
+    /// elapsed task time against the same rq clock used by the other classes.
+    fn account_stop_runtime(&self, task: &ProcessControlBlock) {
+        let se = task.sched_info().sched_entity();
+        let delta = self.clock_task.saturating_sub(se.exec_start);
+        let se = se.force_mut();
+        se.exec_start = self.clock_task;
+        se.sum_exec_runtime += delta;
+        task.add_sum_exec_runtime(delta);
+        task.account_cgroup_runtime(delta);
     }
 
     pub(crate) fn put_prev_task_for_class(
@@ -678,6 +702,7 @@ impl CpuRunQueue {
         pcb: Arc<ProcessControlBlock>,
     ) {
         match class {
+            SchedClass::Stop => self.account_stop_runtime(&pcb),
             SchedClass::Realtime => RealtimeScheduler::put_prev_task(self, pcb),
             SchedClass::Fair => CompletelyFairScheduler::put_prev_task(self, pcb),
             SchedClass::Idle => IdleScheduler::put_prev_task(self, pcb),
@@ -690,9 +715,12 @@ impl CpuRunQueue {
         pcb: Arc<ProcessControlBlock>,
     ) {
         match class {
+            SchedClass::Stop => {
+                pcb.sched_info().sched_entity().force_mut().exec_start = self.clock_task
+            }
             SchedClass::Realtime => RealtimeScheduler::set_next_task(self, pcb),
             SchedClass::Fair => CompletelyFairScheduler::set_next_task(self, pcb),
-            SchedClass::Idle => unreachable!("scheduler changes cannot target the idle class"),
+            SchedClass::Idle => {}
         }
     }
 
@@ -784,6 +812,7 @@ impl CpuRunQueue {
                     CompletelyFairScheduler::check_preempt_current(self, pcb, flags)
                 }
                 SchedClass::Realtime => RealtimeScheduler::check_preempt_current(self, pcb, flags),
+                SchedClass::Stop => {}
                 SchedClass::Idle => IdleScheduler::check_preempt_current(self, pcb, flags),
             }
         } else if waking_class.outranks(current_class) {
@@ -833,6 +862,7 @@ impl CpuRunQueue {
             match current_class {
                 SchedClass::Fair => {}
                 SchedClass::Realtime => RealtimeScheduler::check_preempt_current(self, pcb, flags),
+                SchedClass::Stop => {}
                 SchedClass::Idle => IdleScheduler::check_preempt_current(self, pcb, flags),
             }
         }
@@ -1020,9 +1050,9 @@ impl CpuRunQueue {
         // its bandwidth.
         RealtimeScheduler::update_bandwidth(self, prev.sched_info().sched_class());
 
-        let mut next: Option<Arc<ProcessControlBlock>> = None;
+        let mut next = self.runnable_stop.clone();
 
-        if self.rt.nr_running() > 0 {
+        if next.is_none() && self.rt.nr_running() > 0 {
             next = RealtimeScheduler::pick_next_task(self, Some(prev.clone()));
         }
 
@@ -1052,21 +1082,8 @@ impl CpuRunQueue {
                     CompletelyFairScheduler::switch_task(&prev, &next);
                 }
                 (previous_class, selected_class) => {
-                    match previous_class {
-                        SchedClass::Realtime => RealtimeScheduler::put_prev_task(self, prev),
-                        SchedClass::Fair => CompletelyFairScheduler::put_prev_task(self, prev),
-                        SchedClass::Idle => IdleScheduler::put_prev_task(self, prev),
-                    }
-
-                    match selected_class {
-                        SchedClass::Realtime => {
-                            RealtimeScheduler::set_next_task(self, next.clone())
-                        }
-                        SchedClass::Fair => {
-                            CompletelyFairScheduler::set_next_task(self, next.clone())
-                        }
-                        SchedClass::Idle => {}
-                    }
+                    self.put_prev_task_for_class(previous_class, prev);
+                    self.set_next_task_for_class(selected_class, next.clone());
                 }
             }
         }
@@ -1206,6 +1223,7 @@ pub fn scheduler_tick() {
     match current_class {
         SchedClass::Realtime => RealtimeScheduler::tick(rq, current, false),
         SchedClass::Fair => CompletelyFairScheduler::tick(rq, current, false),
+        SchedClass::Stop => {}
         SchedClass::Idle => IdleScheduler::tick(rq, current, false),
     }
     let retired_pelt = CompletelyFairScheduler::update_blocked_averages(rq);
@@ -1513,6 +1531,7 @@ pub fn sched_cgroup_fork(pcb: &Arc<ProcessControlBlock>) {
     __set_task_cpu(pcb, fork_cpu);
     match pcb.sched_info().sched_class() {
         SchedClass::Realtime => RealtimeScheduler::task_fork(pcb.clone()),
+        SchedClass::Stop => {}
         SchedClass::Fair => CompletelyFairScheduler::task_fork(pcb.clone()),
         SchedClass::Idle => unreachable!("a fork child cannot use the idle scheduling class"),
     }
@@ -1735,7 +1754,7 @@ pub fn sched_yield() {
     match pcb.sched_info().sched_class() {
         SchedClass::Realtime => RealtimeScheduler::yield_task(rq),
         SchedClass::Fair => CompletelyFairScheduler::yield_task(rq),
-        SchedClass::Idle => {}
+        SchedClass::Stop | SchedClass::Idle => {}
     }
 
     let preempt_guard = PreemptGuard::new();

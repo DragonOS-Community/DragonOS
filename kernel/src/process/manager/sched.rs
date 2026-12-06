@@ -282,7 +282,7 @@ impl ProcessManager {
             // Lock ordering matches Linux task_rq_lock(): pi_lock -> rq_lock.
             let mut pi_guard = pcb.sched_info().pi_lock_irqsave();
             let old_class = pcb.sched_info().sched_class();
-            if old_class == SchedClass::Idle {
+            if matches!(old_class, SchedClass::Stop | SchedClass::Idle) {
                 return Err(SystemError::EINVAL);
             }
 

@@ -71,7 +71,7 @@ pub struct AddressSpaceData {
     /// Monotonically increasing count of page table modifications for this mm.
     ///
     /// `flush_tlb_*` must increment this after publishing page table writes and before snapshotting `active_cpus`;
-    /// remote CPUs receiving IPI write this to per-CPU `TlbState::loaded_tlb_gen` as a "caught-up generation" marker.
+    /// remote CPUs receiving IPI write this to per-CPU `TlbState::loaded_tlb_gen` as a "highest observed generation" marker.
     pub tlb_gen: AtomicU64,
     /// Serialize all user page-table edits for this mm.
     ///

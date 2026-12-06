@@ -15,6 +15,7 @@
 
 #include <atomic>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -569,6 +570,61 @@ TEST(TlbShootdown, MunmapAccessFaultsAfterUnmap) {
 TEST(TlbShootdown, ForkCowNoStaleTlbLeak) {
     EXPECT_EQ(0, case_fork_cow_stale_tlb());
 }
+
+#if defined(__x86_64__)
+TEST(TlbShootdown, ReusedAnonymousPageAcceptsRemoteWrites) {
+    cpu_set_t available;
+    ASSERT_EQ(0, sched_getaffinity(0, sizeof(available), &available));
+    if (CPU_COUNT(&available) < 2) GTEST_SKIP() << "requires two allowed CPUs";
+    int writer_cpu = 0;
+    while (!CPU_ISSET(writer_cpu, &available)) ++writer_cpu;
+    int reader_cpu = writer_cpu + 1;
+    while (!CPU_ISSET(reader_cpu, &available)) ++reader_cpu;
+    const auto pin = [](int cpu) {
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        CPU_SET(cpu, &mask);
+        return sched_setaffinity(0, sizeof(mask), &mask);
+    };
+
+    // Keep this mapping, the worker and the watchdog local to the test process.
+    const pid_t test = fork();
+    ASSERT_GE(test, 0);
+    if (test == 0) {
+        alarm(15);
+        if (pin(writer_cpu)) _exit(1);
+        auto* page = static_cast<volatile uint8_t*>(mmap(
+            nullptr, 2 * kPageSize, PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        if (page == MAP_FAILED) _exit(2);
+        page[0] = page[kPageSize] = 42;
+        const pid_t owner = fork();
+        if (owner == 0) _exit(page[0] != 42 || page[kPageSize] != 42);
+        int status = 0;
+        if (owner < 0 || waitpid(owner, &status, 0) != owner || status != 0) _exit(3);
+        int channel[2];
+        if (pipe(channel) || write(channel[1], "x", 1) != 1) _exit(4);
+
+        std::atomic<bool> ready{false}, writable{false};
+        std::thread reader([&] {
+            if (pin(reader_cpu) || page[0] != 42 || page[kPageSize] != 42) _exit(5);
+            ready.store(true, std::memory_order_release);
+            while (!writable.load(std::memory_order_acquire)) cpu_pause_loop(1);
+            if (page[0] != 17 || page[kPageSize] != 17) _exit(6);
+            page[1] = 71;
+            if (read(channel[0], const_cast<uint8_t*>(&page[kPageSize + 1]), 1) != 1) _exit(7);
+        });
+        while (!ready.load(std::memory_order_acquire)) cpu_pause_loop(1);
+        page[0] = page[kPageSize] = 17;
+        writable.store(true, std::memory_order_release);
+        reader.join();
+        _exit(page[1] != 71 || page[kPageSize + 1] != 'x');
+    }
+    int status = 0;
+    ASSERT_EQ(test, waitpid(test, &status, 0));
+    EXPECT_EQ(0, status);
+}
+#endif
 
 // Keep this in the TLB suite: the ordinary COW/permission workloads above
 // precede the two-CPU teardown and its missing-flush/missing-ack controls.

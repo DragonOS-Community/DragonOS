@@ -1203,11 +1203,6 @@ impl PageFaultHandler {
         let vma_writable = vma.lock().vm_flags().contains(VmFlags::VM_WRITE);
         let new_flags = entry.flags().set_write(vma_writable).set_dirty(true);
 
-        // 统一为 do_wp_page 所有分支做 mm-aware shootdown：
-        // 这里的 `mm` 可能被多个线程/CPU 共享（CLONE_VM / CLONE_THREAD），
-        // 任何修改 PTE（RO -> RW 或替换物理页）的分支都必须让远端 CPU 同步失效旧 TLB。
-        // 旧的本地 `invlpg` / 无 flush 写法会让其他 CPU 继续持有旧翻译，
-        // 导致错误的重复写保护 fault 或访问到已被替换的旧物理页（风险 4 残留）。
         let end = VirtAddr::new(address.data() + MMArch::PAGE_SIZE);
 
         if vma.lock().vm_flags().contains(VmFlags::VM_SHARED) {
@@ -1220,22 +1215,30 @@ impl PageFaultHandler {
             entry.set_flags(new_flags);
             table.set_entry(i, entry);
 
-            // PTE 从 RO 升级为 RW：其他 CPU 持有的 RO 缓存会导致它们访问时触发虚假写保护 fault，
-            // 必须 mm-aware shootdown 让其它 CPU 重新 walk 最新 PTE。
             mm.flush_tlb_range(address, end, MMArch::PAGE_SHIFT as u8, false);
             VmFaultReason::VM_FAULT_COMPLETED
         } else if vma.is_anonymous() {
             // 私有匿名映射，根据引用计数判断是否拷贝页面
             if map_count == 1 {
-                // 只剩当前 mm 引用该页：直接原地升级为可写。
-                // 注意：这里 `map_count == 1` 仅代表“只有一个 VMA 在 rmap 链上映射到该物理页”，
-                // 不代表“只有一个 CPU 在运行这个 mm”，所以仍然需要 mm-aware shootdown。
+                // x86 may temporarily retain a read-only translation to the
+                // same PFN. A protection fault invalidates that translation
+                // or walks the new PTE again. Only take this path for an
+                // actual user write fault, not for a synthesized fault.
+                let can_defer_invalidation = cfg!(target_arch = "x86_64")
+                    && pfm
+                        .flags
+                        .contains(FaultFlags::FAULT_FLAG_USER | FaultFlags::FAULT_FLAG_WRITE)
+                    && vma_writable
+                    && entry.flags().has_user()
+                    && !entry.write();
                 let table = mapper.get_table(address, 0).unwrap();
                 let i = table.index_of(address).unwrap();
                 entry.set_flags(new_flags);
                 table.set_entry(i, entry);
 
-                mm.flush_tlb_range(address, end, MMArch::PAGE_SHIFT as u8, false);
+                if !can_defer_invalidation {
+                    mm.flush_tlb_range(address, end, MMArch::PAGE_SHIFT as u8, false);
+                }
                 VmFaultReason::VM_FAULT_COMPLETED
             } else {
                 let new_page = match PageFaultMessage::copy_anonymous_page(&old_page, &data_account)

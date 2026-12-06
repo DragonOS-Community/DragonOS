@@ -546,10 +546,9 @@ impl<T: ?Sized> Drop for RwSemUpgradeableGuard<'_, T> {
 
 impl<T: ?Sized> RwSemWriterWaiter<'_, T> {
     fn finish(mut self) {
-        if self.active {
-            self.inner.end_writer_wait();
-            self.active = false;
-        }
+        // The writer holds the semaphore. Unlock or downgrade wakes waiters.
+        self.inner.writer_waiters.fetch_sub(1, Release);
+        self.active = false;
     }
 }
 

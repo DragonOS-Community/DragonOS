@@ -131,11 +131,13 @@ fn free_table(node: TableNode) {
 struct Pool {
     occupied: RBTree<usize, Reservation>,
     tables: RBTree<usize, LeafTable>,
+    pending_table_retirements: usize,
     ready: bool,
 }
 static POOL: SpinLock<Pool> = SpinLock::new(Pool {
     occupied: RBTree::new(),
     tables: RBTree::new(),
+    pending_table_retirements: 0,
     ready: false,
 });
 
@@ -583,6 +585,7 @@ fn allocate_record(
     };
     result.start = start;
     result.reserved = true;
+    let mut raced_with_table_retirement = false;
     for offset in (0..plan.pages).step_by(CHUNK) {
         #[cfg(feature = "mm_selftest")]
         test.step()?;
@@ -624,7 +627,7 @@ fn allocate_record(
             chunk.acquired += 1;
             DATA_PAGES.fetch_add(1, Ordering::Relaxed);
             let page = start + offset + index;
-            map_page(
+            raced_with_table_retirement |= map_page(
                 page / TABLE_PAGES,
                 VirtAddr::new(BASE + page * MMArch::PAGE_SIZE),
                 frame,
@@ -635,7 +638,15 @@ fn allocate_record(
             chunk.mapped += 1;
         }
     }
-    flush_tlb_kernel_range(result.mapped_start(), result.end(), false);
+    // x86 does not cache non-present entries, but a CPU can still have the
+    // old present parent cached while a detached leaf table is being retired.
+    if !cfg!(target_arch = "x86_64") || raced_with_table_retirement {
+        flush_tlb_kernel_range(
+            result.mapped_start(),
+            result.end(),
+            raced_with_table_retirement,
+        );
+    }
     Ok(result.record.take().unwrap())
 }
 
@@ -645,7 +656,7 @@ fn map_page(
     data: PhysAddr,
     owner: Option<&Arc<ObjectAccount>>,
     #[cfg(feature = "mm_selftest")] test: &mut AllocationTest,
-) -> Result<(), MemoryAllocationError> {
+) -> Result<bool, MemoryAllocationError> {
     let map = |mapper: &mut crate::arch::mm::PageMapper| {
         let flush = unsafe {
             mapper.map_phys(
@@ -668,7 +679,7 @@ fn map_page(
             test.step()?;
             let mut mapper = KernelMapper::lock();
             map(mapper.as_mut().expect("recursive vmalloc mapper"));
-            return Ok(());
+            return Ok(pool.pending_table_retirements != 0);
         }
     }
     #[cfg(feature = "mm_selftest")]
@@ -697,6 +708,7 @@ fn map_page(
         .map_err(|_| MemoryAllocationError::Physical)?,
     );
     let result;
+    let raced_with_table_retirement;
     {
         let mut pool = POOL.lock_irqsave();
         let mut mapper = KernelMapper::lock();
@@ -721,11 +733,14 @@ fn map_page(
         if result.is_ok() {
             map(mapper);
         }
+        raced_with_table_retirement = pool.pending_table_retirements != 0;
     }
     if let Some(node) = unused {
         free_table(node);
     }
-    result.map_err(Into::into)
+    result
+        .map(|()| raced_with_table_retirement)
+        .map_err(Into::into)
 }
 
 fn destroy(mut record: Box<AllocationRecord>) {
@@ -760,6 +775,9 @@ fn destroy(mut record: Box<AllocationRecord>) {
                         mapper.detach_empty_kernel_table(table.record.as_ref().unwrap())
                     }) {
                         chunk.retired[retired] = pool.tables.extract(&slot);
+                        if cfg!(target_arch = "x86_64") && !freed_tables {
+                            pool.pending_table_retirements += 1;
+                        }
                         freed_tables = true;
                     }
                 }
@@ -796,6 +814,9 @@ fn destroy(mut record: Box<AllocationRecord>) {
         }
         #[cfg(not(all(feature = "mm_selftest", target_arch = "x86_64")))]
         flush_tlb_kernel_range(record.mapped_start(), record.end(), freed_tables);
+        if cfg!(target_arch = "x86_64") && freed_tables {
+            POOL.lock_irqsave().pending_table_retirements -= 1;
+        }
         while let Some(mut chunk) = record.chunks.take() {
             record.chunks = chunk.next.take();
             for frame in &chunk.frames[..chunk.acquired] {

@@ -715,6 +715,7 @@ fn sparse_full_window() -> bool {
     let mut pool = Pool {
         occupied: RBTree::new(),
         tables: RBTree::new(),
+        pending_table_retirements: 0,
         ready: true,
     };
     if pool.find_free(PAGES, MMArch::PAGE_SIZE, 0, 0, PAGES) != Some(0) {

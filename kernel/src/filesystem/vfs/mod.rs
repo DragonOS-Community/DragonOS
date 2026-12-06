@@ -1622,6 +1622,12 @@ pub trait IndexNode: Any + Sync + Send + Debug + CastFromSync {
         return Err(SystemError::ENOSYS);
     }
 
+    /// Metadata as reported by stat. Filesystems may account for allocation
+    /// that ordinary inode operations do not need to observe.
+    fn stat_metadata(&self) -> Result<Metadata, SystemError> {
+        self.metadata()
+    }
+
     /// Metadata already resident in memory for RESOLVE_CACHED path lookup.
     /// Implementations must not start device/remote I/O; uncertainty is EAGAIN.
     fn cached_metadata(&self) -> Result<Metadata, SystemError> {

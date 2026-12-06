@@ -224,7 +224,7 @@ pub fn vfs_getattr(
     kstat.result_mask |= PosixStatxMask::STATX_BASIC_STATS;
     at_flags &= AtFlags::AT_STATX_SYNC_TYPE;
 
-    let metadata = inode.metadata()?;
+    let metadata = inode.stat_metadata()?;
     let mut nlinks = metadata.nlinks;
 
     // Derive directory link count dynamically only when metadata has no reliable value.

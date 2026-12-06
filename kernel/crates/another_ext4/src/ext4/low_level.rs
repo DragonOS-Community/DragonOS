@@ -2919,6 +2919,33 @@ impl Ext4 {
         Self::stat_file_attr(attr, generation, &self.alloc_lock.lock())
     }
 
+    /// Attributes for operations that do not report delayed allocation
+    /// sectors. A contended Direct read may use a published inode slot.
+    pub fn getattr_for_operation(&self, id: InodeId) -> Result<FileAttr> {
+        if !matches!(self.metadata_mode, super::MetadataMutationMode::Direct(_)) {
+            return self.getattr_for_stat(id);
+        }
+        match self.metadata_mutation_barrier.try_read_view() {
+            Ok(_view) => self.read_attr_snapshot(id).map(|(attr, _)| attr),
+            Err(error) if error.code() == ErrCode::EAGAIN => {
+                if let Some(error) = self.metadata_mutation_rejection() {
+                    return Err(error);
+                }
+                let (home, offset) = self.inode_disk_pos(id)?;
+                let image = self
+                    .metadata_cache
+                    .copy_published_range::<{ size_of::<Inode>() }>(home, offset)
+                    .ok_or(error)?;
+                // SAFETY: this is a complete slot for the disk Inode, which
+                // contains only integer fields and arrays. The copy need not
+                // be aligned to Inode.
+                let inode = unsafe { image.as_ptr().cast::<Inode>().read_unaligned() };
+                Self::attr_snapshot_at(id, &inode).map(|(attr, _)| attr)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Cache-only counterpart: every gate/lock is try-only and misses never
     /// fill an inode or reach the block device.
     pub fn getattr_for_stat_cached(&self, id: InodeId) -> Result<Option<FileAttr>> {
@@ -2950,10 +2977,14 @@ impl Ext4 {
     // Extract owned fields before releasing the cache lock. The caller's
     // metadata view spans this snapshot and any subsequent reservation lookup.
     fn attr_snapshot(inode: &InodeRef) -> Result<(FileAttr, u32)> {
-        if inode.inode.mode().bits() == 0 {
+        Self::attr_snapshot_at(inode.id, &inode.inode)
+    }
+
+    fn attr_snapshot_at(id: InodeId, inode: &Inode) -> Result<(FileAttr, u32)> {
+        if inode.mode().bits() == 0 {
             return Err(Ext4Error::new(ErrCode::EINVAL));
         }
-        Ok((Self::file_attr(inode), inode.inode.generation()))
+        Ok((Self::file_attr_at(id, inode), inode.generation()))
     }
 
     fn stat_file_attr(
@@ -2970,26 +3001,30 @@ impl Ext4 {
     }
 
     fn file_attr(inode: &InodeRef) -> FileAttr {
+        Self::file_attr_at(inode.id, &inode.inode)
+    }
+
+    fn file_attr_at(id: InodeId, inode: &Inode) -> FileAttr {
         // Get device number for device nodes
-        let rdev = if inode.inode.is_device() {
-            inode.inode.device()
+        let rdev = if inode.is_device() {
+            inode.device()
         } else {
             (0, 0)
         };
 
         FileAttr {
-            ino: inode.id,
-            size: inode.inode.size(),
-            blocks: inode.inode.block_count(),
-            atime: inode.inode.atime(),
-            mtime: inode.inode.mtime(),
-            ctime: inode.inode.ctime(),
-            crtime: inode.inode.crtime(),
-            ftype: inode.inode.file_type(),
-            perm: inode.inode.perm(),
-            links: inode.inode.link_count(),
-            uid: inode.inode.uid(),
-            gid: inode.inode.gid(),
+            ino: id,
+            size: inode.size(),
+            blocks: inode.block_count(),
+            atime: inode.atime(),
+            mtime: inode.mtime(),
+            ctime: inode.ctime(),
+            crtime: inode.crtime(),
+            ftype: inode.file_type(),
+            perm: inode.perm(),
+            links: inode.link_count(),
+            uid: inode.uid(),
+            gid: inode.gid(),
             rdev,
         }
     }

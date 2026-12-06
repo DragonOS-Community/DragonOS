@@ -602,11 +602,15 @@ pub(super) fn load_origin(
     })
 }
 
-pub(super) fn metadata(inode: &OvlInode) -> Result<Metadata, SystemError> {
+pub(super) fn metadata(inode: &OvlInode, for_stat: bool) -> Result<Metadata, SystemError> {
     let fs = inode.overlay_fs()?;
     ProcessManager::with_current_credentials(fs.backing_cred.clone(), || {
         let (real_inode, has_upper) = inode.current_realdata_inode()?;
-        let mut metadata = real_inode.metadata()?;
+        let mut metadata = if for_stat {
+            real_inode.stat_metadata()?
+        } else {
+            real_inode.metadata()?
+        };
         let origin = inode.origin();
 
         if fs.samefs {

@@ -4203,6 +4203,18 @@ impl Drop for MountSnapshotGuard {
 }
 
 impl MountFSInode {
+    fn map_inode_metadata(
+        &self,
+        mut metadata: super::Metadata,
+    ) -> Result<super::Metadata, SystemError> {
+        // Filesystems without a real device share a device number across all
+        // views of the same superblock, including bind mounts.
+        if metadata.dev_id == 0 {
+            metadata.dev_id = self.mount_fs.super_block_state.unnamed_dev()?.data() as usize;
+        }
+        Ok(self.op_context().view_metadata(&metadata))
+    }
+
     pub(crate) fn same_mount_ref(&self, other: &MountFSInode) -> bool {
         Arc::ptr_eq(&self.mount_fs, &other.mount_fs)
     }
@@ -6896,15 +6908,11 @@ impl IndexNode for MountFSInode {
 
     #[inline]
     fn metadata(&self) -> Result<super::Metadata, SystemError> {
-        let mut md = self.dentry.inode.metadata()?;
+        self.map_inode_metadata(self.dentry.inode.metadata()?)
+    }
 
-        // Filesystems without a real device share one lazily allocated st_dev across all
-        // views of the same superblock (including bind mounts and namespace copies).
-        if md.dev_id == 0 {
-            md.dev_id = self.mount_fs.super_block_state.unnamed_dev()?.data() as usize;
-        }
-
-        Ok(self.op_context().view_metadata(&md))
+    fn stat_metadata(&self) -> Result<super::Metadata, SystemError> {
+        self.map_inode_metadata(self.dentry.inode.stat_metadata()?)
     }
 
     fn cached_metadata(&self) -> Result<super::Metadata, SystemError> {

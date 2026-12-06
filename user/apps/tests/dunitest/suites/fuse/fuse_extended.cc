@@ -11949,11 +11949,13 @@ TEST(FuseExtended, DevCloneAttachAndServe) {
     ASSERT_EQ(0, ext_test_clone());
 }
 
-static int ext_test_willneed_uses_open_fh(bool async_read) {
+static int ext_test_willneed_uses_open_fh(bool async_read, bool via_mapping = false) {
     const char *mp = "/tmp/test_fuse_willneed_fh";
     const size_t page_size = 4096;
     const size_t file_size = 4 * page_size;
     const off_t advice_offset = page_size + 31;
+    const off_t map_offset = via_mapping ? page_size : 0;
+    const size_t mapping_size = file_size - map_offset;
     if (ensure_dir(mp) != 0)
         return -1;
 
@@ -12000,25 +12002,35 @@ static int ext_test_willneed_uses_open_fh(bool async_read) {
     bool ok = false;
     if (mounted && fuseg_wait_init(&init_done) == 0) {
         fd = open(path, O_RDONLY);
-        if (fd >= 0 && posix_fadvise(fd, advice_offset, 0, POSIX_FADV_WILLNEED) == 0) {
-            mapping = mmap(NULL, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (fd >= 0 && (via_mapping ||
+                        posix_fadvise(fd, advice_offset, 0, POSIX_FADV_WILLNEED) == 0)) {
+            mapping = mmap(NULL, mapping_size, PROT_READ, MAP_PRIVATE, fd, map_offset);
             if (mapping != MAP_FAILED) {
+                ok = true;
+                if (via_mapping) {
+                    // The VMA owns the open file after closing the original descriptor.
+                    ok = close(fd) == 0;
+                    fd = -1;
+                    ok = ok && madvise((char *)mapping + page_size, page_size, MADV_WILLNEED) == 0;
+                }
                 for (int i = 0; i < 200; ++i) {
-                    if (mincore(mapping, file_size, resident) != 0 || (resident[1] & 1))
+                    if (mincore(mapping, mapping_size, resident) != 0 || (resident[1] & 1))
                         break;
                     usleep(5000);
                 }
-                ok = (resident[1] & 1) != 0 &&
-                     ((resident[0] | resident[2] | resident[3]) & 1) == 0 &&
-                     posix_fadvise(fd, advice_offset, 1, POSIX_FADV_WILLNEED) == 0 &&
-                     posix_fadvise(fd, file_size, 1, POSIX_FADV_WILLNEED) == 0 &&
-                     pread(fd, &value, 1, advice_offset) == 1 &&
-                     value == 'A' + advice_offset % 26;
+                ok = ok && (resident[1] & 1) != 0 &&
+                     ((resident[0] | resident[2] | resident[3]) & 1) == 0;
+                if (!via_mapping) {
+                    ok = ok && posix_fadvise(fd, advice_offset, 1, POSIX_FADV_WILLNEED) == 0 &&
+                         posix_fadvise(fd, file_size, 1, POSIX_FADV_WILLNEED) == 0 &&
+                         pread(fd, &value, 1, advice_offset) == 1 &&
+                         value == 'A' + advice_offset % 26;
+                }
             }
         }
     }
 
-    if (mapping != MAP_FAILED && munmap(mapping, file_size) != 0)
+    if (mapping != MAP_FAILED && munmap(mapping, mapping_size) != 0)
         ok = false;
     if (fd >= 0 && close(fd) != 0)
         ok = false;
@@ -12030,8 +12042,8 @@ static int ext_test_willneed_uses_open_fh(bool async_read) {
     close(fuse_fd);
     pthread_join(daemon, NULL);
     rmdir(mp);
-    if (!ok || open_count != 1 || read_count != 1 || offset != page_size || read_size != page_size ||
-        fh != 100) {
+    if (!ok || open_count != 1 || read_count != 1 || offset != map_offset + page_size ||
+        read_size != page_size || fh != 100) {
         printf("[FAIL] WILLNEED async=%d resident=%u,%u,%u,%u open=%u reads=%u fh=%llu offset=%llu size=%u\n",
                async_read, resident[0], resident[1], resident[2], resident[3], open_count, read_count,
                (unsigned long long)fh, (unsigned long long)offset, read_size);
@@ -12043,6 +12055,10 @@ static int ext_test_willneed_uses_open_fh(bool async_read) {
 TEST(FuseExtended, WillneedUsesOpenFhAndBoundedRange) {
     ASSERT_EQ(0, ext_test_willneed_uses_open_fh(false));
     ASSERT_EQ(0, ext_test_willneed_uses_open_fh(true));
+}
+
+TEST(FuseExtended, MappedWillneedUsesFileOffsetAfterClose) {
+    ASSERT_EQ(0, ext_test_willneed_uses_open_fh(false, true));
 }
 
 TEST(FuseExtended, CachedReadPipelinesRequests) {

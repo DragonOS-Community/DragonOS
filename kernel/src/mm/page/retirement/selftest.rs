@@ -1123,10 +1123,40 @@ fn heap_denied_device_output_buffer() -> Result<bool, SystemError> {
     Ok(passed && denial::is_current_denied() == previously_denied)
 }
 
+fn empty_gather_preserves_tlb_generation() -> Result<bool, SystemError> {
+    let fixture = Fixture::new(1, false)?;
+    let mm = &fixture.mm;
+    let before = mm.tlb_gen.load(Ordering::SeqCst);
+    MmuGather::gather(mm).finish();
+    drop(MmuGather::gather(mm));
+    if mm.tlb_gen.load(Ordering::SeqCst) != before {
+        return Ok(false);
+    }
+
+    let mut gather = MmuGather::gather(mm);
+    gather.accumulate_range(fixture.address);
+    gather.flush_mmu_tlbonly();
+    gather.finish();
+    if mm.tlb_gen.load(Ordering::SeqCst) != before.wrapping_add(1) {
+        return Ok(false);
+    }
+
+    let mut gather = MmuGather::gather(mm);
+    gather.set_fullmm();
+    gather.finish();
+    Ok(mm.tlb_gen.load(Ordering::SeqCst) == before.wrapping_add(2)
+        && fixture.unmap(0, 1)
+        && fixture.freed())
+}
+
 pub(crate) fn report() -> String {
     let _serial = TEST_LOCK.lock();
     type Check = fn() -> Result<bool, SystemError>;
     let tests: &[(&str, Check)] = &[
+        (
+            "empty_gather_preserves_tlb_generation",
+            empty_gather_preserves_tlb_generation,
+        ),
         (
             "heap_denied_pi_futex_registration",
             crate::libs::futex::futex::Futex::failed_pi_registration_selftest,

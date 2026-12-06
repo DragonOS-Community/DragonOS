@@ -199,12 +199,17 @@ impl<'mm> MmuGather<'mm> {
         }
         if let GatherTarget::AddressSpace(mm) = self.target {
             if self.fullmm || self.start == VirtAddr::new(usize::MAX) {
-                mm.flush_tlb_range(
-                    VirtAddr::new(0),
-                    TLB_FLUSH_ALL,
-                    self.stride_shift,
-                    self.freed_tables || self.fullmm,
-                );
+                // A new gather or an already drained final batch has no
+                // translations to invalidate. Retain the full flush when
+                // retirement was recorded without an address range.
+                if self.fullmm || self.freed_tables || self.pending_count != 0 {
+                    mm.flush_tlb_range(
+                        VirtAddr::new(0),
+                        TLB_FLUSH_ALL,
+                        self.stride_shift,
+                        self.freed_tables || self.fullmm,
+                    );
+                }
             } else if self.start < self.end {
                 mm.flush_tlb_range(self.start, self.end, self.stride_shift, self.freed_tables);
             }

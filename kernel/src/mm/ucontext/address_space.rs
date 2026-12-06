@@ -2180,6 +2180,9 @@ impl AddressSpace {
         behavior: MadvFlags,
     ) -> Result<(), SystemError> {
         let region = VirtRegion::new(start_page.virt_address(), page_count.bytes());
+        if behavior == MadvFlags::MADV_WILLNEED {
+            return self.madvise_willneed(region);
+        }
         let mut charge_recovery = crate::mm::allocation::AllocationRecoveryState::new();
         loop {
             let creator = crate::cgroup::memory::object_for_task(&ProcessManager::current_pcb());
@@ -2235,6 +2238,61 @@ impl AddressSpace {
                     continue;
                 }
             }
+        }
+    }
+
+    fn madvise_willneed(self: &Arc<Self>, region: VirtRegion) -> Result<(), SystemError> {
+        let mut cursor = region.start();
+        let mut has_unmapped = false;
+        while cursor < region.end() {
+            let (end, advice) = {
+                let mm = self.read();
+                let remaining = VirtRegion::new(cursor, region.end().data() - cursor.data());
+                if mm.mappings.first_reservation_conflict(remaining).is_some() {
+                    drop(mm);
+                    self.wait_for_no_reservation_conflict(remaining);
+                    continue;
+                }
+                let vma = mm
+                    .mappings
+                    .find_nearest(cursor)
+                    .ok_or(SystemError::ENOMEM)?;
+                let vma = vma.lock();
+                let Some(intersection) = vma.region().intersect(&remaining) else {
+                    return Err(SystemError::ENOMEM);
+                };
+                has_unmapped |= intersection.start() > cursor;
+                let advice =
+                    vma.vm_file()
+                        .zip(vma.backing_page_offset())
+                        .and_then(|(file, pgoff)| {
+                            let delta = intersection.start().data() - vma.region().start().data();
+                            let offset =
+                                pgoff.checked_mul(MMArch::PAGE_SIZE)?.checked_add(delta)?;
+                            Some((
+                                file,
+                                i64::try_from(offset).ok()?,
+                                i64::try_from(intersection.size()).ok()?,
+                            ))
+                        });
+                (intersection.end(), advice)
+            };
+            // The file stays alive even if the advised VMA is removed while
+            // the filesystem takes locks or waits for the backend.
+            if let Some((file, offset, len)) = advice {
+                let _ = crate::mm::syscall::fadvise_file(
+                    &file,
+                    offset,
+                    len,
+                    crate::mm::syscall::PosixFadviseFlag::WillNeed as i32,
+                );
+            }
+            cursor = end;
+        }
+        if has_unmapped {
+            Err(SystemError::ENOMEM)
+        } else {
+            Ok(())
         }
     }
 

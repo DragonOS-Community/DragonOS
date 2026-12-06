@@ -4789,7 +4789,13 @@ impl Ext4 {
     /// `ENOTDIR` - `inode` is not a directory
     pub fn listdir(&self, inode: InodeId) -> Result<Vec<DirEntry>> {
         let _view = self.lock_metadata_read_view()?;
-        let inode_ref = self.read_inode(inode)?;
+        let inode_ref = if matches!(self.metadata_mode, super::MetadataMutationMode::Direct(_)) {
+            // A direct writer can publish while this scan reads the inode-table
+            // block. Do not refill the inode cache with that scan's snapshot.
+            self.read_inode_uncached(inode)?
+        } else {
+            self.read_inode(inode)?
+        };
         // Can only list a directory
         if inode_ref.inode.file_type() != FileType::Directory {
             return_error!(ErrCode::ENOTDIR, "Inode {} is not a directory", inode);

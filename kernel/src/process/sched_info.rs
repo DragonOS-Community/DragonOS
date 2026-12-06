@@ -452,6 +452,12 @@ impl ProcessSchedulerInfo {
         self.set_prio(priority);
     }
 
+    /// Called only during fork of the unpublished per-CPU stop task.
+    pub(crate) fn init_stop_class(&self) {
+        self.sched_class
+            .store(SchedClass::Stop.to_u8(), Ordering::Relaxed);
+    }
+
     /// Read the scheduler class currently responsible for this task.
     #[inline]
     pub fn sched_class(&self) -> SchedClass {

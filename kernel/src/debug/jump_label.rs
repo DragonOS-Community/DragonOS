@@ -290,6 +290,9 @@ mod tests {
     }
 }
 
+#[cfg(all(feature = "static_keys_lock_test", target_arch = "x86_64"))]
+pub(crate) mod lock_test;
+
 pub fn static_keys_init() {
     // Metadata initialization only; runtime text writes remain gated until
     // `text_patch::init_live()` completes after SMP bring-up.
@@ -300,5 +303,7 @@ pub fn static_keys_init() {
 pub(crate) fn static_keys_live_selftest() -> Result<(), TextPatchError> {
     #[cfg(all(feature = "static_keys_test", target_arch = "x86_64"))]
     tests::run()?;
+    #[cfg(all(feature = "static_keys_lock_test", target_arch = "x86_64"))]
+    lock_test::run();
     Ok(())
 }

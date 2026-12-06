@@ -70,6 +70,7 @@ bitflags! {
         const IS_PER_CPU = 1 << 0;
         const SHOULD_STOP = 1 << 1;
         const SHOULD_PARK = 1 << 2;
+        const IS_STOPPER = 1 << 3;
     }
 }
 
@@ -452,6 +453,20 @@ impl KernelThreadMechanism {
     ) -> Option<Arc<ProcessControlBlock>> {
         let info = KernelThreadCreateInfo::new(func, name);
         info.set_per_cpu(cpu).ok()?;
+        Self::submit_create_info(info)
+    }
+
+    /// Create the single stop task for this CPU with its immutable class and
+    /// affinity installed before first placement. The caller controls its wakeup.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn create_stopper_on_cpu(
+        func: KernelThreadClosure,
+        name: String,
+        cpu: ProcessorId,
+    ) -> Option<Arc<ProcessControlBlock>> {
+        let info = KernelThreadCreateInfo::new(func, name);
+        info.set_per_cpu(cpu).ok()?;
+        info.flags.lock().insert(KernelThreadFlags::IS_STOPPER);
         Self::submit_create_info(info)
     }
 

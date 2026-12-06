@@ -96,6 +96,7 @@ pub(crate) fn task_sched_runtime(task: &ProcessControlBlock) -> u64 {
                 SchedClass::Realtime => {
                     super::realtime::RealtimeScheduler::update_bandwidth(rq, SchedClass::Realtime)
                 }
+                SchedClass::Stop => rq.account_stop_runtime(task),
                 SchedClass::Idle => {}
             }
         }

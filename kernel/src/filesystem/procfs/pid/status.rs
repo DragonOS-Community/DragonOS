@@ -68,6 +68,7 @@ impl StatusFileOps {
         // Preserve this pre-existing DragonOS field while Linux policy and
         // effective scheduler class are represented separately.
         let priority = match sched_info_guard.sched_class() {
+            crate::sched::SchedClass::Stop => "STOP",
             crate::sched::SchedClass::Idle => "IDLE",
             _ => match sched_info_guard.policy() {
                 crate::sched::LinuxSchedPolicy::Normal => "CFS",

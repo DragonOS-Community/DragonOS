@@ -1052,6 +1052,14 @@ impl Waker {
         block_current_waker_killable(self)
     }
 
+    /// Sleep on a permanent task-bound notification without adding to loadavg.
+    pub(crate) fn wait_current_idle(&self) -> Result<(), SystemError> {
+        if self.data().target.as_ptr() != Arc::as_ptr(&ProcessManager::current_pcb()) {
+            return Err(SystemError::EINVAL);
+        }
+        block_current_waker(self, WaitMode::Idle)
+    }
+
     const STATE_IDLE: u8 = 0;
     const STATE_SLEEPING: u8 = 1;
     const STATE_NOTIFIED: u8 = 2;
@@ -1199,20 +1207,24 @@ enum WaitMode {
 
 /// 统一封装"标记阻塞 + 调度 + 信号检查"，避免各调用点重复逻辑
 fn block_current(waiter: &Waiter, mode: WaitMode) -> Result<(), SystemError> {
+    block_current_waker(&waiter.waker, mode)
+}
+
+fn block_current_waker(waker: &Waker, mode: WaitMode) -> Result<(), SystemError> {
     let interruptible = match mode {
         WaitMode::Normal(interruptible) | WaitMode::Io(interruptible) => interruptible,
         WaitMode::Idle => false,
     };
     loop {
         // 快路径：被提前唤醒
-        if waiter.waker.consume_notification() {
+        if waker.consume_notification() {
             return Ok(());
         }
 
         let irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
 
         // Build a waiter/waker handshake to avoid lost wakeups.
-        match waiter.waker.prepare_sleep() {
+        match waker.prepare_sleep() {
             WakerSleepState::Notified | WakerSleepState::Closed => {
                 drop(irq_guard);
                 return Ok(());
@@ -1226,7 +1238,7 @@ fn block_current(waiter: &Waiter, mode: WaitMode) -> Result<(), SystemError> {
         }
 
         // Handle a wake racing between prepare_sleep and mark_sleep.
-        if waiter.waker.consume_notification() {
+        if waker.consume_notification() {
             ProcessManager::undo_mark_sleep();
             drop(irq_guard);
             return Ok(());

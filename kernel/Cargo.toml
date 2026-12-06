@@ -26,6 +26,8 @@ driver_ps2_mouse = []
 # kprobe
 kprobe_test = []
 static_keys_test = []
+# Opt-in SMP test for a real patch while another CPU owns a contended spinlock.
+static_keys_lock_test = ["static_keys_test"]
 # Controlled MM/DMA stress tests and transaction-local fault injection.
 # Disabled in ordinary kernels; explicitly enabled by dunitest CI.
 mm_selftest = []

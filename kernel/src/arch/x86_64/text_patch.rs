@@ -4,33 +4,28 @@
 //! jump instruction is changed. Writes use two reserved RW+NX, non-global
 //! fixmap slots; the executable mapping remains read-only.
 
-use alloc::vec::Vec;
+use alloc::{boxed::Box, sync::Arc, vec::Vec};
 use core::{
     arch::x86_64::{__cpuid, _rdtsc},
-    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 use crate::arch::MMArch;
 use crate::{
-    arch::{
-        driver::{
-            apic::{CurrentApic, LocalAPIC},
-            tsc::TSCManager,
-        },
-        interrupt::ipi::{send_ipi, IPI_NUM_TEXT_PATCH},
-        mm::X86_64MMArch,
-        CurrentIrqArch,
-    },
-    exception::{
-        ipi::{IpiKind, IpiTarget},
-        HardwareIrqNumber, InterruptArch,
-    },
+    arch::{driver::tsc::TSCManager, mm::X86_64MMArch, CurrentIrqArch},
+    exception::{bottom_half::local_bh_disable, InterruptArch},
+    libs::{spinlock::SpinLock, wait_queue::Waker},
     mm::{
         kernel_mapper::KernelMapper,
         page::{EntryFlags, PageEntry, PageTable},
+        tlb::service_pending_inbound_flush,
         MemoryManagementArch, PageTableKind, PhysAddr, VirtAddr,
     },
-    process::preempt::PreemptGuard,
+    process::{
+        kthread::{KernelThreadClosure, KernelThreadMechanism},
+        preempt::PreemptGuard,
+        ProcessManager,
+    },
     smp::{
         core::smp_get_processor_id,
         cpu::{smp_cpu_manager, ProcessorId},
@@ -43,11 +38,15 @@ const STATE_PARKED: u64 = 2;
 const STATE_SYNCED: u64 = 3;
 const STATE_RELEASED: u64 = 4;
 const STATE_CANCELLED: u64 = 5;
+const STATE_PREPARED: u64 = 6;
+const STATE_IRQ_OFF: u64 = 7;
 
+const PHASE_PREPARE: u64 = 0;
 const PHASE_PARK: u64 = 1;
 const PHASE_SYNC: u64 = 2;
 const PHASE_RELEASE: u64 = 3;
 const PHASE_CANCEL: u64 = 4;
+const PHASE_DISABLE_IRQ: u64 = 5;
 
 const STATE_BITS: u32 = 3;
 const PARK_TIMEOUT_MS: u64 = 1_000;
@@ -56,6 +55,10 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 static PHASE: AtomicU64 = AtomicU64::new(0);
 static MAILBOX: [AtomicU64; crate::mm::percpu::PerCpu::MAX_CPU_NUM as usize] =
     [const { AtomicU64::new(0) }; crate::mm::percpu::PerCpu::MAX_CPU_NUM as usize];
+static DOORBELL: [SpinLock<Option<Arc<Waker>>>; crate::mm::percpu::PerCpu::MAX_CPU_NUM as usize] =
+    [const { SpinLock::new(None) }; crate::mm::percpu::PerCpu::MAX_CPU_NUM as usize];
+// Only used to retire workers when boot admission fails, before the backend is Live.
+static RETIRE: AtomicBool = AtomicBool::new(false);
 static ALIAS_PTE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 
 #[inline]
@@ -140,9 +143,38 @@ pub(crate) fn init() -> Result<(), TextPatchError> {
     drop(mapper);
     drop(_preempt);
 
-    // The no-write probe also proves every Online AP can receive the dedicated
-    // IPI and execute the generation protocol before the public state is Live.
-    rendezvous_probe()
+    let mut workers = Vec::new();
+    let result = (|| {
+        for cpu in smp_cpu_manager()
+            .present_cpus()
+            .iter_cpu()
+            .filter(|cpu| smp_cpu_manager().is_online_cpu(*cpu))
+        {
+            let entry = KernelThreadClosure::EmptyClosure((Box::new(move || stopper(cpu)), ()));
+            let worker =
+                KernelThreadMechanism::create_stopper_on_cpu(entry, "text-patch".into(), cpu)
+                    .ok_or(TextPatchError::Unavailable)?;
+            workers.push((cpu, worker.clone()));
+            let waker = Waker::try_new_for(&worker).map_err(|_| TextPatchError::Unavailable)?;
+            *DOORBELL[cpu.data() as usize].lock_irqsave() = Some(waker);
+            ProcessManager::wakeup(&worker).map_err(|_| TextPatchError::Unavailable)?;
+        }
+        rendezvous_probe()
+    })();
+    if result.is_err() {
+        RETIRE.store(true, Ordering::Release);
+        for (cpu, _) in &workers {
+            let waker = DOORBELL[cpu.data() as usize].lock_irqsave().clone();
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
+        for (cpu, worker) in workers {
+            KernelThreadMechanism::stop(&worker).expect("text patch worker must exit");
+            DOORBELL[cpu.data() as usize].lock_irqsave().take();
+        }
+    }
+    result
 }
 
 struct PhysicalPatch<'a> {
@@ -153,7 +185,7 @@ struct PhysicalPatch<'a> {
 
 pub(crate) fn commit(patches: &[PreparedTextPatch]) -> Result<(), TextPatchError> {
     let mut physical = Vec::with_capacity(patches.len());
-    let _preempt = PreemptGuard::new();
+    let _bh = local_bh_disable();
     let targets = online_remote_cpus();
     {
         let mut mapper = KernelMapper::lock();
@@ -190,12 +222,9 @@ pub(crate) fn commit(patches: &[PreparedTextPatch]) -> Result<(), TextPatchError
         return Err(TextPatchError::Architecture);
     }
 
+    let generation = prepare_rendezvous(&targets, None)?;
     let irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
-    // Once the boot-time probe has made text patching Live, every online CPU
-    // is known to service this IPI and the topology is immutable. Like Linux
-    // stop-machine, a real patch has strong completion semantics: host vCPU
-    // scheduling delay is not a recoverable patch failure.
-    let generation = begin_rendezvous(&targets, None)?;
+    park_rendezvous(generation, &targets);
 
     // Commit point: no recoverable operation follows. Parent page tables and
     // physical translations were prepared while remote CPUs were still running.
@@ -209,11 +238,12 @@ pub(crate) fn commit(patches: &[PreparedTextPatch]) -> Result<(), TextPatchError
 }
 
 fn rendezvous_probe() -> Result<(), TextPatchError> {
-    let _preempt = PreemptGuard::new();
+    let _bh = local_bh_disable();
     let targets = online_remote_cpus();
-    let irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
     let timeout_cycles = TSCManager::tsc_khz().saturating_mul(PARK_TIMEOUT_MS);
-    let generation = begin_rendezvous(&targets, Some(timeout_cycles))?;
+    let generation = prepare_rendezvous(&targets, Some(timeout_cycles))?;
+    let irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
+    park_rendezvous(generation, &targets);
     serialize_core();
     finish_rendezvous(generation, &targets);
     drop(irq_guard);
@@ -229,26 +259,25 @@ fn online_remote_cpus() -> Vec<ProcessorId> {
         .collect()
 }
 
-fn begin_rendezvous(
+fn prepare_rendezvous(
     targets: &[ProcessorId],
     timeout_cycles: Option<u64>,
 ) -> Result<u64, TextPatchError> {
     let generation = GENERATION.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-    PHASE.store(tagged(generation, PHASE_PARK), Ordering::Release);
+    PHASE.store(tagged(generation, PHASE_PREPARE), Ordering::Release);
     for cpu in targets {
         MAILBOX[cpu.data() as usize].store(tagged(generation, STATE_REQUESTED), Ordering::Release);
     }
     for cpu in targets {
-        send_ipi(
-            IpiKind::SpecVector(HardwareIrqNumber::new(IPI_NUM_TEXT_PATCH.data())),
-            IpiTarget::Specified(*cpu),
-        );
+        let waker = worker_waker(*cpu);
+        waker.wake();
     }
 
     let start = unsafe { _rdtsc() };
     loop {
         if targets.iter().all(|cpu| {
-            MAILBOX[cpu.data() as usize].load(Ordering::Acquire) == tagged(generation, STATE_PARKED)
+            MAILBOX[cpu.data() as usize].load(Ordering::Acquire)
+                == tagged(generation, STATE_PREPARED)
         }) {
             return Ok(generation);
         }
@@ -256,6 +285,27 @@ fn begin_rendezvous(
             abort_rendezvous(generation, targets);
             return Err(TextPatchError::RendezvousTimeout);
         }
+        core::hint::spin_loop();
+    }
+}
+
+fn park_rendezvous(generation: u64, targets: &[ProcessorId]) {
+    // A hard IRQ just before a peer disables interrupts can drop the last
+    // task reference and synchronously invalidate its kernel stack mapping.
+    // Drain inbound shootdowns until all peers have left such handlers.
+    PHASE.store(tagged(generation, PHASE_DISABLE_IRQ), Ordering::Release);
+    while !targets.iter().all(|cpu| {
+        MAILBOX[cpu.data() as usize].load(Ordering::Acquire) == tagged(generation, STATE_IRQ_OFF)
+    }) {
+        service_pending_inbound_flush();
+        core::hint::spin_loop();
+    }
+    // PARKED acknowledges that even the last in-flight drain has returned.
+
+    PHASE.store(tagged(generation, PHASE_PARK), Ordering::Release);
+    while !targets.iter().all(|cpu| {
+        MAILBOX[cpu.data() as usize].load(Ordering::Acquire) == tagged(generation, STATE_PARKED)
+    }) {
         core::hint::spin_loop();
     }
 }
@@ -391,11 +441,35 @@ fn fatal_after_commit() -> ! {
     }
 }
 
-/// Dedicated IPI path. It is deliberately lock-free and allocation-free.
+#[cfg(feature = "static_keys_lock_test")]
+pub(crate) fn stop_requested_for_test(cpu: ProcessorId) -> bool {
+    tag_value(MAILBOX[cpu.data() as usize].load(Ordering::Acquire)) == STATE_REQUESTED
+}
+
+fn worker_waker(cpu: ProcessorId) -> Arc<Waker> {
+    DOORBELL[cpu.data() as usize]
+        .lock_irqsave()
+        .as_ref()
+        .expect("online CPU has a text patch worker")
+        .clone()
+}
+
+fn stopper(cpu: ProcessorId) -> i32 {
+    let waker = worker_waker(cpu);
+    while !RETIRE.load(Ordering::Acquire) {
+        participate(cpu);
+        waker.wait_current_idle().expect("bound text patch worker");
+    }
+    0
+}
+
+/// Entered on the bound stopper stack, after the scheduler and wait queue
+/// have dropped their locks. Hard IRQs can acknowledge inbound IPIs until
+/// every CPU is ready. Keep softirq callbacks out of the transition: a timer
+/// callback dropping the last task reference can require a remote TLB flush.
 #[unsafe(link_section = ".text.no_patch")]
-pub(crate) fn ipi_handler() {
-    CurrentApic.send_eoi();
-    let cpu = smp_get_processor_id();
+fn participate(cpu: ProcessorId) {
+    let _bh = local_bh_disable();
     let mailbox = &MAILBOX[cpu.data() as usize];
     let requested = mailbox.load(Ordering::Acquire);
     if tag_value(requested) != STATE_REQUESTED {
@@ -405,7 +479,7 @@ pub(crate) fn ipi_handler() {
     if mailbox
         .compare_exchange(
             requested,
-            tagged(generation, STATE_PARKED),
+            tagged(generation, STATE_PREPARED),
             Ordering::AcqRel,
             Ordering::Acquire,
         )
@@ -415,25 +489,33 @@ pub(crate) fn ipi_handler() {
     }
 
     loop {
-        let phase = PHASE.load(Ordering::Acquire);
-        if tag_generation(phase) != generation {
-            mailbox.store(tagged(generation, STATE_CANCELLED), Ordering::Release);
-            return;
-        }
-        match tag_value(phase) {
-            PHASE_PARK => core::hint::spin_loop(),
-            PHASE_CANCEL => {
+        match PHASE.load(Ordering::Acquire) {
+            phase if phase == tagged(generation, PHASE_DISABLE_IRQ) => break,
+            phase if phase == tagged(generation, PHASE_CANCEL) => {
                 mailbox.store(tagged(generation, STATE_CANCELLED), Ordering::Release);
                 return;
-            }
-            PHASE_SYNC => {
-                serialize_core();
-                mailbox.store(tagged(generation, STATE_SYNCED), Ordering::Release);
-                break;
             }
             _ => core::hint::spin_loop(),
         }
     }
+    let _irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
+    #[cfg(feature = "static_keys_lock_test")]
+    crate::debug::jump_label::lock_test::before_irq_off_ack(cpu, || {
+        MAILBOX
+            .iter()
+            .any(|peer| peer.load(Ordering::Acquire) == tagged(generation, STATE_IRQ_OFF))
+    });
+    mailbox.store(tagged(generation, STATE_IRQ_OFF), Ordering::Release);
+    while PHASE.load(Ordering::Acquire) != tagged(generation, PHASE_PARK) {
+        service_pending_inbound_flush();
+        core::hint::spin_loop();
+    }
+    mailbox.store(tagged(generation, STATE_PARKED), Ordering::Release);
+    while PHASE.load(Ordering::Acquire) != tagged(generation, PHASE_SYNC) {
+        core::hint::spin_loop();
+    }
+    serialize_core();
+    mailbox.store(tagged(generation, STATE_SYNCED), Ordering::Release);
 
     loop {
         let phase = PHASE.load(Ordering::Acquire);

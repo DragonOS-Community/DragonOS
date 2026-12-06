@@ -762,6 +762,12 @@ impl ProcessManager {
                 current_pcb.raw_pid(), pcb.raw_pid(), e
             )
         });
+        if clone_args
+            .kthread_flags
+            .contains(KernelThreadFlags::IS_STOPPER)
+        {
+            pcb.sched_info().init_stop_class();
+        }
         // pid 0 是 bootstrap idle 线程。它的 affinity 可能是“当前 CPU only”，
         // 但普通任务不能把这份临时/per-cpu mask 当作默认继承下来。
         if current_pcb.raw_pid() != RawPid(0) {

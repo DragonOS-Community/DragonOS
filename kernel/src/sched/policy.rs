@@ -52,6 +52,8 @@ pub enum SchedClass {
     Realtime = 0,
     Fair = 1,
     Idle = 2,
+    /// Kernel-only, CPU-bound stop task.
+    Stop = 3,
 }
 
 impl SchedClass {
@@ -59,7 +61,9 @@ impl SchedClass {
     pub const fn outranks(self, other: Self) -> bool {
         matches!(
             (self, other),
-            (Self::Realtime, Self::Fair | Self::Idle) | (Self::Fair, Self::Idle)
+            (Self::Stop, Self::Realtime | Self::Fair | Self::Idle)
+                | (Self::Realtime, Self::Fair | Self::Idle)
+                | (Self::Fair, Self::Idle)
         )
     }
 
@@ -74,6 +78,7 @@ impl SchedClass {
             0 => Self::Realtime,
             1 => Self::Fair,
             2 => Self::Idle,
+            3 => Self::Stop,
             _ => panic!("invalid scheduler class"),
         }
     }
@@ -83,6 +88,8 @@ const _: () = {
     assert!(LinuxSchedPolicy::Normal.base_sched_class() as u8 == SchedClass::Fair as u8);
     assert!(LinuxSchedPolicy::Fifo.base_sched_class() as u8 == SchedClass::Realtime as u8);
     assert!(LinuxSchedPolicy::Rr.base_sched_class() as u8 == SchedClass::Realtime as u8);
+    assert!(SchedClass::Stop.outranks(SchedClass::Realtime));
+    assert!(!SchedClass::Realtime.outranks(SchedClass::Stop));
     assert!(SchedClass::Realtime.outranks(SchedClass::Fair));
     assert!(SchedClass::Realtime.outranks(SchedClass::Idle));
     assert!(SchedClass::Fair.outranks(SchedClass::Idle));

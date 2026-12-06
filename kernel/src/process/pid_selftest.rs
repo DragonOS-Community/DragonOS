@@ -2,7 +2,6 @@
 //! These tasks are never scheduled or published in a running PID namespace.
 
 use super::*;
-use crate::process::KernelStack;
 
 pub(crate) fn task() -> Result<Arc<ProcessControlBlock>, SystemError> {
     let mut recovery = crate::mm::allocation::AllocationRecoveryState::new();
@@ -13,12 +12,8 @@ pub(crate) fn task() -> Result<Arc<ProcessControlBlock>, SystemError> {
                 crate::process::fork::CloneFlags::empty(),
                 &crate::cgroup::memory::object_for_task(&ProcessManager::current_pcb()),
             )?;
-            let task = ProcessControlBlock::new(
-                "pid-lifetime-selftest".into(),
-                KernelStack::new()?,
-                false,
-                resources,
-            )?;
+            let task =
+                ProcessControlBlock::new("pid-lifetime-selftest".into(), None, false, resources)?;
             let creator = crate::cgroup::memory::object_for_task(&ProcessManager::current_pcb());
             let refs = crate::process::lock_fs_refs_copy();
             let fs = crate::filesystem::fs::FsStruct::try_new_for(

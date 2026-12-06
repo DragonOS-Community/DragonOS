@@ -72,6 +72,7 @@ pub struct FlushTlbInfo {
     pub start: VirtAddr,
     /// End virtual address (exclusive). If `TLB_FLUSH_ALL`, invalidate the entire mm.
     pub end: VirtAddr,
+    second_kernel_range: Option<(VirtAddr, VirtAddr)>,
     /// New generation number after increment
     pub new_tlb_gen: u64,
     /// Page size shift (currently fixed at `PAGE_SHIFT`; huge-page stride not yet supported)
@@ -102,7 +103,11 @@ impl FlushTlbInfo {
         } else {
             let stride = 1usize << self.stride_shift;
             let len = self.end.data().saturating_sub(self.start.data());
+            let second_len = self
+                .second_kernel_range
+                .map_or(0, |(start, end)| end.data().saturating_sub(start.data()));
             len.div_ceil(stride)
+                .saturating_add(second_len.div_ceil(stride))
         }
     }
 }
@@ -459,11 +464,13 @@ pub fn local_flush_tlb_func(info: &FlushTlbInfo) {
         unsafe { MMArch::invalidate_all() };
     } else {
         let stride = 1usize << info.stride_shift;
-        let mut addr = info.start.data();
-        let end = info.end.data();
-        while addr < end {
-            unsafe { MMArch::invalidate_page(VirtAddr::new(addr)) };
-            addr = addr.saturating_add(stride);
+        for (start, end) in core::iter::once((info.start, info.end)).chain(info.second_kernel_range)
+        {
+            let mut addr = start.data();
+            while addr < end.data() {
+                unsafe { MMArch::invalidate_page(VirtAddr::new(addr)) };
+                addr = addr.saturating_add(stride);
+            }
         }
     }
 
@@ -656,6 +663,7 @@ pub fn flush_tlb_mm_range(
         mm: Some(mm.clone()),
         start,
         end,
+        second_kernel_range: None,
         new_tlb_gen: new_gen,
         stride_shift,
         freed_tables,
@@ -712,7 +720,23 @@ pub fn flush_tlb_kernel_range(start: VirtAddr, end: VirtAddr, freed_tables: bool
     flush_tlb_kernel_range_inner(
         start,
         end,
+        None,
         freed_tables,
+        #[cfg(all(feature = "mm_selftest", target_arch = "x86_64"))]
+        None,
+    );
+}
+
+/// Synchronously invalidate two kernel leaf ranges in one shootdown.
+pub(crate) fn flush_tlb_kernel_range_pair(
+    first: (VirtAddr, VirtAddr),
+    second: (VirtAddr, VirtAddr),
+) {
+    flush_tlb_kernel_range_inner(
+        first.0,
+        first.1,
+        Some(second),
+        false,
         #[cfg(all(feature = "mm_selftest", target_arch = "x86_64"))]
         None,
     );
@@ -725,12 +749,13 @@ pub(crate) fn flush_tlb_kernel_range_observed(
     freed_tables: bool,
     observer: Arc<selftest::Observer>,
 ) {
-    flush_tlb_kernel_range_inner(start, end, freed_tables, Some(observer));
+    flush_tlb_kernel_range_inner(start, end, None, freed_tables, Some(observer));
 }
 
 fn flush_tlb_kernel_range_inner(
     start: VirtAddr,
     end: VirtAddr,
+    second_kernel_range: Option<(VirtAddr, VirtAddr)>,
     freed_tables: bool,
     #[cfg(all(feature = "mm_selftest", target_arch = "x86_64"))] observer: Option<
         Arc<selftest::Observer>,
@@ -746,6 +771,7 @@ fn flush_tlb_kernel_range_inner(
         mm: None,
         start,
         end,
+        second_kernel_range,
         new_tlb_gen: 0,
         stride_shift: MMArch::PAGE_SHIFT as u8,
         freed_tables,

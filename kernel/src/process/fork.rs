@@ -3,8 +3,7 @@ use super::{
     kthread::{KernelThreadFlags, KernelThreadPcbPrivate, WorkerPrivate},
     lock_fs_refs_copy,
     pid::{Pid, PidType},
-    FsRefsReadGuard, KernelStack, ProcessControlBlock, ProcessManager, RawPid,
-    PTRACE_RELATION_LOCK,
+    FsRefsReadGuard, ProcessControlBlock, ProcessManager, RawPid, PTRACE_RELATION_LOCK,
 };
 use crate::{
     arch::{interrupt::TrapFrame, ipc::signal::Signal, MMArch},
@@ -396,9 +395,8 @@ impl ProcessManager {
                     args.flags,
                     &creator,
                 )?;
-                let stack = KernelStack::new_accounted(&creator)?;
                 let name = { current_pcb.basic().name().to_string() };
-                ProcessControlBlock::new(name, stack, args.kthread, resources)
+                ProcessControlBlock::new(name, Some(&creator), args.kthread, resources)
             })();
             let pcb = match birth {
                 Ok(pcb) => pcb,

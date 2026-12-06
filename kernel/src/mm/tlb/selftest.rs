@@ -616,6 +616,7 @@ fn csd_terminal_retirement_check() -> bool {
         mm: None,
         start: VirtAddr::new(0),
         end: VirtAddr::new(0),
+        second_kernel_range: None,
         new_tlb_gen: 0,
         stride_shift: MMArch::PAGE_SHIFT as u8,
         freed_tables: false,

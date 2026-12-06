@@ -171,6 +171,7 @@ impl phy::TxToken for E1000ETxToken {
             match self.driver.try_transmit_buffer(buffer) {
                 Ok(()) => {
                     if let Some(iface) = self.driver.iface() {
+                        iface.common().record_tx(len);
                         crate::net::socket::packet::deliver_to_packet_sockets(
                             &iface,
                             &reply.frame,
@@ -185,20 +186,27 @@ impl phy::TxToken for E1000ETxToken {
             }
             return result;
         }
-        if let Some(iface) = self.driver.iface() {
+        let iface = self.driver.iface();
+        if let Some(iface) = &iface {
             crate::net::socket::packet::deliver_to_packet_sockets(
-                &iface,
+                iface,
                 buffer.as_slice(),
                 crate::net::socket::packet::PacketType::Outgoing,
             );
         }
         let mut device = self.driver.inner.lock();
-        if let Err(buffer) = self.driver.submit_tx(&mut device, buffer) {
-            buffer.free_buffer();
-        }
+        let submitted = device.e1000e_transmit(buffer);
         drop(device);
         self.driver.release_tx();
         self.tx_reserved = false;
+        match submitted {
+            Ok(()) => {
+                if let Some(iface) = iface {
+                    iface.common().record_tx(len);
+                }
+            }
+            Err(buffer) => buffer.free_buffer(),
+        }
         return result;
     }
 }
@@ -253,19 +261,6 @@ impl E1000EDriver {
         self.tx_reserved.store(false, Ordering::Release);
     }
 
-    fn submit_tx(
-        &self,
-        device: &mut E1000EDevice,
-        buffer: E1000EBuffer,
-    ) -> Result<(), E1000EBuffer> {
-        let len = buffer.len();
-        device.e1000e_transmit(buffer)?;
-        if let Some(iface) = self.iface() {
-            iface.common().record_tx(len);
-        }
-        Ok(())
-    }
-
     /// Atomically checks descriptor availability and publishes one raw frame.
     /// The submitted DMA buffer remains owned by the TX ring until DD is
     /// observed when that descriptor is reused.
@@ -278,7 +273,7 @@ impl E1000EDriver {
             self.release_tx();
             return Err(buffer);
         }
-        let result = self.submit_tx(&mut device, buffer);
+        let result = device.e1000e_transmit(buffer);
         drop(device);
         self.release_tx();
         result
@@ -300,16 +295,21 @@ impl E1000EDriver {
 
         let mut buffer = E1000EBuffer::new(frame.len());
         buffer.as_mut_slice().copy_from_slice(frame);
-        let result = match self.submit_tx(&mut device, buffer) {
-            Ok(()) => Ok(()),
+        let submitted = device.e1000e_transmit(buffer);
+        drop(device);
+        self.release_tx();
+        match submitted {
+            Ok(()) => {
+                if let Some(iface) = self.iface() {
+                    iface.common().record_tx(frame.len());
+                }
+                Ok(())
+            }
             Err(buffer) => {
                 buffer.free_buffer();
                 Err(SystemError::ENOBUFS)
             }
-        };
-        drop(device);
-        self.release_tx();
-        result
+        }
     }
 }
 

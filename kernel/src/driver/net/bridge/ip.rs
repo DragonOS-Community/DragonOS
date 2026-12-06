@@ -488,7 +488,7 @@ impl BridgeDriver {
         context: BridgePacketContext,
         fragment: Option<crate::net::forward_mtu::ReassembledForwardInfo>,
     ) {
-        bridge.common().record_rx(frame.bytes().len() - 14);
+        bridge.common().record_rx(frame.ip().len());
         let iface: Arc<dyn Iface> = bridge.clone();
         let ethernet = EthernetFrame::new_unchecked(frame.bytes());
         let packet_type = if local_stack_dst.is_some() {

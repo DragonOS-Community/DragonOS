@@ -2196,14 +2196,12 @@ pub(super) fn transmit_routed_stack_output(
     // sidecar. A tracked OUTPUT packet must carry its confirmed identity into
     // PRE_ROUTING, including each multicast fragment. Preserve the same lo
     // queue/backlog behavior while passing that packet-owned context.
-    let loopback = iface.flags().contains(InterfaceFlags::LOOPBACK);
-    let transmitted = if loopback {
-        crate::driver::net::inject_local_ip_packet_with_context_and_mark(
+    let transmitted = if iface.flags().contains(InterfaceFlags::LOOPBACK) {
+        super::loopback::inject_loopback_output(
             iface,
+            Some(iface.common()),
             crate::net::LOOPBACK_IFINDEX as u32,
-            iface.mac(),
             wire_packet,
-            false,
             LocalPacketOrigin::LocalOutput,
             Some(packet.ct_context.for_ingress()),
             packet.mark,
@@ -2214,9 +2212,6 @@ pub(super) fn transmit_routed_stack_output(
     };
     match transmitted {
         Ok(()) => {
-            if loopback {
-                iface.common().record_loopback(wire_packet.len());
-            }
             if !fragment_transmit_complete(&mut packet, &fragment) {
                 return LocalOutputTransmitResult::Continue(packet);
             }
@@ -2392,23 +2387,17 @@ where
             } else {
                 LocalPacketOrigin::LocalOutput
             };
-            match crate::driver::net::inject_local_ip_packet_with_context_and_mark(
+            let loopback = loopback.as_ref().map(|iface| iface.common());
+            match super::loopback::inject_loopback_output(
                 iface.as_ref(),
+                loopback,
                 ingress_ifindex,
-                iface.mac(),
                 wire_packet,
-                false,
                 origin,
                 Some(packet.ct_context.for_ingress()),
                 packet.mark,
             ) {
                 Ok(()) => {
-                    // The socket input scope may be a different interface.
-                    // Reassembly and multicast delivery clones do not use this
-                    // transmit path, so they cannot increment lo a second time.
-                    if let Some(loopback) = loopback {
-                        loopback.common().record_loopback(wire_packet.len());
-                    }
                     if !fragment_transmit_complete(&mut packet, &fragment) {
                         return LocalOutputTransmitResult::Continue(packet);
                     }
@@ -2418,7 +2407,14 @@ where
                 // backpressure. Linux may drop locally delivered packets when
                 // the receive backlog is full; a TX completion cannot make
                 // this target input queue writable.
-                Err(error) => LocalOutputTransmitResult::Drop(packet, error),
+                Err(error) => {
+                    if error == SystemError::ENOBUFS {
+                        if let Some(loopback) = loopback {
+                            loopback.record_rx_drop();
+                        }
+                    }
+                    LocalOutputTransmitResult::Drop(packet, error)
+                }
             }
         }
         LocalOutputDisposition::Routed { oif, .. } => {
@@ -2464,6 +2460,136 @@ where
         buffer.copy_from_slice(&packet.frame);
     });
     LocalOutputTransmitResult::Sent(packet)
+}
+
+#[cfg(feature = "mm_selftest")]
+pub(super) fn loopback_output_selftest() -> Result<bool, SystemError> {
+    use crate::process::namespace::user_namespace::INIT_USER_NAMESPACE;
+
+    let netns = NetNamespace::new_empty(INIT_USER_NAMESPACE.clone())?;
+    let iface = netns.loopback_iface().ok_or(SystemError::ENODEV)?;
+    let napi = iface.napi_struct().ok_or(SystemError::ENODEV)?;
+    super::napi::napi_pause_and_wait(&napi);
+    let common = iface.common();
+    let input = &common.local_input_queue;
+    common
+        .flags
+        .fetch_or(InterfaceFlags::UP.bits(), Ordering::Relaxed);
+
+    let mut bytes = [0; 100];
+    bytes[0] = 0x45;
+    bytes[2..4].copy_from_slice(&100u16.to_be_bytes());
+    let next_hop = smoltcp::wire::IpAddress::v4(127, 0, 0, 1);
+    let oif = iface.nic_id() as u32;
+    let packet = |disposition| {
+        Ok::<_, SystemError>(LocalOutputPacket {
+            medium: smoltcp::phy::Medium::Ip,
+            meta: PacketMeta::default(),
+            disposition,
+            frame: PacketBuffer::try_from_slice(&bytes)?,
+            ct_context: OutputCtContext::Untracked,
+            mark: 0,
+            prepared_ip: None,
+            forward_mtu_feedback: None,
+            bridge_dnat: None,
+            _charge: None,
+        })
+    };
+    let local = LocalOutputDisposition::Local {
+        oif,
+        ip_mtu: 1500,
+        explicit_ipv6_local: false,
+    };
+    let mut driver = super::loopback::LoopbackDriver::default();
+    let before = common.link_stats();
+
+    iface
+        .route_and_send(&next_hop, &bytes)
+        .map_err(|_| SystemError::EIO)?;
+    let mut routed = packet(LocalOutputDisposition::Routed {
+        oif,
+        next_hop,
+        ip_mtu: 68,
+    })?;
+    routed.prepared_ip = Some(PreparedIpProgress::Ipv4 {
+        offset: 0,
+        may_fragment: true,
+        max_fragment_len: None,
+    });
+    let LocalOutputTransmitResult::Continue(routed) =
+        transmit_routed_stack_output(iface.as_ref(), routed)
+    else {
+        return Ok(false);
+    };
+    if !matches!(
+        transmit_routed_stack_output(iface.as_ref(), routed),
+        LocalOutputTransmitResult::Sent(_)
+    ) || !matches!(
+        transmit_local_stack_output(&netns, None, &mut driver, packet(local)?),
+        LocalOutputTransmitResult::Sent(_)
+    ) {
+        return Ok(false);
+    }
+
+    // Reassembly hands the reconstructed datagram back to generic ingress.
+    // That handoff can carry LocalOutput provenance but is not another TX.
+    super::inject_owned_local_ip_packet_if_epoch_with_fragment(
+        iface.as_ref(),
+        oif,
+        iface.mac(),
+        PacketBuffer::try_from_slice(&bytes)?,
+        false,
+        LocalPacketOrigin::LocalOutput,
+        None,
+        0,
+        None,
+        None,
+    )?;
+    for len in [100, 68, 52, 100, 100] {
+        if input
+            .pop()
+            .is_none_or(|packet| packet.ip_packet.len() != len)
+        {
+            return Ok(false);
+        }
+    }
+    let stats = common.link_stats();
+    if stats.rx_packets != before.rx_packets + 4
+        || stats.tx_packets != before.tx_packets + 4
+        || stats.rx_bytes != before.rx_bytes + 320
+        || stats.tx_bytes != before.tx_bytes + 320
+        || stats.rx_dropped != before.rx_dropped
+    {
+        return Ok(false);
+    }
+    for _ in 0..super::local_queue::MAX_LOCAL_OUTPUT_FRAMES {
+        iface.inject_local_ip_packet(
+            oif,
+            iface.mac(),
+            &bytes,
+            false,
+            LocalPacketOrigin::LocalOutput,
+        )?;
+    }
+    if !matches!(
+        transmit_local_stack_output(&netns, None, &mut driver, packet(local)?),
+        LocalOutputTransmitResult::Drop(_, SystemError::ENOBUFS)
+    ) {
+        return Ok(false);
+    }
+    input.retire_for_netns_move();
+    if !matches!(
+        transmit_local_stack_output(&netns, None, &mut driver, packet(local)?),
+        LocalOutputTransmitResult::Drop(_, SystemError::ENODEV)
+    ) {
+        return Ok(false);
+    }
+    let after = common.link_stats();
+    Ok(after.rx_packets == stats.rx_packets
+        && after.tx_packets == stats.tx_packets
+        && after.rx_bytes == stats.rx_bytes
+        && after.tx_bytes == stats.tx_bytes
+        && after.rx_dropped == stats.rx_dropped + 1)
 }
 
 /// Exercise the production native handoff using a real device token, including

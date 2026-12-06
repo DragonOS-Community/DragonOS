@@ -1091,10 +1091,11 @@ impl VirtIONicDeviceInner {
             return Ok(None);
         }
         if buffer.gso.is_none() {
+            let iface = self.iface();
             buffer.ingress_generation = self.rx_generation;
             let prepared = parser.prepare(buffer.dma.as_mut_slice(), buffer.used_len);
             let Ok((header_len, packet_len, metadata)) = prepared else {
-                if let Some(iface) = self.iface() {
+                if let Some(iface) = &iface {
                     iface.common().record_rx_drop();
                 }
                 // Reclaimed ownership is known: a bad protocol frame is a
@@ -1118,11 +1119,13 @@ impl VirtIONicDeviceInner {
                         offset: checksum.offset,
                     }),
                 };
-                let mtu = self.iface().map_or(VIRTIO_NET_IP_MTU, |iface| iface.mtu());
+                let mtu = iface
+                    .as_ref()
+                    .map_or(VIRTIO_NET_IP_MTU, |iface| iface.mtu());
                 match net_gso::Cursor::new(buffer.packet(), parameters, mtu) {
                     Ok(cursor) => buffer.gso = Some(cursor),
                     Err(_) => {
-                        if let Some(iface) = self.iface() {
+                        if let Some(iface) = &iface {
                             iface.common().record_rx_drop();
                         }
                         let mut driver = self.inner.lock_irqsave();
@@ -1133,7 +1136,7 @@ impl VirtIONicDeviceInner {
                 }
             }
             // Count the received buffer before software GSO splits it.
-            if let Some(iface) = self.iface() {
+            if let Some(iface) = &iface {
                 iface.common().record_rx(packet_len);
             }
         }

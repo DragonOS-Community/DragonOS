@@ -1,6 +1,11 @@
 use super::*;
+use crate::mm::percpu::PerCpu;
 use crate::net::ingress::{NetIngressFilter, NetIngressFilterInit, RoutedIngressWork};
 use crate::net::socket::inet::raw::{RawIngressBatch, RawIngressQueue};
+use crate::smp::{
+    core::smp_get_processor_id,
+    cpu::{smp_cpu_manager, smp_cpu_manager_initialized},
+};
 use alloc::boxed::Box;
 use smoltcp::iface::{IpIngressFilter, PollIngressSingleResult, PollResult};
 
@@ -116,7 +121,7 @@ impl<D: SmolDevice + ?Sized> SmolDevice for NftGenerationDevice<'_, D> {
 }
 
 pub struct IfaceCommon {
-    link_stats: SpinLock<LinkStats>,
+    link_stats: PerCpuLinkStats,
     pub(crate) ipv6_autoconf:
         crate::libs::spinlock::SpinLock<crate::net::address::ipv6_autoconf::DeviceState>,
     pub(super) iface_id: usize,
@@ -272,34 +277,123 @@ pub(crate) struct LinkStats {
     pub tx_packets: u64,
 }
 
+#[repr(align(64))]
+#[derive(Default)]
+struct PerCpuLinkStatsSlot {
+    rx_bytes: AtomicU64,
+    rx_packets: AtomicU64,
+    rx_dropped: AtomicU64,
+    tx_bytes: AtomicU64,
+    tx_packets: AtomicU64,
+}
+
+const _: () = assert!(core::mem::size_of::<PerCpuLinkStatsSlot>() == 64);
+
+struct PerCpuLinkStats {
+    slots: Box<[PerCpuLinkStatsSlot]>,
+}
+
+impl PerCpuLinkStats {
+    fn new() -> Self {
+        let present = if smp_cpu_manager_initialized() {
+            smp_cpu_manager().present_cpus_count()
+        } else {
+            0
+        };
+        let cpu_count = present.max(PerCpu::MAX_CPU_NUM).max(1) as usize;
+        let slots = (0..cpu_count)
+            .map(|_| PerCpuLinkStatsSlot::default())
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self { slots }
+    }
+
+    #[inline]
+    fn current_slot(&self) -> &PerCpuLinkStatsSlot {
+        let cpu_id = smp_get_processor_id().data() as usize;
+        // A migration after sampling the CPU can only change which slot
+        // receives the update. Atomic counters preserve the aggregate.
+        &self.slots[cpu_id % self.slots.len()]
+    }
+
+    #[inline]
+    fn record_rx(&self, bytes: usize) {
+        let slot = self.current_slot();
+        slot.rx_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        slot.rx_packets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_tx(&self, bytes: usize) {
+        let slot = self.current_slot();
+        slot.tx_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
+        slot.tx_packets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_rx_drop(&self) {
+        self.current_slot()
+            .rx_dropped
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn record_loopback(&self, bytes: usize) {
+        let slot = self.current_slot();
+        let bytes = bytes as u64;
+        slot.rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+        slot.rx_packets.fetch_add(1, Ordering::Relaxed);
+        slot.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+        slot.tx_packets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> LinkStats {
+        // Each field is atomic; this is not a synchronized multi-field snapshot.
+        let mut total = LinkStats::default();
+        for slot in self.slots.iter() {
+            total.rx_bytes = total
+                .rx_bytes
+                .wrapping_add(slot.rx_bytes.load(Ordering::Relaxed));
+            total.rx_packets = total
+                .rx_packets
+                .wrapping_add(slot.rx_packets.load(Ordering::Relaxed));
+            total.rx_dropped = total
+                .rx_dropped
+                .wrapping_add(slot.rx_dropped.load(Ordering::Relaxed));
+            total.tx_bytes = total
+                .tx_bytes
+                .wrapping_add(slot.tx_bytes.load(Ordering::Relaxed));
+            total.tx_packets = total
+                .tx_packets
+                .wrapping_add(slot.tx_packets.load(Ordering::Relaxed));
+        }
+        total
+    }
+}
+
 impl IfaceCommon {
     pub(crate) fn link_stats(&self) -> LinkStats {
-        *self.link_stats.lock_irqsave()
+        self.link_stats.snapshot()
     }
 
+    #[inline]
     pub(super) fn record_rx(&self, bytes: usize) {
-        let mut stats = self.link_stats.lock_irqsave();
-        stats.rx_bytes = stats.rx_bytes.wrapping_add(bytes as u64);
-        stats.rx_packets = stats.rx_packets.wrapping_add(1);
+        self.link_stats.record_rx(bytes);
     }
 
+    #[inline]
     pub(super) fn record_tx(&self, bytes: usize) {
-        let mut stats = self.link_stats.lock_irqsave();
-        stats.tx_bytes = stats.tx_bytes.wrapping_add(bytes as u64);
-        stats.tx_packets = stats.tx_packets.wrapping_add(1);
+        self.link_stats.record_tx(bytes);
     }
 
+    #[inline]
     pub(super) fn record_rx_drop(&self) {
-        let mut stats = self.link_stats.lock_irqsave();
-        stats.rx_dropped = stats.rx_dropped.wrapping_add(1);
+        self.link_stats.record_rx_drop();
     }
 
+    #[inline]
     pub(super) fn record_loopback(&self, bytes: usize) {
-        let mut stats = self.link_stats.lock_irqsave();
-        stats.rx_bytes = stats.rx_bytes.wrapping_add(bytes as u64);
-        stats.rx_packets = stats.rx_packets.wrapping_add(1);
-        stats.tx_bytes = stats.tx_bytes.wrapping_add(bytes as u64);
-        stats.tx_packets = stats.tx_packets.wrapping_add(1);
+        self.link_stats.record_loopback(bytes);
     }
 
     const LOCAL_OUTPUT_POLL_BUDGET: usize = 64;
@@ -327,7 +421,7 @@ impl IfaceCommon {
             .collect();
         let sockets = smoltcp::iface::SocketSet::new(Vec::new());
         IfaceCommon {
-            link_stats: SpinLock::new(LinkStats::default()),
+            link_stats: PerCpuLinkStats::new(),
             ipv6_autoconf: crate::libs::spinlock::SpinLock::new(Default::default()),
             iface_id,
             name: RwLock::new(name),

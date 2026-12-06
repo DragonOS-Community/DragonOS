@@ -36,6 +36,34 @@ use super::{register_netdevice, NetDeivceState, NetDeviceCommonData, Operstate};
 
 use super::{Iface, IfaceCommon, MtuBounds};
 
+/// Hand an actual loopback transmission to the input queue. The input
+/// interface can differ from the interface whose loopback stats are updated.
+/// Reassembly and multicast delivery clones use generic injection instead.
+pub(super) fn inject_loopback_output(
+    target: &dyn Iface,
+    loopback: Option<&IfaceCommon>,
+    ingress_ifindex: u32,
+    ip_packet: &[u8],
+    origin: super::LocalPacketOrigin,
+    ct_context: Option<crate::net::conntrack::CtPacketContext>,
+    mark: u32,
+) -> Result<(), SystemError> {
+    super::inject_local_ip_packet_with_context_and_mark(
+        target,
+        ingress_ifindex,
+        target.mac(),
+        ip_packet,
+        false,
+        origin,
+        ct_context,
+        mark,
+    )?;
+    if let Some(loopback) = loopback {
+        loopback.record_loopback(ip_packet.len());
+    }
+    Ok(())
+}
+
 const DEVICE_NAME: &str = "loopback";
 /// Linux's userspace-visible loopback MTU and packet-buffer capacity.
 pub(crate) const LOOPBACK_IPV6_CIDR: IpCidr = IpCidr::Ipv6(smoltcp::wire::Ipv6Cidr::new(
@@ -676,15 +704,16 @@ impl Iface for LoopbackInterface {
         if ip_packet.len() > self.mtu() {
             return Err(SystemError::EMSGSIZE.into());
         }
-        self.inject_local_ip_packet(
+        inject_loopback_output(
+            self,
+            Some(self.common()),
             LOOPBACK_IFINDEX as u32,
-            self.mac(),
             ip_packet,
-            false,
-            crate::driver::net::LocalPacketOrigin::LocalOutput,
-        )?;
-        self.common().record_loopback(ip_packet.len());
-        Ok(())
+            super::LocalPacketOrigin::LocalOutput,
+            None,
+            0,
+        )
+        .map_err(Into::into)
     }
 
     fn addr_assign_type(&self) -> u8 {
@@ -853,7 +882,13 @@ pub(crate) fn buffer_selftest() -> bool {
         frame[14..].copy_from_slice(b"own");
         let pointer = frame.as_ptr();
         iface.raw_transmit_owned(frame)?;
-        if driver.inner.lock().queued_bytes != 128 {
+        let stats = iface.common().link_stats();
+        if driver.inner.lock().queued_bytes != 128
+            || stats.rx_packets != 1
+            || stats.tx_packets != 1
+            || stats.rx_bytes != 3
+            || stats.tx_bytes != 3
+        {
             return Ok(false);
         }
         let frame = driver
@@ -871,5 +906,5 @@ pub(crate) fn buffer_selftest() -> bool {
             && inner.reserved_frames == 0
             && inner.reserved_bytes == 0)
     }
-    run().unwrap_or(false)
+    run().unwrap_or(false) && super::local_output::loopback_output_selftest().unwrap_or(false)
 }

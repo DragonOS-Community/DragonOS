@@ -250,7 +250,7 @@ impl BridgeDriver {
         };
         // Like Linux bridge local delivery, account the packet after the
         // Ethernet header, before attempting to queue it to the host stack.
-        local.common().record_rx(frame.len() - 14);
+        local.common().record_rx(frame.len().saturating_sub(14));
         let local_iface: Arc<dyn Iface> = local.clone();
         let packet_type = if local_stack_dst.is_some() {
             crate::net::socket::packet::PacketType::Host

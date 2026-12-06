@@ -3,6 +3,7 @@ mod direct_read;
 
 use crate::cgroup::memory::io::MemoryIoSource;
 use crate::cgroup::memory::{object::ObjectAccount, MemoryAccount};
+use crate::filesystem::vfs::lookup_names::LookupNames;
 use crate::mm::allocation::MemoryAllocationError;
 use crate::{
     arch::{CurrentTimeArch, MMArch},
@@ -1036,6 +1037,7 @@ pub struct Ext4Inode {
     pub(super) fs_ptr: Weak<super::filesystem::Ext4FileSystem>,
     pub(super) page_cache: Option<Arc<PageCache>>,
     pub(super) children: BTreeMap<DName, Arc<LockedExt4Inode>>,
+    lookup_names: Option<Arc<LookupNames>>,
     pub(super) dname: DName,
 
     // 对应vfs的inode id，用于标识系统中唯一的inode
@@ -1096,7 +1098,7 @@ pub struct LockedExt4Inode {
     /// Serializes a truncate's complete lower-size/PageCache cleanup window
     /// against writers which may extend cached EOF.
     pub(super) size_change_lock: RwSem<()>,
-    pub(super) namespace_lock: Mutex<()>,
+    pub(super) namespace_lock: RwSem<()>,
     pub(super) link_mutation_coordinator: LinkMutationCoordinator,
     pub(super) lifecycle: Arc<Ext4InodeLifecycle>,
     pub(super) retention: InodeRetentionState,
@@ -2547,7 +2549,7 @@ impl LockedExt4Inode {
     ) -> Result<vfs::LinkRemovalOutcome, SystemError> {
         let _operation = self.begin_operation()?;
         let _io = self.io_lock.lock();
-        let _namespace = self.namespace_lock.lock();
+        let _namespace = self.namespace_lock.write();
         let mut guard = self.inner.lock();
         let fs = guard.concret_fs();
         let ext4 = &fs.fs;
@@ -2610,7 +2612,7 @@ impl LockedExt4Inode {
     ) -> Result<(), SystemError> {
         let _operation = self.begin_operation()?;
         let _io = self.io_lock.lock();
-        let _namespace = self.namespace_lock.lock();
+        let _namespace = self.namespace_lock.write();
         let mut guard = self.inner.lock();
         let fs = guard.concret_fs();
         let concret_fs = &fs.fs;
@@ -2831,7 +2833,7 @@ impl IndexNode for LockedExt4Inode {
     ) -> Result<Arc<dyn IndexNode>, crate::mm::allocation::MemoryAllocationError> {
         let _operation = self.begin_operation()?;
         let _io = self.io_lock.lock();
-        let _namespace = self.namespace_lock.lock();
+        let _namespace = self.namespace_lock.write();
         let parent_metadata = self.metadata()?;
         self.check_new_name_locked(name)?;
         vfs::permission::check_parent_create_with_acl(&parent_metadata, context, false, || {
@@ -2895,7 +2897,7 @@ impl IndexNode for LockedExt4Inode {
     ) -> Result<vfs::UnlinkedFile, SystemError> {
         let _operation = self.begin_operation()?;
         let _io = self.io_lock.lock();
-        let _namespace = self.namespace_lock.lock();
+        let _namespace = self.namespace_lock.write();
         let parent_metadata = self.metadata()?;
         vfs::permission::check_parent_create_with_acl(&parent_metadata, context, true, || {
             self.access_acl()
@@ -2994,7 +2996,7 @@ impl IndexNode for LockedExt4Inode {
     ) -> Result<Arc<dyn IndexNode>, crate::mm::allocation::MemoryAllocationError> {
         let _operation = self.begin_operation()?;
         let _io = self.io_lock.lock();
-        let _namespace = self.namespace_lock.lock();
+        let _namespace = self.namespace_lock.write();
         let parent_metadata = self.metadata()?;
         self.check_new_name_locked(name)?;
         vfs::permission::check_parent_create_with_acl(&parent_metadata, context, false, || {
@@ -3432,46 +3434,71 @@ impl IndexNode for LockedExt4Inode {
         self
     }
 
+    fn supports_parallel_lookup(&self) -> bool {
+        true
+    }
+
     fn find(&self, name: &str) -> Result<Arc<dyn IndexNode>, SystemError> {
         let _operation = self.begin_operation()?;
-        let _namespace = self.namespace_lock.lock();
-        let mut guard = self.inner.lock();
-        if let Some(child) = guard.children.get(name) {
-            let child = child.clone();
-            let fs = guard.concret_fs();
-            if fs.validate_inode(&child).is_ok() {
-                return Ok(child as Arc<dyn IndexNode>);
-            }
-            guard.children.remove(name);
+        let _namespace = self.namespace_lock.read();
+        let (fs, child) = {
+            let guard = self.inner.lock();
+            (guard.concret_fs(), guard.children.get(name).cloned())
+        };
+        if let Some(child) = child.filter(|child| fs.validate_inode(child).is_ok()) {
+            return Ok(child);
         }
-        let fs = guard.concret_fs();
-        let next_inode =
-            fs.retry_metadata_read_contention(|| fs.fs.lookup(guard.inner_inode_num, name))?;
-        // 通过self_ref获取Arc<Self>，然后转换为Arc<dyn IndexNode>
-        let self_arc = guard.self_ref.upgrade().ok_or(SystemError::ENOENT)?;
-        let dname = DName::from(name);
-        let inode =
-            fs.get_or_create_inode(next_inode, dname.clone(), Some(Arc::downgrade(&self_arc)))?;
-        guard.children.insert(dname, inode.clone());
-        Ok(inode)
+
+        let names = self
+            .inner
+            .lock()
+            .lookup_names
+            .get_or_insert_with(Default::default)
+            .clone();
+        names.with(name.as_bytes(), || {
+            let (inode_num, parent, child) = {
+                let guard = self.inner.lock();
+                (
+                    guard.inner_inode_num,
+                    guard.self_ref.clone(),
+                    guard.children.get(name).cloned(),
+                )
+            };
+            if let Some(child) = child {
+                if fs.validate_inode(&child).is_ok() {
+                    return Ok(child as Arc<dyn IndexNode>);
+                }
+                // The directory read lock excludes mutations and the name
+                // guard excludes competing publication of this entry.
+                self.inner.lock().children.remove(name);
+            }
+
+            let next_inode = fs.retry_metadata_read_contention(|| fs.fs.lookup(inode_num, name))?;
+            let dname = DName::from(name);
+            let inode = fs.get_or_create_inode(next_inode, dname.clone(), Some(parent))?;
+            self.inner.lock().children.insert(dname, inode.clone());
+            Ok(inode)
+        })
     }
 
     fn cached_find(&self, name: &str) -> Result<Arc<dyn IndexNode>, SystemError> {
         let _operation = self.lifecycle.try_begin_operation()?;
         let _namespace = self
             .namespace_lock
-            .try_lock()
-            .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?;
-        let guard = self
-            .inner
-            .try_lock()
-            .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?;
-        let child = guard
-            .children
-            .get(name)
-            .cloned()
+            .try_read()
             .ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)?;
-        let fs = guard.concret_fs();
+        let (fs, child) = {
+            let guard = self
+                .inner
+                .try_lock()
+                .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?;
+            let child = guard
+                .children
+                .get(name)
+                .cloned()
+                .ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)?;
+            (guard.concret_fs(), child)
+        };
         fs.validate_inode_cached(&child)
             .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?;
         Ok(child)
@@ -3518,7 +3545,7 @@ impl IndexNode for LockedExt4Inode {
     ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
         let _operation = self.begin_operation()?;
         let _io = self.io_lock.lock();
-        let _namespace = self.namespace_lock.lock();
+        let _namespace = self.namespace_lock.write();
         let mut guard = self.inner.lock();
         let fs = guard.concret_fs();
         let ext4 = &fs.fs;
@@ -4406,7 +4433,7 @@ impl IndexNode for LockedExt4Inode {
         }
         let _operation = self.begin_operation()?;
         let _io = self.io_lock.lock();
-        let _namespace = self.namespace_lock.lock();
+        let _namespace = self.namespace_lock.write();
         let parent_metadata = self.metadata()?;
         self.check_new_name_locked(filename)?;
         vfs::permission::check_parent_create_with_acl(&parent_metadata, context, false, || {
@@ -4812,16 +4839,16 @@ impl LockedExt4Inode {
         };
 
         let (_first_namespace, _second_namespace) = if src_inode_num == target_inode_num {
-            (self.namespace_lock.lock(), None)
+            (self.namespace_lock.write(), None)
         } else if src_inode_num < target_inode_num {
             (
-                self.namespace_lock.lock(),
-                Some(target_locked.namespace_lock.lock()),
+                self.namespace_lock.write(),
+                Some(target_locked.namespace_lock.write()),
             )
         } else {
             (
-                target_locked.namespace_lock.lock(),
-                Some(self.namespace_lock.lock()),
+                target_locked.namespace_lock.write(),
+                Some(self.namespace_lock.write()),
             )
         };
 
@@ -7321,7 +7348,7 @@ impl LockedExt4Inode {
             metadata_commit_lock: Mutex::new(()),
             size_lock: RwSem::new(()),
             size_change_lock: RwSem::new(()),
-            namespace_lock: Mutex::new(()),
+            namespace_lock: RwSem::new(()),
             link_mutation_coordinator: LinkMutationCoordinator::new(),
             lifecycle,
             retention: InodeRetentionState::new(),
@@ -7497,6 +7524,7 @@ impl Ext4Inode {
             fs_ptr,
             page_cache: None,
             children: BTreeMap::new(),
+            lookup_names: None,
             dname,
             vfs_inode_id: generate_inode_id(),
             parent: parent.unwrap_or_default(),

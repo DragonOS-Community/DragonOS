@@ -3519,14 +3519,15 @@ impl IndexNode for LockedExt4Inode {
 
     fn list(&self) -> Result<Vec<String>, SystemError> {
         let _operation = self.begin_operation()?;
-        let guard = self.inner.lock();
-        let fs = guard.concret_fs();
-        let dentry = fs.retry_metadata_read_contention(|| fs.fs.listdir(guard.inner_inode_num))?;
-        let mut list = Vec::new();
-        for entry in dentry {
-            list.push(entry.name());
-        }
-        Ok(list)
+        let entries = {
+            let _namespace = self.namespace_lock.read();
+            let (fs, inode_num) = {
+                let guard = self.inner.lock();
+                (guard.concret_fs(), guard.inner_inode_num)
+            };
+            fs.retry_metadata_read_contention(|| fs.fs.listdir(inode_num))?
+        };
+        Ok(entries.into_iter().map(|entry| entry.name()).collect())
     }
 
     fn link(

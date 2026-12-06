@@ -635,6 +635,9 @@ fn allocate_record(
             chunk.mapped += 1;
         }
     }
+    // x86 does not cache non-present entries. The previous owner invalidates
+    // old translations before returning the virtual range to the pool.
+    #[cfg(not(target_arch = "x86_64"))]
     flush_tlb_kernel_range(result.mapped_start(), result.end(), false);
     Ok(result.record.take().unwrap())
 }

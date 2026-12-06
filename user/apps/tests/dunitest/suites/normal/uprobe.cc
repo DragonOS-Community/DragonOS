@@ -33,6 +33,8 @@
 #include <sched.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <sys/wait.h>
@@ -409,6 +411,93 @@ TEST(UprobeTest, RegisterAndTriggerSurvivesHit) {
 
     ioctl(fd, PERF_EVENT_IOC_DISABLE, 0);
     close(fd);
+}
+
+TEST(UprobeTest, OverlayCopyUpPreservesExistingProbeBacking) {
+    struct Overlay {
+        std::string root;
+        bool mounted = false;
+        ~Overlay() {
+            if (mounted) {
+                const int result = umount((root + "/merged").c_str());
+                EXPECT_EQ(result, 0) << strerror(errno);
+                if (result != 0) return;
+            }
+            if (root.empty()) return;
+            unlink((root + "/upper/target").c_str());
+            unlink((root + "/lower/target").c_str());
+            for (const auto* directory : {"/merged", "/work", "/upper", "/lower"})
+                rmdir((root + directory).c_str());
+            rmdir(root.c_str());
+        }
+    } overlay;
+    struct Mapping {
+        explicit Mapping(int fd)
+            : address(mmap(nullptr, 4096, PROT_READ | PROT_EXEC, MAP_PRIVATE, fd, 0)) {}
+        ~Mapping() {
+            if (address != MAP_FAILED) munmap(address, 4096);
+        }
+        int run() const { return reinterpret_cast<int (*)(int)>(address)(21); }
+        void* address;
+    };
+    auto hits = [](const FdGuard& event) {
+        __u64 count = 0;
+        EXPECT_EQ(read(event.get(), &count, sizeof(count)), static_cast<ssize_t>(sizeof(count)));
+        return count;
+    };
+
+    char path[] = "/tmp/uprobe-overlay-XXXXXX";
+    ASSERT_NE(mkdtemp(path), nullptr);
+    overlay.root = path;
+    const std::string lower = overlay.root + "/lower";
+    const std::string upper = overlay.root + "/upper";
+    const std::string work = overlay.root + "/work";
+    const std::string merged = overlay.root + "/merged";
+    const std::string target = merged + "/target";
+    for (const auto& directory : {lower, upper, work, merged})
+        ASSERT_EQ(mkdir(directory.c_str(), 0700), 0);
+    {
+        FdGuard source(open((lower + "/target").c_str(), O_CREAT | O_EXCL | O_WRONLY, 0700));
+        ASSERT_GE(source.get(), 0);
+        ASSERT_EQ(write(source.get(), RAW_TARGET_CODE, sizeof(RAW_TARGET_CODE)),
+                  static_cast<ssize_t>(sizeof(RAW_TARGET_CODE)));
+    }
+    const std::string options = "lowerdir=" + lower + ",upperdir=" + upper + ",workdir=" + work;
+    ASSERT_EQ(mount("overlay", merged.c_str(), "overlay", 0, options.c_str()), 0);
+    overlay.mounted = true;
+
+    FdGuard old_file(open(target.c_str(), O_RDONLY));
+    ASSERT_GE(old_file.get(), 0);
+    Mapping old_map(old_file.get());
+    ASSERT_NE(old_map.address, MAP_FAILED);
+    FdGuard old_event(open_uprobe_perf_event(target, 0));
+    ASSERT_GE(old_event.get(), 0) << strerror(errno);
+    FdGuard direct_event(open_uprobe_perf_event(lower + "/target", 0));
+    ASSERT_GE(direct_event.get(), 0) << strerror(errno);
+    EXPECT_EQ(old_map.run(), 43);
+    EXPECT_EQ(hits(old_event), 1U);
+    EXPECT_EQ(hits(direct_event), 1U);
+
+    {
+        FdGuard writer(open(target.c_str(), O_WRONLY));
+        ASSERT_GE(writer.get(), 0);
+    }
+    struct stat upper_stat {};
+    ASSERT_EQ(stat((upper + "/target").c_str(), &upper_stat), 0);
+    FdGuard new_file(open(target.c_str(), O_RDONLY));
+    ASSERT_GE(new_file.get(), 0);
+    Mapping new_map(new_file.get());
+    ASSERT_NE(new_map.address, MAP_FAILED);
+    FdGuard new_event(open_uprobe_perf_event(target, 0));
+    ASSERT_GE(new_event.get(), 0) << strerror(errno);
+    EXPECT_EQ(new_map.run(), 43);
+    EXPECT_EQ(hits(new_event), 1U);
+    EXPECT_EQ(hits(old_event), 1U);
+    EXPECT_EQ(hits(direct_event), 1U);
+    EXPECT_EQ(old_map.run(), 43);
+    EXPECT_EQ(hits(old_event), 2U);
+    EXPECT_EQ(hits(direct_event), 2U);
+    EXPECT_EQ(hits(new_event), 1U);
 }
 
 // Invalid paths must be rejected (returning a negative errno).

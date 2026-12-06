@@ -851,6 +851,13 @@ impl IndexNode for OvlInode {
         file::mmap_file(self, file, start, len, offset, vm_flags)
     }
 
+    fn mmap_backing_inode(&self) -> Result<Option<Arc<dyn IndexNode>>, SystemError> {
+        if self.file_type != FileType::File {
+            return Ok(None);
+        }
+        self.current_realdata_inode().map(|(inode, _)| Some(inode))
+    }
+
     fn page_cache(&self) -> Option<Arc<PageCache>> {
         None
     }

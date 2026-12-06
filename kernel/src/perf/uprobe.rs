@@ -415,7 +415,7 @@ pub fn perf_event_open_uprobe(args: PerfProbeArgs) -> Result<UprobePerfEvent> {
         args.pid
     );
 
-    // path → inode → page_cache (the inode rmap entry point)
+    // Keep the resolved path while the definition holds the mapped inode.
     let caller = ProcessManager::current_pcb();
     let (start, remaining) = user_resolved_path_at(&caller, AtFlags::AT_FDCWD.bits(), &path)?;
     let resolved = crate::filesystem::vfs::file::File::recover_io(|| {
@@ -430,12 +430,7 @@ pub fn perf_event_open_uprobe(args: PerfProbeArgs) -> Result<UprobePerfEvent> {
         log::warn!("uprobe: failed to look up path {path}: {:?}", e);
         e
     })?;
-    let inode = resolved.inode();
-    inode.page_cache().ok_or_else(|| {
-        log::warn!("uprobe: target {path} has no page cache (not a regular mapped file)");
-        SystemError::EINVAL
-    })?;
-    let definition = UprobeDefinition::new(inode.clone(), offset)?;
+    let definition = UprobeDefinition::new(resolved.inode(), offset)?;
 
     // pid semantics (review R1): >=0 targets a single mm (requires the ptrace access check); ==-1 is system-wide (requires privileges);
     // other negative values are invalid (EINVAL).

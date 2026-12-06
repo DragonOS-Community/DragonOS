@@ -2619,6 +2619,12 @@ pub trait IndexNode: Any + Sync + Send + Debug + CastFromSync {
         return self.find("..");
     }
 
+    /// The data inode selected for a new mapping by a stacked filesystem.
+    /// An ordinary inode uses its own page cache.
+    fn mmap_backing_inode(&self) -> Result<Option<Arc<dyn IndexNode>>, SystemError> {
+        Ok(None)
+    }
+
     fn page_cache(&self) -> Option<Arc<PageCache>> {
         // log::warn!(
         //     "function page_cache() has not yet been implemented for inode:{}",

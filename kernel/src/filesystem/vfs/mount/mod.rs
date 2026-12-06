@@ -7703,6 +7703,10 @@ impl IndexNode for MountFSInode {
         return self.do_parent().map(|inode| inode as Arc<dyn IndexNode>);
     }
 
+    fn mmap_backing_inode(&self) -> Result<Option<Arc<dyn IndexNode>>, SystemError> {
+        self.dentry.inode.mmap_backing_inode()
+    }
+
     fn page_cache(&self) -> Option<Arc<PageCache>> {
         self.dentry.inode.page_cache()
     }

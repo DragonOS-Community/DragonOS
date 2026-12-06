@@ -12,14 +12,19 @@ pub struct UprobeDefinition {
 }
 
 impl UprobeDefinition {
-    pub fn new(inode: Arc<dyn IndexNode>, offset: usize) -> Result<Arc<Self>, SystemError> {
+    pub fn new(mut inode: Arc<dyn IndexNode>, offset: usize) -> Result<Arc<Self>, SystemError> {
+        // As with a mapping, keep the data inode selected now even if a
+        // stacked filesystem later copies the file up.
+        while let Some(backing) = inode.mmap_backing_inode()? {
+            inode = backing;
+        }
+        let page_cache = inode.page_cache().ok_or(SystemError::EINVAL)?;
         let metadata = inode.metadata()?;
         let file_size = usize::try_from(metadata.size).map_err(|_| SystemError::EINVAL)?;
         if offset >= file_size {
             return Err(SystemError::EINVAL);
         }
         let inode_id = metadata.inode_id.data();
-        let page_cache = inode.page_cache().ok_or(SystemError::EINVAL)?;
         // Mount wrappers and hardlink dentries may expose different IndexNode
         // Arcs for the same underlying inode. The shared page cache is the
         // canonical file-mapping identity used by every mmap/rmap path.

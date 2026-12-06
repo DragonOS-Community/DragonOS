@@ -3644,34 +3644,11 @@ impl IndexNode for LockedExt4Inode {
     }
 
     fn metadata(&self) -> Result<vfs::Metadata, SystemError> {
-        let _operation = self.begin_operation()?;
-        let (fs, inode_num, vfs_inode_id, cached_size) = {
-            let guard = self.inner.lock();
-            (
-                guard.concret_fs(),
-                guard.inner_inode_num,
-                guard.vfs_inode_id,
-                guard.cached_file_size,
-            )
-        };
-        let attr = fs
-            .retry_metadata_read_contention(|| fs.fs.getattr_for_stat(inode_num))
-            .map_err(|error| {
-                if error == SystemError::ERANGE {
-                    SystemError::EOVERFLOW
-                } else {
-                    error
-                }
-            })?;
-        // Read authoritative in-memory timestamps after the lower snapshot.
-        let cached_times = self.inner.lock().cached_times;
-        Ok(Self::metadata_from_attr(
-            &fs,
-            vfs_inode_id,
-            cached_size,
-            cached_times,
-            attr,
-        ))
+        self.read_metadata(false)
+    }
+
+    fn stat_metadata(&self) -> Result<vfs::Metadata, SystemError> {
+        self.read_metadata(true)
     }
 
     fn cached_metadata(&self) -> Result<vfs::Metadata, SystemError> {
@@ -7411,6 +7388,43 @@ impl LockedExt4Inode {
 
         drop(guard);
         Ok(inode)
+    }
+
+    fn read_metadata(&self, for_stat: bool) -> Result<vfs::Metadata, SystemError> {
+        let _operation = self.begin_operation()?;
+        let (fs, inode_num, vfs_inode_id, cached_size) = {
+            let guard = self.inner.lock();
+            (
+                guard.concret_fs(),
+                guard.inner_inode_num,
+                guard.vfs_inode_id,
+                guard.cached_file_size,
+            )
+        };
+        let attr = fs
+            .retry_metadata_read_contention(|| {
+                if for_stat {
+                    fs.fs.getattr_for_stat(inode_num)
+                } else {
+                    fs.fs.getattr_for_operation(inode_num)
+                }
+            })
+            .map_err(|error| {
+                if error == SystemError::ERANGE {
+                    SystemError::EOVERFLOW
+                } else {
+                    error
+                }
+            })?;
+        // Read authoritative in-memory timestamps after the lower snapshot.
+        let cached_times = self.inner.lock().cached_times;
+        Ok(Self::metadata_from_attr(
+            &fs,
+            vfs_inode_id,
+            cached_size,
+            cached_times,
+            attr,
+        ))
     }
 
     fn metadata_from_attr(

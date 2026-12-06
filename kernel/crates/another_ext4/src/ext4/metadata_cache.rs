@@ -28,6 +28,7 @@ enum SlotState {
     Empty,
     Loading { ticket: u64, invalidated: bool },
     Clean,
+    HomeCurrent,
     Dirty { sequence: u64 },
     Error { code: ErrCode },
 }
@@ -62,7 +63,10 @@ impl CacheSlot {
     }
 
     fn reclaimable(&self) -> bool {
-        matches!(self.state, SlotState::Clean | SlotState::Error { .. })
+        matches!(
+            self.state,
+            SlotState::Clean | SlotState::HomeCurrent | SlotState::Error { .. }
+        )
     }
 }
 
@@ -276,7 +280,7 @@ impl MetadataBlockCache {
             if let Some(index) = set.find(home) {
                 let slot = &mut set.ways[index];
                 match slot.state {
-                    SlotState::Clean | SlotState::Dirty { .. } => {
+                    SlotState::Clean | SlotState::HomeCurrent | SlotState::Dirty { .. } => {
                         slot.referenced = true;
                         hit_image.copy_from_slice(slot.image.as_ref());
                         self.stats.hits.fetch_add(1, Ordering::Relaxed);
@@ -381,6 +385,24 @@ impl MetadataBlockCache {
         }
     }
 
+    /// Copy a range from a published home image. A device read alone cannot
+    /// establish that a Direct writer has finished publishing the operation.
+    pub(super) fn copy_published_range<const N: usize>(
+        &self,
+        home: PBlockId,
+        offset: usize,
+    ) -> Option<[u8; N]> {
+        let set = self.set_for(home)?.lock();
+        let slot = &set.ways[set.find(home)?];
+        if slot.state != SlotState::HomeCurrent {
+            return None;
+        }
+        slot.image
+            .get(offset..offset.checked_add(N)?)?
+            .try_into()
+            .ok()
+    }
+
     /// Publish one image if the home is already resident. The return value asks
     /// the caller to notify waiters because a Loading owner was superseded.
     pub(super) fn publish_existing(
@@ -461,7 +483,7 @@ impl MetadataBlockCache {
         }
         slot.image.copy_from_slice(image);
         slot.state = match point {
-            PublicationPoint::HomeCurrent => SlotState::Clean,
+            PublicationPoint::HomeCurrent => SlotState::HomeCurrent,
             PublicationPoint::Accepted { sequence } => {
                 if admitted {
                     self.stats.admissions.fetch_add(1, Ordering::Relaxed);
@@ -679,6 +701,23 @@ mod tests {
         fn supports_reliable_flush(&self) -> bool {
             true
         }
+    }
+
+    #[test]
+    fn only_a_publisher_qualifies_a_home_for_a_snapshot() {
+        let cache = MetadataBlockCache::new(WAYS);
+        let device = TestDevice::plain();
+        let home = 7;
+        assert_eq!(cache.read(&device, home).result.unwrap().data[0], 7);
+        assert_eq!(cache.copy_published_range::<8>(home, 256), None);
+
+        cache.publish_or_admit(home, &[3; BLOCK_SIZE], PublicationPoint::HomeCurrent);
+        assert_eq!(cache.copy_published_range::<8>(home, 256), Some([3; 8]));
+        assert_eq!(device.reads.load(Ordering::SeqCst), 1);
+
+        cache.invalidate(home);
+        assert_eq!(cache.read(&device, home).result.unwrap().data[0], 7);
+        assert_eq!(cache.copy_published_range::<8>(home, 256), None);
     }
 
     #[test]

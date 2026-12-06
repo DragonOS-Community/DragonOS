@@ -923,7 +923,12 @@ impl IndexNode for OvlInode {
 
     fn metadata(&self) -> Result<Metadata, SystemError> {
         self.load_origin_once()?;
-        super::metadata::metadata(self)
+        super::metadata::metadata(self, false)
+    }
+
+    fn stat_metadata(&self) -> Result<Metadata, SystemError> {
+        self.load_origin_once()?;
+        super::metadata::metadata(self, true)
     }
 
     fn set_metadata(

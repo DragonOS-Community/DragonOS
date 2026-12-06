@@ -3,7 +3,7 @@
 //! This module unifies DragonOS TLB flushing around:
 //! - `mm_cpumask` (`AddressSpace::active_cpus`): the set of CPUs that may currently hold TLB entries for this mm.
 //! - `tlb_gen` (`AddressSpace::tlb_gen`): monotonically increasing generation counter for page table modifications.
-//! - per-CPU `TlbState`: records the mm currently loaded on this CPU and the latest tlb_gen it has caught up to.
+//! - per-CPU `TlbState`: records the mm currently loaded on this CPU and the highest observed tlb_gen for that mm.
 //! - `FlushTlbInfo`: cross-CPU shootdown context.
 //! - `flush_tlb_multi`: synchronous cross-CPU broadcast with ack, using `CsdFlushTlb` for polling.
 //!
@@ -112,7 +112,8 @@ impl FlushTlbInfo {
 pub struct TlbState {
     /// The mm currently loaded in hardware on this CPU; a strong root-lifetime pin.
     loaded_mm: Option<Arc<AddressSpace>>,
-    /// The mm tlb_gen this CPU has caught up to
+    /// Highest generation observed for the loaded mm. Overlapping range
+    /// flushes can finish out of order, so this is not a completion watermark.
     loaded_tlb_gen: u64,
 }
 
@@ -641,12 +642,8 @@ pub fn flush_tlb_mm_range(
     stride_shift: u8,
     freed_tables: bool,
 ) {
-    // Keep the caller's IRQ state throughout lock contention and initiation.
-    // Waiting CPUs explicitly service inbound requests without enabling IRQs
-    // inside an unrelated caller-owned critical section.
+    // Pin the current CPU and preserve the caller's interrupt state.
     let _irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
-    #[cfg(target_arch = "x86_64")]
-    let _flush_guard = acquire_flush_tlb_lock();
 
     // Publish barrier: ensure page table writes are visible to other CPUs before the generation increment.
     compiler_fence(Ordering::SeqCst);
@@ -680,7 +677,12 @@ pub fn flush_tlb_mm_range(
         m
     };
 
-    if remote_mask.iter_cpu().next().is_some() {
+    let has_remote = remote_mask.iter_cpu().next().is_some();
+    // Only the remote path uses CSD slots. A CPU joining this mm after the
+    // snapshot loads CR3 after publishing its active bit.
+    #[cfg(target_arch = "x86_64")]
+    let _flush_guard = has_remote.then(acquire_flush_tlb_lock);
+    if has_remote {
         flush_tlb_multi(&remote_mask, &info);
     }
 

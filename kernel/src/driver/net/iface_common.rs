@@ -116,6 +116,7 @@ impl<D: SmolDevice + ?Sized> SmolDevice for NftGenerationDevice<'_, D> {
 }
 
 pub struct IfaceCommon {
+    link_stats: SpinLock<LinkStats>,
     pub(crate) ipv6_autoconf:
         crate::libs::spinlock::SpinLock<crate::net::address::ipv6_autoconf::DeviceState>,
     pub(super) iface_id: usize,
@@ -262,7 +263,45 @@ impl fmt::Debug for IfaceCommon {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LinkStats {
+    pub rx_bytes: u64,
+    pub rx_packets: u64,
+    pub rx_dropped: u64,
+    pub tx_bytes: u64,
+    pub tx_packets: u64,
+}
+
 impl IfaceCommon {
+    pub(crate) fn link_stats(&self) -> LinkStats {
+        *self.link_stats.lock_irqsave()
+    }
+
+    pub(super) fn record_rx(&self, bytes: usize) {
+        let mut stats = self.link_stats.lock_irqsave();
+        stats.rx_bytes = stats.rx_bytes.wrapping_add(bytes as u64);
+        stats.rx_packets = stats.rx_packets.wrapping_add(1);
+    }
+
+    pub(super) fn record_tx(&self, bytes: usize) {
+        let mut stats = self.link_stats.lock_irqsave();
+        stats.tx_bytes = stats.tx_bytes.wrapping_add(bytes as u64);
+        stats.tx_packets = stats.tx_packets.wrapping_add(1);
+    }
+
+    pub(super) fn record_rx_drop(&self) {
+        let mut stats = self.link_stats.lock_irqsave();
+        stats.rx_dropped = stats.rx_dropped.wrapping_add(1);
+    }
+
+    pub(super) fn record_loopback(&self, bytes: usize) {
+        let mut stats = self.link_stats.lock_irqsave();
+        stats.rx_bytes = stats.rx_bytes.wrapping_add(bytes as u64);
+        stats.rx_packets = stats.rx_packets.wrapping_add(1);
+        stats.tx_bytes = stats.tx_bytes.wrapping_add(bytes as u64);
+        stats.tx_packets = stats.tx_packets.wrapping_add(1);
+    }
+
     const LOCAL_OUTPUT_POLL_BUDGET: usize = 64;
     const LOCAL_OUTPUT_TX_BACKOFF_MIN_US: u64 = 1_000;
     const LOCAL_OUTPUT_TX_BACKOFF_MAX_US: u64 = 100_000;
@@ -288,6 +327,7 @@ impl IfaceCommon {
             .collect();
         let sockets = smoltcp::iface::SocketSet::new(Vec::new());
         IfaceCommon {
+            link_stats: SpinLock::new(LinkStats::default()),
             ipv6_autoconf: crate::libs::spinlock::SpinLock::new(Default::default()),
             iface_id,
             name: RwLock::new(name),

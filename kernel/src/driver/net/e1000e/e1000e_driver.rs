@@ -193,7 +193,7 @@ impl phy::TxToken for E1000ETxToken {
             );
         }
         let mut device = self.driver.inner.lock();
-        if let Err(buffer) = device.e1000e_transmit(buffer) {
+        if let Err(buffer) = self.driver.submit_tx(&mut device, buffer) {
             buffer.free_buffer();
         }
         drop(device);
@@ -253,6 +253,19 @@ impl E1000EDriver {
         self.tx_reserved.store(false, Ordering::Release);
     }
 
+    fn submit_tx(
+        &self,
+        device: &mut E1000EDevice,
+        buffer: E1000EBuffer,
+    ) -> Result<(), E1000EBuffer> {
+        let len = buffer.len();
+        device.e1000e_transmit(buffer)?;
+        if let Some(iface) = self.iface() {
+            iface.common().record_tx(len);
+        }
+        Ok(())
+    }
+
     /// Atomically checks descriptor availability and publishes one raw frame.
     /// The submitted DMA buffer remains owned by the TX ring until DD is
     /// observed when that descriptor is reused.
@@ -265,7 +278,7 @@ impl E1000EDriver {
             self.release_tx();
             return Err(buffer);
         }
-        let result = device.e1000e_transmit(buffer);
+        let result = self.submit_tx(&mut device, buffer);
         drop(device);
         self.release_tx();
         result
@@ -287,7 +300,7 @@ impl E1000EDriver {
 
         let mut buffer = E1000EBuffer::new(frame.len());
         buffer.as_mut_slice().copy_from_slice(frame);
-        let result = match device.e1000e_transmit(buffer) {
+        let result = match self.submit_tx(&mut device, buffer) {
             Ok(()) => Ok(()),
             Err(buffer) => {
                 buffer.free_buffer();
@@ -318,24 +331,23 @@ impl phy::Device for E1000EDriver {
         &mut self,
         _timestamp: smoltcp::time::Instant,
     ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        match self.inner.lock().e1000e_receive() {
-            Some(buffer) => Some((
-                E1000ERxToken {
-                    buffer: Some(buffer),
-                    driver: self.clone(),
-                },
-                E1000ETxToken {
-                    driver: self.clone(),
-                    tx_reserved: false,
-                    prepared_dma: None,
-                    reply: None,
-                    meta: phy::PacketMeta::default(),
-                },
-            )),
-            None => {
-                return None;
-            }
+        let buffer = self.inner.lock().e1000e_receive()?;
+        if let Some(iface) = self.iface() {
+            iface.common().record_rx(buffer.len());
         }
+        Some((
+            E1000ERxToken {
+                buffer: Some(buffer),
+                driver: self.clone(),
+            },
+            E1000ETxToken {
+                driver: self.clone(),
+                tx_reserved: false,
+                prepared_dma: None,
+                reply: None,
+                meta: phy::PacketMeta::default(),
+            },
+        ))
     }
 
     fn transmit(&mut self, _timestamp: smoltcp::time::Instant) -> Option<Self::TxToken<'_>> {

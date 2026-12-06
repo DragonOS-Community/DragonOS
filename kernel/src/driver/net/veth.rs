@@ -336,9 +336,10 @@ impl VethReservation {
     fn commit(mut self) -> Result<(), SystemError> {
         self.source
             .validate_frame_len(&self.node.as_ref().unwrap().value().data)?;
-        if let Some(iface) = self.source.iface() {
+        let source_iface = self.source.iface();
+        if let Some(iface) = &source_iface {
             crate::net::socket::packet::deliver_to_packet_sockets(
-                &iface,
+                iface,
                 &self.node.as_ref().unwrap().value().data,
                 crate::net::socket::packet::PacketType::Outgoing,
             );
@@ -356,8 +357,13 @@ impl VethReservation {
         }
         inner.queued_frames += 1;
         inner.queued_bytes += self.bytes;
+        let len = node.value().data.len();
         inner.pending_rx_queue.push_node(node);
         drop(inner);
+        if let Some(iface) = source_iface {
+            iface.common().record_tx(len);
+        }
+        self.peer.common().record_rx(len);
         napi_schedule(self.napi.clone());
         Ok(())
     }

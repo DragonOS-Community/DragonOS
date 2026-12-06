@@ -2196,7 +2196,8 @@ pub(super) fn transmit_routed_stack_output(
     // sidecar. A tracked OUTPUT packet must carry its confirmed identity into
     // PRE_ROUTING, including each multicast fragment. Preserve the same lo
     // queue/backlog behavior while passing that packet-owned context.
-    let transmitted = if iface.flags().contains(InterfaceFlags::LOOPBACK) {
+    let loopback = iface.flags().contains(InterfaceFlags::LOOPBACK);
+    let transmitted = if loopback {
         crate::driver::net::inject_local_ip_packet_with_context_and_mark(
             iface,
             crate::net::LOOPBACK_IFINDEX as u32,
@@ -2213,6 +2214,9 @@ pub(super) fn transmit_routed_stack_output(
     };
     match transmitted {
         Ok(()) => {
+            if loopback {
+                iface.common().record_loopback(wire_packet.len());
+            }
             if !fragment_transmit_complete(&mut packet, &fragment) {
                 return LocalOutputTransmitResult::Continue(packet);
             }
@@ -2351,8 +2355,9 @@ where
             let Some(iface) = netns.device_list().get(&(oif as usize)).cloned() else {
                 return LocalOutputTransmitResult::Drop(packet, SystemError::ENODEV);
             };
+            let loopback = netns.loopback_iface();
             let link_mtu = if explicit_ipv6_local {
-                let Some(loopback) = netns.loopback_iface() else {
+                let Some(loopback) = &loopback else {
                     return LocalOutputTransmitResult::Drop(packet, SystemError::ENODEV);
                 };
                 loopback.mtu()
@@ -2398,6 +2403,12 @@ where
                 packet.mark,
             ) {
                 Ok(()) => {
+                    // The socket input scope may be a different interface.
+                    // Reassembly and multicast delivery clones do not use this
+                    // transmit path, so they cannot increment lo a second time.
+                    if let Some(loopback) = loopback {
+                        loopback.common().record_loopback(wire_packet.len());
+                    }
                     if !fragment_transmit_complete(&mut packet, &fragment) {
                         return LocalOutputTransmitResult::Continue(packet);
                     }

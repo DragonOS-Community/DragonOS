@@ -488,6 +488,7 @@ impl BridgeDriver {
         context: BridgePacketContext,
         fragment: Option<crate::net::forward_mtu::ReassembledForwardInfo>,
     ) {
+        bridge.common().record_rx(frame.bytes().len() - 14);
         let iface: Arc<dyn Iface> = bridge.clone();
         let ethernet = EthernetFrame::new_unchecked(frame.bytes());
         let packet_type = if local_stack_dst.is_some() {
@@ -497,6 +498,7 @@ impl BridgeDriver {
         };
         deliver_to_packet_sockets(&iface, frame.bytes(), packet_type);
         let Ok(ip_packet) = PacketBuffer::try_from_slice(frame.ip()) else {
+            bridge.common().record_rx_drop();
             return;
         };
         let packet = LocalInputPacket {
@@ -515,7 +517,9 @@ impl BridgeDriver {
             mark: context.mark.get(),
             forward_fragment: fragment,
         };
-        let _ = enqueue_ip_input(bridge.as_ref(), packet, None);
+        if enqueue_ip_input(bridge.as_ref(), packet, None).is_err() {
+            bridge.common().record_rx_drop();
+        }
     }
 }
 

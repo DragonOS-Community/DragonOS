@@ -1094,6 +1094,9 @@ impl VirtIONicDeviceInner {
             buffer.ingress_generation = self.rx_generation;
             let prepared = parser.prepare(buffer.dma.as_mut_slice(), buffer.used_len);
             let Ok((header_len, packet_len, metadata)) = prepared else {
+                if let Some(iface) = self.iface() {
+                    iface.common().record_rx_drop();
+                }
                 // Reclaimed ownership is known: a bad protocol frame is a
                 // packet drop, not a queue-integrity failure.
                 let mut driver = self.inner.lock_irqsave();
@@ -1119,12 +1122,19 @@ impl VirtIONicDeviceInner {
                 match net_gso::Cursor::new(buffer.packet(), parameters, mtu) {
                     Ok(cursor) => buffer.gso = Some(cursor),
                     Err(_) => {
+                        if let Some(iface) = self.iface() {
+                            iface.common().record_rx_drop();
+                        }
                         let mut driver = self.inner.lock_irqsave();
                         driver.rx_inflight = false;
                         driver.recycle_rx(buffer)?;
                         return Ok(None);
                     }
                 }
+            }
+            // Count the received buffer before software GSO splits it.
+            if let Some(iface) = self.iface() {
+                iface.common().record_rx(packet_len);
             }
         }
         if let Some(cursor) = buffer.gso.as_mut() {
@@ -1163,9 +1173,10 @@ impl VirtIONicDeviceInner {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let tap_iface = self
-            .iface()
-            .filter(crate::net::socket::packet::packet_sockets_active);
+        let iface = self.iface();
+        let tap_iface = iface
+            .as_ref()
+            .filter(|iface| crate::net::socket::packet::packet_sockets_active(iface));
         let mut driver = self.inner.lock_irqsave();
         let header_len = driver
             .inner
@@ -1183,9 +1194,12 @@ impl VirtIONicDeviceInner {
         drop(driver);
 
         if submit_result.is_ok() {
+            if let Some(iface) = &iface {
+                iface.common().record_tx(len);
+            }
             if let Some((iface, frame)) = tap_frame {
                 crate::net::socket::packet::deliver_to_packet_sockets(
-                    &iface,
+                    iface,
                     &frame,
                     crate::net::socket::packet::PacketType::Outgoing,
                 );

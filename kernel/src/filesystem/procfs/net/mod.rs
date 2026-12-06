@@ -16,10 +16,12 @@ use alloc::sync::{Arc, Weak};
 use system_error::SystemError;
 
 mod arp;
+mod dev;
 mod protocols;
 mod route;
 
 use arp::ArpFileOps;
+use dev::DevFileOps;
 use protocols::ProtocolsFileOps;
 use route::RouteFileOps;
 
@@ -44,6 +46,7 @@ impl NetDirOps {
         fn(Weak<dyn IndexNode>) -> Arc<dyn IndexNode>,
     )] = &[
         ("arp", ArpFileOps::new_inode),
+        ("dev", DevFileOps::new_inode),
         ("protocols", ProtocolsFileOps::new_inode),
         ("route", RouteFileOps::new_inode),
     ];

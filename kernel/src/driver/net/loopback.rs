@@ -172,12 +172,16 @@ impl LoopbackReservation {
             .validate_frame_len(self.node.as_ref().unwrap().value().len())?;
         debug_assert_eq!(self.node.as_ref().unwrap().value().capacity(), self.bytes);
         let node = self.node.take().unwrap();
+        let len = node.value().len();
         {
             let mut inner = self.driver.inner.lock();
             inner.reserved_frames -= 1;
             inner.reserved_bytes -= self.bytes;
             inner.queued_bytes += self.bytes;
             inner.queue.push_node(node);
+        }
+        if let Some(iface) = self.driver.iface() {
+            iface.common().record_loopback(len);
         }
         self.driver.notify_rx();
         Ok(())
@@ -678,8 +682,9 @@ impl Iface for LoopbackInterface {
             ip_packet,
             false,
             crate::driver::net::LocalPacketOrigin::LocalOutput,
-        )
-        .map_err(Into::into)
+        )?;
+        self.common().record_loopback(ip_packet.len());
+        Ok(())
     }
 
     fn addr_assign_type(&self) -> u8 {

@@ -17,6 +17,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <cstdint>
 #include <cstdio>
@@ -419,8 +420,18 @@ TEST(UprobeTest, OverlayCopyUpPreservesExistingProbeBacking) {
         bool mounted = false;
         ~Overlay() {
             if (mounted) {
-                const int result = umount((root + "/merged").c_str());
-                EXPECT_EQ(result, 0) << strerror(errno);
+                const std::string merged = root + "/merged";
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                int result;
+                int error;
+                // Closing the perf fd queues release of its mount reference.
+                for (;;) {
+                    result = umount(merged.c_str());
+                    error = result == 0 ? 0 : errno;
+                    if (error != EBUSY || std::chrono::steady_clock::now() >= deadline) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                EXPECT_EQ(result, 0) << strerror(error);
                 if (result != 0) return;
             }
             if (root.empty()) return;

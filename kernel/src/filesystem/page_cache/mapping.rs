@@ -644,6 +644,8 @@ impl PageCache {
         end_page_index_exclusive: Option<usize>,
         mode: UnmapMappingMode,
     ) -> Result<(), SystemError> {
+        const BUFFER_SLOTS: usize = MMArch::PAGE_SIZE / size_of::<Option<Arc<Page>>>();
+        let mut retirement_buffer: Option<Vec<Option<Arc<Page>>>> = None;
         loop {
             let (seq, snapshot) =
                 self.collect_file_vmas_snapshot(Some((start_page_index, end_page_index_exclusive)));
@@ -666,9 +668,24 @@ impl PageCache {
             }
 
             for (_id, group) in mm_groups {
+                let mapped_bytes = group.ranges.iter().fold(0usize, |bytes, (_, region)| {
+                    bytes.saturating_add(region.size())
+                });
+                let page_buffer = (mapped_bytes / MMArch::PAGE_SIZE >= BUFFER_SLOTS).then(|| {
+                    retirement_buffer
+                        .get_or_insert_with(|| {
+                            let mut slots = Vec::new();
+                            if slots.try_reserve_exact(BUFFER_SLOTS).is_ok() {
+                                slots.resize_with(BUFFER_SLOTS, || None);
+                            }
+                            slots
+                        })
+                        .as_mut_slice()
+                });
+
                 let mm_guard = group.mm.read();
                 let _pt_edit = group.mm.page_table_edit();
-                let mut tlb = MmuGather::gather(&group.mm);
+                let mut tlb = MmuGather::gather_with_page_buffer(&group.mm, page_buffer);
                 for (vma, region) in group.ranges {
                     vma.unmap_range(region, &mm_guard.user_mapper.utable, &mut tlb, mode);
                 }

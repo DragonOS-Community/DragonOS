@@ -111,19 +111,21 @@ impl FuseNode {
         {
             let mut cache = self.lookup_cache.lock();
             if deadline_ticks == 0 || child.dax_dontcache() {
-                if let Some(entry) = cache.pop(name) {
+                if let Some(entry) = cache.entries.pop(name) {
                     removed.push(entry);
                 }
             } else if cache
+                .entries
                 .peek(name)
                 .is_some_and(|entry| Arc::ptr_eq(&entry.child, child))
             {
                 let entry = cache
+                    .entries
                     .get_mut(name)
                     .expect("peeked lookup cache entry still exists");
                 entry.generation = generation;
                 entry.deadline_ticks = deadline_ticks;
-            } else if let Some((_key, entry)) = cache.push(
+            } else if let Some((_key, entry)) = cache.entries.push(
                 name.to_string(),
                 FuseLookupCacheEntry {
                     child: child.clone(),
@@ -176,7 +178,7 @@ impl FuseNode {
 
     pub(crate) fn notify_expire_child(&self, name: &str) -> Result<(), SystemError> {
         let mut cache = self.lookup_cache.lock();
-        let entry = cache.peek_mut(name).ok_or(SystemError::ENOENT)?;
+        let entry = cache.entries.peek_mut(name).ok_or(SystemError::ENOENT)?;
         entry.deadline_ticks = 0;
         self.invalidate_cached_metadata();
         Ok(())
@@ -184,7 +186,7 @@ impl FuseNode {
 
     pub(super) fn lookup_cached_child(&self, name: &str) -> Option<Arc<FuseNode>> {
         self.prune_expired_lookup_cache_lru();
-        let entry = self.lookup_cache.lock().get(name).cloned()?;
+        let entry = self.lookup_cache.lock().entries.get(name).cloned()?;
         let now = Self::now_ticks();
         if !Self::lookup_cache_entry_expired_or_stale(&entry, now) {
             if entry.child.consume_readdirplus_init() {
@@ -195,12 +197,12 @@ impl FuseNode {
 
         let removed = {
             let mut cache = self.lookup_cache.lock();
-            let same_entry = cache.peek(name).is_some_and(|current| {
+            let same_entry = cache.entries.peek(name).is_some_and(|current| {
                 Arc::ptr_eq(&current.child, &entry.child)
                     && current.generation == entry.generation
                     && current.deadline_ticks == entry.deadline_ticks
             });
-            same_entry.then(|| cache.pop(name)).flatten()
+            same_entry.then(|| cache.entries.pop(name)).flatten()
         };
         if let Some(removed) = removed {
             Self::clear_removed_lookup_entries(vec![removed]);
@@ -212,20 +214,21 @@ impl FuseNode {
         let removed = {
             let mut cache = self.lookup_cache.lock();
             let aliases: Vec<String> = cache
+                .entries
                 .iter()
                 .filter(|(_, entry)| Arc::ptr_eq(&entry.child, child))
                 .map(|(name, _)| name.clone())
                 .collect();
             aliases
                 .into_iter()
-                .filter_map(|name| cache.pop(&name))
+                .filter_map(|name| cache.entries.pop(&name))
                 .collect()
         };
         Self::clear_removed_lookup_entries(removed);
     }
 
     fn remove_lookup_cache_entry(&self, name: &str) -> Option<FuseLookupCacheEntry> {
-        self.lookup_cache.lock().pop(name)
+        self.lookup_cache.lock().entries.pop(name)
     }
 
     fn lookup_cache_entry_expired_or_stale(entry: &FuseLookupCacheEntry, now: u64) -> bool {
@@ -244,13 +247,13 @@ impl FuseNode {
             let mut cache = self.lookup_cache.lock();
             let mut removed = Vec::new();
             for _ in 0..Self::LOOKUP_CACHE_PRUNE_BUDGET {
-                let Some((_name, entry)) = cache.peek_lru() else {
+                let Some((_name, entry)) = cache.entries.peek_lru() else {
                     break;
                 };
                 if !Self::lookup_cache_entry_expired_or_stale(entry, now) {
                     break;
                 }
-                if let Some((_name, entry)) = cache.pop_lru() {
+                if let Some((_name, entry)) = cache.entries.pop_lru() {
                     removed.push(entry);
                 }
             }
@@ -261,8 +264,8 @@ impl FuseNode {
 
     fn take_lookup_cache_entries(&self) -> Vec<FuseLookupCacheEntry> {
         let mut cache = self.lookup_cache.lock();
-        let mut entries = Vec::with_capacity(cache.len());
-        while let Some((_name, entry)) = cache.pop_lru() {
+        let mut entries = Vec::with_capacity(cache.entries.len());
+        while let Some((_name, entry)) = cache.entries.pop_lru() {
             entries.push(entry);
         }
         entries

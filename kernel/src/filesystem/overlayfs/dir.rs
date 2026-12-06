@@ -12,7 +12,7 @@ pub(super) fn mkdir(
     context: &vfs::permission::InodeOpContext,
 ) -> Result<Arc<dyn IndexNode>, crate::mm::allocation::MemoryAllocationError> {
     let state = inode.dir_state()?;
-    let _mutation_guard = state.mutation_lock.lock();
+    let _mutation_guard = state.mutation_lock.write();
     create_over_whiteout(
         inode,
         name,
@@ -68,7 +68,7 @@ fn remove(
     // emptiness check. Unlink only needs the stable parent namespace lock.
     let _commit_guard = is_dir.then(|| fs.mutation_lock.lock());
     let state = inode.dir_state()?;
-    let _mutation_guard = state.mutation_lock.lock();
+    let _mutation_guard = state.mutation_lock.write();
 
     let child = inode.lookup_overlay_child_locked(name, &state)?;
     if is_dir && !child.is_dir() {
@@ -94,7 +94,9 @@ fn remove(
     // through an already-resolved fd for the child directory.  The parent
     // lock alone cannot exclude create/unlink operations inside that child.
     let child_state = is_dir.then(|| child.dir_state()).transpose()?;
-    let _child_mutation_guard = child_state.as_ref().map(|state| state.mutation_lock.lock());
+    let _child_mutation_guard = child_state
+        .as_ref()
+        .map(|state| state.mutation_lock.write());
 
     let lower_positive = inode.lower_positive(name);
     if is_dir
@@ -175,7 +177,7 @@ pub(super) fn link(
     let fs = inode.overlay_fs()?;
     fs.require_upper()?;
     let state = inode.dir_state()?;
-    let _mutation_guard = state.mutation_lock.lock();
+    let _mutation_guard = state.mutation_lock.write();
 
     match super::lookup::find_locked(inode, name, &state) {
         Ok(_) => return Err(SystemError::EEXIST.into()),
@@ -239,7 +241,7 @@ pub(super) fn create(
     context: &vfs::permission::InodeOpContext,
 ) -> Result<Arc<dyn IndexNode>, crate::mm::allocation::MemoryAllocationError> {
     let state = inode.dir_state()?;
-    let _mutation_guard = state.mutation_lock.lock();
+    let _mutation_guard = state.mutation_lock.write();
     create_over_whiteout(
         inode,
         name,
@@ -259,7 +261,7 @@ pub(super) fn symlink(
     target: &str,
 ) -> Result<Arc<dyn IndexNode>, crate::mm::allocation::MemoryAllocationError> {
     let state = inode.dir_state()?;
-    let _mutation_guard = state.mutation_lock.lock();
+    let _mutation_guard = state.mutation_lock.write();
     let context = vfs::permission::InodeOpContext::legacy();
     create_over_whiteout(
         inode,
@@ -283,7 +285,7 @@ pub(super) fn mknod(
     context: &vfs::permission::InodeOpContext,
 ) -> Result<Arc<dyn IndexNode>, crate::mm::allocation::MemoryAllocationError> {
     let state = inode.dir_state()?;
-    let _mutation_guard = state.mutation_lock.lock();
+    let _mutation_guard = state.mutation_lock.write();
     if FileType::from(mode) == FileType::CharDevice && dev_t == WHITEOUT_DEV {
         return Err(SystemError::EPERM.into());
     }

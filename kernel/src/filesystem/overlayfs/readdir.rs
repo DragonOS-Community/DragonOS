@@ -19,7 +19,7 @@ pub(super) fn list_entries(inode: &OvlInode) -> Result<Vec<DirectoryEntry>, Syst
     let dot_ino = inode.metadata()?.inode_id.into() as u64;
     let dotdot_ino = inode.parent()?.metadata()?.inode_id.into() as u64;
     let state = inode.dir_state()?;
-    let _guard = state.mutation_lock.lock();
+    let _guard = state.mutation_lock.write();
     list_entries_locked(inode, &state, Some((dot_ino, dotdot_ino)))
 }
 

@@ -61,6 +61,7 @@ pub struct MmuGather<'mm> {
     freed_tables: bool,
     /// Accumulated physical pages pending release (dropped after flush_mmu_tlbonly)
     pending_pages: [Option<Arc<Page>>; RETIREMENT_BATCH],
+    page_buffer: Option<&'mm mut [Option<Arc<Page>>]>,
     pending_count: usize,
     pending_tables: DetachedUserTables,
     /// Stride shift (typically PAGE_SHIFT)
@@ -81,6 +82,7 @@ impl<'mm> MmuGather<'mm> {
             fullmm: false,
             freed_tables: false,
             pending_pages: core::array::from_fn(|_| None),
+            page_buffer: None,
             pending_count: 0,
             pending_tables: DetachedUserTables::new(),
             stride_shift: MMArch::PAGE_SHIFT as u8,
@@ -88,6 +90,23 @@ impl<'mm> MmuGather<'mm> {
             #[cfg(all(feature = "mm_selftest", target_arch = "x86_64"))]
             observer: crate::mm::tlb::selftest::observer_for(mm),
         }
+    }
+
+    /// Use caller-owned storage allocated before acquiring MM locks.
+    /// The caller must supply empty slots; completed gathers leave them empty.
+    pub(crate) fn gather_with_page_buffer(
+        mm: &'mm Arc<AddressSpace>,
+        page_buffer: Option<&'mm mut [Option<Arc<Page>>]>,
+    ) -> Self {
+        let mut gather = Self::gather(mm);
+        gather.page_buffer = page_buffer.filter(|slots| slots.len() > RETIREMENT_BATCH);
+        gather
+    }
+
+    fn page_slots(&mut self) -> &mut [Option<Arc<Page>>] {
+        self.page_buffer
+            .as_deref_mut()
+            .unwrap_or(&mut self.pending_pages)
     }
 
     /// Gather without a shootdown target. Used only from the mm-teardown path
@@ -103,6 +122,7 @@ impl<'mm> MmuGather<'mm> {
             fullmm: false,
             freed_tables: false,
             pending_pages: core::array::from_fn(|_| None),
+            page_buffer: None,
             pending_count: 0,
             pending_tables: DetachedUserTables::new(),
             stride_shift: MMArch::PAGE_SHIFT as u8,
@@ -161,9 +181,12 @@ impl<'mm> MmuGather<'mm> {
     /// May flush a full batch. No Page, page-manager or reclaimer guard may
     /// remain held: the barrier waits for remote CPUs before retiring owners.
     pub fn stash_page(&mut self, page: Arc<Page>) {
-        self.pending_pages[self.pending_count] = Some(page);
+        let index = self.pending_count;
+        let slots = self.page_slots();
+        slots[index] = Some(page);
+        let capacity = slots.len();
         self.pending_count += 1;
-        if self.pending_count == RETIREMENT_BATCH {
+        if self.pending_count == capacity {
             self.flush_mmu_tlbonly();
             self.flush_mmu_free();
         }
@@ -233,6 +256,7 @@ impl<'mm> MmuGather<'mm> {
     ///
     /// The caller must guarantee that TLB shootdown has already completed before calling this.
     pub fn flush_mmu_free(&mut self) {
+        let count = self.pending_count;
         #[cfg(all(feature = "mm_selftest", target_arch = "x86_64"))]
         if let Some(observer) = self.observer.clone() {
             // This check is at the real retirement boundary. A skipped flush
@@ -241,7 +265,7 @@ impl<'mm> MmuGather<'mm> {
                 self.flush_mmu_tlbonly();
             }
             assert!(observer.before_free(), "unsafe selftest page retirement");
-            for slot in &mut self.pending_pages[..self.pending_count] {
+            for slot in &mut self.page_slots()[..count] {
                 let Some(page) = slot.take() else { continue };
                 if page.phys_address().data()
                     == observer.frame.load(core::sync::atomic::Ordering::Acquire)
@@ -279,7 +303,7 @@ impl<'mm> MmuGather<'mm> {
             return;
         }
         // Drop all Arc<Page>, letting InnerPage::drop reach deallocate_page_frames
-        for slot in &mut self.pending_pages[..self.pending_count] {
+        for slot in &mut self.page_slots()[..count] {
             drop(slot.take());
         }
         self.pending_count = 0;

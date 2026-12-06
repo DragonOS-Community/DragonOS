@@ -282,7 +282,10 @@ impl ProcessManager {
             // Lock ordering matches Linux task_rq_lock(): pi_lock -> rq_lock.
             let mut pi_guard = pcb.sched_info().pi_lock_irqsave();
             let old_class = pcb.sched_info().sched_class();
-            if matches!(old_class, SchedClass::Stop | SchedClass::Idle) {
+            if old_class == SchedClass::Idle
+                || (old_class == SchedClass::Stop
+                    && !matches!(update, SchedulerUpdate::Nice { .. }))
+            {
                 return Err(SystemError::EINVAL);
             }
 
@@ -518,6 +521,14 @@ impl ProcessManager {
         }
 
         let class = pcb.sched_info().sched_class();
+        if class == SchedClass::Stop {
+            // Stop tasks participate in setpriority's UID and group walks.
+            // Record the visible nice value without touching their dispatch
+            // priority, queue position, or fair scheduler entity.
+            pcb.sched_info().set_static_prio(new_static_prio);
+            return Ok(());
+        }
+
         if pcb.sched_info().policy().is_realtime() {
             // `update_scheduler` rejects the idle class before reaching here,
             // so this is the realtime case. Linux takes its `rt`/`dl` early

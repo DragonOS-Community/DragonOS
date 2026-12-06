@@ -6,6 +6,7 @@ pub mod file;
 pub mod flock;
 pub mod inode_lifecycle;
 pub mod iov;
+pub(crate) mod lookup_names;
 pub mod mount;
 pub mod mount_api;
 pub mod open;
@@ -2182,6 +2183,13 @@ pub trait IndexNode: Any + Sync + Send + Debug + CastFromSync {
     fn find(&self, _name: &str) -> Result<Arc<dyn IndexNode>, SystemError> {
         // 若文件系统没有实现此方法，则返回"不支持"
         return Err(SystemError::ENOSYS);
+    }
+
+    /// Ordinary name lookups may overlap while the mount parent excludes mutations.
+    /// The backend coordinates lookups of the same name through inode publication.
+    /// The answer is stable for this inode and must not block or access the backend.
+    fn supports_parallel_lookup(&self) -> bool {
+        false
     }
 
     /// Follow existing mount projections without triggering a new automount.

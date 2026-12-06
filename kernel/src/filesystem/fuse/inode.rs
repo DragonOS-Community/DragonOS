@@ -19,8 +19,8 @@ use crate::{
     filesystem::{
         page_cache::PageCache,
         vfs::{
-            FileType, InodeFlags, InodeId, InodeMode, LinkMutationCoordinator, LinkRemovalOutcome,
-            Metadata,
+            lookup_names::LookupNames, FileType, InodeFlags, InodeId, InodeMode,
+            LinkMutationCoordinator, LinkRemovalOutcome, Metadata,
         },
     },
     libs::{
@@ -294,7 +294,7 @@ pub struct FuseNode {
     writeback_handles: Mutex<Vec<Arc<FuseWritebackHandle>>>,
     /// Serializes directory RPCs when the daemon requires ordered directory operations.
     directory_request_lock: Mutex<()>,
-    lookup_cache: Mutex<LruCache<String, FuseLookupCacheEntry>>,
+    lookup_cache: Mutex<FuseLookupCache>,
     /// Linux FUSE_I_INIT_RDPLUS equivalent for the first cache use of a child.
     readdirplus_init: AtomicBool,
     /// Linux FUSE_I_ADVISE_RDPLUS equivalent for the next directory batch.
@@ -336,6 +336,13 @@ pub struct FuseNode {
     /// LOOKUP 返回的 generation，用于检测 virtiofsd 复用 nodeid。
     generation: AtomicU64,
     stale: AtomicBool,
+}
+
+#[derive(Debug)]
+struct FuseLookupCache {
+    entries: LruCache<String, FuseLookupCacheEntry>,
+    // Allocate name coordination only when this inode actually resolves children.
+    names: Option<Arc<LookupNames>>,
 }
 
 #[derive(Debug, Clone)]
@@ -385,9 +392,10 @@ impl FuseNode {
             read_dma_prepare: ResourceMutex::new(()),
             writeback_handles: Mutex::new(Vec::new()),
             directory_request_lock: Mutex::new(()),
-            lookup_cache: Mutex::new(LruCache::new(
-                NonZeroUsize::new(Self::LOOKUP_CACHE_MAX_ENTRIES).unwrap(),
-            )),
+            lookup_cache: Mutex::new(FuseLookupCache {
+                entries: LruCache::new(NonZeroUsize::new(Self::LOOKUP_CACHE_MAX_ENTRIES).unwrap()),
+                names: None,
+            }),
             readdirplus_init: AtomicBool::new(false),
             readdirplus_advised: AtomicBool::new(false),
             writeback_barrier: RwSem::new(()),

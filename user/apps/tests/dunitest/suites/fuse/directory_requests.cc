@@ -14,7 +14,11 @@ namespace {
 using namespace std::chrono_literals;
 constexpr uint32_t kParallelDirops = 1u << 18;
 
-void check_directory_requests(bool parallel, bool plus) {
+enum class DirectoryRequest { Lookup, Readdir, Readdirplus };
+
+void check_directory_requests(bool parallel, DirectoryRequest operation) {
+    const bool second_lookup = operation == DirectoryRequest::Lookup;
+    const bool plus = operation == DirectoryRequest::Readdirplus;
     char directory[] = "/tmp/fuse_dirops_XXXXXX";
     ASSERT_NE(nullptr, mkdtemp(directory));
     int fd = open("/dev/fuse", O_RDWR | O_NONBLOCK);
@@ -39,9 +43,9 @@ void check_directory_requests(bool parallel, bool plus) {
         (parallel ? kParallelDirops : 0) | (plus ? FUSE_DO_READDIRPLUS : 0);
     simplefs_init(&args.fs);
     std::promise<uint64_t> lookup_id;
-    std::promise<uint32_t> first_readdir;
+    std::promise<uint32_t> second_request;
     auto held = lookup_id.get_future();
-    auto observed = first_readdir.get_future();
+    auto observed = second_request.get_future();
     std::atomic<bool> stop{false};
     std::thread daemon([&] {
         std::vector<unsigned char> buf(FUSE_TEST_BUF_SIZE);
@@ -60,8 +64,12 @@ void check_directory_requests(bool parallel, bool plus) {
                 lookup_id.set_value(header->unique);
                 continue;
             }
-            if (!recorded && (header->opcode == FUSE_READDIR || header->opcode == FUSE_READDIRPLUS)) {
-                first_readdir.set_value(header->opcode);
+            const bool requested_lookup = header->opcode == FUSE_LOOKUP &&
+                strcmp(reinterpret_cast<const char*>(header + 1), "other") == 0;
+            const bool requested_readdir =
+                header->opcode == FUSE_READDIR || header->opcode == FUSE_READDIRPLUS;
+            if (!recorded && (second_lookup ? requested_lookup : requested_readdir)) {
+                second_request.set_value(header->opcode);
                 recorded = true;
             }
             fuse_handle_one(&args, buf.data(), n);
@@ -82,11 +90,16 @@ void check_directory_requests(bool parallel, bool plus) {
             uint64_t unique = held.get();
             std::promise<void> starting;
             auto started = starting.get_future();
-            reader = std::async(std::launch::async, [dir, start = std::move(starting)]() mutable {
-                char entries[4096];
-                start.set_value();
-                return syscall(SYS_getdents64, dir, entries, sizeof(entries));
-            });
+            reader = std::async(std::launch::async,
+                [dir, second_lookup, start = std::move(starting)]() mutable -> long {
+                    start.set_value();
+                    if (second_lookup) {
+                        struct stat st{};
+                        return fstatat(dir, "other", &st, 0) < 0 ? errno : 0;
+                    }
+                    char entries[4096];
+                    return syscall(SYS_getdents64, dir, entries, sizeof(entries));
+                });
             started.wait();
             EXPECT_EQ(parallel, observed.wait_for(parallel ? 5s : 300ms) == std::future_status::ready);
             EXPECT_EQ(0, fuse_write_reply(fd, unique, -ENOENT, nullptr, 0));
@@ -111,11 +124,18 @@ void check_directory_requests(bool parallel, bool plus) {
     close(fd);
     if (lookup.valid()) { EXPECT_EQ(ENOENT, lookup.get()); }
     if (reader.valid()) {
-        EXPECT_GT(reader.get(), 0);
-        if (observed.wait_for(0s) == std::future_status::ready) {
-            EXPECT_EQ(static_cast<uint32_t>(plus ? FUSE_READDIRPLUS : FUSE_READDIR), observed.get());
+        const long result = reader.get();
+        if (second_lookup) {
+            EXPECT_EQ(ENOENT, result);
         } else {
-            ADD_FAILURE() << "directory read completed without a daemon request";
+            EXPECT_GT(result, 0);
+        }
+        if (observed.wait_for(0s) == std::future_status::ready) {
+            const uint32_t opcode = second_lookup ? FUSE_LOOKUP :
+                (plus ? FUSE_READDIRPLUS : FUSE_READDIR);
+            EXPECT_EQ(opcode, observed.get());
+        } else {
+            ADD_FAILURE() << "second operation completed without a daemon request";
         }
     }
     if (!clients_done) {
@@ -125,10 +145,16 @@ void check_directory_requests(bool parallel, bool plus) {
     EXPECT_EQ(0, rmdir(directory));
 }
 
-TEST(FuseDirectoryRequests, LookupSerializesReaddir) { check_directory_requests(false, false); }
-TEST(FuseDirectoryRequests, LookupSerializesReaddirplus) { check_directory_requests(false, true); }
-TEST(FuseDirectoryRequests, ParallelReaddir) { check_directory_requests(true, false); }
-TEST(FuseDirectoryRequests, ParallelReaddirplus) { check_directory_requests(true, true); }
+TEST(FuseDirectoryRequests, LookupSerializesReaddir) { check_directory_requests(false, DirectoryRequest::Readdir); }
+TEST(FuseDirectoryRequests, LookupSerializesReaddirplus) { check_directory_requests(false, DirectoryRequest::Readdirplus); }
+TEST(FuseDirectoryRequests, ParallelReaddir) { check_directory_requests(true, DirectoryRequest::Readdir); }
+TEST(FuseDirectoryRequests, ParallelReaddirplus) { check_directory_requests(true, DirectoryRequest::Readdirplus); }
+TEST(FuseDirectoryRequests, SerializedDistinctLookups) {
+    check_directory_requests(false, DirectoryRequest::Lookup);
+}
+TEST(FuseDirectoryRequests, ParallelDistinctLookups) {
+    check_directory_requests(true, DirectoryRequest::Lookup);
+}
 }  // namespace
 
 int main(int argc, char** argv) {

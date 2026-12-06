@@ -66,6 +66,30 @@ impl FuseNode {
             }
         }
 
+        let names = self
+            .lookup_cache
+            .lock()
+            .names
+            .get_or_insert_with(Default::default)
+            .clone();
+        names.with(name, || {
+            self.check_not_stale()?;
+            if let Some(name) = utf8_name {
+                if self.conn.permits_cached_lookup() {
+                    if let Some(child) = self.lookup_cached_child(name) {
+                        return Ok(Some(child as Arc<dyn IndexNode>));
+                    }
+                }
+            }
+            self.lookup_uncached_name(name, utf8_name)
+        })
+    }
+
+    fn lookup_uncached_name(
+        &self,
+        name: &[u8],
+        utf8_name: Option<&str>,
+    ) -> Result<Option<Arc<dyn IndexNode>>, SystemError> {
         let request_epoch = self.conn.sample_attr_epoch();
         let reply = self.directory_request(FUSE_LOOKUP, &Self::name_payload(name));
         let payload = match reply {
@@ -1524,6 +1548,10 @@ impl IndexNode for FuseNode {
 
     fn find(&self, name: &str) -> Result<Arc<dyn IndexNode>, SystemError> {
         self.find_bytes(name.as_bytes())
+    }
+
+    fn supports_parallel_lookup(&self) -> bool {
+        true
     }
 
     fn find_bytes(&self, name: &[u8]) -> Result<Arc<dyn IndexNode>, SystemError> {

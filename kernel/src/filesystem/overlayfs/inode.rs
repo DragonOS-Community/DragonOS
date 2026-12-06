@@ -8,6 +8,7 @@ use crate::driver::base::device::device_number::DeviceNumber;
 use crate::filesystem::fuse::inode::FuseNode;
 use crate::filesystem::page_cache::PageCache;
 use crate::filesystem::vfs::file::{File, FileFlags, FilePrivateData};
+use crate::filesystem::vfs::lookup_names::LookupNames;
 use crate::filesystem::vfs::syscall::RenameFlags;
 use crate::filesystem::vfs::utils::DName;
 use crate::filesystem::vfs::{
@@ -16,7 +17,10 @@ use crate::filesystem::vfs::{
     PostWriteSyncPolicy, SetMetadataMask,
 };
 use crate::libs::casting::DowncastArc;
-use crate::libs::mutex::{Mutex, MutexGuard};
+use crate::libs::{
+    mutex::{Mutex, MutexGuard},
+    rwsem::RwSem,
+};
 use crate::mm::VmFlags;
 use crate::time::PosixTimeSpec;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -150,6 +154,7 @@ struct DirStateData {
     // A name costs at least one unit, including all reserved context slots.
     lookup_weight: usize,
     backing_version: Option<Vec<DirVersion>>,
+    cache_generation: u64,
 }
 
 impl DirStateData {
@@ -169,8 +174,9 @@ pub(super) struct DirectoryInfo {
 #[derive(Debug)]
 pub(super) struct DirState {
     pub(super) id: u64,
-    pub(super) mutation_lock: Mutex<()>,
+    pub(super) mutation_lock: RwSem<()>,
     data: Mutex<DirStateData>,
+    lookup_names: LookupNames,
 }
 
 impl Default for DirState {
@@ -180,16 +186,27 @@ impl Default for DirState {
         assert_ne!(id, 0, "overlay directory state identity exhausted");
         Self {
             id,
-            mutation_lock: Mutex::new(()),
+            mutation_lock: RwSem::new(()),
             data: Mutex::new(DirStateData::default()),
+            lookup_names: LookupNames::default(),
         }
     }
 }
 
 impl DirState {
+    pub(super) fn lookup<T>(&self, name: &str, find: impl FnOnce() -> T) -> T {
+        let _directory = self.mutation_lock.read();
+        self.lookup_names.with(name.as_bytes(), find)
+    }
+
+    pub(super) fn lookup_generation(&self) -> u64 {
+        self.data.lock().cache_generation
+    }
+
     fn revalidate<'a>(data: &'a mut DirStateData, version: &[DirVersion]) -> &'a mut DirStateData {
         if data.backing_version.as_deref() != Some(version) {
             data.backing_version = Some(version.to_vec());
+            data.cache_generation = data.cache_generation.wrapping_add(1);
             data.readdir_cache = None;
             data.lookup_cache.clear();
             data.lookup_order.clear();
@@ -235,11 +252,15 @@ impl DirState {
 
     pub(super) fn cached_lookup(
         &self,
+        observed_generation: u64,
         version: Option<&[DirVersion]>,
         name: &str,
         context: Option<&lookup::LookupContext>,
-    ) -> (Weak<OvlInode>, u64) {
+    ) -> (Weak<OvlInode>, u64, Option<u64>) {
         let mut data = self.data.lock();
+        if data.cache_generation != observed_generation {
+            return (Weak::new(), 0, None);
+        }
         let context = if let Some(version) = version {
             Self::revalidate(&mut data, version);
             context
@@ -248,20 +269,26 @@ impl DirState {
             // Lower miss hints require a current directory version.
             None
         };
-        data.lookup_cache
+        let (child, slots) = data
+            .lookup_cache
             .get(name)
             .map(|entry| entry.for_context(context))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        (child, slots, Some(data.cache_generation))
     }
 
     pub(super) fn cache_lookup(
         &self,
+        generation: Option<u64>,
         name: &str,
         child: Weak<OvlInode>,
         context: Option<lookup::LookupContext>,
         slots: u64,
     ) {
         let mut data = self.data.lock();
+        if generation != Some(data.cache_generation) {
+            return;
+        }
         if let Some(entry) = data.lookup_cache.get_mut(name) {
             let before = entry.weight();
             entry.update(child, context, slots);
@@ -285,6 +312,7 @@ impl DirState {
 
     pub(super) fn modified(&self, names: &[&str]) {
         let mut data = self.data.lock();
+        data.cache_generation = data.cache_generation.wrapping_add(1);
         data.readdir_cache = None;
         for name in names {
             data.remove_lookup(name);
@@ -1167,6 +1195,10 @@ impl IndexNode for OvlInode {
 
     fn find(&self, name: &str) -> Result<Arc<dyn IndexNode>, system_error::SystemError> {
         lookup::find(self, name)
+    }
+
+    fn supports_parallel_lookup(&self) -> bool {
+        self.is_dir()
     }
 
     fn mknod(

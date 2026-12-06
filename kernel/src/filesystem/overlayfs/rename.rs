@@ -48,9 +48,8 @@ fn move_to_impl(
     let source_state = inode.dir_state()?;
     let target_state = target_ovl.dir_state()?;
     let _commit_guard = fs.mutation_lock.lock();
-    let result = if Arc::ptr_eq(&source_state, &target_state) {
-        let _guard = source_state.mutation_lock.lock();
-        move_to_locked(
+    let move_and_invalidate = || {
+        let result = move_to_locked(
             inode,
             old_name,
             &target_ovl,
@@ -58,39 +57,27 @@ fn move_to_impl(
             flags,
             (&source_state, &target_state),
             context,
-        )
-    } else if Arc::as_ptr(&source_state) < Arc::as_ptr(&target_state) {
-        let _source_guard = source_state.mutation_lock.lock();
-        let _target_guard = target_state.mutation_lock.lock();
-        move_to_locked(
-            inode,
-            old_name,
-            &target_ovl,
-            new_name,
-            flags,
-            (&source_state, &target_state),
-            context,
-        )
-    } else {
-        let _target_guard = target_state.mutation_lock.lock();
-        let _source_guard = source_state.mutation_lock.lock();
-        move_to_locked(
-            inode,
-            old_name,
-            &target_ovl,
-            new_name,
-            flags,
-            (&source_state, &target_state),
-            context,
-        )
-    };
-    if result.is_ok() {
-        source_state.modified(&[old_name, new_name]);
-        if !Arc::ptr_eq(&source_state, &target_state) {
-            target_state.modified(&[old_name, new_name]);
+        );
+        if result.is_ok() {
+            source_state.modified(&[old_name, new_name]);
+            if !Arc::ptr_eq(&source_state, &target_state) {
+                target_state.modified(&[old_name, new_name]);
+            }
         }
+        result
+    };
+    if Arc::ptr_eq(&source_state, &target_state) {
+        let _guard = source_state.mutation_lock.write();
+        move_and_invalidate()
+    } else if Arc::as_ptr(&source_state) < Arc::as_ptr(&target_state) {
+        let _source_guard = source_state.mutation_lock.write();
+        let _target_guard = target_state.mutation_lock.write();
+        move_and_invalidate()
+    } else {
+        let _target_guard = target_state.mutation_lock.write();
+        let _source_guard = source_state.mutation_lock.write();
+        move_and_invalidate()
     }
-    result
 }
 
 fn move_to_locked(
@@ -196,7 +183,7 @@ fn move_to_locked(
     };
     let _target_child_guard = target_child_state
         .as_ref()
-        .map(|state| state.mutation_lock.lock());
+        .map(|state| state.mutation_lock.write());
     if let (Some(target_child), Some(target_child_state)) =
         (target_child.as_ref(), target_child_state.as_ref())
     {

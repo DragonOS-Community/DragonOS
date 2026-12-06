@@ -169,10 +169,10 @@ pub(super) fn find(
         }
     }
     let state = inode.dir_state()?;
-    let _dir_guard = state.mutation_lock.lock();
-    find_locked(inode, name, &state)
+    state.lookup(name, || find_locked(inode, name, &state))
 }
 
+/// Requires the directory write lock, or its read lock and this name's lookup lock.
 pub(super) fn find_locked(
     inode: &OvlInode,
     name: &str,
@@ -187,6 +187,7 @@ fn find_locked_revalidated(
     state: &super::inode::DirState,
     replace_stale: bool,
 ) -> Result<Arc<dyn IndexNode>, system_error::SystemError> {
+    let generation = state.lookup_generation();
     let child_redirect = inode.child_redirect(name);
     let mut upper_inode = None;
     let mut upper_file_type = None;
@@ -216,7 +217,8 @@ fn find_locked_revalidated(
     } else {
         (None, None)
     };
-    let (cached, previous_slots) = state.cached_lookup(version.as_deref(), name, context.as_ref());
+    let (cached, previous_slots, publication) =
+        state.cached_lookup(generation, version.as_deref(), name, context.as_ref());
 
     let mut missing_slots = 0;
     let mut lower_inodes = Vec::new();
@@ -275,7 +277,7 @@ fn find_locked_revalidated(
 
     if upper_inode.is_none() && lower_inodes.is_empty() {
         if missing_slots != previous_slots || cached.strong_count() != 0 {
-            state.cache_lookup(name, Weak::new(), context, missing_slots);
+            state.cache_lookup(publication, name, Weak::new(), context, missing_slots);
         }
         return Err(SystemError::ENOENT);
     }
@@ -290,7 +292,13 @@ fn find_locked_revalidated(
             && same_backing_set(&cached, upper_inode.as_ref(), &lower_inodes)?
         {
             if missing_slots != previous_slots {
-                state.cache_lookup(name, Arc::downgrade(&cached), context, missing_slots);
+                state.cache_lookup(
+                    publication,
+                    name,
+                    Arc::downgrade(&cached),
+                    context,
+                    missing_slots,
+                );
             }
             return Ok(cached);
         }
@@ -316,7 +324,13 @@ fn find_locked_revalidated(
         return find_locked_revalidated(inode, name, state, true);
     };
 
-    state.cache_lookup(name, Arc::downgrade(&child), context, missing_slots);
+    state.cache_lookup(
+        publication,
+        name,
+        Arc::downgrade(&child),
+        context,
+        missing_slots,
+    );
 
     Ok(child)
 }

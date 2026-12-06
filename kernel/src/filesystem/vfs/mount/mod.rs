@@ -39,6 +39,7 @@ use crate::{
     },
 };
 use alloc::{
+    boxed::Box,
     collections::BTreeMap,
     string::{String, ToString},
     sync::{Arc, Weak},
@@ -958,10 +959,10 @@ pub struct VfsDentry {
     /// Serializes exact-edge attach/detach against rename/unlink/rmdir of this
     /// alias without holding a global mount lock across filesystem I/O.
     mount_gate: Mutex<()>,
-    /// Serializes lookup/registration and namespace mutations of this
-    /// directory's children. Layered copy-up may run while this per-directory
-    /// gate is held, but unrelated directories and filesystems remain free.
-    children_gate: Mutex<()>,
+    /// Orders child lookup and alias publication against directory mutations.
+    /// Lookups may share this gate when the backing inode coordinates names.
+    /// Layered copy-up may run while this per-directory gate is held.
+    children_gate: ChildrenGate,
     /// Global fast-path hint; namespace-local checks still inspect topology.
     mount_edges: AtomicUsize,
     automount_gate: Mutex<()>,
@@ -1057,7 +1058,7 @@ impl VfsDentry {
             fsnotify_superblock,
             file_type: metadata.file_type,
             mount_gate: Mutex::new(()),
-            children_gate: Mutex::new(()),
+            children_gate: ChildrenGate::Serial(Mutex::new(())),
             mount_edges: AtomicUsize::new(0),
             automount_gate: Mutex::new(()),
             anonymous: true,
@@ -1090,7 +1091,7 @@ impl VfsDentry {
             fsnotify_superblock,
             file_type: metadata.file_type,
             mount_gate: Mutex::new(()),
-            children_gate: Mutex::new(()),
+            children_gate: ChildrenGate::Serial(Mutex::new(())),
             mount_edges: AtomicUsize::new(0),
             automount_gate: Mutex::new(()),
             anonymous: false,
@@ -1171,6 +1172,41 @@ fn with_dentry_mount_gates<T, E>(
             let _right = right.mount_gate.lock();
             let _left = left.mount_gate.lock();
             operation()
+        }
+    }
+}
+
+#[derive(Debug)]
+enum ChildrenGate {
+    Serial(Mutex<()>),
+    Parallel(Box<RwSem<()>>),
+}
+
+enum ChildrenGuard<'a> {
+    Serial(#[allow(dead_code)] MutexGuard<'a, ()>),
+    Shared(#[allow(dead_code)] RwSemReadGuard<'a, ()>),
+    Exclusive(#[allow(dead_code)] RwSemWriteGuard<'a, ()>),
+}
+
+impl ChildrenGate {
+    fn lock(&self) -> ChildrenGuard<'_> {
+        match self {
+            Self::Serial(lock) => ChildrenGuard::Serial(lock.lock()),
+            Self::Parallel(lock) => ChildrenGuard::Exclusive(lock.write()),
+        }
+    }
+
+    fn lock_for_lookup(&self) -> ChildrenGuard<'_> {
+        match self {
+            Self::Serial(lock) => ChildrenGuard::Serial(lock.lock()),
+            Self::Parallel(lock) => ChildrenGuard::Shared(lock.read()),
+        }
+    }
+
+    fn try_lock(&self) -> Option<ChildrenGuard<'_>> {
+        match self {
+            Self::Serial(lock) => lock.try_lock().ok().map(ChildrenGuard::Serial),
+            Self::Parallel(lock) => lock.try_write().map(ChildrenGuard::Exclusive),
         }
     }
 }
@@ -1595,6 +1631,12 @@ impl SuperBlockState {
         if !registry.is_empty() && registry.len().is_multiple_of(256) {
             registry.retain(|_, dentry| dentry.strong_count() != 0);
         }
+        let children_gate =
+            if metadata.file_type == FileType::Dir && inode.supports_parallel_lookup() {
+                ChildrenGate::Parallel(Box::new(RwSem::new(())))
+            } else {
+                ChildrenGate::Serial(Mutex::new(()))
+            };
         let dentry = Arc::new(VfsDentry {
             id: DentryId::alloc(),
             inode,
@@ -1603,7 +1645,7 @@ impl SuperBlockState {
             fsnotify_superblock: self.fsnotify_id,
             file_type: metadata.file_type,
             mount_gate: Mutex::new(()),
-            children_gate: Mutex::new(()),
+            children_gate,
             mount_edges: AtomicUsize::new(0),
             automount_gate: Mutex::new(()),
             anonymous: false,
@@ -5877,9 +5919,9 @@ impl MountFSInode {
                 base.dentry
                     .children_gate
                     .try_lock()
-                    .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?
+                    .ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)?
             } else {
-                base.dentry.children_gate.lock()
+                base.dentry.children_gate.lock_for_lookup()
             };
             let _namespace_guard = if cache_only {
                 base.mount_fs

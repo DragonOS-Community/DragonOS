@@ -115,10 +115,9 @@ unsafe fn alloc_from_kernel_space() -> Result<(VirtAddr, PhysAddr, usize), Syste
         }
         Ok(())
     })();
-    // Never wait for an IPI under KSTACK_LOCK / KernelMapper. The still-owned
-    // run cannot be recycled while another CPU holds a stale guard translation.
-    flush_guard_translation(guard_vaddr);
     if let Err(error) = result {
+        // Finish the rollback before returning the run to the allocator.
+        flush_guard_translation(guard_vaddr);
         deallocate_page_frames(PhysPageFrame::new(paddr), count);
         return Err(error);
     }
@@ -188,22 +187,48 @@ impl KernelStack {
     pub const ALIGN: usize = 0x8000;
 
     pub fn new() -> Result<Self, SystemError> {
-        Self::new_with_account(None).map_err(|error| match error {
+        let stack = Self::allocate(None).map_err(|error| match error {
             crate::mm::allocation::MemoryAllocationError::System(error) => error,
             crate::mm::allocation::MemoryAllocationError::Physical => SystemError::ENOMEM,
             crate::mm::allocation::MemoryAllocationError::Charge(_) => {
                 unreachable!("unaccounted stack cannot fail admission")
             }
-        })
+        })?;
+        if let Some(guard) = stack.guard_page_address() {
+            flush_guard_translation(guard);
+        }
+        Ok(stack)
     }
 
-    pub(crate) fn new_accounted(
-        account: &Arc<ObjectAccount>,
-    ) -> Result<Self, crate::mm::allocation::MemoryAllocationError> {
-        Self::new_with_account(Some(account))
+    pub(super) fn new_task_pair(
+        first_account: Option<&Arc<ObjectAccount>>,
+        task: &ProcessControlBlock,
+    ) -> Result<(Self, Self), crate::mm::allocation::MemoryAllocationError> {
+        let kernel = Self::allocate(first_account)?;
+        let syscall_account = crate::cgroup::memory::object_for_task(task);
+        let syscall = Self::allocate(Some(&syscall_account))?;
+
+        // Both stacks are still private and the mapper locks are released.
+        // A failed second allocation drops the first stack and its protection.
+        if let (Some(first), Some(second)) =
+            (kernel.guard_page_address(), syscall.guard_page_address())
+        {
+            if crate::smp::cpu::smp_cpu_manager_initialized() {
+                crate::mm::tlb::flush_tlb_kernel_range_pair(
+                    (first, first + Self::SIZE),
+                    (second, second + Self::SIZE),
+                );
+            } else {
+                flush_guard_translation(first);
+                flush_guard_translation(second);
+            }
+        }
+
+        Ok((kernel, syscall))
     }
 
-    fn new_with_account(
+    // The caller must finish invalidating the guard before exposing the stack.
+    fn allocate(
         account: Option<&Arc<ObjectAccount>>,
     ) -> Result<Self, crate::mm::allocation::MemoryAllocationError> {
         let actual_size = if cfg!(feature = "kstack_protect") {

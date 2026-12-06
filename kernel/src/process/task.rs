@@ -674,7 +674,7 @@ impl ProcessControlBlock {
     /// ## Parameters
     ///
     /// - `name`: The process name.
-    /// - `kstack`: The kernel stack for the process.
+    /// - `stack_account`: Optional creator account for the first stack.
     /// - `resources`: the final shared or private resources prepared for this
     ///   birth; no temporary replacement resource is created here.
     ///
@@ -683,13 +683,12 @@ impl ProcessControlBlock {
     /// A new PCB.
     pub(crate) fn new(
         name: String,
-        kstack: KernelStack,
+        stack_account: Option<&Arc<crate::cgroup::memory::object::ObjectAccount>>,
         is_kthread: bool,
         resources: PreparedTaskResources,
     ) -> Result<Arc<Self>, crate::mm::allocation::MemoryAllocationError> {
         let current = ProcessManager::current_pcb();
-        let stack_account = crate::cgroup::memory::object_for_task(&current);
-        let syscall_stack = KernelStack::new_accounted(&stack_account)?;
+        let (kstack, syscall_stack) = KernelStack::new_task_pair(stack_account, &current)?;
         Self::do_create_pcb(name, kstack, syscall_stack, false, is_kthread, resources)
     }
 

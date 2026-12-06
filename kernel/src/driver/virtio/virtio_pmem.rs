@@ -46,10 +46,10 @@ use crate::{
         mutex::Mutex,
         rwsem::{RwSemReadGuard, RwSemWriteGuard},
         spinlock::{SpinLock, SpinLockGuard},
-        wait_queue::WaitQueue,
+        wait_queue::{WaitTimeout, Waiter, Waker},
     },
     mm::PhysAddr,
-    time::{sleep::nanosleep, PosixTimeSpec},
+    time::{sleep::nanosleep, Duration, PosixTimeSpec},
 };
 
 const VIRTIO_PMEM_BASENAME: &str = "virtio_pmem";
@@ -58,6 +58,7 @@ const VIRTIO_PMEM_REQ_TYPE_FLUSH: u32 = 0;
 const VIRTIO_PMEM_QUEUE_SIZE: usize = 4;
 const VIRTIO_PMEM_FLUSH_POLL_RETRIES: usize = 1000;
 const VIRTIO_PMEM_FLUSH_POLL_INTERVAL_NS: i64 = 1_000_000;
+const VIRTIO_PMEM_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum VirtIOPmemState {
@@ -92,6 +93,7 @@ struct InnerVirtIOPmemDevice {
     transport: Option<VirtIOTransport>,
     flush_queue: Option<VirtQueue<HalImpl, VIRTIO_PMEM_QUEUE_SIZE>>,
     pending_flush: Option<FlushRequest>,
+    flush_waker: Option<Arc<Waker>>,
     block_device: Option<Arc<PmemBlockDevice>>,
     state: VirtIOPmemState,
     admission_closed: bool,
@@ -114,7 +116,6 @@ pub struct VirtIOPmemDevice {
     inner: SpinLock<InnerVirtIOPmemDevice>,
     locked_kobj_state: LockedKObjectState,
     flush_mutex: Mutex<()>,
-    flush_wait: WaitQueue,
 }
 
 impl Debug for VirtIOPmemDevice {
@@ -182,6 +183,7 @@ impl VirtIOPmemDevice {
                 transport: Some(transport),
                 flush_queue: Some(flush_queue),
                 pending_flush: None,
+                flush_waker: None,
                 block_device: None,
                 state: VirtIOPmemState::ReadyNotPublished,
                 admission_closed: false,
@@ -198,7 +200,6 @@ impl VirtIOPmemDevice {
             }),
             locked_kobj_state: LockedKObjectState::default(),
             flush_mutex: Mutex::new(()),
-            flush_wait: WaitQueue::default(),
         });
         let deferred_irq = irq_setup.and_then(|setup| setup.into_deferred());
         Some((device, deferred_irq))
@@ -310,24 +311,76 @@ impl VirtIOPmemDevice {
     }
 
     fn wait_for_pending_flush(&self) -> Result<(), SystemError> {
-        for _ in 0..VIRTIO_PMEM_FLUSH_POLL_RETRIES {
-            {
-                let mut inner = self.inner();
-                if let Some(result) = self.take_completed_flush_locked(&mut inner) {
-                    return result;
-                }
-                if inner.state >= VirtIOPmemState::Quiescing {
-                    return Err(SystemError::EIO);
-                }
-                if inner.pending_flush.is_none() {
-                    return Ok(());
-                }
+        let irq_enabled = {
+            let mut inner = self.inner();
+            if let Some(result) = self.flush_result_locked(&mut inner) {
+                return result;
             }
-            nanosleep(PosixTimeSpec::new(0, VIRTIO_PMEM_FLUSH_POLL_INTERVAL_NS))?;
+            inner.irq.is_some()
+        };
+
+        let result = if irq_enabled {
+            self.wait_for_flush_irq()
+        } else {
+            self.poll_for_flush()
+        };
+
+        if result == Err(SystemError::ETIMEDOUT) {
+            warn!("VirtIOPmem: flush timed out while descriptor is still owned by the device");
+        }
+        result
+    }
+
+    /// The caller holds flush_mutex, so only one flush wait can register
+    /// at a time.
+    fn wait_for_flush_irq(&self) -> Result<(), SystemError> {
+        let deadline = WaitTimeout::deadline_after(VIRTIO_PMEM_FLUSH_TIMEOUT);
+        let (waiter, waker) = Waiter::try_new_pair()?;
+        let _timeout = WaitTimeout::start(deadline, &waker)?;
+        {
+            let mut inner = self.inner();
+            if let Some(result) = self.flush_result_locked(&mut inner) {
+                return result;
+            }
+            inner.flush_waker = Some(waker);
         }
 
-        warn!("VirtIOPmem: flush timed out while descriptor is still owned by the device");
+        let wait_result = waiter.wait(true);
+        let (registered, result) = {
+            let mut inner = self.inner();
+            (
+                inner.flush_waker.take(),
+                self.flush_result_locked(&mut inner),
+            )
+        };
+        // The IRQ is the only other owner that can take the registration.
+        drop(registered);
+        result.unwrap_or_else(|| wait_result.and(Err(SystemError::ETIMEDOUT)))
+    }
+
+    fn poll_for_flush(&self) -> Result<(), SystemError> {
+        for _ in 0..VIRTIO_PMEM_FLUSH_POLL_RETRIES {
+            nanosleep(PosixTimeSpec::new(0, VIRTIO_PMEM_FLUSH_POLL_INTERVAL_NS))?;
+            if let Some(result) = self.flush_result_locked(&mut self.inner()) {
+                return result;
+            }
+        }
         Err(SystemError::ETIMEDOUT)
+    }
+
+    fn flush_result_locked(
+        &self,
+        inner: &mut InnerVirtIOPmemDevice,
+    ) -> Option<Result<(), SystemError>> {
+        self.take_completed_flush_locked(inner).or_else(|| {
+            if inner.state >= VirtIOPmemState::Quiescing {
+                Some(Err(SystemError::EIO))
+            } else if inner.pending_flush.is_none() {
+                Some(Ok(()))
+            } else {
+                None
+            }
+        })
     }
 
     fn take_completed_flush_locked(
@@ -564,10 +617,14 @@ impl VirtIODevice for VirtIOPmemDevice {
         if !acked && !inner.irq_is_msix {
             return Ok(IrqReturn::NotHandled);
         }
-        let completed = self.complete_flush_locked(&mut inner);
+        let waker = if self.complete_flush_locked(&mut inner) {
+            inner.flush_waker.take()
+        } else {
+            None
+        };
         drop(inner);
-        if completed {
-            self.flush_wait.wakeup_all(None);
+        if let Some(waker) = waker {
+            waker.wake();
         }
         Ok(IrqReturn::Handled)
     }

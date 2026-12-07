@@ -298,6 +298,52 @@ mod tests {
     }
 
     #[test]
+    fn builds_direct_map_across_all_boot_module_holes() {
+        use crate::mm::memblock::{PVM_MAX_BOOT_MODULES, PVM_MAX_BOOT_RESERVATIONS};
+
+        use super::super::{
+            boot_memory::{split_ram, BootReservations},
+            boot_paging::DirectArena,
+        };
+
+        let mut exclusions = BootReservations::<PVM_MAX_BOOT_RESERVATIONS>::new();
+        let first_module = 128 << 20;
+        for module in 0..PVM_MAX_BOOT_MODULES {
+            exclusions
+                .push(first_module + module as u64 * LARGE + PAGE, PAGE)
+                .unwrap();
+        }
+        let excluded = exclusions.finish();
+        let available = || {
+            split_ram(PAGE..(512 << 20), excluded)
+                .filter(|region| !region.reserved)
+                .map(|region| region.extent)
+        };
+        let window = DIRECT..DIRECT + (1 << 39);
+        let arena = DirectArena::select(&window, available()).unwrap();
+        let mut memory = Memory::new(1);
+        memory.pool = ArenaFrames::new(arena.physical.clone()).unwrap();
+        let roots = build_roots(&mut memory, BOOT_ROOT, FIXMAP_PT, &window, available()).unwrap();
+        let next_slot = window.end..window.end + (1 << 30);
+        pin_kernel_slots(&mut memory, roots.supervisor, next_slot).unwrap();
+        let end = memory.pool.consumed().end;
+        assert!(end < arena.physical.end);
+        assert_eq!(memory.pages[&roots.user], [0; TABLE_ENTRIES]);
+        for hole in excluded {
+            let address = DIRECT + hole.start;
+            let pt = walk_to_level(roots.supervisor, address, 3, 0, |parent, slot, level| {
+                table_address(level, memory.entry(parent, slot))
+            })
+            .unwrap();
+            assert_eq!(memory.entry(pt, index(address, 0)), 0);
+            assert_eq!(
+                memory.entry(pt, index(address + PAGE, 0)),
+                hole.end | DIRECT_RAM_FLAGS
+            );
+        }
+    }
+
+    #[test]
     fn allocates_owned_tables_preserves_boot_branch_and_leaves_holes() {
         let mut memory = Memory::new(10);
         let roots = build_roots(

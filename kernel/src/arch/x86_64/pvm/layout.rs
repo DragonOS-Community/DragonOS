@@ -62,28 +62,53 @@ pub(super) struct RuntimeMemory<const N: usize> {
 }
 
 impl<const N: usize> RuntimeMemory<N> {
+    #[cfg(test)]
     pub(super) fn new(
         layout: RuntimeLayout,
         ranges: impl Iterator<Item = Range<u64>>,
     ) -> Option<Self> {
-        let mut ram = [const { 0..0 }; N];
-        let mut count = 0;
+        let mut memory = Self {
+            layout,
+            ram: [const { 0..0 }; N],
+            count: 0,
+        };
+        memory.populate(ranges)?;
+        Some(memory)
+    }
+
+    /// # Safety
+    /// The caller supplies aligned, writable storage exclusively owned for initialization.
+    pub(super) unsafe fn init_in_place(
+        storage: *mut Self,
+        layout: RuntimeLayout,
+        ranges: impl Iterator<Item = Range<u64>>,
+    ) -> Option<()> {
+        core::ptr::addr_of_mut!((*storage).layout).write(layout);
+        let ram = core::ptr::addr_of_mut!((*storage).ram).cast::<Range<u64>>();
+        for index in 0..N {
+            ram.add(index).write(0..0);
+        }
+        core::ptr::addr_of_mut!((*storage).count).write(0);
+        (*storage).populate(ranges)
+    }
+
+    fn populate(&mut self, ranges: impl Iterator<Item = Range<u64>>) -> Option<()> {
         let mut last_end = 0;
-        let image_end = layout.image_gpa + (layout.image.end - layout.image.start);
+        let image_end = self.layout.image_gpa + (self.layout.image.end - self.layout.image.start);
         for range in ranges {
             if range.start < last_end
                 || range.is_empty()
-                || range.end > layout.direct.end - layout.direct.start
+                || range.end > self.layout.direct.end - self.layout.direct.start
                 || !(range.start | range.end).is_multiple_of(PAGE_SIZE)
-                || (range.start < image_end && layout.image_gpa < range.end)
+                || (range.start < image_end && self.layout.image_gpa < range.end)
             {
                 return None;
             }
             last_end = range.end;
-            *ram.get_mut(count)? = range;
-            count += 1;
+            *self.ram.get_mut(self.count)? = range;
+            self.count += 1;
         }
-        (count != 0).then_some(Self { layout, ram, count })
+        (self.count != 0).then_some(())
     }
 
     pub(super) fn ram(&self) -> &[Range<u64>] {

@@ -334,7 +334,7 @@ unsafe fn finish_memory_handoff(
     image_va: u64,
     image_gpa: u64,
 ) -> (BootRoots, core::ops::Range<u64>) {
-    let Some(memory) = BootMemory::new(
+    let Some(memory) = memory::prepare(
         layout.clone(),
         mem_block_manager().to_iter_available().map(|region| {
             let start = region.base.data() as u64;
@@ -343,7 +343,7 @@ unsafe fn finish_memory_handoff(
     ) else {
         reject(b"DRAGONOS_PVM reject-bsp-direct-ranges\r\n");
     };
-    let Some((roots, consumed, probe)) = install_direct_map(&memory, supervisor, arena) else {
+    let Some((roots, consumed, probe)) = install_direct_map(memory, supervisor, arena) else {
         reject(b"DRAGONOS_PVM reject-bsp-direct-map\r\n");
     };
     serial::write(b"DRAGONOS_PVM_DIRECT pages=");

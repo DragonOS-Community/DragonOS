@@ -1,6 +1,10 @@
 use core::ops::Range;
 
+use crate::mm::memblock::MEMBLOCK_REGION_CAPACITY;
+
 use super::boot_reader::{GPA_LIMIT, PAGE_SIZE};
+
+pub(super) type BootMemory = super::layout::RuntimeMemory<MEMBLOCK_REGION_CAPACITY>;
 
 pub(super) struct BootReservations<const CAPACITY: usize> {
     ranges: [Range<u64>; CAPACITY],
@@ -120,5 +124,49 @@ mod tests {
         exclusions.push(GPA_LIMIT - 1, 1).unwrap();
         assert!(exclusions.push(0x1000, 1).is_none());
         assert_eq!(exclusions.finish(), &[GPA_LIMIT - 0x1000..GPA_LIMIT]);
+    }
+
+    #[test]
+    fn handoff_accepts_ram_split_by_all_boot_modules() {
+        use crate::mm::memblock::{
+            INITIAL_MEMORY_REGIONS_NUM, PVM_MAX_BOOT_MODULES, PVM_MAX_BOOT_RESERVATIONS,
+        };
+
+        use super::super::{layout::RuntimeLayout, range::LinearRange, range::IMAGE_WINDOW_SIZE};
+
+        let page = PAGE_SIZE as u64;
+        let window = LinearRange::for_four_levels(0xffff_ffff_ffb3_ff93, 1).unwrap();
+        let image_gpa = 32 << 20;
+        let image_start = window.end() - IMAGE_WINDOW_SIZE + image_gpa;
+        let image_length = 1 << 20;
+        let layout =
+            RuntimeLayout::new(&window, image_start..image_start + image_length, image_gpa)
+                .unwrap();
+        let mut exclusions = BootReservations::<PVM_MAX_BOOT_RESERVATIONS>::new();
+        exclusions.push(0, page).unwrap();
+        exclusions.push(0xa0000, 0x60000).unwrap();
+        exclusions.push(image_gpa, image_length).unwrap();
+        let first_module = 128 << 20;
+        for module in 0..PVM_MAX_BOOT_MODULES {
+            exclusions
+                .push(first_module + module as u64 * 2 * page, page)
+                .unwrap();
+        }
+        let reserved = exclusions.finish();
+        let available = || {
+            split_ram(0..(512 << 20), reserved)
+                .filter(|region| !region.reserved)
+                .map(|region| region.extent)
+        };
+        let count = available().count();
+        assert!(count > INITIAL_MEMORY_REGIONS_NUM);
+        let mut storage = core::mem::MaybeUninit::<BootMemory>::uninit();
+        let memory = unsafe {
+            BootMemory::init_in_place(storage.as_mut_ptr(), layout, available()).unwrap();
+            storage.assume_init_ref()
+        };
+        assert_eq!(memory.ram().len(), count);
+        assert!(memory.phys_to_virt(first_module).is_none());
+        assert!(memory.phys_to_virt(first_module + page).is_some());
     }
 }

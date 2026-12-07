@@ -1,29 +1,44 @@
 use core::{
+    mem::MaybeUninit,
     ops::Range,
-    ptr::{addr_of, addr_of_mut},
+    ptr::{addr_of_mut, null_mut},
+    sync::atomic::{AtomicBool, AtomicPtr, Ordering},
 };
 
-use crate::{libs::once::Once, mm::memblock::INITIAL_MEMORY_REGIONS_NUM};
+pub(super) use super::boot_memory::BootMemory;
+use super::layout::RuntimeLayout;
 
-pub(super) type BootMemory = super::layout::RuntimeMemory<INITIAL_MEMORY_REGIONS_NUM>;
+static PREPARE_STARTED: AtomicBool = AtomicBool::new(false);
+static PUBLISHED: AtomicPtr<BootMemory> = AtomicPtr::new(null_mut());
+static mut MEMORY: MaybeUninit<BootMemory> = MaybeUninit::uninit();
 
-static PUBLISHED: Once = Once::new();
-static mut MEMORY: Option<BootMemory> = None;
+pub(super) fn prepare(
+    layout: RuntimeLayout,
+    ranges: impl Iterator<Item = Range<u64>>,
+) -> Option<&'static BootMemory> {
+    if PREPARE_STARTED.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let storage = addr_of_mut!(MEMORY).cast::<BootMemory>();
+    unsafe {
+        BootMemory::init_in_place(storage, layout, ranges)?;
+        Some(&*storage)
+    }
+}
 
-pub(super) fn publish(memory: BootMemory) -> bool {
-    let mut installed = false;
-    PUBLISHED.call_once(|| {
-        unsafe { addr_of_mut!(MEMORY).write(Some(memory)) };
-        installed = true;
-    });
-    installed
+pub(super) fn publish(memory: &'static BootMemory) -> bool {
+    PUBLISHED
+        .compare_exchange(
+            null_mut(),
+            core::ptr::from_ref(memory).cast_mut(),
+            Ordering::Release,
+            Ordering::Relaxed,
+        )
+        .is_ok()
 }
 
 fn published() -> Option<&'static BootMemory> {
-    if !PUBLISHED.is_completed() {
-        return None;
-    }
-    unsafe { (&*addr_of!(MEMORY)).as_ref() }
+    unsafe { PUBLISHED.load(Ordering::Acquire).as_ref() }
 }
 
 pub(in crate::arch::x86_64) fn phys_to_virt(gpa: u64) -> Option<u64> {

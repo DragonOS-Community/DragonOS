@@ -1,5 +1,5 @@
 use alloc::sync::Arc;
-use hashbrown::HashMap;
+use hashbrown::{hash_map::Entry, HashMap};
 use system_error::SystemError;
 use unified_init::macros::unified_init;
 
@@ -11,7 +11,7 @@ use crate::{
         IrqNumber,
     },
     init::initcall::INITCALL_CORE,
-    libs::{rwlock::RwLock, spinlock::SpinLock},
+    libs::rwlock::RwLock,
 };
 
 use super::VirtIODevice;
@@ -24,9 +24,13 @@ pub fn virtio_irq_manager() -> &'static VirtIOIrqManager {
 }
 
 pub struct VirtIOIrqManager {
-    registration_lock: SpinLock<()>,
-    map: RwLock<HashMap<Arc<DeviceId>, Arc<dyn VirtIODevice>>>,
-    callbacks: RwLock<HashMap<Arc<DeviceId>, Arc<dyn VirtioIrqCallback>>>,
+    targets: RwLock<HashMap<Arc<DeviceId>, VirtioIrqTarget>>,
+}
+
+#[derive(Clone)]
+enum VirtioIrqTarget {
+    Device(Arc<dyn VirtIODevice>),
+    Callback(Arc<dyn VirtioIrqCallback>),
 }
 
 pub trait VirtioIrqCallback: Send + Sync {
@@ -35,51 +39,19 @@ pub trait VirtioIrqCallback: Send + Sync {
 
 impl VirtIOIrqManager {
     fn new() -> Self {
-        VirtIOIrqManager {
-            registration_lock: SpinLock::new(()),
-            map: RwLock::new(HashMap::new()),
-            callbacks: RwLock::new(HashMap::new()),
+        Self {
+            targets: RwLock::new(HashMap::new()),
         }
     }
 
-    /// Registers a new device in the virtio interrupt request (IRQ) mapping.
-    ///
-    /// # Parameters
-    ///
-    /// - `device` - The device object implementing the `VirtIODevice` trait, wrapped in an `Arc` smart pointer.
-    ///
-    /// # Returns
-    ///
-    /// - If the device is successfully registered, returns `Ok(())`.
-    /// - If the device ID already exists in the mapping, returns `Err(SystemError::EEXIST)`.
     pub fn register_device(&self, device: Arc<dyn VirtIODevice>) -> Result<(), SystemError> {
-        let _guard = self.registration_lock.lock_irqsave();
-        if self.callbacks.read_irqsave().contains_key(device.dev_id()) {
-            return Err(SystemError::EEXIST);
-        }
-        let mut map = self.map.write_irqsave();
-
-        if map.contains_key(device.dev_id()) {
-            return Err(SystemError::EEXIST);
-        }
-
-        map.insert(device.dev_id().clone(), device);
-
-        return Ok(());
+        self.register(device.dev_id().clone(), VirtioIrqTarget::Device(device))
     }
 
-    /// Unregisters a device.
-    ///
-    /// This function removes the specified device from the internal mapping. The device is identified by its device ID.
-    ///
-    /// # Parameters
-    ///
-    /// - `dev_id` - The device ID of the device to be unregistered.
-    #[allow(dead_code)]
     pub fn unregister_device(&self, dev_id: &Arc<DeviceId>) {
-        let _guard = self.registration_lock.lock_irqsave();
-        let mut map = self.map.write_irqsave();
-        map.remove(dev_id);
+        self.unregister(dev_id, |target| {
+            matches!(target, VirtioIrqTarget::Device(_))
+        });
     }
 
     pub fn register_callback(
@@ -87,41 +59,40 @@ impl VirtIOIrqManager {
         dev_id: Arc<DeviceId>,
         callback: Arc<dyn VirtioIrqCallback>,
     ) -> Result<(), SystemError> {
-        let _guard = self.registration_lock.lock_irqsave();
-        if self.map.read_irqsave().contains_key(&dev_id) {
-            return Err(SystemError::EEXIST);
-        }
-
-        let mut callbacks = self.callbacks.write_irqsave();
-        if callbacks.contains_key(&dev_id) {
-            return Err(SystemError::EEXIST);
-        }
-        callbacks.insert(dev_id, callback);
-        Ok(())
+        self.register(dev_id, VirtioIrqTarget::Callback(callback))
     }
 
     pub fn unregister_callback(&self, dev_id: &Arc<DeviceId>) {
-        let _guard = self.registration_lock.lock_irqsave();
-        let mut callbacks = self.callbacks.write_irqsave();
-        callbacks.remove(dev_id);
+        self.unregister(dev_id, |target| {
+            matches!(target, VirtioIrqTarget::Callback(_))
+        });
     }
 
-    /// Looks up and returns the device with the specified device ID.
-    ///
-    /// # Parameters
-    /// - `dev_id` - The device ID of the device to look up.
-    ///
-    /// # Returns
-    /// - If the device is found, returns `Some` containing the device.
-    /// - If no device is found, returns `None`.
-    pub fn lookup_device(&self, dev_id: &Arc<DeviceId>) -> Option<Arc<dyn VirtIODevice>> {
-        let map = self.map.read_irqsave();
-        map.get(dev_id).cloned()
+    fn register(&self, dev_id: Arc<DeviceId>, target: VirtioIrqTarget) -> Result<(), SystemError> {
+        let mut targets = self.targets.write_irqsave();
+        match targets.entry(dev_id) {
+            Entry::Vacant(entry) => {
+                entry.insert(target);
+                Ok(())
+            }
+            Entry::Occupied(_) => Err(SystemError::EEXIST),
+        }
     }
 
-    pub fn lookup_callback(&self, dev_id: &Arc<DeviceId>) -> Option<Arc<dyn VirtioIrqCallback>> {
-        let callbacks = self.callbacks.read_irqsave();
-        callbacks.get(dev_id).cloned()
+    fn unregister(&self, dev_id: &Arc<DeviceId>, matches: impl FnOnce(&VirtioIrqTarget) -> bool) {
+        let removed = {
+            let mut targets = self.targets.write_irqsave();
+            if targets.get(dev_id).is_some_and(matches) {
+                targets.remove_entry(dev_id)
+            } else {
+                None
+            }
+        };
+        drop(removed);
+    }
+
+    fn lookup(&self, dev_id: &Arc<DeviceId>) -> Option<VirtioIrqTarget> {
+        self.targets.read_irqsave().get(dev_id).cloned()
     }
 }
 
@@ -134,14 +105,7 @@ fn init_virtio_irq_manager() -> Result<(), SystemError> {
     return Ok(());
 }
 
-/// `DefaultVirtioIrqHandler` is the default interrupt handler for virtio devices.
-///
-/// This handler is invoked when a virtio device raises an interrupt.
-///
-/// It first checks whether the device ID exists, then attempts to look up the device
-/// (or callback) associated with the device ID. If a device or callback is found, it
-/// delegates interrupt handling to it. Otherwise it returns `IrqReturn::NotHandled`,
-/// indicating that the interrupt was not handled.
+/// Dispatches a Virtio IRQ to the registered device or callback.
 #[derive(Debug)]
 pub(super) struct DefaultVirtioIrqHandler;
 
@@ -158,14 +122,10 @@ impl IrqHandler for DefaultVirtioIrqHandler {
             .downcast::<DeviceId>()
             .map_err(|_| SystemError::EINVAL)?;
 
-        if let Some(dev) = virtio_irq_manager().lookup_device(&dev_id) {
-            return dev.handle_irq(irq);
-        } else if let Some(callback) = virtio_irq_manager().lookup_callback(&dev_id) {
-            return callback.handle_irq(irq);
-        } else {
-            // No device or callback bound, so the interrupt cannot be handled
-            // warn!("No device found for IRQ: {:?}", irq);
-            return Ok(IrqReturn::NotHandled);
+        match virtio_irq_manager().lookup(&dev_id) {
+            Some(VirtioIrqTarget::Device(device)) => device.handle_irq(irq),
+            Some(VirtioIrqTarget::Callback(callback)) => callback.handle_irq(irq),
+            None => Ok(IrqReturn::NotHandled),
         }
     }
 }

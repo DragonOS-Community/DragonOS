@@ -121,12 +121,16 @@ def check_responsive(page, fixture_url, output, timeout_ms):
     image_requests, image_responses = [], []
 
     def on_request(request):
-        if request.resource_type == "image":
+        if request.resource_type == "image" and request.redirected_from is None:
             image_requests.append(request.url)
 
     def on_response(response):
-        if response.request.resource_type == "image":
-            image_responses.append((response.url, response.status))
+        request = response.request
+        if request.resource_type != "image":
+            return
+        while request.redirected_from is not None:
+            request = request.redirected_from
+        image_responses.append((request.url, response.status))
 
     page.on("request", on_request)
     page.on("response", on_response)

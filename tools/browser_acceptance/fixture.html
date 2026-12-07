@@ -34,13 +34,15 @@
     const asset = size => new URL(
       'responsive.svg?' + new URLSearchParams({ case: responsive, size }), document.baseURI
     ).href;
-    window.responsiveImages = { wide: asset('wide'), narrow: asset('narrow') };
+    const sources = { wide: asset('wide'), narrow: asset('narrow') };
+    window.responsiveImages = sources;
     image.addEventListener('load', () => {
-      window.firstImage ??= new URL(image.currentSrc).searchParams.get('size');
+      window.firstImage ??= image.currentSrc === sources.wide ? 'wide'
+        : image.currentSrc === sources.narrow ? 'narrow' : 'unknown';
     });
     image.addEventListener('error', () => { window.firstImage ??= 'error'; });
-    picture.querySelector('source').srcset = window.responsiveImages.wide;
-    image.src = window.responsiveImages.narrow;
+    picture.querySelector('source').srcset = sources.wide;
+    image.src = sources.narrow;
     document.body.append(picture);
   }
 </script>

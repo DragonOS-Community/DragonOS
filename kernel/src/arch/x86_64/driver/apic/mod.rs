@@ -652,7 +652,15 @@ impl LocalAPIC for CurrentApic {
             }
         }
         info!("Initializing apic for cpu {:?}", cpu_id);
-        if X2Apic::support() && X2Apic.init_current_cpu() {
+        #[cfg(feature = "pvm")]
+        if cpu_id.data() != 0
+            && LOCAL_APIC_ENABLE_TYPE.load(Ordering::SeqCst) == LocalApicEnableType::X2Apic
+        {
+            // Runtime APIC operations use the mode chosen on the BSP.
+            return X2Apic.init_current_cpu();
+        }
+        let try_x2apic = X2Apic::support() && (!cfg!(feature = "pvm") || cpu_id.data() == 0);
+        if try_x2apic && X2Apic.init_current_cpu() {
             if cpu_id.data() == 0 {
                 LOCAL_APIC_ENABLE_TYPE.store(LocalApicEnableType::X2Apic, Ordering::SeqCst);
             }
@@ -662,12 +670,26 @@ impl LocalAPIC for CurrentApic {
             if cpu_id.data() == 0 {
                 LOCAL_APIC_ENABLE_TYPE.store(LocalApicEnableType::XApic, Ordering::SeqCst);
             }
-            let apic_base = PhysAddr::new(unsafe { rdmsr(IA32_APIC_BASE) as usize & 0xFFFF_0000 });
+            #[cfg(not(feature = "pvm"))]
+            let base_mask = 0xFFFF_0000;
+            #[cfg(feature = "pvm")]
+            let base_mask = 0x000F_FFFF_FFFF_F000;
+            let apic_base = PhysAddr::new(unsafe { rdmsr(IA32_APIC_BASE) as usize & base_mask });
             #[cfg(feature = "pvm")]
             if apic_base.data() == 0 {
                 return false;
             }
             let xapic_instance = unsafe { XApic::new(apic_base) };
+            #[cfg(feature = "pvm")]
+            let xapic_instance = match xapic_instance {
+                Ok(instance) => instance,
+                Err(error) => {
+                    log::error!("Cannot set up xAPIC on CPU {cpu_id:?}: {error:?}");
+                    return false;
+                }
+            };
+            #[cfg(not(feature = "pvm"))]
+            let xapic_instance = xapic_instance.expect("Fail to map MMIO for XAPIC");
 
             let mut cur = current_xapic_instance().borrow_mut();
             if cur.is_none() {
@@ -785,25 +807,8 @@ impl LocalAPIC for CurrentApic {
 
 #[cfg(feature = "pvm")]
 pub(in crate::arch::x86_64) fn write_startup_icr(icr: Icr) -> Result<(), SystemError> {
-    use crate::{
-        arch::{CurrentIrqArch, CurrentTimeArch},
-        exception::InterruptArch,
-        time::TimeArch,
-    };
+    use crate::{arch::CurrentIrqArch, exception::InterruptArch};
     use x86::msr::IA32_X2APIC_ICR;
-
-    const DELIVERY_PENDING: u32 = 1 << 12;
-    const DELIVERY_TIMEOUT_NS: usize = 1_000_000;
-    fn wait_for_delivery_pending_to_clear(read_icr: impl Fn() -> u32) -> Result<(), SystemError> {
-        let end = CurrentTimeArch::cal_expire_cycles(DELIVERY_TIMEOUT_NS);
-        while read_icr() & DELIVERY_PENDING != 0 {
-            if CurrentTimeArch::get_cycles() >= end {
-                return Err(SystemError::ETIMEDOUT);
-            }
-            core::hint::spin_loop();
-        }
-        Ok(())
-    }
 
     // xAPIC's destination and command writes must stay together on this CPU.
     let _irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
@@ -834,6 +839,34 @@ pub(in crate::arch::x86_64) fn write_startup_icr(icr: Icr) -> Result<(), SystemE
         }
         wait_for_delivery_pending_to_clear(read_icr)
     }
+}
+
+#[cfg(feature = "pvm")]
+fn wait_for_delivery_pending_to_clear(read_icr: impl Fn() -> u32) -> Result<(), SystemError> {
+    use crate::{arch::CurrentTimeArch, time::TimeArch};
+
+    const DELIVERY_PENDING: u32 = 1 << 12;
+    const DELIVERY_TIMEOUT_NS: usize = 1_000_000;
+    const EARLY_DELIVERY_POLL_LIMIT: usize = 4096;
+    // The BSP can initialize xAPIC before the TSC frequency is known.
+    if super::tsc::TSCManager::cpu_khz() == 0 {
+        for _ in 0..EARLY_DELIVERY_POLL_LIMIT {
+            if read_icr() & DELIVERY_PENDING == 0 {
+                return Ok(());
+            }
+            core::hint::spin_loop();
+        }
+        return Err(SystemError::ETIMEDOUT);
+    }
+
+    let end = CurrentTimeArch::cal_expire_cycles(DELIVERY_TIMEOUT_NS);
+    while read_icr() & DELIVERY_PENDING != 0 {
+        if CurrentTimeArch::get_cycles() >= end {
+            return Err(SystemError::ETIMEDOUT);
+        }
+        core::hint::spin_loop();
+    }
+    Ok(())
 }
 
 #[inline(always)]

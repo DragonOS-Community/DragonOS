@@ -1,13 +1,16 @@
 use log::info;
 
+use crate::smp::core::smp_get_processor_id;
+#[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
 use crate::{
     arch::{CurrentIrqArch, CurrentSchedArch},
     exception::InterruptArch,
     process::ProcessManager,
     sched::SchedArch,
-    smp::{core::smp_get_processor_id, cpu::smp_cpu_manager},
+    smp::cpu::smp_cpu_manager,
 };
 
+#[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
 #[inline(never)]
 pub fn smp_ap_start_stage2() -> ! {
     assert!(!CurrentIrqArch::is_irq_enabled());
@@ -42,8 +45,9 @@ pub fn smp_ap_start_stage2() -> ! {
 /// Keep a failed AP offline without consuming a host CPU. Interrupts are
 /// still disabled here, so these instructions form a terminal park until a
 /// future hotplug protocol explicitly resets the CPU.
+#[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
 fn park_failed_ap() -> ! {
-    #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+    #[cfg(target_arch = "x86_64")]
     loop {
         unsafe { x86::halt() };
     }
@@ -53,17 +57,14 @@ fn park_failed_ap() -> ! {
         riscv::asm::wfi();
     }
 
-    #[cfg(any(
-        target_arch = "loongarch64",
-        all(target_arch = "x86_64", feature = "pvm")
-    ))]
+    #[cfg(target_arch = "loongarch64")]
     loop {
         core::hint::spin_loop();
     }
 }
 
 #[inline(never)]
-fn do_ap_start_stage2() -> Result<(), system_error::SystemError> {
+pub(crate) fn do_ap_start_stage2() -> Result<(), system_error::SystemError> {
     info!("Successfully started AP {}", smp_get_processor_id().data());
     #[cfg(target_arch = "x86_64")]
     {

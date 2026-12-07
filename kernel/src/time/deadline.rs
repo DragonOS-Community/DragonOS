@@ -296,6 +296,13 @@ pub fn init_local() {
     super::absolute_timer::refresh_deadline_driver();
 }
 
+#[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+pub(crate) fn cancel_local_cpu_start() {
+    let cpu = smp_get_processor_id().data() as usize;
+    QUEUES[cpu].lock_irqsave().ready = false;
+    CAPABLE[cpu].store(false, Ordering::Release);
+}
+
 pub fn reprogram_local() {
     let queue = QUEUES[smp_get_processor_id().data() as usize].lock_irqsave();
     if queue.ready {

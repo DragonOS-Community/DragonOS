@@ -3,7 +3,7 @@ use core::{
     hint::spin_loop,
     mem::offset_of,
     ptr::{addr_of, copy_nonoverlapping},
-    sync::atomic::{fence, AtomicI32, AtomicUsize, Ordering},
+    sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering},
 };
 
 use system_error::SystemError;
@@ -11,7 +11,7 @@ use system_error::SystemError;
 use crate::{
     arch::{
         driver::apic::{CurrentApic, LocalAPIC},
-        CurrentIrqArch, CurrentTimeArch, MMArch,
+        CurrentIrqArch, CurrentSchedArch, CurrentTimeArch, MMArch,
     },
     exception::InterruptArch,
     libs::spinlock::SpinLock,
@@ -26,9 +26,11 @@ use crate::{
         percpu::PerCpu,
         MemoryManagementArch, PhysAddr, VirtAddr, IDLE_PROCESS_ADDRESS_SPACE,
     },
+    process::ProcessManager,
+    sched::SchedArch,
     smp::{
-        cpu::{CpuHpCpuState, ProcessorId},
-        init::smp_ap_start_stage2,
+        cpu::{smp_cpu_manager, CpuHpCpuState, ProcessorId},
+        init::do_ap_start_stage2,
     },
     time::TimeArch,
 };
@@ -43,8 +45,6 @@ use super::{
 pub(super) const SIPI_LIMIT: u64 = 0x10_0000;
 static SIPI_PAGE: AtomicUsize = AtomicUsize::new(0);
 const AP_START_TIMEOUT_NS: usize = 1_000_000_000;
-const AP_PENDING: i32 = 0;
-const AP_READY: i32 = 1;
 static TRAMPOLINE: SpinLock<Option<Trampoline>> = SpinLock::new(None);
 static LOCAL: [SpinLock<Option<Box<Handoff>>>; PerCpu::MAX_CPU_NUM as usize] =
     [const { SpinLock::new(None) }; PerCpu::MAX_CPU_NUM as usize];
@@ -63,7 +63,8 @@ struct Handoff {
     pvcs: PvcsGpa,
     supervisor_root: u64,
     user_root: u64,
-    result: AtomicI32,
+    entered: AtomicBool,
+    left_trampoline: AtomicBool,
 }
 
 core::arch::global_asm!(
@@ -178,28 +179,27 @@ pub(super) fn sipi_page() -> Option<PhysAddr> {
     (address != 0).then(|| PhysAddr::new(address))
 }
 
-pub(in crate::arch::x86_64) fn prepare() -> Result<(), SystemError> {
-    let trampoline = Trampoline::build().inspect_err(|error| {
-        log::error!("Cannot prepare the PVM AP trampoline: {error:?}");
-    })?;
-    *TRAMPOLINE.lock() = Some(trampoline);
-    Ok(())
+pub(in crate::arch::x86_64) fn prepare() {
+    match Trampoline::build() {
+        Ok(trampoline) => *TRAMPOLINE.lock() = Some(trampoline),
+        Err(error) => log::error!("Cannot prepare the PVM AP trampoline: {error:?}"),
+    }
 }
 
 pub(in crate::arch::x86_64) fn finish() {
     let temporary = {
         let mut startup = TRAMPOLINE.lock();
-        if startup
-            .as_ref()
-            .is_some_and(|trampoline| !trampoline.poisoned)
-        {
+        if LOCAL.iter().all(|slot| {
+            slot.lock()
+                .as_ref()
+                .is_none_or(|handoff| handoff.left_trampoline.load(Ordering::Acquire))
+        }) {
             startup.take()
         } else {
             None
         }
     };
-    // Successful APs have switched out of the temporary root. On timeout an
-    // AP could still be in the trampoline, so its page tables stay pinned.
+    // An AP can still reference the trampoline after timeout or early rejection.
     drop(temporary);
 }
 
@@ -220,7 +220,8 @@ pub(in crate::arch::x86_64) fn start(
         pvcs: PvcsGpa::new(gpa.data() as u64).ok_or(SystemError::EFAULT)?,
         supervisor_root: mmu::kernel_template().ok_or(SystemError::EFAULT)?,
         user_root: idle.table_paddr().data() as u64,
-        result: AtomicI32::new(AP_PENDING),
+        entered: AtomicBool::new(false),
+        left_trampoline: AtomicBool::new(false),
     })
     .map_err(|_| SystemError::ENOMEM)?;
     let mut startup = TRAMPOLINE.lock();
@@ -244,59 +245,57 @@ pub(in crate::arch::x86_64) fn start(
     fence(Ordering::Release);
     let vector = (startup.code.data() >> MMArch::PAGE_SHIFT) as u8;
     let end = CurrentTimeArch::cal_expire_cycles(AP_START_TIMEOUT_NS);
-    let delivery = super::super::smp::startup::send_startup(cpu, vector);
-    let failure = if let Err(error) = delivery {
-        error
-    } else {
-        while CurrentTimeArch::get_cycles() < end {
-            let result = handoff.result.load(Ordering::Acquire);
-            if result != AP_PENDING {
-                return ap_result(result);
-            }
-            spin_loop();
+    if let Err(error) = super::super::smp::startup::send_startup(cpu, vector) {
+        state.complete_pvm_bringup(Err(error));
+    }
+    let result = loop {
+        if let Some(result) = state.pvm_bringup_result() {
+            break result;
         }
-        SystemError::ETIMEDOUT
+        if CurrentTimeArch::get_cycles() >= end {
+            state.complete_pvm_bringup(Err(SystemError::ETIMEDOUT));
+        }
+        spin_loop();
     };
-
-    // A late AP may still read the low page and temporary roots. Cancel its
-    // admission before returning and keep the trampoline and context pinned.
-    match handoff.result.compare_exchange(
-        AP_PENDING,
-        failure.to_posix_errno(),
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
-        Ok(_) => {
-            startup.poisoned = true;
-            Err(failure)
-        }
-        Err(result) => ap_result(result),
+    if !handoff.entered.load(Ordering::Acquire) {
+        startup.poisoned = true;
     }
-}
-
-fn ap_result(result: i32) -> Result<(), SystemError> {
-    if result == AP_READY {
-        Ok(())
-    } else {
-        Err(SystemError::from_posix_errno(result).unwrap_or(SystemError::EIO))
+    if result.is_ok() {
+        serial::write(b"DRAGONOS_PVM_AP_READY cpu=");
+        serial::write_hex(u64::from(cpu.data()));
+        serial::write(b"\r\n");
     }
+    result
 }
 
 impl Handoff {
     fn reject(&self, reason: &[u8], error: SystemError) -> ! {
         serial::write(reason);
-        let _ = self.result.compare_exchange(
-            AP_PENDING,
-            error.to_posix_errno(),
-            Ordering::Release,
-            Ordering::Relaxed,
-        );
+        let state = smp_cpu_manager().cpuhp_state(self.cpu);
+        state.confirm_pvm_start_parked();
+        state.complete_pvm_bringup(Err(error));
+        serial::stop();
+    }
+
+    fn park_cancelled(&self) -> ! {
+        smp_cpu_manager()
+            .cpuhp_state(self.cpu)
+            .confirm_pvm_start_parked();
         serial::stop();
     }
 }
 
 unsafe extern "C" fn ap_entry(handoff: *const Handoff) -> ! {
     let handoff = &*handoff;
+    // The assembly no longer reads the shared SIPI arguments after this call.
+    handoff.entered.store(true, Ordering::Release);
+    if smp_cpu_manager()
+        .cpuhp_state(handoff.cpu)
+        .pvm_bringup_result()
+        .is_some()
+    {
+        handoff.park_cancelled();
+    }
     serial::write(b"DRAGONOS_PVM_AP_ENTRY cpu=");
     serial::write_hex(u64::from(handoff.cpu.data()));
     serial::write(b"\r\n");
@@ -315,7 +314,10 @@ unsafe extern "C" fn ap_entry(handoff: *const Handoff) -> ! {
         pvm_bsp_event_rets as *const () as u64,
     );
     pvm_bsp_check_event();
+    // A changed user-root readback proves LOAD_PGTBL ran. The PVM host
+    // installs both roots in that hypercall before resuming the guest.
     if !vcpu::bind(core::ptr::from_ref(&*handoff.local).cast_mut())
+        || mmu::user_root_matches(handoff.user_root)
         || !mmu::load_roots(handoff.supervisor_root, handoff.user_root)
     {
         handoff.reject(
@@ -323,6 +325,7 @@ unsafe extern "C" fn ap_entry(handoff: *const Handoff) -> ! {
             SystemError::EFAULT,
         );
     }
+    handoff.left_trampoline.store(true, Ordering::Release);
     vcpu::current_irq_masked().record_roots(handoff.supervisor_root, handoff.user_root);
     if !event::init_supervisor() || CurrentIrqArch::arch_ap_early_irq_init().is_err() {
         handoff.reject(
@@ -332,18 +335,39 @@ unsafe extern "C" fn ap_entry(handoff: *const Handoff) -> ! {
     }
     let expected = super::super::smp::SMP_BOOT_DATA.phys_id(handoff.cpu.data() as usize);
     if CurrentApic.id().data() as usize != expected {
+        CurrentApic.disable_local_apic();
         handoff.reject(b"DRAGONOS_PVM reject-ap-apic-id\r\n", SystemError::EIO);
     }
     io_permissions::bind_virtual_tr();
-    serial::write(b"DRAGONOS_PVM_AP_READY cpu=");
-    serial::write_hex(u64::from(handoff.cpu.data()));
-    serial::write(b"\r\n");
-    if handoff
-        .result
-        .compare_exchange(AP_PENDING, AP_READY, Ordering::Release, Ordering::Relaxed)
-        .is_err()
-    {
-        serial::stop();
+    finish_ap_startup(handoff);
+}
+
+fn finish_ap_startup(handoff: &Handoff) -> ! {
+    let cpu = handoff.cpu;
+    let state = smp_cpu_manager().cpuhp_state(cpu);
+    if state.pvm_bringup_result().is_some() {
+        CurrentApic.disable_local_apic();
+        handoff.park_cancelled();
     }
-    smp_ap_start_stage2();
+    if let Err(error) = do_ap_start_stage2() {
+        CurrentApic.disable_local_apic();
+        crate::arch::kvm_para::shutdown_time();
+        handoff.reject(b"DRAGONOS_PVM reject-ap-local-init\r\n", error);
+    }
+
+    // The local scheduler setup uses no ordinary RCU read-side sections.
+    // Complete its timer programming before admitting this CPU to RCU.
+    CurrentSchedArch::initial_setup_sched_local();
+    unsafe { crate::mm::tlb::initialize_idle_root() };
+    if !crate::rcu::cpu_try_starting(cpu, || state.complete_pvm_bringup(Ok(()))) {
+        IDLE_PROCESS_ADDRESS_SPACE().active_cpus_clear(cpu);
+        unsafe { crate::mm::tlb::tlb_state_clear_loaded_mm() };
+        crate::time::deadline::cancel_local_cpu_start();
+        CurrentApic.disable_local_apic();
+        crate::arch::kvm_para::shutdown_time();
+        handoff.park_cancelled();
+    }
+
+    CurrentSchedArch::enable_sched_local();
+    ProcessManager::arch_idle_func();
 }

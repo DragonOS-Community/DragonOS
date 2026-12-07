@@ -130,7 +130,7 @@ impl SMPArch for X86_64SMPArch {
         early_acpi_boot_init()?;
         #[cfg(feature = "pvm")]
         if SMP_BOOT_DATA.cpu_count() > 1 {
-            super::pvm::ap::prepare()?;
+            super::pvm::ap::prepare();
         }
         X86_64_SMP_MANAGER.build_cpu_map()?;
         return Ok(());

@@ -977,6 +977,77 @@ fn main() {
 }
 
 #[test]
+fn aligned_truncate_without_disk_cleanup_keeps_cache_cleanup() {
+    let directory = private_test_directory();
+    let image = directory.join("sparse-truncate.img");
+    let path = image.to_str().unwrap();
+    mkfs(path);
+    let device = Arc::new(CrashBlockFile::new(path));
+    let fs = Ext4::load_writable(device.clone()).unwrap();
+    let retained = [0x51; BLOCK_SIZE];
+    for (name, old_blocks, preallocate) in [
+        ("same", 1, false),
+        ("shrink", 2, false),
+        ("preallocated", 1, true),
+    ] {
+        let file = fs
+            .create(EXT4_ROOT_INO, name, InodeMode::FILE | InodeMode::ALL_RW)
+            .unwrap();
+        assert_eq!(fs.write(file, 0, &retained).unwrap(), BLOCK_SIZE);
+        let old_size = old_blocks * BLOCK_SIZE as u64;
+        fs.setattr(
+            file,
+            SetAttr {
+                size: Some(old_size),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        if preallocate {
+            allocate(&fs, file, BLOCK_SIZE, BLOCK_SIZE);
+        }
+        let free_before = fs.super_block_for_stat().unwrap().1;
+        let attrs = SetAttr {
+            size: Some(BLOCK_SIZE as u64),
+            ..Default::default()
+        };
+        device.reset_operation_log();
+        let mut receipt = fs.begin_size_change(file, old_size, &attrs).unwrap();
+        assert!(receipt.needs_cleanup());
+        if !preallocate {
+            assert!(matches!(
+                device.operations().as_slice(),
+                [CrashDeviceOperation::Write(_), CrashDeviceOperation::Flush]
+            ));
+        }
+        device.reset_operation_log();
+        fs.finish_size_change(&mut receipt, None).unwrap();
+        assert_eq!(device.operations().is_empty(), !preallocate);
+        assert_eq!(
+            fs.super_block_for_stat().unwrap().1,
+            free_before + u64::from(preallocate)
+        );
+        assert_eq!(fs.getattr(file).unwrap().size, BLOCK_SIZE as u64);
+    }
+    fs.shutdown_writable().unwrap();
+    drop(fs);
+
+    let fs = Ext4::load_writable(Arc::new(CrashBlockFile::new(path))).unwrap();
+    for name in ["same", "shrink", "preallocated"] {
+        let file = fs.lookup(EXT4_ROOT_INO, name).unwrap();
+        let mut output = [0; BLOCK_SIZE];
+        assert_eq!(fs.getattr(file).unwrap().size, BLOCK_SIZE as u64);
+        assert_eq!(fs.read(file, 0, &mut output).unwrap(), BLOCK_SIZE);
+        assert_eq!(output, retained);
+    }
+    fs.shutdown_writable().unwrap();
+    drop(fs);
+    fsck(path, true);
+    fs::remove_file(image).unwrap();
+    fs::remove_dir(directory).unwrap();
+}
+
+#[test]
 fn external_holes_settle_shared_and_distinct_leaf_credits() {
     let directory = private_test_directory();
     let image = directory.join("holes.img");

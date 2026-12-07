@@ -9,7 +9,8 @@ pub struct StartedSizeChange<'a> {
     generation: u32,
     links: u16,
     size: u64,
-    cleanup: bool,
+    cache_cleanup: bool,
+    disk_cleanup: bool,
     remove_orphan: bool,
     active: bool,
 }
@@ -24,7 +25,7 @@ impl Drop for StartedSizeChange<'_> {
 
 impl StartedSizeChange<'_> {
     pub fn needs_cleanup(&self) -> bool {
-        self.cleanup
+        self.cache_cleanup
     }
 }
 
@@ -89,7 +90,7 @@ impl Ext4 {
         if !inode.inode.is_file() || !inode.inode.uses_extents() {
             return Err(Ext4Error::new(ErrCode::EINVAL));
         }
-        let cleanup = size <= previous_visible_size.max(inode.inode.size());
+        let cache_cleanup = size <= previous_visible_size.max(inode.inode.size());
         let membership = self.legacy_orphan_membership(&inode)?;
         // Final unlink without a journal leaves the inode allocated until its
         // reclaim handle is consumed, but does not add it to the orphan chain.
@@ -104,9 +105,26 @@ impl Ext4 {
         {
             return Err(Ext4Error::new(ErrCode::EIO));
         }
-        let remove_orphan = cleanup && inode.inode.link_count() != 0;
+        // An aligned truncate with no mappings past EOF has no interrupted
+        // disk cleanup for recovery to resume. The VFS still drops stale pages.
+        let disk_cleanup = if cache_cleanup
+            && !self.uses_journal()
+            && inode.inode.link_count() != 0
+            && membership == LegacyOrphanMembership::Absent
+            && inode.inode.next_orphan() == 0
+            && size.is_multiple_of(BLOCK_SIZE as u64)
+        {
+            let first = (size / BLOCK_SIZE as u64) as LBlockId;
+            first < MAX_BLOCKS
+                && self
+                    .allocated_extent_at_or_after(&inode, first, None)?
+                    .is_some()
+        } else {
+            cache_cleanup
+        };
+        let remove_orphan = disk_cleanup && inode.inode.link_count() != 0;
         let enroll = remove_orphan && membership == LegacyOrphanMembership::Absent;
-        if !cleanup {
+        if !cache_cleanup {
             // Raw callers have no cached dirty edge; native callers have
             // already persisted their prepared old-EOF prefix through bridge.
             self.zero_tail_at_locked(&inode, previous_visible_size.max(inode.inode.size()), None)?;
@@ -116,7 +134,7 @@ impl Ext4 {
             // Growth has already initialized the old EOF edge. With no
             // orphan to recover or blocks to retire, publishing the inode
             // needs only the ordinary metadata commit.
-            let ordinary_growth = !cleanup && membership == LegacyOrphanMembership::Absent;
+            let ordinary_growth = !cache_cleanup && membership == LegacyOrphanMembership::Absent;
             if self.uses_journal() || ordinary_growth {
                 let mut transaction = self.transaction_start(2)?;
                 if enroll {
@@ -152,7 +170,8 @@ impl Ext4 {
             generation: inode.inode.generation(),
             links: inode.inode.link_count(),
             size,
-            cleanup,
+            cache_cleanup,
+            disk_cleanup,
             remove_orphan,
             active: true,
         })
@@ -187,7 +206,7 @@ impl Ext4 {
         {
             return Err(Ext4Error::new(ErrCode::EIO));
         }
-        if receipt.cleanup {
+        if receipt.disk_cleanup {
             self.zero_truncate_tail_locked(&inode, edge_image)?;
             let first = receipt.size.div_ceil(BLOCK_SIZE as u64) as LBlockId;
             self.punch_block_range_locked(receipt.id, first, MAX_BLOCKS)?;

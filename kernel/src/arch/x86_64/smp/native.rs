@@ -7,15 +7,13 @@ use core::{
 
 use kdepends::memoffset::offset_of;
 use log::debug;
-use raw_cpuid::CpuId;
 use system_error::SystemError;
 
 use crate::{
     arch::{
-        interrupt::ipi::{ipi_send_smp_init, ipi_send_smp_init_deassert, ipi_send_smp_startup},
         mm::{LowAddressRemapping, X86_64MMArch},
         process::table::TSSManager,
-        CurrentIrqArch, CurrentTimeArch, MMArch,
+        CurrentIrqArch, MMArch,
     },
     exception::InterruptArch,
     mm::{MemoryManagementArch, PhysAddr, VirtAddr, IDLE_PROCESS_ADDRESS_SPACE},
@@ -25,7 +23,6 @@ use crate::{
         cpu::{smp_cpu_manager, ProcessorId},
         init::smp_ap_start_stage2,
     },
-    time::TimeArch,
 };
 
 use super::X86_64SMPArch;
@@ -36,10 +33,6 @@ extern "C" {
     fn _apu_boot_start();
     fn _apu_boot_end();
 }
-
-const AP_INIT_ASSERT_DELAY_NS_LEGACY: usize = 10_000_000;
-const AP_STARTUP_RETRY_DELAY_NS_MODERN: usize = 20_000;
-const AP_STARTUP_RETRY_DELAY_NS_LEGACY: usize = 500_000;
 
 #[repr(C)]
 struct ApStartStackInfo {
@@ -126,70 +119,12 @@ impl X86_64SMPArch {
 
     pub(super) fn start_native_cpu(cpu_id: ProcessorId) -> Result<(), SystemError> {
         Self::copy_smp_start_code();
-        let init_assert_delay_ns = Self::ap_init_assert_delay_ns();
-
-        fence(Ordering::SeqCst);
-        ipi_send_smp_init(cpu_id)?;
-        Self::busy_wait_ns(init_assert_delay_ns);
-        fence(Ordering::SeqCst);
-        ipi_send_smp_init_deassert(cpu_id)?;
-        fence(Ordering::SeqCst);
-        ipi_send_smp_startup(cpu_id)?;
-
-        Self::busy_wait_ns(Self::startup_retry_delay_ns(init_assert_delay_ns));
-        fence(Ordering::SeqCst);
-        ipi_send_smp_startup(cpu_id)?;
-
-        fence(Ordering::SeqCst);
-
-        return Ok(());
+        super::startup::send_startup(cpu_id, (Self::SMP_CODE_START >> 12) as u8)
     }
 }
 
 impl X86_64SMPArch {
     const SMP_CODE_START: usize = 0x20000;
-
-    #[inline(always)]
-    fn ap_init_assert_delay_ns() -> usize {
-        let cpuid = CpuId::new();
-        let Some(feature_info) = cpuid.get_feature_info() else {
-            return AP_INIT_ASSERT_DELAY_NS_LEGACY;
-        };
-        let Some(vendor_info) = cpuid.get_vendor_info() else {
-            return AP_INIT_ASSERT_DELAY_NS_LEGACY;
-        };
-
-        let family_id = feature_info.family_id() as u32;
-        let display_family = if family_id == 0x0f {
-            family_id + feature_info.extended_family_id() as u32
-        } else {
-            family_id
-        };
-
-        match vendor_info.as_str() {
-            "GenuineIntel" if display_family == 0x06 => 0,
-            "AuthenticAMD" if display_family >= 0x0f => 0,
-            "HygonGenuine" if display_family >= 0x18 => 0,
-            _ => AP_INIT_ASSERT_DELAY_NS_LEGACY,
-        }
-    }
-
-    #[inline(always)]
-    fn startup_retry_delay_ns(init_assert_delay_ns: usize) -> usize {
-        if init_assert_delay_ns == 0 {
-            AP_STARTUP_RETRY_DELAY_NS_MODERN
-        } else {
-            AP_STARTUP_RETRY_DELAY_NS_LEGACY
-        }
-    }
-
-    #[inline(always)]
-    fn busy_wait_ns(ns: usize) {
-        let expire = CurrentTimeArch::cal_expire_cycles(ns);
-        while CurrentTimeArch::get_cycles() < expire {
-            spin_loop();
-        }
-    }
 
     /// 复制SMP启动代码到0x20000处
     fn copy_smp_start_code() -> (VirtAddr, usize) {

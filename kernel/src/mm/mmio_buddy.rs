@@ -1,5 +1,6 @@
-use crate::libs::align::{page_align_down, page_align_up};
+use crate::libs::align::page_align_down;
 use crate::libs::spinlock::{SpinLock, SpinLockGuard};
+#[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
 use crate::mm::kernel_mapper::KernelMapper;
 use crate::mm::page::{PAGE_1G_SHIFT, PAGE_4K_SHIFT};
 use crate::mm::{MMArch, MemoryManagementArch};
@@ -7,11 +8,13 @@ use crate::process::ProcessManager;
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
-use log::{debug, error, info, warn};
+use log::{debug, error, info};
 use system_error::SystemError;
 
 use super::page::{EntryFlags, PAGE_4K_SIZE};
 use super::{PhysAddr, VirtAddr};
+#[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+mod pvm;
 
 // 最大的伙伴块的幂
 const MMIO_BUDDY_MAX_EXP: u32 = PAGE_1G_SHIFT as u32;
@@ -516,7 +519,12 @@ impl MmioBuddyMemPool {
     /// @return Ok(i32) 成功返回0
     ///
     /// @return Err(SystemError) 失败返回错误码
-    pub fn release_mmio(&self, vaddr: VirtAddr, length: usize) -> Result<i32, SystemError> {
+    fn release_mmio(
+        &self,
+        vaddr: VirtAddr,
+        length: usize,
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))] mapped: bool,
+    ) -> Result<i32, SystemError> {
         assert!(vaddr.check_aligned(MMArch::PAGE_SIZE));
         assert!(length & (MMArch::PAGE_SIZE - 1) == 0);
         if vaddr < self.pool_start_addr
@@ -524,33 +532,38 @@ impl MmioBuddyMemPool {
         {
             return Err(SystemError::EINVAL);
         }
-        // todo: 重构MMIO管理机制，创建类似全局的manager之类的，管理MMIO的空间？
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        pvm::unmap(vaddr, length, mapped)?;
 
-        // 暂时认为传入的vaddr都是正确的
-        let page_count = length / MMArch::PAGE_SIZE;
-        // 取消映射
-        let mut bindings = KernelMapper::lock();
-        let mut kernel_mapper = bindings.as_mut();
-        if kernel_mapper.is_none() {
-            warn!("release_mmio: kernel_mapper is read only");
-            return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
-        }
+        #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
+        let _bindings = {
+            // 暂时认为传入的vaddr都是正确的
+            let page_count = length / MMArch::PAGE_SIZE;
+            // 取消映射
+            let mut bindings = KernelMapper::lock();
+            let mut kernel_mapper = bindings.as_mut();
+            if kernel_mapper.is_none() {
+                log::warn!("release_mmio: kernel_mapper is read only");
+                return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
+            }
 
-        for i in 0..page_count {
-            unsafe {
-                let x: Option<(
-                    PhysAddr,
-                    EntryFlags<MMArch>,
-                    crate::mm::page::PageFlush<MMArch>,
-                )> = kernel_mapper
-                    .as_mut()
-                    .unwrap()
-                    .unmap_phys(vaddr + i * MMArch::PAGE_SIZE, false);
-                if let Some((_, _, flush)) = x {
-                    flush.flush();
-                }
-            };
-        }
+            for i in 0..page_count {
+                unsafe {
+                    let x: Option<(
+                        PhysAddr,
+                        EntryFlags<MMArch>,
+                        crate::mm::page::PageFlush<MMArch>,
+                    )> = kernel_mapper
+                        .as_mut()
+                        .unwrap()
+                        .unmap_phys(vaddr + i * MMArch::PAGE_SIZE, false);
+                    if let Some((_, _, flush)) = x {
+                        flush.flush();
+                    }
+                };
+            }
+            bindings
+        };
 
         // 归还到buddy
         mmio_pool()
@@ -630,6 +643,10 @@ impl MMIOSpaceGuard {
             range.contains(&vaddr.data()) && size <= range.end - vaddr.data(),
             "MMIO space must be in MMIO region"
         );
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        if mapped {
+            pvm::assert_registered(vaddr, size);
+        }
 
         // 人工创建的MMIO空间，认为已经映射
         MMIOSpaceGuard {
@@ -686,10 +703,19 @@ impl MMIOSpaceGuard {
     ) -> Result<VirtAddr, SystemError> {
         let paddr_base = PhysAddr::new(page_align_down(paddr.data()));
         let offset = paddr - paddr_base;
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        let map_length = {
+            if length == 0 || offset >= self.size {
+                return Err(SystemError::EINVAL);
+            }
+            length.checked_add(offset).ok_or(SystemError::EOVERFLOW)?
+        };
+        #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
+        let map_length = crate::libs::align::page_align_up(length + offset);
         let vaddr_base = self.vaddr;
         let vaddr = vaddr_base + offset;
 
-        self.map_phys(paddr_base, page_align_up(length + offset))?;
+        self.map_phys(paddr_base, map_length)?;
         return Ok(vaddr);
     }
 
@@ -716,8 +742,19 @@ impl MMIOSpaceGuard {
             return Err(SystemError::EINVAL);
         }
 
-        let mut kernel_mapper = KernelMapper::lock();
-        kernel_mapper.map_phys_with_size(self.vaddr, paddr, length, flags, true)
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        {
+            let result = pvm::map(self.vaddr, self.size, paddr, length, flags);
+            if result.is_err() {
+                self.mapped.store(false, Ordering::Release);
+            }
+            result
+        }
+        #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
+        {
+            let mut kernel_mapper = KernelMapper::lock();
+            kernel_mapper.map_phys_with_size(self.vaddr, paddr, length, flags, true)
+        }
     }
 
     /// 泄露一个MMIO space guard，不会释放映射的空间
@@ -729,7 +766,12 @@ impl MMIOSpaceGuard {
 impl Drop for MMIOSpaceGuard {
     fn drop(&mut self) {
         let _ = mmio_pool()
-            .release_mmio(self.vaddr, self.size)
+            .release_mmio(
+                self.vaddr,
+                self.size,
+                #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+                self.mapped.load(Ordering::Acquire),
+            )
             .unwrap_or_else(|err| {
                 panic!("MMIO release failed: self: {self:?}, err msg: {:?}", err);
             });

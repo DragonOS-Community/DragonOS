@@ -5,7 +5,7 @@ use alloc::string::{String, ToString};
 #[cfg(not(feature = "pvm"))]
 use core::{ffi::CStr, hint::spin_loop};
 #[cfg(feature = "pvm")]
-use core::{mem::MaybeUninit, ptr::addr_of_mut};
+use core::{mem::MaybeUninit, ops::Range, ptr::addr_of_mut};
 #[cfg(not(feature = "pvm"))]
 use param::HvmModlistEntry;
 use param::{E820Type, HvmMemmapTableEntry, HvmStartInfo};
@@ -38,20 +38,32 @@ static START_INFO: Lazy<HvmStartInfo> = Lazy::new();
 static mut PVM_MEMMAP: [MaybeUninit<HvmMemmapTableEntry>; INITIAL_MEMORY_REGIONS_NUM] =
     [MaybeUninit::uninit(); INITIAL_MEMORY_REGIONS_NUM];
 
+#[cfg(feature = "pvm")]
+static mut PVM_BOOT_RESERVATIONS: [Range<u64>; crate::mm::memblock::PVM_MAX_BOOT_RESERVATIONS] =
+    [const { 0..0 }; crate::mm::memblock::PVM_MAX_BOOT_RESERVATIONS];
+
 struct PvhBootCallback;
 
 #[cfg(feature = "pvm")]
 pub(in crate::arch::x86_64) unsafe fn register_pvm_pvh(
     mut info: HvmStartInfo,
     entries: &[HvmMemmapTableEntry],
+    reservations: &[Range<u64>],
 ) {
     assert!(!START_INFO.initialized());
     assert!(entries.len() <= INITIAL_MEMORY_REGIONS_NUM);
+    assert!(reservations.len() <= crate::mm::memblock::PVM_MAX_BOOT_RESERVATIONS);
+    // The BSP is the sole writer. START_INFO publishes both immutable arrays.
     unsafe {
         core::ptr::copy_nonoverlapping(
             entries.as_ptr(),
             addr_of_mut!(PVM_MEMMAP).cast::<HvmMemmapTableEntry>(),
             entries.len(),
+        );
+        core::ptr::copy_nonoverlapping(
+            reservations.as_ptr(),
+            addr_of_mut!(PVM_BOOT_RESERVATIONS).cast::<Range<u64>>(),
+            reservations.len(),
         );
     }
     info.memmap_entries = entries.len() as u32;
@@ -68,6 +80,24 @@ fn memmap_entries() -> impl ExactSizeIterator<Item = HvmMemmapTableEntry> {
     unsafe { core::slice::from_raw_parts(table, count) }
         .iter()
         .copied()
+}
+
+/// The raw RAM extent includes bytes excluded by inward page alignment.
+#[cfg(feature = "pvm")]
+pub(in crate::arch::x86_64) fn pvm_boot_extent_is_external(extent: &Range<u64>) -> bool {
+    if !START_INFO.initialized() {
+        return false;
+    }
+    let overlaps = |start: u64, end: u64| start < extent.end && extent.start < end;
+    let reservations_ptr = core::ptr::addr_of!(PVM_BOOT_RESERVATIONS);
+    let reservations = unsafe { &*reservations_ptr };
+    !reservations
+        .iter()
+        .take_while(|reserved| !reserved.is_empty())
+        .any(|reserved| overlaps(reserved.start, reserved.end))
+        && !memmap_entries().any(|entry| {
+            entry.type_ == E820Type::Ram as u32 && overlaps(entry.addr, entry.addr + entry.size)
+        })
 }
 
 #[cfg(not(feature = "pvm"))]

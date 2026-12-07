@@ -14,7 +14,7 @@ pub const INITIAL_MEMORY_REGIONS_NUM: usize = 128;
 #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
 pub(crate) const PVM_MAX_BOOT_MODULES: usize = INITIAL_MEMORY_REGIONS_NUM;
 #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
-pub(crate) const PVM_MAX_BOOT_RESERVATIONS: usize = PVM_MAX_BOOT_MODULES + 8;
+pub(crate) const PVM_MAX_BOOT_RESERVATIONS: usize = PVM_MAX_BOOT_MODULES + 9;
 #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
 pub(crate) const MEMBLOCK_REGION_CAPACITY: usize =
     INITIAL_MEMORY_REGIONS_NUM + 2 * (PVM_MAX_BOOT_RESERVATIONS + 2);

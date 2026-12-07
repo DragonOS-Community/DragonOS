@@ -19,12 +19,8 @@ use crate::{
     process::ProcessManager,
 };
 
-use super::{pvcs, serial};
-use core::{
-    convert::Infallible,
-    mem::offset_of,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use super::{pvcs, serial, vcpu};
+use core::{convert::Infallible, mem::offset_of};
 use system_error::SystemError;
 
 core::arch::global_asm!(
@@ -54,6 +50,7 @@ core::arch::global_asm!(
     rsp = const offset_of!(TrapFrame, rsp),
     ss = const offset_of!(TrapFrame, ss),
     frame_size = const size_of::<TrapFrame>(),
+    task_stack = const vcpu::TASK_STACK_OFFSET,
     options(att_syntax),
 );
 
@@ -62,11 +59,7 @@ extern "C" {
     fn pvm_user_retu();
     fn pvm_user_lstar();
     fn pvm_restore_user_registers(regs: *const TrapFrame, entry_stack: usize) -> !;
-    static pvm_user_entry_stack_end: u8;
 }
-
-#[no_mangle]
-static pvm_user_task_stack: AtomicUsize = AtomicUsize::new(0);
 
 #[repr(C)]
 struct SupervisorEvent {
@@ -157,10 +150,11 @@ pub(super) unsafe fn return_to_user(regs: &TrapFrame) -> Result<Infallible, Syst
     ArchPCBInfo::load_ds_selector_with_fixup(data_selector(regs.ds));
     ArchPCBInfo::load_es_selector_with_fixup(data_selector(regs.es));
     assert_eq!(task_stack % 16, 0);
-    assert_eq!(pvm_user_task_stack.swap(task_stack, Ordering::Release), 0);
+    let local = vcpu::current_irq_masked();
+    local.publish_task_stack(task_stack);
     state.publish();
     finish_user_mode_exit();
-    pvm_restore_user_registers(regs, core::ptr::addr_of!(pvm_user_entry_stack_end) as usize)
+    pvm_restore_user_registers(regs, local.entry_stack_top())
 }
 
 #[unsafe(naked)]
@@ -193,7 +187,7 @@ unsafe extern "sysv64" fn finish_user_event(regs: &mut TrapFrame) -> ! {
 #[no_mangle]
 unsafe extern "C" fn pvm_dispatch_user_event(regs: &mut TrapFrame, syscall: u32) -> ! {
     let snapshot = pvcs::UserReturn::snapshot();
-    if pvm_user_task_stack.swap(0, Ordering::Relaxed) == 0
+    if vcpu::current_irq_masked().take_task_stack() == 0
         || snapshot.cs != USER_CS.bits()
         || snapshot.ss != USER_DS.bits()
     {

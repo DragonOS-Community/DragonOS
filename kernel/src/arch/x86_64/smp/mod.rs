@@ -17,6 +17,7 @@ use super::acpi::early_acpi_boot_init;
 
 #[cfg(not(feature = "pvm"))]
 mod native;
+pub(super) mod startup;
 
 pub(super) static X86_64_SMP_MANAGER: X86_64SmpManager = X86_64SmpManager::new();
 
@@ -128,9 +129,8 @@ impl SMPArch for X86_64SMPArch {
     fn prepare_cpus() -> Result<(), SystemError> {
         early_acpi_boot_init()?;
         #[cfg(feature = "pvm")]
-        if SMP_BOOT_DATA.cpu_count() != 1 {
-            log::error!("PVM BSP boot requires one vCPU; AP startup is not supported yet");
-            return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
+        if SMP_BOOT_DATA.cpu_count() > 1 {
+            super::pvm::ap::prepare()?;
         }
         X86_64_SMP_MANAGER.build_cpu_map()?;
         return Ok(());
@@ -141,6 +141,12 @@ impl SMPArch for X86_64SMPArch {
         Self::finish_native_ap_startup()
     }
 
+    #[cfg(feature = "pvm")]
+    fn post_init() -> Result<(), SystemError> {
+        super::pvm::ap::finish();
+        Ok(())
+    }
+
     fn start_cpu(cpu_id: ProcessorId, _cpu_hpstate: &CpuHpCpuState) -> Result<(), SystemError> {
         #[cfg(not(feature = "pvm"))]
         {
@@ -148,8 +154,7 @@ impl SMPArch for X86_64SMPArch {
         }
         #[cfg(feature = "pvm")]
         {
-            let _ = cpu_id;
-            Err(SystemError::EOPNOTSUPP_OR_ENOTSUP)
+            super::pvm::ap::start(cpu_id, _cpu_hpstate)
         }
     }
 }

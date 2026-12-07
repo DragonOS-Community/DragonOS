@@ -1,3 +1,5 @@
+#[cfg(not(test))]
+pub(super) mod ap;
 mod boot_allocator;
 mod boot_memory;
 mod boot_paging;
@@ -29,6 +31,8 @@ pub(crate) mod pvcs;
 mod range;
 #[cfg(not(test))]
 mod serial;
+#[cfg(not(test))]
+pub(super) mod vcpu;
 
 #[cfg(not(test))]
 pub(super) fn reject_msr_write(index: u32) -> ! {

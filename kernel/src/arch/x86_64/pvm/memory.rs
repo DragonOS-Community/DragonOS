@@ -49,6 +49,12 @@ pub(in crate::arch::x86_64) fn virt_to_phys(address: u64) -> Option<u64> {
     published()?.virt_to_phys(address)
 }
 
+pub(in crate::arch::x86_64) fn device_extent_is_external(extent: Range<u64>) -> bool {
+    !extent.is_empty()
+        && super::super::init::pvh::pvm_boot_extent_is_external(&extent)
+        && published().is_some_and(|memory| !memory.overlaps_ram_or_image(&extent))
+}
+
 pub(in crate::arch::x86_64) fn vmalloc_range() -> Option<Range<u64>> {
     Some(published()?.layout.vmalloc.clone())
 }

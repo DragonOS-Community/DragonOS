@@ -186,6 +186,16 @@ pub fn init_debugfs_mm() -> Result<(), SystemError> {
     )?;
     #[cfg(all(target_arch = "x86_64", feature = "pvm", feature = "mm_selftest"))]
     mm.add_file(
+        "pvm_device_mapping_selftest".to_string(),
+        InodeMode::S_IRUSR,
+        Some(4096),
+        None,
+        Some(&MmReportCallback::Snapshot(
+            crate::mm::device_linear::selftest_report,
+        )),
+    )?;
+    #[cfg(all(target_arch = "x86_64", feature = "pvm", feature = "mm_selftest"))]
+    mm.add_file(
         "pvm_root_pair_selftest".to_string(),
         InodeMode::S_IRUSR,
         Some(4096),

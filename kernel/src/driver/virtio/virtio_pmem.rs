@@ -436,7 +436,35 @@ impl VirtIOPmemDevice {
         true
     }
 
-    fn shutdown(&self) -> Result<(), SystemError> {
+    fn flush_for_shutdown(&self) -> Result<(), SystemError> {
+        let block = {
+            let inner = self.inner();
+            match inner.state {
+                VirtIOPmemState::Dead => return Ok(()),
+                VirtIOPmemState::Published => {
+                    inner.block_device.clone().ok_or(SystemError::ENODEV)?
+                }
+                _ => return Err(SystemError::EIO),
+            }
+        };
+        let manager = block_dev_manager();
+        let _gate = block.blkdev_meta().raw_cache_gate.write();
+        // Existing DAX pins retain their backing through terminal shutdown.
+        // Stop new pins and close block admission before draining buffered I/O.
+        self.inner().admission_closed = true;
+        let writeback = manager
+            .snapshot_raw_nodes_locked(block.as_ref())
+            .and_then(|nodes| {
+                for node in &nodes {
+                    node.set_online_locked(false);
+                }
+                manager.sync_raw_nodes_locked(&nodes)
+            });
+        let flush = self.flush();
+        writeback.and(flush)
+    }
+
+    fn retire_published(&self) -> Result<(), SystemError> {
         let block = {
             let mut inner = self.inner();
             match inner.state {
@@ -851,7 +879,7 @@ impl VirtIODriver for VirtIOPmemDriver {
             .arc_any()
             .downcast::<VirtIOPmemDevice>()
             .map_err(|_| SystemError::EINVAL)?;
-        dev.shutdown()
+        dev.flush_for_shutdown()
     }
 
     fn virtio_id_table(&self) -> Vec<VirtioDeviceId> {
@@ -972,7 +1000,7 @@ pub fn virtio_pmem(
         // add_groups can fail after probe has published the block device.
         // That path must respect live pins and recoverable namespace removal.
         let cleanup = match state {
-            VirtIOPmemState::Published => device.shutdown(),
+            VirtIOPmemState::Published => device.retire_published(),
             VirtIOPmemState::ReadyNotPublished | VirtIOPmemState::Quiescing => {
                 device.fail_unpublished()
             }

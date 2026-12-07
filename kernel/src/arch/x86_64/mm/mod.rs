@@ -622,6 +622,11 @@ const fn protection_map() -> [EntryFlags<MMArch>; 16] {
 
 impl X86_64MMArch {
     #[cfg(feature = "pvm")]
+    pub(crate) fn pvm_device_extent_is_external(extent: Range<usize>) -> bool {
+        super::pvm::memory::device_extent_is_external(extent.start as u64..extent.end as u64)
+    }
+
+    #[cfg(feature = "pvm")]
     pub(crate) fn pvm_vmalloc_base() -> usize {
         super::pvm::memory::vmalloc_range()
             .expect("PVM vmalloc range not published")
@@ -642,7 +647,10 @@ impl X86_64MMArch {
         Self::PAGE_KERNEL_INDEX..Self::PAGE_ENTRY_NUM
     }
 
-    unsafe fn copy_kernel_root_slots(source: &PageTable<Self>, target: &PageTable<Self>) {
+    pub(in crate::arch::x86_64) unsafe fn copy_kernel_root_slots(
+        source: &PageTable<Self>,
+        target: &PageTable<Self>,
+    ) {
         for slot in Self::kernel_root_slots() {
             let entry = source.entry(slot).expect("valid source kernel root slot");
             target

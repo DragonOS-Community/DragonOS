@@ -43,6 +43,7 @@ use super::super::init::pvh::{
     register_pvm_pvh,
 };
 use super::{
+    ap,
     boot_allocator::BootFrames,
     boot_memory::{split_ram, BootReservations},
     boot_paging::{ArenaTables, DirectArena},
@@ -55,9 +56,9 @@ use super::{
     layout::RuntimeLayout,
     memory::{self, BootMemory},
     mmu::{load_roots, publish_boot_roots},
-    pvcs::{bsp_page, register_early_event_entry, PvcsGpa, PvcsPage},
+    pvcs::{register_early_event_entry, PvcsGpa, PvcsPage},
     range::LinearRange,
-    serial,
+    serial, vcpu,
 };
 
 static TIMER_CHECK_REMAINING: AtomicU8 = AtomicU8::new(0);
@@ -147,6 +148,7 @@ unsafe extern "C" fn pvm_bsp_main(
     early_init_logging();
     kenrel_cmdline_param_manager().early_init();
     init_platform_after_mm();
+    crate::mm::early_ioremap::EarlyIoRemap::seal().expect("PVM early I/O mappings still active");
     serial::write(b"DRAGONOS_PVM_PLATFORM_READY\r\n");
     let params = boot_params().read();
     let boot_check = params
@@ -256,7 +258,10 @@ unsafe fn prepare_memory(
         reject(b"DRAGONOS_PVM reject-bsp-layout\r\n");
     };
     let Some(pvcs_gpa) = layout
-        .image_gpa(bsp_page() as u64, size_of::<PvcsPage>() as u64)
+        .image_gpa(
+            addr_of_mut!((*vcpu::bsp()).pvcs) as u64,
+            size_of::<PvcsPage>() as u64,
+        )
         .and_then(PvcsGpa::new)
     else {
         reject(b"DRAGONOS_PVM reject-bsp-pvcs-gpa\r\n");
@@ -274,6 +279,9 @@ unsafe fn prepare_memory(
         reject(b"DRAGONOS_PVM reject-bsp-root-switch\r\n");
     }
     pvm_bsp_check_event();
+    if !vcpu::bind_bsp() {
+        reject(b"DRAGONOS_PVM reject-bsp-supervisor-gs\r\n");
+    }
 
     let read = |gpa, output: &mut [u8]| read_phys(layout.fixmap.start, gpa, output);
     let Some(start_info) = read_start_info(start_info_gpa, read) else {
@@ -317,7 +325,6 @@ unsafe fn prepare_memory(
     serial::write(b" verified=rw\r\n");
     let (roots, frame_pool) =
         finish_memory_handoff(&layout, supervisor, &arena, image_va, image_gpa);
-    register_pvm_pvh(start_info, memory_map.entries());
     PreparedMemory {
         roots,
         frame_pool,
@@ -336,9 +343,16 @@ unsafe fn finish_memory_handoff(
 ) -> (BootRoots, core::ops::Range<u64>) {
     let Some(memory) = memory::prepare(
         layout.clone(),
-        mem_block_manager().to_iter_available().map(|region| {
+        mem_block_manager().to_iter().filter_map(|region| {
             let start = region.base.data() as u64;
-            start..start + region.size as u64
+            let end = start + region.size as u64;
+            if region.flags.is_empty() {
+                return Some(start..end);
+            }
+            // The startup page is owned by the AP trampoline. Its direct
+            // alias lets the BSP populate it without an early I/O remap.
+            let sipi = ap::sipi_page()?.data() as u64;
+            (start <= sipi && sipi < end).then_some(sipi..sipi + PAGE_SIZE as u64)
         }),
     ) else {
         reject(b"DRAGONOS_PVM reject-bsp-direct-ranges\r\n");
@@ -574,6 +588,22 @@ fn publish_boot_memory(
         reservations.push(start, len)
     })?;
     reservations.push(info.modlist_paddr, modlist_bytes)?;
+    let available = reservations.finish();
+    let sipi = memory_map
+        .ram_ranges()
+        .take_while(|ram| ram.start < ap::SIPI_LIMIT)
+        .flat_map(|ram| split_ram(ram, available))
+        .filter(|region| !region.reserved)
+        .filter_map(|region| {
+            let limit = region.extent.end.min(ap::SIPI_LIMIT);
+            let start = limit.checked_sub(PAGE_SIZE as u64)?;
+            (start >= region.extent.start).then_some(start)
+        })
+        .last();
+    if let Some(address) = sipi {
+        reservations.push(address, PAGE_SIZE as u64)?;
+        ap::set_sipi_page(address);
+    }
     let reservations = reservations.finish();
     let regions = memory_map
         .ram_ranges()
@@ -594,6 +624,7 @@ fn publish_boot_memory(
     boot_params()
         .write_irqsave()
         .boot_cmdline_append(&command_line[..cmdline_len.saturating_sub(1)]);
+    unsafe { register_pvm_pvh(*info, memory_map.entries(), reservations) };
     Some((count, cmdline_len))
 }
 

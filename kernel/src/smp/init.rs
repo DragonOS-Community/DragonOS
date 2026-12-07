@@ -1,7 +1,7 @@
 use log::info;
 
 use crate::{
-    arch::{syscall::arch_syscall_init, CurrentIrqArch, CurrentSchedArch},
+    arch::{CurrentIrqArch, CurrentSchedArch},
     exception::InterruptArch,
     process::ProcessManager,
     sched::SchedArch,
@@ -43,7 +43,7 @@ pub fn smp_ap_start_stage2() -> ! {
 /// still disabled here, so these instructions form a terminal park until a
 /// future hotplug protocol explicitly resets the CPU.
 fn park_failed_ap() -> ! {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
     loop {
         unsafe { x86::halt() };
     }
@@ -53,7 +53,10 @@ fn park_failed_ap() -> ! {
         riscv::asm::wfi();
     }
 
-    #[cfg(target_arch = "loongarch64")]
+    #[cfg(any(
+        target_arch = "loongarch64",
+        all(target_arch = "x86_64", feature = "pvm")
+    ))]
     loop {
         core::hint::spin_loop();
     }
@@ -68,6 +71,7 @@ fn do_ap_start_stage2() -> Result<(), system_error::SystemError> {
         crate::driver::clocksource::kvm_clock::kvmclock_init_secondary()?;
         crate::arch::kvm_para::steal_time::init_current_cpu()?;
     }
-    arch_syscall_init()?;
+    #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
+    crate::arch::syscall::arch_syscall_init()?;
     Ok(())
 }

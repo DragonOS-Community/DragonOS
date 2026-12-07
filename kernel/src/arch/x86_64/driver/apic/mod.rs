@@ -783,6 +783,59 @@ impl LocalAPIC for CurrentApic {
     }
 }
 
+#[cfg(feature = "pvm")]
+pub(in crate::arch::x86_64) fn write_startup_icr(icr: Icr) -> Result<(), SystemError> {
+    use crate::{
+        arch::{CurrentIrqArch, CurrentTimeArch},
+        exception::InterruptArch,
+        time::TimeArch,
+    };
+    use x86::msr::IA32_X2APIC_ICR;
+
+    const DELIVERY_PENDING: u32 = 1 << 12;
+    const DELIVERY_TIMEOUT_NS: usize = 1_000_000;
+    fn wait_for_delivery_pending_to_clear(read_icr: impl Fn() -> u32) -> Result<(), SystemError> {
+        let end = CurrentTimeArch::cal_expire_cycles(DELIVERY_TIMEOUT_NS);
+        while read_icr() & DELIVERY_PENDING != 0 {
+            if CurrentTimeArch::get_cycles() >= end {
+                return Err(SystemError::ETIMEDOUT);
+            }
+            core::hint::spin_loop();
+        }
+        Ok(())
+    }
+
+    // xAPIC's destination and command writes must stay together on this CPU.
+    let _irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
+    if CurrentApic.x2apic_enabled() {
+        if !unsafe {
+            try_wrmsr(
+                IA32_X2APIC_ICR,
+                (u64::from(icr.upper()) << 32) | u64::from(icr.lower()),
+            )
+        } {
+            return Err(SystemError::EIO);
+        }
+        wait_for_delivery_pending_to_clear(|| unsafe { rdmsr(IA32_X2APIC_ICR) as u32 })
+    } else {
+        let instance = current_xapic_instance().borrow();
+        let apic = instance.as_ref().ok_or(SystemError::ENODEV)?;
+        let read_icr = || unsafe { apic.read(XApicOffset::LOCAL_APIC_OFFSET_Local_APIC_ICR_31_0) };
+        wait_for_delivery_pending_to_clear(read_icr)?;
+        unsafe {
+            apic.write(
+                XApicOffset::LOCAL_APIC_OFFSET_Local_APIC_ICR_63_32,
+                icr.upper(),
+            );
+            apic.write(
+                XApicOffset::LOCAL_APIC_OFFSET_Local_APIC_ICR_31_0,
+                icr.lower(),
+            );
+        }
+        wait_for_delivery_pending_to_clear(read_icr)
+    }
+}
+
 #[inline(always)]
 fn apic_accessible() -> bool {
     if LOCAL_APIC_ENABLE_TYPE.load(Ordering::SeqCst) == LocalApicEnableType::X2Apic {

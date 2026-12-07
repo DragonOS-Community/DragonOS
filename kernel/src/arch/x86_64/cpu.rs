@@ -61,7 +61,7 @@ pub fn current_cpu_id() -> ProcessorId {
 #[inline]
 #[cfg(feature = "pvm")]
 pub fn current_cpu_id() -> ProcessorId {
-    ProcessorId::new(0)
+    ProcessorId::new(super::pvm::vcpu::current_cpu_id())
 }
 
 /// 获取当前CPU的物理APIC ID

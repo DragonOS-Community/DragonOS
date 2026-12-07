@@ -1,6 +1,5 @@
 use alloc::sync::Arc;
 use log::error;
-#[cfg(not(feature = "pvm"))]
 use system_error::SystemError;
 use x86::apic::ApicId;
 
@@ -175,112 +174,75 @@ pub fn send_ipi(kind: IpiKind, target: IpiTarget) {
     CurrentApic.write_icr(icr);
 }
 
-/// 向目标CPU发送smp初始化IPI
-#[cfg(not(feature = "pvm"))]
-pub fn ipi_send_smp_init(target_cpu: ProcessorId) -> Result<(), SystemError> {
-    if target_cpu.data() as usize >= SMP_BOOT_DATA.cpu_count() {
-        return Err(SystemError::EINVAL);
-    }
-    let target: ArchIpiTarget = IpiTarget::Specified(target_cpu).into();
-    let icr = if CurrentApic.x2apic_enabled() {
-        x86::apic::Icr::for_x2apic(
-            0,
-            target.into(),
-            x86::apic::DestinationShorthand::NoShorthand,
-            x86::apic::DeliveryMode::Init,
-            x86::apic::DestinationMode::Physical,
-            x86::apic::DeliveryStatus::Idle,
-            x86::apic::Level::Assert,
-            x86::apic::TriggerMode::Level,
-        )
-    } else {
-        x86::apic::Icr::for_xapic(
-            0,
-            target.into(),
-            x86::apic::DestinationShorthand::NoShorthand,
-            x86::apic::DeliveryMode::Init,
-            x86::apic::DestinationMode::Physical,
-            x86::apic::DeliveryStatus::Idle,
-            x86::apic::Level::Assert,
-            x86::apic::TriggerMode::Level,
-        )
-    };
-    CurrentApic.write_icr(icr);
-    return Ok(());
+pub(in crate::arch::x86_64) fn send_ap_init(
+    cpu: ProcessorId,
+    level: x86::apic::Level,
+) -> Result<(), SystemError> {
+    send_ap_ipi(
+        cpu,
+        0,
+        x86::apic::DeliveryMode::Init,
+        level,
+        x86::apic::TriggerMode::Level,
+    )
 }
 
-/// 向目标CPU发送smp初始化IPI的deassert阶段
-#[cfg(not(feature = "pvm"))]
-pub fn ipi_send_smp_init_deassert(target_cpu: ProcessorId) -> Result<(), SystemError> {
-    if target_cpu.data() as usize >= SMP_BOOT_DATA.cpu_count() {
-        return Err(SystemError::EINVAL);
-    }
-    let target: ArchIpiTarget = IpiTarget::Specified(target_cpu).into();
-    let icr = if CurrentApic.x2apic_enabled() {
-        x86::apic::Icr::for_x2apic(
-            0,
-            target.into(),
-            x86::apic::DestinationShorthand::NoShorthand,
-            x86::apic::DeliveryMode::Init,
-            x86::apic::DestinationMode::Physical,
-            x86::apic::DeliveryStatus::Idle,
-            x86::apic::Level::Deassert,
-            x86::apic::TriggerMode::Level,
-        )
-    } else {
-        x86::apic::Icr::for_xapic(
-            0,
-            target.into(),
-            x86::apic::DestinationShorthand::NoShorthand,
-            x86::apic::DeliveryMode::Init,
-            x86::apic::DestinationMode::Physical,
-            x86::apic::DeliveryStatus::Idle,
-            x86::apic::Level::Deassert,
-            x86::apic::TriggerMode::Level,
-        )
-    };
-    CurrentApic.write_icr(icr);
-    return Ok(());
+pub(in crate::arch::x86_64) fn send_ap_startup(
+    cpu: ProcessorId,
+    vector: u8,
+) -> Result<(), SystemError> {
+    send_ap_ipi(
+        cpu,
+        vector,
+        x86::apic::DeliveryMode::StartUp,
+        x86::apic::Level::Assert,
+        x86::apic::TriggerMode::Edge,
+    )
 }
 
-/// 发送smp启动IPI
-///
-/// ## 参数
-///
-/// * `target_cpu` - 目标CPU
-#[cfg(not(feature = "pvm"))]
-pub fn ipi_send_smp_startup(target_cpu: ProcessorId) -> Result<(), SystemError> {
-    if target_cpu.data() as usize >= SMP_BOOT_DATA.cpu_count() {
+fn send_ap_ipi(
+    cpu: ProcessorId,
+    vector: u8,
+    delivery: x86::apic::DeliveryMode,
+    level: x86::apic::Level,
+    trigger: x86::apic::TriggerMode,
+) -> Result<(), SystemError> {
+    if cpu.data() as usize >= SMP_BOOT_DATA.cpu_count() {
         return Err(SystemError::EINVAL);
     }
-    let target: ArchIpiTarget = IpiTarget::Specified(target_cpu).into();
-
+    let target: ArchIpiTarget = IpiTarget::Specified(cpu).into();
     let icr = if CurrentApic.x2apic_enabled() {
         x86::apic::Icr::for_x2apic(
-            0x20,
+            vector,
             target.into(),
             x86::apic::DestinationShorthand::NoShorthand,
-            x86::apic::DeliveryMode::StartUp,
+            delivery,
             x86::apic::DestinationMode::Physical,
             x86::apic::DeliveryStatus::Idle,
-            x86::apic::Level::Assert,
-            x86::apic::TriggerMode::Edge,
+            level,
+            trigger,
         )
     } else {
         x86::apic::Icr::for_xapic(
-            0x20,
+            vector,
             target.into(),
             x86::apic::DestinationShorthand::NoShorthand,
-            x86::apic::DeliveryMode::StartUp,
+            delivery,
             x86::apic::DestinationMode::Physical,
             x86::apic::DeliveryStatus::Idle,
-            x86::apic::Level::Assert,
-            x86::apic::TriggerMode::Edge,
+            level,
+            trigger,
         )
     };
-
-    CurrentApic.write_icr(icr);
-    return Ok(());
+    #[cfg(feature = "pvm")]
+    {
+        crate::arch::x86_64::driver::apic::write_startup_icr(icr)
+    }
+    #[cfg(not(feature = "pvm"))]
+    {
+        CurrentApic.write_icr(icr);
+        Ok(())
+    }
 }
 
 /// 初始化IPI处理函数

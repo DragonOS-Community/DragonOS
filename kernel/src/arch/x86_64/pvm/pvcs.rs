@@ -1,12 +1,9 @@
-use core::{
-    arch::asm,
-    cell::UnsafeCell,
-    mem::offset_of,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::{arch::asm, cell::UnsafeCell, mem::offset_of, sync::atomic::AtomicU64};
 
 #[cfg(not(test))]
-use super::hypercall;
+use super::{hypercall, vcpu};
+#[cfg(test)]
+use core::sync::atomic::Ordering;
 
 const VCPU_STRUCT_MSR: u32 = 0x4b56_4df1;
 const SUPERVISOR_REDZONE_MSR: u32 = 0x4b56_4df3;
@@ -21,9 +18,6 @@ const INTERRUPT_PENDING: u64 = 1 << 8;
 const INTERRUPT_ENABLED: u64 = 1 << 9;
 const USER_STATUS_FLAGS: u64 = 0x25_0dd5;
 const RFLAGS_FIXED: u32 = 1 << 1;
-
-#[cfg(not(test))]
-static mut BSP_PVCS: PvcsPage = PvcsPage::zeroed();
 
 #[repr(C)]
 struct PvcsFields {
@@ -86,7 +80,7 @@ impl UserReturn {
     #[cfg(not(test))]
     pub(super) unsafe fn publish(&self) {
         debug_assert!(!interrupts_enabled());
-        self.write((*bsp_page()).fields.get());
+        self.write(vcpu::current_irq_masked().pvcs.fields.get());
     }
 
     unsafe fn read(fields: *const PvcsFields) -> Self {
@@ -107,7 +101,7 @@ impl UserReturn {
     #[cfg(not(test))]
     pub(super) fn snapshot() -> Self {
         debug_assert!(!interrupts_enabled());
-        unsafe { Self::read((*bsp_page()).fields.get()) }
+        unsafe { Self::read(vcpu::current_irq_masked().pvcs.fields.get()) }
     }
 }
 
@@ -137,57 +131,105 @@ impl SupervisorInterrupt {
     #[cfg(not(test))]
     pub(super) fn snapshot() -> Self {
         debug_assert!(!interrupts_enabled());
-        unsafe { Self::read((*bsp_page()).fields.get()) }
+        unsafe { Self::read(vcpu::current_irq_masked().pvcs.fields.get()) }
     }
 }
 
 #[cfg(not(test))]
-pub(super) fn bsp_page() -> *mut PvcsPage {
-    core::ptr::addr_of_mut!(BSP_PVCS)
-}
-
-#[cfg(not(test))]
-fn event_flags() -> &'static AtomicU64 {
-    unsafe { &*core::ptr::addr_of!((*(*bsp_page()).fields.get()).event_flags) }
-}
-
-#[cfg(not(test))]
 pub(super) fn fault_address() -> u64 {
-    unsafe { core::ptr::addr_of!((*(*bsp_page()).fields.get()).cr2).read_volatile() }
+    unsafe {
+        core::ptr::addr_of!((*vcpu::current_irq_masked().pvcs.fields.get()).cr2).read_volatile()
+    }
 }
 
 #[cfg(not(test))]
 pub(super) fn event_vector() -> u32 {
-    unsafe { core::ptr::addr_of!((*(*bsp_page()).fields.get()).event_vector).read_volatile() }
+    unsafe {
+        core::ptr::addr_of!((*vcpu::current_irq_masked().pvcs.fields.get()).event_vector)
+            .read_volatile()
+    }
 }
 
 #[cfg(not(test))]
 pub(super) fn event_error() -> u32 {
-    unsafe { core::ptr::addr_of!((*(*bsp_page()).fields.get()).event_errcode).read_volatile() }
+    unsafe {
+        core::ptr::addr_of!((*vcpu::current_irq_masked().pvcs.fields.get()).event_errcode)
+            .read_volatile()
+    }
 }
 
+#[cfg(test)]
 fn mask_interrupts(flags: &AtomicU64) -> usize {
     (flags.fetch_and(!INTERRUPT_ENABLED, Ordering::SeqCst) & INTERRUPT_ENABLED) as usize
 }
 
+#[cfg(test)]
 fn unmask_interrupts(flags: &AtomicU64) -> bool {
     flags.fetch_or(INTERRUPT_ENABLED, Ordering::SeqCst) & INTERRUPT_PENDING != 0
 }
 
+// GS points to the vCPU's PVCS. In paths callable with virtual IRQs enabled,
+// a GS-relative instruction must select the vCPU and access the field together.
+// A task could otherwise migrate between loading a pointer and updating IF.
+#[cfg(not(test))]
+const EVENT_FLAGS_OFFSET: usize = offset_of!(PvcsFields, event_flags);
+const INTERRUPT_ENABLED_BIT: usize = INTERRUPT_ENABLED.trailing_zeros() as usize;
+
 #[cfg(not(test))]
 pub(in crate::arch::x86_64) fn interrupts_enabled() -> bool {
-    event_flags().load(Ordering::Relaxed) & INTERRUPT_ENABLED != 0
+    let enabled: u8;
+    unsafe {
+        asm!(
+            "bt qword ptr gs:[{offset}], {bit}",
+            "setc {enabled}",
+            offset = const EVENT_FLAGS_OFFSET,
+            bit = const INTERRUPT_ENABLED_BIT,
+            enabled = out(reg_byte) enabled,
+            options(nostack, readonly),
+        );
+    }
+    enabled != 0
 }
 
 #[cfg(not(test))]
 pub(in crate::arch::x86_64) fn save_and_disable_interrupts() -> usize {
-    mask_interrupts(event_flags())
+    let enabled: u8;
+    unsafe {
+        asm!(
+            "lock btr qword ptr gs:[{offset}], {bit}",
+            "setc {enabled}",
+            offset = const EVENT_FLAGS_OFFSET,
+            bit = const INTERRUPT_ENABLED_BIT,
+            enabled = out(reg_byte) enabled,
+            options(nostack),
+        );
+    }
+    usize::from(enabled) << INTERRUPT_ENABLED_BIT
 }
 
 #[cfg(not(test))]
 pub(in crate::arch::x86_64) fn enable_interrupts() {
-    if unmask_interrupts(event_flags()) {
-        unsafe { hypercall::call(hypercall::SPECIAL_BASE + 1, 0, 0, 0) };
+    // Keep the pending indication and IRQ-window hypercall on one vCPU,
+    // even if enabling interrupts immediately admits scheduler activity.
+    let _preempt = crate::process::preempt::PreemptGuard::new();
+    let previous: u64;
+    unsafe {
+        asm!(
+            "mov rax, gs:[{offset}]",
+            "2:",
+            "mov {enabled}, rax",
+            "or {enabled}, {if_mask}",
+            "lock cmpxchg gs:[{offset}], {enabled}",
+            "jnz 2b",
+            offset = const EVENT_FLAGS_OFFSET,
+            if_mask = const INTERRUPT_ENABLED,
+            enabled = out(reg) _,
+            out("rax") previous,
+            options(nostack),
+        );
+        if previous & INTERRUPT_PENDING != 0 {
+            hypercall::call(hypercall::SPECIAL_BASE + 1, 0, 0, 0);
+        }
     }
 }
 

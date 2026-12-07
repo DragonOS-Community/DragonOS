@@ -1628,7 +1628,8 @@ pub trait IndexNode: Any + Sync + Send + Debug + CastFromSync {
         self.metadata()
     }
 
-    /// Metadata already resident in memory for RESOLVE_CACHED path lookup.
+    /// Inode operation metadata already resident in memory.
+    /// Use `stat_metadata` when the exact reported allocation is needed.
     /// Implementations must not start device/remote I/O; uncertainty is EAGAIN.
     fn cached_metadata(&self) -> Result<Metadata, SystemError> {
         Err(SystemError::EAGAIN_OR_EWOULDBLOCK)

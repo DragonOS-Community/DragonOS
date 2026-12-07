@@ -3733,7 +3733,7 @@ impl IndexNode for LockedExt4Inode {
         };
         let attr = fs
             .fs
-            .getattr_for_stat_cached(inode_num)
+            .getattr_for_operation_cached(inode_num)
             .map_err(|error| {
                 if error.code() == another_ext4::ErrCode::ERANGE {
                     SystemError::EOVERFLOW

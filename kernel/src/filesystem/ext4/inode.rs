@@ -5372,6 +5372,67 @@ impl LockedExt4Inode {
         }
     }
 
+    /// Allow an overwrite of initialized blocks to leave unrelated delayed pages pending.
+    fn try_buffered_mapped_overwrite_locked(
+        &self,
+        page_cache: &Arc<PageCache>,
+        offset: usize,
+        buf: &[u8],
+        owner: &Arc<MemoryAccount>,
+        creator: &Arc<ObjectAccount>,
+    ) -> Result<Option<usize>, MemoryAllocationError> {
+        let end = offset.checked_add(buf.len()).ok_or(SystemError::EFBIG)?;
+        let first_page = offset & !(MMArch::PAGE_SIZE - 1);
+        let last_page = (end - 1) & !(MMArch::PAGE_SIZE - 1);
+
+        loop {
+            let invalidate = page_cache.invalidate_write();
+            let size = self.size_lock.read();
+            let io = self.io_lock.lock();
+            let (fs, inode_num, old_size) = {
+                let guard = self.inner.lock();
+                let pending = &guard.delalloc.production.entries;
+                if pending.is_empty()
+                    || pending
+                        .at_or_before(&last_page)
+                        .is_some_and(|(&start, _)| start >= first_page)
+                {
+                    return Ok(None);
+                }
+                let Some(old_size) = guard.cached_file_size else {
+                    return Ok(None);
+                };
+                (guard.concret_fs(), guard.inner_inode_num, old_size)
+            };
+            let observed = fs.fs.metadata_mutation_generation();
+            match fs
+                .fs
+                .can_buffer_initialized_overwrite(inode_num, offset, buf.len())
+            {
+                Ok(true) => {
+                    return self
+                        .write_buffered_data_with_prepare_locked(
+                            page_cache,
+                            offset,
+                            buf,
+                            old_size,
+                            (owner, creator),
+                            || Ok(buf.len()),
+                        )
+                        .map(Some);
+                }
+                Ok(false) => return Ok(None),
+                Err(error) if error.code() == another_ext4::ErrCode::EAGAIN => {
+                    drop(io);
+                    drop(size);
+                    drop(invalidate);
+                    fs.wait_metadata_mutation_progress(observed)?;
+                }
+                Err(error) => return Err(SystemError::from(error).into()),
+            }
+        }
+    }
+
     /// Continue a primary buffered write through the eager allocator. The
     /// caller owns size_change_lock for read and has materialized user bytes.
     fn write_buffered_eager_data_locked(
@@ -5382,6 +5443,13 @@ impl LockedExt4Inode {
         owner: &Arc<MemoryAccount>,
         creator: &Arc<ObjectAccount>,
     ) -> Result<usize, MemoryAllocationError> {
+        if !self.inner.lock().delalloc.production.entries.is_empty() {
+            if let Some(written) =
+                self.try_buffered_mapped_overwrite_locked(page_cache, offset, buf, owner, creator)?
+            {
+                return Ok(written);
+            }
+        }
         // Close admission before draining, otherwise another delayed writer
         // can insert a reservation between the empty check and eager mapping.
         // This guard must outlive the I/O guard: its Drop takes io_lock.
@@ -5420,6 +5488,41 @@ impl LockedExt4Inode {
             .checked_sub(alloc_start)
             .ok_or(SystemError::EFBIG)?;
 
+        self.write_buffered_data_with_prepare_locked(
+            page_cache,
+            offset,
+            buf,
+            old_file_size,
+            (owner, creator),
+            || {
+                let stats_start = fs
+                    .fs
+                    .prepare_stats_enabled()
+                    .then(CurrentTimeArch::get_cycles);
+                let prepare_result = fs.retry_metadata_contention(|| {
+                    fs.fs
+                        .prepare_buffered_write_prefix(inode_num, alloc_start, alloc_len)
+                });
+                if let Some(start) = stats_start {
+                    fs.fs.record_prepare_elapsed_cycles(
+                        CurrentTimeArch::get_cycles().wrapping_sub(start),
+                    );
+                }
+                let prepared_end = alloc_start + prepare_result?;
+                Ok((prepared_end - offset).min(buf.len()))
+            },
+        )
+    }
+
+    fn write_buffered_data_with_prepare_locked(
+        &self,
+        page_cache: &Arc<PageCache>,
+        offset: usize,
+        buf: &[u8],
+        old_file_size: u64,
+        (owner, creator): (&Arc<MemoryAccount>, &Arc<ObjectAccount>),
+        prepare: impl FnOnce() -> Result<usize, SystemError>,
+    ) -> Result<usize, MemoryAllocationError> {
         let time = PosixTimeSpec::now().tv_sec.to_u32().unwrap_or_else(|| {
             log::warn!("Failed to get current time, using 0");
             0
@@ -5441,20 +5544,7 @@ impl LockedExt4Inode {
                     .ok_or(SystemError::EOVERFLOW)?,
             )
         };
-        let stats_start = fs
-            .fs
-            .prepare_stats_enabled()
-            .then(CurrentTimeArch::get_cycles);
-        let prepare_result = fs.retry_metadata_contention(|| {
-            fs.fs
-                .prepare_buffered_write_prefix(inode_num, alloc_start, alloc_len)
-        });
-        if let Some(start) = stats_start {
-            fs.fs
-                .record_prepare_elapsed_cycles(CurrentTimeArch::get_cycles().wrapping_sub(start));
-        }
-        let prepared_end = alloc_start + prepare_result?;
-        let writable = (prepared_end - offset).min(buf.len());
+        let writable = prepare()?;
         let write_len = page_cache.try_write(offset, &buf[..writable], owner, creator)?;
         if write_len > 0 {
             let written_end = offset.checked_add(write_len).ok_or(SystemError::EFBIG)?;

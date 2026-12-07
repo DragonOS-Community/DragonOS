@@ -348,6 +348,8 @@ TEST_F(Ext4NojournalFallocateTest, OverwritePreservesPendingGrowthAcrossRemount)
     Fd fd(open(path_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600));
     ASSERT_GE(fd.get(), 0);
     ASSERT_EQ(0, fallocate(fd.get(), 0, 0, unit_));
+    ASSERT_EQ(1, pwrite(fd.get(), "x", 1, 1));
+    ASSERT_EQ(0, ftruncate(fd.get(), 3 * unit_));
     ASSERT_EQ(0, fsync(fd.get()));
 
     ASSERT_EQ(1, pwrite(fd.get(), "g", 1, 3 * unit_));
@@ -362,6 +364,7 @@ TEST_F(Ext4NojournalFallocateTest, OverwritePreservesPendingGrowthAcrossRemount)
     ASSERT_GE(reopened.get(), 0);
     std::vector<char> expected(3 * unit_ + 1, 0);
     expected[0] = 'a';
+    expected[1] = 'x';
     expected[unit_] = 'b';
     expected[3 * unit_] = 'g';
     EXPECT_EQ(static_cast<off_t>(expected.size()), status(reopened.get()).st_size);

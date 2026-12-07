@@ -3,8 +3,17 @@ use super::*;
 use crate::{
     arch::mm::{LockedFrameAllocator, PageMapper},
     mm::{vmalloc::VmAllocation, PageTableKind},
+    process::{
+        kthread::{KernelThreadClosure, KernelThreadMechanism},
+        ProcessManager,
+    },
+    sched::completion::Completion,
+    smp::{core::smp_get_processor_id, cpu::smp_cpu_manager},
+    time::clocksource::HZ,
 };
+use alloc::{boxed::Box, string::ToString, sync::Arc};
 use core::alloc::Layout;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 fn range_guards() -> bool {
     let page = MMArch::PAGE_SIZE;
@@ -185,5 +194,72 @@ pub(crate) fn run() -> bool {
             return false;
         }
     }
-    true
+    creation_waits_for_retirement(physical)
+}
+
+fn creation_waits_for_retirement(physical: PhysAddr) -> bool {
+    let current = smp_get_processor_id();
+    let Some(other) = smp_cpu_manager()
+        .online_cpus()
+        .iter_cpu()
+        .find(|cpu| *cpu != current)
+    else {
+        log::info!("device_linear_retirement_race=skipped (single online CPU)");
+        return true;
+    };
+    let page = MMArch::PAGE_SIZE;
+    let flags = EntryFlags::new().set_user(false).set_page_global(false);
+    let Ok(mut old) = DeviceLinearMapping::new(physical, page, flags) else {
+        return false;
+    };
+    let contended = Arc::new(Completion::new());
+    let finished = Arc::new(Completion::new());
+    let mapped = Arc::new(AtomicBool::new(false));
+    let worker_contended = contended.clone();
+    let worker_finished = finished.clone();
+    let worker_mapped = mapped.clone();
+    let closure = KernelThreadClosure::EmptyClosure((
+        Box::new(move || {
+            let result =
+                DeviceLinearMapping::new_with_contention(physical + page, page, flags, || {
+                    worker_contended.complete();
+                });
+            let succeeded = result.is_ok();
+            drop(result);
+            worker_mapped.store(succeeded, Ordering::Release);
+            worker_finished.complete();
+            i32::from(!succeeded)
+        }),
+        (),
+    ));
+    let Some(worker) = KernelThreadMechanism::create_on_cpu(
+        closure,
+        "device-map-retirement-test".to_string(),
+        other,
+    ) else {
+        return false;
+    };
+    let mut observed = false;
+    let mut started = false;
+    old.reset_with_flush(|start, end, freed_tables| {
+        started = freed_tables && ProcessManager::wakeup(&worker).is_ok();
+        observed = started
+            && contended
+                .wait_for_completion_timeout(HZ as i64)
+                .is_ok_and(|left| left > 0);
+        flush_tlb_kernel_range(start, end, freed_tables);
+    });
+    if !started {
+        let _ = KernelThreadMechanism::request_stop(&worker);
+        return false;
+    }
+    let completed = finished
+        .wait_for_completion_timeout(HZ as i64)
+        .is_ok_and(|left| left > 0);
+    let passed = observed && completed && mapped.load(Ordering::Acquire);
+    log::info!(
+        "device_linear_retirement_race={}",
+        if passed { "ok" } else { "failed" }
+    );
+    passed
 }

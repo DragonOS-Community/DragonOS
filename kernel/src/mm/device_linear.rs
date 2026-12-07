@@ -15,9 +15,8 @@ use crate::{
 
 lazy_static! {
     /// Transaction-owned page tables that could not be reclaimed because another device mapping
-    /// still used them. Every device-linear teardown retries these records before its synchronous
-    /// kernel TLB shootdown, then frees the detached frames.
-    static ref DEVICE_MAPPING_TEARDOWN: Mutex<Vec<CreatedPageTable>> = Mutex::new(Vec::new());
+    /// still used them. Serializes installation with teardown until stale walks are invalidated.
+    static ref DEVICE_MAPPING_TRANSACTION: Mutex<Vec<CreatedPageTable>> = Mutex::new(Vec::new());
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -124,6 +123,15 @@ impl DeviceLinearMapping {
         length: usize,
         flags: EntryFlags<MMArch>,
     ) -> Result<Self, SystemError> {
+        Self::new_with_contention(paddr, length, flags, || {})
+    }
+
+    fn new_with_contention(
+        paddr: PhysAddr,
+        length: usize,
+        flags: EntryFlags<MMArch>,
+        on_contended: impl FnOnce(),
+    ) -> Result<Self, SystemError> {
         let (vaddr, end) = validate_range(paddr, length)?;
         let mut mapping = Self {
             pstart: paddr,
@@ -135,6 +143,10 @@ impl DeviceLinearMapping {
 
         let levels = supported_levels();
         let mut offset = 0usize;
+        let transaction = DEVICE_MAPPING_TRANSACTION.try_lock().unwrap_or_else(|_| {
+            on_contended();
+            DEVICE_MAPPING_TRANSACTION.lock()
+        });
         let mut kernel_mapper = KernelMapper::lock();
         let mapper = kernel_mapper
             .as_mut()
@@ -179,13 +191,14 @@ impl DeviceLinearMapping {
             }
             let Some(segment) = installed else {
                 drop(kernel_mapper);
-                mapping.reset();
+                drop(transaction);
                 return Err(SystemError::EBUSY);
             };
             offset += segment.size;
             mapping.segments.push(segment);
         }
         drop(kernel_mapper);
+        drop(transaction);
         Ok(mapping)
     }
 
@@ -228,7 +241,7 @@ impl DeviceLinearMapping {
         // Serialize the complete clear/detach -> shootdown -> free transaction. Otherwise another
         // teardown could observe a deferred table as empty and free it before this mapping's
         // remote TLB entries have been invalidated.
-        let mut deferred = DEVICE_MAPPING_TEARDOWN.lock();
+        let mut deferred = DEVICE_MAPPING_TRANSACTION.lock();
         deferred.append(&mut self.created_tables);
         let detached_start = {
             let mut kernel_mapper = KernelMapper::lock();

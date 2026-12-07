@@ -98,10 +98,11 @@ fn allocation_domains() -> bool {
     let Ok(mut isolated) = VmAllocation::try_new_zeroed(layout) else {
         return false;
     };
-    let split = BASE + SELFTEST_START * MMArch::PAGE_SIZE;
+    let base = base();
+    let split = base + SELFTEST_START * MMArch::PAGE_SIZE;
     let address = ordinary.as_ptr() as usize;
     let separate =
-        address >= BASE && address + ordinary.len() <= split && isolated.start >= SELFTEST_START;
+        address >= base && address + ordinary.len() <= split && isolated.start >= SELFTEST_START;
     ordinary.fill(0x62);
     isolated.as_mut_slice().fill(0x91);
     separate

@@ -85,8 +85,9 @@ fn serialize_core() {
 
 #[inline]
 fn alias(index: usize) -> VirtAddr {
-    debug_assert!(index < 2);
-    MMArch::FIXMAP_END_VADDR - ((2 - index) * MMArch::PAGE_SIZE)
+    debug_assert!(index < MMArch::FIXMAP_RESERVED_TOP_PAGES);
+    let offset = (MMArch::FIXMAP_RESERVED_TOP_PAGES - index) * MMArch::PAGE_SIZE;
+    VirtAddr::new(MMArch::fixmap_range().end - offset)
 }
 
 fn alias_flags() -> EntryFlags<MMArch> {

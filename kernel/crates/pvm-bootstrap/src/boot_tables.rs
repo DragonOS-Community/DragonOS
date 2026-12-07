@@ -94,46 +94,78 @@ impl<'boot> BootPageTables<'boot> {
             return Err(MapError::InvalidAddress);
         }
 
-        let mut parent: Option<usize> = None;
-        for shift in [39, 30, 21] {
-            let slot = ((va >> shift) & 0x1ff) as usize;
-            let entry = match parent {
-                None => self.root.0[slot],
-                Some(index) => self.pool[index].0[slot],
-            };
-            parent = Some(if entry == 0 {
-                let index = self.allocated;
-                let table = self.pool.get_mut(index).ok_or(MapError::PoolExhausted)?;
-                table.0.fill(0);
-                self.allocated += 1;
-                let new_entry =
-                    (self.pool_gpa + index as u64 * PAGE_SIZE) | PRESENT | WRITABLE | ACCESSED;
-                match parent {
-                    None => self.root.0[slot] = new_entry,
-                    Some(index) => self.pool[index].0[slot] = new_entry,
-                }
-                index
-            } else {
-                let table = (entry & ADDRESS_MASK)
-                    .checked_sub(self.pool_gpa)
-                    .ok_or(MapError::ForeignTable)?;
-                let index = (table / PAGE_SIZE) as usize;
-                if index >= self.allocated
-                    || entry & PRESENT == 0
-                    || entry & !(ADDRESS_MASK | PRESENT | WRITABLE | ACCESSED) != 0
-                {
-                    return Err(MapError::ForeignTable);
-                }
-                index
-            });
-        }
-
-        let leaf = &mut self.pool[parent.unwrap()].0[((va >> 12) & 0x1ff) as usize];
+        let directory = self.directory(va)?;
+        let table = self.ensure_child(Some(directory), va, 21)?;
+        let leaf = &mut self.pool[table].0[((va >> 12) & 0x1ff) as usize];
         if *leaf != 0 {
             return Err(MapError::ExistingMapping);
         }
         *leaf = gpa | permission.flags();
         Ok(())
+    }
+
+    pub(super) fn install_fixmap_table(&mut self, va: u64, gpa: u64) -> Result<(), MapError> {
+        const TABLE_SPAN: u64 = 1 << 21;
+        if !va.is_multiple_of(TABLE_SPAN)
+            || !self.window.contains(&va)
+            || va
+                .checked_add(TABLE_SPAN)
+                .is_none_or(|end| end > self.window.end)
+            || gpa == 0
+            || gpa & !ADDRESS_MASK != 0
+        {
+            return Err(MapError::InvalidAddress);
+        }
+        let directory = self.directory(va)?;
+        let entry = &mut self.pool[directory].0[((va >> 21) & 0x1ff) as usize];
+        if *entry != 0 {
+            return Err(MapError::ExistingMapping);
+        }
+        *entry = gpa | PRESENT | WRITABLE | ACCESSED | NO_EXECUTE;
+        Ok(())
+    }
+
+    fn directory(&mut self, va: u64) -> Result<usize, MapError> {
+        let pdpt = self.ensure_child(None, va, 39)?;
+        self.ensure_child(Some(pdpt), va, 30)
+    }
+
+    fn ensure_child(
+        &mut self,
+        parent: Option<usize>,
+        va: u64,
+        shift: u32,
+    ) -> Result<usize, MapError> {
+        let slot = ((va >> shift) & 0x1ff) as usize;
+        let entry = match parent {
+            None => self.root.0[slot],
+            Some(index) => self.pool[index].0[slot],
+        };
+        Ok(if entry == 0 {
+            let index = self.allocated;
+            let table = self.pool.get_mut(index).ok_or(MapError::PoolExhausted)?;
+            table.0.fill(0);
+            self.allocated += 1;
+            let new_entry =
+                (self.pool_gpa + index as u64 * PAGE_SIZE) | PRESENT | WRITABLE | ACCESSED;
+            match parent {
+                None => self.root.0[slot] = new_entry,
+                Some(index) => self.pool[index].0[slot] = new_entry,
+            }
+            index
+        } else {
+            let table = (entry & ADDRESS_MASK)
+                .checked_sub(self.pool_gpa)
+                .ok_or(MapError::ForeignTable)?;
+            let index = (table / PAGE_SIZE) as usize;
+            if index >= self.allocated
+                || entry & PRESENT == 0
+                || entry & !(ADDRESS_MASK | PRESENT | WRITABLE | ACCESSED) != 0
+            {
+                return Err(MapError::ForeignTable);
+            }
+            index
+        })
     }
 }
 
@@ -143,6 +175,38 @@ mod tests {
 
     const WINDOW_START: u64 = 0xffff_c980_0000_0000;
     const POOL: u64 = 0x0100_0000;
+
+    #[test]
+    fn fixmap_needs_only_one_pool_page_besides_the_image_tables() {
+        let window = WINDOW_START..WINDOW_START + (1 << 39);
+        let fixmap = window.start + (1 << 30);
+        let fixmap_pt = POOL + (4 * PAGE_SIZE);
+        let mut root = PageTable::empty();
+        let mut pool = [const { PageTable::empty() }; 4];
+        let mut tables = BootPageTables::new(&mut root, &mut pool, POOL, window).unwrap();
+        tables
+            .map_page(WINDOW_START, 0x2000, Permission::Code)
+            .unwrap();
+        assert_eq!(tables.allocated, 3);
+        assert_eq!(
+            tables.install_fixmap_table(fixmap + PAGE_SIZE, fixmap_pt),
+            Err(MapError::InvalidAddress)
+        );
+        tables.install_fixmap_table(fixmap, fixmap_pt).unwrap();
+        assert_eq!(tables.allocated, 4);
+        assert_eq!(
+            tables.pool[3].0[0],
+            fixmap_pt | PRESENT | WRITABLE | ACCESSED | NO_EXECUTE
+        );
+        assert_eq!(
+            tables.install_fixmap_table(fixmap, fixmap_pt),
+            Err(MapError::ExistingMapping)
+        );
+        assert_eq!(
+            tables.map_page(fixmap, 0x2000, Permission::Data),
+            Err(MapError::ForeignTable)
+        );
+    }
 
     #[test]
     fn supervisor_root_does_not_inherit_identity_mappings() {

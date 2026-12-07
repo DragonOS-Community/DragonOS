@@ -129,6 +129,8 @@ impl Syscall {
                         arch_info.load_fs_selector_zero();
                         arch_info.restore_fsbase();
                     }
+                } else {
+                    arch_info.set_fs_selector(0);
                 }
             }
             ARCH_SET_GS => {

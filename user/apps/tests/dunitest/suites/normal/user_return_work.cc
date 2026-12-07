@@ -4,8 +4,10 @@
 #include <fcntl.h>
 #include <linux/sched.h>
 #include <sched.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -105,6 +107,37 @@ TEST(UserReturnWork, InaccessibleChildTidDoesNotKillChild) {
 }
 
 #if defined(__x86_64__)
+TEST(UserReturnWork, PreservesCanonicalStackTopAcrossSyscall) {
+    const pid_t child = fork();
+    ASSERT_GE(child, 0) << strerror(errno);
+    if (child == 0) {
+        sigset_t blocked;
+        if (sigfillset(&blocked) != 0 || sigprocmask(SIG_BLOCK, &blocked, nullptr) != 0) _exit(1);
+
+        constexpr uint64_t stack_top = (uint64_t{1} << 47) - 4096;
+        const long expected = syscall(SYS_getpid);
+        long actual = SYS_getpid;
+        uint64_t restored_stack;
+        asm volatile("mov %%rsp, %%r8\n\t"
+                     "mov %[stack_top], %%rsp\n\t"
+                     "syscall\n\t"
+                     "mov %%rsp, %[restored_stack]\n\t"
+                     "mov %%r8, %%rsp"
+                     : "+a"(actual), [restored_stack] "=d"(restored_stack)
+                     : [stack_top] "r"(stack_top)
+                     : "r8", "rcx", "r11", "cc", "memory");
+        _exit(actual == expected && restored_stack == stack_top ? 0 : 2);
+    }
+    ExpectChildSuccess(child);
+}
+
+TEST(UserReturnWork, IopermDoesNotAcceptAnInvalidRange) {
+    ASSERT_EQ(-1, syscall(SYS_ioperm, 0x10000UL, 1UL, 0UL));
+    const int error = errno;
+    printf("IOPERM_INVALID_RANGE_ERRNO=%d\n", error);
+    EXPECT_TRUE(error == ENOSYS || error == EINVAL);
+}
+
 TEST(UserReturnWork, RseqInheritedPrivatePageRemainsUsableAfterFork) {
     pid_t worker = fork();
     ASSERT_GE(worker, 0) << strerror(errno);

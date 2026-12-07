@@ -11,9 +11,11 @@ use alloc::vec::Vec;
 use log::{debug, info};
 use x86_64::registers::model_specific::EferFlags;
 
-use crate::driver::serial::serial8250::send_to_default_serial8250_port;
+#[cfg(not(feature = "pvm"))]
+use crate::{
+    driver::serial::serial8250::send_to_default_serial8250_port, init::boot::boot_callbacks,
+};
 
-use crate::init::boot::boot_callbacks;
 use crate::libs::align::page_align_up;
 use crate::libs::lib_ui::screen_manager::scm_disable_put_to_window;
 use crate::libs::spinlock::SpinLock;
@@ -28,16 +30,21 @@ use crate::{
     mm::allocator::{buddy::BuddyAllocator, bump::BumpAllocator},
 };
 
+#[cfg(not(feature = "pvm"))]
 use crate::mm::kernel_mapper::KernelMapper;
-use crate::mm::page::{EntryFlags, PageEntry, PAGE_1G_SHIFT};
+use crate::mm::page::{EntryFlags, PageEntry, PageTable, PAGE_1G_SHIFT};
 use crate::mm::{MemoryManagementArch, PageTableKind, PhysAddr, VirtAddr, VmFlags};
 
+#[cfg(not(feature = "pvm"))]
 use system_error::SystemError;
 
+#[cfg(not(feature = "pvm"))]
 use core::arch::asm;
 use core::{fmt::Debug, ops::Range};
 
 use core::sync::atomic::{compiler_fence, AtomicBool, Ordering};
+
+use super::paging;
 
 pub type PageMapper =
     crate::mm::page::PageMapper<crate::arch::x86_64::mm::X86_64MMArch, LockedFrameAllocator>;
@@ -73,6 +80,11 @@ pub(super) fn x86_64_set_kernel_load_base_paddr(paddr: PhysAddr) {
 #[derive(Debug, Clone, Copy, Hash)]
 pub struct X86_64MMArch;
 
+#[cfg(all(feature = "pvm", feature = "mm_selftest"))]
+pub(crate) unsafe fn pvm_user_root_matches(phys: PhysAddr) -> bool {
+    super::pvm::mmu::user_root_matches(phys.data() as u64)
+}
+
 /// XD标志位是否被保留
 static XD_RESERVED: AtomicBool = AtomicBool::new(false);
 
@@ -80,10 +92,10 @@ impl MemoryManagementArch for X86_64MMArch {
     /// X86目前支持缺页中断
     const PAGE_FAULT_ENABLED: bool = true;
     /// 4K页
-    const PAGE_SHIFT: usize = 12;
+    const PAGE_SHIFT: usize = paging::PAGE_SHIFT;
 
     /// 每个页表项占8字节，总共有512个页表项
-    const PAGE_ENTRY_SHIFT: usize = 9;
+    const PAGE_ENTRY_SHIFT: usize = paging::INDEX_BITS;
 
     /// 四级页表（PML4T、PDPT、PDT、PT）
     const PAGE_LEVELS: usize = 4;
@@ -91,37 +103,37 @@ impl MemoryManagementArch for X86_64MMArch {
     /// 页表项的有效位的index。在x86_64中，页表项的第[0, 47]位表示地址和flag，
     /// 第[48, 51]位表示保留。因此，有效位的index为52。
     /// 请注意，第63位是XD位，表示是否允许执行。
-    const ENTRY_ADDRESS_SHIFT: usize = 52;
+    const ENTRY_ADDRESS_SHIFT: usize = paging::PHYSICAL_BITS;
 
     const ENTRY_FLAG_DEFAULT_PAGE: usize = Self::ENTRY_FLAG_PRESENT;
 
     const ENTRY_FLAG_DEFAULT_TABLE: usize = Self::ENTRY_FLAG_PRESENT;
 
-    const ENTRY_FLAG_PRESENT: usize = 1 << 0;
+    const ENTRY_FLAG_PRESENT: usize = paging::PRESENT as usize;
 
     const ENTRY_FLAG_READONLY: usize = 0;
 
-    const ENTRY_FLAG_WRITEABLE: usize = 1 << 1;
-    const ENTRY_FLAG_READWRITE: usize = 1 << 1;
+    const ENTRY_FLAG_WRITEABLE: usize = paging::WRITABLE as usize;
+    const ENTRY_FLAG_READWRITE: usize = Self::ENTRY_FLAG_WRITEABLE;
 
-    const ENTRY_FLAG_USER: usize = 1 << 2;
+    const ENTRY_FLAG_USER: usize = paging::USER as usize;
 
     const ENTRY_FLAG_WRITE_THROUGH: usize = 1 << 3;
 
     const ENTRY_FLAG_CACHE_DISABLE: usize = 1 << 4;
 
-    const ENTRY_FLAG_NO_EXEC: usize = 1 << 63;
+    const ENTRY_FLAG_NO_EXEC: usize = paging::NX as usize;
     /// x86_64不存在EXEC标志位，只有NO_EXEC（XD）标志位
     const ENTRY_FLAG_EXEC: usize = 0;
 
-    const ENTRY_FLAG_ACCESSED: usize = 1 << 5;
-    const ENTRY_FLAG_DIRTY: usize = 1 << 6;
-    const ENTRY_FLAG_HUGE_PAGE: usize = 1 << 7;
+    const ENTRY_FLAG_ACCESSED: usize = paging::ACCESSED as usize;
+    const ENTRY_FLAG_DIRTY: usize = paging::DIRTY as usize;
+    const ENTRY_FLAG_HUGE_PAGE: usize = paging::LARGE as usize;
     const ENTRY_FLAG_GLOBAL: usize = 1 << 8;
 
     #[inline(always)]
     fn entry_is_leaf(level: usize, flags: usize) -> bool {
-        level == 0 || flags & Self::ENTRY_FLAG_HUGE_PAGE != 0
+        paging::is_leaf(level, flags as u64)
     }
 
     /// 物理地址与虚拟地址的偏移量
@@ -140,10 +152,31 @@ impl MemoryManagementArch for X86_64MMArch {
     const FIXMAP_SIZE: usize = 256 * 4096 * 16;
     const FIXMAP_RESERVED_TOP_PAGES: usize = 2;
 
+    #[cfg(feature = "pvm")]
+    fn fixmap_range() -> Range<usize> {
+        let range = super::pvm::memory::fixmap_range().expect("PVM fixmap range not published");
+        range.start as usize..range.end as usize
+    }
+
     const MMIO_BASE: VirtAddr = VirtAddr::new(0xffffa10000000000);
     const MMIO_SIZE: usize = 1 << PAGE_1G_SHIFT;
 
+    #[cfg(feature = "pvm")]
+    fn mmio_range() -> Range<usize> {
+        let range = super::pvm::memory::mmio_range().expect("PVM MMIO range not published");
+        range.start as usize..range.end as usize
+    }
+
+    #[cfg(feature = "pvm")]
+    unsafe fn init() {
+        assert_eq!(
+            Self::table(PageTableKind::Kernel),
+            Self::initial_page_table()
+        );
+    }
+
     /// @brief 获取物理内存区域
+    #[cfg(not(feature = "pvm"))]
     unsafe fn init() {
         extern "C" {
             fn _text();
@@ -192,21 +225,38 @@ impl MemoryManagementArch for X86_64MMArch {
 
     /// @brief 刷新TLB中，关于指定虚拟地址的条目
     unsafe fn invalidate_page(address: VirtAddr) {
-        compiler_fence(Ordering::SeqCst);
-        asm!("invlpg [{0}]", in(reg) address.data(), options(nostack, preserves_flags));
-        compiler_fence(Ordering::SeqCst);
+        #[cfg(feature = "pvm")]
+        super::pvm::mmu::invalidate_page(address.data() as u64);
+        #[cfg(not(feature = "pvm"))]
+        {
+            compiler_fence(Ordering::SeqCst);
+            asm!("invlpg [{0}]", in(reg) address.data(), options(nostack, preserves_flags));
+            compiler_fence(Ordering::SeqCst);
+        }
     }
 
     /// @brief 刷新TLB中，所有的条目
     unsafe fn invalidate_all() {
-        compiler_fence(Ordering::SeqCst);
-        // 通过设置cr3寄存器，来刷新整个TLB
-        Self::set_table(PageTableKind::User, Self::table(PageTableKind::User));
-        compiler_fence(Ordering::SeqCst);
+        #[cfg(feature = "pvm")]
+        super::pvm::mmu::invalidate_local_all();
+        #[cfg(not(feature = "pvm"))]
+        {
+            compiler_fence(Ordering::SeqCst);
+            // 通过设置cr3寄存器，来刷新整个TLB
+            Self::set_table(PageTableKind::User, Self::table(PageTableKind::User));
+            compiler_fence(Ordering::SeqCst);
+        }
     }
 
     /// @brief 获取顶级页表的物理地址
     unsafe fn table(table_kind: PageTableKind) -> PhysAddr {
+        #[cfg(feature = "pvm")]
+        return match table_kind {
+            PageTableKind::Kernel => PhysAddr::new(super::pvm::mmu::current_root(false) as usize),
+            PageTableKind::User => PhysAddr::new(super::pvm::mmu::current_root(true) as usize),
+            _ => panic!("Unsupported PVM table kind: {table_kind:?}"),
+        };
+        #[cfg(not(feature = "pvm"))]
         match table_kind {
             PageTableKind::Kernel | PageTableKind::User => {
                 compiler_fence(Ordering::SeqCst);
@@ -222,9 +272,14 @@ impl MemoryManagementArch for X86_64MMArch {
 
     /// @brief 设置顶级页表的物理地址到处理器中
     unsafe fn set_table(_table_kind: PageTableKind, table: PhysAddr) {
-        compiler_fence(Ordering::SeqCst);
-        asm!("mov cr3, {}", in(reg) table.data(), options(nostack, preserves_flags));
-        compiler_fence(Ordering::SeqCst);
+        #[cfg(feature = "pvm")]
+        panic!("PVM cannot install a single root ({table:?})");
+        #[cfg(not(feature = "pvm"))]
+        {
+            compiler_fence(Ordering::SeqCst);
+            asm!("mov cr3, {}", in(reg) table.data(), options(nostack, preserves_flags));
+            compiler_fence(Ordering::SeqCst);
+        }
     }
 
     /// @brief 判断虚拟地址是否合法
@@ -234,6 +289,11 @@ impl MemoryManagementArch for X86_64MMArch {
 
     /// 获取内存管理初始化时，创建的第一个内核页表的地址
     fn initial_page_table() -> PhysAddr {
+        #[cfg(feature = "pvm")]
+        return PhysAddr::new(
+            super::pvm::mmu::kernel_template().expect("PVM initial root not published") as usize,
+        );
+        #[cfg(not(feature = "pvm"))]
         unsafe {
             return INITIAL_CR3_VALUE;
         }
@@ -247,24 +307,25 @@ impl MemoryManagementArch for X86_64MMArch {
     fn setup_new_usermapper(
         account: Option<&alloc::sync::Arc<crate::cgroup::memory::object::ObjectAccount>>,
     ) -> Result<crate::mm::ucontext::UserMapper, crate::mm::allocation::MemoryAllocationError> {
-        let new_umapper: crate::mm::page::PageMapper<X86_64MMArch, LockedFrameAllocator> =
-            unsafe { PageMapper::create_user(account)?.ok_or(SystemError::ENOMEM)? };
+        #[cfg(feature = "pvm")]
+        let mapper = unsafe { PageMapper::create_pvm_user(account)? };
+        #[cfg(not(feature = "pvm"))]
+        let mapper = unsafe { PageMapper::create_user(account)? }.ok_or(SystemError::ENOMEM)?;
 
-        let current_ktable: KernelMapper = KernelMapper::lock();
-        let copy_mapping = |pml4_entry_no| unsafe {
-            let entry: PageEntry<X86_64MMArch> = current_ktable
-                .table()
-                .entry(pml4_entry_no)
-                .unwrap_or_else(|| panic!("entry {} not found", pml4_entry_no));
-            new_umapper.table().set_entry(pml4_entry_no, entry)
-        };
-
-        // 复制内核的映射
-        for pml4_entry_no in Self::native_kernel_root_slots() {
-            copy_mapping(pml4_entry_no);
+        #[cfg(feature = "pvm")]
+        unsafe {
+            let level = Self::PAGE_LEVELS - 1;
+            let template = PageTable::new(VirtAddr::new(0), Self::initial_page_table(), level);
+            let supervisor = PageTable::new(VirtAddr::new(0), mapper.pvm_supervisor_root(), level);
+            Self::copy_kernel_root_slots(&template, &supervisor);
+        }
+        #[cfg(not(feature = "pvm"))]
+        unsafe {
+            let current = KernelMapper::lock();
+            Self::copy_kernel_root_slots(&current.table(), &mapper.table());
         }
 
-        return Ok(crate::mm::ucontext::UserMapper::new(new_umapper));
+        Ok(crate::mm::ucontext::UserMapper::new(mapper))
     }
 
     const PAGE_SIZE: usize = 1 << Self::PAGE_SHIFT;
@@ -291,7 +352,7 @@ impl MemoryManagementArch for X86_64MMArch {
 
     const ENTRY_ADDRESS_SIZE: usize = 1 << Self::ENTRY_ADDRESS_SHIFT;
 
-    const ENTRY_ADDRESS_MASK: usize = Self::ENTRY_ADDRESS_SIZE - Self::PAGE_SIZE;
+    const ENTRY_ADDRESS_MASK: usize = paging::ADDRESS_MASK as usize;
 
     const ENTRY_FLAGS_MASK: usize = !Self::ENTRY_ADDRESS_MASK;
 
@@ -307,6 +368,13 @@ impl MemoryManagementArch for X86_64MMArch {
         core::ptr::write_bytes(address.data() as *mut u8, value, count);
     }
 
+    #[cfg(feature = "pvm")]
+    unsafe fn phys_2_virt(phys: PhysAddr) -> Option<VirtAddr> {
+        super::pvm::memory::phys_to_virt(phys.data() as u64)
+            .map(|address| VirtAddr::new(address as usize))
+    }
+
+    #[cfg(not(feature = "pvm"))]
     unsafe fn phys_2_virt(phys: PhysAddr) -> Option<VirtAddr> {
         if let Some(vaddr) = phys.data().checked_add(Self::PHYS_OFFSET) {
             if crate::mm::vmalloc::contains(VirtAddr::new(vaddr)) {
@@ -318,6 +386,13 @@ impl MemoryManagementArch for X86_64MMArch {
         }
     }
 
+    #[cfg(feature = "pvm")]
+    unsafe fn virt_2_phys(virt: VirtAddr) -> Option<PhysAddr> {
+        super::pvm::memory::virt_to_phys(virt.data() as u64)
+            .map(|address| PhysAddr::new(address as usize))
+    }
+
+    #[cfg(not(feature = "pvm"))]
     unsafe fn virt_2_phys(virt: VirtAddr) -> Option<PhysAddr> {
         if crate::mm::vmalloc::contains(virt) {
             return None;
@@ -546,8 +621,34 @@ const fn protection_map() -> [EntryFlags<MMArch>; 16] {
 }
 
 impl X86_64MMArch {
-    const fn native_kernel_root_slots() -> Range<usize> {
+    #[cfg(feature = "pvm")]
+    pub(crate) fn pvm_vmalloc_base() -> usize {
+        super::pvm::memory::vmalloc_range()
+            .expect("PVM vmalloc range not published")
+            .start as usize
+    }
+
+    #[cfg(feature = "pvm")]
+    pub(crate) unsafe fn switch_pvm_roots(supervisor: PhysAddr, user: PhysAddr) {
+        super::pvm::mmu::switch_roots(supervisor.data() as u64, user.data() as u64);
+    }
+
+    #[cfg(feature = "pvm")]
+    pub(crate) unsafe fn invalidate_current_pair() {
+        super::pvm::mmu::invalidate_current();
+    }
+
+    const fn kernel_root_slots() -> Range<usize> {
         Self::PAGE_KERNEL_INDEX..Self::PAGE_ENTRY_NUM
+    }
+
+    unsafe fn copy_kernel_root_slots(source: &PageTable<Self>, target: &PageTable<Self>) {
+        for slot in Self::kernel_root_slots() {
+            let entry = source.entry(slot).expect("valid source kernel root slot");
+            target
+                .set_entry(slot, entry)
+                .expect("valid target kernel root slot");
+        }
     }
 
     const fn canonicalize(va: usize) -> usize {
@@ -623,8 +724,8 @@ const _: () = {
     assert!(!VirtAddr::new(0xffff_7fff_ffff_ffff).is_canonical());
     assert!(VirtAddr::new(0xffff_8000_0000_0000).is_canonical());
     assert!(VirtAddr::new(usize::MAX).is_canonical());
-    assert!(X86_64MMArch::native_kernel_root_slots().start == 256);
-    assert!(X86_64MMArch::native_kernel_root_slots().end == 512);
+    assert!(X86_64MMArch::kernel_root_slots().start == 256);
+    assert!(X86_64MMArch::kernel_root_slots().end == 512);
     assert!(X86_64MMArch::root_slot_base(255).data() == 0x0000_7f80_0000_0000);
     assert!(X86_64MMArch::root_slot_base(256).data() == 0xffff_8000_0000_0000);
     assert!(X86_64MMArch::root_slot_base(511).data() == 0xffff_ff80_0000_0000);
@@ -697,7 +798,7 @@ unsafe fn allocator_init() {
         // high physical-address slots are visible in every address space.
         // These at most 256 bootstrap pages are permanent, not device-owned;
         // no leaf mappings are installed for RAM holes or device memory here.
-        for index in X86_64MMArch::native_kernel_root_slots() {
+        for index in X86_64MMArch::kernel_root_slots() {
             mapper
                 .prepare_kernel_subtree(
                     X86_64MMArch::root_slot_base(index),
@@ -942,7 +1043,7 @@ pub unsafe fn kernel_page_flags<A: MemoryManagementArch>(virt: VirtAddr) -> Entr
     }
 }
 
-unsafe fn set_inner_allocator(allocator: BuddyAllocator<MMArch>) {
+pub(super) unsafe fn set_inner_allocator(allocator: BuddyAllocator<MMArch>) {
     static FLAG: AtomicBool = AtomicBool::new(false);
     if FLAG
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)

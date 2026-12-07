@@ -2,6 +2,7 @@ use core::cell::RefCell;
 use core::hint::spin_loop;
 use core::sync::atomic::{fence, Ordering};
 
+use crate::arch::asm::msr::write as wrmsr;
 use crate::arch::driver::{
     hpet::{hpet_instance, is_hpet_enabled},
     tsc::TSCManager,
@@ -26,8 +27,9 @@ use alloc::sync::Arc;
 pub use drop;
 use log::debug;
 use system_error::SystemError;
+#[cfg(not(feature = "pvm"))]
 use x86::cpuid::cpuid;
-use x86::msr::{wrmsr, IA32_X2APIC_DIV_CONF, IA32_X2APIC_INIT_COUNT};
+use x86::msr::{IA32_X2APIC_DIV_CONF, IA32_X2APIC_INIT_COUNT};
 
 use super::lapic_vector::local_apic_chip;
 use super::xapic::XApicOffset;
@@ -277,12 +279,18 @@ impl LocalApicTimer {
         Some(initial_count)
     }
 
+    #[cfg(not(feature = "pvm"))]
     fn detect_tsc_deadline(&mut self) {
         let features = cpuid!(1).ecx;
         // Like Linux, trust an advertised virtual deadline timer. Bare metal
         // retains the bus timer until its model/microcode errata are supported.
         self.tsc_deadline_supported =
             features & (1 << 31) != 0 && features & (1 << 24) != 0 && TSCManager::tsc_khz() != 0;
+    }
+
+    #[cfg(feature = "pvm")]
+    fn detect_tsc_deadline(&mut self) {
+        self.tsc_deadline_supported = false;
     }
 
     fn init_periodic(&mut self, count: u64, divisor: u32) {
@@ -467,13 +475,13 @@ pub(crate) fn stop_clear_selftest() -> Option<bool> {
         {
             (false, None)
         } else {
-            let before = unsafe { x86::msr::rdmsr(IA32_TSC_DEADLINE) };
+            let before = unsafe { crate::arch::asm::msr::read(IA32_TSC_DEADLINE) };
             if before == 0 {
                 (false, None)
             } else {
                 timer.stop_current();
                 let masked = CurrentApic.read_lvt(LVTRegister::Timer).data() & LVT::MASKED != 0;
-                let cleared = unsafe { x86::msr::rdmsr(IA32_TSC_DEADLINE) } == 0;
+                let cleared = unsafe { crate::arch::asm::msr::read(IA32_TSC_DEADLINE) } == 0;
                 // An already expired deadline can clear naturally; do not
                 // count that as evidence that stop explicitly cleared it.
                 let now = unsafe {

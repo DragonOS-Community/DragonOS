@@ -50,6 +50,27 @@ use placement::{PlacementMap, BLOCK_ORDER, LOW_ORDERS};
 mod reporting;
 pub(crate) use recovery::{CompactionSnapshot, DmaAllocationFailure, DmaRecoveryZone};
 
+pub(crate) trait BuddyBootSource {
+    unsafe fn usage(&self) -> PageFrameUsage;
+    unsafe fn allocate_exact(&mut self, count: PageFrameCount) -> Option<PhysAddr>;
+    fn remaining(&self, areas: &mut [PhysMemoryArea]) -> Option<(usize, usize)>;
+}
+
+impl<A: MemoryManagementArch> BuddyBootSource for BumpAllocator<A> {
+    unsafe fn usage(&self) -> PageFrameUsage {
+        FrameAllocator::usage(self)
+    }
+
+    unsafe fn allocate_exact(&mut self, count: PageFrameCount) -> Option<PhysAddr> {
+        let (physical, actual) = self.allocate(count)?;
+        (actual.data() == count.data()).then_some(physical)
+    }
+
+    fn remaining(&self, areas: &mut [PhysMemoryArea]) -> Option<(usize, usize)> {
+        self.remain_areas(areas)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BuddyZone {
     Dma32,
@@ -566,11 +587,15 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
         // 定义一个变量记录buddy表的大小
         (A::PAGE_SIZE - mem::size_of::<PageList<A>>()) / mem::size_of::<PhysAddr>();
 
-    #[inline(never)]
     pub unsafe fn new(mut bump_allocator: BumpAllocator<A>) -> Option<Self> {
-        let initial_free_pages = bump_allocator.usage().free();
-        let total_memory = bump_allocator.usage().total();
-        debug!("Free pages before init buddy: {:?}", initial_free_pages);
+        Self::from_boot_source(&mut bump_allocator)
+    }
+
+    #[inline(never)]
+    pub(crate) unsafe fn from_boot_source(source: &mut impl BuddyBootSource) -> Option<Self> {
+        let usage = source.usage();
+        let total_memory = usage.total();
+        debug!("Free pages before init buddy: {:?}", usage.free());
         // debug!("Buddy entries: {}", Self::BUDDY_ENTRIES);
 
         let dma32_free_area = [PhysAddr::new(0); MAX_ORDER - MIN_ORDER];
@@ -583,9 +608,8 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
             .iter_mut()
             .chain(normal_empty_area.iter_mut())
         {
-            let curr_page = bump_allocator.allocate_one();
             // 保存每个阶的空闲链表的头部地址
-            *f = curr_page.unwrap();
+            *f = source.allocate_exact(PageFrameCount::ONE)?;
             // 清空当前页
             core::ptr::write_bytes(MMArch::phys_2_virt(*f)?.data() as *mut u8, 0, A::PAGE_SIZE);
 
@@ -594,21 +618,22 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
         }
 
         let mut total_pages_to_buddy = PageFrameCount::new(0);
-        static mut RES_AREAS: [PhysMemoryArea;
-            crate::mm::memblock::INITIAL_MEMORY_REGIONS_NUM * 2] =
-            [PhysMemoryArea::DEFAULT; crate::mm::memblock::INITIAL_MEMORY_REGIONS_NUM * 2];
-        let (count, offset) = bump_allocator.remain_areas(&mut RES_AREAS)?;
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        const REMAINING_CAPACITY: usize = crate::mm::memblock::MEMBLOCK_REGION_CAPACITY + 1;
+        #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
+        const REMAINING_CAPACITY: usize = crate::mm::memblock::INITIAL_MEMORY_REGIONS_NUM * 2;
+        static mut RES_AREAS: [PhysMemoryArea; REMAINING_CAPACITY] =
+            [PhysMemoryArea::DEFAULT; REMAINING_CAPACITY];
+        let (count, offset) = source.remaining(&mut RES_AREAS)?;
         let count = PlacementMap::normalize::<A>(&mut RES_AREAS[..count], offset)?;
         let (max_spans, max_blocks, bytes) = PlacementMap::requirements(&RES_AREAS[..count])?;
         let metadata_pages = bytes.checked_add(A::PAGE_SIZE - 1)? / A::PAGE_SIZE;
         let metadata_pages = metadata_pages.max(1);
-        let (storage, actual) = bump_allocator.allocate(PageFrameCount::new(metadata_pages))?;
-        if actual.data() != metadata_pages {
-            return None;
-        }
-        let free_index =
-            FreeIndex::<A>::initialize(&RES_AREAS[..count], || bump_allocator.allocate_one())?;
-        let (count, offset) = bump_allocator.remain_areas(&mut RES_AREAS)?;
+        let storage = source.allocate_exact(PageFrameCount::new(metadata_pages))?;
+        let free_index = FreeIndex::<A>::initialize(&RES_AREAS[..count], || {
+            source.allocate_exact(PageFrameCount::ONE)
+        })?;
+        let (count, offset) = source.remaining(&mut RES_AREAS)?;
         let count = PlacementMap::normalize::<A>(&mut RES_AREAS[..count], offset)?;
         let remain_areas = &RES_AREAS[..count];
         let placement = PlacementMap::initialize::<A>(

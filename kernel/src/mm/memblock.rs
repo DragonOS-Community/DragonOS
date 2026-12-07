@@ -11,6 +11,15 @@ use crate::libs::{
 use super::{MemoryManagementArch, PhysAddr, PhysMemoryArea};
 
 pub const INITIAL_MEMORY_REGIONS_NUM: usize = 128;
+#[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+pub(crate) const PVM_MAX_BOOT_MODULES: usize = INITIAL_MEMORY_REGIONS_NUM;
+#[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+pub(crate) const PVM_MAX_BOOT_RESERVATIONS: usize = PVM_MAX_BOOT_MODULES + 8;
+#[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+pub(crate) const MEMBLOCK_REGION_CAPACITY: usize =
+    INITIAL_MEMORY_REGIONS_NUM + 2 * (PVM_MAX_BOOT_RESERVATIONS + 2);
+#[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
+const MEMBLOCK_REGION_CAPACITY: usize = INITIAL_MEMORY_REGIONS_NUM;
 
 /// 初始内存区域
 static MEM_BLOCK_MANAGER: MemBlockManager = MemBlockManager::new();
@@ -31,11 +40,48 @@ pub struct InnerMemBlockManager {
     /// 初始内存区域
     ///
     /// 用于记录内核启动时的内存布局, 这些区域保持升序、不重叠
-    initial_memory_regions: [PhysMemoryArea; INITIAL_MEMORY_REGIONS_NUM],
+    initial_memory_regions: [PhysMemoryArea; MEMBLOCK_REGION_CAPACITY],
     initial_memory_regions_num: usize,
 }
 
 impl MemBlockManager {
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    #[inline(never)]
+    pub(crate) fn publish_boot_regions(
+        &self,
+        regions: impl Iterator<Item = PhysMemoryArea>,
+    ) -> Result<usize, SystemError> {
+        let mut inner = self.inner.lock();
+        if inner.initial_memory_regions_num != 0 {
+            return Err(SystemError::EBUSY);
+        }
+        let mut end = 0usize;
+        let mut count = 0;
+        let mut available = false;
+        for region in regions {
+            if region.base.data() < end || region.size == 0 {
+                return Err(SystemError::EINVAL);
+            }
+            end = region
+                .base
+                .data()
+                .checked_add(region.size)
+                .ok_or(SystemError::EINVAL)?;
+            available |= region.flags.is_empty();
+            *inner
+                .initial_memory_regions
+                .get_mut(count)
+                .ok_or(SystemError::ENOMEM)? = region;
+            count += 1;
+        }
+        if !available {
+            return Err(SystemError::ENOMEM);
+        }
+
+        inner.initial_memory_regions_num = count;
+        Ok(count)
+    }
+
     #[allow(dead_code)]
     pub const MIN_MEMBLOCK_ADDR: PhysAddr = PhysAddr::new(0);
     #[allow(dead_code)]
@@ -46,7 +92,7 @@ impl MemBlockManager {
     const fn new() -> Self {
         Self {
             inner: SpinLock::new(InnerMemBlockManager {
-                initial_memory_regions: [PhysMemoryArea::DEFAULT; INITIAL_MEMORY_REGIONS_NUM],
+                initial_memory_regions: [PhysMemoryArea::DEFAULT; MEMBLOCK_REGION_CAPACITY],
                 initial_memory_regions_num: 0,
             }),
         }
@@ -74,7 +120,7 @@ impl MemBlockManager {
             return Ok(());
         }
         let mut inner = self.inner.lock();
-        if inner.initial_memory_regions_num >= INITIAL_MEMORY_REGIONS_NUM {
+        if inner.initial_memory_regions_num >= MEMBLOCK_REGION_CAPACITY {
             panic!("Too many memory regions!");
         }
 
@@ -91,7 +137,7 @@ impl MemBlockManager {
             .do_add_block(&mut inner, block, false, flags)
             .expect("Failed to count blocks to add!");
 
-        if inner.initial_memory_regions_num + blocks_to_add > INITIAL_MEMORY_REGIONS_NUM {
+        if inner.initial_memory_regions_num + blocks_to_add > MEMBLOCK_REGION_CAPACITY {
             error!("Too many memory regions!");
             return Err(SystemError::ENOMEM);
         }
@@ -297,7 +343,7 @@ impl MemBlockManager {
         if inner
             .initial_memory_regions_num
             .checked_add(splits)
-            .is_none_or(|count| count > INITIAL_MEMORY_REGIONS_NUM)
+            .is_none_or(|count| count > MEMBLOCK_REGION_CAPACITY)
         {
             return Err(SystemError::ENOMEM);
         }
@@ -523,7 +569,9 @@ impl MemBlockManager {
     /// 根据索引获取初始内存区域
     pub fn get_initial_memory_region(&self, index: usize) -> Option<PhysMemoryArea> {
         let inner = self.inner.lock();
-        return inner.initial_memory_regions.get(index).copied();
+        return inner.initial_memory_regions[..inner.initial_memory_regions_num]
+            .get(index)
+            .copied();
     }
 }
 
@@ -542,7 +590,7 @@ impl MemBlockIter<'_> {
 
     /// 获取指定索引的内存区域
     pub fn get_area(&self, index: usize) -> &PhysMemoryArea {
-        &self.inner.initial_memory_regions[index]
+        &self.inner.initial_memory_regions[..self.inner.initial_memory_regions_num][index]
     }
 
     /// 获取当前索引
@@ -605,6 +653,10 @@ pub(crate) fn reservation_selftest() -> bool {
     static SERIAL: SpinLock<()> = SpinLock::new(());
     let _serial = SERIAL.lock();
     let page = crate::arch::MMArch::PAGE_SIZE;
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    if !boot_publication_selftest(page) {
+        return false;
+    }
     let reset = |count: usize| {
         let mut inner = MANAGER.inner.lock();
         inner.initial_memory_regions_num = count;
@@ -618,7 +670,7 @@ pub(crate) fn reservation_selftest() -> bool {
     };
     let unchanged = |first_flags: MemoryAreaAttr, second_flags: MemoryAreaAttr| {
         let inner = MANAGER.inner.lock();
-        inner.initial_memory_regions_num == INITIAL_MEMORY_REGIONS_NUM
+        inner.initial_memory_regions_num == MEMBLOCK_REGION_CAPACITY
             && inner
                 .initial_memory_regions
                 .iter()
@@ -634,7 +686,7 @@ pub(crate) fn reservation_selftest() -> bool {
                             }
                 })
     };
-    reset(INITIAL_MEMORY_REGIONS_NUM);
+    reset(MEMBLOCK_REGION_CAPACITY);
     // One or two new boundary slots must be refused before the first split.
     for (start, size) in [(0, page), (page, 3 * page), (page, page)] {
         if MANAGER.reserve_block(PhysAddr::new(start), size) != Err(SystemError::ENOMEM)
@@ -667,7 +719,7 @@ pub(crate) fn reservation_selftest() -> bool {
     // Already satisfied first/last regions must not consume boundary slots.
     // Preserve NOMAP while setting and clearing RESERVED through the real
     // common flag operation, including gaps between the affected regions.
-    reset(INITIAL_MEMORY_REGIONS_NUM);
+    reset(MEMBLOCK_REGION_CAPACITY);
     MANAGER.inner.lock().initial_memory_regions[0].flags =
         MemoryAreaAttr::RESERVED | MemoryAreaAttr::NOMAP;
     if MANAGER
@@ -680,7 +732,7 @@ pub(crate) fn reservation_selftest() -> bool {
     {
         return false;
     }
-    reset(INITIAL_MEMORY_REGIONS_NUM);
+    reset(MEMBLOCK_REGION_CAPACITY);
     MANAGER.inner.lock().initial_memory_regions[1].flags =
         MemoryAreaAttr::RESERVED | MemoryAreaAttr::NOMAP;
     if MANAGER.reserve_block(PhysAddr::new(0), 9 * page).is_err()
@@ -692,7 +744,7 @@ pub(crate) fn reservation_selftest() -> bool {
         return false;
     }
     for trailing_satisfied in [false, true] {
-        reset(INITIAL_MEMORY_REGIONS_NUM);
+        reset(MEMBLOCK_REGION_CAPACITY);
         {
             let mut inner = MANAGER.inner.lock();
             inner.initial_memory_regions[0].flags = MemoryAreaAttr::NOMAP;
@@ -715,7 +767,7 @@ pub(crate) fn reservation_selftest() -> bool {
     }
     // Exactly two spare slots permit both splits. A later overlapping reserve
     // is idempotent and must preserve a pre-existing non-RAM-eligibility flag.
-    reset(INITIAL_MEMORY_REGIONS_NUM - 2);
+    reset(MEMBLOCK_REGION_CAPACITY - 2);
     if MANAGER.mark_nomap(PhysAddr::new(page), page).is_err()
         || MANAGER.reserve_block(PhysAddr::new(page), page).is_err()
         || MANAGER.reserve_block(PhysAddr::new(page), page).is_err()
@@ -726,7 +778,7 @@ pub(crate) fn reservation_selftest() -> bool {
         return false;
     }
     let inner = MANAGER.inner.lock();
-    inner.initial_memory_regions_num == INITIAL_MEMORY_REGIONS_NUM
+    inner.initial_memory_regions_num == MEMBLOCK_REGION_CAPACITY
         && inner.initial_memory_regions[0].base.data() == 0
         && inner.initial_memory_regions[0].size == page
         && inner.initial_memory_regions[0].flags.is_empty()
@@ -737,4 +789,33 @@ pub(crate) fn reservation_selftest() -> bool {
         && inner.initial_memory_regions[2].base.data() == 2 * page
         && inner.initial_memory_regions[2].size == 2 * page
         && inner.initial_memory_regions[2].flags.is_empty()
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "pvm", feature = "mm_selftest"))]
+fn boot_publication_selftest(page: usize) -> bool {
+    static MANAGER: MemBlockManager = MemBlockManager::new();
+    MANAGER.inner.lock().initial_memory_regions_num = 0;
+    let regions = |count| {
+        (0..count).map(|index| {
+            let flags = if index % 2 == 0 {
+                MemoryAreaAttr::empty()
+            } else {
+                MemoryAreaAttr::RESERVED
+            };
+            PhysMemoryArea::new(PhysAddr::new(index * page), page, flags)
+        })
+    };
+    let boot_count = MEMBLOCK_REGION_CAPACITY - 4;
+    if MANAGER.publish_boot_regions(regions(MEMBLOCK_REGION_CAPACITY + 1))
+        != Err(SystemError::ENOMEM)
+        || MANAGER.to_iter().count() != 0
+        || MANAGER.get_initial_memory_region(0).is_some()
+        || MANAGER.publish_boot_regions(regions(boot_count)) != Ok(boot_count)
+        || MANAGER.publish_boot_regions(regions(1)) != Err(SystemError::EBUSY)
+    {
+        return false;
+    }
+    MANAGER.to_iter().count() == boot_count
+        && MANAGER.to_iter_available().count() == boot_count.div_ceil(2)
+        && MANAGER.get_initial_memory_region(boot_count).is_none()
 }

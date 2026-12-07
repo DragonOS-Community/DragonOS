@@ -11,10 +11,11 @@ use super::driver::{
     tsc::TSCManager,
 };
 
+#[cfg(not(feature = "pvm"))]
 mod boot;
 mod multiboot2;
 pub(super) mod native_bsp;
-mod pvh;
+pub(super) mod pvh;
 mod rsdp;
 
 mod boot_params;

@@ -13,6 +13,7 @@ impl UserMapper {
 
 impl Drop for UserMapper {
     fn drop(&mut self) {
+        #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
         if self.utable.is_current() {
             // If the user page table being destroyed belongs to the current process,
             // switch back to the initial kernel page table.

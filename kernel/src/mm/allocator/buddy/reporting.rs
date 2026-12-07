@@ -34,6 +34,30 @@ impl ReportingState {
 }
 
 impl<A: MemoryManagementArch> BuddyAllocator<A> {
+    #[cfg(all(target_arch = "x86_64", feature = "pvm", feature = "mm_selftest"))]
+    pub(in crate::mm) fn owns_returned_frame(&self, frame: PhysAddr) -> bool {
+        if (MIN_ORDER..MAX_ORDER).any(|order| {
+            let base = PhysAddr::new(frame.data() & !((1 << order) - 1));
+            self.free_entry(base)
+                .is_some_and(|(found_order, _, _)| found_order as usize == order)
+        }) {
+            return true;
+        }
+        self.reporting.cursors.iter().flatten().any(|&start| {
+            let mut metadata = start;
+            while !metadata.is_null() {
+                if metadata == frame {
+                    return true;
+                }
+                metadata = Self::read_page::<PageList<A>>(metadata).report_next;
+                if metadata == start {
+                    break;
+                }
+            }
+            false
+        })
+    }
+
     #[inline]
     pub(super) fn decode_entry(raw: PhysAddr) -> PhysAddr {
         PhysAddr::new(raw.data() & !REPORTED)

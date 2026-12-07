@@ -1,9 +1,11 @@
 use core::ops::Range;
 
-use super::{range::LinearRange, relocs::ImageSegment};
+use super::{
+    range::{LinearRange, IMAGE_WINDOW_SIZE},
+    relocs::ImageSegment,
+};
 
 const PAGE_SIZE: u64 = 4096;
-const IMAGE_WINDOW_SIZE: u64 = 0x8000_0000;
 
 #[repr(C)]
 pub(super) struct BootImageLayout {
@@ -16,9 +18,10 @@ pub(super) struct BootImageLayout {
     pub(super) rela_start: u64,
     pub(super) rela_end: u64,
     pub(super) linked_entry: u64,
+    pub(super) fixmap_pt_gpa: u64,
 }
 
-const _: () = assert!(size_of::<BootImageLayout>() == 9 * size_of::<u64>());
+const _: () = assert!(size_of::<BootImageLayout>() == 10 * size_of::<u64>());
 
 pub(super) struct ImagePlacement {
     pub(super) linked_base: u64,
@@ -38,6 +41,9 @@ impl BootImageLayout {
             || self.bss_gpa > self.end_gpa
             || self.rw_gpa == self.end_gpa
             || self.end_gpa >= IMAGE_WINDOW_SIZE
+            || self.fixmap_pt_gpa < self.bss_gpa
+            || !self.fixmap_pt_gpa.is_multiple_of(PAGE_SIZE)
+            || self.fixmap_pt_gpa.checked_add(PAGE_SIZE)? > self.end_gpa
             || !(self.image_gpa | self.ro_gpa | self.rw_gpa | self.bss_gpa | self.end_gpa)
                 .is_multiple_of(PAGE_SIZE)
         {
@@ -97,6 +103,7 @@ mod tests {
         rela_start: 0x1001100,
         rela_end: 0x1001118,
         linked_entry: 0xffff_ffff_8101_1234,
+        fixmap_pt_gpa: 0x1014000,
     };
 
     #[test]
@@ -143,6 +150,10 @@ mod tests {
             },
             BootImageLayout {
                 linked_entry: LAYOUT.link_bias + LAYOUT.ro_gpa,
+                ..LAYOUT
+            },
+            BootImageLayout {
+                fixmap_pt_gpa: LAYOUT.end_gpa,
                 ..LAYOUT
             },
         ] {

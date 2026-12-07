@@ -4,6 +4,18 @@ use log::error;
 use system_error::SystemError;
 use x86::{bits64::rflags::RFlags, controlregs::Cr4};
 
+fn native_cr4_feature(feature: Cr4) -> bool {
+    #[cfg(feature = "pvm")]
+    {
+        let _ = feature;
+        false
+    }
+    #[cfg(not(feature = "pvm"))]
+    unsafe {
+        x86::controlregs::cr4().contains(feature)
+    }
+}
+
 use crate::{
     arch::{
         interrupt::{trap::X86PfErrorCode, TrapFrame},
@@ -147,7 +159,7 @@ impl X86_64MMArch {
                 if !entry.flags().has_execute() {
                     error!("kernel tried to execute NX-protected page - exploit attempt?");
                 } else if mapper.table().phys().data() & MMArch::ENTRY_FLAG_USER != 0
-                    && unsafe { x86::controlregs::cr4().contains(Cr4::CR4_ENABLE_SMEP) }
+                    && native_cr4_feature(Cr4::CR4_ENABLE_SMEP)
                 {
                     error!("unable to execute userspace code (SMEP?)");
                 }
@@ -213,17 +225,15 @@ impl X86_64MMArch {
     /// - `regs`: 中断栈帧
     /// - `error_code`: 错误标志
     /// - `address`: 发生缺页异常的虚拟地址
-    pub fn do_kern_addr_fault(
-        regs: &'static mut TrapFrame,
-        error_code: X86PfErrorCode,
-        address: VirtAddr,
-    ) {
+    pub fn do_kern_addr_fault(regs: &mut TrapFrame, error_code: X86PfErrorCode, address: VirtAddr) {
         // 尝试异常表修复
         if Self::try_fixup_exception(regs, error_code, address) {
             // 成功修复,直接返回
             return;
         }
 
+        #[cfg(feature = "pvm")]
+        crate::arch::x86_64::pvm::report_kernel_fault(regs, error_code.bits() as u64, address);
         unsafe { crate::debug::traceback::lookup_kallsyms(regs.rip, 0xff) };
         let pcb = crate::process::ProcessManager::current_pcb();
         let kstack_guard_addr = pcb.kernel_stack().guard_page_address();
@@ -296,7 +306,7 @@ impl X86_64MMArch {
     /// - `error_code`: 错误标志
     /// - `address`: 发生缺页异常的虚拟地址
     pub unsafe fn do_user_addr_fault(
-        regs: &'static mut TrapFrame,
+        regs: &mut TrapFrame,
         error_code: X86PfErrorCode,
         address: VirtAddr,
     ) {
@@ -317,7 +327,7 @@ impl X86_64MMArch {
 
         if unlikely(
             !error_code.contains(X86PfErrorCode::X86_PF_USER)
-                && unsafe { x86::controlregs::cr4().contains(Cr4::CR4_ENABLE_SMAP) }
+                && native_cr4_feature(Cr4::CR4_ENABLE_SMAP)
                 && !rflags.contains(RFlags::FLAGS_AC),
         ) {
             Self::page_fault_oops(regs, error_code, address);

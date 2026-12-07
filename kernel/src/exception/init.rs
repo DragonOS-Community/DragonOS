@@ -14,7 +14,11 @@ pub fn irq_init() -> Result<(), SystemError> {
 
     dummy_chip_init();
     irq_domain_manager_init();
-    early_irq_init().expect("early_irq_init failed");
+    let early = early_irq_init();
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    early?;
+    #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
+    early.expect("early_irq_init failed");
 
     // 初始化架构相关的中断
     unsafe { CurrentIrqArch::arch_irq_init() }?;

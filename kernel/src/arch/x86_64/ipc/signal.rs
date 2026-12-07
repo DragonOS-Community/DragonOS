@@ -1352,6 +1352,10 @@ fn setup_frame(
     trap_frame.rsp = frame_ptr as u64;
     trap_frame.rip = handler_addr as u64;
     trap_frame.cs = (USER_CS.bits() | 0x3) as u64;
+    #[cfg(feature = "pvm")]
+    {
+        trap_frame.ss = u64::from(crate::arch::x86_64::process::table::USER_DS.bits());
+    }
     trap_frame.ds = 0;
     trap_frame.rflags &= !(X86_EFLAGS_DF | X86_EFLAGS_RF | X86_EFLAGS_TF);
     Ok(0)

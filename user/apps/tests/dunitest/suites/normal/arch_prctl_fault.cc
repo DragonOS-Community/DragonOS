@@ -1,7 +1,10 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <pthread.h>
+#include <sys/wait.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -16,6 +19,69 @@ constexpr size_t kChurnSize = 64 << 20;
 constexpr int kRounds = 20000;
 
 std::atomic<bool> g_stop_churn{false};
+
+struct ParentFsState {
+    unsigned long base;
+    unsigned long selector_after_clone;
+};
+
+static_assert(offsetof(ParentFsState, selector_after_clone) == 8);
+
+__attribute__((naked, noinline)) long CloneWithNonzeroFsSelector(const uint64_t*, ParentFsState*) {
+    asm volatile("mov %rdi, %r8\n\t"
+                 "mov %rsi, %r9\n\t"
+                 "mov $0x2b, %eax\n\t"
+                 "mov %ax, %fs\n\t"
+                 "mov $0x80011, %edi\n\t"
+                 "xor %esi, %esi\n\t"
+                 "xor %edx, %edx\n\t"
+                 "xor %r10d, %r10d\n\t"
+                 "mov $56, %eax\n\t"
+                 "syscall\n\t"
+                 "test %rax, %rax\n\t"
+                 "jz 1f\n\t"
+                 "mov %rax, %r10\n\t"
+                 "mov %fs, %dx\n\t"
+                 "mov %dx, 8(%r9)\n\t"
+                 "mov $158, %eax\n\t"
+                 "mov $0x1002, %edi\n\t"
+                 "mov (%r9), %rsi\n\t"
+                 "syscall\n\t"
+                 "test %rax, %rax\n\t"
+                 "jnz 3f\n\t"
+                 "mov %r10, %rax\n\t"
+                 "ret\n\t"
+                 "1: mov $11, %edi\n\t"
+                 "mov %fs, %dx\n\t"
+                 "test %dx, %dx\n\t"
+                 "jnz 2f\n\t"
+                 "mov $12, %edi\n\t"
+                 "cmpq $0x12345678, %fs:0\n\t"
+                 "jne 2f\n\t"
+                 "xor %edi, %edi\n\t"
+                 "2: mov $60, %eax\n\t"
+                 "syscall\n\t"
+                 "3: ud2");
+}
+
+TEST(ArchPrctlFault, CloneSetTlsClearsInheritedFsSelector) {
+    ParentFsState parent = {};
+    ASSERT_EQ(0, syscall(SYS_arch_prctl, ARCH_GET_FS, &parent.base));
+
+    const uint64_t child_base = 0x12345678;
+    const long child = CloneWithNonzeroFsSelector(&child_base, &parent);
+    ASSERT_GT(child, 0) << "raw clone result";
+
+    int status = 0;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    EXPECT_EQ(0x2bUL, parent.selector_after_clone);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(0, WEXITSTATUS(status)) << "child FS selector (11) or base (12) is incorrect";
+
+    unsigned long actual_base = 0;
+    ASSERT_EQ(0, syscall(SYS_arch_prctl, ARCH_GET_FS, &actual_base));
+    EXPECT_EQ(parent.base, actual_base);
+}
 
 void* ChurnAddressSpace(void*) {
     while (!g_stop_churn.load()) {

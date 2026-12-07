@@ -3,6 +3,7 @@ const EMPTY_SLOT: u16 = SLOT_MASK as u16;
 const REQUIRED_BITS: u64 = 0xff00_ff00_ff00_ff00;
 const L5_DISABLED: u64 = 0xffff_ffff_0000_0000;
 const PML4_SLOT_SHIFT: u32 = 39;
+pub(super) const IMAGE_WINDOW_SIZE: u64 = 2 << 30;
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum RangeError {

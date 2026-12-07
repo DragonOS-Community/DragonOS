@@ -5,9 +5,11 @@ use core::{
 
 use log::info;
 use x86::msr::{
-    rdmsr, wrmsr, IA32_APIC_BASE, IA32_X2APIC_APICID, IA32_X2APIC_EOI, IA32_X2APIC_ICR,
-    IA32_X2APIC_SIVR, IA32_X2APIC_VERSION,
+    IA32_APIC_BASE, IA32_X2APIC_APICID, IA32_X2APIC_EOI, IA32_X2APIC_ICR, IA32_X2APIC_SIVR,
+    IA32_X2APIC_VERSION,
 };
+
+use crate::arch::asm::msr::{read as rdmsr, try_write as try_wrmsr, write as wrmsr};
 
 use super::{hw_irq::ApicId, LVTRegister, LocalAPIC, LVT};
 
@@ -26,7 +28,9 @@ impl LocalAPIC for X2Apic {
     fn init_current_cpu(&mut self) -> bool {
         unsafe {
             // 设置 x2APIC 使能位
-            wrmsr(IA32_APIC_BASE, rdmsr(IA32_APIC_BASE) | 1 << 10);
+            if !try_wrmsr(IA32_APIC_BASE, rdmsr(IA32_APIC_BASE) | 1 << 10) {
+                return false;
+            }
 
             assert!(
                 (rdmsr(IA32_APIC_BASE) & 0xc00) == 0xc00,

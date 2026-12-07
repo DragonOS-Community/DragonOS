@@ -1,10 +1,14 @@
 #![allow(function_casts_as_integer)]
 
+#[cfg(not(feature = "pvm"))]
+use self::table::{switch_fs_and_gs, TSSManager, USER_DS};
+#[cfg(not(feature = "pvm"))]
+use core::sync::atomic::AtomicBool;
 use core::{
     arch::asm,
     intrinsics::unlikely,
     mem::ManuallyDrop,
-    sync::atomic::{compiler_fence, AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{compiler_fence, AtomicU64, Ordering},
 };
 
 use alloc::sync::{Arc, Weak};
@@ -12,10 +16,9 @@ use alloc::sync::{Arc, Weak};
 use kdepends::memoffset::offset_of;
 use log::{error, warn};
 use system_error::SystemError;
-use x86::{controlregs::Cr4, segmentation::SegmentSelector};
+use x86::segmentation::SegmentSelector;
 
 use crate::{
-    arch::process::table::TSSManager,
     exception::InterruptArch,
     libs::spinlock::{SpinLock, SpinLockGuard},
     mm::{percpu::PerCpu, VirtAddr},
@@ -28,10 +31,8 @@ use crate::{
 };
 
 use self::{
-    io_bitmap::TaskIoBitmap,
-    kthread::kernel_thread_bootstrap_stage1,
-    syscall::ARCH_SET_FS,
-    table::{switch_fs_and_gs, KERNEL_DS, USER_DS},
+    io_bitmap::TaskIoBitmap, kthread::kernel_thread_bootstrap_stage1, syscall::ARCH_SET_FS,
+    table::KERNEL_DS,
 };
 
 use super::{
@@ -45,9 +46,17 @@ pub mod kthread;
 pub mod syscall;
 pub mod table;
 
+#[cfg(not(feature = "pvm"))]
 extern "C" {
     /// 从中断返回
     fn ret_from_intr();
+}
+
+fn user_return_entry() -> usize {
+    #[cfg(not(feature = "pvm"))]
+    return ret_from_intr as usize;
+    #[cfg(feature = "pvm")]
+    return super::pvm::first_user_return as usize;
 }
 
 #[allow(dead_code)]
@@ -91,6 +100,7 @@ static CPU_DR7: [AtomicU64; PerCpu::MAX_CPU_NUM as usize] =
     [const { AtomicU64::new(0) }; PerCpu::MAX_CPU_NUM as usize];
 // The boot CPU and APs must install a known hardware state once before relying
 // on the zero shadow; firmware/bootloader debug state is not part of our ABI.
+#[cfg(not(feature = "pvm"))]
 static CPU_DR7_INITIALIZED: [AtomicBool; PerCpu::MAX_CPU_NUM as usize] =
     [const { AtomicBool::new(false) }; PerCpu::MAX_CPU_NUM as usize];
 static CPU_DEBUG_OWNER_GENERATION: [AtomicU64; PerCpu::MAX_CPU_NUM as usize] =
@@ -121,11 +131,15 @@ pub(crate) fn restore_current_debug_regs() {
 /// The saved task state and pending record have already been cleared.
 pub(crate) fn clear_current_debug_regs(task: &ProcessControlBlock) {
     let _irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
-    unsafe { debugreg::write_dr7(0) };
+    #[cfg(not(feature = "pvm"))]
+    unsafe {
+        debugreg::write_dr7(0)
+    };
     cpu_dr7().store(0, Ordering::Relaxed);
     cpu_debug_owner_generation().store(task.ptrace_session_generation(), Ordering::Relaxed);
 }
 
+#[cfg(not(feature = "pvm"))]
 unsafe fn load_task_debug_regs(task: &ProcessControlBlock) {
     debug_assert!(!CurrentIrqArch::is_irq_enabled());
     let initialized =
@@ -154,6 +168,23 @@ unsafe fn load_task_debug_regs(task: &ProcessControlBlock) {
         unsafe { debugreg::write_dr7(0) };
         cpu_dr7().store(0, Ordering::Relaxed);
         initialized.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "pvm")]
+unsafe fn load_task_debug_regs(task: &ProcessControlBlock) {
+    debug_assert!(!task.flags().contains(ProcessFlags::HW_DEBUG_REGS));
+}
+
+#[inline]
+fn task_fsgsbase_enabled() -> bool {
+    #[cfg(feature = "pvm")]
+    {
+        true
+    }
+    #[cfg(not(feature = "pvm"))]
+    {
+        unsafe { x86::controlregs::cr4() }.contains(x86::controlregs::Cr4::CR4_ENABLE_FSGSBASE)
     }
 }
 
@@ -284,7 +315,7 @@ impl ArchPCBInfo {
         self.fp_state.as_mut().unwrap().clear();
     }
     pub unsafe fn save_fsbase(&mut self) {
-        if x86::controlregs::cr4().contains(Cr4::CR4_ENABLE_FSGSBASE) {
+        if task_fsgsbase_enabled() {
             self.fsbase = x86::current::segmentation::rdfsbase() as usize;
         } else if self.fs.bits() != 0 {
             // Without FSGSBASE a non-null selector supplies the hidden base
@@ -409,7 +440,7 @@ impl ArchPCBInfo {
     }
 
     pub unsafe fn save_gsbase(&mut self) {
-        if x86::controlregs::cr4().contains(Cr4::CR4_ENABLE_FSGSBASE) {
+        if task_fsgsbase_enabled() {
             self.gsbase = x86::current::segmentation::rdgsbase() as usize;
         } else if self.gs.bits() != 0 {
             self.gsbase = 0;
@@ -420,7 +451,8 @@ impl ArchPCBInfo {
 
     /// Save user GS base while in kernel context (after swapgs)
     pub unsafe fn save_user_gsbase(&mut self) {
-        if !x86::controlregs::cr4().contains(Cr4::CR4_ENABLE_FSGSBASE) && self.gs.bits() != 0 {
+        #[cfg(not(feature = "pvm"))]
+        if !task_fsgsbase_enabled() && self.gs.bits() != 0 {
             self.gsbase = 0;
         } else {
             self.gsbase = x86::msr::rdmsr(x86::msr::IA32_KERNEL_GSBASE) as usize;
@@ -429,11 +461,12 @@ impl ArchPCBInfo {
 
     /// Write user GS base from kernel context: goes to IA32_KERNEL_GSBASE
     pub unsafe fn restore_user_gsbase(&mut self) {
+        #[cfg(not(feature = "pvm"))]
         x86::msr::wrmsr(x86::msr::IA32_KERNEL_GSBASE, self.gsbase as u64);
     }
 
     pub unsafe fn restore_fsbase(&mut self) {
-        if x86::controlregs::cr4().contains(Cr4::CR4_ENABLE_FSGSBASE) {
+        if task_fsgsbase_enabled() {
             x86::current::segmentation::wrfsbase(self.fsbase as u64);
         } else {
             x86::msr::wrmsr(x86::msr::IA32_FS_BASE, self.fsbase as u64);
@@ -451,13 +484,16 @@ impl ArchPCBInfo {
     /// Clear the GS segment selector
     pub unsafe fn load_gs_selector_zero(&mut self) {
         self.gs = SegmentSelector::new(0, x86::Ring::Ring0);
+        #[cfg(not(feature = "pvm"))]
         unsafe {
             core::arch::asm!("mov gs, {0:x}", in(reg) 0u16, options(nostack, preserves_flags))
         };
+        #[cfg(feature = "pvm")]
+        super::pvm::load_gs_selector(0);
     }
 
     pub unsafe fn restore_gsbase(&mut self) {
-        if x86::controlregs::cr4().contains(Cr4::CR4_ENABLE_FSGSBASE) {
+        if task_fsgsbase_enabled() {
             x86::current::segmentation::wrgsbase(self.gsbase as u64);
         } else {
             x86::msr::wrmsr(x86::msr::IA32_GS_BASE, self.gsbase as u64);
@@ -489,9 +525,7 @@ impl ArchPCBInfo {
     /// non-null selector owns the hidden base; DragonOS has no per-task TLS
     /// GDT or LDT descriptors, so every such descriptor base is zero.
     pub(crate) fn ptrace_fsbase(&self) -> usize {
-        if unsafe { x86::controlregs::cr4() }.contains(Cr4::CR4_ENABLE_FSGSBASE)
-            || self.fs.bits() == 0
-        {
+        if task_fsgsbase_enabled() || self.fs.bits() == 0 {
             self.fsbase
         } else {
             0
@@ -499,9 +533,7 @@ impl ArchPCBInfo {
     }
 
     pub(crate) fn ptrace_gsbase(&self) -> usize {
-        if unsafe { x86::controlregs::cr4() }.contains(Cr4::CR4_ENABLE_FSGSBASE)
-            || self.gs.bits() == 0
-        {
+        if task_fsgsbase_enabled() || self.gs.bits() == 0 {
             self.gsbase
         } else {
             0
@@ -667,13 +699,7 @@ impl ProcessManager {
 
         // Copy the parent's arch info
         // Note: the guard must be mut to save FP state
-        unsafe {
-            current_arch_guard.save_fs_selector();
-            current_arch_guard.save_fsbase();
-            current_arch_guard.save_gs_selector();
-            // Synchronous fork: read the true user gsbase from IA32_KERNEL_GSBASE
-            current_arch_guard.save_user_gsbase();
-        }
+        current_arch_guard.sync_current_state_before_fork();
 
         // 在拷贝FP状态之前，先从硬件寄存器保存当前的FP状态
         // 这样确保即使在信号处理函数中fork，子进程也能继承fork时刻的真实FP寄存器状态
@@ -698,7 +724,7 @@ impl ProcessManager {
             let kthread_bootstrap_stage1_func_addr = kernel_thread_bootstrap_stage1 as usize;
             new_arch_guard.rip = kthread_bootstrap_stage1_func_addr;
         } else {
-            new_arch_guard.rip = ret_from_intr as usize;
+            new_arch_guard.rip = user_return_entry();
         }
 
         // 设置tls
@@ -738,9 +764,7 @@ impl ProcessManager {
             if prev_fs_selector != 0 || requested_fs_selector != 0 {
                 next_arch.restore_fs_selector();
             }
-            if x86::controlregs::cr4().contains(Cr4::CR4_ENABLE_FSGSBASE)
-                || requested_fs_selector <= 3
-            {
+            if task_fsgsbase_enabled() || requested_fs_selector <= 3 {
                 next_arch.restore_fsbase();
             }
         }
@@ -825,11 +849,14 @@ impl ProcessManager {
         ProcessManager::current_pcb().preempt_enable();
 
         // 切换tss
-        TSSManager::current_tss().set_rsp(
-            x86::Ring::Ring0,
-            next.kernel_stack().stack_max_address().data() as u64,
-        );
-        TSSManager::invalidate_io_bitmap();
+        #[cfg(not(feature = "pvm"))]
+        {
+            TSSManager::current_tss().set_rsp(
+                x86::Ring::Ring0,
+                next.kernel_stack().stack_max_address().data() as u64,
+            );
+            TSSManager::invalidate_io_bitmap();
+        }
         PROCESS_SWITCH_RESULT.as_mut().unwrap().get_mut().prev_pcb = Some(prev);
         PROCESS_SWITCH_RESULT.as_mut().unwrap().get_mut().next_pcb = Some(next);
         // debug!("switch tss ok");
@@ -838,6 +865,7 @@ impl ProcessManager {
         switch_to_inner(prev_arch, next_arch);
     }
 
+    #[cfg(not(feature = "pvm"))]
     unsafe fn switch_gsbase(prev: &Arc<ProcessControlBlock>, next: &Arc<ProcessControlBlock>) {
         asm!("swapgs", options(nostack, preserves_flags));
         let prev_gs_selector = {
@@ -852,15 +880,26 @@ impl ProcessManager {
             if prev_gs_selector != 0 || requested_gs_selector != 0 {
                 next_arch.restore_gs_selector();
             }
-            if x86::controlregs::cr4().contains(Cr4::CR4_ENABLE_FSGSBASE)
-                || requested_gs_selector <= 3
-            {
+            if task_fsgsbase_enabled() || requested_gs_selector <= 3 {
                 next_arch.restore_gsbase();
             }
             // 将下一个进程的kstack写入kernel_gsbase
             next_arch.store_kernel_gsbase();
         }
         asm!("swapgs", options(nostack, preserves_flags));
+    }
+
+    #[cfg(feature = "pvm")]
+    unsafe fn switch_gsbase(prev: &Arc<ProcessControlBlock>, next: &Arc<ProcessControlBlock>) {
+        let prev_selector = {
+            let mut prev_arch = prev.arch_info_irqsave();
+            prev_arch.save_gs_selector();
+            prev_arch.gs_selector()
+        };
+        let next_selector = next.arch_info_irqsave().gs_selector();
+        if prev_selector != next_selector {
+            super::pvm::load_gs_selector(next_selector);
+        }
     }
 }
 
@@ -897,6 +936,7 @@ unsafe extern "sysv64" fn switch_to_inner(prev: *mut ArchPCBInfo, next: *mut Arc
         mov [rdi + {off_rsp}], rsp
         mov rsp, [rsi + {off_rsp}]
 
+        .if {native_flags}
         // // push RFLAGS (can only be modified via stack)
         pushfq
         // // pop RFLAGS into `self.rflags`
@@ -906,6 +946,7 @@ unsafe extern "sysv64" fn switch_to_inner(prev: *mut ArchPCBInfo, next: *mut Arc
         push QWORD PTR [rsi + {off_rflags}]
         // // pop into RFLAGS
         popfq
+        .endif
 
         // push next rip to stack
         push QWORD PTR [rsi + {off_rip}]
@@ -915,11 +956,21 @@ unsafe extern "sysv64" fn switch_to_inner(prev: *mut ArchPCBInfo, next: *mut Arc
         // the calling function. Thus, we have to execute this Rust hook by
         // ourselves, which will unlock the contexts before the later switch.
 
-        // Note that switch_finish_hook will be responsible for executing `ret`.
+        .if {native_flags}
         jmp {switch_hook}
+        .else
+        push r12
+        mov r12, rsp
+        and rsp, -16
+        call {switch_hook}
+        mov rsp, r12
+        pop r12
+        ret
+        .endif
         "),
 
         off_rflags = const(offset_of!(ArchPCBInfo, rflags)),
+        native_flags = const(!cfg!(feature = "pvm") as usize),
 
         off_rbx = const(offset_of!(ArchPCBInfo, rbx)),
         off_r12 = const(offset_of!(ArchPCBInfo, r12)),
@@ -963,21 +1014,26 @@ pub unsafe fn arch_switch_to_user(trap_frame: TrapFrame) -> ! {
         trap_frame_vaddr.data()
     );
 
-    let new_rip = VirtAddr::new(ret_from_intr as usize);
+    let new_rip = user_return_entry();
     let mut arch_guard = current_pcb.arch_info_irqsave();
     arch_guard.rsp = trap_frame_vaddr.data();
 
-    arch_guard.fs = USER_DS;
-    arch_guard.gs = USER_DS;
-
-    // 将内核gs数据压进cpu
-    arch_guard.store_kernel_gsbase();
-
-    switch_fs_and_gs(
-        SegmentSelector::from_raw(arch_guard.fs.bits()),
-        SegmentSelector::from_raw(arch_guard.gs.bits()),
-    );
-    arch_guard.rip = new_rip.data();
+    #[cfg(not(feature = "pvm"))]
+    {
+        arch_guard.fs = USER_DS;
+        arch_guard.gs = USER_DS;
+        arch_guard.store_kernel_gsbase();
+        switch_fs_and_gs(arch_guard.fs, arch_guard.gs);
+    }
+    #[cfg(feature = "pvm")]
+    {
+        arch_guard.load_fs_selector_zero();
+        arch_guard.set_fsbase(0);
+        arch_guard.restore_fsbase();
+        arch_guard.load_gs_selector_zero();
+        arch_guard.set_gsbase(0);
+    }
+    arch_guard.rip = new_rip;
 
     drop(arch_guard);
 
@@ -987,8 +1043,9 @@ pub unsafe fn arch_switch_to_user(trap_frame: TrapFrame) -> ! {
     // 重要！在这里之后，一定要保证上面的引用计数变量、动态申请的变量、锁的守卫都被drop了，否则可能导致内存安全问题！
 
     compiler_fence(Ordering::SeqCst);
+    #[cfg(not(feature = "pvm"))]
     TSSManager::update_io_bitmap_from_current();
-    ready_to_switch_to_user(trap_frame, trap_frame_vaddr.data(), new_rip.data());
+    ready_to_switch_to_user(trap_frame, trap_frame_vaddr.data(), new_rip);
 }
 
 /// 由于需要依赖ret来切换到用户态，所以不能inline
@@ -1000,15 +1057,24 @@ unsafe extern "sysv64" fn ready_to_switch_to_user(
 ) -> ! {
     *(trapframe_vaddr as *mut TrapFrame) = trap_frame;
     compiler_fence(Ordering::SeqCst);
+    #[cfg(not(feature = "pvm"))]
     asm!(
         "swapgs",
         "mov rsp, {trapframe_vaddr}",
         "push {new_rip}",
         "ret",
         trapframe_vaddr = in(reg) trapframe_vaddr,
-        new_rip = in(reg) new_rip
+        new_rip = in(reg) new_rip,
+        options(noreturn),
     );
-    unreachable!()
+    #[cfg(feature = "pvm")]
+    asm!(
+        "mov rsp, {trapframe_vaddr}",
+        "jmp {new_rip}",
+        trapframe_vaddr = in(reg) trapframe_vaddr,
+        new_rip = in(reg) new_rip,
+        options(noreturn),
+    );
 }
 
 // bitflags! {

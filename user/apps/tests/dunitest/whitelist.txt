@@ -131,6 +131,7 @@ normal/tty_tcflush
 normal/tty_console_device
 normal/hvc_console_backpressure
 normal/signal_fpstate_sigreturn
+normal/pvm_root_pair_selftest
 normal/general_protection_signal
 normal/unmapped_fault_signal
 normal/ioperm_semantics

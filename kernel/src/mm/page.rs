@@ -2729,6 +2729,14 @@ impl<Arch: MemoryManagementArch> PageTable<Arch> {
         return Some(PageEntry::from_usize(Arch::read::<usize>(entry_virt)));
     }
 
+    unsafe fn has_present_entries(&self) -> bool {
+        let address = self.virt();
+        (0..Arch::PAGE_ENTRY_NUM).any(|index| {
+            let entry = Arch::read::<usize>(address.add(index * Arch::PAGE_ENTRY_SIZE));
+            PageEntry::<Arch>::from_usize(entry).present()
+        })
+    }
+
     /// 设置当前页表的第i个页表项
     pub unsafe fn set_entry(&self, i: usize, entry: PageEntry<Arch>) -> Option<()> {
         let entry_virt = self.entry_virt(i)?;
@@ -3308,6 +3316,8 @@ pub struct PageMapper<Arch, F> {
     /// Only owned user mappers have receipts. Borrowed diagnostic views and
     /// kernel/EPT mappers must never acquire ownership of shared table frames.
     user_tables: Option<HashMap<PhysAddr, Box<UserTableFrame>>>,
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    supervisor_root: Option<PhysAddr>,
     phantom: PhantomData<fn() -> Arch>,
 }
 
@@ -3373,18 +3383,73 @@ impl<Arch, F: Hash> Hash for PageMapper<Arch, F> {
 }
 
 impl<Arch: MemoryManagementArch> PageMapper<Arch, LockedFrameAllocator> {
+    unsafe fn new_owned_user() -> Self {
+        let mut mapper = Self::new(PageTableKind::User, PhysAddr::new(0), LockedFrameAllocator);
+        mapper.user_tables = Some(HashMap::new());
+        mapper
+    }
+
     /// Fallible construction of a uniquely owned user root. Kernel/EPT roots
     /// keep their existing independent allocation and lifetime contracts.
     pub(crate) unsafe fn create_user(
         account: Option<&Arc<ObjectAccount>>,
     ) -> Result<Option<Self>, ChargeFailure> {
-        let mut mapper = Self::new(PageTableKind::User, PhysAddr::new(0), LockedFrameAllocator);
-        mapper.user_tables = Some(HashMap::new());
+        let mut mapper = Self::new_owned_user();
         let Some(root) = mapper.allocate_owned_table(account)? else {
             return Ok(None);
         };
         mapper.table_paddr = root;
         Ok(Some(mapper))
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    pub(crate) unsafe fn create_pvm_user(
+        account: Option<&Arc<ObjectAccount>>,
+    ) -> Result<Self, MemoryAllocationError> {
+        Self::create_pvm_user_with(account, |allocator| allocator.allocate_one())
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    unsafe fn create_pvm_user_with(
+        account: Option<&Arc<ObjectAccount>>,
+        mut allocate_frame: impl FnMut(&mut LockedFrameAllocator) -> Option<PhysAddr>,
+    ) -> Result<Self, MemoryAllocationError> {
+        let mut mapper = Self::new_owned_user();
+        mapper.table_paddr = mapper.try_allocate_owned_table(account, &mut allocate_frame)?;
+        match mapper.try_allocate_owned_table(account, allocate_frame) {
+            Ok(supervisor) => {
+                mapper.supervisor_root = Some(supervisor);
+                Ok(mapper)
+            }
+            Err(error) => {
+                mapper.release_user_tables();
+                Err(error)
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "pvm", feature = "mm_selftest"))]
+    pub(in crate::mm) unsafe fn pvm_second_root_frame_denial(account: &Arc<ObjectAccount>) -> bool {
+        use crate::{arch::CurrentIrqArch, exception::InterruptArch};
+
+        let _irq_guard = CurrentIrqArch::save_and_disable_irq();
+        let mut attempts = 0;
+        let mut first_frame = None;
+        let result = Self::create_pvm_user_with(Some(account), |allocator| {
+            attempts += 1;
+            if attempts == 1 {
+                first_frame = allocator.allocate_one();
+                first_frame
+            } else {
+                None
+            }
+        });
+        attempts == 2
+            && matches!(result, Err(MemoryAllocationError::Physical))
+            && first_frame.is_some_and(|frame| {
+                LockedFrameAllocator::with_buddy(|buddy| buddy.owns_returned_frame(frame))
+                    == Some(true)
+            })
     }
 }
 
@@ -3420,6 +3485,8 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
             table_paddr,
             frame_allocator: allocator,
             user_tables: None,
+            #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+            supervisor_root: None,
             phantom: PhantomData,
         };
     }
@@ -3442,7 +3509,7 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
         &mut self,
         account: Option<&Arc<ObjectAccount>>,
     ) -> Result<Option<PhysAddr>, ChargeFailure> {
-        let Some(tables) = self.user_tables.as_mut() else {
+        if self.user_tables.is_none() {
             // Borrowed views do not own frames and cannot satisfy an
             // accounted user allocation request.
             if account.is_some() {
@@ -3457,34 +3524,43 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
             };
             Arch::write_bytes(address, 0, Arch::PAGE_SIZE);
             return Ok(Some(frame));
-        };
-        if tables.try_reserve(1).is_err() {
-            return Ok(None);
         }
-        let Ok(mut receipt) = Box::try_new(UserTableFrame {
+        match self.try_allocate_owned_table(account, |allocator| allocator.allocate_one()) {
+            Ok(frame) => Ok(Some(frame)),
+            Err(MemoryAllocationError::Charge(failure)) => Err(failure),
+            Err(_) => Ok(None),
+        }
+    }
+
+    unsafe fn try_allocate_owned_table(
+        &mut self,
+        account: Option<&Arc<ObjectAccount>>,
+        allocate_frame: impl FnOnce(&mut F) -> Option<PhysAddr>,
+    ) -> Result<PhysAddr, MemoryAllocationError> {
+        let tables = self.user_tables.as_mut().ok_or(SystemError::EINVAL)?;
+        tables
+            .try_reserve(1)
+            .map_err(|_| MemoryAllocationError::Physical)?;
+        let mut receipt = Box::try_new(UserTableFrame {
             frame: None,
             charge: None,
             next: None,
-        }) else {
-            return Ok(None);
-        };
+        })
+        .map_err(|_| MemoryAllocationError::Physical)?;
         receipt.charge = match account {
             Some(account) => {
                 Some(account.try_charge(KernelByteKind::PageTables, Arch::PAGE_SIZE as u64)?)
             }
             None => None,
         };
-        let Some(frame) = self.frame_allocator.allocate_one() else {
-            return Ok(None);
-        };
+        let frame =
+            allocate_frame(&mut self.frame_allocator).ok_or(MemoryAllocationError::Physical)?;
         receipt.frame = Some(frame);
-        let Some(address) = Arch::phys_2_virt(frame) else {
-            return Ok(None);
-        };
+        let address = Arch::phys_2_virt(frame).ok_or(SystemError::EFAULT)?;
         Arch::write_bytes(address, 0, Arch::PAGE_SIZE);
         debug_assert!(!tables.contains_key(&frame));
         tables.insert(frame, receipt);
-        Ok(Some(frame))
+        Ok(frame)
     }
 
     /// Only valid after an owned user mm is unpublished / no longer active.
@@ -3492,6 +3568,10 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
         let Some(tables) = self.user_tables.take() else {
             return false;
         };
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        {
+            self.supervisor_root = None;
+        }
         for (_, frame) in tables {
             drop(frame);
         }
@@ -3502,6 +3582,28 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
     /// tables; shared kernel subtrees and borrowed views are not included.
     pub(crate) fn owned_user_table_pages(&self) -> usize {
         self.user_tables.as_ref().map_or(0, HashMap::len)
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    pub(crate) fn pvm_supervisor_root(&self) -> PhysAddr {
+        self.supervisor_root
+            .expect("User mapper has no PVM supervisor root")
+    }
+
+    #[inline(always)]
+    unsafe fn set_mapping_entry(
+        &self,
+        table: &PageTable<Arch>,
+        index: usize,
+        entry: PageEntry<Arch>,
+    ) -> Option<()> {
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        if let Some(supervisor) = self.supervisor_root {
+            if table.level() == Arch::PAGE_LEVELS - 1 {
+                set_pvm_supervisor_slot::<Arch>(supervisor, index, entry.data());
+            }
+        }
+        table.set_entry(index, entry)
     }
 
     /// 获取当前页表的页面映射器
@@ -3669,6 +3771,10 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
             return Ok(None);
         }
 
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        if self.supervisor_root.is_some() && !virt.check_user() {
+            return Ok(None);
+        }
         let virt = VirtAddr::new(virt.data() & (!Arch::PAGE_NEGATIVE_MASK));
 
         // TODO： 验证flags是否合法
@@ -3703,7 +3809,7 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
                         EntryFlags::new_page_table(virt.kind() == PageTableKind::User);
 
                     // 把新分配的页表映射到当前页表
-                    table.set_entry(i, PageEntry::new(frame, flags));
+                    self.set_mapping_entry(&table, i, PageEntry::new(frame, flags));
 
                     // 获取新分配的页表
                     let Some(child) = table.next_level_table(i) else {
@@ -3810,6 +3916,10 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
         flags: EntryFlags<Arch>,
         created_tables: &mut Vec<CreatedPageTable>,
     ) -> Option<PageFlush<Arch>> {
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        if self.supervisor_root.is_some() {
+            return None;
+        }
         if level >= Arch::PAGE_LEVELS {
             return None;
         }
@@ -3969,6 +4079,10 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
         virt: VirtAddr,
         flags: EntryFlags<Arch>,
     ) -> Option<PageFlush<Arch>> {
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        if self.supervisor_root.is_some() {
+            return None;
+        }
         // 验证虚拟地址是否对齐
         if !(virt.check_aligned(Arch::PAGE_SIZE)) {
             error!("Try to map unaligned page: virt={:?}", virt);
@@ -4035,6 +4149,10 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
         level: usize,
         account: Option<&Arc<ObjectAccount>>,
     ) -> Result<Option<PageTable<Arch>>, ChargeFailure> {
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        if self.supervisor_root.is_some() && !virt.check_user() {
+            return Ok(None);
+        }
         let Some(table) = self.get_table(virt, level + 1) else {
             return Ok(None);
         };
@@ -4055,7 +4173,7 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
         let flags: EntryFlags<Arch> =
             EntryFlags::new_page_table(virt.kind() == PageTableKind::User);
 
-        table.set_entry(i, PageEntry::new(frame, flags));
+        self.set_mapping_entry(&table, i, PageEntry::new(frame, flags));
         Ok(table.next_level_table(i))
     }
 
@@ -4069,20 +4187,47 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
     /// - Some(PageTable<Arch>): 虚拟地址对应层级的页表
     /// - None: 对应页表不存在
     pub fn get_table(&self, virt: VirtAddr, level: usize) -> Option<PageTable<Arch>> {
-        let mut table = self.table();
-        if level > Arch::PAGE_LEVELS - 1 {
-            return None;
+        #[cfg(target_arch = "x86_64")]
+        {
+            let root = self.table();
+            let start = root.level();
+            return crate::arch::x86_64::paging::walk_to_level(
+                root,
+                virt.data() as u64,
+                start,
+                level,
+                |table, slot, parent_level| unsafe {
+                    use crate::arch::x86_64::paging::table_address;
+
+                    if table.index_of(virt)? != slot {
+                        return None;
+                    }
+                    let address = table_address(parent_level, table.entry(slot)?.data() as u64)?;
+                    Some(PageTable::new(
+                        table.entry_base(slot)?,
+                        PhysAddr::new(address as usize),
+                        parent_level - 1,
+                    ))
+                },
+            );
         }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let mut table = self.table();
+            if level > Arch::PAGE_LEVELS - 1 {
+                return None;
+            }
 
-        unsafe {
-            loop {
-                if table.level == level {
-                    return Some(table);
+            unsafe {
+                loop {
+                    if table.level == level {
+                        return Some(table);
+                    }
+                    let i = table.index_of(virt)?;
+                    assert!(i < Arch::PAGE_ENTRY_NUM);
+
+                    table = table.next_level_table(i)?;
                 }
-                let i = table.index_of(virt)?;
-                assert!(i < Arch::PAGE_ENTRY_NUM);
-
-                table = table.next_level_table(i)?;
             }
         }
     }
@@ -4110,6 +4255,57 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
             table = PageTable::new(base, physical, table.level() - 1);
         }
         Ok(Some(table))
+    }
+
+    /// Demote a shared PVM direct-map leaf before a base-page permission change.
+    /// The caller holds the writable kernel mapper and flushes the changed addresses.
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    pub(crate) unsafe fn prepare_pvm_direct_map_leaf(
+        &mut self,
+        virt: VirtAddr,
+    ) -> Result<(), SystemError> {
+        let ram = crate::arch::x86_64::pvm::DIRECT_RAM_FLAGS as usize;
+        let mut table = self.table();
+        while table.level() != 0 {
+            let index = table.index_of(virt).ok_or(SystemError::EFAULT)?;
+            let entry = table.entry(index).ok_or(SystemError::EFAULT)?;
+            let physical = entry.address().map_err(|_| SystemError::EFAULT)?;
+            let base = table.entry_base(index).ok_or(SystemError::EFAULT)?;
+            if Arch::entry_is_leaf(table.level(), entry.flags().data()) {
+                let size = Arch::PAGE_SIZE * Arch::PAGE_ENTRY_NUM;
+                if table.level() != 1
+                    || entry.flags().data() != (ram | Arch::ENTRY_FLAG_HUGE_PAGE)
+                    || !physical.data().is_multiple_of(size)
+                    || Arch::phys_2_virt(physical) != Some(VirtAddr::new(virt.data() & !(size - 1)))
+                {
+                    return Err(SystemError::EFAULT);
+                }
+                let child_phys = self
+                    .frame_allocator
+                    .allocate_one()
+                    .ok_or(SystemError::ENOMEM)?;
+                let child = PageTable::<Arch>::new(base, child_phys, 0);
+                let flags = EntryFlags::from_data(ram);
+                for slot in 0..Arch::PAGE_ENTRY_NUM {
+                    child
+                        .set_entry(
+                            slot,
+                            PageEntry::new(physical + slot * Arch::PAGE_SIZE, flags),
+                        )
+                        .expect("valid PVM direct-map child slot");
+                }
+                compiler_fence(Ordering::Release);
+                table
+                    .set_entry(
+                        index,
+                        PageEntry::new(child_phys, EntryFlags::new_page_table(false)),
+                    )
+                    .expect("valid PVM direct-map parent slot");
+                return Ok(());
+            }
+            table = PageTable::new(base, physical, table.level() - 1);
+        }
+        Ok(())
     }
 
     /// 获取虚拟地址在指定层级页表的PageEntry
@@ -4344,18 +4540,28 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
         }
 
         let table = self.table();
-        let mut freed_tables = false;
-        let mut detached = DetachedUserTables::new();
+        let mut cleanup = UnmapTableCleanup {
+            freed_tables: false,
+            user_tables: None,
+            detached: DetachedUserTables::new(),
+        };
         unmap_phys_inner(
             virt,
             &table,
             unmap_parents,
             &mut self.frame_allocator,
-            &mut freed_tables,
+            &mut cleanup,
+            #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
             None,
-            &mut detached,
         )
-        .map(|(paddr, flags)| (paddr, flags, PageFlush::<Arch>::new(virt), freed_tables))
+        .map(|(paddr, flags)| {
+            (
+                paddr,
+                flags,
+                PageFlush::<Arch>::new(virt),
+                cleanup.freed_tables,
+            )
+        })
     }
 
     /// Unlink user tables without physically freeing them. The returned chain
@@ -4370,18 +4576,21 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
             return None;
         }
         let table = self.table();
-        let mut freed = false;
-        let mut detached = DetachedUserTables::new();
+        let mut cleanup = UnmapTableCleanup {
+            freed_tables: false,
+            user_tables: self.user_tables.as_mut(),
+            detached: DetachedUserTables::new(),
+        };
         let (phys, flags) = unmap_phys_inner(
             virt,
             &table,
             unmap_parents,
             &mut self.frame_allocator,
-            &mut freed,
-            self.user_tables.as_mut(),
-            &mut detached,
+            &mut cleanup,
+            #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+            self.supervisor_root,
         )?;
-        gather.stash_user_tables(detached);
+        gather.stash_user_tables(cleanup.detached);
         Some((phys, flags, PageFlush::new(virt)))
     }
 
@@ -4446,6 +4655,30 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
     }
 }
 
+#[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+unsafe fn set_pvm_supervisor_slot<Arch: MemoryManagementArch>(
+    root: PhysAddr,
+    index: usize,
+    entry: usize,
+) {
+    assert!(index < Arch::PAGE_KERNEL_INDEX);
+    let supervisor = PageTable::<Arch>::new(VirtAddr::new(0), root, Arch::PAGE_LEVELS - 1);
+    let mirrored = if entry == 0 {
+        0
+    } else {
+        entry | Arch::ENTRY_FLAG_NO_EXEC
+    };
+    supervisor
+        .set_entry(index, PageEntry::from_usize(mirrored))
+        .expect("PVM supervisor root is not mapped");
+}
+
+struct UnmapTableCleanup<'a> {
+    freed_tables: bool,
+    user_tables: Option<&'a mut HashMap<PhysAddr, Box<UserTableFrame>>>,
+    detached: DetachedUserTables,
+}
+
 /// 取消页面映射，返回被取消映射的页表项的：【物理地址】和【flags】
 ///
 /// ## 参数
@@ -4463,9 +4696,8 @@ unsafe fn unmap_phys_inner<Arch: MemoryManagementArch>(
     table: &PageTable<Arch>,
     unmap_parents: bool,
     allocator: &mut impl FrameAllocator,
-    freed_tables: &mut bool,
-    mut user_tables: Option<&mut HashMap<PhysAddr, Box<UserTableFrame>>>,
-    detached: &mut DetachedUserTables,
+    cleanup: &mut UnmapTableCleanup<'_>,
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))] root_mirror: Option<PhysAddr>,
 ) -> Option<(PhysAddr, EntryFlags<Arch>)> {
     // 获取页表项的索引
     let i = table.index_of(vaddr)?;
@@ -4484,9 +4716,9 @@ unsafe fn unmap_phys_inner<Arch: MemoryManagementArch>(
         &subtable,
         unmap_parents,
         allocator,
-        freed_tables,
-        user_tables.as_deref_mut(),
-        detached,
+        cleanup,
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        None,
     )?;
 
     // TODO: This is a bad idea for architectures where the kernel mappings are done in the process tables,
@@ -4495,23 +4727,24 @@ unsafe fn unmap_phys_inner<Arch: MemoryManagementArch>(
         // 如果子页表已经没有映射的页面了，就取消子页表的映射
 
         // 检查子页表中是否还有映射的页面
-        let x = (0..Arch::PAGE_ENTRY_NUM)
-            .map(|k| subtable.entry(k).expect("invalid page entry"))
-            .any(|e| e.present());
-        if !x {
+        if !subtable.has_present_entries() {
+            #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+            if let Some(supervisor) = root_mirror {
+                set_pvm_supervisor_slot::<Arch>(supervisor, i, 0);
+            }
             // 如果没有，就取消子页表的映射
             table.set_entry(i, PageEntry::from_usize(0));
             // 释放子页表
-            if let Some(tables) = user_tables {
+            if let Some(tables) = cleanup.user_tables.as_deref_mut() {
                 let receipt = tables
                     .remove(&subtable.phys())
                     .expect("owned user table missing unique frame receipt");
-                detached.push(receipt);
+                cleanup.detached.push(receipt);
             } else {
                 allocator.free_one(subtable.phys());
             }
             // Mark: intermediate page-table pages were freed; upper layer needs a heavier shootdown for this mm (`freed_tables`).
-            *freed_tables = true;
+            cleanup.freed_tables = true;
         }
     }
 

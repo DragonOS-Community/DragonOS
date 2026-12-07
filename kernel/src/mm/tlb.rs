@@ -461,7 +461,18 @@ pub fn local_flush_tlb_func(info: &FlushTlbInfo) {
         || info.range_pages() > TLB_SINGLE_PAGE_FLUSH_CEILING;
 
     if must_full {
-        unsafe { MMArch::invalidate_all() };
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        unsafe {
+            if info.mm.is_some() {
+                MMArch::invalidate_current_pair();
+            } else {
+                MMArch::invalidate_all();
+            }
+        }
+        #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
+        unsafe {
+            MMArch::invalidate_all()
+        };
     } else {
         let stride = 1usize << info.stride_shift;
         for (start, end) in core::iter::once((info.start, info.end)).chain(info.second_kernel_range)

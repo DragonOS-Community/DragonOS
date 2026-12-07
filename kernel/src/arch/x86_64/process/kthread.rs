@@ -72,6 +72,7 @@ impl KernelThreadMechanism {
 ///
 /// 跳转之后，指向Box<KernelThreadClosure>的指针将传入到stage2的函数
 #[unsafe(naked)]
+#[cfg(not(feature = "pvm"))]
 pub(super) unsafe extern "sysv64" fn kernel_thread_bootstrap_stage1() {
     core::arch::naked_asm!(
         concat!(
@@ -105,4 +106,29 @@ pub(super) unsafe extern "sysv64" fn kernel_thread_bootstrap_stage1() {
         ),
         stage2_func = sym kernel_thread_bootstrap_stage2,
     )
+}
+
+#[unsafe(naked)]
+#[cfg(feature = "pvm")]
+pub(super) unsafe extern "sysv64" fn kernel_thread_bootstrap_stage1() {
+    core::arch::naked_asm!(
+        "mov rdi, [rsp + {info_offset}]",
+        "add rsp, {frame_size}",
+        "call {stage2}",
+        "ud2",
+        info_offset = const(core::mem::offset_of!(TrapFrame, rbx)),
+        frame_size = const(core::mem::size_of::<TrapFrame>()),
+        stage2 = sym pvm_kernel_thread_bootstrap_stage2,
+    );
+}
+
+#[cfg(feature = "pvm")]
+unsafe extern "sysv64" fn pvm_kernel_thread_bootstrap_stage2(
+    info: *const KernelThreadCreateInfo,
+) -> ! {
+    use crate::{arch::CurrentIrqArch, exception::InterruptArch};
+
+    debug_assert!(!CurrentIrqArch::is_irq_enabled());
+    CurrentIrqArch::interrupt_enable();
+    kernel_thread_bootstrap_stage2(info)
 }

@@ -1,14 +1,15 @@
 pub(super) mod entry;
 mod handle;
+#[cfg(feature = "pvm")]
+pub(super) use handle::{check_fatal_stop, dispatch_pvm_irq};
 pub mod ipi;
 pub mod msi;
 pub mod trap;
 
 use core::any::Any;
-use core::{
-    arch::asm,
-    sync::atomic::{compiler_fence, Ordering},
-};
+#[cfg(not(feature = "pvm"))]
+use core::arch::asm;
+use core::sync::atomic::{compiler_fence, Ordering};
 use kprobe::ProbeArgs;
 use log::error;
 use system_error::SystemError;
@@ -56,6 +57,9 @@ pub mod ist {
 /// @brief 关闭中断
 #[inline]
 pub fn cli() {
+    #[cfg(feature = "pvm")]
+    super::pvm::pvcs::save_and_disable_interrupts();
+    #[cfg(not(feature = "pvm"))]
     unsafe {
         asm!("cli");
     }
@@ -64,6 +68,9 @@ pub fn cli() {
 /// @brief 开启中断
 #[inline]
 pub fn sti() {
+    #[cfg(feature = "pvm")]
+    super::pvm::pvcs::enable_interrupts();
+    #[cfg(not(feature = "pvm"))]
     unsafe {
         asm!("sti");
     }
@@ -87,11 +94,18 @@ impl InterruptArch for X86_64InterruptArch {
     }
 
     fn is_irq_enabled() -> bool {
-        let rflags: u64;
-        unsafe {
-            asm!("pushfq; pop {}", out(reg) rflags, options(nomem, preserves_flags));
+        #[cfg(feature = "pvm")]
+        {
+            super::pvm::pvcs::interrupts_enabled()
         }
-        return (rflags & (1 << 9)) != 0;
+        #[cfg(not(feature = "pvm"))]
+        {
+            let rflags: u64;
+            unsafe {
+                asm!("pushfq; pop {}", out(reg) rflags, options(nomem, preserves_flags));
+            }
+            return (rflags & (1 << 9)) != 0;
+        }
     }
 
     unsafe fn save_and_disable_irq() -> IrqFlagsGuard {

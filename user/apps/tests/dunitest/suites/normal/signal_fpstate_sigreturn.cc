@@ -147,7 +147,120 @@ void run_invalid_uc_stack_child() {
     _exit(0);
 }
 
+#if defined(__x86_64__)
+extern "C" char fp_fault_x87[], fp_resume_x87[], fp_fault_simd[], fp_resume_simd[];
+
+const char* g_math_fault_ip;
+const char* g_math_resume_ip;
+volatile sig_atomic_t g_math_signal_count;
+constexpr uint16_t kDivideByZeroStatus = 1U << 2;
+constexpr uint32_t kSimdDivideByZeroMask = 1U << 9;
+
+void math_fault_handler(int signal, siginfo_t* info, void* raw_ucontext) {
+    auto* ctx = static_cast<ucontext_t*>(raw_ucontext);
+    if (signal != SIGFPE || info->si_code != FPE_FLTDIV || info->si_addr != g_math_fault_ip) {
+        _exit(41);
+    }
+    if (ctx->uc_mcontext.gregs[REG_RIP] != reinterpret_cast<intptr_t>(g_math_fault_ip) ||
+        ctx->uc_mcontext.fpregs == nullptr || g_math_signal_count != 0) {
+        _exit(42);
+    }
+    const auto* state = reinterpret_cast<const unsigned char*>(ctx->uc_mcontext.fpregs);
+    if (g_math_fault_ip == fp_fault_x87) {
+        if ((state[0] & kDivideByZeroStatus) || !(state[2] & kDivideByZeroStatus)) {
+            _exit(45);
+        }
+    } else if ((state[25] & (kSimdDivideByZeroMask >> 8)) || !(state[24] & kDivideByZeroStatus)) {
+        _exit(45);
+    }
+    ctx->uc_mcontext.gregs[REG_RIP] = reinterpret_cast<intptr_t>(g_math_resume_ip);
+    g_math_signal_count = 1;
+}
+
+__attribute__((noinline, noclone)) void x87_divide_by_zero() {
+    uint16_t saved_control;
+    asm volatile("fnstcw %0" : "=m"(saved_control));
+    const uint16_t control = saved_control & ~kDivideByZeroStatus;
+    const double zero = 0;
+    uint16_t restored_control;
+    uint16_t restored_status;
+    asm volatile(
+        "fnclex\n\t"
+        "fldcw %[control]\n\t"
+        "fld1\n\t"
+        "fdivl %[zero]\n\t"
+        ".globl fp_fault_x87, fp_resume_x87\n\t"
+        "fp_fault_x87: fwait\n\t"
+        "fp_resume_x87: fnstsw %[status]\n\t"
+        "fnstcw %[restored]\n\t"
+        "fnclex\n\t"
+        "fstp %%st(0)\n\t"
+        "fldcw %[saved]"
+        : [status] "=m"(restored_status), [restored] "=m"(restored_control)
+        : [control] "m"(control), [zero] "m"(zero), [saved] "m"(saved_control)
+        : "st", "memory");
+    if (restored_control != control || !(restored_status & kDivideByZeroStatus)) {
+        _exit(46);
+    }
+}
+
+__attribute__((noinline, noclone)) void simd_divide_by_zero() {
+    uint32_t saved_mxcsr;
+    asm volatile("stmxcsr %0" : "=m"(saved_mxcsr));
+    const uint32_t mxcsr = saved_mxcsr & ~(0x3fU | kSimdDivideByZeroMask);
+    const double numerator = 1;
+    uint32_t restored_mxcsr;
+    asm volatile(
+        "ldmxcsr %[mxcsr]\n\t"
+        "movsd %[numerator], %%xmm0\n\t"
+        "xorpd %%xmm1, %%xmm1\n\t"
+        ".globl fp_fault_simd, fp_resume_simd\n\t"
+        "fp_fault_simd: divsd %%xmm1, %%xmm0\n\t"
+        "fp_resume_simd: stmxcsr %[restored]\n\t"
+        "ldmxcsr %[saved]"
+        : [restored] "=m"(restored_mxcsr)
+        : [mxcsr] "m"(mxcsr), [numerator] "m"(numerator), [saved] "m"(saved_mxcsr)
+        : "xmm0", "xmm1", "memory");
+    if (restored_mxcsr != (mxcsr | kDivideByZeroStatus)) {
+        _exit(46);
+    }
+}
+
+void expect_math_fault(void (*trigger)(), const char* fault, const char* resume) {
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        g_math_fault_ip = fault;
+        g_math_resume_ip = resume;
+        struct sigaction action {};
+        sigemptyset(&action.sa_mask);
+        action.sa_sigaction = math_fault_handler;
+        action.sa_flags = SA_SIGINFO;
+        if (sigaction(SIGFPE, &action, nullptr) != 0) {
+            _exit(43);
+        }
+        trigger();
+        _exit(g_math_signal_count == 1 ? 0 : 44);
+    }
+
+    int status = 0;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status)) << "child killed by signal " << WTERMSIG(status);
+    EXPECT_EQ(0, WEXITSTATUS(status));
+}
+#endif
+
 }  // namespace
+
+#if defined(__x86_64__)
+TEST(SignalFpstateSigreturn, X87DivideByZeroReportsFaultAndResumes) {
+    expect_math_fault(x87_divide_by_zero, fp_fault_x87, fp_resume_x87);
+}
+
+TEST(SignalFpstateSigreturn, SimdDivideByZeroReportsFaultAndResumes) {
+    expect_math_fault(simd_divide_by_zero, fp_fault_simd, fp_resume_simd);
+}
+#endif
 
 TEST(SignalFpstateSigreturn, InvalidMxcsrKillsProcessWithoutKernelFault) {
     pid_t child = fork();

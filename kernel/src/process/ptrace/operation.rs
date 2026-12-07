@@ -578,6 +578,9 @@ impl ProcessControlBlock {
         }
         // Debug register area.
         if (DR_OFFSET..DR_OFFSET + 8 * 8).contains(&offset) {
+            if cfg!(feature = "pvm") {
+                return Err(SystemError::EIO);
+            }
             let idx = (offset - DR_OFFSET) / 8;
             // DR4/DR5 do not exist; refuse the write.
             if idx == 4 || idx == 5 {

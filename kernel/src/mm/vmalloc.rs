@@ -41,12 +41,12 @@ use core::{
 };
 use system_error::SystemError;
 
-#[cfg(target_arch = "x86_64")]
-const BASE: usize = 0xffff_a200_0000_0000;
+#[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+const NATIVE_BASE: usize = 0xffff_a200_0000_0000;
 #[cfg(target_arch = "x86_64")]
 const SIZE: usize = 128 << 30;
 #[cfg(target_arch = "riscv64")]
-const BASE: usize = 0xffff_fffb_8000_0000;
+const NATIVE_BASE: usize = 0xffff_fffb_8000_0000;
 #[cfg(target_arch = "riscv64")]
 const SIZE: usize = 16 << 30;
 const PAGES: usize = SIZE / MMArch::PAGE_SIZE;
@@ -71,13 +71,22 @@ pub(crate) const fn capacity_bytes() -> u64 {
     SIZE as u64
 }
 
+#[inline]
+fn base() -> usize {
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    return MMArch::pvm_vmalloc_base();
+    #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
+    return NATIVE_BASE;
+}
+
 pub fn contains(address: VirtAddr) -> bool {
-    address.data().wrapping_sub(BASE) < SIZE
+    address.data().wrapping_sub(base()) < SIZE
 }
 
 /// Whether a nonempty half-open interval intersects the reserved vmalloc arena.
 pub(crate) fn overlaps(start: VirtAddr, end: VirtAddr) -> bool {
-    start < end && start.data() < BASE + SIZE && end.data() > BASE
+    let base = base();
+    start < end && start.data() < base + SIZE && end.data() > base
 }
 
 unsafe fn metadata_box<T>(value: T) -> Result<Box<T>, MemoryAllocationError> {
@@ -171,7 +180,7 @@ impl Pool {
         (candidate.checked_add(pages)? <= high).then_some(candidate)
     }
     fn aligned(start: usize, align: usize, offset: usize) -> Option<usize> {
-        let address = BASE.checked_add(start.checked_mul(MMArch::PAGE_SIZE)?)?;
+        let address = base().checked_add(start.checked_mul(MMArch::PAGE_SIZE)?)?;
         // Sub-page payload alignment is already satisfied by its prefix;
         // align the mapping itself. Over-page alignment biases by the header
         // page so the payload, rather than the preceding mapping, is aligned.
@@ -179,7 +188,7 @@ impl Pool {
         let payload = address.checked_add(bias)?.checked_add(align - 1)? & !(align - 1);
         let mapped = payload.checked_sub(bias)?;
         debug_assert_eq!(mapped % MMArch::PAGE_SIZE, 0);
-        Some(mapped.checked_sub(BASE)? / MMArch::PAGE_SIZE)
+        Some(mapped.checked_sub(base())? / MMArch::PAGE_SIZE)
     }
     fn reserve(
         &mut self,
@@ -214,11 +223,32 @@ impl Pool {
 
 /// All shared level-1 parents remain pinned for the lifetime of the kernel.
 pub(crate) unsafe fn init() {
-    let end = BASE.checked_add(SIZE).expect("vmalloc VA overflow");
-    assert!(MMArch::virt_is_valid(VirtAddr::new(BASE)) && !VirtAddr::new(BASE).check_user());
+    let base = base();
+    let end = base.checked_add(SIZE).expect("vmalloc VA overflow");
+    assert!(MMArch::virt_is_valid(VirtAddr::new(base)) && !VirtAddr::new(base).check_user());
     assert!(MMArch::virt_is_valid(VirtAddr::new(end - 1)) && !VirtAddr::new(end - 1).check_user());
-    assert!(end <= MMArch::MMIO_BASE.data() || BASE >= MMArch::MMIO_TOP.data());
-    assert!(end <= MMArch::FIXMAP_START_VADDR.data() || BASE >= MMArch::FIXMAP_END_VADDR.data());
+    let mmio = MMArch::mmio_range();
+    assert!(end <= mmio.start || base >= mmio.end);
+    let fixmap = MMArch::fixmap_range();
+    assert!(end <= fixmap.start || base >= fixmap.end);
+    #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
+    validate_native_layout(base, end);
+    let _irq = CurrentIrqArch::save_and_disable_irq();
+    let mut pool = POOL.lock_irqsave();
+    let mut mapper = KernelMapper::lock();
+    for address in (base..end).step_by(1 << 30) {
+        mapper
+            .as_mut()
+            .expect("recursive vmalloc init")
+            .prepare_kernel_subtree(VirtAddr::new(address), 1)
+            .expect("cannot prepare vmalloc shared subtree");
+    }
+    pool.ready = true;
+    READY.store(true, Ordering::Release);
+}
+
+#[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
+fn validate_native_layout(base: usize, end: usize) {
     let blocks = crate::mm::memblock::mem_block_manager();
     for index in 0..blocks.total_initial_memory_regions() {
         let area = blocks.get_initial_memory_region(index).unwrap();
@@ -230,20 +260,8 @@ pub(crate) unsafe fn init() {
         let ram_end = start
             .checked_add(area.size)
             .expect("RAM direct map overflow");
-        assert!(ram_end <= BASE || start >= end, "RAM direct map [{start:#x}, {ram_end:#x}) overlaps reserved vmalloc [{BASE:#x}, {end:#x}); RAM is not truncated");
+        assert!(ram_end <= base || start >= end, "RAM direct map [{start:#x}, {ram_end:#x}) overlaps reserved vmalloc [{base:#x}, {end:#x}); RAM is not truncated");
     }
-    let _irq = CurrentIrqArch::save_and_disable_irq();
-    let mut pool = POOL.lock_irqsave();
-    let mut mapper = KernelMapper::lock();
-    for address in (BASE..end).step_by(1 << 30) {
-        mapper
-            .as_mut()
-            .expect("recursive vmalloc init")
-            .prepare_kernel_subtree(VirtAddr::new(address), 1)
-            .expect("cannot prepare vmalloc shared subtree");
-    }
-    pool.ready = true;
-    READY.store(true, Ordering::Release);
 }
 
 fn frame_zeroed() -> Result<PhysAddr, SystemError> {
@@ -495,7 +513,7 @@ impl Drop for VmAllocation {
 }
 impl AllocationRecord {
     fn mapped_start(&self) -> VirtAddr {
-        VirtAddr::new(BASE + self.start * MMArch::PAGE_SIZE)
+        VirtAddr::new(base() + self.start * MMArch::PAGE_SIZE)
     }
     fn address(&self) -> VirtAddr {
         self.mapped_start() + self.payload_offset
@@ -629,7 +647,7 @@ fn allocate_record(
             let page = start + offset + index;
             raced_with_table_retirement |= map_page(
                 page / TABLE_PAGES,
-                VirtAddr::new(BASE + page * MMArch::PAGE_SIZE),
+                VirtAddr::new(base() + page * MMArch::PAGE_SIZE),
                 frame,
                 owner,
                 #[cfg(feature = "mm_selftest")]
@@ -760,7 +778,7 @@ fn destroy(mut record: Box<AllocationRecord>) {
                 let address = allocation_start + chunk.offset + index;
                 let cleared = unsafe {
                     mapper.clear_mapping_at_level(
-                        VirtAddr::new(BASE + address * MMArch::PAGE_SIZE),
+                        VirtAddr::new(base() + address * MMArch::PAGE_SIZE),
                         0,
                     )
                 };

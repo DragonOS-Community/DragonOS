@@ -41,6 +41,14 @@ pub enum KernelStackType {
 // causing an error.
 static KSTACK_LOCK: SpinLock<()> = SpinLock::new(());
 
+#[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+unsafe fn stack_ram_flags(_address: VirtAddr) -> crate::mm::page::EntryFlags<crate::arch::MMArch> {
+    crate::mm::page::EntryFlags::from_data(crate::arch::x86_64::pvm::DIRECT_RAM_FLAGS as usize)
+}
+
+#[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
+use crate::arch::mm::kernel_page_flags as stack_ram_flags;
+
 fn flush_guard_translation(start: VirtAddr) {
     use crate::{arch::MMArch, mm::MemoryManagementArch};
     if crate::smp::cpu::smp_cpu_manager_initialized() {
@@ -56,13 +64,11 @@ fn flush_guard_translation(start: VirtAddr) {
 }
 
 unsafe fn alloc_from_kernel_space() -> Result<(VirtAddr, PhysAddr, usize), SystemError> {
-    use crate::arch::mm::kernel_page_flags;
     use crate::arch::MMArch;
     use crate::mm::allocator::page_frame::{
         allocate_page_frames, deallocate_page_frames, PageFrameCount, PhysPageFrame,
     };
     use crate::mm::kernel_mapper::KernelMapper;
-    use crate::mm::page::EntryFlags;
     use crate::mm::MemoryManagementArch;
 
     // Layout
@@ -91,7 +97,10 @@ unsafe fn alloc_from_kernel_space() -> Result<(VirtAddr, PhysAddr, usize), Syste
 
     core::ptr::write_bytes(kstack_vaddr.data() as *mut u8, 0, KernelStack::SIZE);
 
-    let guard_flags = EntryFlags::new();
+    #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
+    let guard_flags = crate::mm::page::EntryFlags::new();
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    let guard_flags = stack_ram_flags(guard_vaddr).set_write(false);
 
     let result = (|| {
         let _guard = KSTACK_LOCK.lock_irqsave();
@@ -99,13 +108,15 @@ unsafe fn alloc_from_kernel_space() -> Result<(VirtAddr, PhysAddr, usize), Syste
         let Some(kernel_mapper) = mapper_guard.as_mut() else {
             return Err(SystemError::EFAULT);
         };
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        kernel_mapper.prepare_pvm_direct_map_leaf(guard_vaddr)?;
         for (mapped, i) in (0..KernelStack::SIZE / MMArch::PAGE_SIZE).enumerate() {
             let guard_page_vaddr = guard_vaddr + i * MMArch::PAGE_SIZE;
             let Some(flusher) = kernel_mapper.remap(guard_page_vaddr, guard_flags) else {
                 for j in 0..mapped {
                     let addr = guard_vaddr + j * MMArch::PAGE_SIZE;
                     kernel_mapper
-                        .remap(addr, kernel_page_flags(addr))
+                        .remap(addr, stack_ram_flags(addr))
                         .expect("kernel stack guard rollback failed")
                         .ignore();
                 }
@@ -140,7 +151,6 @@ unsafe fn alloc_from_kernel_space() -> Result<(VirtAddr, PhysAddr, usize), Syste
 }
 
 unsafe fn dealloc_from_kernel_space(vaddr: VirtAddr, paddr: PhysAddr, count: usize) {
-    use crate::arch::mm::kernel_page_flags;
     use crate::arch::MMArch;
     use crate::mm::allocator::page_frame::{deallocate_page_frames, PageFrameCount, PhysPageFrame};
     use crate::mm::kernel_mapper::KernelMapper;
@@ -163,7 +173,7 @@ unsafe fn dealloc_from_kernel_space(vaddr: VirtAddr, paddr: PhysAddr, count: usi
         for i in 0..KernelStack::SIZE / MMArch::PAGE_SIZE {
             let guard_page_vaddr = vaddr + i * MMArch::PAGE_SIZE;
             let flusher = kernel_mapper
-                .remap(guard_page_vaddr, kernel_page_flags(vaddr))
+                .remap(guard_page_vaddr, stack_ram_flags(vaddr))
                 .unwrap();
             flusher.ignore();
         }

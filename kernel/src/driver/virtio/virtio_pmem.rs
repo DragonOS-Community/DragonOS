@@ -610,11 +610,13 @@ impl VirtIODevice for VirtIOPmemDevice {
             return Ok(IrqReturn::NotHandled);
         }
 
-        let acked = inner
-            .transport
-            .as_mut()
-            .is_some_and(|transport| transport.ack_interrupt());
-        if !acked && !inner.irq_is_msix {
+        // MSI-X identifies the device without reading the read-to-clear PCI ISR.
+        if !inner.irq_is_msix
+            && !inner
+                .transport
+                .as_mut()
+                .is_some_and(|transport| transport.ack_interrupt())
+        {
             return Ok(IrqReturn::NotHandled);
         }
         let waker = if self.complete_flush_locked(&mut inner) {

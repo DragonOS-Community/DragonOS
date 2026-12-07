@@ -318,6 +318,7 @@ impl MemoryManagementArch for X86_64MMArch {
             let template = PageTable::new(VirtAddr::new(0), Self::initial_page_table(), level);
             let supervisor = PageTable::new(VirtAddr::new(0), mapper.pvm_supervisor_root(), level);
             Self::copy_kernel_root_slots(&template, &supervisor);
+            super::pvm::io_permissions::install_user_subtree(&mapper.table());
         }
         #[cfg(not(feature = "pvm"))]
         unsafe {
@@ -622,6 +623,15 @@ const fn protection_map() -> [EntryFlags<MMArch>; 16] {
 
 impl X86_64MMArch {
     #[cfg(feature = "pvm")]
+    pub(crate) fn pvm_device_extent_is_external(extent: Range<usize>) -> bool {
+        super::pvm::memory::device_extent_is_external(extent.start as u64..extent.end as u64)
+            && !mem_block_manager().to_iter().any(|region| {
+                let base = region.base.data();
+                base < extent.end && extent.start < base.saturating_add(region.size)
+            })
+    }
+
+    #[cfg(feature = "pvm")]
     pub(crate) fn pvm_vmalloc_base() -> usize {
         super::pvm::memory::vmalloc_range()
             .expect("PVM vmalloc range not published")
@@ -642,7 +652,10 @@ impl X86_64MMArch {
         Self::PAGE_KERNEL_INDEX..Self::PAGE_ENTRY_NUM
     }
 
-    unsafe fn copy_kernel_root_slots(source: &PageTable<Self>, target: &PageTable<Self>) {
+    pub(in crate::arch::x86_64) unsafe fn copy_kernel_root_slots(
+        source: &PageTable<Self>,
+        target: &PageTable<Self>,
+    ) {
         for slot in Self::kernel_root_slots() {
             let entry = source.entry(slot).expect("valid source kernel root slot");
             target

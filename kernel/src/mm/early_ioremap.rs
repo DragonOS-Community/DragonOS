@@ -10,6 +10,8 @@ use super::{allocator::page_frame::PageFrameCount, MemoryManagementArch, PhysAdd
 
 static SLOTS: SpinLock<[Slot; EarlyIoRemap::SLOT_CNT]> =
     SpinLock::new([Slot::DEFAULT; EarlyIoRemap::SLOT_CNT]);
+#[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+static SEALED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// 早期IO映射机制
 ///
@@ -24,6 +26,21 @@ pub struct EarlyIoRemap;
 impl EarlyIoRemap {
     const SLOT_CNT: usize =
         MMArch::FIXMAP_SIZE / MMArch::PAGE_SIZE - MMArch::FIXMAP_RESERVED_TOP_PAGES;
+
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    pub(crate) fn seal() -> Result<(), SystemError> {
+        let slots = SLOTS.lock();
+        if slots.iter().any(|slot| slot.start_idx.is_some()) {
+            return Err(SystemError::EBUSY);
+        }
+        SEALED.store(true, core::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    pub(super) fn sealed() -> bool {
+        SEALED.load(core::sync::atomic::Ordering::Acquire)
+    }
 
     /// 把物理内存映射到虚拟内存中（物理地址不要求对齐
     ///
@@ -101,6 +118,10 @@ impl EarlyIoRemap {
         }
 
         let mut slot_guard = SLOTS.lock();
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        if Self::sealed() {
+            return Err(SystemError::EPERM);
+        }
         // 寻找连续的slot
         let mut start_slot = None;
         for i in 0..=(Self::SLOT_CNT - slot_count) {

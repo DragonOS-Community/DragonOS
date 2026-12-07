@@ -57,7 +57,7 @@ pvm_runtime_event_base:
 pvm_user_lstar:
     movl $1, %ecx
 .Luser_event:
-    movq pvm_user_task_stack(%rip), %r11
+    movq %gs:{task_stack}, %r11
     testq %r11, %r11
     jz .Lruntime_unhandled
     movq %r11, %rsp
@@ -120,12 +120,5 @@ pvm_user_retu:
     syscall
     jmp .Lruntime_unhandled
 .size pvm_restore_user_registers, . - pvm_restore_user_registers
-
-.section .bss.pvm.user_entry_stack,"aw",@nobits
-.balign 4096
-    .zero 4096
-.globl pvm_user_entry_stack_end
-.hidden pvm_user_entry_stack_end
-pvm_user_entry_stack_end:
 
 .section .note.GNU-stack,"",@progbits

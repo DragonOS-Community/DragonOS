@@ -484,6 +484,12 @@ impl PciTransport {
         }
     }
 
+    pub(super) fn invalidate_queue_notify_index(&mut self, queue: u16) {
+        if let Some(index) = self.queue_notify_indices.get_mut(queue as usize) {
+            *index = None;
+        }
+    }
+
     fn fail_bad_notify_config(&mut self, queue: u16) -> ! {
         self.set_status(DeviceStatus::FAILED);
         panic!(
@@ -623,9 +629,7 @@ impl Transport for PciTransport {
             volwrite!(self.common_cfg, queue_driver, 0);
             volwrite!(self.common_cfg, queue_device, 0);
         }
-        if let Some(index) = self.queue_notify_indices.get_mut(queue as usize) {
-            *index = None;
-        }
+        self.invalidate_queue_notify_index(queue);
     }
 
     fn queue_used(&mut self, queue: u16) -> bool {

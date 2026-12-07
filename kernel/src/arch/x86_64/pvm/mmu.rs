@@ -1,6 +1,6 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use super::{hypercall, pvcs};
+use super::{hypercall, pvcs, vcpu};
 
 const LOAD_PGTBL: u32 = hypercall::SPECIAL_BASE;
 const TLB_FLUSH: u32 = LOAD_PGTBL + 3;
@@ -10,8 +10,6 @@ const FLUSH_TARGET_ROOTS: u64 = 1;
 const SWITCH_CR3_MSR: u32 = 0x4b56_4df7;
 
 static KERNEL_TEMPLATE: AtomicU64 = AtomicU64::new(0);
-static CURRENT_USER: AtomicU64 = AtomicU64::new(0);
-static CURRENT_SUPERVISOR: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn publish_boot_roots(supervisor: u64, user: u64) -> bool {
     if KERNEL_TEMPLATE
@@ -20,7 +18,7 @@ pub(super) fn publish_boot_roots(supervisor: u64, user: u64) -> bool {
     {
         return false;
     }
-    record_installed_roots(supervisor, user);
+    vcpu::current_irq_masked().record_roots(supervisor, user);
     true
 }
 
@@ -29,21 +27,11 @@ pub(in crate::arch::x86_64) fn kernel_template() -> Option<u64> {
     (supervisor != 0).then_some(supervisor)
 }
 
-fn record_installed_roots(supervisor: u64, user: u64) {
-    CURRENT_USER.store(user, Ordering::Release);
-    CURRENT_SUPERVISOR.store(supervisor, Ordering::Release);
-}
-
 pub(in crate::arch::x86_64) fn current_root(user: bool) -> u64 {
-    let root = if user {
-        &CURRENT_USER
-    } else {
-        &CURRENT_SUPERVISOR
-    }
-    .load(Ordering::Acquire);
+    let root = vcpu::current_root(user);
     assert_ne!(
         root, 0,
-        "PVM root requested before BSP published the root pair"
+        "PVM root requested before the vCPU installed its root pair"
     );
     root
 }
@@ -66,7 +54,7 @@ pub(in crate::arch::x86_64) unsafe fn switch_roots(supervisor: u64, user: u64) {
         "PVM root switch with IRQs enabled"
     );
     hypercall::call(LOAD_PGTBL, FLUSH_TARGET_ROOTS, supervisor, user);
-    record_installed_roots(supervisor, user);
+    vcpu::current_irq_masked().record_roots(supervisor, user);
 }
 
 /// Invalidates one virtual address on the calling vCPU.

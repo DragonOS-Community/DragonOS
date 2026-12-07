@@ -4,7 +4,10 @@ use core::{
     ptr::{read_volatile, write_volatile},
 };
 
+#[cfg(feature = "pvm")]
+use alloc::sync::Arc;
 use log::{debug, error, info};
+use system_error::SystemError;
 
 use crate::{
     arch::asm::msr,
@@ -21,6 +24,10 @@ use super::{hw_irq::ApicId, LVTRegister, LocalAPIC, LVT};
 /// per-cpu的xAPIC的MMIO空间起始地址
 static mut XAPIC_INSTANCES: [RefCell<Option<XApic>>; PerCpu::MAX_CPU_NUM as usize] =
     [const { RefCell::new(None) }; PerCpu::MAX_CPU_NUM as usize];
+
+#[cfg(feature = "pvm")]
+static PVM_XAPIC_WINDOW: crate::libs::spinlock::SpinLock<Option<(PhysAddr, Arc<MMIOSpaceGuard>)>> =
+    crate::libs::spinlock::SpinLock::new(None);
 
 #[inline(always)]
 pub(super) fn current_xapic_instance() -> &'static RefCell<Option<XApic>> {
@@ -148,7 +155,10 @@ pub struct XApic {
     apic_vaddr: VirtAddr,
     /// `apic_vaddr`与映射的空间起始位置之间的偏移量
     offset: usize,
+    #[cfg(not(feature = "pvm"))]
     map_guard: MMIOSpaceGuard,
+    #[cfg(feature = "pvm")]
+    map_guard: Arc<MMIOSpaceGuard>,
     xapic_base: PhysAddr,
 }
 
@@ -183,14 +193,36 @@ impl XApic {
     /// ## 参数
     ///
     /// - `xapic_base` - 当前核心的xAPIC的寄存器的物理地址
-    pub unsafe fn new(xapic_base: PhysAddr) -> Self {
-        let offset = xapic_base.data() & 0xffff;
-        let paddr = PhysAddr::new(xapic_base.data() & !0xffff);
-        let g = mmio_pool()
-            .create_mmio(4096)
-            .expect("Fail to create MMIO for XAPIC");
-        g.map_phys(paddr, 4096).expect("Fail to map MMIO for XAPIC");
-        let addr = g.vaddr() + offset;
+    pub unsafe fn new(xapic_base: PhysAddr) -> Result<Self, SystemError> {
+        #[cfg(not(feature = "pvm"))]
+        let offset_mask = 0xffff;
+        #[cfg(feature = "pvm")]
+        let offset_mask = 0xfff;
+        let offset = xapic_base.data() & offset_mask;
+        let paddr = PhysAddr::new(xapic_base.data() & !offset_mask);
+        let map_window = || {
+            let guard = mmio_pool().create_mmio(4096)?;
+            guard.map_phys(paddr, 4096)?;
+            Ok::<_, SystemError>(guard)
+        };
+        #[cfg(not(feature = "pvm"))]
+        let map_guard = map_window()?;
+        #[cfg(feature = "pvm")]
+        let map_guard = if smp_get_processor_id().data() == 0 {
+            let guard = Arc::try_new(map_window()?).map_err(|_| SystemError::ENOMEM)?;
+            *PVM_XAPIC_WINDOW.lock() = Some((paddr, guard.clone()));
+            guard
+        } else {
+            // LAPIC MMIO targets the executing vCPU. Reuse the BSP mapping so
+            // AP startup does not wait for a shootdown from the BSP.
+            PVM_XAPIC_WINDOW
+                .lock()
+                .as_ref()
+                .filter(|(base, _)| *base == paddr)
+                .map(|(_, guard)| guard.clone())
+                .ok_or(SystemError::ENODEV)?
+        };
+        let addr = map_guard.vaddr() + offset;
 
         debug!(
             "XAPIC: {:#x} -> {:#x}, offset={offset}",
@@ -198,14 +230,12 @@ impl XApic {
             addr.data()
         );
 
-        let r = Self {
+        Ok(Self {
             apic_vaddr: addr,
             offset,
-            map_guard: g,
+            map_guard,
             xapic_base,
-        };
-
-        return r;
+        })
     }
 }
 
@@ -259,6 +289,8 @@ impl LocalAPIC for XApic {
                 error!("xAPIC enable failed: APIC_BASE & 0x800 != 0x800");
                 return false;
             }
+            #[cfg(feature = "pvm")]
+            self.mask_all_lvt();
             // 设置 Spurious Interrupt Vector Register
             let val = self.read(XApicOffset::LOCAL_APIC_OFFSET_Local_APIC_SVR);
 
@@ -277,6 +309,7 @@ impl LocalAPIC for XApic {
                 info!("xAPIC EOI broadcast suppression enabled.");
             }
 
+            #[cfg(not(feature = "pvm"))]
             self.mask_all_lvt();
 
             // 清除错误状态寄存器（需要连续写入两次）
@@ -292,6 +325,16 @@ impl LocalAPIC for XApic {
                 XApicOffset::LOCAL_APIC_OFFSET_Local_APIC_ICR_31_0,
                 BCAST | INIT | LEVEL,
             );
+            #[cfg(feature = "pvm")]
+            if super::wait_for_delivery_pending_to_clear(|| {
+                self.read(XApicOffset::LOCAL_APIC_OFFSET_Local_APIC_ICR_31_0)
+            })
+            .is_err()
+            {
+                self.write(XApicOffset::LOCAL_APIC_OFFSET_Local_APIC_SVR, val & !ENABLE);
+                return false;
+            }
+            #[cfg(not(feature = "pvm"))]
             while self.read(XApicOffset::LOCAL_APIC_OFFSET_Local_APIC_ICR_31_0) & DELIVS != 0 {
                 spin_loop();
             }

@@ -122,6 +122,22 @@ impl<const N: usize> RuntimeMemory<N> {
             .is_some_and(|range| range.contains(&gpa))
     }
 
+    pub(super) fn overlaps_ram_or_image(&self, extent: &Range<u64>) -> bool {
+        if extent.is_empty() {
+            return false;
+        }
+        let image_end = self.layout.image_gpa + (self.layout.image.end - self.layout.image.start);
+        if extent.start < image_end && self.layout.image_gpa < extent.end {
+            return true;
+        }
+        let index = self
+            .ram()
+            .partition_point(|range| range.end <= extent.start);
+        self.ram()
+            .get(index)
+            .is_some_and(|range| range.start < extent.end)
+    }
+
     pub(super) fn phys_to_virt(&self, gpa: u64) -> Option<u64> {
         let image_offset = gpa.checked_sub(self.layout.image_gpa);
         if let Some(offset) =
@@ -225,5 +241,19 @@ mod tests {
         ] {
             assert_eq!(memory.virt_to_phys(address), None);
         }
+    }
+
+    #[test]
+    fn checks_complete_external_device_extent() {
+        let window = LinearRange::for_four_levels(0xffff_ffff_ffb3_ff93, 1).unwrap();
+        let layout = RuntimeLayout::new(&window, image(&window), IMAGE_GPA).unwrap();
+        let memory =
+            RuntimeMemory::<2>::new(layout, [0x1000..0x2000, 0x3000..0x5000].into_iter()).unwrap();
+        assert!(!memory.overlaps_ram_or_image(&(0x2000..0x3000)));
+        assert!(memory.overlaps_ram_or_image(&(0..0x3000)));
+        assert!(memory.overlaps_ram_or_image(&(0x2000..0x6000)));
+        assert!(memory
+            .overlaps_ram_or_image(&(IMAGE_GPA - PAGE_SIZE..IMAGE_GPA + IMAGE_SIZE + PAGE_SIZE)));
+        assert!(!memory.overlaps_ram_or_image(&(IMAGE_GPA - PAGE_SIZE..IMAGE_GPA)));
     }
 }

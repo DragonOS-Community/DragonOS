@@ -790,14 +790,20 @@ fn flush_tlb_kernel_range_inner(
         #[cfg(all(feature = "mm_selftest", target_arch = "x86_64"))]
         observer,
     };
-    let remote_mask = AtomicCpuMask::new();
-    for cpu in smp_cpu_manager().present_cpus().iter_cpu() {
-        if cpu != this_cpu {
-            remote_mask.set(cpu);
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    let can_send_ipi = crate::smp::cpu::smp_cpu_manager_initialized();
+    #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
+    let can_send_ipi = true;
+    if can_send_ipi {
+        let remote_mask = AtomicCpuMask::new();
+        for cpu in smp_cpu_manager().present_cpus().iter_cpu() {
+            if cpu != this_cpu {
+                remote_mask.set(cpu);
+            }
         }
-    }
-    if remote_mask.iter_cpu().next().is_some() {
-        flush_tlb_multi(&remote_mask, &info);
+        if remote_mask.iter_cpu().next().is_some() {
+            flush_tlb_multi(&remote_mask, &info);
+        }
     }
     local_flush_tlb_func(&info);
     #[cfg(all(feature = "mm_selftest", target_arch = "x86_64"))]

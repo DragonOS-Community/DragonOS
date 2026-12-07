@@ -55,7 +55,7 @@ mod sys_fork;
 mod sys_getpgrp;
 #[cfg(target_arch = "x86_64")]
 mod sys_getrlimit;
-#[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+#[cfg(target_arch = "x86_64")]
 mod sys_ioperm;
 #[cfg(target_arch = "x86_64")]
 mod sys_setrlimit;

@@ -1023,15 +1023,22 @@ fn pci_read_pci_to_cardbus_bridge_header(
 /// @return 成功返回ok(),失败返回失败原因
 fn pci_check_all_buses() -> Result<u8, PciError> {
     info!("Checking all devices in PCI bus...");
+    let root = super::root::pci_root_manager()
+        .get_pci_root(0)
+        .ok_or(PciError::SegmentNotFound)?;
+    let bus = root.first_bus();
+    pci_check_bus(bus)?;
+
+    // The legacy multi-host-bridge convention numbers roots from bus zero.
     let busdevicefunction = BusDeviceFunction {
-        bus: 0,
+        bus,
         device: 0,
         function: 0,
     };
-    let header = pci_read_header(busdevicefunction, false)?;
-    let common_header = header.common_header();
-    pci_check_bus(0)?;
-    if common_header.header_type & 0x80 != 0 {
+    if bus == 0
+        && pci_read_header(busdevicefunction, false)
+            .is_ok_and(|header| header.common_header().header_type & 0x80 != 0)
+    {
         for function in 1..8 {
             pci_check_bus(function)?;
         }

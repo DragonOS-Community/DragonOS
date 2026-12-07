@@ -175,6 +175,26 @@ pub enum VirtIOTransport {
 }
 
 impl VirtIOTransport {
+    /// Retire a queue after the device has acknowledged a full reset.
+    pub(crate) fn retire_reset_queue(&mut self, queue: u16) -> bool {
+        match self {
+            Self::Pci(transport) => {
+                // PCI reset disables the queue and restores its configuration. A zero
+                // queue size is invalid and cannot be used to disable an enabled queue.
+                if transport.queue_used(queue) {
+                    return false;
+                }
+                transport.invalidate_queue_notify_index(queue);
+                true
+            }
+            Self::Mmio(transport) if transport.requires_legacy_layout() => {
+                transport.queue_unset(queue);
+                !transport.queue_used(queue)
+            }
+            Self::Mmio(transport) => !transport.queue_used(queue),
+        }
+    }
+
     pub(crate) fn config_irq_valid(&self) -> bool {
         match self {
             Self::Pci(transport) => transport.config_irq_valid(),

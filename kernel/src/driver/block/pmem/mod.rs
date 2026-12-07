@@ -78,7 +78,21 @@ fn validate_pmem_region_against_memory(start: PhysAddr, size: usize) -> Result<(
     }
 
     let start_data = start.data();
-    start_data.checked_add(size).ok_or(SystemError::EOVERFLOW)?;
+    let end = start_data.checked_add(size).ok_or(SystemError::EOVERFLOW)?;
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    {
+        use crate::{arch::MMArch, mm::MemoryManagementArch};
+
+        // The buffered fallback maps entire pages, including both edge pages.
+        let mask = MMArch::PAGE_SIZE - 1;
+        let first_page = start_data & !mask;
+        let page_end = end.checked_add(mask).ok_or(SystemError::EOVERFLOW)? & !mask;
+        if !MMArch::pvm_device_extent_is_external(first_page..page_end) {
+            return Err(SystemError::EBUSY);
+        }
+    }
+    #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
+    let _ = end;
 
     for area in mem_block_manager().to_iter() {
         if ranges_overlap(start_data, size, area.base.data(), area.size) {

@@ -1128,8 +1128,11 @@ pub(crate) fn stop_this_cpu() -> ! {
     // from the panic path, including memory exhaustion with interrupts
     // disabled. Every wakeup must not print or allocate memory again.
     loop {
+        #[cfg(not(feature = "pvm"))]
         unsafe {
             asm!("hlt", options(nomem, nostack, preserves_flags));
         }
+        #[cfg(feature = "pvm")]
+        core::hint::spin_loop();
     }
 }

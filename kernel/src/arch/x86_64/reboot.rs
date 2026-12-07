@@ -190,6 +190,12 @@ pub(crate) fn stop_other_cpus() -> bool {
     }
 
     for cpu in targets.iter_cpu() {
+        #[cfg(feature = "pvm")]
+        if smp_cpu_manager().cpuhp_state(cpu).state() == CpuHpState::StartFailed {
+            // The startup path still owns teardown, and its event entry may
+            // not be ready to handle an IPI.
+            continue;
+        }
         crate::arch::interrupt::ipi::send_ipi(IpiKind::StopCpu, IpiTarget::Specified(cpu));
     }
 
@@ -216,6 +222,10 @@ pub(crate) fn stop_other_cpus() -> bool {
 }
 
 fn cpu_needs_stop(state: CpuHpState) -> bool {
+    #[cfg(feature = "pvm")]
+    if state == CpuHpState::StartFailed {
+        return true;
+    }
     matches!(
         state,
         CpuHpState::Online | CpuHpState::Starting | CpuHpState::Dying
@@ -223,6 +233,10 @@ fn cpu_needs_stop(state: CpuHpState) -> bool {
 }
 
 pub(crate) fn run_kvm_shutdown_selftests() -> Result<(), &'static str> {
+    #[cfg(feature = "pvm")]
+    if !cpu_needs_stop(CpuHpState::StartFailed) {
+        return Err("cancelled AP without a park confirmation accepted before RAM reuse");
+    }
     for state in [CpuHpState::Online, CpuHpState::Starting, CpuHpState::Dying] {
         if !cpu_needs_stop(state) {
             return Err("active CPU accepted as stopped before RAM reuse");

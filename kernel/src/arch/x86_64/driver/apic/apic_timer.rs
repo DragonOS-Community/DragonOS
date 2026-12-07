@@ -84,6 +84,18 @@ impl IrqFlowHandler for LocalApicTimerIrqFlowHandler {
 }
 
 pub fn apic_timer_init() {
+    #[cfg(feature = "pvm")]
+    if smp_get_processor_id().data() == 0 {
+        register_apic_timer_irq();
+    }
+    #[cfg(not(feature = "pvm"))]
+    register_apic_timer_irq();
+    LocalApicTimerIntrController.install();
+    LocalApicTimerIntrController.enable();
+    crate::time::deadline::init_local();
+}
+
+fn register_apic_timer_irq() {
     irq_manager()
         .request_irq(
             APIC_TIMER_IRQ_NUM,
@@ -93,10 +105,6 @@ pub fn apic_timer_init() {
             Some(DeviceId::new(Some("lapic timer"), None).unwrap()),
         )
         .expect("Apic timer init failed");
-
-    LocalApicTimerIntrController.install();
-    LocalApicTimerIntrController.enable();
-    crate::time::deadline::init_local();
 }
 
 /// 初始化本地APIC定时器的中断描述符

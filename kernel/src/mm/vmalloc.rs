@@ -221,6 +221,110 @@ impl Pool {
     }
 }
 
+#[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+#[derive(Debug)]
+pub(super) struct DeviceVaLease {
+    start_page: usize,
+    mapping_start: VirtAddr,
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+impl DeviceVaLease {
+    const ALIGN: usize = TABLE_PAGES * MMArch::PAGE_SIZE;
+
+    fn geometry(paddr: PhysAddr, length: usize) -> Result<(usize, usize), SystemError> {
+        if length == 0
+            || !paddr.check_aligned(MMArch::PAGE_SIZE)
+            || !length.is_multiple_of(MMArch::PAGE_SIZE)
+        {
+            return Err(SystemError::EINVAL);
+        }
+        let bias = paddr.data() % Self::ALIGN;
+        let padded = bias
+            .checked_add(length)
+            .and_then(|size| size.checked_next_multiple_of(Self::ALIGN))
+            .ok_or(SystemError::EOVERFLOW)?;
+        Ok((bias, padded / MMArch::PAGE_SIZE))
+    }
+
+    pub(super) fn reserve(
+        paddr: PhysAddr,
+        length: usize,
+        #[cfg(feature = "mm_selftest")] isolated: bool,
+    ) -> Result<Self, SystemError> {
+        let (bias, pages) = Self::geometry(paddr, length)?;
+        #[cfg(feature = "mm_selftest")]
+        let bounds = isolated.then_some((
+            SELFTEST_RESERVED_START,
+            SELFTEST_RESERVED_START + 3 * TABLE_PAGES,
+        ));
+        let node = unsafe {
+            ReservationNode::try_new_with(
+                0,
+                Reservation {
+                    end: 0,
+                    _charge: None,
+                },
+                |layout| KERNEL_ALLOCATOR.alloc_metadata(layout),
+            )
+        }
+        .map_err(|_| SystemError::ENOMEM)?;
+        let result = {
+            POOL.lock_irqsave().reserve(
+                pages,
+                Self::ALIGN,
+                0,
+                node,
+                #[cfg(feature = "mm_selftest")]
+                isolated,
+                #[cfg(feature = "mm_selftest")]
+                bounds,
+            )
+        };
+        let start_page = result.map_err(|_| SystemError::ENOMEM)?;
+        let mapping_start = VirtAddr::new(base() + start_page * MMArch::PAGE_SIZE + bias);
+        Ok(Self {
+            start_page,
+            mapping_start,
+        })
+    }
+
+    pub(super) fn mapping_start(&self) -> VirtAddr {
+        self.mapping_start
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+impl Drop for DeviceVaLease {
+    fn drop(&mut self) {
+        let node = POOL
+            .lock_irqsave()
+            .occupied
+            .extract(&self.start_page)
+            .expect("device VA reservation disappeared");
+        drop(node);
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64", feature = "pvm"))]
+#[test]
+fn device_va_lease_pads_to_exclusive_leaf_table_slots() {
+    let large = DeviceVaLease::ALIGN;
+    let page = MMArch::PAGE_SIZE;
+    assert_eq!(
+        DeviceVaLease::geometry(PhysAddr::new(large - page), large + 2 * page),
+        Ok((large - page, 3 * TABLE_PAGES)),
+    );
+    assert_eq!(
+        DeviceVaLease::geometry(PhysAddr::new(1), page),
+        Err(SystemError::EINVAL),
+    );
+    assert_eq!(
+        DeviceVaLease::geometry(PhysAddr::new(large - page), usize::MAX - page + 1),
+        Err(SystemError::EOVERFLOW),
+    );
+}
+
 /// All shared level-1 parents remain pinned for the lifetime of the kernel.
 pub(crate) unsafe fn init() {
     let base = base();

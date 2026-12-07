@@ -6,14 +6,11 @@ use hashbrown::HashMap;
 use crate::{
     arch::{PciArch, TraitPciArch},
     libs::spinlock::{SpinLock, SpinLockGuard},
-    mm::{
-        mmio_buddy::{mmio_pool, MMIOSpaceGuard},
-        page::PAGE_2M_SIZE,
-    },
+    mm::mmio_buddy::{mmio_pool, MMIOSpaceGuard},
 };
 
 use super::{
-    ecam::EcamRootInfo,
+    ecam::{EcamRootInfo, ECAM_BUS_SHIFT},
     pci::{BusDeviceFunction, ExternalCapabilityIterator, PciCam, PciError, SegmentGroupNumber},
 };
 
@@ -102,23 +99,21 @@ impl PciRoot {
     /// # 完成物理地址到虚拟地址的映射，并将虚拟地址加入mmio_base变量
     /// ## return 返回错误或Ok(0)
     fn map(&mut self) -> Result<u8, PciError> {
-        //debug!("bus_begin={},bus_end={}", self.bus_begin,self.bus_end);
-        let bus_number = (self.bus_end - self.bus_begin) as u32 + 1;
-        let bus_number_double = (bus_number - 1) / 2 + 1; //一个bus占据1MB空间，计算全部bus占据空间相对于2MB空间的个数
-
-        let size = (bus_number_double as usize) * PAGE_2M_SIZE;
-        unsafe {
-            let space_guard = mmio_pool()
-                .create_mmio(size)
-                .map_err(|_| PciError::CreateMmioError)?;
-            let space_guard = Arc::new(space_guard);
-            self.mmio_guard = Some(space_guard.clone());
-
-            assert!(space_guard
-                .map_phys(self.ecam_root_info.unwrap().physical_address_base, size)
-                .is_ok());
-        }
-        return Ok(0);
+        let bus_span = self
+            .bus_end
+            .checked_sub(self.bus_begin)
+            .ok_or(PciError::InvalidBusDeviceFunction)?;
+        let size = (usize::from(bus_span) + 1) << ECAM_BUS_SHIFT;
+        let physical_base = self.ecam_root_info.unwrap().physical_address_base;
+        let space_guard = mmio_pool()
+            .create_mmio(size)
+            .map_err(|_| PciError::CreateMmioError)?;
+        unsafe { space_guard.map_phys(physical_base, size) }.map_err(|error| {
+            log::error!("Failed to map PCI ECAM at {physical_base:?} ({size:#x} bytes): {error:?}");
+            PciError::CreateMmioError
+        })?;
+        self.mmio_guard = Some(Arc::new(space_guard));
+        Ok(0)
     }
 
     /// # cam_offset - 获得要操作的寄存器相对于mmio_offset的偏移量
@@ -134,24 +129,32 @@ impl PciRoot {
     ///
     /// - `u32`: 成功时，返回要操作的寄存器相对于mmio_offset的偏移量。
     ///
-    /// ## Panic
-    ///
-    /// - 此函数在参数有效性方面进行了断言，如果传入的`bus_device_function`无效，将panic。
-    /// - 此函数计算出的地址需要是字对齐的（即地址与0x3对齐）。如果不是，将panic。
-    fn cam_offset(&self, bus_device_function: BusDeviceFunction, register_offset: u16) -> u32 {
-        assert!(bus_device_function.valid());
-        let bdf = ((bus_device_function.bus - self.ecam_root_info.unwrap().bus_begin) as u32) << 8
+    /// - 设备、总线或寄存器不属于窗口时返回 None。
+    fn cam_offset(
+        &self,
+        bus_device_function: BusDeviceFunction,
+        register_offset: u16,
+    ) -> Option<u32> {
+        let register_shift = match self.cam {
+            PciCam::Portiocam => 4,
+            PciCam::MmioCam => 8,
+            PciCam::Ecam => 12,
+        };
+        if !bus_device_function.valid()
+            || !(self.bus_begin..=self.bus_end).contains(&bus_device_function.bus)
+            || register_offset >= 1 << register_shift
+            || register_offset & 3 != 0
+        {
+            return None;
+        }
+        let bdf = u32::from(bus_device_function.bus - self.bus_begin) << 8
             | (bus_device_function.device as u32) << 3
             | bus_device_function.function as u32;
-        let address =
-            bdf << match self.cam {
-                PciCam::Portiocam => 4,
-                PciCam::MmioCam => 8,
-                PciCam::Ecam => 12,
-            } | register_offset as u32;
-        // Ensure that address is word-aligned.
-        assert!(address & 0x3 == 0);
-        address
+        Some(bdf << register_shift | u32::from(register_offset))
+    }
+
+    pub(super) fn first_bus(&self) -> u8 {
+        self.ecam_root_info.map_or(0, |info| info.bus_begin)
     }
 
     /// # read_config - 通过bus_device_function和offset读取相应位置寄存器的值（32位）
@@ -168,7 +171,9 @@ impl PciRoot {
     /// - `u32`: 寄存器读值结果
     pub fn read_config(&self, bus_device_function: BusDeviceFunction, register_offset: u16) -> u32 {
         if self.ecam_root_info.is_some() {
-            let address = self.cam_offset(bus_device_function, register_offset);
+            let Some(address) = self.cam_offset(bus_device_function, register_offset) else {
+                return u32::MAX;
+            };
             unsafe {
                 // Right shift to convert from byte offset to word offset.
                 ((self.mmio_guard.as_ref().unwrap().vaddr().data() as *mut u32)
@@ -196,7 +201,9 @@ impl PciRoot {
         data: u32,
     ) {
         if self.ecam_root_info.is_some() {
-            let address = self.cam_offset(bus_device_function, register_offset);
+            let Some(address) = self.cam_offset(bus_device_function, register_offset) else {
+                return;
+            };
             // Safe because both the `mmio_base` and the address offset are properly aligned, and the
             // resulting pointer is within the MMIO range of the CAM.
             unsafe {
@@ -261,7 +268,7 @@ impl PciRootManager {
                 .pci_root
                 .insert(ecam_root_info.segment_group_number, pci_root);
         } else {
-            inner.pci_root.insert(pci_root.bus_begin as u16, pci_root);
+            inner.pci_root.insert(0, pci_root);
         }
     }
 

@@ -464,6 +464,11 @@ pub fn kvmclock_init_secondary() -> Result<(), SystemError> {
     if !write_system_time_msr(page.phys.data() as u64 | 1) {
         return Err(SystemError::EIO);
     }
+    #[cfg(feature = "pvm")]
+    if this_cpu_pvti().and_then(pvclock::pvclock_tsc_khz).is_none() {
+        clear_system_time_msr();
+        return Err(SystemError::EIO);
+    }
     KVM_CLOCK_REGISTERED[cpu_id.data() as usize].store(true, Ordering::Release);
     Ok(())
 }

@@ -28,6 +28,8 @@ pub(crate) mod balloon;
 pub(crate) mod compaction;
 pub(crate) mod cpu_buffer;
 pub mod device_linear;
+#[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+mod device_phys;
 pub mod dma;
 pub mod early_ioremap;
 pub mod fault;

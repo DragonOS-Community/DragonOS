@@ -13,6 +13,9 @@ use crate::{
     },
 };
 
+#[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+mod pvm;
+
 lazy_static! {
     /// Transaction-owned page tables that could not be reclaimed because another device mapping
     /// still used them. Serializes installation with teardown until stale walks are invalidated.
@@ -28,7 +31,12 @@ struct MappingSegment {
 }
 
 fn supported_levels() -> Vec<usize> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    {
+        alloc::vec![1, 0]
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
     {
         use raw_cpuid::CpuId;
 
@@ -62,6 +70,7 @@ fn level_size(level: usize) -> Option<usize> {
 /// Validate the complete linear interval before editing any shared page tables.
 /// An existing parent table is a sharing guarantee, not permission to consume
 /// another kernel VA allocator's reserved window.
+#[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
 pub(super) fn validate_range(
     paddr: PhysAddr,
     length: usize,
@@ -115,6 +124,8 @@ pub struct DeviceLinearMapping {
     end: VirtAddr,
     segments: Vec<MappingSegment>,
     created_tables: Vec<CreatedPageTable>,
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    backing: Option<pvm::Backing>,
 }
 
 impl DeviceLinearMapping {
@@ -123,7 +134,14 @@ impl DeviceLinearMapping {
         length: usize,
         flags: EntryFlags<MMArch>,
     ) -> Result<Self, SystemError> {
-        Self::new_with_contention(paddr, length, flags, || {})
+        Self::new_with_contention(
+            paddr,
+            length,
+            flags,
+            || {},
+            #[cfg(all(target_arch = "x86_64", feature = "pvm", feature = "mm_selftest"))]
+            None,
+        )
     }
 
     fn new_with_contention(
@@ -131,16 +149,40 @@ impl DeviceLinearMapping {
         length: usize,
         flags: EntryFlags<MMArch>,
         on_contended: impl FnOnce(),
+        #[cfg(all(target_arch = "x86_64", feature = "pvm", feature = "mm_selftest"))]
+        mut fail: Option<&mut dyn FnMut(usize, VirtAddr) -> bool>,
     ) -> Result<Self, SystemError> {
+        #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
         let (vaddr, end) = validate_range(paddr, length)?;
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        let (vaddr, end, backing) = pvm::Backing::reserve(
+            paddr,
+            length,
+            flags,
+            #[cfg(feature = "mm_selftest")]
+            fail.is_some(),
+        )?;
         let mut mapping = Self {
             pstart: paddr,
             start: vaddr,
             end,
             segments: Vec::new(),
             created_tables: Vec::new(),
+            #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+            backing: Some(backing),
         };
 
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        {
+            mapping
+                .segments
+                .try_reserve_exact(pvm::segment_count(vaddr, length))
+                .map_err(|_| SystemError::ENOMEM)?;
+            mapping
+                .created_tables
+                .try_reserve_exact(2)
+                .map_err(|_| SystemError::ENOMEM)?;
+        }
         let levels = supported_levels();
         let mut offset = 0usize;
         let transaction = DEVICE_MAPPING_TRANSACTION.try_lock().unwrap_or_else(|_| {
@@ -155,6 +197,13 @@ impl DeviceLinearMapping {
             return Err(SystemError::ERANGE);
         }
         while offset < length {
+            #[cfg(all(target_arch = "x86_64", feature = "pvm", feature = "mm_selftest"))]
+            if fail
+                .as_mut()
+                .is_some_and(|fail| fail(mapping.segments.len(), vaddr))
+            {
+                return Err(SystemError::ENOMEM);
+            }
             let current_vaddr = vaddr + offset;
             let current_paddr = paddr + offset;
             let remaining = length - offset;
@@ -186,6 +235,9 @@ impl DeviceLinearMapping {
                         level,
                         size,
                     });
+                    break;
+                }
+                if cfg!(all(target_arch = "x86_64", feature = "pvm")) {
                     break;
                 }
             }
@@ -230,19 +282,29 @@ impl DeviceLinearMapping {
             .ok_or(SystemError::EOVERFLOW)
     }
 
-    pub fn reset(&mut self) {
+    fn reset(&mut self) {
         self.reset_with_flush(flush_tlb_kernel_range);
     }
 
     fn reset_with_flush(&mut self, flush: impl FnOnce(VirtAddr, VirtAddr, bool)) {
         if self.segments.is_empty() && self.created_tables.is_empty() {
+            #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+            drop(self.backing.take());
             return;
         }
         // Serialize the complete clear/detach -> shootdown -> free transaction. Otherwise another
         // teardown could observe a deferred table as empty and free it before this mapping's
         // remote TLB entries have been invalidated.
-        let mut deferred = DEVICE_MAPPING_TRANSACTION.lock();
-        deferred.append(&mut self.created_tables);
+        let transaction = DEVICE_MAPPING_TRANSACTION.lock();
+        #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
+        let mut transaction = transaction;
+        #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
+        let tables = {
+            transaction.append(&mut self.created_tables);
+            &mut *transaction
+        };
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        let tables = &mut self.created_tables;
         let detached_start = {
             let mut kernel_mapper = KernelMapper::lock();
             let mapper = kernel_mapper
@@ -257,13 +319,21 @@ impl DeviceLinearMapping {
                     "device mapping ownership changed before reset"
                 );
             }
-            unsafe { mapper.detach_created_kernel_tables(&mut deferred) }
+            unsafe { mapper.detach_created_kernel_tables(tables) }
         };
-        flush(self.start, self.end, detached_start < deferred.len());
-        for owned in deferred.drain(detached_start..) {
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        assert_eq!(
+            detached_start, 0,
+            "exclusive device VA retained a leaf table"
+        );
+        flush(self.start, self.end, detached_start < tables.len());
+        for owned in tables.drain(detached_start..) {
             unsafe { LockedFrameAllocator.free_one(owned.child_frame()) };
         }
         self.segments.clear();
+        drop(transaction);
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        drop(self.backing.take());
     }
 }
 
@@ -285,5 +355,8 @@ mod tests {
     }
 }
 
-#[cfg(all(feature = "mm_selftest", target_arch = "x86_64"))]
+#[cfg(all(feature = "mm_selftest", target_arch = "x86_64", not(feature = "pvm")))]
 pub(super) mod selftest;
+
+#[cfg(all(target_arch = "x86_64", feature = "pvm", feature = "mm_selftest"))]
+pub(crate) use pvm::selftest_report;

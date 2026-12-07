@@ -7,6 +7,8 @@ use super::{
     root::{pci_root_manager, PciRoot},
 };
 
+pub(crate) const ECAM_BUS_SHIFT: u32 = 20;
+
 #[inline(always)]
 pub fn pci_ecam_root_info_manager() -> &'static EcamRootInfoManager {
     &EcamRootInfoManager
@@ -21,7 +23,7 @@ pub struct EcamRootInfo {
     pub bus_begin: u8,
     /// 该分组中的最大bus
     pub bus_end: u8,
-    /// 物理基地址       
+    /// 该窗口起始总线的配置空间物理基地址
     pub physical_address_base: PhysAddr,
 }
 

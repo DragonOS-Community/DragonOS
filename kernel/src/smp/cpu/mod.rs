@@ -13,10 +13,11 @@ use crate::{
     mm::percpu::{PerCpu, PerCpuVar},
     process::{ProcessControlBlock, ProcessManager},
     rcu,
-    sched::completion::Completion,
 };
 
 use super::{core::smp_get_processor_id, SMPArch};
+#[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
+use crate::sched::completion::Completion;
 
 int_like!(ProcessorId, AtomicProcessorId, u32, AtomicU32);
 
@@ -59,6 +60,10 @@ pub enum CpuHpState {
 
     /// AP 已经运行并在初始化失败后进入终止 park，不能按 Offline 重试。
     FailedParked,
+
+    /// PVM 启动已取消，AP 尚未确认终止停驻。
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    StartFailed,
 }
 
 struct CpuHpControl {
@@ -77,6 +82,7 @@ pub struct CpuHpCpuState {
     /// 仅由 BSP/hotplug coordinator 访问的普通控制字段。
     control: UnsafeCell<CpuHpControl>,
     /// 启动完成的信号
+    #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
     comp_done_up: Completion,
     /// AP 初始化结果。AP 仅发布该原子消息，普通热插拔状态仍由 BSP 独占更新。
     bringup_result: AtomicI32,
@@ -97,6 +103,7 @@ impl CpuHpCpuState {
                 target_state: CpuHpState::Offline,
                 bringup: false,
             }),
+            #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
             comp_done_up: Completion::new(),
             bringup_result: AtomicI32::new(AP_BRINGUP_RESULT_PENDING),
         }
@@ -117,6 +124,8 @@ impl CpuHpCpuState {
             value if value == CpuHpState::Dying as u32 => CpuHpState::Dying,
             value if value == CpuHpState::Dead as u32 => CpuHpState::Dead,
             value if value == CpuHpState::FailedParked as u32 => CpuHpState::FailedParked,
+            #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+            value if value == CpuHpState::StartFailed as u32 => CpuHpState::StartFailed,
             _ => CpuHpState::FailedParked,
         }
     }
@@ -124,6 +133,45 @@ impl CpuHpCpuState {
     #[inline]
     fn publish_state(&self, state: CpuHpState) {
         self.state.store(state as u32, Ordering::Release);
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    pub(crate) fn pvm_bringup_result(&self) -> Option<Result<(), SystemError>> {
+        match self.bringup_result.load(Ordering::Acquire) {
+            AP_BRINGUP_RESULT_PENDING => None,
+            AP_BRINGUP_RESULT_SUCCESS => Some(Ok(())),
+            error => Some(Err(
+                SystemError::from_posix_errno(error).unwrap_or(SystemError::EIO)
+            )),
+        }
+    }
+
+    /// Publishes the first terminal outcome, whether it came from the AP or
+    /// from cancellation by the boot CPU.
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    pub(crate) fn complete_pvm_bringup(&self, result: Result<(), SystemError>) -> bool {
+        let encoded = match result {
+            Ok(()) => AP_BRINGUP_RESULT_SUCCESS,
+            Err(error) => error.to_posix_errno(),
+        };
+        self.bringup_result
+            .compare_exchange(
+                AP_BRINGUP_RESULT_PENDING,
+                encoded,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    pub(crate) fn confirm_pvm_start_parked(&self) {
+        let _ = self
+            .state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                (state == CpuHpState::Starting as u32 || state == CpuHpState::StartFailed as u32)
+                    .then_some(CpuHpState::FailedParked as u32)
+            });
     }
 
     /// Update BSP-owned control state before publishing a bring-up request.
@@ -145,6 +193,7 @@ impl CpuHpCpuState {
     ///
     /// Only the BSP/hotplug coordinator may call this method.
     #[inline]
+    #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
     unsafe fn bringup(&self) -> bool {
         unsafe { (*self.control.get()).bringup }
     }
@@ -303,6 +352,8 @@ impl SmpCpuManager {
         match cpu_state {
             CpuHpState::Online if target_state == CpuHpState::Online => return Ok(()),
             CpuHpState::Offline => {}
+            #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+            CpuHpState::StartFailed => return Err(SystemError::EBUSY),
             CpuHpState::Starting
             | CpuHpState::Online
             | CpuHpState::Dying
@@ -328,9 +379,12 @@ impl SmpCpuManager {
         cpu_state.publish_state(CpuHpState::Starting);
 
         if let Err(e) = self.do_cpuhp_kick_ap(cpu_id) {
-            let ap_parked = cpu_state.bringup_result.load(Ordering::Acquire) < 0;
-            let failure_state = if ap_parked {
-                CpuHpState::FailedParked
+            #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+            let failed_start = CpuHpState::StartFailed;
+            #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
+            let failed_start = CpuHpState::FailedParked;
+            let failure_state = if cpu_state.bringup_result.load(Ordering::Acquire) < 0 {
+                failed_start
             } else {
                 prev_state
             };
@@ -369,6 +423,7 @@ impl SmpCpuManager {
         if target_cpu_id != cpu_id {
             return Err(SystemError::EINVAL);
         }
+        #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
         let bringup = unsafe { cpu_state.bringup() };
         cpu_state
             .bringup_result
@@ -380,11 +435,13 @@ impl SmpCpuManager {
 
         CurrentSMPArch::start_cpu(cpu_id, cpu_state)?;
         assert_eq!(ProcessManager::current_pcb().preempt_count(), 0);
+        #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
         self.wait_for_ap_thread(cpu_id, bringup)?;
 
         return Ok(());
     }
 
+    #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
     fn wait_for_ap_thread(&self, cpu_id: ProcessorId, bringup: bool) -> Result<(), SystemError> {
         if bringup {
             let cpu_state = self.cpuhp_state(cpu_id);
@@ -406,6 +463,7 @@ impl SmpCpuManager {
     }
 
     /// 完成AP的启动
+    #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
     pub fn complete_ap_thread(&self, bringup: bool, result: Result<(), SystemError>) {
         let cpu_id = smp_get_processor_id();
         let cpu_state = self.cpuhp_state(cpu_id);

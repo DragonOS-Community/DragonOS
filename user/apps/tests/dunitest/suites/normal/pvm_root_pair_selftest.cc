@@ -24,11 +24,12 @@ bool ReadRootSlots(uint64_t (&slots)[4]) {
     const int close_result = close(fd);
     unsigned user_high = 0;
     unsigned supervisor_high = 0;
+    unsigned io_pages = 0;
     return count > 0 && close_result == 0 &&
-           std::sscanf(report, "user_high=%u supervisor_high=%u\nuser_low=%" SCNx64
+           std::sscanf(report, "user_high=%u supervisor_high=%u io_pages=%u\nuser_low=%" SCNx64
                                " %" SCNx64 " %" SCNx64 " %" SCNx64,
-                       &user_high, &supervisor_high, &slots[0], &slots[1], &slots[2], &slots[3]) == 6 &&
-           user_high == 0 && supervisor_high > 0;
+                       &user_high, &supervisor_high, &io_pages, &slots[0], &slots[1], &slots[2], &slots[3]) == 7 &&
+           user_high == 1 && supervisor_high > 0 && io_pages > 0;
 }
 
 TEST(PvmRootPairSelftest, MirrorsNewSlotsAndClearsThemOnLastUnmap) {

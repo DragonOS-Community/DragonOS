@@ -2150,11 +2150,20 @@ pub fn prepare_cpu_starting(cpu: ProcessorId) -> bool {
 /// startup path first uses ordinary RCU. It deliberately does not modify the
 /// immutable waiting snapshot of an already-active GP.
 pub fn cpu_starting(cpu: ProcessorId) {
+    cpu_try_starting(cpu, || true);
+}
+
+/// Commits startup and admits the AP under the same GP lock. The commit
+/// callback must only publish the AP's startup result.
+pub(crate) fn cpu_try_starting(cpu: ProcessorId, commit: impl FnOnce() -> bool) -> bool {
     if !rcu_enabled() {
-        return;
+        return commit();
     }
 
     let mut inner = RCU_STATE.inner.lock_irqsave();
+    if !commit() {
+        return false;
+    }
     cpu_starting_locked(&mut inner, cpu);
     drop(inner);
 
@@ -2162,6 +2171,7 @@ pub fn cpu_starting(cpu: ProcessorId) {
     // the incoming AP may become visible before its context initialization
     // and future-GP admission are globally published.
     fence(Ordering::SeqCst);
+    true
 }
 
 /// Removes a CPU from future GP admission and transfers its active-GP

@@ -995,7 +995,7 @@ impl AddressSpace {
         use crate::mm::page::PageTable;
 
         let mm = Self::current()?;
-        let (slots, supervisor_high) = {
+        let (slots, user_high, supervisor_high, io_pages) = {
             let _mm_guard = mm.read();
             let _edit_guard = mm.page_table_edit();
             let _irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
@@ -1008,14 +1008,18 @@ impl AddressSpace {
             let user = root(mm.table_paddr);
             let supervisor = root(mm.supervisor_paddr);
             let mut slots = [0u64; MMArch::PAGE_KERNEL_INDEX / u64::BITS as usize];
+            let mut user_high = 0;
             let mut supervisor_high = 0;
             for slot in 0..MMArch::PAGE_ENTRY_NUM {
                 let user_entry = unsafe { user.entry(slot) }.ok_or(SystemError::EIO)?;
                 let supervisor_entry = unsafe { supervisor.entry(slot) }.ok_or(SystemError::EIO)?;
                 if slot >= MMArch::PAGE_KERNEL_INDEX {
-                    if user_entry.data() != 0 {
+                    if !crate::arch::x86_64::pvm::io_permissions::expected_user_high(
+                        slot, user_entry,
+                    ) {
                         return Err(SystemError::EIO);
                     }
+                    user_high += usize::from(user_entry.present());
                     supervisor_high += usize::from(supervisor_entry.present());
                     continue;
                 }
@@ -1032,11 +1036,14 @@ impl AddressSpace {
             if supervisor_high == 0 {
                 return Err(SystemError::EIO);
             }
-            (slots, supervisor_high)
+            let io_pages =
+                crate::arch::x86_64::pvm::io_permissions::user_io_page_count(mm.table_paddr)
+                    .ok_or(SystemError::EIO)?;
+            (slots, user_high, supervisor_high, io_pages)
         };
         let [first, second, third, fourth] = slots;
         Ok(alloc::format!(
-            "user_high=0 supervisor_high={supervisor_high}\nuser_low={first:016x} {second:016x} {third:016x} {fourth:016x}\n"
+            "user_high={user_high} supervisor_high={supervisor_high} io_pages={io_pages}\nuser_low={first:016x} {second:016x} {third:016x} {fourth:016x}\n"
         ))
     }
 

@@ -731,6 +731,40 @@ impl MMIOSpaceGuard {
         length: usize,
         flags: EntryFlags<MMArch>,
     ) -> Result<(), SystemError> {
+        self.map_phys_impl(
+            paddr,
+            length,
+            flags,
+            #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+            pvm::PhysicalSource::Device,
+        )
+    }
+
+    /// Map a range supplied by the ACPI handoff, which can live in reserved RAM.
+    ///
+    /// # Safety
+    /// The caller must obtain this range from the trusted firmware description.
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    pub(crate) unsafe fn map_acpi_phys(
+        &self,
+        paddr: PhysAddr,
+        length: usize,
+    ) -> Result<(), SystemError> {
+        self.map_phys_impl(
+            paddr,
+            length,
+            EntryFlags::mmio_flags(),
+            pvm::PhysicalSource::Firmware,
+        )
+    }
+
+    unsafe fn map_phys_impl(
+        &self,
+        paddr: PhysAddr,
+        length: usize,
+        flags: EntryFlags<MMArch>,
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))] source: pvm::PhysicalSource,
+    ) -> Result<(), SystemError> {
         if length > self.size {
             return Err(SystemError::EINVAL);
         }
@@ -744,7 +778,7 @@ impl MMIOSpaceGuard {
 
         #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
         {
-            let result = pvm::map(self.vaddr, self.size, paddr, length, flags);
+            let result = pvm::map(self.vaddr, self.size, paddr, length, flags, source);
             if result.is_err() {
                 self.mapped.store(false, Ordering::Release);
             }

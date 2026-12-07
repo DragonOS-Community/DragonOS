@@ -625,6 +625,10 @@ impl X86_64MMArch {
     #[cfg(feature = "pvm")]
     pub(crate) fn pvm_device_extent_is_external(extent: Range<usize>) -> bool {
         super::pvm::memory::device_extent_is_external(extent.start as u64..extent.end as u64)
+            && !mem_block_manager().to_iter().any(|region| {
+                let base = region.base.data();
+                base < extent.end && extent.start < base.saturating_add(region.size)
+            })
     }
 
     #[cfg(feature = "pvm")]

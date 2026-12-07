@@ -201,9 +201,12 @@ impl AcpiHandler for AcpiHandlerImpl {
             .create_mmio(size_fix)
             .expect("AcpiHandlerImpl::map_physical_region(): failed to create mmio");
 
-        mmio_guard
-            .map_phys(PhysAddr::new(page_align_down(physical_address)), size_fix)
-            .expect("AcpiHandlerImpl::map_physical_region(): failed to map phys");
+        let base = PhysAddr::new(page_align_down(physical_address));
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        let mapped = mmio_guard.map_acpi_phys(base, size_fix);
+        #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
+        let mapped = mmio_guard.map_phys(base, size_fix);
+        mapped.expect("AcpiHandlerImpl::map_physical_region(): failed to map phys");
         let virtual_start = mmio_guard.vaddr().data() + offset;
 
         let virtual_start = NonNull::new(virtual_start as *mut T).unwrap();

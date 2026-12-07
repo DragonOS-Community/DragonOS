@@ -3,7 +3,6 @@ use system_error::SystemError;
 use crate::mm::{
     device_phys::{self, Mapping, MappingKind},
     early_ioremap::EarlyIoRemap,
-    memblock::mem_block_manager,
     page::EntryFlags,
     vmalloc::DeviceVaLease,
     MMArch, MemoryManagementArch, PhysAddr, VirtAddr,
@@ -31,13 +30,7 @@ impl Backing {
             return Err(SystemError::EINVAL);
         }
         let physical = Mapping::new(paddr, length, length, MappingKind::Linear)?;
-        let extent = physical.extent();
-        if !MMArch::pvm_device_extent_is_external(extent.clone())
-            || mem_block_manager().to_iter().any(|region| {
-                let base = region.base.data();
-                base < extent.end && extent.start < base.saturating_add(region.size)
-            })
-        {
+        if !MMArch::pvm_device_extent_is_external(physical.extent()) {
             return Err(SystemError::ERANGE);
         }
         let lease = DeviceVaLease::reserve(
@@ -75,9 +68,17 @@ pub(crate) fn selftest_report() -> Result<alloc::string::String, SystemError> {
             mm::{LockedFrameAllocator, PageMapper},
             CurrentIrqArch,
         },
+        driver::pci::{
+            ecam::EcamRootInfo,
+            pci::{BusDeviceFunction, PciCam, PciError},
+            root::PciRoot,
+        },
         exception::InterruptArch,
         libs::mutex::Mutex,
-        mm::{kernel_mapper::KernelMapper, ucontext::AddressSpace, PageTableKind},
+        mm::{
+            kernel_mapper::KernelMapper, memblock::mem_block_manager, mmio_buddy::mmio_pool,
+            ucontext::AddressSpace, PageTableKind,
+        },
     };
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
@@ -100,6 +101,33 @@ pub(crate) fn selftest_report() -> Result<alloc::string::String, SystemError> {
         DeviceLinearMapping::new(reserved.base, page, flags),
         Err(SystemError::ERANGE)
     );
+    let mmio_reserved_denied = {
+        let mmio = mmio_pool().create_mmio(page)?;
+        let rejected = unsafe { mmio.map_phys(reserved.base, page) } == Err(SystemError::ERANGE);
+        let leaf_absent = KernelMapper::lock()
+            .get_entry(mmio.vaddr(), 0)
+            .is_none_or(|entry| !entry.present());
+        rejected && leaf_absent && device_phys::get(mmio.vaddr()).is_none()
+    };
+    let ecam = EcamRootInfo::new(0, 3, 3, reserved.base);
+    let ecam_reserved_denied = matches!(
+        PciRoot::new(Some(ecam), PciCam::Ecam, ecam.bus_begin, ecam.bus_end),
+        Err(PciError::CreateMmioError)
+    );
+    let ecam_window_bounds = {
+        let ecam = EcamRootInfo::new(0, 3, 3, PhysAddr::new(1 << 40));
+        let root = PciRoot::new(Some(ecam), PciCam::Ecam, ecam.bus_begin, ecam.bus_end)
+            .map_err(|_| SystemError::EIO)?;
+        [2, 4].into_iter().all(|bus| {
+            let bdf = BusDeviceFunction {
+                bus,
+                device: 0,
+                function: 0,
+            };
+            root.write_config(bdf, 0, 0);
+            root.read_config(bdf, 0) == u32::MAX
+        })
+    };
     let mut failed_start = None;
     let failed = DeviceLinearMapping::new_with_contention(
         physical,
@@ -183,12 +211,15 @@ pub(crate) fn selftest_report() -> Result<alloc::string::String, SystemError> {
     };
     let status = |pass| if pass { "ok" } else { "failed" };
     Ok(alloc::format!(
-        "rollback=ok\nlayout={}\nroot_isolation={}\nrelease={}\nva_reused={}\nreserved_ram={}\n",
+        "rollback=ok\nlayout={}\nroot_isolation={}\nrelease={}\nva_reused={}\nreserved_ram={}\nmmio_reserved_ram={}\necam_reserved_ram={}\necam_window_bounds={}\n",
         status(layout),
         status(roles),
         status(released),
         status(start == failed_start),
-        status(reserved_denied)
+        status(reserved_denied),
+        status(mmio_reserved_denied),
+        status(ecam_reserved_denied),
+        status(ecam_window_bounds)
     ))
 }
 

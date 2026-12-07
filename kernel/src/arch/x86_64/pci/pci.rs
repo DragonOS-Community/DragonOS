@@ -1,7 +1,7 @@
 use crate::arch::io::PortIOArch;
 use crate::arch::{CurrentPortIOArch, TraitPciArch};
 use crate::driver::acpi::acpi_manager;
-use crate::driver::pci::ecam::{pci_ecam_root_info_manager, EcamRootInfo};
+use crate::driver::pci::ecam::{pci_ecam_root_info_manager, EcamRootInfo, ECAM_BUS_SHIFT};
 use crate::driver::pci::pci::{
     pci_init, BusDeviceFunction, PciAddr, PciCam, PciError, PORT_PCI_CONFIG_ADDRESS,
     PORT_PCI_CONFIG_DATA,
@@ -72,18 +72,15 @@ impl TraitPciArch for X86_64PciArch {
 
 #[unified_init(INITCALL_SUBSYS)]
 fn x86_64_pci_init() -> Result<(), SystemError> {
-    if discover_ecam_root().is_err() {
+    let _ = discover_ecam_root();
+    if !pci_root_manager().has_root(0) {
         // ecam初始化失败，使用portio访问pci配置空间
         // 参考：https://code.dragonos.org.cn/xref/linux-6.6.21/arch/x86/pci/broadcom_bus.c#27
         let bus_begin = X86_64PciArch::read_config_early(0, 0, 0, 0x44);
         let bus_end = X86_64PciArch::read_config_early(0, 0, 0, 0x45);
 
-        if !pci_root_manager().has_root(bus_begin as u16) {
-            let root = PciRoot::new(None, PciCam::Portiocam, bus_begin, bus_end);
-            pci_root_manager().add_pci_root(root.unwrap());
-        } else {
-            warn!("x86_64_pci_init(): pci_root_manager {}", bus_begin);
-        }
+        let root = PciRoot::new(None, PciCam::Portiocam, bus_begin, bus_end);
+        pci_root_manager().add_pci_root(root.unwrap());
     }
     pci_init();
 
@@ -106,11 +103,20 @@ fn discover_ecam_root() -> Result<(), PciError> {
         .find_table::<Mcfg>()
         .map_err(|_| PciError::McfgTableNotFound)?;
     for mcfg_entry in mcfg.entries() {
+        // The ACPI MCFG base corresponds to bus 0, even if the window starts later.
+        let bus_offset = usize::from(mcfg_entry.bus_number_start) << ECAM_BUS_SHIFT;
+        let Some(base) = (mcfg_entry.base_address as usize).checked_add(bus_offset) else {
+            warn!(
+                "PCI MCFG base overflows for starting bus {}",
+                mcfg_entry.bus_number_start
+            );
+            continue;
+        };
         pci_ecam_root_info_manager().add_ecam_root_info(EcamRootInfo::new(
             mcfg_entry.pci_segment_group,
             mcfg_entry.bus_number_start,
             mcfg_entry.bus_number_end,
-            PhysAddr::new(mcfg_entry.base_address as usize),
+            PhysAddr::new(base),
         ));
     }
 

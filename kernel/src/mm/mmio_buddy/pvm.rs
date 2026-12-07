@@ -9,6 +9,11 @@ use crate::mm::{
     MMArch, MemoryManagementArch, PhysAddr, VirtAddr,
 };
 
+pub(super) enum PhysicalSource {
+    Device,
+    Firmware,
+}
+
 pub(super) fn assert_registered(vaddr: VirtAddr, size: usize) {
     assert_eq!(
         device_phys::get(vaddr).map(|mapping| mapping.va_length),
@@ -22,6 +27,7 @@ pub(super) unsafe fn map(
     paddr: PhysAddr,
     length: usize,
     flags: EntryFlags<MMArch>,
+    source: PhysicalSource,
 ) -> Result<(), SystemError> {
     let length = length
         .checked_next_multiple_of(MMArch::PAGE_SIZE)
@@ -31,6 +37,11 @@ pub(super) unsafe fn map(
         return Err(SystemError::EINVAL);
     }
     let mapping = Mapping::new(paddr, length, size, MappingKind::mmio(flags))?;
+    if matches!(source, PhysicalSource::Device)
+        && !MMArch::pvm_device_extent_is_external(mapping.extent())
+    {
+        return Err(SystemError::ERANGE);
+    }
     device_phys::reserve(vaddr, mapping)?;
 
     let (result, installed) = {

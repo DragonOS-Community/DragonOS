@@ -56,6 +56,9 @@ impl ObjectCharge {
     /// objcg tail pages are refunded from the aggregate, not per allocation.
     pub(crate) fn shrink_to(&mut self, kind: KernelByteKind, bytes: u64) {
         assert!(bytes <= self.bytes, "allocation exceeded its admitted plan");
+        if kind == self.kind && bytes == self.bytes {
+            return;
+        }
         let mut state = self.owner.state.lock_irqsave();
         state
             .budget
@@ -360,6 +363,18 @@ mod tests {
             .try_charge(KernelByteKind::Vmalloc, 2 * PAGE_BYTES + 1)
             .unwrap();
         registry.offline(&leaf).unwrap();
+        receipt.shrink_to(KernelByteKind::Vmalloc, 2 * PAGE_BYTES + 1);
+        assert_eq!(root.current_pages(), 3);
+        assert_eq!(
+            root.snapshot().kernel_bytes[KernelByteKind::Vmalloc as usize],
+            2 * PAGE_BYTES + 1
+        );
+        receipt.shrink_to(KernelByteKind::KernelOther, 2 * PAGE_BYTES + 1);
+        assert_eq!(root.current_pages(), 3);
+        assert_eq!(
+            root.snapshot().kernel_bytes[KernelByteKind::KernelOther as usize],
+            2 * PAGE_BYTES + 1
+        );
         receipt.shrink_to(KernelByteKind::KernelOther, PAGE_BYTES);
         assert_eq!(leaf.current_pages(), 0);
         assert_eq!(leaf.snapshot().kernel_bytes, [0; KERNEL_BYTE_KIND_COUNT]);

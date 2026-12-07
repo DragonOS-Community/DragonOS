@@ -450,6 +450,35 @@ TEST(PtraceX86Debug, DsEsSelectorsRoundTripAcrossStopAndResume) {
     child_guard.release();
 }
 
+TEST(PtraceX86Debug, UserDataSegmentRplAliasesSurviveSyscall) {
+    pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        for (unsigned short rpl = 0; rpl < 4; ++rpl) {
+            const unsigned short expected_ds = 0x28 | rpl;
+            const unsigned short expected_es = 0x28 | (3 - rpl);
+            unsigned short ds, es;
+            long pid = SYS_getpid;
+            asm volatile("mov %[expected_ds], %%ds\n\t"
+                         "mov %[expected_es], %%es\n\t"
+                         "syscall\n\t"
+                         "mov %%ds, %[ds]\n\t"
+                         "mov %%es, %[es]"
+                         : "+a"(pid), [ds] "=r"(ds), [es] "=r"(es)
+                         : [expected_ds] "r"(expected_ds), [expected_es] "r"(expected_es)
+                         : "rcx", "r11", "memory");
+            if (pid <= 0 || ds != expected_ds || es != expected_es) _exit(10 + rpl);
+        }
+        _exit(0);
+    }
+    ChildGuard child_guard(child);
+    int status = 0;
+    ASSERT_EQ(child, waitpid_deadline(child, &status));
+    child_guard.release();
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(0, WEXITSTATUS(status));
+}
+
 TEST(PtraceX86Debug, MissingUserDataSegmentDescriptorsAreClearedAtResume) {
     const bool dragonos = running_on_dragonos();
     constexpr unsigned long kProbeBase = 0x100000;

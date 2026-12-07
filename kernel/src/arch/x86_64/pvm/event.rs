@@ -143,7 +143,7 @@ pub(super) unsafe fn return_to_user(regs: &TrapFrame) -> Result<Infallible, Syst
         return Err(SystemError::EFAULT);
     }
     let data_selector = |selector: u64| match u16::try_from(selector) {
-        Ok(selector) if selector <= 3 || selector == USER_DS.bits() => selector,
+        Ok(selector) if selector <= 3 || selector & !3 == USER_DS.bits() & !3 => selector,
         _ => 0,
     };
     ArchPCBInfo::load_ds_selector_with_fixup(data_selector(regs.ds));

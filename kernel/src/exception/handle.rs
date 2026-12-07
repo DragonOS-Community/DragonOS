@@ -119,14 +119,14 @@ impl IrqFlowHandler for EdgeIrqHandler {
             return;
         }
 
-        let irq_data = desc_inner_guard.irq_data().clone();
-
-        irq_data.chip_info_read_irqsave().chip().irq_ack(&irq_data);
+        let irq_data = desc_inner_guard.irq_data();
+        irq_data.chip_info_read_irqsave().chip().irq_ack(irq_data);
 
         loop {
             if unlikely(desc_inner_guard.actions().is_empty()) {
+                let irq_data = desc_inner_guard.irq_data();
                 debug!("no action for irq {}", irq_data.irq().data());
-                irq_manager().mask_irq(&irq_data);
+                irq_manager().mask_irq(irq_data);
                 return;
             }
 

@@ -3397,6 +3397,12 @@ pub struct CreatedPageTable {
     child_phys: PhysAddr,
 }
 
+impl CreatedPageTable {
+    pub(crate) fn child_frame(&self) -> PhysAddr {
+        self.child_phys
+    }
+}
+
 impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
     /// 创建新的页面映射器
     ///
@@ -3765,23 +3771,31 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
     /// Detach an empty transaction table. Its frame remains owned by the caller
     /// until a subsequent synchronous kernel shootdown has completed.
     pub(crate) unsafe fn detach_empty_kernel_table(&mut self, owned: &CreatedPageTable) -> bool {
+        self.try_detach_owned_kernel_table(owned) == Some(true)
+    }
+
+    /// Return `None` for a stale ownership record, or whether a live table was detached.
+    unsafe fn try_detach_owned_kernel_table(&mut self, owned: &CreatedPageTable) -> Option<bool> {
         let parent =
             PageTable::<Arch>::new(owned.parent_base, owned.parent_phys, owned.parent_level);
-        let Some(entry) = parent.entry(owned.index) else {
-            return false;
-        };
-        if !entry.present() || entry.address().ok() != Some(owned.child_phys) {
-            return false;
+        let entry = parent.entry(owned.index)?;
+        if !entry.present()
+            || entry.address().ok() != Some(owned.child_phys)
+            || Arch::entry_is_leaf(owned.parent_level, entry.flags().data())
+        {
+            return None;
         }
-        let Some(child) = parent.next_level_table(owned.index) else {
-            return false;
-        };
-        if !(0..Arch::PAGE_ENTRY_NUM).all(|i| child.entry(i).is_some_and(|e| e.empty())) {
-            return false;
+        let child = parent.next_level_table(owned.index)?;
+        if !(0..Arch::PAGE_ENTRY_NUM)
+            .all(|index| child.entry(index).is_some_and(|entry| entry.empty()))
+        {
+            return Some(false);
         }
-        parent
-            .set_entry(owned.index, PageEntry::from_usize(0))
-            .is_some()
+        Some(
+            parent
+                .set_entry(owned.index, PageEntry::from_usize(0))
+                .is_some(),
+        )
     }
 
     /// Map an existing physical range at a specific page-table leaf level.
@@ -3916,8 +3930,12 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
         Some((entry.address().ok()?, entry.flags()))
     }
 
-    /// Reclaim transaction-owned page tables after a synchronous kernel TLB shootdown.
-    pub unsafe fn reclaim_created_tables(&mut self, created_tables: &mut Vec<CreatedPageTable>) {
+    /// Partition live records and detached tables in place, dropping stale records.
+    /// Returns the start of the detached suffix, which can be freed only after shootdown.
+    pub(crate) unsafe fn detach_created_kernel_tables(
+        &mut self,
+        created_tables: &mut Vec<CreatedPageTable>,
+    ) -> usize {
         // This transaction API is for shared kernel device-linear mappings.
         // User receipts may only leave the ledger through the gather-aware
         // unmap API; retained empty tables are freed with their owning mm.
@@ -3925,36 +3943,24 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
             self.user_tables.is_none(),
             "user table retirement requires a gather sink"
         );
-        // A lower-level table must be reclaimed before the parent that points to it. Records that
+        // A lower-level table must be detached before the parent that points to it. Records that
         // are still non-empty remain owned and are retried by a later device-mapping teardown.
         created_tables.sort_unstable_by_key(|owned| owned.parent_level);
-        let pending = core::mem::take(created_tables);
-        for owned in pending {
-            let parent =
-                PageTable::<Arch>::new(owned.parent_base, owned.parent_phys, owned.parent_level);
-            let Some(entry) = parent.entry(owned.index) else {
+        let mut live_end = 0;
+        let mut detached_end = 0;
+        for index in 0..created_tables.len() {
+            let Some(detached) = self.try_detach_owned_kernel_table(&created_tables[index]) else {
                 continue;
             };
-            if !entry.present() || entry.address().ok() != Some(owned.child_phys) {
-                continue;
+            created_tables.swap(index, detached_end);
+            if !detached {
+                created_tables.swap(detached_end, live_end);
+                live_end += 1;
             }
-            if Arch::entry_is_leaf(owned.parent_level, entry.flags().data()) {
-                continue;
-            }
-            let child = PageTable::<Arch>::new(
-                parent.entry_base(owned.index).unwrap(),
-                owned.child_phys,
-                owned.parent_level - 1,
-            );
-            let empty = (0..Arch::PAGE_ENTRY_NUM)
-                .all(|index| child.entry(index).is_some_and(|entry| entry.empty()));
-            if empty {
-                parent.set_entry(owned.index, PageEntry::from_usize(0));
-                self.frame_allocator.free_one(owned.child_phys);
-            } else {
-                created_tables.push(owned);
-            }
+            detached_end += 1;
         }
+        created_tables.truncate(detached_end);
+        live_end
     }
 
     /// 进行大页映射

@@ -86,6 +86,8 @@ pub(crate) fn run() -> bool {
     let Some((physical, address)) = candidate else {
         return false;
     };
+    let adjacent_phys = PhysAddr::new(physical.data() + MMArch::PAGE_SIZE);
+    let adjacent_addr = VirtAddr::new(address.data() + MMArch::PAGE_SIZE);
     let parent = {
         let kernel = KernelMapper::lock();
         let Some(entry) = kernel.get_entry(address, MMArch::PAGE_LEVELS - 1) else {
@@ -120,6 +122,13 @@ pub(crate) fn run() -> bool {
         let Ok(mapping) = DeviceLinearMapping::new(physical, MMArch::PAGE_SIZE, flags) else {
             return false;
         };
+        let Ok(mut adjacent) = DeviceLinearMapping::new(adjacent_phys, MMArch::PAGE_SIZE, flags)
+        else {
+            return false;
+        };
+        if mapping.created_tables.is_empty() || !adjacent.created_tables.is_empty() {
+            return false;
+        }
         let installed = {
             let kernel = KernelMapper::lock();
             let stable = !(MMArch::ENTRY_FLAG_ACCESSED | MMArch::ENTRY_FLAG_DIRTY);
@@ -136,19 +145,43 @@ pub(crate) fn run() -> bool {
         };
         // Real teardown performs the kernel shootdown and frees only owned tables.
         drop(mapping);
+        let deferred = {
+            let kernel = KernelMapper::lock();
+            kernel.translate(address).is_none()
+                && kernel.translate(adjacent_addr).map(|(frame, _)| frame) == Some(adjacent_phys)
+                && kernel.get_table(address, 0).is_some()
+        };
+        let mut detached_before_flush = false;
+        adjacent.reset_with_flush(|start, end, freed_tables| {
+            detached_before_flush = {
+                let kernel = KernelMapper::lock();
+                freed_tables
+                    && start == adjacent_addr
+                    && end == adjacent_addr + MMArch::PAGE_SIZE
+                    && (0..MMArch::PAGE_LEVELS - 2)
+                        .all(|level| kernel.get_table(adjacent_addr, level).is_none())
+                    && kernel
+                        .get_entry(adjacent_addr, MMArch::PAGE_LEVELS - 1)
+                        .and_then(|entry| entry.address().ok())
+                        == Some(parent)
+            };
+            flush_tlb_kernel_range(start, end, freed_tables);
+        });
         let removed = {
             let kernel = KernelMapper::lock();
             [&first.utable, &second.utable, &initial, kernel.as_ref()]
                 .iter()
                 .all(|mapper| {
                     mapper.translate(address).is_none()
+                        && mapper.translate(adjacent_addr).is_none()
+                        && mapper.get_table(address, 0).is_none()
                         && mapper
                             .get_entry(address, MMArch::PAGE_LEVELS - 1)
                             .and_then(|entry| entry.address().ok())
                             == Some(parent)
                 })
         };
-        if !installed || !removed {
+        if !installed || !deferred || !detached_before_flush || !removed {
             return false;
         }
     }

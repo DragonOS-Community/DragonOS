@@ -11,7 +11,7 @@ import signal
 import struct
 import time
 from urllib.error import URLError
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import ProxyHandler, build_opener
 
 TITLE = "DragonOS browser acceptance"
@@ -148,9 +148,10 @@ def check_responsive(page, fixture_url, output, timeout_ms):
             page.wait_for_function("window.firstImage", timeout=timeout_ms)
         except Error as error:
             errors.append(f"initial image: {error}")
-        viewport, image = page.evaluate("[window.initialViewport, window.firstImage ?? null]")
-        images = {urljoin(response.url, f"responsive.svg?case={token}&size={size}"): size
-                  for size in ("wide", "narrow")}
+        viewport, image, sources = page.evaluate(
+            "[window.initialViewport, window.firstImage ?? null, window.responsiveImages ?? {}]"
+        )
+        images = {url: size for size, url in sources.items()}
         requests = [images[url] for url in image_requests if url in images]
         responses = [[images[url], status] for url, status in image_responses if url in images]
         if not viewport or viewport[0] < 800 or viewport[1] <= 0:

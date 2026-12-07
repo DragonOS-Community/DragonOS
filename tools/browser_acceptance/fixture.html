@@ -31,13 +31,16 @@
   if (responsive) {
     const picture = document.querySelector('#responsive-picture').content.cloneNode(true);
     const image = picture.querySelector('img');
-    const asset = size => 'responsive.svg?' + new URLSearchParams({ case: responsive, size });
+    const asset = size => new URL(
+      'responsive.svg?' + new URLSearchParams({ case: responsive, size }), document.baseURI
+    ).href;
+    window.responsiveImages = { wide: asset('wide'), narrow: asset('narrow') };
     image.addEventListener('load', () => {
       window.firstImage ??= new URL(image.currentSrc).searchParams.get('size');
     });
     image.addEventListener('error', () => { window.firstImage ??= 'error'; });
-    picture.querySelector('source').srcset = asset('wide');
-    image.src = asset('narrow');
+    picture.querySelector('source').srcset = window.responsiveImages.wide;
+    image.src = window.responsiveImages.narrow;
     document.body.append(picture);
   }
 </script>

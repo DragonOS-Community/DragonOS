@@ -139,11 +139,41 @@ pub fn page_major_fault_count() -> u64 {
     })
 }
 
-pub(crate) trait FaultRetryWait: core::fmt::Debug + Send + Sync {
+pub(crate) trait FaultRetryWait: core::any::Any + core::fmt::Debug + Send + Sync {
     /// Runs after the caller releases its MM/resource guards. Preserve
     /// admission provenance so the outer fault can retry with a fresh owner,
     /// rather than mistaking a local quota failure for physical/global OOM.
     fn wait(&self) -> Result<(), crate::mm::allocation::MemoryAllocationError>;
+
+    /// This waiter completed work that the next fault can revalidate.
+    fn has_completion(&self) -> bool {
+        false
+    }
+}
+
+/// A completion belongs to one virtual page in the current fault loop.
+#[derive(Default)]
+pub(crate) struct FaultRetryContext(Option<(VirtAddr, Arc<dyn FaultRetryWait>)>);
+
+impl FaultRetryContext {
+    pub(crate) fn clear(&mut self) {
+        self.0 = None;
+    }
+
+    pub(crate) fn wait(
+        &mut self,
+        address: VirtAddr,
+        wait: Arc<dyn FaultRetryWait>,
+    ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
+        wait.wait()?;
+        if wait.has_completion() {
+            self.0 = Some((
+                VirtAddr::new(crate::libs::align::page_align_down(address.data())),
+                wait,
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -215,6 +245,7 @@ pub struct PageFaultMessage<'a> {
     /// do_wp_page 等在修改 PTE 后需要走 mm-aware shootdown 的路径要依赖它（`AddressSpace::flush_tlb_range`）。
     mm: Arc<AddressSpace>,
     retry_wait: Option<Arc<dyn FaultRetryWait>>,
+    completed_retry: Option<Arc<dyn FaultRetryWait>>,
     charge_failure: Option<ChargeFailure>,
     /// Set only after remote forced-private-write admission, never by ABI flags.
     remote_forced_cow: bool,
@@ -258,9 +289,26 @@ impl<'a> PageFaultMessage<'a> {
             cow_page: None,
             mm,
             retry_wait: None,
+            completed_retry: None,
             charge_failure: None,
             remote_forced_cow: false,
         }
+    }
+
+    pub(crate) fn with_retry_context(mut self, context: &mut FaultRetryContext) -> Self {
+        if let Some((address, wait)) = &context.0 {
+            if *address == self.address {
+                self.completed_retry = Some(wait.clone());
+            } else {
+                context.0 = None;
+            }
+        }
+        self
+    }
+
+    pub(crate) fn completed_retry<T: FaultRetryWait>(&self) -> Option<&T> {
+        let completed: &dyn core::any::Any = self.completed_retry.as_deref()?;
+        completed.downcast_ref::<T>()
     }
 
     #[inline(always)]
@@ -1172,7 +1220,27 @@ impl PageFaultHandler {
         let map_count = old_page.read().map_count();
         drop(page_manager);
 
-        if vma.lock().vm_flags().contains(VmFlags::VM_SHARED) {
+        let shared = vma.lock().vm_flags().contains(VmFlags::VM_SHARED);
+        let cache = if shared {
+            match old_page.read().page_type() {
+                PageType::File(info) => info.page_cache.upgrade(),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let _invalidate = match cache
+            .as_ref()
+            .map(|cache| cache.file_fault_invalidate_read())
+        {
+            Some(PageCacheFaultInvalidateRead::Acquired(guard)) => Some(guard),
+            Some(PageCacheFaultInvalidateRead::Retry(wait)) => {
+                pfm.set_retry_wait(wait);
+                return VmFaultReason::VM_FAULT_RETRY;
+            }
+            None => None,
+        };
+        if shared {
             let file = {
                 let guard = vma.lock();
                 guard.vm_file()

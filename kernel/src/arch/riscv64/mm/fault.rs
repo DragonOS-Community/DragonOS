@@ -73,6 +73,7 @@ impl RiscV64MMArch {
             _ => unreachable!("not a user page fault"),
         };
         let mut charge_recovery = AllocationRecoveryState::new();
+        let mut retry_context = crate::mm::fault::FaultRetryContext::default();
         let mut global_recovery = GlobalFaultRecoveryState::new();
         loop {
             let creator = crate::cgroup::memory::object_for_task(&ProcessManager::current_pcb());
@@ -86,15 +87,18 @@ impl RiscV64MMArch {
                 return Err(UserFaultSignal::segv(SEGV_ACCERR));
             }
             let outcome = unsafe {
-                PageFaultHandler::handle_mm_fault(PageFaultMessage::new(
-                    vma,
-                    address,
-                    flags,
-                    &mut space_guard.user_mapper.utable,
-                    mm.clone(),
-                    creator,
-                    data_account.clone(),
-                ))
+                PageFaultHandler::handle_mm_fault(
+                    PageFaultMessage::new(
+                        vma,
+                        address,
+                        flags,
+                        &mut space_guard.user_mapper.utable,
+                        mm.clone(),
+                        creator,
+                        data_account.clone(),
+                    )
+                    .with_retry_context(&mut retry_context),
+                )
             };
             // No MM/VMA guard may survive into waits, reclaim or OOM policy.
             drop(space_guard);
@@ -111,7 +115,7 @@ impl RiscV64MMArch {
             if reason.contains(VmFaultReason::VM_FAULT_RETRY) {
                 flags |= FaultFlags::FAULT_FLAG_TRIED;
                 if let Some(wait) = outcome.retry_wait {
-                    match wait.wait() {
+                    match retry_context.wait(address, wait) {
                         Ok(()) => continue,
                         Err(MemoryAllocationError::Charge(failure)) => {
                             if recover_charge(failure, &mut charge_recovery, &data_account, flags) {

@@ -297,12 +297,8 @@ unsafe extern "C" fn switch_to_inner(prev: *mut ArchPCBInfo, next: *mut ArchPCBI
             sd s10, {off_s10}(a0)
             sd s11, {off_s11}(a0)
 
-            addi sp , sp, -8
-            sd a1, 0(sp)
-            csrr a1, sstatus
-            sd a1, {off_sstatus}(a0)
-            ld a1, 0(sp)
-            addi sp, sp, 8
+            csrr t0, sstatus
+            sd t0, {off_sstatus}(a0)
 
 
             ld sp, {off_sp}(a1)
@@ -319,22 +315,19 @@ unsafe extern "C" fn switch_to_inner(prev: *mut ArchPCBInfo, next: *mut ArchPCBI
             ld s10, {off_s10}(a1)
             ld s11, {off_s11}(a1)
 
-            // save a1 temporarily
-            addi sp , sp, -8
+            // Preserve the next PCB pointer and keep the stack ABI-aligned.
+            addi sp, sp, -16
             sd a1, 0(sp)
 
             ld a0, {off_sstatus}(a1)
             csrw sstatus, a0
             
-            // 将ra设置为标签1，并跳转到before_switch_finish_hook
-            la ra, 1f
-            j {before_switch_finish_hook}
-            
-            1:
+            // The hook can be outside the range of a JAL.
+            call {switch_finish_hook}
 
             // restore a1
             ld a1, 0(sp)
-            addi sp, sp, 8
+            addi sp, sp, 16
             ld sp, {off_sp}(a1)
             ld ra, {off_ra}(a1)
             
@@ -357,12 +350,7 @@ unsafe extern "C" fn switch_to_inner(prev: *mut ArchPCBInfo, next: *mut ArchPCBI
     off_s9 = const(offset_of!(ArchPCBInfo, s9)),
     off_s10 = const(offset_of!(ArchPCBInfo, s10)),
     off_s11 = const(offset_of!(ArchPCBInfo, s11)),
-    before_switch_finish_hook = sym before_switch_finish_hook);
-}
-
-/// 在切换上下文完成后的钩子函数(必须在这里加一个跳转函数，否则会出现relocation truncated to fit: R_RISCV_JAL错误)
-unsafe extern "C" fn before_switch_finish_hook() {
-    switch_finish_hook();
+    switch_finish_hook = sym switch_finish_hook);
 }
 
 impl ProcessControlBlock {

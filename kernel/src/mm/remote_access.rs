@@ -435,6 +435,7 @@ fn fault_in_remote_page(
 ) -> Result<PinnedRemotePage, SystemError> {
     let mut tried = false;
     let mut charge_recovery = crate::mm::allocation::AllocationRecoveryState::new();
+    let mut retry_context = crate::mm::fault::FaultRetryContext::default();
     loop {
         let creator =
             crate::cgroup::memory::object_for_task(&crate::process::ProcessManager::current_pcb());
@@ -507,7 +508,8 @@ fn fault_in_remote_page(
                     mm.clone(),
                     creator.clone(),
                     data_account.clone(),
-                );
+                )
+                .with_retry_context(&mut retry_context);
                 if force
                     && write
                     && !vm_flags.contains(VmFlags::VM_SHARED)
@@ -562,7 +564,7 @@ fn fault_in_remote_page(
         };
 
         if let Some(wait) = retry_wait {
-            let result = match wait.wait() {
+            let result = match retry_context.wait(address, wait) {
                 Err(crate::mm::allocation::MemoryAllocationError::Charge(failure)) => {
                     crate::mm::fault::recover_fault_charge(
                         failure,

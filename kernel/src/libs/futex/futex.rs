@@ -392,6 +392,7 @@ impl Futex {
         let current_address_space = AddressSpace::current()?;
         let mut flags = FaultFlags::FAULT_FLAG_WRITE;
         let mut charge_recovery = crate::mm::allocation::AllocationRecoveryState::new();
+        let mut retry_context = crate::mm::fault::FaultRetryContext::default();
 
         loop {
             let creator = crate::cgroup::memory::object_for_task(&ProcessManager::current_pcb());
@@ -422,7 +423,8 @@ impl Futex {
                     current_address_space.clone(),
                     creator.clone(),
                     data_account.clone(),
-                );
+                )
+                .with_retry_context(&mut retry_context);
                 PageFaultHandler::handle_mm_fault(message)
             };
 
@@ -445,7 +447,7 @@ impl Futex {
                 let wait = fault.retry_wait;
                 drop(space_guard);
                 if let Some(wait) = wait {
-                    let result = match wait.wait() {
+                    let result = match retry_context.wait(uaddr, wait) {
                         Err(crate::mm::allocation::MemoryAllocationError::Charge(failure)) => {
                             crate::mm::fault::recover_fault_charge(
                                 failure,

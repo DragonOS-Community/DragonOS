@@ -6,9 +6,12 @@ from contextlib import suppress
 from http.client import HTTPException
 import json
 from pathlib import Path
+import secrets
 import signal
+import struct
 import time
 from urllib.error import URLError
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from urllib.request import ProxyHandler, build_opener
 
 TITLE = "DragonOS browser acceptance"
@@ -88,16 +91,89 @@ def first_document_viewport(page):
     return {"initial_viewport": size}
 
 
-def check_cdp(page, fixture_url, output, on_document=None):
-    response = page.goto(fixture_url)
+def validate_fixture(page, response):
     if response is None or response.status != 200 or page.title() != TITLE:
         raise RuntimeError("unexpected fixture response")
-    if on_document:
-        on_document(page)
+
+
+def interact_cdp(page, output):
     button = page.get_by_role("button", name="Run", exact=True)
     button.click()
     page.get_by_role("button", name="Clicked", exact=True).wait_for()
     page.screenshot(path=output / "cdp.png")
+
+
+def check_cdp(page, fixture_url, output, on_document=None):
+    validate_fixture(page, page.goto(fixture_url))
+    if on_document:
+        on_document(page)
+    interact_cdp(page, output)
+
+
+def check_responsive(page, fixture_url, output, timeout_ms):
+    from playwright.sync_api import Error
+
+    token = secrets.token_hex(12)
+    url = urlsplit(fixture_url)
+    query = [(key, value) for key, value in parse_qsl(url.query, keep_blank_values=True)
+             if key != "responsive"]
+    fixture_url = urlunsplit(url._replace(query=urlencode([*query, ("responsive", token)])))
+    image_requests, image_responses = [], []
+
+    def on_request(request):
+        if request.resource_type == "image" and request.redirected_from is None:
+            image_requests.append(request.url)
+
+    def on_response(response):
+        request = response.request
+        if request.resource_type != "image":
+            return
+        while request.redirected_from is not None:
+            request = request.redirected_from
+        image_responses.append((request.url, response.status))
+
+    page.on("request", on_request)
+    page.on("response", on_response)
+    errors = []
+    dimensions = None
+    try:
+        response = page.goto(fixture_url, wait_until="domcontentloaded")
+        try:
+            png = page.screenshot(path=output / "first-responsive.png", timeout=timeout_ms)
+            if png[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" or len(png) < 24:
+                raise ValueError("invalid PNG")
+            dimensions = list(struct.unpack_from(">II", png, 16))
+            if min(dimensions) == 0:
+                raise ValueError("zero-size PNG")
+        except (Error, OSError, ValueError) as error:
+            errors.append(f"first screenshot: {error}")
+        validate_fixture(page, response)
+        try:
+            page.wait_for_function("window.firstImage", timeout=timeout_ms)
+        except Error as error:
+            errors.append(f"initial image: {error}")
+        viewport, image, sources = page.evaluate(
+            "[window.initialViewport, window.firstImage ?? null, window.responsiveImages ?? {}]"
+        )
+        images = {url: size for size, url in sources.items()}
+        requests = [images[url] for url in image_requests if url in images]
+        responses = [[images[url], status] for url, status in image_responses if url in images]
+        if not viewport or viewport[0] < 800 or viewport[1] <= 0:
+            errors.append(f"unexpected first document viewport: {viewport}")
+        if set(requests) != {"wide"} or ["wide", 200] not in responses or image != "wide":
+            errors.append("expected only a wide image request and a successful wide image load")
+        return {
+            "status": "failed" if errors else "passed",
+            "initial_viewport": viewport,
+            "image_requests": requests,
+            "image_responses": responses,
+            "first_image": image,
+            "png_dimensions": dimensions,
+            **({"error": "; ".join(errors)} if errors else {}),
+        }
+    finally:
+        page.remove_listener("request", on_request)
+        page.remove_listener("response", on_response)
 
 
 def check_novnc(playwright, guest, viewer_url, output, timeout_ms):
@@ -190,8 +266,19 @@ def run(args):
                             if evidence:
                                 results["first_document"].update(evidence)
 
-                        stage("cdp_page", check_cdp, page, args.fixture_url, args.output_dir,
-                              record_viewport if args.first_check == "document" else None)
+                        if args.first_check == "responsive":
+                            evidence = stage(
+                                "first_responsive", check_responsive, page, args.fixture_url,
+                                args.output_dir, timeout_ms,
+                            )
+                            if evidence:
+                                results["first_responsive"].update(evidence)
+                                stage("cdp_page", interact_cdp, page, args.output_dir)
+                            else:
+                                results["cdp_page"] = {"status": "blocked"}
+                        else:
+                            stage("cdp_page", check_cdp, page, args.fixture_url, args.output_dir,
+                                  record_viewport if args.first_check == "document" else None)
                         if results["cdp_page"]["status"] == "passed":
                             evidence = stage(
                                 "novnc_input", check_novnc,
@@ -210,7 +297,7 @@ def main():
     parser.add_argument("--base-url", required=True, help="guest browser demo HTTP origin")
     parser.add_argument("--fixture-url", required=True, help="fixture.html URL reachable from the guest")
     parser.add_argument("--output-dir", required=True, type=Path, help="new directory for results and PNGs")
-    parser.add_argument("--first-check", choices=("blank", "document"),
+    parser.add_argument("--first-check", choices=("blank", "document", "responsive"),
                         help="check the first tab before interaction; run each case in a fresh guest")
     parser.add_argument("--timeout", default=20, type=int, help="discovery and browser action timeout in seconds")
     args = parser.parse_args()

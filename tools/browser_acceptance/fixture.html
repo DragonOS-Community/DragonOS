@@ -20,4 +20,30 @@
   });
   document.addEventListener('keydown', event => inputEvents.push(event.key));
 </script>
+<template id="responsive-picture">
+  <picture>
+    <source media="(min-width: 800px)">
+    <img alt="Responsive acceptance sample">
+  </picture>
+</template>
+<script>
+  const responsive = new URLSearchParams(location.search).get('responsive');
+  if (responsive) {
+    const picture = document.querySelector('#responsive-picture').content.cloneNode(true);
+    const image = picture.querySelector('img');
+    const asset = size => new URL(
+      'responsive.svg?' + new URLSearchParams({ case: responsive, size }), document.baseURI
+    ).href;
+    const sources = { wide: asset('wide'), narrow: asset('narrow') };
+    window.responsiveImages = sources;
+    image.addEventListener('load', () => {
+      window.firstImage ??= image.currentSrc === sources.wide ? 'wide'
+        : image.currentSrc === sources.narrow ? 'narrow' : 'unknown';
+    });
+    image.addEventListener('error', () => { window.firstImage ??= 'error'; });
+    picture.querySelector('source').srcset = sources.wide;
+    image.src = sources.narrow;
+    document.body.append(picture);
+  }
+</script>
 </html>

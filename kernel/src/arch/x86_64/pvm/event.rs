@@ -142,9 +142,17 @@ pub(super) unsafe fn return_to_user(regs: &TrapFrame) -> Result<Infallible, Syst
     if !AddressSpace::current()?.has_installed_root_pair() {
         return Err(SystemError::EFAULT);
     }
-    let data_selector = |selector: u64| match u16::try_from(selector) {
-        Ok(selector) if selector <= 3 || selector & !3 == USER_DS.bits() & !3 => selector,
-        _ => 0,
+    let data_selector = |value: u64| {
+        let Ok(selector) = u16::try_from(value) else {
+            return 0;
+        };
+        let descriptor = selector & !3;
+        if descriptor == 0 || descriptor == USER_DS.bits() & !3 || descriptor == USER_CS.bits() & !3
+        {
+            selector
+        } else {
+            0
+        }
     };
     ArchPCBInfo::load_ds_selector_with_fixup(data_selector(regs.ds));
     ArchPCBInfo::load_es_selector_with_fixup(data_selector(regs.es));

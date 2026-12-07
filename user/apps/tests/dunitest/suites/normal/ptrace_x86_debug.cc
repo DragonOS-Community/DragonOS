@@ -450,24 +450,26 @@ TEST(PtraceX86Debug, DsEsSelectorsRoundTripAcrossStopAndResume) {
     child_guard.release();
 }
 
-TEST(PtraceX86Debug, UserDataSegmentRplAliasesSurviveSyscall) {
+TEST(PtraceX86Debug, UserSegmentRplAliasesSurviveSyscall) {
     pid_t child = fork();
     ASSERT_GE(child, 0);
     if (child == 0) {
-        for (unsigned short rpl = 0; rpl < 4; ++rpl) {
-            const unsigned short expected_ds = 0x28 | rpl;
-            const unsigned short expected_es = 0x28 | (3 - rpl);
-            unsigned short ds, es;
-            long pid = SYS_getpid;
-            asm volatile("mov %[expected_ds], %%ds\n\t"
-                         "mov %[expected_es], %%es\n\t"
-                         "syscall\n\t"
-                         "mov %%ds, %[ds]\n\t"
-                         "mov %%es, %[es]"
-                         : "+a"(pid), [ds] "=r"(ds), [es] "=r"(es)
-                         : [expected_ds] "r"(expected_ds), [expected_es] "r"(expected_es)
-                         : "rcx", "r11", "memory");
-            if (pid <= 0 || ds != expected_ds || es != expected_es) _exit(10 + rpl);
+        for (unsigned short descriptor : {0x28, 0x30}) {
+            for (unsigned short rpl = 0; rpl < 4; ++rpl) {
+                const unsigned short expected_ds = descriptor | rpl;
+                const unsigned short expected_es = descriptor | (3 - rpl);
+                unsigned short ds, es;
+                long pid = SYS_getpid;
+                asm volatile("mov %[expected_ds], %%ds\n\t"
+                             "mov %[expected_es], %%es\n\t"
+                             "syscall\n\t"
+                             "mov %%ds, %[ds]\n\t"
+                             "mov %%es, %[es]"
+                             : "+a"(pid), [ds] "=r"(ds), [es] "=r"(es)
+                             : [expected_ds] "r"(expected_ds), [expected_es] "r"(expected_es)
+                             : "rcx", "r11", "memory");
+                if (pid <= 0 || ds != expected_ds || es != expected_es) _exit(descriptor + rpl);
+            }
         }
         _exit(0);
     }

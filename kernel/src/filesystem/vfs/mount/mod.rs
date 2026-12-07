@@ -4765,45 +4765,60 @@ impl MountFSInode {
             .unwrap_or_else(|| self.dentry.clone());
 
         with_dentry_children_gates(&self.dentry, &target_parent, || {
-            let namespace_guard = self
-                .mount_fs
-                .super_block_state
-                .dentry_namespace_lock
-                .write();
-            let (source_inode, source_lookup, source_dentry, target_lookup, target_child_inode) =
-                if let Some(target_mount) = target_mount.as_ref() {
-                    let sb = &self.mount_fs.super_block_state;
-                    let source_inner = self.dentry.inode.find(old_name)?;
+            // The parent gates serialize these names while the backend may
+            // wait for lookup or attribute replies.
+            let prepare = |inode: Arc<dyn IndexNode>| {
+                let metadata = inode.metadata()?;
+                let generation = inode.inode_generation();
+                Ok::<_, SystemError>((inode, metadata, generation))
+            };
+            let operands = if let Some(target_mount) = target_mount.as_ref() {
+                let source = prepare(self.dentry.inode.find(old_name)?)?;
+                let target = match target_inner.find(new_name) {
+                    Ok(inode) => Some(prepare(inode)?),
+                    Err(SystemError::ENOENT) => None,
+                    Err(error) => return Err(error.into()),
+                };
+                Some((target_mount, source, target))
+            } else {
+                None
+            };
+            let sb = &self.mount_fs.super_block_state;
+            let namespace_guard = sb.dentry_namespace_lock.write();
+            let (source_inode, source_lookup, target_child_inode, target_lookup) =
+                if let Some((target_mount, (source_inode, source_metadata, generation), target)) =
+                    operands
+                {
                     let source_lookup = sb.get_registered_dentry(
                         &self.dentry,
                         &DName::from(old_name),
-                        &source_inner.metadata()?,
-                        source_inner.inode_generation(),
+                        &source_metadata,
+                        generation,
                     );
-                    let source_dentry = source_lookup.dentry.clone();
-                    let (target_lookup, target_child_inode) = match target_inner.find(new_name) {
-                        Ok(target_child) => {
+                    let (target_child_inode, target_lookup) =
+                        if let Some((inode, metadata, generation)) = target {
                             let lookup = sb.get_registered_dentry(
                                 &target_mount.dentry,
                                 &DName::from(new_name),
-                                &target_child.metadata()?,
-                                target_child.inode_generation(),
+                                &metadata,
+                                generation,
                             );
-                            (Some(lookup), Some(target_child))
-                        }
-                        Err(SystemError::ENOENT) => (None, None),
-                        Err(error) => return Err(error.into()),
-                    };
+                            (Some(inode), Some(lookup))
+                        } else {
+                            (None, None)
+                        };
                     (
-                        Some(source_inner),
+                        Some(source_inode),
                         Some(source_lookup),
-                        source_dentry,
-                        target_lookup,
                         target_child_inode,
+                        target_lookup,
                     )
                 } else {
-                    (None, None, None, None, None)
+                    (None, None, None, None)
                 };
+            let source_dentry = source_lookup
+                .as_ref()
+                .and_then(|lookup| lookup.dentry.clone());
             let target_dentry = target_lookup
                 .as_ref()
                 .and_then(|lookup| lookup.dentry.clone());

@@ -84,9 +84,45 @@ pub fn pvclock_read_cycles(src: &PvclockVcpuTimeInfo, tsc: u64) -> u64 {
         unsafe { core::ptr::read_volatile(&src.tsc_to_system_mul as *const u32) };
     let tsc_shift = unsafe { core::ptr::read_volatile(&src.tsc_shift as *const i8) };
 
+    // A PVM TSC below the page's reference contributes no elapsed time.
+    // Wrapping here can turn a small backward step into a large forward jump.
+    #[cfg(feature = "pvm")]
+    let delta = tsc.saturating_sub(tsc_timestamp);
+    #[cfg(not(feature = "pvm"))]
     let delta = tsc.wrapping_sub(tsc_timestamp);
     let offset = pvclock_scale_delta(delta, tsc_to_system_mul, tsc_shift);
     system_time.wrapping_add(offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pvclock_scales_tsc_relative_to_page_reference() {
+        let mut page = PvclockVcpuTimeInfo {
+            version: 2,
+            pad0: 0,
+            tsc_timestamp: 1_000,
+            system_time: 1_000_000,
+            tsc_to_system_mul: 0x8000_0000,
+            tsc_shift: -1,
+            flags: 0,
+            pad: [0; 2],
+        };
+
+        #[cfg(feature = "pvm")]
+        let early = page.system_time;
+        #[cfg(not(feature = "pvm"))]
+        let early = page.system_time + (u64::MAX >> 2);
+        assert_eq!(pvclock_read_cycles(&page, 999), early);
+        assert_eq!(pvclock_read_cycles(&page, 1_000), page.system_time);
+        assert_eq!(pvclock_read_cycles(&page, 1_003), page.system_time);
+        assert_eq!(pvclock_read_cycles(&page, 1_008), page.system_time + 2);
+
+        page.tsc_shift = 1;
+        assert_eq!(pvclock_read_cycles(&page, 1_004), page.system_time + 4);
+    }
 }
 
 fn rdtsc_ordered() -> u64 {

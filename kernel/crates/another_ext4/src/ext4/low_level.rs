@@ -3225,6 +3225,32 @@ impl Ext4 {
         self.prepare_buffered_range(id, offset, len, true)
     }
 
+    /// Check a buffered overwrite without allocating or changing the on-disk EOF.
+    /// The caller excludes mapping changes until the PageCache copy is complete.
+    pub fn can_buffer_initialized_overwrite(
+        &self,
+        id: InodeId,
+        offset: usize,
+        len: usize,
+    ) -> Result<bool> {
+        self.ensure_mutable()?;
+        if !self.supports_direct_range_stage() {
+            return Ok(false);
+        }
+        let end = offset
+            .checked_add(len)
+            .ok_or_else(|| Ext4Error::new(ErrCode::EFBIG))?;
+        let _metadata_guard = self.lock_direct_metadata_mutation()?;
+        let _mutation_guard = self.inode_mutation_locks[self.inode_mutation_lock_index(id)].lock();
+        let inode = self.read_inode(id)?;
+        if inode.inode.mode().bits() == 0 {
+            return Err(Ext4Error::new(ErrCode::EINVAL));
+        }
+        self.reject_external_linked_tail_mutation(&inode)?;
+        Ok(end as u64 <= inode.inode.size()
+            && self.write_range_is_allocated(&inode, offset, len, true)?)
+    }
+
     fn prepare_buffered_range(
         &self,
         id: InodeId,

@@ -2946,18 +2946,18 @@ impl Ext4 {
         }
     }
 
-    /// Cache-only counterpart: every gate/lock is try-only and misses never
-    /// fill an inode or reach the block device.
+    /// Cache-only attributes for inode operations. The allocation lock and
+    /// delayed allocation sector count are only needed for exact stat.
+    pub fn getattr_for_operation_cached(&self, id: InodeId) -> Result<Option<FileAttr>> {
+        let _view = self.metadata_mutation_barrier.try_read_view()?;
+        self.try_cached_attr_snapshot(id)
+            .map(|snapshot| snapshot.map(|(attr, _)| attr))
+    }
+
+    /// Cache-only precise stat. Keep the read view through reservation lookup.
     pub fn getattr_for_stat_cached(&self, id: InodeId) -> Result<Option<FileAttr>> {
         let _view = self.metadata_mutation_barrier.try_read_view()?;
-        let snapshot = {
-            let cache = self
-                .inode_cache
-                .try_lock()
-                .ok_or_else(|| Ext4Error::new(ErrCode::EAGAIN))?;
-            cache.get(id).map(Self::attr_snapshot).transpose()?
-        };
-        let Some((attr, generation)) = snapshot else {
+        let Some((attr, generation)) = self.try_cached_attr_snapshot(id)? else {
             return Ok(None);
         };
         let allocation = self
@@ -2965,6 +2965,15 @@ impl Ext4 {
             .try_lock()
             .ok_or_else(|| Ext4Error::new(ErrCode::EAGAIN))?;
         Self::stat_file_attr(attr, generation, &allocation).map(Some)
+    }
+
+    // The caller holds the metadata read view. Misses never fill the cache.
+    fn try_cached_attr_snapshot(&self, id: InodeId) -> Result<Option<(FileAttr, u32)>> {
+        let cache = self
+            .inode_cache
+            .try_lock()
+            .ok_or_else(|| Ext4Error::new(ErrCode::EAGAIN))?;
+        cache.get(id).map(Self::attr_snapshot).transpose()
     }
 
     fn read_attr_snapshot(&self, id: InodeId) -> Result<(FileAttr, u32)> {
@@ -5049,12 +5058,19 @@ mod tests {
         let fs = make_test_fs_with_device(16, device.clone());
         device.reads.store(0, Ordering::SeqCst);
         assert!(fs.getattr_for_stat_cached(42).unwrap().is_none());
+        assert!(fs.getattr_for_operation_cached(42).unwrap().is_none());
         let mut inode = Box::new(Inode::default());
         inode.set_mode(InodeMode::FILE | InodeMode::from_bits_retain(0o600));
+        inode.set_size(8192);
         inode.set_block_count(17);
         fs.inode_cache.lock().insert(InodeRef::new(42, inode));
         assert_eq!(fs.getattr_for_stat_cached(42).unwrap().unwrap().blocks, 17);
         let allocation = fs.alloc_lock.lock();
+        let attr = fs.getattr_for_operation_cached(42).unwrap().unwrap();
+        assert_eq!(
+            (attr.size, attr.blocks, attr.perm.bits()),
+            (8192, 17, 0o600)
+        );
         assert_eq!(
             fs.getattr_for_stat_cached(42).unwrap_err().code(),
             ErrCode::EAGAIN
@@ -5062,11 +5078,19 @@ mod tests {
         drop(allocation);
         let cache = fs.inode_cache.lock();
         assert_eq!(
+            fs.getattr_for_operation_cached(42).unwrap_err().code(),
+            ErrCode::EAGAIN
+        );
+        assert_eq!(
             fs.getattr_for_stat_cached(42).unwrap_err().code(),
             ErrCode::EAGAIN
         );
         drop(cache);
         let mutation = fs.lock_transactional_metadata_mutation().unwrap();
+        assert_eq!(
+            fs.getattr_for_operation_cached(42).unwrap_err().code(),
+            ErrCode::EAGAIN
+        );
         assert_eq!(
             fs.getattr_for_stat_cached(42).unwrap_err().code(),
             ErrCode::EAGAIN

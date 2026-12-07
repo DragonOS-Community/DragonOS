@@ -2,9 +2,10 @@ use alloc::vec::Vec;
 use system_error::SystemError;
 
 use crate::{
-    arch::MMArch,
+    arch::{mm::LockedFrameAllocator, MMArch},
     libs::mutex::Mutex,
     mm::{
+        allocator::page_frame::FrameAllocator,
         kernel_mapper::KernelMapper,
         page::{CreatedPageTable, EntryFlags},
         tlb::flush_tlb_kernel_range,
@@ -14,9 +15,8 @@ use crate::{
 
 lazy_static! {
     /// Transaction-owned page tables that could not be reclaimed because another device mapping
-    /// still used them. Every device-linear teardown retries these records after its synchronous
-    /// kernel TLB shootdown.
-    static ref DEVICE_MAPPING_TEARDOWN: Mutex<Vec<CreatedPageTable>> = Mutex::new(Vec::new());
+    /// still used them. Serializes installation with teardown until stale walks are invalidated.
+    static ref DEVICE_MAPPING_TRANSACTION: Mutex<Vec<CreatedPageTable>> = Mutex::new(Vec::new());
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -123,6 +123,15 @@ impl DeviceLinearMapping {
         length: usize,
         flags: EntryFlags<MMArch>,
     ) -> Result<Self, SystemError> {
+        Self::new_with_contention(paddr, length, flags, || {})
+    }
+
+    fn new_with_contention(
+        paddr: PhysAddr,
+        length: usize,
+        flags: EntryFlags<MMArch>,
+        on_contended: impl FnOnce(),
+    ) -> Result<Self, SystemError> {
         let (vaddr, end) = validate_range(paddr, length)?;
         let mut mapping = Self {
             pstart: paddr,
@@ -134,6 +143,10 @@ impl DeviceLinearMapping {
 
         let levels = supported_levels();
         let mut offset = 0usize;
+        let transaction = DEVICE_MAPPING_TRANSACTION.try_lock().unwrap_or_else(|_| {
+            on_contended();
+            DEVICE_MAPPING_TRANSACTION.lock()
+        });
         let mut kernel_mapper = KernelMapper::lock();
         let mapper = kernel_mapper
             .as_mut()
@@ -178,13 +191,14 @@ impl DeviceLinearMapping {
             }
             let Some(segment) = installed else {
                 drop(kernel_mapper);
-                mapping.reset();
+                drop(transaction);
                 return Err(SystemError::EBUSY);
             };
             offset += segment.size;
             mapping.segments.push(segment);
         }
         drop(kernel_mapper);
+        drop(transaction);
         Ok(mapping)
     }
 
@@ -217,14 +231,19 @@ impl DeviceLinearMapping {
     }
 
     pub fn reset(&mut self) {
+        self.reset_with_flush(flush_tlb_kernel_range);
+    }
+
+    fn reset_with_flush(&mut self, flush: impl FnOnce(VirtAddr, VirtAddr, bool)) {
         if self.segments.is_empty() && self.created_tables.is_empty() {
             return;
         }
-        // Serialize the complete clear -> shootdown -> reclaim transaction. Otherwise another
+        // Serialize the complete clear/detach -> shootdown -> free transaction. Otherwise another
         // teardown could observe a deferred table as empty and free it before this mapping's
         // remote TLB entries have been invalidated.
-        let mut deferred = DEVICE_MAPPING_TEARDOWN.lock();
-        {
+        let mut deferred = DEVICE_MAPPING_TRANSACTION.lock();
+        deferred.append(&mut self.created_tables);
+        let detached_start = {
             let mut kernel_mapper = KernelMapper::lock();
             let mapper = kernel_mapper
                 .as_mut()
@@ -238,19 +257,11 @@ impl DeviceLinearMapping {
                     "device mapping ownership changed before reset"
                 );
             }
-        }
-
-        // PTE writes are complete and the KernelMapper lock is no longer held. The synchronous
-        // shootdown must finish before any transaction-owned page-table page is reclaimed.
-        flush_tlb_kernel_range(self.start, self.end, !self.created_tables.is_empty());
-
-        {
-            let mut kernel_mapper = KernelMapper::lock();
-            let mapper = kernel_mapper
-                .as_mut()
-                .expect("device page-table reclaim while KernelMapper is recursively locked");
-            deferred.append(&mut self.created_tables);
-            unsafe { mapper.reclaim_created_tables(&mut deferred) };
+            unsafe { mapper.detach_created_kernel_tables(&mut deferred) }
+        };
+        flush(self.start, self.end, detached_start < deferred.len());
+        for owned in deferred.drain(detached_start..) {
+            unsafe { LockedFrameAllocator.free_one(owned.child_frame()) };
         }
         self.segments.clear();
     }

@@ -4440,12 +4440,13 @@ impl MountFSInode {
     ) -> Result<LinkRemovalOutcome, crate::mm::allocation::MemoryAllocationError> {
         context.admit_mount(&self.mount_fs)?;
         let _children_guard = self.dentry.children_gate.lock();
+        // The parent gate already protects this name during backend lookup.
+        let inner = self.dentry.inode.find(name)?;
         let namespace_guard = self
             .mount_fs
             .super_block_state
             .dentry_namespace_lock
             .write();
-        let inner = self.dentry.inode.find(name)?;
         let dname = DName::from(name);
         let lookup =
             self.mount_fs
@@ -4556,12 +4557,13 @@ impl MountFSInode {
     ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
         context.admit_mount(&self.mount_fs)?;
         let _children_guard = self.dentry.children_gate.lock();
+        // The parent gate already protects this name during backend lookup.
+        let inner = self.dentry.inode.find(name)?;
         let namespace_guard = self
             .mount_fs
             .super_block_state
             .dentry_namespace_lock
             .write();
-        let inner = self.dentry.inode.find(name)?;
         let dname = DName::from(name);
         let lookup =
             self.mount_fs

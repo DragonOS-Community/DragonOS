@@ -336,9 +336,6 @@ pub fn vfs_getattr(
 pub fn vfs_fstatat(dfd: i32, filename: &str, flags: AtFlags) -> Result<KStat, SystemError> {
     // log::debug!("vfs_fstatat: dfd={}, filename={}", dfd, filename);
     let statx_flags = flags | AtFlags::AT_NO_AUTOMOUNT;
-    if dfd >= 0 && flags == AtFlags::AT_EMPTY_PATH {
-        return vfs_fstat(dfd);
-    }
 
     return vfs_statx(
         dfd,

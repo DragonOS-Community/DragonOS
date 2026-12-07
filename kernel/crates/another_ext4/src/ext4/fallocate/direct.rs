@@ -405,11 +405,7 @@ impl Ext4 {
                 {
                     return Err(Ext4Error::new(ErrCode::EINVAL));
                 }
-            } else if may_promote
-                || pages
-                    .iter()
-                    .any(|(_, r)| (u64::from(r.logical) + 1) * BLOCK_SIZE as u64 > old_end)
-            {
+            } else if may_promote {
                 return Err(Ext4Error::new(ErrCode::ENOTSUP));
             }
         }

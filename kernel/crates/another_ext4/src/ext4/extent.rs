@@ -2694,7 +2694,7 @@ impl Ext4 {
         append: bool,
     ) -> Result<usize> {
         if inode.inode.extent_root().header().depth() != 1
-            || (!append && (u64::from(logical) + 1) * BLOCK_SIZE as u64 > inode.inode.size())
+            || (!append && u64::from(logical) * BLOCK_SIZE as u64 >= inode.inode.size())
         {
             return Err(Ext4Error::new(ErrCode::ENOTSUP));
         }

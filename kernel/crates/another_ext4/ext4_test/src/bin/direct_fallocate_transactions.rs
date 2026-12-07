@@ -1098,14 +1098,71 @@ fn check_external_leaf_credits(path: &str) {
         Default::default(),
     )
     .unwrap();
+    // A non-growing write can also fill a partially visible hole. Its
+    // snapshot supplies zeros for both unwritten bytes and bytes beyond EOF.
+    let partial_hole = 1004;
+    let hole_offset = partial_hole as usize * BLOCK_SIZE;
+    let hole_eof = (hole_offset + 368) as u64;
+    fs.setattr(
+        file,
+        SetAttr {
+            size: Some(hole_eof),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        fs.reserve_nojournal_inline_block(file, partial_hole + 1)
+            .err()
+            .expect("next block is outside EOF")
+            .code(),
+        another_ext4::ErrCode::ENOTSUP
+    );
+    let free = fs.super_block_for_stat().unwrap().1;
+    let mut hole_snapshot = [0; BLOCK_SIZE];
+    hole_snapshot[17..368].fill(0x65);
+    let mut lease = fs
+        .reserve_nojournal_inline_block(file, partial_hole)
+        .unwrap();
+    assert_eq!(fs.super_block_for_stat().unwrap().1, free - 2);
+    fs.write_nojournal_inline_blocks(
+        file,
+        &mut [(&hole_snapshot, &mut lease)],
+        hole_eof,
+        None,
+        hole_eof,
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(fs.super_block_for_stat().unwrap().1, free - 1);
+    assert_eq!(
+        fs.reserve_nojournal_inline_block(file, partial_hole)
+            .err()
+            .expect("published block is already mapped")
+            .code(),
+        another_ext4::ErrCode::EEXIST
+    );
     fs.shutdown_writable().unwrap();
     drop(fs);
 
     let fs = mount();
+    assert_eq!(fs.getattr(file).unwrap().size, hole_eof);
+    let mut restored_hole = [0xff; BLOCK_SIZE];
+    assert_eq!(fs.read(file, hole_offset, &mut restored_hole).unwrap(), 368);
+    assert_eq!(&restored_hole[..368], &hole_snapshot[..368]);
+    fs.setattr(
+        file,
+        SetAttr {
+            size: Some((hole_offset + BLOCK_SIZE) as u64),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert_eq!(
-        fs.getattr(file).unwrap().size,
-        (partial + BLOCK_SIZE) as u64
+        fs.read(file, hole_offset, &mut restored_hole).unwrap(),
+        BLOCK_SIZE
     );
+    assert_eq!(restored_hole, hole_snapshot);
     let mut restored = [0xff; BLOCK_SIZE];
     assert_eq!(fs.read(file, partial, &mut restored).unwrap(), BLOCK_SIZE);
     assert_eq!(restored, partial_page);

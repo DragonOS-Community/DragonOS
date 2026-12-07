@@ -334,11 +334,9 @@ fn cleanup_created_queues(
         return false;
     }
 
-    transport.queue_unset(hiprio_idx);
-    for idx in request_indices {
-        transport.queue_unset(*idx);
-    }
-    true
+    core::iter::once(hiprio_idx)
+        .chain(request_indices.iter().copied())
+        .all(|idx| transport.retire_reset_queue(idx))
 }
 
 fn put_transport_after_start_failure(
@@ -357,7 +355,7 @@ fn put_transport_after_start_failure(
         instance.put_transport_after_session(transport);
     } else {
         warn!(
-            "virtiofs bridge: device reset did not complete during start failure cleanup tag='{}' dev={:?}; keep transport unavailable",
+            "virtiofs bridge: device or queue reset did not complete during start failure cleanup tag='{}' dev={:?}; keep transport unavailable",
             instance.tag(),
             instance.dev_id()
         );
@@ -1837,21 +1835,30 @@ impl VirtioFsBridgeContext {
     }
 
     fn reset_device_and_unset_queues(&mut self) -> bool {
-        let reset_complete = if let Some(transport) = self.transport.as_mut() {
-            transport.set_status(DeviceStatus::empty());
-            wait_transport_reset_complete(transport)
-        } else {
+        let Some(transport) = self.transport.as_mut() else {
             return true;
         };
-
-        if !reset_complete {
+        transport.set_status(DeviceStatus::empty());
+        let hiprio_index = self
+            .hiprio_vq
+            .as_ref()
+            .map(|_| self.instance.hiprio_queue_index());
+        let request_indices = (0..self.request_vqs.len())
+            .filter_map(|slot| self.instance.request_queue_index_by_slot(slot));
+        if !wait_transport_reset_complete(transport)
+            || !hiprio_index
+                .into_iter()
+                .chain(request_indices)
+                .all(|idx| transport.retire_reset_queue(idx))
+        {
             warn!(
-                "virtiofs bridge: device reset did not complete before queue cleanup tag='{}' dev={:?}; keep queues and transport unavailable",
+                "virtiofs bridge: device or queue reset did not complete before queue cleanup tag='{}' dev={:?}; keep queues and transport unavailable",
                 self.instance.tag(),
                 self.instance.dev_id()
             );
             return false;
-        } else if !self.detach_inflight_descriptors_after_reset() {
+        }
+        if !self.detach_inflight_descriptors_after_reset() {
             warn!(
                 "virtiofs bridge: descriptor detach failed after reset tag='{}' dev={:?}; quarantine queues and DMA owners",
                 self.instance.tag(),
@@ -1860,18 +1867,8 @@ impl VirtioFsBridgeContext {
             return false;
         }
 
-        if let Some(transport) = self.transport.as_mut() {
-            if self.hiprio_vq.take().is_some() {
-                transport.queue_unset(self.instance.hiprio_queue_index());
-            }
-            for slot in 0..self.request_vqs.len() {
-                if let Some(idx) = self.instance.request_queue_index_by_slot(slot) {
-                    transport.queue_unset(idx);
-                }
-            }
-            self.request_vqs.clear();
-        }
-
+        self.hiprio_vq = None;
+        self.request_vqs.clear();
         true
     }
 

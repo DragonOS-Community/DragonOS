@@ -1,6 +1,6 @@
 use core::{intrinsics::unlikely, ops::BitAnd};
 
-use alloc::sync::Arc;
+use alloc::{sync::Arc, vec::Vec};
 use log::{debug, error, warn};
 use system_error::SystemError;
 
@@ -16,7 +16,8 @@ use super::{
     irqchip::IrqChip,
     irqdata::{IrqData, IrqHandlerData, IrqStatus},
     irqdesc::{
-        InnerIrqAction, IrqDesc, IrqDescState, IrqFlowHandler, IrqReturn, ThreadedHandlerFlags,
+        InnerIrqAction, IrqAction, IrqDesc, IrqDescState, IrqFlowHandler, IrqReturn,
+        ThreadedHandlerFlags,
     },
     manage::{irq_manager, IrqManager},
     InterruptArch, IrqNumber,
@@ -244,10 +245,11 @@ fn handle_irq_event<'a>(
         .internal_state_mut()
         .remove(IrqDescState::IRQS_PENDING);
     desc_inner_guard.common_data().set_inprogress();
-
+    let irq = desc_inner_guard.irq_data().irq();
+    let actions = desc_inner_guard.actions_snapshot();
     drop(desc_inner_guard);
 
-    let _r = do_handle_irq_event(irq_desc);
+    let _r = do_handle_irq_event(irq_desc, irq, actions);
 
     let desc_inner_guard = irq_desc.inner();
     desc_inner_guard.common_data().clear_inprogress();
@@ -258,13 +260,11 @@ fn handle_irq_event<'a>(
 ///
 /// https://code.dragonos.org.cn/xref/linux-6.1.9/kernel/irq/handle.c?fi=handle_irq_event#139
 #[inline(never)]
-fn do_handle_irq_event(desc: &Arc<IrqDesc>) -> Result<(), SystemError> {
-    let desc_inner_guard = desc.inner();
-    let irq_data = desc_inner_guard.irq_data().clone();
-    let actions = desc_inner_guard.actions_snapshot();
-    drop(desc_inner_guard);
-
-    let irq = irq_data.irq();
+fn do_handle_irq_event(
+    desc: &Arc<IrqDesc>,
+    irq: IrqNumber,
+    actions: Arc<Vec<Arc<IrqAction>>>,
+) -> Result<(), SystemError> {
     let mut r = Ok(IrqReturn::NotHandled);
 
     for action in actions.iter() {

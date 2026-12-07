@@ -420,6 +420,7 @@ impl X86_64MMArch {
 
         let mut global_recovery = crate::mm::fault_recovery::GlobalFaultRecoveryState::new();
         let mut charge_recovery = crate::mm::allocation::AllocationRecoveryState::new();
+        let mut retry_context = crate::mm::fault::FaultRetryContext::default();
 
         'fault_retry: loop {
             let creator = crate::cgroup::memory::object_for_task(&ProcessManager::current_pcb());
@@ -633,7 +634,8 @@ impl X86_64MMArch {
                     current_address_space.clone(),
                     creator.clone(),
                     data_account.clone(),
-                );
+                )
+                .with_retry_context(&mut retry_context);
 
                 let outcome = PageFaultHandler::handle_mm_fault(message);
                 fault = outcome.reason;
@@ -679,7 +681,7 @@ impl X86_64MMArch {
                     let wait = outcome.retry_wait;
                     drop(space_guard);
                     if let Some(wait) = wait {
-                        match wait.wait() {
+                        match retry_context.wait(address, wait) {
                             Ok(()) => {}
                             Err(crate::mm::allocation::MemoryAllocationError::Charge(failure)) => {
                                 match crate::mm::allocation::MemoryAllocationError::Charge(failure)

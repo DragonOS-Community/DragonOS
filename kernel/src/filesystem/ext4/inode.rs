@@ -37,7 +37,7 @@ use crate::{
         spinlock::SpinLock,
         wait_queue::WaitQueue,
     },
-    mm::{fault::FaultRetryWait, page::Page, MemoryManagementArch},
+    mm::{fault::FaultRetryWait, page::Page, ucontext::LockedVMA, MemoryManagementArch},
     process::{ProcessManager, RawPid},
     time::{PosixTimeSpec, TimeArch},
 };
@@ -312,13 +312,79 @@ pub(super) struct Ext4MmapWriteGuard<'a> {
 #[derive(Debug)]
 struct Ext4MmapWriteRetryWait {
     inode: Arc<LockedExt4Inode>,
+    vma: Weak<LockedVMA>,
 }
 
 impl FaultRetryWait for Ext4MmapWriteRetryWait {
     fn wait(&self) -> Result<(), MemoryAllocationError> {
+        let Some(_file) = self.vma.upgrade().and_then(|vma| vma.lock().vm_file()) else {
+            return Ok(());
+        };
         self.inode
             .wait_for_mmap_write()
             .map_err(MemoryAllocationError::System)
+    }
+}
+
+// The retry may sleep without the MM lock. References to the old VMA and
+// page identify the work but do not pin the page-cache slot against truncation.
+#[derive(Debug)]
+pub(super) struct Ext4MmapWritePreparation {
+    inode: Arc<LockedExt4Inode>,
+    vma: Weak<LockedVMA>,
+    page: Weak<Page>,
+    index: usize,
+    result: SpinLock<Option<Result<(), SystemError>>>,
+}
+
+impl Ext4MmapWritePreparation {
+    fn check_result(&self) -> Result<(), SystemError> {
+        let mut result = self.result.lock();
+        if matches!(result.as_ref(), Some(Ok(()))) {
+            return Ok(());
+        }
+        // The outer fault loop can recover from ENOMEM and try again. Do not
+        // replay a failed preparation after recovery.
+        result.take().ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)?
+    }
+
+    pub(super) fn matches(
+        &self,
+        inode: &LockedExt4Inode,
+        vma: &Arc<LockedVMA>,
+        index: usize,
+        page: &Arc<Page>,
+    ) -> bool {
+        core::ptr::eq(self.inode.as_ref(), inode)
+            && self.index == index
+            && self.vma.ptr_eq(&Arc::downgrade(vma))
+            && self.page.ptr_eq(&Arc::downgrade(page))
+            && self.result.lock().is_some()
+    }
+}
+
+impl FaultRetryWait for Ext4MmapWritePreparation {
+    fn wait(&self) -> Result<(), MemoryAllocationError> {
+        // Keep the backing File alive while preparation waits, without
+        // retaining a VMA lock or a page-cache pin from the old mapping.
+        let Some(_file) = self.vma.upgrade().and_then(|vma| vma.lock().vm_file()) else {
+            return Ok(());
+        };
+        if let Some(page) = self.page.upgrade() {
+            let result = self.inode.prepare_mmap_write_backing(self.index, &page);
+            // Even a terminal error belongs to the old mapping. Pass it to
+            // the next fault so changed permissions or VMAs are checked first.
+            *self.result.lock() = match result {
+                Ok(false) => None,
+                Ok(true) => Some(Ok(())),
+                Err(error) => Some(Err(error)),
+            };
+        }
+        Ok(())
+    }
+
+    fn has_completion(&self) -> bool {
+        self.result.lock().is_some()
     }
 }
 
@@ -8062,19 +8128,89 @@ impl LockedExt4Inode {
         }
     }
 
-    /// Prepare the on-disk extent before a shared file VMA becomes writable.
-    ///
-    /// This is the ext4 counterpart of Linux `ext4_page_mkwrite()`: page-cache
-    /// dirtying alone is insufficient for a sparse page because writeback uses
-    /// `write_data_only()` and therefore requires the backing block to exist.
-    pub(super) fn try_prepare_mmap_write(
+    pub(super) fn mmap_write_preparation(
         &self,
-        page_index: usize,
+        index: usize,
+        vma: &Arc<LockedVMA>,
+        page: &Arc<Page>,
+    ) -> Result<Arc<dyn FaultRetryWait>, SystemError> {
+        let inode = self
+            .retention_callback_self
+            .upgrade()
+            .ok_or(SystemError::ENOENT)?;
+        let wait = Arc::try_new(Ext4MmapWritePreparation {
+            inode,
+            vma: Arc::downgrade(vma),
+            page: Arc::downgrade(page),
+            index,
+            result: SpinLock::new(None),
+        })
+        .map_err(|_| SystemError::ENOMEM)?;
+        Ok(wait)
+    }
+
+    /// Prepare the physical backing in the lock-external retry handler. Keep
+    /// delayed allocation closed before taking the cache and inode I/O locks.
+    fn prepare_mmap_write_backing(
+        &self,
+        index: usize,
+        page: &Arc<Page>,
+    ) -> Result<bool, SystemError> {
+        let _operation = self.begin_operation()?;
+        let _admission = self.close_production_delalloc_admission()?;
+        self.drain_delalloc_before_eager()?;
+        let cache = self.page_cache().ok_or(SystemError::EIO)?;
+        let _invalidate = cache.invalidate_read();
+        if !cache
+            .manager()
+            .get_page_any(index)
+            .is_some_and(|current| Arc::ptr_eq(&current, page))
+        {
+            return Ok(false);
+        }
+        let _size = self.size_lock.read();
+        let _io = self.io_lock.lock();
+        let _metadata_commit = self.metadata_commit_lock.lock();
+        let (fs, inode_num, cached_size) = {
+            let guard = self.inner.lock();
+            (
+                guard.concret_fs(),
+                guard.inner_inode_num,
+                guard.cached_file_size,
+            )
+        };
+        let file_size = match cached_size {
+            Some(size) => size,
+            None => {
+                let size = fs
+                    .retry_metadata_read_contention(|| fs.fs.getattr(inode_num))?
+                    .size;
+                self.inner.lock().cached_file_size = Some(size);
+                size
+            }
+        };
+        let page_start = index
+            .checked_mul(MMArch::PAGE_SIZE)
+            .ok_or(SystemError::EFBIG)?;
+        if page_start >= file_size as usize {
+            return Err(SystemError::EFBIG);
+        }
+        fs.retry_metadata_contention(|| {
+            fs.fs
+                .prepare_buffered_write(inode_num, page_start, MMArch::PAGE_SIZE, file_size, None)
+        })?;
+        Ok(true)
+    }
+
+    /// The fault holds the cache invalidation read guard through PTE install.
+    /// A full block removal detaches this page before changing the extent.
+    pub(super) fn try_finish_mmap_write(
+        &self,
+        index: usize,
+        page: &Arc<Page>,
+        preparation: &Ext4MmapWritePreparation,
     ) -> Result<Ext4MmapWriteGuard<'_>, SystemError> {
-        let operation = self.begin_operation()?;
-        // Faults hold AddressSpace::write(). Writeback can hold these inode
-        // locks while mkclean_page() acquires AddressSpace::read(), so neither
-        // lock contention nor delayed-allocation draining may sleep here.
+        let operation = self.lifecycle.try_begin_operation()?;
         let size_guard = self
             .size_lock
             .try_read()
@@ -8087,89 +8223,67 @@ impl LockedExt4Inode {
             .metadata_commit_lock
             .try_lock()
             .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?;
-        let (fs, inode_num, file_size) = {
-            let mut guard = self.inner.lock();
-            // Production publishers also hold io_lock. Keep the empty check
-            // and extent preparation in that same critical section. Do not
-            // create an admission guard here: its Drop reacquires io_lock.
+        let (fs, cache, file_size) = {
+            let guard = self
+                .inner
+                .try_lock()
+                .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?;
             if guard.delalloc.production.head().is_some() {
                 return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
             }
-            let fs = guard.concret_fs();
-            let file_size = match guard.cached_file_size {
-                Some(size) => size,
-                None => {
-                    let size = fs
-                        .retry_metadata_read_contention(|| fs.fs.getattr(guard.inner_inode_num))?
-                        .size;
-                    guard.cached_file_size = Some(size);
-                    size
-                }
-            };
-            (fs, guard.inner_inode_num, file_size)
+            (
+                guard.concret_fs(),
+                guard.page_cache.clone().ok_or(SystemError::EIO)?,
+                guard.cached_file_size,
+            )
         };
-        let page_start = page_index
+        if !cache
+            .manager()
+            .get_page_any(index)
+            .is_some_and(|current| Arc::ptr_eq(&current, page))
+        {
+            return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
+        }
+        preparation.check_result()?;
+        let file_size = file_size.ok_or(SystemError::EIO)? as usize;
+        if index
             .checked_mul(MMArch::PAGE_SIZE)
-            .ok_or(SystemError::EFBIG)?;
-        if page_start >= file_size as usize {
+            .ok_or(SystemError::EFBIG)?
+            >= file_size
+        {
             return Err(SystemError::EFBIG);
         }
+        // Fail-stop can happen after preparation and before this retry.
+        if let Some(error) = fs.fs.metadata_mutation_rejection() {
+            return Err(error.into());
+        }
         let time = PosixTimeSpec::now().tv_sec.to_u32().unwrap_or(0);
-        let (mtime_version, ctime_version) = {
-            let guard = self.inner.lock();
-            (
-                guard
-                    .cached_mtime_version
-                    .checked_add(1)
-                    .ok_or(SystemError::EOVERFLOW)?,
-                guard
-                    .cached_ctime_version
-                    .checked_add(1)
-                    .ok_or(SystemError::EOVERFLOW)?,
-            )
-        };
-        fs.retry_metadata_contention(|| {
-            fs.fs.prepare_buffered_write(
-                inode_num,
-                page_start,
-                MMArch::PAGE_SIZE,
-                file_size,
-                Some(time),
-            )
-        })?;
-        // The size read lock remains held through the generic page-cache
-        // handoff, so truncate cannot remove the prepared extent.  Release the
-        // inode I/O lock first: filemap_page_mkwrite may wait for an existing
-        // writeback, whose write_sync path needs this same lock.
-        let self_arc = {
-            let mut guard = self.inner.lock();
-            guard.cached_times.mtime = time;
-            guard.cached_times.ctime = time;
-            guard.cached_mtime_version = mtime_version;
-            guard.cached_ctime_version = ctime_version;
-            guard.self_ref.upgrade().ok_or(SystemError::ENOENT)?
-        };
+        fs.try_mark_mmap_modified(&preparation.inode, time)?;
+        // Page-cache handoff can require a retry while an existing writeback
+        // needs io_lock. Only the size protection is needed hereafter.
         drop(io_guard);
-        Ext4FileSystem::mark_inode_dirty(
-            &self_arc,
-            InodeDirtyState::MTIME_DIRTY | InodeDirtyState::CTIME_DIRTY,
-        )?;
         Ok(Ext4MmapWriteGuard {
             _operation: operation,
             _size_guard: size_guard,
-            file_size: file_size as usize,
+            file_size,
         })
     }
 
-    pub(super) fn mmap_write_retry_wait(&self) -> Result<Arc<dyn FaultRetryWait>, SystemError> {
+    pub(super) fn mmap_write_retry_wait(
+        &self,
+        vma: &Arc<LockedVMA>,
+    ) -> Result<Arc<dyn FaultRetryWait>, SystemError> {
         // The file may own a MountFS wrapper; retain the underlying ext4 inode
         // through its own weak self reference rather than downcasting that Arc.
         let inode = self
             .retention_callback_self
             .upgrade()
             .ok_or(SystemError::ENOENT)?;
-        let wait =
-            Arc::try_new(Ext4MmapWriteRetryWait { inode }).map_err(|_| SystemError::ENOMEM)?;
+        let wait = Arc::try_new(Ext4MmapWriteRetryWait {
+            inode,
+            vma: Arc::downgrade(vma),
+        })
+        .map_err(|_| SystemError::ENOMEM)?;
         Ok(wait)
     }
 
@@ -8177,6 +8291,8 @@ impl LockedExt4Inode {
     /// successful wait permits a retry; it does not certify an old VMA/page.
     fn wait_for_mmap_write(&self) -> Result<(), SystemError> {
         let _operation = self.begin_operation()?;
+        let fs = self.inner.lock().concret_fs();
+        fs.wait_mmap_admission_locks();
         let _admission = self.close_production_delalloc_admission()?;
         self.drain_delalloc_before_eager()?;
         {

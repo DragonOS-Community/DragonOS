@@ -103,6 +103,7 @@ fn prefault_user_range_mode(
         let mut current = start_page;
         let mut retried = false;
         let mut charge_recovery = crate::mm::allocation::AllocationRecoveryState::new();
+        let mut retry_context = crate::mm::fault::FaultRetryContext::default();
         'retry: loop {
             let creator = crate::cgroup::memory::object_for_task(
                 &crate::process::ProcessManager::current_pcb(),
@@ -153,7 +154,8 @@ fn prefault_user_range_mode(
                             mm.clone(),
                             creator.clone(),
                             data_account.clone(),
-                        );
+                        )
+                        .with_retry_context(&mut retry_context);
                         PageFaultHandler::handle_mm_fault(message)
                     };
                     if let Some(failure) = fault.charge_failure {
@@ -174,7 +176,7 @@ fn prefault_user_range_mode(
                         let wait = fault.retry_wait;
                         drop(space_guard);
                         if let Some(wait) = wait {
-                            let result = match wait.wait() {
+                            let result = match retry_context.wait(current, wait) {
                                 Err(crate::mm::allocation::MemoryAllocationError::Charge(
                                     failure,
                                 )) => {
@@ -263,6 +265,7 @@ fn prefault_user_range_mode(
                     return Ok(());
                 }
                 retried = false;
+                retry_context.clear();
                 current = VirtAddr::new(
                     current
                         .data()

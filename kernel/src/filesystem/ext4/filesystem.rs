@@ -8,7 +8,7 @@ use crate::{
     filesystem::{
         ext4::inode::{
             Ext4InlineMmapWrite, Ext4Inode, Ext4InodeLifecycle, Ext4InodeLifecycleState,
-            Ext4InodeTimes, InodeDirtyState,
+            Ext4InodeTimes, Ext4MmapWritePreparation, InodeDirtyState,
         },
         page_cache::PageCacheWritebackDomain,
         vfs::{
@@ -429,7 +429,8 @@ impl FileSystem for Ext4FileSystem {
     }
 
     unsafe fn page_mkwrite(&self, pfm: &mut PageFaultMessage) -> VmFaultReason {
-        let file = pfm.vma().lock().vm_file();
+        let vma = pfm.vma();
+        let file = vma.lock().vm_file();
         let Some(file) = file else {
             return VmFaultReason::VM_FAULT_SIGBUS;
         };
@@ -440,14 +441,18 @@ impl FileSystem for Ext4FileSystem {
         let Some(inode) = inode_ref.as_any_ref().downcast_ref::<LockedExt4Inode>() else {
             return VmFaultReason::VM_FAULT_SIGBUS;
         };
-        if !inode.dax_enabled
+        let Some(page) = pfm.filemap_mkwrite_page() else {
+            return VmFaultReason::VM_FAULT_SIGBUS;
+        };
+        let preparation = pfm
+            .completed_retry::<Ext4MmapWritePreparation>()
+            .filter(|preparation| preparation.matches(inode, &vma, page_index, page));
+        if preparation.is_none()
+            && !inode.dax_enabled
             && !self.is_read_only()
             && self.fs.supports_cached_nojournal_inline_admission()
             && MMArch::PAGE_SIZE == another_ext4::BLOCK_SIZE
         {
-            let Some(page) = pfm.filemap_mkwrite_page() else {
-                return VmFaultReason::VM_FAULT_SIGBUS;
-            };
             match inode.try_mmap_delalloc(page_index, page) {
                 Ok(Ext4InlineMmapWrite::Ready) => return pfm.complete_filemap_mkwrite(),
                 Ok(Ext4InlineMmapWrite::Eager) => {}
@@ -456,7 +461,7 @@ impl FileSystem for Ext4FileSystem {
                     return VmFaultReason::VM_FAULT_RETRY;
                 }
                 Err(SystemError::EAGAIN_OR_EWOULDBLOCK) => {
-                    let wait = match inode.mmap_write_retry_wait() {
+                    let wait = match inode.mmap_write_retry_wait(&vma) {
                         Ok(wait) => wait,
                         Err(error) => return pfm.allocation_failure(error.into()),
                     };
@@ -466,10 +471,18 @@ impl FileSystem for Ext4FileSystem {
                 Err(error) => return pfm.allocation_failure(error.into()),
             }
         }
-        let prepare_guard = match inode.try_prepare_mmap_write(page_index) {
+        let Some(preparation) = preparation else {
+            let wait = match inode.mmap_write_preparation(page_index, &vma, page) {
+                Ok(wait) => wait,
+                Err(error) => return pfm.allocation_failure(error.into()),
+            };
+            pfm.set_retry_wait(wait);
+            return VmFaultReason::VM_FAULT_RETRY;
+        };
+        let prepare_guard = match inode.try_finish_mmap_write(page_index, page, preparation) {
             Ok(guard) => guard,
             Err(SystemError::EAGAIN_OR_EWOULDBLOCK) => {
-                let wait = match inode.mmap_write_retry_wait() {
+                let wait = match inode.mmap_write_retry_wait(&vma) {
                     Ok(wait) => wait,
                     Err(error) => return pfm.allocation_failure(error.into()),
                 };

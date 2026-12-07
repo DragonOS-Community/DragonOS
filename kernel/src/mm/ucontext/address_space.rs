@@ -332,12 +332,14 @@ impl AddressSpace {
         let mut addr = start;
         let mut retried = false;
         let mut charge_recovery = crate::mm::allocation::AllocationRecoveryState::new();
+        let mut retry_context = crate::mm::fault::FaultRetryContext::default();
         while addr.data() < end {
             let creator = crate::cgroup::memory::object_for_task(&ProcessManager::current_pcb());
             let data_account = self.memory_account();
             let (retry_wait, retry_flags, charge_failure) = {
                 let mut guard = self.write();
                 let Some(vma) = guard.mappings.contains(addr) else {
+                    retry_context.clear();
                     addr = VirtAddr::new(addr.data() + MMArch::PAGE_SIZE);
                     retried = false;
                     continue;
@@ -354,6 +356,7 @@ impl AddressSpace {
                 if vm_flags.is_mlock_population_unsupported()
                     || (locked_vmas_only && !vm_flags.contains(VmFlags::VM_LOCKED))
                 {
+                    retry_context.clear();
                     addr = VirtAddr::new(addr.data() + MMArch::PAGE_SIZE);
                     retried = false;
                     continue;
@@ -363,6 +366,7 @@ impl AddressSpace {
                     if vm_flags.contains(VmFlags::VM_LOCKED) {
                         guard.add_present_page_mlock_ref(addr, &vma);
                     }
+                    retry_context.clear();
                     addr = VirtAddr::new(addr.data() + MMArch::PAGE_SIZE);
                     retried = false;
                     continue;
@@ -372,6 +376,7 @@ impl AddressSpace {
                     || (vm_flags.contains(VmFlags::VM_LOCKED)
                         && !vm_flags.contains(VmFlags::VM_LOCKONFAULT));
                 if !fault_in_missing {
+                    retry_context.clear();
                     addr = VirtAddr::new(addr.data() + MMArch::PAGE_SIZE);
                     retried = false;
                     continue;
@@ -397,11 +402,13 @@ impl AddressSpace {
                         self.clone(),
                         creator.clone(),
                         data_account.clone(),
-                    );
+                    )
+                    .with_retry_context(&mut retry_context);
                     PageFaultHandler::handle_mm_fault(message)
                 };
 
                 if outcome.reason.contains(VmFaultReason::VM_FAULT_COMPLETED) {
+                    retry_context.clear();
                     addr = VirtAddr::new(addr.data() + MMArch::PAGE_SIZE);
                     retried = false;
                     continue;
@@ -430,7 +437,7 @@ impl AddressSpace {
             // PageCache invalidation read guard may now acquire the mm read
             // side and complete before this population retry blocks.
             if let Some(wait) = retry_wait {
-                let result = match wait.wait() {
+                let result = match retry_context.wait(addr, wait) {
                     Err(crate::mm::allocation::MemoryAllocationError::Charge(failure)) => {
                         crate::mm::fault::recover_fault_charge(
                             failure,

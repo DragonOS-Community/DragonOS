@@ -259,7 +259,14 @@ impl VirtIOPmemDevice {
     fn flush(&self) -> Result<(), SystemError> {
         let _guard = self.flush_mutex.lock();
 
-        self.wait_for_pending_flush()?;
+        if let Err(error) = self.wait_for_pending_flush() {
+            if self.inner().pending_flush.is_some() {
+                return Err(error);
+            }
+            // The previous caller already returned without this completion.
+            // A completed request cannot cover writes made since its submission.
+            warn!("VirtIOPmem: previous flush completed with {error:?}");
+        }
 
         let mut request = FlushRequest {
             token: 0,
@@ -422,8 +429,10 @@ impl VirtIOPmemDevice {
             )
         }
         .map_err(virtio_drivers_error_to_system_error)
-        .and_then(|_| {
-            if u32::from_le(pending.resp.ret) == 0 {
+        .and_then(|written| {
+            if written as usize == size_of::<VirtioPmemResp>()
+                && u32::from_le(pending.resp.ret) == 0
+            {
                 Ok(())
             } else {
                 Err(SystemError::EIO)
@@ -452,14 +461,7 @@ impl VirtIOPmemDevice {
         // Existing DAX pins retain their backing through terminal shutdown.
         // Stop new pins and close block admission before draining buffered I/O.
         self.inner().admission_closed = true;
-        let writeback = manager
-            .snapshot_raw_nodes_locked(block.as_ref())
-            .and_then(|nodes| {
-                for node in &nodes {
-                    node.set_online_locked(false);
-                }
-                manager.sync_raw_nodes_locked(&nodes)
-            });
+        let writeback = manager.shutdown_raw_nodes_locked(block.as_ref());
         let flush = self.flush();
         writeback.and(flush)
     }
@@ -513,7 +515,16 @@ impl VirtIOPmemDevice {
             }
             inner.transport.take().ok_or(SystemError::EBUSY)?
         };
-        if let Err(error) = transport.reset() {
+        let reset = transport
+            .reset()
+            .map_err(virtio_drivers_error_to_system_error)
+            .and_then(|()| {
+                transport
+                    .retire_reset_queue(VIRTIO_PMEM_FLUSH_QUEUE)
+                    .then_some(())
+                    .ok_or(SystemError::EIO)
+            });
+        if let Err(error) = reset {
             let first_failure = {
                 let mut inner = self.inner();
                 let first = !inner.reset_failed;
@@ -522,11 +533,10 @@ impl VirtIOPmemDevice {
                 first
             };
             if first_failure {
-                error!("VirtIOPmem: reset did not acknowledge; retain transport and DMA owners");
+                error!("VirtIOPmem: device or queue reset did not complete; retain transport and DMA owners");
             }
-            return Err(virtio_drivers_error_to_system_error(error));
+            return Err(error);
         }
-        transport.queue_unset(VIRTIO_PMEM_FLUSH_QUEUE);
         let retired = {
             let mut inner = self.inner();
             let retired = (
@@ -550,7 +560,7 @@ impl Drop for VirtIOPmemDevice {
         let mut inner = self.inner();
         debug_assert_eq!(inner.direct_pins, 0);
         if inner.reset_failed {
-            // A real reset attempt timed out. Transport Drop ignores reset errors;
+            // Device reset or queue retirement failed. Transport Drop ignores reset errors;
             // do not let it release mappings or DMA memory still owned by hardware.
             // While registered, shutdown may retry; this last-owner fallback
             // retains only the unsafe transport/queue/request, never normal paths.

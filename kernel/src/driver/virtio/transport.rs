@@ -185,10 +185,14 @@ impl VirtIOTransport {
                     return false;
                 }
                 transport.invalidate_queue_notify_index(queue);
+                true
             }
-            Self::Mmio(transport) => transport.queue_unset(queue),
+            Self::Mmio(transport) if transport.requires_legacy_layout() => {
+                transport.queue_unset(queue);
+                !transport.queue_used(queue)
+            }
+            Self::Mmio(transport) => !transport.queue_used(queue),
         }
-        true
     }
 
     pub(crate) fn config_irq_valid(&self) -> bool {

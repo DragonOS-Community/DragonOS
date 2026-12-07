@@ -140,11 +140,50 @@ impl BlockDevManager {
     pub(crate) fn sync_raw_nodes_locked(&self, nodes: &[Arc<GenDisk>]) -> Result<(), SystemError> {
         let mut error = None;
         for node in nodes {
-            if let Err(err) = node.sync_raw_cache_locked() {
+            if let Err(err) = Self::sync_raw_node_locked(node) {
                 error.get_or_insert(err);
             }
-            if node.has_dirty_raw_cache_locked() || node.has_raw_writeback_locked() {
-                error.get_or_insert(SystemError::EBUSY);
+        }
+        error.map_or(Ok(()), Err)
+    }
+
+    fn sync_raw_node_locked(node: &GenDisk) -> Result<(), SystemError> {
+        node.sync_raw_cache_locked()?;
+        if node.has_dirty_raw_cache_locked() || node.has_raw_writeback_locked() {
+            Err(SystemError::EBUSY)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Close and drain all raw nodes during terminal shutdown. The caller
+    /// holds the exclusive raw-cache gate, which freezes the node set.
+    pub(crate) fn shutdown_raw_nodes_locked(
+        &self,
+        dev: &dyn BlockDevice,
+    ) -> Result<(), SystemError> {
+        let meta = dev.blkdev_meta();
+        let count = {
+            let inner = meta.inner();
+            for node in inner.gendisks.values() {
+                node.set_online_locked(false);
+            }
+            inner.gendisks.len()
+        };
+
+        let mut error = None;
+        for index in 0..count {
+            // Clone one node at a time. Its map position is stable under the
+            // gate, and writeback runs without the metadata lock.
+            let node = meta
+                .inner()
+                .gendisks
+                .values()
+                .nth(index)
+                .cloned()
+                .expect("raw node set changed during shutdown");
+            if let Err(err) = Self::sync_raw_node_locked(&node) {
+                error.get_or_insert(err);
             }
         }
         error.map_or(Ok(()), Err)

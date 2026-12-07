@@ -68,6 +68,25 @@ pub fn send_signal_to_pcb(
         .map(|x| x as usize);
 }
 
+/// Deliver a kernel-originated notification to a process group.
+pub(crate) fn send_kernel_signal_to_pgid(pgid: &Pid, sig: Signal) {
+    let Ok(tasks) = pgid.try_tasks_snapshot(PidType::PGID) else {
+        return;
+    };
+    for task in tasks {
+        let mut info = SigInfo::new(
+            sig,
+            0,
+            SigCode::Kernel,
+            SigType::Kill {
+                pid: RawPid::new(0),
+                uid: 0,
+            },
+        );
+        let _ = sig.send_signal_info_to_pcb(Some(&mut info), task, PidType::TGID);
+    }
+}
+
 /// ### 向一个进程组发送信号
 ///
 /// 参考 https://code.dragonos.org.cn/xref/linux-6.6.21/kernel/signal.c?fi=kill_pgrp#1921

@@ -79,8 +79,11 @@ pvm_user_lstar:
     movq $0, {func}(%rsp)
     movq $0, {rcx}(%rsp)
     movq $0, {r11}(%rsp)
-    movq $0, {ds}(%rsp)
-    movq $0, {es}(%rsp)
+    xorl %eax, %eax
+    movw %ds, %ax
+    movq %rax, {ds}(%rsp)
+    movw %es, %ax
+    movq %rax, {es}(%rsp)
     movq $0, {rip}(%rsp)
     movq $0, {cs}(%rsp)
     movq $0, {rflags}(%rsp)

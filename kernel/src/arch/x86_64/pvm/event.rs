@@ -8,8 +8,10 @@ use crate::{
             },
             TrapFrame,
         },
-        ipc::signal::Signal,
-        process::table::{KERNEL_CS, KERNEL_DS, USER_CS, USER_DS},
+        process::{
+            table::{KERNEL_CS, KERNEL_DS, USER_CS, USER_DS},
+            ArchPCBInfo,
+        },
         syscall::syscall_handler,
     },
     exception::entry::{exit_to_user_mode_prepare, finish_user_mode_exit},
@@ -140,6 +142,12 @@ pub(super) unsafe fn return_to_user(regs: &TrapFrame) -> Result<Infallible, Syst
     if !AddressSpace::current()?.has_installed_root_pair() {
         return Err(SystemError::EFAULT);
     }
+    let data_selector = |selector: u64| match u16::try_from(selector) {
+        Ok(selector) if selector <= 3 || selector == USER_DS.bits() => selector,
+        _ => 0,
+    };
+    ArchPCBInfo::load_ds_selector_with_fixup(data_selector(regs.ds));
+    ArchPCBInfo::load_es_selector_with_fixup(data_selector(regs.es));
     assert_eq!(task_stack % 16, 0);
     assert_eq!(pvm_user_task_stack.swap(task_stack, Ordering::Release), 0);
     state.publish();
@@ -160,11 +168,17 @@ pub(in crate::arch::x86_64) unsafe extern "sysv64" fn first_user_return() -> ! {
 
 unsafe extern "sysv64" fn finish_user_event(regs: &mut TrapFrame) -> ! {
     pvcs::save_and_disable_interrupts();
-    exit_to_user_mode_prepare(regs);
-    match return_to_user(regs) {
-        Err(SystemError::EINVAL) => ProcessManager::group_exit(Signal::SIGSEGV as usize),
-        Err(_) => pvm_unhandled_runtime_event(),
-        Ok(never) => match never {},
+    loop {
+        exit_to_user_mode_prepare(regs);
+        match return_to_user(regs) {
+            Err(SystemError::EINVAL) => {
+                regs.errcode = u64::MAX;
+                do_general_protection(regs, 0);
+                pvcs::save_and_disable_interrupts();
+            }
+            Err(_) => pvm_unhandled_runtime_event(),
+            Ok(never) => match never {},
+        }
     }
 }
 
@@ -179,8 +193,6 @@ unsafe extern "C" fn pvm_dispatch_user_event(regs: &mut TrapFrame, syscall: u32)
     }
     regs.cs = u64::from(snapshot.cs);
     regs.ss = u64::from(snapshot.ss);
-    regs.ds = regs.ss;
-    regs.es = regs.ss;
     regs.rip = snapshot.rip;
     regs.rsp = snapshot.rsp;
     regs.rflags = snapshot.rflags;

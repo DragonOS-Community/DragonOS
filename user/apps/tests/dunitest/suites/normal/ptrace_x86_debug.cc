@@ -250,7 +250,7 @@ void continue_and_reap(pid_t child) {
 }
 
 [[noreturn]] __attribute__((noinline)) void run_zero_data_selectors_tracee(
-    bool check_bases) {
+    const volatile unsigned long* expected_base) {
     asm volatile("int3\n\t"
                  "xor %%edi, %%edi\n\t"
                  "mov %%ds, %%ax\n\t"
@@ -271,10 +271,11 @@ void continue_and_reap(pid_t child) {
                  "setne %%al\n\t"
                  "movzbl %%al, %%eax\n\t"
                  "or %%eax, %%edi\n\t"
-                 "test %[check_bases], %[check_bases]\n\t"
+                 "test %[expected_base], %[expected_base]\n\t"
                  "jz 1f\n\t"
                  "mov %[probe], %%rdx\n\t"
                  "mov (%%rdx), %%rcx\n\t"
+                 "sub (%[expected_base]), %%rdx\n\t"
                  "mov %%fs:(%%rdx), %%rax\n\t"
                  "cmp %%rcx, %%rax\n\t"
                  "setne %%al\n\t"
@@ -290,7 +291,7 @@ void continue_and_reap(pid_t child) {
                  "syscall\n\t"
                  "ud2"
                  :
-                 : [probe] "r"(&watched_word), [check_bases] "r"(check_bases)
+                 : [probe] "r"(&watched_word), [expected_base] "r"(expected_base)
                  : "rax", "rdx", "rdi", "rcx", "r11", "memory");
     __builtin_unreachable();
 }
@@ -411,13 +412,73 @@ TEST(PtraceX86Debug, FsGsSelectorsRoundTripAcrossStopAndResume) {
     child_guard.release();
 }
 
-TEST(PtraceX86Debug, MissingUserDataSegmentDescriptorsAreClearedAtResume) {
+TEST(PtraceX86Debug, DsEsSelectorsRoundTripAcrossStopAndResume) {
     pid_t child = fork();
     ASSERT_GE(child, 0);
     if (child == 0) {
-        const bool dragonos = running_on_dragonos();
         if (ptrace_call(PTRACE_TRACEME, 0, 0, 0) != 0) _exit(10);
-        run_zero_data_selectors_tracee(dragonos);
+        unsigned short ds = 0, es = 0x2b;
+        asm volatile("mov %0, %%ds; mov %1, %%es; int3"
+                     : : "r"(ds), "r"(es) : "memory");
+        asm volatile("mov %%ds, %0; mov %%es, %1" : "=r"(ds), "=r"(es));
+        if (ds != 0x2b || es != 0) _exit(11);
+        if (syscall(SYS_getpid) <= 0) _exit(12);
+        asm volatile("int3" ::: "memory");
+        _exit(0);
+    }
+    ChildGuard child_guard(child);
+
+    for (bool resumed : {false, true}) {
+        int status = 0;
+        ASSERT_EQ(child, waitpid_deadline(child, &status));
+        ASSERT_TRUE(WIFSTOPPED(status));
+        ASSERT_EQ(SIGTRAP, WSTOPSIG(status));
+        user_regs_struct regs = {};
+        ASSERT_EQ(0, ptrace_call(PTRACE_GETREGS, child, 0,
+                                 reinterpret_cast<unsigned long>(&regs)));
+        EXPECT_EQ(resumed ? 0x2bUL : 0UL, regs.ds);
+        EXPECT_EQ(resumed ? 0UL : 0x2bUL, regs.es);
+        if (!resumed) {
+            regs.ds = 0x2b;
+            regs.es = 0;
+            ASSERT_EQ(0, ptrace_call(PTRACE_SETREGS, child, 0,
+                                     reinterpret_cast<unsigned long>(&regs)));
+            ASSERT_EQ(0, ptrace_call(PTRACE_CONT, child, 0, 0));
+        }
+    }
+    continue_and_reap(child);
+    child_guard.release();
+}
+
+TEST(PtraceX86Debug, MissingUserDataSegmentDescriptorsAreClearedAtResume) {
+    const bool dragonos = running_on_dragonos();
+    constexpr unsigned long kProbeBase = 0x100000;
+    unsigned long expected_base = 0;
+    if (dragonos) {
+        pid_t probe = fork();
+        ASSERT_GE(probe, 0);
+        if (probe == 0) {
+            unsigned long fs_base;
+            asm volatile("rdfsbase %0" : "=r"(fs_base));
+            _exit(0);
+        }
+        ChildGuard probe_guard(probe);
+        int status = 0;
+        ASSERT_EQ(probe, waitpid_deadline(probe, &status));
+        probe_guard.release();
+        if (WIFEXITED(status)) {
+            ASSERT_EQ(0, WEXITSTATUS(status));
+            expected_base = kProbeBase;
+        } else {
+            ASSERT_TRUE(WIFSIGNALED(status));
+            ASSERT_EQ(SIGILL, WTERMSIG(status));
+        }
+    }
+    pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        if (ptrace_call(PTRACE_TRACEME, 0, 0, 0) != 0) _exit(10);
+        run_zero_data_selectors_tracee(dragonos ? &expected_base : nullptr);
     }
     ChildGuard child_guard(child);
 
@@ -434,14 +495,19 @@ TEST(PtraceX86Debug, MissingUserDataSegmentDescriptorsAreClearedAtResume) {
     regs.es = 0x4b;
     regs.fs = 0x4b;
     regs.gs = 0x4b;
-    if (running_on_dragonos()) {
-        // DragonOS currently runs with CR4.FSGSBASE clear. A failed legacy
-        // selector load must not turn this ignored base into an active one.
-        regs.fs_base = 0x100000;
-        regs.gs_base = 0x100000;
+    if (dragonos) {
+        regs.fs_base = kProbeBase;
+        regs.gs_base = kProbeBase;
     }
     ASSERT_EQ(0, ptrace_call(PTRACE_SETREGS, child, 0,
                              reinterpret_cast<unsigned long>(&regs)));
+    if (dragonos) {
+        user_regs_struct observed = {};
+        ASSERT_EQ(0, ptrace_call(PTRACE_GETREGS, child, 0,
+                                 reinterpret_cast<unsigned long>(&observed)));
+        EXPECT_EQ(expected_base, observed.fs_base);
+        EXPECT_EQ(expected_base, observed.gs_base);
+    }
     ASSERT_EQ(0, ptrace_call(PTRACE_CONT, child, 0, 0));
     ASSERT_EQ(child, waitpid_deadline(child, &status));
     ASSERT_TRUE(WIFEXITED(status));
@@ -706,7 +772,7 @@ TEST(PtraceX86Debug, SingleStepDoesNotLeakIntoIcebp) {
     ASSERT_GE(child, 0);
     if (child == 0) {
         if (ptrace_call(PTRACE_TRACEME, 0, 0, 0) != 0) _exit(10);
-        raise(SIGSTOP);
+        if (kill(getpid(), SIGSTOP) != 0) _exit(12);
         _exit(11);
     }
     ChildGuard child_guard(child);
@@ -756,7 +822,7 @@ TEST(PtraceX86Debug, SignalFrameStopsTracerBeforeHandlerRuns) {
         sigemptyset(&action.sa_mask);
         if (sigaction(SIGUSR1, &action, nullptr) != 0) _exit(11);
         if (ptrace_call(PTRACE_TRACEME, 0, 0, 0) != 0) _exit(10);
-        raise(SIGSTOP);
+        if (kill(getpid(), SIGSTOP) != 0) _exit(13);
         asm volatile("nop" ::: "memory");
         _exit(*marker == 1 ? 0 : 12);
     }

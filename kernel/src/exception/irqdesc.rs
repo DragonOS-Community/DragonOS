@@ -5,7 +5,6 @@ use core::{
 };
 
 use alloc::{
-    collections::{btree_map, BTreeMap},
     string::{String, ToString},
     sync::{Arc, Weak},
     vec::Vec,
@@ -39,7 +38,7 @@ use super::{
     irqchip::IrqChip,
     irqdata::{IrqCommonData, IrqData, IrqHandlerData, IrqLineStatus, IrqStatus},
     irqdomain::{irq_domain_manager, IrqDomain},
-    sysfs::{irq_sysfs_del, IrqKObjType},
+    sysfs::IrqKObjType,
     HardwareIrqNumber, InterruptArch, IrqNumber,
 };
 
@@ -200,26 +199,6 @@ impl IrqDesc {
 
     pub fn irq_data(&self) -> Arc<IrqData> {
         self.inner().irq_data.clone()
-    }
-
-    /// 标记当前irq描述符已经被添加到sysfs
-    pub fn mark_in_sysfs(&self) {
-        self.inner()
-            .desc_internal_state
-            .insert(IrqDescState::IRQS_SYSFS);
-    }
-
-    pub fn mark_not_in_sysfs(&self) {
-        self.inner()
-            .desc_internal_state
-            .remove(IrqDescState::IRQS_SYSFS);
-    }
-
-    /// 判断当前描述符是否已经添加到了sysfs
-    pub fn in_sysfs(&self) -> bool {
-        self.inner()
-            .desc_internal_state
-            .contains(IrqDescState::IRQS_SYSFS)
     }
 
     pub fn name(&self) -> Option<String> {
@@ -644,8 +623,6 @@ bitflags! {
         const IRQS_SUSPENDED = 0x00000800;
         /// irq line is used to deliver NMIs
         const IRQS_NMI = 0x00002000;
-        /// descriptor has been added to sysfs
-        const IRQS_SYSFS = 0x00004000;
     }
 }
 
@@ -897,12 +874,7 @@ impl IrqHandleFlags {
 
 #[inline(never)]
 pub(super) fn early_irq_init() -> Result<(), SystemError> {
-    let irqcnt = CurrentIrqArch::probe_total_irq_num();
-    let mut manager = IrqDescManager::new();
-    for i in 0..irqcnt {
-        let irq_desc = IrqDesc::new(IrqNumber::new(i), None, IrqStatus::empty());
-        manager.insert(IrqNumber::new(i), irq_desc);
-    }
+    let manager = IrqDescManager::new(CurrentIrqArch::probe_total_irq_num());
 
     unsafe {
         IRQ_DESC_MANAGER = Some(manager);
@@ -920,19 +892,23 @@ pub fn irq_desc_manager() -> &'static IrqDescManager {
 }
 
 pub struct IrqDescManager {
-    irq_descs: BTreeMap<IrqNumber, Arc<IrqDesc>>,
+    // Descriptor slots are fixed after early init. Registration changes the
+    // actions and hardware mapping of a descriptor.
+    irq_descs: Vec<Arc<IrqDesc>>,
 }
 
 impl IrqDescManager {
-    fn new() -> Self {
+    fn new(irq_count: u32) -> Self {
         IrqDescManager {
-            irq_descs: BTreeMap::new(),
+            irq_descs: (0..irq_count)
+                .map(|irq| IrqDesc::new(IrqNumber::new(irq), None, IrqStatus::empty()))
+                .collect(),
         }
     }
 
     /// 查找中断描述符
     pub fn lookup(&self, irq: IrqNumber) -> Option<Arc<IrqDesc>> {
-        self.irq_descs.get(&irq).cloned()
+        self.irq_descs.get(irq.data() as usize).cloned()
     }
 
     /// 查找中断描述符并锁定总线(没有对irqdesc进行加锁)
@@ -971,22 +947,12 @@ impl IrqDescManager {
         return Some(desc);
     }
 
-    fn insert(&mut self, irq: IrqNumber, desc: Arc<IrqDesc>) {
-        self.irq_descs.insert(irq, desc);
-    }
-
-    /// 释放中断描述符
-    #[allow(dead_code)]
-    fn free_desc(&mut self, irq: IrqNumber) {
-        if let Some(desc) = self.irq_descs.get(&irq) {
-            irq_sysfs_del(desc);
-            self.irq_descs.remove(&irq);
-        }
-    }
-
     /// 迭代中断描述符
-    pub fn iter_descs(&self) -> btree_map::Iter<'_, IrqNumber, Arc<IrqDesc>> {
-        self.irq_descs.iter()
+    pub(super) fn iter_descs(&self) -> impl Iterator<Item = (IrqNumber, &Arc<IrqDesc>)> {
+        self.irq_descs
+            .iter()
+            .enumerate()
+            .map(|(irq, desc)| (IrqNumber::new(irq as u32), desc))
     }
 
     /// 设置指定irq的可用cpu为所有cpu

@@ -109,7 +109,7 @@ fn irq_sysfs_init() -> Result<(), SystemError> {
 }
 
 /// 把irqdesc添加到sysfs
-fn irq_sysfs_add(irq: &IrqNumber, desc: &Arc<IrqDesc>) {
+fn irq_sysfs_add(irq: IrqNumber, desc: &Arc<IrqDesc>) {
     if unsafe { SYS_KERNEL_IRQ_KOBJECT_INSTANCE.is_none() } {
         return;
     }
@@ -119,17 +119,6 @@ fn irq_sysfs_add(irq: &IrqNumber, desc: &Arc<IrqDesc>) {
     KObjectManager::add_kobj(desc.clone() as Arc<dyn KObject>).unwrap_or_else(|e| {
         warn!("Failed to add irq({irq:?}) kobject to sysfs: {:?}", e);
     });
-
-    desc.mark_in_sysfs();
-}
-
-/// 从sysfs中删除irqdesc
-#[allow(dead_code)]
-pub(super) fn irq_sysfs_del(desc: &Arc<IrqDesc>) {
-    if desc.in_sysfs() {
-        KObjectManager::remove_kobj(desc.clone() as Arc<dyn KObject>);
-        desc.mark_not_in_sysfs();
-    }
 }
 #[derive(Debug)]
 struct AttrChipName;

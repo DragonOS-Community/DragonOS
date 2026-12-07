@@ -11,6 +11,7 @@ use core::{
 use system_error::SystemError;
 
 use crate::{
+    arch::ipc::signal::Signal,
     driver::tty::{
         termios::{ControlCharIndex, ControlMode, InputMode, LocalMode, Termios},
         tty_core::{TtyCore, TtyCoreData, TtyFlag, TtyIoctlCmd, TtyPacketStatus},
@@ -27,6 +28,7 @@ use crate::{
             file::FileFlags, FilePrivateData, FileSystem, FileType, IndexNode, InodeMode, MountFS,
         },
     },
+    ipc::kill::send_kernel_signal_to_pgid,
     libs::{
         casting::DowncastArc,
         mutex::{Mutex, MutexGuard},
@@ -1135,14 +1137,37 @@ impl TtyOperation for Unix98PtyDriverInner {
         winsize: crate::driver::tty::termios::WindowSize,
     ) -> Result<(), SystemError> {
         let core = tty.core();
-        if *core.window_size() == winsize {
-            return Ok(());
+        let peer = core.checked_link()?;
+        let (slave, master) = if core.driver().tty_driver_sub_type() == TtyDriverSubType::PtyMaster
+        {
+            (peer.core(), core)
+        } else {
+            (core, peer.core())
+        };
+        {
+            // Serialize resize from either end and publish both sizes before notifying.
+            let mut slave_size = slave.window_size_write();
+            if *slave_size == winsize {
+                return Ok(());
+            }
+            let mut master_size = master.window_size_write();
+            *slave_size = winsize;
+            *master_size = winsize;
         }
 
-        // TODO：向进程发送SIGWINCH信号
-
-        *core.window_size_write() = winsize;
-        *core.link().unwrap().core().window_size_write() = winsize;
+        let slave_group = slave.contorl_info_irqsave().pgid.clone();
+        let master_group = master.contorl_info_irqsave().pgid.clone();
+        if let Some(group) = &slave_group {
+            send_kernel_signal_to_pgid(group, Signal::SIGWINCH);
+        }
+        if let Some(group) = &master_group {
+            if !slave_group
+                .as_ref()
+                .is_some_and(|slave| Arc::ptr_eq(slave, group))
+            {
+                send_kernel_signal_to_pgid(group, Signal::SIGWINCH);
+            }
+        }
 
         Ok(())
     }

@@ -1904,6 +1904,102 @@ void ExpectInteractiveShellCommandsCompleteInChildPidNamespace() {
     EXPECT_EQ("OK", report);
 }
 
+TEST(CubeSandboxPtyExecChain, ResizeNotifiesTheForegroundWithCurrentWindowSize) {
+    PtyPair pair = OpenPty();
+    ASSERT_GE(pair.master.get(), 0);
+    ASSERT_GE(pair.slave.get(), 0);
+
+    struct ResizeEvent {
+        int code;
+        struct winsize size;
+    };
+    int report[2];
+    ASSERT_EQ(0, pipe(report));
+    UniqueFd reader(report[0]);
+    UniqueFd writer(report[1]);
+
+    pid_t foreground = fork();
+    ASSERT_GE(foreground, 0) << strerror(errno);
+    if (foreground == 0) {
+        reader.reset();
+        pair.master.reset();
+        BindSlaveAsControllingTty(pair.slave.get());
+        sigset_t mask;
+        sigemptyset(&mask);
+        sigaddset(&mask, SIGWINCH);
+        if (sigprocmask(SIG_BLOCK, &mask, nullptr) != 0 ||
+            !WriteAll(writer.get(), "R", 1)) {
+            _exit(123);
+        }
+        for (;;) {
+            siginfo_t info = {};
+            ResizeEvent event = {};
+            if (sigwaitinfo(&mask, &info) != SIGWINCH ||
+                ioctl(STDIN_FILENO, TIOCGWINSZ, &event.size) != 0) {
+                _exit(124);
+            }
+            event.code = info.si_code;
+            if (!WriteAll(writer.get(), reinterpret_cast<const char*>(&event), sizeof(event))) {
+                _exit(125);
+            }
+        }
+    }
+    ChildReaper foreground_guard(foreground);
+    writer.reset();
+    struct pollfd ready = {reader.get(), POLLIN, 0};
+    ASSERT_EQ(1, poll(&ready, 1, 3000));
+    char marker = 0;
+    ASSERT_EQ(1, read(reader.get(), &marker, 1));
+    ASSERT_EQ('R', marker);
+
+    auto expect_size = [](const struct winsize& expected, const struct winsize& current) {
+        EXPECT_EQ(expected.ws_row, current.ws_row);
+        EXPECT_EQ(expected.ws_col, current.ws_col);
+        EXPECT_EQ(expected.ws_xpixel, current.ws_xpixel);
+        EXPECT_EQ(expected.ws_ypixel, current.ws_ypixel);
+    };
+    auto expect_resize = [&](const struct winsize& expected) {
+        ASSERT_EQ(1, poll(&ready, 1, 3000)) << "No SIGWINCH received";
+        ResizeEvent event = {};
+        ASSERT_EQ(static_cast<ssize_t>(sizeof(event)), read(reader.get(), &event, sizeof(event)));
+        EXPECT_EQ(SI_KERNEL, event.code);
+        expect_size(expected, event.size);
+        for (int fd : {pair.master.get(), pair.slave.get()}) {
+            struct winsize current = {};
+            ASSERT_EQ(0, ioctl(fd, TIOCGWINSZ, &current));
+            expect_size(expected, current);
+        }
+    };
+
+    struct winsize size = {37, 91, 0, 0};
+    ASSERT_EQ(0, ioctl(pair.master.get(), TIOCSWINSZ, &size));
+    ASSERT_NO_FATAL_FAILURE(expect_resize(size));
+    ASSERT_EQ(0, ioctl(pair.slave.get(), TIOCSWINSZ, &size));
+    ASSERT_EQ(0, poll(&ready, 1, 100)) << "Unchanged size triggered SIGWINCH";
+    size.ws_xpixel = 640;
+    ASSERT_EQ(0, ioctl(pair.slave.get(), TIOCSWINSZ, &size));
+    ASSERT_NO_FATAL_FAILURE(expect_resize(size));
+
+    if (geteuid() == 0) {
+        size.ws_ypixel = 480;
+        pid_t resizer = fork();
+        ASSERT_GE(resizer, 0) << strerror(errno);
+        if (resizer == 0) {
+            if (setuid(65534) != 0 || kill(-foreground, SIGWINCH) != -1 || errno != EPERM) {
+                _exit(126);
+            }
+            _exit(ioctl(pair.master.get(), TIOCSWINSZ, &size) == 0 ? 0 : 127);
+        }
+        ChildReaper resizer_guard(resizer);
+        int status = 0;
+        ASSERT_TRUE(WaitForChild(resizer, &status));
+        resizer_guard.Disarm();
+        ASSERT_TRUE(WIFEXITED(status)) << status;
+        ASSERT_EQ(0, WEXITSTATUS(status));
+        ASSERT_NO_FATAL_FAILURE(expect_resize(size));
+    }
+}
+
 TEST(CubeSandboxPtyExecChain, BlockingPtyMasterReadDoesNotBlockConcurrentWrite) {
     PtyPair pair = OpenPty();
     ASSERT_GE(pair.master.get(), 0);

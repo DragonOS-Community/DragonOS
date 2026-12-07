@@ -1678,11 +1678,10 @@ impl SuperBlockState {
         &self,
         parent: &Arc<VfsDentry>,
         name: &DName,
-        inode: &Arc<dyn IndexNode>,
-    ) -> Result<RegisteredDentryLookup, SystemError> {
-        let metadata = inode.metadata()?;
+        metadata: &super::Metadata,
+        generation: u64,
+    ) -> RegisteredDentryLookup {
         let child = metadata.inode_id;
-        let generation = inode.inode_generation();
         let key = DentryRegistryKey {
             parent: Some(parent.id),
             child,
@@ -1690,12 +1689,12 @@ impl SuperBlockState {
             name: Some(name.clone()),
         };
         let registry = self.dentry_registry.lock();
-        Ok(RegisteredDentryLookup {
+        RegisteredDentryLookup {
             dentry: registry.get(&key).and_then(Weak::upgrade),
             inode: child,
             generation,
             file_type: metadata.file_type,
-        })
+        }
     }
 
     fn disconnect_dentry(&self, dentry: &Arc<VfsDentry>) {
@@ -4440,18 +4439,23 @@ impl MountFSInode {
     ) -> Result<LinkRemovalOutcome, crate::mm::allocation::MemoryAllocationError> {
         context.admit_mount(&self.mount_fs)?;
         let _children_guard = self.dentry.children_gate.lock();
-        // The parent gate already protects this name during backend lookup.
+        // Prepare the backend identity under the parent gate before locking
+        // the superblock namespace.
         let inner = self.dentry.inode.find(name)?;
+        let metadata = inner.metadata()?;
+        let generation = inner.inode_generation();
         let namespace_guard = self
             .mount_fs
             .super_block_state
             .dentry_namespace_lock
             .write();
         let dname = DName::from(name);
-        let lookup =
-            self.mount_fs
-                .super_block_state
-                .get_registered_dentry(&self.dentry, &dname, &inner)?;
+        let lookup = self.mount_fs.super_block_state.get_registered_dentry(
+            &self.dentry,
+            &dname,
+            &metadata,
+            generation,
+        );
         let child = lookup.dentry;
         let child_inode = lookup.inode;
         let child_generation = lookup.generation;
@@ -4557,18 +4561,23 @@ impl MountFSInode {
     ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
         context.admit_mount(&self.mount_fs)?;
         let _children_guard = self.dentry.children_gate.lock();
-        // The parent gate already protects this name during backend lookup.
+        // Prepare the backend identity under the parent gate before locking
+        // the superblock namespace.
         let inner = self.dentry.inode.find(name)?;
+        let metadata = inner.metadata()?;
+        let generation = inner.inode_generation();
         let namespace_guard = self
             .mount_fs
             .super_block_state
             .dentry_namespace_lock
             .write();
         let dname = DName::from(name);
-        let lookup =
-            self.mount_fs
-                .super_block_state
-                .get_registered_dentry(&self.dentry, &dname, &inner)?;
+        let lookup = self.mount_fs.super_block_state.get_registered_dentry(
+            &self.dentry,
+            &dname,
+            &metadata,
+            generation,
+        );
         let child = lookup.dentry;
         let child_inode = lookup.inode;
         let child_generation = lookup.generation;
@@ -4768,16 +4777,18 @@ impl MountFSInode {
                     let source_lookup = sb.get_registered_dentry(
                         &self.dentry,
                         &DName::from(old_name),
-                        &source_inner,
-                    )?;
+                        &source_inner.metadata()?,
+                        source_inner.inode_generation(),
+                    );
                     let source_dentry = source_lookup.dentry.clone();
                     let (target_lookup, target_child_inode) = match target_inner.find(new_name) {
                         Ok(target_child) => {
                             let lookup = sb.get_registered_dentry(
                                 &target_mount.dentry,
                                 &DName::from(new_name),
-                                &target_child,
-                            )?;
+                                &target_child.metadata()?,
+                                target_child.inode_generation(),
+                            );
                             (Some(lookup), Some(target_child))
                         }
                         Err(SystemError::ENOENT) => (None, None),

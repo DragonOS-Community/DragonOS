@@ -52,7 +52,7 @@ use super::{
         BootMemoryMap, PAGE_SIZE,
     },
     direct_map::{build_roots, pin_kernel_slots, ArenaFrames, BootRoots, DirectTables},
-    event,
+    event, io_permissions,
     layout::RuntimeLayout,
     memory::{self, BootMemory},
     mmu::{load_roots, publish_boot_roots},
@@ -128,6 +128,9 @@ unsafe extern "C" fn pvm_bsp_main(
     if init_buddy(memory.frame_pool, memory.arena_start).is_none() {
         reject(b"DRAGONOS_PVM reject-bsp-buddy\r\n");
     }
+    if io_permissions::publish_user_subtree(memory.roots.user).is_none() {
+        reject(b"DRAGONOS_PVM reject-io-permission-mapping\r\n");
+    }
     let irq = CurrentIrqArch::save_and_disable_irq();
     let user = MMArch::table(PageTableKind::User);
     let supervisor = MMArch::table(PageTableKind::Kernel);
@@ -183,6 +186,7 @@ unsafe extern "C" fn pvm_bsp_main(
     if !event::init_supervisor() {
         reject(b"DRAGONOS_PVM reject-runtime-event-setup\r\n");
     }
+    io_permissions::bind_virtual_tr();
     if boot_check {
         let mut byte = 0x5a;
         ProcessManager::pagefault_disable();

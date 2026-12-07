@@ -19,7 +19,7 @@ use crate::{
     process::ProcessManager,
 };
 
-use super::{pvcs, serial, vcpu};
+use super::{io_permissions, pvcs, serial, vcpu};
 use core::{convert::Infallible, mem::offset_of};
 use system_error::SystemError;
 
@@ -109,11 +109,11 @@ pub(super) unsafe fn init_supervisor() -> bool {
 /// virtual interrupts masked until the return.
 pub(super) unsafe fn return_to_user(regs: &TrapFrame) -> Result<Infallible, SystemError> {
     assert!(!pvcs::interrupts_enabled());
-    let (task_stack, gsbase) = {
+    let (task_stack, gsbase, io_bitmap) = {
         let pcb = ProcessManager::current_pcb();
         let stack = pcb.kernel_stack().stack_max_address().data();
-        let user_gsbase = pcb.arch_info_irqsave().gsbase() as u64;
-        (stack, user_gsbase)
+        let arch = pcb.arch_info_irqsave();
+        (stack, arch.gsbase() as u64, arch.io_bitmap())
     };
     let state = pvcs::UserReturn {
         rip: regs.rip,
@@ -149,6 +149,7 @@ pub(super) unsafe fn return_to_user(regs: &TrapFrame) -> Result<Infallible, Syst
     };
     ArchPCBInfo::load_ds_selector_with_fixup(data_selector(regs.ds));
     ArchPCBInfo::load_es_selector_with_fixup(data_selector(regs.es));
+    io_permissions::refresh_bitmap(io_bitmap);
     assert_eq!(task_stack % 16, 0);
     let local = vcpu::current_irq_masked();
     local.publish_task_stack(task_stack);

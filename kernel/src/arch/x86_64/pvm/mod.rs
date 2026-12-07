@@ -22,6 +22,8 @@ pub(super) use event::first_user_return;
 mod hypercall;
 #[cfg(not(test))]
 pub(super) use hypercall::{load_gs_selector, read_msr, write_msr};
+#[cfg(not(test))]
+pub(crate) mod io_permissions;
 mod layout;
 #[cfg(not(test))]
 pub(super) mod memory;

@@ -34,7 +34,7 @@ use crate::{
 };
 
 use super::{
-    event, mmu,
+    event, io_permissions, mmu,
     pvcs::{register_early_event_entry, PvcsGpa},
     serial,
     vcpu::{self, VcpuLocal},
@@ -334,6 +334,7 @@ unsafe extern "C" fn ap_entry(handoff: *const Handoff) -> ! {
     if CurrentApic.id().data() as usize != expected {
         handoff.reject(b"DRAGONOS_PVM reject-ap-apic-id\r\n", SystemError::EIO);
     }
+    io_permissions::bind_virtual_tr();
     serial::write(b"DRAGONOS_PVM_AP_READY cpu=");
     serial::write_hex(u64::from(handoff.cpu.data()));
     serial::write(b"\r\n");

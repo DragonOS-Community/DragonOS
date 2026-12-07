@@ -163,9 +163,15 @@ pub(crate) fn selftest_report() -> Result<alloc::string::String, SystemError> {
                             && (level == 0 || flags.has_flag(MMArch::ENTRY_FLAG_HUGE_PAGE))
                             && entry.address().ok() == Some(physical + offset)
                     })
-                    && user_root
-                        .get_entry(start + offset, MMArch::PAGE_LEVELS - 1)
-                        .is_none()
+                    && (0..MMArch::PAGE_LEVELS - 1).all(|level| {
+                        user_root
+                            .get_entry(start + offset, level)
+                            .is_none_or(|entry| {
+                                !entry.present()
+                                    || (level != 0
+                                        && !MMArch::entry_is_leaf(level, entry.flags().data()))
+                            })
+                    })
             })
     };
     drop(mapping);

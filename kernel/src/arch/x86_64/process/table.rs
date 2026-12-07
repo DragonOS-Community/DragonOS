@@ -76,6 +76,19 @@ impl DragonOsTss {
         }
     }
 
+    pub(in crate::arch::x86_64) fn descriptor(base: u64) -> [u64; 2] {
+        let limit = u64::from(TSS_LIMIT);
+        [
+            (limit & 0xffff)
+                | ((base & 0xffff) << 16)
+                | (((base >> 16) & 0xff) << 32)
+                | (0x89 << 40)
+                | (((limit >> 16) & 0xf) << 48)
+                | (((base >> 24) & 0xff) << 56),
+            (base >> 32) & 0xffff_ffff,
+        ]
+    }
+
     pub fn set_rsp(&mut self, pl: Ring, stack_ptr: u64) {
         self.hw_tss.set_rsp(pl, stack_ptr);
     }
@@ -84,11 +97,11 @@ impl DragonOsTss {
         self.hw_tss.set_ist(index, stack_ptr);
     }
 
-    fn invalidate_io_bitmap(&mut self) {
+    pub(in crate::arch::x86_64) fn invalidate_io_bitmap(&mut self) {
         self.hw_tss.iomap_base = IO_BITMAP_OFFSET_INVALID;
     }
 
-    fn load_io_bitmap(&mut self, bitmap: &TaskIoBitmap) {
+    pub(in crate::arch::x86_64) fn load_io_bitmap(&mut self, bitmap: &TaskIoBitmap) {
         if self.prev_sequence != bitmap.sequence() {
             let copy_len = cmp::max(self.prev_max_bytes, bitmap.max_bytes()).min(IO_BITMAP_BYTES);
             if copy_len > 0 {
@@ -215,19 +228,13 @@ impl TSSManager {
     }
 
     unsafe fn set_tss_descriptor(index: u16, vaddr: VirtAddr) {
-        let limit = TSS_LIMIT as u64;
         let entries = Self::gdt_entry_count();
         assert!((index as usize + 1) < entries);
         let gdt =
             core::slice::from_raw_parts_mut(native_bsp::gdt_vaddr().data() as *mut u64, entries);
 
-        let vaddr = vaddr.data() as u64;
-        gdt[index as usize] = (limit & 0xffff)
-            | ((vaddr & 0xffff) << 16)
-            | (((vaddr >> 16) & 0xff) << 32)
-            | (0x89 << 40)
-            | (((limit >> 16) & 0xf) << 48)
-            | (((vaddr >> 24) & 0xff) << 56);
-        gdt[index as usize + 1] = (vaddr >> 32) & 0xffffffff;
+        let [low, high] = DragonOsTss::descriptor(vaddr.data() as u64);
+        gdt[index as usize] = low;
+        gdt[index as usize + 1] = high;
     }
 }

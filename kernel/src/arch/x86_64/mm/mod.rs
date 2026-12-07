@@ -318,6 +318,7 @@ impl MemoryManagementArch for X86_64MMArch {
             let template = PageTable::new(VirtAddr::new(0), Self::initial_page_table(), level);
             let supervisor = PageTable::new(VirtAddr::new(0), mapper.pvm_supervisor_root(), level);
             Self::copy_kernel_root_slots(&template, &supervisor);
+            super::pvm::io_permissions::install_user_subtree(&mapper.table());
         }
         #[cfg(not(feature = "pvm"))]
         unsafe {

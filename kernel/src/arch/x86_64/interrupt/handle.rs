@@ -54,13 +54,13 @@ unsafe fn dispatch_irq(trap_frame: &mut TrapFrame, vector: u32) {
 
     // 由于x86上面，虚拟中断号与物理中断号是一一对应的，所以这里直接使用vector作为中断号来查询irqdesc
 
-    let desc = irq_desc_manager().lookup(IrqNumber::new(vector));
+    let desc = irq_desc_manager().lookup_ref(IrqNumber::new(vector));
 
     if likely(desc.is_some()) {
         let desc = desc.unwrap();
         let handler = desc.handler();
         if likely(handler.is_some()) {
-            handler.unwrap().handle(&desc, trap_frame);
+            handler.unwrap().handle(desc, trap_frame);
         } else {
             CurrentApic.send_eoi();
         }

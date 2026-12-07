@@ -908,7 +908,12 @@ impl IrqDescManager {
 
     /// 查找中断描述符
     pub fn lookup(&self, irq: IrqNumber) -> Option<Arc<IrqDesc>> {
-        self.irq_descs.get(irq.data() as usize).cloned()
+        self.lookup_ref(irq).cloned()
+    }
+
+    /// 借用由启动时固定的槽位持有的中断描述符。
+    pub(crate) fn lookup_ref(&self, irq: IrqNumber) -> Option<&Arc<IrqDesc>> {
+        self.irq_descs.get(irq.data() as usize)
     }
 
     /// 查找中断描述符并锁定总线(没有对irqdesc进行加锁)

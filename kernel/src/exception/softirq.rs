@@ -287,7 +287,6 @@ impl Softirq {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
     pub(crate) fn local_pending(&self) -> bool {
         self.pending_for(smp_get_processor_id())
             .load(Ordering::Acquire)
@@ -363,6 +362,12 @@ pub(crate) fn do_softirq() {
         return;
     }
 
+    let vectors = softirq_vectors();
+    // Local IRQs are disabled, so a local raise cannot race this check.
+    if !vectors.local_pending() {
+        return;
+    }
+
     fence(Ordering::SeqCst);
     // Like Linux ksoftirqd, charge daemon work to its schedulable task.
     // Identity also covers IRQ-exit softirqs outside its draining section.
@@ -370,7 +375,7 @@ pub(crate) fn do_softirq() {
     if account_irq {
         IrqTime::irqtime_start();
     }
-    softirq_vectors().do_softirq();
+    vectors.do_softirq();
     if account_irq {
         IrqTime::irqtime_account_irq(ProcessManager::current_pcb(), false);
     }

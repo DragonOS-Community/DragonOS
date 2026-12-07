@@ -406,42 +406,37 @@ impl VirtIOPmemDevice {
     }
 
     fn complete_flush_locked(&self, inner: &mut InnerVirtIOPmemDevice) -> bool {
-        let Some(pending) = inner.pending_flush.as_ref() else {
+        let Some(pending) = inner.pending_flush.as_mut() else {
             return false;
         };
-        let Some(token) = inner
-            .flush_queue
-            .as_ref()
-            .and_then(|queue| queue.peek_used())
-        else {
+        let Some(queue) = inner.flush_queue.as_mut() else {
             return false;
         };
-        if token != pending.token {
+        if pending.done || queue.peek_used_id() != Some(u32::from(pending.token)) {
             return false;
         }
 
-        let mut pending = inner.pending_flush.take().unwrap();
-        let result = unsafe {
-            inner.flush_queue.as_mut().unwrap().pop_used(
+        let completed = unsafe {
+            queue.pop_used(
                 pending.token,
                 &[bytes_of(&*pending.req)],
                 &mut [bytes_of_mut(&mut *pending.resp)],
             )
-        }
-        .map_err(virtio_drivers_error_to_system_error)
-        .and_then(|written| {
-            if written as usize == size_of::<VirtioPmemResp>()
-                && u32::from_le(pending.resp.ret) == 0
-            {
-                Ok(())
-            } else {
-                Err(SystemError::EIO)
-            }
-        });
+        };
+        let Ok(written) = completed else {
+            // The queue still owns the chain. A timed-out waiter leaves it
+            // pinned until the device completes it or acknowledges reset.
+            return false;
+        };
 
         pending.done = true;
-        pending.result = result;
-        inner.pending_flush = Some(pending);
+        pending.result = if written as usize == size_of::<VirtioPmemResp>()
+            && u32::from_le(pending.resp.ret) == 0
+        {
+            Ok(())
+        } else {
+            Err(SystemError::EIO)
+        };
         true
     }
 

@@ -16,6 +16,7 @@ pub mod kvm_para;
 pub mod libs;
 pub mod mm;
 pub mod msi;
+pub(crate) mod paging;
 pub mod pci;
 pub mod process;
 pub mod pvclock;

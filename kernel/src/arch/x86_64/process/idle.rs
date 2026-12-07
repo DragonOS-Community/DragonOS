@@ -28,8 +28,15 @@ impl ProcessManager {
                 // idle_enter() can itself wake a local RCU worker without an
                 // IPI, so check after entering EQS as well as before it.
                 if !pcb.flags().contains(ProcessFlags::NEED_SCHEDULE) {
-                    x86_64::instructions::interrupts::enable_and_hlt();
-                    unsafe { CurrentIrqArch::interrupt_disable() };
+                    #[cfg(feature = "pvm")]
+                    unsafe {
+                        crate::arch::x86_64::pvm::idle_halt();
+                    }
+                    #[cfg(not(feature = "pvm"))]
+                    {
+                        x86_64::instructions::interrupts::enable_and_hlt();
+                        unsafe { CurrentIrqArch::interrupt_disable() };
+                    }
                 }
                 crate::rcu::idle_exit(rcu_idle);
                 deadline::exit_idle(IdleWake::Other);

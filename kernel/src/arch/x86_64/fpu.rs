@@ -24,6 +24,33 @@ pub const XFEATURE_X87: u64 = 1 << 0;
 pub const XFEATURE_SSE: u64 = 1 << 1;
 pub const XFEATURE_AVX: u64 = 1 << 2;
 
+pub(super) fn unmasked_x87_exceptions() -> u32 {
+    let status: u16;
+    let mut control = 0u16;
+    unsafe {
+        core::arch::asm!(
+            "fnstcw [{control}]",
+            "fnstsw ax",
+            control = in(reg) &mut control,
+            lateout("ax") status,
+            options(nostack, preserves_flags),
+        );
+    }
+    u32::from(status & !control)
+}
+
+pub(super) fn unmasked_simd_exceptions() -> u32 {
+    let mut mxcsr = 0u32;
+    unsafe {
+        core::arch::asm!(
+            "stmxcsr [{mxcsr}]",
+            mxcsr = in(reg) &mut mxcsr,
+            options(nostack, preserves_flags),
+        );
+    }
+    mxcsr & !(mxcsr >> 7)
+}
+
 /// FPU/SSE/AVX 状态保存结构
 /// 使用 XSAVE 指令保存时需要 64 字节对齐
 #[repr(C, align(64))]

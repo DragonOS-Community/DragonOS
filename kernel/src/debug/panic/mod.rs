@@ -109,8 +109,8 @@ pub fn panic(info: &PanicInfo) -> ! {
 
 #[cfg(all(target_os = "none", target_arch = "x86_64", feature = "pvm"))]
 #[panic_handler]
-fn panic(_: &PanicInfo) -> ! {
-    crate::arch::x86_64::pvm::early_panic();
+fn panic(info: &PanicInfo) -> ! {
+    crate::arch::x86_64::pvm::early_panic(info);
 }
 
 /// The wrapper of `unwinding::panic::begin_panic`. If the panic is

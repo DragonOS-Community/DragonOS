@@ -184,6 +184,26 @@ pub fn init_debugfs_mm() -> Result<(), SystemError> {
             Ok(crate::mm::tlb::teardown_selftest_report())
         })),
     )?;
+    #[cfg(all(target_arch = "x86_64", feature = "pvm", feature = "mm_selftest"))]
+    mm.add_file(
+        "pvm_root_pair_selftest".to_string(),
+        InodeMode::S_IRUSR,
+        Some(4096),
+        None,
+        Some(&MmReportCallback::Snapshot(
+            crate::mm::ucontext::AddressSpace::pvm_root_pair_selftest_report,
+        )),
+    )?;
+    #[cfg(all(target_arch = "x86_64", feature = "pvm", feature = "mm_selftest"))]
+    mm.add_file(
+        "pvm_root_allocation_selftest".to_string(),
+        InodeMode::S_IRUSR,
+        Some(4096),
+        None,
+        Some(&MmReportCallback::Snapshot(
+            crate::mm::ucontext::AddressSpace::pvm_root_allocation_selftest_report,
+        )),
+    )?;
     #[cfg(all(feature = "mm_selftest", target_arch = "x86_64"))]
     {
         mm.add_file(

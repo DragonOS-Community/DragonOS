@@ -688,6 +688,58 @@ TEST(PtraceX86Debug, SingleStepReportsTrapTrace) {
     continue_and_reap(child);
 }
 
+extern "C" const char single_step_then_icebp_start[];
+
+extern "C" __attribute__((naked, noinline, used)) void single_step_then_icebp() {
+    asm volatile(".globl single_step_then_icebp_start\n"
+                 "single_step_then_icebp_start:\n\t"
+                 "nop\n\t"
+                 ".byte 0xf1\n\t"
+                 "xor %edi, %edi\n\t"
+                 "mov $60, %eax\n\t"
+                 "syscall\n\t"
+                 "ud2");
+}
+
+TEST(PtraceX86Debug, SingleStepDoesNotLeakIntoIcebp) {
+    pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        if (ptrace_call(PTRACE_TRACEME, 0, 0, 0) != 0) _exit(10);
+        raise(SIGSTOP);
+        _exit(11);
+    }
+    ChildGuard child_guard(child);
+    ASSERT_NO_FATAL_FAILURE(expect_initial_stop(child));
+
+    user_regs_struct regs = {};
+    const auto start = reinterpret_cast<unsigned long>(single_step_then_icebp_start);
+    ASSERT_EQ(0, ptrace_call(PTRACE_GETREGS, child, 0,
+                            reinterpret_cast<unsigned long>(&regs)));
+    regs.rip = start;
+    ASSERT_EQ(0, ptrace_call(PTRACE_SETREGS, child, 0,
+                            reinterpret_cast<unsigned long>(&regs)));
+
+    auto expect_trap = [&](long request, int code, unsigned long rip) {
+        ASSERT_EQ(0, ptrace_call(request, child, 0, 0));
+        int status = 0;
+        ASSERT_EQ(child, waitpid_deadline(child, &status));
+        ASSERT_TRUE(WIFSTOPPED(status));
+        ASSERT_EQ(SIGTRAP, WSTOPSIG(status));
+        siginfo_t info = {};
+        ASSERT_EQ(0, ptrace_call(PTRACE_GETSIGINFO, child, 0,
+                                reinterpret_cast<unsigned long>(&info)));
+        EXPECT_EQ(code, info.si_code);
+        ASSERT_EQ(0, ptrace_call(PTRACE_GETREGS, child, 0,
+                                reinterpret_cast<unsigned long>(&regs)));
+        EXPECT_EQ(rip, regs.rip);
+    };
+    ASSERT_NO_FATAL_FAILURE(expect_trap(PTRACE_SINGLESTEP, TRAP_TRACE, start + 1));
+    ASSERT_NO_FATAL_FAILURE(expect_trap(PTRACE_CONT, TRAP_BRKPT, start + 2));
+    ASSERT_NO_FATAL_FAILURE(continue_and_reap(child));
+    child_guard.release();
+}
+
 TEST(PtraceX86Debug, SignalFrameStopsTracerBeforeHandlerRuns) {
     auto* marker = static_cast<volatile sig_atomic_t*>(
         mmap(nullptr, sizeof(sig_atomic_t), PROT_READ | PROT_WRITE,

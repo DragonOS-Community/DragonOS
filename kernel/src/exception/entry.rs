@@ -33,8 +33,12 @@ unsafe extern "C" fn irqentry_exit(frame: &mut TrapFrame) {
 /// 必须保证所有的栈上的Arc/Box指针等，都已经被释放。否则，可能会导致内存泄漏。
 unsafe fn irqentry_exit_to_user_mode(frame: &mut TrapFrame) {
     exit_to_user_mode_prepare(frame);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
     crate::arch::process::table::TSSManager::update_io_bitmap_from_current();
+    finish_user_mode_exit();
+}
+
+pub(crate) fn finish_user_mode_exit() {
     debug_assert!(!CurrentIrqArch::is_irq_enabled());
     crate::rcu::user_enter();
 }
@@ -43,7 +47,7 @@ unsafe fn irqentry_exit_to_user_mode(frame: &mut TrapFrame) {
 ///
 /// 由于这个函数内可能会直接退出进程，因此，在进入函数之前，
 /// 必须保证所有的栈上的Arc/Box指针等，都已经被释放。否则，可能会导致内存泄漏。
-unsafe fn exit_to_user_mode_prepare(frame: &mut TrapFrame) {
+pub(crate) unsafe fn exit_to_user_mode_prepare(frame: &mut TrapFrame) {
     debug_assert!(!CurrentIrqArch::is_irq_enabled());
     let process_flags_work = ProcessManager::current_pcb().flags().load();
     if !process_flags_work.exit_to_user_mode_work().is_empty() {

@@ -5,6 +5,7 @@ use super::{
     TrapFrame,
 };
 use crate::{
+    arch::x86_64::fpu::{unmasked_simd_exceptions, unmasked_x87_exceptions},
     arch::{ipc::signal::Signal, x86_64::process::debugreg, CurrentIrqArch, MMArch},
     exception::{
         debug::DebugException, ebreak::EBreak, extable::ExceptionTableManager, InterruptArch,
@@ -97,7 +98,7 @@ pub fn arch_trap_init() -> Result<(), SystemError> {
         // the CPU. Keep DPL3, but use interrupt gates so an IRQ cannot nest in
         // the low-level entry window with a kernel-mode frame.
         set_system_intr_gate(4, 0, VirtAddr::new(trap_overflow as usize));
-        set_system_intr_gate(5, 0, VirtAddr::new(trap_bounds as usize));
+        set_intr_gate(5, 0, VirtAddr::new(trap_bounds as usize));
         set_intr_gate(6, 0, VirtAddr::new(trap_undefined_opcode as usize));
         set_intr_gate(7, 0, VirtAddr::new(trap_dev_not_avaliable as usize));
         set_intr_gate(8, 1, VirtAddr::new(trap_double_fault as usize));
@@ -123,20 +124,13 @@ pub fn arch_trap_init() -> Result<(), SystemError> {
 
 /// 处理除法错误 0 #DE
 #[no_mangle]
-unsafe extern "C" fn do_divide_error(regs: &'static mut TrapFrame, error_code: u64) {
+unsafe extern "C" fn do_divide_error(regs: &mut TrapFrame, error_code: u64) {
     if regs.is_from_user() {
         // A divide fault from an XOL instruction is a synchronous user fault,
         // not a kernel failure.  Mark the transaction trapped so the signal
         // gate restores the original probe context before building sigframe.
-        let fault_addr = crate::exception::uprobe::mark_current_xol_trapped_and_get_probe_addr()
-            .unwrap_or(regs.rip as usize);
-        CurrentIrqArch::interrupt_enable();
         const FPE_INTDIV: i32 = 1;
-        if let Err(err) =
-            force_sig_fault_to_current(Signal::SIGFPE, FPE_INTDIV, VirtAddr::new(fault_addr))
-        {
-            error!("failed to send SIGFPE for user divide error: {:?}", err);
-        }
+        signal_user_math_fault(regs, FPE_INTDIV);
         return;
     }
     error!(
@@ -181,63 +175,7 @@ unsafe extern "C" fn do_debug(regs: &'static mut TrapFrame, error_code: u64) {
         ProcessManager::current_pid()
     );
     if from_user {
-        // User-mode #DB: a completed uprobe XOL single-step takes priority (whether
-        // the handler consumes it is reviewed in R4); an unconsumed user single-step
-        // goes to SIGTRAP/ptrace via the unified signal path. DebugException only
-        // consults the kernel kprobe table and cannot handle user-mode #DB, otherwise
-        // it would silently swallow the debug exception.
-        let current = ProcessManager::current_pcb();
-        let uprobe = crate::exception::uprobe::uprobe_debug_handler(regs, dr6).unwrap();
-        let (active_generation, current_generation) =
-            ptrace::ptrace_debug_session_snapshot(&current);
-        // Uprobe consumes only its XOL single-step reason. A simultaneous
-        // hardware B0-B3 hit is independent and must still be reported.
-        let report_bits = if uprobe.consumed {
-            (dr6 & ptrace::X86_DR_B_MASK)
-                | if uprobe.report_single_step {
-                    ptrace::X86_DR_BS
-                } else {
-                    0
-                }
-        } else {
-            dr6 & (ptrace::X86_DR_B_MASK | ptrace::X86_DR_BS)
-        };
-        let icebp = !uprobe.consumed && dr6 == 0;
-        let forced_step = current.record_ptrace_debug_status(report_bits);
-        let breakpoint_bits = report_bits & ptrace::X86_DR_B_MASK;
-        let owned_breakpoints =
-            if active_generation.is_some() || owner_generation != current_generation {
-                breakpoint_bits
-            } else {
-                0
-            };
-        let owned_step = if active_generation.is_some() && forced_step {
-            report_bits & ptrace::X86_DR_BS
-        } else {
-            0
-        };
-        let owned_bits = owned_breakpoints | owned_step;
-        let unowned_bits = report_bits & !owned_bits;
-
-        // Execution breakpoints require RF or the same instruction would
-        // immediately retrigger when DR7 is restored.
-        if report_bits & ptrace::X86_DR_BS == 0 {
-            for i in 0..4u32 {
-                if (breakpoint_bits & (1u64 << i)) != 0 && ((dr7 >> (16 + i * 4)) & 0b11) == 0 {
-                    regs.rflags |= ptrace::X86_EFLAGS_RF;
-                    break;
-                }
-            }
-        }
-        // Record even a fully consumed uprobe #DB so DR7 restoration remains
-        // deferred until all return-to-user work has completed.
-        current.record_pending_debug(
-            owned_bits,
-            unowned_bits,
-            icebp,
-            regs.rip as usize,
-            active_generation.unwrap_or(owner_generation),
-        );
+        handle_user_debug(regs, dr6, Some((dr7, owner_generation)));
     } else {
         let current = ProcessManager::current_pcb();
         let breakpoint_bits = dr6 & ptrace::X86_DR_B_MASK;
@@ -256,6 +194,68 @@ unsafe extern "C" fn do_debug(regs: &'static mut TrapFrame, error_code: u64) {
         // current task's breakpoint state armed, including after a B0-B3 hit.
         crate::arch::process::restore_current_debug_regs();
     }
+}
+
+fn handle_user_debug(regs: &mut TrapFrame, dr6: u64, armed_breakpoints: Option<(u64, u64)>) {
+    // User-mode #DB: a completed uprobe XOL single-step takes priority (whether
+    // the handler consumes it is reviewed in R4); an unconsumed user single-step
+    // goes to SIGTRAP/ptrace via the unified signal path. DebugException only
+    // consults the kernel kprobe table and cannot handle user-mode #DB, otherwise
+    // it would silently swallow the debug exception.
+    let current = ProcessManager::current_pcb();
+    let uprobe = crate::exception::uprobe::uprobe_debug_handler(regs, dr6).unwrap();
+    let (active_generation, current_generation) = ptrace::ptrace_debug_session_snapshot(&current);
+    // Uprobe consumes only its XOL single-step reason. A simultaneous
+    // hardware B0-B3 hit is independent and must still be reported.
+    let report_bits = if uprobe.consumed {
+        (dr6 & ptrace::X86_DR_B_MASK)
+            | if uprobe.report_single_step {
+                ptrace::X86_DR_BS
+            } else {
+                0
+            }
+    } else {
+        dr6 & (ptrace::X86_DR_B_MASK | ptrace::X86_DR_BS)
+    };
+    let icebp = !uprobe.consumed && dr6 == 0;
+    let forced_step = current.record_ptrace_debug_status(report_bits);
+    let breakpoint_bits = report_bits & ptrace::X86_DR_B_MASK;
+    let owned_breakpoints = match armed_breakpoints {
+        Some((_, owner_generation))
+            if active_generation.is_some() || owner_generation != current_generation =>
+        {
+            breakpoint_bits
+        }
+        _ => 0,
+    };
+    let owned_step = if active_generation.is_some() && forced_step {
+        report_bits & ptrace::X86_DR_BS
+    } else {
+        0
+    };
+    let owned_bits = owned_breakpoints | owned_step;
+    let unowned_bits = report_bits & !owned_bits;
+
+    // Execution breakpoints require RF or the same instruction would
+    // immediately retrigger when DR7 is restored.
+    if let Some((dr7, _)) = armed_breakpoints.filter(|_| report_bits & ptrace::X86_DR_BS == 0) {
+        for i in 0..4u32 {
+            if (breakpoint_bits & (1u64 << i)) != 0 && ((dr7 >> (16 + i * 4)) & 0b11) == 0 {
+                regs.rflags |= ptrace::X86_EFLAGS_RF;
+                break;
+            }
+        }
+    }
+    // Record even a fully consumed uprobe #DB so DR7 restoration remains
+    // deferred until all return-to-user work has completed.
+    current.record_pending_debug(
+        owned_bits,
+        unowned_bits,
+        icebp,
+        regs.rip as usize,
+        active_generation
+            .unwrap_or_else(|| armed_breakpoints.map_or(current_generation, |(_, owner)| owner)),
+    );
 }
 
 #[inline]
@@ -292,7 +292,7 @@ unsafe extern "C" fn do_nmi(regs: &'static TrapFrame, error_code: u64) {
 
 /// 处理断点异常 3 #BP
 #[no_mangle]
-unsafe extern "C" fn do_int3(regs: &'static mut TrapFrame, error_code: u64) {
+unsafe extern "C" fn do_int3(regs: &mut TrapFrame, error_code: u64) {
     trace!(
         "do_int3(3), \tError code: {:#x},\trsp: {:#x},\trip: {:#x},\t CPU: {}, \tpid: {:?}",
         error_code,
@@ -319,7 +319,11 @@ unsafe extern "C" fn do_int3(regs: &'static mut TrapFrame, error_code: u64) {
 
 /// 处理溢出异常 4 #OF
 #[no_mangle]
-unsafe extern "C" fn do_overflow(regs: &'static TrapFrame, error_code: u64) {
+unsafe extern "C" fn do_overflow(regs: &TrapFrame, error_code: u64) {
+    if regs.is_from_user() {
+        signal_user_bounds_fault();
+        return;
+    }
     error!(
         "do_overflow(4), \tError code: {:#x},\trsp: {:#x},\trip: {:#x},\t CPU: {}, \tpid: {:?}",
         error_code,
@@ -333,7 +337,11 @@ unsafe extern "C" fn do_overflow(regs: &'static TrapFrame, error_code: u64) {
 
 /// 处理BOUND指令检查异常 5 #BR
 #[no_mangle]
-unsafe extern "C" fn do_bounds(regs: &'static TrapFrame, error_code: u64) {
+unsafe extern "C" fn do_bounds(regs: &TrapFrame, error_code: u64) {
+    if regs.is_from_user() {
+        signal_user_bounds_fault();
+        return;
+    }
     error!(
         "do_bounds(5), \tError code: {:#x},\trsp: {:#x},\trip: {:#x},\t CPU: {}, \tpid: {:?}",
         error_code,
@@ -345,9 +353,20 @@ unsafe extern "C" fn do_bounds(regs: &'static TrapFrame, error_code: u64) {
     panic!("Bounds Check");
 }
 
+fn signal_user_bounds_fault() {
+    crate::exception::uprobe::mark_current_xol_trapped();
+    unsafe { CurrentIrqArch::interrupt_enable() };
+    if let Err(err) = force_kernel_signal_to_current(Signal::SIGSEGV) {
+        error!(
+            "failed to send SIGSEGV for user overflow or bounds fault: {:?}",
+            err
+        );
+    }
+}
+
 /// 处理未定义操作码异常 6 #UD
 #[no_mangle]
-unsafe extern "C" fn do_undefined_opcode(regs: &'static mut TrapFrame, error_code: u64) {
+unsafe extern "C" fn do_undefined_opcode(regs: &mut TrapFrame, error_code: u64) {
     if regs.is_from_user() {
         // #UD is unrecoverable and SIGILL is definitely delivered below; if it
         // happens in XOL, the signal frame must see the original probe address
@@ -478,7 +497,7 @@ unsafe extern "C" fn do_invalid_TSS(regs: &'static TrapFrame, error_code: u64) {
 
 /// 处理段不存在 11 #NP
 #[no_mangle]
-unsafe extern "C" fn do_segment_not_exists(regs: &'static mut TrapFrame, error_code: u64) {
+unsafe extern "C" fn do_segment_not_exists(regs: &mut TrapFrame, error_code: u64) {
     if try_fixup_kernel_exception(regs) {
         return;
     }
@@ -511,7 +530,7 @@ unsafe extern "C" fn do_segment_not_exists(regs: &'static mut TrapFrame, error_c
 
 /// 处理栈段错误 12 #SS
 #[no_mangle]
-unsafe extern "C" fn do_stack_segment_fault(regs: &'static mut TrapFrame, error_code: u64) {
+unsafe extern "C" fn do_stack_segment_fault(regs: &mut TrapFrame, error_code: u64) {
     if regs.is_from_user() {
         crate::exception::uprobe::mark_current_xol_trapped();
         CurrentIrqArch::interrupt_enable();
@@ -540,7 +559,10 @@ unsafe extern "C" fn do_stack_segment_fault(regs: &'static mut TrapFrame, error_
 
 /// 处理一般保护异常 13 #GP
 #[no_mangle]
-unsafe extern "C" fn do_general_protection(regs: &'static mut TrapFrame, error_code: u64) {
+pub(in crate::arch::x86_64) unsafe extern "C" fn do_general_protection(
+    regs: &mut TrapFrame,
+    error_code: u64,
+) {
     if try_fixup_kernel_exception(regs) {
         return;
     }
@@ -607,8 +629,33 @@ Segment Selector Index: {:#x}\n
     panic!("General Protection");
 }
 
+#[cfg(feature = "pvm")]
+pub(in crate::arch::x86_64) unsafe fn dispatch_pvm_user_exception(
+    regs: &mut TrapFrame,
+    vector: u32,
+    error_code: u64,
+) -> bool {
+    debug_assert!(regs.is_from_user());
+    match vector {
+        0 => do_divide_error(regs, 0),
+        1 => handle_user_debug(regs, read_and_reset_dr6() & !ptrace::DR6_RESERVED, None),
+        3 => do_int3(regs, 0),
+        4 => do_overflow(regs, 0),
+        5 => do_bounds(regs, 0),
+        6 => do_undefined_opcode(regs, 0),
+        11 => do_segment_not_exists(regs, error_code),
+        12 => do_stack_segment_fault(regs, error_code),
+        13 => do_general_protection(regs, error_code),
+        16 => do_x87_FPU_error(regs, 0),
+        17 => do_alignment_check(regs, error_code),
+        19 => do_SIMD_exception(regs, 0),
+        _ => return false,
+    }
+    true
+}
+
 #[inline]
-fn try_fixup_kernel_exception(regs: &mut TrapFrame) -> bool {
+pub(in crate::arch::x86_64) fn try_fixup_kernel_exception(regs: &mut TrapFrame) -> bool {
     if regs.is_from_user() {
         return false;
     }
@@ -667,7 +714,15 @@ unsafe extern "C" fn do_page_fault(regs: &'static mut TrapFrame, error_code: u64
     //     ProcessManager::current_pid().data()
     // );
 
-    let address = VirtAddr::new(address);
+    handle_page_fault(regs, error_code, VirtAddr::new(address));
+    CurrentIrqArch::interrupt_enable();
+}
+
+pub(in crate::arch::x86_64) unsafe fn handle_page_fault(
+    regs: &mut TrapFrame,
+    error_code: u64,
+    address: VirtAddr,
+) {
     let error_code = X86PfErrorCode::from_bits_truncate(error_code as u32);
     // NOTE:
     // - 是否“用户态缺页”应优先以 TrapFrame/错误码反映的访问发起者(CPL)为准，
@@ -684,12 +739,42 @@ unsafe extern "C" fn do_page_fault(regs: &'static mut TrapFrame, error_code: u64
     } else {
         MMArch::do_kern_addr_fault(regs, error_code, address);
     }
-    CurrentIrqArch::interrupt_enable();
+}
+
+fn signal_user_math_fault(regs: &TrapFrame, code: i32) {
+    let fault_addr = crate::exception::uprobe::mark_current_xol_trapped_and_get_probe_addr()
+        .unwrap_or(regs.rip as usize);
+    unsafe { CurrentIrqArch::interrupt_enable() };
+    if let Err(err) = force_sig_fault_to_current(Signal::SIGFPE, code, VirtAddr::new(fault_addr)) {
+        error!("failed to send SIGFPE for user math fault: {:?}", err);
+    }
+}
+
+fn handle_user_fp_exception(regs: &TrapFrame, unmasked: u32) {
+    const FPE_FLTDIV: i32 = 3;
+    const FPE_FLTOVF: i32 = 4;
+    const FPE_FLTUND: i32 = 5;
+    const FPE_FLTRES: i32 = 6;
+    const FPE_FLTINV: i32 = 7;
+
+    let code = match unmasked & 0x3f {
+        flags if flags & 0x01 != 0 => FPE_FLTINV,
+        flags if flags & 0x04 != 0 => FPE_FLTDIV,
+        flags if flags & 0x08 != 0 => FPE_FLTOVF,
+        flags if flags & 0x12 != 0 => FPE_FLTUND,
+        flags if flags & 0x20 != 0 => FPE_FLTRES,
+        _ => return,
+    };
+    signal_user_math_fault(regs, code);
 }
 
 /// 处理x87 FPU错误 16 #MF
 #[no_mangle]
-unsafe extern "C" fn do_x87_FPU_error(regs: &'static TrapFrame, error_code: u64) {
+unsafe extern "C" fn do_x87_FPU_error(regs: &TrapFrame, error_code: u64) {
+    if regs.is_from_user() {
+        handle_user_fp_exception(regs, unmasked_x87_exceptions());
+        return;
+    }
     error!(
         "do_x87_FPU_error(16), \tError code: {:#x},\trsp: {:#x},\trip: {:#x},\t CPU: {}, \tpid: {:?}",
         error_code,
@@ -703,7 +788,16 @@ unsafe extern "C" fn do_x87_FPU_error(regs: &'static TrapFrame, error_code: u64)
 
 /// 处理对齐检查 17 #AC
 #[no_mangle]
-unsafe extern "C" fn do_alignment_check(regs: &'static TrapFrame, error_code: u64) {
+unsafe extern "C" fn do_alignment_check(regs: &TrapFrame, error_code: u64) {
+    if regs.is_from_user() {
+        const BUS_ADRALN: i32 = 1;
+        crate::exception::uprobe::mark_current_xol_trapped();
+        CurrentIrqArch::interrupt_enable();
+        if let Err(err) = force_sig_fault_to_current(Signal::SIGBUS, BUS_ADRALN, VirtAddr::new(0)) {
+            error!("failed to send SIGBUS for user alignment check: {:?}", err);
+        }
+        return;
+    }
     error!(
         "do_alignment_check(17), \tError code: {:#x},\trsp: {:#x},\trip: {:#x},\t CPU: {}, \tpid: {:?}",
         error_code,
@@ -731,7 +825,11 @@ unsafe extern "C" fn do_machine_check(regs: &'static TrapFrame, error_code: u64)
 
 /// 处理SIMD异常 19 #XM
 #[no_mangle]
-unsafe extern "C" fn do_SIMD_exception(regs: &'static TrapFrame, error_code: u64) {
+unsafe extern "C" fn do_SIMD_exception(regs: &TrapFrame, error_code: u64) {
+    if regs.is_from_user() {
+        handle_user_fp_exception(regs, unmasked_simd_exceptions());
+        return;
+    }
     error!(
         "do_SIMD_exception(19), \tError code: {:#x},\trsp: {:#x},\trip: {:#x},\t CPU: {}, \tpid: {:?}",
         error_code,

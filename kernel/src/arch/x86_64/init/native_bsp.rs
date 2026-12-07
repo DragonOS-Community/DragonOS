@@ -1,17 +1,21 @@
+use core::ptr::addr_of;
+#[cfg(not(feature = "pvm"))]
 use core::{
     hint::spin_loop,
-    ptr::addr_of,
     sync::atomic::{compiler_fence, Ordering},
 };
 
+#[cfg(not(feature = "pvm"))]
 use x86::dtables::DescriptorTablePointer;
 
+#[cfg(not(feature = "pvm"))]
+use crate::init::init::start_kernel;
 use crate::{
     arch::MMArch,
-    init::init::start_kernel,
     mm::{MemoryManagementArch, PhysAddr, VirtAddr},
 };
 
+#[cfg(not(feature = "pvm"))]
 use super::boot::early_boot_init;
 
 extern "C" {
@@ -45,6 +49,7 @@ pub(super) fn bsp_stack_top() -> usize {
 }
 
 #[no_mangle]
+#[cfg(not(feature = "pvm"))]
 unsafe extern "C" fn kernel_main(
     mb2_info: u64,
     mb2_magic: u64,

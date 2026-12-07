@@ -1780,6 +1780,11 @@ impl InnerAddressSpace {
 
 impl Drop for InnerAddressSpace {
     fn drop(&mut self) {
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        assert!(
+            !self.user_mapper.utable.is_current(),
+            "retiring an active PVM address space"
+        );
         unsafe {
             self.unmap_all();
         }

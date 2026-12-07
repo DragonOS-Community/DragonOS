@@ -3,10 +3,9 @@ use core::sync::atomic::Ordering;
 use atomic_enum::atomic_enum;
 use log::{debug, info};
 use system_error::SystemError;
-use x86::{
-    apic::Icr,
-    msr::{rdmsr, wrmsr, IA32_APIC_BASE},
-};
+use x86::{apic::Icr, msr::IA32_APIC_BASE};
+
+use crate::arch::asm::msr::{read as rdmsr, try_write as try_wrmsr, write as wrmsr};
 
 use crate::{
     arch::{
@@ -66,7 +65,7 @@ pub(crate) fn try_fatal_stop_others() {
     // CPU registry is needed, and completion/acknowledgement is never awaited.
     let low = u32::from(vector) | (1 << 14) | (3 << 18);
     if base & (1 << 10) != 0 {
-        unsafe { wrmsr(x86::msr::IA32_X2APIC_ICR, u64::from(low)) };
+        unsafe { try_wrmsr(x86::msr::IA32_X2APIC_ICR, u64::from(low)) };
     } else {
         xapic::try_fatal_broadcast(low);
     }
@@ -663,8 +662,11 @@ impl LocalAPIC for CurrentApic {
             if cpu_id.data() == 0 {
                 LOCAL_APIC_ENABLE_TYPE.store(LocalApicEnableType::XApic, Ordering::SeqCst);
             }
-            let apic_base =
-                PhysAddr::new(unsafe { x86::msr::rdmsr(IA32_APIC_BASE) as usize & 0xFFFF_0000 });
+            let apic_base = PhysAddr::new(unsafe { rdmsr(IA32_APIC_BASE) as usize & 0xFFFF_0000 });
+            #[cfg(feature = "pvm")]
+            if apic_base.data() == 0 {
+                return false;
+            }
             let xapic_instance = unsafe { XApic::new(apic_base) };
 
             let mut cur = current_xapic_instance().borrow_mut();
@@ -675,7 +677,10 @@ impl LocalAPIC for CurrentApic {
             }
 
             if let Some(xapic) = cur.as_mut() {
-                xapic.init_current_cpu();
+                let initialized = xapic.init_current_cpu();
+                if cfg!(feature = "pvm") && !initialized {
+                    return false;
+                }
             }
 
             info!("xAPIC initialized for cpu {:?}", cpu_id);

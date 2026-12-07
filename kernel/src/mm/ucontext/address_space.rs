@@ -56,6 +56,8 @@ pub struct AddressSpaceData {
     /// Page table physical address (unchanged after creation, lock-free access)
     /// Used for fast page table switching in scheduler context without acquiring the RwSem lock
     table_paddr: PhysAddr,
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    supervisor_paddr: PhysAddr,
     /// The set of CPUs that may currently hold TLB entries for this mm.
     ///
     /// Maintained by context switch / exec / process exit paths; `flush_tlb_mm_range` uses this to determine shootdown targets.
@@ -621,6 +623,8 @@ impl AddressSpace {
             oom_reap_slot: prepared.bind(id),
             lazy_drop_link: SpinLock::new(Default::default()),
             table_paddr,
+            #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+            supervisor_paddr: inner.user_mapper.utable.pvm_supervisor_root(),
             active_cpus: SpinLock::new(active_cpus),
             #[cfg(target_arch = "riscv64")]
             icache_stale_cpus: SpinLock::new(icache_stale_cpus),
@@ -964,7 +968,148 @@ impl AddressSpace {
     /// Safety is guaranteed by the caller: only use during context switches.
     #[inline(always)]
     pub unsafe fn make_current(&self) {
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        MMArch::switch_pvm_roots(self.supervisor_paddr, self.table_paddr);
+        #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
         MMArch::set_table(PageTableKind::User, self.table_paddr);
+    }
+
+    /// The caller keeps the current vCPU and its installed root pair stable.
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    pub(crate) unsafe fn has_installed_root_pair(&self) -> bool {
+        use crate::mm::PageTableKind;
+
+        MMArch::table(PageTableKind::User) == self.table_paddr
+            && MMArch::table(PageTableKind::Kernel) == self.supervisor_paddr
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "pvm", feature = "mm_selftest"))]
+    pub(crate) fn pvm_root_pair_selftest_report() -> Result<alloc::string::String, SystemError> {
+        use crate::mm::page::PageTable;
+
+        let mm = Self::current()?;
+        let (slots, supervisor_high) = {
+            let _mm_guard = mm.read();
+            let _edit_guard = mm.page_table_edit();
+            let _irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
+            if mm.table_paddr == mm.supervisor_paddr || !unsafe { mm.has_installed_root_pair() } {
+                return Err(SystemError::EIO);
+            }
+            let root = |phys| unsafe {
+                PageTable::<MMArch>::new(VirtAddr::new(0), phys, MMArch::PAGE_LEVELS - 1)
+            };
+            let user = root(mm.table_paddr);
+            let supervisor = root(mm.supervisor_paddr);
+            let mut slots = [0u64; MMArch::PAGE_KERNEL_INDEX / u64::BITS as usize];
+            let mut supervisor_high = 0;
+            for slot in 0..MMArch::PAGE_ENTRY_NUM {
+                let user_entry = unsafe { user.entry(slot) }.ok_or(SystemError::EIO)?;
+                let supervisor_entry = unsafe { supervisor.entry(slot) }.ok_or(SystemError::EIO)?;
+                if slot >= MMArch::PAGE_KERNEL_INDEX {
+                    if user_entry.data() != 0 {
+                        return Err(SystemError::EIO);
+                    }
+                    supervisor_high += usize::from(supervisor_entry.present());
+                    continue;
+                }
+                if user_entry.data() == 0 && supervisor_entry.data() == 0 {
+                    continue;
+                }
+                let status_mask = !MMArch::ENTRY_FLAG_ACCESSED;
+                let expected = (user_entry.data() | MMArch::ENTRY_FLAG_NO_EXEC) & status_mask;
+                if !user_entry.present() || supervisor_entry.data() & status_mask != expected {
+                    return Err(SystemError::EIO);
+                }
+                slots[slot / u64::BITS as usize] |= 1 << (slot % u64::BITS as usize);
+            }
+            if supervisor_high == 0 {
+                return Err(SystemError::EIO);
+            }
+            (slots, supervisor_high)
+        };
+        let [first, second, third, fourth] = slots;
+        Ok(alloc::format!(
+            "user_high=0 supervisor_high={supervisor_high}\nuser_low={first:016x} {second:016x} {third:016x} {fourth:016x}\n"
+        ))
+    }
+
+    #[cfg(all(target_arch = "x86_64", feature = "pvm", feature = "mm_selftest"))]
+    pub(crate) fn pvm_root_allocation_selftest_report() -> Result<alloc::string::String, SystemError>
+    {
+        use crate::cgroup::memory::{
+            accounting::KernelByteKind, object::ObjectAccount, ChargeFailureReason, MemoryAccount,
+            MemoryPolicy,
+        };
+        use crate::mm::allocation::MemoryAllocationError;
+
+        let mm = Self::current()?;
+        let installed = || {
+            let _irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
+            unsafe {
+                mm.has_installed_root_pair()
+                    && crate::arch::x86_64::mm::pvm_user_root_matches(mm.table_paddr)
+            }
+        };
+        if !installed() {
+            return Err(SystemError::EIO);
+        }
+        let parent = MemoryAccount::new(0, None)?;
+        let account = MemoryAccount::new(1, Some(parent.clone()))?;
+        let owner = ObjectAccount::prepare(&account)?;
+        let set_limit = |max| {
+            account.set_policy(MemoryPolicy {
+                max: Some(max),
+                ..MemoryPolicy::default()
+            });
+        };
+        let empty = || {
+            [&account, &parent].into_iter().all(|node| {
+                let state = node.snapshot();
+                state.current == 0 && state.kernel_bytes[KernelByteKind::PageTables as usize] == 0
+            })
+        };
+        set_limit(1);
+        match MMArch::setup_new_usermapper(Some(owner.object_account())) {
+            Err(MemoryAllocationError::Charge(failure))
+                if failure.reason == ChargeFailureReason::Max
+                    && failure.requested_pages == 1
+                    && Arc::ptr_eq(&failure.account, &account) => {}
+            _ => return Err(SystemError::EIO),
+        }
+        if account.snapshot().peak != 1 || !empty() || !installed() {
+            return Err(SystemError::EIO);
+        }
+
+        set_limit(2);
+        if !unsafe {
+            crate::mm::page::PageMapper::<MMArch, _>::pvm_second_root_frame_denial(
+                owner.object_account(),
+            )
+        } || account.snapshot().peak != 2
+            || !empty()
+            || !installed()
+        {
+            return Err(SystemError::EIO);
+        }
+        let mapper = MMArch::setup_new_usermapper(Some(owner.object_account()))
+            .map_err(|_| SystemError::EIO)?;
+        let retry = account.snapshot();
+        if mapper.utable.owned_user_table_pages() != 2
+            || mapper.utable.table().phys() == mapper.utable.pvm_supervisor_root()
+            || retry.current != 2
+            || retry.kernel_bytes[KernelByteKind::PageTables as usize]
+                != 2 * MMArch::PAGE_SIZE as u64
+            || !installed()
+        {
+            return Err(SystemError::EIO);
+        }
+        drop(mapper);
+        if !empty() || !installed() {
+            return Err(SystemError::EIO);
+        }
+        Ok(alloc::string::String::from(
+            "second_root_denial=ok\nsecond_root_frame_denial=ok\nfirst_frame_returned=ok\ncharge_rollback=ok\nretry_two_roots=ok\nroot_tracking_unchanged=ok\nhost_user_root_unchanged=ok\n",
+        ))
     }
 
     /// Add the specified CPU to this mm's `active_cpus`.

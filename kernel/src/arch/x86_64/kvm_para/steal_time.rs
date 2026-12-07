@@ -90,7 +90,9 @@ pub(crate) fn init_current_cpu() -> Result<(), SystemError> {
     // KVM may retain this GPA indefinitely. Never clear or free the record.
     // Reinstall the MSR on CPU bringup: INIT may clear the host-side MSR even
     // though the guest's registration metadata survived in RAM.
-    unsafe { x86::msr::wrmsr(MSR_KVM_STEAL_TIME, physical.data() as u64 | 1) };
+    if !unsafe { super::try_write_pv_msr(MSR_KVM_STEAL_TIME, physical.data() as u64 | 1) } {
+        return Err(SystemError::EIO);
+    }
     registered.store(true, Ordering::Release);
     Ok(())
 }
@@ -117,7 +119,7 @@ pub(crate) fn read(cpu: ProcessorId) -> Option<u64> {
 pub(crate) fn shutdown_current_cpu() {
     let registered = &REGISTERED[smp_get_processor_id().data() as usize];
     if registered.load(Ordering::Acquire) {
-        unsafe { x86::msr::wrmsr(MSR_KVM_STEAL_TIME, 0) };
+        unsafe { super::clear_pv_msr(MSR_KVM_STEAL_TIME) };
         registered.store(false, Ordering::Release);
     }
 }

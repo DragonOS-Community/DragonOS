@@ -58,8 +58,11 @@ use super::{
     fault::{FaultFlags, PageFaultHandler, PageFaultMessage},
     page::{EntryFlags, Flusher, Page, PageFlags, PageType},
     syscall::{MadvFlags, MapFlags, MremapFlags, ProtFlags},
-    MemoryManagementArch, PageTableKind, VirtAddr, VirtRegion, VmFaultReason, VmFlags,
+    MemoryManagementArch, VirtAddr, VirtRegion, VmFaultReason, VmFlags,
 };
+
+#[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
+use super::PageTableKind;
 
 /// Default value for MMAP_MIN_ADDR
 /// The following content from Linux 5.19:

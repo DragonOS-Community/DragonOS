@@ -126,21 +126,22 @@ pub fn pvclock_clocksource_read_nowd(src: &PvclockVcpuTimeInfo) -> u64 {
     }
 }
 
-pub fn pvclock_tsc_khz(src: &PvclockVcpuTimeInfo) -> u64 {
-    let tsc_to_system_mul =
-        unsafe { core::ptr::read_volatile(&src.tsc_to_system_mul as *const u32) } as u64;
-    let tsc_shift = unsafe { core::ptr::read_volatile(&src.tsc_shift as *const i8) } as i32;
-
-    if tsc_to_system_mul == 0 {
-        return 0;
+pub fn pvclock_tsc_khz(src: &PvclockVcpuTimeInfo) -> Option<u64> {
+    for _ in 0..64 {
+        let version = pvclock_read_begin(src);
+        let multiplier = unsafe { (&raw const src.tsc_to_system_mul).read_volatile() };
+        let shift = unsafe { (&raw const src.tsc_shift).read_volatile() };
+        if !pvclock_read_retry(src, version) && multiplier != 0 {
+            let scale = 1u64.checked_shl(u32::from(shift.unsigned_abs()))?;
+            let khz = (1_000_000u64 << 32) / u64::from(multiplier);
+            return if shift < 0 {
+                khz.checked_mul(scale)
+            } else {
+                let khz = khz / scale;
+                (khz != 0).then_some(khz)
+            };
+        }
+        core::hint::spin_loop();
     }
-
-    let mut pv_tsc_khz = 1_000_000u64 << 32;
-    pv_tsc_khz /= tsc_to_system_mul;
-    if tsc_shift < 0 {
-        pv_tsc_khz <<= (-tsc_shift) as u32;
-    } else {
-        pv_tsc_khz >>= tsc_shift as u32;
-    }
-    pv_tsc_khz
+    None
 }

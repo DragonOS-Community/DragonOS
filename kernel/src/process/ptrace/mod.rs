@@ -104,7 +104,9 @@ mod stop;
 pub use stop::*;
 mod operation;
 
-pub(crate) use operation::{PtraceRequestGuard, DR6_RESERVED, DR_CONTROL_RESERVED};
+#[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+pub(crate) use operation::DR_CONTROL_RESERVED;
+pub(crate) use operation::{PtraceRequestGuard, DR6_RESERVED};
 pub use operation::{X86_DR_BS, X86_DR_B_MASK, X86_EFLAGS_RF, X86_EFLAGS_TF};
 mod relation;
 

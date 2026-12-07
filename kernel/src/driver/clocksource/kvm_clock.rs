@@ -6,7 +6,6 @@ use core::{
 
 use log::{info, warn};
 use system_error::SystemError;
-use x86::msr::wrmsr;
 
 use crate::{
     arch::{
@@ -271,21 +270,15 @@ fn this_cpu_pvti() -> Option<&'static PvclockVcpuTimeInfo> {
     Some(unsafe { &(*ptr).pvti })
 }
 
-fn write_system_time_msr(phys: PhysAddr) {
+fn write_system_time_msr(value: u64) -> bool {
     let msr = MSR_KVM_SYSTEM_TIME.load(Ordering::SeqCst);
-    if msr == 0 {
-        return;
-    }
-
-    let val = (phys.data() as u64) | 1u64;
-    unsafe { wrmsr(msr, val) };
+    msr != 0 && unsafe { kvm_para::try_write_pv_msr(msr, value) }
 }
 
-fn disable_system_time_msr() {
+fn clear_system_time_msr() {
     let msr = MSR_KVM_SYSTEM_TIME.load(Ordering::SeqCst);
-    if msr != 0 {
-        unsafe { wrmsr(msr, 0) };
-    }
+    assert_ne!(msr, 0);
+    unsafe { kvm_para::clear_pv_msr(msr) };
 }
 
 fn kvm_clock_read() -> Option<u64> {
@@ -319,7 +312,7 @@ pub(crate) fn sched_clock_read() -> Option<u64> {
 pub(crate) fn shutdown_current_cpu() {
     let registered = &KVM_CLOCK_REGISTERED[smp_get_processor_id().data() as usize];
     if registered.load(Ordering::Acquire) {
-        disable_system_time_msr();
+        clear_system_time_msr();
         registered.store(false, Ordering::Release);
     }
 }
@@ -360,7 +353,9 @@ fn read_wall_clock(msr: u32) -> Option<PosixTimeSpec> {
     // SAFETY: the advertised wall-clock MSR takes an aligned GPA. KVM
     // publishes the boot epoch synchronously when this MSR is written.
     let (sec, nsec) = unsafe {
-        wrmsr(msr, phys.data() as u64);
+        if !kvm_para::try_write_pv_msr(msr, phys.data() as u64) {
+            return None;
+        }
         let version = (&raw const (*record).version).read_volatile();
         fence(Ordering::Acquire);
         let sec = (&raw const (*record).sec).read_volatile();
@@ -378,15 +373,6 @@ fn read_wall_clock(msr: u32) -> Option<PosixTimeSpec> {
     Some(PosixTimeSpec::from_ns(
         epoch.checked_add(kvm_clock_read()?)?,
     ))
-}
-
-fn update_tsc_khz_from_pvclock() {
-    if let Some(pvti) = this_cpu_pvti() {
-        let khz = pvclock::pvclock_tsc_khz(pvti);
-        if khz != 0 {
-            TSCManager::set_khz_from_kvm(khz);
-        }
-    }
 }
 
 pub fn kvmclock_init() -> bool {
@@ -422,17 +408,31 @@ pub fn kvmclock_init() -> bool {
         committed_pages.push(smp_get_processor_id());
     }
 
+    if !write_system_time_msr(page.phys.data() as u64 | 1) {
+        warn!("kvm-clock: system time MSR registration rejected");
+        rollback_clock_pages(&committed_pages);
+        return false;
+    }
+
+    #[cfg(feature = "pvm")]
+    let tsc_khz = {
+        let Some(tsc_khz) = this_cpu_pvti().and_then(pvclock::pvclock_tsc_khz) else {
+            warn!("kvm-clock: no valid initial pvclock sample");
+            clear_system_time_msr();
+            rollback_clock_pages(&committed_pages);
+            return false;
+        };
+        Some(tsc_khz)
+    };
+
     if kvm_para::kvm_para_has_feature(kvm_para::KVM_FEATURE_CLOCKSOURCE_STABLE_BIT) {
         pvclock::pvclock_set_flags(PVCLOCK_TSC_STABLE_BIT);
     }
-
-    write_system_time_msr(page.phys);
-
     let kvm_clock = KvmClock::new();
     let clock = kvm_clock.clone() as Arc<dyn Clocksource>;
     if let Err(e) = clock.register(1, NSEC_PER_SEC) {
         warn!("kvm-clock: register failed: {:?}", e);
-        disable_system_time_msr();
+        clear_system_time_msr();
         rollback_clock_pages(&committed_pages);
         return false;
     }
@@ -440,7 +440,11 @@ pub fn kvmclock_init() -> bool {
     KVM_CLOCK_REGISTERED[smp_get_processor_id().data() as usize].store(true, Ordering::Release);
     KVM_CLOCK_READY.store(true, Ordering::Release);
 
-    update_tsc_khz_from_pvclock();
+    #[cfg(not(feature = "pvm"))]
+    let tsc_khz = this_cpu_pvti().and_then(pvclock::pvclock_tsc_khz);
+    if let Some(tsc_khz) = tsc_khz {
+        TSCManager::set_khz_from_kvm(tsc_khz);
+    }
 
     info!("kvm-clock: registered");
     true
@@ -457,7 +461,9 @@ pub fn kvmclock_init_secondary() -> Result<(), SystemError> {
         return Err(SystemError::ENODEV);
     }
 
-    write_system_time_msr(page.phys);
+    if !write_system_time_msr(page.phys.data() as u64 | 1) {
+        return Err(SystemError::EIO);
+    }
     KVM_CLOCK_REGISTERED[cpu_id.data() as usize].store(true, Ordering::Release);
     Ok(())
 }

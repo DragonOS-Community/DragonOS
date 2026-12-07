@@ -6,6 +6,8 @@ mod layout;
 #[path = "../../../src/arch/x86_64/pvm/range.rs"]
 mod range;
 mod relocs;
+#[path = "../../../src/arch/x86_64/pvm/layout.rs"]
+mod runtime_layout;
 #[path = "../../../src/arch/x86_64/pvm/serial.rs"]
 mod serial;
 
@@ -46,6 +48,13 @@ unsafe extern "C" fn pvm_boot_main(
     let placement = layout
         .place(&window)
         .unwrap_or_else(|| boot_failure(b"DRAGONOS_PVM reject-layout\r\n"));
+    let runtime = runtime_layout::RuntimeLayout::new(
+        &window,
+        placement.runtime_base
+            ..placement.runtime_base + (placement.image.end - placement.image.start),
+        placement.image.start,
+    )
+    .unwrap_or_else(|| boot_failure(b"DRAGONOS_PVM reject-runtime-layout\r\n"));
 
     let rela_bytes = layout
         .rela_end
@@ -101,6 +110,10 @@ unsafe extern "C" fn pvm_boot_main(
                 .unwrap_or_else(|_| boot_failure(b"DRAGONOS_PVM reject-mapping\r\n"));
         }
     }
+
+    tables
+        .install_fixmap_table(runtime.fixmap.start, layout.fixmap_pt_gpa)
+        .unwrap_or_else(|_| boot_failure(b"DRAGONOS_PVM reject-fixmap-table\r\n"));
 
     let supervisor = addr_of_mut!(SUPERVISOR_ROOT);
     let user = addr_of_mut!(USER_ROOT);

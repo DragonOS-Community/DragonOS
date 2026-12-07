@@ -54,21 +54,22 @@ impl MmioBuddyMemPool {
             free_regions.push(SpinLock::new(MmioFreeRegionList::new()));
         }
 
+        let range = MMArch::mmio_range();
         let pool = MmioBuddyMemPool {
-            pool_start_addr: MMArch::MMIO_BASE,
-            pool_size: MMArch::MMIO_SIZE,
+            pool_start_addr: VirtAddr::new(range.start),
+            pool_size: range.len(),
             free_regions,
         };
 
         assert!(pool.pool_start_addr.data().is_multiple_of(PAGE_1G_SIZE));
 
-        let mut vaddr_base = MMArch::MMIO_BASE;
-        let mut remain_size = MMArch::MMIO_SIZE;
+        let mut vaddr_base = pool.pool_start_addr;
+        let mut remain_size = pool.pool_size;
         debug!(
             "BASE: {:?}, TOP: {:?}, size: {:?}",
-            MMArch::MMIO_BASE,
-            MMArch::MMIO_TOP,
-            MMArch::MMIO_SIZE
+            pool.pool_start_addr,
+            VirtAddr::new(range.end),
+            pool.pool_size
         );
 
         for shift in (PAGE_4K_SHIFT..=PAGE_1G_SHIFT).rev() {
@@ -624,9 +625,9 @@ impl MMIOSpaceGuard {
             vaddr.check_aligned(size),
             "MMIO space vaddr must be aligned with size"
         );
+        let range = MMArch::mmio_range();
         assert!(
-            vaddr.data() >= MMArch::MMIO_BASE.data()
-                && vaddr.data() + size <= MMArch::MMIO_TOP.data(),
+            range.contains(&vaddr.data()) && size <= range.end - vaddr.data(),
             "MMIO space must be in MMIO region"
         );
 

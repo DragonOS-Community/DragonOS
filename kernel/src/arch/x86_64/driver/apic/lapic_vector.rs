@@ -5,6 +5,9 @@ use intertrait::CastFrom;
 use log::warn;
 use system_error::SystemError;
 
+#[cfg(not(feature = "pvm"))]
+use crate::arch::interrupt::entry::arch_setup_interrupt_gate;
+
 use crate::{
     arch::{
         driver::apic::{
@@ -12,7 +15,6 @@ use crate::{
             ioapic::ioapic_init,
         },
         interrupt::{
-            entry::arch_setup_interrupt_gate,
             ipi::{arch_ipi_handler_init, send_ipi, LOCAL_IPI_IRQS},
             msi::{X86MsiAddrHi, X86MsiAddrLoNormal, X86MsiDataNormal, X86_MSI_BASE_ADDRESS_LOW},
         },
@@ -257,9 +259,14 @@ pub fn arch_early_irq_init() -> Result<(), SystemError> {
 
     local_apic_timer_irq_desc_init();
     arch_ipi_handler_init();
-    CurrentApic.init_current_cpu();
+    if !CurrentApic.init_current_cpu() {
+        return Err(SystemError::ENODEV);
+    }
     if smp_get_processor_id().data() == 0 {
-        unsafe { arch_setup_interrupt_gate() };
+        #[cfg(not(feature = "pvm"))]
+        unsafe {
+            arch_setup_interrupt_gate()
+        };
         ioapic_init(|irq| irq == APIC_TIMER_IRQ_NUM || LOCAL_IPI_IRQS.contains(&irq));
     }
     return Ok(());

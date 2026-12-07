@@ -7,6 +7,7 @@ use core::{
 use log::{debug, error, info};
 
 use crate::{
+    arch::asm::msr,
     mm::{
         mmio_buddy::{mmio_pool, MMIOSpaceGuard},
         percpu::PerCpu,
@@ -250,8 +251,10 @@ impl LocalAPIC for XApic {
     fn init_current_cpu(&mut self) -> bool {
         unsafe {
             // enable xapic
-            x86::msr::wrmsr(x86::msr::APIC_BASE, (self.xapic_base.data() | 0x800) as u64);
-            let val = x86::msr::rdmsr(x86::msr::APIC_BASE);
+            if !msr::try_write(x86::msr::APIC_BASE, (self.xapic_base.data() | 0x800) as u64) {
+                return false;
+            }
+            let val = msr::read(x86::msr::APIC_BASE);
             if val & 0x800 != 0x800 {
                 error!("xAPIC enable failed: APIC_BASE & 0x800 != 0x800");
                 return false;

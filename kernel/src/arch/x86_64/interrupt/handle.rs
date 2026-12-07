@@ -9,26 +9,33 @@ use crate::{
 
 use super::TrapFrame;
 
-#[no_mangle]
-unsafe extern "C" fn x86_64_do_irq(trap_frame: &mut TrapFrame, vector: u32) {
+#[inline(always)]
+pub(in crate::arch::x86_64) fn check_fatal_stop(vector: u32) {
     // A terminal stop must work even if the failed allocation retained task,
     // scheduler or IRQ locks. Do not enter RCU, swapgs bookkeeping or irqdesc.
     if vector == super::ipi::IPI_NUM_STOP_CPU.data() && crate::debug::fatal::is_active() {
         crate::debug::fatal::halt_current_cpu();
     }
+}
+
+#[no_mangle]
+unsafe extern "C" fn x86_64_do_irq(trap_frame: &mut TrapFrame, vector: u32) {
+    check_fatal_stop(vector);
     let from_user = trap_frame.is_from_user();
     if from_user {
         x86_64::registers::segmentation::GS::swap();
+        crate::rcu::user_exit();
     }
-    dispatch_irq(trap_frame, vector, from_user);
+    dispatch_irq(trap_frame, vector);
+}
+
+#[cfg(feature = "pvm")]
+pub(in crate::arch::x86_64) unsafe fn dispatch_pvm_irq(trap_frame: &mut TrapFrame, vector: u32) {
+    dispatch_irq(trap_frame, vector);
 }
 
 #[inline(always)]
-unsafe fn dispatch_irq(trap_frame: &mut TrapFrame, vector: u32, from_user: bool) {
-    if from_user {
-        crate::rcu::user_exit();
-    }
-
+unsafe fn dispatch_irq(trap_frame: &mut TrapFrame, vector: u32) {
     let hardirq_guard = crate::exception::enter_hardirq();
     let rcu_irq = crate::rcu::irq_enter();
     let irq_outermost = rcu_irq.is_outermost();

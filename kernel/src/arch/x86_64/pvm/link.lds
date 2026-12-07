@@ -44,6 +44,7 @@ SECTIONS
         QUAD(pvm_rela_start)
         QUAD(pvm_rela_end)
         QUAD(pvm_bsp_entry)
+        QUAD(pvm_boot_fixmap_pt - pvm_link_bias)
     } :boot_ro
     .dynsym : { *(.dynsym) } :boot_ro
     .dynstr : { *(.dynstr) } :boot_ro
@@ -89,11 +90,14 @@ SECTIONS
         PROVIDE(kallsyms_names_index = .);
         PROVIDE(kallsyms_names = .);
         KEEP(*(.rodata.pvm.kallsyms))
+        . = ALIGN(8);
+        HIDDEN(pvm_boot_extent_base = .);
+        QUAD(pvm_boot_base)
         *(.rodata .rodata.* .lrodata .lrodata.*)
         *(.fixup .gcc_except_table .gcc_except_table.*)
         . = ALIGN(8);
         __start___ex_table = .;
-        *(__ex_table)
+        KEEP(*(__ex_table))
         __stop___ex_table = .;
         _erodata = .;
     } :image_ro
@@ -142,8 +146,10 @@ SECTIONS
     {
         _bss = .;
         *(.bss .bss.* .lbss .lbss.* COMMON)
-        _ebss = .;
         . = ALIGN(4096);
+        HIDDEN(pvm_boot_fixmap_pt = .);
+        . += 4096;
+        _ebss = .;
     } :image_rw
     _end = .;
 
@@ -152,8 +158,8 @@ SECTIONS
     HIDDEN(pvm_image_rw_gpa = LOADADDR(.data));
     HIDDEN(pvm_image_bss_gpa = LOADADDR(.bss));
     HIDDEN(pvm_image_end_gpa = _end - pvm_link_bias);
-    HIDDEN(pvm_image_pt_pages = 3 + ((pvm_image_end_gpa - 1) >> 30) - (pvm_image_gpa >> 30)
-                                  + ((pvm_image_end_gpa - 1) >> 21) - (pvm_image_gpa >> 21));
+    HIDDEN(pvm_bootstrap_pt_pages = 4 + ((pvm_image_end_gpa - 1) >> 30) - (pvm_image_gpa >> 30)
+                                      + ((pvm_image_end_gpa - 1) >> 21) - (pvm_image_gpa >> 21));
 
     .pvm.unsupported : { *(.interp .plt .plt.* .iplt .dynbss .relr.dyn) } :NONE
 
@@ -166,13 +172,15 @@ SECTIONS
     ASSERT(pvm_bsp_entry >= _text && pvm_bsp_entry < _etext,
            "pvm_bsp_entry must run in the relocated kernel image")
     ASSERT(pvm_image_end_gpa < 0x80000000, "PVM image exceeds the link window")
-    ASSERT(pvm_image_pt_pages * 4096 <= SIZEOF(.pvm.boot.page_table_pool),
-           "PVM image exceeds the bootstrap page-table pool")
+    ASSERT(pvm_bootstrap_pt_pages * 4096 <= SIZEOF(.pvm.boot.page_table_pool),
+           "PVM image and boot fixmap exceed the bootstrap page-table pool")
     ASSERT(pvm_image_rx_end_gpa == pvm_image_ro_gpa, "gap between PVM RX and RO pages")
     ASSERT(pvm_image_gpa < pvm_image_ro_gpa && pvm_image_ro_gpa < pvm_image_rw_gpa &&
            pvm_image_rw_gpa <= pvm_image_bss_gpa && pvm_image_bss_gpa <= pvm_image_end_gpa,
            "invalid PVM image segment boundaries")
     ASSERT(pvm_rela_start % 8 == 0, "unaligned ELF64 RELA table")
+    ASSERT(__stop___ex_table > __start___ex_table, "missing PVM exception table entries")
+    ASSERT((__stop___ex_table - __start___ex_table) % 16 == 0, "invalid PVM exception table size")
     ASSERT((pvm_rela_end - pvm_rela_start) % 24 == 0, "invalid ELF64 RELA table size")
     ASSERT(SIZEOF(.pvm.unsupported) == 0, "unsupported dynamic-linker sections in PVM image")
 

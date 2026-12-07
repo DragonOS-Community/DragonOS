@@ -62,31 +62,8 @@ fn do_start_kernel() {
 
     unsafe { mm_init() };
 
-    // crate::debug::jump_label::static_keys_init();
-    if scm_reinit().is_ok() {
-        if let Err(e) = textui_init() {
-            warn!("Failed to init textui: {:?}", e);
-        }
-    }
-    // 初始化内核命令行参数
-    kenrel_cmdline_param_manager().init();
-
-    boot_callback_except_early().expect("failed to initialize boot parameters");
-
-    init_intertrait();
-
-    syscall_init().expect("syscall init failed");
-
-    vfs_init().expect("vfs init failed");
-    driver_init().expect("driver init failed");
-
-    acpi_init().expect("acpi init failed");
-    crate::sched::sched_init();
-    process_init();
-    rcu::init();
-    if let Err(e) = cgroup2_init() {
-        warn!("cgroup2 init failed: {:?}", e);
-    }
+    init_platform_after_mm();
+    init_bootstrap_task();
     early_smp_init().expect("early smp init failed");
     irq_init().expect("irq init failed");
     #[cfg(not(target_arch = "riscv64"))]
@@ -110,14 +87,42 @@ fn do_start_kernel() {
     clocksource_boot_finish();
     #[cfg(target_arch = "x86_64")]
     crate::driver::clocksource::kvm_clock::init_boot_wall_clock();
-    Futex::init();
-    crate::bpf::init_bpf_system();
-    crate::debug::jump_label::static_keys_init();
+    init_kernel_services();
 
     #[cfg(all(target_arch = "x86_64", feature = "kvm"))]
     if crate::arch::vm::vmx::vmx_init().is_err() {
         log::warn!("vmx init failed, will not be enabled");
     }
+}
+
+pub(crate) fn init_platform_after_mm() {
+    if scm_reinit().is_ok() {
+        if let Err(e) = textui_init() {
+            warn!("Failed to init textui: {:?}", e);
+        }
+    }
+    kenrel_cmdline_param_manager().init();
+    boot_callback_except_early().expect("failed to initialize boot parameters");
+    init_intertrait();
+    syscall_init().expect("syscall init failed");
+    vfs_init().expect("vfs init failed");
+    driver_init().expect("driver init failed");
+    acpi_init().expect("acpi init failed");
+}
+
+pub(crate) fn init_bootstrap_task() {
+    crate::sched::sched_init();
+    process_init();
+    rcu::init();
+    if let Err(e) = cgroup2_init() {
+        warn!("cgroup2 init failed: {:?}", e);
+    }
+}
+
+pub(crate) fn init_kernel_services() {
+    Futex::init();
+    crate::bpf::init_bpf_system();
+    crate::debug::jump_label::static_keys_init();
 }
 
 /// 在内存管理初始化之前，执行的初始化

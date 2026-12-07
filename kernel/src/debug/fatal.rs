@@ -48,11 +48,11 @@ pub(crate) fn allocation_failure(layout: Layout) -> ! {
 pub(crate) fn halt_current_cpu() -> ! {
     unsafe { CurrentIrqArch::interrupt_disable() };
     loop {
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
         unsafe {
             core::arch::asm!("hlt", options(nomem, nostack))
         };
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(any(not(target_arch = "x86_64"), feature = "pvm"))]
         core::hint::spin_loop();
     }
 }

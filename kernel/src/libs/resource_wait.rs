@@ -522,7 +522,7 @@ impl ResourceWaitQueue {
         self as *const Self as usize
     }
 
-    fn wait<R>(
+    pub(crate) fn wait<R>(
         &self,
         mode: WaitMode,
         mut condition: impl FnMut() -> Option<R>,

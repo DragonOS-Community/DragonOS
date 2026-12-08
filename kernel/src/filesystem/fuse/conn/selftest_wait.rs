@@ -310,7 +310,7 @@ fn case(
                 let key = if kind.credit() {
                     publisher_background.wait_key()
                 } else {
-                    publisher_pending.wait_key()
+                    publisher_pending.response_wait.key()
                 };
                 let slept = poll(|| {
                     (if matches!(kind, Case::InitOrdinarySignal | Case::InitDirectoryLookup) {

@@ -588,7 +588,7 @@ impl FuseNode {
     pub(super) fn invalidate_clean_page_cache(&self) -> Result<(), SystemError> {
         if let Some(cache) = self.cached_page_cache() {
             cache.unmap_mapping_pages(0, None)?;
-            let _ = cache.manager().invalidate_all_clean();
+            let _ = cache.manager().invalidate_all_clean_resched();
         }
         Ok(())
     }

@@ -20,7 +20,7 @@ use crate::{
     filesystem::epoll::{event_poll::EPollItemList, event_poll::EventPoll, EPollEventType},
     libs::{
         mutex::Mutex,
-        resource_wait,
+        resource_wait::{self, ResourceWaitQueue, WaitMode},
         spinlock::SpinLock,
         wait_queue::{WaitQueue, Waiter},
     },
@@ -293,6 +293,7 @@ pub struct FusePendingState {
     unique: u64,
     opcode: u32,
     response: SpinLock<PendingCompletion>,
+    response_wait: ResourceWaitQueue,
     background_credit: SpinLock<Option<FuseBackgroundCredit>>,
     read_completion: Option<FuseReadCompletion>,
     outcome_unknown: AtomicBool,
@@ -513,13 +514,6 @@ pub(crate) enum FusePendingResult {
     ReadPagesDirect { bytes: usize },
 }
 
-#[derive(Clone, Copy)]
-enum FuseWaitMode {
-    Interruptible,
-    Killable,
-    Uninterruptible,
-}
-
 #[cfg(any(test, feature = "mm_selftest"))]
 enum FuseReadWaitOutcome {
     Complete(Result<FuseReadPagesReply, SystemError>),
@@ -560,6 +554,7 @@ impl FusePendingState {
             unique,
             opcode,
             response: SpinLock::new(PendingCompletion::Waiting),
+            response_wait: ResourceWaitQueue::new(),
             background_credit: SpinLock::new(background_credit),
             read_completion,
             outcome_unknown: AtomicBool::new(false),
@@ -649,7 +644,7 @@ impl FusePendingState {
         // exactly-once across replies, abort and teardown.
         let credit = self.background_credit.lock_irqsave().take();
         drop(credit);
-        resource_wait::notify_resource_all(self.wait_key());
+        self.response_wait.notify_all();
         true
     }
 
@@ -673,10 +668,6 @@ impl FusePendingState {
         }
     }
 
-    fn wait_key(&self) -> usize {
-        &self.response as *const SpinLock<PendingCompletion> as usize
-    }
-
     fn take_ready(&self) -> Option<(Result<FusePendingResult, SystemError>, FuseCompletionKind)> {
         let mut guard = self.response.lock_irqsave();
         if matches!(*guard, PendingCompletion::Ready(_, _)) {
@@ -690,24 +681,14 @@ impl FusePendingState {
 
     fn wait_terminal(
         &self,
-        mode: FuseWaitMode,
+        mode: WaitMode,
     ) -> Result<(Result<FusePendingResult, SystemError>, FuseCompletionKind), SystemError> {
         // Like Linux wait_event, an already published terminal result wins
         // over interruption. The post-error recheck covers concurrent publish.
         if let Some(ready) = self.take_ready() {
             return Ok(ready);
         }
-        let waited = match mode {
-            FuseWaitMode::Interruptible => {
-                resource_wait::wait_for_resource(self.wait_key(), true, || self.take_ready())
-            }
-            FuseWaitMode::Killable => {
-                resource_wait::wait_for_resource_killable(self.wait_key(), || self.take_ready())
-            }
-            FuseWaitMode::Uninterruptible => {
-                resource_wait::wait_for_resource(self.wait_key(), false, || self.take_ready())
-            }
-        };
+        let waited = self.response_wait.wait(mode, || self.take_ready());
         match waited {
             Ok(ready) => Ok(ready),
             Err(error) => self.take_ready().ok_or(error),
@@ -716,7 +697,7 @@ impl FusePendingState {
 
     #[cfg(any(test, feature = "mm_selftest"))]
     fn wait_read_pages_once(&self) -> FuseReadWaitOutcome {
-        match self.wait_terminal(FuseWaitMode::Interruptible) {
+        match self.wait_terminal(WaitMode::Interruptible) {
             Ok((result, _)) => FuseReadWaitOutcome::Complete(result.map(|result| match result {
                 FusePendingResult::Reply(reply) => FuseReadPagesReply::Contiguous(reply),
                 FusePendingResult::ReadPagesDirect { bytes } => {
@@ -729,21 +710,21 @@ impl FusePendingState {
 
     #[cfg(test)]
     fn wait_result(&self) -> Result<FusePendingResult, SystemError> {
-        self.wait_terminal(FuseWaitMode::Interruptible)?.0
+        self.wait_terminal(WaitMode::Interruptible)?.0
     }
 
     #[cfg(test)]
     pub(crate) fn wait_result_with_kind(
         &self,
     ) -> Result<(Result<FusePendingResult, SystemError>, FuseCompletionKind), SystemError> {
-        self.wait_terminal(FuseWaitMode::Interruptible)
+        self.wait_terminal(WaitMode::Interruptible)
     }
 
     pub(crate) fn wait_result_with_kind_uninterruptible(
         &self,
     ) -> Result<(Result<FusePendingResult, SystemError>, FuseCompletionKind), SystemError> {
         // Mapping/DMA lifecycle ownership stays live until a terminal result.
-        self.wait_terminal(FuseWaitMode::Uninterruptible)
+        self.wait_terminal(WaitMode::Uninterruptible)
     }
 }
 

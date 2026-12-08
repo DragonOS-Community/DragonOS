@@ -25,7 +25,7 @@ use super::super::protocol::{
 use super::{
     stats, trace, FuseCompletionKind, FuseConn, FusePendingResult, FusePendingState,
     FuseReplyCapacity, FuseReplyCapacitySource, FuseReplyContract, FuseRequest, FuseRequestCred,
-    FuseRequestTransport, FuseWaitMode,
+    FuseRequestTransport, WaitMode,
 };
 use crate::filesystem::fuse::reply::FuseReply;
 use crate::filesystem::{
@@ -437,7 +437,7 @@ impl FuseConn {
     ) -> Result<FusePendingResult, SystemError> {
         let no_interrupt = self.lock_inner().no_interrupt;
         if !no_interrupt {
-            match pending.wait_terminal(FuseWaitMode::Interruptible) {
+            match pending.wait_terminal(WaitMode::Interruptible) {
                 Ok((result, _)) => return result,
                 Err(SystemError::EINTR | SystemError::ERESTARTSYS) => {}
                 Err(error) => return Err(error),
@@ -447,14 +447,14 @@ impl FuseConn {
             }
         }
         if !forced {
-            match pending.wait_terminal(FuseWaitMode::Killable) {
+            match pending.wait_terminal(WaitMode::Killable) {
                 Ok((result, _)) => return result,
                 Err(SystemError::EINTR | SystemError::ERESTARTSYS) => {}
                 Err(error) => return Err(error),
             }
             self.cancel_queued_request(pending);
         }
-        pending.wait_terminal(FuseWaitMode::Uninterruptible)?.0
+        pending.wait_terminal(WaitMode::Uninterruptible)?.0
     }
 
     /// Called only after successful userspace delivery or virtqueue submission.
@@ -946,9 +946,7 @@ mod tests {
         conn.cancel_queued_request(&pending);
         assert!(!conn.has_pending_ordinary_requests());
         assert!(!conn.has_processing_request(unique));
-        let (result, kind) = pending
-            .wait_terminal(FuseWaitMode::Uninterruptible)
-            .unwrap();
+        let (result, kind) = pending.wait_terminal(WaitMode::Uninterruptible).unwrap();
         assert!(matches!(result, Err(SystemError::EINTR)));
         assert_eq!(kind, FuseCompletionKind::NeverSubmitted);
         conn.cancel_queued_request(&pending);

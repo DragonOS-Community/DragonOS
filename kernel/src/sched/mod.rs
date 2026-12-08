@@ -221,9 +221,21 @@ pub fn select_task_rq(
         return current_cpu;
     }
 
-    if pcb.flags().contains(ProcessFlags::KTHREAD)
-        || pcb.sched_info().sched_class() != SchedClass::Fair
-    {
+    if pcb.sched_info().sched_class() != SchedClass::Fair {
+        return fallback_cpu;
+    }
+
+    if pcb.flags().contains(ProcessFlags::KTHREAD) {
+        // Keep cache locality and the existing affinity-change fallback.
+        // Redirect remote wakeups without turning local ones into IPIs.
+        if wake_flags.contains(WakeupFlags::WF_TTWU)
+            && prev_cpu != current_cpu
+            && smp_cpu_manager_initialized()
+            && cpu_allowed_and_online(allowed, prev_cpu)
+            && !IDLE_CPUS.get(prev_cpu)
+        {
+            return pick_idle_cpu(allowed).unwrap_or(fallback_cpu);
+        }
         return fallback_cpu;
     }
 

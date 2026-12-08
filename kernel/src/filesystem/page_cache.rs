@@ -3143,6 +3143,23 @@ impl PageCache {
         }
     }
 
+    fn snapshot_all_page_indices(&self) -> Vec<usize> {
+        let mut indices = Vec::new();
+        loop {
+            let guard = self.inner.lock();
+            // Every key in the ordered index also occupies a slot in pages.
+            let required = guard.pages.len();
+            if required <= indices.capacity() {
+                indices.extend(guard.page_indices.iter().copied());
+                return indices;
+            }
+            drop(guard);
+            // The buffer is still empty. Grow it before reacquiring the lock
+            // and recheck the bound in case another task has inserted pages.
+            indices.reserve(required);
+        }
+    }
+
     fn remove_clean_page_candidate(
         &self,
         page_index: usize,

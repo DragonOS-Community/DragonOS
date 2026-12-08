@@ -238,7 +238,7 @@ impl PageCacheManager {
             return Ok(0);
         }
 
-        let indices = cache.clean_evict_indices(None);
+        let indices = cache.snapshot_all_page_indices();
         let mut batches = indices.chunks(RESCHED_BATCH).peekable();
         let mut dropped = 0;
         while let Some(batch) = batches.next() {

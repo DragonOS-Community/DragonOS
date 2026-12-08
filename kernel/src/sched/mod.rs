@@ -20,7 +20,7 @@ pub mod syscall;
 
 use core::{
     intrinsics::{likely, unlikely},
-    sync::atomic::{compiler_fence, fence, AtomicUsize, Ordering},
+    sync::atomic::{compiler_fence, fence, AtomicU8, AtomicUsize, Ordering},
 };
 
 use alloc::{
@@ -506,11 +506,20 @@ pub trait SchedArch {
     fn initial_setup_sched_local() {}
 }
 
+#[repr(u8)]
+enum ReschedIpi {
+    Immediate,
+    Deferred,
+    Pending,
+}
+
 /// ## PerCpu的运行队列，其中维护了各个调度器对应的rq
 #[allow(dead_code)]
 #[derive(Debug)]
 pub struct CpuRunQueue {
     lock: SpinLock<()>,
+    // Accessed under the rq lock. Only remote enqueue collects notifications.
+    resched_ipi: AtomicU8,
 
     cpu: ProcessorId,
     clock_task: u64,
@@ -569,6 +578,7 @@ impl CpuRunQueue {
     pub fn new(cpu: ProcessorId) -> Self {
         Self {
             lock: SpinLock::new(()),
+            resched_ipi: AtomicU8::new(ReschedIpi::Immediate as u8),
             cpu,
             clock_task: 0,
             clock: 0,
@@ -1048,8 +1058,12 @@ impl CpuRunQueue {
             return;
         }
 
-        // 向目标cpu发送重调度ipi
-        send_resched_ipi(cpu);
+        if self.resched_ipi.load(Ordering::Relaxed) == ReschedIpi::Immediate as u8 {
+            send_resched_ipi(cpu);
+        } else {
+            self.resched_ipi
+                .store(ReschedIpi::Pending as u8, Ordering::Relaxed);
+        }
     }
 
     /// 选择下一个task
@@ -1580,6 +1594,7 @@ fn __set_task_cpu(pcb: &Arc<ProcessControlBlock>, cpu: ProcessorId) {
 }
 
 /// 对标 Linux ttwu_queue + ttwu_do_activate
+/// The caller keeps local IRQs disabled through enqueue and notification.
 pub fn enqueue_task_on_cpu(
     pcb: &Arc<ProcessControlBlock>,
     target_cpu: ProcessorId,
@@ -1594,7 +1609,12 @@ pub fn enqueue_task_on_cpu(
     pcb.sched_info().set_on_cpu(Some(target_cpu));
 
     let rq = cpu_rq(target_cpu.data() as usize);
-    let (rq, _guard) = rq.self_lock();
+    let (rq, guard) = rq.self_lock();
+    let remote = target_cpu != smp_get_processor_id();
+    if remote {
+        rq.resched_ipi
+            .store(ReschedIpi::Deferred as u8, Ordering::Relaxed);
+    }
 
     rq.update_rq_clock();
 
@@ -1614,6 +1634,19 @@ pub fn enqueue_task_on_cpu(
     }
 
     rq.check_preempt_current(pcb, wake_flags);
+    let notify = if remote {
+        let pending = rq.resched_ipi.load(Ordering::Relaxed) == ReschedIpi::Pending as u8;
+        rq.resched_ipi
+            .store(ReschedIpi::Immediate as u8, Ordering::Relaxed);
+        pending
+    } else {
+        false
+    };
+    // Publish the runnable task before waking a CPU that needs this lock.
+    drop(guard);
+    if notify {
+        send_resched_ipi(target_cpu);
+    }
 }
 
 pub fn request_task_migration(

@@ -3207,8 +3207,12 @@ impl PageCache {
         if self.is_shmem() {
             return 0;
         }
+        self.evict_clean_page_indices(&self.clean_evict_indices(range))
+    }
+
+    fn evict_clean_page_indices(&self, indices: &[usize]) -> usize {
         let mut evicted = 0;
-        for page_index in self.clean_evict_indices(range) {
+        for &page_index in indices {
             if let Some(page) = self.remove_clean_page_candidate(page_index, true) {
                 detach_pages_from_reclaimer_batched(core::iter::once(&page));
                 let removed = page_manager_lock().remove_page_if_same(&page);

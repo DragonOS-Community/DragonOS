@@ -228,6 +228,28 @@ impl PageCacheManager {
         Ok(dropped)
     }
 
+    /// Invalidate clean file pages, consuming pending reschedules between batches.
+    /// Call from task context with interrupts enabled and preemption permitted.
+    pub(crate) fn invalidate_all_clean_resched(&self) -> Result<usize, SystemError> {
+        const RESCHED_BATCH: usize = 32;
+
+        let cache = self.upgrade()?;
+        if cache.is_shmem() {
+            return Ok(0);
+        }
+
+        let indices = cache.clean_evict_indices(None);
+        let mut batches = indices.chunks(RESCHED_BATCH).peekable();
+        let mut dropped = 0;
+        while let Some(batch) = batches.next() {
+            dropped += cache.evict_clean_page_indices(batch);
+            if batches.peek().is_some() {
+                crate::sched::cond_resched();
+            }
+        }
+        Ok(dropped)
+    }
+
     pub(crate) fn discard_clean_page(&self, page_index: usize) -> Result<(), SystemError> {
         let cache = self.upgrade()?;
         if cache.is_shmem() {

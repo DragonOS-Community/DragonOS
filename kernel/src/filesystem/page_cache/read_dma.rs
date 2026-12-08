@@ -217,9 +217,12 @@ impl PageCacheReadDmaReservation {
             item.entry
                 .account_state_transition(PageState::Loading, PageState::UpToDate);
             item.entry.set_state(PageState::UpToDate);
-            item.entry.notify_waiters();
         }
         drop(inner);
+
+        for item in self.items.iter() {
+            item.entry.notify_waiters();
+        }
         Ok(())
     }
 

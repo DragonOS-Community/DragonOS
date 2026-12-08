@@ -1,7 +1,4 @@
-use core::{
-    hint::spin_loop,
-    sync::atomic::{fence, Ordering},
-};
+use core::sync::atomic::{fence, Ordering};
 
 use log::info;
 use x86::msr::{
@@ -129,13 +126,13 @@ impl LocalAPIC for X2Apic {
 
     fn write_icr(&self, icr: x86::apic::Icr) {
         unsafe {
+            // The x2APIC MSR write can be non-serializing. Publish state before
+            // sending the IPI. The x2APIC ICR has no Delivery Status bit.
+            core::arch::asm!("mfence", "lfence", options(nostack, preserves_flags));
             wrmsr(
                 IA32_X2APIC_ICR,
                 ((icr.upper() as u64) << 32) | icr.lower() as u64,
             );
-            while ((rdmsr(IA32_X2APIC_ICR) >> 12) & 0x1) != 0 {
-                spin_loop();
-            }
-        };
+        }
     }
 }

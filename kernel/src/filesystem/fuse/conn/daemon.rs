@@ -1,6 +1,7 @@
 use alloc::{sync::Arc, vec, vec::Vec};
 use core::{mem::size_of, sync::atomic::Ordering};
 
+use hashbrown::hash_map::Entry;
 use num_traits::FromPrimitive;
 use system_error::SystemError;
 
@@ -846,21 +847,18 @@ impl FuseConn {
         payload_len: usize,
     ) -> Result<(), SystemError> {
         let pending = {
-            let g = self.lock_inner();
+            let mut g = self.lock_inner();
             if !g.connected || g.teardown_started {
                 return Err(SystemError::ENOENT);
             }
-            let pending = g
-                .processing
-                .get(&unique)
-                .cloned()
-                .ok_or(SystemError::ENOENT)?;
-            if pending.opcode != FUSE_READ {
+            let Entry::Occupied(entry) = g.processing.entry(unique) else {
+                return Err(SystemError::ENOENT);
+            };
+            if entry.get().opcode != FUSE_READ {
                 return Err(SystemError::EINVAL);
             }
-            pending
+            entry.remove()
         };
-        self.claim_pending_reply(unique, &pending, |_| {})?;
         if pending.complete_read_pages_direct(payload_len) {
             stats::on_fuse_reply_complete(FUSE_READ, 0, payload_len);
             trace::trace_fuse_reply_complete(unique, FUSE_READ, 0, payload_len as u64);
@@ -1047,7 +1045,7 @@ mod tests {
 
     use system_error::SystemError;
 
-    use crate::filesystem::fuse::protocol::FUSE_FORGET;
+    use crate::filesystem::fuse::protocol::{fuse_pack_struct, FuseReadIn, FUSE_FORGET};
 
     use super::super::request::queue_test_request;
     use super::*;
@@ -1245,6 +1243,48 @@ mod tests {
             pending.unwrap().wait_complete(),
             Err(SystemError::ENOTCONN)
         ));
+    }
+
+    #[test]
+    fn direct_read_completion_claims_only_a_live_read_once() {
+        let conn = FuseConn::new_for_virtiofs(8192, 8192);
+        let (lookup, _, _) = queue_test_request(&conn, FUSE_LOOKUP, 1, &[], true);
+        let read_in = FuseReadIn {
+            fh: 0,
+            offset: 0,
+            size: 16,
+            read_flags: 0,
+            lock_owner: 0,
+            flags: 0,
+            padding: 0,
+        };
+        let payload = fuse_pack_struct(&read_in);
+        let (read, _, pending) = queue_test_request(&conn, FUSE_READ, 1, payload, true);
+        conn.dequeue_virtiofs_ordinary_request(8192).unwrap();
+        conn.dequeue_virtiofs_ordinary_request(8192).unwrap();
+
+        assert_eq!(
+            conn.complete_read_pages_direct(lookup, 16),
+            Err(SystemError::EINVAL)
+        );
+        assert!(conn.has_processing_request(lookup));
+        conn.complete_read_pages_direct(read, 16).unwrap();
+        assert!(matches!(
+            pending.unwrap().wait_read_pages_complete().unwrap(),
+            super::super::FuseReadPagesReply::Direct { bytes: 16 }
+        ));
+        assert_eq!(
+            conn.complete_read_pages_direct(read, 16),
+            Err(SystemError::ENOENT)
+        );
+
+        let (aborted_read, _, _) = queue_test_request(&conn, FUSE_READ, 1, payload, true);
+        conn.dequeue_virtiofs_ordinary_request(8192).unwrap();
+        conn.abort();
+        assert_eq!(
+            conn.complete_read_pages_direct(aborted_read, 16),
+            Err(SystemError::ENOENT)
+        );
     }
 
     #[test]

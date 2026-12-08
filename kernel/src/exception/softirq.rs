@@ -6,7 +6,7 @@ use core::{
     intrinsics::unlikely,
     mem::{self, MaybeUninit},
     ptr::null_mut,
-    sync::atomic::{compiler_fence, fence, AtomicI16, AtomicPtr, AtomicU64, Ordering},
+    sync::atomic::{compiler_fence, fence, AtomicBool, AtomicPtr, AtomicU64, Ordering},
 };
 
 use alloc::{boxed::Box, sync::Arc, vec::Vec};
@@ -62,12 +62,7 @@ pub fn softirq_vectors() -> &'static Softirq {
 #[inline]
 pub fn in_softirq() -> bool {
     let softirq = SOFTIRQ_VECTORS.load(Ordering::Acquire);
-    !softirq.is_null()
-        && unsafe { &*softirq }
-            .cpu_running_count()
-            .get()
-            .load(Ordering::Relaxed)
-            > 0
+    !softirq.is_null() && unsafe { &*softirq }.active.get().load(Ordering::Relaxed)
 }
 
 /// 软中断向量号码
@@ -119,12 +114,11 @@ pub struct Softirq {
     /// transaction its ordering; atomics avoid manufacturing aliased mutable
     /// references to a global array across CPUs.
     cpu_pending: PerCpuVar<AtomicU64>,
-    /// 软中断嵌套层数（per cpu）
-    cpu_running_count: PerCpuVar<AtomicI16>,
+    /// Set while the local CPU is serving a batch. Local IRQs may nest, but
+    /// their exit must leave newly raised softirqs for the active executor.
+    active: PerCpuVar<AtomicBool>,
 }
 impl Softirq {
-    /// 每个CPU最大嵌套的软中断数量
-    const MAX_RUNNING_PER_CPU: i16 = 3;
     fn new() -> Softirq {
         let mut data: [MaybeUninit<Option<Arc<dyn SoftirqVec>>>; MAX_SOFTIRQ_NUM as usize] =
             unsafe { MaybeUninit::uninit().assume_init() };
@@ -137,9 +131,9 @@ impl Softirq {
             mem::transmute::<_, [Option<Arc<dyn SoftirqVec>>; MAX_SOFTIRQ_NUM as usize]>(data)
         };
 
-        let mut percpu_count = Vec::with_capacity(PerCpu::MAX_CPU_NUM as usize);
-        percpu_count.resize_with(PerCpu::MAX_CPU_NUM as usize, || AtomicI16::new(0));
-        let cpu_running_count = PerCpuVar::new(percpu_count).unwrap();
+        let mut active = Vec::with_capacity(PerCpu::MAX_CPU_NUM as usize);
+        active.resize_with(PerCpu::MAX_CPU_NUM as usize, || AtomicBool::new(false));
+        let active = PerCpuVar::new(active).unwrap();
 
         let mut pending = Vec::with_capacity(PerCpu::MAX_CPU_NUM as usize);
         pending.resize_with(PerCpu::MAX_CPU_NUM as usize, || AtomicU64::new(0));
@@ -148,12 +142,8 @@ impl Softirq {
         return Softirq {
             table: RwLock::new(data),
             cpu_pending,
-            cpu_running_count,
+            active,
         };
-    }
-
-    fn cpu_running_count(&self) -> &PerCpuVar<AtomicI16> {
-        return &self.cpu_running_count;
     }
 
     #[inline]
@@ -215,15 +205,11 @@ impl Softirq {
     }
 
     #[inline(never)]
-    fn do_softirq(&self) {
+    fn run_pending(&self, active: &AtomicBool) {
         ProcessManager::preempt_disable();
         let _preempt_guard = SoftirqPreemptGuard;
-        if self.cpu_running_count().get().load(Ordering::SeqCst) >= Self::MAX_RUNNING_PER_CPU {
-            // 当前CPU的软中断嵌套层数已经达到最大值，不再执行
-            return;
-        }
-        // 创建一个RunningCountGuard，当退出作用域时，会自动将cpu_running_count减1
-        let _count_guard = RunningCountGuard::new(self.cpu_running_count());
+        active.store(true, Ordering::Relaxed);
+        let _active_guard = SoftirqActiveGuard(active);
         // Match Linux softirq context accounting: softirq handlers run with a
         // non-zero preempt count even though local IRQs may be enabled below.
         // This prevents a timer IRQ nested inside task-context softirq handling
@@ -315,27 +301,11 @@ impl Softirq {
     }
 }
 
-/// 当前CPU的软中断嵌套层数的计数器守卫
-///
-/// 当进入作用域时，会自动将cpu_running_count加1，
-/// 当退出作用域时，会自动将cpu_running_count减1
-struct RunningCountGuard<'a> {
-    cpu_running_count: &'a AtomicI16,
-}
+struct SoftirqActiveGuard<'a>(&'a AtomicBool);
 
-impl<'a> RunningCountGuard<'a> {
-    fn new(cpu_running_count: &'a PerCpuVar<AtomicI16>) -> RunningCountGuard<'a> {
-        let local_count = cpu_running_count.get();
-        local_count.fetch_add(1, Ordering::SeqCst);
-        return RunningCountGuard {
-            cpu_running_count: local_count,
-        };
-    }
-}
-
-impl Drop for RunningCountGuard<'_> {
+impl Drop for SoftirqActiveGuard<'_> {
     fn drop(&mut self) {
-        self.cpu_running_count.fetch_sub(1, Ordering::SeqCst);
+        self.0.store(false, Ordering::Relaxed);
     }
 }
 
@@ -368,6 +338,13 @@ pub(crate) fn do_softirq() {
         return;
     }
 
+    // IRQ exit can interrupt BH restoration or softirqd. Keep pending intact
+    // for the outer executor and preserve its per-CPU accounting start time.
+    let active = vectors.active.get();
+    if active.load(Ordering::Relaxed) {
+        return;
+    }
+
     fence(Ordering::SeqCst);
     // Like Linux ksoftirqd, charge daemon work to its schedulable task.
     // Identity also covers IRQ-exit softirqs outside its draining section.
@@ -375,7 +352,7 @@ pub(crate) fn do_softirq() {
     if account_irq {
         IrqTime::irqtime_start();
     }
-    vectors.do_softirq();
+    vectors.run_pending(active);
     if account_irq {
         IrqTime::irqtime_account_irq(ProcessManager::current_pcb(), false);
     }

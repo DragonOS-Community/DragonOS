@@ -95,6 +95,20 @@ Environment variables that adjust the launch:
 - `AUTO_TEST=syscall|dunit`: run the corresponding tests automatically after boot
 - `QEMU_GDB_WAIT=1`: with `nix run .#start-debug-x86_64`, wait for a GDB connection (`nix run .#gdb-x86_64`) before booting
 
+## Booting with Cloud Hypervisor
+
+On an x86_64 Linux host with read/write access to `/dev/kvm`, build the kernel, prepare the rootfs, then launch the VM with its serial console attached to your terminal.
+
+```shell
+nix develop -c make kernel ARCH=x86_64
+nix run .#rootfs-x86_64
+make cloud-hypervisor
+```
+
+The target downloads and verifies the official Cloud Hypervisor v55.0 binary. Set `CLOUD_HYPERVISOR_BIN` to use an existing copy of that binary. The VM writes directly to `bin/disk-image-x86_64.img`. Set `CLOUD_HYPERVISOR_DISK_IMAGE` to use another writable raw rootfs image and `CLOUD_HYPERVISOR_CMDLINE` to override the kernel command line.
+
+On a host that provides PVM, use `nix develop -c make kernel ARCH=x86_64 KERNEL_FEATURES=pvm` to build the PVM kernel and `make cloud-hypervisor KERNEL_FEATURES=pvm` to boot it.
+
 ## Build and Run in One Step
 
 ```shell

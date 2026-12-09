@@ -4,7 +4,9 @@ include kernel/features.mk
 
 ifneq ($(pvm_build),)
 ifneq ($(MAKECMDGOALS),kernel)
-$(error PVM builds must use 'make kernel ARCH=x86_64 KERNEL_FEATURES=pvm' as a standalone target; native packaging and run targets cannot consume the PVM ELF)
+ifneq ($(MAKECMDGOALS),cloud-hypervisor)
+$(error Use standalone targets 'make kernel ARCH=x86_64 KERNEL_FEATURES=pvm' and 'make cloud-hypervisor ARCH=x86_64 KERNEL_FEATURES=pvm'; native packaging and QEMU targets cannot consume the PVM ELF)
+endif
 endif
 ifneq ($(ARCH),x86_64)
 $(error The pvm feature requires ARCH=x86_64)
@@ -226,6 +228,10 @@ else
 	sh -c "cd tools && bash run-qemu.sh --bios=legacy --display=nographic && cd .."
 endif
 
+.PHONY: cloud-hypervisor
+cloud-hypervisor:
+	@bash tools/run-cloud-hypervisor.sh "$(ARCH)" "bin/kernel/$(if $(pvm_build),pvm/)kernel.elf"
+
 # 启动virtiofsd（用于virtiofs功能验证）
 .PHONY: virtiofsd
 virtiofsd:
@@ -378,6 +384,7 @@ help:
 	@echo ""
 	@echo "运行:"
 	@echo "  make qemu             - 不编译，直接从已有的磁盘镜像启动运行"
+	@echo "  make cloud-hypervisor - 使用 Cloud Hypervisor v55.0 无图形启动 x86_64（可选 KERNEL_FEATURES=pvm）"
 	@echo "  make qemu-virtiofs-nographic - 不编译，以nographic方式启动并启用virtiofs设备"
 	@echo "  make qemu-uefi        - 不编译，直接从已有的磁盘镜像以UEFI启动运行"
 	@echo "  make virtiofsd        - 启动virtiofsd（读取tools/virtiofs/env.sh）"

@@ -95,6 +95,20 @@ nix run .#start-x86_64
 - `AUTO_TEST=syscall|dunit`：开机后自动运行对应测试
 - `QEMU_GDB_WAIT=1`：配合 `nix run .#start-debug-x86_64` 使用，启动后等待 GDB 连接（`nix run .#gdb-x86_64`）
 
+## 使用 Cloud Hypervisor 启动
+
+在可读写 `/dev/kvm` 的 x86_64 Linux 主机上，编译内核、准备 rootfs，然后通过当前终端的串口启动虚拟机。
+
+```shell
+nix develop -c make kernel ARCH=x86_64
+nix run .#rootfs-x86_64
+make cloud-hypervisor
+```
+
+启动目标会下载并校验官方 Cloud Hypervisor v55.0，也可用 `CLOUD_HYPERVISOR_BIN` 指定已下载的官方二进制。虚拟机直接读写 `bin/disk-image-x86_64.img`。可用 `CLOUD_HYPERVISOR_DISK_IMAGE` 指定另一个可写的 raw rootfs 镜像，用 `CLOUD_HYPERVISOR_CMDLINE` 覆盖内核命令行。
+
+在提供 PVM 的主机上，构建和启动时分别执行 `nix develop -c make kernel ARCH=x86_64 KERNEL_FEATURES=pvm` 和 `make cloud-hypervisor KERNEL_FEATURES=pvm`。
+
 ## 一键构建并运行
 
 ```shell

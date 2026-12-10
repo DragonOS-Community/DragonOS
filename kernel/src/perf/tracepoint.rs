@@ -1,25 +1,19 @@
-use super::Result;
-use crate::bpf::helper::BPF_HELPER_FUN_SET;
+use super::{MemoryAllocationError, Result};
 use crate::bpf::prog::BpfProg;
 use crate::filesystem::page_cache::PageCache;
 use crate::libs::casting::DowncastArc;
 use crate::libs::mutex::{Mutex, MutexGuard};
 use crate::perf::util::PerfProbeConfig;
 use crate::perf::BasicPerfEbpfCallBack;
-#[cfg(target_arch = "x86_64")]
-use crate::perf::JITMem;
 use crate::tracepoint::{TracePoint, TracePointCallBackFunc};
 use crate::{
     filesystem::vfs::{file::File, FilePrivateData, FileSystem, IndexNode},
     perf::{util::PerfProbeArgs, PerfEventOps},
 };
-#[cfg(target_arch = "x86_64")]
-use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::{string::String, vec::Vec};
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use rbpf::EbpfVmRaw;
 use system_error::SystemError;
 
 pub struct TracepointPerfEvent {
@@ -129,46 +123,15 @@ impl TracePointCallBackFunc for TracePointPerfCallBack {
 }
 
 impl PerfEventOps for TracepointPerfEvent {
-    fn set_bpf_prog(&self, bpf_prog: Arc<File>) -> Result<()> {
+    fn set_bpf_prog(&self, bpf_prog: Arc<File>) -> Result<(), MemoryAllocationError> {
         static CALLBACK_ID: AtomicUsize = AtomicUsize::new(0);
 
         let file = bpf_prog
             .inode()
             .downcast_arc::<BpfProg>()
             .ok_or(SystemError::EINVAL)?;
-        let prog_slice = file.insns();
-
-        let prog_slice =
-            unsafe { core::slice::from_raw_parts(prog_slice.as_ptr(), prog_slice.len()) };
-        let mut vm = EbpfVmRaw::new(Some(prog_slice)).map_err(|e| {
-            log::error!("create ebpf vm failed: {:?}", e);
-            SystemError::EINVAL
-        })?;
-        for (id, f) in BPF_HELPER_FUN_SET.get() {
-            vm.register_helper(*id, *f)
-                .map_err(|_| SystemError::EINVAL)?;
-        }
-
-        // create a callback to execute the ebpf prog
-        let callback: Arc<dyn TracePointCallBackFunc>;
-
-        #[cfg(target_arch = "x86_64")]
-        {
-            log::info!("Using JIT compilation for BPF program on x86_64 architecture");
-            let jit_mem = Box::new(JITMem::new());
-            let jit_mem = Box::leak(jit_mem);
-            let jit_mem_addr = core::ptr::from_ref::<JITMem>(jit_mem) as usize;
-            vm.set_jit_exec_memory(jit_mem).unwrap();
-            vm.jit_compile().unwrap();
-            let basic_callback = BasicPerfEbpfCallBack::new(file, vm, jit_mem_addr);
-            callback = Arc::new(TracePointPerfCallBack(basic_callback));
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            vm.register_allowed_memory(0..u64::MAX);
-            let basic_callback = BasicPerfEbpfCallBack::new(file, vm);
-            callback = Arc::new(TracePointPerfCallBack(basic_callback));
-        }
+        let callback = Arc::try_new(TracePointPerfCallBack(BasicPerfEbpfCallBack::new(file)?))
+            .map_err(|_| MemoryAllocationError::Physical)?;
 
         let id = CALLBACK_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let mut state = self.state.lock();

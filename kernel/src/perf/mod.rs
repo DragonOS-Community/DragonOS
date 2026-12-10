@@ -11,7 +11,9 @@ mod util;
 
 pub(crate) use util::{PERF_TYPE_KPROBE, PERF_TYPE_UPROBE};
 
+#[cfg(target_arch = "x86_64")]
 use crate::arch::MMArch;
+use crate::bpf::helper::BPF_HELPER_FUN_SET;
 use crate::bpf::prog::BpfProg;
 use crate::filesystem::anon_inode::{anon_inode_metadata, anon_inode_path, AnonInodeFs};
 use crate::filesystem::epoll::event_poll::EPollItemList;
@@ -27,11 +29,15 @@ use crate::include::bindings::linux_bpf::{
 };
 use crate::libs::casting::DowncastArc;
 use crate::libs::mutex::MutexGuard;
+use crate::mm::allocation::MemoryAllocationError;
+#[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
 use crate::mm::allocator::page_frame::{
     allocate_page_frames, deallocate_page_frames, PageFrameCount, PhysPageFrame,
 };
 use crate::mm::fault::{PageFaultHandler, PageFaultMessage};
-use crate::mm::{MemoryManagementArch, VirtAddr, VmFaultReason};
+use crate::mm::VmFaultReason;
+#[cfg(target_arch = "x86_64")]
+use crate::mm::{MemoryManagementArch, VirtAddr};
 use crate::perf::bpf::BpfPerfEvent;
 use crate::perf::util::{PerfEventIoc, PerfEventOpenFlags, PerfProbeArgs, PerfProbeConfig};
 use crate::process::ProcessManager;
@@ -42,14 +48,14 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::ffi::c_void;
 use core::fmt::Debug;
-use core::ops::{Deref, DerefMut};
+use core::ops::Deref;
 use intertrait::{CastFrom, CastFromSync};
 use log::info;
 use num_traits::FromPrimitive;
 use rbpf::EbpfVmRaw;
 use system_error::SystemError;
 
-type Result<T> = core::result::Result<T, SystemError>;
+type Result<T, E = SystemError> = core::result::Result<T, E>;
 
 pub trait PerfEventOps: Send + Sync + Debug + CastFromSync + CastFrom + IndexNode {
     /// Non-blocking final-close notification.
@@ -60,8 +66,8 @@ pub trait PerfEventOps: Send + Sync + Debug + CastFromSync + CastFrom + IndexNod
     /// destruction remains in the sleepable `release()` hook.
     fn begin_release(&self) {}
     /// Set the bpf program for the perf event
-    fn set_bpf_prog(&self, _bpf_prog: Arc<File>) -> Result<()> {
-        Err(SystemError::ENOSYS)
+    fn set_bpf_prog(&self, _bpf_prog: Arc<File>) -> Result<(), MemoryAllocationError> {
+        Err(SystemError::ENOSYS.into())
     }
     /// Enable the perf event
     fn enable(&self) -> Result<()> {
@@ -99,111 +105,123 @@ pub trait PerfEventOps: Send + Sync + Debug + CastFromSync + CastFrom + IndexNod
     }
 }
 
-pub struct JITMem {
-    virt_addr: VirtAddr,
-    page_count: PageFrameCount,
+#[cfg(target_arch = "x86_64")]
+struct JitMemory {
+    address: VirtAddr,
+    len: usize,
+    #[cfg(feature = "pvm")]
+    allocation: crate::mm::vmalloc::VmAllocation,
+    #[cfg(not(feature = "pvm"))]
+    frame: PhysPageFrame,
 }
 
-impl JITMem {
-    pub fn new() -> Self {
-        let (paddr, page_count) =
-            unsafe { allocate_page_frames(PageFrameCount::new(1)) }.expect("JITMem alloc failed");
-        Self {
-            virt_addr: unsafe { MMArch::phys_2_virt(paddr) }.unwrap(),
-            page_count,
-        }
-    }
-
-    /// Allocate enough executable memory for rbpf's current x86_64 emitter.
-    ///
-    /// Each eBPF instruction expands to less than 128 bytes in that emitter;
-    /// the one-page minimum also covers its fixed prologue and epilogue. Keep
-    /// this bound here, next to the allocation, so a larger program cannot
-    /// reach rbpf's fixed-buffer assertion.
-    pub fn try_for_bpf_program(program_len: usize) -> Result<Self> {
+#[cfg(target_arch = "x86_64")]
+impl JitMemory {
+    fn new(program_len: usize) -> Result<Self, MemoryAllocationError> {
         const BPF_INSN_SIZE: usize = 8;
+        // The pinned emitter expands each slot to less than 128 bytes.
+        // Allow separately for the fixed entry and exit sequences.
         const MAX_JIT_BYTES_PER_INSN: usize = 128;
+        const MAX_JIT_FIXED_BYTES: usize = 128;
 
         if program_len == 0 || !program_len.is_multiple_of(BPF_INSN_SIZE) {
-            return Err(SystemError::EINVAL);
+            return Err(SystemError::EINVAL.into());
         }
-        let instruction_count = program_len / BPF_INSN_SIZE;
-        let required = instruction_count
+        let len = (program_len / BPF_INSN_SIZE)
             .checked_mul(MAX_JIT_BYTES_PER_INSN)
-            .ok_or(SystemError::E2BIG)?
-            .max(MMArch::PAGE_SIZE);
-        let allocation_size = required
-            .checked_add(MMArch::PAGE_SIZE - 1)
-            .ok_or(SystemError::E2BIG)?
-            & !(MMArch::PAGE_SIZE - 1);
-        let requested = PageFrameCount::new(allocation_size / MMArch::PAGE_SIZE);
-        let (paddr, page_count) =
-            unsafe { allocate_page_frames(requested) }.ok_or(SystemError::ENOMEM)?;
-        let Some(virt_addr) = (unsafe { MMArch::phys_2_virt(paddr) }) else {
-            unsafe { deallocate_page_frames(PhysPageFrame::new(paddr), page_count) };
-            return Err(SystemError::ENOMEM);
-        };
-        Ok(Self {
-            virt_addr,
-            page_count,
-        })
-    }
-}
+            .and_then(|bytes| bytes.checked_add(MAX_JIT_FIXED_BYTES))
+            .and_then(|bytes| bytes.checked_next_multiple_of(MMArch::PAGE_SIZE))
+            .ok_or(SystemError::E2BIG)?;
 
-impl Deref for JITMem {
-    type Target = [u8];
-
-    fn deref(&self) -> &Self::Target {
-        unsafe {
-            let ptr = self.virt_addr.as_ptr();
-            core::slice::from_raw_parts(ptr, self.page_count.bytes())
+        #[cfg(feature = "pvm")]
+        {
+            let layout = core::alloc::Layout::from_size_align(len, MMArch::PAGE_SIZE)
+                .map_err(|_| SystemError::E2BIG)?;
+            let allocation = crate::mm::vmalloc::VmAllocation::try_new_jit(layout)?;
+            Ok(Self {
+                address: allocation.address(),
+                len,
+                allocation,
+            })
+        }
+        #[cfg(not(feature = "pvm"))]
+        {
+            let requested = PageFrameCount::new(len / MMArch::PAGE_SIZE);
+            let (paddr, page_count) = unsafe { allocate_page_frames(requested) }
+                .ok_or(MemoryAllocationError::Physical)?;
+            let frame = PhysPageFrame::new(paddr);
+            let Some(address) = (unsafe { MMArch::phys_2_virt(paddr) }) else {
+                unsafe { deallocate_page_frames(frame, page_count) };
+                return Err(SystemError::ENOMEM.into());
+            };
+            Ok(Self {
+                address,
+                len: page_count.bytes(),
+                frame,
+            })
         }
     }
 }
 
-impl DerefMut for JITMem {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        unsafe {
-            let ptr = self.virt_addr.as_ptr();
-            core::slice::from_raw_parts_mut(ptr, self.page_count.bytes())
-        }
-    }
-}
-
-impl Drop for JITMem {
+#[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+impl Drop for JitMemory {
     fn drop(&mut self) {
-        unsafe {
-            let paddr = MMArch::virt_2_phys(self.virt_addr).expect("JITMem drop failed");
-            deallocate_page_frames(PhysPageFrame::new(paddr), self.page_count);
-        }
+        let count = PageFrameCount::new(self.len / MMArch::PAGE_SIZE);
+        unsafe { deallocate_page_frames(self.frame, count) };
     }
 }
 
 pub struct BasicPerfEbpfCallBack {
-    _bpf_prog_file: Arc<BpfProg>,
+    // Field order drops the VM before either storage object it borrows.
     vm: EbpfVmRaw<'static>,
     #[cfg(target_arch = "x86_64")]
-    jit_mem_ptr: usize,
+    _jit: JitMemory,
+    _program: Arc<BpfProg>,
 }
 
 unsafe impl Send for BasicPerfEbpfCallBack {}
 unsafe impl Sync for BasicPerfEbpfCallBack {}
 
 impl BasicPerfEbpfCallBack {
-    #[cfg(not(target_arch = "x86_64"))]
-    fn new(bpf_prog_file: Arc<BpfProg>, vm: EbpfVmRaw<'static>) -> Self {
-        Self {
-            _bpf_prog_file: bpf_prog_file,
-            vm,
+    fn new(program: Arc<BpfProg>) -> Result<Self, MemoryAllocationError> {
+        #[cfg(target_arch = "x86_64")]
+        let jit = JitMemory::new(program.insns().len())?;
+        // The backing storage stays at a stable address and outlives vm, also
+        // when initialization returns early (locals drop in reverse order).
+        let insns = program.insns();
+        let insns = unsafe { core::slice::from_raw_parts(insns.as_ptr(), insns.len()) };
+        let mut vm = EbpfVmRaw::new(Some(insns)).map_err(|error| {
+            log::error!("create perf BPF VM failed: {error:?}");
+            SystemError::EINVAL
+        })?;
+        for (id, helper) in BPF_HELPER_FUN_SET.get() {
+            vm.register_helper(*id, *helper)
+                .map_err(|_| SystemError::EINVAL)?;
         }
-    }
-    #[cfg(target_arch = "x86_64")]
-    fn new(bpf_prog_file: Arc<BpfProg>, vm: EbpfVmRaw<'static>, jit_mem_ptr: usize) -> Self {
-        Self {
-            _bpf_prog_file: bpf_prog_file,
-            vm,
-            jit_mem_ptr,
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let memory = unsafe { core::slice::from_raw_parts_mut(jit.address.as_ptr(), jit.len) };
+            vm.set_jit_exec_memory(memory)
+                .and_then(|_| vm.jit_compile())
+                .map_err(|error| {
+                    log::error!("compile perf BPF program failed: {error:?}");
+                    SystemError::EINVAL
+                })?;
+            #[cfg(feature = "pvm")]
+            unsafe {
+                jit.allocation.seal_jit()?;
+            }
         }
+        #[cfg(not(target_arch = "x86_64"))]
+        vm.register_allowed_memory(0..u64::MAX);
+
+        Ok(Self {
+            vm,
+            #[cfg(target_arch = "x86_64")]
+            _jit: jit,
+            _program: program,
+        })
     }
 
     pub fn call_with_result(&self, entry: &mut [u8]) -> Option<u64> {
@@ -223,19 +241,6 @@ impl BasicPerfEbpfCallBack {
 
     pub fn call(&self, entry: &mut [u8]) {
         let _ = self.call_with_result(entry);
-    }
-}
-
-impl Drop for BasicPerfEbpfCallBack {
-    fn drop(&mut self) {
-        #[cfg(target_arch = "x86_64")]
-        {
-            unsafe {
-                let jit_mem = &mut *(self.jit_mem_ptr as *mut JITMem);
-                let jit_mem = Box::from_raw(jit_mem);
-                drop(jit_mem);
-            }
-        }
     }
 }
 
@@ -365,36 +370,33 @@ impl IndexNode for PerfEventInode {
         data: usize,
         _private_data: MutexGuard<FilePrivateData>,
     ) -> core::result::Result<usize, crate::mm::allocation::MemoryAllocationError> {
-        let result: core::result::Result<_, system_error::SystemError> = (|| {
-            let req = PerfEventIoc::from_u32(cmd).ok_or(SystemError::EINVAL)?;
-            info!("perf_event_ioctl: request: {:?}, arg: {}", req, data);
-            match req {
-                PerfEventIoc::Enable => {
-                    self.core.event.enable()?;
-                    Ok(0)
-                }
-                PerfEventIoc::Disable => {
-                    self.core.event.disable()?;
-                    Ok(0)
-                }
-                PerfEventIoc::Reset => {
-                    self.core.event.reset()?;
-                    Ok(0)
-                }
-                PerfEventIoc::SetBpf => {
-                    info!("perf_event_ioctl: PERF_EVENT_IOC_SET_BPF, arg: {}", data);
-                    let bpf_prog_fd = data;
-                    let fd_table = ProcessManager::current_pcb().fd_table();
-                    let file = fd_table
-                        .read()
-                        .get_file_by_fd(bpf_prog_fd as _)
-                        .ok_or(SystemError::EBADF)?;
-                    self.core.event.set_bpf_prog(file)?;
-                    Ok(0)
-                }
+        let req = PerfEventIoc::from_u32(cmd).ok_or(SystemError::EINVAL)?;
+        info!("perf_event_ioctl: request: {:?}, arg: {}", req, data);
+        match req {
+            PerfEventIoc::Enable => {
+                self.core.event.enable()?;
+                Ok(0)
             }
-        })();
-        result.map_err(Into::into)
+            PerfEventIoc::Disable => {
+                self.core.event.disable()?;
+                Ok(0)
+            }
+            PerfEventIoc::Reset => {
+                self.core.event.reset()?;
+                Ok(0)
+            }
+            PerfEventIoc::SetBpf => {
+                info!("perf_event_ioctl: PERF_EVENT_IOC_SET_BPF, arg: {}", data);
+                let bpf_prog_fd = data;
+                let fd_table = ProcessManager::current_pcb().fd_table();
+                let file = fd_table
+                    .read()
+                    .get_file_by_fd(bpf_prog_fd as _)
+                    .ok_or(SystemError::EBADF)?;
+                self.core.event.set_bpf_prog(file)?;
+                Ok(0)
+            }
+        }
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {

@@ -653,6 +653,9 @@ impl ProcessManager {
         next_pcb.arch_info.force_unlock();
         fence(Ordering::SeqCst);
 
+        #[cfg(target_arch = "x86_64")]
+        crate::arch::x86_64::process::load_task_debug_regs(&next_pcb);
+
         let migrate_prev_to = PROCESS_SWITCH_RESULT
             .as_mut()
             .unwrap()

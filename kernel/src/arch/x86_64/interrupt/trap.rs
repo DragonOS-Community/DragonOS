@@ -146,7 +146,7 @@ unsafe extern "C" fn do_divide_error(regs: &mut TrapFrame, error_code: u64) {
 
 /// 处理调试异常 1 #DB
 #[no_mangle]
-unsafe extern "C" fn do_debug(regs: &'static mut TrapFrame, error_code: u64) {
+pub(in crate::arch::x86_64) unsafe extern "C" fn do_debug(regs: &mut TrapFrame, error_code: u64) {
     // DR6 can report BS (single-step) and B0-B3 (hardware breakpoint) together.
     // It must be saved and reset before any handler runs, so a stale cause cannot
     // pollute the next #DB.
@@ -175,7 +175,7 @@ unsafe extern "C" fn do_debug(regs: &'static mut TrapFrame, error_code: u64) {
         ProcessManager::current_pid()
     );
     if from_user {
-        handle_user_debug(regs, dr6, Some((dr7, owner_generation)));
+        handle_user_debug(regs, dr6, dr7, owner_generation);
     } else {
         let current = ProcessManager::current_pcb();
         let breakpoint_bits = dr6 & ptrace::X86_DR_B_MASK;
@@ -188,15 +188,21 @@ unsafe extern "C" fn do_debug(regs: &'static mut TrapFrame, error_code: u64) {
         // B0-B3 belong to the user ptrace watchpoint. Preserve any coexisting
         // BS reason for the kernel kprobe single-step handler.
         if dr6 & !ptrace::X86_DR_B_MASK != 0 {
-            DebugException::handle(regs).unwrap();
+            let consumed = DebugException::handle(regs).unwrap();
+            if cfg!(feature = "pvm") && !consumed && dr6 & ptrace::X86_DR_BS != 0 {
+                regs.rflags &= !x86::bits64::rflags::RFlags::FLAGS_TF.bits();
+            }
         }
-        // local_db_restore() semantics: kernel #DB handling must leave the
-        // current task's breakpoint state armed, including after a B0-B3 hit.
-        crate::arch::process::restore_current_debug_regs();
+        // Restore only the state armed on entry. A nested kernel #DB must
+        // preserve an outer handler's deferred user debug notification.
+        if dr7 & 0xff != 0 {
+            debugreg::write_dr7(dr7);
+            crate::arch::process::cpu_dr7().store(dr7, core::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
-fn handle_user_debug(regs: &mut TrapFrame, dr6: u64, armed_breakpoints: Option<(u64, u64)>) {
+fn handle_user_debug(regs: &mut TrapFrame, dr6: u64, dr7: u64, owner_generation: u64) {
     // User-mode #DB: a completed uprobe XOL single-step takes priority (whether
     // the handler consumes it is reviewed in R4); an unconsumed user single-step
     // goes to SIGTRAP/ptrace via the unified signal path. DebugException only
@@ -220,13 +226,11 @@ fn handle_user_debug(regs: &mut TrapFrame, dr6: u64, armed_breakpoints: Option<(
     let icebp = !uprobe.consumed && dr6 == 0;
     let forced_step = current.record_ptrace_debug_status(report_bits);
     let breakpoint_bits = report_bits & ptrace::X86_DR_B_MASK;
-    let owned_breakpoints = match armed_breakpoints {
-        Some((_, owner_generation))
-            if active_generation.is_some() || owner_generation != current_generation =>
-        {
-            breakpoint_bits
-        }
-        _ => 0,
+    let owned_breakpoints = if active_generation.is_some() || owner_generation != current_generation
+    {
+        breakpoint_bits
+    } else {
+        0
     };
     let owned_step = if active_generation.is_some() && forced_step {
         report_bits & ptrace::X86_DR_BS
@@ -238,7 +242,7 @@ fn handle_user_debug(regs: &mut TrapFrame, dr6: u64, armed_breakpoints: Option<(
 
     // Execution breakpoints require RF or the same instruction would
     // immediately retrigger when DR7 is restored.
-    if let Some((dr7, _)) = armed_breakpoints.filter(|_| report_bits & ptrace::X86_DR_BS == 0) {
+    if report_bits & ptrace::X86_DR_BS == 0 {
         for i in 0..4u32 {
             if (breakpoint_bits & (1u64 << i)) != 0 && ((dr7 >> (16 + i * 4)) & 0b11) == 0 {
                 regs.rflags |= ptrace::X86_EFLAGS_RF;
@@ -253,8 +257,7 @@ fn handle_user_debug(regs: &mut TrapFrame, dr6: u64, armed_breakpoints: Option<(
         unowned_bits,
         icebp,
         regs.rip as usize,
-        active_generation
-            .unwrap_or_else(|| armed_breakpoints.map_or(current_generation, |(_, owner)| owner)),
+        active_generation.unwrap_or(owner_generation),
     );
 }
 
@@ -638,7 +641,7 @@ pub(in crate::arch::x86_64) unsafe fn dispatch_pvm_user_exception(
     debug_assert!(regs.is_from_user());
     match vector {
         0 => do_divide_error(regs, 0),
-        1 => handle_user_debug(regs, read_and_reset_dr6() & !ptrace::DR6_RESERVED, None),
+        1 => do_debug(regs, 0),
         3 => do_int3(regs, 0),
         4 => do_overflow(regs, 0),
         5 => do_bounds(regs, 0),

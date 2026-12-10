@@ -3,7 +3,7 @@ use crate::{
         interrupt::{
             check_fatal_stop, dispatch_pvm_irq,
             trap::{
-                dispatch_pvm_user_exception, do_general_protection, handle_page_fault,
+                dispatch_pvm_user_exception, do_debug, do_general_protection, handle_page_fault,
                 try_fixup_kernel_exception,
             },
             TrapFrame,
@@ -290,6 +290,7 @@ unsafe extern "C" fn pvm_dispatch_supervisor_event(
         }
     } else {
         match vector {
+            1 => do_debug(&mut regs, 0),
             14 => {
                 let address = VirtAddr::new(pvcs::fault_address() as usize);
                 handle_page_fault(&mut regs, u64::from(event.vector_error as u32), address);

@@ -6,7 +6,7 @@ use alloc::{
     sync::Arc,
     vec::Vec,
 };
-use raw_cpuid::CpuId;
+use raw_cpuid::{CpuId, CpuIdReader};
 use system_error::SystemError;
 use unified_init::macros::unified_init;
 #[cfg(not(feature = "pvm"))]
@@ -151,12 +151,29 @@ impl ApicIdLayout {
     }
 }
 
+fn topology_cpuid_reader() -> impl CpuIdReader {
+    #[cfg(not(feature = "pvm"))]
+    {
+        raw_cpuid::CpuIdReaderNative
+    }
+    #[cfg(feature = "pvm")]
+    {
+        |leaf, subleaf| {
+            let regs = super::pvm::cpuid(leaf, subleaf);
+            raw_cpuid::CpuIdResult {
+                eax: regs.eax,
+                ebx: regs.ebx,
+                ecx: regs.ecx,
+                edx: regs.edx,
+            }
+        }
+    }
+}
+
 /// Parse the SMT level and the highest valid topology level. With leaf 0x1F,
 /// the latter can include modules, tiles or dies above the Core level.
-fn extended_apic_id_layout(leaf: u32) -> Option<ApicIdLayout> {
-    use core::arch::x86_64::__cpuid_count;
-
-    let first = __cpuid_count(leaf, 0);
+fn extended_apic_id_layout(reader: &impl CpuIdReader, leaf: u32) -> Option<ApicIdLayout> {
+    let first = reader.cpuid2(leaf, 0);
     if first.ebx & 0xffff == 0 || (first.ecx >> 8) & 0xff != 1 {
         return None;
     }
@@ -164,7 +181,7 @@ fn extended_apic_id_layout(leaf: u32) -> Option<ApicIdLayout> {
     let smt_shift = first.eax & 0x1f;
     let mut package_shift = smt_shift;
     for subleaf in 1..32 {
-        let level = __cpuid_count(leaf, subleaf);
+        let level = reader.cpuid2(leaf, subleaf);
         if level.ebx & 0xffff == 0 || (level.ecx >> 8) & 0xff == 0 {
             return Some(ApicIdLayout {
                 smt_shift,
@@ -186,18 +203,18 @@ fn apic_id_width(count: u32) -> u32 {
 }
 
 fn detect_apic_id_layout() -> ApicIdLayout {
-    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    let reader = topology_cpuid_reader();
 
-    let max_leaf = __cpuid(0).eax;
+    let max_leaf = reader.cpuid1(0).eax;
     for leaf in [0x1f, 0x0b] {
         if max_leaf >= leaf {
-            if let Some(layout) = extended_apic_id_layout(leaf) {
+            if let Some(layout) = extended_apic_id_layout(&reader, leaf) {
                 return layout;
             }
         }
     }
 
-    let cpuid = CpuId::new();
+    let cpuid = CpuId::with_cpuid_reader(reader.clone());
     let Some(features) = cpuid.get_feature_info() else {
         return ApicIdLayout::default();
     };
@@ -219,9 +236,9 @@ fn detect_apic_id_layout() -> ApicIdLayout {
                 && cpuid
                     .get_extended_processor_and_feature_identifiers()
                     .is_some_and(|features| features.has_topology_extensions())
-                && __cpuid(0x8000_0000).eax >= 0x8000_001e
+                && reader.cpuid1(0x8000_0000).eax >= 0x8000_001e
             {
-                let topology = __cpuid(0x8000_001e);
+                let topology = reader.cpuid1(0x8000_001e);
                 apic_id_width(((topology.ebx >> 8) & 0xff) + 1)
             } else {
                 0
@@ -236,7 +253,7 @@ fn detect_apic_id_layout() -> ApicIdLayout {
         Some("GenuineIntel") if features.has_htt() => {
             let logical = u32::from(features.max_logical_processor_ids());
             let cores = if max_leaf >= 4 {
-                let cache = __cpuid_count(4, 0);
+                let cache = reader.cpuid2(4, 0);
                 if cache.eax & 0x1f == 0 {
                     1
                 } else {

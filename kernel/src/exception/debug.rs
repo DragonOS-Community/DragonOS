@@ -9,11 +9,11 @@ use system_error::SystemError;
 pub struct DebugException;
 
 impl DebugException {
-    pub fn handle(frame: &mut TrapFrame) -> Result<(), SystemError> {
+    pub fn handle(frame: &mut TrapFrame) -> Result<bool, SystemError> {
         Self::post_kprobe_handler(frame)
     }
 
-    fn post_kprobe_handler(frame: &mut TrapFrame) -> Result<(), SystemError> {
+    fn post_kprobe_handler(frame: &mut TrapFrame) -> Result<bool, SystemError> {
         let pc = frame.debug_address();
         if let Some(kprobe_list) = KPROBE_MANAGER.lock().get_debug_list(pc) {
             for kprobe in kprobe_list {
@@ -25,9 +25,10 @@ impl DebugException {
             }
             let return_address = kprobe_list[0].read().probe_point().return_address();
             clear_single_step(frame, return_address);
+            return Ok(true);
         } else {
             debug!("There is no kprobe on pc {:#x}", pc);
         }
-        Ok(())
+        Ok(false)
     }
 }

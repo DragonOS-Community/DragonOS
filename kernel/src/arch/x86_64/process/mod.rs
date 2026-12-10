@@ -2,7 +2,6 @@
 
 #[cfg(not(feature = "pvm"))]
 use self::table::{switch_fs_and_gs, TSSManager, USER_DS};
-#[cfg(not(feature = "pvm"))]
 use core::sync::atomic::AtomicBool;
 use core::{
     arch::asm,
@@ -100,7 +99,6 @@ static CPU_DR7: [AtomicU64; PerCpu::MAX_CPU_NUM as usize] =
     [const { AtomicU64::new(0) }; PerCpu::MAX_CPU_NUM as usize];
 // The boot CPU and APs must install a known hardware state once before relying
 // on the zero shadow; firmware/bootloader debug state is not part of our ABI.
-#[cfg(not(feature = "pvm"))]
 static CPU_DR7_INITIALIZED: [AtomicBool; PerCpu::MAX_CPU_NUM as usize] =
     [const { AtomicBool::new(false) }; PerCpu::MAX_CPU_NUM as usize];
 static CPU_DEBUG_OWNER_GENERATION: [AtomicU64; PerCpu::MAX_CPU_NUM as usize] =
@@ -131,16 +129,12 @@ pub(crate) fn restore_current_debug_regs() {
 /// The saved task state and pending record have already been cleared.
 pub(crate) fn clear_current_debug_regs(task: &ProcessControlBlock) {
     let _irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
-    #[cfg(not(feature = "pvm"))]
-    unsafe {
-        debugreg::write_dr7(0)
-    };
+    unsafe { debugreg::write_dr7(0) };
     cpu_dr7().store(0, Ordering::Relaxed);
     cpu_debug_owner_generation().store(task.ptrace_session_generation(), Ordering::Relaxed);
 }
 
-#[cfg(not(feature = "pvm"))]
-unsafe fn load_task_debug_regs(task: &ProcessControlBlock) {
+pub(crate) unsafe fn load_task_debug_regs(task: &ProcessControlBlock) {
     debug_assert!(!CurrentIrqArch::is_irq_enabled());
     let initialized =
         &CPU_DR7_INITIALIZED[crate::smp::core::smp_get_processor_id().data() as usize];
@@ -152,6 +146,9 @@ unsafe fn load_task_debug_regs(task: &ProcessControlBlock) {
         let mut dr = task.ptrace_debug_regs_snapshot();
         dr[6] = 0;
         dr[7] &= !crate::process::ptrace::DR_CONTROL_RESERVED;
+        if cpu_dr7().load(Ordering::Relaxed) != 0 {
+            unsafe { debugreg::write_dr7(0) };
+        }
         cpu_dr7().store(dr[7], Ordering::Relaxed);
         compiler_fence(Ordering::SeqCst);
         unsafe {
@@ -169,11 +166,6 @@ unsafe fn load_task_debug_regs(task: &ProcessControlBlock) {
         cpu_dr7().store(0, Ordering::Relaxed);
         initialized.store(true, Ordering::Relaxed);
     }
-}
-
-#[cfg(feature = "pvm")]
-unsafe fn load_task_debug_regs(task: &ProcessControlBlock) {
-    debug_assert!(!task.flags().contains(ProcessFlags::HW_DEBUG_REGS));
 }
 
 #[inline]
@@ -772,9 +764,12 @@ impl ProcessManager {
         // 切换gsbase
         Self::switch_gsbase(&prev, &next);
 
-        // Switch hardware debug registers (ptrace POKEUSER breakpoints):
-        // a task with HW_DEBUG_REGS loads its DR0-3/DR7 on switch-in.
-        unsafe { load_task_debug_regs(&next) };
+        // Disarm the old owner before switching address spaces. The switch
+        // tail installs the next owner's state on its own kernel stack.
+        if cpu_dr7().load(Ordering::Relaxed) != 0 {
+            unsafe { debugreg::write_dr7(0) };
+            cpu_dr7().store(0, Ordering::Relaxed);
+        }
 
         // 切换地址空间（无锁快速路径）
         let next_addr_space = next.basic().user_vm();

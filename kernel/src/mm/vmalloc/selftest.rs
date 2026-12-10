@@ -661,12 +661,46 @@ fn completion_deadline() -> bool {
     observed && joined
 }
 
+// Stop at the first leaf, including an unexpected huge mapping.
+fn mapped_leaf(
+    mapper: &crate::arch::mm::PageMapper,
+    address: VirtAddr,
+) -> Option<(usize, PhysAddr)> {
+    let mut table = mapper.table();
+    loop {
+        let index = table.index_of(address)?;
+        // The selftest owns the address space and serializes its isolated VA range.
+        let entry = unsafe { table.entry(index)? };
+        if !entry.flags().present() {
+            return None;
+        }
+        let frame = entry.address().ok()?;
+        if MMArch::entry_is_leaf(table.level(), entry.data()) {
+            return Some((table.level(), frame));
+        }
+        table = unsafe { table.next_level_table(index)? };
+    }
+}
+
 // Create a user root before mapping into both sides of a distant 1 GiB
 // boundary and the final page. Real RAM consumption is at most two data pages.
 fn shared_parents_old_root() -> bool {
     let Ok(old_root) = MMArch::setup_new_usermapper(None) else {
         return false;
     };
+    // Inspect the root used in supervisor mode by this pre-existing address space.
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    let kernel_view = &unsafe {
+        // old_root owns the supervisor root for the lifetime of this read-only view.
+        crate::arch::mm::PageMapper::new(
+            crate::mm::PageTableKind::Kernel,
+            old_root.utable.pvm_supervisor_root(),
+            LockedFrameAllocator,
+        )
+    };
+    #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
+    let kernel_view = &old_root.utable;
+
     let Ok(account) = MemoryAccount::new(u64::MAX - 17, None) else {
         return false;
     };
@@ -694,8 +728,12 @@ fn shared_parents_old_root() -> bool {
         allocation.as_mut_slice().fill(0x6d);
         for page in 0..pages {
             let address = allocation.address() + page * MMArch::PAGE_SIZE;
-            if old_root.utable.translate(address).map(|(frame, _)| frame)
-                != Some(allocation.chunks.as_ref().unwrap().frames[page])
+            #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+            if mapped_leaf(&old_root.utable, address).is_some() {
+                return false;
+            }
+            if mapped_leaf(kernel_view, address)
+                != Some((0, allocation.chunks.as_ref().unwrap().frames[page]))
                 || unsafe { core::ptr::read_volatile(address.as_ptr::<u8>()) } != 0x6d
             {
                 return false;
@@ -703,7 +741,17 @@ fn shared_parents_old_root() -> bool {
         }
         let address = allocation.address();
         drop(allocation);
-        if old_root.utable.translate(address).is_some() || account.current_pages() != 0 {
+        for page in 0..pages {
+            let address = address + page * MMArch::PAGE_SIZE;
+            if mapped_leaf(kernel_view, address).is_some() {
+                return false;
+            }
+            #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+            if mapped_leaf(&old_root.utable, address).is_some() {
+                return false;
+            }
+        }
+        if account.current_pages() != 0 {
             return false;
         }
     }

@@ -1,7 +1,6 @@
-use super::Result;
+use super::{MemoryAllocationError, Result};
 use crate::arch::interrupt::TrapFrame;
 use crate::arch::kprobe::KProbeContext;
-use crate::bpf::helper::BPF_HELPER_FUN_SET;
 use crate::bpf::prog::BpfProg;
 use crate::debug::kprobe::args::KprobeInfo;
 use crate::debug::kprobe::{register_kprobe, unregister_kprobe, LockKprobe};
@@ -19,7 +18,6 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt::Debug;
 use kprobe::{CallBackFunc, ProbeArgs};
-use rbpf::EbpfVmRaw;
 use system_error::SystemError;
 #[derive(Debug)]
 pub struct KprobePerfEvent {
@@ -34,47 +32,13 @@ impl Drop for KprobePerfEvent {
 }
 
 impl KprobePerfEvent {
-    pub fn do_set_bpf_prog(&self, prog_file: Arc<File>) -> Result<()> {
+    pub fn do_set_bpf_prog(&self, prog_file: Arc<File>) -> Result<(), MemoryAllocationError> {
         let file = prog_file
             .inode()
             .downcast_arc::<BpfProg>()
             .ok_or(SystemError::EINVAL)?;
-        let prog_slice = file.insns();
-
-        let prog_slice =
-            unsafe { core::slice::from_raw_parts(prog_slice.as_ptr(), prog_slice.len()) };
-        let mut vm = EbpfVmRaw::new(Some(prog_slice)).map_err(|e| {
-            log::error!("create ebpf vm failed: {:?}", e);
-            SystemError::EINVAL
-        })?;
-
-        for (id, f) in BPF_HELPER_FUN_SET.get() {
-            vm.register_helper(*id, *f)
-                .map_err(|_| SystemError::EINVAL)?;
-        }
-
-        // create a callback to execute the ebpf prog
-        let callback;
-
-        #[cfg(target_arch = "x86_64")]
-        {
-            use crate::perf::JITMem;
-
-            log::info!("Using JIT compilation for BPF program on x86_64 architecture");
-            let jit_mem = Box::new(JITMem::new());
-            let jit_mem = Box::leak(jit_mem);
-            let jit_mem_addr = core::ptr::from_ref::<JITMem>(jit_mem) as usize;
-            vm.set_jit_exec_memory(jit_mem).unwrap();
-            vm.jit_compile().unwrap();
-            let basic_callback = BasicPerfEbpfCallBack::new(file, vm, jit_mem_addr);
-            callback = Box::new(KprobePerfCallBack(basic_callback));
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            vm.register_allowed_memory(0..u64::MAX);
-            let basic_callback = BasicPerfEbpfCallBack::new(file, vm);
-            callback = Box::new(KprobePerfCallBack(basic_callback));
-        }
+        let callback = Box::try_new(KprobePerfCallBack(BasicPerfEbpfCallBack::new(file)?))
+            .map_err(|_| MemoryAllocationError::Physical)?;
 
         // update callback for kprobe
         self.kprobe.write().update_event_callback(callback);
@@ -141,7 +105,7 @@ impl IndexNode for KprobePerfEvent {
 }
 
 impl PerfEventOps for KprobePerfEvent {
-    fn set_bpf_prog(&self, bpf_prog: Arc<File>) -> Result<()> {
+    fn set_bpf_prog(&self, bpf_prog: Arc<File>) -> Result<(), MemoryAllocationError> {
         self.do_set_bpf_prog(bpf_prog)
     }
     fn enable(&self) -> Result<()> {

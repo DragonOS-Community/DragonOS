@@ -480,6 +480,39 @@ impl VmAllocation {
             true
         }
     }
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    pub(crate) fn try_new_jit(layout: Layout) -> Result<Self, MemoryAllocationError> {
+        if !task_context() {
+            return Err(SystemError::EAGAIN_OR_EWOULDBLOCK.into());
+        }
+        let owner = crate::cgroup::memory::object_for_task(&ProcessManager::current_pcb());
+        Self::try_new_zeroed_in(layout, &owner)
+    }
+
+    /// Seal a private JIT allocation before publishing its entry point.
+    ///
+    /// The caller must stop all writes before sealing and keep this allocation
+    /// alive until every execution and reference to its bytes has ended.
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    pub(crate) unsafe fn seal_jit(&self) -> Result<(), SystemError> {
+        let start = self.address();
+        let end = start + self.len;
+        {
+            let mut guard = KernelMapper::lock();
+            let mapper = guard.as_mut().ok_or(SystemError::EBUSY)?;
+            for offset in (0..self.len).step_by(MMArch::PAGE_SIZE) {
+                let address = start + offset;
+                let (_, flags) = mapper.translate(address).ok_or(SystemError::EFAULT)?;
+                mapper
+                    .remap(address, flags.set_write(false).set_execute(true))
+                    .ok_or(SystemError::EFAULT)?
+                    .ignore();
+            }
+        }
+        flush_tlb_kernel_range(start, end, false);
+        Ok(())
+    }
+
     #[cfg(feature = "mm_selftest")]
     pub(crate) fn try_new_zeroed(layout: Layout) -> Result<Self, MemoryAllocationError> {
         Self::allocate_with(

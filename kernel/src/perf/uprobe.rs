@@ -10,10 +10,9 @@
 //!   [`UprobePerfCallBack`] guarantees the BPF entry `pt_regs.rip = break_address()` (the original probe address,
 //!   review F5: never expose the XOL slot address).
 
-use super::Result;
+use super::{MemoryAllocationError, Result};
 use crate::arch::interrupt::TrapFrame;
 use crate::arch::kprobe::KProbeContext;
-use crate::bpf::helper::BPF_HELPER_FUN_SET;
 use crate::bpf::prog::BpfProg;
 use crate::filesystem::page_cache::PageCache;
 use crate::filesystem::vfs::file::File;
@@ -36,14 +35,12 @@ use crate::process::{ProcessManager, RawPid};
 use crate::rcu::RcuOptionArcSlot;
 use crate::smp::core::smp_get_processor_id;
 use crate::smp::cpu::{smp_cpu_manager, ProcessorId};
-use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use rbpf::EbpfVmRaw;
 use system_error::SystemError;
 use uprobe::{CallBackFunc, ProbeArgs};
 
@@ -101,59 +98,20 @@ impl UprobePerfEvent {
     ///
     /// The same `Arc<UprobePerfCallBack>` is shared by all handles (multiple mm / multiple mappings share one JIT
     /// output), matching the kprobe injection path.
-    pub fn do_set_bpf_prog(&self, prog_file: Arc<File>) -> Result<()> {
+    pub fn do_set_bpf_prog(&self, prog_file: Arc<File>) -> Result<(), MemoryAllocationError> {
         let file = prog_file
             .inode()
             .downcast_arc::<BpfProg>()
             .ok_or(SystemError::EINVAL)?;
         if file.prog_type() != bpf_prog_type::BPF_PROG_TYPE_KPROBE {
-            return Err(SystemError::EINVAL);
+            return Err(SystemError::EINVAL.into());
         }
         if file.is_sleepable() {
-            return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
+            return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP.into());
         }
-        let prog_slice = file.insns();
-        let prog_slice =
-            unsafe { core::slice::from_raw_parts(prog_slice.as_ptr(), prog_slice.len()) };
-        let mut vm = EbpfVmRaw::new(Some(prog_slice)).map_err(|e| {
-            log::error!("create ebpf vm failed: {:?}", e);
-            SystemError::EINVAL
-        })?;
-
-        for (id, f) in BPF_HELPER_FUN_SET.get() {
-            vm.register_helper(*id, *f)
-                .map_err(|_| SystemError::EINVAL)?;
-        }
-
-        let callback: Arc<BasicPerfEbpfCallBack>;
-
-        #[cfg(target_arch = "x86_64")]
-        {
-            use crate::perf::JITMem;
-
-            log::info!("Using JIT compilation for BPF program on x86_64 architecture (uprobe)");
-            let jit_mem = Box::new(JITMem::try_for_bpf_program(prog_slice.len())?);
-            let jit_mem_addr = Box::into_raw(jit_mem) as usize;
-            let jit_result = unsafe {
-                vm.set_jit_exec_memory(&mut *(jit_mem_addr as *mut JITMem))
-                    .and_then(|_| vm.jit_compile())
-            };
-            if let Err(err) = jit_result {
-                log::error!("uprobe BPF JIT compilation failed: {:?}", err);
-                unsafe { drop(Box::from_raw(jit_mem_addr as *mut JITMem)) };
-                return Err(SystemError::EINVAL);
-            }
-            let basic_callback = BasicPerfEbpfCallBack::new(file, vm, jit_mem_addr);
-            callback = Arc::new(basic_callback);
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            vm.register_allowed_memory(0..u64::MAX);
-            let basic_callback = BasicPerfEbpfCallBack::new(file, vm);
-            callback = Arc::new(basic_callback);
-        }
-
-        self.callback.attach_bpf(callback)
+        let callback = Arc::try_new(BasicPerfEbpfCallBack::new(file)?)
+            .map_err(|_| MemoryAllocationError::Physical)?;
+        Ok(self.callback.attach_bpf(callback)?)
     }
 }
 
@@ -302,10 +260,10 @@ impl IndexNode for UprobePerfEvent {
 }
 
 impl PerfEventOps for UprobePerfEvent {
-    fn set_bpf_prog(&self, bpf_prog: Arc<File>) -> Result<()> {
+    fn set_bpf_prog(&self, bpf_prog: Arc<File>) -> Result<(), MemoryAllocationError> {
         let _lifecycle = self.lifecycle.lock();
         if self.release_started.load(Ordering::Acquire) {
-            return Err(SystemError::ENOENT);
+            return Err(SystemError::ENOENT.into());
         }
         self.do_set_bpf_prog(bpf_prog)
     }

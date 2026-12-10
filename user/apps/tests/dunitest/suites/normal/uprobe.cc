@@ -2215,7 +2215,7 @@ TEST(UprobeTest, BpfReturnValueFiltersCounter) {
     EXPECT_EQ(run_filtered_event(1), 1U);
 }
 
-TEST(UprobeTest, LargeBpfJitProgramAttachesSafely) {
+TEST(UprobeTest, LargeBpfJitProgramExecutes) {
     std::string path;
     unsigned long offset = 0;
     ASSERT_TRUE(resolve_file_offset(
@@ -2223,12 +2223,17 @@ TEST(UprobeTest, LargeBpfJitProgramAttachesSafely) {
     FdGuard event(open_uprobe_perf_event(path, offset));
     ASSERT_GE(event.get(), 0);
 
-    std::vector<bpf_insn> instructions(600, bpf_mov64_imm(0));
+    std::vector<bpf_insn> instructions(1024, bpf_mov64_imm(1));
     instructions.push_back(bpf_exit());
     FdGuard program(load_kprobe_bpf_program(instructions));
     ASSERT_GE(program.get(), 0) << "large BPF_PROG_LOAD failed, errno=" << errno;
-    EXPECT_EQ(ioctl(event.get(), PERF_EVENT_IOC_SET_BPF, program.get()), 0)
+    ASSERT_EQ(ioctl(event.get(), PERF_EVENT_IOC_SET_BPF, program.get()), 0)
         << "large SET_BPF failed, errno=" << errno;
+    EXPECT_EQ(uprobe_target(11), 23);
+    __u64 count = 0;
+    ASSERT_EQ(read(event.get(), &count, sizeof(count)),
+              static_cast<ssize_t>(sizeof(count)));
+    EXPECT_EQ(count, 1U);
 }
 
 #if defined(__x86_64__)

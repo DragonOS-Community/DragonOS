@@ -27,6 +27,12 @@ struct ProtectionEntry {
     scan_remaining: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoioContention {
+    Lru,
+    Manager,
+}
+
 /// A single reclaim pass's top-down, non-recursive protection budgets. Account
 /// identity, not a reused directory ID, distinguishes historical generations.
 pub(crate) struct ProtectionSnapshot {
@@ -34,6 +40,9 @@ pub(crate) struct ProtectionSnapshot {
     entries: Vec<ProtectionEntry>,
     indices: HashMap<usize, usize>,
     low_skipped: bool,
+    /// A charged scan encountered registry contention before NOIO retirement.
+    /// Sticky across priorities and the low fallback of this snapshot.
+    pub(crate) noio_contention: Option<NoioContention>,
     unowned_remaining: u64,
 }
 
@@ -70,6 +79,7 @@ impl ProtectionSnapshot {
             entries,
             indices,
             low_skipped: false,
+            noio_contention: None,
             unowned_remaining: 0,
         })
     }
@@ -97,6 +107,7 @@ impl ProtectionSnapshot {
         self.entries.clear();
         self.indices.clear();
         self.low_skipped = false;
+        self.noio_contention = None;
         self.unowned_remaining = 0;
     }
 

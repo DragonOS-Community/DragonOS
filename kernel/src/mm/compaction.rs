@@ -107,7 +107,13 @@ impl Isolation {
     }
     pub(crate) fn capture(&mut self) -> Option<CompactedFrames> {
         let key = self.key.as_ref()?;
-        let start = LockedFrameAllocator::with_buddy(|buddy| buddy.capture_isolation(key))??;
+        let start = LockedFrameAllocator::deliver(
+            |buddy| buddy.capture_isolation(key),
+            #[cfg(feature = "mm_frame_stats")]
+            crate::mm::allocator::frame_stats::Source::Compact,
+            #[cfg(feature = "mm_frame_stats")]
+            |result| result.map(|base| (base, PageFrameCount::new(self.pages))),
+        )??;
         assert_eq!(start, self.start);
         self.key = None;
         Some(CompactedFrames {
@@ -133,15 +139,28 @@ pub(crate) fn try_allocate_in_range(
     order: usize,
     entries: &mut usize,
 ) -> Result<Option<CompactedFrames>, Stop> {
-    LockedFrameAllocator::with_buddy(|buddy| buddy.allocate_in_range(order, start, end, entries))
-        .ok_or(Stop::NoMemory)?
-        .map(|found| {
-            found.map(|start| CompactedFrames {
-                start,
-                pages: 1 << order,
-            })
+    LockedFrameAllocator::deliver(
+        |buddy| buddy.allocate_in_range(order, start, end, entries),
+        #[cfg(feature = "mm_frame_stats")]
+        crate::mm::allocator::frame_stats::Source::Compact,
+        #[cfg(feature = "mm_frame_stats")]
+        |result| {
+            result
+                .as_ref()
+                .ok()
+                .copied()
+                .flatten()
+                .map(|base| (base, PageFrameCount::new(1 << order)))
+        },
+    )
+    .ok_or(Stop::NoMemory)?
+    .map(|found| {
+        found.map(|start| CompactedFrames {
+            start,
+            pages: 1 << order,
         })
-        .map_err(Stop::from)
+    })
+    .map_err(Stop::from)
 }
 
 #[derive(Clone, Copy, Debug)]

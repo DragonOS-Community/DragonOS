@@ -190,16 +190,13 @@ impl Fixture {
                 .into_raw_parts()
         } else {
             // Internal fixture ownership is not an external high-order demand.
-            LockedFrameAllocator::with_buddy(|buddy| {
-                buddy.allocate_admitted(
-                    crate::mm::allocator::page_frame::FrameAllocationRequest::kernel(
-                        PageFrameCount::new(BACKING),
-                        PhysAddr::new(usize::MAX),
-                    ),
-                    crate::mm::allocator::reserve::ReserveLevel::Kernel,
-                )
-            })
-            .flatten()
+            LockedFrameAllocator::admit(
+                crate::mm::allocator::page_frame::FrameAllocationRequest::kernel(
+                    PageFrameCount::new(BACKING),
+                    PhysAddr::new(usize::MAX),
+                ),
+                crate::mm::allocator::reserve::ReserveLevel::Kernel,
+            )
             .ok_or(SystemError::ENOMEM)?
         };
         if count.data() != BACKING {
@@ -1163,15 +1160,10 @@ impl PrefixReservations {
                 if self.runs.len() == self.runs.capacity() {
                     return Err(SystemError::ENOMEM);
                 }
-                let Some((base, actual)) = LockedFrameAllocator::with_buddy(|buddy| {
-                    buddy.allocate_admitted(
-                        crate::mm::allocator::page_frame::FrameAllocationRequest::kernel(
-                            count, max,
-                        ),
-                        crate::mm::allocator::reserve::ReserveLevel::Kernel,
-                    )
-                })
-                .flatten() else {
+                let Some((base, actual)) = LockedFrameAllocator::admit(
+                    crate::mm::allocator::page_frame::FrameAllocationRequest::kernel(count, max),
+                    crate::mm::allocator::reserve::ReserveLevel::Kernel,
+                ) else {
                     break;
                 };
                 self.runs.push((base, actual));

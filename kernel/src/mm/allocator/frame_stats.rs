@@ -1,6 +1,6 @@
 //! Optional physical frame accounting. Writers run under the global buddy lock.
-//! The tag table is prepared before taking that lock and never resized.
-use alloc::{string::String, vec::Vec};
+//! The static tag table covers the first handoff from the global buddy.
+use alloc::string::String;
 use core::fmt::Write;
 
 use super::page_frame::{PageFrameCount, PhysPageFrame};
@@ -22,8 +22,11 @@ pub(crate) enum Source {
     File,
     Table,
     Migration,
+    Dma,
+    CompactProbe,
+    Compact,
 }
-const NAMES: [&str; 10] = [
+const NAMES: [&str; 13] = [
     "other",
     "anon_read",
     "anon_write",
@@ -34,9 +37,12 @@ const NAMES: [&str; 10] = [
     "file",
     "table",
     "migration",
+    "dma",
+    "compact_probe",
+    "compact",
 ];
 
-#[derive(Default, Clone, Copy)]
+#[derive(Clone, Copy)]
 struct Counts {
     allocated: u64,
     freed: u64,
@@ -61,7 +67,7 @@ impl Counts {
     }
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub(crate) struct Snapshot {
     counts: [Counts; NAMES.len()],
     total: Counts,
@@ -92,20 +98,29 @@ impl Snapshot {
     }
 }
 
-pub(crate) struct Tracker {
-    tags: Vec<u8>,
+pub(crate) struct Tracker<const N: usize = TAGS> {
+    tags: [u8; N],
     pub(crate) snapshot: Snapshot,
 }
 
-impl Tracker {
-    pub(crate) fn new() -> Option<Self> {
-        let mut tags = Vec::new();
-        tags.try_reserve_exact(TAGS).ok()?;
-        tags.resize(TAGS, 0);
-        Some(Self {
-            tags,
-            snapshot: Snapshot::default(),
-        })
+impl<const N: usize> Tracker<N> {
+    pub(crate) const fn new() -> Self {
+        const EMPTY: Counts = Counts {
+            allocated: 0,
+            freed: 0,
+            peak: 0,
+        };
+        Self {
+            tags: [0; N],
+            snapshot: Snapshot {
+                counts: [EMPTY; NAMES.len()],
+                total: EMPTY,
+                skipped_alloc: 0,
+                skipped_free: 0,
+                unmatched: 0,
+                duplicate: 0,
+            },
+        }
     }
 
     // Reject the whole range on overflow. Never account a prefix of a run.
@@ -151,10 +166,7 @@ impl Tracker {
 
 #[cfg(feature = "mm_selftest")]
 pub(super) fn selftest() -> bool {
-    let mut tracker = Tracker {
-        tags: alloc::vec![0; 8],
-        snapshot: Snapshot::default(),
-    };
+    let mut tracker = Tracker::<8>::new();
     let frame = |n| PhysPageFrame::from_ppn(n).phys_address();
     let two = PageFrameCount::new(2);
     tracker.allocate(frame(0), PageFrameCount::new(4), Source::File);
@@ -166,6 +178,15 @@ pub(super) fn selftest() -> bool {
     tracker.free(frame(7), PageFrameCount::ONE);
     tracker.free(frame(2), two);
     tracker.free(frame(0), two);
+    // A captured run can be handed to a DMA consumer and returned in pieces.
+    // Its original source remains stable until each component is released.
+    tracker.allocate(frame(0), two, Source::Compact);
+    tracker.free(frame(0), PageFrameCount::ONE);
+    tracker.allocate(frame(0), PageFrameCount::ONE, Source::CompactProbe);
+    tracker.free(frame(0), PageFrameCount::ONE);
+    tracker.allocate(frame(0), PageFrameCount::ONE, Source::Dma);
+    tracker.free(frame(0), PageFrameCount::ONE);
+    tracker.free(frame(1), PageFrameCount::ONE);
     let s = tracker.snapshot;
     let file = s.counts[Source::File as usize];
     let table = s.counts[Source::Table as usize];
@@ -173,9 +194,12 @@ pub(super) fn selftest() -> bool {
         && s.skipped_alloc == 2
         && s.skipped_free == 2
         && s.unmatched == 1
-        && s.total.allocated == 6
-        && s.total.freed == 6
+        && s.total.allocated == 10
+        && s.total.freed == 10
         && s.total.peak == 4
+        && s.counts[Source::Compact as usize].freed == 2
+        && s.counts[Source::CompactProbe as usize].freed == 1
+        && s.counts[Source::Dma as usize].freed == 1
         && file.allocated == 4
         && file.freed == 4
         && file.peak == 4

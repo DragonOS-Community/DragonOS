@@ -763,6 +763,21 @@ pub const DT_WHT: u16 = 14;
 #[allow(dead_code)]
 pub const DT_MAX: u16 = 16;
 
+/// A compact backend lookup hint. The key is meaningful only in the
+/// originating directory and while its version is current.
+#[derive(Debug)]
+pub struct DirectoryHint {
+    pub name: Vec<u8>,
+    pub key: u32,
+    pub d_type: u8,
+}
+
+#[derive(Debug)]
+pub struct DirectoryHints {
+    pub version: u64,
+    pub entries: Vec<DirectoryHint>,
+}
+
 /// Filesystem-supplied directory record used by `getdents(2)`.
 ///
 /// `next_cookie` is an opaque continuation token. Filesystems backed by an
@@ -2216,6 +2231,21 @@ pub trait IndexNode: Any + Sync + Send + Debug + CastFromSync {
     fn find_bytes(&self, name: &[u8]) -> Result<Arc<dyn IndexNode>, SystemError> {
         let name = core::str::from_utf8(name).map_err(|_| SystemError::EIO)?;
         self.find(name)
+    }
+
+    /// Optional name snapshot for backends that can revalidate a lookup key
+    /// without instantiating a child. Only used for user directory iteration.
+    fn directory_hints(&self) -> Result<Option<DirectoryHints>, SystemError> {
+        Ok(None)
+    }
+
+    /// Return None to retry through live name lookup after a mutation.
+    fn resolve_directory_hint(
+        &self,
+        _version: u64,
+        _hint: &DirectoryHint,
+    ) -> Result<Option<(InodeId, u8)>, SystemError> {
+        Ok(None)
     }
 
     /// Read the live inode number and type of an ordinary directory entry.

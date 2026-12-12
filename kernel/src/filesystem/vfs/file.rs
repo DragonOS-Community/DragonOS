@@ -894,6 +894,7 @@ pub struct FileData {
 enum ReaddirSnapshot {
     Typed(Arc<[DirectoryEntry]>),
     Names(Arc<[String]>),
+    Hinted(Arc<super::DirectoryHints>),
 }
 
 impl ReaddirSnapshot {
@@ -901,13 +902,14 @@ impl ReaddirSnapshot {
         match self {
             Self::Typed(entries) => entries.len(),
             Self::Names(names) => names.len(),
+            Self::Hinted(hints) => hints.entries.len(),
         }
     }
 
     fn cookie_after(&self, index: usize) -> Option<u64> {
         match self {
             Self::Typed(entries) => entries.get(index).map(|entry| entry.next_cookie),
-            Self::Names(names) => (index < names.len()).then(|| (index + 1) as u64),
+            Self::Names(_) | Self::Hinted(_) => (index < self.len()).then(|| (index + 1) as u64),
         }
     }
 
@@ -917,10 +919,10 @@ impl ReaddirSnapshot {
                 .iter()
                 .position(|entry| entry.next_cookie == cookie)
                 .map_or(entries.len(), |index| index + 1),
-            Self::Names(names) => usize::try_from(cookie)
+            Self::Names(_) | Self::Hinted(_) => usize::try_from(cookie)
                 .ok()
-                .filter(|index| *index <= names.len())
-                .unwrap_or(names.len()),
+                .filter(|index| *index <= self.len())
+                .unwrap_or_else(|| self.len()),
         }
     }
 }
@@ -3541,7 +3543,12 @@ impl File {
         if state.snapshot.is_none() {
             state.snapshot = Some(match inode.list_entries()? {
                 Some(entries) => ReaddirSnapshot::Typed(Arc::from(entries)),
-                None => ReaddirSnapshot::Names(Arc::from(inode.list()?)),
+                None => match inode.directory_hints()? {
+                    Some(hints) => ReaddirSnapshot::Hinted(
+                        Arc::try_new(hints).map_err(|_| SystemError::ENOMEM)?,
+                    ),
+                    None => ReaddirSnapshot::Names(Arc::from(inode.list()?)),
+                },
             });
             if current_cookie == 0 {
                 state.next_index = 0;
@@ -3576,19 +3583,28 @@ impl File {
                     (
                         entry.name.as_slice(),
                         entry.next_cookie,
-                        Some((entry.ino, entry.d_type)),
+                        Ok(Some((entry.ino, entry.d_type))),
                     )
                 }
+                ReaddirSnapshot::Hinted(hints) => {
+                    let entry = &hints.entries[index];
+                    let name = entry.name.as_slice();
+                    let metadata = match name {
+                        b"." | b".." => Ok(None),
+                        _ => inode
+                            .resolve_directory_hint(hints.version, entry)
+                            .map(|entry| entry.map(|(id, kind)| (id.data() as u64, kind))),
+                    };
+                    (name, (index + 1) as u64, metadata)
+                }
                 ReaddirSnapshot::Names(names) => {
-                    let name = &names[index];
-                    (name.as_bytes(), (index + 1) as u64, None)
+                    (names[index].as_bytes(), (index + 1) as u64, Ok(None))
                 }
             };
             let next_cookie = checked_dirent_cookie(cookie)?;
-            let (ino, d_type) = if let Some(metadata) = metadata {
-                metadata
-            } else {
-                let entry = match name {
+            let entry = match metadata {
+                Ok(Some(pair)) => Ok(pair),
+                Ok(None) => match name {
                     b"." => inode
                         .metadata()
                         .map(|md| (inode.reported_ino(&md), md.file_type)),
@@ -3598,17 +3614,18 @@ impl File {
                             .map(|md| (parent.reported_ino(&md), md.file_type))
                     }),
                     _ => inode.directory_entry_metadata(name),
-                };
-                let (ino, file_type) = match entry {
-                    Ok(entry) => entry,
-                    Err(SystemError::ENOENT) => {
-                        state.next_index += 1;
-                        self.offset.store(next_cookie, Ordering::SeqCst);
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                };
-                (ino.into() as u64, file_type.get_file_type_num() as u8)
+                }
+                .map(|(id, kind)| (id.data() as u64, kind.get_file_type_num() as u8)),
+                Err(error) => Err(error),
+            };
+            let (ino, d_type) = match entry {
+                Ok(entry) => entry,
+                Err(SystemError::ENOENT) => {
+                    state.next_index += 1;
+                    self.offset.store(next_cookie, Ordering::SeqCst);
+                    continue;
+                }
+                Err(error) => return Err(error),
             };
             match ctx.fill_dir(name, next_cookie, ino, d_type) {
                 Ok(_) => {

@@ -1164,7 +1164,7 @@ pub struct LockedExt4Inode {
     /// Serializes a truncate's complete lower-size/PageCache cleanup window
     /// against writers which may extend cached EOF.
     pub(super) size_change_lock: RwSem<()>,
-    pub(super) namespace_lock: RwSem<()>,
+    pub(super) namespace_lock: RwSem<u64>,
     pub(super) link_mutation_coordinator: LinkMutationCoordinator,
     pub(super) lifecycle: Arc<Ext4InodeLifecycle>,
     pub(super) retention: InodeRetentionState,
@@ -2608,6 +2608,32 @@ impl PageCacheBackend for Ext4PageCacheBackend {
 }
 
 impl LockedExt4Inode {
+    // Invalidate hints before any possible publication. Failed operations
+    // can conservatively force live lookups for an existing stream.
+    fn write_namespace(&self) -> RwSemWriteGuard<'_, u64> {
+        let mut version = self.namespace_lock.write();
+        *version = version.saturating_add(1);
+        version
+    }
+
+    fn directory_type(kind: FileType) -> u8 {
+        match kind {
+            FileType::Unknown => vfs::DT_UNKNOWN as u8,
+            kind => Self::file_type(kind).get_file_type_num() as u8,
+        }
+    }
+
+    fn directory_records(&self) -> Result<(u64, Vec<another_ext4::DirEntry>), SystemError> {
+        let _operation = self.begin_operation()?;
+        let version = self.namespace_lock.read();
+        let (fs, inode_num) = {
+            let guard = self.inner.lock();
+            (guard.concret_fs(), guard.inner_inode_num)
+        };
+        let entries = fs.retry_metadata_read_contention(|| fs.fs.listdir(inode_num))?;
+        Ok((*version, entries))
+    }
+
     fn unlink_with_operation_context(
         &self,
         name: &str,
@@ -2615,7 +2641,7 @@ impl LockedExt4Inode {
     ) -> Result<vfs::LinkRemovalOutcome, SystemError> {
         let _operation = self.begin_operation()?;
         let _io = self.io_lock.lock();
-        let _namespace = self.namespace_lock.write();
+        let _namespace = self.write_namespace();
         let mut guard = self.inner.lock();
         let fs = guard.concret_fs();
         let ext4 = &fs.fs;
@@ -2678,7 +2704,7 @@ impl LockedExt4Inode {
     ) -> Result<(), SystemError> {
         let _operation = self.begin_operation()?;
         let _io = self.io_lock.lock();
-        let _namespace = self.namespace_lock.write();
+        let _namespace = self.write_namespace();
         let mut guard = self.inner.lock();
         let fs = guard.concret_fs();
         let concret_fs = &fs.fs;
@@ -2899,7 +2925,7 @@ impl IndexNode for LockedExt4Inode {
     ) -> Result<Arc<dyn IndexNode>, crate::mm::allocation::MemoryAllocationError> {
         let _operation = self.begin_operation()?;
         let _io = self.io_lock.lock();
-        let _namespace = self.namespace_lock.write();
+        let _namespace = self.write_namespace();
         let parent_metadata = self.metadata()?;
         self.check_new_name_locked(name)?;
         vfs::permission::check_parent_create_with_acl(&parent_metadata, context, false, || {
@@ -2963,7 +2989,7 @@ impl IndexNode for LockedExt4Inode {
     ) -> Result<vfs::UnlinkedFile, SystemError> {
         let _operation = self.begin_operation()?;
         let _io = self.io_lock.lock();
-        let _namespace = self.namespace_lock.write();
+        let _namespace = self.write_namespace();
         let parent_metadata = self.metadata()?;
         vfs::permission::check_parent_create_with_acl(&parent_metadata, context, true, || {
             self.access_acl()
@@ -3062,7 +3088,7 @@ impl IndexNode for LockedExt4Inode {
     ) -> Result<Arc<dyn IndexNode>, crate::mm::allocation::MemoryAllocationError> {
         let _operation = self.begin_operation()?;
         let _io = self.io_lock.lock();
-        let _namespace = self.namespace_lock.write();
+        let _namespace = self.write_namespace();
         let parent_metadata = self.metadata()?;
         self.check_new_name_locked(name)?;
         vfs::permission::check_parent_create_with_acl(&parent_metadata, context, false, || {
@@ -3584,16 +3610,56 @@ impl IndexNode for LockedExt4Inode {
     }
 
     fn list(&self) -> Result<Vec<String>, SystemError> {
-        let _operation = self.begin_operation()?;
-        let entries = {
-            let _namespace = self.namespace_lock.read();
-            let (fs, inode_num) = {
-                let guard = self.inner.lock();
-                (guard.concret_fs(), guard.inner_inode_num)
-            };
-            fs.retry_metadata_read_contention(|| fs.fs.listdir(inode_num))?
-        };
+        let (_, entries) = self.directory_records()?;
         Ok(entries.into_iter().map(|entry| entry.name()).collect())
+    }
+
+    fn directory_hints(&self) -> Result<Option<vfs::DirectoryHints>, SystemError> {
+        let (version, records) = self.directory_records()?;
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(records.len())
+            .map_err(|_| SystemError::ENOMEM)?;
+        for record in records {
+            let mut name = Vec::new();
+            name.try_reserve_exact(record.name_bytes().len())
+                .map_err(|_| SystemError::ENOMEM)?;
+            name.extend_from_slice(record.name_bytes());
+            entries.push(vfs::DirectoryHint {
+                name,
+                key: record.inode(),
+                d_type: Self::directory_type(record.file_type()),
+            });
+        }
+        Ok(Some(vfs::DirectoryHints { version, entries }))
+    }
+
+    fn resolve_directory_hint(
+        &self,
+        version: u64,
+        hint: &vfs::DirectoryHint,
+    ) -> Result<Option<(InodeId, u8)>, SystemError> {
+        let _operation = self.begin_operation()?;
+        let current = self.namespace_lock.read();
+        let (fs, parent) = {
+            let guard = self.inner.lock();
+            (guard.concret_fs(), guard.inner_inode_num)
+        };
+        let (key, d_type) = if version != u64::MAX && *current == version {
+            (hint.key, hint.d_type)
+        } else if core::str::from_utf8(&hint.name).is_ok() {
+            return Ok(None);
+        } else {
+            // Ordinary lookup only accepts UTF-8. Revalidate a byte name
+            // against the current on-disk entries under the same read lock.
+            let records = fs.retry_metadata_read_contention(|| fs.fs.listdir(parent))?;
+            let record = records
+                .iter()
+                .find(|r| r.name_bytes() == hint.name.as_slice())
+                .ok_or(SystemError::ENOENT)?;
+            (record.inode(), Self::directory_type(record.file_type()))
+        };
+        Ok(fs.directory_inode_id(key)?.map(|id| (id, d_type)))
     }
 
     fn link(
@@ -3612,7 +3678,7 @@ impl IndexNode for LockedExt4Inode {
     ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
         let _operation = self.begin_operation()?;
         let _io = self.io_lock.lock();
-        let _namespace = self.namespace_lock.write();
+        let _namespace = self.write_namespace();
         let mut guard = self.inner.lock();
         let fs = guard.concret_fs();
         let ext4 = &fs.fs;
@@ -4477,7 +4543,7 @@ impl IndexNode for LockedExt4Inode {
         }
         let _operation = self.begin_operation()?;
         let _io = self.io_lock.lock();
-        let _namespace = self.namespace_lock.write();
+        let _namespace = self.write_namespace();
         let parent_metadata = self.metadata()?;
         self.check_new_name_locked(filename)?;
         vfs::permission::check_parent_create_with_acl(&parent_metadata, context, false, || {
@@ -4883,16 +4949,16 @@ impl LockedExt4Inode {
         };
 
         let (_first_namespace, _second_namespace) = if src_inode_num == target_inode_num {
-            (self.namespace_lock.write(), None)
+            (self.write_namespace(), None)
         } else if src_inode_num < target_inode_num {
             (
-                self.namespace_lock.write(),
-                Some(target_locked.namespace_lock.write()),
+                self.write_namespace(),
+                Some(target_locked.write_namespace()),
             )
         } else {
             (
-                target_locked.namespace_lock.write(),
-                Some(self.namespace_lock.write()),
+                target_locked.write_namespace(),
+                Some(self.write_namespace()),
             )
         };
 
@@ -7447,17 +7513,19 @@ impl LockedExt4Inode {
 
     pub fn new(
         inode_num: u32,
+        vfs_inode_id: InodeId,
         fs_ptr: Weak<super::filesystem::Ext4FileSystem>,
         dname: DName,
         parent: Option<Weak<LockedExt4Inode>>,
     ) -> Result<Arc<Self>, SystemError> {
         let fs = fs_ptr.upgrade().ok_or(SystemError::EIO)?;
         let attr = fs.retry_metadata_read_contention(|| fs.fs.getattr(inode_num))?;
-        Self::new_with_attr(inode_num, fs_ptr, dname, parent, &attr)
+        Self::new_with_attr(inode_num, vfs_inode_id, fs_ptr, dname, parent, &attr)
     }
 
     pub(super) fn new_with_attr(
         inode_num: u32,
+        vfs_inode_id: InodeId,
         fs_ptr: Weak<super::filesystem::Ext4FileSystem>,
         dname: DName,
         parent: Option<Weak<LockedExt4Inode>>,
@@ -7472,6 +7540,7 @@ impl LockedExt4Inode {
             dirtied_at_ns: AtomicU64::new(0),
             inner: Mutex::new(Ext4Inode::new(
                 inode_num,
+                vfs_inode_id,
                 fs_ptr.clone(),
                 dname,
                 parent,
@@ -7482,7 +7551,7 @@ impl LockedExt4Inode {
             metadata_commit_lock: Mutex::new(()),
             size_lock: RwSem::new(()),
             size_change_lock: RwSem::new(()),
-            namespace_lock: RwSem::new(()),
+            namespace_lock: RwSem::new(0),
             link_mutation_coordinator: LinkMutationCoordinator::new(),
             lifecycle,
             retention: InodeRetentionState::new(),
@@ -7685,6 +7754,7 @@ impl Ext4Inode {
 
     pub(super) fn new(
         inode_num: u32,
+        vfs_inode_id: InodeId,
         fs_ptr: Weak<Ext4FileSystem>,
         dname: DName,
         parent: Option<Weak<LockedExt4Inode>>,
@@ -7697,7 +7767,7 @@ impl Ext4Inode {
             children: BTreeMap::new(),
             lookup_names: None,
             dname,
-            vfs_inode_id: generate_inode_id(),
+            vfs_inode_id,
             parent: parent.unwrap_or_default(),
             self_ref: Weak::new(), // 将在LockedExt4Inode::new()中设置
             special_node: None,
@@ -7727,6 +7797,7 @@ impl Ext4Inode {
     pub(super) fn new_mount_root(self_ref: Weak<LockedExt4Inode>, times: Ext4InodeTimes) -> Self {
         let mut inode = Self::new(
             another_ext4::EXT4_ROOT_INO,
+            generate_inode_id(),
             Weak::new(),
             DName::from("/"),
             Some(self_ref.clone()),

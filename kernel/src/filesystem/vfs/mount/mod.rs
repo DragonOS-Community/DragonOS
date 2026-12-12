@@ -7478,6 +7478,20 @@ impl IndexNode for MountFSInode {
             .find_bytes_in_view(&self.dentry.inode, name)
     }
 
+    fn directory_hints(&self) -> Result<Option<super::DirectoryHints>, SystemError> {
+        self.dentry.inode.directory_hints()
+    }
+
+    fn resolve_directory_hint(
+        &self,
+        version: u64,
+        hint: &super::DirectoryHint,
+    ) -> Result<Option<(InodeId, u8)>, SystemError> {
+        let _children = self.dentry.children_gate.lock();
+        let _namespace = self.mount_fs.super_block_state.dentry_namespace_lock.read();
+        self.dentry.inode.resolve_directory_hint(version, hint)
+    }
+
     fn directory_entry_metadata(
         &self,
         name: &[u8],

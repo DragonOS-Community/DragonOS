@@ -1,5 +1,8 @@
 #include <gtest/gtest.h>
+#include "loop_ext4_test_support.h"
+#include <atomic>
 #include <cerrno>
+#include <dirent.h>
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
@@ -9,6 +12,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <thread>
 #include <unistd.h>
 
 namespace {
@@ -114,6 +118,157 @@ TEST_F(DirectoryEntryMetadata, RetainedDirectoryUsesItsOriginalChildrenAfterOver
     // Remove the top mount; TearDown retires the original ramfs.
     ASSERT_EQ(0, umount2(base_.c_str(), MNT_DETACH));
 }
+TEST_F(DirectoryEntryMetadata, Ext4RetainedDirectoryUsesBackingEntries) {
+    dunitest::LoopExt4 fs;
+    ASSERT_NO_FATAL_FAILURE(fs.SetUp());
+    ASSERT_NO_FATAL_FAILURE(fs.Mount());
+    const std::string dir = fs.mount_point() + "/entries";
+    const std::string child = dir + "/child";
+    ASSERT_EQ(0, mkdir(dir.c_str(), 0700));
+    ASSERT_EQ(0, mkdir(child.c_str(), 0700));
+    struct stat lower = {};
+    ASSERT_EQ(0, stat(child.c_str(), &lower));
+    {
+        Fd retained(open(dir.c_str(), O_RDONLY | O_DIRECTORY));
+        ASSERT_GE(retained.get(), 0);
+        ASSERT_EQ(0, mount("none", child.c_str(), "ramfs", 0, nullptr));
+        Entries entries;
+        const bool read_child = ReadRest(retained.get(), &entries);
+        ASSERT_EQ(0, umount(child.c_str()));
+        ASSERT_TRUE(read_child);
+        ASSERT_EQ(1u, entries.count("child"));
+        EXPECT_EQ(lower.st_ino, entries.at("child").ino);
+        ASSERT_EQ(0, lseek(retained.get(), 0, SEEK_SET));
+        ASSERT_EQ(0, mount("none", dir.c_str(), "ramfs", 0, nullptr));
+        entries.clear();
+        const bool read_dir = ReadRest(retained.get(), &entries);
+        ASSERT_EQ(0, umount(dir.c_str()));
+        ASSERT_TRUE(read_dir);
+        ASSERT_EQ(1u, entries.count("child"));
+        EXPECT_EQ(lower.st_ino, entries.at("child").ino);
+    }
+    ASSERT_NO_FATAL_FAILURE(fs.Unmount());
+}
+
+TEST(Ext4DirectoryEntries, EnumerationPreservesIdentityAcrossLookupAndRename) {
+    dunitest::LoopExt4 fs;
+    ASSERT_NO_FATAL_FAILURE(fs.SetUp());
+    ASSERT_NO_FATAL_FAILURE(fs.Mount());
+    const std::string dir = fs.mount_point() + "/entries";
+    const std::string alias = fs.mount_point() + "/alias";
+    ASSERT_EQ(0, mkdir(dir.c_str(), 0700));
+    {
+        Fd file(open((dir + "/a").c_str(), O_CREAT | O_EXCL | O_RDWR, 0600));
+        ASSERT_GE(file.get(), 0);
+        ASSERT_EQ(0, link((dir + "/a").c_str(), alias.c_str()));
+        ASSERT_EQ(0, symlink("a", (dir + "/b").c_str()));
+    }
+    // Drop the objects created above before enumerating either child.
+    ASSERT_NO_FATAL_FAILURE(fs.Unmount());
+    ASSERT_NO_FATAL_FAILURE(fs.Mount());
+    {
+        Fd fd(open(dir.c_str(), O_RDONLY | O_DIRECTORY));
+        ASSERT_GE(fd.get(), 0);
+        Entries entries;
+        ASSERT_TRUE(ReadRest(fd.get(), &entries, 24));
+        ASSERT_EQ(1u, entries.count("a"));
+        ASSERT_EQ(1u, entries.count("b"));
+        EXPECT_EQ(DT_REG, entries.at("a").type);
+        EXPECT_EQ(DT_LNK, entries.at("b").type);
+        ASSERT_EQ(0, unlink(alias.c_str()));
+        ASSERT_EQ(0, renameat(fd.get(), "b", fd.get(), "c"));
+        struct stat st = {};
+        ASSERT_EQ(0, fstatat(fd.get(), "a", &st, AT_SYMLINK_NOFOLLOW));
+        EXPECT_EQ(entries.at("a").ino, st.st_ino);
+        ASSERT_EQ(0, fstatat(fd.get(), "c", &st, AT_SYMLINK_NOFOLLOW));
+        EXPECT_EQ(entries.at("b").ino, st.st_ino);
+
+        ASSERT_EQ(0, lseek(fd.get(), 0, SEEK_SET));
+        Entries partial;
+        bool eof = false;
+        ASSERT_TRUE(ReadBatch(fd.get(), &partial, &eof));
+        ASSERT_FALSE(eof);
+        ASSERT_EQ(0u, partial.count("a"));
+        ASSERT_EQ(0u, partial.count("c"));
+        ASSERT_EQ(0, renameat(fd.get(), "c", fd.get(), "a"));
+        ASSERT_TRUE(ReadRest(fd.get(), &partial, 24));
+        ASSERT_EQ(1u, partial.count("a"));
+        EXPECT_EQ(0u, partial.count("c"));
+        EXPECT_EQ(DT_LNK, partial.at("a").type);
+        EXPECT_EQ(entries.at("b").ino, partial.at("a").ino);
+    }
+    ASSERT_NO_FATAL_FAILURE(fs.Unmount());
+}
+
+TEST(Ext4DirectoryEntries, ConcurrentFirstLookupSharesAnEnumeratedIdentity) {
+    dunitest::LoopExt4 fs;
+    ASSERT_NO_FATAL_FAILURE(fs.SetUp());
+    ASSERT_NO_FATAL_FAILURE(fs.Mount());
+    const std::string dir = fs.mount_point() + "/dir";
+    const std::string file = dir + "/x";
+    const std::string alias = fs.mount_point() + "/alias";
+    ASSERT_EQ(0, mkdir(dir.c_str(), 0700));
+    {
+        Fd created(open(file.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600));
+        ASSERT_GE(created.get(), 0);
+        ASSERT_EQ(0, link(file.c_str(), alias.c_str()));
+    }
+    ASSERT_NO_FATAL_FAILURE(fs.Unmount());
+    ASSERT_NO_FATAL_FAILURE(fs.Mount());
+    {
+        Fd fd(open(dir.c_str(), O_RDONLY | O_DIRECTORY));
+        ASSERT_GE(fd.get(), 0);
+        Entries entries;
+        ASSERT_TRUE(ReadRest(fd.get(), &entries));
+        ASSERT_EQ(1u, entries.count("x"));
+        const uint64_t ino = entries.at("x").ino;
+        std::atomic<bool> ready{false}, start{false};
+        struct stat first = {}, second = {};
+        std::thread worker([&] {
+            ready.store(true);
+            while (!start.load()) std::this_thread::yield();
+            EXPECT_EQ(0, stat(alias.c_str(), &first));
+        });
+        while (!ready.load()) std::this_thread::yield();
+        start.store(true);
+        EXPECT_EQ(0, stat(file.c_str(), &second));
+        worker.join();
+        EXPECT_EQ(ino, first.st_ino);
+        EXPECT_EQ(ino, second.st_ino);
+        Fd retained(open(file.c_str(), O_RDONLY));
+        ASSERT_GE(retained.get(), 0);
+        ASSERT_EQ(0, unlink(alias.c_str()));
+        ASSERT_EQ(0, unlink(file.c_str()));
+        Fd replacement(open(file.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600));
+        ASSERT_GE(replacement.get(), 0);
+        ASSERT_EQ(0, fstat(retained.get(), &first));
+        ASSERT_EQ(0, fstat(replacement.get(), &second));
+        EXPECT_EQ(ino, first.st_ino);
+        EXPECT_NE(ino, second.st_ino);
+        ASSERT_EQ(0, lseek(fd.get(), 0, SEEK_SET));
+        entries.clear();
+        ASSERT_TRUE(ReadRest(fd.get(), &entries));
+        ASSERT_EQ(1u, entries.count("x"));
+        EXPECT_EQ(second.st_ino, entries.at("x").ino);
+    }
+    // After the last close, the filesystem may reuse the disk inode number.
+    {
+        Fd fd(open(dir.c_str(), O_RDONLY | O_DIRECTORY));
+        ASSERT_GE(fd.get(), 0);
+        ASSERT_EQ(0, unlink(file.c_str()));
+        ASSERT_EQ(0, syncfs(fd.get()));
+        Fd created(open(file.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600));
+        ASSERT_GE(created.get(), 0);
+        struct stat current = {};
+        ASSERT_EQ(0, fstat(created.get(), &current));
+        Entries entries;
+        ASSERT_TRUE(ReadRest(fd.get(), &entries));
+        ASSERT_EQ(1u, entries.count("x"));
+        EXPECT_EQ(current.st_ino, entries.at("x").ino);
+    }
+    ASSERT_NO_FATAL_FAILURE(fs.Unmount());
+}
+
 TEST(DirectoryEntryMetadataProc, SmallBatchesValidateClosedAndReusedSlots) {
     Fd source(open("/dev/null", O_RDONLY));
     ASSERT_GE(source.get(), 0);

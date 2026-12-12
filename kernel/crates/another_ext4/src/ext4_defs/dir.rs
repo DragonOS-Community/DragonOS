@@ -83,9 +83,14 @@ impl DirEntry {
         self.inode
     }
 
+    /// Borrow the exact file name stored in the directory.
+    pub fn name_bytes(&self) -> &[u8] {
+        &self.name[..self.name_len as usize]
+    }
+
     /// Get the name of the directory entry
     pub fn name(&self) -> String {
-        let name = &self.name[..self.name_len as usize];
+        let name = self.name_bytes();
         unsafe { String::from_utf8_unchecked(name.to_vec()) }
     }
 
@@ -397,7 +402,7 @@ impl DirBlock {
             let de: DirEntry = self.0.read_offset_as(offset);
             offset += de.rec_len as usize;
             if !de.unused() {
-                trace!("Dir entry: {:?} {}", de.name(), de.inode);
+                trace!("Dir entry: {:?} {}", de.name_bytes(), de.inode);
                 entries.push(de);
             }
         }

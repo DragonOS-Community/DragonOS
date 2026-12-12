@@ -976,6 +976,29 @@ impl LockedFrameAllocator {
         Some(guard.as_ref()?.tracker.snapshot)
     }
 
+    #[cfg(feature = "mm_frame_stats")]
+    pub(crate) fn start_frame_window() -> Result<(), system_error::SystemError> {
+        INNER_ALLOCATOR
+            .lock_irqsave()
+            .as_mut()
+            .ok_or(system_error::SystemError::ENODEV)?
+            .tracker
+            .start_window()
+    }
+
+    #[cfg(feature = "mm_frame_stats")]
+    pub(crate) fn finish_reporting_block(
+        block: crate::mm::page_reporting::ReportingBlock,
+        reported: bool,
+    ) {
+        let mut guard = INNER_ALLOCATOR.lock_irqsave();
+        let frames = guard.as_mut().expect("reporting allocator disappeared");
+        let address = block.address();
+        let pages = block.bytes() >> MMArch::PAGE_SHIFT;
+        frames.buddy.finish_reporting_block(block, reported);
+        frames.tracker.finish_report(address, pages, reported);
+    }
+
     /// Account only the final transfer to a frame owner. Isolation and
     /// reporting retain free inventory and use with_buddy directly.
     pub(crate) fn deliver<T>(

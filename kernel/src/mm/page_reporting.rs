@@ -37,6 +37,9 @@ pub fn try_take() -> Option<ReportingBlock> {
 pub fn finish(block: ReportingBlock, reported: bool) {
     #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
     {
+        #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+        crate::arch::mm::LockedFrameAllocator::finish_reporting_block(block, reported);
+        #[cfg(not(all(feature = "mm_frame_stats", target_arch = "x86_64")))]
         crate::arch::mm::LockedFrameAllocator::with_buddy(|buddy| {
             buddy.finish_reporting_block(block, reported)
         })

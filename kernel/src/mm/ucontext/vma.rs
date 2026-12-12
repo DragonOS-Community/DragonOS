@@ -1233,6 +1233,8 @@ impl VMA {
                         flags,
                         creator,
                         Some(charge),
+                        #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+                        crate::mm::allocator::frame_stats::Source::Populate,
                     )
                 });
             let (page, r) = match result {

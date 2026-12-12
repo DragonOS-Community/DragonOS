@@ -98,6 +98,18 @@ pub fn init_debugfs_mm() -> Result<(), SystemError> {
             Ok(crate::mm::dma::dma_allocator_selftest_report())
         })),
     )?;
+    #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+    mm.add_file(
+        "allocation_sources".to_string(),
+        InodeMode::S_IRUSR,
+        Some(4096),
+        None,
+        Some(&MmReportCallback::Snapshot(|| {
+            let snapshot = crate::arch::mm::LockedFrameAllocator::frame_snapshot()
+                .ok_or(SystemError::ENODEV)?;
+            Ok(snapshot.report())
+        })),
+    )?;
     mm.add_file(
         "allocation_stats".to_string(),
         InodeMode::S_IRUSR,

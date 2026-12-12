@@ -122,6 +122,8 @@ pub(crate) fn init_bootstrap_task() {
 pub(crate) fn init_kernel_services() {
     #[cfg(target_arch = "x86_64")]
     crate::mm::page::init_zero_page();
+    #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+    crate::arch::mm::LockedFrameAllocator::init_tracker();
     Futex::init();
     crate::bpf::init_bpf_system();
     crate::debug::jump_label::static_keys_init();

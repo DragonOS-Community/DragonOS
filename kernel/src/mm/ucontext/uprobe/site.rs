@@ -1089,6 +1089,8 @@ where
         PageType::Normal,
         PageFlags::empty(),
         Some(charge),
+        #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+        crate::mm::allocator::frame_stats::Source::Cow,
         |paddr| {
             let destination = unsafe { MMArch::phys_2_virt(paddr) }.ok_or(SystemError::EFAULT)?;
             unsafe {

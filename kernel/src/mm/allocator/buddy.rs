@@ -1590,6 +1590,8 @@ pub(crate) fn allocation_diagnostics_selftest_report() -> alloc::string::String 
         ("fragmentation_and_capacity_diagnostics", fragmentation),
         ("zone_reserve_and_address_diagnostics", zones),
         ("metadata_count_conservation", metadata),
+        #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+        ("frame_source_accounting", super::frame_stats::selftest()),
         ("reserve_scope_irq_fork", super::reserve::selftest()),
         (
             "memory_availability",

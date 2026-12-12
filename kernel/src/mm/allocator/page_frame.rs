@@ -328,6 +328,8 @@ pub struct FrameAllocationRequest {
     pub max_phys_addr: PhysAddr,
     pub class: FrameAllocationClass,
     pub placement: FramePlacement,
+    #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+    pub(crate) source: super::frame_stats::Source,
 }
 
 impl FrameAllocationRequest {
@@ -336,6 +338,8 @@ impl FrameAllocationRequest {
             count,
             max_phys_addr,
             class: FrameAllocationClass::Kernel,
+            #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+            source: super::frame_stats::Source::Other,
             placement: FramePlacement::Unmovable,
         }
     }
@@ -344,8 +348,15 @@ impl FrameAllocationRequest {
             count,
             max_phys_addr,
             class: FrameAllocationClass::User,
+            #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+            source: super::frame_stats::Source::Other,
             placement: FramePlacement::Unmovable,
         }
+    }
+    #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+    pub(crate) fn with_source(mut self, source: super::frame_stats::Source) -> Self {
+        self.source = source;
+        self
     }
     pub fn with_placement(mut self, placement: FramePlacement) -> Self {
         self.placement = placement;
@@ -400,6 +411,9 @@ pub trait FrameAllocator {
     unsafe fn allocate_one(&mut self) -> Option<PhysAddr> {
         return self.allocate(PageFrameCount::new(1)).map(|(addr, _)| addr);
     }
+    unsafe fn allocate_table_frame(&mut self) -> Option<PhysAddr> {
+        self.allocate_one()
+    }
     // @brief 通过地址释放一个页帧
     unsafe fn free_one(&mut self, address: PhysAddr) {
         return self.free(address, PageFrameCount::new(1));
@@ -431,6 +445,9 @@ impl<T: FrameAllocator> FrameAllocator for &mut T {
     }
     unsafe fn allocate_one(&mut self) -> Option<PhysAddr> {
         return T::allocate_one(self);
+    }
+    unsafe fn allocate_table_frame(&mut self) -> Option<PhysAddr> {
+        (**self).allocate_table_frame()
     }
     unsafe fn free_one(&mut self, address: PhysAddr) {
         return T::free_one(self, address);

@@ -519,6 +519,8 @@ pub(crate) fn copy_registered_normal_page(
         PageType::Normal,
         PageFlags::empty(),
         Some(charge),
+        #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+        crate::mm::allocator::frame_stats::Source::Cow,
         |destination| {
             let source_guard = source.read();
             let src = unsafe { MMArch::phys_2_virt(source_guard.phys_address()) }
@@ -537,9 +539,13 @@ pub(crate) fn allocate_registered_data_page_initialized(
     page_type: PageType,
     flags: PageFlags,
     charge: Option<MemoryCharge>,
+    #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+    source: crate::mm::allocator::frame_stats::Source,
     initialize: impl FnOnce(PhysAddr) -> Result<(), SystemError>,
 ) -> Result<Arc<Page>, SystemError> {
     let request = data_frame_request(PageFrameCount::ONE, charge.as_ref());
+    #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+    let request = request.with_source(source);
     allocate_registered_data_page_initialized_with_request(
         page_type, flags, charge, initialize, request,
     )
@@ -610,6 +616,8 @@ pub(crate) fn allocate_registered_file_cache_page(
     } else {
         FrameAllocationRequest::user(PageFrameCount::ONE, PhysAddr::new(usize::MAX))
     };
+    #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+    let request = request.with_source(crate::mm::allocator::frame_stats::Source::File);
     allocate_registered_data_page_initialized_with_request(
         page_type,
         flags,
@@ -3435,7 +3443,7 @@ impl<Arch: MemoryManagementArch> PageMapper<Arch, LockedFrameAllocator> {
     pub(crate) unsafe fn create_pvm_user(
         account: Option<&Arc<ObjectAccount>>,
     ) -> Result<Self, MemoryAllocationError> {
-        Self::create_pvm_user_with(account, |allocator| allocator.allocate_one())
+        Self::create_pvm_user_with(account, |allocator| allocator.allocate_table_frame())
     }
 
     #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
@@ -3522,7 +3530,7 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
 
     /// 创建页表，并为这个页表创建页面映射器
     pub unsafe fn create(table_kind: PageTableKind, mut allocator: F) -> Option<Self> {
-        let table_paddr = allocator.allocate_one()?;
+        let table_paddr = allocator.allocate_table_frame()?;
         // 清空页表
         let Some(table_vaddr) = Arch::phys_2_virt(table_paddr) else {
             allocator.free_one(table_paddr);
@@ -3544,7 +3552,7 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
             if account.is_some() {
                 return Ok(None);
             }
-            let Some(frame) = self.frame_allocator.allocate_one() else {
+            let Some(frame) = self.frame_allocator.allocate_table_frame() else {
                 return Ok(None);
             };
             let Some(address) = Arch::phys_2_virt(frame) else {
@@ -3554,7 +3562,7 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
             Arch::write_bytes(address, 0, Arch::PAGE_SIZE);
             return Ok(Some(frame));
         }
-        match self.try_allocate_owned_table(account, |allocator| allocator.allocate_one()) {
+        match self.try_allocate_owned_table(account, |allocator| allocator.allocate_table_frame()) {
             Ok(frame) => Ok(Some(frame)),
             Err(MemoryAllocationError::Charge(failure)) => Err(failure),
             Err(_) => Ok(None),
@@ -3759,9 +3767,18 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
         flags: EntryFlags<Arch>,
         account: Option<&Arc<ObjectAccount>>,
         charge: Option<MemoryCharge>,
+        #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+        source: crate::mm::allocator::frame_stats::Source,
     ) -> Result<Option<(Arc<Page>, PageFlush<Arch>)>, crate::mm::allocation::MemoryAllocationError>
     {
-        let page = allocate_registered_data_page(PageType::Normal, PageFlags::empty(), charge)?;
+        let page = allocate_registered_data_page_initialized(
+            PageType::Normal,
+            PageFlags::empty(),
+            charge,
+            #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+            source,
+            |_| Ok(()),
+        )?;
         let phys = page.phys_address();
         match self.try_map_phys(virt, phys, flags, account) {
             Ok(Some(flush)) => Ok(Some((page, flush))),
@@ -4311,7 +4328,7 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
                 }
                 let child_phys = self
                     .frame_allocator
-                    .allocate_one()
+                    .allocate_table_frame()
                     .ok_or(SystemError::ENOMEM)?;
                 let child = PageTable::<Arch>::new(base, child_phys, 0);
                 let flags = EntryFlags::from_data(ram);

@@ -35,6 +35,7 @@ jobs:
         shell: bash -ileo pipefail {0}
         run: |
           cd kernel/crates/rust-slabmalloc
+          cargo test --lib
           cargo build --release --features host --bin slab_stress
 
       - name: Upload slab_stress binary
@@ -51,7 +52,7 @@ jobs:
     needs: build
     strategy:
       matrix:
-        size: [64, 128, 255, 256]
+        size: [64, 128, 255, 256, 320]
         seed: [1, 2, 3]
     container:
       image: dragonos/dragonos-dev:v1.24

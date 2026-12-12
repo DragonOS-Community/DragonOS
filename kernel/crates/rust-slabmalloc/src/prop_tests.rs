@@ -83,7 +83,7 @@ mod prop {
             let mut pager = Pager::new();
 
             // 在多个 size class 上覆盖（只测 base page 范围）
-            let sizes = [8usize, 16, 32, 64, 128, 256, 512, 1024, 2048];
+            let sizes = crate::zone::SIZE_CLASSES;
             let size = sizes[rng.gen_range(0..sizes.len())];
             let mut sa: SCAllocator<ObjectPage> = SCAllocator::new(size);
             let layout = Layout::from_size_align(size, 1).unwrap();

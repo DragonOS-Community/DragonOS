@@ -405,6 +405,59 @@ fn test_readme() -> Result<(), AllocationError> {
     Ok(())
 }
 
+#[test]
+fn zone_middle_class_respects_alignment_and_reuses_slots() -> Result<(), AllocationError> {
+    let mut pager = Pager::new();
+    let mut zone = ZoneAllocator::new();
+    let compact = Layout::from_size_align(304, 8).unwrap();
+    let aligned = Layout::from_size_align(304, 128).unwrap();
+    assert_eq!(ZoneAllocator::get_max_size(304), Some(320));
+    assert_eq!(ZoneAllocator::get_max_size(321), Some(512));
+    unsafe {
+        zone.refill(compact, pager.allocate_page().unwrap())?;
+        zone.refill(aligned, pager.allocate_page().unwrap())?;
+    }
+
+    for _ in 0..2 {
+        let mut live = Vec::new();
+        for i in 0..12 {
+            let layout = Layout::from_size_align([257, 304, 320][i % 3], 64).unwrap();
+            assert_eq!(ZoneAllocator::allocation_size(layout), Some(320));
+            let ptr = zone.allocate(layout)?;
+            assert_eq!(ptr.as_ptr() as usize % OBJECT_PAGE_SIZE, i * 320);
+            live.push((ptr, layout));
+            if i < 7 {
+                let layout = [
+                    aligned,
+                    Layout::from_size_align(320, 512).unwrap(),
+                    Layout::from_size_align(321, 8).unwrap(),
+                ][i % 3];
+                assert_eq!(ZoneAllocator::allocation_size(layout), Some(512));
+                let ptr = zone.allocate(layout)?;
+                assert_eq!(ptr.as_ptr() as usize % OBJECT_PAGE_SIZE, i * 512);
+                live.push((ptr, layout));
+            }
+        }
+        for layout in [compact, aligned] {
+            assert!(matches!(
+                zone.allocate(layout),
+                Err(AllocationError::OutOfMemory)
+            ));
+        }
+        for (ptr, layout) in live.into_iter().rev() {
+            unsafe { zone.deallocate(ptr, layout, &SlabCallback)? };
+        }
+    }
+    assert_eq!(zone.usage().total(), (2 * OBJECT_PAGE_SIZE) as u64);
+    let pager = core::cell::RefCell::new(pager);
+    zone.try_reclaim_base_pages(usize::MAX, |page| unsafe {
+        pager.borrow_mut().release_page(&mut *page);
+    });
+    assert_eq!(pager.into_inner().currently_allocated(), 0);
+    assert_eq!(zone.usage().total(), 0);
+    Ok(())
+}
+
 static RECLAIMED_RESIDENT_PAGES: AtomicUsize = AtomicUsize::new(0);
 
 struct ReclaimingSlabCallback;

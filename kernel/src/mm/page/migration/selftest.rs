@@ -300,7 +300,9 @@ impl Fixture {
     fn new(lru: bool) -> Result<Self, SystemError> {
         let mm = AddressSpace::new(false, INIT_USER_NAMESPACE.clone(), 1)
             .map_err(|_| SystemError::ENOMEM)?;
-        let account = MemoryAccount::new(NEXT_ACCOUNT.fetch_add(1, Ordering::Relaxed), None)?;
+        // Only non-root accounts enforce memory.max.
+        let root = MemoryAccount::new(NEXT_ACCOUNT.fetch_add(1, Ordering::Relaxed), None)?;
+        let account = MemoryAccount::new(NEXT_ACCOUNT.fetch_add(1, Ordering::Relaxed), Some(root))?;
         account.set_policy(MemoryPolicy {
             max: Some(1),
             ..MemoryPolicy::default()
@@ -572,6 +574,109 @@ fn pin_hva(
     Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
 }
 
+// A zero leaf has no ordinary rmap. A failed first write must leave it
+// uncharged and unpinnable by the atomic resident-only KVM path.
+fn zero_leaf_accounting(details: &mut String) -> bool {
+    use crate::mm::fault::{FaultFlags, PageFaultHandler, PageFaultMessage};
+    use crate::mm::VmFaultReason;
+
+    let Ok(f) = Fixture::new(false) else {
+        return false;
+    };
+    // The existing mapping already consumes the account's only data page.
+    let Ok(lazy) = f.mm.map_anonymous_wait(
+        VirtAddr::new(0),
+        MMArch::PAGE_SIZE,
+        ProtFlags::PROT_READ | ProtFlags::PROT_WRITE,
+        MapFlags::MAP_PRIVATE | MapFlags::MAP_ANONYMOUS,
+        true,
+        false,
+    ) else {
+        return false;
+    };
+    let address = lazy.virt_address();
+    let fault = |flags| {
+        let creator = crate::cgroup::memory::object_for_task(&ProcessManager::current_pcb());
+        let mut space = f.mm.write();
+        let vma = space.mappings.contains(address).unwrap();
+        let message = PageFaultMessage::new(
+            vma,
+            address,
+            flags,
+            &mut space.user_mapper.utable,
+            f.mm.clone(),
+            creator,
+            f.account.clone(),
+        );
+        unsafe { PageFaultHandler::handle_mm_fault(message) }
+    };
+    let zero = || {
+        f.mm.read()
+            .user_mapper
+            .utable
+            .translate(address)
+            .is_some_and(|(phys, flags)| crate::mm::page::is_zero_page(phys) && !flags.has_write())
+    };
+    let read = FaultFlags::FAULT_FLAG_USER;
+    let write = read | FaultFlags::FAULT_FLAG_WRITE;
+    let check = |stage: &str, details: &mut String| {
+        let _ = writeln!(
+            details,
+            "zero_stage={stage} rss={} charged={}",
+            f.mm.resident_pages(),
+            f.account.current_pages()
+        );
+        false
+    };
+    if !fault(read)
+        .reason
+        .contains(VmFaultReason::VM_FAULT_COMPLETED)
+        || !zero()
+        || f.mm.resident_pages() != 1
+    {
+        return check("read", details);
+    }
+    if !matches!(pin_hva(&f.mm, address, false), Err(SystemError::EFAULT))
+        || !matches!(pin_hva(&f.mm, address, true), Err(SystemError::EFAULT))
+    {
+        return check("shared_pin", details);
+    }
+    let denied = fault(write);
+    if !denied.reason.contains(VmFaultReason::VM_FAULT_RETRY)
+        || !denied.charge_failure.is_some_and(|failure| {
+            failure.reason == crate::cgroup::memory::ChargeFailureReason::Max
+                && Arc::ptr_eq(&failure.account, &f.account)
+                && failure.requested_pages == 1
+        })
+        || !zero()
+        || f.mm.resident_pages() != 1
+        || f.account.current_pages() != 1
+    {
+        return check("charge_failure", details);
+    }
+    if !f.unmap()
+        || !fault(write)
+            .reason
+            .contains(VmFaultReason::VM_FAULT_COMPLETED)
+        || zero()
+        || f.account.current_pages() != 1
+        || f.mm.resident_pages() != 1
+    {
+        return check("retry", details);
+    }
+    // Drop the successful pin before unmapping and checking the last charge.
+    if !matches!(pin_hva(&f.mm, address, true), Ok((_, true))) {
+        return check("private_pin", details);
+    }
+    if f.mm.munmap_wait(lazy, PageFrameCount::ONE).is_err()
+        || f.mm.resident_pages() != 0
+        || f.account.current_pages() != 0
+    {
+        return check("unmap", details);
+    }
+    true
+}
+
 fn atomic_hva(details: &mut String) -> bool {
     let Ok(f) = Fixture::new(false) else {
         let _ = writeln!(details, "hva_stage=fixture");
@@ -656,6 +761,7 @@ pub(crate) fn report() -> String {
         ("unsupported_lru", unsupported_lru()),
         ("repeated_migration", repeated()),
         ("atomic_hva_pin", atomic_hva(&mut details)),
+        ("zero_leaf_accounting", zero_leaf_accounting(&mut details)),
         (
             "ownership_freeze_before_copy",
             ownership_freeze::latest_guarded_write_survives(&mut details),

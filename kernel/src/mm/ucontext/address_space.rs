@@ -364,7 +364,17 @@ impl AddressSpace {
                     continue;
                 }
 
-                if guard.user_mapper.utable.translate(addr).is_some() {
+                // A writable private mapping must break zero-page sharing
+                // before the existing mlock population path can pin it.
+                if guard
+                    .user_mapper
+                    .utable
+                    .translate(addr)
+                    .is_some_and(|(phys, _)| {
+                        !(vm_flags.contains(VmFlags::VM_WRITE)
+                            && crate::mm::page::is_zero_page(phys))
+                    })
+                {
                     if vm_flags.contains(VmFlags::VM_LOCKED) {
                         guard.add_present_page_mlock_ref(addr, &vma);
                     }

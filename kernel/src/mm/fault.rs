@@ -903,6 +903,13 @@ impl PageFaultHandler {
     /// ## 返回值
     /// - VmFaultReason: 页面错误处理信息标志
     pub unsafe fn do_anonymous_page(pfm: &mut PageFaultMessage) -> VmFaultReason {
+        Self::install_anonymous_page(pfm, None)
+    }
+
+    unsafe fn install_anonymous_page(
+        pfm: &mut PageFaultMessage,
+        replace_zero: Option<PhysAddr>,
+    ) -> VmFaultReason {
         let address = pfm.address_aligned_down();
         let vm_flags = pfm.vm_flags();
         let vma = pfm.vma.clone();
@@ -913,12 +920,57 @@ impl PageFaultHandler {
             return VmFaultReason::VM_FAULT_SIGBUS;
         }
 
+        let may_unshare = vm_flags.contains(VmFlags::VM_WRITE)
+            || (pfm.remote_forced_cow && vm_flags.contains(VmFlags::VM_MAYWRITE))
+            || pfm.flags().contains(FaultFlags::FAULT_FLAG_UNSHARE);
+        if replace_zero.is_some() && !may_unshare {
+            return VmFaultReason::VM_FAULT_SIGSEGV;
+        }
+
         // Private anonymous page.
         if crate::mm::oom::should_inject_fault_oom() {
             return VmFaultReason::VM_FAULT_OOM | VmFaultReason::VM_FAULT_OOM_INJECTED;
         }
         let mm = pfm.mm().clone();
         let _pt_edit = mm.page_table_edit();
+        // try_map_phys installs a leaf unconditionally. Verify its previous
+        // identity under the same edit guard that covers publication.
+        match (pfm.mapper.get_entry(address, 0), replace_zero) {
+            (None, None) => {}
+            (Some(entry), Some(expected)) if entry.address() == Ok(expected) => {}
+            _ => return VmFaultReason::VM_FAULT_NOPAGE,
+        }
+        if replace_zero.is_none()
+            && pfm.flags().contains(FaultFlags::FAULT_FLAG_USER)
+            && !pfm
+                .flags()
+                .intersects(FaultFlags::FAULT_FLAG_WRITE | FaultFlags::FAULT_FLAG_UNSHARE)
+            && !vm_flags.intersects(
+                VmFlags::VM_LOCKED
+                    | VmFlags::VM_LOCKONFAULT
+                    | VmFlags::VM_IO
+                    | VmFlags::VM_PFNMAP
+                    | VmFlags::VM_MIXEDMAP
+                    | VmFlags::VM_HUGETLB,
+            )
+        {
+            if let Some(zero) = super::page::zero_page() {
+                let flags = vma.lock().flags().set_write(false).set_dirty(false);
+                return match pfm.mapper.try_map_phys(
+                    address,
+                    zero,
+                    flags,
+                    Some(&pfm.creator_object),
+                ) {
+                    Ok(Some(flush)) => {
+                        flush.flush();
+                        VmFaultReason::VM_FAULT_COMPLETED
+                    }
+                    Ok(None) => VmFaultReason::VM_FAULT_OOM,
+                    Err(failure) => pfm.fail_charge(failure),
+                };
+            }
+        }
         let (flags, mlocked) = {
             let guard = vma.lock();
             let mut flags = guard.flags();
@@ -933,7 +985,17 @@ impl PageFaultHandler {
             Err(error) => return pfm.allocation_failure(error),
         };
         if let Some((page, flush)) = mapped {
-            flush.flush();
+            if replace_zero.is_some() {
+                flush.ignore();
+                mm.flush_tlb_range(
+                    address,
+                    address + MMArch::PAGE_SIZE,
+                    MMArch::PAGE_SHIFT as u8,
+                    false,
+                );
+            } else {
+                flush.flush();
+            }
             crate::debug::klog::mm::mm_debug_log(
                 klog_types::AllocatorLogType::LazyAlloc(klog_types::AllocLogItem::new(
                     Layout::from_size_align(MMArch::PAGE_SIZE, MMArch::PAGE_SIZE).unwrap(),
@@ -1195,6 +1257,9 @@ impl PageFaultHandler {
         // current shared/write permissions and the installed PTE identity.
         if vma.lock().vm_flags().contains(VmFlags::VM_PFNMAP) {
             return Self::filemap_pfnmap_fault(pfm, Some(old_paddr));
+        }
+        if super::page::is_zero_page(old_paddr) && vma.is_anonymous() {
+            return Self::install_anonymous_page(pfm, Some(old_paddr));
         }
         let mut page_manager = page_manager_lock();
         let old_page = page_manager.get(&old_paddr);

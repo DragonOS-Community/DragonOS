@@ -244,6 +244,14 @@ fn pin_remote_page_locked(
     if !flags.has_user() && !force {
         return Err(PinRemoteError::Denied);
     }
+    // Even forced writes need a private frame before a writable pin.
+    if write && crate::mm::page::is_zero_page(frame) {
+        return Err(if fault_completed {
+            PinRemoteError::Denied
+        } else {
+            PinRemoteError::WriteProtect
+        });
+    }
     let page = page_manager_lock().get(&frame);
     let Some(page) = page else {
         if !vm_flags.contains(VmFlags::VM_MIXEDMAP) {

@@ -52,6 +52,7 @@ struct UnmappedPage {
 #[derive(Debug)]
 pub enum PresentPfn {
     Managed(Arc<Page>),
+    Zero,
     External,
 }
 
@@ -129,6 +130,9 @@ impl LockedVMA {
         // never participates in ordinary rmap, RSS, mlock or frame retirement.
         if vm_flags.contains(VmFlags::VM_PFNMAP) {
             return PresentPfn::External;
+        }
+        if crate::mm::page::is_zero_page(paddr) {
+            return PresentPfn::Zero;
         }
         // Identity bookkeeping is not a data access. In particular, fork,
         // split and mlock must not rewrite the global LRU for every PTE.
@@ -325,7 +329,9 @@ impl LockedVMA {
         let mut page_manager = page_manager_lock();
         for page in guard.region.pages() {
             if let Some((paddr, _)) = mapper.translate(page.virt_address()) {
-                let page_flags = if page_manager.get(&paddr).is_none()
+                let page_flags = if crate::mm::page::is_zero_page(paddr) {
+                    flags.set_write(false).set_dirty(false)
+                } else if page_manager.get(&paddr).is_none()
                     && guard.vm_flags().contains(VmFlags::VM_MIXEDMAP)
                 {
                     // mprotect must not bypass the filesystem's pfn_mkwrite
@@ -1018,7 +1024,9 @@ impl VMA {
             if let Some((paddr, _)) = mapper.translate(page.virt_address()) {
                 let external = self.vm_flags.contains(VmFlags::VM_MIXEDMAP)
                     && page_manager.get(&paddr).is_none();
-                let page_flags = if external {
+                let page_flags = if crate::mm::page::is_zero_page(paddr) {
+                    pte_flags.set_write(false).set_dirty(false)
+                } else if external {
                     // Adding PROT_WRITE must still fault through DAX
                     // pfn_mkwrite/private COW and revalidate the PFN identity.
                     pte_flags.set_write(false)

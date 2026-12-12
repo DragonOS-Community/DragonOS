@@ -74,6 +74,36 @@ pub const PAGE_4K_SIZE: usize = 1 << PAGE_4K_SHIFT;
 /// 全局物理页信息管理器
 pub static mut PAGE_MANAGER: Option<ResourceMutex<PageManager>> = None;
 
+// PageManager retains the intrinsically unevictable frame for the kernel lifetime.
+// The physical address is published only after zeroing and registration.
+#[cfg(target_arch = "x86_64")]
+static ZERO_PAGE: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn init_zero_page() {
+    if let Ok(batch) = allocate_registered_intrinsic_unevictable_pages_exact(PageFrameCount::ONE) {
+        let address = batch.start_paddr();
+        batch.commit();
+        ZERO_PAGE.store(address.data(), Ordering::Release);
+    }
+}
+
+#[inline]
+pub(super) fn zero_page() -> Option<PhysAddr> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let address = ZERO_PAGE.load(Ordering::Acquire);
+        (address != usize::MAX).then(|| PhysAddr::new(address))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    None
+}
+
+#[inline]
+pub(crate) fn is_zero_page(address: PhysAddr) -> bool {
+    zero_page() == Some(address)
+}
+
 /// 初始化PAGE_MANAGER
 pub fn page_manager_init() {
     info!("page_manager_init");

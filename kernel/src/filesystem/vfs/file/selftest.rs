@@ -159,6 +159,10 @@ struct SyncProbeInode {
 const SYNC_PROBE_TRANSLATION: usize = 4096;
 
 impl IndexNode for SyncProbeInode {
+    fn close(&self, _data: MutexGuard<FilePrivateData>) -> Result<(), SystemError> {
+        Ok(())
+    }
+
     fn read_at(
         &self,
         _: usize,
@@ -421,6 +425,10 @@ struct LegacyWriteProbe {
 }
 
 impl IndexNode for LegacyWriteProbe {
+    fn close(&self, _data: MutexGuard<FilePrivateData>) -> Result<(), SystemError> {
+        Ok(())
+    }
+
     fn supports_write_iter_flags(&self) -> bool {
         false
     }

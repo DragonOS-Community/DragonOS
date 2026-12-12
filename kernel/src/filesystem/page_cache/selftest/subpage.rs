@@ -85,6 +85,7 @@ pub(super) fn run() -> Result<bool, SystemError> {
         third_writes: AtomicUsize::new(0),
     });
     let cache = PageCache::new_unowned(Some(Arc::downgrade(&inode)), Some(backend.clone()));
+    let runner = reserve_fixture_runner(&cache)?;
     let root = MemoryAccount::new(0, None)?;
     let creator = ObjectAccount::new(&root)?;
     let write = |offset, bytes: &[u8]| {
@@ -201,6 +202,7 @@ pub(super) fn run() -> Result<bool, SystemError> {
         .launder_range_for_invalidate_with_stable_size(0, 0, MMArch::PAGE_SIZE)?;
     cache.manager().resize(0)?;
     drop(entry);
+    drop(runner);
     drop(cache);
     Ok(root.current_pages() == 0)
 }

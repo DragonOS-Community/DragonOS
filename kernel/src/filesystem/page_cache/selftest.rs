@@ -2086,6 +2086,20 @@ fn run_remote_dirty_publish_selftest() -> Result<bool, SystemError> {
         && removal_after_token_release)
 }
 
+/// Reserve the background runner before publishing any pages. These private
+/// caches need explicit submissions to consume their injected failures.
+fn reserve_fixture_runner(
+    cache: &Arc<PageCache>,
+) -> Result<writeback::ReclaimerRunnerGuard, SystemError> {
+    use writeback::ReclaimerRunnerGuard;
+    let guard = ReclaimerRunnerGuard::try_acquire(cache).ok_or(SystemError::EIO)?;
+    if ReclaimerRunnerGuard::try_acquire(cache).is_some() {
+        return Err(SystemError::EIO);
+    }
+    drop(guard);
+    ReclaimerRunnerGuard::try_acquire(cache).ok_or(SystemError::EIO)
+}
+
 /// Exercise domain start separately from its completion/error boundary.
 fn run_domain_writeback_start_selftest() -> Result<bool, MemoryAllocationError> {
     use crate::filesystem::vfs::{FileType, InodeMode};
@@ -2108,11 +2122,15 @@ fn run_domain_writeback_start_selftest() -> Result<bool, MemoryAllocationError> 
         });
         let weak = Arc::downgrade(&inode);
         let cache = PageCache::new_unowned(Some(weak.clone()), Some(backend));
+        let _runner = reserve_fixture_runner(&cache)?;
         let page = cache.get_or_create_page_zero(0)?;
         {
             let mut locked = page.write();
             locked.add_flags(PageFlags::PG_DIRTY);
             cache.mark_page_dirty_page_locked(0, &locked)?;
+        }
+        if cache.manager().try_start_reclaimer_writeback_range(0, 0)? {
+            return Ok(false);
         }
         fs.root_inode().unlink("domain-writeback")?;
         drop(inode);
@@ -2993,6 +3011,36 @@ impl MemcgReclaimFixture {
         Ok(index)
     }
 
+    /// Balance the synthetic state before detaching the entry. These
+    /// fixtures never submit I/O, even when modeling a writeback page.
+    fn finish_state(&self, index: usize, state: PageState) -> Result<(), SystemError> {
+        // Loading and error entries are absent from ready-only lookups.
+        let page = self.identities[index].upgrade().ok_or(SystemError::EIO)?;
+        let mut guard = page.write();
+        let mut inner = self.cache.inner.lock();
+        let entry = inner.get_entry(index).ok_or(SystemError::EIO)?;
+        if !Arc::ptr_eq(&entry.page, &page)
+            || entry.state() != state
+            || entry.active_users() != 0
+            || entry.writeback_tag() != 0
+            || entry.writeback_incarnation.load(Ordering::Acquire) != 0
+            || guard.flags().contains(PageFlags::PG_DIRTY) != (state == PageState::Dirty)
+            || guard.flags().contains(PageFlags::PG_WRITEBACK) != (state == PageState::Writeback)
+            || inner.dirty_pages.contains(&index) != (state == PageState::Dirty)
+            || inner.writeback_pages.contains(&index) != (state == PageState::Writeback)
+        {
+            return Err(SystemError::EIO);
+        }
+        entry.account_state_transition(state, PageState::UpToDate);
+        entry.set_state(PageState::UpToDate);
+        guard.remove_flags(PageFlags::PG_DIRTY | PageFlags::PG_WRITEBACK);
+        let removed = inner.remove_entry(index);
+        drop(inner);
+        drop(guard);
+        drop(removed);
+        Ok(())
+    }
+
     fn linked(&self, index: usize) -> bool {
         let Some(page) = self.identities[index].upgrade() else {
             return false;
@@ -3165,33 +3213,7 @@ fn run_page_fault_cache_snapshot_selftest() -> Result<bool, SystemError> {
                 cached: true,
                 ready: state.is_ready(),
             };
-        // Loading/Error are intentionally present but not ready, so the
-        // ready-only manager peek API must not be used to retire this fixture.
-        // Release the cache lock before acquiring Page.write below.
-        let page = fixture
-            .cache
-            .inner
-            .lock()
-            .get_entry(index)
-            .ok_or(SystemError::EIO)?
-            .page
-            .clone();
-        let mut page_guard = page.write();
-        let mut inner = fixture.cache.inner.lock();
-        let entry = inner.get_entry(index).ok_or(SystemError::EIO)?;
-        // This private state fixture has no actual I/O in flight. Balance
-        // the production transition before terminally detaching its content.
-        entry.account_state_transition(state, PageState::UpToDate);
-        entry.set_state(PageState::UpToDate);
-        inner.set_index(index, 1, false);
-        inner.set_index(index, 2, false);
-        page_guard.remove_flags(PageFlags::PG_DIRTY | PageFlags::PG_WRITEBACK);
-        let removed = inner.remove_entry(index);
-        drop(inner);
-        drop(page_guard);
-        drop(page);
-        drop(removed);
-        drop(entry);
+        fixture.finish_state(index, state)?;
         ok &= fixture.cache.fault_page_state(index)
             == PageCacheFaultState {
                 cached: false,
@@ -3478,14 +3500,18 @@ fn run_memcg_noio_reclaim_selftest() -> Result<bool, SystemError> {
         PageState::Error,
     ] {
         let mut rejected = MemcgReclaimFixture::new();
-        rejected.install_with_state(&a, state)?;
-        let progress = reclaim()?;
+        let index = rejected.install_with_state(&a, state)?;
+        let result = reclaim();
+        let charged = a.current_pages();
+        let cleanup = rejected.finish_state(index, state);
+        drop(rejected);
+        let progress = result?;
+        cleanup?;
         ok &= progress.detached == 0
             && progress.reclaimed == 0
             && progress.writeback_scheduled == 0
-            && a.current_pages() == 1;
-        drop(rejected);
-        ok &= a.current_pages() == 0;
+            && charged == 1
+            && a.current_pages() == 0;
         fail_stage!("entry_state");
     }
 

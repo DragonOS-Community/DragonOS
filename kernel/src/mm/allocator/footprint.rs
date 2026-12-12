@@ -57,7 +57,9 @@ mod tests {
             (33, 64),
             (65, 128),
             (128, 128),
-            (129, 208),
+            (129, 176),
+            (176, 176),
+            (177, 208),
             (208, 208),
             (209, 256),
             (257, 320),
@@ -88,6 +90,10 @@ mod tests {
 
     #[test]
     fn alignment_selects_and_sizes_physical_storage() {
+        for (align, bytes) in [(8, 176), (16, 176), (32, 256), (512, 256)] {
+            let layout = Layout::from_size_align(176, align).unwrap();
+            assert_eq!(allocation_footprint(layout), bytes);
+        }
         for (align, bytes) in [(16, 208), (32, 256), (256, 256), (512, 256)] {
             let layout = Layout::from_size_align(208, align).unwrap();
             assert_eq!(allocation_footprint(layout), bytes);

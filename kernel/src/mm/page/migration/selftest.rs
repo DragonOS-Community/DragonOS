@@ -395,13 +395,13 @@ impl Fixture {
         let Some(page) = self.page() else {
             return false;
         };
-        if page
+        let guard = page.read();
+        if guard
             .memory_account()
             .is_none_or(|a| !Arc::ptr_eq(a, &self.account))
         {
             return false;
         }
-        let guard = page.read();
         guard.map_count() == 1
             && unsafe { guard.as_slice() }
                 .iter()

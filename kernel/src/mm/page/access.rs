@@ -30,7 +30,6 @@ pub(crate) enum PageAccessError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PageIsolationUnsupported {
     NotNormal,
-    NotIndividualFrame,
     ContiguousFrame,
     BackingOwned,
     Unevictable,
@@ -188,11 +187,8 @@ impl Page {
         if !matches!(data.page_type, PageType::Normal | PageType::File(_)) {
             return Err(Unsupported(Reason::NotNormal));
         }
-        if self.contiguous_owner.is_some() {
+        if !data.individually_owns_frame() {
             return Err(Unsupported(Reason::ContiguousFrame));
-        }
-        if !data.individually_owns_frame {
-            return Err(Unsupported(Reason::NotIndividualFrame));
         }
         if data.backing_lifetime_pins != 0 {
             return Err(Unsupported(Reason::BackingOwned));
@@ -287,11 +283,8 @@ impl Page {
         if !matches!(data.page_type, PageType::Normal) {
             return Err(Unsupported(Reason::NotNormal));
         }
-        if self.contiguous_owner.is_some() {
+        if !data.individually_owns_frame() {
             return Err(Unsupported(Reason::ContiguousFrame));
-        }
-        if !data.individually_owns_frame {
-            return Err(Unsupported(Reason::NotIndividualFrame));
         }
         if data.backing_lifetime_pins != 0 {
             return Err(Unsupported(Reason::BackingOwned));

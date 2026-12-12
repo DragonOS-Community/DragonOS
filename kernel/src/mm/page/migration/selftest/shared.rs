@@ -91,7 +91,7 @@ impl CacheFixture {
                 .iter()
                 .enumerate()
                 .all(|(index, byte)| *byte == pattern(index, self.dirty))
-            && page
+            && data
                 .memory_account()
                 .is_some_and(|account| Arc::ptr_eq(account, &self.account))
             && self.account.current_pages() == 1

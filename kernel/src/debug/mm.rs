@@ -16,6 +16,8 @@ enum MmReportCallback {
     Snapshot(fn() -> Result<String, SystemError>),
     #[cfg(all(feature = "mm_selftest", target_arch = "x86_64"))]
     PageMigrationCommand,
+    #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+    FrameWindow,
 }
 
 impl KernFSCallback for MmReportCallback {
@@ -26,6 +28,8 @@ impl KernFSCallback for MmReportCallback {
             Self::Snapshot(build) => build()?,
             #[cfg(all(feature = "mm_selftest", target_arch = "x86_64"))]
             Self::PageMigrationCommand => String::new(),
+            #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+            Self::FrameWindow => String::new(),
         };
         data.file_private_data_mut()
             .replace(KernFilePrivateData::DebugTextSnapshot(report));
@@ -67,6 +71,14 @@ impl KernFSCallback for MmReportCallback {
                 .replace(KernFilePrivateData::DebugTextSnapshot(report));
             return Ok(buf.len());
         }
+        #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+        if matches!(self, Self::FrameWindow) {
+            if offset != 0 || !matches!(buf, b"start" | b"start\n") {
+                return Err(SystemError::EINVAL);
+            }
+            crate::arch::mm::LockedFrameAllocator::start_frame_window()?;
+            return Ok(buf.len());
+        }
         Err(SystemError::EPERM)
     }
 
@@ -74,6 +86,10 @@ impl KernFSCallback for MmReportCallback {
         #[cfg(all(feature = "mm_selftest", target_arch = "x86_64"))]
         if matches!(self, Self::PageMigrationCommand) {
             return Ok(PollStatus::READ | PollStatus::WRITE);
+        }
+        #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+        if matches!(self, Self::FrameWindow) {
+            return Ok(PollStatus::WRITE);
         }
         Ok(PollStatus::READ)
     }
@@ -109,6 +125,14 @@ pub fn init_debugfs_mm() -> Result<(), SystemError> {
                 .ok_or(SystemError::ENODEV)?;
             Ok(snapshot.report())
         })),
+    )?;
+    #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+    mm.add_file(
+        "allocation_window".to_string(),
+        InodeMode::S_IWUSR,
+        Some(4096),
+        None,
+        Some(&MmReportCallback::FrameWindow),
     )?;
     mm.add_file(
         "allocation_stats".to_string(),

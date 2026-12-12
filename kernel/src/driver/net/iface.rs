@@ -649,6 +649,13 @@ pub trait Iface: crate::driver::base::device::Device {
                 probe_sent,
             }) => (retry_at, probe_sent),
             Err(RouteSendError::Failed(SystemError::ENOBUFS))
+                if self.flags().contains(InterfaceFlags::LOOPBACK) =>
+            {
+                // The receive backlog rejected this packet. There is no
+                // transmit completion to wait for on a loopback interface.
+                return Err(SystemError::ENOBUFS);
+            }
+            Err(RouteSendError::Failed(SystemError::ENOBUFS))
             | Err(RouteSendError::Failed(SystemError::EAGAIN_OR_EWOULDBLOCK)) => {
                 let now: smoltcp::time::Instant = crate::time::Instant::now().into();
                 let delay_us = self.common().next_local_output_tx_backoff_us();

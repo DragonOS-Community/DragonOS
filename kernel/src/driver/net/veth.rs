@@ -86,6 +86,9 @@ impl Veth {
         let frame = self.local_rx_queue.pop_node()?.into_value();
         self.queued_frames -= 1;
         self.queued_bytes -= frame.data.capacity();
+        if let Some(iface) = self.self_iface_ref.upgrade() {
+            iface.common().record_rx(frame.data.len());
+        }
         Some(frame.data)
     }
 
@@ -131,40 +134,49 @@ impl VethDriver {
         let _classification_guard = self.ingress_classification_lock.lock();
         let mut scanned = 0;
         for _ in 0..scan_budget {
-            let frame = {
+            let (frame, iface, admitted) = {
                 let mut veth = self.inner.lock();
-                veth.pending_rx_queue.pop_node()
-            };
-            let Some(frame) = frame else {
-                break;
+                let Some(frame) = veth.pending_rx_queue.pop_node() else {
+                    break;
+                };
+                let admitted = veth.peer_ingress_enabled
+                    && veth.ingress_generation == frame.value().generation;
+                (frame, veth.self_iface_ref.upgrade(), admitted)
             };
             scanned += 1;
 
-            let local = matches!(
-                self.classify_and_consume(&frame.value().data),
-                IngressDisposition::Local
-            );
+            let consumed = admitted
+                && iface.as_ref().is_some_and(|iface| {
+                    matches!(
+                        Self::classify_and_consume(iface, &frame.value().data),
+                        IngressDisposition::Consumed
+                    )
+                });
             let mut inner = self.inner.lock();
-            if local
+            if admitted
+                && !consumed
                 && inner.peer_ingress_enabled
                 && inner.ingress_generation == frame.value().generation
             {
-                // Keep the exact prepared node and its accepted byte budget.
+                // Local RX is counted only when smoltcp dequeues this node.
                 inner.local_rx_queue.push_node(frame);
             } else {
                 inner.queued_frames -= 1;
                 inner.queued_bytes -= frame.value().data.capacity();
                 drop(inner);
-                drop(frame);
+                if let Some(iface) = iface {
+                    if consumed {
+                        iface.common().record_rx(frame.value().data.len());
+                    } else {
+                        iface.common().record_rx_drop();
+                    }
+                }
             }
         }
         scanned
     }
 
-    fn classify_and_consume(&self, data: &[u8]) -> IngressDisposition {
-        let Some(iface) = self.inner.lock().self_iface_ref.upgrade() else {
-            return IngressDisposition::Local;
-        };
+    fn classify_and_consume(iface: &Arc<VethInterface>, data: &[u8]) -> IngressDisposition {
         // Like Linux's ptype_all taps, packet sockets observe ingress before
         // bridge/routing can consume it, not only frames delivered locally.
         let packet_iface: Arc<dyn Iface> = iface.clone();
@@ -336,9 +348,10 @@ impl VethReservation {
     fn commit(mut self) -> Result<(), SystemError> {
         self.source
             .validate_frame_len(&self.node.as_ref().unwrap().value().data)?;
-        if let Some(iface) = self.source.iface() {
+        let source_iface = self.source.iface();
+        if let Some(iface) = &source_iface {
             crate::net::socket::packet::deliver_to_packet_sockets(
-                &iface,
+                iface,
                 &self.node.as_ref().unwrap().value().data,
                 crate::net::socket::packet::PacketType::Outgoing,
             );
@@ -356,8 +369,12 @@ impl VethReservation {
         }
         inner.queued_frames += 1;
         inner.queued_bytes += self.bytes;
+        let len = node.value().data.len();
         inner.pending_rx_queue.push_node(node);
         drop(inner);
+        if let Some(iface) = source_iface {
+            iface.common().record_tx(len);
+        }
         napi_schedule(self.napi.clone());
         Ok(())
     }
@@ -970,6 +987,10 @@ impl Iface for VethInterface {
         // across DOWN/UP. Generation rejects their stale commit.
         drop(driver);
         drop(classification_guard);
+        // Neither queue has delivered these frames to a consumer.
+        for _ in 0..pending.len() + local.len() {
+            self.common.record_rx_drop();
+        }
         drop(pending);
         drop(local);
     }
@@ -1130,6 +1151,8 @@ pub(crate) fn buffer_selftest() -> bool {
                 return Ok(false);
             }
         }
+        let tx_before = source.common.link_stats();
+        let rx_before = peer.common.link_stats();
         phy::TxToken::consume(tx, 64, |frame| {
             frame.fill(0xa5);
             frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
@@ -1147,6 +1170,15 @@ pub(crate) fn buffer_selftest() -> bool {
         if peer.driver.prepare_ingress(1) != 1 {
             return Ok(false);
         }
+        let tx = source.common.link_stats();
+        let rx = peer.common.link_stats();
+        if tx.tx_packets != tx_before.tx_packets + 1
+            || tx.tx_bytes != tx_before.tx_bytes + 64
+            || rx.rx_packets != rx_before.rx_packets
+            || rx.rx_bytes != rx_before.rx_bytes
+        {
+            return Ok(false);
+        }
         let frame = peer
             .driver
             .inner
@@ -1157,6 +1189,13 @@ pub(crate) fn buffer_selftest() -> bool {
             || frame[..12].iter().any(|byte| *byte != 0xa5)
             || frame[12..14] != 0x0800u16.to_be_bytes()
             || frame[14..].iter().any(|byte| *byte != 0xa5)
+        {
+            return Ok(false);
+        }
+        let rx = peer.common.link_stats();
+        if rx.rx_packets != rx_before.rx_packets + 1
+            || rx.rx_bytes != rx_before.rx_bytes + 64
+            || rx.rx_dropped != rx_before.rx_dropped
         {
             return Ok(false);
         }
@@ -1212,12 +1251,28 @@ pub(crate) fn buffer_selftest() -> bool {
         drop(reservations);
         source.common.set_mtu(VETH_IP_MTU);
 
+        let mut data = [0xa5; 64];
+        data[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+        let rx_before = peer.common.link_stats();
+        driver.try_raw_transmit(&data)?;
+        driver.try_raw_transmit(&data)?;
+        if peer.driver.prepare_ingress(1) != 1 {
+            return Ok(false);
+        }
+
         let mut old = driver.reserve_slot(64)?;
         let mut frame = PacketBuffer::try_with_capacity(64)?;
         frame.resize(64, 0)?;
         old.node.as_mut().unwrap().value_mut().data = frame;
         peer.begin_admin_down();
         peer.quiesce_admin_down();
+        let rx = peer.common.link_stats();
+        if rx.rx_packets != rx_before.rx_packets
+            || rx.rx_bytes != rx_before.rx_bytes
+            || rx.rx_dropped != rx_before.rx_dropped + 2
+        {
+            return Ok(false);
+        }
         peer.publish_admin_state(true);
         if !matches!(old.commit(), Err(SystemError::ENETDOWN)) {
             return Ok(false);

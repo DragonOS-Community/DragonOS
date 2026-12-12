@@ -248,6 +248,9 @@ impl BridgeDriver {
         let Some(local) = self.local_iface() else {
             return;
         };
+        // Like Linux bridge local delivery, account the packet after the
+        // Ethernet header, before attempting to queue it to the host stack.
+        local.common().record_rx(frame.len().saturating_sub(14));
         let local_iface: Arc<dyn Iface> = local.clone();
         let packet_type = if local_stack_dst.is_some() {
             crate::net::socket::packet::PacketType::Host
@@ -259,16 +262,19 @@ impl BridgeDriver {
         // check for a local FDB entry owned by a port.
         crate::net::socket::packet::deliver_to_packet_sockets(&local_iface, frame, packet_type);
         let Ok(mut owned) = super::PacketBuffer::try_from_slice(frame) else {
+            local.common().record_rx_drop();
             return;
         };
         if let Some(dst) = local_stack_dst {
             owned[..6].copy_from_slice(dst.as_bytes());
         }
         let Ok(node) = crate::libs::prepared_queue::Node::try_new(owned) else {
+            local.common().record_rx_drop();
             return;
         };
         let mut queue = self.local_rx_queue.lock();
         if queue.len() >= BRIDGE_MAX_LOCAL_FRAMES {
+            local.common().record_rx_drop();
             return;
         }
         queue.push_node(node);
@@ -291,9 +297,10 @@ impl BridgeDriver {
             return Err(SystemError::EMSGSIZE);
         }
         let frame = EthernetFrame::new_checked(frame).map_err(|_| SystemError::EINVAL)?;
-        if let Some(iface) = self.local_iface() {
+        let iface = self.local_iface().map(|iface| iface as Arc<dyn Iface>);
+        if let Some(iface) = &iface {
             crate::net::socket::packet::deliver_to_packet_sockets(
-                &(iface as Arc<dyn Iface>),
+                iface,
                 frame.as_ref(),
                 crate::net::socket::packet::PacketType::Outgoing,
             );
@@ -316,6 +323,9 @@ impl BridgeDriver {
                 bridge.flood_ports(None)?
             }
         };
+        if let Some(iface) = iface {
+            iface.common().record_tx(frame.as_ref().len());
+        }
         self.transmit_egress(egress, frame.as_ref());
         Ok(())
     }

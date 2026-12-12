@@ -14,6 +14,7 @@ use crate::{
         },
     },
     libs::{
+        lazy_init::Lazy,
         rwsem::{RwSemReadGuard, RwSemWriteGuard},
         spinlock::{SpinLock, SpinLockGuard},
     },
@@ -46,7 +47,7 @@ const DEVICE_NAME: &str = "e1000e";
 
 pub struct E1000ERxToken {
     buffer: Option<E1000EBuffer>,
-    driver: E1000EDriver,
+    iface: Option<Arc<dyn Iface>>,
 }
 pub struct E1000ETxToken {
     driver: E1000EDriver,
@@ -57,8 +58,8 @@ pub struct E1000ETxToken {
 }
 pub struct E1000EDriver {
     pub inner: Arc<SpinLock<E1000EDevice>>,
-    /// 指向所属网络接口的弱引用，用于 packet socket 分发
-    iface: Arc<SpinLock<Weak<dyn Iface>>>,
+    /// The interface binding is published once before registration.
+    iface: Arc<Lazy<Weak<dyn Iface>>>,
     tx_reserved: Arc<AtomicBool>,
 }
 unsafe impl Send for E1000EDriver {}
@@ -96,9 +97,9 @@ impl phy::RxToken for E1000ERxToken {
         let packet = buffer.as_slice();
 
         // 向注册的 packet socket 分发数据包
-        if let Some(iface) = self.driver.iface() {
-            let pkt_type = crate::net::socket::packet::classify_packet(packet, &iface);
-            crate::net::socket::packet::deliver_to_packet_sockets(&iface, packet, pkt_type);
+        if let Some(iface) = &self.iface {
+            let pkt_type = crate::net::socket::packet::classify_packet(packet, iface);
+            crate::net::socket::packet::deliver_to_packet_sockets(iface, packet, pkt_type);
         }
 
         let result = f(packet);
@@ -171,6 +172,7 @@ impl phy::TxToken for E1000ETxToken {
             match self.driver.try_transmit_buffer(buffer) {
                 Ok(()) => {
                     if let Some(iface) = self.driver.iface() {
+                        iface.common().record_tx(len);
                         crate::net::socket::packet::deliver_to_packet_sockets(
                             &iface,
                             &reply.frame,
@@ -185,20 +187,27 @@ impl phy::TxToken for E1000ETxToken {
             }
             return result;
         }
-        if let Some(iface) = self.driver.iface() {
+        let iface = self.driver.iface();
+        if let Some(iface) = &iface {
             crate::net::socket::packet::deliver_to_packet_sockets(
-                &iface,
+                iface,
                 buffer.as_slice(),
                 crate::net::socket::packet::PacketType::Outgoing,
             );
         }
         let mut device = self.driver.inner.lock();
-        if let Err(buffer) = device.e1000e_transmit(buffer) {
-            buffer.free_buffer();
-        }
+        let submitted = device.e1000e_transmit(buffer);
         drop(device);
         self.driver.release_tx();
         self.tx_reserved = false;
+        match submitted {
+            Ok(()) => {
+                if let Some(iface) = iface {
+                    iface.common().record_tx(len);
+                }
+            }
+            Err(buffer) => buffer.free_buffer(),
+        }
         return result;
     }
 }
@@ -221,20 +230,20 @@ impl E1000EDriver {
         let inner: Arc<SpinLock<E1000EDevice>> = Arc::new(SpinLock::new(device));
         let result = E1000EDriver {
             inner,
-            iface: Arc::new(SpinLock::new(Weak::<E1000EInterface>::new())),
+            iface: Arc::new(Lazy::new()),
             tx_reserved: Arc::new(AtomicBool::new(false)),
         };
         return result;
     }
 
     /// 设置所属网络接口的引用
-    pub fn set_iface(&self, iface: Weak<dyn Iface>) {
-        *self.iface.lock() = iface;
+    fn set_iface(&self, iface: Weak<dyn Iface>) {
+        self.iface.init(iface);
     }
 
     /// 获取所属网络接口
     pub fn iface(&self) -> Option<Arc<dyn Iface>> {
-        self.iface.lock().upgrade()
+        self.iface.try_get().and_then(Weak::upgrade)
     }
 
     fn sync_receive_filter(&self, interface: &smoltcp::iface::Interface, flags: InterfaceFlags) {
@@ -287,16 +296,21 @@ impl E1000EDriver {
 
         let mut buffer = E1000EBuffer::new(frame.len());
         buffer.as_mut_slice().copy_from_slice(frame);
-        let result = match device.e1000e_transmit(buffer) {
-            Ok(()) => Ok(()),
+        let submitted = device.e1000e_transmit(buffer);
+        drop(device);
+        self.release_tx();
+        match submitted {
+            Ok(()) => {
+                if let Some(iface) = self.iface() {
+                    iface.common().record_tx(frame.len());
+                }
+                Ok(())
+            }
             Err(buffer) => {
                 buffer.free_buffer();
                 Err(SystemError::ENOBUFS)
             }
-        };
-        drop(device);
-        self.release_tx();
-        result
+        }
     }
 }
 
@@ -318,24 +332,24 @@ impl phy::Device for E1000EDriver {
         &mut self,
         _timestamp: smoltcp::time::Instant,
     ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        match self.inner.lock().e1000e_receive() {
-            Some(buffer) => Some((
-                E1000ERxToken {
-                    buffer: Some(buffer),
-                    driver: self.clone(),
-                },
-                E1000ETxToken {
-                    driver: self.clone(),
-                    tx_reserved: false,
-                    prepared_dma: None,
-                    reply: None,
-                    meta: phy::PacketMeta::default(),
-                },
-            )),
-            None => {
-                return None;
-            }
+        let buffer = self.inner.lock().e1000e_receive()?;
+        let iface = self.iface();
+        if let Some(iface) = &iface {
+            iface.common().record_rx(buffer.len());
         }
+        Some((
+            E1000ERxToken {
+                buffer: Some(buffer),
+                iface,
+            },
+            E1000ETxToken {
+                driver: self.clone(),
+                tx_reserved: false,
+                prepared_dma: None,
+                reply: None,
+                meta: phy::PacketMeta::default(),
+            },
+        ))
     }
 
     fn transmit(&mut self, _timestamp: smoltcp::time::Instant) -> Option<Self::TxToken<'_>> {

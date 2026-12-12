@@ -437,12 +437,12 @@ pub(crate) fn async_writeback_in_flight() -> bool {
     ASYNC_WRITEBACK_BATCHES.load(Ordering::Acquire) != 0
 }
 
-struct ReclaimerRunnerGuard {
+pub(super) struct ReclaimerRunnerGuard {
     cache: Arc<PageCache>,
 }
 
 impl ReclaimerRunnerGuard {
-    fn try_acquire(cache: &Arc<PageCache>) -> Option<Self> {
+    pub(super) fn try_acquire(cache: &Arc<PageCache>) -> Option<Self> {
         cache
             .reclaimer_writeback_active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)

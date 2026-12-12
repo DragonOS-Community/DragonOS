@@ -1,0 +1,5 @@
+name: Dunitest ICEBP regression
+description: Run the ICEBP single-step test on a QEMU TCG version that implements the instruction.
+runs:
+  using: docker
+  image: Dockerfile

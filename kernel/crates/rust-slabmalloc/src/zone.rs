@@ -4,29 +4,22 @@
 
 use crate::*;
 
-/// Creates an instance of a zone, we do this in a macro because we
-/// re-use the code in const and non-const functions
-///
-/// We can get rid of this once the const fn feature is fully stabilized.
-macro_rules! new_zone {
-    () => {
-        ZoneAllocator {
-            // TODO(perf): We should probably pick better classes
-            // rather than powers-of-two (see SuperMalloc etc.)
-            small_slabs: [
-                SCAllocator::new(1 << 3),  // 8
-                SCAllocator::new(1 << 4),  // 16
-                SCAllocator::new(1 << 5),  // 32
-                SCAllocator::new(1 << 6),  // 64
-                SCAllocator::new(1 << 7),  // 128
-                SCAllocator::new(1 << 8),  // 256
-                SCAllocator::new(1 << 9),  // 512
-                SCAllocator::new(1 << 10), // 1024
-                SCAllocator::new(1 << 11), // 2048            ],
-            ],
+// Keep construction and slot accounting in the same order.
+macro_rules! define_classes {
+    ($($size:literal),+) => {
+        pub(crate) const SIZE_CLASSES: &[usize] = &[$($size),+];
+
+        macro_rules! new_zone {
+            () => {
+                ZoneAllocator {
+                    small_slabs: [$(SCAllocator::new($size)),+],
+                }
+            };
         }
     };
 }
+
+define_classes!(8, 16, 32, 64, 128, 256, 320, 512, 1024, 2048);
 
 /// A zone allocator for arbitrary sized allocations.
 ///
@@ -58,7 +51,7 @@ impl<'a> ZoneAllocator<'a> {
     pub const MAX_BASE_ALLOC_SIZE: usize = 1 << 11;
 
     /// How many allocators of type SCAllocator<ObjectPage> we have.
-    pub const MAX_BASE_SIZE_CLASSES: usize = 9;
+    pub const MAX_BASE_SIZE_CLASSES: usize = SIZE_CLASSES.len();
 
     #[cfg(feature = "unstable")]
     pub const fn new() -> ZoneAllocator<'a> {
@@ -70,36 +63,36 @@ impl<'a> ZoneAllocator<'a> {
         new_zone!()
     }
 
-    /// Return maximum size an object of size `current_size` can use.
-    ///
-    /// Used to optimize `realloc`.
+    /// Safe in-place growth limit when the original alignment is unknown.
     pub fn get_max_size(current_size: usize) -> Option<usize> {
-        match current_size {
-            0..=8 => Some(8),
-            9..=16 => Some(16),
-            17..=32 => Some(32),
-            33..=64 => Some(64),
-            65..=128 => Some(128),
-            129..=256 => Some(256),
-            257..=512 => Some(512),
-            513..=1024 => Some(1024),
-            1025..=2048 => Some(2048),
-            _ => None,
+        Self::slot_size(current_size, 1)
+    }
+
+    /// Slot bytes reserved for a specific allocation, excluding shared page overhead.
+    pub fn allocation_size(layout: Layout) -> Option<usize> {
+        Self::slot_size(layout.size(), layout.align())
+    }
+
+    fn slot_size(size: usize, align: usize) -> Option<usize> {
+        match Self::get_slab(size, align) {
+            Slab::Base(idx) => Some(SIZE_CLASSES[idx]),
+            Slab::Unsupported => None,
         }
     }
 
-    /// Figure out index into zone array to get the correct slab allocator for that size.
-    fn get_slab(requested_size: usize) -> Slab {
-        match requested_size {
+    fn get_slab(size: usize, align: usize) -> Slab {
+        match size {
             0..=8 => Slab::Base(0),
             9..=16 => Slab::Base(1),
             17..=32 => Slab::Base(2),
             33..=64 => Slab::Base(3),
             65..=128 => Slab::Base(4),
             129..=256 => Slab::Base(5),
-            257..=512 => Slab::Base(6),
-            513..=1024 => Slab::Base(7),
-            1025..=2048 => Slab::Base(8),
+            // Every slot must satisfy the requested alignment at a 320-byte stride.
+            257..=320 if align <= 64 => Slab::Base(6),
+            257..=512 => Slab::Base(7),
+            513..=1024 => Slab::Base(8),
+            1025..=2048 => Slab::Base(9),
             _ => Slab::Unsupported,
         }
     }
@@ -139,7 +132,7 @@ impl<'a> ZoneAllocator<'a> {
 unsafe impl<'a> crate::Allocator<'a> for ZoneAllocator<'a> {
     /// Allocate a pointer to a block of memory described by `layout`.
     fn allocate(&mut self, layout: Layout) -> Result<NonNull<u8>, AllocationError> {
-        match ZoneAllocator::get_slab(layout.size()) {
+        match ZoneAllocator::get_slab(layout.size(), layout.align()) {
             Slab::Base(idx) => self.small_slabs[idx].allocate(layout),
             Slab::Unsupported => Err(AllocationError::InvalidLayout),
         }
@@ -158,7 +151,7 @@ unsafe impl<'a> crate::Allocator<'a> for ZoneAllocator<'a> {
         layout: Layout,
         slab_callback: &'static dyn CallBack,
     ) -> Result<(), AllocationError> {
-        match ZoneAllocator::get_slab(layout.size()) {
+        match ZoneAllocator::get_slab(layout.size(), layout.align()) {
             Slab::Base(idx) => {
                 let r = self.small_slabs[idx].deallocate(ptr, layout);
                 if let Ok(true) = r {
@@ -186,7 +179,7 @@ unsafe impl<'a> crate::Allocator<'a> for ZoneAllocator<'a> {
         layout: Layout,
         new_page: &'a mut ObjectPage<'a>,
     ) -> Result<(), AllocationError> {
-        match ZoneAllocator::get_slab(layout.size()) {
+        match ZoneAllocator::get_slab(layout.size(), layout.align()) {
             Slab::Base(idx) => {
                 self.small_slabs[idx].refill(new_page);
                 Ok(())

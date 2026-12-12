@@ -36,7 +36,7 @@ pub(crate) fn allocation_footprint(layout: Layout) -> u64 {
     if uses_buddy(layout) {
         (buddy_frame_count(layout) * MMArch::PAGE_SIZE) as u64
     } else {
-        ZoneAllocator::get_max_size(layout.size()).expect("small allocator layout has a size class")
+        ZoneAllocator::allocation_size(layout).expect("small allocator layout has a size class")
             as u64
     }
 }
@@ -57,7 +57,9 @@ mod tests {
             (33, 64),
             (65, 128),
             (129, 256),
-            (257, 512),
+            (257, 320),
+            (320, 320),
+            (321, 512),
             (513, 1024),
             (1025, 2048),
             (2048, 2048),
@@ -80,6 +82,10 @@ mod tests {
 
     #[test]
     fn alignment_selects_and_sizes_physical_storage() {
+        for (align, bytes) in [(8, 320), (64, 320), (128, 512), (512, 512)] {
+            let layout = Layout::from_size_align(304, align).unwrap();
+            assert_eq!(allocation_footprint(layout), bytes);
+        }
         for (size, align, bytes) in [(1, 4096, 4096), (1, 16384, 16384), (4097, 32768, 32768)] {
             let layout = Layout::from_size_align(size, align).unwrap();
             assert!(uses_buddy(layout));

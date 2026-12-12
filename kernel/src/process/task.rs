@@ -519,7 +519,7 @@ pub(crate) fn run_resource_birth_selftest(
     drop(identity_weak);
     let root = MemoryAccount::new(0x776631, None)?;
     let leaf = MemoryAccount::new(0x776632, Some(root.clone()))?;
-    let creator = ObjectAccount::new(&leaf)?;
+    let creator = ObjectAccount::new_for_selftest(&leaf)?;
     let parent = ProcessManager::current_pcb();
     let files = parent.fd_table();
     let sighand = parent.sighand();

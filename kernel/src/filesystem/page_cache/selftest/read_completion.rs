@@ -220,7 +220,7 @@ impl PageCacheBackend for MmapReadBackend {
 fn mmap_read_retry() -> Result<bool, SystemError> {
     use crate::cgroup::memory::MemoryPolicy;
     let owner = MemoryAccount::new(0, None)?;
-    let creator = ObjectAccount::new(&owner)?;
+    let creator = ObjectAccount::new_for_selftest(&owner)?;
     let empty_backend = MmapReadBackend::new(MmapReadOutcome::Ready, 0);
     let empty = PageCache::new_unowned(None, Some(empty_backend.clone()));
     let Some(empty_wait) = empty.mmap_read_retry_wait(0, 4, &owner, &creator) else {
@@ -366,7 +366,7 @@ fn pending_read_wait(
 fn fault_demand_read() -> Result<bool, SystemError> {
     use crate::cgroup::memory::MemoryPolicy;
     let owner = MemoryAccount::new(0, None)?;
-    let creator = ObjectAccount::new(&owner)?;
+    let creator = ObjectAccount::new_for_selftest(&owner)?;
     for outcome in [MmapReadOutcome::Ready, MmapReadOutcome::DemandError] {
         let backend = MmapReadBackend::new(outcome, 17);
         let cache = PageCache::new_unowned(None, Some(backend.clone()));

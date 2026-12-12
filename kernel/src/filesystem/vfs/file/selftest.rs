@@ -79,7 +79,7 @@ impl IndexNode for CountedInode {
 pub(crate) fn run_body_lifetime() -> Result<bool, MemoryAllocationError> {
     let root = MemoryAccount::new(0x776600, None)?;
     let account = MemoryAccount::new(0x776601, Some(root.clone()))?;
-    let creator = ObjectAccount::new(&account)?;
+    let creator = ObjectAccount::new_for_selftest(&account)?;
     let inode = Arc::try_new(CountedInode {
         account: account.clone(),
         fail_open: AtomicBool::new(false),

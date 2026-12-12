@@ -291,7 +291,7 @@ pub(crate) fn run_accounting_selftest() -> Result<bool, MemoryAllocationError> {
     use crate::cgroup::memory::accounting::{MemoryAccount, MemoryPolicy, KERNEL_BYTE_KIND_COUNT};
     let root = MemoryAccount::new(0x776641, None)?;
     let leaf = MemoryAccount::new(0x776642, Some(root.clone()))?;
-    let creator = ObjectAccount::new(&leaf)?;
+    let creator = ObjectAccount::new_for_selftest(&leaf)?;
     let parent = crate::process::ProcessManager::current_pcb().fs_struct();
     let users = parent.task_users();
     let refs = crate::process::lock_fs_refs_copy();

@@ -449,7 +449,7 @@ impl PipeRuntime {
         use crate::mm::allocator::kernel_allocator::allocation_footprint;
         let root = MemoryAccount::new(0x77661f, None)?;
         let account = MemoryAccount::new(0x776620, Some(root.clone()))?;
-        let creator = ObjectAccount::new(&account)?;
+        let creator = ObjectAccount::new_for_selftest(&account)?;
         let body_layout = core::alloc::Layout::new::<PipeRuntimeData>();
         let body_bytes = allocation_footprint(body_layout);
         let kind = KernelByteKind::SlabUnreclaimable.for_allocation(body_layout) as usize;
@@ -533,7 +533,7 @@ impl PipeRuntime {
         use crate::cgroup::memory::{MemoryAccount, MemoryPolicy};
         let root = MemoryAccount::new(0x776621, None)?;
         let account = MemoryAccount::new(0x776622, Some(root.clone()))?;
-        let creator = ObjectAccount::new(&account)?;
+        let creator = ObjectAccount::new_for_selftest(&account)?;
         let src = Self::try_new(false, &creator)?;
         let dst = Self::try_new(false, &creator)?;
         {

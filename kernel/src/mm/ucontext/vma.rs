@@ -89,7 +89,7 @@ impl LockedVMA {
     /// VMA body. No PTE/rmap state is fabricated by this lifetime assertion.
     pub(crate) fn debug_accounted_body_lifetime() -> Result<bool, MemoryAllocationError> {
         let account = crate::cgroup::memory::MemoryAccount::new(0, None)?;
-        let creator = ObjectAccount::new(&account)?;
+        let creator = ObjectAccount::new_for_selftest(&account)?;
         let vma = Self::try_new(
             VMA::new(
                 VirtRegion::new(VirtAddr::new(MMArch::PAGE_SIZE), MMArch::PAGE_SIZE),

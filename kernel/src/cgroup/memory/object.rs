@@ -134,6 +134,12 @@ impl ObjectAccount {
         Ok(Self::prepare(account)?.publish())
     }
 
+    /// Only for private selftest hierarchies that never go offline. Keep the
+    /// real budget without publishing a weak link for a controller to prune.
+    pub(crate) fn new_for_selftest(account: &Arc<MemoryAccount>) -> Result<Arc<Self>, SystemError> {
+        Ok(Self::prepare(account)?.owner)
+    }
+
     #[cfg(test)]
     fn new_in(
         account: &Arc<MemoryAccount>,
@@ -610,14 +616,34 @@ mod tests {
     }
 
     #[test]
+    fn private_selftest_owner_charges_ancestors_without_a_registry_link() {
+        let root = MemoryAccount::new(1, None).unwrap();
+        let leaf = MemoryAccount::new(2, Some(root.clone())).unwrap();
+        let object = ObjectAccount::new_for_selftest(&leaf).unwrap();
+        assert_eq!(Arc::weak_count(&object), 0);
+        let charge = object
+            .try_charge(KernelByteKind::SlabReclaimable, 1)
+            .unwrap();
+        assert_eq!(leaf.current_pages(), 1);
+        assert_eq!(root.current_pages(), 1);
+        drop(object);
+        assert_eq!(leaf.current_pages(), 1);
+        drop(charge);
+        assert_empty(&leaf);
+        assert_empty(&root);
+    }
+
+    #[test]
     fn cancelled_preparation_does_not_publish_a_weak_registry_node() {
-        let registry = ObjectRegistry::new();
         let root = MemoryAccount::new(1, None).unwrap();
         let prepared = ObjectAccount::prepare(&root).unwrap();
-        let weak = Arc::downgrade(prepared.object_account());
+        let object = prepared.object_account().clone();
+        assert_eq!(Arc::weak_count(&object), 1);
         drop(prepared);
+        assert_eq!(Arc::weak_count(&object), 0);
+        let weak = Arc::downgrade(&object);
+        drop(object);
         assert!(weak.upgrade().is_none());
-        assert!(registry.head.lock_irqsave().is_none());
         assert_empty(&root);
     }
 
@@ -631,6 +657,7 @@ mod tests {
         registry.offline(&leaf).unwrap();
         registry.offline(&parent).unwrap();
         let object = prepared.publish_in(&registry);
+        assert_eq!(Arc::weak_count(&object), 1);
         assert!(Arc::ptr_eq(
             object.state.lock_irqsave().budget.account(),
             &root

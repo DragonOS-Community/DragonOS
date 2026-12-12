@@ -85,7 +85,7 @@ fn accounts() -> Result<(Arc<MemoryAccount>, Arc<ObjectAccount>), SystemError> {
     // Metadata belongs to a different account; this account measures only data.
     let data = MemoryAccount::new(0, None)?;
     let metadata = MemoryAccount::new(0, None)?;
-    Ok((data, ObjectAccount::new(&metadata)?))
+    Ok((data, ObjectAccount::new_for_selftest(&metadata)?))
 }
 
 fn populate(

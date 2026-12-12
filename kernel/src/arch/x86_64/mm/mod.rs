@@ -534,6 +534,194 @@ impl MemoryManagementArch for X86_64MMArch {
         result
     }
 
+    unsafe fn copy_from_user_scalar(dst: *mut u8, src: *const u8, size: usize) -> usize {
+        let mut fault: usize = 0;
+        match size {
+            1 => {
+                core::arch::asm!(
+                    "2:",
+                    "movb ({src}), %al",
+                    "movb %al, ({dst})",
+                    "mov $0, {fault}",
+                    "jmp 3f",
+                    "4:",
+                    "mov $1, {fault}",
+                    "3:",
+                    ".pushsection __ex_table, \"a\"",
+                    ".balign 8",
+                    ".quad 2b - .",
+                    ".quad 4b - . + 8",
+                    ".popsection",
+                    src = in(reg) src,
+                    dst = in(reg) dst,
+                    fault = inout(reg) fault,
+                    out("al") _,
+                    options(att_syntax, nostack)
+                );
+            }
+            2 => {
+                core::arch::asm!(
+                    "2:",
+                    "movw ({src}), %ax",
+                    "movw %ax, ({dst})",
+                    "mov $0, {fault}",
+                    "jmp 3f",
+                    "4:",
+                    "mov $2, {fault}",
+                    "3:",
+                    ".pushsection __ex_table, \"a\"",
+                    ".balign 8",
+                    ".quad 2b - .",
+                    ".quad 4b - . + 8",
+                    ".popsection",
+                    src = in(reg) src,
+                    dst = in(reg) dst,
+                    fault = inout(reg) fault,
+                    out("ax") _,
+                    options(att_syntax, nostack)
+                );
+            }
+            4 => {
+                core::arch::asm!(
+                    "2:",
+                    "movl ({src}), %eax",
+                    "movl %eax, ({dst})",
+                    "mov $0, {fault}",
+                    "jmp 3f",
+                    "4:",
+                    "mov $4, {fault}",
+                    "3:",
+                    ".pushsection __ex_table, \"a\"",
+                    ".balign 8",
+                    ".quad 2b - .",
+                    ".quad 4b - . + 8",
+                    ".popsection",
+                    src = in(reg) src,
+                    dst = in(reg) dst,
+                    fault = inout(reg) fault,
+                    out("eax") _,
+                    options(att_syntax, nostack)
+                );
+            }
+            8 => {
+                core::arch::asm!(
+                    "2:",
+                    "movq ({src}), %rax",
+                    "movq %rax, ({dst})",
+                    "mov $0, {fault}",
+                    "jmp 3f",
+                    "4:",
+                    "mov $8, {fault}",
+                    "3:",
+                    ".pushsection __ex_table, \"a\"",
+                    ".balign 8",
+                    ".quad 2b - .",
+                    ".quad 4b - . + 8",
+                    ".popsection",
+                    src = in(reg) src,
+                    dst = in(reg) dst,
+                    fault = inout(reg) fault,
+                    out("rax") _,
+                    options(att_syntax, nostack)
+                );
+            }
+            _ => return Self::copy_with_exception_table(dst, src, size),
+        }
+        fault
+    }
+
+    unsafe fn copy_to_user_scalar(dst: *mut u8, src: *const u8, size: usize) -> usize {
+        let mut fault: usize = 0;
+        match size {
+            1 => {
+                let value = *src;
+                core::arch::asm!(
+                    "2:",
+                    "movb {val}, ({dst})",
+                    "xor {fault:e}, {fault:e}",
+                    "jmp 3f",
+                    "4:",
+                    "mov $1, {fault}",
+                    "3:",
+                    ".pushsection __ex_table, \"a\"",
+                    ".balign 8",
+                    ".quad 2b - .",
+                    ".quad 4b - . + 8",
+                    ".popsection",
+                    dst = in(reg) dst,
+                    val = in(reg_byte) value,
+                    fault = inout(reg) fault,
+                    options(att_syntax, nostack)
+                );
+            }
+            2 => {
+                let value = core::ptr::read_unaligned(src as *const u16);
+                core::arch::asm!(
+                    "2:",
+                    "movw {val:x}, ({dst})",
+                    "xor {fault:e}, {fault:e}",
+                    "jmp 3f",
+                    "4:",
+                    "mov $2, {fault}",
+                    "3:",
+                    ".pushsection __ex_table, \"a\"",
+                    ".balign 8",
+                    ".quad 2b - .",
+                    ".quad 4b - . + 8",
+                    ".popsection",
+                    dst = in(reg) dst,
+                    val = in(reg) value,
+                    fault = inout(reg) fault,
+                    options(att_syntax, nostack)
+                );
+            }
+            4 => {
+                let value = core::ptr::read_unaligned(src as *const u32);
+                core::arch::asm!(
+                    "2:",
+                    "movl {val:e}, ({dst})",
+                    "xor {fault:e}, {fault:e}",
+                    "jmp 3f",
+                    "4:",
+                    "mov $4, {fault}",
+                    "3:",
+                    ".pushsection __ex_table, \"a\"",
+                    ".balign 8",
+                    ".quad 2b - .",
+                    ".quad 4b - . + 8",
+                    ".popsection",
+                    dst = in(reg) dst,
+                    val = in(reg) value,
+                    fault = inout(reg) fault,
+                    options(att_syntax, nostack)
+                );
+            }
+            8 => {
+                let value = core::ptr::read_unaligned(src as *const u64);
+                core::arch::asm!(
+                    "2:",
+                    "movq {val:r}, ({dst})",
+                    "xor {fault:e}, {fault:e}",
+                    "jmp 3f",
+                    "4:",
+                    "mov $8, {fault}",
+                    "3:",
+                    ".pushsection __ex_table, \"a\"",
+                    ".balign 8",
+                    ".quad 2b - .",
+                    ".quad 4b - . + 8",
+                    ".popsection",
+                    dst = in(reg) dst,
+                    val = in(reg) value,
+                    fault = inout(reg) fault,
+                    options(att_syntax, nostack)
+                );
+            }
+            _ => return Self::copy_with_exception_table(dst, src, size),
+        }
+        fault
+    }
+
     /// 带异常表保护的内存设置（memset）
     ///
     /// 参考 Asterinas 的实现和 Linux 内核的 memset_64.S

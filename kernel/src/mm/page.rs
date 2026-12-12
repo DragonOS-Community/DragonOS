@@ -1486,12 +1486,17 @@ impl PageReclaimer {
     }
 
     pub(crate) fn noio_contention_selftest(
-        page: Arc<Page>,
+        page: &Arc<Page>,
         protection: &mut ProtectionSnapshot,
+        hold_reader: bool,
     ) -> ReclaimProgress {
         protection.prepare_scan(0, true, 0);
+        if hold_reader {
+            let _reader = page.read();
+            return Self::evict_page_noio(page.clone(), protection, true);
+        }
         let _held = page_manager_lock();
-        Self::evict_page_noio(page, protection, true)
+        Self::evict_page_noio(page.clone(), protection, true)
     }
 
     fn shrink_with_protection(

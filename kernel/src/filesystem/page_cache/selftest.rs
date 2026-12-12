@@ -3261,10 +3261,10 @@ fn run_memcg_reclaim_scan_budget_selftest() -> Result<bool, SystemError> {
 
 /// Exercise the actual NOIO scanner/retirement path. Self-held resource locks
 /// are intentional: a blocking fallback would deadlock the proc selftest.
-fn noio_reclaim_unstarted(progress: &crate::mm::page::ReclaimProgress) -> bool {
+fn noio_reclaim_retryable(progress: &crate::mm::page::ReclaimProgress, contended: bool) -> bool {
     progress.reclaimed == 0
         && progress.detached == 0
-        && progress.scanned == 0
+        && progress.scanned == usize::from(contended)
         && progress.dirty_seen == 0
         && progress.writeback_scheduled == 0
 }
@@ -3296,11 +3296,7 @@ fn retry_noio_reclaim(
         {
             return Err(SystemError::EIO);
         }
-        if progress.scanned != usize::from(protection.noio_contention.is_some())
-            || progress.detached != 0
-            || progress.reclaimed != 0
-            || progress.writeback_scheduled != 0
-            || progress.dirty_seen != 0
+        if !noio_reclaim_retryable(&progress, protection.noio_contention.is_some())
             || !unchanged()
             || calls == 4096
             || crate::time::timer::clock().wrapping_sub(began) >= 5 * crate::time::clocksource::HZ
@@ -3429,26 +3425,28 @@ fn run_memcg_noio_reclaim_selftest() -> Result<bool, SystemError> {
             protection::{NoioContention, ProtectionSnapshot},
             MemoryStat,
         };
-        // The LRU try-lock can fail before we reach the held manager lock.
-        // Check each charged scan after releasing the guard.
+        // Force an unstarted attempt first. A background reader can also
+        // block the page try-write before either registry lock is tried.
         let mut reached_manager = false;
-        for _ in 0..64 {
+        for attempt in 0..=64 {
+            let hold_reader = attempt == 0;
             let mut protection = ProtectionSnapshot::new(&a)?;
             let before = a.snapshot();
-            let blocked = PageReclaimer::noio_contention_selftest(page.clone(), &mut protection);
+            let blocked =
+                PageReclaimer::noio_contention_selftest(&page, &mut protection, hold_reader);
             let after = a.snapshot();
-            ok &= blocked.scanned == 1
-                && blocked.detached == 0
-                && blocked.reclaimed == 0
-                && blocked.dirty_seen == 0
-                && blocked.writeback_scheduled == 0
+            ok &= noio_reclaim_retryable(&blocked, protection.noio_contention.is_some())
+                && (!hold_reader || blocked.scanned == 0)
                 && after.stats[MemoryStat::PgScan as usize]
-                    == before.stats[MemoryStat::PgScan as usize] + 1
+                    == before.stats[MemoryStat::PgScan as usize] + blocked.scanned as u64
                 && after.stats[MemoryStat::PgSteal as usize]
                     == before.stats[MemoryStat::PgSteal as usize]
                 && clean_unchanged();
-            if !ok || protection.noio_contention != Some(NoioContention::Lru) {
-                reached_manager = protection.noio_contention == Some(NoioContention::Manager);
+            if !ok {
+                break;
+            }
+            if protection.noio_contention == Some(NoioContention::Manager) {
+                reached_manager = true;
                 break;
             }
             crate::sched::cond_resched();
@@ -3525,7 +3523,7 @@ fn run_memcg_noio_reclaim_selftest() -> Result<bool, SystemError> {
         let _held = page_reclaimer_lock();
         PageReclaimer::shrink_account_noio(&root, PageFrameCount::ONE)?
     };
-    ok &= noio_reclaim_unstarted(&blocked)
+    ok &= noio_reclaim_retryable(&blocked, false)
         && low_unchanged()
         && a.snapshot().events_local[MemoryEvent::Low as usize] == low_before;
     fail_stage!("busy_lru");

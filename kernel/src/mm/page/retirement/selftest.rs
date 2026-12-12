@@ -18,7 +18,7 @@ use crate::{
             retire_unmapped_page, EntryFlags, Page, PageFlags, PageType,
         },
         syscall::{MadvFlags, MapFlags, ProtFlags},
-        ucontext::{oom_reap::OomReapBatchResult, AddressSpace},
+        ucontext::{oom_reap::OomReapBatchResult, AddressSpace, InnerAddressSpace},
         MemoryManagementArch, VirtAddr,
     },
     process::{
@@ -868,6 +868,62 @@ fn lifetime(which: usize) -> Result<bool, SystemError> {
     Ok(kept && idempotent && f.freed())
 }
 
+// Split a resident page and mirror the transition in a three-source set
+// so the stale VMA shares a lineage with its replacement in both paths.
+fn mlocked_sources() -> Result<bool, SystemError> {
+    use crate::mm::{oom::denial, page_rmap::PageVmaSet};
+
+    let a = Fixture::new(2, false)?;
+    let b = Fixture::new(1, false)?;
+    let c = Fixture::new(1, false)?;
+    let second = a.address + MMArch::PAGE_SIZE;
+    let old = a.mm.read().mappings.contains(second).unwrap();
+    let other = b.mm.read().mappings.contains(b.address).unwrap();
+    let last = c.mm.read().mappings.contains(c.address).unwrap();
+
+    let mut set = PageVmaSet::new();
+    let mut ok = set.insert(old.clone(), second, false);
+    ok &= !set.insert(old.clone(), second, true) && !set.has_mlocked();
+    ok &= set.set_mlocked(&old, true) && !set.set_mlocked(&old, true);
+    ok &= set.insert(other.clone(), b.address, true);
+    ok &= set.set_mlocked(&other, false) && !set.set_mlocked(&other, false);
+    ok &= set.has_mlocked() && set.insert(last.clone(), c.address, true);
+    let page = a.pages[1].upgrade().unwrap();
+    page.write().add_mlocked_vma_ref(&old);
+    a.mm.mprotect_wait(
+        VirtPageFrame::new(a.address),
+        PageFrameCount::ONE,
+        ProtFlags::PROT_READ,
+    )?;
+    let new = a.mm.read().mappings.contains(second).unwrap();
+    page.write().remove_mlocked_vma_ref(&old);
+    InnerAddressSpace::remove_page_unevictable_if_unneeded(&page);
+    ok &= page.read().flags().contains(PageFlags::PG_UNEVICTABLE);
+    page.write().remove_mlocked_vma_ref(&new);
+    InnerAddressSpace::remove_page_unevictable_if_unneeded(&page);
+    ok &= !page.read().flags().contains(PageFlags::PG_UNEVICTABLE);
+
+    ok &= old.id() != new.id() && set.replace_for_split(&old, new.clone());
+    ok &= !set.set_mlocked(&old, false) && !set.remove_deferred(&old).0;
+    ok &= set.len() == 3
+        && set
+            .iter()
+            .any(|m| m.id() == new.id() && m.page_address() == second);
+    ok &= set.set_mlocked(&last, false) && set.has_mlocked();
+    ok &= matches!(set.remove_deferred(&last), (true, None));
+    ok &= matches!(set.remove_deferred(&other), (true, None));
+    let (removed, retired) = {
+        let _denied = denial::Scope::enter(true);
+        ok &= denial::probe_denied();
+        set.remove_deferred(&new)
+    };
+    Ok(ok
+        && removed
+        && retired.is_some_and(|map| map.is_empty())
+        && !set.has_mlocked()
+        && set.len() == 0)
+}
+
 fn two_mm(lru: bool, first_finishes_early: bool) -> Result<bool, SystemError> {
     let a = Fixture::new(1, lru)?;
     let b = AddressSpace::new(false, INIT_USER_NAMESPACE.clone(), 1)
@@ -973,12 +1029,28 @@ fn cache_negative(shmem: bool) -> Result<bool, SystemError> {
 }
 
 fn unevictable_negative() -> Result<bool, SystemError> {
+    let f = Fixture::new(1, false)?;
+    let vma = f.mm.read().mappings.contains(f.address).unwrap();
     let page = allocate_registered_data_page(PageType::Normal, PageFlags::PG_UNEVICTABLE, None)?;
+    {
+        let mut guard = page.write();
+        guard.insert_vma(vma.clone(), f.address, true);
+        guard.remove_mlocked_vma_ref(&vma);
+        guard.remove_mlocked_vma_ref(&vma);
+        guard.remove_vma(&vma);
+    }
+    InnerAddressSpace::remove_page_unevictable_if_unneeded(&page);
     retire_unmapped_page(&page);
-    let kept = page_manager_lock()
+    let registered = page_manager_lock()
         .get_registered(&page.phys_address())
-        .is_some()
-        && page.read().intrinsic_unevictable();
+        .is_some();
+    let kept = {
+        let guard = page.read();
+        registered
+            && guard.intrinsic_unevictable()
+            && guard.flags().contains(PageFlags::PG_UNEVICTABLE)
+            && !guard.has_mlocked_vma_refs()
+    };
     detach_pages_from_manager_batched(core::iter::once(&page));
     Ok(kept)
 }
@@ -1153,6 +1225,7 @@ pub(crate) fn report() -> String {
     let _serial = TEST_LOCK.lock();
     type Check = fn() -> Result<bool, SystemError>;
     let tests: &[(&str, Check)] = &[
+        ("mlocked_sources", mlocked_sources),
         (
             "empty_gather_preserves_tlb_generation",
             empty_gather_preserves_tlb_generation,

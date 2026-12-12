@@ -19,7 +19,7 @@ macro_rules! define_classes {
     };
 }
 
-define_classes!(8, 16, 32, 64, 128, 256, 320, 512, 1024, 1280, 2048);
+define_classes!(8, 16, 32, 64, 128, 208, 256, 320, 512, 1024, 1280, 2048);
 
 /// A zone allocator for arbitrary sized allocations.
 ///
@@ -87,14 +87,16 @@ impl<'a> ZoneAllocator<'a> {
             17..=32 => Slab::Base(2),
             33..=64 => Slab::Base(3),
             65..=128 => Slab::Base(4),
-            129..=256 => Slab::Base(5),
+            // Nineteen slots fit per page at a 16-byte aligned stride.
+            129..=208 if align <= 16 => Slab::Base(5),
+            129..=256 => Slab::Base(6),
             // Every slot must satisfy the requested alignment at a 320-byte stride.
-            257..=320 if align <= 64 => Slab::Base(6),
-            257..=512 => Slab::Base(7),
-            513..=1024 => Slab::Base(8),
+            257..=320 if align <= 64 => Slab::Base(7),
+            257..=512 => Slab::Base(8),
+            513..=1024 => Slab::Base(9),
             // Three 1280-byte slots fit in one page and preserve 256-byte alignment.
-            1025..=1280 if align <= 256 => Slab::Base(9),
-            1025..=2048 => Slab::Base(10),
+            1025..=1280 if align <= 256 => Slab::Base(10),
+            1025..=2048 => Slab::Base(11),
             _ => Slab::Unsupported,
         }
     }

@@ -1,7 +1,8 @@
 //! Page-level VMA source identities. Splits replace an existing logical
 //! mapping's payload, while ordinary mapping births add a distinct lineage.
 //! Page state/statistics and all accounting remain in `mm::page`.
-use super::{ucontext::LockedVMA, VirtAddr};
+use super::{ucontext::LockedVMA, MemoryManagementArch, VirtAddr};
+use crate::arch::MMArch;
 use alloc::sync::Arc;
 use core::mem;
 use hashbrown::HashMap;
@@ -10,7 +11,21 @@ use hashbrown::HashMap;
 #[derive(Debug, Clone)]
 pub(crate) struct PageMapping {
     pub(crate) vma: Arc<LockedVMA>,
-    pub(crate) address: VirtAddr,
+    // Page addresses are aligned. Keep the lock contribution local to the
+    // mapping so splitting or moving an entry cannot separate the two.
+    address_and_lock: usize,
+}
+
+impl PageMapping {
+    const MLOCKED: usize = 1;
+
+    pub(crate) fn page_address(&self) -> VirtAddr {
+        VirtAddr::new(self.address_and_lock & !Self::MLOCKED)
+    }
+
+    fn mlocked(&self) -> bool {
+        self.address_and_lock & Self::MLOCKED != 0
+    }
 }
 
 impl core::ops::Deref for PageMapping {
@@ -28,7 +43,13 @@ impl AsRef<LockedVMA> for PageMapping {
 }
 
 #[derive(Debug)]
-pub(super) enum PageVmaSet {
+pub(super) struct PageVmaSet {
+    entries: Entries,
+    mlocked: usize,
+}
+
+#[derive(Debug)]
+enum Entries {
     Empty,
     One(PageMapping),
     Two(PageMapping, PageMapping),
@@ -37,27 +58,30 @@ pub(super) enum PageVmaSet {
 
 impl PageVmaSet {
     pub(super) fn new() -> Self {
-        Self::Empty
+        Self {
+            entries: Entries::Empty,
+            mlocked: 0,
+        }
     }
 
     pub(super) fn len(&self) -> usize {
-        match self {
-            Self::Empty => 0,
-            Self::One(_) => 1,
-            Self::Two(_, _) => 2,
-            Self::Many(vmas) => vmas.len(),
+        match &self.entries {
+            Entries::Empty => 0,
+            Entries::One(_) => 1,
+            Entries::Two(_, _) => 2,
+            Entries::Many(vmas) => vmas.len(),
         }
     }
 
     /// Borrow the inline or hashed payload without allocating under the Page lock.
     pub(super) fn iter(&self) -> impl Iterator<Item = &PageMapping> {
-        let inline = match self {
-            Self::One(first) => [Some(first), None],
-            Self::Two(first, second) => [Some(first), Some(second)],
+        let inline = match &self.entries {
+            Entries::One(first) => [Some(first), None],
+            Entries::Two(first, second) => [Some(first), Some(second)],
             _ => [None, None],
         };
-        let hashed = match self {
-            Self::Many(vmas) => Some(vmas.values()),
+        let hashed = match &self.entries {
+            Entries::Many(vmas) => Some(vmas.values()),
             _ => None,
         };
         inline
@@ -66,32 +90,95 @@ impl PageVmaSet {
             .chain(hashed.into_iter().flatten())
     }
 
-    pub(super) fn address(&self, vma: &LockedVMA) -> Option<VirtAddr> {
-        match self {
-            Self::Many(vmas) => vmas
-                .get(&vma.lineage_id())
-                .filter(|entry| entry.id() == vma.id())
-                .map(|entry| entry.address),
-            _ => self
-                .iter()
-                .find(|entry| entry.id() == vma.id())
-                .map(|entry| entry.address),
-        }
-    }
-
     pub(super) fn contains(&self, vma: &LockedVMA) -> bool {
-        match self {
-            Self::Empty => false,
-            Self::One(existing) => existing.as_ref() == vma,
-            Self::Two(first, second) => first.as_ref() == vma || second.as_ref() == vma,
-            Self::Many(vmas) => vmas
+        match &self.entries {
+            Entries::Empty => false,
+            Entries::One(existing) => existing.as_ref() == vma,
+            Entries::Two(first, second) => first.as_ref() == vma || second.as_ref() == vma,
+            Entries::Many(vmas) => vmas
                 .get(&vma.lineage_id())
                 .is_some_and(|existing| existing.id() == vma.id()),
         }
     }
 
-    pub(super) fn insert(&mut self, vma: Arc<LockedVMA>, address: VirtAddr) -> bool {
-        let vma = PageMapping { vma, address };
+    pub(super) fn insert(&mut self, vma: Arc<LockedVMA>, address: VirtAddr, mlocked: bool) -> bool {
+        assert!(address.data().is_multiple_of(MMArch::PAGE_SIZE));
+        let entry = PageMapping {
+            vma,
+            address_and_lock: address.data() | usize::from(mlocked),
+        };
+        let inserted = self.entries.insert(entry);
+        if inserted && mlocked {
+            self.mlocked += 1;
+        }
+        inserted
+    }
+
+    pub(super) fn has_mlocked(&self) -> bool {
+        self.mlocked != 0
+    }
+
+    pub(super) fn set_mlocked(&mut self, vma: &LockedVMA, locked: bool) -> bool {
+        let Some(entry) = self.entries.get_mut(vma) else {
+            return false;
+        };
+        if entry.mlocked() == locked {
+            return false;
+        }
+        if locked {
+            entry.address_and_lock |= PageMapping::MLOCKED;
+            self.mlocked += 1;
+        } else {
+            entry.address_and_lock &= !PageMapping::MLOCKED;
+            self.mlocked -= 1;
+        }
+        true
+    }
+
+    /// Splitting preserves the physical mapping: replace its identity in the
+    /// existing slot, without growing a hash table or transient map count.
+    pub(super) fn replace_for_split(&mut self, old: &LockedVMA, new: Arc<LockedVMA>) -> bool {
+        assert_eq!(old.lineage_id(), new.lineage_id());
+        if let Some(slot) = self.entries.get_mut(old) {
+            // The split caller pins old for the entire transaction, so this
+            // cannot destroy a VMA body beneath the page lock.
+            slot.vma = new;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The caller pins this VMA and retires an empty heap backing outside
+    /// resource locks. No other live source may be taken out of this set.
+    pub(super) fn remove_deferred(
+        &mut self,
+        vma: &LockedVMA,
+    ) -> (bool, Option<HashMap<u64, PageMapping>>) {
+        let (locked, retired) = self.entries.remove(vma);
+        if locked == Some(true) {
+            self.mlocked -= 1;
+        }
+        (locked.is_some(), retired)
+    }
+}
+
+impl Entries {
+    fn get_mut(&mut self, vma: &LockedVMA) -> Option<&mut PageMapping> {
+        match self {
+            Self::Empty => None,
+            Self::One(existing) if existing.id() == vma.id() => Some(existing),
+            Self::Two(first, _) if first.id() == vma.id() => Some(first),
+            Self::Two(_, second) if second.id() == vma.id() => Some(second),
+            Self::Many(vmas) => vmas
+                .get_mut(&vma.lineage_id())
+                .filter(|existing| existing.id() == vma.id()),
+            _ => None,
+        }
+    }
+
+    fn insert(&mut self, vma: PageMapping) -> bool {
+        let address = vma.page_address();
         match self {
             Self::Empty => {
                 *self = Self::One(vma);
@@ -99,7 +186,11 @@ impl PageVmaSet {
             }
             Self::One(existing) => {
                 if existing.as_ref() == vma.as_ref() {
-                    assert_eq!(existing.address, address, "one PFN has one VA per VMA");
+                    assert_eq!(
+                        existing.page_address(),
+                        address,
+                        "one PFN has one VA per VMA"
+                    );
                     false
                 } else {
                     assert_ne!(existing.lineage_id(), vma.lineage_id());
@@ -115,7 +206,11 @@ impl PageVmaSet {
                     .into_iter()
                     .find(|entry| entry.id() == vma.id())
                 {
-                    assert_eq!(existing.address, address, "one PFN has one VA per VMA");
+                    assert_eq!(
+                        existing.page_address(),
+                        address,
+                        "one PFN has one VA per VMA"
+                    );
                     return false;
                 }
                 assert_ne!(first.lineage_id(), vma.lineage_id());
@@ -140,7 +235,11 @@ impl PageVmaSet {
                         vma.id(),
                         "one PFN cannot belong to two fragments of the same VMA lineage"
                     );
-                    assert_eq!(existing.address, address, "one PFN has one VA per VMA");
+                    assert_eq!(
+                        existing.page_address(),
+                        address,
+                        "one PFN has one VA per VMA"
+                    );
                     false
                 } else {
                     vmas.insert(vma.lineage_id(), vma);
@@ -150,89 +249,31 @@ impl PageVmaSet {
         }
     }
 
-    /// Splitting preserves the physical mapping: replace its identity in the
-    /// existing slot, without growing a hash table or transient map count.
-    pub(super) fn replace_for_split(&mut self, old: &LockedVMA, new: Arc<LockedVMA>) -> bool {
-        assert_eq!(old.lineage_id(), new.lineage_id());
-        let slot = match self {
-            Self::Empty => None,
-            Self::One(existing) if existing.id() == old.id() => Some(existing),
-            Self::Two(first, _) if first.id() == old.id() => Some(first),
-            Self::Two(_, second) if second.id() == old.id() => Some(second),
-            Self::Many(vmas) => vmas
-                .get_mut(&old.lineage_id())
-                .filter(|existing| existing.id() == old.id()),
-            _ => None,
+    fn remove(&mut self, vma: &LockedVMA) -> (Option<bool>, Option<HashMap<u64, PageMapping>>) {
+        let Some(entry) = self.get_mut(vma) else {
+            return (None, None);
         };
-        if let Some(slot) = slot {
-            // The split caller pins old for the entire transaction, so this
-            // cannot destroy a VMA body beneath the page lock.
-            slot.vma = new;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// The mlock subset may keep its empty capacity until its containing page
-    /// retires; removing a source never allocates or frees backing here.
-    pub(super) fn remove_keep_backing(&mut self, vma: &LockedVMA) {
-        if let Self::Many(vmas) = self {
-            if vmas
-                .get(&vma.lineage_id())
-                .is_some_and(|existing| existing.id() == vma.id())
-            {
-                vmas.remove(&vma.lineage_id());
-            }
-        } else {
-            let (_, retired) = self.remove_deferred(vma);
-            debug_assert!(retired.is_none());
-        }
-    }
-
-    /// The caller pins this VMA and retires an empty heap backing outside
-    /// resource locks. No other live source may be taken out of this set.
-    pub(super) fn remove_deferred(
-        &mut self,
-        vma: &LockedVMA,
-    ) -> (bool, Option<HashMap<u64, PageMapping>>) {
+        let locked = entry.mlocked();
         match self {
-            Self::Empty => (false, None),
-            Self::One(existing) => {
-                if existing.as_ref() != vma {
-                    return (false, None);
-                }
-                *self = Self::Empty;
-                (true, None)
-            }
-            Self::Two(first, second) => {
-                let remove_first = first.as_ref() == vma;
-                let remove_second = second.as_ref() == vma;
-                if !remove_first && !remove_second {
-                    return (false, None);
-                }
-
+            Self::One(_) => *self = Self::Empty,
+            Self::Two(first, _) => {
+                let remove_first = first.id() == vma.id();
                 let Self::Two(first, second) = mem::replace(self, Self::Empty) else {
                     unreachable!();
                 };
                 *self = Self::One(if remove_first { second } else { first });
-                (true, None)
             }
             Self::Many(vmas) => {
-                let removed = vmas
-                    .get(&vma.lineage_id())
-                    .is_some_and(|existing| existing.id() == vma.id());
-                if removed {
-                    vmas.remove(&vma.lineage_id());
-                }
-                if removed && vmas.is_empty() {
+                vmas.remove(&vma.lineage_id());
+                if vmas.is_empty() {
                     let Self::Many(retired) = mem::replace(self, Self::Empty) else {
                         unreachable!();
                     };
-                    return (true, Some(retired));
+                    return (Some(locked), Some(retired));
                 }
-                (removed, None)
             }
+            Self::Empty => unreachable!(),
         }
+        (Some(locked), None)
     }
 }

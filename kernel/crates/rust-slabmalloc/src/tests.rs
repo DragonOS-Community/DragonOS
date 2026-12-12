@@ -306,6 +306,58 @@ fn test_readme() -> Result<(), AllocationError> {
 }
 
 #[test]
+fn zone_dense_slots_preserve_alignment_and_contents() -> Result<(), AllocationError> {
+    let mut pager = Pager::new();
+    let mut zone = ZoneAllocator::new();
+    let layout = |size, align| Layout::from_size_align(size, align).unwrap();
+    let dense = layout(208, 16);
+    let aligned = layout(208, 32);
+    assert_eq!(ZoneAllocator::get_max_size(128), Some(128));
+    assert_eq!(ZoneAllocator::get_max_size(129), Some(208));
+    assert_eq!(ZoneAllocator::get_max_size(208), Some(208));
+    assert_eq!(ZoneAllocator::get_max_size(209), Some(256));
+    unsafe {
+        zone.refill(dense, pager.allocate_page().unwrap())?;
+        zone.refill(aligned, pager.allocate_page().unwrap())?;
+    }
+    let over_aligned = layout(208, 512);
+    assert_eq!(ZoneAllocator::allocation_size(over_aligned), Some(256));
+    let ptr = zone.allocate(over_aligned)?;
+    assert_eq!(ptr.as_ptr() as usize % over_aligned.align(), 0);
+    unsafe { zone.deallocate(ptr, over_aligned, &SlabCallback)? };
+    for _ in 0..2 {
+        let mut live = Vec::new();
+        for (count, stride, layouts) in [
+            (19, 208, [layout(129, 8), dense, layout(201, 16)]),
+            (15, 256, [aligned, layout(129, 256), layout(209, 8)]),
+        ] {
+            for i in 0..count {
+                let request = layouts[i % layouts.len()];
+                assert_eq!(ZoneAllocator::allocation_size(request), Some(stride));
+                let ptr = zone.allocate(request)?;
+                assert_eq!(ptr.as_ptr() as usize % request.align(), 0);
+                let marker = live.len() as u8;
+                unsafe { ptr.as_ptr().write_bytes(marker, request.size()) };
+                live.push((ptr, request, marker));
+            }
+            assert!(matches!(
+                zone.allocate(layouts[0]),
+                Err(AllocationError::OutOfMemory)
+            ));
+        }
+        for (ptr, request, marker) in live.into_iter().rev() {
+            unsafe {
+                let data = core::slice::from_raw_parts(ptr.as_ptr(), request.size());
+                assert!(data.iter().all(|byte| *byte == marker));
+                zone.deallocate(ptr, request, &SlabCallback)?;
+            }
+        }
+    }
+    pager.reclaim_zone(&mut zone);
+    Ok(())
+}
+
+#[test]
 fn zone_middle_class_respects_alignment_and_reuses_slots() -> Result<(), AllocationError> {
     let mut pager = Pager::new();
     let mut zone = ZoneAllocator::new();

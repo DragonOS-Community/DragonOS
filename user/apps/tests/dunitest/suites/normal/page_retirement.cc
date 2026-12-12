@@ -33,7 +33,7 @@ TEST(PageRetirement, OwnershipAndLifecycle) {
     EXPECT_NE(std::string::npos, report.find("status=ok\n")) << report;
     EXPECT_NE(std::string::npos, report.find("summary_fail=0\n")) << report;
     for (const char* key : {"last_unmap", "partial_unmap", "madvise_range", "teardown", "inactive_teardown", "multibatch_munmap", "multibatch_teardown", "multibatch_inactive_teardown", "heap_denied_teardown", "heap_denied_inactive_teardown",
-            "empty_gather_preserves_tlb_generation",
+            "mlocked_sources", "empty_gather_preserves_tlb_generation",
             "heap_denied_manager_contention", "heap_denied_reclaimer_contention",
             "heap_denied_mm_write_contention", "heap_denied_pt_edit_contention",
             "heap_denied_page_write_contention", "heap_denied_vma_contention",

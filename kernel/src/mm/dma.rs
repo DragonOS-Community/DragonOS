@@ -20,10 +20,7 @@ use crate::libs::spinlock::SpinLock;
 ))]
 use crate::mm::allocator::buddy::deterministic_buddy_selftest;
 use crate::mm::{
-    allocator::page_frame::{
-        allocate_page_frames, allocate_page_frames_below, deallocate_page_frames, PageFrameCount,
-        PhysPageFrame,
-    },
+    allocator::page_frame::{deallocate_page_frames, PageFrameCount, PhysPageFrame},
     MemoryManagementArch, PhysAddr,
 };
 
@@ -461,18 +458,20 @@ impl DmaAllocator {
         options: &DmaAllocOptions,
     ) -> Result<DmaRawAllocation, RawAllocationFailure> {
         validate_cache_policy(options.cache_policy).map_err(RawAllocationFailure::System)?;
+        let limit = options
+            .dma_mask
+            .map(|mask| PhysAddr::new(usize::try_from(mask).unwrap_or(usize::MAX)));
         #[cfg(target_arch = "x86_64")]
         if options.compaction.direct_allowed() {
-            let max = PhysAddr::new(
-                options
-                    .dma_mask
-                    .and_then(|mask| usize::try_from(mask).ok())
-                    .unwrap_or(usize::MAX),
-            );
+            let max = limit.unwrap_or(PhysAddr::new(usize::MAX));
             let level = crate::mm::allocator::reserve::kernel_level();
-            let (physical, count) = crate::arch::mm::LockedFrameAllocator::with_buddy(|buddy| {
-                buddy.try_allocate_for_dma_at_level(page_count, max, level)
-            })
+            let (physical, count) = crate::arch::mm::LockedFrameAllocator::deliver(
+                |buddy| buddy.try_allocate_for_dma_at_level(page_count, max, level),
+                #[cfg(feature = "mm_frame_stats")]
+                crate::mm::allocator::frame_stats::Source::Dma,
+                #[cfg(feature = "mm_frame_stats")]
+                |result| result.as_ref().ok().copied(),
+            )
             .ok_or(RawAllocationFailure::System(SystemError::ENOMEM))?
             .map_err(RawAllocationFailure::Frame)?;
             let raw = self
@@ -483,11 +482,23 @@ impl DmaAllocator {
             }
             return Ok(raw);
         }
-        let allocation = if let Some(mask) = options.dma_mask {
-            let max = usize::try_from(mask).unwrap_or(usize::MAX);
-            unsafe { allocate_page_frames_below(page_count, PhysAddr::new(max)) }
+        #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+        let allocation = {
+            use super::allocator::page_frame::{
+                allocate_page_frames_request, FrameAllocationRequest,
+            };
+            let request = FrameAllocationRequest::kernel(
+                page_count,
+                limit.unwrap_or(PhysAddr::new(usize::MAX)),
+            )
+            .with_source(crate::mm::allocator::frame_stats::Source::Dma);
+            unsafe { allocate_page_frames_request(request) }
+        };
+        #[cfg(not(all(feature = "mm_frame_stats", target_arch = "x86_64")))]
+        let allocation = if let Some(max) = limit {
+            unsafe { super::allocator::page_frame::allocate_page_frames_below(page_count, max) }
         } else {
-            unsafe { allocate_page_frames(page_count) }
+            unsafe { super::allocator::page_frame::allocate_page_frames(page_count) }
         };
         let (paddr, count) = allocation.ok_or(RawAllocationFailure::System(SystemError::ENOMEM))?;
         self.finish_raw(paddr, count, options)

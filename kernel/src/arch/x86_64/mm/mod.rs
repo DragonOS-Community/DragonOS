@@ -55,7 +55,7 @@ static mut INITIAL_CR3_VALUE: PhysAddr = PhysAddr::new(0);
 struct GlobalFrames {
     buddy: BuddyAllocator<MMArch>,
     #[cfg(feature = "mm_frame_stats")]
-    tracker: Option<crate::mm::allocator::frame_stats::Tracker>,
+    tracker: &'static mut crate::mm::allocator::frame_stats::Tracker,
 }
 
 static INNER_ALLOCATOR: SpinLock<Option<GlobalFrames>> = SpinLock::new(None);
@@ -971,42 +971,40 @@ impl LockedFrameAllocator {
     }
 
     #[cfg(feature = "mm_frame_stats")]
-    pub(crate) fn init_tracker() {
-        let Some(tracker) = crate::mm::allocator::frame_stats::Tracker::new() else {
-            return;
-        };
-        let mut guard = INNER_ALLOCATOR.lock_irqsave();
-        if let Some(frames) = guard.as_mut() {
-            if frames.tracker.is_none() {
-                frames.tracker = Some(tracker);
-            }
-        }
-    }
-
-    #[cfg(feature = "mm_frame_stats")]
     pub(crate) fn frame_snapshot() -> Option<crate::mm::allocator::frame_stats::Snapshot> {
-        Some(
-            INNER_ALLOCATOR
-                .lock_irqsave()
-                .as_ref()?
-                .tracker
-                .as_ref()?
-                .snapshot,
-        )
+        let guard = INNER_ALLOCATOR.lock_irqsave();
+        Some(guard.as_ref()?.tracker.snapshot)
     }
 
-    fn admit(
+    /// Account only the final transfer to a frame owner. Isolation and
+    /// reporting retain free inventory and use with_buddy directly.
+    pub(crate) fn deliver<T>(
+        operation: impl FnOnce(&mut BuddyAllocator<MMArch>) -> T,
+        #[cfg(feature = "mm_frame_stats")] source: crate::mm::allocator::frame_stats::Source,
+        #[cfg(feature = "mm_frame_stats")] range: impl FnOnce(&T) -> Option<(PhysAddr, PageFrameCount)>,
+    ) -> Option<T> {
+        let mut guard = INNER_ALLOCATOR.lock_irqsave();
+        let frames = guard.as_mut()?;
+        let result = operation(&mut frames.buddy);
+        #[cfg(feature = "mm_frame_stats")]
+        if let Some((address, count)) = range(&result) {
+            frames.tracker.allocate(address, count, source);
+        }
+        Some(result)
+    }
+
+    pub(crate) fn admit(
         request: FrameAllocationRequest,
         level: crate::mm::allocator::reserve::ReserveLevel,
     ) -> Option<(PhysAddr, PageFrameCount)> {
-        let mut guard = INNER_ALLOCATOR.lock_irqsave();
-        let frames = guard.as_mut()?;
-        let result = frames.buddy.allocate_admitted(request, level)?;
-        #[cfg(feature = "mm_frame_stats")]
-        if let Some(stats) = frames.tracker.as_mut() {
-            stats.allocate(result.0, result.1, request.source);
-        }
-        Some(result)
+        Self::deliver(
+            |buddy| buddy.allocate_admitted(request, level),
+            #[cfg(feature = "mm_frame_stats")]
+            request.source,
+            #[cfg(feature = "mm_frame_stats")]
+            |result| *result,
+        )
+        .flatten()
     }
 
     /// Relocation must not start reclaim or retry through the OOM victim path.
@@ -1078,21 +1076,21 @@ impl FrameAllocator for LockedFrameAllocator {
 
     unsafe fn free(&mut self, address: crate::mm::PhysAddr, count: PageFrameCount) {
         assert!(count.data().is_power_of_two());
-        if let Some(ref mut allocator) = *INNER_ALLOCATOR.lock_irqsave() {
+        let mut guard = INNER_ALLOCATOR.lock_irqsave();
+        if let Some(frames) = guard.as_mut() {
             #[cfg(feature = "mm_frame_stats")]
-            if let Some(stats) = allocator.tracker.as_mut() {
-                stats.free(address, count);
-            }
-            return allocator.buddy.free(address, count);
+            frames.tracker.free(address, count);
+            frames.buddy.free(address, count);
         }
     }
 
     unsafe fn usage(&self) -> PageFrameUsage {
-        if let Some(ref mut allocator) = *INNER_ALLOCATOR.lock_irqsave() {
-            return allocator.buddy.usage();
-        } else {
-            panic!("usage error");
-        }
+        INNER_ALLOCATOR
+            .lock_irqsave()
+            .as_ref()
+            .expect("usage error")
+            .buddy
+            .usage()
     }
 }
 
@@ -1122,10 +1120,19 @@ pub(super) unsafe fn set_inner_allocator(allocator: BuddyAllocator<MMArch>) {
     {
         panic!("Cannot set inner allocator twice!");
     }
+    #[cfg(feature = "mm_frame_stats")]
+    let tracker = {
+        use crate::mm::allocator::frame_stats::Tracker;
+        // Keep the zeroed table in BSS and off the bootstrap stack.
+        static mut TRACKER: Tracker = Tracker::new();
+        // SAFETY: only the winner of the one-shot exchange above reaches
+        // this sole access. The allocator lock owns the reference forever.
+        unsafe { &mut *core::ptr::addr_of_mut!(TRACKER) }
+    };
     *INNER_ALLOCATOR.lock() = Some(GlobalFrames {
         buddy: allocator,
         #[cfg(feature = "mm_frame_stats")]
-        tracker: None,
+        tracker,
     });
 }
 

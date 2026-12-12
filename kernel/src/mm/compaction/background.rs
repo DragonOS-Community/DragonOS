@@ -612,9 +612,13 @@ fn worker() -> i32 {
 
 // One actual buddy attempt; every successful probe has exclusive RAII ownership.
 fn probe(work: Work) -> Result<Result<CompactedFrames, DmaAllocationFailure>, Stop> {
-    Ok(LockedFrameAllocator::with_buddy(|buddy| {
-        buddy.try_allocate_for_dma_at_level(work.count(), work.max, ReserveLevel::Kernel)
-    })
+    Ok(LockedFrameAllocator::deliver(
+        |buddy| buddy.try_allocate_for_dma_at_level(work.count(), work.max, ReserveLevel::Kernel),
+        #[cfg(feature = "mm_frame_stats")]
+        crate::mm::allocator::frame_stats::Source::CompactProbe,
+        #[cfg(feature = "mm_frame_stats")]
+        |result| result.as_ref().ok().copied(),
+    )
     .ok_or(Stop::Busy)?
     .map(|(start, count)| CompactedFrames {
         start,

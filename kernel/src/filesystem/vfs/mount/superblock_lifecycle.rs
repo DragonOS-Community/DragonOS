@@ -102,19 +102,19 @@ pub(super) fn sync_inodes(
     let mut members = domain
         .snapshot()
         .into_iter()
-        .filter(|cache| cache.has_dirty_or_writeback_work());
+        .filter_map(|cache| cache.start_sync_for_domain().transpose());
     let mut pending = Vec::new();
     pending
         .try_reserve_exact(crate::filesystem::page_cache::DOMAIN_WRITEBACK_WINDOW)
         .map_err(|_| SystemError::ENOMEM)?;
     loop {
         let mut count = 0;
-        for page_cache in members
+        for started in members
             .by_ref()
             .take(crate::filesystem::page_cache::DOMAIN_WRITEBACK_WINDOW)
         {
             count += 1;
-            match page_cache.start_sync_for_domain() {
+            match started {
                 Ok(writeback) => pending.push(writeback),
                 Err(error) => {
                     sb_state.record_wb_error(error.clone());

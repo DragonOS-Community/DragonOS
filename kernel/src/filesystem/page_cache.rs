@@ -443,8 +443,7 @@ pub struct PageCacheWritebackDomain {
 }
 
 pub(crate) trait PageCacheDomainMember: Send + Sync {
-    fn has_dirty_or_writeback_work(&self) -> bool;
-    fn start_sync_for_domain(&self) -> Result<PageCacheDomainWriteback, SystemError>;
+    fn start_sync_for_domain(&self) -> Result<Option<PageCacheDomainWriteback>, SystemError>;
     fn retire_for_domain(&self) -> Result<(), SystemError>;
 }
 
@@ -5402,11 +5401,7 @@ impl PageCache {
 }
 
 impl PageCacheDomainMember for PageCache {
-    fn has_dirty_or_writeback_work(&self) -> bool {
-        self.supports_writeback() && self.has_dirty_or_writeback_pages()
-    }
-
-    fn start_sync_for_domain(&self) -> Result<PageCacheDomainWriteback, SystemError> {
+    fn start_sync_for_domain(&self) -> Result<Option<PageCacheDomainWriteback>, SystemError> {
         self.manager.start_sync_for_domain()
     }
 

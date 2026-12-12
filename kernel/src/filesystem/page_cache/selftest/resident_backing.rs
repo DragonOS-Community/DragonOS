@@ -251,7 +251,7 @@ fn ram_sync(tmpfs: bool) -> Result<bool, MemoryAllocationError> {
     });
     let propagated =
         matches!(error, Err(SystemError::EACCES)) && failed.get() && resident(cache, &owner)?;
-    let domain_idle = !<PageCache as PageCacheDomainMember>::has_dirty_or_writeback_work(cache);
+    let domain_idle = <PageCache as PageCacheDomainMember>::start_sync_for_domain(cache)?.is_none();
     let page = cache
         .inner
         .lock()

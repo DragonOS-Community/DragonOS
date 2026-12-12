@@ -120,6 +120,8 @@ pub(crate) fn init_bootstrap_task() {
 }
 
 pub(crate) fn init_kernel_services() {
+    #[cfg(target_arch = "x86_64")]
+    crate::mm::page::init_zero_page();
     Futex::init();
     crate::bpf::init_bpf_system();
     crate::debug::jump_label::static_keys_init();

@@ -234,6 +234,11 @@ impl AddressSpace {
                             Walk::Unsupported => break Stop::Incomplete,
                             Walk::Leaf(phys, flags) => (phys, flags),
                         };
+                    // No private frame, RSS or reverse mapping to reclaim.
+                    if crate::mm::page::is_zero_page(phys) {
+                        next += MMArch::PAGE_SIZE;
+                        continue;
+                    }
                     let Some(mut manager) = try_page_manager_lock() else {
                         break Stop::Busy;
                     };

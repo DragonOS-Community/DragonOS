@@ -1,7 +1,11 @@
 #include <gtest/gtest.h>
 
 #include <sys/mman.h>
+#include <sys/uio.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+#include <thread>
 
 namespace {
 
@@ -50,6 +54,115 @@ TEST(AnonymousMapping, WriteEveryHundredthPage) { ExerciseMapping(true, 100); }
 TEST(AnonymousMapping, WriteAlternatePages) { ExerciseMapping(true, 2); }
 
 TEST(AnonymousMapping, WriteEveryPage) { ExerciseMapping(true, 1); }
+
+class AnonymousFirstRead : public testing::Test {
+  protected:
+    void SetUp() override {
+        const long size = sysconf(_SC_PAGESIZE);
+        ASSERT_GT(size, 0);
+        page = size;
+        addr = mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        ASSERT_NE(MAP_FAILED, addr);
+        bytes = static_cast<volatile unsigned char*>(addr);
+        ASSERT_EQ(0, bytes[0]);
+        ASSERT_EQ(0, bytes[page]);
+    }
+
+    void TearDown() override {
+        if (addr != MAP_FAILED) {
+            EXPECT_EQ(0, munmap(addr, 2 * page));
+        }
+    }
+
+    size_t page = 0;
+    void* addr = MAP_FAILED;
+    volatile unsigned char* bytes = nullptr;
+};
+
+TEST_F(AnonymousFirstRead, RestoreWriteAfterProtectionChange) {
+    ASSERT_EQ(0, mprotect(addr, page, PROT_NONE));
+    ASSERT_EQ(0, mprotect(addr, page, PROT_READ | PROT_WRITE));
+    bytes[0] = 42;
+    EXPECT_EQ(42, bytes[0]);
+    EXPECT_EQ(0, bytes[page]);
+    ASSERT_EQ(0, madvise(addr, page, MADV_DONTNEED));
+    EXPECT_EQ(0, bytes[0]);
+}
+
+TEST_F(AnonymousFirstRead, ForkKeepsWritesPrivate) {
+    const pid_t pid = fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        bytes[0] = 17;
+        _exit(bytes[0] == 17 && bytes[page] == 0 ? 0 : 1);
+    }
+    int status;
+    ASSERT_EQ(pid, waitpid(pid, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(0, WEXITSTATUS(status));
+    EXPECT_EQ(0, bytes[0]);
+    bytes[0] = 23;
+    EXPECT_EQ(0, bytes[page]);
+}
+
+TEST_F(AnonymousFirstRead, ThreadWritesStayOnOnePage) {
+    std::thread writer([this] { bytes[0] = 1; });
+    bytes[1] = 2;
+    writer.join();
+    EXPECT_EQ(1, bytes[0]);
+    EXPECT_EQ(2, bytes[1]);
+    EXPECT_EQ(0, bytes[page]);
+    EXPECT_EQ(0, bytes[page + 1]);
+}
+
+TEST_F(AnonymousFirstRead, LockAfterRead) {
+    ASSERT_EQ(0, mlock(addr, page));
+    bytes[0] = 7;
+    EXPECT_EQ(7, bytes[0]);
+    EXPECT_EQ(0, bytes[page]);
+    EXPECT_EQ(0, munlock(addr, page));
+}
+
+TEST_F(AnonymousFirstRead, RemoteWritePrivatizesOnePage) {
+    unsigned char value = 29;
+    iovec local{&value, 1};
+    iovec remote{addr, 1};
+    ASSERT_EQ(1, process_vm_writev(getpid(), &local, 1, &remote, 1, 0));
+    EXPECT_EQ(value, bytes[0]);
+    EXPECT_EQ(0, bytes[page]);
+}
+
+TEST_F(AnonymousFirstRead, MovePreservesFirstWrite) {
+    void* target = mmap(nullptr, 2 * page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(MAP_FAILED, target);
+    void* moved = mremap(addr, 2 * page, 2 * page, MREMAP_MAYMOVE | MREMAP_FIXED, target);
+    if (moved == MAP_FAILED) {
+        munmap(target, 2 * page);
+        FAIL() << "mremap failed";
+    }
+    addr = moved;
+    bytes = static_cast<volatile unsigned char*>(addr);
+    EXPECT_EQ(target, addr);
+    EXPECT_EQ(0, bytes[0]);
+    bytes[page] = 37;
+    EXPECT_EQ(37, bytes[page]);
+    EXPECT_EQ(0, bytes[0]);
+}
+
+TEST_F(AnonymousFirstRead, KernelCopyAcrossBoundary) {
+    int fds[2];
+    ASSERT_EQ(0, pipe(fds));
+    const ssize_t sent = write(fds[1], "xy", 2);
+    close(fds[1]);
+    const ssize_t received = read(fds[0], static_cast<char*>(addr) + page - 1, 2);
+    close(fds[0]);
+    ASSERT_EQ(2, sent);
+    ASSERT_EQ(2, received);
+    EXPECT_EQ('x', bytes[page - 1]);
+    EXPECT_EQ('y', bytes[page]);
+    EXPECT_EQ(0, bytes[0]);
+    EXPECT_EQ(0, bytes[2 * page - 1]);
+}
 
 }  // namespace
 

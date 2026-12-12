@@ -230,24 +230,23 @@ impl InnerAddressSpace {
                                     vm_flags,
                                 )
                             };
-                            let child_flags = if is_shared {
-                                match &pfn {
-                                    PresentPfn::Managed(_) => page_flags,
-                                    // Retain the permission on external PTEs,
-                                    // including DAX pages awaiting pfn_mkwrite.
-                                    PresentPfn::External => old_flags,
-                                }
-                            } else {
-                                if old_flags.has_write() {
-                                    if let Some(flush) =
-                                        unsafe { old_mapper.remap(current, cow_flags) }
-                                    {
-                                        unsafe { flush.ignore() };
-                                        parent_tlb.accumulate_range(current);
-                                        parent_cow_remaps.push((current, old_flags));
+                            let child_flags = match &pfn {
+                                PresentPfn::Zero => old_flags.set_write(false).set_dirty(false),
+                                PresentPfn::Managed(_) if is_shared => page_flags,
+                                // Shared DAX mappings may still await pfn_mkwrite.
+                                PresentPfn::External if is_shared => old_flags,
+                                _ => {
+                                    if old_flags.has_write() {
+                                        if let Some(flush) =
+                                            unsafe { old_mapper.remap(current, cow_flags) }
+                                        {
+                                            unsafe { flush.ignore() };
+                                            parent_tlb.accumulate_range(current);
+                                            parent_cow_remaps.push((current, old_flags));
+                                        }
                                     }
+                                    cow_flags
                                 }
-                                cow_flags
                             };
 
                             let Some(flush) = (unsafe {
@@ -501,7 +500,7 @@ impl InnerAddressSpace {
                     let page_manager_guard = page_manager_lock();
                     match LockedVMA::classify_present_pfn(&page_manager_guard, paddr, vm_flags) {
                         PresentPfn::Managed(page) => Some(page),
-                        PresentPfn::External => None,
+                        PresentPfn::Zero | PresentPfn::External => None,
                     }
                 };
                 let Some(page) = page else {

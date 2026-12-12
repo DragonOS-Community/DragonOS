@@ -120,6 +120,9 @@ pub struct TlbState {
     /// Highest generation observed for the loaded mm. Overlapping range
     /// flushes can finish out of order, so this is not a completion watermark.
     loaded_tlb_gen: u64,
+    /// Local hint only. Never used for shootdown targeting or acknowledgement.
+    #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+    idle_shootdown: bool,
 }
 
 impl TlbState {
@@ -127,6 +130,8 @@ impl TlbState {
         Self {
             loaded_mm: None,
             loaded_tlb_gen: 0,
+            #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+            idle_shootdown: false,
         }
     }
 
@@ -261,6 +266,17 @@ impl CsdFlushTlb {
             unsafe { MMArch::invalidate_all() };
         } else {
             local_flush_tlb_func(info);
+            // Only a normal IPI has a stable loaded root. A concurrent wakeup
+            // can clear the idle bit, in which case we simply keep borrowing.
+            #[cfg(not(feature = "pvm"))]
+            if let Some(mm) = &info.mm {
+                if crate::sched::IDLE_CPUS.get(smp_get_processor_id()) {
+                    let state = tlb_state_local_mut();
+                    if state.loaded_is(mm) {
+                        state.idle_shootdown = true;
+                    }
+                }
+            }
         }
         #[cfg(feature = "mm_selftest")]
         if let Some(observer) = &info.observer {
@@ -409,6 +425,34 @@ pub(crate) unsafe fn initialize_idle_root() {
     tlb_state_set_loaded_mm(idle);
 }
 
+/// Retire a borrowed root that required a remote flush while idle.
+///
+/// # Safety
+/// Only the idle task may call this with IRQs off after leaving RCU idle.
+#[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+pub(crate) unsafe fn finish_idle_shootdown(rescheduling: bool) {
+    debug_assert!(!CurrentIrqArch::is_irq_enabled());
+    if !core::mem::take(&mut tlb_state_local_mut().idle_shootdown) || rescheduling {
+        return;
+    }
+    let Some(old) = tlb_state_loaded_mm() else {
+        return;
+    };
+    let idle = crate::mm::IDLE_PROCESS_ADDRESS_SPACE();
+    if Arc::ptr_eq(&old, &idle) {
+        return;
+    }
+
+    // Keep both roots active across the hardware switch. A sender with
+    // an earlier snapshot still gets its normal acknowledgement.
+    let cpu = smp_get_processor_id();
+    idle.active_cpus_set(cpu);
+    unsafe { idle.make_current() };
+    old.active_cpus_clear(cpu);
+    unsafe { tlb_state_set_loaded_mm(idle) };
+    crate::mm::lazy_mm_drop::enqueue(old);
+}
+
 /// After context switch, update this CPU's TlbState to the new mm.
 ///
 /// # Safety
@@ -420,6 +464,10 @@ pub unsafe fn tlb_state_set_loaded_mm(mm: Arc<AddressSpace>) {
     let new_gen = mm.tlb_gen.load(Ordering::SeqCst);
     st.loaded_mm = Some(mm);
     st.loaded_tlb_gen = new_gen;
+    #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+    {
+        st.idle_shootdown = false;
+    }
 }
 
 /// Clear this CPU's loaded_mm (used for the final state when a process exits and user_vm is set to None).
@@ -432,6 +480,10 @@ pub unsafe fn tlb_state_clear_loaded_mm() {
     let st = tlb_state_local_mut();
     st.loaded_mm = None;
     st.loaded_tlb_gen = 0;
+    #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+    {
+        st.idle_shootdown = false;
+    }
 }
 
 /// Context-aware local TLB flush.

@@ -982,7 +982,9 @@ impl AddressSpace {
     /// Set this address space's page table as the current page table (lock-free)
     ///
     /// This method is used for fast page table switching in scheduler context, without acquiring the RwSem lock.
-    /// Safety is guaranteed by the caller: only use during context switches.
+    /// # Safety
+    /// Switch only during an address-space handoff with interrupts disabled.
+    /// Keep both roots alive and active on this CPU across the hardware switch.
     #[inline(always)]
     pub unsafe fn make_current(&self) {
         #[cfg(all(target_arch = "x86_64", feature = "pvm"))]

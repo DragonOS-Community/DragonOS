@@ -52,7 +52,7 @@ jobs:
     needs: build
     strategy:
       matrix:
-        size: [64, 128, 255, 256, 320]
+        size: [64, 128, 255, 256, 320, 1280]
         seed: [1, 2, 3]
     container:
       image: dragonos/dragonos-dev:v1.24

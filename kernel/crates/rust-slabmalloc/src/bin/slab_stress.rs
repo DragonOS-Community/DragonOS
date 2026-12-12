@@ -10,9 +10,9 @@ use slabmalloc::*;
 
 use rand::{rngs::SmallRng, Rng, SeedableRng};
 use std::alloc::Layout;
+use std::boxed::Box;
 use std::collections::HashSet;
 use std::env;
-use std::mem::transmute;
 use std::ptr::NonNull;
 use std::time::Instant;
 
@@ -31,43 +31,16 @@ impl Pager {
         self.base_pages.len()
     }
 
-    fn alloc_page(&mut self, page_size: usize) -> *mut u8 {
-        let p =
-            unsafe { std::alloc::alloc(Layout::from_size_align(page_size, page_size).unwrap()) };
-        if p.is_null() {
-            panic!("alloc_page({}) failed", page_size);
-        }
-        match page_size {
-            ObjectPage::SIZE => {
-                self.base_pages.insert(p);
-            }
-            _ => panic!("unsupported page size {}", page_size),
-        }
-        p
-    }
-
-    fn dealloc_page(&mut self, ptr: *mut u8, page_size: usize) {
-        let layout = Layout::from_size_align(page_size, page_size).unwrap();
-        match page_size {
-            ObjectPage::SIZE => {
-                assert!(
-                    self.base_pages.remove(&ptr),
-                    "freeing unknown page {:p}",
-                    ptr
-                );
-            }
-            _ => panic!("unsupported page size {}", page_size),
-        }
-        unsafe { std::alloc::dealloc(ptr, layout) };
-    }
-
     fn allocate_page<'a>(&mut self) -> &'a mut ObjectPage<'a> {
-        let raw = self.alloc_page(ObjectPage::SIZE);
-        unsafe { transmute(raw as usize) }
+        let page = Box::leak(ObjectPage::new());
+        assert!(self.base_pages.insert((page as *mut ObjectPage).cast()));
+        page
     }
 
-    fn release_page<'a>(&mut self, p: &'a mut ObjectPage<'a>) {
-        self.dealloc_page(p as *const ObjectPage as *mut u8, ObjectPage::SIZE);
+    unsafe fn release_page<'a>(&mut self, raw: *mut ObjectPage<'a>) {
+        assert!(self.base_pages.remove(&raw.cast()));
+        // The allocator has returned exclusive ownership of this leaked Box.
+        unsafe { drop(Box::from_raw(raw)) };
     }
 }
 
@@ -141,7 +114,7 @@ fn main() {
         // 偶尔回收空页
         if (i & 0x3fff) == 0x3fff {
             let reclaimed = sa.try_reclaim_pages(1, &mut |p: *mut ObjectPage| unsafe {
-                pager.release_page(&mut *p)
+                pager.release_page(p)
             });
             if reclaimed > 0 {
                 reclaims += reclaimed;
@@ -155,7 +128,7 @@ fn main() {
     }
 
     sa.try_reclaim_pages(usize::MAX, &mut |p: *mut ObjectPage| unsafe {
-        pager.release_page(&mut *p)
+        pager.release_page(p)
     });
 
     let dur = start.elapsed();

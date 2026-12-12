@@ -12,8 +12,8 @@ mod prop {
     use super::*;
     use rand::{rngs::SmallRng, Rng, SeedableRng};
     use std::alloc::Layout;
+    use std::boxed::Box;
     use std::collections::HashSet;
-    use std::mem::transmute;
     use std::ptr::NonNull;
     use std::vec::Vec;
 
@@ -32,44 +32,16 @@ mod prop {
             self.base_pages.len()
         }
 
-        fn alloc_page(&mut self, page_size: usize) -> Option<*mut u8> {
-            let r = unsafe {
-                std::alloc::alloc(Layout::from_size_align(page_size, page_size).unwrap())
-            };
-            if r.is_null() {
-                return None;
-            }
-            match page_size {
-                OBJECT_PAGE_SIZE => {
-                    self.base_pages.insert(r);
-                }
-                _ => unreachable!("invalid page-size supplied"),
-            }
-            Some(r)
-        }
-
-        fn dealloc_page(&mut self, ptr: *mut u8, page_size: usize) {
-            let layout = match page_size {
-                OBJECT_PAGE_SIZE => {
-                    assert!(
-                        self.base_pages.contains(&ptr),
-                        "Trying to deallocate invalid base-page"
-                    );
-                    self.base_pages.remove(&ptr);
-                    Layout::from_size_align(OBJECT_PAGE_SIZE, OBJECT_PAGE_SIZE).unwrap()
-                }
-                _ => unreachable!("invalid page-size supplied"),
-            };
-            unsafe { std::alloc::dealloc(ptr, layout) };
-        }
-
         fn allocate_page<'a>(&mut self) -> Option<&'a mut ObjectPage<'a>> {
-            self.alloc_page(OBJECT_PAGE_SIZE)
-                .map(|r| unsafe { transmute(r as usize) })
+            let page = Box::leak(ObjectPage::try_new().ok()?);
+            assert!(self.base_pages.insert((page as *mut ObjectPage).cast()));
+            Some(page)
         }
 
-        fn release_page<'a>(&mut self, p: &'a mut ObjectPage<'a>) {
-            self.dealloc_page(p as *const ObjectPage as *mut u8, OBJECT_PAGE_SIZE);
+        unsafe fn release_page<'a>(&mut self, raw: *mut ObjectPage<'a>) {
+            assert!(self.base_pages.remove(&raw.cast()));
+            // The allocator has returned exclusive ownership of this leaked Box.
+            unsafe { drop(Box::from_raw(raw)) };
         }
     }
 
@@ -121,7 +93,7 @@ mod prop {
                 // 偶尔尝试回收空页（模拟内存压力路径）
                 if rng.gen_bool(0.05) {
                     sa.try_reclaim_pages(1, &mut |p: *mut ObjectPage| unsafe {
-                        pager.release_page(&mut *p)
+                        pager.release_page(p)
                     });
                 }
             }
@@ -132,7 +104,7 @@ mod prop {
             }
 
             sa.try_reclaim_pages(usize::MAX, &mut |p: *mut ObjectPage| unsafe {
-                pager.release_page(&mut *p)
+                pager.release_page(p)
             });
 
             prop_assert_eq!(pager.currently_allocated(), 0);

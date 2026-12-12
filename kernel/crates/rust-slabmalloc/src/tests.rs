@@ -2,10 +2,11 @@ use env_logger;
 use rand;
 use std::alloc;
 use std::alloc::Layout;
+use std::boxed::Box;
 use std::collections::HashSet;
-use std::mem::{size_of, transmute};
-use std::prelude::v1::*;
+use std::mem::size_of;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::vec::Vec;
 
 use crate::*;
 use test::Bencher;
@@ -27,62 +28,41 @@ impl Pager {
 }
 
 impl Pager {
+    fn reclaim_zone(self, zone: &mut ZoneAllocator) {
+        let pager = core::cell::RefCell::new(self);
+        zone.try_reclaim_base_pages(usize::MAX, |page| unsafe {
+            pager.borrow_mut().release_page(page);
+        });
+        assert_eq!(pager.into_inner().currently_allocated(), 0);
+        assert_eq!(zone.usage().total(), 0);
+    }
+
+    fn reclaim_sc(&mut self, sa: &mut SCAllocator<ObjectPage>) {
+        sa.try_reclaim_pages(usize::MAX, &mut |page| unsafe { self.release_page(page) });
+        assert_eq!(self.currently_allocated(), 0);
+    }
+
     pub fn currently_allocated(&self) -> usize {
         self.base_pages.len()
-    }
-
-    fn alloc_page(&mut self, page_size: usize) -> Option<*mut u8> {
-        let r =
-            unsafe { std::alloc::alloc(Layout::from_size_align(page_size, page_size).unwrap()) };
-
-        if !r.is_null() {
-            match page_size {
-                OBJECT_PAGE_SIZE => self.base_pages.insert(r),
-                _ => unreachable!("invalid page-size supplied"),
-            };
-            Some(r)
-        } else {
-            None
-        }
-    }
-
-    fn dealloc_page(&mut self, ptr: *mut u8, page_size: usize) {
-        let layout = match page_size {
-            OBJECT_PAGE_SIZE => {
-                assert!(
-                    self.base_pages.contains(&ptr),
-                    "Trying to deallocate invalid base-page"
-                );
-                self.base_pages.remove(&ptr);
-                Layout::from_size_align(OBJECT_PAGE_SIZE, OBJECT_PAGE_SIZE).unwrap()
-            }
-
-            _ => unreachable!("invalid page-size supplied"),
-        };
-
-        unsafe { std::alloc::dealloc(ptr, layout) };
     }
 }
 
 trait PageProvider<'a>: Send {
     fn allocate_page(&mut self) -> Option<&'a mut ObjectPage<'a>>;
-    fn release_page(&mut self, page: &'a mut ObjectPage<'a>);
+    unsafe fn release_page(&mut self, raw: *mut ObjectPage<'a>);
 }
 
 impl<'a> PageProvider<'a> for Pager {
-    /// Allocates a new ObjectPage from the system.
-    ///
-    /// Uses `mmap` to map a page and casts it to a ObjectPage.
     fn allocate_page(&mut self) -> Option<&'a mut ObjectPage<'a>> {
-        self.alloc_page(OBJECT_PAGE_SIZE)
-            .map(|r| unsafe { transmute(r as usize) })
+        let page = Box::leak(ObjectPage::try_new().ok()?);
+        assert!(self.base_pages.insert((page as *mut ObjectPage).cast()));
+        Some(page)
     }
 
-    /// Release a ObjectPage back to the system.slab_page
-    ///
-    /// Uses `munmap` to release the page back to the OS.
-    fn release_page(&mut self, p: &'a mut ObjectPage<'a>) {
-        self.dealloc_page(p as *const ObjectPage as *mut u8, OBJECT_PAGE_SIZE);
+    unsafe fn release_page(&mut self, raw: *mut ObjectPage<'a>) {
+        assert!(self.base_pages.remove(&raw.cast()));
+        // The allocator has returned exclusive ownership of this leaked Box.
+        unsafe { drop(Box::from_raw(raw)) };
     }
 }
 
@@ -105,7 +85,7 @@ fn test_mmap_allocator() {
                 .initialize(8, OBJECT_PAGE_SIZE - OBJECT_PAGE_METADATA_OVERHEAD);
             assert!(!sp.is_full(), "Got empty slab");
             assert!(sp.is_empty(6 * 64), "Got empty slab");
-            mmap.release_page(sp)
+            unsafe { mmap.release_page(sp) }
         }
         None => panic!("failed to allocate ObjectPage"),
     }
@@ -156,10 +136,7 @@ fn page_list_state_migration_full_partial_empty() {
     );
 
     // Reclaim and ensure pager sees it returned.
-    sa.try_reclaim_pages(usize::MAX, &mut |p: *mut ObjectPage| unsafe {
-        pager.release_page(&mut *p)
-    });
-    assert_eq!(pager.currently_allocated(), 0);
+    pager.reclaim_sc(&mut sa);
 }
 
 #[test]
@@ -226,10 +203,7 @@ fn first_free_does_not_write_other_full_pages() {
         };
         unsafe { sa.deallocate(object, layout).expect("cleanup free failed") };
     }
-    sa.try_reclaim_pages(usize::MAX, &mut |page: *mut ObjectPage| unsafe {
-        pager.release_page(&mut *page)
-    });
-    assert_eq!(pager.currently_allocated(), 0);
+    pager.reclaim_sc(&mut sa);
     assert!(neighbors_still_full && data_intact);
     assert!(full_detached, "Full pages retained list links");
     assert!(unchanged, "first free changed another Full page's metadata");
@@ -241,120 +215,45 @@ macro_rules! test_sc_allocation {
         fn $test() {
             let _ = env_logger::try_init();
             let mut mmap = Pager::new();
-            {
-                let mut sa: SCAllocator<$type> = SCAllocator::new($size);
-                let alignment = $alignment;
-
-                let mut objects: Vec<NonNull<u8>> = Vec::new();
-                let mut vec: Vec<(usize, &mut [usize; $size / 8])> = Vec::new();
-                let layout = Layout::from_size_align($size, alignment).unwrap();
-
+            let mut sa: SCAllocator<$type> = SCAllocator::new($size);
+            let layout = Layout::from_size_align($size, $alignment).unwrap();
+            let mut objects = Vec::with_capacity($allocations);
+            let mut pages = 0;
+            for round in 0..2 {
                 for _ in 0..$allocations {
-                    loop {
+                    let ptr = loop {
                         match sa.allocate(layout) {
-                            // Allocation was successful
-                            Ok(nptr) => {
-                                unsafe {
-                                    vec.push((rand::random::<usize>(), transmute(nptr.as_ptr())))
-                                };
-                                objects.push(nptr);
-                                break;
-                            }
-                            // Couldn't allocate need to refill first
+                            Ok(ptr) => break ptr,
                             Err(AllocationError::OutOfMemory) => {
                                 let page = mmap.allocate_page().unwrap();
-                                unsafe {
-                                    sa.refill(page);
-                                }
+                                unsafe { sa.refill(page) };
                             }
-                            // Unexpected errors
                             Err(AllocationError::InvalidLayout) => unreachable!("Unexpected error"),
                         }
-                    }
-                }
-
-                // Write the objects with a random pattern
-                for item in vec.iter_mut() {
-                    let (pattern, ref mut obj) = *item;
-                    assert!(obj.len() == $size / 8);
-                    for i in 0..obj.len() {
-                        obj[i] = pattern;
-                    }
-                }
-
-                for item in vec.iter() {
-                    let (pattern, ref obj) = *item;
-                    for i in 0..obj.len() {
-                        assert_eq!(
-                            obj[i], pattern,
-                            "No two allocations point to the same memory."
-                        );
-                    }
-                }
-
-                // Make sure we can correctly deallocate:
-                let pages_allocated = sa.slabs.elements;
-
-                // Deallocate all the objects
-                for item in objects.iter_mut() {
+                    };
+                    assert_eq!(ptr.as_ptr() as usize % layout.align(), 0);
+                    // Some slots only guarantee byte alignment. Initialize every byte
+                    // before reading it and end each borrow before returning the slot.
+                    let mut pattern = [0u8; $size];
+                    rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut pattern);
                     unsafe {
-                        sa.deallocate(*item, layout).expect("Can't deallocate");
-                    }
+                        ptr.as_ptr()
+                            .copy_from_nonoverlapping(pattern.as_ptr(), $size)
+                    };
+                    objects.push((ptr, pattern));
                 }
-
-                objects.clear();
-
-                // then allocate everything again,
-                for _ in 0..$allocations {
-                    loop {
-                        match sa.allocate(layout) {
-                            // Allocation was successful
-                            Ok(nptr) => {
-                                unsafe {
-                                    vec.push((rand::random::<usize>(), transmute(nptr.as_ptr())))
-                                };
-                                objects.push(nptr);
-                                break;
-                            }
-                            // Couldn't allocate need to refill first
-                            Err(AllocationError::OutOfMemory) => {
-                                let page = mmap.allocate_page().unwrap();
-                                unsafe {
-                                    sa.refill(page);
-                                }
-                            }
-                            // Unexpected errors
-                            Err(AllocationError::InvalidLayout) => unreachable!("Unexpected error"),
-                        }
-                    }
+                if round == 0 {
+                    pages = mmap.currently_allocated();
+                } else {
+                    assert_eq!(mmap.currently_allocated(), pages, "second pass added pages");
                 }
-
-                // and make sure we do not request more pages than what we had previously
-                // println!("{} {}", pages_allocated, sa.slabs.elements);
-                assert_eq!(
-                    pages_allocated, sa.slabs.elements,
-                    "Did not use more memory for 2nd allocation run."
-                );
-
-                // Deallocate everything once more
-                for item in objects.iter_mut() {
-                    unsafe {
-                        sa.deallocate(*item, layout).expect("Can't deallocate");
-                    }
+                for (ptr, pattern) in objects.drain(..) {
+                    let bytes = unsafe { core::slice::from_raw_parts(ptr.as_ptr(), $size) };
+                    assert_eq!(bytes, &pattern[..]);
+                    unsafe { sa.deallocate(ptr, layout).expect("Can't deallocate") };
                 }
-
-                // Drain the slab-allocator and give unused pages back to the OS
-                sa.try_reclaim_pages(usize::MAX, &mut |p: *mut ObjectPage| unsafe {
-                    mmap.release_page(&mut *p)
-                });
             }
-
-            // Check that we released everything to our page allocator:
-            assert_eq!(
-                mmap.currently_allocated(),
-                0,
-                "Released all pages to the underlying memory manager."
-            );
+            mmap.reclaim_sc(&mut sa);
         }
     };
 }
@@ -401,6 +300,7 @@ fn test_readme() -> Result<(), AllocationError> {
 
     let allocated = zone.allocate(layout)?;
     unsafe { zone.deallocate(allocated, layout, &SlabCallback) }?;
+    pager.reclaim_zone(&mut zone);
 
     Ok(())
 }
@@ -449,12 +349,87 @@ fn zone_middle_class_respects_alignment_and_reuses_slots() -> Result<(), Allocat
         }
     }
     assert_eq!(zone.usage().total(), (2 * OBJECT_PAGE_SIZE) as u64);
-    let pager = core::cell::RefCell::new(pager);
-    zone.try_reclaim_base_pages(usize::MAX, |page| unsafe {
-        pager.borrow_mut().release_page(&mut *page);
-    });
-    assert_eq!(pager.into_inner().currently_allocated(), 0);
-    assert_eq!(zone.usage().total(), 0);
+    pager.reclaim_zone(&mut zone);
+    Ok(())
+}
+
+#[test]
+fn zone_three_slot_pages_preserve_alignment_and_contents() -> Result<(), AllocationError> {
+    let mut pager = Pager::new();
+    let mut zone = ZoneAllocator::new();
+    let layout = |size, align| Layout::from_size_align(size, align).unwrap();
+    let compact = layout(1104, 8);
+    let large = layout(1112, 512);
+    assert_eq!(ZoneAllocator::get_max_size(1024), Some(1024));
+    assert_eq!(ZoneAllocator::get_max_size(1025), Some(1280));
+    assert_eq!(ZoneAllocator::get_max_size(1280), Some(1280));
+    assert_eq!(ZoneAllocator::get_max_size(1281), Some(2048));
+    unsafe {
+        zone.refill(compact, pager.allocate_page().unwrap())?;
+        zone.refill(large, pager.allocate_page().unwrap())?;
+    }
+    for fallback in [
+        large,
+        layout(1280, 1024),
+        layout(1025, 2048),
+        layout(1281, 8),
+    ] {
+        let mut live = Vec::new();
+        for (i, request) in [layout(1025, 256), compact, layout(1280, 256)]
+            .iter()
+            .copied()
+            .enumerate()
+        {
+            assert_eq!(ZoneAllocator::allocation_size(request), Some(1280));
+            let ptr = zone.allocate(request)?;
+            assert_eq!(ptr.as_ptr() as usize % OBJECT_PAGE_SIZE, i * 1280);
+            unsafe { ptr.as_ptr().write_bytes(i as u8 + 1, request.size()) };
+            live.push((ptr, request));
+        }
+        assert_eq!(ZoneAllocator::allocation_size(fallback), Some(2048));
+        let other = zone.allocate(fallback)?;
+        assert_eq!(other.as_ptr() as usize % fallback.align(), 0);
+        for request in [compact, fallback] {
+            assert!(matches!(
+                zone.allocate(request),
+                Err(AllocationError::OutOfMemory)
+            ));
+        }
+        // Move the middle allocation to the larger class before reusing its slot.
+        let (middle, old) = live[1];
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                middle.as_ptr(),
+                other.as_ptr(),
+                old.size().min(fallback.size()),
+            );
+            zone.deallocate(middle, old, &SlabCallback)?;
+        }
+        let replacement = layout(1112, 256);
+        let ptr = zone.allocate(replacement)?;
+        assert_eq!(ptr, middle);
+        unsafe {
+            ptr.as_ptr().write_bytes(0x5a, replacement.size());
+            assert!(
+                core::slice::from_raw_parts(other.as_ptr(), old.size().min(fallback.size()))
+                    .iter()
+                    .all(|&b| b == 2)
+            );
+            zone.deallocate(other, fallback, &SlabCallback)?;
+        }
+        live[1] = (ptr, replacement);
+        for (i, (ptr, request)) in live.into_iter().enumerate() {
+            let expected = if i == 1 { 0x5a } else { i as u8 + 1 };
+            unsafe {
+                assert!(core::slice::from_raw_parts(ptr.as_ptr(), request.size())
+                    .iter()
+                    .all(|&b| b == expected));
+                zone.deallocate(ptr, request, &SlabCallback)?;
+            }
+        }
+    }
+    assert_eq!(zone.usage().total(), (2 * OBJECT_PAGE_SIZE) as u64);
+    pager.reclaim_zone(&mut zone);
     Ok(())
 }
 
@@ -466,10 +441,7 @@ impl CallBack for ReclaimingSlabCallback {
     unsafe fn free_slab_page(&self, base_addr: *mut u8, size: usize) {
         assert_eq!(size, OBJECT_PAGE_SIZE);
         RECLAIMED_RESIDENT_PAGES.fetch_add(1, Ordering::SeqCst);
-        std::alloc::dealloc(
-            base_addr,
-            Layout::from_size_align(OBJECT_PAGE_SIZE, OBJECT_PAGE_SIZE).unwrap(),
-        );
+        drop(Box::from_raw(base_addr.cast::<ObjectPage>()));
     }
 }
 
@@ -477,12 +449,11 @@ static RECLAIMING_SLAB_CALLBACK: ReclaimingSlabCallback = ReclaimingSlabCallback
 
 #[test]
 fn zone_usage_tracks_resident_pages_across_reclaim_paths() -> Result<(), AllocationError> {
-    let mut pager = Pager::new();
     let mut zone: ZoneAllocator = Default::default();
     let layout = Layout::from_size_align(2048, 1).unwrap();
 
-    let first_page = pager.allocate_page().expect("Can't allocate first page");
-    let second_page = pager.allocate_page().expect("Can't allocate second page");
+    let first_page = Box::leak(ObjectPage::new());
+    let second_page = Box::leak(ObjectPage::new());
     unsafe {
         zone.refill(layout, first_page)?;
         zone.refill(layout, second_page)?;
@@ -505,10 +476,7 @@ fn zone_usage_tracks_resident_pages_across_reclaim_paths() -> Result<(), Allocat
     );
 
     zone.try_reclaim_base_pages(usize::MAX, |page| unsafe {
-        std::alloc::dealloc(
-            page.cast::<u8>(),
-            Layout::from_size_align(OBJECT_PAGE_SIZE, OBJECT_PAGE_SIZE).unwrap(),
-        );
+        drop(Box::from_raw(page.cast::<ObjectPage>()));
     });
     assert_eq!(zone.usage().total(), 0);
 
@@ -533,7 +501,9 @@ fn test_readme2() -> Result<(), AllocationError> {
     // error which we can capture to refill on-demand.
     unsafe { sa.refill(page) };
 
-    sa.allocate(layout)?;
+    let ptr = sa.allocate(layout)?;
+    unsafe { sa.deallocate(ptr, layout)? };
+    pager.reclaim_sc(&mut sa);
     Ok(())
 }
 
@@ -552,11 +522,13 @@ fn test_bug1() -> Result<(), AllocationError> {
     let ptr1 = sa.allocate(Layout::from_size_align(1, 1).unwrap())?;
     let ptr2 = sa.allocate(Layout::from_size_align(2, 1).unwrap())?;
     unsafe { sa.deallocate(ptr1, Layout::from_size_align(1, 1).unwrap()) }?;
-    let _ptr3 = sa.allocate(Layout::from_size_align(4, 1).unwrap())?;
+    let ptr3 = sa.allocate(Layout::from_size_align(4, 1).unwrap())?;
     unsafe {
-        sa.deallocate(ptr2, Layout::from_size_align(2, 1).unwrap())
-            .map(|_| ())
+        sa.deallocate(ptr2, Layout::from_size_align(2, 1).unwrap())?;
+        sa.deallocate(ptr3, Layout::from_size_align(4, 1).unwrap())?;
     }
+    mmap.reclaim_sc(&mut sa);
+    Ok(())
 }
 
 #[bench]
@@ -579,6 +551,8 @@ fn slabmalloc_allocate_deallocate(b: &mut Bencher) {
         test::black_box(ptr);
         unsafe { sa.deallocate(ptr, layout).expect("Can't deallocate") };
     });
+    unsafe { sa.deallocate(ptr, layout).unwrap() };
+    mmap.reclaim_sc(&mut sa);
 }
 
 #[bench]
@@ -602,32 +576,40 @@ fn slabmalloc_allocate_deallocate_big(b: &mut Bencher) {
         test::black_box(ptr);
         unsafe { sa.deallocate(ptr, layout).expect("Can't deallocate") };
     });
+    unsafe { sa.deallocate(ptr, layout).unwrap() };
+    mmap.reclaim_sc(&mut sa);
 }
 
 #[bench]
 fn jemalloc_allocate_deallocate(b: &mut Bencher) {
     let layout = Layout::from_size_align(8, 1).unwrap();
     let ptr = unsafe { alloc::alloc(layout) };
+    assert!(!ptr.is_null());
     test::black_box(ptr);
 
     b.iter(|| unsafe {
         let ptr = alloc::alloc(layout);
+        assert!(!ptr.is_null());
         test::black_box(ptr);
         alloc::dealloc(ptr, layout);
     });
+    unsafe { alloc::dealloc(ptr, layout) };
 }
 
 #[bench]
 fn jemalloc_allocate_deallocate_big(b: &mut Bencher) {
     let layout = Layout::from_size_align(512, 1).unwrap();
     let ptr = unsafe { alloc::alloc(layout) };
+    assert!(!ptr.is_null());
     test::black_box(ptr);
 
     b.iter(|| unsafe {
         let ptr = alloc::alloc(layout);
+        assert!(!ptr.is_null());
         test::black_box(ptr);
         alloc::dealloc(ptr, layout);
     });
+    unsafe { alloc::dealloc(ptr, layout) };
 }
 
 #[test]
@@ -811,6 +793,11 @@ pub fn issue_9() -> Result<(), AllocationError> {
     assert_ne!(p5, p2);
     assert_ne!(p5, p3);
     assert_ne!(p5, p4);
+
+    for (ptr, layout) in [(p1, l1), (p2, l2), (p3, l3), (p4, l4), (p5, l5)] {
+        unsafe { zone.deallocate(ptr, layout, &SlabCallback)? };
+    }
+    pager.reclaim_zone(&mut zone);
 
     Ok(())
 }

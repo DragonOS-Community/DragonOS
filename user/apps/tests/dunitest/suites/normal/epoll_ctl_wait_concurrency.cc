@@ -229,6 +229,45 @@ TEST(EpollCtlWaitConcurrency, DeletedItemCannotBeRequeuedByConcurrentWakeup) {
     close(source);
 }
 
+TEST(EpollCtlWaitConcurrency, PendingWakeHonorsMaskAndRegistrationChanges) {
+    int source[2];
+    ASSERT_EQ(0, pipe(source));
+    const int ep = epoll_create1(EPOLL_CLOEXEC);
+    ASSERT_GE(ep, 0);
+
+    epoll_event interest = {};
+    interest.events = EPOLLIN | EPOLLPRI;
+    interest.data.u64 = 1;
+    ASSERT_EQ(0, epoll_ctl(ep, EPOLL_CTL_ADD, source[0], &interest));
+    ASSERT_EQ(1, write(source[1], "x", 1));
+
+    // The queued read must be rechecked against the narrower mask.
+    interest.events = EPOLLPRI;
+    ASSERT_EQ(0, epoll_ctl(ep, EPOLL_CTL_MOD, source[0], &interest));
+    epoll_event observed = {};
+    ASSERT_EQ(0, epoll_wait(ep, &observed, 1, 0));
+
+    // Keep the byte pending across MOD and replacement of the registration.
+    interest.events = EPOLLIN;
+    interest.data.u64 = 2;
+    ASSERT_EQ(0, epoll_ctl(ep, EPOLL_CTL_MOD, source[0], &interest));
+    ASSERT_EQ(1, epoll_wait(ep, &observed, 1, kWaitTimeoutMs));
+    EXPECT_EQ(2u, observed.data.u64);
+    EXPECT_NE(0u, observed.events & EPOLLIN);
+    ASSERT_EQ(0, epoll_ctl(ep, EPOLL_CTL_DEL, source[0], nullptr));
+    interest.events |= EPOLLONESHOT;
+    interest.data.u64 = 3;
+    ASSERT_EQ(0, epoll_ctl(ep, EPOLL_CTL_ADD, source[0], &interest));
+    ASSERT_EQ(1, epoll_wait(ep, &observed, 1, kWaitTimeoutMs));
+    EXPECT_EQ(3u, observed.data.u64);
+    EXPECT_NE(0u, observed.events & EPOLLIN);
+    EXPECT_EQ(0, epoll_wait(ep, &observed, 1, 0));
+
+    close(ep);
+    close(source[0]);
+    close(source[1]);
+}
+
 TEST(EpollCtlWaitConcurrency, DeletingOneDuplicatedSocketRegistrationKeepsTheOther) {
     int sockets[2] = {-1, -1};
     ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sockets)) << strerror(errno);

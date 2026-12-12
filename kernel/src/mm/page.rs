@@ -24,7 +24,7 @@ use crate::{
     cgroup::memory::{
         accounting::KernelByteKind,
         object::{ObjectAccount, ObjectCharge},
-        protection::ProtectionSnapshot,
+        protection::{NoioContention, ProtectionSnapshot},
         ChargeFailure, MemoryAccount, MemoryCharge, MemoryKind, MemoryStat,
     },
     filesystem::{
@@ -1366,6 +1366,12 @@ impl PageReclaimer {
         self.lru.get(paddr).cloned()
     }
 
+    pub(crate) fn contains_page(&self, page: &Arc<Page>) -> bool {
+        self.lru
+            .peek(&page.phys_address())
+            .is_some_and(|current| Arc::ptr_eq(current, page))
+    }
+
     /// A real access hint, separate from registry identity lookups.
     pub(crate) fn mark_accessed(&mut self, paddr: &PhysAddr) {
         self.lru.promote(paddr);
@@ -1440,7 +1446,17 @@ impl PageReclaimer {
         account: &Arc<MemoryAccount>,
         count: PageFrameCount,
     ) -> Result<ReclaimProgress, SystemError> {
-        Self::shrink_protected(account, count, false, false)
+        let mut protection = ProtectionSnapshot::new(account)?;
+        Ok(crate::mm::allocator::reserve::with_reclaim_reserve(|| {
+            Self::shrink_with_protection(
+                &mut protection,
+                count,
+                false,
+                false,
+                usize::MAX,
+                ReclaimFilter::all(),
+            )
+        }))
     }
 
     /// A stacked I/O caller may retain filesystem/cache/MM locks. Only try
@@ -1449,33 +1465,33 @@ impl PageReclaimer {
         account: &Arc<MemoryAccount>,
         count: PageFrameCount,
     ) -> Result<ReclaimProgress, SystemError> {
-        Self::shrink_protected(account, count, false, true)
+        let mut protection = ProtectionSnapshot::new(account)?;
+        Ok(Self::shrink_noio(&mut protection, count))
     }
 
-    fn shrink_protected(
-        account: &Arc<MemoryAccount>,
+    /// NOIO does not authorize spending reserves. Keep the snapshot available
+    /// to distinguish lock contention from an ineligible scan.
+    pub(crate) fn shrink_noio(
+        protection: &mut ProtectionSnapshot,
         count: PageFrameCount,
-        allow_unowned: bool,
-        noio: bool,
-    ) -> Result<ReclaimProgress, SystemError> {
-        let mut protection = ProtectionSnapshot::new(account)?;
-        let mut scan = || {
-            Self::shrink_with_protection(
-                &mut protection,
-                count,
-                allow_unowned,
-                noio,
-                usize::MAX,
-                ReclaimFilter::all(),
-            )
-        };
-        // NOIO retains an unrelated caller's resources and is not itself an
-        // authorization to spend reserves. Only the ordinary reclaim scan is.
-        Ok(if noio {
-            scan()
-        } else {
-            crate::mm::allocator::reserve::with_reclaim_reserve(scan)
-        })
+    ) -> ReclaimProgress {
+        Self::shrink_with_protection(
+            protection,
+            count,
+            false,
+            true,
+            usize::MAX,
+            ReclaimFilter::all(),
+        )
+    }
+
+    pub(crate) fn noio_contention_selftest(
+        page: Arc<Page>,
+        protection: &mut ProtectionSnapshot,
+    ) -> ReclaimProgress {
+        protection.prepare_scan(0, true, 0);
+        let _held = page_manager_lock();
+        Self::evict_page_noio(page, protection, true)
     }
 
     fn shrink_with_protection(
@@ -1704,9 +1720,11 @@ impl PageReclaimer {
         // Obtain all registry guards before changing membership. Failure must
         // leave the page on its original cache/LRU/manager, not half-retired.
         let Some(mut reclaimer) = try_page_reclaimer_lock() else {
+            protection.noio_contention = Some(NoioContention::Lru);
             return progress;
         };
         let Some(mut manager) = try_page_manager_lock() else {
+            protection.noio_contention = Some(NoioContention::Manager);
             return progress;
         };
         let retired_entry = if let Some(cache) = &cache {

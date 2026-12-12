@@ -2994,9 +2994,20 @@ impl MemcgReclaimFixture {
     }
 
     fn linked(&self, index: usize) -> bool {
-        self.cache.manager().peek_page(index).is_some()
-            && page_reclaimer_lock().get(&self.addresses[index]).is_some()
-            && page_manager_lock().contains(&self.addresses[index])
+        let Some(page) = self.identities[index].upgrade() else {
+            return false;
+        };
+        let cached = self.cache.manager().peek_page(index);
+        let on_lru = page_reclaimer_lock().contains_page(&page);
+        let registered = page_manager_lock().get_registered(&self.addresses[index]);
+        cached.is_some_and(|p| Arc::ptr_eq(&p, &page))
+            && on_lru
+            && registered.is_some_and(|p| Arc::ptr_eq(&p, &page))
+    }
+
+    fn released(&self, index: usize) -> bool {
+        self.identities[index].upgrade().is_none()
+            && self.cache.inner.lock().get_entry(index).is_none()
     }
 }
 
@@ -3258,20 +3269,38 @@ fn noio_reclaim_unstarted(progress: &crate::mm::page::ReclaimProgress) -> bool {
         && progress.writeback_scheduled == 0
 }
 
-/// NOIO is try-only: an unrelated owner of the global LRU can reject a pass
-/// before scanning. Retry only that unchanged outcome, never a failed scan or
-/// partial retirement. All temporary identity pins leave before the next call.
-fn retry_unstarted_noio_reclaim(
+/// Only an unstarted pass or a single confirmed registry miss can be
+/// retried. A consumed scan still charges PgScan and possibly a low event.
+fn retry_noio_reclaim(
     account: &Arc<crate::cgroup::memory::MemoryAccount>,
+    target: &Arc<crate::cgroup::memory::MemoryAccount>,
+    low: bool,
     unchanged: impl Fn() -> bool,
 ) -> Result<(crate::mm::page::ReclaimProgress, usize), SystemError> {
+    use crate::cgroup::memory::{protection::ProtectionSnapshot, MemoryEvent, MemoryStat};
+    use crate::mm::{allocator::page_frame::PageFrameCount, page::PageReclaimer};
+
     let began = crate::time::timer::clock();
     for calls in 1..=4096 {
-        let progress = crate::mm::page::PageReclaimer::shrink_account_noio(
-            account,
-            crate::mm::allocator::page_frame::PageFrameCount::ONE,
-        )?;
-        if !noio_reclaim_unstarted(&progress)
+        let before = target.snapshot();
+        let mut protection = ProtectionSnapshot::new(account)?;
+        let progress = PageReclaimer::shrink_noio(&mut protection, PageFrameCount::ONE);
+        let after = target.snapshot();
+        let scanned = progress.scanned as u64;
+        if after.stats[MemoryStat::PgScan as usize]
+            != before.stats[MemoryStat::PgScan as usize] + scanned
+            || after.stats[MemoryStat::PgSteal as usize]
+                != before.stats[MemoryStat::PgSteal as usize] + progress.reclaimed as u64
+            || after.events_local[MemoryEvent::Low as usize]
+                != before.events_local[MemoryEvent::Low as usize] + if low { scanned } else { 0 }
+        {
+            return Err(SystemError::EIO);
+        }
+        if progress.scanned != usize::from(protection.noio_contention.is_some())
+            || progress.detached != 0
+            || progress.reclaimed != 0
+            || progress.writeback_scheduled != 0
+            || progress.dirty_seen != 0
             || !unchanged()
             || calls == 4096
             || crate::time::timer::clock().wrapping_sub(began) >= 5 * crate::time::clocksource::HZ
@@ -3387,22 +3416,55 @@ fn run_memcg_noio_reclaim_selftest() -> Result<bool, SystemError> {
         page.write().remove_flags(flag);
         fail_stage!("page_flags");
     }
-    drop(page);
     let clean_low_before = a.snapshot().events_local[MemoryEvent::Low as usize];
-    let (progress, clean_calls) = retry_unstarted_noio_reclaim(&a, || {
+    let clean_unchanged = || {
         a.current_pages() == 1
             && b.current_pages() == 0
             && root.current_pages() == 1
-            && fixture.identities[index].upgrade().is_some()
             && fixture.linked(index)
             && a.snapshot().events_local[MemoryEvent::Low as usize] == clean_low_before
-    })?;
+    };
+    {
+        use crate::cgroup::memory::{
+            protection::{NoioContention, ProtectionSnapshot},
+            MemoryStat,
+        };
+        // The LRU try-lock can fail before we reach the held manager lock.
+        // Check each charged scan after releasing the guard.
+        let mut reached_manager = false;
+        for _ in 0..64 {
+            let mut protection = ProtectionSnapshot::new(&a)?;
+            let before = a.snapshot();
+            let blocked = PageReclaimer::noio_contention_selftest(page.clone(), &mut protection);
+            let after = a.snapshot();
+            ok &= blocked.scanned == 1
+                && blocked.detached == 0
+                && blocked.reclaimed == 0
+                && blocked.dirty_seen == 0
+                && blocked.writeback_scheduled == 0
+                && after.stats[MemoryStat::PgScan as usize]
+                    == before.stats[MemoryStat::PgScan as usize] + 1
+                && after.stats[MemoryStat::PgSteal as usize]
+                    == before.stats[MemoryStat::PgSteal as usize]
+                && clean_unchanged();
+            if !ok || protection.noio_contention != Some(NoioContention::Lru) {
+                reached_manager = protection.noio_contention == Some(NoioContention::Manager);
+                break;
+            }
+            crate::sched::cond_resched();
+        }
+        ok &= reached_manager;
+        fail_stage!("busy_registry");
+    }
+    drop(page);
+    let (progress, clean_calls) = retry_noio_reclaim(&a, &a, false, clean_unchanged)?;
     ok &= progress.reclaimed == 1
+        && progress.scanned == 1
+        && progress.dirty_seen == 0
         && progress.detached == 1
         && progress.writeback_scheduled == 0
         && a.current_pages() == 0
-        && fixture.identities[index].upgrade().is_none()
-        && !fixture.linked(index);
+        && fixture.released(index);
     if !ok {
         log::error!(
             "NOIO selftest failed: stage=clean_retire progress={progress:?} calls={clean_calls} a={}",
@@ -3454,11 +3516,8 @@ fn run_memcg_noio_reclaim_selftest() -> Result<bool, SystemError> {
         a.current_pages() == 1
             && b.current_pages() == 1
             && root.current_pages() == 2
-            && fixture.identities[index].upgrade().is_some()
-            && sibling.identities[sibling_index].upgrade().is_some()
             && fixture.linked(index)
             && sibling.linked(sibling_index)
-            && a.snapshot().events_local[MemoryEvent::Low as usize] == low_before
     };
     // Deterministically prove the allowed no-scan outcome. Inspect membership
     // only after releasing this guard: linked() reacquires the global LRU.
@@ -3466,15 +3525,20 @@ fn run_memcg_noio_reclaim_selftest() -> Result<bool, SystemError> {
         let _held = page_reclaimer_lock();
         PageReclaimer::shrink_account_noio(&root, PageFrameCount::ONE)?
     };
-    ok &= noio_reclaim_unstarted(&blocked) && low_unchanged();
+    ok &= noio_reclaim_unstarted(&blocked)
+        && low_unchanged()
+        && a.snapshot().events_local[MemoryEvent::Low as usize] == low_before;
     fail_stage!("busy_lru");
-    let (progress, low_calls) = retry_unstarted_noio_reclaim(&root, low_unchanged)?;
+    let (progress, low_calls) = retry_noio_reclaim(&root, &a, true, low_unchanged)?;
     ok &= progress.reclaimed == 1
         && a.current_pages() == 0
         && b.current_pages() == 1
-        && !fixture.linked(index)
-        && sibling.linked(sibling_index)
-        && a.snapshot().events_local[MemoryEvent::Low as usize] == low_before + 1;
+        && progress.scanned == 1
+        && progress.dirty_seen == 0
+        && progress.detached == 1
+        && progress.writeback_scheduled == 0
+        && fixture.released(index)
+        && sibling.linked(sibling_index);
     if !ok {
         log::error!("NOIO selftest failed: stage=low_reclaim progress={progress:?} calls={low_calls} a={} b={} low_before={} low_after={}", a.current_pages(), b.current_pages(), low_before, a.snapshot().events_local[MemoryEvent::Low as usize]);
         return Ok(false);

@@ -57,6 +57,7 @@ normal/proc_self_limits
 normal/signal_pending_limit
 normal/proc_fd_devfs_readlink
 normal/mlock_semantics
+normal/mmap_anonymous_read
 normal/mmap_truncate_cow
 normal/sysv_shm_semantics
 normal/sysv_sem_semantics

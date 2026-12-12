@@ -16,7 +16,7 @@ pub(crate) use super::page_rmap::PageMapping;
 use super::page_rmap::PageVmaSet;
 use crate::libs::resource_wait::{ResourceMutex, ResourceMutexGuard};
 use alloc::sync::{Arc, Weak};
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use log::{error, info};
 
 use crate::{
@@ -377,12 +377,12 @@ fn allocate_registered_intrinsic_unevictable_pages_exact_inner(
                 .map_err(|_| SystemError::ENOMEM)?;
             if chunk
                 .iter()
-                .any(|page| manager.phys2page.contains_key(&page.phys_address()))
+                .any(|page| manager.phys2page.contains(&page.phys_address()))
             {
                 return Err(SystemError::EEXIST);
             }
             for page in chunk {
-                manager.phys2page.insert(page.phys_address(), page.clone());
+                assert!(manager.phys2page.insert(RegisteredPage(page.clone())));
             }
         }
         batch.registered = end;
@@ -685,7 +685,7 @@ fn allocate_registered_data_page_initialized_with_request(
     let page = Page::try_new_with_charge_typed(paddr, page_type, flags, charge)?;
     // Check spare capacity in the publication transaction. Only a full
     // index needs capacity prepared after dropping the publication guards.
-    let mut manager_capacity: Option<HashMap<PhysAddr, Arc<Page>>> = None;
+    let mut manager_capacity: Option<HashSet<RegisteredPage>> = None;
     let mut lru_capacity: Option<PreparedPageLruCapacity> = None;
     loop {
         let mut retired_manager = None;
@@ -697,25 +697,14 @@ fn allocate_registered_data_page_initialized_with_request(
             } else {
                 None
             };
-            if manager.phys2page.contains_key(&paddr)
+            if manager.phys2page.contains(&paddr)
                 || reclaimer
                     .as_ref()
                     .is_some_and(|reclaimer| reclaimer.lru.peek(&paddr).is_some())
             {
                 Some(Err(SystemError::EEXIST))
             } else {
-                if manager.phys2page.len() == manager.phys2page.capacity()
-                    && manager_capacity
-                        .as_ref()
-                        .is_some_and(|table| table.capacity() > manager.phys2page.len())
-                {
-                    let mut prepared = manager_capacity.take().unwrap();
-                    for (key, page) in manager.phys2page.drain() {
-                        assert!(prepared.insert(key, page).is_none());
-                    }
-                    core::mem::swap(&mut manager.phys2page, &mut prepared);
-                    retired_manager = Some(prepared);
-                }
+                retired_manager = manager.install_capacity(&mut manager_capacity);
                 if let Some(reclaimer) = reclaimer.as_mut() {
                     if reclaimer.lru.len() == reclaimer.lru.capacity()
                         && lru_capacity
@@ -733,7 +722,7 @@ fn allocate_registered_data_page_initialized_with_request(
                 {
                     None // Prepare capacity outside the registry locks.
                 } else {
-                    assert!(manager.phys2page.insert(paddr, page.clone()).is_none());
+                    assert!(manager.phys2page.insert(RegisteredPage(page.clone())));
                     if let Some(reclaimer) = reclaimer.as_mut() {
                         reclaimer
                             .lru
@@ -763,7 +752,7 @@ fn allocate_registered_data_page_initialized_with_request(
     }
 }
 
-fn prepare_manager_capacity() -> Result<Option<HashMap<PhysAddr, Arc<Page>>>, SystemError> {
+fn prepare_manager_capacity() -> Result<Option<HashSet<RegisteredPage>>, SystemError> {
     let len = {
         let manager = page_manager_lock();
         if manager.phys2page.len() < manager.phys2page.capacity() {
@@ -775,7 +764,7 @@ fn prepare_manager_capacity() -> Result<Option<HashMap<PhysAddr, Arc<Page>>>, Sy
         .checked_mul(2)
         .and_then(|doubled| len.checked_add(1).map(|needed| doubled.max(needed)))
         .ok_or(SystemError::ENOMEM)?;
-    let mut prepared = HashMap::new();
+    let mut prepared = HashSet::new();
     if prepared.try_reserve(target).is_err() {
         // A competing creator may have supplied capacity during preparation.
         let manager = page_manager_lock();
@@ -833,14 +822,15 @@ pub(crate) fn compaction_candidate(
         *cursor = (index + 1) % buckets;
         // The registry mutex keeps both occupancy and the borrowed bucket
         // stable. No raw pointer or table borrow is retained after it drops.
-        let (physical, page) = unsafe {
+        let (RegisteredPage(page), ()) = unsafe {
             if !table.is_bucket_full(index) {
                 continue;
             }
             table.bucket(index).as_ref()
         };
         // Off-domain pages do not consume this call's single returned identity.
-        if *physical < min || *physical > max {
+        let physical = page.phys_address();
+        if physical < min || physical > max {
             continue;
         }
         // A fixed-frame access owner already prevents isolation. This is only
@@ -868,53 +858,109 @@ pub(crate) fn compaction_candidate(
         {
             continue;
         }
-        return Ok(Some(*physical));
+        return Ok(Some(physical));
     }
     Ok(None)
 }
 
+/// A registered page keeps its physical identity for its entire lifetime.
+/// Migration transfers the contents to a different Page after unregistering
+/// the source. Hashing and borrowed lookups never acquire the inner page lock.
+struct RegisteredPage(Arc<Page>);
+
+impl core::borrow::Borrow<PhysAddr> for RegisteredPage {
+    fn borrow(&self) -> &PhysAddr {
+        &self.0.phys_addr
+    }
+}
+
+impl Hash for RegisteredPage {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.phys_addr.hash(state);
+    }
+}
+
+impl PartialEq for RegisteredPage {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.phys_addr == other.0.phys_addr
+    }
+}
+
+impl Eq for RegisteredPage {}
+
 pub struct PageManager {
-    phys2page: HashMap<PhysAddr, Arc<Page>>,
+    phys2page: HashSet<RegisteredPage>,
 }
 
 impl PageManager {
     pub fn new() -> Self {
         Self {
-            phys2page: HashMap::new(),
+            phys2page: HashSet::new(),
         }
+    }
+
+    /// Leave stale proposals with the caller and return retired storage so
+    /// both can be dropped after releasing the registry guards.
+    fn install_capacity(
+        &mut self,
+        proposal: &mut Option<HashSet<RegisteredPage>>,
+    ) -> Option<HashSet<RegisteredPage>> {
+        let len = self.phys2page.len();
+        if len < self.phys2page.capacity() || proposal.as_ref()?.capacity() <= len {
+            return None;
+        }
+        let mut table = proposal.take().unwrap();
+        assert!(table.is_empty());
+        // Rehashing reads scattered Page objects. Give each prefetch a
+        // small head start without duplicating ownership or allocating.
+        const WINDOW: usize = 16;
+        let mut pending = [const { None }; WINDOW];
+        for (index, entry) in self.phys2page.drain().enumerate() {
+            #[cfg(target_arch = "x86_64")]
+            crate::arch::mm::cache::prefetch_read(&entry.0.phys_addr);
+            #[cfg(not(target_arch = "x86_64"))]
+            core::intrinsics::prefetch_read_data::<_, 3>(&entry.0.phys_addr);
+            // All entries come from one set and the destination was empty.
+            if let Some(ready) = pending[index % WINDOW].replace(entry) {
+                table.insert_unique_unchecked(ready);
+            }
+        }
+        for entry in pending.into_iter().flatten() {
+            table.insert_unique_unchecked(entry);
+        }
+        assert_eq!(table.len(), len);
+        Some(mem::replace(&mut self.phys2page, table))
     }
 
     #[allow(dead_code)]
     pub fn contains(&self, paddr: &PhysAddr) -> bool {
-        self.phys2page.contains_key(paddr)
+        self.phys2page.contains(paddr)
     }
 
     /// Unlike get(), this does not lock or promote the LRU under pressure.
     pub(crate) fn get_registered(&self, paddr: &PhysAddr) -> Option<Arc<Page>> {
-        self.phys2page.get(paddr).cloned()
+        self.phys2page.get(paddr).map(|entry| entry.0.clone())
     }
 
     pub fn get(&mut self, paddr: &PhysAddr) -> Option<Arc<Page>> {
         if let Some(p) = page_reclaimer_lock().get(paddr) {
             return Some(p);
         }
-        self.phys2page.get(paddr).cloned()
+        self.get_registered(paddr)
     }
 
     pub fn get_unwrap(&mut self, paddr: &PhysAddr) -> Arc<Page> {
         if let Some(p) = page_reclaimer_lock().get(paddr) {
             return p;
         }
-        self.phys2page
-            .get(paddr)
+        self.get_registered(paddr)
             .unwrap_or_else(|| panic!("Phys Page not found, {:?}", paddr))
-            .clone()
     }
 
     fn insert(&mut self, page: &Arc<Page>) -> Result<Arc<Page>, SystemError> {
         let phys = page.phys_address();
-        if !self.phys2page.contains_key(&phys) {
-            self.phys2page.insert(phys, page.clone());
+        if !self.phys2page.contains(&phys) {
+            assert!(self.phys2page.insert(RegisteredPage(page.clone())));
             Ok(page.clone())
         } else {
             log::error!("phys page: {phys:?} already exists.");
@@ -923,16 +969,16 @@ impl PageManager {
     }
 
     pub fn remove_page(&mut self, paddr: &PhysAddr) -> Option<Arc<Page>> {
-        self.phys2page.remove(paddr)
+        self.phys2page.take(paddr).map(|entry| entry.0)
     }
 
     pub(crate) fn remove_page_if_same(&mut self, expected: &Arc<Page>) -> Option<Arc<Page>> {
         let paddr = expected.phys_address();
         let current = self.phys2page.get(&paddr)?;
-        if !Arc::ptr_eq(current, expected) {
+        if !Arc::ptr_eq(&current.0, expected) {
             return None;
         }
-        self.phys2page.remove(&paddr)
+        self.remove_page(&paddr)
     }
 
     /// # 创建一个新页面并加入管理器

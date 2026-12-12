@@ -1,7 +1,19 @@
-//! CPU cache writeback for mapped persistent-memory ranges.
+//! CPU cache hints and writeback for mapped memory.
 use core::arch::asm;
 use raw_cpuid::CpuId;
 use system_error::SystemError;
+
+/// Hint that a mapped value will be read soon. The soft-float kernel
+/// target can elide the generic prefetch intrinsic.
+#[inline(always)]
+pub(crate) fn prefetch_read<T>(value: &T) {
+    // SAFETY: the reference is valid and this hint uses only a general
+    // purpose register. It has no ordering or synchronization semantics.
+    unsafe {
+        asm!("prefetcht0 [{addr}]", addr = in(reg) core::ptr::from_ref(value),
+            options(readonly, nostack, preserves_flags));
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CacheWriteback {

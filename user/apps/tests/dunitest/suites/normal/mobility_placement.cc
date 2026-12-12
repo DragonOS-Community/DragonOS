@@ -40,6 +40,7 @@ TEST(MobilityPlacement, RealChurnAndBootReservationPreserveOwnership) {
     EXPECT_EQ(close(fd), 0);
     for (const char* check : {"placement_churn=ok\n", "boot_reservation=ok\n",
                               "placement_boundaries=ok\n", "placement_metadata=ok\n",
+                              "consumer_registry_growth=ok\n",
                               "consumer_births=ok\n", "status=ok\n", "summary_fail=0\n"}) {
         EXPECT_NE(report.find(check), std::string::npos) << report;
     }

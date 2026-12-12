@@ -229,9 +229,55 @@ fn migration_target() -> Result<bool, SystemError> {
     Ok(ok)
 }
 
-pub(crate) fn checks() -> [(&'static str, bool); 9] {
+fn registry_growth() -> Result<bool, SystemError> {
+    let account = account()?;
+    let mut manager = PageManager::new();
+    manager
+        .phys2page
+        .try_reserve(32)
+        .map_err(|_| SystemError::ENOMEM)?;
+    let count = manager.phys2page.capacity();
+    let batch = allocate_charged_intrinsic_unevictable_pages_exact(
+        PageFrameCount::new(count),
+        MemoryKind::Anon,
+        charge(&account, MemoryKind::Anon, count.next_power_of_two() as u64)?,
+    )?;
+    for page in batch.pages() {
+        manager.insert(page)?;
+    }
+
+    let mut proposal = Some(HashSet::new());
+    if manager.install_capacity(&mut proposal).is_some() || proposal.is_none() {
+        return Ok(false);
+    }
+    proposal
+        .as_mut()
+        .unwrap()
+        .try_reserve(count + 1)
+        .map_err(|_| SystemError::ENOMEM)?;
+    let retired = manager.install_capacity(&mut proposal);
+    let mut ok = retired.is_some_and(|old| old.is_empty()) && proposal.is_none();
+    for page in batch.pages() {
+        let address = page.phys_address();
+        ok &= !manager.phys2page.insert(RegisteredPage(page.clone()));
+        ok &= manager
+            .get_registered(&address)
+            .is_some_and(|found| Arc::ptr_eq(&found, page));
+        ok &= manager
+            .remove_page_if_same(page)
+            .is_some_and(|found| Arc::ptr_eq(&found, page));
+        ok &= !manager.contains(&address);
+        manager.insert(page)?;
+    }
+    drop(manager);
+    drop(batch);
+    Ok(ok && account.current_pages() == 0)
+}
+
+pub(crate) fn checks() -> [(&'static str, bool); 10] {
     let _serial = TEST_LOCK.lock();
     [
+        ("registry_growth", registry_growth().unwrap_or(false)),
         ("normal_cow", normal_and_cow().unwrap_or(false)),
         ("file_cache", cache(false, false).unwrap_or(false)),
         ("tmpfs_cache", cache(true, false).unwrap_or(false)),

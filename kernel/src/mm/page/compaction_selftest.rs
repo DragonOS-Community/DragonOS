@@ -48,22 +48,12 @@ fn register(page: &Arc<Page>) -> Result<(), SystemError> {
     for _ in 0..128 {
         let mut prepared_manager = prepare_manager_capacity()?;
         let mut prepared_lru = prepare_lru_capacity()?;
-        let mut retired_manager = None;
+        let retired_manager;
         let mut retired_lru = None;
         let installed = {
             let mut manager = page_manager_lock();
             let mut reclaimer = page_reclaimer_lock();
-            if manager.phys2page.len() == manager.phys2page.capacity()
-                && prepared_manager
-                    .as_ref()
-                    .is_some_and(|table| table.capacity() > manager.phys2page.len())
-            {
-                let mut table = prepared_manager.take().unwrap();
-                for (key, value) in manager.phys2page.drain() {
-                    assert!(table.insert(key, value).is_none());
-                }
-                retired_manager = Some(mem::replace(&mut manager.phys2page, table));
-            }
+            retired_manager = manager.install_capacity(&mut prepared_manager);
             if reclaimer.lru.len() == reclaimer.lru.capacity()
                 && prepared_lru
                     .as_ref()
@@ -76,10 +66,7 @@ fn register(page: &Arc<Page>) -> Result<(), SystemError> {
             {
                 false
             } else {
-                assert!(manager
-                    .phys2page
-                    .insert(page.phys_address(), page.clone())
-                    .is_none());
+                assert!(manager.phys2page.insert(RegisteredPage(page.clone())));
                 reclaimer
                     .lru
                     .insert_prepared(page.phys_address(), page)
@@ -1210,8 +1197,8 @@ fn dma_recovery_inventory(max: PhysAddr) -> Result<(usize, usize, usize, usize),
     // try-read/eligibility filter could miss a temporarily busy future source.
     let mask_entries = manager
         .phys2page
-        .keys()
-        .filter(|physical| **physical <= max)
+        .iter()
+        .filter(|entry| entry.0.phys_address() <= max)
         .count();
     let bound = dma_recovery_attempt_bound(buckets, mask_entries).ok_or(SystemError::EOVERFLOW)?;
     Ok((len, buckets, mask_entries, bound))
@@ -1254,7 +1241,11 @@ fn dma_discovery_deferral_progress() -> Result<bool, SystemError> {
         let buckets = table.buckets();
         let mut seeded_cursor = None;
         for index in 0..buckets {
-            if unsafe { table.is_bucket_full(index) && table.bucket(index).as_ref().0 == source } {
+            if !unsafe { table.is_bucket_full(index) } {
+                continue;
+            }
+            let (RegisteredPage(page), ()) = unsafe { table.bucket(index).as_ref() };
+            if page.phys_address() == source {
                 seeded_cursor = Some(index);
                 break;
             }
@@ -1760,12 +1751,13 @@ fn pin_foreign_dma_sources(
         }
         let buckets = manager.phys2page.raw_table().buckets();
         let mut busy = false;
-        for (physical, page) in &manager.phys2page {
+        for RegisteredPage(page) in &manager.phys2page {
+            let physical = page.phys_address();
             if physical.data() >= end
                 || fixture
                     .sources
                     .iter()
-                    .any(|source| source.physical == *physical)
+                    .any(|source| source.physical == physical)
             {
                 continue;
             }

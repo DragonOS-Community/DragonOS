@@ -397,7 +397,7 @@ fn relocate(
         if !mappings
             .iter()
             .zip(&mapping_mms)
-            .any(|(mapping, actual)| mapping.address == address && Arc::ptr_eq(actual, mm))
+            .any(|(mapping, actual)| mapping.page_address() == address && Arc::ptr_eq(actual, mm))
         {
             return Err(InvalidMapping);
         }
@@ -428,7 +428,7 @@ fn relocate(
     if isolation.map_count() != mappings.len()
         || isolation.mappings().any(|current| {
             match mappings.binary_search_by_key(&current.vma.id(), |item| item.vma.id()) {
-                Ok(index) => mappings[index].address != current.address,
+                Ok(index) => mappings[index].page_address() != current.page_address(),
                 Err(_) => true,
             }
         })
@@ -443,16 +443,17 @@ fn relocate(
             .unwrap();
         let space = &spaces[index];
         let vma = mapping.vma.try_lock().ok_or(Busy)?;
-        if mapping.address >= MMArch::USER_END_VADDR
-            || !vma.region().contains(mapping.address)
+        let address = mapping.page_address();
+        if address >= MMArch::USER_END_VADDR
+            || !vma.region().contains(address)
             || vma
                 .address_space()
                 .and_then(|weak| weak.upgrade())
                 .is_none_or(|actual| !Arc::ptr_eq(&actual, mm))
-            || !space.mappings.indexes_vma(mapping.address, &mapping.vma)
+            || !space.mappings.indexes_vma(address, &mapping.vma)
             || space
                 .mappings
-                .first_reservation_conflict(VirtRegion::new(mapping.address, MMArch::PAGE_SIZE))
+                .first_reservation_conflict(VirtRegion::new(address, MMArch::PAGE_SIZE))
                 .is_some()
         {
             return Err(InvalidMapping);
@@ -470,8 +471,8 @@ fn relocate(
         }
         drop(vma);
         let _pt = mm.try_page_table_edit().ok_or(Busy)?;
-        let slot = unsafe { space.user_mapper.utable.migration_leaf(mapping.address) }
-            .ok_or(InvalidMapping)?;
+        let slot =
+            unsafe { space.user_mapper.utable.migration_leaf(address) }.ok_or(InvalidMapping)?;
         let entry = PageEntry::<MMArch>::from_usize(slot.load(Ordering::Acquire));
         if entry.address() != Ok(old_phys) || !resident_leaf(entry, scope) {
             return Err(InvalidMapping);
@@ -479,7 +480,7 @@ fn relocate(
         // No allocation: capacity was reserved before all MM locks.
         revoked.leaves.push(Leaf {
             mm_index: index,
-            address: mapping.address,
+            address,
             slot,
             original: entry.data(),
             revoked: false,

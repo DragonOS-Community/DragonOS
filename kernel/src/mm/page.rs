@@ -2312,11 +2312,6 @@ impl Page {
 pub struct InnerPage {
     /// 映射到当前page的VMA
     vma_set: PageVmaSet,
-    /// 当前对该页贡献 mlock/unevictable 原因的 VMA 子集。
-    ///
-    /// 该集合必须始终是 `vma_set` 的子集。它让 page-cache reclassify
-    /// 可以 O(1) 判断页是否仍因 VMA mlock 不可回收，而不需要反向锁住所有 VMA。
-    mlocked_vmas: PageVmaSet,
     /// 内核子系统显式创建的 non-page-cache unevictable 页。
     intrinsic_unevictable: bool,
     /// Backing object lifetime pins.
@@ -2351,7 +2346,6 @@ impl InnerPage {
             flags.contains(PageFlags::PG_UNEVICTABLE) && !matches!(page_type, PageType::File(_));
         let mut page = Self {
             vma_set: PageVmaSet::new(),
-            mlocked_vmas: PageVmaSet::new(),
             intrinsic_unevictable,
             backing_lifetime_pins: 0,
             flags: PageFlags::empty(),
@@ -2367,9 +2361,8 @@ impl InnerPage {
     /// 将vma加入anon_vma
     pub fn insert_vma(&mut self, vma: Arc<LockedVMA>, address: VirtAddr, vma_mlocked: bool) {
         let was_mapped = self.map_count() > 0;
-        let inserted = self.vma_set.insert(vma.clone(), address);
+        let inserted = self.vma_set.insert(vma, address, vma_mlocked);
         if inserted && vma_mlocked {
-            self.mlocked_vmas.insert(vma, address);
             self.add_flags(PageFlags::PG_UNEVICTABLE);
         }
         if !was_mapped && matches!(self.page_type, PageType::File(_)) {
@@ -2401,9 +2394,6 @@ impl InnerPage {
     ) -> Option<HashMap<u64, PageMapping>> {
         let was_mapped = self.map_count() > 0;
         let (removed, retired) = self.vma_set.remove_deferred(vma);
-        if removed {
-            self.mlocked_vmas.remove_keep_backing(vma);
-        }
         if removed
             && was_mapped
             && self.map_count() == 0
@@ -2442,15 +2432,13 @@ impl InnerPage {
     }
 
     pub fn add_mlocked_vma_ref(&mut self, vma: &Arc<LockedVMA>) {
-        if let Some(address) = self.vma_set.address(vma.as_ref()) {
-            if self.mlocked_vmas.insert(vma.clone(), address) {
-                self.add_flags(PageFlags::PG_UNEVICTABLE);
-            }
+        if self.vma_set.set_mlocked(vma, true) {
+            self.add_flags(PageFlags::PG_UNEVICTABLE);
         }
     }
 
     pub fn remove_mlocked_vma_ref(&mut self, vma: &Arc<LockedVMA>) {
-        self.mlocked_vmas.remove_keep_backing(vma);
+        self.vma_set.set_mlocked(vma, false);
     }
 
     pub fn clear_unlinked_file_mapping_unevictable(&mut self) {
@@ -2464,12 +2452,11 @@ impl InnerPage {
 
     #[inline(always)]
     pub fn has_mlocked_vma_refs(&self) -> bool {
-        self.mlocked_vmas.len() != 0
+        self.vma_set.has_mlocked()
     }
 
     pub(crate) fn replace_vma_for_split(&mut self, old: &LockedVMA, new: Arc<LockedVMA>) {
-        assert!(self.vma_set.replace_for_split(old, new.clone()));
-        self.mlocked_vmas.replace_for_split(old, new);
+        assert!(self.vma_set.replace_for_split(old, new));
     }
 
     pub fn has_unevictable_source(&self) -> bool {

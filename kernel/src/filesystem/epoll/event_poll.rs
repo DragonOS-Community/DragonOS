@@ -1009,13 +1009,15 @@ impl EventPoll {
                 let Some(epitem) = item.upgrade() else {
                     continue;
                 };
-                let is_exclusive = epitem.event().lock_irqsave().events()
-                    & EPollEventType::EPOLLEXCLUSIVE.bits()
-                    != 0;
+                // Classify and dispatch from one event snapshot. MOD rechecks
+                // readiness after publishing its mask and cannot change exclusivity.
+                let ep_events =
+                    EPollEventType::from_bits_truncate(epitem.event().lock_irqsave().events());
+                let is_exclusive = ep_events.contains(EPollEventType::EPOLLEXCLUSIVE);
                 if is_exclusive != exclusive {
                     continue;
                 }
-                if Self::notify_epitem(&epitem, pollflags) && !broadcast {
+                if Self::notify_epitem(&epitem, ep_events, pollflags) && !broadcast {
                     break;
                 }
             }
@@ -1025,16 +1027,14 @@ impl EventPoll {
 
     /// Publish a single registration and report a consumed source wake quota.
     /// Ordinary callbacks and POLLFREE never stop source traversal.
-    fn notify_epitem(epitem: &Arc<EPollItem>, pollflags: EPollEventType) -> bool {
+    fn notify_epitem(
+        epitem: &Arc<EPollItem>,
+        ep_events: EPollEventType,
+        pollflags: EPollEventType,
+    ) -> bool {
         // 通过 EPollItem 的 ready_state Weak 直接访问 ReadyState — 不需要 Mutex
         let Some(rs_arc) = epitem.ready_state().upgrade() else {
             return false;
-        };
-
-        // 读取注册事件掩码（irqsave SpinLock — hardirq-safe）
-        let ep_events = {
-            let event_guard = epitem.event().lock_irqsave();
-            EPollEventType::from_bits_truncate(event_guard.events())
         };
 
         // 对齐 Linux 6.6 `ep_poll_callback()`：
@@ -1133,6 +1133,11 @@ impl EPollItemList {
     }
 
     fn next(&self, after: u64, through: u64) -> Option<(u64, Weak<EPollItem>)> {
+        // No registration can lie in (after, through], even if the source
+        // changes between callbacks.
+        if after >= through {
+            return None;
+        }
         let items = self.items.lock_irqsave();
         let (id, registration) = items.upper_bound(&after)?;
         (*id <= through).then(|| (*id, registration.item.clone()))

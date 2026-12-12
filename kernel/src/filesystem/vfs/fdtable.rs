@@ -1744,7 +1744,7 @@ pub(crate) fn run_body_layout_selftest() -> Result<(bool, usize, u64), MemoryAll
     use crate::mm::allocator::kernel_allocator::allocation_footprint;
 
     let account = MemoryAccount::new(0x776610, None)?;
-    let creator = ObjectAccount::new(&account)?;
+    let creator = ObjectAccount::new_for_selftest(&account)?;
     let bytes = size_of::<FdTableData>();
     let footprint = allocation_footprint(core::alloc::Layout::new::<FdTableData>());
     let body_kind = KernelByteKind::SlabUnreclaimable

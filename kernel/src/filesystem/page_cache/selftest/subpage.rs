@@ -87,7 +87,7 @@ pub(super) fn run() -> Result<bool, SystemError> {
     let cache = PageCache::new_unowned(Some(Arc::downgrade(&inode)), Some(backend.clone()));
     let runner = reserve_fixture_runner(&cache)?;
     let root = MemoryAccount::new(0, None)?;
-    let creator = ObjectAccount::new(&root)?;
+    let creator = ObjectAccount::new_for_selftest(&root)?;
     let write = |offset, bytes: &[u8]| {
         cache
             .try_write(offset, bytes, &root, &creator)

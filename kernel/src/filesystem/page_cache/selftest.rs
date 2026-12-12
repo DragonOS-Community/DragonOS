@@ -382,7 +382,7 @@ fn run_batch_admission_atomicity_selftest() -> Result<bool, SystemError> {
         };
         let error_matches = if dma {
             let owner = MemoryAccount::new(0, None)?;
-            let creator = ObjectAccount::new(&owner)?;
+            let creator = ObjectAccount::new_for_selftest(&owner)?;
             let result = cache
                 .manager
                 .try_reserve_read_dma(0, 3, false, false, &owner, &creator);
@@ -443,7 +443,7 @@ fn run_required_optional_dma_quota_selftest() -> Result<bool, SystemError> {
     });
     // Separate metadata accounting from the constrained data leaf, so the
     // second data candidate (rather than entry metadata) hits its two-page max.
-    let creator = ObjectAccount::new(&root)?;
+    let creator = ObjectAccount::new_for_selftest(&root)?;
     let backend = Arc::new(PageCacheQuotaSelftestBackend::default());
     let cache = PageCache::new_shmem(None, Some(backend.clone()));
     let baseline_dma = pc_stats::snapshot().read_dma_reservations;
@@ -3804,7 +3804,7 @@ fn run_read_user_batch_selftest() -> Result<bool, SystemError> {
         .resize(17 * page_size)
         .map_err(PageCache::legacy_allocation_error)?;
     let root = MemoryAccount::new(0, None)?;
-    let creator = ObjectAccount::new(&root)?;
+    let creator = ObjectAccount::new_for_selftest(&root)?;
     let mut hot = MemcgReclaimFixture::new();
     hot.cache = PageCache::new_unowned(Some(Arc::downgrade(&inode)), None);
     for _ in 0..17 {

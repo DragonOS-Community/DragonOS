@@ -6,6 +6,7 @@ use super::{
     PageCache, PageCacheManager, PageCachePagePin, PageEntry, PageState, RwSemReadGuard,
     RwSemWriteGuard, SystemError, Vec, Weak,
 };
+use crate::libs::rwsem::{ResourceReadGuard, ResourceWriteGuard};
 use crate::mm::page::{Page, PageFlags};
 use crate::mm::VmFlags;
 
@@ -522,11 +523,11 @@ impl PageCache {
             })))
         }
     }
-    pub fn i_mmap_read(&self) -> RwSemReadGuard<'_, ()> {
+    pub fn i_mmap_read(&self) -> ResourceReadGuard<'_, ()> {
         self.i_mmap_rwsem.read()
     }
 
-    pub fn i_mmap_write(&self) -> RwSemWriteGuard<'_, ()> {
+    pub fn i_mmap_write(&self) -> ResourceWriteGuard<'_, ()> {
         self.i_mmap_rwsem.write()
     }
 

@@ -377,7 +377,7 @@ impl UprobeHandle {
     pub(super) fn rollback_locked(
         mut self,
         mm: &Arc<AddressSpace>,
-        inner: &mut RwSemWriteGuard<'_, InnerAddressSpace>,
+        inner: &mut ResourceWriteGuard<'_, InnerAddressSpace>,
     ) {
         if let Some(site) = self.site.take() {
             uprobe_unregister_consumer_from_site_locked(
@@ -608,7 +608,7 @@ impl From<SystemError> for LockedRegisterError {
 /// mapping outside the write-locked commit boundary.
 pub(super) fn uprobe_register_locked(
     mm: &Arc<AddressSpace>,
-    inner: &mut RwSemWriteGuard<'_, InnerAddressSpace>,
+    inner: &mut ResourceWriteGuard<'_, InnerAddressSpace>,
     probe_vaddr: usize,
     consumer: &Arc<UprobeConsumer>,
     expected_mapping: &ExpectedProbeMapping,
@@ -839,7 +839,7 @@ fn copy_locked_instruction(
 /// Allocate an XOL slot, growing the per-mm pool by one page when necessary.
 fn ensure_xol_and_alloc_slot(
     mm: &Arc<AddressSpace>,
-    inner: &mut RwSemWriteGuard<'_, InnerAddressSpace>,
+    inner: &mut ResourceWriteGuard<'_, InnerAddressSpace>,
     reachable: &core::ops::RangeInclusive<usize>,
     creator: &Arc<crate::cgroup::memory::object::ObjectAccount>,
     data_account: &Arc<crate::cgroup::memory::MemoryAccount>,
@@ -944,7 +944,7 @@ fn ensure_xol_and_alloc_slot(
 /// so the generic fallible munmap transaction would only add rollback states.
 fn discard_unpublished_xol_page(
     mm: &Arc<AddressSpace>,
-    inner: &mut RwSemWriteGuard<'_, InnerAddressSpace>,
+    inner: &mut ResourceWriteGuard<'_, InnerAddressSpace>,
     page: &Arc<XolPage>,
 ) {
     let region = VirtRegion::new(page.page_base(), MMArch::PAGE_SIZE);
@@ -965,7 +965,7 @@ fn discard_unpublished_xol_page(
 #[allow(clippy::too_many_arguments)]
 fn install_breakpoint_page<F>(
     mm: &Arc<AddressSpace>,
-    inner: &mut RwSemWriteGuard<'_, InnerAddressSpace>,
+    inner: &mut ResourceWriteGuard<'_, InnerAddressSpace>,
     vma: &Arc<LockedVMA>,
     probe_vaddr: usize,
     page_base_addr: usize,
@@ -1259,7 +1259,7 @@ pub(super) fn uprobe_unregister_consumer_from_site(
 
 fn uprobe_unregister_consumer_from_site_locked(
     mm: &Arc<AddressSpace>,
-    inner: &mut RwSemWriteGuard<'_, InnerAddressSpace>,
+    inner: &mut ResourceWriteGuard<'_, InnerAddressSpace>,
     probe_vaddr: usize,
     site: &Arc<UprobeSite>,
     consumer_id: u64,

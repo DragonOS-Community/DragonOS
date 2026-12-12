@@ -24,7 +24,7 @@ use crate::libs::errseq::{ErrSeq, ErrSeqValue};
 use crate::libs::lazy_init::Lazy;
 use crate::libs::mutex::MutexGuard;
 use crate::libs::resource_wait;
-use crate::libs::rwsem::{RwSem, RwSemReadGuard, RwSemWriteGuard};
+use crate::libs::rwsem::{ResourceRwSem, RwSem, RwSemReadGuard, RwSemWriteGuard};
 use crate::libs::spinlock::SpinLock;
 use crate::libs::wait_queue::WaitQueue;
 use crate::mm::fault::FaultRetryWait;
@@ -842,7 +842,7 @@ pub struct PageCache {
     inode: Lazy<Weak<dyn IndexNode>>,
     backend: Lazy<Arc<dyn PageCacheBackend>>,
     writeback_domain: Option<Weak<PageCacheWritebackDomain>>,
-    i_mmap_rwsem: RwSem<()>,
+    i_mmap_rwsem: ResourceRwSem<()>,
     invalidate_lock: RwSem<()>,
     file_vma_seq: AtomicU64,
     file_vmas: SpinLock<FileVmaIndex>,

@@ -37,7 +37,9 @@ use crate::{
     init::initcall::INITCALL_CORE,
     libs::{
         mutex::Mutex,
-        rwsem::{RwSem, RwSemReadGuard, RwSemUpgradeableGuard, RwSemWriteGuard},
+        rwsem::{
+            ResourceReadGuard, ResourceRwSem, ResourceUpgradeableGuard, ResourceWriteGuard, RwSem,
+        },
     },
     mm::page_cache_stats as pc_stats,
     process::{ProcessControlBlock, ProcessManager},
@@ -1890,7 +1892,7 @@ impl PageReclaimer {
     ///
     /// ## 返回值
     /// - VmFaultReason: 页面错误处理信息标志
-    pub fn page_writeback(guard: &mut RwSemWriteGuard<'_, InnerPage>, unmap: bool) {
+    pub fn page_writeback(guard: &mut ResourceWriteGuard<'_, InnerPage>, unmap: bool) {
         // log::debug!("page writeback: {:?}", guard.phys_addr);
 
         let (page_cache, page_index) = match guard.page_type() {
@@ -2098,7 +2100,7 @@ bitflags! {
 
 #[derive(Debug)]
 pub struct Page {
-    inner: RwSem<InnerPage>,
+    inner: ResourceRwSem<InnerPage>,
     /// Physical-access pins and migration admission share one atomic word.
     /// Arc ownership alone only keeps this fixed PFN alive.
     access_state: AtomicUsize,
@@ -2209,7 +2211,7 @@ impl Page {
     /// - `Ok(Arc<Page>)`: 新页面
     /// - `Err(SystemError)`: 错误码
     fn copy(
-        old_guard: RwSemReadGuard<InnerPage>,
+        old_guard: ResourceReadGuard<InnerPage>,
         new_phys: PhysAddr,
         new_type: Option<PageType>,
         memory_charge: Option<MemoryCharge>,
@@ -2277,23 +2279,23 @@ impl Page {
         self.phys_addr
     }
 
-    pub fn read(&self) -> RwSemReadGuard<'_, InnerPage> {
+    pub fn read(&self) -> ResourceReadGuard<'_, InnerPage> {
         self.inner.read()
     }
 
-    pub fn try_read(&self) -> Option<RwSemReadGuard<'_, InnerPage>> {
+    pub fn try_read(&self) -> Option<ResourceReadGuard<'_, InnerPage>> {
         self.inner.try_read()
     }
 
-    pub fn upread(&self) -> RwSemUpgradeableGuard<'_, InnerPage> {
+    pub fn upread(&self) -> ResourceUpgradeableGuard<'_, InnerPage> {
         self.inner.upread()
     }
 
-    pub fn write(&self) -> RwSemWriteGuard<'_, InnerPage> {
+    pub fn write(&self) -> ResourceWriteGuard<'_, InnerPage> {
         self.inner.write()
     }
 
-    pub fn try_write(&self) -> Option<RwSemWriteGuard<'_, InnerPage>> {
+    pub fn try_write(&self) -> Option<ResourceWriteGuard<'_, InnerPage>> {
         self.inner.try_write()
     }
 

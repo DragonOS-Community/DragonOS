@@ -77,7 +77,7 @@ pub struct AddressSpaceData {
     pub tlb_gen: AtomicU64,
     /// Serialize all user page-table edits for this mm.
     ///
-    /// This is intentionally separate from `inner: RwSem<InnerAddressSpace>`:
+    /// This is intentionally separate from `inner: ResourceRwSem<InnerAddressSpace>`:
     /// file-rmap walkers need to edit remote PTEs under `mapping->i_mmap.read()`
     /// without taking `mm.write()`, while fault/munmap/mprotect/mremap paths must
     /// still synchronize with those edits.
@@ -117,7 +117,7 @@ pub struct AddressSpaceData {
     /// Linux BINPRM_FLAGS_ENFORCE_NONDUMP equivalent for the prospective exec mm.
     exec_enforce_nondump: AtomicBool,
     /// Uses RwSem instead of RwLock because address space operations may require I/O (e.g., file reads on page faults)
-    inner: RwSem<InnerAddressSpace>,
+    inner: ResourceRwSem<InnerAddressSpace>,
     /// Wait for pending mmap reservations to be committed or cancelled.
     reservation_wait: WaitQueue,
     // ── uprobe subsystem fields (planned step 3) ──
@@ -179,7 +179,7 @@ impl AddressSpace {
     #[cfg(target_arch = "x86_64")]
     pub(super) fn inherit_uret_trampoline_locked(
         self: &Arc<Self>,
-        inner: &mut RwSemWriteGuard<'_, InnerAddressSpace>,
+        inner: &mut ResourceWriteGuard<'_, InnerAddressSpace>,
         vaddr: usize,
         creator: &Arc<crate::cgroup::memory::object::ObjectAccount>,
         data_account: &Arc<crate::cgroup::memory::MemoryAccount>,
@@ -252,7 +252,7 @@ impl AddressSpace {
     #[cfg(target_arch = "x86_64")]
     fn finalize_mremap_exec_publication_locked(
         self: &Arc<Self>,
-        guard: &mut RwSemWriteGuard<'_, InnerAddressSpace>,
+        guard: &mut ResourceWriteGuard<'_, InnerAddressSpace>,
         publication: super::mremap::MremapExecPublication,
         creator: &Arc<ObjectAccount>,
         data_account: &Arc<crate::cgroup::memory::MemoryAccount>,
@@ -1423,7 +1423,7 @@ impl AddressSpace {
     pub fn read_guard_no_reservation_conflict(
         self: &Arc<Self>,
         region: VirtRegion,
-    ) -> RwSemReadGuard<'_, InnerAddressSpace> {
+    ) -> ResourceReadGuard<'_, InnerAddressSpace> {
         self.reservation_wait.wait_until(|| {
             let guard = self.read();
             if guard.mappings.first_reservation_conflict(region).is_none() {
@@ -1437,7 +1437,7 @@ impl AddressSpace {
     pub fn write_guard_no_reservation_conflict(
         self: &Arc<Self>,
         region: VirtRegion,
-    ) -> RwSemWriteGuard<'_, InnerAddressSpace> {
+    ) -> ResourceWriteGuard<'_, InnerAddressSpace> {
         self.reservation_wait.wait_until(|| {
             let guard = self.write();
             if guard.mappings.first_reservation_conflict(region).is_none() {
@@ -1448,7 +1448,9 @@ impl AddressSpace {
         })
     }
 
-    pub fn read_guard_no_reservations(self: &Arc<Self>) -> RwSemReadGuard<'_, InnerAddressSpace> {
+    pub fn read_guard_no_reservations(
+        self: &Arc<Self>,
+    ) -> ResourceReadGuard<'_, InnerAddressSpace> {
         self.reservation_wait.wait_until(|| {
             let guard = self.read();
             if guard.mappings.first_reservation_region().is_none() {
@@ -1459,7 +1461,9 @@ impl AddressSpace {
         })
     }
 
-    pub fn write_guard_no_reservations(self: &Arc<Self>) -> RwSemWriteGuard<'_, InnerAddressSpace> {
+    pub fn write_guard_no_reservations(
+        self: &Arc<Self>,
+    ) -> ResourceWriteGuard<'_, InnerAddressSpace> {
         self.reservation_wait.wait_until(|| {
             let guard = self.write();
             if guard.mappings.first_reservation_region().is_none() {
@@ -2938,7 +2942,7 @@ impl core::ops::DerefMut for AddressSpace {
 }
 
 impl core::ops::Deref for AddressSpaceData {
-    type Target = RwSem<InnerAddressSpace>;
+    type Target = ResourceRwSem<InnerAddressSpace>;
 
     fn deref(&self) -> &Self::Target {
         &self.inner

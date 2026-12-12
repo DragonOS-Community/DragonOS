@@ -12,7 +12,7 @@ use core::{ops::Deref, sync::atomic::Ordering};
 
 use crate::{
     arch::MMArch,
-    libs::rwsem::RwSemWriteGuard,
+    libs::rwsem::ResourceWriteGuard,
     mm::{ucontext::InnerAddressSpace, MemoryManagementArch, PhysAddr, VirtAddr, VmFlags},
 };
 
@@ -80,8 +80,8 @@ impl Drop for PageAccessPin {
 #[derive(Debug)]
 pub(crate) struct PageIsolationGuard<'page, 'mm> {
     page: &'page Arc<Page>,
-    data: RwSemWriteGuard<'page, InnerPage>,
-    _mm_guard: Option<&'mm RwSemWriteGuard<'mm, InnerAddressSpace>>,
+    data: ResourceWriteGuard<'page, InnerPage>,
+    _mm_guard: Option<&'mm ResourceWriteGuard<'mm, InnerAddressSpace>>,
     reset_gate: bool,
 }
 
@@ -110,7 +110,7 @@ impl Drop for PageIsolationGuard<'_, '_> {
 #[cfg(target_arch = "x86_64")]
 pub(super) struct IsolatedPage<'a> {
     page: Option<Arc<Page>>,
-    _mm_guard: Option<&'a RwSemWriteGuard<'a, InnerAddressSpace>>,
+    _mm_guard: Option<&'a ResourceWriteGuard<'a, InnerAddressSpace>>,
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -235,7 +235,7 @@ impl Page {
     /// not revoke CPU translations or permit replacing the Page/PFN identity.
     pub(crate) fn try_isolate_for_migration<'page, 'mm>(
         self: &'page Arc<Self>,
-        space: &'mm RwSemWriteGuard<'_, InnerAddressSpace>,
+        space: &'mm ResourceWriteGuard<'_, InnerAddressSpace>,
         address: VirtAddr,
     ) -> Result<PageIsolationGuard<'page, 'mm>, PageIsolationError> {
         use PageIsolationError::{Busy, StaleMapping, Unsupported};

@@ -203,7 +203,7 @@ impl PreparedUprobeChange {
     pub(crate) fn finish_locked(
         mut self,
         mm: &Arc<AddressSpace>,
-        inner: &mut RwSemWriteGuard<'_, InnerAddressSpace>,
+        inner: &mut ResourceWriteGuard<'_, InnerAddressSpace>,
         creator: &Arc<crate::cgroup::memory::object::ObjectAccount>,
         data_account: &Arc<crate::cgroup::memory::MemoryAccount>,
     ) -> Option<Self> {
@@ -249,7 +249,7 @@ impl Drop for PreparedUprobeChange {
 /// against writeback, so the unlocked post-commit path remains the fallback.
 fn fault_in_probe_mapping_locked(
     mm: &Arc<AddressSpace>,
-    inner: &mut RwSemWriteGuard<'_, InnerAddressSpace>,
+    inner: &mut ResourceWriteGuard<'_, InnerAddressSpace>,
     expected: &ExpectedProbeMapping,
     creator: &Arc<crate::cgroup::memory::object::ObjectAccount>,
     data_account: &Arc<crate::cgroup::memory::MemoryAccount>,
@@ -302,7 +302,7 @@ fn fault_in_probe_mapping_locked(
 /// range apply remains responsible for retrying deferred consumers.
 pub(crate) fn uprobe_apply_new_vma_locked(
     mm: &Arc<AddressSpace>,
-    inner: &mut RwSemWriteGuard<'_, InnerAddressSpace>,
+    inner: &mut ResourceWriteGuard<'_, InnerAddressSpace>,
     vma: &Arc<LockedVMA>,
     creator: &Arc<crate::cgroup::memory::object::ObjectAccount>,
     data_account: &Arc<crate::cgroup::memory::MemoryAccount>,
@@ -317,7 +317,7 @@ pub(crate) fn uprobe_apply_new_vma_locked(
 /// installed.
 pub(crate) fn uprobe_apply_vma_range_locked(
     mm: &Arc<AddressSpace>,
-    inner: &mut RwSemWriteGuard<'_, InnerAddressSpace>,
+    inner: &mut ResourceWriteGuard<'_, InnerAddressSpace>,
     vma: &Arc<LockedVMA>,
     apply_region: VirtRegion,
     creator: &Arc<crate::cgroup::memory::object::ObjectAccount>,

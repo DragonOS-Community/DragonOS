@@ -28,9 +28,7 @@ fn poll_until(mut ready: impl FnMut() -> bool) -> bool {
 
 pub(crate) fn wait_protocol_selftest() -> Result<bool, SystemError> {
     let mut count = Completion::new();
-    let mut passed = release_transfers_notification(true)?
-        && release_transfers_notification(false)?
-        && !count.try_wait_for_completion();
+    let mut passed = check_notification_relay()? && !count.try_wait_for_completion();
     count.complete();
     count.complete();
     passed &= count.try_wait_for_completion()
@@ -128,6 +126,53 @@ pub(crate) fn wait_protocol_selftest() -> Result<bool, SystemError> {
     Ok(passed)
 }
 
+/// Keep the coordinator and the successor on one CPU. The first waiter
+/// spins with preemption disabled on the other CPU until the coordinator
+/// releases it. The debugfs caller can migrate during creation or polling.
+fn check_notification_relay() -> Result<bool, SystemError> {
+    fn run() -> i32 {
+        let result = release_transfers_notification(true).and_then(|cancelled| {
+            release_transfers_notification(false).map(|counted| cancelled && counted)
+        });
+        match result {
+            Ok(passed) => i32::from(!passed),
+            Err(error) => error.to_posix_errno(),
+        }
+    }
+
+    let closure = KernelThreadClosure::StaticEmptyClosure((&(run as fn() -> i32), ()));
+    let worker = KernelThreadMechanism::create_on_cpu(
+        closure,
+        "completion-relay".to_string(),
+        crate::smp::core::smp_get_processor_id(),
+    )
+    .ok_or(SystemError::ENOMEM)?;
+    let exited = worker
+        .worker_private()
+        .as_ref()
+        .and_then(|private| private.kernel_thread())
+        .expect("relay coordinator is a kthread")
+        .exited_completion();
+    if let Err(error) = ProcessManager::wakeup(&worker) {
+        KernelThreadMechanism::stop(&worker)?;
+        return Err(error);
+    }
+    // An immediate stop can skip the closure before its first instruction.
+    // The thread publishes its result before signaling exit.
+    exited.wait_for_completion()?;
+    let code = worker
+        .worker_private()
+        .as_ref()
+        .and_then(|private| private.kernel_thread())
+        .expect("relay coordinator is a kthread")
+        .result() as i32;
+    match code {
+        0 => Ok(true),
+        1 => Ok(false),
+        errno => Err(SystemError::from_posix_errno(errno).unwrap_or(SystemError::EIO)),
+    }
+}
+
 /// Force a release between a predicate's terminal decision and registration
 /// retirement. Both cancellation and consecutive counted releases must pass
 /// the remaining ticket to a sleeper.
@@ -167,6 +212,7 @@ fn release_transfers_notification(cancel: bool) -> Result<bool, SystemError> {
         KernelThreadClosure::EmptyClosure((
             Box::new(move || {
                 let mut initial = true;
+                let mut timed_out = false;
                 let result = first_completion.wait_queue.wait_with_outcome(
                     WaitMode::Uninterruptible,
                     || {
@@ -181,7 +227,11 @@ fn release_transfers_notification(cancel: bool) -> Result<bool, SystemError> {
                         if outcome.is_some() {
                             first_decided.store(true, Ordering::Release);
                             let deadline = clock().saturating_add(2 * HZ);
-                            while !first_release.load(Ordering::Acquire) && clock() < deadline {
+                            while !first_release.load(Ordering::Acquire) {
+                                if clock() >= deadline {
+                                    timed_out = true;
+                                    break;
+                                }
                                 core::hint::spin_loop();
                             }
                         }
@@ -189,7 +239,7 @@ fn release_transfers_notification(cancel: bool) -> Result<bool, SystemError> {
                     },
                 );
                 let result = first_completion.finish_wait(result);
-                i32::from(result != Ok(if cancel { 0 } else { i64::MAX }))
+                i32::from(timed_out || result != Ok(if cancel { 0 } else { i64::MAX }))
             }),
             (),
         )),

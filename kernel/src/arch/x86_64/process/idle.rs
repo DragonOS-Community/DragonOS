@@ -40,6 +40,13 @@ impl ProcessManager {
                 }
                 crate::rcu::idle_exit(rcu_idle);
                 deadline::exit_idle(IdleWake::Other);
+                // The idle task has left RCU quiescence with IRQs still off.
+                #[cfg(not(feature = "pvm"))]
+                unsafe {
+                    crate::mm::tlb::finish_idle_shootdown(
+                        pcb.flags().contains(ProcessFlags::NEED_SCHEDULE),
+                    );
+                }
                 drop(irq_guard);
             } else {
                 error!("Idle process should not be scheduled with IRQs disabled.");

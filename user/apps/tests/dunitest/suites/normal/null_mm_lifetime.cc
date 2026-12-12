@@ -282,6 +282,63 @@ TEST(NullMmLifetime, KernelManagerHasNoUserMappings) {
   EXPECT_EQ(resident, 0UL);
 }
 
+int VerifyMigratedPages(int source, int target, size_t page_size) {
+  if (!PinToCpu(source)) return 1;
+  constexpr size_t pages = 512;
+  size_t length = page_size * pages;
+  void* mapping = mmap(nullptr, length, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (mapping == MAP_FAILED) return 2;
+  auto* data = static_cast<volatile unsigned char*>(mapping);
+  for (size_t i = 0; i < pages; ++i) {
+    if (data[i * page_size] != 0) return 3;
+  }
+  if (!PinToCpu(target)) return 4;
+  for (size_t i = 0; i < pages; ++i) {
+    data[i * page_size] = 1 + i % 127;
+  }
+  if (!PinToCpu(source)) return 5;
+  for (size_t i = pages; i-- > 0;) {
+    if (data[i * page_size] != 1 + i % 127) return 6;
+    data[i * page_size] = 128 + i % 127;
+  }
+  if (!PinToCpu(target)) return 7;
+  for (size_t i = 0; i < pages; ++i) {
+    if (data[i * page_size] != 128 + i % 127) return 8;
+  }
+  return munmap(mapping, length) == 0 ? 0 : 9;
+}
+
+TEST(NullMmLifetime, PrivateWritesSurviveCpuRoundTrip) {
+  cpu_set_t allowed;
+  CPU_ZERO(&allowed);
+  ASSERT_EQ(0, sched_getaffinity(0, sizeof(allowed), &allowed));
+  int source = -1, target = -1;
+  for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+    if (!CPU_ISSET(cpu, &allowed)) continue;
+    if (source < 0) {
+      source = cpu;
+    } else {
+      target = cpu;
+      break;
+    }
+  }
+  if (target < 0) GTEST_SKIP() << "requires two allowed CPUs";
+  long page_size = sysconf(_SC_PAGESIZE);
+  ASSERT_GT(page_size, 0);
+  pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) _exit(VerifyMigratedPages(source, target, page_size));
+  int status = 0;
+  pid_t waited;
+  do {
+    waited = waitpid(child, &status, 0);
+  } while (waited < 0 && errno == EINTR);
+  ASSERT_EQ(child, waited);
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(0, WEXITSTATUS(status));
+}
+
 TEST(NullMmLifetime, UserForkCowAndExecRemainUsable) {
   const long page_size = sysconf(_SC_PAGESIZE);
   ASSERT_GT(page_size, 0);

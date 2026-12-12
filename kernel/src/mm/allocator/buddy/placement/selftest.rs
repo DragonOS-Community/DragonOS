@@ -85,6 +85,72 @@ unsafe fn boundaries(backing: PhysAddr) -> Option<bool> {
     Some(valid)
 }
 
+unsafe fn movable_reuse(backing: PhysAddr) -> Option<bool> {
+    use crate::mm::allocator::page_frame::FrameAllocationRequest;
+    let arena = backing + 8 * 1024 * 1024;
+    let zone = BuddyAllocator::<MMArch>::zone_for(arena, MIN_ORDER);
+    let small = arena + (9 << BLOCK_ORDER);
+    let reused = arena + (4 << BLOCK_ORDER);
+    let one = PageFrameCount::ONE;
+    let request = FrameAllocationRequest::user(one, PhysAddr::new(usize::MAX))
+        .with_placement(FramePlacement::Movable);
+    let fixture = |delta: usize, spare: bool, reported: bool, reported_source: bool| {
+        let mut buddy =
+            BuddyAllocator::<MMArch>::placement_fixture(backing, arena, 12 * BLOCK_PAGES)?;
+        // The two large runs straddle an alignment boundary and cannot merge.
+        if spare {
+            buddy.free(arena, PageFrameCount::new(BLOCK_PAGES << delta));
+        }
+        if reported_source {
+            buddy
+                .placement
+                .set::<MMArch>(small, BLOCK_ORDER, FramePlacement::Movable);
+        }
+        buddy.buddy_free_reported(small, BLOCK_ORDER as u8, reported_source);
+        buddy
+            .placement
+            .set::<MMArch>(reused, BLOCK_ORDER + delta, FramePlacement::Movable);
+        buddy.buddy_free_reported(reused, (BLOCK_ORDER + delta) as u8, reported);
+        Some(buddy)
+    };
+    let mut valid = true;
+    // Keep the last large run, skip reported runs, and preserve high watermarks.
+    for (spare, reported, pressure) in [
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        let mut buddy = fixture(1, spare, reported, false)?;
+        let before = buddy.zone_free(zone);
+        if pressure {
+            buddy.watermarks[zone.index()].high = before;
+        }
+        let (chosen, _) = buddy.allocate_admitted(request, ReserveLevel::User)?;
+        valid &= chosen == small;
+        buddy.free(chosen, one);
+        valid &= buddy.zone_free(zone) == before && counts_match(&buddy);
+    }
+    for delta in [1, 2] {
+        let mut buddy = fixture(delta, true, false, delta == 2)?;
+        let before = buddy.zone_free(zone);
+        let (chosen, _) = buddy.allocate_admitted(request, ReserveLevel::User)?;
+        valid &= chosen == reused;
+        let (adjacent, _) = buddy.allocate_admitted(request, ReserveLevel::User)?;
+        valid &= adjacent == chosen + MMArch::PAGE_SIZE;
+        let run = FrameAllocationRequest::kernel(
+            PageFrameCount::new(BLOCK_PAGES << delta),
+            PhysAddr::new(usize::MAX),
+        );
+        let (contiguous, count) = buddy.allocate_admitted(run, ReserveLevel::Kernel)?;
+        valid &= contiguous == arena;
+        buddy.free(contiguous, count);
+        buddy.free(adjacent, one);
+        buddy.free(chosen, one);
+        valid &= buddy.zone_free(zone) == before && counts_match(&buddy);
+    }
+    Some(valid)
+}
+
 unsafe fn metadata_growth(backing: PhysAddr) -> Option<bool> {
     let arena = backing + 16 * 1024 * 1024;
     let mut buddy = BuddyAllocator::<MMArch>::placement_fixture(backing, arena, 2 * BLOCK_PAGES)?;
@@ -218,7 +284,7 @@ pub(super) fn report() -> String {
         }
         let control = unsafe { churn(backing.0, false) }?;
         let grouped = unsafe { churn(backing.0, true) }?;
-        let boundaries = unsafe { boundaries(backing.0) }?;
+        let boundaries = unsafe { boundaries(backing.0)? && movable_reuse(backing.0)? };
         let metadata = unsafe { metadata_growth(backing.0) }?;
         let map = super::map_selftest::run(backing.0, backing.0 + 16 * 1024 * 1024);
         Some((control, grouped, boundaries, metadata, map))

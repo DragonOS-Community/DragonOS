@@ -906,12 +906,57 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
         *failures = failures.saturating_add(1);
     }
 
+    // Complete pageblocks use a shared free list, but their previous placement
+    // remains available. Prefer a nearby movable run before splitting a new
+    // one. This is a hint only and never grants access to reserved frames.
+    fn movable_split_source(
+        &self,
+        zone: BuddyZone,
+        source: u8,
+        head: PhysAddr,
+    ) -> Option<(u8, PhysAddr)> {
+        const LIMIT: u8 = BLOCK_ORDER as u8 + 4;
+        if source >= LIMIT || self.pressure_snapshot().total_deficit() != 0 {
+            return None;
+        }
+        let movable = |addr| {
+            let page: PageList<A> = Self::read_page(addr);
+            let raw: PhysAddr = unsafe { A::read(Self::entry_virt_addr(addr, page.entry_num - 1)) };
+            raw.data() & reporting::REPORTED == 0
+                && self.placement.get::<A>(Self::decode_entry(raw)) == FramePlacement::Movable
+        };
+        if movable(head) {
+            return None;
+        }
+        for higher in source + 1..=LIMIT.min(source + 2) {
+            let candidate = self.class_area(zone, higher, FramePlacement::Unmovable);
+            if candidate.is_null() || !movable(candidate) {
+                continue;
+            }
+            let blocks =
+                &self.diagnostics.zones[zone.index()].free_blocks[Self::order2index(higher)..];
+            if blocks[0] == 1 && blocks[1..].iter().all(|count| *count == 0) {
+                continue;
+            }
+            let metadata =
+                self.split_headroom_for(zone, MIN_ORDER as u8, higher, FramePlacement::Movable);
+            if self.admits(zone, 1, metadata, ReserveLevel::User)
+                && self.zone_free(zone).saturating_sub(1 + metadata)
+                    >= self.watermarks[zone.index()].high
+            {
+                return Some((higher, candidate));
+            }
+        }
+        None
+    }
+
     fn try_zone(
         &mut self,
         zone: BuddyZone,
         order: u8,
         level: ReserveLevel,
         placement: FramePlacement,
+        unrestricted: bool,
     ) -> Result<PhysAddr, AllocationFailure> {
         let needed = 1usize << (order as usize - MIN_ORDER);
         let index = Self::order2index(order);
@@ -933,6 +978,17 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
                 denied = true;
                 continue;
             }
+            let (source, head) = if unrestricted
+                && source as usize >= BLOCK_ORDER
+                && order as usize == MIN_ORDER
+                && placement == FramePlacement::Movable
+                && level == ReserveLevel::User
+            {
+                self.movable_split_source(zone, source, head)
+                    .unwrap_or((source, head))
+            } else {
+                (source, head)
+            };
             let list: PageList<A> = Self::read_page(head);
             let base = self.remove_entry(zone, source, class, head, list.entry_num - 1);
             self.classify_allocation(base, source, order, placement);
@@ -1164,6 +1220,7 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
             order,
             ReserveLevel::Reclaim,
             FramePlacement::Unmovable,
+            false,
         )
         .ok()
     }
@@ -1225,7 +1282,7 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
         // 获取该阶数的一个空闲页面
         // Preserve scarce DMA32 memory while normal memory is available.
         let normal = if self.has_normal_memory {
-            Some(self.try_zone(BuddyZone::Normal, order, level, placement))
+            Some(self.try_zone(BuddyZone::Normal, order, level, placement, true))
         } else {
             None
         };
@@ -1235,7 +1292,7 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
             if !dma32_fallback_allowed {
                 return None;
             }
-            match self.try_zone(BuddyZone::Dma32, order, level, placement) {
+            match self.try_zone(BuddyZone::Dma32, order, level, placement, true) {
                 Ok(base) => Some(base),
                 Err(reason) => {
                     admission_denied |= reason == AllocationFailure::Reserve;
@@ -1331,7 +1388,7 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
             .ok_or(AllocationFailure::InvalidOrder)?;
         let requested_bytes = count.data() * A::PAGE_SIZE;
         if max_phys_addr.data() == DMA32_LIMIT {
-            let result = self.try_zone(BuddyZone::Dma32, requested_order, level, placement);
+            let result = self.try_zone(BuddyZone::Dma32, requested_order, level, placement, false);
             if result.is_err() {
                 let reason = if self.lacks_capacity(count) {
                     AllocationFailure::Capacity

@@ -3503,7 +3503,7 @@ impl Ext4 {
         self.transaction_orphan_add_zero_link(&mut transaction, &mut child, &mut sb)?;
         self.commit_namespace_transaction(transaction)?;
         let attr = Self::file_attr(&child);
-        let reclaim = InodeReclaimHandle::new(child.id, child.inode.generation());
+        let reclaim = self.reclaim_handle(&child);
         Ok((attr, reclaim))
     }
 
@@ -4534,10 +4534,7 @@ impl Ext4 {
 
                 self.commit_namespace_transaction(transaction)?;
                 if final_target {
-                    reclaim = Some(InodeReclaimHandle::new(
-                        existing_inode.id,
-                        existing_inode.inode.generation(),
-                    ));
+                    reclaim = Some(self.reclaim_handle(&existing_inode));
                 }
                 // 文件的 link count 不变（只是换了名字/位置）
             }
@@ -5169,6 +5166,7 @@ mod tests {
     fn make_test_fs_with_device(block_count: u32, block_device: Arc<dyn BlockDevice>) -> Ext4 {
         let block = block_device.read_block(0).unwrap();
         let sb = block.read_offset_as::<SuperBlock>(BASE_OFFSET);
+        let allocation = crate::ext4::AllocationState::new().unwrap();
         Ext4 {
             block_device,
             metadata_cache: crate::ext4::MetadataBlockCache::new(16),
@@ -5176,7 +5174,8 @@ mod tests {
             cached_block_groups: Vec::new(),
             system_metadata_ranges: Vec::new(),
             inode_cache: crate::ext4::ShortSpinLock::new(crate::ext4::InodeCache::new(16)),
-            alloc_lock: spin::Mutex::new(crate::ext4::AllocationState::new().unwrap()),
+            mount_id: allocation.mount_id(),
+            alloc_lock: spin::Mutex::new(allocation),
             namespace_lock: spin::Mutex::new(()),
             metadata_mutation_barrier: crate::ext4::MetadataMutationGate::new(),
             poisoned: spin::Mutex::new(None),

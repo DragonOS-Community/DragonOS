@@ -3353,6 +3353,7 @@ mod tests {
     fn make_test_fs_with_device(block_device: Arc<dyn BlockDevice>) -> Ext4 {
         let block = block_device.read_block(0).unwrap();
         let sb = block.read_offset_as::<SuperBlock>(BASE_OFFSET);
+        let allocation = crate::ext4::AllocationState::new().unwrap();
         Ext4 {
             block_device,
             metadata_cache: crate::ext4::MetadataBlockCache::new(16),
@@ -3360,7 +3361,8 @@ mod tests {
             cached_block_groups: Vec::new(),
             system_metadata_ranges: Vec::new(),
             inode_cache: crate::ext4::ShortSpinLock::new(crate::ext4::InodeCache::new(16)),
-            alloc_lock: spin::Mutex::new(crate::ext4::AllocationState::new().unwrap()),
+            mount_id: allocation.mount_id(),
+            alloc_lock: spin::Mutex::new(allocation),
             namespace_lock: spin::Mutex::new(()),
             metadata_mutation_barrier: crate::ext4::MetadataMutationGate::new(),
             poisoned: spin::Mutex::new(None),
@@ -3403,6 +3405,7 @@ mod tests {
             .read_block(0)
             .unwrap()
             .read_offset_as::<SuperBlock>(BASE_OFFSET);
+        let allocation = crate::ext4::AllocationState::new().unwrap();
         Ext4 {
             block_device,
             metadata_cache: crate::ext4::MetadataBlockCache::new(16),
@@ -3410,7 +3413,8 @@ mod tests {
             cached_block_groups: Vec::new(),
             system_metadata_ranges: Vec::new(),
             inode_cache: crate::ext4::ShortSpinLock::new(crate::ext4::InodeCache::new(16)),
-            alloc_lock: spin::Mutex::new(crate::ext4::AllocationState::new().unwrap()),
+            mount_id: allocation.mount_id(),
+            alloc_lock: spin::Mutex::new(allocation),
             namespace_lock: spin::Mutex::new(()),
             metadata_mutation_barrier: crate::ext4::MetadataMutationGate::new(),
             poisoned: spin::Mutex::new(None),

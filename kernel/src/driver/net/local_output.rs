@@ -2196,7 +2196,8 @@ pub(super) fn transmit_routed_stack_output(
     // sidecar. A tracked OUTPUT packet must carry its confirmed identity into
     // PRE_ROUTING, including each multicast fragment. Preserve the same lo
     // queue/backlog behavior while passing that packet-owned context.
-    let transmitted = if iface.flags().contains(InterfaceFlags::LOOPBACK) {
+    let loopback = iface.flags().contains(InterfaceFlags::LOOPBACK);
+    let transmitted = if loopback {
         super::loopback::inject_loopback_output(
             iface,
             Some(iface.common()),
@@ -2225,6 +2226,9 @@ pub(super) fn transmit_routed_stack_output(
             retry_at,
             probe_sent,
         },
+        Err(RouteSendError::Failed(SystemError::ENOBUFS)) if loopback => {
+            LocalOutputTransmitResult::Drop(packet, SystemError::ENOBUFS)
+        }
         Err(RouteSendError::Failed(error)) => output_error(packet, error),
     }
 }
@@ -2407,14 +2411,7 @@ where
                 // backpressure. Linux may drop locally delivered packets when
                 // the receive backlog is full; a TX completion cannot make
                 // this target input queue writable.
-                Err(error) => {
-                    if error == SystemError::ENOBUFS {
-                        if let Some(loopback) = loopback {
-                            loopback.record_rx_drop();
-                        }
-                    }
-                    LocalOutputTransmitResult::Drop(packet, error)
-                }
+                Err(error) => LocalOutputTransmitResult::Drop(packet, error),
             }
         }
         LocalOutputDisposition::Routed { oif, .. } => {
@@ -2574,7 +2571,25 @@ pub(super) fn loopback_output_selftest() -> Result<bool, SystemError> {
     if !matches!(
         transmit_local_stack_output(&netns, None, &mut driver, packet(local)?),
         LocalOutputTransmitResult::Drop(_, SystemError::ENOBUFS)
-    ) {
+    ) || common.link_stats().rx_dropped != stats.rx_dropped + 1
+    {
+        return Ok(false);
+    }
+    let routed = LocalOutputDisposition::Routed {
+        oif,
+        next_hop,
+        ip_mtu: 1500,
+    };
+    if !matches!(
+        transmit_routed_stack_output(iface.as_ref(), packet(routed)?),
+        LocalOutputTransmitResult::Drop(_, SystemError::ENOBUFS)
+    ) || common.link_stats().rx_dropped != stats.rx_dropped + 2
+    {
+        return Ok(false);
+    }
+    if iface.route_and_send_or_queue(&next_hop, &bytes) != Err(SystemError::ENOBUFS)
+        || common.link_stats().rx_dropped != stats.rx_dropped + 3
+    {
         return Ok(false);
     }
     input.retire_for_netns_move();
@@ -2589,7 +2604,7 @@ pub(super) fn loopback_output_selftest() -> Result<bool, SystemError> {
         && after.tx_packets == stats.tx_packets
         && after.rx_bytes == stats.rx_bytes
         && after.tx_bytes == stats.tx_bytes
-        && after.rx_dropped == stats.rx_dropped + 1)
+        && after.rx_dropped == stats.rx_dropped + 3)
 }
 
 /// Exercise the production native handoff using a real device token, including

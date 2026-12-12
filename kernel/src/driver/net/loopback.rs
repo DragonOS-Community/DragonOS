@@ -48,7 +48,7 @@ pub(super) fn inject_loopback_output(
     ct_context: Option<crate::net::conntrack::CtPacketContext>,
     mark: u32,
 ) -> Result<(), SystemError> {
-    super::inject_local_ip_packet_with_context_and_mark(
+    let result = super::inject_local_ip_packet_with_context_and_mark(
         target,
         ingress_ifindex,
         target.mac(),
@@ -57,11 +57,15 @@ pub(super) fn inject_loopback_output(
         origin,
         ct_context,
         mark,
-    )?;
+    );
     if let Some(loopback) = loopback {
-        loopback.record_loopback(ip_packet.len());
+        match result {
+            Ok(()) => loopback.record_loopback(ip_packet.len()),
+            Err(SystemError::ENOBUFS) => loopback.record_rx_drop(),
+            Err(_) => {}
+        }
     }
-    Ok(())
+    result
 }
 
 const DEVICE_NAME: &str = "loopback";

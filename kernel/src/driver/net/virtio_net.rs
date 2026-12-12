@@ -56,6 +56,7 @@ use crate::{
     filesystem::{kernfs::KernFSInode, sysfs::AttributeGroup},
     init::initcall::INITCALL_POSTCORE,
     libs::{
+        lazy_init::Lazy,
         rwlock::RwLock,
         rwsem::{RwSemReadGuard, RwSemWriteGuard},
         spinlock::{SpinLock, SpinLockGuard},
@@ -841,8 +842,8 @@ unsafe impl Sync for VirtIoNetImpl {}
 #[derive(Clone)]
 pub struct VirtIONicDeviceInner {
     pub inner: Arc<SpinLock<VirtIoNetImpl>>,
-    /// 指向所属网络接口的弱引用，用于 packet socket 分发
-    iface: Arc<SpinLock<Weak<dyn super::Iface>>>,
+    /// The interface binding is published once before registration.
+    iface: Arc<Lazy<Weak<dyn super::Iface>>>,
     rx_generation: u64,
     bridge_rx: bool,
 }
@@ -875,6 +876,9 @@ struct InnerVirtIOInterface {
 
 impl VirtioInterface {
     pub fn new(mut device_inner: VirtIONicDeviceInner) -> Result<Arc<Self>, SystemError> {
+        // Each probe attempt owns its interface binding. Only the hardware
+        // ring is shared with the device that may be probed again.
+        device_inner.iface = Arc::new(Lazy::new());
         let iface_id = generate_iface_id();
         let mut iface_config = iface::Config::new(wire::HardwareAddress::Ethernet(
             wire::EthernetAddress(device_inner.inner.lock_irqsave().mac_address()),
@@ -951,8 +955,8 @@ impl VirtioInterface {
     ) -> usize {
         let mut work = 0;
         for _ in 0..budget {
-            let buffer = match device.receive() {
-                Ok(Some(buffer)) => buffer,
+            let token = match device.receive() {
+                Ok(Some(token)) => token,
                 Ok(None) => break,
                 Err(error) => {
                     error!("virtio-net bridge receive failed: {error:?}");
@@ -960,7 +964,7 @@ impl VirtioInterface {
                 }
             };
             // Use the same AF_PACKET tap and DMA retirement as stack RX.
-            phy::RxToken::consume(VirtioNetRxToken::new(device.clone(), buffer), |frame| {
+            phy::RxToken::consume(token, |frame| {
                 port.receive(frame);
             });
             work += 1;
@@ -1056,7 +1060,7 @@ impl VirtIONicDeviceInner {
         let inner = Arc::new(SpinLock::new(driver_net));
         VirtIONicDeviceInner {
             inner,
-            iface: Arc::new(SpinLock::new(Weak::<VirtioInterface>::new())),
+            iface: Arc::new(Lazy::new()),
             rx_generation: 0,
             bridge_rx: false,
         }
@@ -1067,16 +1071,16 @@ impl VirtIONicDeviceInner {
     }
 
     /// 设置所属网络接口的引用
-    pub fn set_iface(&self, iface: Weak<dyn super::Iface>) {
-        *self.iface.lock() = iface;
+    fn set_iface(&self, iface: Weak<dyn super::Iface>) {
+        self.iface.init(iface);
     }
 
     /// 获取所属网络接口
     pub fn iface(&self) -> Option<Arc<dyn super::Iface>> {
-        self.iface.lock().upgrade()
+        self.iface.try_get().and_then(Weak::upgrade)
     }
 
-    fn receive(&self) -> Result<Option<RxDmaBuffer>, SystemError> {
+    fn receive(&self) -> Result<Option<VirtioNetRxToken>, SystemError> {
         let candidate = self.inner.lock_irqsave().take_receive()?;
         let Some((mut buffer, parser)) = candidate else {
             return Ok(None);
@@ -1090,8 +1094,8 @@ impl VirtIONicDeviceInner {
             driver.recycle_rx(buffer)?;
             return Ok(None);
         }
+        let iface = self.iface();
         if buffer.gso.is_none() {
-            let iface = self.iface();
             buffer.ingress_generation = self.rx_generation;
             let prepared = parser.prepare(buffer.dma.as_mut_slice(), buffer.used_len);
             let Ok((header_len, packet_len, metadata)) = prepared else {
@@ -1151,14 +1155,18 @@ impl VirtIONicDeviceInner {
             // release the exclusive owner gate of a subsequent GSO token.
             self.inner.lock_irqsave().rx_inflight = false;
         }
-        Ok(Some(buffer))
+        Ok(Some(VirtioNetRxToken {
+            driver: self.clone(),
+            rx_buffer: Some(buffer),
+            iface,
+        }))
     }
 
-    fn return_rx(&self, buffer: RxDmaBuffer) {
+    fn return_rx(&self, buffer: RxDmaBuffer, iface: Option<&dyn Iface>) {
         let result = self.inner.lock_irqsave().return_rx(buffer);
         match result {
             Ok(true) => {
-                if let Some(napi) = self.iface().and_then(|iface| iface.napi_struct()) {
+                if let Some(napi) = iface.and_then(|iface| iface.napi_struct()) {
                     napi_schedule(napi);
                 }
             }
@@ -1241,6 +1249,7 @@ impl VirtIONicDeviceInner {
 pub struct VirtioNetRxToken {
     driver: VirtIONicDeviceInner,
     rx_buffer: Option<RxDmaBuffer>,
+    iface: Option<Arc<dyn Iface>>,
 }
 
 pub struct VirtioNetTxToken {
@@ -1248,15 +1257,6 @@ pub struct VirtioNetTxToken {
     tx_buffer: Option<TxDmaBuffer>,
     reply: Option<super::NativeReply>,
     meta: phy::PacketMeta,
-}
-
-impl VirtioNetRxToken {
-    fn new(driver: VirtIONicDeviceInner, rx_buffer: RxDmaBuffer) -> Self {
-        Self {
-            driver,
-            rx_buffer: Some(rx_buffer),
-        }
-    }
 }
 
 impl VirtioNetTxToken {
@@ -1297,10 +1297,7 @@ impl phy::Device for VirtIONicDeviceInner {
             return None;
         }
         match VirtIONicDeviceInner::receive(self) {
-            Ok(Some(rx_buffer)) => Some((
-                VirtioNetRxToken::new(self.clone(), rx_buffer),
-                VirtioNetTxToken::deferred(self.clone()),
-            )),
+            Ok(Some(token)) => Some((token, VirtioNetTxToken::deferred(self.clone()))),
             Ok(None) => None,
             Err(err) => {
                 error!("VirtIO receive failed: {err:?}");
@@ -1382,16 +1379,16 @@ impl phy::RxToken for VirtioNetRxToken {
         let packet = self.rx_buffer.as_ref().unwrap().packet();
 
         // 向注册的 packet socket 分发数据包
-        if let Some(iface) = self.driver.iface() {
-            let pkt_type = crate::net::socket::packet::classify_packet(packet, &iface);
-            crate::net::socket::packet::deliver_to_packet_sockets(&iface, packet, pkt_type);
+        if let Some(iface) = &self.iface {
+            let pkt_type = crate::net::socket::packet::classify_packet(packet, iface);
+            crate::net::socket::packet::deliver_to_packet_sockets(iface, packet, pkt_type);
         }
 
         let result = f(packet);
         // Keep the owner in self while callbacks run, so unwinding also uses
         // Drop's one return path and cannot strand the segment gate.
         let rx_buf = self.rx_buffer.take().unwrap();
-        self.driver.return_rx(rx_buf);
+        self.driver.return_rx(rx_buf, self.iface.as_deref());
         result
     }
 }
@@ -1399,7 +1396,7 @@ impl phy::RxToken for VirtioNetRxToken {
 impl Drop for VirtioNetRxToken {
     fn drop(&mut self) {
         if let Some(buffer) = self.rx_buffer.take() {
-            self.driver.return_rx(buffer);
+            self.driver.return_rx(buffer, self.iface.as_deref());
         }
     }
 }

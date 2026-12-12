@@ -1636,13 +1636,28 @@ impl PageCacheWritebackRange {
 }
 
 impl PageCacheManager {
-    pub(crate) fn start_sync_for_domain(&self) -> Result<PageCacheDomainWriteback, SystemError> {
+    pub(crate) fn start_sync_for_domain(
+        &self,
+    ) -> Result<Option<PageCacheDomainWriteback>, SystemError> {
         let cache = self.upgrade()?;
+        if !cache.supports_writeback() {
+            return Ok(None);
+        }
+
+        // A domain snapshot pins the mapping, not its inode. Take our own
+        // pin before completion can detach the last dirty owner. A mapping
+        // cleaned since the snapshot needs no inode lookup at all.
+        let inner = cache.inner.lock();
+        if inner.dirty_pages.is_empty() && inner.writeback_pages.is_empty() {
+            return Ok(None);
+        }
         let inode = cache
             .inode()
             .and_then(|inode| inode.upgrade())
             .ok_or(SystemError::EIO)?;
-        let retention = InodeRetentionGuard::new(inode.clone(), InodeRetentionKind::AsyncWork)?;
+        let retention = InodeRetentionGuard::new(inode.clone(), InodeRetentionKind::AsyncWork);
+        drop(inner);
+        let retention = retention?;
         let error_since = cache.sample_writeback_error();
         let started = self.start_writeback_range_impl(
             0,
@@ -1651,13 +1666,13 @@ impl PageCacheManager {
             crate::sched::sched_yield,
             true,
         )?;
-        Ok(PageCacheDomainWriteback {
+        Ok(Some(PageCacheDomainWriteback {
             cache,
             inode,
             _retention: retention,
             started,
             error_since,
-        })
+        }))
     }
 
     fn lock_writeback_protocol(

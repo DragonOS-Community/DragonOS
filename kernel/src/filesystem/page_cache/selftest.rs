@@ -50,18 +50,19 @@ fn registry_contains_mapping(cache: &Arc<PageCache>) -> bool {
 }
 
 fn wait_for_registry_retirement(identities: &[u64]) -> bool {
-    let retired = || {
+    // Concurrent drop_caches snapshots can outlive the original owner.
+    wait_for_retirement(|| {
         let registry = PAGECACHE_REGISTRY.lock_irqsave();
         identities
             .iter()
             .all(|id| !registry.entries.contains_key(id))
-    };
+    })
+}
+
+fn wait_for_retirement(retired: impl Fn() -> bool) -> bool {
     if retired() {
         return true;
     }
-    // Concurrent drop_caches snapshots may legitimately hold these mappings
-    // beyond our owner's drop. Observe retirement without registering or
-    // enumerating anything, allowing those snapshot owners to finish first.
     let deadline = crate::time::Instant::now() + Duration::from_secs(2);
     loop {
         crate::sched::sched_yield();
@@ -2090,7 +2091,7 @@ fn run_domain_writeback_start_selftest() -> Result<bool, MemoryAllocationError> 
     use crate::filesystem::vfs::{FileType, InodeMode};
 
     // Reuse the token fixture, but supply a real inode for domain retention
-    // and stable size. The separate shmem cache needs no mounted filesystem.
+    // and stable size. Use a file cache to exercise dirty inode retention.
     for (fail_inline, fail_after_defer) in [(false, false), (true, false), (false, true)] {
         let fs = crate::filesystem::ramfs::RamFS::new();
         let inode = fs.root_inode().create(
@@ -2105,18 +2106,27 @@ fn run_domain_writeback_start_selftest() -> Result<bool, MemoryAllocationError> 
             admission_order: PageCacheWritebackAdmissionOrder::AdmissionBeforeInvalidate,
             snapshot_phase: PageCacheWritebackSnapshotPhase::WithinAdmission,
         });
-        let cache = PageCache::new_shmem(Some(Arc::downgrade(&inode)), Some(backend));
+        let weak = Arc::downgrade(&inode);
+        let cache = PageCache::new_unowned(Some(weak.clone()), Some(backend));
         let page = cache.get_or_create_page_zero(0)?;
         {
             let mut locked = page.write();
             locked.add_flags(PageFlags::PG_DIRTY);
             cache.mark_page_dirty_page_locked(0, &locked)?;
         }
+        fs.root_inode().unlink("domain-writeback")?;
+        drop(inode);
+        if weak.upgrade().is_none() || !cache.has_dirty_or_writeback_pages() {
+            return Ok(false);
+        }
         state.fail_next_submit.store(fail_inline, Ordering::Release);
         state
             .defer_next_submit
             .store(fail_after_defer, Ordering::Release);
-        let pending = cache.manager().start_sync_for_domain()?;
+        let pending = cache
+            .manager()
+            .start_sync_for_domain()?
+            .ok_or(SystemError::EIO)?;
         if fail_after_defer {
             // Global writeback-budget contention may legitimately postpone
             // the first attempt. Wait for the actual producer event, not an
@@ -2142,11 +2152,35 @@ fn run_domain_writeback_start_selftest() -> Result<bool, MemoryAllocationError> 
         let paddr = page.phys_address();
         page_manager_lock().remove_page(&paddr);
         let _ = page_reclaimer_lock().remove_page(&paddr);
+        // A worker can briefly hold an Arc past completion. A second sync
+        // can still hold this mapping after the inode itself is gone.
+        if !wait_for_retirement(|| weak.strong_count() == 0)
+            || cache.manager().start_sync_for_domain()?.is_some()
+        {
+            return Ok(false);
+        }
         if !expected_result || !resolved || !removed {
             return Ok(false);
         }
     }
-    Ok(true)
+    // Shmem does not retain its inode for dirty pages. With writeback
+    // enabled and outstanding work, a missing inode is still an error.
+    let cache = PageCache::new_shmem(None, None);
+    let page = cache.get_or_create_page_zero(0)?;
+    {
+        let mut locked = page.write();
+        locked.add_flags(PageFlags::PG_DIRTY);
+        cache.mark_page_dirty_page_locked(0, &locked)?;
+    }
+    let missing = matches!(
+        cache.manager().start_sync_for_domain(),
+        Err(SystemError::EIO)
+    );
+    let removed = cache.manager.remove_page(0)?.is_some();
+    let paddr = page.phys_address();
+    page_manager_lock().remove_page(&paddr);
+    let _ = page_reclaimer_lock().remove_page(&paddr);
+    Ok(missing && removed)
 }
 
 /// Exercise the descriptor half of the front-dirty certificate independently

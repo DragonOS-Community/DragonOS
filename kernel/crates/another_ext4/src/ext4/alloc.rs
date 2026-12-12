@@ -1103,7 +1103,7 @@ impl Ext4 {
     /// inode from a different mount before it reaches data I/O.
     #[cfg_attr(not(feature = "test-api"), allow(dead_code))]
     pub(super) fn delalloc_mount_generation(&self) -> u64 {
-        self.alloc_lock.lock().mount_generation
+        self.mount_id.get()
     }
 
     fn restore_inode_allocation_state(
@@ -2072,6 +2072,10 @@ impl Ext4 {
         self.dealloc_inode(&mut InodeRef::new(inode_id, inode))
     }
 
+    pub(super) fn reclaim_handle(&self, inode: &InodeRef) -> InodeReclaimHandle {
+        InodeReclaimHandle::new(self.mount_id, inode.id, inode.inode.generation())
+    }
+
     /// Physically reclaim the inode lifetime represented by `handle`.
     ///
     /// Validation and reclamation share the inode mutation shard.  The inode is
@@ -2089,6 +2093,10 @@ impl Ext4 {
 
     fn reclaim_inode_inner(&self, handle: &InodeReclaimHandle) -> Result<()> {
         self.ensure_mutable()?;
+        // Independent mounts can have identical inode numbers and generations.
+        if handle.mount_id != self.mount_id {
+            return Err(Ext4Error::new(ErrCode::EINVAL));
+        }
         // Delayed VFS eviction runs after the namespace operation released its
         // guard. Re-enter the transactional domain for the complete multi-
         // transaction reclaim so no legacy direct writer can race snapshots.

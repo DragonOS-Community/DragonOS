@@ -152,10 +152,7 @@ impl Ext4 {
             }
 
             self.commit_namespace_transaction(transaction)?;
-            return Ok(Some(InodeReclaimHandle::new(
-                child.id,
-                child.inode.generation(),
-            )));
+            return Ok(Some(self.reclaim_handle(child)));
         }
 
         let mut transaction = self.transaction_start(2)?;

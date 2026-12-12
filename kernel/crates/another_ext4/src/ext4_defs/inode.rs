@@ -11,6 +11,7 @@ use super::{ExtentNode, ExtentNodeMut, MetadataChecksumSeed};
 use crate::constants::*;
 use crate::prelude::*;
 use crate::FileType;
+use core::num::NonZeroU64;
 
 bitflags! {
     #[derive(PartialEq, Eq, Debug, Clone, Copy)]
@@ -552,6 +553,7 @@ pub struct InodeRef {
 /// canonical lifetime until physical eviction.
 #[derive(Debug)]
 pub struct InodeReclaimHandle {
+    pub(crate) mount_id: NonZeroU64,
     pub(crate) inode_id: InodeId,
     pub(crate) generation: u32,
 }
@@ -580,8 +582,9 @@ impl From<InodeReclaimError> for Ext4Error {
 }
 
 impl InodeReclaimHandle {
-    pub(crate) fn new(inode_id: InodeId, generation: u32) -> Self {
+    pub(crate) fn new(mount_id: NonZeroU64, inode_id: InodeId, generation: u32) -> Self {
         Self {
+            mount_id,
             inode_id,
             generation,
         }
@@ -710,10 +713,11 @@ mod tests {
     fn retryable_reclaim_error_returns_its_one_shot_handle() {
         let failure = InodeReclaimError::new(
             Ext4Error::new(ErrCode::EAGAIN),
-            InodeReclaimHandle::new(37, 91),
+            InodeReclaimHandle::new(NonZeroU64::new(7).unwrap(), 37, 91),
         );
         let (error, handle) = failure.into_parts();
         assert_eq!(error.code(), ErrCode::EAGAIN);
+        assert_eq!(handle.mount_id.get(), 7);
         assert_eq!(handle.inode_id, 37);
         assert_eq!(handle.generation, 91);
     }

@@ -5,6 +5,7 @@ use crate::prelude::*;
 use crate::return_error;
 use core::{
     marker::PhantomData,
+    num::NonZeroU64,
     sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use dragonos_rbtree::{PreparedNode, RBTree};
@@ -339,6 +340,10 @@ pub(super) struct AllocationState {
 static NEXT_DELALLOC_MOUNT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 impl AllocationState {
+    fn mount_id(&self) -> NonZeroU64 {
+        NonZeroU64::new(self.mount_generation).expect("mount generations start at one")
+    }
+
     pub(super) fn new() -> Result<Self> {
         let mount_generation = NEXT_DELALLOC_MOUNT_GENERATION
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
@@ -431,6 +436,9 @@ pub struct Ext4 {
     /// Keeping the claim ledger here prevents a direct allocation from
     /// overselling blocks already promised to a successful buffered write.
     alloc_lock: spin::Mutex<AllocationState>,
+    /// Immutable copy of the ledger identity. Checking a capability must
+    /// not wait for a bitmap read under the allocation lock.
+    mount_id: NonZeroU64,
     /// Serializes directory-entry/link-count transactions.  Inode data and
     /// writeback remain sharded; namespace operations are comparatively cold
     /// and need a single ordering domain until journal transactions exist.
@@ -889,6 +897,7 @@ impl Ext4 {
         for _ in 0..INODE_MUTATION_LOCK_SHARDS {
             inode_mutation_locks.push(spin::Mutex::new(()));
         }
+        let allocation = AllocationState::new()?;
         Ok(Self {
             block_device,
             metadata_cache: MetadataBlockCache::new(0),
@@ -896,7 +905,8 @@ impl Ext4 {
             cached_block_groups,
             system_metadata_ranges,
             inode_cache: ShortSpinLock::new(InodeCache::new(INODE_CACHE_SIZE)),
-            alloc_lock: spin::Mutex::new(AllocationState::new()?),
+            mount_id: allocation.mount_id(),
+            alloc_lock: spin::Mutex::new(allocation),
             namespace_lock: spin::Mutex::new(()),
             metadata_mutation_barrier: MetadataMutationGate::new(),
             poisoned: spin::Mutex::new(None),

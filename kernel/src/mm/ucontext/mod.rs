@@ -34,7 +34,7 @@ use crate::{
     libs::{
         align::page_align_up,
         cpumask::CpuMask,
-        rwsem::{RwSem, RwSemReadGuard, RwSemWriteGuard},
+        rwsem::{ResourceReadGuard, ResourceRwSem, ResourceWriteGuard, RwSem},
         spinlock::SpinLock,
         wait_queue::WaitQueue,
     },

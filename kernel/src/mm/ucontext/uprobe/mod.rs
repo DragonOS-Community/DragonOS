@@ -42,7 +42,7 @@ use crate::{
     process::{ProcessControlBlock, ProcessFlags},
 };
 
-use super::RwSemWriteGuard;
+use super::ResourceWriteGuard;
 use super::{AddressSpace, InnerAddressSpace, LockedVMA};
 
 use uprobe::{analyze_insn, build_xol_slot, InsnAnalysis, UPROBE_INSN_COPY_SIZE};

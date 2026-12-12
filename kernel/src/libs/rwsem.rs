@@ -47,12 +47,13 @@ use super::wait_queue::{WaitQueue, Waiter};
 /// Avoid using `RwSem` in an interrupt context, as it may result in sleeping
 /// and never being awakened.
 #[derive(Debug)]
-pub struct RwSem<T: ?Sized> {
+pub struct RwSem<T: ?Sized, const N: usize = 1> {
     lock: AtomicUsize,
     waiters: AtomicUsize,
     writer_waiters: AtomicUsize,
-    queue: WaitQueue,
-    resource_wait: bool,
+    // Ordinary locks embed one queue. Resource locks use the external
+    // wait protocol keyed by this lock and need no per-instance queue.
+    queue: [WaitQueue; N],
     val: UnsafeCell<T>,
 }
 
@@ -64,72 +65,78 @@ const MAX_READER: usize = 1 << (usize::BITS - 4);
 
 /// Read guard for [`RwSem`].
 #[derive(Debug)]
-pub struct RwSemReadGuard<'a, T: ?Sized + 'a> {
-    inner: &'a RwSem<T>,
+pub struct RwSemReadGuard<'a, T: ?Sized + 'a, const N: usize = 1> {
+    inner: &'a RwSem<T, N>,
     // Mark as !Send
     _nosend: PhantomData<Rc<()>>,
 }
 
 /// Write guard for [`RwSem`].
 #[derive(Debug)]
-pub struct RwSemWriteGuard<'a, T: ?Sized + 'a> {
-    inner: &'a RwSem<T>,
+pub struct RwSemWriteGuard<'a, T: ?Sized + 'a, const N: usize = 1> {
+    inner: &'a RwSem<T, N>,
     // Mark as !Send
     _nosend: PhantomData<Rc<()>>,
 }
 
 /// Upgradeable read guard for [`RwSem`].
 #[derive(Debug)]
-pub struct RwSemUpgradeableGuard<'a, T: ?Sized + 'a> {
-    inner: &'a RwSem<T>,
+pub struct RwSemUpgradeableGuard<'a, T: ?Sized + 'a, const N: usize = 1> {
+    inner: &'a RwSem<T, N>,
     // Mark as !Send
     _nosend: PhantomData<Rc<()>>,
 }
 
-struct RwSemWriterWaiter<'a, T: ?Sized + 'a> {
-    inner: &'a RwSem<T>,
+struct RwSemWriterWaiter<'a, T: ?Sized + 'a, const N: usize> {
+    inner: &'a RwSem<T, N>,
     active: bool,
 }
 
 // SAFETY: T must be Sync because multiple readers can access &T concurrently.
-unsafe impl<T: ?Sized + Send> Send for RwSem<T> {}
-unsafe impl<T: ?Sized + Send + Sync> Sync for RwSem<T> {}
+unsafe impl<T: ?Sized + Send, const N: usize> Send for RwSem<T, N> {}
+unsafe impl<T: ?Sized + Send + Sync, const N: usize> Sync for RwSem<T, N> {}
 
-unsafe impl<T: ?Sized + Sync> Sync for RwSemWriteGuard<'_, T> {}
-unsafe impl<T: ?Sized + Sync> Sync for RwSemReadGuard<'_, T> {}
-unsafe impl<T: ?Sized + Sync> Sync for RwSemUpgradeableGuard<'_, T> {}
+unsafe impl<T: ?Sized + Sync, const N: usize> Sync for RwSemWriteGuard<'_, T, N> {}
+unsafe impl<T: ?Sized + Sync, const N: usize> Sync for RwSemReadGuard<'_, T, N> {}
+unsafe impl<T: ?Sized + Sync, const N: usize> Sync for RwSemUpgradeableGuard<'_, T, N> {}
+
+pub type ResourceRwSem<T> = RwSem<T, 0>;
+pub type ResourceReadGuard<'a, T> = RwSemReadGuard<'a, T, 0>;
+pub type ResourceWriteGuard<'a, T> = RwSemWriteGuard<'a, T, 0>;
+pub type ResourceUpgradeableGuard<'a, T> = RwSemUpgradeableGuard<'a, T, 0>;
 
 impl<T> RwSem<T> {
-    /// Creates a new read-write semaphore with an initial value.
     pub const fn new(val: T) -> Self {
-        Self::new_with_wait_mode(val, false)
+        Self::with_queue(val, [WaitQueue::default()])
     }
 
-    /// Opt in lifecycle locks whose contention must not allocate a waiter.
-    /// Guards and writer-preference semantics are identical to ordinary RwSem.
-    pub(crate) const fn new_resource(val: T) -> Self {
-        Self::new_with_wait_mode(val, true)
+    /// Lifecycle locks must not allocate a waiter on contention.
+    pub(crate) const fn new_resource(val: T) -> ResourceRwSem<T> {
+        ResourceRwSem::with_queue(val, [])
     }
+}
 
-    const fn new_with_wait_mode(val: T, resource_wait: bool) -> Self {
+impl<T, const N: usize> RwSem<T, N> {
+    const fn with_queue(val: T, queue: [WaitQueue; N]) -> Self {
         Self {
             val: UnsafeCell::new(val),
             lock: AtomicUsize::new(0),
             waiters: AtomicUsize::new(0),
             writer_waiters: AtomicUsize::new(0),
-            queue: WaitQueue::default(),
-            resource_wait,
+            queue,
         }
     }
 }
 
-impl<T: ?Sized> RwSem<T> {
+impl<T: ?Sized, const N: usize> RwSem<T, N> {
     fn resource_key(&self) -> usize {
         self as *const Self as *const () as usize
     }
 
     fn wake_waiters(&self) {
-        if self.resource_wait {
+        if let Some(queue) = self.queue.first() {
+            queue.wake_all();
+        } else {
             // Pair the released lock/preference state with the waiter's
             // register -> SeqCst fence -> final predicate check. Neither side
             // may miss both the waiter count and the newly available resource.
@@ -138,8 +145,6 @@ impl<T: ?Sized> RwSem<T> {
                 return;
             }
             super::resource_wait::notify_resource_all(self.resource_key());
-        } else {
-            self.queue.wake_all();
         }
     }
 
@@ -153,7 +158,7 @@ impl<T: ?Sized> RwSem<T> {
     /// The calling thread will sleep until there are no writers or upgrading
     /// upreaders present.
     #[track_caller]
-    pub fn read(&self) -> RwSemReadGuard<'_, T> {
+    pub fn read(&self) -> RwSemReadGuard<'_, T, N> {
         if let Some(guard) = self.try_read() {
             return guard;
         }
@@ -166,7 +171,7 @@ impl<T: ?Sized> RwSem<T> {
     /// The calling thread will sleep until there are no writers, upreaders,
     /// or readers present.
     #[track_caller]
-    pub fn write(&self) -> RwSemWriteGuard<'_, T> {
+    pub fn write(&self) -> RwSemWriteGuard<'_, T, N> {
         if self.waiters.load(Acquire) == 0 || ProcessManager::current_pcb().preempt_count() != 0 {
             if let Some(guard) = self.try_write() {
                 return guard;
@@ -180,7 +185,7 @@ impl<T: ?Sized> RwSem<T> {
     ///
     /// The calling thread will sleep until there are no writers or upreaders present.
     #[track_caller]
-    pub fn upread(&self) -> RwSemUpgradeableGuard<'_, T> {
+    pub fn upread(&self) -> RwSemUpgradeableGuard<'_, T, N> {
         if let Some(guard) = self.try_upread() {
             return guard;
         }
@@ -189,7 +194,7 @@ impl<T: ?Sized> RwSem<T> {
     }
 
     /// Blocking read acquire (interruptible).
-    pub fn read_interruptible(&self) -> Result<RwSemReadGuard<'_, T>, SystemError> {
+    pub fn read_interruptible(&self) -> Result<RwSemReadGuard<'_, T, N>, SystemError> {
         if let Some(guard) = self.try_read() {
             return Ok(guard);
         }
@@ -198,7 +203,7 @@ impl<T: ?Sized> RwSem<T> {
     }
 
     /// Blocking write acquire (interruptible).
-    pub fn write_interruptible(&self) -> Result<RwSemWriteGuard<'_, T>, SystemError> {
+    pub fn write_interruptible(&self) -> Result<RwSemWriteGuard<'_, T, N>, SystemError> {
         if self.waiters.load(Acquire) == 0 || ProcessManager::current_pcb().preempt_count() != 0 {
             if let Some(guard) = self.try_write() {
                 return Ok(guard);
@@ -211,7 +216,7 @@ impl<T: ?Sized> RwSem<T> {
     /// Attempts to acquire a read lock.
     ///
     /// This function will never sleep and will return immediately.
-    pub fn try_read(&self) -> Option<RwSemReadGuard<'_, T>> {
+    pub fn try_read(&self) -> Option<RwSemReadGuard<'_, T, N>> {
         if self.writer_waiters.load(Acquire) != 0 {
             return None;
         }
@@ -238,7 +243,7 @@ impl<T: ?Sized> RwSem<T> {
     /// Attempts to acquire a write lock.
     ///
     /// This function will never sleep and will return immediately.
-    pub fn try_write(&self) -> Option<RwSemWriteGuard<'_, T>> {
+    pub fn try_write(&self) -> Option<RwSemWriteGuard<'_, T, N>> {
         if self
             .lock
             .compare_exchange(0, WRITER, Acquire, Relaxed)
@@ -256,7 +261,7 @@ impl<T: ?Sized> RwSem<T> {
     /// Attempts to acquire a upread mutex.
     ///
     /// This function will never sleep and will return immediately.
-    pub fn try_upread(&self) -> Option<RwSemUpgradeableGuard<'_, T>> {
+    pub fn try_upread(&self) -> Option<RwSemUpgradeableGuard<'_, T, N>> {
         if self.writer_waiters.load(Acquire) != 0 {
             return None;
         }
@@ -283,42 +288,42 @@ impl<T: ?Sized> RwSem<T> {
         self.val.get_mut()
     }
 
-    fn wait_read(&self, interruptible: bool) -> Result<RwSemReadGuard<'_, T>, SystemError> {
+    fn wait_read(&self, interruptible: bool) -> Result<RwSemReadGuard<'_, T, N>, SystemError> {
         self.waiters.fetch_add(1, AcqRel);
-        if self.resource_wait {
+        let Some(queue) = self.queue.first() else {
             let result =
                 super::resource_wait::wait_for_resource(self.resource_key(), interruptible, || {
                     self.try_read()
                 });
             self.waiters.fetch_sub(1, Release);
             return result;
-        }
+        };
         let (waiter, waker) = Waiter::new_pair();
 
         loop {
-            if let Err(e) = self.queue.register_waker(waker.clone()) {
+            if let Err(e) = queue.register_waker(waker.clone()) {
                 self.waiters.fetch_sub(1, Release);
                 return Err(e);
             }
 
             if let Some(guard) = self.try_read() {
-                self.queue.remove_waker(&waker);
+                queue.remove_waker(&waker);
                 self.waiters.fetch_sub(1, Release);
                 return Ok(guard);
             }
 
             if let Err(e) = waiter.wait(interruptible) {
-                self.queue.remove_waker(&waker);
+                queue.remove_waker(&waker);
                 self.waiters.fetch_sub(1, Release);
                 return Err(e);
             }
         }
     }
 
-    fn wait_write(&self, interruptible: bool) -> Result<RwSemWriteGuard<'_, T>, SystemError> {
+    fn wait_write(&self, interruptible: bool) -> Result<RwSemWriteGuard<'_, T, N>, SystemError> {
         let writer_waiter = self.begin_writer_wait();
         self.waiters.fetch_add(1, AcqRel);
-        if self.resource_wait {
+        let Some(queue) = self.queue.first() else {
             let result =
                 super::resource_wait::wait_for_resource(self.resource_key(), interruptible, || {
                     self.try_write()
@@ -328,31 +333,31 @@ impl<T: ?Sized> RwSem<T> {
                 writer_waiter.finish();
             }
             return result;
-        }
+        };
         let (waiter, waker) = Waiter::new_pair();
 
         loop {
-            if let Err(e) = self.queue.register_waker(waker.clone()) {
+            if let Err(e) = queue.register_waker(waker.clone()) {
                 self.waiters.fetch_sub(1, Release);
                 return Err(e);
             }
 
             if let Some(guard) = self.try_write() {
-                self.queue.remove_waker(&waker);
+                queue.remove_waker(&waker);
                 self.waiters.fetch_sub(1, Release);
                 writer_waiter.finish();
                 return Ok(guard);
             }
 
             if let Err(e) = waiter.wait(interruptible) {
-                self.queue.remove_waker(&waker);
+                queue.remove_waker(&waker);
                 self.waiters.fetch_sub(1, Release);
                 return Err(e);
             }
         }
     }
 
-    fn begin_writer_wait(&self) -> RwSemWriterWaiter<'_, T> {
+    fn begin_writer_wait(&self) -> RwSemWriterWaiter<'_, T, N> {
         self.writer_waiters.fetch_add(1, AcqRel);
         RwSemWriterWaiter {
             inner: self,
@@ -369,32 +374,32 @@ impl<T: ?Sized> RwSem<T> {
     fn wait_upread(
         &self,
         interruptible: bool,
-    ) -> Result<RwSemUpgradeableGuard<'_, T>, SystemError> {
+    ) -> Result<RwSemUpgradeableGuard<'_, T, N>, SystemError> {
         self.waiters.fetch_add(1, AcqRel);
-        if self.resource_wait {
+        let Some(queue) = self.queue.first() else {
             let result =
                 super::resource_wait::wait_for_resource(self.resource_key(), interruptible, || {
                     self.try_upread()
                 });
             self.waiters.fetch_sub(1, Release);
             return result;
-        }
+        };
         let (waiter, waker) = Waiter::new_pair();
 
         loop {
-            if let Err(e) = self.queue.register_waker(waker.clone()) {
+            if let Err(e) = queue.register_waker(waker.clone()) {
                 self.waiters.fetch_sub(1, Release);
                 return Err(e);
             }
 
             if let Some(guard) = self.try_upread() {
-                self.queue.remove_waker(&waker);
+                queue.remove_waker(&waker);
                 self.waiters.fetch_sub(1, Release);
                 return Ok(guard);
             }
 
             if let Err(e) = waiter.wait(interruptible) {
-                self.queue.remove_waker(&waker);
+                queue.remove_waker(&waker);
                 self.waiters.fetch_sub(1, Release);
                 return Err(e);
             }
@@ -402,7 +407,7 @@ impl<T: ?Sized> RwSem<T> {
     }
 }
 
-impl<T: ?Sized> Deref for RwSemReadGuard<'_, T> {
+impl<T: ?Sized, const N: usize> Deref for RwSemReadGuard<'_, T, N> {
     type Target = T;
 
     fn deref(&self) -> &T {
@@ -410,7 +415,7 @@ impl<T: ?Sized> Deref for RwSemReadGuard<'_, T> {
     }
 }
 
-impl<T: ?Sized> Drop for RwSemReadGuard<'_, T> {
+impl<T: ?Sized, const N: usize> Drop for RwSemReadGuard<'_, T, N> {
     fn drop(&mut self) {
         // When the last reader releases, wake ALL waiters (both readers and
         // writers). Using wake_all() instead of wake_one() prevents a
@@ -423,7 +428,7 @@ impl<T: ?Sized> Drop for RwSemReadGuard<'_, T> {
     }
 }
 
-impl<T: ?Sized> Deref for RwSemWriteGuard<'_, T> {
+impl<T: ?Sized, const N: usize> Deref for RwSemWriteGuard<'_, T, N> {
     type Target = T;
 
     fn deref(&self) -> &T {
@@ -431,17 +436,17 @@ impl<T: ?Sized> Deref for RwSemWriteGuard<'_, T> {
     }
 }
 
-impl<T: ?Sized> DerefMut for RwSemWriteGuard<'_, T> {
+impl<T: ?Sized, const N: usize> DerefMut for RwSemWriteGuard<'_, T, N> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         unsafe { &mut *self.inner.val.get() }
     }
 }
 
-impl<'a, T> RwSemWriteGuard<'a, T> {
+impl<'a, T, const N: usize> RwSemWriteGuard<'a, T, N> {
     /// Atomically downgrades a write guard to an upgradeable reader guard.
     ///
     /// This method always succeeds because the lock is exclusively held by the writer.
-    pub fn downgrade(mut self) -> RwSemUpgradeableGuard<'a, T> {
+    pub fn downgrade(mut self) -> RwSemUpgradeableGuard<'a, T, N> {
         loop {
             self = match self.try_downgrade() {
                 Ok(guard) => return guard,
@@ -452,7 +457,7 @@ impl<'a, T> RwSemWriteGuard<'a, T> {
 
     /// This is not exposed as a public method to prevent intermediate lock states from affecting the
     /// downgrade process.
-    fn try_downgrade(self) -> Result<RwSemUpgradeableGuard<'a, T>, Self> {
+    fn try_downgrade(self) -> Result<RwSemUpgradeableGuard<'a, T, N>, Self> {
         let inner = self.inner;
         let res = self
             .inner
@@ -472,7 +477,7 @@ impl<'a, T> RwSemWriteGuard<'a, T> {
     }
 }
 
-impl<T: ?Sized> Drop for RwSemWriteGuard<'_, T> {
+impl<T: ?Sized, const N: usize> Drop for RwSemWriteGuard<'_, T, N> {
     fn drop(&mut self) {
         self.inner.lock.fetch_and(!WRITER, Release);
 
@@ -484,7 +489,7 @@ impl<T: ?Sized> Drop for RwSemWriteGuard<'_, T> {
     }
 }
 
-impl<T: ?Sized> Deref for RwSemUpgradeableGuard<'_, T> {
+impl<T: ?Sized, const N: usize> Deref for RwSemUpgradeableGuard<'_, T, N> {
     type Target = T;
 
     fn deref(&self) -> &T {
@@ -492,7 +497,7 @@ impl<T: ?Sized> Deref for RwSemUpgradeableGuard<'_, T> {
     }
 }
 
-impl<'a, T> RwSemUpgradeableGuard<'a, T> {
+impl<'a, T, const N: usize> RwSemUpgradeableGuard<'a, T, N> {
     /// Upgrades this upread guard to a write guard atomically.
     ///
     /// After calling this method, subsequent readers will be blocked
@@ -500,7 +505,7 @@ impl<'a, T> RwSemUpgradeableGuard<'a, T> {
     ///
     /// The calling thread will not sleep, but spin to wait for the existing
     /// reader to be released.
-    pub fn upgrade(mut self) -> RwSemWriteGuard<'a, T> {
+    pub fn upgrade(mut self) -> RwSemWriteGuard<'a, T, N> {
         self.inner.lock.fetch_or(BEING_UPGRADED, Acquire);
         loop {
             self = match self.try_upgrade() {
@@ -513,7 +518,7 @@ impl<'a, T> RwSemUpgradeableGuard<'a, T> {
     /// Attempts to upgrade this upread guard to a write guard atomically.
     ///
     /// This function will return immediately.
-    pub fn try_upgrade(self) -> Result<RwSemWriteGuard<'a, T>, Self> {
+    pub fn try_upgrade(self) -> Result<RwSemWriteGuard<'a, T, N>, Self> {
         let res = self.inner.lock.compare_exchange(
             UPGRADEABLE_READER | BEING_UPGRADED,
             WRITER | UPGRADEABLE_READER,
@@ -535,7 +540,7 @@ impl<'a, T> RwSemUpgradeableGuard<'a, T> {
     }
 }
 
-impl<T: ?Sized> Drop for RwSemUpgradeableGuard<'_, T> {
+impl<T: ?Sized, const N: usize> Drop for RwSemUpgradeableGuard<'_, T, N> {
     fn drop(&mut self) {
         let res = self.inner.lock.fetch_sub(UPGRADEABLE_READER, Release);
         if res == UPGRADEABLE_READER {
@@ -544,7 +549,7 @@ impl<T: ?Sized> Drop for RwSemUpgradeableGuard<'_, T> {
     }
 }
 
-impl<T: ?Sized> RwSemWriterWaiter<'_, T> {
+impl<T: ?Sized, const N: usize> RwSemWriterWaiter<'_, T, N> {
     fn finish(mut self) {
         // The writer holds the semaphore. Unlock or downgrade wakes waiters.
         self.inner.writer_waiters.fetch_sub(1, Release);
@@ -552,10 +557,43 @@ impl<T: ?Sized> RwSemWriterWaiter<'_, T> {
     }
 }
 
-impl<T: ?Sized> Drop for RwSemWriterWaiter<'_, T> {
+impl<T: ?Sized, const N: usize> Drop for RwSemWriterWaiter<'_, T, N> {
     fn drop(&mut self) {
         if self.active {
             self.inner.end_writer_wait();
         }
     }
+}
+
+#[cfg(feature = "mm_selftest")]
+pub(crate) fn wait_mode_selftest() -> bool {
+    fn check<const N: usize>(lock: RwSem<usize, N>) -> bool {
+        let first = lock.begin_writer_wait();
+        let last = lock.begin_writer_wait();
+        drop(first);
+        if lock.try_read().is_some() {
+            return false;
+        }
+        drop(last);
+        let Some(read) = lock.try_read() else {
+            return false;
+        };
+        if lock.try_write().is_some() {
+            return false;
+        }
+        drop(read);
+        let mut writer = lock.upread().upgrade();
+        *writer += 1;
+        if lock.try_read().is_some() {
+            return false;
+        }
+        let reader = writer.downgrade();
+        let shared = lock.try_read().is_some_and(|other| *other == 1);
+        drop(reader);
+        shared && lock.try_write().is_some()
+    }
+    core::mem::size_of::<ResourceRwSem<()>>() + core::mem::size_of::<WaitQueue>()
+        == core::mem::size_of::<RwSem<()>>()
+        && check(RwSem::new(0))
+        && check(RwSem::new_resource(0))
 }

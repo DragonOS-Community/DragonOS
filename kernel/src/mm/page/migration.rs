@@ -6,7 +6,7 @@ use super::{
     access::{PageIsolationError, PageIsolationUnsupported},
     page_manager_lock, page_reclaimer_lock, prepare_lru_capacity, prepare_manager_capacity,
     try_page_manager_lock, try_page_reclaimer_lock, Page, PageEntry, PageFlags, PageMapping,
-    PageType, RawFrameExtent,
+    PageType, RawFrameExtent, RegisteredPage,
 };
 #[cfg(feature = "mm_selftest")]
 use crate::filesystem::page_cache::PageCache;
@@ -269,18 +269,11 @@ fn prepare_registries(lru: bool) -> Result<(), MigrationError> {
     let mut prepared = prepare_manager_capacity().map_err(|_| NoMemory)?;
     let retired = {
         let mut manager = page_manager_lock();
+        let retired = manager.install_capacity(&mut prepared);
         if manager.phys2page.len() == manager.phys2page.capacity() {
-            let mut table = prepared
-                .take()
-                .filter(|p| p.capacity() > manager.phys2page.len())
-                .ok_or(Busy)?;
-            for (key, page) in manager.phys2page.drain() {
-                assert!(table.insert(key, page).is_none());
-            }
-            Some(mem::replace(&mut manager.phys2page, table))
-        } else {
-            None
+            return Err(Busy);
         }
+        retired
     };
     drop(retired);
     drop(prepared);
@@ -537,11 +530,11 @@ fn relocate(
         None => None,
     };
     if manager.phys2page.len() == manager.phys2page.capacity()
-        || manager.phys2page.contains_key(&frame)
+        || manager.phys2page.contains(&frame)
         || !manager
             .phys2page
             .get(&old_phys)
-            .is_some_and(|page| Arc::ptr_eq(page, &source))
+            .is_some_and(|page| Arc::ptr_eq(&page.0, &source))
     {
         return Err(Busy);
     }
@@ -572,7 +565,7 @@ fn relocate(
     drop(
         manager
             .phys2page
-            .remove(&old_phys)
+            .take(&old_phys)
             .expect("validated source registry"),
     );
     let position = reclaimer.as_mut().map(|reclaimer| {
@@ -594,7 +587,7 @@ fn relocate(
             let retired_target = cache_guard
                 .as_mut()
                 .map(|guard| mem::replace(guard.page_mut(), source.clone()));
-            assert!(manager.phys2page.insert(old_phys, source.clone()).is_none());
+            assert!(manager.phys2page.insert(RegisteredPage(source.clone())));
             if let (Some(reclaimer), Some(position)) = (reclaimer.as_mut(), position) {
                 reclaimer.lru.restore_migrated(old_phys, source, position);
             }
@@ -628,7 +621,7 @@ fn relocate(
     // Every logical state moves together; each Page retains its original
     // physical owner. The old body is now empty and owns only the old frame.
     let relocated = target_slot.clone();
-    assert!(manager.phys2page.insert(frame, relocated.clone()).is_none());
+    assert!(manager.phys2page.insert(RegisteredPage(relocated.clone())));
     if let (Some(reclaimer), Some(position)) = (reclaimer.as_mut(), position) {
         reclaimer.lru.restore_migrated(frame, &relocated, position);
     }

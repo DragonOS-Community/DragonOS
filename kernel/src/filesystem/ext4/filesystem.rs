@@ -56,6 +56,33 @@ use super::{
 };
 
 #[derive(Debug)]
+struct CanonicalInodeSlot {
+    // All names of a linked inode share one identity, even before the
+    // first lookup and between weakly held in-memory instances.
+    id: vfs::InodeId,
+    materialized: Option<CanonicalInodeEntry>,
+}
+
+impl CanonicalInodeSlot {
+    fn reserve() -> Self {
+        Self {
+            id: vfs::vcore::generate_inode_id(),
+            materialized: None,
+        }
+    }
+
+    fn published(id: vfs::InodeId, inode: &Arc<LockedExt4Inode>) -> Self {
+        Self {
+            id,
+            materialized: Some(CanonicalInodeEntry {
+                inode: Arc::downgrade(inode),
+                lifecycle: inode.lifecycle().clone(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug)]
 struct CanonicalInodeEntry {
     inode: Weak<LockedExt4Inode>,
     lifecycle: Arc<Ext4InodeLifecycle>,
@@ -177,7 +204,7 @@ pub struct Ext4FileSystem {
     dirty_inodes: Mutex<Vec<Arc<LockedExt4Inode>>>,
 
     /// Per-superblock canonical VFS inode identity, keyed by the on-disk inode number.
-    inode_table: Mutex<BTreeMap<u32, CanonicalInodeEntry>>,
+    inode_table: Mutex<BTreeMap<u32, CanonicalInodeSlot>>,
 
     /// Keeps this device's mount-serialization domain alive for the complete
     /// filesystem lifetime.
@@ -915,6 +942,26 @@ impl Ext4FileSystem {
         self.metadata_mutation_wait.wait_queue.wake_all();
     }
 
+    /// The caller holds the parent namespace read lock and has validated
+    /// the directory version. Never publish a number from a dying inode.
+    pub(super) fn directory_inode_id(
+        &self,
+        number: u32,
+    ) -> Result<Option<vfs::InodeId>, SystemError> {
+        let mut table = self.inode_table.lock();
+        let slot = table
+            .entry(number)
+            .or_insert_with(CanonicalInodeSlot::reserve);
+        if let Some(entry) = &slot.materialized {
+            match entry.lifecycle.state() {
+                Ext4InodeLifecycleState::Live => {}
+                Ext4InodeLifecycleState::Poisoned(error) => return Err(error),
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some(slot.id))
+    }
+
     pub(super) fn get_or_create_inode(
         self: &Arc<Self>,
         inode_num: u32,
@@ -947,14 +994,17 @@ impl Ext4FileSystem {
         loop {
             let wait_lifecycle = {
                 let mut table = self.inode_table.lock();
-                match table.get(&inode_num) {
+                match table
+                    .get(&inode_num)
+                    .and_then(|slot| slot.materialized.as_ref())
+                {
                     Some(entry) => match entry.lifecycle.state() {
                         Ext4InodeLifecycleState::Live => {
                             if let Some(inode) = entry.inode.upgrade() {
                                 return Ok(inode);
                             }
                             entry.lifecycle.set_state(Ext4InodeLifecycleState::Retired);
-                            table.remove(&inode_num);
+                            table.get_mut(&inode_num).unwrap().materialized = None;
                             None
                         }
                         Ext4InodeLifecycleState::Freeing => {
@@ -972,36 +1022,49 @@ impl Ext4FileSystem {
                     },
                     None => {
                         if candidate.is_none() {
+                            // New names are serialized by the parent writer. Do
+                            // not leave a reservation if creation rolls back.
+                            let id = if allocated_attr.is_some() {
+                                vfs::vcore::generate_inode_id()
+                            } else {
+                                table
+                                    .entry(inode_num)
+                                    .or_insert_with(CanonicalInodeSlot::reserve)
+                                    .id
+                            };
                             drop(table);
                             if !reuse_guard_held {
                                 admission_guard = Some(self.inode_reuse_barrier.read());
                             }
-                            candidate = Some(if let Some(attr) = allocated_attr.as_ref() {
-                                LockedExt4Inode::new_with_attr(
-                                    inode_num,
-                                    Arc::downgrade(self),
-                                    dname.clone(),
-                                    parent.clone(),
-                                    attr,
-                                )?
-                            } else {
-                                LockedExt4Inode::new(
-                                    inode_num,
-                                    Arc::downgrade(self),
-                                    dname.clone(),
-                                    parent.clone(),
-                                )?
-                            });
+                            candidate = Some((
+                                id,
+                                if let Some(attr) = allocated_attr.as_ref() {
+                                    LockedExt4Inode::new_with_attr(
+                                        inode_num,
+                                        id,
+                                        Arc::downgrade(self),
+                                        dname.clone(),
+                                        parent.clone(),
+                                        attr,
+                                    )?
+                                } else {
+                                    LockedExt4Inode::new(
+                                        inode_num,
+                                        id,
+                                        Arc::downgrade(self),
+                                        dname.clone(),
+                                        parent.clone(),
+                                    )?
+                                },
+                            ));
                             continue;
                         }
-                        let inode = candidate.take().expect("candidate checked above");
-                        table.insert(
-                            inode_num,
-                            CanonicalInodeEntry {
-                                inode: Arc::downgrade(&inode),
-                                lifecycle: inode.lifecycle().clone(),
-                            },
-                        );
+                        let (id, inode) = candidate.take().expect("candidate checked above");
+                        let expected = allocated_attr.is_none().then_some(id);
+                        if table.get(&inode_num).map(|slot| slot.id) != expected {
+                            return Err(SystemError::ESTALE);
+                        }
+                        table.insert(inode_num, CanonicalInodeSlot::published(id, &inode));
                         drop(admission_guard.take());
                         return Ok(inode);
                     }
@@ -1020,7 +1083,10 @@ impl Ext4FileSystem {
     pub(super) fn validate_inode(&self, inode: &Arc<LockedExt4Inode>) -> Result<(), SystemError> {
         let inode_num = inode.inner.lock().inner_inode_num;
         let table = self.inode_table.lock();
-        let entry = table.get(&inode_num).ok_or(SystemError::ESTALE)?;
+        let entry = table
+            .get(&inode_num)
+            .and_then(|slot| slot.materialized.as_ref())
+            .ok_or(SystemError::ESTALE)?;
         if !Weak::ptr_eq(&entry.inode, &Arc::downgrade(inode))
             || !Arc::ptr_eq(&entry.lifecycle, inode.lifecycle())
         {
@@ -1046,6 +1112,7 @@ impl Ext4FileSystem {
             .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?;
         let entry = table
             .get(&inode_num)
+            .and_then(|slot| slot.materialized.as_ref())
             .ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)?;
         if !Weak::ptr_eq(&entry.inode, &Arc::downgrade(inode))
             || !Arc::ptr_eq(&entry.lifecycle, inode.lifecycle())
@@ -1062,7 +1129,10 @@ impl Ext4FileSystem {
         let inode_num = inode.inner.lock().inner_inode_num;
         {
             let table = self.inode_table.lock();
-            let entry = table.get(&inode_num).ok_or(SystemError::ESTALE)?;
+            let entry = table
+                .get(&inode_num)
+                .and_then(|slot| slot.materialized.as_ref())
+                .ok_or(SystemError::ESTALE)?;
             if !Weak::ptr_eq(&entry.inode, &Arc::downgrade(inode))
                 || !Arc::ptr_eq(&entry.lifecycle, inode.lifecycle())
             {
@@ -1086,7 +1156,10 @@ impl Ext4FileSystem {
         remove: bool,
     ) -> Result<(), SystemError> {
         let mut table = self.inode_table.lock();
-        let entry = table.get(&tombstone.inode_num).ok_or(SystemError::ESTALE)?;
+        let entry = table
+            .get(&tombstone.inode_num)
+            .and_then(|slot| slot.materialized.as_ref())
+            .ok_or(SystemError::ESTALE)?;
         if !Arc::ptr_eq(&entry.lifecycle, &tombstone.lifecycle) {
             return Err(SystemError::ESTALE);
         }
@@ -1780,7 +1853,7 @@ impl Ext4FileSystem {
                 metadata_commit_lock: Mutex::new(()),
                 size_lock: RwSem::new(()),
                 size_change_lock: RwSem::new(()),
-                namespace_lock: RwSem::new(()),
+                namespace_lock: RwSem::new(0),
                 link_mutation_coordinator: vfs::LinkMutationCoordinator::new(),
                 lifecycle: Ext4InodeLifecycle::new(),
                 retention: vfs::InodeRetentionState::new(),
@@ -1826,14 +1899,12 @@ impl Ext4FileSystem {
         let mut guard = fs.root_inode.inner.lock();
         guard.fs_ptr = Arc::downgrade(&fs);
         guard.cached_file_size = Some(root_attr.size);
+        let root_id = guard.vfs_inode_id;
         drop(guard);
         *fs.root_inode.eviction_filesystem.lock() = Arc::downgrade(&fs);
         fs.inode_table.lock().insert(
             another_ext4::EXT4_ROOT_INO,
-            CanonicalInodeEntry {
-                inode: Arc::downgrade(&fs.root_inode),
-                lifecycle: fs.root_inode.lifecycle().clone(),
-            },
+            CanonicalInodeSlot::published(root_id, &fs.root_inode),
         );
 
         if let Some(journal) = &fs.journal {

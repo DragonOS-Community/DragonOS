@@ -425,11 +425,28 @@ impl<'a> PageFaultMessage<'a> {
         crate::mm::allocation::MemoryAllocationError,
     > {
         let charge = self.data_account.try_charge(MemoryKind::Anon, 1)?;
+        #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+        let source = {
+            use crate::mm::allocator::frame_stats::Source;
+            if self.flags().contains(FaultFlags::FAULT_FLAG_UNSHARE) {
+                Source::Other
+            } else if self.flags().contains(FaultFlags::FAULT_FLAG_REMOTE) {
+                Source::RemoteFault
+            } else if !self.flags().contains(FaultFlags::FAULT_FLAG_USER) {
+                Source::KernelFault
+            } else if self.flags().contains(FaultFlags::FAULT_FLAG_WRITE) {
+                Source::AnonWrite
+            } else {
+                Source::AnonRead
+            }
+        };
         self.mapper.try_map_new_charged_page(
             address,
             flags,
             Some(&self.creator_object),
             Some(charge),
+            #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+            source,
         )
     }
 
@@ -569,6 +586,8 @@ impl<'a> PageFaultMessage<'a> {
             PageType::Normal,
             PageFlags::empty(),
             Some(charge),
+            #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+            crate::mm::allocator::frame_stats::Source::Cow,
             |paddr| {
                 let destination = MMArch::phys_2_virt(paddr).ok_or(SystemError::EFAULT)?;
                 (destination.data() as *mut u8)

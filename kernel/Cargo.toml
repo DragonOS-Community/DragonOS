@@ -31,6 +31,7 @@ static_keys_lock_test = ["static_keys_test"]
 # Controlled MM/DMA stress tests and transaction-local fault injection.
 # Disabled in ordinary kernels; explicitly enabled by dunitest CI.
 mm_selftest = []
+mm_frame_stats = []
 # Scheduler group-selection and affinity-placement regression fixtures.
 # Disabled in ordinary kernels; explicitly enabled by dunitest CI.
 sched_selftest = []

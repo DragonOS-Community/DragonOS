@@ -52,7 +52,13 @@ pub type PageMapper =
 /// 初始的CR3寄存器的值，用于内存管理初始化时，创建的第一个内核页表的位置
 static mut INITIAL_CR3_VALUE: PhysAddr = PhysAddr::new(0);
 
-static INNER_ALLOCATOR: SpinLock<Option<BuddyAllocator<MMArch>>> = SpinLock::new(None);
+struct GlobalFrames {
+    buddy: BuddyAllocator<MMArch>,
+    #[cfg(feature = "mm_frame_stats")]
+    tracker: Option<crate::mm::allocator::frame_stats::Tracker>,
+}
+
+static INNER_ALLOCATOR: SpinLock<Option<GlobalFrames>> = SpinLock::new(None);
 
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
@@ -840,7 +846,7 @@ unsafe fn allocator_init() {
     // make the new page table current
     {
         let mut binding = INNER_ALLOCATOR.lock();
-        let mut allocator_guard = binding.as_mut().unwrap();
+        let mut allocator_guard = &mut binding.as_mut().unwrap().buddy;
         debug!("To enable new page table.");
         compiler_fence(Ordering::SeqCst);
         let mapper = crate::mm::page::PageMapper::<MMArch, _>::new(
@@ -958,7 +964,49 @@ impl LockedFrameAllocator {
     pub(crate) fn with_buddy<T>(
         operation: impl FnOnce(&mut BuddyAllocator<MMArch>) -> T,
     ) -> Option<T> {
-        INNER_ALLOCATOR.lock_irqsave().as_mut().map(operation)
+        INNER_ALLOCATOR
+            .lock_irqsave()
+            .as_mut()
+            .map(|frames| operation(&mut frames.buddy))
+    }
+
+    #[cfg(feature = "mm_frame_stats")]
+    pub(crate) fn init_tracker() {
+        let Some(tracker) = crate::mm::allocator::frame_stats::Tracker::new() else {
+            return;
+        };
+        let mut guard = INNER_ALLOCATOR.lock_irqsave();
+        if let Some(frames) = guard.as_mut() {
+            if frames.tracker.is_none() {
+                frames.tracker = Some(tracker);
+            }
+        }
+    }
+
+    #[cfg(feature = "mm_frame_stats")]
+    pub(crate) fn frame_snapshot() -> Option<crate::mm::allocator::frame_stats::Snapshot> {
+        Some(
+            INNER_ALLOCATOR
+                .lock_irqsave()
+                .as_ref()?
+                .tracker
+                .as_ref()?
+                .snapshot,
+        )
+    }
+
+    fn admit(
+        request: FrameAllocationRequest,
+        level: crate::mm::allocator::reserve::ReserveLevel,
+    ) -> Option<(PhysAddr, PageFrameCount)> {
+        let mut guard = INNER_ALLOCATOR.lock_irqsave();
+        let frames = guard.as_mut()?;
+        let result = frames.buddy.allocate_admitted(request, level)?;
+        #[cfg(feature = "mm_frame_stats")]
+        if let Some(stats) = frames.tracker.as_mut() {
+            stats.allocate(result.0, result.1, request.source);
+        }
+        Some(result)
     }
 
     /// Relocation must not start reclaim or retry through the OOM victim path.
@@ -966,18 +1014,17 @@ impl LockedFrameAllocator {
         let request =
             FrameAllocationRequest::kernel(PageFrameCount::ONE, PhysAddr::new(usize::MAX))
                 .with_placement(FramePlacement::Movable);
-        Self::with_buddy(|buddy| {
-            buddy.allocate_admitted(request, crate::mm::allocator::reserve::ReserveLevel::Kernel)
-        })
-        .flatten()
-        .map(|(physical, _)| physical)
+        #[cfg(feature = "mm_frame_stats")]
+        let request = request.with_source(crate::mm::allocator::frame_stats::Source::Migration);
+        Self::admit(request, crate::mm::allocator::reserve::ReserveLevel::Kernel)
+            .map(|(physical, _)| physical)
     }
 
     pub(crate) fn diagnostic_snapshot() -> Option<crate::mm::allocator::buddy::BuddySnapshot> {
         INNER_ALLOCATOR
             .lock_irqsave()
             .as_ref()
-            .map(BuddyAllocator::diagnostic_snapshot)
+            .map(|frames| frames.buddy.diagnostic_snapshot())
     }
 
     pub(crate) fn pressure_snapshot() -> crate::mm::allocator::watermark::ZonePressureSnapshot {
@@ -986,14 +1033,21 @@ impl LockedFrameAllocator {
 }
 
 impl FrameAllocator for LockedFrameAllocator {
+    #[cfg(feature = "mm_frame_stats")]
+    unsafe fn allocate_table_frame(&mut self) -> Option<PhysAddr> {
+        self.allocate_request(
+            FrameAllocationRequest::kernel(PageFrameCount::ONE, PhysAddr::new(usize::MAX))
+                .with_source(crate::mm::allocator::frame_stats::Source::Table),
+        )
+        .map(|(frame, _)| frame)
+    }
     unsafe fn allocate_request(
         &mut self,
         request: FrameAllocationRequest,
     ) -> Option<(PhysAddr, PageFrameCount)> {
         let request = request.normalized()?;
         let level = request.reserve_level();
-        let allocation =
-            Self::with_buddy(|buddy| buddy.allocate_admitted(request, level)).flatten();
+        let allocation = Self::admit(request, level);
         if request.count.data() > 1 && level == crate::mm::allocator::reserve::ReserveLevel::Kernel
         {
             if let Some((physical, count)) = allocation {
@@ -1025,13 +1079,17 @@ impl FrameAllocator for LockedFrameAllocator {
     unsafe fn free(&mut self, address: crate::mm::PhysAddr, count: PageFrameCount) {
         assert!(count.data().is_power_of_two());
         if let Some(ref mut allocator) = *INNER_ALLOCATOR.lock_irqsave() {
-            return allocator.free(address, count);
+            #[cfg(feature = "mm_frame_stats")]
+            if let Some(stats) = allocator.tracker.as_mut() {
+                stats.free(address, count);
+            }
+            return allocator.buddy.free(address, count);
         }
     }
 
     unsafe fn usage(&self) -> PageFrameUsage {
         if let Some(ref mut allocator) = *INNER_ALLOCATOR.lock_irqsave() {
-            return allocator.usage();
+            return allocator.buddy.usage();
         } else {
             panic!("usage error");
         }
@@ -1064,7 +1122,11 @@ pub(super) unsafe fn set_inner_allocator(allocator: BuddyAllocator<MMArch>) {
     {
         panic!("Cannot set inner allocator twice!");
     }
-    *INNER_ALLOCATOR.lock() = Some(allocator);
+    *INNER_ALLOCATOR.lock() = Some(GlobalFrames {
+        buddy: allocator,
+        #[cfg(feature = "mm_frame_stats")]
+        tracker: None,
+    });
 }
 
 /// 低地址重映射的管理器

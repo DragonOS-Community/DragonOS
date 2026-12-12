@@ -10,7 +10,10 @@ use crate::{
         object::{ObjectAccount, ObjectCharge},
     },
     libs::{align::AlignedBox, spinlock::SpinLock},
-    mm::{allocator::physical::PhysicalBox, PhysAddr, VirtAddr},
+    mm::{
+        allocator::{kernel_allocator::PhysicalPurpose, physical::PhysicalBox},
+        PhysAddr, VirtAddr,
+    },
     process::ProcessControlBlock,
 };
 
@@ -65,9 +68,7 @@ fn flush_guard_translation(start: VirtAddr) {
 
 unsafe fn alloc_from_kernel_space() -> Result<(VirtAddr, PhysAddr, usize), SystemError> {
     use crate::arch::MMArch;
-    use crate::mm::allocator::page_frame::{
-        allocate_page_frames, deallocate_page_frames, PageFrameCount, PhysPageFrame,
-    };
+    use crate::mm::allocator::page_frame::{deallocate_page_frames, PageFrameCount, PhysPageFrame};
     use crate::mm::kernel_mapper::KernelMapper;
     use crate::mm::MemoryManagementArch;
 
@@ -83,7 +84,9 @@ unsafe fn alloc_from_kernel_space() -> Result<(VirtAddr, PhysAddr, usize), Syste
     let need_size = KernelStack::SIZE * 2;
     let page_num = PageFrameCount::new(need_size.div_ceil(MMArch::PAGE_SIZE).next_power_of_two());
 
-    let (paddr, count) = allocate_page_frames(page_num).ok_or(SystemError::ENOMEM)?;
+    let (paddr, count) = PhysicalPurpose::Stack
+        .allocate_frames(page_num, false)
+        .ok_or(SystemError::ENOMEM)?;
     // The requested run is already power-of-two; all current architecture
     // allocators return that exact order. Keep the returned count for release.
     debug_assert_eq!(count, page_num);
@@ -276,7 +279,7 @@ impl KernelStack {
             Ok(Self {
                 stack: None,
                 dynamic_stack: Some(unsafe {
-                    PhysicalBox::<StackBytes>::try_new_zeroed()
+                    PhysicalBox::<StackBytes>::try_new_zeroed_for(PhysicalPurpose::Stack)
                         .map_err(|_| crate::mm::allocation::MemoryAllocationError::Physical)?
                         .assume_init()
                 }),

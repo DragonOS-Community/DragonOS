@@ -13,6 +13,7 @@
 # - AUTO_TEST: 自动测试选项
 # - SYSCALL_TEST_DIR: 系统调用测试目录
 # - DUNITEST_PATTERN: dunitest runner pattern filter
+# - DUNITEST_GTEST_FILTER: GoogleTest case filter for dunitest guests
 # - DUNITEST_EXPECT_CPU_TOPOLOGY: expected sockets x cores x threads (e.g. 2x2x2)
 # - DRAGONOS_QEMU_CPU_MODEL: override the x86 QEMU CPU model
 # - DRAGONOS_QEMU_SMP: 覆盖 vCPU 拓扑，例如 1,cores=1,threads=1,sockets=1
@@ -605,6 +606,13 @@ while true;do
 setup_kernel_init_program() {
     if [ ${ARCH} == "x86_64" ]; then
         KERNEL_CMDLINE+=" init=/bin/busybox init AUTO_TEST=${AUTO_TEST} SYSCALL_TEST_DIR=${SYSCALL_TEST_DIR} DUNITEST_DIR=${DUNITEST_DIR} DUNITEST_PATTERN=${DUNITEST_PATTERN} "
+        if [ "${AUTO_TEST}" = dunit ] && [ -n "${DUNITEST_GTEST_FILTER:-}" ]; then
+            if [[ "${DUNITEST_GTEST_FILTER}" =~ [[:space:]=] ]]; then
+                echo "DUNITEST_GTEST_FILTER cannot contain whitespace or '='" >&2
+                exit 1
+            fi
+            KERNEL_CMDLINE+=" DUNITEST_GTEST_FILTER=${DUNITEST_GTEST_FILTER} "
+        fi
         if [ "${AUTO_TEST}" = dunit ] && [ -n "${DUNITEST_EXPECT_CPU_TOPOLOGY:-}" ]; then
             KERNEL_CMDLINE+=" DUNITEST_EXPECT_CPU_TOPOLOGY=${DUNITEST_EXPECT_CPU_TOPOLOGY} "
         fi

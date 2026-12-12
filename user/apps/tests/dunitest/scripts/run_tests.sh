@@ -19,6 +19,10 @@ NO_SKIP="$BASE_DIR/no_skip.txt"
 # without /var/tmp. The test verifies its filesystem rather than skipping.
 export DUNITEST_MEMORY_FILE_DIR="${DUNITEST_MEMORY_FILE_DIR:-$BASE_DIR}"
 
+if [ -n "${DUNITEST_GTEST_FILTER:-}" ]; then
+    export GTEST_FILTER="$DUNITEST_GTEST_FILTER"
+fi
+
 RUNNER_ARGS="--bin-dir $BIN_DIR --results-dir $RESULTS --whitelist $WHITELIST --no-skip $NO_SKIP"
 
 echo "[dunit] start running tests..."

@@ -13,6 +13,7 @@ env:
   HOME: /root
   # The CI container has no Docker daemon; use the archive-backed manifest.
   ROOTFS_MANIFEST: default
+  ICEBP_TEST: PtraceX86Debug.SingleStepDoesNotLeakIntoIcebp
   RUSTUP_DIST_SERVER: "https://rsproxy.cn"
   RUSTUP_UPDATE_ROOT: "https://rsproxy.cn/rustup"
 
@@ -138,14 +139,34 @@ jobs:
         shell: bash -ileo pipefail {0}
         run: |
           make clean
-          make -j$(nproc) all
+          make -j"$(nproc)" all
 
       - name: Run dunitest
         shell: bash -ileo pipefail {0}
         env:
           DISK_SAVE_MODE: "1"
+          DRAGONOS_QEMU_ACCEL: kvm
+          DUNITEST_GTEST_FILTER: "-${{ env.ICEBP_TEST }}"
         run: |
           make test-dunit
+
+      - name: Preserve dunitest serial log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dunitest-serial-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: serial_opt.txt
+          if-no-files-found: error
+
+      - name: Run ICEBP single-step regression
+        id: icebp
+        uses: ./.github/actions/dunitest-icebp
+        env:
+          # On affected nested KVM hosts, even Linux reports RIP at ICEBP.
+          # Run this case under TCG and keep the rest of the suite under KVM.
+          DRAGONOS_QEMU_ACCEL: tcg
+          DRAGONOS_QEMU_SNAPSHOT: "1"
+          DUNITEST_GTEST_FILTER: "${{ env.ICEBP_TEST }}"
 
       - name: Run SMT and multi-socket topology regression
         shell: bash -ileo pipefail {0}
@@ -157,10 +178,12 @@ jobs:
           DUNITEST_EXPECT_CPU_TOPOLOGY: "2x1x2"
         run: make run-dunit DUNITEST_PATTERN=cpu_topology_sysfs
 
-      - name: Preserve dunitest serial log
-        if: always()
+      - name: Preserve focused regression serial logs
+        if: always() && (steps.icebp.outcome == 'success' || steps.icebp.outcome == 'failure')
         uses: actions/upload-artifact@v4
         with:
-          name: dunitest-serial-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
-          path: serial_opt.txt
+          name: dunitest-focused-serial-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            serial_icebp.txt
+            serial_opt.txt
           if-no-files-found: error

@@ -791,7 +791,15 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
         }
     }
 
-    #[inline]
+    fn free_block_class(&self, base: PhysAddr, order: usize) -> FramePlacement {
+        if order < BLOCK_ORDER {
+            self.placement.get::<A>(base)
+        } else {
+            FramePlacement::Unmovable
+        }
+    }
+
+    #[cfg(feature = "mm_selftest")]
     fn free_area(&self, zone: BuddyZone, order: u8) -> PhysAddr {
         self.class_area(zone, order, FramePlacement::Unmovable)
     }
@@ -1076,11 +1084,7 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
         if zone == BuddyZone::Normal {
             self.has_normal_memory = true;
         }
-        let class = if (order as usize) < BLOCK_ORDER {
-            self.placement.get::<A>(base)
-        } else {
-            FramePlacement::Unmovable
-        };
+        let class = self.free_block_class(base, order as usize);
         let mut first_addr = self.class_area(zone, order, class);
         let needs_metadata = first_addr.is_null()
             || Self::read_page::<PageList<A>>(first_addr).entry_num == Self::BUDDY_ENTRIES;
@@ -1486,11 +1490,7 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
             // 伙伴块的地址是base ^ (1 << order)
             let buddy_addr = PhysAddr::new(base.data() ^ (1 << order));
 
-            let class = if order < BLOCK_ORDER {
-                self.placement.get::<A>(base)
-            } else {
-                FramePlacement::Unmovable
-            };
+            let class = self.free_block_class(base, order);
             let buddy = if order != MAX_ORDER - 1 {
                 self.free_entry(buddy_addr).filter(|(buddy_order, _, _)| {
                     *buddy_order as usize == order
@@ -1505,8 +1505,9 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
             } else {
                 self.insert_without_merge(base, order as u8);
                 if reported && order == original_order {
-                    let head = self.free_area(zone, order as u8);
+                    let head = self.class_area(zone, order as u8, class);
                     let page: PageList<A> = Self::read_page(head);
+                    debug_assert_eq!(Self::read_entry(head, page.entry_num - 1), base);
                     A::write(
                         Self::entry_virt_addr(head, page.entry_num - 1),
                         PhysAddr::new(base.data() | reporting::REPORTED),

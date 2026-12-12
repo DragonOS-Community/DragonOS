@@ -1,8 +1,9 @@
 //! Exercise the real buddy implementation over exclusively owned RAM.
 use super::*;
+use crate::time::clocksource::HZ;
 use crate::{
     arch::{mm::LockedFrameAllocator, MMArch},
-    mm::allocator::page_frame::FrameAllocator,
+    mm::allocator::page_frame::{FrameAllocator, FramePlacement},
 };
 use alloc::string::String;
 use core::{fmt::Write, marker::PhantomData};
@@ -326,7 +327,7 @@ fn placement_spare(base: PhysAddr) -> bool {
     unsafe {
         buddy.buddy_free(managed, BLOCK_ORDER);
     }
-    let Some(block) = buddy.take_reporting_block() else {
+    let Some(block) = buddy.take_reporting_block_from::<{ super::BLOCK_ORDER }>(0) else {
         return false;
     };
     let address = block.address();
@@ -373,6 +374,175 @@ fn placement_spare(base: PhysAddr) -> bool {
     passed
 }
 
+fn after_cooldown(buddy: &mut BuddyAllocator<MMArch>, start: u64) -> Option<ReportingBlock> {
+    for second in [start, start + 5] {
+        if buddy
+            .take_reporting_block_from::<SUBBLOCK_ORDER>(second * HZ)
+            .is_some()
+        {
+            return None;
+        }
+    }
+    buddy.take_reporting_block_from::<SUBBLOCK_ORDER>((start + 6) * HZ)
+}
+
+// A bounded allocation removes the first head and relocates the still-aging
+// last slot. Both placement lists must keep their own history across wrap.
+fn mixed_cooldown(base: PhysAddr) -> bool {
+    let start = base + (1024 << MIN_ORDER);
+    let Some(mut buddy) =
+        (unsafe { BuddyAllocator::<MMArch>::placement_fixture(base, start, 2048) })
+    else {
+        return false;
+    };
+    let other = start + (1 << SUBBLOCK_ORDER);
+    let last = start + (2 << SUBBLOCK_ORDER);
+    let movable = start + (1 << super::BLOCK_ORDER);
+    let order = SUBBLOCK_ORDER as u8;
+    let zone = BuddyAllocator::<MMArch>::zone_for(start, SUBBLOCK_ORDER);
+    buddy
+        .placement
+        .set::<MMArch>(movable, super::BLOCK_ORDER, FramePlacement::Movable);
+    buddy.reporting.spare = movable + (1 << super::BLOCK_ORDER);
+    unsafe {
+        buddy.buddy_free(start, order);
+        buddy.buddy_free(last, order);
+        // Supply a second header so both lists can coexist without splitting.
+        let extra = base + (40 << MIN_ORDER);
+        BuddyAllocator::<MMArch>::write_page(extra, PageList::new(0, PhysAddr::new(0)));
+        buddy.set_empty_area(zone, order, extra);
+        buddy.buddy_free(movable, order);
+    }
+    let then = STAMP_PERIOD as u64 * HZ - 1;
+    if buddy
+        .take_reporting_block_from::<SUBBLOCK_ORDER>(then)
+        .is_some()
+    {
+        return false;
+    }
+    let Ok((addr, count)) = buddy.buddy_alloc_below_with_level(
+        PageFrameCount::new(1 << (SUBBLOCK_ORDER - MIN_ORDER)),
+        PhysAddr::new(other.data() - 1),
+        ReserveLevel::User,
+    ) else {
+        return false;
+    };
+    if addr != start {
+        return false;
+    }
+    unsafe { buddy.free(addr, count) };
+    if buddy
+        .take_reporting_block_from::<SUBBLOCK_ORDER>(then + 5 * HZ)
+        .is_some()
+    {
+        return false;
+    }
+    let mut found = [false; 2];
+    for _ in 0..2 {
+        let Some(block) = buddy.take_reporting_block_from::<SUBBLOCK_ORDER>(then + 6 * HZ) else {
+            return false;
+        };
+        found[0] |= block.address() == last;
+        found[1] |= block.address() == movable;
+        buddy.finish_reporting_block(block, true);
+    }
+    found == [true, true]
+        && buddy
+            .take_reporting_block_from::<SUBBLOCK_ORDER>(then + 6 * HZ)
+            .is_none()
+}
+
+// Use disjoint, real backing for the label map, reported range and prepaid spare.
+fn subblock(base: PhysAddr, class: FramePlacement) -> bool {
+    let start = base + (1024 << MIN_ORDER);
+    let Some(mut buddy) =
+        (unsafe { BuddyAllocator::<MMArch>::placement_fixture(base, start, 1024) })
+    else {
+        return false;
+    };
+    buddy
+        .placement
+        .set::<MMArch>(start, super::BLOCK_ORDER, class);
+    buddy.reporting.spare = start + (1 << super::BLOCK_ORDER);
+    let pages = 1 << (SUBBLOCK_ORDER - MIN_ORDER);
+    let zone = BuddyAllocator::<MMArch>::zone_for(start, SUBBLOCK_ORDER);
+    unsafe { buddy.buddy_free(start, SUBBLOCK_ORDER as u8) };
+    let initial = buddy.movable_blocks;
+    let Some(first) = after_cooldown(&mut buddy, 0) else {
+        return false;
+    };
+    let exclusive = first.address() == start
+        && first.bytes() == pages << MIN_ORDER
+        && buddy.zone_free(zone) == 0
+        && buddy.free_entry(start).is_none();
+    buddy.finish_reporting_block(first, false);
+    let Some(retry) = after_cooldown(&mut buddy, 6) else {
+        return false;
+    };
+    buddy.finish_reporting_block(retry, true);
+    if !exclusive
+        || buddy.zone_free(zone) != pages
+        || buddy.movable_blocks != initial
+        || buddy
+            .take_reporting_block_from::<SUBBLOCK_ORDER>(12 * HZ)
+            .is_some()
+        || buddy
+            .take_reporting_block_from::<SUBBLOCK_ORDER>(24 * HZ)
+            .is_some()
+    {
+        return false;
+    }
+
+    let Ok((addr, count)) =
+        buddy.buddy_alloc_with_placement(PageFrameCount::new(pages), ReserveLevel::User, class)
+    else {
+        return false;
+    };
+    if addr != start {
+        return false;
+    }
+    unsafe { buddy.free(addr, count) };
+    let Some(pending) = after_cooldown(&mut buddy, 24) else {
+        return false;
+    };
+    // A concurrent isolation owns the completed block until release.
+    let mut budget = usize::MAX;
+    let isolate_order = SUBBLOCK_ORDER - MIN_ORDER - usize::from(class == FramePlacement::Movable);
+    let Ok(key) = buddy.begin_isolation(start, isolate_order, &mut budget) else {
+        buddy.finish_reporting_block(pending, false);
+        return false;
+    };
+    buddy.finish_reporting_block(pending, true);
+    let isolated = buddy.isolated_free_pages(&key) == 1 << isolate_order
+        && buddy.zone_free(zone) == pages - (1 << isolate_order);
+    buddy.release_isolation(&key);
+    let Some(block) = after_cooldown(&mut buddy, 30) else {
+        return false;
+    };
+    unsafe { buddy.buddy_free(start + (1 << SUBBLOCK_ORDER), SUBBLOCK_ORDER as u8) };
+    buddy.finish_reporting_block(block, true);
+    // A larger merged range must be reported again.
+    let Some(merged) = after_cooldown(&mut buddy, 36) else {
+        return false;
+    };
+    let ok = merged.address() == start && merged.bytes() == 2 * (pages << MIN_ORDER);
+    unsafe { buddy.buddy_free(start + (2 << SUBBLOCK_ORDER), (SUBBLOCK_ORDER + 1) as u8) };
+    buddy.finish_reporting_block(merged, true);
+    // At pageblock size the original immediate policy applies.
+    let Some(whole) = buddy.take_reporting_block_from::<SUBBLOCK_ORDER>(42 * HZ) else {
+        return false;
+    };
+    let whole_ok = whole.address() == start && whole.bytes() == 1 << super::BLOCK_ORDER;
+    buddy.finish_reporting_block(whole, true);
+    isolated
+        && ok
+        && whole_ok
+        && buddy.zone_free(zone) == 4 * pages
+        && buddy
+            .take_reporting_block_from::<SUBBLOCK_ORDER>(48 * HZ)
+            .is_none()
+}
+
 pub(crate) fn report() -> String {
     let result = unsafe { LockedFrameAllocator.allocate(PageFrameCount::new(BACKING)) }
         .map(|(base, _)| {
@@ -380,10 +550,19 @@ pub(crate) fn report() -> String {
             let result = run(base);
             let placement = placement_spare(base);
             [
-                result[0], result[1], result[2], result[3], result[4], result[5], placement,
+                result[0],
+                result[1],
+                result[2],
+                result[3],
+                result[4],
+                result[5],
+                placement,
+                subblock(base, FramePlacement::Movable),
+                subblock(base, FramePlacement::Unmovable),
+                mixed_cooldown(base),
             ]
         })
-        .unwrap_or([false; 7]);
+        .unwrap_or([false; 10]);
     let mut report = String::new();
     let accounting = crate::mm::balloon::accounting_selftest();
     let failures = result.iter().filter(|&&ok| !ok).count() + usize::from(!accounting);
@@ -401,6 +580,9 @@ pub(crate) fn report() -> String {
         "reserve",
         "discard_putback",
         "placement_spare",
+        "subblock_movable",
+        "subblock_unmovable",
+        "mixed_cooldown",
     ]
     .into_iter()
     .zip(result)

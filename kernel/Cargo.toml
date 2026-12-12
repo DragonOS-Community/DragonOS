@@ -32,6 +32,8 @@ static_keys_lock_test = ["static_keys_test"]
 # Disabled in ordinary kernels; explicitly enabled by dunitest CI.
 mm_selftest = []
 mm_frame_stats = []
+# Allow free-page reporting down to 512 KiB on hosts supporting that granularity.
+mm_subblock_reporting = []
 # Scheduler group-selection and affinity-placement regression fixtures.
 # Disabled in ordinary kernels; explicitly enabled by dunitest CI.
 sched_selftest = []

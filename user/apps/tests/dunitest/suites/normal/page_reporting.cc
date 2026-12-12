@@ -44,11 +44,13 @@ TEST(PageReporting, KernelOwnershipChecks) {
     }
     for (const char* check : {"ownership", "reported_reuse", "scan_progress",
                               "metadata_lifetime", "reserve", "discard_putback",
+                              "placement_spare", "subblock_movable",
+                              "subblock_unmovable", "mixed_cooldown",
                               "accounting"}) {
         EXPECT_NE(std::string::npos, report.find(std::string(check) + "=ok\n"))
             << report;
     }
-    EXPECT_GE(checks, 7u) << "all ownership and accounting checks must execute";
+    EXPECT_GE(checks, 11u) << "all ownership and accounting checks must execute";
 }
 
 int main(int argc, char** argv) {

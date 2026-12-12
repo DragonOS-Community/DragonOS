@@ -3,12 +3,23 @@
 //! without retaining pointers into the mutable active/empty chains.
 use super::super::{page_frame::PageFrameCount, reserve::ReserveLevel};
 use super::{
-    BuddyAllocator, BuddyZone, FramePlacement, PageList, BUDDY_ORDER_COUNT, MAX_ORDER, MIN_ORDER,
+    BuddyAllocator, BuddyZone, PageList, BLOCK_ORDER, BUDDY_ORDER_COUNT, MAX_ORDER, MIN_ORDER,
 };
 use crate::mm::{page_reporting::ReportingBlock, MemoryManagementArch, PhysAddr};
 
 pub(super) const REPORTED: usize = 1;
-const MIN_REPORT_ORDER: usize = 21;
+const SUBBLOCK_ORDER: usize = 19;
+// Free heads are page-aligned. Bit zero records completed reporting.
+// The remaining low bits encode the first observed second plus one, so
+// a newly inserted head has no history, even after reuse at the same address.
+const ENTRY_FLAGS: usize = (1 << MIN_ORDER) - 1;
+const STAMP_PERIOD: usize = ENTRY_FLAGS >> 1;
+const COOLDOWN_SECONDS: usize = 5;
+
+fn observation_second(ticks: u64) -> usize {
+    ((ticks / crate::time::clocksource::HZ) % STAMP_PERIOD as u64) as usize
+}
+
 const SCAN_BUDGET: usize = 256;
 const PAGE_SCAN_QUANTUM: usize = 16;
 
@@ -60,7 +71,7 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
 
     #[inline]
     pub(super) fn decode_entry(raw: PhysAddr) -> PhysAddr {
-        PhysAddr::new(raw.data() & !REPORTED)
+        PhysAddr::new(raw.data() & !ENTRY_FLAGS)
     }
 
     #[inline]
@@ -101,6 +112,17 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
     }
 
     pub(crate) fn take_reporting_block(&mut self) -> Option<ReportingBlock> {
+        if cfg!(feature = "mm_subblock_reporting") {
+            self.take_reporting_block_from::<SUBBLOCK_ORDER>(crate::time::timer::clock())
+        } else {
+            self.take_reporting_block_from::<BLOCK_ORDER>(0)
+        }
+    }
+
+    fn take_reporting_block_from<const MIN_REPORT_ORDER: usize>(
+        &mut self,
+        ticks: u64,
+    ) -> Option<ReportingBlock> {
         if self.reporting.pending.is_some() {
             return None;
         }
@@ -113,6 +135,7 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
                 .ok()?
                 .0;
         }
+        let now = observation_second(ticks);
         let eligible_orders = MAX_ORDER - MIN_REPORT_ORDER;
         let mut budget = SCAN_BUDGET;
         while budget != 0 {
@@ -141,6 +164,20 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
                 if raw.data() & REPORTED != 0 {
                     continue;
                 }
+                if order < BLOCK_ORDER {
+                    let stamp = (raw.data() & ENTRY_FLAGS) >> 1;
+                    if stamp == 0 {
+                        let marked = PhysAddr::new(raw.data() | ((now + 1) << 1));
+                        unsafe { A::write(Self::entry_virt_addr(metadata, index), marked) };
+                        continue;
+                    }
+                    // Skip the first partial second. A full counter wrap may
+                    // delay reporting but cannot age a freshly inserted head.
+                    let age = (now + STAMP_PERIOD - (stamp - 1)) % STAMP_PERIOD;
+                    if age <= COOLDOWN_SECONDS {
+                        continue;
+                    }
+                }
                 let pages = 1 << (order - MIN_ORDER);
                 // Reporting is optional global work, so preserve the same
                 // low-memory inventory as unrestricted ordinary allocations.
@@ -150,13 +187,9 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
                     continue;
                 }
                 Self::write_page(metadata, header);
-                let address = self.remove_entry(
-                    zone,
-                    order as u8,
-                    FramePlacement::Unmovable,
-                    metadata,
-                    index,
-                );
+                // The metadata ring spans both placement lists at low orders.
+                let class = self.free_block_class(Self::decode_entry(raw), order);
+                let address = self.remove_entry(zone, order as u8, class, metadata, index);
                 self.reporting.pending = Some((address, order as u8));
                 return Some(ReportingBlock::new(address, order as u8));
             }

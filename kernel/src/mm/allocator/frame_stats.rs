@@ -25,8 +25,11 @@ pub(crate) enum Source {
     Dma,
     CompactProbe,
     Compact,
+    Stack,
+    SlabRefill,
+    DirectHeap,
 }
-const NAMES: [&str; 13] = [
+const NAMES: [&str; 16] = [
     "other",
     "anon_read",
     "anon_write",
@@ -40,6 +43,9 @@ const NAMES: [&str; 13] = [
     "dma",
     "compact_probe",
     "compact",
+    "stack",
+    "slab_refill",
+    "direct_heap",
 ];
 
 #[derive(Clone, Copy)]
@@ -187,6 +193,14 @@ pub(super) fn selftest() -> bool {
     tracker.allocate(frame(0), PageFrameCount::ONE, Source::Dma);
     tracker.free(frame(0), PageFrameCount::ONE);
     tracker.free(frame(1), PageFrameCount::ONE);
+    for source in [Source::Stack, Source::SlabRefill, Source::DirectHeap] {
+        tracker.allocate(frame(0), PageFrameCount::ONE, source);
+        tracker.free(frame(0), PageFrameCount::ONE);
+        let counts = tracker.snapshot.counts[source as usize];
+        if counts.allocated != 1 || counts.freed != 1 || counts.peak != 1 {
+            return false;
+        }
+    }
     let s = tracker.snapshot;
     let file = s.counts[Source::File as usize];
     let table = s.counts[Source::Table as usize];
@@ -194,8 +208,8 @@ pub(super) fn selftest() -> bool {
         && s.skipped_alloc == 2
         && s.skipped_free == 2
         && s.unmatched == 1
-        && s.total.allocated == 10
-        && s.total.freed == 10
+        && s.total.allocated == 13
+        && s.total.freed == 13
         && s.total.peak == 4
         && s.counts[Source::Compact as usize].freed == 2
         && s.counts[Source::CompactProbe as usize].freed == 1

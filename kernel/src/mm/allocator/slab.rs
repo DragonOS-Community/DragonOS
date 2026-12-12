@@ -7,7 +7,7 @@ use slabmalloc::*;
 use crate::libs::spinlock::SpinLock;
 use crate::{arch::MMArch, mm::MemoryManagementArch, KERNEL_ALLOCATOR};
 
-use super::kernel_allocator::large_allocation_bytes;
+use super::kernel_allocator::{large_allocation_bytes, PhysicalPurpose};
 
 // 全局slab分配器
 pub(crate) static SLABALLOCATOR: SpinLock<Option<SlabAllocator>> = SpinLock::new(None);
@@ -92,7 +92,12 @@ pub(super) unsafe fn allocate(layout: Layout, no_retry: bool) -> *mut u8 {
         Err(AllocationError::OutOfMemory) => {}
     }
 
-    let raw = KERNEL_ALLOCATOR.alloc_physical(Layout::new::<ObjectPage>(), false, no_retry);
+    let raw = KERNEL_ALLOCATOR.alloc_physical_for(
+        Layout::new::<ObjectPage>(),
+        false,
+        no_retry,
+        PhysicalPurpose::SlabRefill,
+    );
     let mut spare = if raw.is_null() {
         None
     } else {

@@ -3,7 +3,7 @@ use klog_types::{AllocLogItem, LogSource};
 use crate::{
     arch::mm::LockedFrameAllocator,
     debug::klog::mm::mm_debug_log,
-    mm::{MMArch, MemoryManagementArch, VirtAddr},
+    mm::{MMArch, MemoryManagementArch, PhysAddr, VirtAddr},
 };
 
 use core::{
@@ -30,6 +30,43 @@ pub trait LocalAlloc {
 }
 
 pub struct KernelAllocator;
+
+/// Classify physical backing at handoff, independently of the layout size.
+pub(crate) enum PhysicalPurpose {
+    DirectHeap,
+    SlabRefill,
+    Stack,
+}
+
+impl PhysicalPurpose {
+    #[inline]
+    pub(crate) unsafe fn allocate_frames(
+        self,
+        count: PageFrameCount,
+        no_retry: bool,
+    ) -> Option<(PhysAddr, PageFrameCount)> {
+        #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+        {
+            use super::{frame_stats::Source, page_frame::FrameAllocationRequest};
+
+            // Both x86 entry points submit the same unbounded kernel request.
+            let _ = no_retry;
+            let source = match self {
+                Self::DirectHeap => Source::DirectHeap,
+                Self::SlabRefill => Source::SlabRefill,
+                Self::Stack => Source::Stack,
+            };
+            let request = FrameAllocationRequest::kernel(count, PhysAddr::new(usize::MAX));
+            LockedFrameAllocator.allocate_request(request.with_source(source))
+        }
+        #[cfg(not(all(feature = "mm_frame_stats", target_arch = "x86_64")))]
+        if no_retry {
+            LockedFrameAllocator.allocate_below(count, PhysAddr::new(usize::MAX))
+        } else {
+            LockedFrameAllocator.allocate(count)
+        }
+    }
+}
 
 /// Bytes currently owned by kernel heap allocations that bypass the size-class
 /// allocator and are backed directly by buddy pages.
@@ -66,14 +103,10 @@ impl KernelAllocator {
         &self,
         layout: Layout,
         no_retry: bool,
+        purpose: PhysicalPurpose,
     ) -> Result<NonNull<[u8]>, AllocError> {
         let page_frame_count = buddy_frame_count(layout);
-        let allocation = if no_retry {
-            LockedFrameAllocator
-                .allocate_below(page_frame_count, crate::mm::PhysAddr::new(usize::MAX))
-        } else {
-            LockedFrameAllocator.allocate(page_frame_count)
-        };
+        let allocation = purpose.allocate_frames(page_frame_count, no_retry);
         let (phy_addr, allocated_frame_count) = allocation.ok_or(AllocError)?;
         if allocated_frame_count != page_frame_count {
             LockedFrameAllocator.free(phy_addr, allocated_frame_count);
@@ -111,11 +144,21 @@ impl KernelAllocator {
         zeroed: bool,
         no_retry: bool,
     ) -> *mut u8 {
+        self.alloc_physical_for(layout, zeroed, no_retry, PhysicalPurpose::DirectHeap)
+    }
+
+    pub(crate) unsafe fn alloc_physical_for(
+        &self,
+        layout: Layout,
+        zeroed: bool,
+        no_retry: bool,
+        purpose: PhysicalPurpose,
+    ) -> *mut u8 {
         if layout.size() == 0 {
             return layout.align() as *mut u8;
         }
         let pointer = if allocator_select_condition(layout) {
-            self.alloc_in_buddy(layout, no_retry)
+            self.alloc_in_buddy(layout, no_retry, purpose)
                 .map(|allocation| allocation.as_mut_ptr())
                 .unwrap_or_default()
         } else {

@@ -17,7 +17,7 @@ use crate::{
     KERNEL_ALLOCATOR,
 };
 
-use super::kernel_allocator::LocalAlloc;
+use super::kernel_allocator::{LocalAlloc, PhysicalPurpose};
 
 /// A hardware-visible page whose allocation and release use the same layout.
 #[repr(C, align(4096))]
@@ -77,7 +77,16 @@ impl<T> PhysicalBox<T> {
     }
 
     pub(crate) fn try_new_zeroed() -> Result<PhysicalBox<MaybeUninit<T>>, AllocError> {
-        let raw = allocate(Layout::new::<T>(), true)?;
+        Self::try_new_zeroed_for(PhysicalPurpose::DirectHeap)
+    }
+
+    pub(crate) fn try_new_zeroed_for(
+        purpose: PhysicalPurpose,
+    ) -> Result<PhysicalBox<MaybeUninit<T>>, AllocError> {
+        let raw = unsafe {
+            KERNEL_ALLOCATOR.alloc_physical_for(Layout::new::<T>(), true, false, purpose)
+        };
+        let raw = NonNull::new(raw).ok_or(AllocError)?;
         Ok(PhysicalBox(unsafe { Box::from_raw(raw.cast().as_ptr()) }))
     }
 }

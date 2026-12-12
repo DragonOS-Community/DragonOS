@@ -7,6 +7,7 @@ use super::{
     Work, WorkQueue, WritebackControl, PAGECACHE_IO_WORKERS,
 };
 use crate::{
+    cgroup::memory::io::MemoryIoSource,
     filesystem::vfs::WritebackError,
     libs::resource_wait::{ResourceMutex, ResourceMutexGuard},
 };
@@ -1530,6 +1531,7 @@ pub(super) struct ClaimedWritebackBatch {
     writeback_incarnation: u64,
     entries: Vec<(usize, Arc<PageEntry>, Arc<Page>)>,
     guards: Vec<WritebackGuard>,
+    source: Option<MemoryIoSource>,
     data: Vec<u8>,
 }
 
@@ -2088,6 +2090,7 @@ impl PageCacheManager {
             retry_writeback_tag,
             writeback_incarnation,
             entries: prepared,
+            source: None,
             guards,
             data,
         }))
@@ -2217,7 +2220,9 @@ impl PageCacheManager {
     pub(super) fn snapshot_writeback_batch(
         batch: &mut ClaimedWritebackBatch,
     ) -> Result<(), SystemError> {
-        for ((page_index, entry, page), guard) in batch.entries.iter().zip(batch.guards.iter()) {
+        for (position, ((page_index, entry, page), guard)) in
+            batch.entries.iter().zip(batch.guards.iter()).enumerate()
+        {
             let page_start = page_index
                 .checked_mul(MMArch::PAGE_SIZE)
                 .ok_or(SystemError::EOVERFLOW)?;
@@ -2234,6 +2239,14 @@ impl PageCacheManager {
             // payload; it does not undo the claimed writeback state.
             batch.cache.mkclean_page(*page_index, false)?;
             let mut page_guard = page.write();
+            // Submission must not reacquire a page lock. Preserve the first
+            // owner even for an empty payload or an uncharged first page.
+            if position == 0 {
+                batch.source = page_guard
+                    .memory_account()
+                    .zip(entry.storage.object_account())
+                    .map(|(account, objects)| MemoryIoSource::from_owners(account, objects));
+            }
             // A front writer and this clear-for-I/O transition both hold the
             // exact page lock.  Recheck dirty-set membership under `inner`
             // before clearing: if a writer already published a successor
@@ -2272,13 +2285,7 @@ impl PageCacheManager {
         // Keep the first page/entry's existing receipts as the allocation
         // source for stacked lower I/O, matching Linux's first-bio choice.
         // Mixed-owner batches do not migrate already charged upper pages.
-        let source = batch.entries.first().and_then(|(_, entry, page)| {
-            Some(crate::cgroup::memory::io::MemoryIoSource::from_owners(
-                page.memory_account()?,
-                entry.storage.object_account()?,
-            ))
-        });
-        let _source_scope = source.as_ref().map(|source| source.enter());
+        let _source_scope = batch.source.as_ref().map(MemoryIoSource::enter);
         let submission = batch.submission.take();
         let submission_cache = batch.cache.clone();
         let submission_epoch = batch.retry_writeback_tag;

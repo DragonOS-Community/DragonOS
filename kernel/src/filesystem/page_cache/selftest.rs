@@ -771,6 +771,8 @@ type PageCacheWritebackProgressCallback =
     Arc<dyn Fn(PageCacheWritebackProgressOutcome) + Send + Sync>;
 
 struct PageCacheSubmissionSelftestState {
+    expected_source: Option<(Arc<MemoryAccount>, Arc<ObjectAccount>)>,
+    matched_source: AtomicBool,
     bind_attempts: AtomicUsize,
     bound: AtomicUsize,
     submitted: AtomicUsize,
@@ -823,6 +825,8 @@ impl core::fmt::Debug for PageCacheSubmissionSelftestState {
 impl Default for PageCacheSubmissionSelftestState {
     fn default() -> Self {
         Self {
+            expected_source: None,
+            matched_source: AtomicBool::new(false),
             bind_attempts: AtomicUsize::new(0),
             bound: AtomicUsize::new(0),
             submitted: AtomicUsize::new(0),
@@ -986,6 +990,13 @@ impl PageCacheWritebackSubmission for PageCacheSubmissionSelftestToken {
         descriptor: &PageCacheWritebackDescriptor,
         data: &[u8],
     ) -> Result<PageCacheWritebackSubmitResult, SystemError> {
+        if let Some((page, object)) = &self.state.expected_source {
+            let (actual_page, actual_object) = MemoryIoSource::current_allocation_owners();
+            self.state.matched_source.store(
+                Arc::ptr_eq(page, &actual_page) && Arc::ptr_eq(object, &actual_object),
+                Ordering::Release,
+            );
+        }
         if self.state.admission_depth.load(Ordering::Acquire) == 0 {
             self.state
                 .submitted_after_admission
@@ -4496,7 +4507,12 @@ pub(crate) fn run_accounting_debug_selftest() -> Result<alloc::string::String, S
     // The synthetic backend's legacy write function deliberately fails, so
     // every successful token path would expose a regression which silently
     // fell back to write_pages().
-    let submission_state = Arc::new(PageCacheSubmissionSelftestState::default());
+    let owner = MemoryAccount::new(0, None)?;
+    let objects = ObjectAccount::new_for_selftest(&owner)?;
+    let submission_state = Arc::new(PageCacheSubmissionSelftestState {
+        expected_source: Some((owner.clone(), objects.clone())),
+        ..Default::default()
+    });
     let submission_backend = Arc::new(PageCacheSubmissionSelftestBackend {
         state: submission_state.clone(),
         admission_order: PageCacheWritebackAdmissionOrder::AdmissionBeforeInvalidate,
@@ -4507,7 +4523,12 @@ pub(crate) fn run_accounting_debug_selftest() -> Result<alloc::string::String, S
     // so the production front-dirty publisher exercises its state machine
     // without asking a deliberately absent file mapping for retention.
     let submission_cache = PageCache::new_shmem(None, Some(submission_backend_dyn.clone()));
-    let submission_page0 = submission_cache.get_or_create_page_zero(0)?;
+    // Give only the first page and its entry distinct allocation owners.
+    // Submission must inherit both even after the producer scope has ended.
+    let submission_page0 = {
+        let _scope = MemoryIoSource::from_owners(&owner, &objects).enter();
+        submission_cache.get_or_create_page_zero(0)?
+    };
     let submission_page1 = submission_cache.get_or_create_page_zero(1)?;
     // A Token declaration is already sufficient to forbid the legacy
     // one-page helper.  This covers the interval before the first normal
@@ -4610,7 +4631,8 @@ pub(crate) fn run_accounting_debug_selftest() -> Result<alloc::string::String, S
         let page_locked = submission_page0.write();
         !submission_cache.try_mark_page_writeback(0, page_locked.phys_address())
     };
-    let multi_page_descriptor_ok = submission_state.first_index.load(Ordering::Acquire) == 0
+    let multi_page_descriptor_ok = submission_state.matched_source.load(Ordering::Acquire)
+        && submission_state.first_index.load(Ordering::Acquire) == 0
         && submission_state.last_index.load(Ordering::Acquire) == 1
         && submission_state.file_size.load(Ordering::Acquire) == token_file_size
         && submission_state.valid_bytes.load(Ordering::Acquire) == token_file_size

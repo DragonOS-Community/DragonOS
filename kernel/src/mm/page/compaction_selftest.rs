@@ -310,7 +310,7 @@ impl Fixture {
                 return false;
             };
             let data = page.read();
-            if page
+            if data
                 .memory_account()
                 .is_none_or(|account| !Arc::ptr_eq(account, &self.account))
                 || !data.flags().contains(PageFlags::PG_LRU)

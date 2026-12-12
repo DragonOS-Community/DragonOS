@@ -843,8 +843,7 @@ pub(crate) fn compaction_candidate(
         let Some(data) = page.try_read() else {
             continue;
         };
-        if page.contiguous_owner.is_some()
-            || !data.individually_owns_frame
+        if !data.individually_owns_frame()
             || data.backing_lifetime_pins != 0
             || data.intrinsic_unevictable
             || data.flags.intersects(
@@ -1697,8 +1696,7 @@ impl PageReclaimer {
         let PageType::File(info) = guard.page_type() else {
             return progress;
         };
-        if page.contiguous_owner.is_some()
-            || !guard.individually_owns_frame
+        if !guard.individually_owns_frame()
             || guard.map_count() != 0
             || guard.flags().intersects(
                 PageFlags::PG_DIRTY | PageFlags::PG_WRITEBACK | PageFlags::PG_UNEVICTABLE,
@@ -1707,7 +1705,7 @@ impl PageReclaimer {
             return progress;
         }
         let index = info.index;
-        let account = page.memory_account().cloned();
+        let account = guard.memory_account().cloned();
         cache = info.page_cache.upgrade();
         if cache.as_ref().is_some_and(|cache| {
             cache.mapping_unevictable() || !cache.manager().supports_clean_reclaim()
@@ -1788,8 +1786,7 @@ impl PageReclaimer {
         let PageType::File(info) = guard.page_type() else {
             return progress;
         };
-        if page.contiguous_owner.is_some()
-            || !guard.individually_owns_frame
+        if !guard.individually_owns_frame()
             || guard
                 .flags()
                 .intersects(PageFlags::PG_UNEVICTABLE | PageFlags::PG_WRITEBACK)
@@ -1797,7 +1794,7 @@ impl PageReclaimer {
             return progress;
         }
         let index = info.index;
-        let account = page.memory_account().cloned();
+        let account = guard.memory_account().cloned();
         cache = info.page_cache.upgrade();
         if cache.as_ref().is_some_and(|cache| {
             cache.mapping_unevictable() || !cache.manager().supports_clean_reclaim()
@@ -2099,7 +2096,7 @@ impl PageReclaimer {
 }
 
 bitflags! {
-    pub struct PageFlags: u64 {
+    pub struct PageFlags: u32 {
         const PG_LOCKED = 1 << 0;
         const PG_WRITEBACK = 1 << 1;
         const PG_REFERENCED = 1 << 2;
@@ -2129,12 +2126,21 @@ pub struct Page {
     access_state: AtomicUsize,
     /// 页面所在物理地址
     phys_addr: PhysAddr,
-    /// Pins a bulk allocation when this page is one member of a contiguous
-    /// run. Ordinary pages own and release their frame individually.
-    contiguous_owner: Option<Arc<ContiguousFrameOwner>>,
-    /// Unique charge for an ordinary frame; contiguous runs keep theirs in
-    /// the shared frame owner. Dropped after the physical owner fields above.
-    memory_charge: Option<MemoryCharge>,
+}
+
+#[derive(Debug)]
+enum FrameOwner {
+    Individual(Option<MemoryCharge>),
+    Contiguous(Arc<ContiguousFrameOwner>),
+}
+
+impl FrameOwner {
+    fn charge(&self) -> Option<&MemoryCharge> {
+        match self {
+            Self::Individual(charge) => charge.as_ref(),
+            Self::Contiguous(owner) => owner.memory_charge.as_ref(),
+        }
+    }
 }
 
 impl Page {
@@ -2178,17 +2184,12 @@ impl Page {
             phys_addr,
             page_type,
             flags,
-            true,
-            memory_charge
-                .as_ref()
-                .map(|charge| (charge.account().clone(), charge.kind())),
+            FrameOwner::Individual(memory_charge),
         );
         let page = Arc::try_new(Self {
             inner: RwSem::new_resource(inner),
             access_state: AtomicUsize::new(0),
             phys_addr,
-            contiguous_owner: None,
-            memory_charge,
         })
         .map_err(|_| MemoryAllocationError::Physical)?;
         // The unlocked birth API publishes manager/LRU together. Construction
@@ -2202,22 +2203,11 @@ impl Page {
         flags: PageFlags,
         owner: Arc<ContiguousFrameOwner>,
     ) -> Result<Arc<Page>, SystemError> {
-        let inner = InnerPage::new(
-            phys_addr,
-            page_type,
-            flags,
-            false,
-            owner
-                .memory_charge
-                .as_ref()
-                .map(|charge| (charge.account().clone(), charge.kind())),
-        );
+        let inner = InnerPage::new(phys_addr, page_type, flags, FrameOwner::Contiguous(owner));
         Arc::try_new(Self {
             inner: RwSem::new_resource(inner),
             access_state: AtomicUsize::new(0),
             phys_addr,
-            contiguous_owner: Some(owner),
-            memory_charge: None,
         })
         .map_err(|_| SystemError::ENOMEM)
     }
@@ -2269,32 +2259,15 @@ impl Page {
             new_phys,
             page_type,
             flags,
-            true,
-            memory_charge
-                .as_ref()
-                .map(|charge| (charge.account().clone(), charge.kind())),
+            FrameOwner::Individual(memory_charge),
         );
         raw.remaining = 0;
         Arc::try_new(Self {
             inner: RwSem::new_resource(inner),
             access_state: AtomicUsize::new(0),
             phys_addr: new_phys,
-            contiguous_owner: None,
-            memory_charge,
         })
         .map_err(|_| SystemError::ENOMEM)
-    }
-
-    /// Ownership is immutable for ordinary pages, including offline accounts.
-    pub(crate) fn memory_account(&self) -> Option<&Arc<MemoryAccount>> {
-        self.memory_charge
-            .as_ref()
-            .or_else(|| {
-                self.contiguous_owner
-                    .as_ref()
-                    .and_then(|owner| owner.memory_charge.as_ref())
-            })
-            .map(MemoryCharge::account)
     }
 
     #[inline(always)]
@@ -2323,10 +2296,11 @@ impl Page {
     }
 
     pub(crate) fn shares_contiguous_frame_owner(&self, other: &Self) -> bool {
-        match (&self.contiguous_owner, &other.contiguous_owner) {
-            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-            _ => false,
-        }
+        let owner = match &self.read().owner {
+            FrameOwner::Contiguous(owner) => owner.clone(),
+            FrameOwner::Individual(_) => return false,
+        };
+        matches!(&other.read().owner, FrameOwner::Contiguous(right) if Arc::ptr_eq(&owner, right))
     }
 }
 
@@ -2349,22 +2323,13 @@ pub struct InnerPage {
     phys_addr: PhysAddr,
     /// 页面类型
     page_type: PageType,
-    /// Ordinary pages return their own frame. Bulk pages instead pin a shared
-    /// contiguous owner stored by `Page`.
-    individually_owns_frame: bool,
-    /// Only state statistics, not another budget. Keep the original data-page
-    /// generation even when the task is migrated or that generation retires.
-    memory_stats: Option<(Arc<MemoryAccount>, MemoryKind)>,
+    /// Statistics borrow the original charge. Drop the owner only after
+    /// frame retirement and the final state updates in InnerPage::drop.
+    owner: FrameOwner,
 }
 
 impl InnerPage {
-    fn new(
-        phys_addr: PhysAddr,
-        page_type: PageType,
-        flags: PageFlags,
-        individually_owns_frame: bool,
-        memory_stats: Option<(Arc<MemoryAccount>, MemoryKind)>,
-    ) -> Self {
+    fn new(phys_addr: PhysAddr, page_type: PageType, flags: PageFlags, owner: FrameOwner) -> Self {
         let intrinsic_unevictable =
             flags.contains(PageFlags::PG_UNEVICTABLE) && !matches!(page_type, PageType::File(_));
         let mut page = Self {
@@ -2374,8 +2339,7 @@ impl InnerPage {
             flags: PageFlags::empty(),
             phys_addr,
             page_type,
-            individually_owns_frame,
-            memory_stats,
+            owner,
         };
         page.set_flags(flags);
         page
@@ -2431,7 +2395,11 @@ impl InnerPage {
     }
 
     pub(crate) fn individually_owns_frame(&self) -> bool {
-        self.individually_owns_frame
+        matches!(self.owner, FrameOwner::Individual(_))
+    }
+
+    pub(crate) fn memory_account(&self) -> Option<&Arc<MemoryAccount>> {
+        self.owner.charge().map(MemoryCharge::account)
     }
 
     /// 判断当前物理页是否能被回
@@ -2597,7 +2565,8 @@ impl InnerPage {
     }
 
     fn account_memory_stat(&self, stat: MemoryStat, add: bool) {
-        if let Some((account, kind)) = self.memory_stats.as_ref() {
+        if let Some(charge) = self.owner.charge() {
+            let kind = charge.kind();
             // Shmem contributes to file_mapped, but without a backing-store
             // writeback mapping its dirty bit is not Linux NR_FILE_DIRTY.
             let accounted = match stat {
@@ -2609,11 +2578,11 @@ impl InnerPage {
                 | MemoryStat::PgActivate
                 | MemoryStat::PgDeactivate => true,
                 MemoryStat::FileMapped => matches!(kind, MemoryKind::File | MemoryKind::Shmem),
-                MemoryStat::FileDirty | MemoryStat::FileWriteback => *kind == MemoryKind::File,
+                MemoryStat::FileDirty | MemoryStat::FileWriteback => kind == MemoryKind::File,
                 _ => false,
             };
             if accounted {
-                account.adjust_stat(stat, 1, add);
+                charge.account().adjust_stat(stat, 1, add);
             }
         }
     }
@@ -2622,7 +2591,7 @@ impl InnerPage {
         if !flags.contains(PageFlags::PG_LRU) || flags.contains(PageFlags::PG_UNEVICTABLE) {
             return None;
         }
-        let (_, kind) = self.memory_stats.as_ref()?;
+        let kind = self.owner.charge()?.kind();
         let active = flags.contains(PageFlags::PG_ACTIVE);
         match (kind, active) {
             (MemoryKind::File, false) => Some(MemoryStat::InactiveFile),
@@ -2689,7 +2658,7 @@ impl Drop for InnerPage {
             "page drop when map count is non-zero"
         );
 
-        if self.individually_owns_frame {
+        if self.individually_owns_frame() {
             unsafe {
                 deallocate_page_frames(PhysPageFrame::new(self.phys_addr), PageFrameCount::new(1))
             };

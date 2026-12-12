@@ -614,7 +614,6 @@ fn relocate(
             .as_ptr::<u8>()
             .copy_from_nonoverlapping(source_address.as_ptr::<u8>(), MMArch::PAGE_SIZE);
     }
-    new.memory_charge = old.memory_charge.take();
     let old_inner = old.inner.get_mut();
     let new_inner = new.inner.get_mut();
     mem::swap(old_inner, new_inner);

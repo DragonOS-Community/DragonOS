@@ -310,13 +310,18 @@ fn zone_dense_slots_preserve_alignment_and_contents() -> Result<(), AllocationEr
     let mut pager = Pager::new();
     let mut zone = ZoneAllocator::new();
     let layout = |size, align| Layout::from_size_align(size, align).unwrap();
+    let compact = layout(176, 16);
     let dense = layout(208, 16);
     let aligned = layout(208, 32);
     assert_eq!(ZoneAllocator::get_max_size(128), Some(128));
-    assert_eq!(ZoneAllocator::get_max_size(129), Some(208));
+    assert_eq!(ZoneAllocator::get_max_size(129), Some(176));
+    assert_eq!(ZoneAllocator::get_max_size(176), Some(176));
+    assert_eq!(ZoneAllocator::get_max_size(177), Some(208));
+    assert_eq!(ZoneAllocator::allocation_size(layout(176, 32)), Some(256));
     assert_eq!(ZoneAllocator::get_max_size(208), Some(208));
     assert_eq!(ZoneAllocator::get_max_size(209), Some(256));
     unsafe {
+        zone.refill(compact, pager.allocate_page().unwrap())?;
         zone.refill(dense, pager.allocate_page().unwrap())?;
         zone.refill(aligned, pager.allocate_page().unwrap())?;
     }
@@ -328,7 +333,8 @@ fn zone_dense_slots_preserve_alignment_and_contents() -> Result<(), AllocationEr
     for _ in 0..2 {
         let mut live = Vec::new();
         for (count, stride, layouts) in [
-            (19, 208, [layout(129, 8), dense, layout(201, 16)]),
+            (22, 176, [layout(129, 8), compact, layout(171, 16)]),
+            (19, 208, [layout(177, 8), dense, layout(201, 16)]),
             (15, 256, [aligned, layout(129, 256), layout(209, 8)]),
         ] {
             for i in 0..count {

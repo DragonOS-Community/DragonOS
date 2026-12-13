@@ -329,6 +329,33 @@ pub(crate) unsafe fn uninit_slice<T>(
     )))
 }
 
+pub(crate) fn uninit_socket_slice<T>(
+    plan: HeapPlan,
+    len: usize,
+    charge: &mut SockCharge,
+) -> Result<Box<[MaybeUninit<T>]>, AllocError> {
+    let layout = Layout::array::<T>(len).map_err(|_| AllocError)?;
+    let mut storage = unsafe { uninit_slice::<T>(plan, len, charge.bytes())? };
+    charge.shrink_to(unsafe { actual_footprint(storage.as_mut_ptr().cast(), layout) });
+    Ok(storage)
+}
+
+pub(crate) fn zeroed_socket_bytes(
+    plan: HeapPlan,
+    len: usize,
+    charge: &mut SockCharge,
+) -> Result<Box<[u8]>, AllocError> {
+    let mut storage = uninit_socket_slice::<u8>(plan, len, charge)?;
+    let ptr = storage.as_mut_ptr().cast::<u8>();
+    // A virtual plan can fall back to physical storage. Only a fresh
+    // try_global_alloc payload is guaranteed to be zeroed on return.
+    if len != 0 && !is_virtual(ptr) {
+        unsafe { ptr.write_bytes(0, len) };
+    }
+    // Both backends now provide initialized bytes, including any partial page.
+    Ok(unsafe { storage.assume_init() })
+}
+
 /// Only PageCache's map backing needs allocator injection. The account remains
 /// with its explicit owner; this value controls storage selection only.
 #[derive(Clone, Copy, Debug, Default)]
@@ -451,6 +478,33 @@ pub(crate) fn selftest() -> bool {
             if !rejected || account.current_pages() != 0 || root.current_pages() != 0 {
                 return Ok(false);
             }
+        }
+        let socket = Arc::new(SockAccount::prepare(&account).map_err(|_| SystemError::ENOMEM)?);
+        for (size, force_fallback) in [(0, false), (len + 17, false), (len, true)] {
+            let layout = Layout::array::<u8>(size).map_err(|_| SystemError::ENOMEM)?;
+            let (plan, mut receipt) =
+                socket_plan(&socket, layout).map_err(|_| SystemError::ENOMEM)?;
+            if size != 0 && plan != HeapPlan::Virtual {
+                return Ok(false);
+            }
+            // Lose task-context eligibility after admission to force the direct retry.
+            let guard = force_fallback.then(crate::process::preempt::PreemptGuard::new);
+            let mut storage =
+                zeroed_socket_bytes(plan, size, &mut receipt).map_err(|_| SystemError::ENOMEM)?;
+            drop(guard);
+            let valid = storage.len() == size
+                && is_virtual(storage.as_mut_ptr()) == (size != 0 && !force_fallback)
+                && storage.iter().all(|byte| *byte == 0)
+                && receipt.bytes() == unsafe { actual_footprint(storage.as_mut_ptr(), layout) };
+            storage.fill(0x75);
+            drop_box(storage, Some(AllocationCharge::Socket(receipt)));
+            if !valid {
+                return Ok(false);
+            }
+        }
+        drop(socket);
+        if account.current_pages() != 0 {
+            return Ok(false);
         }
         let (mut bytes, charge) =
             object_vec::<u8>(owner, KernelByteKind::SlabUnreclaimable, len + 17)

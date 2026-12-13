@@ -8,7 +8,7 @@ use smoltcp::phy::{RouteCookie, EMPTY_ROUTE_COOKIE};
 use crate::filesystem::epoll::EPollEventType;
 use crate::libs::rwsem::RwSem;
 use crate::mm::allocation::MemoryAllocationError;
-use crate::net::socket::buffer::{try_owned_buffer, SocketMemory};
+use crate::net::socket::buffer::{try_owned_bytes, SocketMemory};
 use crate::net::socket::{
     self,
     inet::common::port::{TcpBindDomain, TcpPortOwner, TcpPortReservation},
@@ -205,18 +205,10 @@ fn new_smoltcp_socket_with_size(
     tx_size: usize,
     memory: &SocketMemory,
 ) -> Result<smoltcp::socket::tcp::Socket<'static>, MemoryAllocationError> {
-    let rx_buffer = tcp::SocketBuffer::from_owned(try_owned_buffer(
-        &memory.sock,
-        &memory.creator,
-        rx_size,
-        0u8,
-    )?);
-    let tx_buffer = tcp::SocketBuffer::from_owned(try_owned_buffer(
-        &memory.sock,
-        &memory.creator,
-        tx_size,
-        0u8,
-    )?);
+    let rx_buffer =
+        tcp::SocketBuffer::from_owned(try_owned_bytes(&memory.sock, &memory.creator, rx_size)?);
+    let tx_buffer =
+        tcp::SocketBuffer::from_owned(try_owned_bytes(&memory.sock, &memory.creator, tx_size)?);
     let mut socket = socket_with_buffers(rx_buffer, tx_buffer);
     assert!(socket.set_send_buffer_limit(tx_size));
     assert!(socket.set_receive_buffer_limit(rx_size));

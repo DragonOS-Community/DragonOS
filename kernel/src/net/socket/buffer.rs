@@ -58,37 +58,7 @@ pub(crate) struct SockBuffer<T> {
     body: OwnedBox<SockBufferBody<T>>,
 }
 
-impl<T: Copy> SockBuffer<T> {
-    pub fn try_new(
-        sock: &Arc<SockAccount>,
-        creator: &Arc<ObjectAccount>,
-        capacity: usize,
-        initial: T,
-    ) -> Result<Self, MemoryAllocationError> {
-        let layout = Layout::array::<T>(capacity).map_err(|_| SystemError::EINVAL)?;
-        let body =
-            OwnedBox::<SockBufferBody<T>>::prepare(creator, KernelByteKind::SlabUnreclaimable)?
-                .try_allocate()
-                .map_err(|_| SystemError::ENOMEM)?;
-        let (plan, mut charge) = heap::socket_plan(sock, layout)?;
-        let mut storage = unsafe { heap::uninit_slice::<T>(plan, capacity, charge.bytes()) }
-            .map_err(|_| SystemError::ENOMEM)?;
-        unsafe { charge.shrink_to(heap::actual_footprint(storage.as_mut_ptr().cast(), layout)) };
-
-        for slot in storage.iter_mut() {
-            slot.write(initial);
-        }
-        // Every element has just been initialized. T: Copy has no fallible
-        // clone or destructor side effect; no resource is published yet.
-        let storage = unsafe { storage.assume_init() };
-        Ok(Self {
-            body: body.init(SockBufferBody {
-                storage,
-                charge: Some(charge),
-            }),
-        })
-    }
-
+impl<T> SockBuffer<T> {
     pub fn charge_mut(&mut self) -> &mut SockCharge {
         self.body
             .charge
@@ -109,14 +79,37 @@ impl<T> AsMut<[T]> for SockBuffer<T> {
     }
 }
 
-pub(crate) fn try_owned_buffer<T: Copy + core::fmt::Debug + Send + Sync + 'static>(
+fn try_owned_buffer_with<T: Copy + core::fmt::Debug + Send + Sync + 'static>(
     sock: &Arc<SockAccount>,
     creator: &Arc<ObjectAccount>,
     capacity: usize,
-    initial: T,
+    allocate: impl FnOnce(
+        heap::HeapPlan,
+        usize,
+        &mut SockCharge,
+    ) -> Result<Box<[T]>, core::alloc::AllocError>,
 ) -> Result<Box<dyn smoltcp::storage::OwnedBuffer<T>>, MemoryAllocationError> {
-    let storage = SockBuffer::try_new(sock, creator, capacity, initial)?;
-    Ok(Box::try_new(storage).map_err(|_| SystemError::ENOMEM)?)
+    let layout = Layout::array::<T>(capacity).map_err(|_| SystemError::EINVAL)?;
+    let body = OwnedBox::<SockBufferBody<T>>::prepare(creator, KernelByteKind::SlabUnreclaimable)?
+        .try_allocate()
+        .map_err(|_| SystemError::ENOMEM)?;
+    let (plan, mut charge) = heap::socket_plan(sock, layout)?;
+    let storage = allocate(plan, capacity, &mut charge).map_err(|_| SystemError::ENOMEM)?;
+    let buffer = SockBuffer {
+        body: body.init(SockBufferBody {
+            storage,
+            charge: Some(charge),
+        }),
+    };
+    Ok(Box::try_new(buffer).map_err(|_| SystemError::ENOMEM)?)
+}
+
+pub(crate) fn try_owned_bytes(
+    sock: &Arc<SockAccount>,
+    creator: &Arc<ObjectAccount>,
+    capacity: usize,
+) -> Result<Box<dyn smoltcp::storage::OwnedBuffer<u8>>, MemoryAllocationError> {
+    try_owned_buffer_with(sock, creator, capacity, heap::zeroed_socket_bytes)
 }
 
 /// The two independently allocated packet rings retain their own physical
@@ -127,13 +120,20 @@ pub(crate) fn try_owned_packet_buffer<H: Copy + core::fmt::Debug + Send + Sync +
     metadata_capacity: usize,
     payload_capacity: usize,
 ) -> Result<smoltcp::storage::PacketBuffer<'static, H>, MemoryAllocationError> {
-    let metadata = try_owned_buffer(
+    let metadata = try_owned_buffer_with(
         &memory.sock,
         &memory.creator,
         metadata_capacity,
-        smoltcp::storage::PacketMetadata::EMPTY,
+        |plan, len, charge| {
+            let mut storage = heap::uninit_socket_slice(plan, len, charge)?;
+            for slot in storage.iter_mut() {
+                slot.write(smoltcp::storage::PacketMetadata::EMPTY);
+            }
+            // All packet descriptors have been initialized with their empty value.
+            Ok(unsafe { storage.assume_init() })
+        },
     )?;
-    let payload = try_owned_buffer(&memory.sock, &memory.creator, payload_capacity, 0u8)?;
+    let payload = try_owned_bytes(&memory.sock, &memory.creator, payload_capacity)?;
     Ok(smoltcp::storage::PacketBuffer::from_owned(
         metadata, payload,
     ))

@@ -727,12 +727,8 @@ impl TcpSocket {
                 }
             };
             let mut candidate = if capacity != 0 && size > capacity {
-                match crate::net::socket::buffer::try_owned_buffer(
-                    &self.memory.sock,
-                    &creator,
-                    size,
-                    0u8,
-                ) {
+                match crate::net::socket::buffer::try_owned_bytes(&self.memory.sock, &creator, size)
+                {
                     Ok(buffer) => Some(smoltcp::socket::tcp::SocketBuffer::from_owned(buffer)),
                     Err(error) => {
                         drop(operation);

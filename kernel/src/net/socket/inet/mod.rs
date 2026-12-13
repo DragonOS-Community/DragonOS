@@ -45,9 +45,19 @@ pub trait InetSocket: Socket {
     /// 通知socket发生的事件
     fn on_iface_events(&self);
 
+    /// Refresh state before a namespace TCP broadcast. A socket may suppress
+    /// this broadcast only when it can prove there is no event to deliver.
+    fn on_tcp_poll(&self) -> bool {
+        self.on_iface_events();
+        true
+    }
+
     fn notify(&self) {
         self.on_iface_events();
+        self.notify_waiters();
+    }
 
+    fn notify_waiters(&self) {
         // Wake threads blocked on this socket (send/recv/connect/accept).
         // Without this, only epoll waiters are woken and blocking syscalls can hang.
         let _woken = self.wait_queue().wake_all();

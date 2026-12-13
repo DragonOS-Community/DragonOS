@@ -17,6 +17,7 @@
 #include <errno.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -190,6 +191,42 @@ TEST(TcpListenPollSemantics, BackgroundPollDoesNotPoisonListener) {
     PollOutcome pending = PollFd(listener.Get(), POLLIN, 2000);
     EXPECT_EQ(pending.ret, 1);
     EXPECT_NE(pending.revents & POLLIN, 0) << "revents=" << pending.revents;
+}
+
+TEST(TcpListenPollSemantics, UnrelatedListenerCloseDoesNotMakeEpollReadable) {
+    FdGuard listener(NewTcpSocket());
+    ASSERT_GE(listener.Get(), 0);
+    const uint16_t port = BindLoopback(listener.Get());
+    ASSERT_EQ(listen(listener.Get(), SOMAXCONN), 0);
+
+    FdGuard epfd(epoll_create1(EPOLL_CLOEXEC));
+    ASSERT_GE(epfd.Get(), 0);
+    epoll_event event {};
+    event.events = EPOLLIN;
+    event.data.fd = listener.Get();
+    ASSERT_EQ(epoll_ctl(epfd.Get(), EPOLL_CTL_ADD, listener.Get(), &event), 0);
+    ASSERT_EQ(PollFd(epfd.Get(), POLLIN, 0).ret, 0);
+
+    {
+        FdGuard other(NewTcpSocket());
+        ASSERT_GE(other.Get(), 0);
+        BindLoopback(other.Get());
+        ASSERT_EQ(listen(other.Get(), SOMAXCONN), 0);
+    }
+
+    // Observe the epoll descriptor before epoll_wait can discard stale entries.
+    EXPECT_EQ(PollFd(epfd.Get(), POLLIN, 0).ret, 0);
+    EXPECT_EQ(PollFd(listener.Get(), POLLIN, 0).ret, 0);
+    EXPECT_EQ(epoll_wait(epfd.Get(), &event, 1, 0), 0);
+
+    FdGuard connector = ConnectTo(port);
+    ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
+    EXPECT_EQ(event.data.fd, listener.Get());
+    EXPECT_NE(event.events & EPOLLIN, 0u);
+    ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 0), 1);
+    FdGuard accepted(accept(listener.Get(), nullptr, nullptr));
+    ASSERT_GE(accepted.Get(), 0);
+    EXPECT_EQ(epoll_wait(epfd.Get(), &event, 1, 0), 0);
 }
 
 int main(int argc, char** argv) {

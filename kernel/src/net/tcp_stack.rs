@@ -323,7 +323,10 @@ impl TcpStack {
         for start in (0..end).step_by(crate::net::tcp_bounds::BOUND_BATCH) {
             let pins = self.bounds.snapshot(start, end);
             for socket in pins.iter().flatten() {
-                socket.notify();
+                if !socket.on_tcp_poll() {
+                    continue;
+                }
+                socket.notify_waiters();
                 socket
                     .wait_queue()
                     .wakeup(Some(ProcessState::Blocked(true)));

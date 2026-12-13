@@ -745,6 +745,16 @@ impl InetSocket for TcpSocket {
         }
     }
 
+    fn on_tcp_poll(&self) -> bool {
+        // An empty epoll key is an unfiltered wakeup. Do not generate one
+        // just because another socket in this namespace made progress.
+        if matches!(self.update_events(), events::PollUpdate::IdleListener) {
+            return false;
+        }
+        self.notify_urgent_owner();
+        true
+    }
+
     fn on_iface_events(&self) {
         // TcpStack::poll() 在网络轮询任务或系统调用上下文中推进 smoltcp socket 状态。
         // 这里负责把 smoltcp 的状态变化同步到 TcpSocket 的 pollee/Connecting 结果中，

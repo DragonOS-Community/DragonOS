@@ -3,8 +3,13 @@ use super::TcpSocket;
 
 type EP = crate::filesystem::epoll::EPollEventType;
 
+pub(super) enum PollUpdate {
+    IdleListener,
+    Notify,
+}
+
 impl TcpSocket {
-    pub(crate) fn update_events(&self) -> bool {
+    pub(super) fn update_events(&self) -> PollUpdate {
         // If cork was disabled or SHUT_WR was requested while there are still cork-buffered bytes,
         // opportunistically flush them so the data does not become unreachable and FIN can be sent.
         if (!self
@@ -61,22 +66,27 @@ impl TcpSocket {
             let mut writer = self.inner.write();
             if let Some(inner::Inner::Listening(listening)) = writer.as_mut() {
                 listening.update_io_events(&self.pollee);
-                return false;
+                // Decide under the listener write lock. A later handshake
+                // publishes its own readiness through the next notification.
+                return if self.do_poll() == 0 {
+                    PollUpdate::IdleListener
+                } else {
+                    PollUpdate::Notify
+                };
             }
             drop(writer);
             // Concurrent close changed the state; use a fresh read rather
             // than recursively retrying a racing event notification.
             inner_guard = self.inner.read();
         }
-        let changed = match inner_guard.as_ref() {
-            None => false,
+        match inner_guard.as_ref() {
+            None | Some(inner::Inner::Listening(_)) => {}
             Some(inner::Inner::Init(_)) => {
                 // Linux: POLLHUP is set on fresh socket.
                 self.pollee.fetch_or(
                     EP::EPOLLHUP.bits() as usize,
                     core::sync::atomic::Ordering::Relaxed,
                 );
-                false
             }
             Some(inner::Inner::Closed(_)) => {
                 // 显式关闭态：不再访问 smoltcp handle，只体现“已关闭”的可见事件。
@@ -85,16 +95,12 @@ impl TcpSocket {
                     EP::EPOLLHUP.bits() as usize,
                     core::sync::atomic::Ordering::Relaxed,
                 );
-                false
             }
-            Some(inner::Inner::Connecting(connecting)) => connecting.update_io_events(&self.pollee),
+            Some(inner::Inner::Connecting(connecting)) => {
+                let _ = connecting.update_io_events(&self.pollee);
+            }
             Some(inner::Inner::Established(established)) => {
                 established.update_io_events(&self.pollee, self.shutdown_bits());
-                false
-            }
-            Some(inner::Inner::Listening(listening)) => {
-                let _ = listening;
-                false
             }
         };
         if self.error_queue_ready() {
@@ -103,7 +109,7 @@ impl TcpSocket {
                 core::sync::atomic::Ordering::Release,
             );
         }
-        changed
+        PollUpdate::Notify
     }
 
     /// Normal receive must not wake repeatedly for an extended error queue:

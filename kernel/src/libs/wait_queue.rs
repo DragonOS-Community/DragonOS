@@ -9,7 +9,7 @@ use core::{
     intrinsics::unlikely,
     marker::PhantomData,
     mem,
-    sync::atomic::{AtomicU32, AtomicU8, Ordering},
+    sync::atomic::{AtomicU8, AtomicUsize, Ordering},
 };
 
 use alloc::{
@@ -59,7 +59,9 @@ struct InnerWaitQueue {
 #[derive(Debug)]
 pub struct WaitQueue {
     inner: SpinLock<InnerWaitQueue>,
-    num_waiters: AtomicU32,
+    // Zero until the first registration after a drain, then one plus
+    // the entry count. An empty queue can still own cached tag buffers.
+    queue_state: AtomicUsize,
 }
 
 /// 属于当前线程的等待者，不可跨线程共享
@@ -92,7 +94,7 @@ impl WaitQueue {
     pub const fn default() -> Self {
         WaitQueue {
             inner: SpinLock::new(InnerWaitQueue::INIT),
-            num_waiters: AtomicU32::new(0),
+            queue_state: AtomicUsize::new(0),
         }
     }
 
@@ -114,7 +116,11 @@ impl WaitQueue {
             .entry(waker.data().tag)
             .or_default()
             .push_back(waker);
-        self.num_waiters.fetch_add(1, Ordering::Release);
+        // Only the lock holder can change the value. Acquire pairs with
+        // empty wakeups before the waiter rechecks its predicate.
+        let first = self.queue_state.load(Ordering::Relaxed) == 0;
+        self.queue_state
+            .fetch_add(1 + usize::from(first), Ordering::AcqRel);
         Ok(())
     }
 
@@ -130,8 +136,7 @@ impl WaitQueue {
                 (0, false)
             };
         if removed > 0 {
-            self.num_waiters
-                .fetch_sub(removed as u32, Ordering::Release);
+            self.queue_state.fetch_sub(removed, Ordering::AcqRel);
         }
         let evicted = became_empty
             .then(|| guard.cache_or_evict_empty_tag(target.data().tag))
@@ -146,7 +151,7 @@ impl WaitQueue {
     /// skip a correctness-critical, one-shot wakeup without an independent
     /// synchronization protocol.
     pub fn is_empty(&self) -> bool {
-        self.num_waiters.load(Ordering::Acquire) == 0
+        self.queue_state.load(Ordering::Acquire) <= 1
     }
 
     /// Test-only exact registration evidence. SLEEPING is published only by
@@ -754,8 +759,23 @@ impl WaitQueue {
         self.wake_one_with_hint(false)
     }
 
+    /// A successful RMW publishes preceding condition changes to the
+    /// next registration. Every modification, including a drain, must
+    /// remain an RMW to preserve this release sequence. If registration
+    /// won the race, take the lock as usual. Also take it for cached
+    /// queues so wake_all still retires their storage.
+    #[inline]
+    fn publish_if_unused(&self) -> bool {
+        self.queue_state
+            .compare_exchange(0, 0, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    }
+
     /// A synchronous waker expects to block as soon as publication completes.
     pub(crate) fn wake_one_with_hint(&self, sync: bool) -> bool {
+        if self.publish_if_unused() {
+            return false;
+        }
         loop {
             let next = {
                 let mut guard = self.inner.lock_irqsave();
@@ -765,7 +785,7 @@ impl WaitQueue {
                     .find_map(|(tag, waiters)| waiters.pop_front().map(|waker| (*tag, waker)));
                 let waker = tagged_waker.as_ref().map(|(_, waker)| waker);
                 if waker.is_some() {
-                    self.num_waiters.fetch_sub(1, Ordering::Release);
+                    self.queue_state.fetch_sub(1, Ordering::AcqRel);
                 }
                 let evicted = tagged_waker
                     .as_ref()
@@ -793,7 +813,7 @@ impl WaitQueue {
                 let mut guard = self.inner.lock_irqsave();
                 let waker = guard.waiters.get_mut(&tag).and_then(VecDeque::pop_front);
                 let Some(waker) = waker else { return false };
-                self.num_waiters.fetch_sub(1, Ordering::Release);
+                self.queue_state.fetch_sub(1, Ordering::AcqRel);
                 let evicted = guard
                     .waiters
                     .get(&tag)
@@ -817,12 +837,15 @@ impl WaitQueue {
     }
 
     pub fn wake_all(&self) -> usize {
+        if self.publish_if_unused() {
+            return 0;
+        }
         let drained;
         {
             let mut guard = self.inner.lock_irqsave();
             drained = mem::take(&mut guard.waiters);
             guard.empty_tag_count = 0;
-            self.num_waiters.store(0, Ordering::Release);
+            self.queue_state.swap(0, Ordering::AcqRel);
         }
 
         let mut woken = 0;
@@ -844,7 +867,7 @@ impl WaitQueue {
             guard.dead = true;
             drained = mem::take(&mut guard.waiters);
             guard.empty_tag_count = 0;
-            self.num_waiters.store(0, Ordering::Release);
+            self.queue_state.swap(0, Ordering::AcqRel);
         }
         for (_, wakers) in drained {
             for waker in wakers {
@@ -855,7 +878,9 @@ impl WaitQueue {
     }
 
     pub fn len(&self) -> usize {
-        self.num_waiters.fetch_add(0, Ordering::Acquire) as usize
+        self.queue_state
+            .fetch_add(0, Ordering::Acquire)
+            .saturating_sub(1)
     }
 
     // ==================== Sleep with lock release ====================
@@ -1608,4 +1633,58 @@ impl crate::time::timer::TimerFunction for TimeoutWaker {
         self.waker.wake();
         Ok(())
     }
+}
+
+#[cfg(feature = "mm_selftest")]
+pub(crate) fn wait_queue_selftest() -> Result<bool, SystemError> {
+    let queue = WaitQueue::default();
+    if queue.wake_one() || queue.wake_all() != 0 || !queue.publish_if_unused() {
+        return Ok(false);
+    }
+
+    // Removing all copies leaves storage that the next broadcast must retire.
+    let (_waiter, waker) = Waiter::new_pair();
+    queue.register_waker(waker.clone())?;
+    queue.register_waker(waker.clone())?;
+    if queue.len() != 2 || queue.is_empty() || queue.publish_if_unused() {
+        return Ok(false);
+    }
+    queue.remove_waker(&waker);
+    if (queue.is_empty(), queue.len()) != (true, 0) || queue.publish_if_unused() {
+        return Ok(false);
+    }
+
+    for tag in 0..=EMPTY_TAG_CACHE_LIMIT {
+        let (_waiter, tagged) = Waiter::new_pair_tagged(tag);
+        queue.register_waker(tagged)?;
+        if !queue.wake_one_tagged(tag) || !queue.is_empty() {
+            return Ok(false);
+        }
+    }
+    {
+        let guard = queue.inner.lock_irqsave();
+        if guard.empty_tag_count != EMPTY_TAG_CACHE_LIMIT
+            || guard.waiters.contains_key(&EMPTY_TAG_CACHE_LIMIT)
+        {
+            return Ok(false);
+        }
+    }
+    if queue.wake_all() != 0
+        || !queue.publish_if_unused()
+        || !queue.inner.lock_irqsave().waiters.is_empty()
+    {
+        return Ok(false);
+    }
+
+    queue.register_waker(waker.clone())?;
+    if !queue.wake_one() || waker.wake() || queue.wake_all() != 0 {
+        return Ok(false);
+    }
+    let (_next, next) = Waiter::new_pair();
+    queue.register_waker(next.clone())?;
+    if queue.wake_all() != 1 || next.wake() || !queue.publish_if_unused() {
+        return Ok(false);
+    }
+    queue.mark_dead();
+    Ok(queue.register_waker(next) == Err(SystemError::ECHILD) && queue.is_empty())
 }

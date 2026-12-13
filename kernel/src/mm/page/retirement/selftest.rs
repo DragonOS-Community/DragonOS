@@ -1343,6 +1343,10 @@ pub(crate) fn report() -> String {
             heap_denied_resource_contention(ContendedResource::Vma)
         }),
         ("mutex_wake", crate::libs::mutex::mutex_wake_selftest),
+        (
+            "wait_queue_wake",
+            crate::libs::wait_queue::wait_queue_selftest,
+        ),
         ("rwsem_wait_modes", || {
             Ok(crate::libs::rwsem::wait_mode_selftest())
         }),

@@ -188,7 +188,8 @@ pub struct ProcessControlBlockData {
 
     pub(super) basic: RwLock<ProcessBasicInfo>,
     pub(super) exec_update_lock: RwSem<()>,
-    pub(super) preempt_count: AtomicUsize,
+    // Release any stack key before either stack can return to the allocator.
+    preempt_count: super::preempt::Count,
     /// Nesting count for no-fault user access sections.
     pub(super) pagefault_disabled: AtomicUsize,
     /// RCU read-side nesting depth of the current process.
@@ -214,10 +215,10 @@ pub struct ProcessControlBlockData {
     pub(crate) resource_wait_link: SpinLock<crate::libs::resource_wait::ResourceWaitLink>,
     pub(super) worker_private: SpinLock<Option<WorkerPrivate>>,
     /// Kernel stack of the process.
-    pub(super) kernel_stack: RwLock<KernelStack>,
+    kernel_stack: RwLock<KernelStack>,
 
     /// System call stack.
-    pub(super) syscall_stack: RwLock<KernelStack>,
+    syscall_stack: RwLock<KernelStack>,
 
     /// Scheduling-related information.
     pub(super) sched_info: ProcessSchedulerInfo,
@@ -867,6 +868,13 @@ impl ProcessControlBlock {
             itimers,
         } = resources;
         let basic_info = ProcessBasicInfo::new(ppid, name.clone(), None, fd_table);
+        #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+        let preempt_count = super::preempt::Count::for_stack(if is_idle || is_kthread {
+            &kstack
+        } else {
+            &syscall_stack
+        });
+        #[cfg(not(all(target_arch = "x86_64", not(feature = "pvm"))))]
         let preempt_count = AtomicUsize::new(0);
         let pagefault_disabled = AtomicUsize::new(0);
         let rcu_read_depth = AtomicUsize::new(0);
@@ -1372,9 +1380,8 @@ impl ProcessControlBlock {
     }
 
     #[inline(always)]
-    #[allow(dead_code)]
-    pub fn kernel_stack_mut(&self) -> RwLockWriteGuard<'_, KernelStack> {
-        return self.kernel_stack.write();
+    pub(super) fn syscall_stack(&self) -> RwLockReadGuard<'_, KernelStack> {
+        self.syscall_stack.read()
     }
 
     #[inline(always)]

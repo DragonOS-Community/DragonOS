@@ -1109,6 +1109,7 @@ pub(crate) fn global_ready() -> bool {
 pub(crate) fn global_footprint(layout: Layout) -> Option<u64> {
     Plan::new(layout, true)?.footprint()
 }
+/// Returns a zeroed payload on success, excluding the private allocation header.
 pub(crate) fn try_global_alloc(layout: Layout) -> *mut u8 {
     if !global_ready() || !task_context() {
         return core::ptr::null_mut();

@@ -4832,13 +4832,20 @@ impl Ext4 {
     /// * `ENOTDIR` - `parent` is not a directory
     /// * `ENOENT` - `name` does not exist in `parent`
     pub fn lookup(&self, parent: InodeId, name: &str) -> Result<InodeId> {
+        self.lookup_optional(parent, name)?
+            .ok_or_else(|| Self::missing_entry(parent, name))
+    }
+
+    /// Only a complete search can establish absence. A missing extent or
+    /// device read may itself return ENOENT and must remain an error.
+    pub fn lookup_optional(&self, parent: InodeId, name: &str) -> Result<Option<InodeId>> {
         let _view = self.lock_metadata_read_view()?;
         let parent = self.read_inode(parent)?;
         // Can only lookup in a directory
         if !parent.inode.is_dir() {
             return_error!(ErrCode::ENOTDIR, "Inode {} is not a directory", parent.id);
         }
-        self.dir_find_entry(&parent, name)
+        self.dir_lookup(&parent, name)
     }
 
     /// List all directory entries in a directory.

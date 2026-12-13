@@ -1097,6 +1097,37 @@ impl PageCacheWritebackProgress for Ext4DelallocProgressTicket {
     }
 }
 
+// Keep a single short name inline. A stream of distinct misses must not
+// allocate an unbounded set of negative entries in a long-lived directory.
+#[derive(Default)]
+struct DirectoryMiss {
+    version: u64,
+    len: u8,
+    name: [u8; 23],
+}
+
+impl DirectoryMiss {
+    fn matches(&self, version: u64, name: &str) -> bool {
+        self.len != 0
+            && self.version == version
+            && &self.name[..self.len as usize] == name.as_bytes()
+    }
+
+    fn remember(&mut self, version: u64, name: &str) {
+        // write_namespace saturates. Never publish a reusable version at the limit.
+        if version == u64::MAX
+            || name.len() > self.name.len()
+            || matches!(name, "" | "." | "..")
+            || name.as_bytes().iter().any(|b| matches!(*b, 0 | b'/'))
+        {
+            return;
+        }
+        self.name[..name.len()].copy_from_slice(name.as_bytes());
+        self.len = name.len() as u8;
+        self.version = version;
+    }
+}
+
 pub struct Ext4Inode {
     // 对应another_ext4里面的inode号，用于在ext4文件系统中查找相应的inode
     pub(super) inner_inode_num: u32,
@@ -1104,6 +1135,7 @@ pub struct Ext4Inode {
     pub(super) page_cache: Option<Arc<PageCache>>,
     pub(super) children: BTreeMap<DName, Arc<LockedExt4Inode>>,
     lookup_names: Option<Arc<LookupNames>>,
+    last_miss: DirectoryMiss,
     pub(super) dname: DName,
 
     // 对应vfs的inode id，用于标识系统中唯一的inode
@@ -3532,10 +3564,17 @@ impl IndexNode for LockedExt4Inode {
 
     fn find(&self, name: &str) -> Result<Arc<dyn IndexNode>, SystemError> {
         let _operation = self.begin_operation()?;
-        let _namespace = self.namespace_lock.read();
+        let version = self.namespace_lock.read();
+        let cached_child = |guard: &Ext4Inode| {
+            let child = guard.children.get(name).cloned();
+            if child.is_none() && guard.last_miss.matches(*version, name) {
+                return Err(SystemError::ENOENT);
+            }
+            Ok(child)
+        };
         let (fs, child) = {
             let guard = self.inner.lock();
-            (guard.concret_fs(), guard.children.get(name).cloned())
+            (guard.concret_fs(), cached_child(&guard)?)
         };
         if let Some(child) = child.filter(|child| fs.validate_inode(child).is_ok()) {
             return Ok(child);
@@ -3553,7 +3592,7 @@ impl IndexNode for LockedExt4Inode {
                 (
                     guard.inner_inode_num,
                     guard.self_ref.clone(),
-                    guard.children.get(name).cloned(),
+                    cached_child(&guard)?,
                 )
             };
             if let Some(child) = child {
@@ -3565,7 +3604,12 @@ impl IndexNode for LockedExt4Inode {
                 self.inner.lock().children.remove(name);
             }
 
-            let next_inode = fs.retry_metadata_read_contention(|| fs.fs.lookup(inode_num, name))?;
+            let Some(next_inode) =
+                fs.retry_metadata_read_contention(|| fs.fs.lookup_optional(inode_num, name))?
+            else {
+                self.inner.lock().last_miss.remember(*version, name);
+                return Err(SystemError::ENOENT);
+            };
             let dname = DName::from(name);
             let inode = fs.get_or_create_inode(next_inode, dname.clone(), Some(parent))?;
             self.inner.lock().children.insert(dname, inode.clone());
@@ -7766,6 +7810,7 @@ impl Ext4Inode {
             page_cache: None,
             children: BTreeMap::new(),
             lookup_names: None,
+            last_miss: DirectoryMiss::default(),
             dname,
             vfs_inode_id,
             parent: parent.unwrap_or_default(),

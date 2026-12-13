@@ -8,7 +8,7 @@ use std::{
     fs::File,
     process::Command,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc, Mutex,
     },
     time::Duration,
@@ -18,10 +18,14 @@ type Pause = (mpsc::SyncSender<()>, mpsc::Receiver<()>);
 struct PausingDevice {
     file: Mutex<BlockFile>,
     reads: AtomicUsize,
+    fail_read: AtomicBool,
     pause: Mutex<Option<Pause>>,
 }
 impl BlockDevice for PausingDevice {
     fn read_block(&self, id: u64) -> Result<Block, Ext4Error> {
+        if self.fail_read.swap(false, Ordering::Relaxed) {
+            return Err(Ext4Error::new(ErrCode::ENOENT));
+        }
         let block = self.file.lock().unwrap().read_block(id)?;
         self.reads.fetch_add(1, Ordering::Relaxed);
         let pause = self.pause.lock().unwrap().take();
@@ -66,6 +70,7 @@ fn main() {
     let device = Arc::new(PausingDevice {
         file: Mutex::new(BlockFile::new(&path)),
         reads: AtomicUsize::new(0),
+        fail_read: AtomicBool::new(false),
         pause: Mutex::new(None),
     });
     let mut fs = Ext4::load_writable(device.clone()).unwrap();
@@ -90,7 +95,20 @@ fn main() {
     resume_tx.send(()).unwrap();
     assert_eq!(reader.join().unwrap().uid, 0);
     // mkfs places both the root and lost+found in the first inode-table block.
+    // A lower read error must not be mistaken for a negative directory entry.
+    device.fail_read.store(true, Ordering::Relaxed);
+    assert_eq!(
+        fs.lookup_optional(EXT4_ROOT_INO, "lost+found")
+            .unwrap_err()
+            .code(),
+        ErrCode::ENOENT
+    );
     let neighbor = fs.lookup(EXT4_ROOT_INO, "lost+found").unwrap();
+    assert_eq!(
+        fs.lookup_optional(EXT4_ROOT_INO, "lost+found").unwrap(),
+        Some(neighbor)
+    );
+    assert_eq!(fs.lookup_optional(EXT4_ROOT_INO, "absent").unwrap(), None);
     assert_eq!((neighbor - 1) / 16, (EXT4_ROOT_INO - 1) / 16);
     let neighbor_uid = fs.getattr(neighbor).unwrap().uid;
     fs.setattr(

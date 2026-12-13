@@ -150,6 +150,46 @@ TEST_F(DirectoryEntryMetadata, Ext4RetainedDirectoryUsesBackingEntries) {
     ASSERT_NO_FATAL_FAILURE(fs.Unmount());
 }
 
+TEST(Ext4DirectoryEntries, RepeatedMissDoesNotHidePublishedNames) {
+    dunitest::LoopExt4 fs;
+    ASSERT_NO_FATAL_FAILURE(fs.SetUp());
+    ASSERT_NO_FATAL_FAILURE(fs.Mount());
+    const std::string other = fs.mount_point() + "/other";
+    ASSERT_EQ(0, mkdir(other.c_str(), 0700));
+    auto missing = [](const std::string& path) {
+        struct stat st = {};
+        for (int i = 0; i < 3; ++i) {
+            ASSERT_EQ(-1, lstat(path.c_str(), &st));
+            ASSERT_EQ(ENOENT, errno);
+        }
+    };
+    for (size_t length : {1, 23, 24, 255}) {
+        const std::string name(length, 'x');
+        const auto source = fs.mount_point() + "/" + name;
+        const auto target = other + "/" + name;
+        const auto alias = other + "/alias";
+        ASSERT_NO_FATAL_FAILURE(missing(source));
+        Fd file(open(source.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600));
+        ASSERT_GE(file.get(), 0);
+        struct stat original = {}, current = {};
+        ASSERT_EQ(0, fstat(file.get(), &original));
+        ASSERT_EQ(0, lstat(source.c_str(), &current));
+        EXPECT_EQ(original.st_ino, current.st_ino);
+        ASSERT_NO_FATAL_FAILURE(missing(target));
+        ASSERT_EQ(0, rename(source.c_str(), target.c_str()));
+        ASSERT_NO_FATAL_FAILURE(missing(source));
+        ASSERT_EQ(0, lstat(target.c_str(), &current));
+        EXPECT_EQ(original.st_ino, current.st_ino);
+        ASSERT_NO_FATAL_FAILURE(missing(alias));
+        ASSERT_EQ(0, link(target.c_str(), alias.c_str()));
+        ASSERT_EQ(0, lstat(alias.c_str(), &current));
+        EXPECT_EQ(original.st_ino, current.st_ino);
+        ASSERT_EQ(0, unlink(alias.c_str()));
+        ASSERT_EQ(0, unlink(target.c_str()));
+    }
+    ASSERT_NO_FATAL_FAILURE(fs.Unmount());
+}
+
 TEST(Ext4DirectoryEntries, EnumerationPreservesIdentityAcrossLookupAndRename) {
     dunitest::LoopExt4 fs;
     ASSERT_NO_FATAL_FAILURE(fs.SetUp());

@@ -46,6 +46,9 @@ TEST(KthreadSelftest, CreateRunStopAndReapHandshakes) {
     const std::string report = ReadAll(kKthreadSelftestPath);
     ASSERT_FALSE(report.empty());
     EXPECT_NE(std::string::npos, report.find("status=ok\n")) << report;
+    if (report.find("deadline_apic_mode=") != std::string::npos) {
+        EXPECT_NE(std::string::npos, report.find("irq_guard_restore=ok\n")) << report;
+    }
     // Unsupported clockevent platforms report explicit unavailability. On
     // capable platforms these invoke the real queue generation/node-reuse and
     // hardware fallback checks, rather than merely creating a userspace timer.

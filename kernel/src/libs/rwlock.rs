@@ -37,7 +37,7 @@ const MAX_READERS: u64 = READER_MASK / READER;
 /// @param lock 64位原子变量。低32位保存所有者和读者状态，高32位保存等待写者数量。
 ///             对于标志位,0代表无, 1代表有
 ///             对于剩下的比特位表征READER的数量的多少
-///             lock的MSB必须为0,否则溢出
+/// The upper 32 bits count pending writers, including the head ticket.
 #[derive(Debug)]
 pub struct RwLock<T> {
     lock: AtomicU64,
@@ -194,8 +194,7 @@ impl<T> RwLock<T> {
         // from observing its turn before reader admission has been closed.
         self.lock
             .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |state| {
-                (state & PENDING_WRITER_MASK != PENDING_WRITER_MASK)
-                    .then_some(state + PENDING_WRITER_ONE)
+                state.checked_add(PENDING_WRITER_ONE)
             })
             .map_err(|_| SystemError::EOVERFLOW)?;
         Ok(self.writer_tickets.issue())

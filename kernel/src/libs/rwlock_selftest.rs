@@ -255,12 +255,21 @@ pub(crate) fn run_rwlock_selftests() -> (usize, usize, String) {
     );
 
     let overflow = RwLock::new(());
-    overflow.lock.store(PENDING_WRITER_MASK, Ordering::Relaxed);
-    let next_before = overflow.writer_tickets.next.load(Ordering::Relaxed);
-    let pending_overflow_rejected = overflow.register_waiting_writer().is_err()
-        && overflow.lock.load(Ordering::Relaxed) == PENDING_WRITER_MASK
-        && overflow.writer_tickets.next.load(Ordering::Relaxed) == next_before;
+    let full = PENDING_WRITER_MASK | READER;
+    overflow
+        .lock
+        .store(full - PENDING_WRITER_ONE, Ordering::Relaxed);
+    let last = overflow.register_waiting_writer();
+    let pending_overflow_rejected = last == Ok(0)
+        && overflow.lock.load(Ordering::Relaxed) == full
+        && overflow.register_waiting_writer() == Err(SystemError::EOVERFLOW)
+        && overflow.lock.load(Ordering::Relaxed) == full
+        && overflow.writer_tickets.next.load(Ordering::Relaxed) == 1
+        && overflow.writer_turn(0);
     overflow.lock.store(0, Ordering::Relaxed);
+    if let Ok(ticket) = last {
+        overflow.finish_writer_turn(ticket);
+    }
     report.case("pending_overflow", pending_overflow_rejected);
 
     let reader_limit = RwLock::new(());

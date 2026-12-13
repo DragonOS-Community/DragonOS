@@ -193,6 +193,37 @@ TEST(TcpListenPollSemantics, BackgroundPollDoesNotPoisonListener) {
     EXPECT_NE(pending.revents & POLLIN, 0) << "revents=" << pending.revents;
 }
 
+TEST(TcpListenPollSemantics, RelistenRestoresEpollNotifications) {
+    FdGuard listener(socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP));
+    ASSERT_GE(listener.Get(), 0);
+    BindLoopback(listener.Get());
+    ASSERT_EQ(listen(listener.Get(), SOMAXCONN), 0);
+
+    FdGuard epfd(epoll_create1(EPOLL_CLOEXEC));
+    ASSERT_GE(epfd.Get(), 0);
+    epoll_event event {};
+    event.events = EPOLLIN | EPOLLET;
+    event.data.fd = listener.Get();
+    ASSERT_EQ(epoll_ctl(epfd.Get(), EPOLL_CTL_ADD, listener.Get(), &event), 0);
+    ASSERT_EQ(shutdown(listener.Get(), SHUT_RD), 0);
+    ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
+    EXPECT_NE(event.events & EPOLLHUP, 0u);
+
+    ASSERT_EQ(listen(listener.Get(), SOMAXCONN), 0);
+    ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 0), 0);
+    // The kernel may have selected a new ephemeral port.
+    sockaddr_in addr {};
+    socklen_t len = sizeof(addr);
+    ASSERT_EQ(getsockname(listener.Get(), reinterpret_cast<sockaddr*>(&addr), &len), 0);
+    FdGuard connector = ConnectTo(ntohs(addr.sin_port));
+    // Polling the listener directly would refresh its cached readiness.
+    ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
+    EXPECT_EQ(event.data.fd, listener.Get());
+    ASSERT_NE(event.events & EPOLLIN, 0u);
+    FdGuard accepted(accept(listener.Get(), nullptr, nullptr));
+    ASSERT_GE(accepted.Get(), 0);
+}
+
 TEST(TcpListenPollSemantics, UnrelatedListenerCloseDoesNotMakeEpollReadable) {
     FdGuard listener(NewTcpSocket());
     ASSERT_GE(listener.Get(), 0);

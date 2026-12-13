@@ -263,6 +263,7 @@ impl TcpSocket {
         scope: u32,
     ) -> Result<(), SystemError> {
         let reserved = self.prepare_bound_slot()?;
+        let socket = self.self_ref.upgrade().unwrap();
         let mut writer = self.inner.write();
         if !matches!(
             writer.as_ref(),
@@ -327,18 +328,18 @@ impl TcpSocket {
                 Err(SystemError::EINVAL)
             }
         };
-        drop(writer);
+        // Serialize publication with a competing listen followed by shutdown.
         if result.is_ok() {
-            let _ = reserved.publish(self.self_ref.upgrade().unwrap());
-        } else {
-            drop(reserved);
+            let _ = reserved.publish(socket.clone());
         }
+        drop(writer);
         result
     }
 
     pub fn do_listen(&self, backlog: usize) -> Result<(), SystemError> {
         let mut recovery = crate::mm::allocation::AllocationRecoveryState::new();
-        loop {
+        let stack = self.netns.tcp_stack();
+        'prepare: loop {
             let unbound = matches!(
                 self.inner.read().as_ref(),
                 Some(inner::Inner::Init(inner::Init::Unbound(_)))
@@ -405,10 +406,31 @@ impl TcpSocket {
             } else {
                 None
             };
-            let mut writer = self.inner.write();
+            // Receive shutdown returns a listener to Bound and removes its
+            // notification slot. Prepare a replacement outside the state lock.
+            let mut reserved = None;
+            let mut writer = loop {
+                let writer = self.inner.write();
+                if matches!(
+                    writer.as_ref(),
+                    Some(inner::Inner::Init(inner::Init::Bound(_)))
+                ) {
+                    if prepared.is_none() {
+                        continue 'prepare;
+                    }
+                    if reserved.is_none() && !stack.is_bound_socket(self) {
+                        drop(writer);
+                        reserved =
+                            Some((self.prepare_bound_slot()?, self.self_ref.upgrade().unwrap()));
+                        continue;
+                    }
+                }
+                break writer;
+            };
+            let mut restored = None;
             let inner = writer.take().expect("Tcp inner::Inner is None");
             let (listening, err) = match inner {
-                inner::Inner::Init(init) => {
+                inner::Inner::Init(init @ inner::Init::Bound(_)) => {
                     let listen_result = init.listen(
                         backlog,
                         self.device_binding.clone(),
@@ -432,13 +454,17 @@ impl TcpSocket {
                             // for smoltcp's unmatched-SYN fallback.
                             //
                             let port = listening.get_name().port;
-                            let stack = self.netns().tcp_stack().clone();
                             stack.register_tcp_listener(
                                 listening.reservation.as_ref().unwrap().id,
                                 listening.domain,
                                 port,
                                 self.device_binding.ifindex() as u32,
                             );
+                            if let Some((slot, socket)) = reserved.take() {
+                                if slot.publish(socket.clone()).is_some() {
+                                    restored = Some(socket);
+                                }
+                            }
                             (inner::Inner::Listening(listening), None)
                         }
                         Err((init, err)) => (inner::Inner::Init(init), Some(err)),
@@ -453,6 +479,11 @@ impl TcpSocket {
             writer.replace(listening);
             drop(writer);
             drop(prepared);
+            if restored.is_some() {
+                // A handshake can precede publication and miss the previous
+                // notification snapshot. Arrange a fresh pass after unlock.
+                stack.request_poll();
+            }
 
             if let Some(err) = err {
                 if err == SystemError::EAGAIN_OR_EWOULDBLOCK {

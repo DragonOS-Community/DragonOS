@@ -1,12 +1,18 @@
 use core::{
     cell::UnsafeCell,
     ops::{Deref, DerefMut},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicU32, Ordering},
 };
 
 use system_error::SystemError;
 
 use crate::libs::wait_queue::WaitQueue;
+
+// Bit zero is ownership. Each task can have at most one outstanding
+// blocking acquisition of a given mutex, counted in the remaining bits.
+const LOCKED: u32 = 1;
+const WAITER: u32 = 2;
+const _: () = assert!(crate::process::pid::PID_MAX_LIMIT < (u32::MAX / WAITER) as usize);
 
 /// @brief Mutex互斥量结构体
 /// 请注意！由于Mutex属于休眠锁，因此，如果您的代码可能在中断上下文内执行，请勿采用Mutex！
@@ -14,8 +20,7 @@ use crate::libs::wait_queue::WaitQueue;
 pub struct Mutex<T> {
     /// 该Mutex保护的数据
     data: UnsafeCell<T>,
-    /// Mutex锁状态
-    lock: AtomicBool,
+    state: AtomicU32,
     /// 等待队列（Waiter/Waker 机制避免唤醒丢失）
     wait_queue: WaitQueue,
 }
@@ -36,7 +41,7 @@ impl<T> Mutex<T> {
     pub const fn new(value: T) -> Self {
         return Self {
             data: UnsafeCell::new(value),
-            lock: AtomicBool::new(false),
+            state: AtomicU32::new(0),
             wait_queue: WaitQueue::default(),
         };
     }
@@ -46,6 +51,19 @@ impl<T> Mutex<T> {
     #[inline(always)]
     #[allow(dead_code)]
     pub fn lock(&self) -> MutexGuard<'_, T> {
+        self.try_lock().unwrap_or_else(|_| self.lock_slow())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lock_slow(&self) -> MutexGuard<'_, T> {
+        // Register before retrying. An earlier unlock is covered by the
+        // retry, and a later unlock observes this count in the same word.
+        // Stay counted across wakeups so barging owners also wake a waiter.
+        self.state.fetch_add(WAITER, Ordering::Relaxed);
+        defer::defer!({
+            self.state.fetch_sub(WAITER, Ordering::Relaxed);
+        });
         self.wait_queue.wait_until(|| self.try_lock().ok())
     }
 
@@ -55,7 +73,7 @@ impl<T> Mutex<T> {
     #[inline(always)]
     #[allow(dead_code)]
     pub fn try_lock(&self) -> Result<MutexGuard<'_, T>, SystemError> {
-        if self.acquire_lock() {
+        if self.state.fetch_or(LOCKED, Ordering::Acquire) & LOCKED == 0 {
             return Ok(MutexGuard { lock: self });
         }
         Err(SystemError::EBUSY)
@@ -65,18 +83,11 @@ impl<T> Mutex<T> {
     ///
     /// 本函数只能是私有的，且只能被守卫的drop方法调用，否则将无法保证并发安全。
     fn unlock(&self) {
-        self.release_lock();
-        self.wait_queue.wake_one();
-    }
-
-    fn acquire_lock(&self) -> bool {
-        self.lock
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-    }
-
-    fn release_lock(&self) {
-        self.lock.store(false, Ordering::Release);
+        // Only the owner unlocks, so subtracting one clears exactly the
+        // low bit. All intervening RMWs preserve the release sequence.
+        if self.state.fetch_sub(LOCKED, Ordering::Release) != LOCKED {
+            self.wait_queue.wake_one();
+        }
     }
 }
 
@@ -102,3 +113,10 @@ impl<T> Drop for MutexGuard<'_, T> {
         self.lock.unlock();
     }
 }
+
+#[cfg(feature = "mm_selftest")]
+#[path = "mutex_selftest.rs"]
+mod selftest;
+
+#[cfg(feature = "mm_selftest")]
+pub(crate) use selftest::mutex_wake_selftest;

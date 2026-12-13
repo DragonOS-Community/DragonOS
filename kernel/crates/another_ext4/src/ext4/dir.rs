@@ -172,6 +172,20 @@ impl Ext4 {
 
     /// Find a directory entry that matches a given name under a parent directory
     pub(super) fn dir_find_entry(&self, dir: &InodeRef, name: &str) -> Result<InodeId> {
+        self.dir_lookup(dir, name)?
+            .ok_or_else(|| Self::missing_entry(dir.id, name))
+    }
+
+    pub(super) fn missing_entry(parent: InodeId, name: &str) -> Ext4Error {
+        crate::format_error!(
+            ErrCode::ENOENT,
+            "Directory entry not found: dir {}, name {}",
+            parent,
+            name
+        )
+    }
+
+    pub(super) fn dir_lookup(&self, dir: &InodeRef, name: &str) -> Result<Option<InodeId>> {
         Self::validate_dir_name(name)?;
         trace!("Dir find entry: dir {}, name {}", dir.id, name);
         let total_blocks = Self::dir_data_block_count(dir)?;
@@ -185,16 +199,11 @@ impl Ext4 {
             // Find the entry in block
             let res = dir_block.get(name, self.metadata_csum_enabled());
             if let Some(r) = res {
-                return Ok(r);
+                return Ok(Some(r));
             }
             iblock += 1;
         }
-        return_error!(
-            ErrCode::ENOENT,
-            "Directory entry not found: dir {}, name {}",
-            dir.id,
-            name
-        );
+        Ok(None)
     }
 
     /// Add an entry to a directory, memory consistency guaranteed

@@ -2,6 +2,13 @@ use core::intrinsics::likely;
 
 use crate::process::{ProcessManager, __PROCESS_MANAGEMENT_INIT_DONE};
 
+#[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+mod slots;
+#[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+pub(super) use slots::Count;
+#[cfg(not(all(target_arch = "x86_64", not(feature = "pvm"))))]
+pub(super) type Count = core::sync::atomic::AtomicUsize;
+
 pub struct PreemptGuard;
 
 pub struct PageFaultDisabledGuard;
@@ -37,6 +44,12 @@ impl ProcessManager {
     #[inline(always)]
     pub fn preempt_disable() {
         if likely(unsafe { __PROCESS_MANAGEMENT_INIT_DONE }) {
+            #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+            if slots::try_with_current(|count| {
+                count.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+            }) {
+                return;
+            }
             ProcessManager::current_pcb().preempt_disable();
         }
     }
@@ -45,6 +58,12 @@ impl ProcessManager {
     #[inline(always)]
     pub fn preempt_enable() {
         if likely(unsafe { __PROCESS_MANAGEMENT_INIT_DONE }) {
+            #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+            if slots::try_with_current(|count| {
+                count.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
+            }) {
+                return;
+            }
             ProcessManager::current_pcb().preempt_enable();
         }
     }

@@ -346,11 +346,6 @@ impl ProcessControlBlock {
         self.ptrace.state.lock_irqsave().stop_event_message()
     }
 
-    /// Syscall stack accessor (ptrace needs to read the trap frame on the syscall stack).
-    fn syscall_stack(&self) -> crate::libs::rwlock::RwLockReadGuard<'_, KernelStack> {
-        self.syscall_stack.read()
-    }
-
     /// Check whether the current rsp is within the syscall stack range.
     /// Used to dynamically determine which stack the TrapFrame is on in ptrace_stop.
     #[cfg(target_arch = "x86_64")]

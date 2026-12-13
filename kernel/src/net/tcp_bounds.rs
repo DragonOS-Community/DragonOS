@@ -104,6 +104,12 @@ struct Storage {
 }
 
 impl Storage {
+    fn contains(&self, socket: &dyn InetSocket) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| matches!(slot, Slot::Bound(_, bound) if core::ptr::addr_eq(bound.as_ref(), socket)))
+    }
+
     fn prepare(
         creator: &Arc<ObjectAccount>,
         capacity: usize,
@@ -238,13 +244,14 @@ impl BoundRegistry {
         }
     }
 
+    pub(crate) fn contains(&self, socket: &dyn InetSocket) -> bool {
+        self.storage.read().contains(socket)
+    }
+
     pub(crate) fn publish(&self, index: usize, id: u64, socket: Arc<dyn InetSocket>) -> bool {
         let mut storage = self.storage.write();
         assert!(matches!(storage.slots.get(index), Some(Slot::Reserved(actual)) if *actual == id));
-        let already_bound = storage
-            .slots
-            .iter()
-            .any(|slot| matches!(slot, Slot::Bound(_, bound) if Arc::ptr_eq(bound, &socket)));
+        let already_bound = storage.contains(socket.as_ref());
         if already_bound {
             storage.slots[index] = Slot::Vacant;
         } else {

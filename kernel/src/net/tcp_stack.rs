@@ -314,6 +314,10 @@ impl TcpStack {
         self.bounds.reserve(creator)
     }
 
+    pub(crate) fn is_bound_socket(&self, socket: &dyn InetSocket) -> bool {
+        self.bounds.contains(socket)
+    }
+
     pub fn unbind_socket(&self, socket: Arc<dyn InetSocket>) {
         self.bounds.unbind(&socket);
     }

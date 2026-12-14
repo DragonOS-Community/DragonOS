@@ -21,8 +21,11 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstring>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -300,7 +303,9 @@ TEST(TcpListenPollSemantics, UnrelatedRefusalDoesNotRepeatEstablishedWriteEdge) 
     EXPECT_NE(event.events & EPOLLIN, 0u);
 }
 
-static void CheckWriteRecovery(bool expand) {
+enum class WriteRecovery { Drain, Expand, MixedWaiters };
+
+static void CheckWriteRecovery(WriteRecovery mode) {
     FdGuard listener(NewTcpSocket());
     ASSERT_GE(listener.Get(), 0);
     const uint16_t port = BindLoopback(listener.Get());
@@ -340,7 +345,51 @@ static void CheckWriteRecovery(bool expand) {
     }
     ASSERT_TRUE(blocked);
     ASSERT_GT(pending, 0u);
-    if (expand) {
+    if (mode == WriteRecovery::MixedWaiters) {
+        // All six callers use the same endpoint. No peer reads or writes
+        // should be needed to release both writers after the resize.
+        const timeval timeout {2, 0};
+        for (int opt : {SO_RCVTIMEO, SO_SNDTIMEO}) {
+            ASSERT_EQ(setsockopt(writer.Get(), SOL_SOCKET, opt, &timeout, sizeof(timeout)), 0);
+        }
+        std::atomic<int> started {0}, sent {0}, received {0};
+        std::thread waiters[6];
+        for (int i = 0; i < 6; ++i) {
+            waiters[i] = std::thread([&, i] {
+                ++started;
+                if (i < 4) {
+                    char byte;
+                    recv(writer.Get(), &byte, 1, 0);
+                    ++received;
+                } else if (send(writer.Get(), "x", 1, MSG_NOSIGNAL) == 1) {
+                    ++sent;
+                }
+            });
+        }
+        auto wait_for = [](const std::atomic<int>& count, int target) {
+            using Clock = std::chrono::steady_clock;
+            const auto deadline = Clock::now() + std::chrono::milliseconds(500);
+            while (count.load() != target && Clock::now() < deadline) {
+                usleep(1000);
+            }
+        };
+        wait_for(started, 6);
+        EXPECT_EQ(started.load(), 6);
+        EXPECT_EQ(PollFd(writer.Get(), POLLOUT, 50).ret, 0);
+        EXPECT_EQ(sent.load(), 0);
+        EXPECT_EQ(received.load(), 0);
+        const int bigger = 512 * 1024;
+        EXPECT_EQ(setsockopt(writer.Get(), SOL_SOCKET, SO_SNDBUF, &bigger, sizeof(bigger)), 0);
+        wait_for(sent, 2);
+        EXPECT_EQ(sent.load(), 2);
+        EXPECT_EQ(received.load(), 0);
+        shutdown(writer.Get(), SHUT_RDWR);
+        for (auto& waiter : waiters) {
+            waiter.join();
+        }
+        return;
+    }
+    if (mode == WriteRecovery::Expand) {
         // No reads or further peer traffic should be needed to notify epoll.
         const int bigger = 512 * 1024;
         // Linux also reports write space when setting the same value again.
@@ -371,11 +420,15 @@ static void CheckWriteRecovery(bool expand) {
 }
 
 TEST(TcpListenPollSemantics, PollDoesNotConsumeWriteEdgeAfterBackpressure) {
-    CheckWriteRecovery(false);
+    CheckWriteRecovery(WriteRecovery::Drain);
 }
 
 TEST(TcpListenPollSemantics, SendBufferGrowthReportsWriteEdgeWithoutPeerTraffic) {
-    CheckWriteRecovery(true);
+    CheckWriteRecovery(WriteRecovery::Expand);
+}
+
+TEST(TcpListenPollSemantics, SendBufferGrowthWakesWritersWithReadersWaiting) {
+    CheckWriteRecovery(WriteRecovery::MixedWaiters);
 }
 
 int main(int argc, char** argv) {

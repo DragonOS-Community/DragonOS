@@ -814,6 +814,11 @@ impl TcpSocket {
                     ) {
                         log::warn!("TCP write-space notification failed: {:?}", err);
                     }
+                    // Readers and writers share this queue. Waking just a
+                    // reader can leave writers asleep until another packet.
+                    self.wait_queue.wake_all();
+                } else {
+                    self.wait_queue.wakeup(None);
                 }
                 return Ok(());
             }

@@ -16,8 +16,9 @@ use system_error::SystemError;
 
 use super::{
     ioctl::{
-        handle_netdev_mutation, handle_netdev_query, handle_siocgifconf, SIOCGIFCONF, SIOCGIFFLAGS,
-        SIOCGIFHWADDR, SIOCGIFINDEX, SIOCGIFMTU, SIOCGIFTXQLEN, SIOCSIFFLAGS, SIOCSIFMTU,
+        handle_netdev_mutation, handle_netdev_query, handle_siocgifconf, SIOCGIFADDR,
+        SIOCGIFBRDADDR, SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFINDEX, SIOCGIFMTU,
+        SIOCGIFNETMASK, SIOCGIFTXQLEN, SIOCSIFFLAGS, SIOCSIFMTU,
     },
     Socket,
 };
@@ -278,9 +279,14 @@ impl<T: Socket + 'static> IndexNode for T {
     ) -> Result<usize, crate::mm::allocation::MemoryAllocationError> {
         match cmd {
             SIOCGIFCONF => handle_siocgifconf(self.netns(), data).map_err(Into::into),
-            SIOCGIFINDEX | SIOCGIFFLAGS | SIOCGIFMTU | SIOCGIFHWADDR | SIOCGIFTXQLEN => {
-                handle_netdev_query(self.netns(), cmd, data).map_err(Into::into)
-            }
+            SIOCGIFINDEX
+            | SIOCGIFFLAGS
+            | SIOCGIFADDR
+            | SIOCGIFBRDADDR
+            | SIOCGIFNETMASK
+            | SIOCGIFMTU
+            | SIOCGIFHWADDR
+            | SIOCGIFTXQLEN => handle_netdev_query(self.netns(), cmd, data).map_err(Into::into),
             SIOCSIFFLAGS | SIOCSIFMTU => handle_netdev_mutation(self.netns(), cmd, data).map_err(Into::into),
             FIONREAD /* TIOCINQ */ => {
                 // Get number of bytes available to read

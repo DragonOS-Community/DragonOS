@@ -336,6 +336,28 @@ TEST_P(TcpPortLifetime, RefusedConnectReleasesBindZeroPort) {
     ASSERT_NO_FATAL_FAILURE(Exchange(client, child));
 }
 
+TEST_P(TcpPortLifetime, CloseAfterRefusedBindZeroWithoutRetry) {
+    Fd target;
+    ASSERT_NO_FATAL_FAILURE(Socket(target, 0));
+    Address remote = Loopback();
+    ASSERT_EQ(bind(target.get(), remote.ptr(), remote.length), 0);
+    ASSERT_NO_FATAL_FAILURE(BoundAddress(target, remote));
+
+    // Retrying on the same descriptor would publish a binding again and
+    // exercise a different cleanup path on close.
+    for (int iteration = 0; iteration < 8; ++iteration) {
+        Fd client;
+        ASSERT_NO_FATAL_FAILURE(Socket(client, 0));
+        Address local = Loopback();
+        ASSERT_EQ(bind(client.get(), local.ptr(), local.length), 0);
+        ASSERT_NO_FATAL_FAILURE(BoundAddress(client, local));
+        ASSERT_EQ(connect(client.get(), remote.ptr(), remote.length), -1);
+        ASSERT_EQ(errno, ECONNREFUSED);
+        client.reset();
+        ASSERT_NO_FATAL_FAILURE(Probe(local, 0, true));
+    }
+}
+
 TEST_P(TcpPortLifetime, CloseUnconsumedNonblockingRefusalReleasesExplicitBind) {
     Fd target, chooser;
     ASSERT_NO_FATAL_FAILURE(Socket(target, 0));

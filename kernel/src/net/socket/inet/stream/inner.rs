@@ -1717,6 +1717,14 @@ impl Inner {
         }
     }
 
+    pub(super) fn connect_inherited_binding(&self) -> bool {
+        match self {
+            Inner::Connecting(conn) => conn.inner.bind_registered,
+            Inner::Established(est) => est.inner.bind_registered,
+            _ => false,
+        }
+    }
+
     pub fn stack(&self) -> Option<&alloc::sync::Arc<crate::net::tcp_stack::TcpStack>> {
         match self {
             Inner::Init(Init::Bound((inner, _, _))) => Some(inner.stack()),

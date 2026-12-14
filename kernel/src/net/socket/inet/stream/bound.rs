@@ -12,6 +12,8 @@ use crate::process::namespace::net_namespace::NetNamespace;
 pub(crate) struct TcpBound {
     handle: SocketHandle,
     poll_on_drop: bool,
+    /// The bind path owns a notification slot independently of connect.
+    pub(super) bind_registered: bool,
     netns: Arc<NetNamespace>,
     /// Passive-open option snapshot, transferred with the accepted handle.
     pub(super) pmtu_policies: [u8; 2],
@@ -49,6 +51,7 @@ impl TcpBound {
         Ok(Self {
             handle,
             poll_on_drop: true,
+            bind_registered: false,
             netns,
             pmtu_policies: [1; 2],
         })
@@ -68,7 +71,10 @@ impl TcpBound {
             let error = common::bind_addr_not_found_error(address, &netns);
             return Err((socket, error));
         }
-        Self::new(socket, netns)
+        Self::new(socket, netns).map(|mut bound| {
+            bound.bind_registered = true;
+            bound
+        })
     }
 
     #[expect(

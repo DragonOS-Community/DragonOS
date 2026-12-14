@@ -356,7 +356,12 @@ impl TcpSocket {
                 return Self::recv_reset_result(socket, report_error);
             }
             if !socket.may_recv() {
-                return match socket.recv(|_data| (0usize, ())) {
+                let result = if flags.contains(PMSG::PEEK) {
+                    socket.peek(0).map(|_| ())
+                } else {
+                    socket.recv(|_data| (0usize, ()))
+                };
+                return match result {
                     Ok(()) => Ok(0),
                     Err(smoltcp::socket::tcp::RecvError::Finished) => Ok(0),
                     Err(smoltcp::socket::tcp::RecvError::InvalidState) => {

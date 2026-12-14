@@ -30,7 +30,7 @@ ino_t Inode(int fd) {
 }
 
 int Count(int fd, ino_t wanted, const std::string& state, const std::string& endpoint,
-          size_t chunk = 4096, unsigned* tx = nullptr) {
+          size_t chunk = 4096, unsigned* tx = nullptr, unsigned* rx = nullptr) {
     std::string text;
     char buf[4096];
     for (;;) {
@@ -53,7 +53,12 @@ int Count(int fd, ino_t wanted, const std::string& state, const std::string& end
               uid >> timeout >> inode)) return -1;
         if (inode == wanted) {
             ++matches;
-            if (tx && sscanf(queues.c_str(), "%x:", tx) != 1) return -1;
+            if (tx || rx) {
+                unsigned sent, received;
+                if (sscanf(queues.c_str(), "%x:%x", &sent, &received) != 2) return -1;
+                if (tx) *tx = sent;
+                if (rx) *rx = received;
+            }
             EXPECT_EQ(state, status);
             EXPECT_EQ(geteuid(), uid);
             if (!endpoint.empty()) EXPECT_EQ(endpoint, local);
@@ -62,7 +67,7 @@ int Count(int fd, ino_t wanted, const std::string& state, const std::string& end
     return matches;
 }
 
-TEST(ProcNetTcp, CorkedBytesInSendQueue) {
+TEST(ProcNetTcp, CorkedBytesAndUnreadFin) {
     for (int family : {AF_INET, AF_INET6}) {
         SCOPED_TRACE(family);
         Fd listener(socket(family, SOCK_STREAM, 0));
@@ -105,6 +110,17 @@ TEST(ProcNetTcp, CorkedBytesInSendQueue) {
         ASSERT_EQ(0, setsockopt(peer.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
         ASSERT_EQ(1, recv(peer.fd, &byte, 1, 0));
         EXPECT_EQ('x', byte);
+
+        ASSERT_EQ(0, shutdown(sender.fd, SHUT_WR));
+        const auto peer_inode = Inode(peer.fd);
+        for (unsigned remaining : {1u, 0u}) {
+            ASSERT_EQ(0, recv(peer.fd, &byte, 1, MSG_PEEK));
+            ASSERT_EQ(0, lseek(table.fd, 0, SEEK_SET));
+            unsigned rx = 0;
+            ASSERT_EQ(1, Count(table.fd, peer_inode, "08", "", 4096, nullptr, &rx));
+            EXPECT_EQ(remaining, rx);
+            ASSERT_EQ(0, recv(peer.fd, &byte, 1, 0));
+        }
     }
 }
 

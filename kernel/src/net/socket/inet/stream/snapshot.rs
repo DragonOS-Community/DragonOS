@@ -43,12 +43,16 @@ impl TcpSocket {
                     if state == TcpState::Close {
                         return None;
                     }
+                    // Shutdown can queue FIN behind corked data before the
+                    // transport enters FIN-WAIT-1 or LAST-ACK.
+                    let deferred = matches!(state, TcpState::Established | TcpState::CloseWait)
+                        && self.send_fin_deferred.load(Ordering::Relaxed);
                     Some((
                         s.local_endpoint()?,
                         Some(s.remote_endpoint()?),
                         state,
-                        s.send_queue() + cork.pending_len(),
-                        s.recv_queue(),
+                        s.send_queue_seq_len() + cork.pending_len() + usize::from(deferred),
+                        s.recv_queue_seq_len(),
                     ))
                 })??,
                 Inner::Init(_) | Inner::Closed(_) => return None,

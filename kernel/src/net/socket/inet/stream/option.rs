@@ -463,9 +463,7 @@ impl super::TcpSocket {
                         constants::MAX_SOCKET_BUFFER,
                     )
                 };
-                self.update_send_buffer(size)?;
-                crate::net::socket::base::Socket::wait_queue(self).wakeup(None);
-                Ok(())
+                self.update_send_buffer(size)
             }
             PSO::RCVBUF | PSO::RCVBUFFORCE => {
                 let requested = byte_parser::read_u32(val)? as usize;
@@ -485,9 +483,7 @@ impl super::TcpSocket {
                         constants::MAX_SOCKET_BUFFER,
                     )
                 };
-                self.update_receive_buffer(size)?;
-                crate::net::socket::base::Socket::wait_queue(self).wakeup(None);
-                Ok(())
+                self.update_receive_buffer(size)
             }
             PSO::ATTACH_FILTER => {
                 self.so_filter_attached()

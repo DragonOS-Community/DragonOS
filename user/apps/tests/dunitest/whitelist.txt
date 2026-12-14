@@ -165,6 +165,7 @@ normal/mknod_socket
 normal/pmem_block
 normal/page_cache_accounting
 normal/page_fault_accounting
+normal/boot_memory_map
 normal/pipe_release_wakeup
 normal/pipe_waitqueue_wakeup
 normal/pipe_metadata

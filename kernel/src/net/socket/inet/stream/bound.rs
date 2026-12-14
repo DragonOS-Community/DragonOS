@@ -11,6 +11,7 @@ use crate::process::namespace::net_namespace::NetNamespace;
 #[derive(Debug)]
 pub(crate) struct TcpBound {
     handle: SocketHandle,
+    poll_on_drop: bool,
     netns: Arc<NetNamespace>,
     /// Passive-open option snapshot, transferred with the accepted handle.
     pub(super) pmtu_policies: [u8; 2],
@@ -18,10 +19,11 @@ pub(crate) struct TcpBound {
 
 impl Drop for TcpBound {
     fn drop(&mut self) {
-        // The last in-flight TcpSocket user may have kept close-defer from
-        // reclaiming its handle. Do not access that handle here: release() or
-        // into_socket() may already have removed it.
-        self.netns.wakeup_tcp_poll();
+        // A deferred close can only reap its handle after the last user
+        // leaves. A synchronously removed handle may already be reused.
+        if self.poll_on_drop {
+            self.netns.wakeup_tcp_poll();
+        }
     }
 }
 
@@ -46,6 +48,7 @@ impl TcpBound {
         drop(sockets);
         Ok(Self {
             handle,
+            poll_on_drop: true,
             netns,
             pmtu_policies: [1; 2],
         })
@@ -108,11 +111,14 @@ impl TcpBound {
         self.handle
     }
 
-    pub fn release(&self) {
-        self.stack().sockets().lock().remove(self.handle);
+    // Keep the large transport return slot out of listener maintenance frames.
+    #[inline(never)]
+    pub fn release(self) {
+        drop(self.into_socket());
     }
 
-    pub fn into_socket(self) -> smoltcp::socket::Socket<'static> {
+    pub fn into_socket(mut self) -> smoltcp::socket::Socket<'static> {
+        self.poll_on_drop = false;
         self.stack().sockets().lock().remove(self.handle)
     }
 }

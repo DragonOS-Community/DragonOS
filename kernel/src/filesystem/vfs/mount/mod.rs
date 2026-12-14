@@ -671,7 +671,7 @@ pub struct MountFS {
 
     mount_flags: RwSem<MountFlags>,
     /// Ownership projection belongs to a mount view, never its shared inode.
-    mount_idmap: RwSem<Option<Arc<idmap::MountIdmap>>>,
+    mount_idmap: spin::Once<Arc<idmap::MountIdmap>>,
     // Accessed only under super_block_state.writer_gate.
     writer_count: AtomicUsize,
     writer_hold: AtomicBool,
@@ -900,7 +900,7 @@ pub struct SuperBlockState {
     pending_removals: AtomicUsize,
     wb_error: ErrSeq,
     umount_lock: RwSem<()>,
-    unnamed_dev_minor: Mutex<Option<u32>>,
+    unnamed_dev_minor: AtomicU32,
     /// Shared by all mounts of this superblock, including bind mounts.
     dentry_namespace_lock: RwSem<()>,
     dentry_registry: Mutex<BTreeMap<DentryRegistryKey, Weak<VfsDentry>>>,
@@ -930,6 +930,11 @@ struct DentryRegistryKey {
     child: InodeId,
     child_generation: u64,
     name: Option<DName>,
+}
+
+enum LookupName<'a> {
+    Owned(Option<DName>),
+    Component(&'a str),
 }
 
 int_like!(DentryId, usize);
@@ -1258,7 +1263,7 @@ impl SuperBlockState {
             pending_removals: AtomicUsize::new(0),
             wb_error: ErrSeq::new(),
             umount_lock: RwSem::new(()),
-            unnamed_dev_minor: Mutex::new(None),
+            unnamed_dev_minor: AtomicU32::new(0),
             dentry_namespace_lock: RwSem::new(()),
             dentry_registry: Mutex::new(BTreeMap::new()),
             lifecycle: Mutex::new(SuperBlockLifecycle {
@@ -1584,32 +1589,75 @@ impl SuperBlockState {
         name: Option<DName>,
         metadata: &super::Metadata,
     ) -> Result<Arc<VfsDentry>, SystemError> {
-        self.get_or_create_dentry_with_policy(parent, inode, name, metadata, LookupLockPolicy::Wait)
+        self.get_or_create_dentry_with_policy(
+            parent,
+            inode,
+            LookupName::Owned(name),
+            metadata,
+            LookupLockPolicy::Wait,
+        )
     }
 
     fn get_or_create_dentry_with_policy(
         &self,
         parent: Option<&Arc<VfsDentry>>,
         inode: Arc<dyn IndexNode>,
-        name: Option<DName>,
+        name: LookupName<'_>,
         metadata: &super::Metadata,
         policy: LookupLockPolicy,
     ) -> Result<Arc<VfsDentry>, SystemError> {
         let child = metadata.inode_id;
         let child_generation = inode.inode_generation();
-        let key = DentryRegistryKey {
+        let mut key = DentryRegistryKey {
             parent: parent.map(|dentry| dentry.id),
             child,
             child_generation,
-            name: name.clone(),
+            name: None,
         };
-        {
-            let registry = policy.lock(&self.dentry_registry)?;
-            if let Some(dentry) = registry.get(&key).and_then(Weak::upgrade) {
-                let connected = !policy.lock(&dentry.state)?.disconnected;
-                if connected {
-                    return Ok(dentry);
+        let connected = |entry: Option<&Weak<VfsDentry>>| -> Result<_, SystemError> {
+            if let Some(dentry) = entry.and_then(Weak::upgrade) {
+                if !policy.lock(&dentry.state)?.disconnected {
+                    return Ok(Some(dentry));
                 }
+            }
+            Ok(None)
+        };
+        let exact_lookup = match name {
+            LookupName::Owned(name) => {
+                key.name = name;
+                true
+            }
+            LookupName::Component(component) => {
+                // Names sort last. Probe only the first alias of this inode
+                // under this parent before allocating a name for the walk.
+                let other_alias = {
+                    let registry = policy.lock(&self.dentry_registry)?;
+                    match registry.range(key.clone()..).next() {
+                        Some((k, entry))
+                            if k.parent == key.parent
+                                && k.child == child
+                                && k.child_generation == child_generation =>
+                        {
+                            if k.name.as_ref().map(DName::as_ref) == Some(component) {
+                                if let Some(dentry) = connected(Some(entry))? {
+                                    return Ok(dentry);
+                                }
+                                false
+                            } else {
+                                true
+                            }
+                        }
+                        _ => false,
+                    }
+                };
+                key.name = Some(DName::from(component));
+                other_alias
+            }
+        };
+        if exact_lookup {
+            let registry = policy.lock(&self.dentry_registry)?;
+            if let Some(dentry) = connected(registry.get(&key))? {
+                return Ok(dentry);
             }
         }
 
@@ -1622,12 +1670,10 @@ impl SuperBlockState {
             .get(&(child, child_generation))
             .and_then(Weak::upgrade);
         let mut registry = policy.lock(&self.dentry_registry)?;
-        if let Some(dentry) = registry.get(&key).and_then(Weak::upgrade) {
-            let connected = !policy.lock(&dentry.state)?.disconnected;
-            if connected {
-                return Ok(dentry);
-            }
+        if let Some(dentry) = connected(registry.get(&key))? {
+            return Ok(dentry);
         }
+        let name = key.name.clone();
         if !registry.is_empty() && registry.len().is_multiple_of(256) {
             registry.retain(|_, dentry| dentry.strong_count() != 0);
         }
@@ -1864,31 +1910,31 @@ impl SuperBlockState {
     }
 
     fn cached_unnamed_dev(&self) -> Option<DeviceNumber> {
-        let minor = (*self.unnamed_dev_minor.try_lock().ok()?)?;
-        Some(DeviceNumber::new(Major::UNNAMED_MAJOR, minor))
+        let minor = self.unnamed_dev_minor.load(Ordering::Acquire);
+        (minor != 0).then(|| DeviceNumber::new(Major::UNNAMED_MAJOR, minor))
     }
 
-    /// 返回该 superblock 的匿名设备号，首次需要时才分配。
-    ///
-    /// 锁覆盖“检查并分配”全过程，确保并发 metadata 查询只消耗一个 minor。
     pub fn unnamed_dev(&self) -> Result<DeviceNumber, SystemError> {
-        let mut minor = self.unnamed_dev_minor.lock();
-        if let Some(minor) = *minor {
-            return Ok(DeviceNumber::new(Major::UNNAMED_MAJOR, minor));
+        if let Some(dev) = self.cached_unnamed_dev() {
+            return Ok(dev);
         }
 
-        let allocated = UNNAMED_DEV_ID_ALLOCATOR
-            .lock()
-            .alloc()
-            .ok_or(SystemError::EMFILE)? as u32;
-        *minor = Some(allocated);
-        Ok(DeviceNumber::new(Major::UNNAMED_MAJOR, allocated))
+        // The allocator serializes first publication across all mount views.
+        // Zero remains reserved so a failed allocation can be retried.
+        let mut allocator = UNNAMED_DEV_ID_ALLOCATOR.lock();
+        if let Some(dev) = self.cached_unnamed_dev() {
+            return Ok(dev);
+        }
+        let minor = allocator.alloc().ok_or(SystemError::EMFILE)? as u32;
+        self.unnamed_dev_minor.store(minor, Ordering::Release);
+        Ok(DeviceNumber::new(Major::UNNAMED_MAJOR, minor))
     }
 }
 
 impl Drop for SuperBlockState {
     fn drop(&mut self) {
-        if let Some(minor) = self.unnamed_dev_minor.lock().take() {
+        let minor = *self.unnamed_dev_minor.get_mut();
+        if minor != 0 {
             UNNAMED_DEV_ID_ALLOCATOR.lock().free(minor as usize);
         }
     }
@@ -2113,7 +2159,7 @@ impl MountFS {
             propagation,
             mount_id: MountId::alloc(),
             mount_flags: RwSem::new(mount_flags),
-            mount_idmap: RwSem::new(None),
+            mount_idmap: spin::Once::new(),
             writer_count: AtomicUsize::new(0),
             writer_hold: AtomicBool::new(false),
             super_block_state: state_init.super_block_state,
@@ -2178,7 +2224,9 @@ impl MountFS {
             propagation: new_propagation,
             mount_id: MountId::alloc(),
             mount_flags: RwSem::new(self.mount_flags()),
-            mount_idmap: RwSem::new(self.idmap()),
+            mount_idmap: self
+                .idmap()
+                .map_or_else(spin::Once::new, spin::Once::initialized),
             writer_count: AtomicUsize::new(0),
             writer_hold: AtomicBool::new(false),
             super_block_state: self.super_block_state.clone(),
@@ -2441,15 +2489,14 @@ impl MountFS {
     }
 
     pub fn idmap(&self) -> Option<Arc<idmap::MountIdmap>> {
-        self.mount_idmap.read().clone()
+        self.mount_idmap.get().cloned()
     }
 
     /// Called only by the prepared attribute transaction with writer admission
     /// held. A mount's ownership projection can be installed once, not replaced.
     pub(crate) fn install_idmap_under_writer_gate(&self, idmap: Arc<idmap::MountIdmap>) {
-        let mut installed = self.mount_idmap.write();
-        assert!(installed.is_none());
-        *installed = Some(idmap);
+        assert!(self.mount_idmap.get().is_none());
+        self.mount_idmap.call_once(|| idmap);
     }
 
     pub fn update_mount_flags(&self, update: impl FnOnce(&mut MountFlags)) {
@@ -4211,7 +4258,17 @@ impl MountFSInode {
         if metadata.dev_id == 0 {
             metadata.dev_id = self.mount_fs.super_block_state.unnamed_dev()?.data() as usize;
         }
-        Ok(self.op_context().view_metadata(&metadata))
+        Ok(self.project_ownership(metadata))
+    }
+
+    fn project_ownership(&self, mut metadata: super::Metadata) -> super::Metadata {
+        if let Some(idmap) = self.mount_fs.mount_idmap.get() {
+            idmap.project_ownership(
+                self.mount_fs.super_block_state.owner_user_ns(),
+                &mut metadata,
+            );
+        }
+        metadata
     }
 
     pub(crate) fn same_mount_ref(&self, other: &MountFSInode) -> bool {
@@ -5311,26 +5368,28 @@ impl MountFSInode {
         Ok(Self::from_dentry(dentry, mount_fs))
     }
 
-    fn new_child_cached(
+    fn lookup_child(
         inner_inode: Arc<dyn IndexNode>,
-        mount_fs: Arc<MountFS>,
         parent: &Arc<MountFSInode>,
-        name: DName,
+        name: &str,
+        policy: LookupLockPolicy,
     ) -> Result<Arc<Self>, SystemError> {
-        let metadata = inner_inode.cached_metadata()?;
+        let metadata = match policy {
+            LookupLockPolicy::Cached => inner_inode.cached_metadata()?,
+            LookupLockPolicy::Wait => inner_inode.metadata()?,
+        };
+        let mount_fs = &parent.mount_fs;
         let dentry = mount_fs
             .super_block_state
             .get_or_create_dentry_with_policy(
                 Some(&parent.dentry),
                 inner_inode,
-                Some(name),
+                LookupName::Component(name),
                 &metadata,
-                LookupLockPolicy::Cached,
+                policy,
             )?;
-        // The base remains pinned by the caller while a connected temporary
-        // alias is retired on publication failure; no detached notification or
-        // last-parent destruction can be introduced by this cached birth.
-        Self::from_dentry_with_policy(dentry, mount_fs, LookupLockPolicy::Cached)
+        // The caller pins the base throughout publication, including failure.
+        Self::from_dentry_with_policy(dentry, mount_fs.clone(), policy)
     }
 
     fn new_anonymous(
@@ -5992,17 +6051,12 @@ impl MountFSInode {
                     .inner_filesystem
                     .find_in_view(&base.dentry.inode, name)?
             };
-            let dname = DName::from(name);
-            let mount_inode = if cache_only {
-                MountFSInode::new_child_cached(
-                    inner_inode.clone(),
-                    base.mount_fs.clone(),
-                    &base,
-                    dname,
-                )?
+            let lock_policy = if cache_only {
+                LookupLockPolicy::Cached
             } else {
-                MountFSInode::new_child(inner_inode.clone(), base.mount_fs.clone(), &base, dname)?
+                LookupLockPolicy::Wait
             };
+            let mount_inode = Self::lookup_child(inner_inode.clone(), &base, name, lock_policy)?;
             (inner_inode, mount_inode)
         };
         if policy == MountLookupPolicy::Backing {
@@ -6023,6 +6077,11 @@ impl MountFSInode {
             if !no_xdev {
                 crate::filesystem::fuse::fs::fuse_try_automount_submount(&fuse_node, &mount_inode)?;
             }
+        }
+        // A nonzero count can refer to another namespace. Only zero
+        // rules out an overmount without consulting this mount's table.
+        if mount_inode.dentry.mount_edges.load(Ordering::Acquire) == 0 {
+            return Ok(Some(mount_inode));
         }
         mount_inode
             .follow_component_mounts(no_xdev, cache_only)
@@ -6953,19 +7012,7 @@ impl IndexNode for MountFSInode {
                 .ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)?
                 .data() as usize;
         }
-        let idmap = self
-            .mount_fs
-            .mount_idmap
-            .try_read()
-            .ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)?
-            .clone();
-        let context = super::permission::InodeOpContext {
-            requested_rwx: None,
-            cred: ProcessManager::initialized().then(ProcessManager::current_cred),
-            idmap,
-            fs_userns: self.mount_fs.super_block_state.owner_user_ns().clone(),
-        };
-        Ok(context.view_metadata(&md))
+        Ok(self.project_ownership(md))
     }
 
     fn cached_identity(&self) -> Option<super::InodeIdentity> {
@@ -7526,7 +7573,7 @@ impl IndexNode for MountFSInode {
         ino: InodeId,
     ) -> Result<(alloc::string::String, super::Metadata), SystemError> {
         let (name, raw) = self.dentry.inode.get_entry_name_and_metadata(ino)?;
-        Ok((name, self.op_context().view_metadata(&raw)))
+        Ok((name, self.project_ownership(raw)))
     }
 
     #[inline]

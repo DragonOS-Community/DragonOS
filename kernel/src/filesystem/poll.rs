@@ -25,8 +25,7 @@ pub struct PollFd {
 
 #[inline]
 fn pollfd_revents_offset() -> usize {
-    let base = core::ptr::null::<PollFd>();
-    unsafe { core::ptr::addr_of!((*base).revents) as usize - base as usize }
+    core::mem::offset_of!(PollFd, revents)
 }
 
 pub(crate) fn read_pollfds_from_user(

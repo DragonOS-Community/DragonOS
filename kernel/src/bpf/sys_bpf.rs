@@ -21,7 +21,7 @@ pub struct SysBpfHandle;
 
 // The generated binding includes post-6.6 fields such as prog_token_fd.
 // Linux 6.6's union ends at prog_load.log_true_size (144 bytes).
-const BPF_ATTR_SIZE_6_6: usize =
+pub(super) const BPF_ATTR_SIZE_6_6: usize =
     offset_of!(bpf_attr__bindgen_ty_4, log_true_size) + size_of::<u32>();
 const _: () = assert!(BPF_ATTR_SIZE_6_6 == 144);
 

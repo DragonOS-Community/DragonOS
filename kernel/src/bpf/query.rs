@@ -67,15 +67,7 @@ pub(super) fn bpf_prog_query(attr: &bpf_attr, user_attr: *mut u8) -> Result<usiz
     // Linux CHECK_ATTR(BPF_PROG_QUERY) checks only the union bytes after
     // query.revision. It does not reject other fields within query.
     let used_end = offset_of!(bpf_attr__bindgen_ty_10, revision) + size_of::<u64>();
-    let bytes = unsafe {
-        core::slice::from_raw_parts(
-            (attr as *const bpf_attr).cast::<u8>(),
-            size_of::<bpf_attr>(),
-        )
-    };
-    if bytes[used_end..].iter().any(|byte| *byte != 0) {
-        return Err(SystemError::EINVAL);
-    }
+    super::attr_tail_zero(attr, used_end)?;
 
     let query = unsafe { attr.query };
     if query.query_flags & !BPF_F_QUERY_EFFECTIVE != 0 {

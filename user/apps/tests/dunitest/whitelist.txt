@@ -139,6 +139,7 @@ normal/unmapped_fault_signal
 normal/ioperm_semantics
 normal/seccomp
 normal/signal_sigqueueinfo
+normal/signal_dequeue_order
 normal/signal_tgsigqueueinfo
 normal/cgroup_freezer
 normal/process_signal_fork

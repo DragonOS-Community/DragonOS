@@ -94,7 +94,7 @@ impl LocalAPIC for X2Apic {
     }
 
     /// 设置 Local Vector Table (LVT) 寄存器
-    fn set_lvt(&mut self, lvt: LVT) {
+    fn set_lvt(&self, lvt: LVT) {
         unsafe {
             wrmsr(lvt.register().into(), lvt.data as u64);
         }
@@ -104,7 +104,7 @@ impl LocalAPIC for X2Apic {
         unsafe { LVT::new(reg, (rdmsr(reg.into()) & 0xffff_ffff) as u32).unwrap() }
     }
 
-    fn mask_all_lvt(&mut self) {
+    fn mask_all_lvt(&self) {
         // self.set_lvt(LVT::new(LVTRegister::CMCI, LVT::MASKED).unwrap());
         let cpuid = raw_cpuid::CpuId::new();
         // cpuid.get_performance_monitoring_info();

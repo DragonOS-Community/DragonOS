@@ -1,5 +1,4 @@
 use core::{
-    cell::RefCell,
     hint::spin_loop,
     ptr::{read_volatile, write_volatile},
 };
@@ -11,6 +10,7 @@ use system_error::SystemError;
 
 use crate::{
     arch::asm::msr,
+    libs::lazy_init::Lazy,
     mm::{
         mmio_buddy::{mmio_pool, MMIOSpaceGuard},
         percpu::PerCpu,
@@ -22,16 +22,23 @@ use crate::{
 use super::{hw_irq::ApicId, LVTRegister, LocalAPIC, LVT};
 
 /// per-cpu的xAPIC的MMIO空间起始地址
-static mut XAPIC_INSTANCES: [RefCell<Option<XApic>>; PerCpu::MAX_CPU_NUM as usize] =
-    [const { RefCell::new(None) }; PerCpu::MAX_CPU_NUM as usize];
+static XAPIC_INSTANCES: [Lazy<XApic>; PerCpu::MAX_CPU_NUM as usize] =
+    [const { Lazy::new() }; PerCpu::MAX_CPU_NUM as usize];
 
 #[cfg(feature = "pvm")]
 static PVM_XAPIC_WINDOW: crate::libs::spinlock::SpinLock<Option<(PhysAddr, Arc<MMIOSpaceGuard>)>> =
     crate::libs::spinlock::SpinLock::new(None);
 
 #[inline(always)]
-pub(super) fn current_xapic_instance() -> &'static RefCell<Option<XApic>> {
-    unsafe { &XAPIC_INSTANCES.as_ref()[smp_get_processor_id().data() as usize] }
+pub(super) fn current_xapic_slot() -> &'static Lazy<XApic> {
+    &XAPIC_INSTANCES[smp_get_processor_id().data() as usize]
+}
+
+// Interrupts may access the same mapping while a register access is in
+// progress. Only the hardware state changes after the mapping is published.
+#[inline(always)]
+pub(super) fn current_xapic_instance() -> Option<&'static XApic> {
+    current_xapic_slot().try_get()
 }
 
 /// Terminal, bounded ICR write. The caller has disabled local interrupts.
@@ -39,13 +46,10 @@ pub(super) fn try_fatal_broadcast(low: u32) {
     let Some(cpu) = crate::arch::process::table::TSSManager::current_cpu_from_tr() else {
         return;
     };
-    let Some(slot) = (unsafe { XAPIC_INSTANCES.as_ref() }).get(cpu.data() as usize) else {
+    let Some(slot) = XAPIC_INSTANCES.get(cpu.data() as usize) else {
         return;
     };
-    let Ok(instance) = slot.try_borrow() else {
-        return;
-    };
-    let Some(apic) = instance.as_ref() else {
+    let Some(apic) = slot.try_get() else {
         return;
     };
     for _ in 0..1024 {
@@ -346,8 +350,7 @@ impl LocalAPIC for XApic {
     /// 发送 EOI（End Of Interrupt）
     fn send_eoi(&self) {
         unsafe {
-            let s = self as *const Self as *mut Self;
-            (*s).write(XApicOffset::LOCAL_APIC_OFFSET_Local_APIC_EOI, 0);
+            self.write(XApicOffset::LOCAL_APIC_OFFSET_Local_APIC_EOI, 0);
         }
     }
 
@@ -372,7 +375,7 @@ impl LocalAPIC for XApic {
     }
 
     /// 设置LVT寄存器的值
-    fn set_lvt(&mut self, lvt: LVT) {
+    fn set_lvt(&self, lvt: LVT) {
         unsafe {
             self.write(lvt.register().into(), lvt.data);
         }
@@ -388,7 +391,7 @@ impl LocalAPIC for XApic {
         }
     }
 
-    fn mask_all_lvt(&mut self) {
+    fn mask_all_lvt(&self) {
         // self.set_lvt(LVT::new(LVTRegister::CMCI, LVT::MASKED).unwrap());
         self.set_lvt(LVT::new(LVTRegister::Timer, LVT::MASKED).unwrap());
         self.set_lvt(LVT::new(LVTRegister::Thermal, LVT::MASKED).unwrap());

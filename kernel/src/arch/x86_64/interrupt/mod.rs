@@ -21,7 +21,7 @@ use crate::{
 };
 
 use super::{
-    asm::irqflags::{local_irq_restore, local_irq_save},
+    asm::irqflags::local_irq_save,
     driver::apic::{lapic_vector::arch_early_irq_init, CurrentApic, LocalAPIC},
 };
 
@@ -76,6 +76,9 @@ pub fn sti() {
     }
 }
 
+#[cfg(not(feature = "pvm"))]
+const RFLAGS_IF: usize = 1 << 9;
+
 pub struct X86_64InterruptArch;
 
 impl InterruptArch for X86_64InterruptArch {
@@ -100,11 +103,11 @@ impl InterruptArch for X86_64InterruptArch {
         }
         #[cfg(not(feature = "pvm"))]
         {
-            let rflags: u64;
+            let rflags: usize;
             unsafe {
                 asm!("pushfq; pop {}", out(reg) rflags, options(nomem, preserves_flags));
             }
-            return (rflags & (1 << 9)) != 0;
+            return (rflags & RFLAGS_IF) != 0;
         }
     }
 
@@ -119,7 +122,16 @@ impl InterruptArch for X86_64InterruptArch {
 
     unsafe fn restore_irq(flags: IrqFlags) {
         compiler_fence(Ordering::SeqCst);
-        local_irq_restore(flags.flags());
+        #[cfg(feature = "pvm")]
+        super::asm::irqflags::local_irq_restore(flags.flags());
+        // The guard owns IF only. Restore it even if the caller explicitly
+        // enabled interrupts inside a nested critical section.
+        #[cfg(not(feature = "pvm"))]
+        if flags.flags() & RFLAGS_IF != 0 {
+            sti();
+        } else {
+            cli();
+        }
         compiler_fence(Ordering::SeqCst);
     }
 

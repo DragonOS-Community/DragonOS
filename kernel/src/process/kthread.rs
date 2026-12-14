@@ -724,6 +724,12 @@ pub(crate) fn run_debug_selftests() -> Result<String, SystemError> {
         use crate::arch::driver::apic::{
             apic_timer::LocalApicTimerMode, CurrentApic, LVTRegister, LocalAPIC,
         };
+        append_kthread_selftest_case(
+            &mut report,
+            "irq_guard_restore",
+            selftest_irq_guard_restore(),
+            &mut failures,
+        );
         // Snapshot the actual LVTT on one CPU, without reprogramming its timer.
         // IRQ-off prevents migration; allocate/format only after restoring it.
         let flags = crate::arch::asm::irqflags::local_irq_save();
@@ -832,6 +838,32 @@ pub(crate) fn run_debug_selftests() -> Result<String, SystemError> {
         report.insert_str(0, &alloc::format!("status=fail failures={failures}\n"));
     }
     Ok(report)
+}
+
+#[cfg(all(feature = "mm_selftest", target_arch = "x86_64"))]
+fn selftest_irq_guard_restore() -> bool {
+    if !CurrentIrqArch::is_irq_enabled() {
+        return false;
+    }
+    // The caller is in a sleepable task context. No IRQ-sensitive data
+    // is held while testing an explicit enable inside the nested guard.
+    unsafe {
+        let outer = CurrentIrqArch::save_and_disable_irq();
+        let mut ok = !CurrentIrqArch::is_irq_enabled();
+        drop(CurrentIrqArch::save_and_disable_irq());
+        ok &= !CurrentIrqArch::is_irq_enabled();
+        let inner = CurrentIrqArch::save_and_disable_irq();
+        CurrentIrqArch::interrupt_enable();
+        ok &= CurrentIrqArch::is_irq_enabled();
+        drop(inner);
+        ok &= !CurrentIrqArch::is_irq_enabled();
+        drop(outer);
+        if !CurrentIrqArch::is_irq_enabled() {
+            CurrentIrqArch::interrupt_enable();
+            return false;
+        }
+        ok
+    }
 }
 
 fn selftest_create_stopped_stop() -> bool {

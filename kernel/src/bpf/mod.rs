@@ -9,19 +9,25 @@ use crate::driver::base::device::device_number::DeviceNumber;
 use crate::filesystem::vfs::FileType;
 use crate::include::bindings::linux_bpf::{bpf_attr, bpf_cmd};
 use crate::process::ProcessManager;
-use core::mem::size_of;
+use sys_bpf::BPF_ATTR_SIZE_6_6;
 use system_error::SystemError;
 
 type Result<T> = core::result::Result<T, SystemError>;
 
+/// Checks that the bytes of `attr` from `used_end` on are zero.
+///
+/// Only the first `BPF_ATTR_SIZE_6_6` bytes are read: they are the ones
+/// `read_attr` copies from the user, and it has already checked that the
+/// user's bytes after them are zero. The bytes after them are never written,
+/// and the last four are padding in every variant of the union, which a copy
+/// of the union by value does not have to keep, so reading them as `u8` would
+/// read uninitialized memory.
 fn attr_tail_zero(attr: &bpf_attr, used_end: usize) -> Result<()> {
     let bytes = unsafe {
-        core::slice::from_raw_parts(
-            (attr as *const bpf_attr).cast::<u8>(),
-            size_of::<bpf_attr>(),
-        )
+        core::slice::from_raw_parts((attr as *const bpf_attr).cast::<u8>(), BPF_ATTR_SIZE_6_6)
     };
-    if bytes[used_end..].iter().any(|byte| *byte != 0) {
+    let tail = bytes.get(used_end..).unwrap_or(&[]);
+    if tail.iter().any(|byte| *byte != 0) {
         Err(SystemError::EINVAL)
     } else {
         Ok(())

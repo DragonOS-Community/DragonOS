@@ -68,10 +68,7 @@ impl IngressHooks<'_> {
             IpVersion::Ipv4 => parse_ipv4_conntrack(bytes),
             IpVersion::Ipv6 => parse_ipv6_conntrack(bytes),
         };
-        let context = self
-            .netns
-            .conntrack()
-            .classify(parsed, crate::time::Instant::now());
+        let context = self.netns.classify_conntrack(parsed);
         self.packet_context.borrow_mut().replace(context);
         true
     }

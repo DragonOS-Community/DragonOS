@@ -216,11 +216,8 @@ impl<'a> LocalOutputCt<'a> {
             IpVersion::Ipv4 => parse_ipv4_conntrack_with_mode(bytes, CtChecksumMode::Skip),
             IpVersion::Ipv6 => parse_ipv6_conntrack_with_mode(bytes, CtChecksumMode::Skip),
         };
-        self.context.borrow_mut().replace(
-            self.netns
-                .conntrack()
-                .classify(parsed, crate::time::Instant::now()),
-        );
+        let context = self.netns.classify_conntrack(parsed);
+        self.context.borrow_mut().replace(context);
         true
     }
 

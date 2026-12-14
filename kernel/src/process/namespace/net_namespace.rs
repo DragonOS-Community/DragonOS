@@ -10,7 +10,9 @@ use crate::libs::rwsem::{RwSem, RwSemReadGuard, RwSemWriteGuard};
 use crate::libs::spinlock::SpinLock;
 use crate::libs::wait_queue::WaitQueue;
 use crate::net::address::ipv6_autoconf::{AddressSettings, PrefixSettings};
-use crate::net::conntrack::{CtCandidate, CtConfirm, CtError, CtPacketContext, CtState};
+use crate::net::conntrack::{
+    CtCandidate, CtConfirm, CtError, CtPacketContext, CtState, ParsedCtPacket,
+};
 use crate::net::ipv4_defrag::{DefragDomain, Ipv4Defragmenter, ReassembledIpv4, ReassemblyResult};
 use crate::net::ipv6_defrag::{
     DefragDomain as Ipv6DefragDomain, Ipv6Defragmenter, ReassembledIpv6,
@@ -2252,6 +2254,11 @@ impl NetNamespace {
         if queued {
             self.notify_deadline_changed();
         }
+    }
+
+    pub(crate) fn classify_conntrack(&self, parsed: ParsedCtPacket) -> CtPacketContext {
+        self.conntrack
+            .classify_with_notify(parsed, Instant::now(), || self.notify_deadline_changed())
     }
 
     /// Confirmation may establish a new GC deadline. Wake the namespace

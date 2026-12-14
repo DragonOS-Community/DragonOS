@@ -49,12 +49,12 @@ impl DirOps for FdDirOps {
         metadata: &Metadata,
         mask: PermissionMask,
     ) -> Result<(), SystemError> {
-        let current = crate::process::ProcessManager::current_pcb();
         let generic =
             crate::process::ProcessManager::current_cred().inode_permission(metadata, mask.bits());
         if generic.is_ok() {
             return generic;
         }
+        let current = crate::process::ProcessManager::current_pcb();
         // Linux proc_fd_permission(): introspection remains possible after
         // setuid(), without granting another thread group a DAC bypass.
         if self

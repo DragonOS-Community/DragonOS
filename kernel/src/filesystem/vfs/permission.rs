@@ -79,12 +79,7 @@ impl InodeOpContext {
     pub fn view_metadata(&self, raw: &Metadata) -> Metadata {
         let mut view = raw.clone();
         if let Some(idmap) = &self.idmap {
-            view.uid = idmap
-                .uid_into_view(&self.fs_userns, raw.uid)
-                .unwrap_or(u32::MAX as usize);
-            view.gid = idmap
-                .gid_into_view(&self.fs_userns, raw.gid)
-                .unwrap_or(u32::MAX as usize);
+            idmap.project_ownership(&self.fs_userns, &mut view);
         }
         view
     }
@@ -626,8 +621,8 @@ pub fn check_inode_permission(
         return Err(SystemError::EACCES);
     }
 
-    let cred = ProcessManager::current_cred();
     if metadata.flags.contains(super::InodeFlags::S_PROC_SYSCTL) {
+        let cred = ProcessManager::current_cred();
         // Linux proc_sys_permission uses global euid/egid and does not grant
         // CAP_DAC_OVERRIDE a bypass (including caps in a child userns).
         let mode = metadata.mode.bits();

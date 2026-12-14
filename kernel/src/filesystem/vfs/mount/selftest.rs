@@ -292,7 +292,16 @@ pub(crate) fn run_cached_lookup_debug_selftest() -> Result<String, SystemError> 
     }
     let result = (|| {
         let root = mount.mountpoint_root_inode();
-        root.metadata()?; // Initialize the ordinary path's anonymous device.
+        // A cold cache lookup must neither allocate a device nor wait for one.
+        let cold = matches!(
+            root.cached_metadata(),
+            Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
+        ) && mount.super_block_state.cached_unnamed_dev().is_none();
+        let dev = root.metadata()?.dev_id;
+        let device = cold
+            && dev != 0
+            && root.cached_metadata()?.dev_id == dev
+            && root.metadata()?.dev_id == dev;
         for name in ["held", "birth", "churn"] {
             root.dentry
                 .inode
@@ -358,28 +367,31 @@ pub(crate) fn run_cached_lookup_debug_selftest() -> Result<String, SystemError> 
             lookup(root.clone(), "birth"),
             true,
         );
+        // This private fixture has no other writers. Check both sides of
+        // one-time publication without requiring a reader to take the gate.
+        let mapping = Arc::new(idmap::MountIdmap::new(
+            mount.super_block_state.owner_user_ns().clone(),
+        ));
+        let unmapped = mount.idmap().is_none();
+        {
+            let _gate = mount.super_block_state.writer_gate.lock();
+            mount.install_idmap_under_writer_gate(mapping.clone());
+        }
         let metadata_root = root.clone();
-        let device = run_cached_lock_probe(
-            mount.super_block_state.unnamed_dev_minor.lock(),
-            move || {
-                matches!(
-                    metadata_root.cached_metadata(),
-                    Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
-                )
-            },
-            true,
-        );
-        let metadata_root = root.clone();
-        let idmap = run_cached_lock_probe(
-            mount.mount_idmap.write(),
-            move || {
-                matches!(
-                    metadata_root.cached_metadata(),
-                    Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
-                )
-            },
-            true,
-        );
+        let idmap = unmapped
+            && run_cached_lock_probe(
+                mount.super_block_state.writer_gate.lock(),
+                move || {
+                    metadata_root
+                        .mount_fs
+                        .idmap()
+                        .is_some_and(|view| Arc::ptr_eq(&view, &mapping))
+                        && metadata_root
+                            .cached_metadata()
+                            .is_ok_and(|md| md.dev_id == dev)
+                },
+                true,
+            );
         let ordinary_root = root.clone();
         let ordinary_child = child.clone();
         let ordinary_wait = run_cached_lock_probe(

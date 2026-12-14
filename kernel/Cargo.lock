@@ -558,6 +558,7 @@ dependencies = [
  "sbi-rt",
  "slabmalloc",
  "smoltcp",
+ "spin 0.9.8",
  "static-keys",
  "syscall_table_macros",
  "system_error",

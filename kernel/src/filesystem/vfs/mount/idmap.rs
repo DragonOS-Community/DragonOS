@@ -36,6 +36,19 @@ impl MountIdmap {
         &self.owner
     }
 
+    pub(crate) fn project_ownership(
+        &self,
+        fs_userns: &Arc<UserNamespace>,
+        view: &mut crate::filesystem::vfs::Metadata,
+    ) {
+        view.uid = self
+            .uid_into_view(fs_userns, view.uid)
+            .unwrap_or(u32::MAX as usize);
+        view.gid = self
+            .gid_into_view(fs_userns, view.gid)
+            .unwrap_or(u32::MAX as usize);
+    }
+
     fn is_identity(&self, fs_userns: &Arc<UserNamespace>) -> bool {
         Arc::ptr_eq(&self.owner, &INIT_USER_NAMESPACE) || Arc::ptr_eq(&self.owner, fs_userns)
     }

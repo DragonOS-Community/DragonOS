@@ -432,10 +432,13 @@ impl Timer {
         }
     }
 
-    fn set_keep_alive(&mut self) {
+    fn set_keep_alive(&mut self, enabled: bool) {
         if let Timer::Idle { keep_alive_at } = self {
-            if keep_alive_at.is_none() {
-                *keep_alive_at = Some(Instant::from_millis(0))
+            if !enabled {
+                *keep_alive_at = None;
+            } else if keep_alive_at.is_none() {
+                // A newly enabled idle connection may never receive another packet.
+                *keep_alive_at = Some(Instant::from_millis(0));
             }
         }
     }
@@ -1494,11 +1497,7 @@ impl<'a> Socket<'a> {
     /// to these error conditions.
     pub fn set_keep_alive(&mut self, interval: Option<Duration>) {
         self.keep_alive = interval;
-        if self.keep_alive.is_some() {
-            // If the connection is idle and we've just set the option, it would not take effect
-            // until the next packet, unless we wind up the timer explicitly.
-            self.timer.set_keep_alive();
-        }
+        self.timer.set_keep_alive(interval.is_some());
     }
 
     /// Return the time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
@@ -10219,6 +10218,51 @@ mod test {
                 ..RECV_TEMPL
             })
         );
+    }
+
+    #[test]
+    fn disabling_keep_alive_cancels_pending_probes() {
+        let mut s = socket_established();
+        let interval = Some(Duration::from_millis(100));
+        s.set_keep_alive(interval);
+        s.set_keep_alive(None);
+        recv_nothing!(s, time 0);
+
+        s.set_keep_alive(interval);
+        recv!(s, time 10, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ,
+            ack_number: Some(REMOTE_SEQ + 1),
+            urgent_at: None,
+            payload: &[0],
+            ..RECV_TEMPL
+        }));
+        assert_eq!(
+            s.socket.poll_at(&mut s.cx),
+            PollAt::Time(Instant::from_millis(110))
+        );
+        s.set_keep_alive(None);
+        s.set_keep_alive(None);
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Ingress);
+        recv_nothing!(s, time 110);
+    }
+
+    #[test]
+    fn disabling_keep_alive_preserves_other_timers() {
+        let mut s = socket_established();
+        let expires_at = Instant::from_millis(100);
+        for timer in [
+            Timer::Retransmit {
+                expires_at,
+                delay: Duration::from_millis(10),
+            },
+            Timer::FastRetransmit,
+            Timer::Close { expires_at },
+        ] {
+            s.set_keep_alive(Some(Duration::from_millis(50)));
+            s.timer = timer;
+            s.set_keep_alive(None);
+            assert_eq!(s.timer, timer);
+        }
     }
 
     #[test]

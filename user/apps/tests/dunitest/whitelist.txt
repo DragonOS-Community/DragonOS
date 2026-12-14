@@ -100,6 +100,7 @@ normal/raw_icmp_filter_semantics
 normal/socket_nonblocking
 normal/tcp_self_connect_semantics
 normal/poll_timeout_semantics
+normal/poll_revents_writeback
 normal/udp_ipv6_send_semantics
 normal/udp_ipv6_multicast
 normal/udp_ipv6_multicast_network

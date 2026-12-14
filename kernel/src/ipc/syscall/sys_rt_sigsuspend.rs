@@ -7,7 +7,7 @@ use crate::arch::CurrentIrqArch;
 use crate::exception::InterruptArch;
 use crate::ipc::signal::set_user_sigmask;
 use crate::process::ProcessManager;
-use crate::sched::{schedule, SchedMode};
+use crate::sched::schedule_prepared;
 use crate::{
     mm::VirtAddr,
     syscall::{
@@ -56,8 +56,7 @@ impl Syscall for SysRtSigSuspend {
                 ProcessManager::undo_mark_sleep();
                 return Err(SystemError::ERESTARTNOHAND);
             }
-            drop(irq_guard);
-            schedule(SchedMode::SM_NONE);
+            schedule_prepared(irq_guard);
         }
     }
 

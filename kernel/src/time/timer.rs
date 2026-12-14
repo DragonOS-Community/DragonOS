@@ -20,7 +20,7 @@ use crate::{
         spinlock::{SpinLock, SpinLockGuard},
     },
     process::{ProcessControlBlock, ProcessManager},
-    sched::{schedule, SchedMode},
+    sched::schedule_prepared,
 };
 
 use super::{
@@ -351,8 +351,7 @@ pub fn schedule_timeout(mut timeout: i64) -> Result<i64, SystemError> {
     if timeout == MAX_TIMEOUT {
         let irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
         ProcessManager::mark_sleep(true).ok();
-        drop(irq_guard);
-        schedule(SchedMode::SM_NONE);
+        schedule_prepared(irq_guard);
         return Ok(MAX_TIMEOUT);
     } else if timeout < 0 {
         error!("timeout can't less than 0");
@@ -369,9 +368,7 @@ pub fn schedule_timeout(mut timeout: i64) -> Result<i64, SystemError> {
         ProcessManager::mark_sleep(true).ok();
         timer.activate();
 
-        drop(irq_guard);
-
-        schedule(SchedMode::SM_NONE);
+        schedule_prepared(irq_guard);
 
         // 如果定时器没有超时（被信号中断或其他原因唤醒），则取消定时器
         if !timer.timeout() {

@@ -34,7 +34,7 @@ use crate::{
     arch::{cpu::current_cpu_id, interrupt::ipi::send_ipi, ipc::signal::Signal, CurrentIrqArch},
     exception::{
         ipi::{IpiKind, IpiTarget},
-        InterruptArch,
+        InterruptArch, IrqFlagsGuard,
     },
     init::initial_kthread::{get_system_state, SystemState},
     libs::{
@@ -1272,21 +1272,26 @@ pub fn schedule(sched_mod: SchedMode) {
     __schedule(sched_mod);
 }
 
-/// IO 调度函数：标记当前进程正在等待 IO 并触发调度
-///
-/// 此函数用于在进程因 IO 操作而需要睡眠时调用，它会：
-/// 1. 设置 IN_IOWAIT 标志，表示进程正在等待 IO
-/// 2. 调用 schedule() 触发调度
-/// 3. 进程被唤醒后自动清除 IN_IOWAIT 标志
-///
-/// 这样可以正确统计 iowait 时间，区分 CPU 空闲是因为等待 IO 还是纯粹空闲
-pub fn io_schedule() {
+/// Complete a voluntary sleep without reopening the interrupt window after
+/// mark_sleep. An IRQ could otherwise preempt and dequeue the blocked task
+/// before the voluntary path checks pending signals.
+pub(crate) fn schedule_prepared(_irq: IrqFlagsGuard) {
+    schedule_blocked();
+}
+
+fn schedule_blocked() {
+    assert!(!CurrentIrqArch::is_irq_enabled());
     let current = ProcessManager::current_pcb();
-    // 设置 IO 等待标志
+    assert_eq!(current.preempt_count(), 0);
+    let rq = cpu_rq(smp_get_processor_id().data() as usize);
+    schedule_switch(SchedMode::SM_NONE, rq, current);
+}
+
+/// Account the entire voluntary sleep, including the dequeue, as I/O wait.
+pub(crate) fn io_schedule(_irq: IrqFlagsGuard) {
+    let current = ProcessManager::current_pcb();
     current.flags().insert(ProcessFlags::IN_IOWAIT);
-    // 调用普通调度
-    schedule(SchedMode::SM_NONE);
-    // 被唤醒后清除 IO 等待标志
+    schedule_blocked();
     current.flags().remove(ProcessFlags::IN_IOWAIT);
 }
 
@@ -1327,6 +1332,11 @@ fn __schedule_inner(sched_mod: SchedMode, current: Option<Arc<ProcessControlBloc
             }
         }
     };
+    schedule_switch(sched_mod, rq, prev);
+}
+
+// Both callers keep local IRQs disabled through the switch and its tail.
+fn schedule_switch(sched_mod: SchedMode, rq: Arc<CpuRunQueue>, prev: Arc<ProcessControlBlock>) {
     crate::rcu::note_context_switch(&prev);
 
     // TODO: hrtick_clear(rq);

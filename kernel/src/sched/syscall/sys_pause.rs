@@ -33,11 +33,7 @@ impl Syscall for SysPauseHandle {
         // 设置进程为可中断睡眠状态
         ProcessManager::mark_sleep(true)?;
 
-        // 释放中断保护
-        drop(irq_guard);
-
-        // 调度出去，等待信号唤醒
-        crate::sched::schedule(crate::sched::SchedMode::SM_NONE);
+        crate::sched::schedule_prepared(irq_guard);
 
         // After POKEUSER changes rax, try_restart_syscall uses it to decide whether to restart.
         Err(SystemError::ERESTARTNOHAND)

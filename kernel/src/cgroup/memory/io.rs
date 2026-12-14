@@ -24,6 +24,10 @@ impl MemoryIoSource {
         if let Some(source) = source_for_task(&task) {
             return source;
         }
+        Self::from_task_generation(&task)
+    }
+
+    fn from_task_generation(task: &ProcessControlBlock) -> Self {
         let generation = task
             .task_cgroup_node()
             .resource_domain()
@@ -32,6 +36,19 @@ impl MemoryIoSource {
             account: generation.account,
             objects: generation.object_account,
         }
+    }
+
+    /// Capture socket budget and object owners together on each attempt.
+    /// Inherited I/O follows its usual offline routing. For a fresh task
+    /// lookup, let budget admission reject a generation that went offline
+    /// so the caller can retry against the task's new membership.
+    pub(crate) fn current_socket_owners() -> (Arc<MemoryAccount>, Arc<ObjectAccount>) {
+        let task = ProcessManager::current_pcb();
+        if let Some(source) = source_for_task(&task) {
+            return source.into_allocation_owners();
+        }
+        let source = Self::from_task_generation(&task);
+        (source.account, source.objects)
     }
 
     /// Resolve both owners for a new allocation from the same I/O source.

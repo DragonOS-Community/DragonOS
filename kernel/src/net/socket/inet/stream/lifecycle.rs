@@ -767,6 +767,7 @@ impl TcpSocket {
         self.update_events();
         let mut write_state = self.inner.write();
         let inner = write_state.take().expect("Tcp inner::Inner is None");
+        let inherited = inner.connect_inherited_binding();
         let (replace, result) = match inner {
             inner::Inner::Connecting(conn) => conn.into_result(),
             inner::Inner::Established(es) => (inner::Inner::Established(es), Ok(())),
@@ -781,7 +782,17 @@ impl TcpSocket {
             }
             other => (other, result),
         };
+        let lost_binding =
+            inherited && matches!(replace, inner::Inner::Init(inner::Init::Unbound(_)));
         write_state.replace(replace);
+        if lost_binding {
+            // An explicit ephemeral bind publishes before connect, so cancelling
+            // the attempt alone cannot retire that registration. Serialize the
+            // removal with retries that may publish the same socket again.
+            self.netns
+                .tcp_stack()
+                .unbind_socket(self.self_ref.upgrade().unwrap());
+        }
         result
     }
 
@@ -849,10 +860,11 @@ impl TcpSocket {
                     stack.unregister_tcp_listener(reservation_id);
                     stack.unbind_socket(self.self_ref.upgrade().unwrap());
 
-                    let keep = listening
+                    let mut keep = listening
                         .inners
                         .pop()
                         .expect("Listening socket must have at least one inner");
+                    keep.bind_registered = false;
                     keep.with_mut::<smoltcp::socket::tcp::Socket, _, _>(|socket| {
                         socket.abort();
                         // The retained slot may have belonged to a completed

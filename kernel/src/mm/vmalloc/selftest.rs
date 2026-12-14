@@ -888,6 +888,10 @@ pub(crate) fn report() -> String {
     let _serial = TEST_LOCK.lock();
     let cases = [
         ("charged_heap_plans", crate::mm::allocator::heap::selftest()),
+        (
+            "socket_buffer_reuse",
+            crate::net::socket::buffer::cache::selftest(),
+        ),
         ("retirement_fifo", retirement_fifo()),
         ("zero_alignment_cross_page", basic()),
         ("allocation_domains", allocation_domains()),

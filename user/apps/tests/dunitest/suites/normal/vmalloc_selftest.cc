@@ -33,11 +33,11 @@ class VmallocSelftest : public ::testing::Test {
     }
 };
 
-constexpr std::array<const char*, 17> kChecks = {
+constexpr std::array<const char*, 18> kChecks = {
     "zero_alignment_cross_page", "allocation_domains", "partial_failure_rollback", "noncontiguous_backing",
     "shared_table_lifetime", "layout_boundaries", "accounting", "smp_visibility_reuse",
     "completion_deadline", "sparse_full_window", "global_header_footprint", "shared_parents_old_root",
-    "retirement_fifo", "charged_heap_plans", "default_global_heap", "atomic_global_retirement", "explicit_physical_owners",
+    "socket_buffer_reuse", "retirement_fifo", "charged_heap_plans", "default_global_heap", "atomic_global_retirement", "explicit_physical_owners",
 };
 
 std::string ReadFd(int fd, size_t chunk_size) {

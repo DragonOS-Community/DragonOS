@@ -2,6 +2,8 @@
 //! All preparation uses explicit birth accounts outside resource locks; the
 //! resulting owner only exposes a slice, never an unaccounted resize API.
 
+pub(crate) mod cache;
+
 use crate::mm::allocator::heap::{self, AllocationCharge};
 use alloc::{boxed::Box, sync::Arc};
 use core::alloc::Layout;
@@ -54,8 +56,19 @@ impl<T> Drop for SockBufferBody<T> {
 /// The erased trait box only holds this thin identity. The body Box and the
 /// potentially large backing allocation have separate actual receipts.
 #[derive(Debug)]
-pub(crate) struct SockBuffer<T> {
+pub(crate) struct SockBuffer<T: 'static> {
     body: OwnedBox<SockBufferBody<T>>,
+}
+
+impl<T: 'static> Drop for SockBuffer<T> {
+    fn drop(&mut self) {
+        // Packet metadata has its own initialization and retirement rules.
+        if let Some(bytes) =
+            (&mut *self.body as &mut dyn core::any::Any).downcast_mut::<SockBufferBody<u8>>()
+        {
+            cache::offer(bytes);
+        }
+    }
 }
 
 impl<T> SockBuffer<T> {
@@ -83,6 +96,7 @@ fn try_owned_buffer_with<T: Copy + core::fmt::Debug + Send + Sync + 'static>(
     sock: &Arc<SockAccount>,
     creator: &Arc<ObjectAccount>,
     capacity: usize,
+    cached: impl FnOnce() -> Option<SockBufferBody<T>>,
     allocate: impl FnOnce(
         heap::HeapPlan,
         usize,
@@ -93,13 +107,18 @@ fn try_owned_buffer_with<T: Copy + core::fmt::Debug + Send + Sync + 'static>(
     let body = OwnedBox::<SockBufferBody<T>>::prepare(creator, KernelByteKind::SlabUnreclaimable)?
         .try_allocate()
         .map_err(|_| SystemError::ENOMEM)?;
-    let (plan, mut charge) = heap::socket_plan(sock, layout)?;
-    let storage = allocate(plan, capacity, &mut charge).map_err(|_| SystemError::ENOMEM)?;
-    let buffer = SockBuffer {
-        body: body.init(SockBufferBody {
+    let storage = if let Some(storage) = cached() {
+        storage
+    } else {
+        let (plan, mut charge) = heap::socket_plan(sock, layout)?;
+        let storage = allocate(plan, capacity, &mut charge).map_err(|_| SystemError::ENOMEM)?;
+        SockBufferBody {
             storage,
             charge: Some(charge),
-        }),
+        }
+    };
+    let buffer = SockBuffer {
+        body: body.init(storage),
     };
     Ok(Box::try_new(buffer).map_err(|_| SystemError::ENOMEM)?)
 }
@@ -109,7 +128,13 @@ pub(crate) fn try_owned_bytes(
     creator: &Arc<ObjectAccount>,
     capacity: usize,
 ) -> Result<Box<dyn smoltcp::storage::OwnedBuffer<u8>>, MemoryAllocationError> {
-    try_owned_buffer_with(sock, creator, capacity, heap::zeroed_socket_bytes)
+    try_owned_buffer_with(
+        sock,
+        creator,
+        capacity,
+        || cache::take(sock, capacity),
+        heap::zeroed_socket_bytes,
+    )
 }
 
 /// The two independently allocated packet rings retain their own physical
@@ -124,6 +149,7 @@ pub(crate) fn try_owned_packet_buffer<H: Copy + core::fmt::Debug + Send + Sync +
         &memory.sock,
         &memory.creator,
         metadata_capacity,
+        || None,
         |plan, len, charge| {
             let mut storage = heap::uninit_socket_slice(plan, len, charge)?;
             for slot in storage.iter_mut() {

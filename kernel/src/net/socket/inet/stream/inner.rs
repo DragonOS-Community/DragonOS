@@ -1296,23 +1296,15 @@ impl Listening {
             }
             let (rx, tx) = socket.owned_buffer_storage_mut();
             let rx = rx
-                .and_then(|storage| {
-                    storage
-                        .as_any_mut()
-                        .downcast_mut::<crate::net::socket::buffer::SockBuffer<u8>>()
-                })
+                .and_then(socket::buffer::byte_charge)
                 .ok_or(SystemError::EINVAL)?;
             let tx = tx
-                .and_then(|storage| {
-                    storage
-                        .as_any_mut()
-                        .downcast_mut::<crate::net::socket::buffer::SockBuffer<u8>>()
-                })
+                .and_then(socket::buffer::byte_charge)
                 .ok_or(SystemError::EINVAL)?;
             let (reservation, retired) =
                 bound.netns().tcp_ports().claim_fd_prepared(binding, || {
                     crate::cgroup::memory::socket::SockAccount::transfer_birth_receipts(
-                        &mut [rx.charge_mut(), tx.charge_mut()],
+                        &mut [rx, tx],
                         target,
                     )
                 })?;

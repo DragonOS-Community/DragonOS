@@ -56,7 +56,7 @@ impl<T> Drop for SockBufferBody<T> {
 /// The erased trait box only holds this thin identity. The body Box and the
 /// potentially large backing allocation have separate actual receipts.
 #[derive(Debug)]
-pub(crate) struct SockBuffer<T: 'static> {
+struct SockBuffer<T: 'static> {
     body: OwnedBox<SockBufferBody<T>>,
 }
 
@@ -71,13 +71,15 @@ impl<T: 'static> Drop for SockBuffer<T> {
     }
 }
 
-impl<T> SockBuffer<T> {
-    pub fn charge_mut(&mut self) -> &mut SockCharge {
-        self.body
-            .charge
-            .as_mut()
-            .expect("live socket backing receipt")
+/// Both byte owners expose receipts independently of mutable payload access.
+pub(super) fn byte_charge<'a>(
+    storage: &'a mut (dyn smoltcp::storage::OwnedBuffer<u8> + '_),
+) -> Option<&'a mut SockCharge> {
+    let owner = storage.as_any_mut();
+    if owner.is::<SockBuffer<u8>>() {
+        return owner.downcast_mut::<SockBuffer<u8>>()?.body.charge.as_mut();
     }
+    cache::fixed_charge(owner)
 }
 
 impl<T> AsRef<[T]> for SockBuffer<T> {
@@ -107,15 +109,9 @@ fn try_owned_buffer_with<T: Copy + core::fmt::Debug + Send + Sync + 'static>(
     let body = OwnedBox::<SockBufferBody<T>>::prepare(creator, KernelByteKind::SlabUnreclaimable)?
         .try_allocate()
         .map_err(|_| SystemError::ENOMEM)?;
-    let storage = if let Some(storage) = cached() {
-        storage
-    } else {
-        let (plan, mut charge) = heap::socket_plan(sock, layout)?;
-        let storage = allocate(plan, capacity, &mut charge).map_err(|_| SystemError::ENOMEM)?;
-        SockBufferBody {
-            storage,
-            charge: Some(charge),
-        }
+    let storage = match cached() {
+        Some(storage) => storage,
+        None => allocate_body(sock, capacity, layout, allocate)?,
     };
     let buffer = SockBuffer {
         body: body.init(storage),
@@ -123,11 +119,32 @@ fn try_owned_buffer_with<T: Copy + core::fmt::Debug + Send + Sync + 'static>(
     Ok(Box::try_new(buffer).map_err(|_| SystemError::ENOMEM)?)
 }
 
+fn allocate_body<T>(
+    sock: &Arc<SockAccount>,
+    capacity: usize,
+    layout: Layout,
+    allocate: impl FnOnce(
+        heap::HeapPlan,
+        usize,
+        &mut SockCharge,
+    ) -> Result<Box<[T]>, core::alloc::AllocError>,
+) -> Result<SockBufferBody<T>, MemoryAllocationError> {
+    let (plan, mut charge) = heap::socket_plan(sock, layout)?;
+    let storage = allocate(plan, capacity, &mut charge).map_err(|_| SystemError::ENOMEM)?;
+    Ok(SockBufferBody {
+        storage,
+        charge: Some(charge),
+    })
+}
+
 pub(crate) fn try_owned_bytes(
     sock: &Arc<SockAccount>,
     creator: &Arc<ObjectAccount>,
     capacity: usize,
 ) -> Result<Box<dyn smoltcp::storage::OwnedBuffer<u8>>, MemoryAllocationError> {
+    if capacity == cache::MAX_BYTES {
+        return cache::try_fixed(sock, creator);
+    }
     try_owned_buffer_with(
         sock,
         creator,

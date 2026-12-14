@@ -11,14 +11,22 @@ use crate::{
 use alloc::sync::Arc;
 use core::alloc::Layout;
 
-const MAX_BYTES: usize = 128 * 1024;
+mod fixed;
+pub(super) use fixed::{fixed_charge, try_fixed};
+
+pub(super) const MAX_BYTES: usize = 128 * 1024;
 const SLOTS: usize = 2;
 
 type Buffer = SockBufferBody<u8>;
 
+struct Entry {
+    buffer: Buffer,
+    known_zero: bool,
+}
+
 struct Cache {
     owner: Option<Arc<SockAccount>>,
-    buffers: [Option<Buffer>; SLOTS],
+    buffers: [Option<Entry>; SLOTS],
     pending: usize,
     generation: usize,
 }
@@ -43,7 +51,10 @@ impl Pool {
         {
             return None;
         }
-        let mut buffer = {
+        let Entry {
+            mut buffer,
+            known_zero,
+        } = {
             let mut cache = self.0.lock_irqsave();
             if cache.owner.is_none() {
                 // Prepare the permanent stock on demand, never during destruction.
@@ -59,17 +70,27 @@ impl Pool {
             cache
                 .buffers
                 .iter_mut()
-                .find(|b| b.as_ref().is_some_and(|b| b.storage.len() == len))?
+                .find(|b| b.as_ref().is_some_and(|b| b.buffer.storage.len() == len))?
                 .take()?
         };
         let receipt = buffer.charge.as_mut().expect("cached buffer receipt");
         SockAccount::transfer_birth_receipts(&mut [receipt], target).ok()?;
-        // Clear the full backing before publishing it to a different socket.
-        buffer.storage.fill(0);
+        if !known_zero {
+            buffer.storage.fill(0);
+        }
         Some(buffer)
     }
 
     fn offer(&self, buffer: &mut Buffer, has_headroom: impl FnOnce() -> bool) {
+        self.offer_inner(buffer, false, has_headroom);
+    }
+
+    fn offer_inner(
+        &self,
+        buffer: &mut Buffer,
+        known_zero: bool,
+        has_headroom: impl FnOnce() -> bool,
+    ) {
         if buffer.storage.len() > MAX_BYTES
             || !heap::is_virtual(buffer.storage.as_ptr().cast_mut())
             || !task_context()
@@ -89,7 +110,7 @@ impl Pool {
                         .buffers
                         .iter()
                         .flatten()
-                        .all(|b| b.storage.len() == buffer.storage.len())
+                        .all(|b| b.buffer.storage.len() == buffer.storage.len())
                 {
                     return;
                 }
@@ -116,9 +137,12 @@ impl Pool {
                 .position(Option::is_none)
                 .expect("reserved buffer slot");
             slots[hole..].rotate_left(1);
-            slots[SLOTS - 1] = Some(Buffer {
-                storage: core::mem::take(&mut buffer.storage),
-                charge: buffer.charge.take(),
+            slots[SLOTS - 1] = Some(Entry {
+                known_zero,
+                buffer: Buffer {
+                    storage: core::mem::take(&mut buffer.storage),
+                    charge: buffer.charge.take(),
+                },
             });
         }
     }
@@ -144,9 +168,11 @@ pub(super) fn take(target: &Arc<SockAccount>, len: usize) -> Option<Buffer> {
     CACHE.take(target, len)
 }
 pub(super) fn offer(buffer: &mut Buffer) {
-    CACHE.offer(buffer, || {
-        LockedFrameAllocator::pressure_snapshot().total_deficit() == 0
-    })
+    CACHE.offer(buffer, has_headroom)
+}
+
+fn has_headroom() -> bool {
+    LockedFrameAllocator::pressure_snapshot().total_deficit() == 0
 }
 pub(crate) fn drain_under_pressure(pressure: ZonePressureSnapshot) -> bool {
     task_context() && CACHE.drain_under_pressure(pressure)
@@ -347,6 +373,9 @@ pub(crate) fn selftest() -> bool {
         }
         drop(racing);
         if root.current_pages() != 0 {
+            return Some(false);
+        }
+        if !fixed::selftest(&pool, &stock, &target, &creator)? || root.current_pages() != 0 {
             return Some(false);
         }
         let mut last = allocate(len)?;

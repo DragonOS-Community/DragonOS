@@ -56,27 +56,35 @@ impl Bitfield for [AtomicU64] {
         page_size: usize,
     ) -> Option<(usize, usize)> {
         for (base_idx, b) in self.iter().enumerate() {
-            let bitval = b.load(Ordering::Relaxed);
-            if bitval == u64::MAX {
-                continue;
-            } else {
-                let negated = !bitval;
-                let first_free = negated.trailing_zeros() as usize;
-                let idx: usize = base_idx * 64 + first_free;
+            let mut free = !b.load(Ordering::Relaxed);
+            while free != 0 {
+                let idx = base_idx * 64 + free.trailing_zeros() as usize;
                 let offset = idx * layout.size();
-
-                // TODO(bad): psize needs to be passed as arg
-                let offset_inside_data_area =
-                    offset <= (page_size - OBJECT_PAGE_METADATA_OVERHEAD - layout.size());
-                if !offset_inside_data_area {
+                if offset > page_size - OBJECT_PAGE_METADATA_OVERHEAD - layout.size() {
                     return None;
                 }
 
-                let addr: usize = base_addr + offset;
-                let alignment_ok = addr.is_multiple_of(layout.align());
-                let block_is_free = bitval & (1 << first_free) == 0;
-                if alignment_ok && block_is_free {
+                let addr = base_addr + offset;
+                if addr.is_multiple_of(layout.align()) {
                     return Some((idx, addr));
+                }
+
+                // For an aligned base, eligible indices are multiples of
+                // alignment / gcd(alignment, stride). A period of at least
+                // one word leaves only bit zero as a possible candidate,
+                // and the first free bit already failed the alignment check.
+                if base_addr.is_multiple_of(layout.align()) {
+                    let shift = layout.align().trailing_zeros() - layout.size().trailing_zeros();
+                    free &= match shift {
+                        1 => 0x5555_5555_5555_5555,
+                        2 => 0x1111_1111_1111_1111,
+                        3 => 0x0101_0101_0101_0101,
+                        4 => 0x0001_0001_0001_0001,
+                        5 => 0x0000_0001_0000_0001,
+                        _ => 0,
+                    };
+                } else {
+                    free &= free - 1;
                 }
             }
         }

@@ -92,6 +92,50 @@ fn test_mmap_allocator() {
 }
 
 #[test]
+fn aligned_slots_do_not_require_a_refill() {
+    for (stride, alignment) in [
+        (8, 16),
+        (8, 64),
+        (8, 128),
+        (8, 256),
+        (8, 512),
+        (8, 2048),
+        (24, 32),
+    ] {
+        let mut pager = Pager::new();
+        let mut sa: SCAllocator<ObjectPage> = SCAllocator::new(stride);
+        let page = pager.allocate_page().unwrap();
+        let base = page as *mut _ as usize;
+        unsafe { sa.refill(page) };
+
+        let layout = Layout::from_size_align(stride, alignment).unwrap();
+        let mut objects = Vec::new();
+        let capacity = (OBJECT_PAGE_SIZE - OBJECT_PAGE_METADATA_OVERHEAD) / stride;
+        for offset in (0..capacity).map(|i| i * stride) {
+            if offset.is_multiple_of(alignment) {
+                let object = sa.allocate(layout).unwrap();
+                assert_eq!(object.as_ptr() as usize, base + offset);
+                objects.push(object);
+            }
+        }
+        assert!(matches!(
+            sa.allocate(layout),
+            Err(AllocationError::OutOfMemory)
+        ));
+
+        // A rejected slot must still be available with a smaller alignment.
+        let small = Layout::from_size_align(stride, 8).unwrap();
+        let skipped = sa.allocate(small).unwrap();
+        assert_eq!(skipped.as_ptr() as usize, base + stride);
+        unsafe { sa.deallocate(skipped, small).unwrap() };
+        for object in objects {
+            unsafe { sa.deallocate(object, layout).unwrap() };
+        }
+        pager.reclaim_sc(&mut sa);
+    }
+}
+
+#[test]
 fn page_list_state_migration_full_partial_empty() {
     let _ = env_logger::try_init();
     let mut pager = Pager::new();

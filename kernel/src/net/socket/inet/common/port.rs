@@ -2,7 +2,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use hashbrown::{HashMap, HashSet};
 use smoltcp::socket::tcp::{LifecycleObserver, State};
 use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpVersion};
@@ -74,6 +74,7 @@ struct Binding {
 
 #[derive(Debug, Default)]
 struct Bindings {
+    next_ephemeral: u16,
     owners: HashMap<u64, Binding>,
     ports: HashMap<u16, HashSet<u64>>,
     tuples: HashMap<(IpEndpoint, IpEndpoint), Vec<u64>>,
@@ -102,13 +103,88 @@ impl Bindings {
     }
 }
 
+/// One bounded search per operation. A transport-level TIME_WAIT rejection
+/// resumes this search, independent of other callers advancing the hint.
+pub(crate) struct PortScan {
+    low: u16,
+    high: u16,
+    next: u16,
+    alternate: u16,
+    remaining: u32,
+    fallback: u32,
+}
+
+impl PortScan {
+    pub(crate) fn new((low, high): (u16, u16)) -> Self {
+        Self {
+            low,
+            high,
+            next: low,
+            alternate: low,
+            fallback: 0,
+            remaining: u32::from(high - low) + 1,
+        }
+    }
+
+    pub(crate) fn exhausted(&self) -> bool {
+        self.remaining == 0
+    }
+
+    fn start(&mut self, hint: u16, connect: bool) {
+        let count = u32::from(self.high - self.low) + 1;
+        if self.remaining != count || count == 1 {
+            return;
+        }
+        // Connect prefers the low endpoint's parity. Bind prefers the other
+        // half. Keep the final port of odd-sized ranges available as well.
+        let parity = u16::from(!connect);
+        self.fallback = (count + u32::from(parity)) / 2;
+        let seed = if (self.low..=self.high).contains(&hint) {
+            hint
+        } else {
+            self.low + (rand() % count as usize) as u16
+        };
+        let same = self.low + ((seed - self.low) & !1);
+        let opposite = if same < self.high {
+            same + 1
+        } else {
+            self.low + 1
+        };
+        (self.next, self.alternate) = if connect {
+            (same, opposite)
+        } else {
+            (opposite, same)
+        };
+    }
+}
+
+impl Iterator for PortScan {
+    type Item = u16;
+
+    fn next(&mut self) -> Option<u16> {
+        if self.exhausted() {
+            return None;
+        }
+        let current = self.next;
+        self.remaining -= 1;
+        let parity = (current - self.low) & 1;
+        self.next = if self.remaining != 0 && self.remaining == self.fallback {
+            self.alternate
+        } else if self.high - current >= 2 {
+            current + 2
+        } else {
+            self.low + parity
+        };
+        Some(current)
+    }
+}
+
 /// Namespace-wide binding and tuple identities. This table never takes socket
 /// locks and does not own a namespace, interface, or identity handle.
 #[derive(Debug)]
 pub struct PortManager {
     bindings: Mutex<Bindings>,
     next_id: AtomicU64,
-    next_ephemeral: AtomicU16,
 }
 
 impl Default for PortManager {
@@ -116,7 +192,6 @@ impl Default for PortManager {
         Self {
             bindings: Mutex::new(Bindings::default()),
             next_id: AtomicU64::new(1),
-            next_ephemeral: AtomicU16::new(0),
         }
     }
 }
@@ -227,23 +302,27 @@ impl TcpPortOwner {
         port: u16,
         range: (u16, u16),
     ) -> Result<TcpPortReservation, SystemError> {
-        self.0
-            .manager
-            .reserve_owner(self, domain, port, range, None)
+        self.0.manager.reserve_owner(
+            self,
+            domain,
+            port,
+            &mut PortScan::new(if port == 0 { range } else { (port, port) }),
+            None,
+        )
     }
 
     /// Implicit connect allocates by full tuple, unlike explicit bind. A
     /// same-tuple TIME_WAIT candidate still requires the protocol's safe-reuse
     /// transaction; a rejected candidate can be released and allocation retried.
-    pub fn reserve_connect(
+    pub(crate) fn reserve_connect(
         &self,
         domain: TcpBindDomain,
         remote: IpEndpoint,
-        range: (u16, u16),
+        scan: &mut PortScan,
     ) -> Result<TcpPortReservation, SystemError> {
         self.0
             .manager
-            .reserve_owner(self, domain, 0, range, Some(remote))
+            .reserve_owner(self, domain, 0, scan, Some(remote))
     }
 }
 
@@ -643,12 +722,10 @@ impl PortManager {
         owner: &TcpPortOwner,
         domain: TcpBindDomain,
         port: u16,
-        range: (u16, u16),
+        scan: &mut PortScan,
         connect_remote: Option<IpEndpoint>,
     ) -> Result<TcpPortReservation, SystemError> {
         let manager = self;
-        let (min, max) = range;
-        let count = u32::from(max) - u32::from(min) + 1;
         let mut bindings = manager.bindings.lock();
         let mine = &bindings.owners[&owner.0.id];
         if mine.fd_bound || mine.tuple.is_some() {
@@ -657,15 +734,8 @@ impl PortManager {
         let reuse = mine.reuse;
         let device = mine.device.ifindex() as u32;
         let old_port = mine.port;
-        let initial = manager.next_ephemeral.load(Ordering::Relaxed);
-        let mut candidate = if port != 0 {
-            port
-        } else if initial >= min && initial <= max {
-            initial
-        } else {
-            min + (rand() % count as usize) as u16
-        };
-        for _ in 0..if port == 0 { count } else { 1 } {
+        scan.start(bindings.next_ephemeral, connect_remote.is_some());
+        for candidate in scan.by_ref() {
             if !bindings.ports.get(&candidate).is_some_and(|ids| {
                 ids.iter().any(|id| {
                     if *id == owner.0.id {
@@ -710,10 +780,7 @@ impl PortManager {
                 binding.fd_bound = true;
                 binding.port_locked = port != 0 && connect_remote.is_none();
                 if port == 0 {
-                    manager.next_ephemeral.store(
-                        if candidate == max { min } else { candidate + 1 },
-                        Ordering::Relaxed,
-                    );
+                    bindings.next_ephemeral = candidate.checked_add(2).unwrap_or(0);
                 }
                 drop(bindings);
                 return Ok(TcpPortReservation {
@@ -724,10 +791,6 @@ impl PortManager {
                     locked_bind_domain: (port != 0 && connect_remote.is_none()).then_some(domain),
                 });
             }
-            if port != 0 {
-                break;
-            }
-            candidate = if candidate == max { min } else { candidate + 1 };
         }
         Err(if connect_remote.is_some() {
             SystemError::EADDRNOTAVAIL
@@ -740,6 +803,42 @@ impl PortManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ephemeral_scan_partitions_the_whole_range_once() {
+        let mut scan = PortScan::new((1000, 1005));
+        scan.start(1004, true);
+        assert!(scan.eq([1004, 1000, 1002, 1005, 1001, 1003]));
+
+        for high in [1000, 1001, u16::MAX] {
+            for width in 0..=15 {
+                let low = high - width;
+                for hint in low..=high {
+                    for connect in [true, false] {
+                        let mut scan = PortScan::new((low, high));
+                        scan.start(hint, connect);
+                        let mut seen = Vec::new();
+                        while let Some(port) = scan.next() {
+                            seen.push(port);
+                            // Other operations may advance the shared hint
+                            // during a transport-level retry.
+                            scan.start(high, connect);
+                        }
+                        let split = if connect {
+                            width / 2 + 1
+                        } else {
+                            width.div_ceil(2)
+                        };
+                        for (i, &port) in seen.iter().enumerate() {
+                            assert_eq!((port - low) % 2 == 0, (i < usize::from(split)) == connect);
+                        }
+                        seen.sort_unstable();
+                        assert!(seen.into_iter().eq(low..=high));
+                    }
+                }
+            }
+        }
+    }
 
     fn manager() -> Arc<PortManager> {
         Arc::new(PortManager::default())
@@ -894,13 +993,17 @@ mod tests {
         ));
         let next_owner = owner(&manager, false);
         let next = next_owner
-            .reserve_connect(domain(), local(41000), (40000, 40000))
+            .reserve_connect(domain(), local(41000), &mut PortScan::new((40000, 40000)))
             .unwrap();
         let next_protocol = next.lifecycle_observer();
         assert!(next_protocol.prepare_open(local(40000), local(41000), 0, Some(old.identity())));
         drop(old);
         assert!(matches!(
-            owner(&manager, false).reserve_connect(domain(), local(41000), (40000, 40000)),
+            owner(&manager, false).reserve_connect(
+                domain(),
+                local(41000),
+                &mut PortScan::new((40000, 40000))
+            ),
             Err(SystemError::EADDRNOTAVAIL)
         ));
     }
@@ -926,7 +1029,11 @@ mod tests {
         assert!(a.prepare_open(local(40000), local(41000), 0, None));
         drop(a);
         assert!(matches!(
-            owner(&manager, false).reserve_connect(domain(), local(41000), (40000, 40000)),
+            owner(&manager, false).reserve_connect(
+                domain(),
+                local(41000),
+                &mut PortScan::new((40000, 40000))
+            ),
             Err(SystemError::EADDRNOTAVAIL)
         ));
         drop(b);

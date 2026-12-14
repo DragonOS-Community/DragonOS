@@ -16,7 +16,7 @@ use crate::driver::net::PacketBuffer;
 use crate::libs::prepared_queue::{Node, Queue};
 use crate::libs::{mutex::Mutex, spinlock::SpinLock};
 use crate::net::nftables::{NftDeviceNames, RulesetSnapshot};
-use crate::net::socket::inet::{common::port::TcpBindDomain, InetSocket};
+use crate::net::socket::inet::{common::port::TcpBindDomain, InetSocket, TcpPoll};
 use crate::net::tcp_close_defer::{DeferredTcpCloseRequest, TcpCloseDefer};
 use crate::net::tcp_listener::TcpListenerRegistry;
 use crate::process::namespace::net_namespace::NetNamespace;
@@ -327,10 +327,13 @@ impl TcpStack {
         for start in (0..end).step_by(crate::net::tcp_bounds::BOUND_BATCH) {
             let pins = self.bounds.snapshot(start, end);
             for socket in pins.iter().flatten() {
-                if !socket.on_tcp_poll() {
-                    continue;
+                match socket.on_tcp_poll() {
+                    TcpPoll::IdleListener => continue,
+                    TcpPoll::WaitersOnly => {
+                        socket.wait_queue().wake_all();
+                    }
+                    TcpPoll::Notify => socket.notify_waiters(),
                 }
-                socket.notify_waiters();
                 socket
                     .wait_queue()
                     .wakeup(Some(ProcessState::Blocked(true)));

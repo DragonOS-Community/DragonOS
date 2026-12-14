@@ -987,10 +987,19 @@ impl TcpSocket {
                 }
                 let n = core::cmp::min(free, buf.len());
                 cork_buf.append(&buf[..n], urgent);
-                Ok(n)
+                Ok((n, n == free))
             };
-            let accepted = match self.inner.read().as_ref() {
-                Some(inner::Inner::Established(established)) => established.with_mut(&mut enqueue),
+            let (accepted, _) = match self.inner.read().as_ref() {
+                Some(inner::Inner::Established(established)) => established.with_mut(|socket| {
+                    let result = enqueue(socket);
+                    if matches!(
+                        result,
+                        Ok((_, true)) | Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
+                    ) {
+                        established.arm_write_wakeup();
+                    }
+                    result
+                }),
                 Some(inner::Inner::Connecting(connecting)) => connecting.with_mut(&mut enqueue),
                 _ => Err(SystemError::EPIPE),
             }?;

@@ -32,6 +32,12 @@ pub const UNSPECIFIED_LOCAL_ENDPOINT_V4: IpEndpoint =
 pub const UNSPECIFIED_LOCAL_ENDPOINT_V6: IpEndpoint =
     IpEndpoint::new(IpAddress::Ipv6(Ipv6Address::UNSPECIFIED), 0);
 
+pub enum TcpPoll {
+    IdleListener,
+    WaitersOnly,
+    Notify,
+}
+
 pub trait InetSocket: Socket {
     /// Control feedback is delivered without holding the registry or TCP store.
     /// Only TCP owners participate; UDP and RAW keep their native registries.
@@ -47,9 +53,9 @@ pub trait InetSocket: Socket {
 
     /// Refresh state before a namespace TCP broadcast. A socket may suppress
     /// this broadcast only when it can prove there is no event to deliver.
-    fn on_tcp_poll(&self) -> bool {
+    fn on_tcp_poll(&self) -> TcpPoll {
         self.on_iface_events();
-        true
+        TcpPoll::Notify
     }
 
     fn notify(&self) {

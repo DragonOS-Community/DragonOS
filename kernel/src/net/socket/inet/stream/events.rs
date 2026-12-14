@@ -1,15 +1,14 @@
 use super::inner;
-use super::TcpSocket;
+use super::{TcpPoll, TcpSocket};
 
 type EP = crate::filesystem::epoll::EPollEventType;
 
-pub(super) enum PollUpdate {
-    IdleListener,
-    Notify,
-}
-
 impl TcpSocket {
-    pub(super) fn update_events(&self) -> PollUpdate {
+    pub(super) fn update_events(&self) {
+        self.refresh_events(false);
+    }
+
+    pub(super) fn refresh_events(&self, broadcast: bool) -> TcpPoll {
         // If cork was disabled or SHUT_WR was requested while there are still cork-buffered bytes,
         // opportunistically flush them so the data does not become unreachable and FIN can be sent.
         if (!self
@@ -69,9 +68,9 @@ impl TcpSocket {
                 // Decide under the listener write lock. A later handshake
                 // publishes its own readiness through the next notification.
                 return if self.do_poll() == 0 {
-                    PollUpdate::IdleListener
+                    TcpPoll::IdleListener
                 } else {
-                    PollUpdate::Notify
+                    TcpPoll::Notify
                 };
             }
             drop(writer);
@@ -79,6 +78,7 @@ impl TcpSocket {
             // than recursively retrying a racing event notification.
             inner_guard = self.inner.read();
         }
+        let mut action = TcpPoll::Notify;
         match inner_guard.as_ref() {
             None | Some(inner::Inner::Listening(_)) => {}
             Some(inner::Inner::Init(_)) => {
@@ -100,16 +100,18 @@ impl TcpSocket {
                 let _ = connecting.update_io_events(&self.pollee);
             }
             Some(inner::Inner::Established(established)) => {
-                established.update_io_events(&self.pollee, self.shutdown_bits());
+                action =
+                    established.update_io_events(&self.pollee, self.shutdown_bits(), broadcast);
             }
         };
         if self.error_queue_ready() {
+            action = TcpPoll::Notify;
             self.pollee.fetch_or(
                 EP::EPOLLERR.bits() as usize,
                 core::sync::atomic::Ordering::Release,
             );
         }
-        PollUpdate::Notify
+        action
     }
 
     /// Normal receive must not wake repeatedly for an extended error queue:

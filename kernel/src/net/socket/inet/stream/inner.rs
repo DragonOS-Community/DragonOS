@@ -2,7 +2,7 @@ use crate::mm::allocator::heap::{self, AllocationCharge};
 use crate::net::socket::inet::common::SocketDeviceBinding;
 use alloc::sync::Arc;
 use core::num::NonZeroU32;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use smoltcp::phy::{RouteCookie, EMPTY_ROUTE_COOKIE};
 
 use crate::filesystem::epoll::EPollEventType;
@@ -1395,6 +1395,9 @@ pub struct Established {
     /// Linux socket::state confirmation is independent of TCP transport state.
     /// Protected by TcpSocket::inner; I/O and readiness do not acknowledge it.
     connect_confirmed: bool,
+    // Serialized by the transport lock or an exclusive inner guard.
+    // A readiness query may arm a write wakeup but must not consume it.
+    write_pending: AtomicBool,
 }
 
 impl Established {
@@ -1436,6 +1439,7 @@ impl Established {
             reservation,
             connecting_registration: None,
             connect_confirmed: true,
+            write_pending: AtomicBool::new(false),
         }
     }
 
@@ -1449,6 +1453,7 @@ impl Established {
         let mut established = Self::with_endpoints(inner, reservation, local, peer);
         established.connecting_registration = Some(registration);
         established.connect_confirmed = false;
+        established.arm_write_wakeup();
         established
     }
 
@@ -1525,6 +1530,15 @@ impl Established {
             .unwrap_or(self.peer)
     }
 
+    pub(super) fn record_send_resize(&mut self, writable: bool) {
+        // A successful resize notifies immediately if space is available.
+        *self.write_pending.get_mut() = !writable;
+    }
+
+    pub(super) fn arm_write_wakeup(&self) {
+        self.write_pending.store(true, Ordering::Relaxed);
+    }
+
     pub fn send_slice(&self, buf: &[u8], urgent_end: Option<usize>) -> Result<usize, SystemError> {
         self.inner
             .with_mut::<smoltcp::socket::tcp::Socket, _, _>(|socket| {
@@ -1532,10 +1546,15 @@ impl Established {
                 // terminal send condition without consuming the reset; the
                 // user-facing boundary atomically substitutes a pending error.
                 if socket.can_send() {
-                    socket
+                    let sent = socket
                         .send_slice_with_urgent(buf, urgent_end)
-                        .map_err(|_| SystemError::ECONNABORTED)
+                        .map_err(|_| SystemError::ECONNABORTED);
+                    if !socket.can_send() {
+                        self.arm_write_wakeup();
+                    }
+                    sent
                 } else {
+                    self.arm_write_wakeup();
                     match socket.state() {
                         smoltcp::socket::tcp::State::Closed => Err(SystemError::EPIPE),
                         smoltcp::socket::tcp::State::TimeWait
@@ -1551,7 +1570,8 @@ impl Established {
         &self,
         pollee: &AtomicUsize,
         shutdown: crate::net::socket::common::ShutdownBit,
-    ) {
+        broadcast: bool,
+    ) -> super::TcpPoll {
         self.inner
             .with_mut::<smoltcp::socket::tcp::Socket, _, _>(|socket| {
                 let state = socket.state();
@@ -1598,6 +1618,20 @@ impl Established {
                 // Publish one coherent snapshot while the transport lock is
                 // held; concurrent refreshers cannot publish an older state.
                 pollee.store(events.bits() as usize, Ordering::Release);
+
+                // Like SOCK_NOSPACE, remember a writer that could not make
+                // progress. Unrelated traffic is not a new write-space event.
+                let writable = EPollEventType::EPOLLOUT | EPollEventType::EPOLLWRNORM;
+                if !events.contains(EPollEventType::EPOLLOUT) {
+                    self.arm_write_wakeup();
+                } else if broadcast && state == tcp::State::Established && shutdown.bits() == 0 {
+                    if self.write_pending.load(Ordering::Relaxed) {
+                        self.write_pending.store(false, Ordering::Relaxed);
+                    } else if events == writable && socket.send_queue() == 0 {
+                        return super::TcpPoll::WaitersOnly;
+                    }
+                }
+                super::TcpPoll::Notify
             })
     }
 }

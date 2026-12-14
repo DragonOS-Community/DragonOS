@@ -83,6 +83,33 @@ TEST(ArchPrctlFault, CloneSetTlsClearsInheritedFsSelector) {
     EXPECT_EQ(parent.base, actual_base);
 }
 
+TEST(ArchPrctlFault, UserGsBaseSurvivesSyscallsAndSleep) {
+    unsigned long original = 0;
+    ASSERT_EQ(0, syscall(SYS_arch_prctl, ARCH_GET_GS, &original));
+
+    const unsigned long marker = 0x12345678UL;
+    const auto base = reinterpret_cast<unsigned long>(&marker);
+    ASSERT_EQ(0, syscall(SYS_arch_prctl, ARCH_SET_GS, base));
+
+    for (int round = 0; round < 2; ++round) {
+        unsigned long actual = 0;
+        const long result = syscall(SYS_arch_prctl, ARCH_GET_GS, &actual);
+        EXPECT_EQ(0, result);
+        EXPECT_EQ(base, actual);
+        if (result != 0 || actual != base) {
+            break;
+        }
+        unsigned long value;
+        asm volatile("movq %%gs:0, %0" : "=r"(value) : : "memory");
+        EXPECT_EQ(marker, value);
+        if (round == 0) {
+            EXPECT_EQ(0, usleep(1000));
+        }
+    }
+
+    ASSERT_EQ(0, syscall(SYS_arch_prctl, ARCH_SET_GS, original));
+}
+
 void* ChurnAddressSpace(void*) {
     while (!g_stop_churn.load()) {
         auto* area = static_cast<char*>(mmap(nullptr, kChurnSize, PROT_READ | PROT_WRITE,

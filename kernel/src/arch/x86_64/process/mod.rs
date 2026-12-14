@@ -477,9 +477,9 @@ impl ArchPCBInfo {
     pub unsafe fn load_gs_selector_zero(&mut self) {
         self.gs = SegmentSelector::new(0, x86::Ring::Ring0);
         #[cfg(not(feature = "pvm"))]
-        unsafe {
-            core::arch::asm!("mov gs, {0:x}", in(reg) 0u16, options(nostack, preserves_flags))
-        };
+        {
+            Self::load_user_gs_selector_with_fixup(0);
+        }
         #[cfg(feature = "pvm")]
         super::pvm::load_gs_selector(0);
     }

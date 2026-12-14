@@ -741,6 +741,7 @@ impl TcpSocket {
             };
             let mut retired = None;
             let mut retry = false;
+            let mut notify_write = false;
             {
                 let mut writer = self.inner.write();
                 if let Some(inner) = writer.as_mut() {
@@ -770,14 +771,22 @@ impl TcpSocket {
                         }
                         // A shrink retains the real old stock and queued data;
                         // future send/send_slice admission uses the new limit.
-                        assert!(if send {
-                            socket.set_send_buffer_limit(size)
+                        if send {
+                            assert!(socket.set_send_buffer_limit(size));
+                            notify_write = socket.can_send();
                         } else {
-                            socket.set_receive_buffer_limit(size)
-                        });
+                            assert!(socket.set_receive_buffer_limit(size));
+                        }
                     });
                 }
                 if !retry {
+                    if send {
+                        if let Some(inner::Inner::Established(established)) = writer.as_mut() {
+                            established.record_send_resize(notify_write);
+                        } else {
+                            notify_write = false;
+                        }
+                    }
                     let option = if send {
                         &self.options.send_buf_size
                     } else {
@@ -790,6 +799,17 @@ impl TcpSocket {
             drop(candidate);
             drop(retired);
             if !retry {
+                // SO_SNDBUF can restore write space without another packet.
+                // Dispatch only the write key, after dropping all resize locks.
+                if notify_write {
+                    use crate::filesystem::epoll::event_poll::EventPoll;
+                    if let Err(err) = EventPoll::wakeup_epoll(
+                        self.epoll_items.as_ref(),
+                        EP::EPOLLOUT | EP::EPOLLWRNORM,
+                    ) {
+                        log::warn!("TCP write-space notification failed: {:?}", err);
+                    }
+                }
                 return Ok(());
             }
         }

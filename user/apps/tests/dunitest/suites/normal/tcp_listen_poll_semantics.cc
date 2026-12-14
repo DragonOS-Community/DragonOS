@@ -260,6 +260,124 @@ TEST(TcpListenPollSemantics, UnrelatedListenerCloseDoesNotMakeEpollReadable) {
     EXPECT_EQ(epoll_wait(epfd.Get(), &event, 1, 0), 0);
 }
 
+TEST(TcpListenPollSemantics, UnrelatedRefusalDoesNotRepeatEstablishedWriteEdge) {
+    FdGuard listener(NewTcpSocket());
+    ASSERT_GE(listener.Get(), 0);
+    const uint16_t port = BindLoopback(listener.Get());
+    ASSERT_EQ(listen(listener.Get(), 1), 0);
+    FdGuard client = ConnectTo(port);
+    FdGuard server(accept(listener.Get(), nullptr, nullptr));
+    ASSERT_GE(server.Get(), 0);
+
+    FdGuard epfd(epoll_create1(EPOLL_CLOEXEC));
+    ASSERT_GE(epfd.Get(), 0);
+    for (int fd : {server.Get(), client.Get()}) {
+        epoll_event event {};
+        event.events = EPOLLOUT | EPOLLIN | EPOLLET | EPOLLRDHUP;
+        event.data.fd = fd;
+        ASSERT_EQ(epoll_ctl(epfd.Get(), EPOLL_CTL_ADD, fd, &event), 0);
+        ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
+        ASSERT_EQ(event.data.fd, fd);
+        ASSERT_EQ(event.events, static_cast<unsigned>(EPOLLOUT));
+    }
+
+    // Reserving the destination without listening keeps the refusal local.
+    FdGuard reserved(NewTcpSocket());
+    ASSERT_GE(reserved.Get(), 0);
+    sockaddr_in addr = LoopbackAddr(BindLoopback(reserved.Get()));
+    FdGuard other(NewTcpSocket());
+    ASSERT_GE(other.Get(), 0);
+    ASSERT_EQ(connect(other.Get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), -1);
+    ASSERT_EQ(errno, ECONNREFUSED);
+
+    epoll_event event {};
+    EXPECT_EQ(epoll_wait(epfd.Get(), &event, 1, 20), 0);
+    EXPECT_EQ(PollFd(server.Get(), POLLOUT, 0).ret, 1);
+    ASSERT_EQ(send(client.Get(), "x", 1, 0), 1);
+    ASSERT_EQ(epoll_ctl(epfd.Get(), EPOLL_CTL_DEL, client.Get(), nullptr), 0);
+    ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
+    EXPECT_EQ(event.data.fd, server.Get());
+    EXPECT_NE(event.events & EPOLLIN, 0u);
+}
+
+static void CheckWriteRecovery(bool expand) {
+    FdGuard listener(NewTcpSocket());
+    ASSERT_GE(listener.Get(), 0);
+    const uint16_t port = BindLoopback(listener.Get());
+    ASSERT_EQ(listen(listener.Get(), 1), 0);
+    FdGuard reader = ConnectTo(port);
+    FdGuard writer(accept(listener.Get(), nullptr, nullptr));
+    ASSERT_GE(writer.Get(), 0);
+    const int size = 8192;
+    ASSERT_EQ(setsockopt(writer.Get(), SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)), 0);
+    FdGuard epfd(epoll_create1(EPOLL_CLOEXEC));
+    ASSERT_GE(epfd.Get(), 0);
+    epoll_event event {};
+    event.events = EPOLLOUT | EPOLLET | EPOLLRDHUP;
+    ASSERT_EQ(epoll_ctl(epfd.Get(), EPOLL_CTL_ADD, writer.Get(), &event), 0);
+    ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
+    ASSERT_NE(event.events & EPOLLOUT, 0u);
+
+    // An ACK can reopen space before the receiver window fills. Continue
+    // until both observers agree that the sender is blocked.
+    char data[size] {};
+    size_t pending = 0;
+    bool blocked = false;
+    for (int i = 0; i < 1024; ++i) {
+        ssize_t n = send(writer.Get(), data, sizeof(data), MSG_DONTWAIT);
+        if (n > 0) {
+            pending += n;
+            continue;
+        }
+        ASSERT_EQ(n, -1);
+        ASSERT_EQ(errno, EAGAIN);
+        auto state = PollFd(writer.Get(), POLLOUT, 50);
+        ASSERT_GE(state.ret, 0);
+        if (state.ret == 0 && epoll_wait(epfd.Get(), &event, 1, 0) == 0) {
+            blocked = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(blocked);
+    ASSERT_GT(pending, 0u);
+    if (expand) {
+        // No reads or further peer traffic should be needed to notify epoll.
+        const int bigger = 512 * 1024;
+        // Linux also reports write space when setting the same value again.
+        for (int i = 0; i < 2; ++i) {
+            ASSERT_EQ(setsockopt(writer.Get(), SOL_SOCKET, SO_SNDBUF, &bigger, sizeof(bigger)), 0);
+            ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 0), 1);
+            EXPECT_NE(event.events & EPOLLOUT, 0u);
+        }
+        return;
+    }
+    while (pending > 0) {
+        ASSERT_EQ(PollFd(reader.Get(), POLLIN, 2000).ret, 1);
+        ssize_t n = recv(reader.Get(), data, sizeof(data), MSG_DONTWAIT);
+        ASSERT_GT(n, 0);
+        ASSERT_LE(static_cast<size_t>(n), pending);
+        pending -= n;
+    }
+    ASSERT_NE(PollFd(writer.Get(), POLLOUT, 2000).revents & POLLOUT, 0);
+    ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
+    EXPECT_NE(event.events & EPOLLOUT, 0u);
+
+    // A pending write notification can coexist with the later FIN.
+    event.events = EPOLLRDHUP | EPOLLET;
+    ASSERT_EQ(epoll_ctl(epfd.Get(), EPOLL_CTL_MOD, writer.Get(), &event), 0);
+    ASSERT_EQ(shutdown(reader.Get(), SHUT_WR), 0);
+    ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
+    EXPECT_NE(event.events & EPOLLRDHUP, 0u);
+}
+
+TEST(TcpListenPollSemantics, PollDoesNotConsumeWriteEdgeAfterBackpressure) {
+    CheckWriteRecovery(false);
+}
+
+TEST(TcpListenPollSemantics, SendBufferGrowthReportsWriteEdgeWithoutPeerTraffic) {
+    CheckWriteRecovery(true);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

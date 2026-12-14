@@ -26,7 +26,7 @@ mod urgent;
 pub use option::Options as TcpOption;
 use option::Options;
 
-use super::{InetSocket, UNSPECIFIED_LOCAL_ENDPOINT_V4};
+use super::{InetSocket, TcpPoll, UNSPECIFIED_LOCAL_ENDPOINT_V4};
 
 type EP = crate::filesystem::epoll::EPollEventType;
 
@@ -745,14 +745,14 @@ impl InetSocket for TcpSocket {
         }
     }
 
-    fn on_tcp_poll(&self) -> bool {
+    fn on_tcp_poll(&self) -> TcpPoll {
         // An empty epoll key is an unfiltered wakeup. Do not generate one
         // just because another socket in this namespace made progress.
-        if matches!(self.update_events(), events::PollUpdate::IdleListener) {
-            return false;
+        let action = self.refresh_events(true);
+        if !matches!(action, TcpPoll::IdleListener) {
+            self.notify_urgent_owner();
         }
-        self.notify_urgent_owner();
-        true
+        action
     }
 
     fn on_iface_events(&self) {
@@ -762,7 +762,7 @@ impl InetSocket for TcpSocket {
         //
         // 重要：driver/net/mod.rs 已保证 notify() 调用时不再持有 bounds 读锁，
         // 因此这里可以安全地获取 self.inner 的 RwLock 并更新事件。
-        let _ = self.update_events();
+        self.update_events();
         self.notify_urgent_owner();
     }
 }

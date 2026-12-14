@@ -1,9 +1,11 @@
 #include <gtest/gtest.h>
 
 #include <errno.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -97,6 +99,77 @@ TEST(EventFdPendingSignal, WriteSucceedsWhenCounterHasSpace) {
 
     ExpectQueuedSignal(SIGUSR1);
     RestoreSigmask(old_mask);
+}
+
+void WatchEdges(int ep, int fd, uint32_t events) {
+    epoll_event event {};
+    event.events = events | EPOLLET;
+    ASSERT_EQ(0, epoll_ctl(ep, EPOLL_CTL_ADD, fd, &event)) << strerror(errno);
+}
+
+void ExpectEdges(int ep, uint32_t expected) {
+    epoll_event event {};
+    ASSERT_EQ(expected ? 1 : 0, epoll_wait(ep, &event, 1, 0));
+    EXPECT_EQ(expected, event.events);
+}
+
+TEST(EventFdPoll, SemaphoreNotifiesOnlyTheAffectedDirection) {
+    for (uint32_t extra : {0u, static_cast<uint32_t>(EPOLLEXCLUSIVE)}) {
+        UniqueFd fd(eventfd(2, EFD_NONBLOCK | EFD_SEMAPHORE));
+        UniqueFd readers(epoll_create1(0));
+        UniqueFd writers(epoll_create1(0));
+        ASSERT_GE(fd.get(), 0);
+        WatchEdges(readers.get(), fd.get(), EPOLLIN | extra);
+        WatchEdges(writers.get(), fd.get(), EPOLLOUT | extra);
+        ExpectEdges(readers.get(), EPOLLIN);
+        ExpectEdges(writers.get(), EPOLLOUT);
+
+        ASSERT_EQ(0, eventfd_write(fd.get(), 1));
+        ExpectEdges(readers.get(), EPOLLIN);
+        ExpectEdges(writers.get(), 0);
+
+        eventfd_t value = 0;
+        ASSERT_EQ(0, eventfd_read(fd.get(), &value));
+        EXPECT_EQ(1u, value);
+        ExpectEdges(readers.get(), 0);
+        ExpectEdges(writers.get(), EPOLLOUT);
+    }
+}
+
+TEST(EventFdPoll, ZeroWriteWakesReadersAndDeliveryRechecksTheCounter) {
+    UniqueFd fd(eventfd(0, EFD_NONBLOCK));
+    UniqueFd both(epoll_create1(0));
+    UniqueFd readers(epoll_create1(0));
+    ASSERT_GE(fd.get(), 0);
+    WatchEdges(both.get(), fd.get(), EPOLLIN | EPOLLOUT);
+    WatchEdges(readers.get(), fd.get(), EPOLLIN);
+    ExpectEdges(both.get(), EPOLLOUT);
+
+    ASSERT_EQ(0, eventfd_write(fd.get(), 0));
+    ExpectEdges(readers.get(), 0);
+    ExpectEdges(both.get(), EPOLLOUT);
+    ASSERT_EQ(0, eventfd_write(fd.get(), UINT64_MAX - 1));
+    ExpectEdges(readers.get(), EPOLLIN);
+    ExpectEdges(both.get(), EPOLLIN);
+    ASSERT_EQ(-1, eventfd_write(fd.get(), 1));
+    ASSERT_EQ(EAGAIN, errno);
+    ExpectEdges(both.get(), 0);
+    ASSERT_EQ(0, eventfd_write(fd.get(), 0));
+    ExpectEdges(readers.get(), EPOLLIN);
+    ExpectEdges(both.get(), EPOLLIN);
+
+    eventfd_t value = 0;
+    ASSERT_EQ(0, eventfd_read(fd.get(), &value));
+    EXPECT_EQ(UINT64_MAX - 1, value);
+    ExpectEdges(both.get(), EPOLLOUT);
+}
+
+TEST(EventFdPoll, ReadinessExcludesNormalDataAliases) {
+    UniqueFd fd(eventfd(1, EFD_NONBLOCK));
+    ASSERT_GE(fd.get(), 0);
+    pollfd entry {fd.get(), POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM, 0};
+    ASSERT_EQ(1, poll(&entry, 1, 0));
+    EXPECT_EQ(POLLIN | POLLOUT, entry.revents);
 }
 
 }  // namespace

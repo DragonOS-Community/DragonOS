@@ -69,7 +69,7 @@ impl EventFdInode {
     }
     /// Consume the counter and publish writer readiness before userspace copying.
     /// A later copy fault does not restore the counter, matching eventfd_read().
-    fn read_counter(&self, data: &FilePrivateData) -> Result<u64, SystemError> {
+    fn read_counter(&self) -> Result<u64, SystemError> {
         let mut lock_efd = self.eventfd.lock();
         while lock_efd.count == 0 {
             if lock_efd.flags.contains(EventFdFlags::EFD_NONBLOCK) {
@@ -96,29 +96,26 @@ impl EventFdInode {
         } else {
             eventfd.count = 0;
         }
-        let pollflag = EPollEventType::from_bits_truncate(self.do_poll(data, &eventfd)? as u32);
         drop(eventfd);
 
         self.wait_queue.wakeup_all(None);
-        // 唤醒epoll中等待的进程
-        EventPoll::wakeup_epoll(&self.epitems, pollflag)?;
+        // A read wakes writers even when a semaphore remains readable.
+        EventPoll::wakeup_epoll(&self.epitems, EPollEventType::EPOLLOUT)?;
 
         Ok(val)
     }
 
     /// Counter admission, waiting and readiness publication shared by kernel
     /// and protected userspace writes. No File private-data guard is retained.
-    fn write_counter(&self, val: u64, data: &FilePrivateData) -> Result<usize, SystemError> {
+    fn write_counter(&self, val: u64) -> Result<usize, SystemError> {
         if val == u64::MAX {
             return Err(SystemError::EINVAL);
         }
-        let pollflag;
         loop {
             let mut eventfd = self.eventfd.lock();
             // Allow write when count + val <= EVENTFD_MAX.
             if EVENTFD_MAX.saturating_sub(eventfd.count) >= val {
                 eventfd.count += val;
-                pollflag = EPollEventType::from_bits_truncate(self.do_poll(data, &eventfd)? as u32);
                 break;
             }
             if eventfd.flags.contains(EventFdFlags::EFD_NONBLOCK) {
@@ -139,8 +136,8 @@ impl EventFdInode {
         }
         self.wait_queue.wakeup_all(None);
 
-        // 唤醒epoll中等待的进程
-        EventPoll::wakeup_epoll(&self.epitems, pollflag)?;
+        // The wake key selects readers. Delivery rechecks current readiness.
+        EventPoll::wakeup_epoll(&self.epitems, EPollEventType::EPOLLIN)?;
         return Ok(8);
     }
 
@@ -148,30 +145,20 @@ impl EventFdInode {
         let count = self.eventfd.lock().count;
         return count > 0;
     }
-
-    fn do_poll(
-        &self,
-        _private_data: &FilePrivateData,
-        self_guard: &MutexGuard<'_, EventFd>,
-    ) -> Result<usize, SystemError> {
-        let mut events = EPollEventType::empty();
-        if self_guard.count != 0 {
-            events |= EPollEventType::EPOLLIN | EPollEventType::EPOLLRDNORM;
-        }
-        // Linux eventfd counter max is U64_MAX - 1. When count reaches that max,
-        // any further write(8) would block (or EAGAIN for nonblock), so EPOLLOUT
-        // must be cleared.
-        if self_guard.count != EVENTFD_MAX {
-            events |= EPollEventType::EPOLLOUT | EPollEventType::EPOLLWRNORM;
-        }
-        return Ok(events.bits() as usize);
-    }
 }
 
 impl PollableInode for EventFdInode {
     fn poll(&self, _private_data: &FilePrivateData) -> Result<usize, SystemError> {
-        let self_guard = self.eventfd.lock();
-        self.do_poll(_private_data, &self_guard)
+        let count = self.eventfd.lock().count;
+        let mut events = EPollEventType::empty();
+        if count != 0 {
+            events |= EPollEventType::EPOLLIN;
+        }
+        // A zero write succeeds even when there is no room for another unit.
+        if count < EVENTFD_MAX {
+            events |= EPollEventType::EPOLLOUT;
+        }
+        Ok(events.bits() as usize)
     }
 
     fn add_epitem(
@@ -235,12 +222,11 @@ impl IndexNode for EventFdInode {
         buf: &mut [u8],
         data_guard: MutexGuard<FilePrivateData>,
     ) -> Result<usize, crate::mm::allocation::MemoryAllocationError> {
-        let data = data_guard.clone();
         drop(data_guard);
         if len < 8 || buf.len() < 8 {
             return Err(SystemError::EINVAL.into());
         }
-        let value = self.read_counter(&data)?;
+        let value = self.read_counter()?;
         buf[..8].copy_from_slice(&value.to_ne_bytes());
         Ok(8)
     }
@@ -256,19 +242,18 @@ impl IndexNode for EventFdInode {
         writer: &mut UserBuffer<'_>,
         data_guard: MutexGuard<FilePrivateData>,
     ) -> Result<Option<usize>, SystemError> {
-        let data = data_guard.clone();
         drop(data_guard);
         if len < 8 {
             return Err(SystemError::EINVAL);
         }
-        let value = self.read_counter(&data)?;
+        let value = self.read_counter()?;
         writer.write_one(0, &value)?;
         Ok(Some(8))
     }
 
     /// # 把一个 8 字节的int值写入到 counter 里
     ///
-    /// - counter 最大值是 2^64 - 1
+    /// - counter 最大值是 2^64 - 2
     /// - 如果写入时会发生溢出，则write会被阻塞
     ///     - 如果 EFD_NONBLOCK 被设置，那么以 EAGAIN 失败
     /// - 以不合法的值写入时，会以 EINVAL 失败
@@ -281,13 +266,12 @@ impl IndexNode for EventFdInode {
         buf: &[u8],
         data: MutexGuard<FilePrivateData>,
     ) -> Result<usize, crate::mm::allocation::MemoryAllocationError> {
-        let snapshot = data.clone();
         drop(data);
         if len < 8 || buf.len() < 8 {
             return Err(SystemError::EINVAL.into());
         }
         let value = u64::from_ne_bytes(buf[..8].try_into().unwrap());
-        self.write_counter(value, &snapshot).map_err(Into::into)
+        self.write_counter(value).map_err(Into::into)
     }
 
     fn write_user_buffer_at(
@@ -297,7 +281,6 @@ impl IndexNode for EventFdInode {
         source: &UserBuffer<'_>,
         data: MutexGuard<FilePrivateData>,
     ) -> Result<Option<usize>, crate::mm::allocation::MemoryAllocationError> {
-        let snapshot = data.clone();
         drop(data);
         // eventfd_write() checks count before copying exactly one record.
         if len < 8 {
@@ -305,7 +288,7 @@ impl IndexNode for EventFdInode {
         }
         let mut bytes = [0; 8];
         source.read_from_user(0, &mut bytes)?;
-        self.write_counter(u64::from_ne_bytes(bytes), &snapshot)
+        self.write_counter(u64::from_ne_bytes(bytes))
             .map(Some)
             .map_err(Into::into)
     }

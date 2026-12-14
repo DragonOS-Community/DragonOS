@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -195,7 +196,7 @@ void CheckWakeCounts(const std::vector<std::unique_ptr<Waiter>>& waiters,
         std::this_thread::yield();
     } while (Clock::now() < deadline);
 
-    // Observe losers remaining blocked, instead of clearing the shared pipe
+    // Observe losers remaining blocked, instead of clearing the shared source
     // and mistaking racing readers for exclusive wakeup arbitration.
     const auto observe_until = Clock::now() + std::chrono::milliseconds(200);
     do {
@@ -268,6 +269,26 @@ void CheckSharedSource(bool idle_exclusive, size_t ordinary_count, bool edge,
 }
 
 }  // namespace
+
+TEST(EpollExclusive, EventFdWriteWakesOneExclusiveReader) {
+    const int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    auto check = [fd]() {
+        std::vector<std::unique_ptr<Waiter>> waiters;
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t flags = i < 3 ? EPOLLIN | EPOLLEXCLUSIVE : EPOLLIN;
+            waiters.push_back(std::make_unique<Waiter>(fd, flags));
+            ASSERT_TRUE(waiters.back()->valid());
+            waiters.back()->start();
+        }
+        ASSERT_TRUE(AllBlocked(waiters));
+        // Leave the counter readable so a redundant wake cannot go unnoticed.
+        ASSERT_EQ(0, eventfd_write(fd, 1));
+        CheckWakeCounts(waiters, 3, 1);
+    };
+    check();
+    close(fd);
+}
 
 TEST(EpollExclusive, OneBlockedExclusivePerPipeWake) { CheckSharedSource(false, 0, false); }
 

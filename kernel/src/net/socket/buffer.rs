@@ -3,8 +3,6 @@
 //! resulting owner only exposes a slice, never an unaccounted resize API.
 
 pub(crate) mod cache;
-mod storage;
-use storage::Storage;
 
 use crate::mm::allocator::heap::{self, AllocationCharge};
 use alloc::{boxed::Box, sync::Arc};
@@ -43,13 +41,14 @@ impl SocketMemory {
 #[derive(Debug)]
 struct SockBufferBody<T> {
     // Declaration order is physical backing first, then its unique receipt.
-    storage: Storage<T>,
+    storage: Box<[T]>,
     charge: Option<SockCharge>,
 }
 
 impl<T> Drop for SockBufferBody<T> {
     fn drop(&mut self) {
-        let storage = self.storage.take().into_box();
+        let storage =
+            core::mem::replace(&mut self.storage, alloc::vec::Vec::new().into_boxed_slice());
         heap::drop_box(storage, self.charge.take().map(AllocationCharge::Socket));
     }
 }
@@ -83,13 +82,13 @@ impl<T> SockBuffer<T> {
 
 impl<T> AsRef<[T]> for SockBuffer<T> {
     fn as_ref(&self) -> &[T] {
-        self.body.storage.as_ref()
+        &self.body.storage
     }
 }
 
 impl<T> AsMut<[T]> for SockBuffer<T> {
     fn as_mut(&mut self) -> &mut [T] {
-        self.body.storage.as_mut()
+        &mut self.body.storage
     }
 }
 
@@ -102,7 +101,7 @@ fn try_owned_buffer_with<T: Copy + core::fmt::Debug + Send + Sync + 'static>(
         heap::HeapPlan,
         usize,
         &mut SockCharge,
-    ) -> Result<Storage<T>, core::alloc::AllocError>,
+    ) -> Result<Box<[T]>, core::alloc::AllocError>,
 ) -> Result<Box<dyn smoltcp::storage::OwnedBuffer<T>>, MemoryAllocationError> {
     let layout = Layout::array::<T>(capacity).map_err(|_| SystemError::EINVAL)?;
     let body = OwnedBox::<SockBufferBody<T>>::prepare(creator, KernelByteKind::SlabUnreclaimable)?
@@ -134,7 +133,7 @@ pub(crate) fn try_owned_bytes(
         creator,
         capacity,
         || cache::take(sock, capacity),
-        Storage::zeroed,
+        heap::zeroed_socket_bytes,
     )
 }
 
@@ -157,7 +156,7 @@ pub(crate) fn try_owned_packet_buffer<H: Copy + core::fmt::Debug + Send + Sync +
                 slot.write(smoltcp::storage::PacketMetadata::EMPTY);
             }
             // All packet descriptors have been initialized with their empty value.
-            Ok(Storage::initialized(unsafe { storage.assume_init() }))
+            Ok(unsafe { storage.assume_init() })
         },
     )?;
     let payload = try_owned_bytes(&memory.sock, &memory.creator, payload_capacity)?;

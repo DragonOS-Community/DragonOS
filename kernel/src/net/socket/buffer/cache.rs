@@ -59,33 +59,50 @@ impl Pool {
             cache
                 .buffers
                 .iter_mut()
-                .find(|b| b.as_ref().is_some_and(|b| b.storage.as_ref().len() == len))?
+                .find(|b| b.as_ref().is_some_and(|b| b.storage.len() == len))?
                 .take()?
         };
         let receipt = buffer.charge.as_mut().expect("cached buffer receipt");
         SockAccount::transfer_birth_receipts(&mut [receipt], target).ok()?;
-        buffer.storage.clear_for_reuse();
+        // Clear the full backing before publishing it to a different socket.
+        buffer.storage.fill(0);
         Some(buffer)
     }
 
     fn offer(&self, buffer: &mut Buffer, has_headroom: impl FnOnce() -> bool) {
-        if buffer.storage.as_ref().len() > MAX_BYTES
-            || !heap::is_virtual(buffer.storage.as_ref().as_ptr().cast_mut())
+        if buffer.storage.len() > MAX_BYTES
+            || !heap::is_virtual(buffer.storage.as_ptr().cast_mut())
             || !task_context()
         {
             return;
         }
-        let (owner, generation) = {
+        let (owner, generation, retired) = {
             let mut cache = self.0.lock_irqsave();
-            if cache.pending + cache.buffers.iter().flatten().count() >= SLOTS {
-                return;
-            }
             let Some(owner) = cache.owner.clone() else {
                 return;
             };
+            let retired = if cache.pending + cache.buffers.iter().flatten().count() >= SLOTS {
+                // Let a new working set replace stale sizes, but never
+                // displace a matching buffer or compete with a reservation.
+                if cache.pending != 0 {
+                    return;
+                }
+                let len = buffer.storage.len();
+                let Some(slot) = cache
+                    .buffers
+                    .iter_mut()
+                    .find(|b| b.as_ref().is_some_and(|b| b.storage.len() != len))
+                else {
+                    return;
+                };
+                slot.take()
+            } else {
+                None
+            };
             cache.pending += 1;
-            (owner, cache.generation)
+            (owner, cache.generation, retired)
         };
+        drop(retired);
         // Do not nest pool, buddy, or charge locks. A concurrent drain invalidates
         // publication even when it races the transfer to the root account.
         let receipt = buffer.charge.as_mut().expect("live buffer receipt");
@@ -100,7 +117,7 @@ impl Pool {
                 .find(|b| b.is_none())
                 .expect("reserved buffer slot");
             *slot = Some(Buffer {
-                storage: buffer.storage.take(),
+                storage: core::mem::take(&mut buffer.storage),
                 charge: buffer.charge.take(),
             });
         }
@@ -155,21 +172,18 @@ pub(crate) fn selftest() -> bool {
         let pool = Pool::new();
         pool.0.lock_irqsave().owner = Some(Arc::new(SockAccount::prepare(&root).ok()?));
         let len = 4 * <crate::arch::MMArch as crate::mm::MemoryManagementArch>::PAGE_SIZE + 17;
-        let layout = Layout::array::<u8>(len).ok()?;
-        let allocate = || {
+        let allocate = |len| {
+            let layout = Layout::array::<u8>(len).ok()?;
             let (plan, mut receipt) = heap::socket_plan(&stock, layout).ok()?;
-            let storage = super::storage::Storage::zeroed(plan, len, &mut receipt).ok()?;
+            let storage = heap::zeroed_socket_bytes(plan, len, &mut receipt).ok()?;
             Some(Buffer {
                 storage,
                 charge: Some(receipt),
             })
         };
-        let mut buffer = allocate()?;
-        let address = buffer.storage.as_ref().as_ptr();
-        if !buffer.storage.is_known_zero() {
-            return Some(false);
-        }
-        buffer.storage.as_mut().fill(0x71);
+        let mut buffer = allocate(len)?;
+        let address = buffer.storage.as_ptr();
+        buffer.storage.fill(0x71);
         let pages = leaf.current_pages();
         pool.offer(&mut buffer, || false);
         if buffer.charge.is_none() || leaf.current_pages() != pages {
@@ -188,9 +202,8 @@ pub(crate) fn selftest() -> bool {
             return Some(false);
         }
         let mut reused = pool.take(&stock, len)?;
-        if !reused.storage.is_known_zero()
-            || reused.storage.as_ref().as_ptr() != address
-            || reused.storage.as_ref().iter().any(|b| *b != 0)
+        if reused.storage.as_ptr() != address
+            || reused.storage.iter().any(|b| *b != 0)
             || leaf.current_pages() != pages
             || root.current_pages() != pages
         {
@@ -200,21 +213,13 @@ pub(crate) fn selftest() -> bool {
         if reused.charge.is_some() {
             return Some(false);
         }
-        // A read-only checkout must preserve the proof through pool admission.
-        {
-            let cache = pool.0.lock_irqsave();
-            let cached = cache.buffers.iter().flatten().next()?;
-            if !cached.storage.is_known_zero() {
-                return Some(false);
-            }
-        }
         let creator = super::ObjectAccount::new_for_selftest(&leaf).ok()?;
         let mut owner = super::try_owned_buffer_with(
             &stock,
             &creator,
             len,
             || pool.take(&stock, len),
-            super::storage::Storage::zeroed,
+            heap::zeroed_socket_bytes,
         )
         .ok()?;
         if owner.as_ref().as_ref().as_ptr() != address {
@@ -236,8 +241,8 @@ pub(crate) fn selftest() -> bool {
             MemoryAccount::new(NEXT.fetch_add(1, Ordering::Relaxed), Some(root.clone())).ok()?;
         let target = Arc::new(SockAccount::prepare(&peer).ok()?);
         let mut transferred = pool.take(&target, len)?;
-        if transferred.storage.as_ref().as_ptr() != address
-            || transferred.storage.as_ref().iter().any(|b| *b != 0)
+        if transferred.storage.as_ptr() != address
+            || transferred.storage.iter().any(|b| *b != 0)
             || peer.current_pages() != pages
             || leaf.current_pages() != 0
         {
@@ -247,8 +252,8 @@ pub(crate) fn selftest() -> bool {
         if transferred.charge.is_some() || peer.current_pages() != 0 {
             return Some(false);
         }
-        let mut second = allocate()?;
-        let mut excess = allocate()?;
+        let mut second = allocate(len)?;
+        let mut excess = allocate(len)?;
         // One slot is occupied, the other reserved by this return.
         pool.offer(&mut second, || {
             pool.offer(&mut excess, || true);
@@ -281,7 +286,55 @@ pub(crate) fn selftest() -> bool {
             return Some(false);
         }
         drop(excess);
-        let mut last = allocate()?;
+        // A spare slot accommodates a different size without eviction.
+        let mut a = allocate(len)?;
+        let mut b = allocate(len - 1)?;
+        pool.offer(&mut a, || true);
+        pool.offer(&mut b, || true);
+        for size in [len, len - 1, len, len - 1] {
+            let mut hit = pool.take(&stock, size)?;
+            if hit.storage.len() != size {
+                return Some(false);
+            }
+            pool.offer(&mut hit, || true);
+        }
+        // Fill both slots with the new size, then switch back as a pair.
+        let mut other = allocate(len - 1)?;
+        pool.offer(&mut other, || true);
+        if other.charge.is_some() || pool.take(&stock, len).is_some() {
+            return Some(false);
+        }
+        let mut bytes = 0;
+        for _ in 0..2 {
+            let mut next = allocate(len)?;
+            bytes += next.charge.as_ref()?.bytes();
+            pool.offer(&mut next, || true);
+            if next.charge.is_some() {
+                return Some(false);
+            }
+        }
+        // A socket stock rounds the aggregate of its receipts once.
+        let page_size = <crate::arch::MMArch as crate::mm::MemoryManagementArch>::PAGE_SIZE;
+        if root.current_pages() != bytes.div_ceil(page_size as u64)
+            || pool.take(&stock, len - 1).is_some()
+        {
+            return Some(false);
+        }
+        // A drain during replacement must revoke the pending publication.
+        let mut racing = allocate(len - 1)?;
+        let mut drained = false;
+        pool.offer(&mut racing, || {
+            drained = pool.drain();
+            true
+        });
+        if !drained || racing.charge.is_none() || pool.drain() {
+            return Some(false);
+        }
+        drop(racing);
+        if root.current_pages() != 0 {
+            return Some(false);
+        }
+        let mut last = allocate(len)?;
         pool.offer(&mut last, || true);
         if last.charge.is_some() {
             return Some(false);

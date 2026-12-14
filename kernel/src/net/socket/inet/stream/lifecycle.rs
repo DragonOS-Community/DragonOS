@@ -756,19 +756,12 @@ impl TcpSocket {
         // 关键语义：connect(2) 进入 Connecting 状态后，socket 必须能被网络轮询推进。
         if need_poll_progress && matches!(result, Ok(()) | Err(SystemError::EINPROGRESS)) {
             if let Some(iface) = maybe_iface {
-                // log::debug!(
-                //     "TcpSocket::start_connect: bind to iface nic_id={}, nonblock={}",
-                //     iface.nic_id(),
-                //     self.is_nonblock()
-                // );
                 registration_publisher
                     .expect("Connecting state must own a registration publisher")
                     .publish();
 
-                if let Some(netns) = iface.net_namespace() {
-                    netns.wakeup_tcp_poll();
-                }
-                // 主动 poll 一次以尽快发出 SYN / 处理握手。
+                // Run the first pass synchronously. The stack schedules
+                // retries and protocol deadlines before returning.
                 iface.poll();
             }
         }
@@ -876,7 +869,7 @@ impl TcpSocket {
                         .inners
                         .pop()
                         .expect("Listening socket must have at least one inner");
-                    for bound in &listening.inners {
+                    for bound in listening.inners.drain(..) {
                         bound.release();
                     }
 

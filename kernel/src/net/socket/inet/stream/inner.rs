@@ -1379,7 +1379,7 @@ impl Listening {
 
     pub fn release(&mut self) {
         // log::debug!("Release Listening Socket");
-        for inner in self.inners.iter() {
+        for inner in self.inners.drain(..) {
             inner.release();
         }
     }

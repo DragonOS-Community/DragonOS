@@ -787,6 +787,12 @@ pub(crate) fn run_debug_selftests() -> Result<String, SystemError> {
     }
     #[cfg(not(feature = "sched_selftest"))]
     report.push_str("group_switch=skip_sched_disabled\n");
+    append_kthread_selftest_case(
+        &mut report,
+        "prepared_sleep_irq",
+        selftest_prepared_sleep_irq(),
+        &mut failures,
+    );
     crate::sched::pelt::run_selftests();
     append_kthread_selftest_case(&mut report, "pelt_arithmetic", true, &mut failures);
 
@@ -864,6 +870,32 @@ fn selftest_irq_guard_restore() -> bool {
         }
         ok
     }
+}
+
+fn selftest_prepared_sleep_irq() -> bool {
+    let current = ProcessManager::current_pcb();
+    if !CurrentIrqArch::is_irq_enabled() || current.preempt_count() != 0 {
+        return false;
+    }
+    for nested in [false, true] {
+        let outer = nested.then(|| unsafe { CurrentIrqArch::save_and_disable_irq() });
+        let irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
+        if ProcessManager::mark_sleep(true).is_err() {
+            return false;
+        }
+        // A wake after state publication but before dequeue must not require
+        // another notification to finish the voluntary scheduling point.
+        if ProcessManager::wakeup(&current).is_err() {
+            ProcessManager::undo_mark_sleep();
+            return false;
+        }
+        crate::sched::schedule_prepared(irq);
+        if CurrentIrqArch::is_irq_enabled() == nested || current.preempt_count() != 0 {
+            return false;
+        }
+        drop(outer);
+    }
+    CurrentIrqArch::is_irq_enabled()
 }
 
 fn selftest_create_stopped_stop() -> bool {

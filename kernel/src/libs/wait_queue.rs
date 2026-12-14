@@ -27,7 +27,7 @@ use crate::{
     exception::InterruptArch,
     libs::mutex::MutexGuard,
     process::{ProcessControlBlock, ProcessManager, ProcessState},
-    sched::{io_schedule, schedule, SchedMode},
+    sched::{io_schedule, schedule_prepared},
     time::{
         absolute_timer::{AbsoluteClock, AbsoluteTimer},
         timekeeping::monotonic_now,
@@ -1278,13 +1278,11 @@ fn block_current_waker(waker: &Waker, mode: WaitMode) -> Result<(), SystemError>
             drop(irq_guard);
             return Err(SystemError::ERESTARTSYS);
         }
-        drop(irq_guard);
-
         // 根据是否是 IO 等待选择不同的调度函数
         if matches!(mode, WaitMode::Io(_)) {
-            io_schedule();
+            io_schedule(irq_guard);
         } else {
-            schedule(SchedMode::SM_NONE);
+            schedule_prepared(irq_guard);
         }
 
         if interruptible
@@ -1334,9 +1332,7 @@ fn block_current_waker_killable(waker: &Waker) -> Result<(), SystemError> {
             drop(irq_guard);
             return Ok(());
         }
-        drop(irq_guard);
-
-        schedule(SchedMode::SM_NONE);
+        schedule_prepared(irq_guard);
 
         if Signal::oom_fatal_signal_pending(&ProcessManager::current_pcb()) {
             return Err(SystemError::ERESTARTSYS);

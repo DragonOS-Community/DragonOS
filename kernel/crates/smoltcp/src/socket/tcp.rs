@@ -1500,6 +1500,46 @@ impl<'a> Socket<'a> {
         self.timer.set_keep_alive(interval.is_some());
     }
 
+    /// Update reusable listener slots without changing completed children.
+    /// The final handshake installs the idle deadline from this setting.
+    pub fn set_listen_keep_alive(&mut self, interval: Option<Duration>) {
+        if matches!(
+            self.state,
+            State::Closed | State::Listen | State::SynReceived
+        ) {
+            self.keep_alive = interval;
+            self.timer.rewind_keep_alive(Instant::ZERO, None);
+        }
+    }
+
+    /// Configure the first probe for a socket option update. Enabling starts a
+    /// fresh idle period. Changing an active interval preserves elapsed idle time.
+    /// Returns whether the caller needs to refresh its protocol deadline.
+    #[must_use]
+    pub fn update_keep_alive(&mut self, interval: Option<Duration>, now: Instant) -> bool {
+        let start = if self.keep_alive.is_some() {
+            self.remote_last_ts.unwrap_or(now)
+        } else {
+            now
+        };
+        self.keep_alive = interval;
+        if !matches!(
+            self.state,
+            State::Established
+                | State::CloseWait
+                | State::FinWait1
+                | State::FinWait2
+                | State::Closing
+                | State::LastAck
+        ) {
+            // The handshake installs its own idle timer when it completes.
+            return false;
+        }
+        let before = self.timer;
+        self.timer.rewind_keep_alive(start, interval);
+        self.timer != before
+    }
+
     /// Return the time-to-live (IPv4) or hop limit (IPv6) value used in outgoing packets.
     ///
     /// See also the [set_hop_limit](#method.set_hop_limit) method
@@ -10221,6 +10261,50 @@ mod test {
     }
 
     #[test]
+    fn listener_keep_alive_waits_for_handshake_and_preserves_children() {
+        let mut s = socket_established();
+        let interval = Some(Duration::from_secs(17));
+        s.set_listen_keep_alive(interval);
+        assert_eq!(s.keep_alive(), None);
+        for state in [State::Closed, State::Listen, State::SynReceived] {
+            s.state = state;
+            s.timer = Timer::new();
+            s.set_listen_keep_alive(interval);
+            assert_eq!(s.keep_alive(), interval);
+            assert_eq!(s.timer.poll_at(), PollAt::Ingress);
+            s.set_listen_keep_alive(None);
+            assert_eq!(s.keep_alive(), None);
+        }
+    }
+
+    #[test]
+    fn live_keep_alive_tracks_idle_time_without_an_immediate_probe() {
+        let mut s = socket_established();
+        let at = Instant::from_millis;
+        let interval = |ms| Some(Duration::from_millis(ms));
+        s.remote_last_ts = Some(at(10));
+        assert!(s.update_keep_alive(interval(100), at(60)));
+        assert_eq!(s.timer.poll_at(), PollAt::Time(at(160)));
+        recv_nothing!(s, time 61);
+        assert!(s.update_keep_alive(interval(100), at(70)));
+        assert_eq!(s.timer.poll_at(), PollAt::Time(at(110)));
+        assert!(s.update_keep_alive(interval(200), at(80)));
+        assert_eq!(s.timer.poll_at(), PollAt::Time(at(210)));
+        assert!(s.update_keep_alive(interval(50), at(90)));
+        assert_eq!(s.timer.poll_at(), PollAt::Time(at(60)));
+        recv!(s, time 90, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ,
+            ack_number: Some(REMOTE_SEQ + 1),
+            urgent_at: None,
+            payload: &[0],
+            ..RECV_TEMPL
+        }));
+        assert!(s.update_keep_alive(None, at(100)));
+        assert!(!s.update_keep_alive(None, at(101)));
+        recv_nothing!(s, time 200);
+    }
+
+    #[test]
     fn disabling_keep_alive_cancels_pending_probes() {
         let mut s = socket_established();
         let interval = Some(Duration::from_millis(100));
@@ -10260,6 +10344,8 @@ mod test {
         ] {
             s.set_keep_alive(Some(Duration::from_millis(50)));
             s.timer = timer;
+            assert!(!s.update_keep_alive(Some(Duration::from_millis(75)), Instant::ZERO));
+            assert_eq!(s.timer, timer);
             s.set_keep_alive(None);
             assert_eq!(s.timer, timer);
         }

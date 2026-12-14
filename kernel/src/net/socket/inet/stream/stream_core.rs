@@ -190,6 +190,12 @@ impl PreparedAcceptedSocket {
             .options
             .so_keepalive
             .store(keepalive.is_some(), core::sync::atomic::Ordering::Relaxed);
+        if let Some(interval) = keepalive {
+            socket.options.tcp_keepidle_secs.store(
+                interval.secs() as i32,
+                core::sync::atomic::Ordering::Relaxed,
+            );
+        }
         socket
             .options
             .so_oobinline
@@ -820,14 +826,6 @@ impl TcpSocket {
         *self.options.congestion_control.lock_irqsave() = cc;
         if let Some(inner) = writer.as_mut() {
             inner.for_each_socket_mut(|s| s.set_congestion_control(cc));
-        }
-    }
-
-    /// Applies keepalive setting to all applicable inner states.
-    pub(crate) fn apply_keepalive(&self, interval: Option<smoltcp::time::Duration>) {
-        let mut writer = self.inner.write();
-        if let Some(inner) = writer.as_mut() {
-            inner.for_each_socket_mut(|s| s.set_keep_alive(interval));
         }
     }
 

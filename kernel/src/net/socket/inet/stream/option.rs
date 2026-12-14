@@ -106,6 +106,11 @@ impl From<Options> for i32 {
     }
 }
 
+enum KeepAliveUpdate {
+    Enabled(bool),
+    Idle(i32),
+}
+
 /// TCP socket option setters.
 impl super::TcpSocket {
     fn set_pmtu_discover_option(
@@ -265,6 +270,43 @@ impl super::TcpSocket {
     const MAX_TCP_KEEPIDLE: i32 = 32767;
     const MAX_TCP_KEEPINTVL: i32 = 32767;
     const MAX_TCP_KEEPCNT: i32 = 127;
+
+    fn update_keepalive(&self, update: KeepAliveUpdate) {
+        use core::sync::atomic::Ordering::Relaxed;
+
+        let mut guard = self.inner.write();
+        match update {
+            KeepAliveUpdate::Enabled(on) => {
+                if self.so_keepalive_enabled().swap(on, Relaxed) == on {
+                    return;
+                }
+            }
+            KeepAliveUpdate::Idle(seconds) => {
+                self.tcp_keepidle_secs().store(seconds, Relaxed);
+                if !self.so_keepalive_enabled().load(Relaxed) {
+                    return;
+                }
+            }
+        }
+        let interval = self.so_keepalive_enabled().load(Relaxed).then(|| {
+            smoltcp::time::Duration::from_secs(self.tcp_keepidle_secs().load(Relaxed) as u64)
+        });
+        let Some(inner) = guard.as_mut() else { return };
+        if let inner::Inner::Listening(listener) = inner {
+            listener.set_keepalive(interval);
+            return;
+        }
+        let changed = inner.with_data_socket_mut(|socket| {
+            socket.update_keep_alive(interval, crate::time::Instant::now().into())
+        });
+        if changed == Some(true) {
+            let stack = inner.stack().cloned();
+            drop(guard);
+            if let Some(stack) = stack {
+                stack.request_poll();
+            }
+        }
+    }
 
     #[inline]
     fn set_bool_option(
@@ -462,18 +504,10 @@ impl super::TcpSocket {
                     Err(SystemError::ENOENT)
                 }
             }
-            PSO::KEEPALIVE => Self::set_bool_option(self.so_keepalive_enabled(), val, |on| {
-                let interval = if on {
-                    let idle = self
-                        .tcp_keepidle_secs()
-                        .load(core::sync::atomic::Ordering::Relaxed);
-                    Some(smoltcp::time::Duration::from_secs(idle.max(1) as u64))
-                } else {
-                    None
-                };
-                self.apply_keepalive(interval);
+            PSO::KEEPALIVE => {
+                self.update_keepalive(KeepAliveUpdate::Enabled(byte_parser::read_bool_flag(val)?));
                 Ok(())
-            }),
+            }
             PSO::REUSEADDR => {
                 self.port_owner
                     .set_reuse_addr(byte_parser::read_i32(val)? != 0);
@@ -574,14 +608,7 @@ impl super::TcpSocket {
                 if !(1..=Self::MAX_TCP_KEEPIDLE).contains(&v) {
                     return Err(SystemError::EINVAL);
                 }
-                self.tcp_keepidle_secs()
-                    .store(v, core::sync::atomic::Ordering::Relaxed);
-                if self
-                    .so_keepalive_enabled()
-                    .load(core::sync::atomic::Ordering::Relaxed)
-                {
-                    self.apply_keepalive(Some(smoltcp::time::Duration::from_secs(v as u64)));
-                }
+                self.update_keepalive(KeepAliveUpdate::Idle(v));
                 Ok(())
             }
             Options::KeepIntvl => {

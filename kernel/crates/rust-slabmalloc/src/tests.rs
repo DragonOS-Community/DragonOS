@@ -908,3 +908,42 @@ impl CallBack for SlabCallback {
         assert_eq!(size, OBJECT_PAGE_SIZE); // 确认释放的slab_page大小
     }
 }
+
+#[test]
+fn allocation_searches_past_misaligned_empty_page() {
+    #[repr(C, align(8192))]
+    struct Pair([ObjectPage<'static>; 2]);
+
+    let mut pair = Box::new(Pair([*ObjectPage::new(), *ObjectPage::new()]));
+    let [aligned, other] = &mut pair.0;
+    let base = core::ptr::from_mut(aligned).addr();
+    let mut sa = SCAllocator::new(8);
+    unsafe {
+        sa.refill(aligned);
+        sa.refill(other);
+    }
+
+    let large = Layout::from_size_align(8, 8192).unwrap();
+    let object = sa.allocate(large).unwrap();
+    assert_eq!(object.as_ptr().addr(), base);
+    // Another request cannot use either page. No list or counter changes.
+    assert!(matches!(
+        sa.allocate(large),
+        Err(AllocationError::OutOfMemory)
+    ));
+    assert_eq!(sa.empty_slabs.elements, 1);
+    assert_eq!(sa.slabs.elements, 1);
+    assert_eq!(sa.allocation_count, 1);
+    assert_eq!(sa.free_obj_count, 2 * sa.obj_per_page - 1);
+    assert_eq!(
+        sa.try_reclaim_pages(2, &mut |page| {
+            assert_eq!(page.addr(), base + OBJECT_PAGE_SIZE);
+        }),
+        1
+    );
+    unsafe { sa.deallocate(object, large).unwrap() };
+    assert_eq!(
+        sa.try_reclaim_pages(2, &mut |page| assert_eq!(page.addr(), base)),
+        1
+    );
+}

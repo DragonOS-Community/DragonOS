@@ -115,35 +115,6 @@ impl<'a, P: AllocablePage> SCAllocator<'a, P> {
         }
     }
 
-    /// Tries to allocate a block of memory with respect to the `layout`.
-    /// Searches within already allocated slab pages, if no suitable spot is found
-    /// will try to use a page from the empty page list.
-    ///
-    /// # Arguments
-    ///  * `sc_layout`: This is not the original layout but adjusted for the
-    ///    SCAllocator size (>= original).
-    fn try_allocate_from_pagelist(&mut self, sc_layout: Layout) -> *mut u8 {
-        let found = self.slabs.iter().find_map(|page| {
-            // The list remains borrowed for the search. No metadata borrow
-            // survives removal of a newly full page.
-            let meta = unsafe { &*P::metadata(page) };
-            let ptr = meta.allocate(page, sc_layout);
-            NonNull::new(ptr).map(|p| (page, p, meta.bitfield.is_full()))
-        });
-        let Some((page, object, full)) = found else {
-            return ptr::null_mut();
-        };
-        if full {
-            // The search above found this page in the partial list.
-            unsafe {
-                self.slabs.remove_from_list(page);
-                self.attach(page, PageState::Full);
-            }
-        }
-        self.allocation_count += 1;
-        object.as_ptr()
-    }
-
     pub fn try_reclaim_pages<F>(&mut self, to_reclaim: usize, dealloc: &mut F) -> usize
     where
         F: FnMut(*mut P),
@@ -203,43 +174,42 @@ impl<'a, P: AllocablePage> SCAllocator<'a, P> {
         let new_layout = unsafe { Layout::from_size_align_unchecked(self.size, layout.align()) };
         assert!(new_layout.size() >= layout.size());
 
-        let ptr = {
-            // Try to allocate from partial slabs,
-            // if we fail check if we have empty pages and allocate from there
-            let ptr = self.try_allocate_from_pagelist(new_layout);
-            if ptr.is_null() && self.empty_slabs.head.is_some() {
-                // Re-try allocation in empty page
-                let empty_page = self.empty_slabs.pop().expect("We checked head.is_some()");
-                debug_assert!(!self.empty_slabs.contains(empty_page.as_ptr()));
-                // pop transfers the detached page to this allocation.
-                let meta = unsafe { &*P::metadata(empty_page) };
-                let ptr = meta.allocate(empty_page, new_layout);
-                debug_assert!(!ptr.is_null(), "Allocation must have succeeded here.");
-                let state = if meta.bitfield.is_full() {
-                    PageState::Full
-                } else {
-                    PageState::Partial
-                };
-                unsafe { self.attach(empty_page, state) };
-                self.allocation_count += 1;
-                ptr
-            } else {
-                ptr
+        // An over-aligned layout can miss even on an empty page. Commit
+        // list transitions only after a suitable object has been found.
+        let (page, object, previous, full) = self
+            .slabs
+            .iter()
+            .chain(self.empty_slabs.iter())
+            .find_map(|page| {
+                // Only the disjoint metadata is borrowed during the search.
+                let meta = unsafe { &*P::metadata(page) };
+                let object = NonNull::new(meta.allocate(page, new_layout))?;
+                Some((page, object, meta.state, meta.bitfield.is_full()))
+            })
+            .ok_or(AllocationError::OutOfMemory)?;
+
+        // The selected page still belongs to its original list.
+        unsafe {
+            match previous {
+                PageState::Empty => self.empty_slabs.remove_from_list(page),
+                PageState::Partial if full => self.slabs.remove_from_list(page),
+                PageState::Partial => {}
+                PageState::Full => unreachable!("full page on a free list"),
             }
-        };
-
-        let res = NonNull::new(ptr).ok_or(AllocationError::OutOfMemory);
-
-        if !ptr.is_null() {
-            trace!(
-                "SCAllocator({}) allocated ptr=0x{:x}",
-                self.size,
-                ptr as usize
-            );
-            self.free_obj_count -= 1;
+            if full {
+                self.attach(page, PageState::Full);
+            } else if previous == PageState::Empty {
+                self.attach(page, PageState::Partial);
+            }
         }
-
-        res
+        trace!(
+            "SCAllocator({}) allocated ptr=0x{:x}",
+            self.size,
+            object.as_ptr() as usize
+        );
+        self.allocation_count += 1;
+        self.free_obj_count -= 1;
+        Ok(object)
     }
 
     /// Deallocates a previously allocated `ptr` described by `Layout`.

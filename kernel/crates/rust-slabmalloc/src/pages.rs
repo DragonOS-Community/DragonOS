@@ -487,6 +487,7 @@ impl<'a, P: AllocablePage> PageList<'a, P> {
         Some(page)
     }
 
+    #[cfg(test)]
     pub(crate) fn contains(&self, s: *const P) -> bool {
         self.iter().any(|p| ptr::eq(p.as_ptr(), s))
     }

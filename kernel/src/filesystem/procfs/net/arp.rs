@@ -17,7 +17,7 @@ use crate::filesystem::{
 use crate::libs::mutex::MutexGuard;
 use crate::net::neighbor::{self, ArpEntry};
 use crate::process::namespace::net_namespace::NetNamespace;
-use crate::process::ProcessManager;
+
 use alloc::string::ToString;
 use alloc::{string::String, sync::Arc, sync::Weak, vec::Vec};
 use system_error::SystemError;
@@ -28,11 +28,14 @@ const ARP_HEADER: &[u8] =
 
 /// /proc/net/arp 文件的 FileOps 实现
 #[derive(Debug)]
-pub struct ArpFileOps;
+pub(super) struct ArpFileOps(super::NetDirOps);
 
 impl ArpFileOps {
-    pub fn new_inode(parent: Weak<dyn IndexNode>) -> Arc<dyn IndexNode> {
-        ProcFileBuilder::new(Self, InodeMode::S_IRUGO)
+    pub(super) fn new_inode(
+        view: &super::NetDirOps,
+        parent: Weak<dyn IndexNode>,
+    ) -> Arc<dyn IndexNode> {
+        ProcFileBuilder::new(Self(view.clone()), InodeMode::S_IRUGO)
             .parent(parent)
             .build()
             .unwrap()
@@ -140,7 +143,7 @@ impl FileOps for ArpFileOps {
         let FilePrivateData::Procfs(pdata) = &mut **data else {
             return Err(SystemError::EINVAL);
         };
-        pdata.net_ns = Some(ProcessManager::current_netns());
+        pdata.net_ns = Some(self.0.namespace()?);
         Ok(())
     }
 

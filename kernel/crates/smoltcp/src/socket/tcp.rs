@@ -551,6 +551,7 @@ pub struct Socket<'a> {
     rx_buffer: SocketBuffer<'a>,
     rx_admission_limit: Option<usize>,
     rx_fin_received: bool,
+    rx_fin_consumed: bool,
     /// The local receive half has been shut down by the user.
     ///
     /// This models the BSD/Linux close(2) orphan case. Once the application has
@@ -801,6 +802,7 @@ impl<'a> Socket<'a> {
             rx_buffer,
             rx_admission_limit: None,
             rx_fin_received: false,
+            rx_fin_consumed: false,
             rx_shutdown: false,
             rx_urgent: None,
             urgent_inline: false,
@@ -1684,6 +1686,7 @@ impl<'a> Socket<'a> {
         self.tx_buffer.clear();
         self.rx_buffer.clear();
         self.rx_fin_received = false;
+        self.rx_fin_consumed = false;
         self.rx_shutdown = false;
         self.rx_urgent = None;
         self.urgent_notification = false;
@@ -2156,10 +2159,20 @@ impl<'a> Socket<'a> {
     where
         F: FnOnce(&'b mut SocketBuffer<'a>) -> (usize, R),
     {
-        self.recv_error_check()?;
+        if let Err(error) = self.recv_error_check() {
+            if error == RecvError::Finished {
+                self.rx_fin_consumed = true;
+            }
+            return Err(error);
+        }
 
         let _old_length = self.rx_buffer.len();
         let (size, result) = f(&mut self.rx_buffer);
+        // A non-peeking read that drains the stream also consumes a FIN
+        // already at its tail. EOF remains observable on subsequent reads.
+        if self.rx_fin_received && size > 0 && size == _old_length {
+            self.rx_fin_consumed = true;
+        }
         self.remote_seq_no += size;
         if self
             .rx_urgent
@@ -2369,6 +2382,29 @@ impl<'a> Socket<'a> {
         // remote_seq_no includes an accepted FIN before queued payload has
         // necessarily been consumed. Exclude that control byte from the head.
         self.remote_seq_no - usize::from(self.rx_fin_received)
+    }
+
+    fn pending_control(&self) -> (bool, bool) {
+        match self.state {
+            // In SYN-SENT or SYN-RECEIVED, we've just sent a SYN.
+            State::SynSent | State::SynReceived => (true, false),
+            // In FIN-WAIT-1, LAST-ACK, or CLOSING, we've just sent a FIN.
+            State::FinWait1 | State::LastAck | State::Closing => (false, true),
+            // In all other states we've already got acknowledgements for
+            // all of the control flags we sent.
+            _ => (false, false),
+        }
+    }
+
+    /// Outstanding transmit sequence space, including SYN or FIN.
+    pub fn send_queue_seq_len(&self) -> usize {
+        let (syn, fin) = self.pending_control();
+        self.send_queue() + usize::from(syn || fin)
+    }
+
+    /// Unconsumed receive sequence space, including an unread FIN.
+    pub fn recv_queue_seq_len(&self) -> usize {
+        self.recv_queue() + usize::from(self.rx_fin_received && !self.rx_fin_consumed)
     }
 
     /// Return the amount of octets queued in the transmit buffer.
@@ -2760,15 +2796,7 @@ impl<'a> Socket<'a> {
         debug_assert!(self.accepts(cx, ip_repr, repr));
 
         // Consider how much the sequence number space differs from the transmit buffer space.
-        let (sent_syn, sent_fin) = match self.state {
-            // In SYN-SENT or SYN-RECEIVED, we've just sent a SYN.
-            State::SynSent | State::SynReceived => (true, false),
-            // In FIN-WAIT-1, LAST-ACK, or CLOSING, we've just sent a FIN.
-            State::FinWait1 | State::LastAck | State::Closing => (false, true),
-            // In all other states we've already got acknowledgements for
-            // all of the control flags we sent.
-            _ => (false, false),
-        };
+        let (sent_syn, sent_fin) = self.pending_control();
         let control_len = (sent_syn as usize) + (sent_fin as usize);
 
         // Reject unacceptable acknowledgements.
@@ -6187,6 +6215,7 @@ mod test {
                 ..RECV_TEMPL
             }]
         );
+        assert_eq!(s.send_queue_seq_len(), 1);
         send!(
             s,
             TcpRepr {
@@ -6199,6 +6228,7 @@ mod test {
                 ..SEND_TEMPL
             }
         );
+        assert_eq!(s.send_queue_seq_len(), 0);
         recv!(
             s,
             [TcpRepr {
@@ -6896,6 +6926,28 @@ mod test {
         assert_eq!(s.recv_head_seq(), head + 3);
         assert_eq!(s.recv_slice(&mut bytes), Ok(1));
         assert_eq!(s.recv_head_seq(), head + 4);
+    }
+
+    #[test]
+    fn queue_sequence_lengths_include_pending_control() {
+        assert_eq!(socket_syn_sent().send_queue_seq_len(), 1);
+        assert_eq!(socket_established().send_queue_seq_len(), 0);
+        assert_eq!(socket_fin_wait_1().send_queue_seq_len(), 1);
+        assert_eq!(socket_fin_wait_2().send_queue_seq_len(), 0);
+        assert_eq!(socket_last_ack().send_queue_seq_len(), 1);
+        assert_eq!(socket_closing().send_queue_seq_len(), 1);
+
+        let mut s = socket_close_wait();
+        s.rx_fin_received = true;
+        assert_eq!(s.rx_buffer.enqueue_slice(b"ab"), 2);
+        assert_eq!(s.recv_queue_seq_len(), 3);
+        assert_eq!(s.recv_slice(&mut [0]), Ok(1));
+        assert_eq!(s.recv_queue_seq_len(), 2);
+        assert_eq!(s.recv_slice(&mut [0]), Ok(1));
+        assert_eq!(s.recv_queue_seq_len(), 0);
+        assert!(s.received_fin());
+        s.reset();
+        assert!(!s.rx_fin_consumed);
     }
 
     #[test]
@@ -7747,6 +7799,7 @@ mod test {
                 ..RECV_TEMPL
             }]
         );
+        assert_eq!(s.send_queue_seq_len(), 1);
         send!(
             s,
             TcpRepr {
@@ -7756,6 +7809,7 @@ mod test {
                 ..SEND_TEMPL
             }
         );
+        assert_eq!(s.send_queue_seq_len(), 0);
         assert_eq!(s.state, State::FinWait2);
         sanity!(s, socket_fin_wait_2());
     }

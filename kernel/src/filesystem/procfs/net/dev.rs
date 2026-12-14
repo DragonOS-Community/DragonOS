@@ -16,7 +16,6 @@ use crate::{
         vfs::{file::FileFlags, FilePrivateData, IndexNode, InodeMode, OpenFileBehavior},
     },
     libs::mutex::MutexGuard,
-    process::ProcessManager,
 };
 
 const HEADER: &str = concat!(
@@ -26,11 +25,14 @@ const HEADER: &str = concat!(
 );
 
 #[derive(Debug)]
-pub struct DevFileOps;
+pub(super) struct DevFileOps(super::NetDirOps);
 
 impl DevFileOps {
-    pub fn new_inode(parent: Weak<dyn IndexNode>) -> Arc<dyn IndexNode> {
-        ProcFileBuilder::new(Self, InodeMode::S_IRUGO)
+    pub(super) fn new_inode(
+        view: &super::NetDirOps,
+        parent: Weak<dyn IndexNode>,
+    ) -> Arc<dyn IndexNode> {
+        ProcFileBuilder::new(Self(view.clone()), InodeMode::S_IRUGO)
             .parent(parent)
             .build()
             .unwrap()
@@ -59,7 +61,7 @@ impl FileOps for DevFileOps {
         let FilePrivateData::Procfs(pdata) = &mut **data else {
             return Err(SystemError::EINVAL);
         };
-        pdata.net_ns = Some(ProcessManager::current_netns());
+        pdata.net_ns = Some(self.0.namespace()?);
         Ok(())
     }
 

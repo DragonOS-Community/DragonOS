@@ -22,6 +22,8 @@ mod info;
 mod inner;
 mod option;
 mod registration;
+mod snapshot;
+pub(crate) use snapshot::TcpRow;
 mod urgent;
 pub use option::Options as TcpOption;
 use option::Options;

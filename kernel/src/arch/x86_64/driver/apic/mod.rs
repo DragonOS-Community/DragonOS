@@ -51,7 +51,7 @@ static LOCAL_APIC_ENABLE_TYPE: AtomicLocalApicEnableType =
 
 /// Best-effort stop broadcast for an already terminal kernel failure.
 /// Never use the normal ICR writer: it waits without a bound and its xAPIC
-/// lookup may panic on a nested RefCell borrow or incomplete CPU bootstrap.
+/// lookup depends on CPU bootstrap having completed.
 pub(crate) fn try_fatal_stop_others() {
     if core::arch::x86_64::__cpuid(1).edx & (1 << 9) == 0 {
         return;
@@ -106,12 +106,12 @@ pub trait LocalAPIC {
     ///
     /// @param register 寄存器
     /// @param lvt 要被设置成的值
-    fn set_lvt(&mut self, lvt: LVT);
+    fn set_lvt(&self, lvt: LVT);
 
     /// 读取LVT寄存器
     fn read_lvt(&self, reg: LVTRegister) -> LVT;
 
-    fn mask_all_lvt(&mut self);
+    fn mask_all_lvt(&self);
 
     /// 写入ICR寄存器
     fn write_icr(&self, icr: Icr);
@@ -491,13 +491,13 @@ impl CurrentApic {
     }
 
     pub(self) unsafe fn write_xapic_register(&self, reg: XApicOffset, value: u32) {
-        if let Some(xapic) = current_xapic_instance().borrow_mut().as_mut() {
+        if let Some(xapic) = current_xapic_instance() {
             xapic.write(reg, value);
         }
     }
 
     pub(self) unsafe fn read_xapic_register(&self, reg: XApicOffset) -> u32 {
-        if let Some(xapic) = current_xapic_instance().borrow_mut().as_mut() {
+        if let Some(xapic) = current_xapic_instance() {
             return xapic.read(reg);
         }
         0
@@ -679,6 +679,8 @@ impl LocalAPIC for CurrentApic {
             if apic_base.data() == 0 {
                 return false;
             }
+            let slot = xapic::current_xapic_slot();
+            assert!(!slot.initialized(), "xapic instance already initialized.");
             let xapic_instance = unsafe { XApic::new(apic_base) };
             #[cfg(feature = "pvm")]
             let xapic_instance = match xapic_instance {
@@ -691,18 +693,11 @@ impl LocalAPIC for CurrentApic {
             #[cfg(not(feature = "pvm"))]
             let xapic_instance = xapic_instance.expect("Fail to map MMIO for XAPIC");
 
-            let mut cur = current_xapic_instance().borrow_mut();
-            if cur.is_none() {
-                *cur = Some(xapic_instance);
-            } else {
-                panic!("xapic instance already initialized.");
-            }
-
-            if let Some(xapic) = cur.as_mut() {
-                let initialized = xapic.init_current_cpu();
-                if cfg!(feature = "pvm") && !initialized {
-                    return false;
-                }
+            let mut instance = xapic_instance;
+            let initialized = instance.init_current_cpu();
+            slot.init(instance);
+            if cfg!(feature = "pvm") && !initialized {
+                return false;
             }
 
             info!("xAPIC initialized for cpu {:?}", cpu_id);
@@ -715,7 +710,7 @@ impl LocalAPIC for CurrentApic {
     fn send_eoi(&self) {
         if LOCAL_APIC_ENABLE_TYPE.load(Ordering::SeqCst) == LocalApicEnableType::X2Apic {
             X2Apic.send_eoi();
-        } else if let Some(xapic) = current_xapic_instance().borrow().as_ref() {
+        } else if let Some(xapic) = current_xapic_instance() {
             xapic.send_eoi();
         }
     }
@@ -725,8 +720,6 @@ impl LocalAPIC for CurrentApic {
             return X2Apic.version();
         } else {
             return current_xapic_instance()
-                .borrow()
-                .as_ref()
                 .map(|xapic| xapic.version())
                 .unwrap_or(0);
         }
@@ -737,8 +730,6 @@ impl LocalAPIC for CurrentApic {
             return X2Apic.support_eoi_broadcast_suppression();
         } else {
             return current_xapic_instance()
-                .borrow()
-                .as_ref()
                 .map(|xapic| xapic.support_eoi_broadcast_suppression())
                 .unwrap_or(false);
         }
@@ -749,8 +740,6 @@ impl LocalAPIC for CurrentApic {
             return X2Apic.max_lvt_entry();
         } else {
             return current_xapic_instance()
-                .borrow()
-                .as_ref()
                 .map(|xapic| xapic.max_lvt_entry())
                 .unwrap_or(0);
         }
@@ -761,17 +750,15 @@ impl LocalAPIC for CurrentApic {
             return X2Apic.id();
         } else {
             return current_xapic_instance()
-                .borrow()
-                .as_ref()
                 .map(|xapic| xapic.id())
                 .unwrap_or(ApicId::new(0));
         }
     }
 
-    fn set_lvt(&mut self, lvt: LVT) {
+    fn set_lvt(&self, lvt: LVT) {
         if LOCAL_APIC_ENABLE_TYPE.load(Ordering::SeqCst) == LocalApicEnableType::X2Apic {
             X2Apic.set_lvt(lvt);
-        } else if let Some(xapic) = current_xapic_instance().borrow_mut().as_mut() {
+        } else if let Some(xapic) = current_xapic_instance() {
             xapic.set_lvt(lvt);
         }
     }
@@ -781,17 +768,15 @@ impl LocalAPIC for CurrentApic {
             return X2Apic.read_lvt(reg);
         } else {
             return current_xapic_instance()
-                .borrow()
-                .as_ref()
                 .map(|xapic| xapic.read_lvt(reg))
                 .expect("xapic instance not initialized.");
         }
     }
 
-    fn mask_all_lvt(&mut self) {
+    fn mask_all_lvt(&self) {
         if LOCAL_APIC_ENABLE_TYPE.load(Ordering::SeqCst) == LocalApicEnableType::X2Apic {
             X2Apic.mask_all_lvt();
-        } else if let Some(xapic) = current_xapic_instance().borrow_mut().as_mut() {
+        } else if let Some(xapic) = current_xapic_instance() {
             xapic.mask_all_lvt();
         }
     }
@@ -799,7 +784,7 @@ impl LocalAPIC for CurrentApic {
     fn write_icr(&self, icr: Icr) {
         if LOCAL_APIC_ENABLE_TYPE.load(Ordering::SeqCst) == LocalApicEnableType::X2Apic {
             X2Apic.write_icr(icr);
-        } else if let Some(xapic) = current_xapic_instance().borrow().as_ref() {
+        } else if let Some(xapic) = current_xapic_instance() {
             xapic.write_icr(icr);
         }
     }
@@ -823,8 +808,7 @@ pub(in crate::arch::x86_64) fn write_startup_icr(icr: Icr) -> Result<(), SystemE
         }
         wait_for_delivery_pending_to_clear(|| unsafe { rdmsr(IA32_X2APIC_ICR) as u32 })
     } else {
-        let instance = current_xapic_instance().borrow();
-        let apic = instance.as_ref().ok_or(SystemError::ENODEV)?;
+        let apic = current_xapic_instance().ok_or(SystemError::ENODEV)?;
         let read_icr = || unsafe { apic.read(XApicOffset::LOCAL_APIC_OFFSET_Local_APIC_ICR_31_0) };
         wait_for_delivery_pending_to_clear(read_icr)?;
         unsafe {
@@ -874,7 +858,7 @@ fn apic_accessible() -> bool {
     if LOCAL_APIC_ENABLE_TYPE.load(Ordering::SeqCst) == LocalApicEnableType::X2Apic {
         true
     } else {
-        current_xapic_instance().borrow().is_some()
+        current_xapic_instance().is_some()
     }
 }
 
@@ -885,8 +869,6 @@ fn apic_read(reg: u32) -> u32 {
     }
 
     current_xapic_instance()
-        .borrow()
-        .as_ref()
         .map(|xapic| unsafe { xapic.read_offset(reg) })
         .unwrap_or(0)
 }
@@ -897,7 +879,7 @@ fn apic_write(reg: u32, value: u32) {
         unsafe {
             wrmsr(APIC_BASE_MSR + (reg >> 4), value as u64);
         };
-    } else if let Some(xapic) = current_xapic_instance().borrow().as_ref() {
+    } else if let Some(xapic) = current_xapic_instance() {
         unsafe { xapic.write_offset(reg, value) };
     }
 }

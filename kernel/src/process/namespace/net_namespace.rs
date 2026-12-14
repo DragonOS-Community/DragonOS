@@ -783,6 +783,34 @@ mod defrag_pending_tests {
     }
 }
 
+#[cfg(test)]
+mod poller_tests {
+    use super::*;
+
+    #[test]
+    fn tcp_resample_preserves_unscanned_route_deadline() {
+        let poller = NetnsPoller::new(Weak::new());
+        let before = poller.deadline_generation.load(Ordering::Acquire);
+        assert!(!poller.should_wake(before));
+
+        // The route update arrives after the scan and before TCP resamples.
+        poller.notify_ipv6_route_deadline();
+        let after_tcp = poller.deadline_generation.load(Ordering::Acquire);
+        assert_ne!(before, after_tcp);
+        assert!(poller.should_wake(after_tcp));
+
+        assert!(poller
+            .ipv6_route_deadline_dirty
+            .swap(false, Ordering::AcqRel));
+        assert!(!poller.should_wake(after_tcp));
+
+        // Ordinary deadline changes can still be coalesced by a resample.
+        poller.notify_deadline_changed();
+        assert!(poller.should_wake(after_tcp));
+        assert!(!poller.should_wake(poller.deadline_generation.load(Ordering::Acquire)));
+    }
+}
+
 #[derive(Debug)]
 struct NetnsPoller {
     netns: Weak<NetNamespace>,
@@ -1079,6 +1107,21 @@ impl NetnsPoller {
         self.wait_queue.wake_all();
     }
 
+    fn notify_ipv6_route_deadline(&self) {
+        self.ipv6_route_deadline_dirty
+            .store(true, Ordering::Release);
+        self.notify_deadline_changed();
+    }
+
+    fn should_wake(&self, observed_generation: u64) -> bool {
+        self.poll_pending.load(Ordering::Acquire)
+            || self.cleanup_pending.load(Ordering::Acquire)
+            || self.deadline_generation.load(Ordering::Acquire) != observed_generation
+            // TCP may have resampled the generation after the route scan.
+            // Only the next scan can consume this pending route update.
+            || self.ipv6_route_deadline_dirty.load(Ordering::Acquire)
+    }
+
     /// Run one bounded batch for an interface without NAPI.
     ///
     /// Returns `true` when the interface still reports immediate work. The
@@ -1336,11 +1379,7 @@ impl NetnsPoller {
             // Keep cleanup and network wake reasons separate: only the latter
             // should schedule interface NAPI below.
             match self.wait_queue.wait_event_uninterruptible_timeout(
-                || {
-                    self.poll_pending.load(Ordering::Acquire)
-                        || self.cleanup_pending.load(Ordering::Acquire)
-                        || self.deadline_generation.load(Ordering::Acquire) != observed_generation
-                },
+                || self.should_wake(observed_generation),
                 timeout,
             ) {
                 Ok(()) | Err(SystemError::EAGAIN_OR_EWOULDBLOCK) => {}
@@ -2562,10 +2601,7 @@ impl NetNamespace {
     }
 
     pub(crate) fn notify_ipv6_route_deadline(&self) {
-        self.poller
-            .ipv6_route_deadline_dirty
-            .store(true, Ordering::Release);
-        self.notify_deadline_changed();
+        self.poller.notify_ipv6_route_deadline();
     }
 
     pub(crate) fn notify_ipv6_autoconf(&self) {

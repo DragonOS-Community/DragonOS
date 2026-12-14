@@ -512,9 +512,8 @@ impl TcpSocket {
             // Neither the passive handle nor its buffers are consumed until
             // the complete accepted body/header and port identity are ready.
             let binding = self.netns.tcp_ports().prepare_accept_binding(identity)?;
-            let current = crate::process::ProcessManager::current_pcb();
-            let account = crate::cgroup::memory::account_for_task(&current);
-            let creator = crate::cgroup::memory::object_for_task(&current);
+            let (account, creator) =
+                crate::cgroup::memory::io::MemoryIoSource::current_socket_owners();
             let prepared = (|| {
                 let reserved = self.netns.tcp_stack().reserve_bound_slot(&creator)?;
                 let memory = crate::net::socket::buffer::SocketMemory::prepare(&account, creator)?;

@@ -206,9 +206,8 @@ impl UdpSocket {
         let netns = ProcessManager::current_netns();
         let mut recovery = crate::mm::allocation::AllocationRecoveryState::new();
         loop {
-            let task = ProcessManager::current_pcb();
-            let account = crate::cgroup::memory::account_for_task(&task);
-            let creator = crate::cgroup::memory::object_for_task(&task);
+            let (account, creator) =
+                crate::cgroup::memory::io::MemoryIoSource::current_socket_owners();
             let prepared = (|| {
                 let memory = crate::net::socket::buffer::SocketMemory::prepare(&account, creator)?;
                 let body = crate::cgroup::memory::owned::OwnedBox::<UdpSocketData>::prepare(

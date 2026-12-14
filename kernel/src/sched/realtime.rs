@@ -190,6 +190,18 @@ impl RealtimeRunQueue {
         self.throttled
     }
 
+    /// An empty throttled queue still needs a check. A remote enqueue
+    /// during idle cannot preempt until the budget becomes available.
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn replenishment_deadline(&self) -> Option<u64> {
+        if self.throttled {
+            self.period_start
+                .map(|start| start.saturating_add(RT_PERIOD_NS))
+        } else {
+            None
+        }
+    }
+
     /// Account the current RT task before advancing the bandwidth period.
     ///
     /// This order preserves runtime debt when a non-preemptible kernel path

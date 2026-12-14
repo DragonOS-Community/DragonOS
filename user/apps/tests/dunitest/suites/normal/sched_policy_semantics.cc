@@ -123,8 +123,7 @@ int WaitForChild(pid_t child) {
     return 253;
 }
 
-using ScenarioFn = int (*)();
-
+template <typename ScenarioFn>
 int RunIsolatedScenario(ScenarioFn scenario, int timeout_ms = 5000) {
     pid_t child = fork();
     if (child < 0) return 250;
@@ -1988,6 +1987,49 @@ TEST(SchedPolicyChange, ResetAndSetParamNoopDoNotMoveQueuedTask) {
 TEST(SchedRrBehavior, RuntimeThrottlingLetsFairRunAndRecovers) {
     if (!IsDragonOS()) GTEST_SKIP() << "requires DragonOS userspace RR support";
     EXPECT_EQ(0, RunIsolatedScenario(RrThrottlingScenario));
+}
+
+// A Fair observer on the worker CPU would keep the periodic tick running
+// and hide a missing replenishment deadline when the RT queue throttles.
+int SoloRealtimeScenario(int cpu, int policy) {
+    if (!PinTask(0, cpu) || !SetPolicy(0, policy, 1)) return 10;
+    auto now_ms = []() -> int64_t {
+        struct timespec ts {};
+        if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return -1;
+        return static_cast<int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+    };
+    int64_t previous = now_ms();
+    if (previous < 0) return 11;
+    const int64_t end = previous + 5400;
+    int stalls = 0;
+    while (previous < end) {
+        for (int i = 0; i < 20000; ++i) std::atomic_signal_fence(std::memory_order_seq_cst);
+        const int64_t now = now_ms();
+        if (now < previous) return 12;
+        // The default budget leaves about 50 ms per second for Fair tasks.
+        // Allow an occasional host scheduling pause, but not repeated idle caps.
+        if (now - previous >= 300 && ++stalls >= 2) return 13;
+        previous = now;
+    }
+    return 0;
+}
+
+TEST(SchedFifoSmp, SoloRealtimeReplenishesOnIdleCpu) {
+    if (!IsDragonOS()) GTEST_SKIP() << "requires DragonOS realtime bandwidth policy";
+    cpu_set_t saved;
+    CPU_ZERO(&saved);
+    ASSERT_EQ(0, sched_getaffinity(0, sizeof(saved), &saved));
+    int controller = -1;
+    int worker = -1;
+    ASSERT_TRUE(PickAllowedCpus(&controller, &worker));
+    if (worker < 0) GTEST_SKIP() << "requires two allowed CPUs";
+    ASSERT_TRUE(PinTask(0, controller));
+    for (int policy : {SCHED_FIFO, SCHED_RR}) {
+        EXPECT_EQ(0, RunIsolatedScenario(
+                         [=] { return SoloRealtimeScenario(worker, policy); }, 8000))
+            << "policy " << policy;
+    }
+    EXPECT_EQ(0, sched_setaffinity(0, sizeof(saved), &saved));
 }
 
 TEST(SchedFifoSmp, RemotePreemptionAndRunningTargetStress) {

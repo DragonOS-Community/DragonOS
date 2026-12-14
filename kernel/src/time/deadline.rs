@@ -325,17 +325,32 @@ pub(crate) fn enter_idle() {
     if !supported() || crate::exception::softirq::softirq_vectors().local_pending() {
         return;
     }
-    let cpu = smp_get_processor_id().data();
-    crate::sched::loadavg::fold_idle_cpu(cpu as usize);
+    let owner = smp_get_processor_id();
+    let cpu = owner.data();
+    let replenish = crate::sched::idle::prepare_idle(cpu as usize);
     let mut queue = QUEUES[cpu as usize].lock_irqsave();
     if !queue.ready {
         return;
     }
 
+    // RT periods use the scheduler clock, not the clockevent epoch.
+    // Sample the monotonic base first so a deschedule between the two
+    // reads cannot postpone replenishment by the duration of the stall.
+    let now = now_ns();
+    let mut cap = now.saturating_add(MAX_IDLE_NS);
+    if let Some(replenish) = replenish {
+        let remaining =
+            replenish.saturating_sub(crate::sched::clock::SchedClock::sched_clock_cpu(owner));
+        if remaining < TICK_NS {
+            // Keep the regular tick, which runs the bandwidth update.
+            return;
+        }
+        cap = cap.min(now.saturating_add(remaining));
+    }
+
     const { assert!(PerCpu::MAX_CPU_NUM <= u64::BITS) };
     let bit = 1u64 << cpu;
     let idle = IDLE_CPUS.fetch_or(bit, Ordering::AcqRel);
-    let cap = now_ns().saturating_add(MAX_IDLE_NS);
     let wake = if cpu == 0 {
         // Once the intent is visible, an AP leaving idle either invalidates
         // our snapshot or sends a clockevent IPI, including during these reads.

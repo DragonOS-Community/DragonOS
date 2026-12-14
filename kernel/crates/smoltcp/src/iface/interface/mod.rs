@@ -1329,18 +1329,20 @@ impl Interface {
             let policy_dropped = core::cell::Cell::new(false);
             #[cfg(feature = "socket-tcp")]
             #[allow(unreachable_patterns)]
-            let tcp_mtu =
-                match &item.socket {
-                    Socket::Tcp(socket) => socket
-                        .local_endpoint()
-                        .zip(socket.remote_endpoint())
-                        .map(|(local, remote)| {
-                            device.outbound_tcp_mtu(local, remote, socket.egress_meta())
-                        }),
-                    _ => None,
-                };
-            #[cfg(feature = "socket-tcp")]
-            let tcp_mtu_generation = device.outbound_tcp_mtu_generation();
+            let tcp_path = match &item.socket {
+                Socket::Tcp(socket) => socket
+                    .quiet_output_mtu(self.inner.now)
+                    .map(|mtu| (mtu, 0))
+                    .or_else(|| {
+                        let local = socket.local_endpoint()?;
+                        let remote = socket.remote_endpoint()?;
+                        Some((
+                            device.outbound_tcp_mtu(local, remote, socket.egress_meta()),
+                            device.outbound_tcp_mtu_generation(),
+                        ))
+                    }),
+                _ => None,
+            };
             let mut respond = |inner: &mut InterfaceInner, meta: PacketMeta, response: Packet| {
                 neighbor_addr = Some(response.ip_repr().dst_addr());
                 let t = device.transmit(inner.now).ok_or_else(|| {
@@ -1400,7 +1402,8 @@ impl Interface {
                 #[cfg(feature = "socket-tcp")]
                 Socket::Tcp(socket) => {
                     let meta = socket.egress_meta();
-                    let mtu = tcp_mtu.unwrap_or_else(|| self.inner.ip_mtu());
+                    let (mtu, tcp_mtu_generation) =
+                        tcp_path.unwrap_or_else(|| (self.inner.ip_mtu(), 0));
                     socket
                         .dispatch_with_mtu_policy_generation(
                             &mut self.inner,

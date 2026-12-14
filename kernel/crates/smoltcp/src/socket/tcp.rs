@@ -1249,6 +1249,29 @@ impl<'a> Socket<'a> {
         Ok(())
     }
 
+    /// Keep the last path MTU across unrelated polls. Only reuse it when
+    /// dispatch cannot emit a packet or consume a route generation.
+    pub(crate) fn quiet_output_mtu(&self, now: Instant) -> Option<usize> {
+        if self.state != State::Established
+            || self.tuple.is_none()
+            || self.remote_last_ts.is_none()
+            || self.send_queue() != 0
+            || self.remote_last_seq != self.local_seq_no
+            || self.mtu_retry_hint.is_some()
+            || self.mtu_retry_at.is_some()
+            || self.policy_retry_at.is_some()
+            || self.pmtu_retransmitting
+            || !matches!(self.timer, Timer::Idle { .. })
+            || self.timer.should_keep_alive(now)
+            || self.timed_out(now)
+            || self.ack_to_transmit()
+            || self.window_to_update()
+        {
+            return None;
+        }
+        self.output_ip_mtu
+    }
+
     pub fn output_ip_mtu(&self) -> Option<usize> {
         self.output_ip_mtu
     }
@@ -4507,6 +4530,57 @@ mod test {
 
     fn socket_established() -> TestSocket {
         socket_established_with_buffer_sizes(64, 64)
+    }
+
+    #[test]
+    fn quiet_path_mtu_is_refreshed_before_output() {
+        let (mut iface, mut sockets, mut device) = crate::tests::setup(crate::phy::Medium::Ip);
+        let mut s = socket_established();
+        s.remote_last_ts = Some(Instant::ZERO);
+        s.output_ip_mtu = Some(1280);
+        let handle = sockets.add(s.socket);
+        iface.poll_egress(Instant::ZERO, &mut device, &mut sockets);
+        assert!(device.tx_queue.is_empty());
+        let socket = sockets.get_mut::<Socket>(handle);
+        assert_eq!(socket.output_ip_mtu(), Some(1280));
+        socket.send_slice(b"hello").unwrap();
+        iface.poll_egress(Instant::ZERO, &mut device, &mut sockets);
+        assert_eq!(device.tx_queue.len(), 1);
+        assert_eq!(sockets.get::<Socket>(handle).output_ip_mtu(), Some(1500));
+    }
+
+    #[test]
+    fn quiet_path_mtu_excludes_timers_and_pending_work() {
+        let now = Instant::from_millis(1);
+        let mut s = socket_established();
+        s.output_ip_mtu = Some(1280);
+        assert_eq!(s.quiet_output_mtu(now), None);
+        s.remote_last_ts = Some(Instant::ZERO);
+        assert_eq!(s.quiet_output_mtu(now), Some(1280));
+        s.timeout = Some(Duration::from_millis(1));
+        assert_eq!(s.quiet_output_mtu(now), None);
+        s.timeout = None;
+        s.timer = Timer::Idle {
+            keep_alive_at: Some(now),
+        };
+        assert_eq!(s.quiet_output_mtu(now), None);
+        s.timer = Timer::new();
+        s.mtu_retry_hint = Some((1, 1280));
+        assert_eq!(s.quiet_output_mtu(now), None);
+        s.mtu_retry_hint = None;
+        s.policy_retry_at = Some(now);
+        assert_eq!(s.quiet_output_mtu(now), None);
+        s.policy_retry_at = None;
+        s.pmtu_retransmitting = true;
+        assert_eq!(s.quiet_output_mtu(now), None);
+        s.pmtu_retransmitting = false;
+        let old_window = s.remote_last_win;
+        s.remote_last_win = 0;
+        assert_eq!(s.quiet_output_mtu(now), None);
+        s.remote_last_win = old_window;
+        assert_eq!(s.quiet_output_mtu(now), Some(1280));
+        s.remote_last_ack = Some(REMOTE_SEQ);
+        assert_eq!(s.quiet_output_mtu(now), None);
     }
 
     fn pmtu_dispatch(

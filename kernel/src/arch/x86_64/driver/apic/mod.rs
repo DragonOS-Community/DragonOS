@@ -784,8 +784,15 @@ impl LocalAPIC for CurrentApic {
     fn write_icr(&self, icr: Icr) {
         if LOCAL_APIC_ENABLE_TYPE.load(Ordering::SeqCst) == LocalApicEnableType::X2Apic {
             X2Apic.write_icr(icr);
-        } else if let Some(xapic) = current_xapic_instance() {
-            xapic.write_icr(icr);
+        } else {
+            use crate::{arch::CurrentIrqArch, exception::InterruptArch};
+
+            // The destination and command are separate MMIO writes. A nested
+            // IPI sender could replace the destination before the command.
+            let _irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
+            if let Some(xapic) = current_xapic_instance() {
+                xapic.write_icr(icr);
+            }
         }
     }
 }

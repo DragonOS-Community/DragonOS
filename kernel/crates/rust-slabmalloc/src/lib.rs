@@ -66,8 +66,6 @@ const OBJECT_PAGE_METADATA_OVERHEAD: usize = 88;
 /// How many bytes a [`ObjectPage`] is.
 const OBJECT_PAGE_SIZE: usize = 4096;
 
-type VAddr = usize;
-
 /// Error that can be returned for `allocation` and `deallocation` requests.
 #[derive(Debug)]
 pub enum AllocationError {

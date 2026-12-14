@@ -6,6 +6,7 @@
 #include <climits>
 #include <cstring>
 #include <fcntl.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -85,6 +86,64 @@ class TcpRelisten : public testing::TestWithParam<int> {
         for (size_t i = 0; i < peers.size(); ++i) AcceptData();
     }
 };
+
+TEST_P(TcpRelisten, QueuedChildrenRetainKeepaliveAcrossListenerUpdates) {
+    int enabled = 1;
+    int idle = 17;
+    ASSERT_EQ(0, setsockopt(listener, SOL_SOCKET, SO_KEEPALIVE, &enabled, sizeof(enabled)));
+    ASSERT_EQ(0, setsockopt(listener, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle)));
+    ASSERT_EQ(0, listen(listener, 1));
+    for (int round = 0; round < 3; ++round) {
+        const int expected_enabled = enabled;
+        const int expected_idle = idle;
+        ASSERT_GE(Connect(), 0);
+        // Wait for server admission before changing the listener's defaults.
+        pollfd ready{listener, POLLIN, 0};
+        ASSERT_EQ(1, poll(&ready, 1, 2000));
+        ASSERT_NE(0, ready.revents & POLLIN);
+        idle += 5;
+        enabled = round == 0 ? 0 : 1;
+        ASSERT_EQ(0, setsockopt(listener, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle)));
+        ASSERT_EQ(0, setsockopt(listener, SOL_SOCKET, SO_KEEPALIVE, &enabled, sizeof(enabled)));
+        const int child = accept4(listener, nullptr, nullptr, SOCK_NONBLOCK);
+        ASSERT_GE(child, 0);
+        fds.push_back(child);
+        int value = -1;
+        socklen_t size = sizeof(value);
+        ASSERT_EQ(0, getsockopt(child, SOL_SOCKET, SO_KEEPALIVE, &value, &size));
+        EXPECT_EQ(expected_enabled, value);
+        if (expected_enabled) {
+            ASSERT_EQ(0, getsockopt(child, IPPROTO_TCP, TCP_KEEPIDLE, &value, &size));
+            EXPECT_EQ(expected_idle, value);
+        }
+    }
+}
+
+TEST_P(TcpRelisten, ShutdownRestoresListenerKeepaliveBeforeReuse) {
+    ASSERT_EQ(0, listen(listener, 0));
+    ASSERT_GE(Connect(), 0);
+    pollfd ready{listener, POLLIN, 0};
+    ASSERT_EQ(1, poll(&ready, 1, 2000));
+    ASSERT_NE(0, ready.revents & POLLIN);
+    const int enabled = 1;
+    ASSERT_EQ(0, setsockopt(listener, SOL_SOCKET, SO_KEEPALIVE, &enabled, sizeof(enabled)));
+    ASSERT_EQ(0, shutdown(listener, SHUT_RD));
+    ASSERT_EQ(0, listen(listener, 1));
+    ASSERT_EQ(0, getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length));
+    if (GetParam() & 1)
+        reinterpret_cast<sockaddr_in6*>(&address)->sin6_addr = in6addr_loopback;
+    else
+        reinterpret_cast<sockaddr_in*>(&address)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ASSERT_GE(Connect(), 0);
+    ASSERT_EQ(1, poll(&ready, 1, 2000));
+    const int child = accept4(listener, nullptr, nullptr, SOCK_NONBLOCK);
+    ASSERT_GE(child, 0);
+    fds.push_back(child);
+    int value = -1;
+    socklen_t size = sizeof(value);
+    ASSERT_EQ(0, getsockopt(child, SOL_SOCKET, SO_KEEPALIVE, &value, &size));
+    EXPECT_EQ(enabled, value);
+}
 
 TEST_P(TcpRelisten, RepeatedListenPreservesPendingConnection) {
     ASSERT_EQ(0, listen(listener, 4));

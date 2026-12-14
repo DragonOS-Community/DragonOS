@@ -64,15 +64,6 @@ impl TcpSocket {
                     socket.set_nagle_enabled(self.options.nagle_enabled.load(Ordering::Relaxed));
                     socket.set_urgent_inline(self.options.so_oobinline.load(Ordering::Relaxed));
                     socket.set_congestion_control(*self.options.congestion_control.lock_irqsave());
-                    let keepalive = self.options.so_keepalive.load(Ordering::Relaxed).then(|| {
-                        smoltcp::time::Duration::from_secs(
-                            self.options
-                                .tcp_keepidle_secs
-                                .load(Ordering::Relaxed)
-                                .max(0) as u64,
-                        )
-                    });
-                    socket.set_keep_alive(keepalive);
                     if !listener.commit_refill(&mut prepared) {
                         listener.defer_refill_retry();
                     }
@@ -858,16 +849,21 @@ impl TcpSocket {
                     stack.unregister_tcp_listener(reservation_id);
                     stack.unbind_socket(self.self_ref.upgrade().unwrap());
 
+                    let keep = listening
+                        .inners
+                        .pop()
+                        .expect("Listening socket must have at least one inner");
+                    keep.with_mut::<smoltcp::socket::tcp::Socket, _, _>(|socket| {
+                        socket.abort();
+                        // The retained slot may have belonged to a completed
+                        // child with different options before shutdown.
+                        socket.set_listen_keep_alive(listening.keepalive);
+                    });
                     for bound in &listening.inners {
                         bound.with_mut::<smoltcp::socket::tcp::Socket, _, _>(|socket| {
                             socket.abort();
                         });
                     }
-
-                    let keep = listening
-                        .inners
-                        .pop()
-                        .expect("Listening socket must have at least one inner");
                     for bound in listening.inners.drain(..) {
                         bound.release();
                     }

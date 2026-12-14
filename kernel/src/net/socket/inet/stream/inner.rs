@@ -594,8 +594,9 @@ impl Init {
         let backlog = Listening::slot_capacity(backlog);
 
         let stack = inner.stack().clone();
-        let recv_error_policies =
-            inner.with::<tcp::Socket, _, _>(|socket| socket.recv_error_policies());
+        let (recv_error_policies, keepalive) = inner.with::<tcp::Socket, _, _>(|socket| {
+            (socket.recv_error_policies(), socket.keep_alive())
+        });
         let mut inner = inner;
         inner.pmtu_policies = pmtu_policies;
         let mut inners = prepared
@@ -648,6 +649,7 @@ impl Init {
             device_binding,
             pmtu_policies,
             recv_error_policies,
+            keepalive,
         });
     }
 
@@ -963,9 +965,19 @@ pub struct Listening {
     /// Already-created children retain their own snapshot until accepted.
     pmtu_policies: [u8; 2],
     recv_error_policies: [bool; 2],
+    pub(super) keepalive: Option<smoltcp::time::Duration>,
 }
 
 impl Listening {
+    pub(super) fn set_keepalive(&mut self, interval: Option<smoltcp::time::Duration>) {
+        self.keepalive = interval;
+        let mut sockets = self.stack.sockets().lock();
+        for bound in &self.inners {
+            let socket = sockets.get_mut::<tcp::Socket>(bound.handle());
+            socket.set_listen_keep_alive(interval);
+        }
+    }
+
     pub(super) fn set_recv_error_policy(
         &mut self,
         version: smoltcp::wire::IpVersion,
@@ -1047,7 +1059,8 @@ impl Listening {
             .as_mut()
             .expect("prepared refill protocol")
             .set_listen_recv_error_policies(self.recv_error_policies);
-        let socket = prepared.socket.take().expect("one pre-born refill socket");
+        let mut socket = prepared.socket.take().expect("one pre-born refill socket");
+        socket.set_listen_keep_alive(self.keepalive);
         let mut bound = match super::bound::TcpBound::new(
             socket,
             self.stack
@@ -1221,6 +1234,7 @@ impl Listening {
             let mut rearmed = false;
             bound.with_mut::<tcp::Socket, _, _>(|socket| {
                 if socket.state() == tcp::State::Closed {
+                    socket.set_listen_keep_alive(self.keepalive);
                     socket
                         .set_listen_pmtu_policies(policies)
                         .expect("validated PMTU policy");

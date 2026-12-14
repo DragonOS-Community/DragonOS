@@ -75,6 +75,8 @@ const V6_HEADER: &str = concat!(
     "  sl  local_address                         remote_address                        ",
     "st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode"
 );
+// No registry slot can have this index. Zero is a real resume cursor.
+const FIRST_ROW: usize = usize::MAX;
 const LINE_CAPACITY: usize = 256;
 const V4_WIDTH: usize = 149;
 
@@ -161,7 +163,10 @@ impl FileOps for TcpFileOps {
                     out.resize(V4_WIDTH, b' ');
                 }
                 out.push(b'\n');
+                // A seek to the header boundary must not sample any sockets.
+                return Ok(Some(FIRST_ROW));
             }
+            let cursor = cursor.filter(|&index| index != FIRST_ROW);
             net.tcp_stack()
                 .visit_tcp_rows(cursor, version, |slot, row| {
                     let uid = from_kuid_munged(&user_ns, Kuid::new(row.uid));

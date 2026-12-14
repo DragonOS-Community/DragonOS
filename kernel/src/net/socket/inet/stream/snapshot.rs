@@ -40,7 +40,9 @@ impl TcpSocket {
                 ),
                 Inner::Connecting(_) | Inner::Established(_) => inner.with_socket(|s| {
                     let state = TcpState::from(s.state());
-                    if state == TcpState::Close {
+                    // Linux detaches TIME_WAIT from the descriptor owner
+                    // even if the application kept the half-closed file.
+                    if matches!(state, TcpState::Close | TcpState::TimeWait) {
                         return None;
                     }
                     // Shutdown can queue FIN behind corked data before the

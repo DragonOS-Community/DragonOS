@@ -30,7 +30,8 @@ ino_t Inode(int fd) {
 }
 
 int Count(int fd, ino_t wanted, const std::string& state, const std::string& endpoint,
-          size_t chunk = 4096, unsigned* tx = nullptr, unsigned* rx = nullptr) {
+          size_t chunk = 4096, unsigned* tx = nullptr, unsigned* rx = nullptr,
+          bool expect_header = true) {
     std::string text;
     char buf[4096];
     for (;;) {
@@ -41,8 +42,10 @@ int Count(int fd, ino_t wanted, const std::string& state, const std::string& end
     }
     std::istringstream lines(text);
     std::string line;
-    std::getline(lines, line);
-    EXPECT_NE(std::string::npos, line.find("local_address"));
+    if (expect_header) {
+        std::getline(lines, line);
+        EXPECT_NE(std::string::npos, line.find("local_address"));
+    }
     int matches = 0;
     while (std::getline(lines, line)) {
         std::istringstream row(line);
@@ -121,6 +124,12 @@ TEST(ProcNetTcp, CorkedBytesAndUnreadFin) {
             EXPECT_EQ(remaining, rx);
             ASSERT_EQ(0, recv(peer.fd, &byte, 1, 0));
         }
+        ASSERT_EQ(0, setsockopt(sender.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
+        ASSERT_EQ(0, shutdown(peer.fd, SHUT_WR));
+        ASSERT_EQ(0, recv(sender.fd, &byte, 1, 0));
+        Fd after(open(family == AF_INET ? "/proc/net/tcp" : "/proc/net/tcp6", O_RDONLY));
+        ASSERT_GE(after.fd, 0);
+        EXPECT_EQ(0, Count(after.fd, inode, "06", ""));
     }
 }
 
@@ -199,6 +208,46 @@ TEST(ProcNetTcp, V6ListenerAcrossOtherFamily) {
     EXPECT_EQ(0, Count(ipv4.fd, inode, "0A", endpoint));
     for (int fd : others) close(fd);
 }
+
+void CheckHeaderBoundary() {
+    ASSERT_EQ(0, unshare(CLONE_NEWNET));
+    constexpr off_t header = 150;
+    Fd empty(open("/proc/net/tcp", O_RDONLY));
+    ASSERT_GE(empty.fd, 0);
+    ASSERT_EQ(header, lseek(empty.fd, header, SEEK_SET));
+
+    Fd listener(socket(AF_INET, SOCK_STREAM, 0));
+    ASSERT_GE(listener.fd, 0);
+    ASSERT_EQ(0, listen(listener.fd, 1));
+    const auto inode = Inode(listener.fd);
+    EXPECT_EQ(1, Count(empty.fd, inode, "0A", "", 7, nullptr, nullptr, false));
+
+    Fd positioned(open("/proc/net/tcp", O_RDONLY));
+    Fd streamed(open("/proc/net/tcp", O_RDONLY));
+    ASSERT_GE(positioned.fd, 0);
+    ASSERT_GE(streamed.fd, 0);
+    ASSERT_EQ(header, lseek(positioned.fd, header, SEEK_SET));
+    char buf[header];
+    ASSERT_EQ(header, read(streamed.fd, buf, sizeof(buf)));
+    ASSERT_EQ(0, close(listener.fd));
+    listener.fd = -1;
+    EXPECT_EQ(0, read(positioned.fd, buf, sizeof(buf)));
+    EXPECT_EQ(0, read(streamed.fd, buf, sizeof(buf)));
+}
+
+TEST(ProcNetTcp, HeaderBoundaryDoesNotPrefetchSockets) {
+    const auto child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        CheckHeaderBoundary();
+        _exit(::testing::Test::HasFailure() ? 1 : 0);
+    }
+    int status;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(0, WEXITSTATUS(status));
+}
+
 TEST(ProcNetTcp, NamespaceIsPinnedAtOpen) {
     Fd listener(socket(AF_INET, SOCK_STREAM, 0));
     ASSERT_GE(listener.fd, 0);

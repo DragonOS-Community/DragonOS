@@ -79,6 +79,9 @@ fn generate_cpu_info(cpu_id: crate::smp::cpu::ProcessorId) -> String {
         info.push_str(&format!("processor\t: {}\n", cpu_id.data()));
 
         let cpuid = CpuId::new();
+        // CPUID.0:EAX = 支持的最大 basic leaf。Linux 的 /proc/cpuinfo
+        // 中 “cpuid level” 字段直接取自这里。
+        let cpuid_level = unsafe { core::arch::x86_64::__cpuid(0) }.eax;
 
         // 获取厂商信息
         if let Some(vendor_info) = cpuid.get_vendor_info() {
@@ -93,11 +96,32 @@ fn generate_cpu_info(cpu_id: crate::smp::cpu::ProcessorId) -> String {
             return info;
         }
 
-        // 获取 CPU 特性信息
-        if let Some(feature_info) = cpuid.get_feature_info() {
-            info.push_str(&format!("cpu family\t: {}\n", feature_info.family_id()));
-            info.push_str(&format!("model\t\t: {}\n", feature_info.model_id()));
-            info.push_str(&format!("stepping\t: {}\n", feature_info.stepping_id()));
+        // CPUID.1 的版本信息。
+        //
+        // 合成规则与 Linux 一致（arch/x86/kernel/cpu/common.c）：
+        //   - base family 为 0xf 时，family 还要加上 extended family；
+        //   - family >= 6 时，model 由 extended model 与 base model 拼成。
+        // 不能直接用 raw_cpuid 的 model_id()：它按 vendor 猜测规则，
+        // 在 “vendor=AuthenticAMD、family=6” 的 KVM 客户机上会只返回
+        // base model（例如把 Ivy Bridge 的 model 58 报成 10）。
+        let cpu_version = cpuid.get_feature_info().map(|feature_info| {
+            let base_family = feature_info.base_family_id();
+            let family = if base_family == 0xf {
+                base_family.wrapping_add(feature_info.extended_family_id())
+            } else {
+                base_family
+            };
+            let model = if family >= 0x6 {
+                (feature_info.extended_model_id() << 4) | feature_info.base_model_id()
+            } else {
+                feature_info.base_model_id()
+            };
+            (family, model, feature_info.stepping_id())
+        });
+
+        if let Some((family, model, _)) = cpu_version {
+            info.push_str(&format!("cpu family\t: {}\n", family));
+            info.push_str(&format!("model\t\t: {}\n", model));
         }
 
         // 获取处理器品牌字符串
@@ -105,6 +129,10 @@ fn generate_cpu_info(cpu_id: crate::smp::cpu::ProcessorId) -> String {
             info.push_str(&format!("model name\t: {}\n", brand_string.as_str()));
         } else {
             info.push_str("model name\t: Unknown\n");
+        }
+
+        if let Some((_, _, stepping)) = cpu_version {
+            info.push_str(&format!("stepping\t: {}\n", stepping));
         }
 
         // 微代码版本（在虚拟化环境中通常无法获取真实值 && raw_cpuid 库只支持amd cpu获取microcode）
@@ -178,12 +206,14 @@ fn generate_cpu_info(cpu_id: crate::smp::cpu::ProcessorId) -> String {
                 "fpu\t\t: {}\n",
                 if feature_info.has_fpu() { "yes" } else { "no" }
             ));
-            // info.push_str("fpu_exception\t: yes\n");
-
-            // CPUID level
-            // if let Some(vendor_info) = cpuid.get_extended_feature_info() {
-            //     info.push_str(&format!("cpuid level\t: {}\n", vendor_info.));
-            // }
+            // Linux 在 x86_64 下固定输出 fpu_exception: yes（CPU 报告有
+            // FPU 时浮点异常由内核接管，见 arch/x86/kernel/cpu/proc.c）。
+            info.push_str(&format!(
+                "fpu_exception\t: {}\n",
+                if feature_info.has_fpu() { "yes" } else { "no" }
+            ));
+            // CPUID.0:EAX，即 CPU 支持的最大 basic leaf。
+            info.push_str(&format!("cpuid level\t: {}\n", cpuid_level));
 
             // wp 标志
             let cr0: u64;
@@ -196,100 +226,128 @@ fn generate_cpu_info(cpu_id: crate::smp::cpu::ProcessorId) -> String {
                 if wp_enabled { "yes" } else { "no" }
             ));
 
-            // CPU 特性标志 - 只包含真实检测到的特性
+            // CPU 特性标志。
+            //
+            // 输出顺序与 Linux 6.6 的 x86_cap_flags 表一致：
+            // CPUID.1:EDX -> CPUID.0x80000001 -> CPUID.1:ECX -> CPUID.7。
+            // 只输出 CPUID 中真实置位的位；内核自己合成/门控的软件位
+            // （如 pti、常量 TSC 等）不在本文件里臆造。
             info.push_str("flags\t\t: ");
-            let mut flags = Vec::new();
+            let mut flags: Vec<&str> = Vec::new();
 
-            if feature_info.has_fpu() {
-                flags.push("fpu");
+            macro_rules! push_flag {
+                ($cond:expr, $name:literal) => {
+                    if $cond {
+                        flags.push($name);
+                    }
+                };
             }
-            if feature_info.has_vme() {
-                flags.push("vme");
+
+            // CPUID.1:EDX
+            push_flag!(feature_info.has_fpu(), "fpu");
+            push_flag!(feature_info.has_vme(), "vme");
+            push_flag!(feature_info.has_de(), "de");
+            push_flag!(feature_info.has_pse(), "pse");
+            push_flag!(feature_info.has_tsc(), "tsc");
+            push_flag!(feature_info.has_msr(), "msr");
+            push_flag!(feature_info.has_pae(), "pae");
+            push_flag!(feature_info.has_mce(), "mce");
+            push_flag!(feature_info.has_cmpxchg8b(), "cx8");
+            push_flag!(feature_info.has_apic(), "apic");
+            push_flag!(feature_info.has_sysenter_sysexit(), "sep");
+            push_flag!(feature_info.has_mtrr(), "mtrr");
+            push_flag!(feature_info.has_pge(), "pge");
+            push_flag!(feature_info.has_mca(), "mca");
+            push_flag!(feature_info.has_cmov(), "cmov");
+            push_flag!(feature_info.has_pat(), "pat");
+            push_flag!(feature_info.has_pse36(), "pse36");
+            push_flag!(feature_info.has_psn(), "psn");
+            push_flag!(feature_info.has_clflush(), "clflush");
+            push_flag!(feature_info.has_ds(), "ds");
+            push_flag!(feature_info.has_acpi(), "acpi");
+            push_flag!(feature_info.has_mmx(), "mmx");
+            push_flag!(feature_info.has_fxsave_fxstor(), "fxsr");
+            push_flag!(feature_info.has_sse(), "sse");
+            push_flag!(feature_info.has_sse2(), "sse2");
+            push_flag!(feature_info.has_ss(), "ss");
+            push_flag!(feature_info.has_htt(), "ht");
+            push_flag!(feature_info.has_tm(), "tm");
+            push_flag!(feature_info.has_pbe(), "pbe");
+
+            // CPUID.0x80000001：EDX 与 ECX
+            if let Some(ext) = cpuid.get_extended_processor_and_feature_identifiers() {
+                push_flag!(ext.has_syscall_sysret(), "syscall");
+                push_flag!(ext.has_execute_disable(), "nx");
+                push_flag!(ext.has_1gib_pages(), "pdpe1gb");
+                push_flag!(ext.has_rdtscp(), "rdtscp");
+                push_flag!(ext.has_64bit_mode(), "lm");
+                push_flag!(ext.has_lahf_sahf(), "lahf_lm");
+                push_flag!(ext.has_svm(), "svm");
+                push_flag!(ext.has_sse4a(), "sse4a");
+                push_flag!(ext.has_prefetchw(), "3dnowprefetch");
             }
-            if feature_info.has_de() {
-                flags.push("de");
-            }
-            if feature_info.has_pse() {
-                flags.push("pse");
-            }
-            if feature_info.has_tsc() {
-                flags.push("tsc");
-            }
-            if feature_info.has_msr() {
-                flags.push("msr");
-            }
-            if feature_info.has_pae() {
-                flags.push("pae");
-            }
-            if feature_info.has_mce() {
-                flags.push("mce");
-            }
-            if feature_info.has_cmpxchg8b() {
-                flags.push("cx8");
-            }
-            if feature_info.has_apic() {
-                flags.push("apic");
-            }
-            if feature_info.has_sysenter_sysexit() {
-                flags.push("sep");
-            }
-            if feature_info.has_mtrr() {
-                flags.push("mtrr");
-            }
-            if feature_info.has_pge() {
-                flags.push("pge");
-            }
-            if feature_info.has_mca() {
-                flags.push("mca");
-            }
-            if feature_info.has_cmov() {
-                flags.push("cmov");
-            }
-            if feature_info.has_pat() {
-                flags.push("pat");
-            }
-            if feature_info.has_pse36() {
-                flags.push("pse36");
-            }
-            if feature_info.has_clflush() {
-                flags.push("clflush");
-            }
-            if feature_info.has_mmx() {
-                flags.push("mmx");
-            }
-            if feature_info.has_fxsave_fxstor() {
-                flags.push("fxsr");
-            }
-            if feature_info.has_sse() {
-                flags.push("sse");
-            }
-            if feature_info.has_sse2() {
-                flags.push("sse2");
-            }
-            if feature_info.has_sse3() {
-                flags.push("pni");
-            }
-            if feature_info.has_ss() {
-                flags.push("ss");
-            }
-            if feature_info.has_htt() {
-                flags.push("ht");
+
+            // CPUID.1:ECX
+            push_flag!(feature_info.has_sse3(), "pni");
+            push_flag!(feature_info.has_pclmulqdq(), "pclmulqdq");
+            push_flag!(feature_info.has_monitor_mwait(), "monitor");
+            push_flag!(feature_info.has_cpl(), "ds_cpl");
+            push_flag!(feature_info.has_vmx(), "vmx");
+            push_flag!(feature_info.has_smx(), "smx");
+            push_flag!(feature_info.has_eist(), "est");
+            push_flag!(feature_info.has_tm2(), "tm2");
+            push_flag!(feature_info.has_ssse3(), "ssse3");
+            push_flag!(feature_info.has_cmpxchg16b(), "cx16");
+            push_flag!(feature_info.has_pdcm(), "pdcm");
+            push_flag!(feature_info.has_pcid(), "pcid");
+            push_flag!(feature_info.has_dca(), "dca");
+            push_flag!(feature_info.has_sse41(), "sse4_1");
+            push_flag!(feature_info.has_sse42(), "sse4_2");
+            push_flag!(feature_info.has_x2apic(), "x2apic");
+            push_flag!(feature_info.has_movbe(), "movbe");
+            push_flag!(feature_info.has_popcnt(), "popcnt");
+            push_flag!(feature_info.has_tsc_deadline(), "tsc_deadline_timer");
+            push_flag!(feature_info.has_aesni(), "aes");
+            push_flag!(feature_info.has_xsave(), "xsave");
+            push_flag!(feature_info.has_oxsave(), "osxsave");
+            push_flag!(feature_info.has_avx(), "avx");
+            push_flag!(feature_info.has_f16c(), "f16c");
+            push_flag!(feature_info.has_rdrand(), "rdrand");
+            push_flag!(feature_info.has_hypervisor(), "hypervisor");
+
+            // CPUID.7:0:EBX/ECX
+            if let Some(ext) = cpuid.get_extended_feature_info() {
+                push_flag!(ext.has_fsgsbase(), "fsgsbase");
+                push_flag!(ext.has_bmi1(), "bmi1");
+                push_flag!(ext.has_hle(), "hle");
+                push_flag!(ext.has_avx2(), "avx2");
+                push_flag!(ext.has_smep(), "smep");
+                push_flag!(ext.has_bmi2(), "bmi2");
+                push_flag!(ext.has_invpcid(), "invpcid");
+                push_flag!(ext.has_rtm(), "rtm");
+                push_flag!(ext.has_rdseed(), "rdseed");
+                push_flag!(ext.has_adx(), "adx");
+                push_flag!(ext.has_smap(), "smap");
+                push_flag!(ext.has_clflushopt(), "clflushopt");
+                push_flag!(ext.has_clwb(), "clwb");
+                push_flag!(ext.has_sha(), "sha_ni");
+                push_flag!(ext.has_umip(), "umip");
+                push_flag!(ext.has_pku(), "pku");
+                push_flag!(ext.has_ospke(), "ospke");
             }
 
             info.push_str(&flags.join(" "));
             info.push('\n');
 
-            // bugs 内核根据 CPUID、微码版本以及已知漏洞列表汇总出来
-            // 这里暂时不实现
+            // Linux 无条件输出 bugs 行：没有检测到 CPU bug 时值为空。
+            // DragonOS 尚未实现 CPU bug 汇总，这里保持与 Linux 相同的
+            // 行格式（空值），避免依赖该行存在性的脚本解析失败。
+            info.push_str("bugs\t\t:\n");
 
-            info.push_str(&format!(
-                "clflush size\t: {}\n",
-                feature_info.cflush_cache_line_size()
-            ));
-            info.push_str(&format!(
-                "cache_alignment\t: {}\n",
-                feature_info.cflush_cache_line_size()
-            ));
+            // CPUID.1:EBX[15:8] 的单位是 8 字节，Linux 乘 8 后按字节输出。
+            let clflush_size = feature_info.cflush_cache_line_size() as u32 * 8;
+            info.push_str(&format!("clflush size\t: {}\n", clflush_size));
+            info.push_str(&format!("cache_alignment\t: {}\n", clflush_size));
         }
 
         // BogoMIPS（基于TSC频率的简化计算）在虚拟机中无意义 暂时不实现
@@ -307,7 +365,8 @@ fn generate_cpu_info(cpu_id: crate::smp::cpu::ProcessorId) -> String {
                 processor_capacity_feature_info.linear_address_bits()
             ));
         }
-        // info.push_str("power management:\n");
+        // Linux 无条件输出 power management 行（无电源管理特性时值为空）。
+        info.push_str("power management:\n");
     }
 
     info

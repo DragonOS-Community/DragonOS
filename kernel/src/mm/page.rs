@@ -1204,6 +1204,7 @@ fn page_reclaim_thread() -> i32 {
     loop {
         // Observe pressure before capacity so a concurrent edge prevents sleep.
         let pressure_epoch = reclaim_wait::pressure_epoch();
+        crate::net::socket::buffer::cache::drain();
         let pressure = LockedFrameAllocator::pressure_snapshot();
         let page_to_free = pressure.total_deficit();
         if page_to_free != 0 {
@@ -1419,13 +1420,24 @@ impl PageReclaimer {
         visits: usize,
         zones: Option<crate::mm::allocator::watermark::ZonePressureSnapshot>,
     ) -> Option<ReclaimProgress> {
-        Self::try_shrink_global_below(count, visits, zones, PhysAddr::MAX)
+        Self::scan_global(count, visits, zones, PhysAddr::MAX)
     }
 
     /// As above, but only reclaim complete pages below an inclusive physical
     /// limit. Unreachable candidates still consume the shared visit budget;
     /// they cannot satisfy the goal or trigger unrelated writeback.
     pub(crate) fn try_shrink_global_below(
+        count: PageFrameCount,
+        visits: usize,
+        zones: Option<crate::mm::allocator::watermark::ZonePressureSnapshot>,
+        max: PhysAddr,
+    ) -> Option<ReclaimProgress> {
+        // Cached mappings may span zones. Do not credit them to a restricted scan.
+        crate::net::socket::buffer::cache::drain();
+        Self::scan_global(count, visits, zones, max)
+    }
+
+    fn scan_global(
         count: PageFrameCount,
         visits: usize,
         zones: Option<crate::mm::allocator::watermark::ZonePressureSnapshot>,

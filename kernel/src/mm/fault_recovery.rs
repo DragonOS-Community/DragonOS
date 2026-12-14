@@ -82,6 +82,11 @@ impl GlobalFaultRecoveryState {
         if self.expired(clock()) {
             return Ok(false);
         }
+        // Retry the real allocation after synchronous release, even on an
+        // empty LRU. Do not extend the deadline on unrelated socket churn.
+        if crate::net::socket::buffer::cache::drain() {
+            return Ok(true);
+        }
         let observed = async_writeback_progress_snapshot();
         let pressure = LockedFrameAllocator::pressure_snapshot();
         let zones = (pressure.total_deficit() != 0).then_some(pressure);

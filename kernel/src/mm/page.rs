@@ -1204,8 +1204,11 @@ fn page_reclaim_thread() -> i32 {
     loop {
         // Observe pressure before capacity so a concurrent edge prevents sleep.
         let pressure_epoch = reclaim_wait::pressure_epoch();
-        crate::net::socket::buffer::cache::drain();
-        let pressure = LockedFrameAllocator::pressure_snapshot();
+        let mut pressure = LockedFrameAllocator::pressure_snapshot();
+        // Periodic dirty writeback alone should leave reusable mappings intact.
+        if crate::net::socket::buffer::cache::drain_under_pressure(pressure) {
+            pressure = LockedFrameAllocator::pressure_snapshot();
+        }
         let page_to_free = pressure.total_deficit();
         if page_to_free != 0 {
             let writeback_generation = async_writeback_progress_snapshot();

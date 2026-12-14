@@ -4,7 +4,9 @@
 
 use super::{heap, SockAccount, SockBufferBody};
 use crate::{
-    arch::mm::LockedFrameAllocator, libs::spinlock::SpinLock, mm::allocation::task_context,
+    arch::mm::LockedFrameAllocator,
+    libs::spinlock::SpinLock,
+    mm::{allocation::task_context, allocator::watermark::ZonePressureSnapshot},
 };
 use alloc::sync::Arc;
 use core::alloc::Layout;
@@ -104,6 +106,10 @@ impl Pool {
         }
     }
 
+    fn drain_under_pressure(&self, pressure: ZonePressureSnapshot) -> bool {
+        pressure.total_deficit() != 0 && self.drain()
+    }
+
     /// Release outside the spin lock so normal teardown can synchronize mappings.
     fn drain(&self) -> bool {
         let old = {
@@ -125,6 +131,10 @@ pub(super) fn offer(buffer: &mut Buffer) {
         LockedFrameAllocator::pressure_snapshot().total_deficit() == 0
     })
 }
+pub(crate) fn drain_under_pressure(pressure: ZonePressureSnapshot) -> bool {
+    task_context() && CACHE.drain_under_pressure(pressure)
+}
+
 pub(crate) fn drain() -> bool {
     task_context() && CACHE.drain()
 }
@@ -172,6 +182,9 @@ pub(crate) fn selftest() -> bool {
             || root.current_pages() != pages
             || pool.take(&stock, len - 1).is_some()
         {
+            return Some(false);
+        }
+        if pool.drain_under_pressure(ZonePressureSnapshot::default()) {
             return Some(false);
         }
         let mut reused = pool.take(&stock, len)?;
@@ -245,11 +258,23 @@ pub(crate) fn selftest() -> bool {
             return Some(false);
         }
         pool.offer(&mut excess, || true);
-        if second.charge.is_some() || excess.charge.is_none() || !pool.drain() || pool.drain() {
+        if second.charge.is_some()
+            || excess.charge.is_none()
+            || !pool.drain_under_pressure(ZonePressureSnapshot {
+                normal_deficit: 1,
+                ..Default::default()
+            })
+            || pool.drain()
+        {
             return Some(false);
         }
         pool.offer(&mut excess, || {
-            pool.drain();
+            // Pressure in either zone must invalidate an in-flight return
+            // even when there is no published buffer to release yet.
+            pool.drain_under_pressure(ZonePressureSnapshot {
+                dma32_deficit: 1,
+                ..Default::default()
+            });
             true
         });
         if excess.charge.is_none() || pool.drain() {

@@ -11,7 +11,7 @@ use crate::mm::allocation::MemoryAllocationError;
 use crate::net::socket::buffer::{try_owned_bytes, SocketMemory};
 use crate::net::socket::{
     self,
-    inet::common::port::{TcpBindDomain, TcpPortOwner, TcpPortReservation},
+    inet::common::port::{PortScan, TcpBindDomain, TcpPortOwner, TcpPortReservation},
 };
 use crate::process::namespace::net_namespace::NetNamespace;
 use alloc::vec::Vec;
@@ -334,12 +334,13 @@ impl Init {
         clippy::result_large_err,
         reason = "Failed automatic bind returns the original protocol inventory"
     )]
-    pub(super) fn bind_to_ephemeral(
+    fn bind_to_ephemeral(
         self,
         remote_endpoint: smoltcp::wire::IpEndpoint,
         netns: Arc<NetNamespace>,
         device_binding: Arc<SocketDeviceBinding>,
         owner: &TcpPortOwner,
+        scan: &mut PortScan,
     ) -> Result<
         (
             super::bound::TcpBound,
@@ -369,7 +370,7 @@ impl Init {
                 let reservation = match owner.reserve_connect(
                     TcpBindDomain::new(address, false),
                     remote_endpoint,
-                    netns.local_port_range(),
+                    scan,
                 ) {
                     Ok(reservation) => reservation,
                     Err(err) => {
@@ -399,21 +400,16 @@ impl Init {
         owner: &TcpPortOwner,
     ) -> Result<Connecting, (Self, SystemError)> {
         let automatic = matches!(self, Init::Unbound(_));
-        let (low, high) = netns.local_port_range();
-        let attempts = if automatic {
-            usize::from(high - low) + 1
-        } else {
-            1
-        };
+        let mut scan = automatic.then(|| PortScan::new(netns.local_port_range()));
         let mut pending = self;
-        for _ in 0..attempts {
+        loop {
             match pending.connect_once(
                 remote_endpoint,
                 netns.clone(),
                 registration,
                 ver,
                 owner,
-                automatic,
+                scan.as_mut(),
             ) {
                 Err((Init::Bound((inner, _, reservation)), SystemError::EADDRNOTAVAIL))
                     if automatic =>
@@ -427,11 +423,13 @@ impl Init {
                     socket.set_lifecycle_observer(None);
                     drop(reservation);
                     pending = Init::Unbound((socket, ver));
+                    if scan.as_ref().is_some_and(PortScan::exhausted) {
+                        return Err((pending, SystemError::EADDRNOTAVAIL));
+                    }
                 }
                 result => return result,
             }
         }
-        Err((pending, SystemError::EADDRNOTAVAIL))
     }
 
     #[expect(
@@ -445,8 +443,9 @@ impl Init {
         prepared_registration: &mut Option<ConnectingRegistration>,
         ver: smoltcp::wire::IpVersion,
         owner: &TcpPortOwner,
-        automatic: bool,
+        scan: Option<&mut PortScan>,
     ) -> Result<Connecting, (Self, SystemError)> {
+        let automatic = scan.is_some();
         let device_binding = owner.device_binding();
         let (inner, mut local, mut reservation, mut route_cookie) = match self {
             Init::Unbound(_) => self.bind_to_ephemeral(
@@ -454,6 +453,7 @@ impl Init {
                 netns.clone(),
                 device_binding.clone(),
                 owner,
+                scan.expect("unbound connect has a port scan"),
             )?,
             Init::Bound((inner, local, reservation)) => {
                 (inner, local, reservation, EMPTY_ROUTE_COOKIE)

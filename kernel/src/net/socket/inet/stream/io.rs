@@ -1042,10 +1042,60 @@ impl TcpSocket {
         Ok(accepted)
     }
 
-    pub(crate) fn flush_cork_buffer(&self) -> Result<(), SystemError> {
-        // Serialize the whole enqueue/consume transaction with close, which can
-        // transfer any remaining bytes to the transport's deferred close queue.
+    pub(super) fn set_nodelay(&self, enabled: bool) {
+        // Serialize the explicit push with writes, using the shutdown lock order.
         let mut cork = self.cork_buf.lock();
+        let mut guard = self.inner.write();
+        self.options
+            .nagle_enabled
+            .store(!enabled, core::sync::atomic::Ordering::Relaxed);
+        let Some(inner) = guard.as_mut() else { return };
+        if matches!(inner, inner::Inner::Listening(_)) {
+            inner.for_each_socket_mut(|socket| socket.set_nagle_enabled(!enabled));
+            return;
+        }
+        let pending = inner.with_data_socket_mut(|socket| {
+            socket.set_nagle_enabled(!enabled);
+            enabled && socket.may_send() && socket.unsent_bytes_if_window_open() != 0
+        });
+        if !enabled {
+            return;
+        }
+        let stack = if pending == Some(true) {
+            inner.stack().cloned()
+        } else {
+            None
+        };
+        drop(guard);
+
+        // Each enable pushes already queued bytes, even if TCP_CORK stays set.
+        // Leave asynchronous errors for the normal send and SO_ERROR paths.
+        let stack = if cork.is_empty() {
+            stack
+        } else {
+            self.flush_cork_locked(&mut cork).1.or(stack)
+        };
+        drop(cork);
+        if let Some(stack) = stack {
+            // A subsequent disable must not undo this push before the worker runs.
+            stack.poll();
+        }
+    }
+
+    pub(crate) fn flush_cork_buffer(&self) -> Result<(), SystemError> {
+        let (result, progress) = self.flush_cork_locked(&mut self.cork_buf.lock());
+        if let Some(stack) = progress {
+            stack.request_poll();
+        }
+        result
+    }
+
+    // Keep the enqueue/consume transaction serialized with close, which can
+    // transfer remaining bytes to the transport's deferred close queue.
+    fn flush_cork_locked(
+        &self,
+        cork: &mut CorkBuffer,
+    ) -> (Result<(), SystemError>, Option<Arc<TcpStack>>) {
         let mut progress = None;
         let result = loop {
             if cork.is_empty() {
@@ -1061,11 +1111,7 @@ impl TcpSocket {
                 Err(error) => break Err(error),
             }
         };
-        drop(cork);
-        if let Some(stack) = progress {
-            stack.request_poll();
-        }
-        result
+        (result, progress)
     }
 
     fn enqueue_direct(

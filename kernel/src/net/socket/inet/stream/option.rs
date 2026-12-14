@@ -593,14 +593,7 @@ impl super::TcpSocket {
     pub(super) fn set_tcp_option(&self, opt: Options, val: &[u8]) -> Result<(), SystemError> {
         match opt {
             Options::NoDelay => {
-                let nagle_enabled = !byte_parser::read_bool_flag(val)?;
-                let mut inner = self.inner.write();
-                self.options
-                    .nagle_enabled
-                    .store(nagle_enabled, core::sync::atomic::Ordering::Relaxed);
-                if let Some(inner) = inner.as_mut() {
-                    inner.for_each_socket_mut(|s| s.set_nagle_enabled(nagle_enabled));
-                }
+                self.set_nodelay(byte_parser::read_bool_flag(val)?);
                 Ok(())
             }
             Options::KeepIdle => {

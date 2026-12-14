@@ -113,6 +113,31 @@ class TcpPendingError : public ::testing::TestWithParam<int> {
     Fd server_;
 };
 
+TEST_P(TcpPendingError, ExplicitPushPreservesCorkForFutureWrites) {
+    const int on = 1;
+    const int off = 0;
+    const int fd = client_.Get();
+    ASSERT_EQ(0, setsockopt(fd, IPPROTO_TCP, TCP_CORK, &on, sizeof(on)));
+    pollfd ready{server_.Get(), POLLIN, 0};
+    for (char byte : {'a', 'b', 'c'}) {
+        ASSERT_EQ(1, write(fd, &byte, 1));
+        if (byte == 'c') {
+            ASSERT_EQ(0, setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &off, sizeof(off)));
+        }
+        ASSERT_EQ(0, poll(&ready, 1, 0));
+        // A repeated enable must also push, without waiting for cork expiry.
+        ASSERT_EQ(0, setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on)));
+        ASSERT_EQ(1, poll(&ready, 1, 100));
+        char received = 0;
+        ASSERT_EQ(1, recv(server_.Get(), &received, 1, MSG_DONTWAIT));
+        EXPECT_EQ(byte, received);
+        int cork = 0;
+        socklen_t size = sizeof(cork);
+        ASSERT_EQ(0, getsockopt(fd, IPPROTO_TCP, TCP_CORK, &cork, &size));
+        EXPECT_EQ(1, cork);
+    }
+}
+
 TEST_P(TcpPendingError, SoErrorConsumesResetExactlyOnce) {
     ASSERT_NO_FATAL_FAILURE(AbortPeer());
     ASSERT_NO_FATAL_FAILURE(ExpectResetPoll(true));

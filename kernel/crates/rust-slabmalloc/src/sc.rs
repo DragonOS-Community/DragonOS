@@ -104,59 +104,15 @@ impl<'a, P: AllocablePage> SCAllocator<'a, P> {
         self.empty_slabs.elements + self.slabs.elements + self.full_count
     }
 
-    /// Add a new ObjectPage.
-    fn insert_partial_slab(&mut self, new_head: &'a mut P) {
-        new_head.set_page_state(PageState::Partial);
-        self.slabs.insert_front(new_head);
-    }
-
-    /// Add page to empty list.
-    fn insert_empty(&mut self, new_head: &'a mut P) {
-        assert_eq!(
-            new_head as *const P as usize % P::SIZE,
-            0,
-            "Inserted page is not aligned to page-size."
-        );
-        new_head.set_page_state(PageState::Empty);
-        self.empty_slabs.insert_front(new_head);
-    }
-
-    /// Move a page from `slabs` to `empty_slabs`.
-    fn move_to_empty(&mut self, page: &'a mut P) {
-        let page_ptr = page as *const P;
-
-        debug_assert_eq!(
-            page.page_state(),
-            PageState::Partial,
-            "Page {:p} not Partial",
-            page_ptr
-        );
-
-        self.slabs.remove_from_list(page);
-        page.set_page_state(PageState::Empty);
-        self.empty_slabs.insert_front(page);
-    }
-
-    /// Detach a page that no longer has a free object.
-    fn move_partial_to_full(&mut self, page: &'a mut P) {
-        let page_ptr = page as *const P;
-
-        debug_assert_eq!(
-            page.page_state(),
-            PageState::Partial,
-            "Page {:p} not Partial",
-            page_ptr
-        );
-
-        self.slabs.remove_from_list(page);
-        self.mark_full(page);
-    }
-
-    /// The previous list removal has already cleared this page's links.
-    /// A full page is found again through the first object freed from it.
-    fn mark_full(&mut self, page: &mut P) {
-        page.set_page_state(PageState::Full);
-        self.full_count += 1;
+    /// The page is detached and owned by this allocator. Only its tail
+    /// participates in a transition, even when other slots are still live.
+    unsafe fn attach(&mut self, page: NonNull<P>, state: PageState) {
+        (*P::metadata(page)).state = state;
+        match state {
+            PageState::Partial => self.slabs.insert_front(page),
+            PageState::Empty => self.empty_slabs.insert_front(page),
+            PageState::Full => self.full_count += 1,
+        }
     }
 
     /// Tries to allocate a block of memory with respect to the `layout`.
@@ -167,25 +123,25 @@ impl<'a, P: AllocablePage> SCAllocator<'a, P> {
     ///  * `sc_layout`: This is not the original layout but adjusted for the
     ///    SCAllocator size (>= original).
     fn try_allocate_from_pagelist(&mut self, sc_layout: Layout) -> *mut u8 {
-        // TODO: Do we really need to check multiple slab pages (due to alignment)
-        // If not we can get away with a singly-linked list and have 8 more bytes
-        // for the bitfield in an ObjectPage.
-
-        for slab_page in self.slabs.iter_mut() {
-            let ptr = slab_page.allocate(sc_layout);
-            if !ptr.is_null() {
-                if slab_page.is_full() {
-                    trace!("move {:p} partial -> full", slab_page);
-                    self.move_partial_to_full(slab_page);
-                }
-                self.allocation_count += 1;
-                return ptr;
-            } else {
-                continue;
+        let found = self.slabs.iter().find_map(|page| {
+            // The list remains borrowed for the search. No metadata borrow
+            // survives removal of a newly full page.
+            let meta = unsafe { &*P::metadata(page) };
+            let ptr = meta.allocate(page, sc_layout);
+            NonNull::new(ptr).map(|p| (page, p, meta.bitfield.is_full()))
+        });
+        let Some((page, object, full)) = found else {
+            return ptr::null_mut();
+        };
+        if full {
+            // The search above found this page in the partial list.
+            unsafe {
+                self.slabs.remove_from_list(page);
+                self.attach(page, PageState::Full);
             }
         }
-
-        ptr::null_mut()
+        self.allocation_count += 1;
+        object.as_ptr()
     }
 
     pub fn try_reclaim_pages<F>(&mut self, to_reclaim: usize, dealloc: &mut F) -> usize
@@ -195,7 +151,7 @@ impl<'a, P: AllocablePage> SCAllocator<'a, P> {
         let mut reclaimed = 0;
         while reclaimed < to_reclaim {
             if let Some(page) = self.empty_slabs.pop() {
-                dealloc(page as *mut P);
+                dealloc(page.as_ptr());
                 reclaimed += 1;
             } else {
                 break;
@@ -212,14 +168,20 @@ impl<'a, P: AllocablePage> SCAllocator<'a, P> {
     /// Refill the SCAllocator
     ///
     /// # Safety
-    /// ObjectPage needs to be empty etc.
+    /// Transfer an empty, exclusively owned page until it is reclaimed.
+    /// P::SIZE must be its power-of-two size and alignment. P::metadata
+    /// must project its initialized, disjoint tail within the reserved
+    /// overhead, without borrowing the data region. The projection must
+    /// remain valid and stable through all list and bitmap operations.
     pub unsafe fn refill(&mut self, page: &'a mut P) {
         page.bitfield_mut()
             .initialize(self.size, P::SIZE - OBJECT_PAGE_METADATA_OVERHEAD);
-        *page.prev() = Rawlink::none();
-        *page.next() = Rawlink::none();
-        page.set_page_state(PageState::Empty);
-        self.insert_empty(page);
+        let page = NonNull::from(page);
+        // Detached full pages are later located by address. A pointer
+        // supplied to deallocate may only cover a single object.
+        let address = page.as_ptr().expose_provenance();
+        assert_eq!(address % P::SIZE, 0);
+        self.attach(page, PageState::Empty);
         self.free_obj_count += self.obj_per_page;
     }
 
@@ -248,22 +210,17 @@ impl<'a, P: AllocablePage> SCAllocator<'a, P> {
             if ptr.is_null() && self.empty_slabs.head.is_some() {
                 // Re-try allocation in empty page
                 let empty_page = self.empty_slabs.pop().expect("We checked head.is_some()");
-                debug_assert!(!self.empty_slabs.contains(empty_page));
-
-                let ptr = empty_page.allocate(new_layout);
+                debug_assert!(!self.empty_slabs.contains(empty_page.as_ptr()));
+                // pop transfers the detached page to this allocation.
+                let meta = unsafe { &*P::metadata(empty_page) };
+                let ptr = meta.allocate(empty_page, new_layout);
                 debug_assert!(!ptr.is_null(), "Allocation must have succeeded here.");
-
-                trace!(
-                    "move {:p} empty -> partial empty count {}",
-                    empty_page,
-                    self.empty_slabs.elements
-                );
-                // Move empty page to partial/full pages
-                if empty_page.is_full() {
-                    self.mark_full(empty_page);
+                let state = if meta.bitfield.is_full() {
+                    PageState::Full
                 } else {
-                    self.insert_partial_slab(empty_page);
-                }
+                    PageState::Partial
+                };
+                unsafe { self.attach(empty_page, state) };
                 self.allocation_count += 1;
                 ptr
             } else {
@@ -291,7 +248,8 @@ impl<'a, P: AllocablePage> SCAllocator<'a, P> {
     /// The function may also move internal slab pages between lists partial -> empty
     /// or full -> partial lists.
     /// # Safety
-    /// The caller must ensure that the `layout` is valid.
+    /// The pointer must identify a live allocation from this allocator
+    /// with the supplied layout. All object borrows must have ended.
     pub unsafe fn deallocate(
         &mut self,
         ptr: NonNull<u8>,
@@ -307,51 +265,37 @@ impl<'a, P: AllocablePage> SCAllocator<'a, P> {
             P::SIZE
         );
 
-        let page = (ptr.as_ptr() as usize) & !(P::SIZE - 1);
-
-        // Figure out which page we are on and construct a reference to it
-        // TODO: The linked list will have another &mut reference
-        let slab_page = unsafe { mem::transmute::<VAddr, &'a mut P>(page) };
-        let new_layout = unsafe { Layout::from_size_align_unchecked(self.size, layout.align()) };
-
-        let old_state = slab_page.page_state();
-        let ret = slab_page.deallocate(ptr, new_layout);
-        debug_assert!(ret.is_ok(), "Slab page deallocate won't fail at the moment");
-
+        // Recover the page exposed at refill, independent of the bounds
+        // of a caller's object reference.
+        let addr = ptr.as_ptr().addr() & !(P::SIZE - 1);
+        let page = NonNull::new_unchecked(ptr::with_exposed_provenance_mut::<P>(addr));
+        let new_layout = Layout::from_size_align_unchecked(self.size, layout.align());
+        let meta = &*P::metadata(page);
+        let old_state = meta.state;
+        meta.release(ptr, new_layout)?;
         self.free_obj_count += 1;
-        let is_empty_after_dealloc = slab_page.is_empty(self.obj_per_page);
+        let is_empty_after_dealloc = meta.bitfield.all_free(self.obj_per_page);
 
-        // Maintain page list membership in dealloc (DragonOS holds allocator lock).
         match old_state {
             PageState::Full => {
                 self.full_count -= 1;
-                if is_empty_after_dealloc {
-                    self.insert_empty(slab_page);
-                } else {
-                    self.insert_partial_slab(slab_page);
-                }
-            }
-            PageState::Partial => {
-                if is_empty_after_dealloc {
-                    self.move_to_empty(slab_page);
-                }
-            }
-            PageState::Empty => {
-                // Should never free from an empty page.
-                debug_assert!(
-                    false,
-                    "deallocate from Empty page {:p}",
-                    slab_page as *const P
+                self.attach(
+                    page,
+                    if is_empty_after_dealloc {
+                        PageState::Empty
+                    } else {
+                        PageState::Partial
+                    },
                 );
             }
+            PageState::Partial if is_empty_after_dealloc => {
+                self.slabs.remove_from_list(page);
+                self.attach(page, PageState::Empty);
+            }
+            PageState::Partial => {}
+            PageState::Empty => unreachable!("released object from an empty page"),
         }
 
-        let mut need_reclaim = false;
-        // 如果slab_page是空白的，且空闲块数大于free_limit，将slab_page归还buddy
-        if self.free_obj_count >= self.free_limit && is_empty_after_dealloc {
-            need_reclaim = true;
-        }
-
-        ret.map(|_| need_reclaim)
+        Ok(is_empty_after_dealloc && self.free_obj_count >= self.free_limit)
     }
 }

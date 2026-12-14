@@ -172,6 +172,15 @@ pub trait AllocablePage {
     /// We also assume that the address of the page will be aligned to `SIZE`.
     const SIZE: usize;
 
+    /// Project the allocator-owned tail without borrowing any object storage.
+    ///
+    /// # Safety
+    /// The caller must supply a live page. See SCAllocator::refill for the
+    /// layout and lifetime requirements on the returned pointer.
+    unsafe fn metadata(page: NonNull<Self>) -> *mut PageMetadata<Self>
+    where
+        Self: Sized;
+
     fn bitfield(&self) -> &[AtomicU64; 8];
     fn bitfield_mut(&mut self) -> &mut [AtomicU64; 8];
     fn prev(&mut self) -> &mut Rawlink<Self>
@@ -194,12 +203,14 @@ pub trait AllocablePage {
 
     /// Tries to allocate an object within this page.
     ///
-    /// In case the slab is full, returns a null ptr.
+    /// Returns null when full. Direct page access requires exclusive
+    /// ownership. Finish using the pointer before borrowing the page
+    /// again. Use SCAllocator for multiple live objects.
     fn allocate(&mut self, layout: Layout) -> *mut u8 {
         match self.first_fit(layout) {
             Some((idx, addr)) => {
                 self.bitfield().set_bit(idx);
-                addr as *mut u8
+                (self as *mut Self as *mut u8).with_addr(addr)
             }
             None => ptr::null_mut(),
         }
@@ -217,22 +228,7 @@ pub trait AllocablePage {
 
     /// Deallocates a memory object within this page.
     fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) -> Result<(), AllocationError> {
-        trace!(
-            "AllocablePage deallocating ptr = {:p} with {:?}",
-            ptr,
-            layout
-        );
-        let page_offset = (ptr.as_ptr() as usize) & (Self::SIZE - 1);
-        assert!(page_offset.is_multiple_of(layout.size()));
-        let idx = page_offset / layout.size();
-        assert!(
-            self.bitfield().is_allocated(idx),
-            "{:p} not marked allocated?",
-            ptr
-        );
-
-        self.bitfield().clear_bit(idx);
-        Ok(())
+        release_slot(self.bitfield(), Self::SIZE, ptr, layout)
     }
 
     /// 统计page中还可以分配多少个object
@@ -259,6 +255,26 @@ pub enum PageState {
     Full = 2,
 }
 
+fn release_slot(
+    bits: &[AtomicU64; 8],
+    page_size: usize,
+    ptr: NonNull<u8>,
+    layout: Layout,
+) -> Result<(), AllocationError> {
+    trace!(
+        "AllocablePage deallocating ptr = {:p} with {:?}",
+        ptr,
+        layout
+    );
+    let page_offset = (ptr.as_ptr() as usize) & (page_size - 1);
+    assert!(page_offset.is_multiple_of(layout.size()));
+    let idx = page_offset / layout.size();
+    assert!(bits.is_allocated(idx), "{:p} not marked allocated?", ptr);
+
+    bits.clear_bit(idx);
+    Ok(())
+}
+
 /// Holds allocated data within a 4 KiB page.
 ///
 /// Has a data-section where objects are allocated from
@@ -276,19 +292,59 @@ pub struct ObjectPage<'a> {
     #[allow(dead_code)]
     data: MaybeUninit<[u8; OBJECT_PAGE_SIZE - OBJECT_PAGE_METADATA_OVERHEAD]>,
 
-    /// Next element in list (used by `PageList`).
-    next: Rawlink<ObjectPage<'a>>,
-    /// Previous element in  list (used by `PageList`)
-    prev: Rawlink<ObjectPage<'a>>,
-
-    /// Page state for O(1) list migration.
-    state: PageState,
-    /// Padding to keep `bitfield` 8-byte aligned.
-    _state_pad: [u8; 7],
-
-    /// A bit-field to track free/allocated memory within `data`.
-    pub(crate) bitfield: [AtomicU64; 8],
+    meta: PageMetadata<Self>,
 }
+
+/// Only this tail may be borrowed while objects are live.
+#[repr(C)]
+pub struct PageMetadata<P> {
+    pub next: Rawlink<P>,
+    pub prev: Rawlink<P>,
+    pub state: PageState,
+    _state_pad: [u8; 7],
+    pub bitfield: [AtomicU64; 8],
+}
+
+impl<P> Default for PageMetadata<P> {
+    fn default() -> Self {
+        Self {
+            next: Rawlink::none(),
+            prev: Rawlink::none(),
+            state: PageState::Empty,
+            _state_pad: [0; 7],
+            bitfield: core::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+}
+
+const _: () = {
+    assert!(mem::size_of::<ObjectPage>() == OBJECT_PAGE_SIZE);
+    assert!(mem::offset_of!(ObjectPage, meta) == OBJECT_PAGE_SIZE - OBJECT_PAGE_METADATA_OVERHEAD);
+    assert!(mem::size_of::<PageMetadata<ObjectPage>>() <= OBJECT_PAGE_METADATA_OVERHEAD);
+};
+
+impl<P: AllocablePage> PageMetadata<P> {
+    pub(crate) fn allocate(&self, page: NonNull<P>, layout: Layout) -> *mut u8 {
+        let base = page.as_ptr().cast::<u8>();
+        match self.bitfield.first_fit(base.addr(), layout, P::SIZE) {
+            Some((idx, addr)) => {
+                self.bitfield.set_bit(idx);
+                base.with_addr(addr)
+            }
+            None => ptr::null_mut(),
+        }
+    }
+
+    pub(crate) fn release(&self, ptr: NonNull<u8>, layout: Layout) -> Result<(), AllocationError> {
+        release_slot(&self.bitfield, P::SIZE, ptr, layout)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn links(&self) -> (usize, usize) {
+        (self.prev.p.addr(), self.next.p.addr())
+    }
+}
+
 impl<'a> ObjectPage<'a> {
     pub fn new() -> Box<ObjectPage<'a>> {
         Self::try_new()
@@ -309,12 +365,7 @@ impl<'a> ObjectPage<'a> {
             // Doing this in place avoids both a 4 KiB stack temporary and a
             // redundant full-page clear on the slab refill hot path.
             let raw = page.as_mut_ptr();
-            core::ptr::addr_of_mut!((*raw).next).write(Rawlink::none());
-            core::ptr::addr_of_mut!((*raw).prev).write(Rawlink::none());
-            core::ptr::addr_of_mut!((*raw).state).write(PageState::Empty);
-            core::ptr::addr_of_mut!((*raw)._state_pad).write([0; 7]);
-            core::ptr::addr_of_mut!((*raw).bitfield)
-                .write(core::array::from_fn(|_| AtomicU64::new(0)));
+            ptr::addr_of_mut!((*raw).meta).write(PageMetadata::default());
             page.assume_init()
         }
     }
@@ -327,27 +378,31 @@ unsafe impl Sync for ObjectPage<'_> {}
 impl AllocablePage for ObjectPage<'_> {
     const SIZE: usize = OBJECT_PAGE_SIZE;
 
+    unsafe fn metadata(page: NonNull<Self>) -> *mut PageMetadata<Self> {
+        ptr::addr_of_mut!((*page.as_ptr()).meta)
+    }
+
     fn bitfield(&self) -> &[AtomicU64; 8] {
-        &self.bitfield
+        &self.meta.bitfield
     }
     fn bitfield_mut(&mut self) -> &mut [AtomicU64; 8] {
-        &mut self.bitfield
+        &mut self.meta.bitfield
     }
 
     fn prev(&mut self) -> &mut Rawlink<Self> {
-        &mut self.prev
+        &mut self.meta.prev
     }
 
     fn next(&mut self) -> &mut Rawlink<Self> {
-        &mut self.next
+        &mut self.meta.next
     }
 
     fn page_state(&self) -> PageState {
-        self.state
+        self.meta.state
     }
 
     fn set_page_state(&mut self, state: PageState) {
-        self.state = state;
+        self.meta.state = state;
     }
 }
 
@@ -363,208 +418,93 @@ impl fmt::Debug for ObjectPage<'_> {
     }
 }
 
-/// A list of pages.
-pub(crate) struct PageList<'a, T: AllocablePage> {
-    /// Points to the head of the list.
-    pub(crate) head: Option<&'a mut T>,
-    /// Number of elements in the list.
+/// Intrusive list of owned pages. Links retain the original page provenance.
+/// Live objects may be accessed concurrently, so only project the metadata.
+pub(crate) struct PageList<'a, P: AllocablePage> {
+    pub(crate) head: Option<NonNull<P>>,
     pub(crate) elements: usize,
+    pages: core::marker::PhantomData<&'a mut P>,
 }
 
-impl<'a, T: AllocablePage> PageList<'a, T> {
-    #[cfg(feature = "unstable")]
-    pub(crate) const fn new() -> PageList<'a, T> {
-        PageList {
+// List mutation requires exclusive allocator access, as with the original
+// borrow supplied at refill. Shared access never grants mutable page access.
+unsafe impl<P: AllocablePage + Send> Send for PageList<'_, P> {}
+unsafe impl<P: AllocablePage + Sync> Sync for PageList<'_, P> {}
+
+impl<'a, P: AllocablePage> PageList<'a, P> {
+    pub(crate) const fn new() -> Self {
+        Self {
             head: None,
             elements: 0,
+            pages: core::marker::PhantomData,
         }
     }
 
-    #[cfg(not(feature = "unstable"))]
-    pub(crate) fn new() -> PageList<'a, T> {
-        PageList {
-            head: None,
-            elements: 0,
-        }
+    pub(crate) fn iter(&self) -> impl Iterator<Item = NonNull<P>> + '_ {
+        core::iter::successors(self.head, |&p| {
+            // Every linked node is owned until it is detached.
+            unsafe { NonNull::new((*P::metadata(p)).next.p) }
+        })
+        .take(self.elements)
     }
 
-    pub(crate) fn iter_mut<'b: 'a>(&mut self) -> ObjectPageIterMut<'b, T> {
-        let m = match self.head {
-            None => Rawlink::none(),
-            Some(ref mut m) => Rawlink::some(*m),
-        };
-
-        ObjectPageIterMut {
-            head: m,
-            remaining: self.elements,
-            phantom: core::marker::PhantomData,
+    /// The caller must own this detached page for the list's lifetime.
+    pub(crate) unsafe fn insert_front(&mut self, page: NonNull<P>) {
+        let meta = &mut *P::metadata(page);
+        meta.prev = Rawlink::none();
+        meta.next.p = self.head.map_or(ptr::null_mut(), NonNull::as_ptr);
+        if let Some(head) = self.head {
+            (*P::metadata(head)).prev.p = page.as_ptr();
         }
-    }
-
-    /// Inserts `new_head` at the front of the list.
-    pub(crate) fn insert_front<'b>(&'b mut self, mut new_head: &'a mut T) {
-        match self.head {
-            None => {
-                *new_head.prev() = Rawlink::none();
-                self.head = Some(new_head);
-            }
-            Some(ref mut head) => {
-                *new_head.prev() = Rawlink::none();
-                *head.prev() = Rawlink::some(new_head);
-                mem::swap(head, &mut new_head);
-                *head.next() = Rawlink::some(new_head);
-            }
-        }
-
+        self.head = Some(page);
         self.elements += 1;
     }
 
-    /// Removes `slab_page` from the list.
-    pub(crate) fn remove_from_list(&mut self, slab_page: &mut T) {
-        unsafe {
-            match slab_page.prev().resolve_mut() {
-                None => {
-                    self.head = slab_page.next().resolve_mut();
-                }
-                Some(prev) => {
-                    *prev.next() = match slab_page.next().resolve_mut() {
-                        None => Rawlink::none(),
-                        Some(next) => Rawlink::some(next),
-                    };
-                }
-            }
-
-            match slab_page.next().resolve_mut() {
-                None => (),
-                Some(next) => {
-                    *next.prev() = match slab_page.prev().resolve_mut() {
-                        None => Rawlink::none(),
-                        Some(prev) => Rawlink::some(prev),
-                    };
-                }
-            }
+    /// The caller must supply a member of this list.
+    pub(crate) unsafe fn remove_from_list(&mut self, page: NonNull<P>) {
+        let meta = &mut *P::metadata(page);
+        let prev = meta.prev.p;
+        let next = meta.next.p;
+        if let Some(p) = NonNull::new(prev) {
+            (*P::metadata(p)).next.p = next;
+        } else {
+            self.head = NonNull::new(next);
         }
-
-        *slab_page.prev() = Rawlink::none();
-        *slab_page.next() = Rawlink::none();
+        if let Some(n) = NonNull::new(next) {
+            (*P::metadata(n)).prev.p = prev;
+        }
+        meta.prev = Rawlink::none();
+        meta.next = Rawlink::none();
         self.elements -= 1;
     }
 
-    /// Removes `slab_page` from the list.
-    pub(crate) fn pop<'b>(&'b mut self) -> Option<&'a mut T> {
-        match self.head {
-            None => None,
-            Some(ref mut head) => {
-                let head_next = head.next();
-                let mut new_head = unsafe { head_next.resolve_mut() };
-                mem::swap(&mut self.head, &mut new_head);
-                let _ = self.head.as_mut().map(|n| {
-                    *n.prev() = Rawlink::none();
-                });
-
-                self.elements -= 1;
-
-                #[allow(clippy::manual_inspect)]
-                new_head.map(|node| {
-                    *node.prev() = Rawlink::none();
-                    *node.next() = Rawlink::none();
-                    node
-                })
-            }
-        }
-    }
-
-    /// Does the list contain `s`?
-    pub(crate) fn contains(&mut self, s: *const T) -> bool {
-        for slab_page in self.iter_mut() {
-            if core::ptr::eq(slab_page, s) {
-                return true;
-            }
-        }
-
-        false
-    }
-}
-
-/// Iterate over all the pages inside a slab allocator
-pub(crate) struct ObjectPageIterMut<'a, P: AllocablePage> {
-    head: Rawlink<P>,
-    remaining: usize,
-    phantom: core::marker::PhantomData<&'a P>,
-}
-
-impl<'a, P: AllocablePage + 'a> Iterator for ObjectPageIterMut<'a, P> {
-    type Item = &'a mut P;
-
-    #[inline]
-    fn next(&mut self) -> Option<&'a mut P> {
-        if self.remaining == 0 {
-            return None;
-        }
-        self.remaining -= 1;
+    pub(crate) fn pop(&mut self) -> Option<NonNull<P>> {
+        let page = self.head?;
+        // The head belongs to this list.
         unsafe {
-            #[allow(clippy::manual_inspect)]
-            self.head.resolve_mut().map(|next| {
-                self.head = match next.next().resolve_mut() {
-                    None => Rawlink::none(),
-                    Some(ref mut sp) => Rawlink::some(*sp),
-                };
-                next
-            })
+            self.remove_from_list(page);
         }
+        Some(page)
+    }
+
+    pub(crate) fn contains(&self, s: *const P) -> bool {
+        self.iter().any(|p| ptr::eq(p.as_ptr(), s))
     }
 }
 
-/// Rawlink is a type like Option<T> but for holding a raw pointer.
-///
-/// We use it to link AllocablePages together. You probably won't need
-/// to use this type if you're not implementing AllocablePage
-/// for a custom page-size.
+/// A nullable link to another page.
 pub struct Rawlink<T> {
     p: *mut T,
 }
 
 impl<T> Default for Rawlink<T> {
     fn default() -> Self {
-        Rawlink { p: ptr::null_mut() }
+        Self::none()
     }
 }
 
 impl<T> Rawlink<T> {
-    /// Like Option::None for Rawlink
-    pub(crate) fn none() -> Rawlink<T> {
-        Rawlink { p: ptr::null_mut() }
-    }
-
-    /// Like Option::Some for Rawlink
-    pub(crate) fn some(n: &mut T) -> Rawlink<T> {
-        Rawlink { p: n }
-    }
-
-    /// Convert the `Rawlink` into an Option value
-    ///
-    /// **unsafe** because:
-    ///
-    /// - Dereference of raw pointer.
-    /// - Returns reference of arbitrary lifetime.
-    #[allow(dead_code)]
-    pub(crate) unsafe fn resolve<'a>(&self) -> Option<&'a T> {
-        self.p.as_ref()
-    }
-
-    /// Convert the `Rawlink` into an Option value
-    ///
-    /// **unsafe** because:
-    ///
-    /// - Dereference of raw pointer.
-    /// - Returns reference of arbitrary lifetime.
-    pub(crate) unsafe fn resolve_mut<'a>(&mut self) -> Option<&'a mut T> {
-        self.p.as_mut()
-    }
-
-    /// Return the `Rawlink` and replace with `Rawlink::none()`
-    #[allow(dead_code)]
-    pub(crate) fn take(&mut self) -> Rawlink<T> {
-        mem::replace(self, Rawlink::none())
+    pub(crate) fn none() -> Self {
+        Self { p: ptr::null_mut() }
     }
 }

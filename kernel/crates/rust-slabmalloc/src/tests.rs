@@ -81,7 +81,7 @@ fn test_mmap_allocator() {
 
     match mmap.allocate_page() {
         Some(sp) => {
-            sp.bitfield
+            sp.bitfield_mut()
                 .initialize(8, OBJECT_PAGE_SIZE - OBJECT_PAGE_METADATA_OVERHEAD);
             assert!(!sp.is_full(), "Got empty slab");
             assert!(sp.is_empty(6 * 64), "Got empty slab");
@@ -187,21 +187,15 @@ fn page_list_state_migration_full_partial_empty() {
 fn first_free_does_not_write_other_full_pages() {
     // Copy initialized metadata only: ObjectPage's unused data is MaybeUninit.
     // No borrowed page/link survives an allocator mutation or the reclaim callback.
-    unsafe fn metadata(page: *mut ObjectPage<'_>) -> (usize, usize, PageState, [u64; 8]) {
-        let page = &mut *page;
-        let prev = page
-            .prev()
-            .resolve()
-            .map_or(0, |p| p as *const ObjectPage as usize);
-        let next = page
-            .next()
-            .resolve()
-            .map_or(0, |p| p as *const ObjectPage as usize);
+    unsafe fn metadata(addr: usize) -> (usize, usize, PageState, [u64; 8]) {
+        let page = ptr::with_exposed_provenance_mut(addr);
+        let meta = &*ObjectPage::metadata(NonNull::new(page).unwrap());
+        let (prev, next) = meta.links();
         (
             prev,
             next,
-            page.page_state(),
-            core::array::from_fn(|i| page.bitfield()[i].load(Ordering::Relaxed)),
+            meta.state,
+            core::array::from_fn(|i| meta.bitfield[i].load(Ordering::Relaxed)),
         )
     }
 
@@ -211,7 +205,7 @@ fn first_free_does_not_write_other_full_pages() {
     let mut pages = Vec::new();
     for _ in 0..3 {
         let page = pager.allocate_page().expect("page allocation failed");
-        pages.push(page as *mut ObjectPage);
+        pages.push((page as *mut ObjectPage).addr());
         unsafe { sa.refill(page) };
     }
     let mut objects = Vec::new();
@@ -228,7 +222,7 @@ fn first_free_does_not_write_other_full_pages() {
     let before = unsafe { [metadata(pages[0]), metadata(pages[2])] };
     let index = objects
         .iter()
-        .position(|object| object.as_ptr() as usize & !(OBJECT_PAGE_SIZE - 1) == pages[1] as usize)
+        .position(|object| object.as_ptr() as usize & !(OBJECT_PAGE_SIZE - 1) == pages[1])
         .expect("middle page has no object");
     let object = objects.swap_remove(index);
     unsafe { sa.deallocate(object, layout).expect("first free failed") };
@@ -724,18 +718,18 @@ pub fn check_first_fit() {
 #[test]
 fn list_pop() {
     let mut op1: ObjectPage = Default::default();
-    let op1_ptr = &op1 as *const ObjectPage<'_>;
+    let op1_ptr = &raw mut op1;
     let mut op2: ObjectPage = Default::default();
-    let op2_ptr = &op2 as *const ObjectPage<'_>;
+    let op2_ptr = &raw mut op2;
     let mut op3: ObjectPage = Default::default();
-    let op3_ptr = &op3 as *const ObjectPage<'_>;
+    let op3_ptr = &raw mut op3;
     let mut op4: ObjectPage = Default::default();
-    let op4_ptr = &op4 as *const ObjectPage<'_>;
+    let op4_ptr = &raw mut op4;
 
     let mut list: PageList<ObjectPage> = PageList::new();
-    list.insert_front(&mut op1);
-    list.insert_front(&mut op2);
-    list.insert_front(&mut op3);
+    unsafe { list.insert_front(NonNull::new(op1_ptr).unwrap()) };
+    unsafe { list.insert_front(NonNull::new(op2_ptr).unwrap()) };
+    unsafe { list.insert_front(NonNull::new(op3_ptr).unwrap()) };
 
     assert!(list.contains(op1_ptr));
     assert!(list.contains(op2_ptr));
@@ -743,21 +737,21 @@ fn list_pop() {
     assert!(!list.contains(op4_ptr));
 
     let popped = list.pop();
-    assert_eq!(popped.unwrap() as *const ObjectPage, op3_ptr);
+    assert_eq!(popped.unwrap().as_ptr(), op3_ptr);
     assert!(!list.contains(op3_ptr));
 
     let popped = list.pop();
-    assert_eq!(popped.unwrap() as *const ObjectPage, op2_ptr);
+    assert_eq!(popped.unwrap().as_ptr(), op2_ptr);
     assert!(!list.contains(op2_ptr));
 
-    list.insert_front(&mut op4);
+    unsafe { list.insert_front(NonNull::new(op4_ptr).unwrap()) };
     assert!(list.contains(op4_ptr));
     let popped = list.pop();
-    assert_eq!(popped.unwrap() as *const ObjectPage, op4_ptr);
+    assert_eq!(popped.unwrap().as_ptr(), op4_ptr);
     assert!(!list.contains(op4_ptr));
 
     let popped = list.pop();
-    assert_eq!(popped.unwrap() as *const ObjectPage, op1_ptr);
+    assert_eq!(popped.unwrap().as_ptr(), op1_ptr);
     assert!(!list.contains(op1_ptr));
 
     let popped = list.pop();
@@ -773,8 +767,10 @@ fn list_pop() {
 pub fn iter_empty_list() {
     let mut new_head1: ObjectPage = Default::default();
     let mut l = PageList::new();
-    l.insert_front(&mut new_head1);
-    for _p in l.iter_mut() {}
+    unsafe {
+        l.insert_front(NonNull::from(&mut new_head1));
+    }
+    for _p in l.iter() {}
 }
 
 #[test]
@@ -783,7 +779,7 @@ pub fn check_is_full_8() {
     let layout = Layout::from_size_align(8, 1).unwrap();
 
     let mut page: ObjectPage = Default::default();
-    page.bitfield
+    page.bitfield_mut()
         .initialize(8, OBJECT_PAGE_SIZE - OBJECT_PAGE_METADATA_OVERHEAD);
     let obj_per_page = core::cmp::min(
         (OBJECT_PAGE_SIZE - OBJECT_PAGE_METADATA_OVERHEAD) / 8,
@@ -817,7 +813,7 @@ pub fn check_is_full_8() {
 pub fn check_is_full_512() {
     let _r = env_logger::try_init();
     let mut page: ObjectPage = Default::default();
-    page.bitfield
+    page.bitfield_mut()
         .initialize(512, OBJECT_PAGE_SIZE - OBJECT_PAGE_METADATA_OVERHEAD);
     let layout = Layout::from_size_align(512, 1).unwrap();
     let obj_per_page = core::cmp::min(

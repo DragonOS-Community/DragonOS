@@ -239,6 +239,64 @@ TEST(BpfSyscallAbi, UnsupportedMapTypesReturnErrorsWithoutPanic) {
   EXPECT_EQ(errno, EINVAL);
 }
 
+// Commands that use only the start of the attribute union check the rest of
+// the first 144 bytes (the Linux 6.6 union) for zero with EINVAL; read_attr
+// checks bytes from 144 on with E2BIG. Bytes past the size the caller passes
+// are not read at all.
+struct UnusedTailCase {
+  const char* name;
+  int cmd;
+  size_t used_end;
+  uint32_t first_word;  // an id or fd that does not exist
+  int zero_tail_error;
+};
+
+void ExpectBpfError(int cmd, const unsigned char* attr, size_t size, int error, const char* what) {
+  errno = 0;
+  EXPECT_EQ(syscall(SYS_bpf, cmd, attr, size), -1) << what;
+  EXPECT_EQ(errno, error) << what;
+}
+
+TEST(BpfSyscallAbi, UnusedAttributeBytesMustBeZero) {
+  if (!HasNetAdmin()) GTEST_SKIP() << "CAP_NET_ADMIN required by Linux";
+  if (geteuid() != 0) GTEST_SKIP() << "BPF_PROG_GET_FD_BY_ID requires CAP_SYS_ADMIN";
+  const UnusedTailCase cases[] = {
+      // prog_id is the last field Linux reads.
+      {"BPF_PROG_GET_FD_BY_ID", BPF_PROG_GET_FD_BY_ID, 4, 0xfffffff0u, ENOENT},
+      // info: bpf_fd, info_len, info.
+      {"BPF_OBJ_GET_INFO_BY_FD", BPF_OBJ_GET_INFO_BY_FD, 16, 0xffffffffu, EBADF},
+      // query: up to and including revision (offset 56).
+      {"BPF_PROG_QUERY", BPF_PROG_QUERY, 64, 0xffffffffu, EBADF},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    std::array<unsigned char, 4096> attr{};
+    std::memcpy(attr.data(), &c.first_word, sizeof(c.first_word));
+    if (c.cmd == BPF_PROG_QUERY) {
+      const uint32_t attach_type = BPF_CGROUP_DEVICE;
+      std::memcpy(attr.data() + 4, &attach_type, sizeof(attach_type));
+    }
+
+    for (size_t size : {c.used_end, size_t{144}, size_t{145}, attr.size()}) {
+      ExpectBpfError(c.cmd, attr.data(), size, c.zero_tail_error, "zero tail");
+    }
+    for (size_t offset : {c.used_end, size_t{143}}) {
+      attr[offset] = 1;
+      ExpectBpfError(c.cmd, attr.data(), 144, EINVAL, "non-zero byte below 144");
+      ExpectBpfError(c.cmd, attr.data(), attr.size(), EINVAL, "non-zero byte below 144, long size");
+      // A byte past the size passed is not part of the attribute.
+      ExpectBpfError(c.cmd, attr.data(), offset, c.zero_tail_error, "non-zero byte past size");
+      attr[offset] = 0;
+    }
+    for (size_t offset : {size_t{144}, size_t{151}, attr.size() - 1}) {
+      attr[offset] = 1;
+      ExpectBpfError(c.cmd, attr.data(), attr.size(), E2BIG, "non-zero byte from 144 on");
+      ExpectBpfError(c.cmd, attr.data(), 144, c.zero_tail_error, "non-zero byte past 144-byte size");
+      attr[offset] = 0;
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {

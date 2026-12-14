@@ -20,6 +20,9 @@ impl TcpSocket {
             return None;
         }
         let (local, peer, state, tx, rx) = {
+            // Match the send and flush lock order so a transfer into the
+            // transport queue cannot hide or double-count accepted bytes.
+            let cork = self.cork_buf.lock();
             let guard = self.inner.read();
             // A registry pin can outlive the last descriptor. Deferred close
             // keeps transport state alive without retaining the inode binding.
@@ -44,7 +47,7 @@ impl TcpSocket {
                         s.local_endpoint()?,
                         Some(s.remote_endpoint()?),
                         state,
-                        s.send_queue(),
+                        s.send_queue() + cork.pending_len(),
                         s.recv_queue(),
                     ))
                 })??,

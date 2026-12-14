@@ -29,6 +29,10 @@ impl CorkBuffer {
         &self.bytes[self.start..]
     }
 
+    pub(super) fn pending_len(&self) -> usize {
+        self.pending().len()
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.pending().is_empty()
     }

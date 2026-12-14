@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/tcp.h>
 #include <sched.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
@@ -29,7 +30,7 @@ ino_t Inode(int fd) {
 }
 
 int Count(int fd, ino_t wanted, const std::string& state, const std::string& endpoint,
-          size_t chunk = 4096) {
+          size_t chunk = 4096, unsigned* tx = nullptr) {
     std::string text;
     char buf[4096];
     for (;;) {
@@ -52,12 +53,59 @@ int Count(int fd, ino_t wanted, const std::string& state, const std::string& end
               uid >> timeout >> inode)) return -1;
         if (inode == wanted) {
             ++matches;
+            if (tx && sscanf(queues.c_str(), "%x:", tx) != 1) return -1;
             EXPECT_EQ(state, status);
             EXPECT_EQ(geteuid(), uid);
             if (!endpoint.empty()) EXPECT_EQ(endpoint, local);
         }
     }
     return matches;
+}
+
+TEST(ProcNetTcp, CorkedBytesInSendQueue) {
+    for (int family : {AF_INET, AF_INET6}) {
+        SCOPED_TRACE(family);
+        Fd listener(socket(family, SOCK_STREAM, 0));
+        ASSERT_GE(listener.fd, 0);
+        sockaddr_in v4 {};
+        v4.sin_family = AF_INET;
+        v4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sockaddr_in6 v6 {};
+        v6.sin6_family = AF_INET6;
+        v6.sin6_addr = in6addr_loopback;
+        auto* addr = family == AF_INET ? reinterpret_cast<sockaddr*>(&v4)
+                                       : reinterpret_cast<sockaddr*>(&v6);
+        socklen_t size = family == AF_INET ? sizeof(v4) : sizeof(v6);
+        ASSERT_EQ(0, bind(listener.fd, addr, size));
+        ASSERT_EQ(0, listen(listener.fd, 1));
+        ASSERT_EQ(0, getsockname(listener.fd, addr, &size));
+        Fd sender(socket(family, SOCK_STREAM, 0));
+        ASSERT_GE(sender.fd, 0);
+        ASSERT_EQ(0, connect(sender.fd, addr, size));
+        Fd peer(accept(listener.fd, nullptr, nullptr));
+        ASSERT_GE(peer.fd, 0);
+        Fd table(open(family == AF_INET ? "/proc/net/tcp" : "/proc/net/tcp6", O_RDONLY));
+        ASSERT_GE(table.fd, 0);
+        const auto inode = Inode(sender.fd);
+        int cork = 1;
+        ASSERT_EQ(0, setsockopt(sender.fd, IPPROTO_TCP, TCP_CORK, &cork, sizeof(cork)));
+        ASSERT_EQ(1, send(sender.fd, "x", 1, 0));
+        unsigned tx = 0;
+        ASSERT_EQ(1, Count(table.fd, inode, "01", "", 4096, &tx));
+        char byte;
+        // A delayed reader may observe an automatic flush and its ACK.
+        if (!tx) {
+            ASSERT_EQ(1, recv(peer.fd, &byte, 1, MSG_PEEK | MSG_DONTWAIT));
+        } else {
+            EXPECT_EQ(1u, tx);
+        }
+        cork = 0;
+        ASSERT_EQ(0, setsockopt(sender.fd, IPPROTO_TCP, TCP_CORK, &cork, sizeof(cork)));
+        timeval timeout {2, 0};
+        ASSERT_EQ(0, setsockopt(peer.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
+        ASSERT_EQ(1, recv(peer.fd, &byte, 1, 0));
+        EXPECT_EQ('x', byte);
+    }
 }
 
 TEST(ProcNetTcp, ListenerConnectionAndClose) {

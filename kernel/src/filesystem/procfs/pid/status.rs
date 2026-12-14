@@ -14,7 +14,11 @@ use crate::{
         },
         vfs::{FilePrivateData, IndexNode, InodeMode},
     },
-    process::{pid::PidType, RawPid},
+    process::{
+        namespace::user_namespace::{from_kgid_munged, from_kuid_munged, UserNamespace},
+        pid::PidType,
+        RawPid,
+    },
 };
 use alloc::{
     borrow::ToOwned,
@@ -49,7 +53,7 @@ impl StatusFileOps {
     /// selects the task, so `/proc/<pid>/status` and `/proc/<pid>/task/<tid>/status`
     /// share one implementation (`Tgid` still comes from the thread group). The
     /// two selections differ only while `exec` hands the group over in de_thread.
-    fn generate_status_content(&self) -> Result<Vec<u8>, SystemError> {
+    fn generate_status_content(&self, user_ns: &UserNamespace) -> Result<Vec<u8>, SystemError> {
         let pcb = self.target.task().ok_or(SystemError::ESRCH)?;
         let view_pid_ns = self.target.view_pid_ns();
         let mut pdata = Vec::new();
@@ -137,6 +141,17 @@ impl StatusFileOps {
             &mut format!("\nTracerPid:\t{}", tracer_pid)
                 .as_bytes()
                 .to_owned(),
+        );
+
+        // Match task_state: project the target's objective credentials
+        // into the namespace of the task that opened this status file.
+        let [uid, euid, suid, fsuid] =
+            [cred.uid, cred.euid, cred.suid, cred.fsuid].map(|id| from_kuid_munged(user_ns, id));
+        let [gid, egid, sgid, fsgid] =
+            [cred.gid, cred.egid, cred.sgid, cred.fsgid].map(|id| from_kgid_munged(user_ns, id));
+        pdata.extend_from_slice(
+            format!("\nUid:\t{uid}\t{euid}\t{suid}\t{fsuid}\nGid:\t{gid}\t{egid}\t{sgid}\t{fsgid}")
+                .as_bytes(),
         );
 
         // FDSize
@@ -251,6 +266,10 @@ impl FileOps for StatusFileOps {
         // Linux serves `/proc/<pid>/status` through `single_open()`, so one fd
         // sees one record: EOF stays EOF even while `Time`/`Stime`/`vrtime`
         // keep growing, and repositioning re-renders.
-        proc_snapshot_operation(operation, data, || self.generate_status_content())
+        let FilePrivateData::Procfs(pdata) = &**data else {
+            return Err(SystemError::EINVAL);
+        };
+        let user_ns = pdata.open_cred.user_ns.clone();
+        proc_snapshot_operation(operation, data, || self.generate_status_content(&user_ns))
     }
 }

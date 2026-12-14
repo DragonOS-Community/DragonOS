@@ -35,6 +35,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/fsuid.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/prctl.h>
@@ -577,6 +578,95 @@ private:
 
     pid_t pid_ = -1;
 };
+
+std::string StatusIds(unsigned real, unsigned effective, unsigned saved, unsigned fs) {
+    return std::to_string(real) + "\t" + std::to_string(effective) + "\t" +
+           std::to_string(saved) + "\t" + std::to_string(fs);
+}
+
+bool MatchesCurrentIds(const std::string& text) {
+    uid_t u, e, s;
+    gid_t g, eg, sg;
+    if (getresuid(&u, &e, &s) || getresgid(&g, &eg, &sg)) return false;
+    const auto fields = ParseStatus(text);
+    return Field(fields, "Uid") == StatusIds(u, e, s, setfsuid(-1)) &&
+           Field(fields, "Gid") == StatusIds(g, eg, sg, setfsgid(-1));
+}
+
+TEST(ProcfsTaskSemantics, StatusCredentialColumns) {
+    Worker worker;
+    ASSERT_TRUE(worker.Start());
+    for (const auto& path : {StatusPath(getpid()), TaskStatusPath(getpid(), worker.tid())}) {
+        std::string text;
+        int error = 0;
+        ASSERT_TRUE(ReadWholePath(path, &text, &error)) << error;
+        EXPECT_TRUE(MatchesCurrentIds(text));
+    }
+}
+
+TEST(ProcfsTaskSemantics, StatusDistinctCredentialColumns) {
+    if (geteuid() || getegid()) GTEST_SKIP() << "requires changing saved and filesystem IDs";
+    const auto target = StatusPath(getpid());
+    std::string reference;
+    int err = 0;
+    ASSERT_TRUE(ReadWholePath(target, &reference, &err)) << err;
+    const auto expected = ParseStatus(reference);
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        if (setresgid(10, 0, 11) || setresuid(12, 0, 13)) _exit(1);
+        setfsgid(14);
+        setfsuid(15);
+        std::string text;
+        int error = 0;
+        if (!ReadWholePath(StatusPath(getpid()), &text, &error)) _exit(2);
+        const auto fields = ParseStatus(text);
+        if (Field(fields, "Uid") != StatusIds(12, 0, 13, 15)) _exit(3);
+        if (Field(fields, "Gid") != StatusIds(10, 0, 11, 14)) _exit(4);
+        text.clear();
+        if (!ReadWholePath(target, &text, &error)) _exit(5);
+        const auto parent = ParseStatus(text);
+        for (const auto* name : {"Uid", "Gid"}) {
+            if (Field(parent, name) != Field(expected, name)) _exit(6);
+        }
+        _exit(0);
+    }
+    int status;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(0, WEXITSTATUS(status));
+}
+
+TEST(ProcfsTaskSemantics, StatusUsesOpeningUserNamespace) {
+    const auto path = StatusPath(getpid());
+    std::string reference;
+    int err = 0;
+    ASSERT_TRUE(ReadWholePath(path, &reference, &err)) << err;
+    ASSERT_TRUE(MatchesCurrentIds(reference));
+    const auto expected = ParseStatus(reference);
+    UniqueFd inherited(open(path.c_str(), O_RDONLY));
+    ASSERT_TRUE(inherited.valid());
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        if (unshare(CLONE_NEWUSER)) _exit(errno == EPERM ? 77 : 1);
+        std::string original, current;
+        int error = 0;
+        if (ReadToEof(inherited.get(), 3, &original)) _exit(2);
+        if (!ReadWholePath(path, &current, &error)) _exit(3);
+        if (!MatchesCurrentIds(current)) _exit(4);
+        const auto opened = ParseStatus(original);
+        for (const auto* name : {"Uid", "Gid"}) {
+            if (Field(opened, name) != Field(expected, name)) _exit(5);
+        }
+        _exit(0);
+    }
+    int status;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    if (WEXITSTATUS(status) == 77) GTEST_SKIP() << "user namespaces unavailable";
+    EXPECT_EQ(0, WEXITSTATUS(status));
+}
 
 }  // namespace
 

@@ -82,20 +82,18 @@ impl Pool {
                 return;
             };
             let retired = if cache.pending + cache.buffers.iter().flatten().count() >= SLOTS {
-                // Let a new working set replace stale sizes, but never
-                // displace a matching buffer or compete with a reservation.
-                if cache.pending != 0 {
+                // Keep the last pair even when RX and TX have different sizes.
+                // An identical full pool needs no replacement.
+                if cache.pending != 0
+                    || cache
+                        .buffers
+                        .iter()
+                        .flatten()
+                        .all(|b| b.storage.len() == buffer.storage.len())
+                {
                     return;
                 }
-                let len = buffer.storage.len();
-                let Some(slot) = cache
-                    .buffers
-                    .iter_mut()
-                    .find(|b| b.as_ref().is_some_and(|b| b.storage.len() != len))
-                else {
-                    return;
-                };
-                slot.take()
+                cache.buffers[0].take()
             } else {
                 None
             };
@@ -111,12 +109,14 @@ impl Pool {
         let mut cache = self.0.lock_irqsave();
         cache.pending -= 1;
         if admitted && cache.generation == generation {
-            let slot = cache
-                .buffers
-                .iter_mut()
-                .find(|b| b.is_none())
+            // Publish newest last, preserving the order of surviving entries.
+            let slots = &mut cache.buffers;
+            let hole = slots
+                .iter()
+                .position(Option::is_none)
                 .expect("reserved buffer slot");
-            *slot = Some(Buffer {
+            slots[hole..].rotate_left(1);
+            slots[SLOTS - 1] = Some(Buffer {
                 storage: core::mem::take(&mut buffer.storage),
                 charge: buffer.charge.take(),
             });
@@ -319,6 +319,21 @@ pub(crate) fn selftest() -> bool {
             || pool.take(&stock, len - 1).is_some()
         {
             return Some(false);
+        }
+        // Start each switch with two old buffers. Take both new sizes
+        // before returning either so a single hit cannot mask a miss.
+        for pair in [[len - 1, len], [len, len - 1], [len - 1, len - 2]] {
+            for size in pair {
+                pool.offer(&mut allocate(size)?, || true);
+            }
+            let rx = pool.take(&stock, pair[0])?;
+            let tx = pool.take(&stock, pair[1])?;
+            if rx.storage.len() != pair[0] || tx.storage.len() != pair[1] {
+                return Some(false);
+            }
+            for _ in 0..2 {
+                pool.offer(&mut allocate(len)?, || true);
+            }
         }
         // A drain during replacement must revoke the pending publication.
         let mut racing = allocate(len - 1)?;

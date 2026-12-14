@@ -2,11 +2,15 @@
 
 #include <array>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <dirent.h>
 #include <map>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
 #include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <string>
@@ -124,6 +128,71 @@ class ProcCacheFd {
  private:
     int fd_;
 };
+
+std::string SocketTarget(int fd) {
+    struct stat st = {};
+    EXPECT_EQ(0, fstat(fd, &st));
+    EXPECT_TRUE(S_ISSOCK(st.st_mode));
+    return "socket:[" + std::to_string(st.st_ino) + "]";
+}
+
+TEST(ProcSocketReadlink, DuplicateAndReplacedDescriptor) {
+    ProcCacheFd tcp(socket(AF_INET, SOCK_STREAM, 0));
+    ASSERT_GE(tcp.get(), 0);
+    const auto target = SocketTarget(tcp.get());
+    EXPECT_EQ(target, ReadFdLink(tcp.get()));
+    EXPECT_EQ(target.substr(0, 5), ReadFdLink(tcp.get(), 5));
+
+    ProcCacheFd copy(dup(tcp.get()));
+    ASSERT_GE(copy.get(), 0);
+    const auto closed = "/proc/self/fd/" + std::to_string(tcp.get());
+    ASSERT_EQ(0, tcp.Close());
+    char byte;
+    ASSERT_EQ(-1, readlink(closed.c_str(), &byte, 1));
+    EXPECT_EQ(ENOENT, errno);
+    EXPECT_EQ(target, ReadFdLink(copy.get()));
+
+    ProcCacheFd udp(socket(AF_INET, SOCK_DGRAM, 0));
+    ASSERT_GE(udp.get(), 0);
+    ASSERT_EQ(copy.get(), dup2(udp.get(), copy.get()));
+    EXPECT_EQ(SocketTarget(udp.get()), ReadFdLink(copy.get()));
+    EXPECT_EQ(SocketTarget(copy.get()), ReadFdLink(copy.get()));
+}
+
+TEST(ProcSocketReadlink, BoundUnixSocketAndAcceptedPeer) {
+    ProcCacheFd server(socket(AF_UNIX, SOCK_STREAM, 0));
+    ASSERT_GE(server.get(), 0);
+    sockaddr_un addr = {};
+    addr.sun_family = AF_UNIX;
+    const auto path = std::string(P_tmpdir) + "/proc-socket-" + std::to_string(getpid());
+    ASSERT_LT(path.size(), sizeof(addr.sun_path));
+    memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+    auto* sa = reinterpret_cast<sockaddr*>(&addr);
+    ASSERT_EQ(0, bind(server.get(), sa, sizeof(addr)));
+    struct Cleanup {
+        const char* name;
+        ~Cleanup() { unlink(name); }
+    } cleanup{addr.sun_path};
+    ASSERT_EQ(0, listen(server.get(), 1));
+    EXPECT_EQ(SocketTarget(server.get()), ReadFdLink(server.get()));
+
+    ProcCacheFd client(socket(AF_UNIX, SOCK_STREAM, 0));
+    ASSERT_GE(client.get(), 0);
+    ASSERT_EQ(0, connect(client.get(), sa, sizeof(addr)));
+    ProcCacheFd peer(accept(server.get(), nullptr, nullptr));
+    ASSERT_GE(peer.get(), 0);
+    const auto target = SocketTarget(peer.get());
+    EXPECT_NE(SocketTarget(server.get()), target);
+    EXPECT_EQ(target, ReadFdLink(peer.get()));
+
+    const auto child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) _exit(ReadFdLink(peer.get()) == target ? 0 : 1);
+    int status;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(0, WEXITSTATUS(status));
+}
 
 // Reopening starts a new directory stream. Keep the watched slot well above
 // these temporary descriptors so enumeration cannot itself refill that slot.

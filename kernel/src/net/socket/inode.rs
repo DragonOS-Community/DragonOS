@@ -228,6 +228,10 @@ impl<T: Socket + 'static> IndexNode for T {
         Ok(self)
     }
 
+    fn proc_fd_link_target(&self) -> Option<Vec<u8>> {
+        Some(alloc::format!("socket:[{}]", self.socket_inode_id()).into_bytes())
+    }
+
     fn metadata(&self) -> Result<Metadata, SystemError> {
         Ok(self.inode_metadata().snapshot(self.socket_inode_id()))
     }

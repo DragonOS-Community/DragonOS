@@ -1237,11 +1237,21 @@ impl CtState {
         Ok(())
     }
 
+    #[cfg(test)]
+    fn classify(&self, parsed: ParsedCtPacket, now: Instant) -> CtPacketContext {
+        self.classify_with_notify(parsed, now, || {})
+    }
+
     /// Classify after the family parser has validated a complete datagram.
     /// INVALID is a visible state for nft expressions, not an unconditional
     /// DROP; NAT will never map it. Existing flows are looked up before a
     /// private candidate is made, and ICMP errors never create new flows.
-    pub(crate) fn classify(&self, parsed: ParsedCtPacket, now: Instant) -> CtPacketContext {
+    pub(crate) fn classify_with_notify(
+        &self,
+        parsed: ParsedCtPacket,
+        now: Instant,
+        notify: impl FnOnce(),
+    ) -> CtPacketContext {
         if !self.is_active() {
             return CtPacketContext::Untracked;
         }
@@ -1255,7 +1265,7 @@ impl CtState {
                 .related(quoted, outer_destination, now)
                 .map_or(CtPacketContext::Invalid, CtPacketContext::Matched),
             ParsedCtPacket::Flow { tuple, kind } => {
-                if let Some(found) = self.lookup(tuple, kind, now) {
+                if let Some(found) = self.lookup_with_notify(tuple, kind, now, notify) {
                     // Linux clears skb->_nfct when the protocol tracker
                     // declares a packet INVALID. Keep the flow alive for
                     // subsequent valid packets, but do not expose its NAT,
@@ -1293,11 +1303,17 @@ impl CtState {
         }
     }
 
-    pub(crate) fn lookup(
+    #[cfg(test)]
+    fn lookup(&self, tuple: CtTuple, kind: CtPacketKind, now: Instant) -> Option<CtMatch> {
+        self.lookup_with_notify(tuple, kind, now, || {})
+    }
+
+    fn lookup_with_notify(
         &self,
         tuple: CtTuple,
         kind: CtPacketKind,
         now: Instant,
+        notify: impl FnOnce(),
     ) -> Option<CtMatch> {
         if !kind.matches(tuple) {
             return None;
@@ -1322,6 +1338,7 @@ impl CtState {
             return None;
         }
         let decision = runtime.observe(kind, direction, now);
+        let expiry = runtime.expires_at;
         drop(runtime);
         if matches!(decision, FlowDecision::Repeat) {
             let released = table.remove_flow(flow.clone());
@@ -1342,6 +1359,12 @@ impl CtState {
         if destroy {
             // `matched` keeps the last flow reference past lock release.
             table.remove_flow(matched.flow.clone());
+        } else if table.next_expiry.is_none_or(|due| expiry < due) {
+            // A TCP state transition can shorten the timeout. An earlier
+            // scan is harmless on extension, but a late one pins capacity.
+            table.next_expiry = Some(expiry);
+            drop(guard);
+            notify();
         }
         Some(matched)
     }
@@ -2263,6 +2286,62 @@ mod tests {
     }
 
     #[test]
+    fn shorter_handshake_timeout_rearms_gc_outside_the_table_lock() {
+        let table = CtState::new();
+        table.activate(1).unwrap();
+        let local = core::net::Ipv4Addr::LOCALHOST.octets();
+        let key = CtTuple {
+            src: local.into(),
+            dst: local.into(),
+            l4: CtL4::Tcp {
+                src_port: 1111,
+                dst_port: 80,
+            },
+        };
+        let syn = tcp_segment(100, 0, true, false, false, false);
+        table
+            .confirm(CtCandidate::new(key, syn).unwrap(), Instant::ZERO)
+            .unwrap();
+        assert_eq!(table.next_expiry(), Some(Instant::from_secs(120)));
+        let reply = ParsedCtPacket::Flow {
+            tuple: key.reverse().unwrap(),
+            kind: tcp_segment(500, 101, true, true, false, false),
+        };
+        let mut notified = false;
+        table.classify_with_notify(reply, Instant::from_secs(2), || {
+            assert_eq!(table.next_expiry(), Some(Instant::from_secs(62)));
+            notified = true;
+        });
+        assert!(notified);
+        let unrelated = || CtCandidate::new(tuple(local, local, 1234), CtPacketKind::Udp).unwrap();
+        let before = Instant::from_secs(61);
+        assert_eq!(table.expire_due(before), 0);
+        assert_eq!(
+            table.confirm(unrelated(), before).unwrap_err(),
+            CtError::Full
+        );
+        let due = Instant::from_secs(62);
+        assert_eq!(table.expire_due(due), 1);
+        assert!(matches!(
+            table.confirm(unrelated(), due),
+            Ok(CtConfirm::Inserted(_))
+        ));
+
+        // Another flow can already guarantee an earlier collection.
+        let shared = CtState::new();
+        shared.activate(2).unwrap();
+        shared.confirm(unrelated(), Instant::ZERO).unwrap();
+        shared
+            .confirm(CtCandidate::new(key, syn).unwrap(), Instant::ZERO)
+            .unwrap();
+        shared.classify_with_notify(reply, Instant::from_secs(2), || {
+            panic!("the earlier collection must remain armed")
+        });
+        assert_eq!(shared.expire_due(Instant::from_secs(30)), 1);
+        assert_eq!(shared.next_expiry(), Some(due));
+    }
+
+    #[test]
     fn icmp_query_reverse_and_tcp_lifecycle() {
         let echo = CtTuple {
             src: [10, 0, 0, 2].into(),
@@ -2310,15 +2389,20 @@ mod tests {
         );
         assert_eq!(
             table
-                .lookup(
+                .lookup_with_notify(
                     tcp,
                     tcp_segment(101, 501, false, true, false, false),
-                    Instant::from_secs(3)
+                    Instant::from_secs(3),
+                    || panic!("extending the handshake deadline must not rearm GC"),
                 )
                 .unwrap()
                 .state,
             CtPacketState::Established
         );
+        let early = Instant::from_secs(62);
+        assert_eq!(table.next_expiry(), Some(early));
+        assert_eq!(table.expire_due(early), 0);
+        assert!(table.next_expiry().is_some_and(|due| due > early));
     }
 
     #[test]

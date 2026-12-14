@@ -1,5 +1,15 @@
 use super::Scheduler;
 
+/// Fold load and snapshot the next RT budget check under the same rq lock.
+/// Release it before taking the clockevent lock, as the scheduler can arm timers.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn prepare_idle(cpu: usize) -> Option<u64> {
+    let queue = super::cpu_rq(cpu);
+    let (rq, _guard) = queue.self_lock();
+    super::loadavg::fold_active(rq);
+    rq.rt.replenishment_deadline()
+}
+
 pub struct IdleScheduler;
 
 impl Scheduler for IdleScheduler {

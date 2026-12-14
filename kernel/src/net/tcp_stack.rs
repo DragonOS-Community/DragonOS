@@ -322,6 +322,41 @@ impl TcpStack {
         self.bounds.unbind(&socket);
     }
 
+    /// Traverse a finite prefix in reverse so the cursor itself bounds the
+    /// walk as new sockets arrive. Never hold the registry during inspection.
+    pub(crate) fn visit_tcp_rows(
+        &self,
+        cursor: Option<usize>,
+        version: smoltcp::wire::IpVersion,
+        mut emit: impl FnMut(
+            usize,
+            crate::net::socket::inet::stream::TcpRow,
+        ) -> Result<bool, system_error::SystemError>,
+    ) -> Result<Option<usize>, system_error::SystemError> {
+        use crate::net::socket::inet::stream::TcpSocket;
+        let mut end = cursor.unwrap_or_else(|| self.bounds.end());
+        while end != 0 {
+            let start = end.saturating_sub(crate::net::tcp_bounds::BOUND_BATCH);
+            let batch = self.bounds.snapshot(start, end);
+            for (offset, socket) in batch.iter().enumerate().rev() {
+                let Some(tcp) = socket
+                    .as_ref()
+                    .and_then(|s| s.as_any_ref().downcast_ref::<TcpSocket>())
+                else {
+                    continue;
+                };
+                if let Some(row) = tcp.snapshot_row(version) {
+                    let index = start + offset;
+                    if !emit(index, row)? {
+                        return Ok(Some(index));
+                    }
+                }
+            }
+            end = start;
+        }
+        Ok(None)
+    }
+
     pub fn notify_all_bound_sockets(&self) {
         let end = self.bounds.end();
         for start in (0..end).step_by(crate::net::tcp_bounds::BOUND_BATCH) {

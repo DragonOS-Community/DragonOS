@@ -1117,6 +1117,16 @@ impl Listening {
         }
     }
 
+    pub(super) fn accept_queue_len(&self) -> usize {
+        let sockets = self.stack.sockets().lock();
+        self.inners
+            .iter()
+            .filter(|slot| {
+                Self::accept_endpoints(sockets.get::<tcp::Socket>(slot.handle())).is_some()
+            })
+            .count()
+    }
+
     /// Ordinary passive opens become acceptable only after the final ACK.
     /// A peer may already have sent FIN, so CLOSE_WAIT remains acceptable.
     /// Snapshot both endpoints under the caller's SocketSet lock: a later RST

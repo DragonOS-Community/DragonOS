@@ -1,6 +1,7 @@
 //! Linux's legacy IPv4 main-table view of the namespace FIB.
 
-use core::fmt::{self, Write};
+use super::LineWriter;
+use core::fmt::Write;
 
 use alloc::sync::{Arc, Weak};
 use smoltcp::wire::{IpAddress, IpCidr};
@@ -18,7 +19,7 @@ use crate::{
     libs::mutex::MutexGuard,
     mm::MemoryManagementArch,
     net::route::{self, RouteEntry},
-    process::{namespace::net_namespace::NetNamespace, ProcessManager},
+    process::namespace::net_namespace::NetNamespace,
 };
 
 const HEADER: &[u8] =
@@ -30,28 +31,17 @@ const RTF_GATEWAY: u16 = 0x0002;
 const RTF_HOST: u16 = 0x0004;
 
 #[derive(Debug)]
-pub struct RouteFileOps;
+pub(super) struct RouteFileOps(super::NetDirOps);
 
 impl RouteFileOps {
-    pub fn new_inode(parent: Weak<dyn IndexNode>) -> Arc<dyn IndexNode> {
-        ProcFileBuilder::new(Self, InodeMode::S_IRUGO)
+    pub(super) fn new_inode(
+        view: &super::NetDirOps,
+        parent: Weak<dyn IndexNode>,
+    ) -> Arc<dyn IndexNode> {
+        ProcFileBuilder::new(Self(view.clone()), InodeMode::S_IRUGO)
             .parent(parent)
             .build()
             .unwrap()
-    }
-}
-
-/// A Linux route record is padded in bytes, including with UTF-8 device names.
-struct LineWriter<'a>(&'a mut [u8]);
-
-impl Write for LineWriter<'_> {
-    fn write_str(&mut self, text: &str) -> fmt::Result {
-        let (field, remaining) = core::mem::take(&mut self.0)
-            .split_at_mut_checked(text.len())
-            .ok_or(fmt::Error)?;
-        field.copy_from_slice(text.as_bytes());
-        self.0 = remaining;
-        Ok(())
     }
 }
 
@@ -117,9 +107,9 @@ impl FileOps for RouteFileOps {
         let FilePrivateData::Procfs(pdata) = &mut **data else {
             return Err(SystemError::EINVAL);
         };
-        // /proc/net belongs to the opener's netns in DragonOS. Keep that view
+        // Pin the selected network namespace at open and keep that view
         // alive across setns(), unshare() and descriptor transfer.
-        pdata.net_ns = Some(ProcessManager::current_netns());
+        pdata.net_ns = Some(self.0.namespace()?);
         Ok(())
     }
 

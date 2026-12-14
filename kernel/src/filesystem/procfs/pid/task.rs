@@ -230,6 +230,9 @@ impl TidDirOps {
         ("mem", |ops, parent| {
             MemFileOps::new_inode(ops.target.clone(), parent)
         }),
+        ("net", |ops, parent| {
+            crate::filesystem::procfs::net::NetDirOps::for_task(ops.target.clone(), parent)
+        }),
         ("ns", |ops, parent| {
             NsDirOps::new_inode(ops.target.clone(), parent)
         }),

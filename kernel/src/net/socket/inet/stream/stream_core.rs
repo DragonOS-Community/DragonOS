@@ -248,7 +248,9 @@ pub struct TcpSocketData {
     pub(crate) options: TcpSocketOptions,
     pub(crate) cork_buf: Mutex<super::io::CorkBuffer>,
     pub(super) owner_file: Mutex<Weak<crate::filesystem::vfs::file::File>>,
-    pub(super) error_queue: Mutex<super::super::common::error_queue::ErrorQueue>,
+    // Most sockets never receive an extended error. Initialize the queue
+    // on first insertion and keep its lock across subsequent drains.
+    pub(super) error_queue: spin::Once<Mutex<super::super::common::error_queue::ErrorQueue>>,
     /// Serializes readers while a receive transaction temporarily drops the interface-wide
     /// SocketSet lock to copy data to userspace.
     pub(crate) recv_lock: Mutex<()>,
@@ -358,7 +360,7 @@ impl TcpSocket {
             options,
             cork_buf: Mutex::new(super::io::CorkBuffer::default()),
             owner_file: Mutex::new(Weak::new()),
-            error_queue: Mutex::new(super::super::common::error_queue::ErrorQueue::default()),
+            error_queue: spin::Once::new(),
             recv_lock: Mutex::new(()),
             resize_lock: Mutex::new(()),
             cork_timer_active: AtomicBool::new(false),

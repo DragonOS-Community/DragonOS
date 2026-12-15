@@ -108,16 +108,14 @@ impl TcpSocket {
         }
         if !enabled {
             // Same inner -> queue order as ingress and ERRQUEUE consume.
-            self.error_queue.lock().clear();
+            if let Some(queue) = self.error_queue.get() {
+                queue.lock().clear();
+            }
         }
     }
 
     pub(super) fn recv_error_policy(&self, version: IpVersion) -> bool {
         self.options.recv_errors[usize::from(version == IpVersion::Ipv6)].load(Ordering::Acquire)
-    }
-
-    pub(super) fn error_queue_ready(&self) -> bool {
-        !self.error_queue.lock().is_empty()
     }
 
     pub(super) fn recv_error_to_buffer(
@@ -155,7 +153,7 @@ impl TcpSocket {
         let entry = {
             let guard = self.inner.read();
             let consume = |previous: Option<SystemError>| {
-                let mut queue = self.error_queue.lock();
+                let mut queue = self.error_queue.get()?.lock();
                 let entry = queue.pop()?;
                 let next = queue
                     .pending_after_pop(&entry, previous.map_or(0, |error| -error.to_posix_errno()));
@@ -172,7 +170,7 @@ impl TcpSocket {
                     }
                     Some(entry)
                 }),
-                _ => self.error_queue.lock().pop(),
+                _ => self.error_queue.get().and_then(|queue| queue.lock().pop()),
             }
         }
         .ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)?;
@@ -249,6 +247,7 @@ impl TcpSocket {
             {
                 if let Some(entry) = entry.take() {
                     self.error_queue
+                        .call_once(|| crate::libs::mutex::Mutex::new(Default::default()))
                         .lock()
                         .push(entry, self.options.recv_buf_size.load(Ordering::Relaxed));
                 }

@@ -837,9 +837,9 @@ impl Connecting {
         }
     }
 
-    /// Return whether this refresh first published a handshake failure.
+    /// Decide promotion and notification from the same handshake result.
     #[must_use]
-    pub(super) fn update_io_events(&self, pollee: &AtomicUsize) -> bool {
+    pub(super) fn update_io_events(&self, owner: &super::TcpSocket) -> (bool, super::TcpPoll) {
         self.inner.with_mut(|socket: &mut tcp::Socket| {
             let mut result = self.result.write();
             let pending = matches!(*result, ConnectResult::Connecting);
@@ -864,8 +864,15 @@ impl Connecting {
                 }
                 ConnectResult::Connecting => {}
             }
-            pollee.store(events.bits() as usize, Ordering::Release);
-            pending && matches!(*result, ConnectResult::Failed(Some(_)))
+            let action = if pending && matches!(*result, ConnectResult::Failed(Some(_))) {
+                super::TcpPoll::ConnectFailed
+            } else {
+                super::TcpPoll::Notify
+            };
+            (
+                matches!(*result, ConnectResult::Connected),
+                owner.publish_events(events, action),
+            )
         })
     }
 
@@ -1565,9 +1572,9 @@ impl Established {
             })
     }
 
-    pub fn update_io_events(
+    pub(super) fn update_io_events(
         &self,
-        pollee: &AtomicUsize,
+        owner: &super::TcpSocket,
         shutdown: crate::net::socket::common::ShutdownBit,
         broadcast: bool,
     ) -> super::TcpPoll {
@@ -1614,10 +1621,7 @@ impl Established {
                 if socket.pending_error().is_some() {
                     events |= EPollEventType::EPOLLERR;
                 }
-                // Publish one coherent snapshot while the transport lock is
-                // held; concurrent refreshers cannot publish an older state.
-                pollee.store(events.bits() as usize, Ordering::Release);
-
+                let mut action = super::TcpPoll::Notify;
                 // Like SOCK_NOSPACE, remember a writer that could not make
                 // progress. Unrelated traffic is not a new write-space event.
                 let writable = EPollEventType::EPOLLOUT | EPollEventType::EPOLLWRNORM;
@@ -1627,10 +1631,10 @@ impl Established {
                     if self.write_pending.load(Ordering::Relaxed) {
                         self.write_pending.store(false, Ordering::Relaxed);
                     } else if events == writable && socket.send_queue() == 0 {
-                        return super::TcpPoll::WaitersOnly;
+                        action = super::TcpPoll::WaitersOnly;
                     }
                 }
-                super::TcpPoll::Notify
+                owner.publish_events(events, action)
             })
     }
 }

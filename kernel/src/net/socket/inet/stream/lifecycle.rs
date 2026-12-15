@@ -1031,7 +1031,7 @@ impl TcpSocket {
             // complete connecting socket close logic
             inner::Inner::Connecting(conn) => {
                 // Ensure we have the latest state from smoltcp
-                let _ = conn.update_io_events(&self.pollee);
+                let _ = conn.update_io_events(self);
 
                 if conn.failure_reason().is_some() || conn.is_refused_consumed() {
                     let _ = conn.take_error();

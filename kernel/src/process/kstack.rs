@@ -1,4 +1,8 @@
-use core::{intrinsics::unlikely, mem::ManuallyDrop};
+use core::{
+    cell::UnsafeCell,
+    intrinsics::unlikely,
+    mem::{ManuallyDrop, MaybeUninit},
+};
 
 use alloc::sync::{Arc, Weak};
 use log::error;
@@ -9,7 +13,7 @@ use crate::{
         accounting::KernelByteKind,
         object::{ObjectAccount, ObjectCharge},
     },
-    libs::{align::AlignedBox, spinlock::SpinLock},
+    libs::spinlock::SpinLock,
     mm::{
         allocator::{kernel_allocator::PhysicalPurpose, physical::PhysicalBox},
         PhysAddr, VirtAddr,
@@ -19,22 +23,39 @@ use crate::{
 
 #[repr(C, align(32768))]
 #[derive(Debug)]
-struct StackBytes([u8; KernelStack::SIZE]);
+pub(crate) struct StackBytes(UnsafeCell<MaybeUninit<[u8; KernelStack::SIZE]>>);
+
+// SAFETY: Only the executing CPU uses the stack frames. The bottom slot is
+// written before publication and cleared only with exclusive ownership.
+// No safe interface exposes a reference to the contents of a live stack.
+unsafe impl Sync for StackBytes {}
+
+const _: () = {
+    assert!(size_of::<StackBytes>() == KernelStack::SIZE);
+    assert!(align_of::<StackBytes>() == KernelStack::ALIGN);
+};
+
+#[link_section = ".data.init_proc_union"]
+#[no_mangle]
+pub(crate) static BSP_IDLE_STACK_SPACE: StackBytes =
+    StackBytes(UnsafeCell::new(MaybeUninit::zeroed()));
 
 #[derive(Debug)]
 pub struct KernelStack {
-    stack: Option<AlignedBox<[u8; KernelStack::SIZE], { KernelStack::ALIGN }>>,
-    dynamic_stack: Option<PhysicalBox<StackBytes>>,
-    /// Indicates whether this kernel stack can be freed.
-    ty: KernelStackType,
-    charge: Option<ObjectCharge>,
+    // Release the storage before returning the stack charge.
+    storage: StackStorage,
+    _charge: Option<ObjectCharge>,
 }
 
 #[derive(Debug)]
-pub enum KernelStackType {
-    KernelSpace(VirtAddr, PhysAddr, usize),
-    Static,
-    Dynamic,
+enum StackStorage {
+    Guarded {
+        guard: VirtAddr,
+        frames: PhysAddr,
+        count: usize,
+    },
+    Static(VirtAddr),
+    Dynamic(PhysicalBox<StackBytes>),
 }
 
 // Why is this lock needed?
@@ -188,11 +209,11 @@ unsafe fn dealloc_from_kernel_space(vaddr: VirtAddr, paddr: PhysAddr, count: usi
 }
 
 impl KernelStack {
-    fn storage_ptr(&self) -> *const u8 {
-        if let Some(stack) = &self.dynamic_stack {
-            (**stack).0.as_ptr()
-        } else {
-            self.stack.as_ref().unwrap().as_ptr()
+    fn storage_ptr(&self) -> *mut u8 {
+        match &self.storage {
+            StackStorage::Guarded { guard, .. } => (*guard + Self::SIZE).data() as *mut u8,
+            StackStorage::Static(base) => base.data() as *mut u8,
+            StackStorage::Dynamic(stack) => stack.0.get().cast(),
         }
     }
 
@@ -263,28 +284,23 @@ impl KernelStack {
                             error.into()
                         }
                     })?;
-                let real_kstack_vaddr = kstack_vaddr + KernelStack::SIZE;
                 Ok(Self {
-                    stack: Some(
-                        AlignedBox::<[u8; KernelStack::SIZE], { KernelStack::ALIGN }>::new_unchecked(
-                            real_kstack_vaddr.data() as *mut [u8; KernelStack::SIZE],
-                        ),
-                    ),
-                    dynamic_stack: None,
-                    ty: KernelStackType::KernelSpace(kstack_vaddr, kstack_paddr, count),
-                    charge,
+                    storage: StackStorage::Guarded {
+                        guard: kstack_vaddr,
+                        frames: kstack_paddr,
+                        count,
+                    },
+                    _charge: charge,
                 })
             }
         } else {
             Ok(Self {
-                stack: None,
-                dynamic_stack: Some(unsafe {
+                storage: StackStorage::Dynamic(unsafe {
                     PhysicalBox::<StackBytes>::try_new_zeroed_for(PhysicalPurpose::Stack)
                         .map_err(|_| crate::mm::allocation::MemoryAllocationError::Physical)?
                         .assume_init()
                 }),
-                ty: KernelStackType::Dynamic,
-                charge,
+                _charge: charge,
             })
         }
     }
@@ -300,39 +316,20 @@ impl KernelStack {
         }
 
         Ok(Self {
-            stack: Some(
-                AlignedBox::<[u8; KernelStack::SIZE], { KernelStack::ALIGN }>::new_unchecked(
-                    base.data() as *mut [u8; KernelStack::SIZE],
-                ),
-            ),
-            dynamic_stack: None,
-            ty: KernelStackType::Static,
-            charge: None,
+            storage: StackStorage::Static(base),
+            _charge: None,
         })
     }
 
     pub fn guard_page_address(&self) -> Option<VirtAddr> {
-        match self.ty {
-            KernelStackType::KernelSpace(kstack_virt_addr, _, _) => {
-                return Some(kstack_virt_addr);
-            }
-            _ => {
-                // Static and dynamic kernel stacks do not have a guard page.
-                return None;
-            }
+        match self.storage {
+            StackStorage::Guarded { guard, .. } => Some(guard),
+            _ => None,
         }
     }
 
     pub fn guard_page_size(&self) -> Option<usize> {
-        match self.ty {
-            KernelStackType::KernelSpace(_, _, _) => {
-                return Some(KernelStack::SIZE);
-            }
-            _ => {
-                // Static and dynamic kernel stacks do not have a guard page.
-                return None;
-            }
-        }
+        self.guard_page_address().map(|_| Self::SIZE)
     }
 
     /// Returns the start virtual address (low address) of the kernel stack.
@@ -348,8 +345,7 @@ impl KernelStack {
     pub unsafe fn set_pcb(&mut self, pcb: Weak<ProcessControlBlock>) -> Result<(), SystemError> {
         // Place a Weak<ProcessControlBlock> pointer at the lowest address of the
         // kernel stack.
-        let p: *const ProcessControlBlock = Weak::into_raw(pcb);
-        let stack_bottom_ptr = self.start_address().data() as *mut *const ProcessControlBlock;
+        let stack_bottom_ptr = self.storage_ptr().cast::<*const ProcessControlBlock>();
 
         // If the lowest address of the kernel stack already has a PCB pointer,
         // do not overwrite it and return an error.
@@ -359,7 +355,7 @@ impl KernelStack {
         }
         // Store the PCB pointer at the lowest address of the kernel stack.
         unsafe {
-            *stack_bottom_ptr = p;
+            *stack_bottom_ptr = Weak::into_raw(pcb);
         }
 
         return Ok(());
@@ -372,7 +368,7 @@ impl KernelStack {
     /// - `force`: If true, the PCB pointer will be forcibly cleared even if it
     ///   is not null, without properly handling the Weak pointer.
     pub unsafe fn clear_pcb(&mut self, force: bool) {
-        let stack_bottom_ptr = self.start_address().data() as *mut *const ProcessControlBlock;
+        let stack_bottom_ptr = self.storage_ptr().cast::<*const ProcessControlBlock>();
         if unlikely(unsafe { (*stack_bottom_ptr).is_null() }) {
             return;
         }
@@ -406,30 +402,42 @@ impl KernelStack {
 
 impl Drop for KernelStack {
     fn drop(&mut self) {
-        if self.stack.is_some() || self.dynamic_stack.is_some() {
-            let ptr = self.storage_ptr() as *const *const ProcessControlBlock;
-            if unsafe { !(*ptr).is_null() } {
-                let pcb_ptr: Weak<ProcessControlBlock> = unsafe { Weak::from_raw(*ptr) };
-                drop(pcb_ptr);
-            }
+        // SAFETY: The stack is no longer executing. Consume its weak
+        // reference while the backing memory is still accessible.
+        unsafe { self.clear_pcb(false) };
+        if let StackStorage::Guarded {
+            guard,
+            frames,
+            count,
+        } = self.storage
+        {
+            unsafe { dealloc_from_kernel_space(guard, frames, count) };
         }
-        match self.ty {
-            KernelStackType::KernelSpace(kstack_virt_addr, kstack_phy_addr, count) => {
-                // Free the kernel stack.
-                unsafe {
-                    dealloc_from_kernel_space(kstack_virt_addr, kstack_phy_addr, count);
-                }
-                let bx = self.stack.take();
-                core::mem::forget(bx);
-            }
-            KernelStackType::Static => {
-                let bx = self.stack.take();
-                core::mem::forget(bx);
-            }
-            KernelStackType::Dynamic => {
-                drop(self.dynamic_stack.take());
-            }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stack_slot_consumes_only_one_weak_reference() {
+        let pcb = ProcessControlBlock::new_idle(0, KernelStack::new().unwrap());
+        let before = Arc::weak_count(&pcb);
+        let mut stack = KernelStack::new().unwrap();
+        assert!(stack.start_address().check_aligned(KernelStack::ALIGN));
+        // SAFETY: This stack is private to the test and never executes.
+        unsafe {
+            stack.set_pcb(Arc::downgrade(&pcb)).unwrap();
+            assert_eq!(stack.set_pcb(Arc::downgrade(&pcb)), Err(SystemError::EPERM));
+            assert_eq!(Arc::weak_count(&pcb), before + 1);
+            assert!(Arc::ptr_eq(&stack.pcb().unwrap(), &pcb));
+            stack.clear_pcb(false);
+            assert!(stack.pcb().is_none());
+            assert_eq!(Arc::weak_count(&pcb), before);
+            stack.set_pcb(Arc::downgrade(&pcb)).unwrap();
         }
-        drop(self.charge.take());
+        drop(stack);
+        assert_eq!(Arc::weak_count(&pcb), before);
     }
 }

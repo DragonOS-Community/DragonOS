@@ -49,7 +49,9 @@ pub(crate) use cred::Cred;
 pub use info::{ProcessBasicInfo, ProcessSignalInfo, ThreadInfo};
 pub use itimer::ProcessItimers;
 #[allow(unused_imports)]
-pub use kstack::{KernelStack, KernelStackType};
+pub use kstack::KernelStack;
+#[cfg(target_arch = "loongarch64")]
+pub(crate) use kstack::BSP_IDLE_STACK_SPACE;
 #[allow(unused_imports)]
 pub(crate) use manager::SchedChangeRequest;
 pub(crate) use manager::{

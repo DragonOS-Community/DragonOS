@@ -4,7 +4,7 @@ use alloc::{boxed::Box, sync::Arc};
 use core::{
     alloc::AllocError,
     fmt::Debug,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 #[path = "deadline_queue.rs"]
@@ -119,15 +119,27 @@ pub trait DeadlineCallback: Debug + Send + Sync {
 }
 
 #[derive(Debug)]
-struct State {
-    generation: u64,
-    queued: Option<Key>,
-    spare: Option<Box<Node>>,
+enum State {
+    Spare(Box<Node>),
+    Queued(Key),
 }
+
+impl State {
+    fn queued(&self) -> Option<Key> {
+        match self {
+            Self::Spare(_) => None,
+            Self::Queued(key) => Some(*key),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct DeadlineEvent {
     owner: ProcessorId,
     callback: Arc<dyn DeadlineCallback>,
+    // Writers hold the owner queue and state locks. Only callback
+    // admission needs to observe invalidation outside those locks.
+    generation: AtomicU64,
     state: SpinLock<State>,
 }
 
@@ -144,12 +156,16 @@ impl DeadlineEvent {
         Arc::try_new(Self {
             owner,
             callback,
-            state: SpinLock::new(State {
-                generation: 0,
-                queued: None,
-                spare: Some(spare),
-            }),
+            generation: AtomicU64::new(0),
+            state: SpinLock::new(State::Spare(spare)),
         })
+    }
+
+    // Explicit changes invalidate even an already detached callback. Both
+    // writers are serialized, so publication does not require an atomic RMW.
+    fn invalidate_pending(&self) {
+        let next = self.generation.load(Ordering::Relaxed).wrapping_add(1);
+        self.generation.store(next, Ordering::Release);
     }
 
     pub fn arm(self: &Arc<Self>, deadline_ns: u64) -> Result<(), SystemError> {
@@ -167,29 +183,26 @@ impl DeadlineEvent {
         if !queue.ready || (self.owner != cpu && !remote_supported()) {
             return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
         }
-        let previous_deadline = queue.next_deadline();
-        let mut state = self.state.lock_irqsave();
-        let mut node = if let Some(key) = state.queued.take() {
-            queue
-                .pending
-                .remove(&key)
-                .expect("queued deadline node missing")
-        } else {
-            state.spare.take().expect("idle deadline spare missing")
-        };
-        state.generation = state.generation.wrapping_add(1);
         let key = (deadline_ns, Arc::as_ptr(self) as usize);
-        node.key = key;
-        if let Some(pending) = node.pending.as_mut() {
-            pending.generation = state.generation;
-        } else {
-            node.pending = Some(Pending {
-                event: self.clone(),
-                generation: state.generation,
-            });
+        let mut state = self.state.lock_irqsave();
+        self.invalidate_pending();
+        if state.queued() == Some(key) {
+            // The node carries no generation until it leaves the queue.
+            return Ok(());
         }
+        let previous_deadline = queue.next_deadline();
+        let mut node = match core::mem::replace(&mut *state, State::Queued(key)) {
+            State::Spare(mut node) => {
+                node.event = Some(self.clone());
+                node
+            }
+            State::Queued(old) => queue
+                .pending
+                .remove(&old)
+                .expect("queued deadline node missing"),
+        };
+        node.key = key;
         queue.pending.insert(node);
-        state.queued = Some(key);
         let notify = queue.commit_change(previous_deadline, self.owner, cpu);
         drop(state);
         drop(queue);
@@ -199,27 +212,27 @@ impl DeadlineEvent {
         Ok(())
     }
 
-    /// Cancels queued/rearm work; a callback already entered may finish.
+    /// Cancel queued work and automatic rearm. A callback that has passed
+    /// its generation check may still run to completion.
     pub fn cancel(&self) {
         let Some(owner_queue) = QUEUES.get(self.owner.data() as usize) else {
             // Such an event can never arm; cancellation remains a safe no-op.
             return;
         };
         let mut queue = owner_queue.lock_irqsave();
-        let previous_deadline = queue.next_deadline();
-        let cpu = smp_get_processor_id();
         let mut state = self.state.lock_irqsave();
-        state.generation = state.generation.wrapping_add(1);
-        let Some(key) = state.queued.take() else {
+        self.invalidate_pending();
+        let Some(key) = state.queued() else {
             return;
         };
+        let previous_deadline = queue.next_deadline();
+        let cpu = smp_get_processor_id();
         let mut node = queue
             .pending
             .remove(&key)
             .expect("queued deadline node missing");
-        let retired = node.pending.take();
-        assert!(state.spare.is_none());
-        state.spare = Some(node);
+        let retired = node.event.take();
+        *state = State::Spare(node);
         let notify = queue.commit_change(previous_deadline, self.owner, cpu);
         drop(state);
         drop(queue);
@@ -560,7 +573,7 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, context: &mut IrqContext) {
     }
     for _ in 0..MAX_CALLBACKS {
         let now = now_ns();
-        let (key, pending) = {
+        let pending = {
             let mut queue = QUEUES[cpu.data() as usize].lock_irqsave();
             if queue.pending.first_key().is_none_or(|key| key.0 > now) {
                 // Commit the next clockevent while the observed head is stable.
@@ -569,7 +582,7 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, context: &mut IrqContext) {
             }
             restore_spare(queue.pending.pop_first().unwrap())
         };
-        dispatch_pending(key, pending, now);
+        pending.dispatch(now);
     }
     // The last callback may have changed the head after exhausting the budget.
     reprogram_pinned(cpu);
@@ -577,50 +590,43 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, context: &mut IrqContext) {
 
 /// Caller holds the owner queue. Restore the single spare before releasing it,
 /// so a remote arm can immediately reuse the node even while dispatch is pending.
-fn restore_spare(mut node: Box<Node>) -> (Key, Pending) {
-    let key = node.key;
-    let pending = node
-        .pending
-        .take()
-        .expect("queued deadline payload missing");
-    {
-        let mut state = pending.event.state.lock_irqsave();
-        assert_eq!(state.queued, Some(key));
-        assert_eq!(state.generation, pending.generation);
-        assert!(state.spare.is_none());
-        state.queued = None;
-        state.spare = Some(node);
-    }
-    (key, pending)
+fn restore_spare(mut node: Box<Node>) -> Pending {
+    let event = node.event.take().expect("queued deadline event missing");
+    let generation = {
+        let mut state = event.state.lock_irqsave();
+        assert_eq!(state.queued(), Some(node.key));
+        *state = State::Spare(node);
+        event.generation.load(Ordering::Relaxed)
+    };
+    Pending { event, generation }
 }
 
-fn dispatch_pending(_key: Key, pending: Pending, now: u64) {
-    let event = pending.event;
-    {
-        let state = event.state.lock_irqsave();
-        if state.generation != pending.generation {
+impl Pending {
+    fn dispatch(self, now: u64) {
+        let Self { event, generation } = self;
+        // Admission pairs with explicit arm/cancel. Once admitted, the
+        // callback runs without either lock and can change its own event.
+        if event.generation.load(Ordering::Acquire) != generation {
             return;
         }
-    }
-    finish_callback(&event, pending.generation, now);
-}
-
-fn finish_callback(event: &Arc<DeadlineEvent>, generation: u64, now: u64) {
-    if let Some(deadline) = event.callback.expire(now) {
+        let Some(deadline) = event.callback.expire(now) else {
+            return;
+        };
         let mut queue = QUEUES[event.owner.data() as usize].lock_irqsave();
         let mut state = event.state.lock_irqsave();
-        if state.generation != generation || state.queued.is_some() {
+        if event.generation.load(Ordering::Relaxed) != generation {
             return;
         }
-        let key = (deadline, Arc::as_ptr(event) as usize);
-        let mut node = state.spare.take().expect("idle deadline spare missing");
+        let key = (deadline, Arc::as_ptr(&event) as usize);
+        let State::Spare(mut node) = core::mem::replace(&mut *state, State::Queued(key)) else {
+            unreachable!("a queued event must have a newer generation");
+        };
+        // The queue lock still excludes every mutation. Transfer the
+        // dispatch reference back to the node without cloning it.
+        drop(state);
         node.key = key;
-        node.pending = Some(Pending {
-            event: event.clone(),
-            generation,
-        });
+        node.event = Some(event);
         queue.pending.insert(node);
-        state.queued = Some(key);
     }
 }
 
@@ -630,7 +636,6 @@ pub fn run_selftests() {
     #[cfg(feature = "mm_selftest")]
     deadline_queue_selftest();
     use alloc::sync::Weak;
-    use core::sync::atomic::AtomicU64;
     #[derive(Debug)]
     struct Probe {
         calls: AtomicU64,
@@ -668,37 +673,38 @@ pub fn run_selftests() {
         let node_identity = state_spare_identity(&event);
         let now = now_ns();
         let deadline = now.saturating_add(TICK_NS);
+        let key = (deadline, Arc::as_ptr(&event) as usize);
+        let pop = || {
+            let mut queue = QUEUES[event.owner.data() as usize].lock_irqsave();
+            restore_spare(queue.pending.remove(&key).unwrap())
+        };
         event
             .arm(deadline)
             .expect("deadline selftest owner unavailable");
-        let key = event.state.lock_irqsave().queued.unwrap();
-        let popped = QUEUES[event.owner.data() as usize]
-            .lock_irqsave()
-            .pending
-            .remove(&key)
-            .map(|node| restore_spare(node).1)
-            .unwrap();
+        let popped = pop();
         event.cancel();
 
-        dispatch_pending(key, popped, deadline);
+        popped.dispatch(deadline);
         assert_eq!(
             probe.calls.load(Ordering::Relaxed),
             0,
             "cancel must suppress a popped generation"
         );
 
+        // Reusing the same key must invalidate a detached delivery and
+        // deliver the newest generation exactly once.
         event.arm(deadline).unwrap();
-        let key = event.state.lock_irqsave().queued.unwrap();
-        let popped = QUEUES[event.owner.data() as usize]
-            .lock_irqsave()
-            .pending
-            .remove(&key)
-            .map(|node| restore_spare(node).1)
-            .unwrap();
-        dispatch_pending(key, popped, deadline);
+        let stale = pop();
+        event.arm(deadline).unwrap();
+        event.arm(deadline).unwrap();
+        let latest = pop();
+        assert_eq!(latest.generation, stale.generation.wrapping_add(2));
+        stale.dispatch(deadline);
+        assert_eq!(probe.calls.load(Ordering::Relaxed), 0);
+        latest.dispatch(deadline);
         assert_eq!(probe.calls.load(Ordering::Relaxed), 1);
         assert!(
-            event.state.lock_irqsave().queued.is_some(),
+            event.state.lock_irqsave().queued().is_some(),
             "callback deadline must rearm"
         );
         event.cancel();
@@ -706,31 +712,19 @@ pub fn run_selftests() {
         // Pop atomically returns the spare. A new explicit arm can reuse it
         // before dispatch; the old popped generation must not call/rearm.
         event.arm(deadline).unwrap();
-        let key = event.state.lock_irqsave().queued.unwrap();
-        let popped = QUEUES[event.owner.data() as usize]
-            .lock_irqsave()
-            .pending
-            .remove(&key)
-            .map(|node| restore_spare(node).1)
-            .unwrap();
+        let popped = pop();
         event.arm(deadline.saturating_add(TICK_NS)).unwrap();
-        dispatch_pending(key, popped, deadline);
+        popped.dispatch(deadline);
         assert_eq!(probe.calls.load(Ordering::Relaxed), 1);
         event.cancel();
 
         probe.arm.store(true, Ordering::Relaxed);
         event.arm(deadline).unwrap();
-        let key = event.state.lock_irqsave().queued.unwrap();
-        let popped = QUEUES[event.owner.data() as usize]
-            .lock_irqsave()
-            .pending
-            .remove(&key)
-            .map(|node| restore_spare(node).1)
-            .unwrap();
-        dispatch_pending(key, popped, deadline);
+        let popped = pop();
+        popped.dispatch(deadline);
         assert_eq!(probe.calls.load(Ordering::Relaxed), 2);
         assert_eq!(
-            event.state.lock_irqsave().queued.unwrap().0,
+            event.state.lock_irqsave().queued().unwrap().0,
             deadline.saturating_add(2 * TICK_NS),
             "explicit callback arm must defeat automatic old rearm"
         );
@@ -739,17 +733,11 @@ pub fn run_selftests() {
 
         probe.cancel.store(true, Ordering::Relaxed);
         event.arm(deadline).unwrap();
-        let key = event.state.lock_irqsave().queued.unwrap();
-        let popped = QUEUES[event.owner.data() as usize]
-            .lock_irqsave()
-            .pending
-            .remove(&key)
-            .map(|node| restore_spare(node).1)
-            .unwrap();
-        dispatch_pending(key, popped, deadline);
+        let popped = pop();
+        popped.dispatch(deadline);
         assert_eq!(probe.calls.load(Ordering::Relaxed), 3);
         assert!(
-            event.state.lock_irqsave().queued.is_none(),
+            event.state.lock_irqsave().queued().is_none(),
             "callback cancel must prevent old rearm"
         );
         assert!(!QUEUES[event.owner.data() as usize]
@@ -776,7 +764,7 @@ pub(crate) fn run_remote_owner_selftest() -> Option<bool> {
         smp::cpu::{smp_cpu_manager, smp_cpu_manager_initialized},
     };
     use alloc::string::ToString;
-    use core::sync::atomic::{AtomicU64, AtomicUsize};
+    use core::sync::atomic::AtomicUsize;
 
     #[derive(Debug)]
     struct ResultState {
@@ -809,14 +797,14 @@ pub(crate) fn run_remote_owner_selftest() -> Option<bool> {
         }
         {
             let _pin = PreemptGuard::new();
-            let generation = event.state.lock_irqsave().generation;
+            let generation = event.generation.load(Ordering::Acquire);
             if event.arm(u64::MAX - 2).is_err() || event.arm(u64::MAX - 1).is_err() {
                 return false;
             }
             event.cancel();
             let state = event.state.lock_irqsave();
-            if state.queued.is_some()
-                || state.generation != generation.wrapping_add(3)
+            if state.queued().is_some()
+                || event.generation.load(Ordering::Relaxed) != generation.wrapping_add(3)
                 || result.calls.load(Ordering::Acquire) != 0
             {
                 return false;
@@ -979,12 +967,10 @@ fn nonhead_reprogram_selftest(event: &Arc<DeadlineEvent>) {
 }
 
 fn state_spare_identity(event: &DeadlineEvent) -> usize {
-    event
-        .state
-        .lock_irqsave()
-        .spare
-        .as_deref()
-        .map_or(0, |node| node as *const Node as usize)
+    match &*event.state.lock_irqsave() {
+        State::Spare(node) => &**node as *const Node as usize,
+        State::Queued(_) => 0,
+    }
 }
 
 /// Exercise real interrupt delivery after a local clockevent downgrade. This
@@ -992,7 +978,7 @@ fn state_spare_identity(event: &DeadlineEvent) -> usize {
 /// enabled. It changes neither the global clocksource nor other CPUs' modes.
 pub fn run_fallback_selftest() -> bool {
     use crate::{arch::CurrentTimeArch, process::preempt::PreemptGuard, time::TimeArch};
-    use core::{hint::spin_loop, sync::atomic::AtomicU64};
+    use core::hint::spin_loop;
 
     if !CurrentIrqArch::is_irq_enabled() {
         return false;
@@ -1028,6 +1014,11 @@ pub fn run_fallback_selftest() -> bool {
             self.event.cancel();
             CAPABLE[self.cpu.data() as usize].store(self.capable, Ordering::Release);
             reprogram_local();
+            if self.cpu.data() == 0 {
+                // A refresh during fallback may have cancelled the shared
+                // absolute timer notification while CPU0 was not capable.
+                super::absolute_timer::refresh_deadline_driver();
+            }
         }
     }
 

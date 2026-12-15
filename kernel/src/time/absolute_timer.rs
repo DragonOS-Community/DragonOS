@@ -181,7 +181,7 @@ pub(crate) enum AbsoluteClock {
 impl AbsoluteClock {
     pub(crate) fn now_ns(self) -> u64 {
         match self {
-            Self::Monotonic => timekeeping::monotonic_now(),
+            Self::Monotonic => return timekeeping::monotonic_ns().min(i64::MAX as u64),
             Self::Boottime => timekeeping::boottime_now(),
             Self::Realtime => timekeeping::realtime_now(),
         }

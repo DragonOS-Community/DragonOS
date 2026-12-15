@@ -6,7 +6,10 @@ use crate::process::ProcessManager;
 use crate::syscall::table::{FormattedSyscallParam, Syscall};
 use crate::syscall::user_access::{UserBufferReader, UserBufferWriter};
 use crate::time::cpu_clock::CpuClockSleep;
-use crate::time::{sleep::nanosleep, PosixTimeSpec};
+use crate::time::{
+    sleep::{nanosleep, sleep_until_monotonic},
+    PosixTimeSpec,
+};
 use alloc::vec::Vec;
 use system_error::SystemError;
 
@@ -57,28 +60,19 @@ impl SysClockNanosleep {
     }
 
     fn do_wait_until(deadline: &PosixTimeSpec, clockid: PosixClockID) -> Result<(), SystemError> {
-        match clockid {
-            ProcessCPUTimeID | ThreadCPUTimeID | DynamicCpuClock(_) => Err(SystemError::EINVAL),
-            _ => {
-                let now = Self::ktime_now(clockid)?;
-                let remain = Self::calc_remaining(deadline, &now);
-                if remain.tv_sec == 0 && remain.tv_nsec == 0 {
-                    return Ok(());
-                }
-                match nanosleep(remain) {
-                    Ok(()) => Ok(()),
-                    Err(SystemError::ERESTARTSYS) => {
-                        let remain = Self::calc_remaining(deadline, &Self::ktime_now(clockid)?);
-                        if remain.is_empty() {
-                            Ok(())
-                        } else {
-                            Err(SystemError::ERESTARTSYS)
-                        }
-                    }
-                    Err(err) => Err(err),
-                }
+        let result = match clockid {
+            ProcessCPUTimeID | ThreadCPUTimeID | DynamicCpuClock(_) => {
+                return Err(SystemError::EINVAL)
             }
+            Monotonic => sleep_until_monotonic(*deadline),
+            _ => nanosleep(Self::calc_remaining(deadline, &Self::ktime_now(clockid)?)),
+        };
+        if matches!(result, Err(SystemError::ERESTARTSYS))
+            && Self::calc_remaining(deadline, &Self::ktime_now(clockid)?).is_empty()
+        {
+            return Ok(());
         }
+        result
     }
 }
 
@@ -145,7 +139,7 @@ impl Syscall for SysClockNanosleep {
         };
 
         // 立即到期检查（ABS）
-        if is_abstime {
+        if is_abstime && !matches!(clockid, Monotonic) {
             let now = match &cpu_sleep {
                 Some(cpu) => cpu.now(),
                 None => Self::ktime_now(clockid)?,

@@ -22,7 +22,7 @@ use crate::{
     },
     syscall::user_access::UserBufferWriter,
     time::{
-        sleep::nanosleep,
+        sleep::{nanosleep, sleep_until_monotonic},
         syscall::{posix_clock_now, PosixClockID},
         PosixTimeSpec,
     },
@@ -1331,6 +1331,7 @@ impl RestartFn for RestartFnNanosleep {
                     PosixClockID::ProcessCPUTimeID
                     | PosixClockID::ThreadCPUTimeID
                     | PosixClockID::DynamicCpuClock(_) => return Err(SystemError::EINVAL),
+                    PosixClockID::Monotonic => sleep_until_monotonic(*deadline),
                     _ => {
                         let now = ktime_now(*clockid)?;
                         let remain = calc_remaining(deadline, &now);

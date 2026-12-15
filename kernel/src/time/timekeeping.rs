@@ -533,9 +533,12 @@ pub fn realtime_now_with_clock_set_seq() -> (PosixTimeSpec, u64) {
     (ns_to_timespec(tk.realtime_ns()), tk.clock_was_set_seq)
 }
 
+pub(super) fn monotonic_ns() -> u64 {
+    timekeeper().inner.read_irqsave().monotonic_ns()
+}
+
 pub fn monotonic_now() -> PosixTimeSpec {
-    let tk = timekeeper().inner.read_irqsave();
-    ns_to_timespec(tk.monotonic_ns() as i128)
+    PosixTimeSpec::from_ns(monotonic_ns())
 }
 
 pub(super) struct TimerClockSnapshot {

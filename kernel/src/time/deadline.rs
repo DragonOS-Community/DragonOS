@@ -71,6 +71,18 @@ impl Queue {
         }
     }
 
+    /// Advance the phase once and return the number of elapsed boundaries.
+    fn consume_ticks(&mut self, now: u64) -> u64 {
+        let Some(overdue) = now.checked_sub(self.next_tick) else {
+            return 0;
+        };
+        let periods = overdue / TICK_NS + 1;
+        self.next_tick = self
+            .next_tick
+            .saturating_add(periods.saturating_mul(TICK_NS));
+        periods
+    }
+
     /// The periodic tick shares the clockevent with queued deadlines.
     fn next_deadline(&self) -> u64 {
         let tick = self.next_tick;
@@ -375,43 +387,21 @@ pub(crate) fn enter_idle() {
 }
 
 #[cfg(target_arch = "x86_64")]
-pub(crate) enum IdleWake {
-    Timer,
-    ClockeventIpi,
-    Other,
-}
-
-/// Leave the halted interval before an IRQ handler or scheduling can run.
-/// A clockevent IRQ or IPI programs the device itself. Only a timer wake
-/// on CPU0 returns true: the caller must service global maintenance before
-/// dispatching callbacks, even if another CPU already advanced jiffies.
-#[cfg(target_arch = "x86_64")]
-pub(crate) fn exit_idle(wake: IdleWake) -> bool {
-    let cpu = smp_get_processor_id().data();
+fn take_idle(cpu: u32) -> Option<u64> {
     let bit = 1u64 << cpu;
     if IDLE_CPUS.load(Ordering::Relaxed) & bit == 0 {
-        return false;
+        return None;
     }
     // An AP that sees CPU0's bit clear must be able to use the refreshed
     // jiffies immediately. Publish the catch-up before clearing that bit.
     if cpu == 0 {
         timekeeping::advance_jiffies(false);
     }
-    let idle = IDLE_CPUS.fetch_and(!bit, Ordering::AcqRel);
-    let skipped_ticks = {
-        let mut queue = QUEUES[cpu as usize].lock_irqsave();
-        queue.idle_wake = None;
-        // Only a timer IRQ will account the last boundary before returning
-        // to the scheduler. For any other wakeup, consume it here too, so
-        // a later tick cannot charge an idle interval to the new task.
-        let skipped = now_ns().checked_sub(queue.next_tick).map_or(0, |overdue| {
-            overdue / TICK_NS + u64::from(!matches!(wake, IdleWake::Timer))
-        });
-        queue.next_tick = queue
-            .next_tick
-            .saturating_add(skipped.saturating_mul(TICK_NS));
-        skipped
-    };
+    Some(IDLE_CPUS.fetch_and(!bit, Ordering::AcqRel))
+}
+
+#[cfg(target_arch = "x86_64")]
+fn account_idle(cpu: u32, idle: u64, skipped_ticks: u64) {
     if skipped_ticks != 0 {
         crate::sched::cputime::CpuTimeFunc::irqtime_account_process_tick(
             &crate::process::ProcessManager::current_pcb(),
@@ -420,23 +410,32 @@ pub(crate) fn exit_idle(wake: IdleWake) -> bool {
         );
     }
 
-    if cpu == 0 {
-        // An AP may already have advanced jiffies before the IPI arrived.
-        // The maintenance associated with that advance still belongs to CPU0.
-        if matches!(wake, IdleWake::Timer) {
-            return true;
-        }
-        super::tick_common::run_global_maintenance();
-    } else if idle & 1 != 0 {
+    if cpu != 0 && idle & 1 != 0 {
         // The IPI is asynchronous. Refresh the coarse time base locally
         // before an IRQ handler or a new task can arm a relative timer.
         timekeeping::advance_jiffies(false);
         notify_owner(ProcessorId::new(0));
     }
-    if matches!(wake, IdleWake::Other) {
+}
+
+/// Leave idle on a non-timer wake or an aborted halt. No scheduler tick
+/// will follow, so charge every elapsed boundary to the idle task here.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn exit_idle(clockevent_ipi: bool) {
+    let cpu = smp_get_processor_id().data();
+    let Some(idle) = take_idle(cpu) else { return };
+    let skipped = {
+        let mut queue = QUEUES[cpu as usize].lock_irqsave();
+        queue.idle_wake = None;
+        queue.consume_ticks(now_ns())
+    };
+    account_idle(cpu, idle, skipped);
+    if cpu == 0 {
+        super::tick_common::run_global_maintenance();
+    }
+    if !clockevent_ipi {
         reprogram_local();
     }
-    false
 }
 
 /// Timer publication releases the timer-list lock before checking the owner
@@ -499,26 +498,35 @@ pub fn handle_irq(frame: &TrapFrame) {
     handle_clockevent(frame, false);
 }
 
-pub(crate) fn handle_clockevent(frame: &TrapFrame, maintenance_due: bool) {
+pub(crate) fn handle_clockevent(frame: &TrapFrame, _outermost: bool) {
     let cpu = smp_get_processor_id();
-    let fallback = !supported();
-    let tick = {
-        let mut queue = QUEUES[cpu.data() as usize].lock_irqsave();
-        let now = now_ns();
-        if fallback {
-            true
-        } else if now >= queue.next_tick {
-            // Tick classification is sampled once, not guessed for the missed
-            // interval after a long IRQ-disabled section.
-            let periods = now.saturating_sub(queue.next_tick) / TICK_NS + 1;
-            queue.next_tick = queue
-                .next_tick
-                .saturating_add(periods.saturating_mul(TICK_NS));
-            true
-        } else {
-            false
-        }
+    #[cfg(target_arch = "x86_64")]
+    let idle = if _outermost {
+        take_idle(cpu.data())
+    } else {
+        None
     };
+    let fallback = !supported();
+    let elapsed = {
+        let mut queue = QUEUES[cpu.data() as usize].lock_irqsave();
+        #[cfg(target_arch = "x86_64")]
+        if idle.is_some() {
+            queue.idle_wake = None;
+        }
+        queue.consume_ticks(now_ns())
+    };
+    #[cfg(target_arch = "x86_64")]
+    let maintenance_due = if let Some(mask) = idle {
+        // The periodic handler owns the last boundary. Classify it using
+        // the same sample that closed the halted interval.
+        account_idle(cpu.data(), mask, elapsed.saturating_sub(1));
+        cpu.data() == 0
+    } else {
+        false
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let maintenance_due = false;
+    let tick = fallback || elapsed != 0;
     tick_handle_global(tick, maintenance_due);
     if tick {
         tick_handle_periodic(frame);
@@ -905,6 +913,12 @@ fn deadline_queue_selftest() {
     assert_eq!(queue.next_deadline(), 100);
     queue.pending.remove(&(200, 1)).unwrap();
     assert_eq!(queue.next_deadline(), 100);
+
+    assert_eq!(queue.consume_ticks(99), 0);
+    assert_eq!(queue.consume_ticks(100), 1);
+    assert_eq!(queue.consume_ticks(100), 0);
+    assert_eq!(queue.consume_ticks(100 + 4 * TICK_NS - 1), 3);
+    assert_eq!(queue.next_deadline(), 100 + 4 * TICK_NS);
 }
 
 /// Reuse the prepared event: this IRQ-off interval performs no allocation.

@@ -1,5 +1,5 @@
 use crate::{
-    arch::driver::apic::{apic_timer, CurrentApic, LocalAPIC},
+    arch::driver::apic::{CurrentApic, LocalAPIC},
     exception::{
         interrupt_context::handle_irq,
         irqdesc::{irq_desc_manager, IrqFlow},
@@ -10,14 +10,17 @@ use crate::{
 use super::TrapFrame;
 
 #[inline]
-fn dispatch_vector(frame: &mut TrapFrame, irq: IrqNumber, maintenance_due: bool) {
+fn dispatch_vector(frame: &mut TrapFrame, irq: IrqNumber, outermost: bool) {
     let desc = irq_desc_manager().lookup_ref(irq);
     let route = desc.map(|desc| (desc, desc.flow()));
-    if maintenance_due && !matches!(route, Some((_, IrqFlow::LocalTimer))) {
-        crate::time::tick_common::run_global_maintenance();
+    if outermost && !matches!(route, Some((_, IrqFlow::LocalTimer))) {
+        // Only a live clockevent IPI route will program the device itself.
+        let clockevent_ipi =
+            irq == super::ipi::IPI_NUM_CLOCKEVENT && matches!(route, Some((_, IrqFlow::Ipi)));
+        crate::time::deadline::exit_idle(clockevent_ipi);
     }
     if let Some((desc, flow)) = route {
-        flow.handle(desc, irq, frame, maintenance_due);
+        flow.handle(desc, irq, frame, outermost);
     } else {
         CurrentApic.send_eoi();
     }
@@ -51,19 +54,7 @@ pub(in crate::arch::x86_64) unsafe fn dispatch_pvm_irq(trap_frame: &mut TrapFram
 #[inline(always)]
 unsafe fn dispatch_irq(trap_frame: &mut TrapFrame, vector: u32) {
     handle_irq(|irq_outermost| {
-        let maintenance_due = irq_outermost && {
-            use crate::time::deadline::IdleWake;
-            let wake = if vector == apic_timer::APIC_TIMER_IRQ_NUM.data() {
-                IdleWake::Timer
-            } else if vector == super::ipi::IPI_NUM_CLOCKEVENT.data() {
-                IdleWake::ClockeventIpi
-            } else {
-                IdleWake::Other
-            };
-            crate::time::deadline::exit_idle(wake)
-        };
-
-        dispatch_vector(trap_frame, IrqNumber::new(vector), maintenance_due);
+        dispatch_vector(trap_frame, IrqNumber::new(vector), irq_outermost);
         false
     });
 }

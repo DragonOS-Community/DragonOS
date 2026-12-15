@@ -7,7 +7,7 @@ use crate::{
     exception::InterruptArch,
     process::{ProcessFlags, ProcessManager},
     sched::{SchedMode, __schedule},
-    time::deadline::{self, IdleWake},
+    time::deadline,
 };
 
 impl ProcessManager {
@@ -39,7 +39,7 @@ impl ProcessManager {
                     }
                 }
                 crate::rcu::idle_exit(rcu_idle);
-                deadline::exit_idle(IdleWake::Other);
+                deadline::exit_idle(false);
                 // The idle task has left RCU quiescence with IRQs still off.
                 #[cfg(not(feature = "pvm"))]
                 unsafe {

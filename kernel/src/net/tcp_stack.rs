@@ -11,7 +11,7 @@ use smoltcp::iface::{Interface, SocketSet, TcpIngressHandler, TcpIngressResult};
 use smoltcp::phy::PacketMeta;
 use smoltcp::wire::IpRepr;
 
-use crate::driver::net::tcp_output::{new_transport_interface, TcpOutputQueue};
+use crate::driver::net::tcp_output::{new_transport_interface, TcpOutputDevice, TcpOutputQueue};
 use crate::driver::net::PacketBuffer;
 use crate::libs::prepared_queue::{Node, Queue};
 use crate::libs::{mutex::Mutex, spinlock::SpinLock};
@@ -225,6 +225,7 @@ impl TcpStack {
     ) -> Self {
         let listeners = Arc::new(TcpListenerRegistry::new());
         let mut sockets = SocketSet::new(Vec::new());
+        sockets.enable_deadlines();
         sockets.set_tcp_listen_registry(Some(listeners.clone()));
         Self {
             namespace,
@@ -447,6 +448,21 @@ impl TcpStack {
         (deadline != NO_DEADLINE).then_some(deadline)
     }
 
+    fn finish_protocol(
+        &self,
+        context: &mut Interface,
+        device: &mut TcpOutputDevice<'_>,
+        sockets: &mut SocketSet<'static, 'static>,
+    ) -> Option<smoltcp::time::Instant> {
+        let now = crate::time::Instant::now().into();
+        context.poll_egress(now, device, sockets);
+        let close_deadline = self.close_defer.reap_closed(now, sockets);
+        match (context.poll_at_after_egress(now, sockets), close_deadline) {
+            (Some(protocol), Some(close)) => Some(core::cmp::min(protocol, close)),
+            (protocol, close) => protocol.or(close),
+        }
+    }
+
     /// Progress one bounded input batch and one ordinary smoltcp output pass.
     /// A caller that queued data must not mistake another poller's ownership
     /// for an idle stack: the next poll pass must run after that owner exits.
@@ -478,6 +494,7 @@ impl TcpStack {
         let mut input_blocked = false;
         let mut feedback_count = 0;
         let mut packets = 0;
+        let mut finished = None;
         for _ in 0..POLL_BUDGET {
             let Ok(device_names) = device_names.as_ref() else {
                 break;
@@ -560,10 +577,20 @@ impl TcpStack {
                 input_blocked = true;
                 break;
             }
-            let mut input = self.input.lock();
-            input.complete(event.value());
+            let drained = {
+                let mut input = self.input.lock();
+                input.complete(event.value());
+                input.events.is_empty()
+            };
+            // Keep the current route and protocol view through egress. Events
+            // queued after this check publish their own poll request.
+            if drained {
+                finished = Some(self.finish_protocol(&mut context, &mut device, &mut sockets));
+                break;
+            }
         }
-        let mut poll_at = match &device_names {
+        // An output pass with no deadline is still a completed pass.
+        let mut poll_at = finished.unwrap_or_else(|| match &device_names {
             Ok(device_names) => {
                 let router = namespace.router();
                 let mut routes =
@@ -574,20 +601,14 @@ impl TcpStack {
                 } else {
                     let mut sockets = self.sockets.lock();
                     let mut context = self.context.lock();
-                    let now: smoltcp::time::Instant = crate::time::Instant::now().into();
                     let mut device =
                         self.output
                             .device(&namespace, &routes, &ruleset, device_names);
-                    context.poll_egress(now, &mut device, &mut sockets);
-                    let close_deadline = self.close_defer.reap_closed(now, &mut sockets);
-                    match (context.poll_at(now, &sockets), close_deadline) {
-                        (Some(protocol), Some(close)) => Some(core::cmp::min(protocol, close)),
-                        (protocol, close) => protocol.or(close),
-                    }
+                    self.finish_protocol(&mut context, &mut device, &mut sockets)
                 }
             }
             Err(_) => None,
-        };
+        });
         // A changed OUTPUT/POST ruleset may have stopped egress (or refused
         // the token for an immediate ACK) before advancing socket state.
         // All FIB and smoltcp guards above have been released; restart once

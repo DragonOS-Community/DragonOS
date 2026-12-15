@@ -175,16 +175,18 @@ pub(super) fn kick_local() {
 pub(super) fn is_current_worker() -> bool {
     let irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
     let current = ProcessManager::current_pcb();
-    let slot = &SLOTS[smp_get_processor_id().data() as usize];
-    let is_worker = {
-        let state = slot.state.lock();
-        state
-            .owner
-            .as_ref()
-            .is_some_and(|owner| Arc::ptr_eq(owner, &current))
-    };
-    // Do not retire a temporary task reference while holding the slot lock.
+    let is_worker = is_local_worker(&current);
     drop(current);
     drop(irq);
     is_worker
+}
+
+/// Compare the running task with its local daemon while IRQs are disabled.
+pub(super) fn is_local_worker(current: &Arc<ProcessControlBlock>) -> bool {
+    let slot = &SLOTS[smp_get_processor_id().data() as usize];
+    let state = slot.state.lock();
+    state
+        .owner
+        .as_ref()
+        .is_some_and(|owner| Arc::ptr_eq(owner, current))
 }

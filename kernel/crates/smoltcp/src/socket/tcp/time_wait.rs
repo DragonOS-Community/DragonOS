@@ -325,6 +325,51 @@ mod tests {
     }
 
     #[test]
+    fn tcp_dispatch_uses_occupied_slots_after_reuse() {
+        let mut sockets = SocketSet::new(vec![]);
+        let first = sockets.add(empty());
+        let previous = sockets.add(old());
+        let spare = sockets.add(listener());
+        sockets.remove(first);
+        let mut cx = context();
+        cx.set_now(Instant::from_secs(2));
+        // The first occupied item follows a hole. Its diagnostic handle
+        // cannot redirect a lookup into the listener.
+        sockets.items_mut().next().unwrap().meta.handle = spare;
+        assert!(sockets
+            .process_tcp_sockets(&mut cx, PacketMeta::default(), &ip(), &syn(2100, 3001))
+            .is_some());
+        assert_eq!(sockets.get::<Socket>(previous).state(), State::Closed);
+        assert_eq!(sockets.get::<Socket>(spare).state(), State::SynReceived);
+
+        let next = sockets.add(listener());
+        assert_eq!(first, next);
+        // A retransmission still belongs to the existing connection.
+        assert!(sockets
+            .process_tcp_sockets(&mut cx, PacketMeta::default(), &ip(), &syn(2100, 3001))
+            .is_some());
+        assert_eq!(sockets.get::<Socket>(next).state(), State::Listen);
+        assert_eq!(sockets.get::<Socket>(spare).state(), State::SynReceived);
+    }
+
+    #[test]
+    fn tcp_connect_checks_conflicts_by_slot() {
+        let mut sockets = SocketSet::new(vec![]);
+        let previous = sockets.add(old());
+        let next = sockets.add(empty());
+        sockets.items_mut().next().unwrap().meta.handle = next;
+        let (local, remote) = endpoints();
+        let mut cx = context();
+        cx.set_now(Instant::from_millis(1500));
+        assert_eq!(
+            sockets.connect_tcp(next, &mut cx, remote, local, TimeWaitReuse::Explicit),
+            Err(ConnectError::AddressInUse)
+        );
+        assert_eq!(sockets.get::<Socket>(previous).state(), State::TimeWait);
+        assert_eq!(sockets.get::<Socket>(next).state(), State::Closed);
+    }
+
+    #[test]
     fn compact_and_attached_reopen_ignore_slot_order() {
         for compact in [false, true] {
             for listener_first in [false, true] {

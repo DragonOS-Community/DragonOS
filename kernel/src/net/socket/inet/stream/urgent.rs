@@ -79,15 +79,11 @@ impl TcpSocket {
     }
 
     pub(super) fn notify_urgent_owner(&self) {
-        let notification = match self.inner.read().as_ref() {
-            Some(inner::Inner::Established(owner)) => {
-                owner.with_mut(|socket| socket.take_urgent_notification())
-            }
-            Some(inner::Inner::Connecting(owner)) => {
-                owner.with_mut(|socket| socket.take_urgent_notification())
-            }
-            _ => false,
-        };
+        let notification = self
+            .inner
+            .read()
+            .as_ref()
+            .is_some_and(inner::Inner::take_urgent_notification);
         if notification {
             let file = self.owner_file.lock().clone().upgrade();
             if let Some(file) = file {

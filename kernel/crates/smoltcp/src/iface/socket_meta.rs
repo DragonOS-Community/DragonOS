@@ -45,6 +45,11 @@ impl Meta {
     /// See also `iface::NeighborCache::SILENT_TIME`.
     pub const DISCOVERY_SILENT_TIME: Duration = Duration::from_millis(1_000);
 
+    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+    pub(super) fn neighbor_active(&self) -> bool {
+        matches!(self.neighbor_state, NeighborState::Active)
+    }
+
     pub fn poll_at<F>(&self, socket_poll_at: PollAt, has_neighbor: F) -> PollAt
     where
         F: Fn(IpAddress) -> bool,

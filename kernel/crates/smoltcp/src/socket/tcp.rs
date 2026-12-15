@@ -1254,6 +1254,62 @@ impl<'a> Socket<'a> {
         Ok(())
     }
 
+    /// Run only the congestion update for a previously scheduled, still
+    /// idle transport. A caller must have checked route and policy validity.
+    #[cfg(feature = "alloc")]
+    pub(crate) fn maintain_idle(&mut self, cx: &mut Context) -> bool {
+        let Some((wake, maintenance)) = self.idle_schedule(cx, true) else {
+            return false;
+        };
+        if maintenance > cx.now().total_millis() || wake <= PollAt::Time(cx.now()) {
+            return false;
+        }
+        self.congestion_controller
+            .inner_mut()
+            .pre_transmit(cx.now());
+        self.notify_lifecycle();
+        true
+    }
+
+    /// Return the next protocol deadline and the first millisecond at
+    /// which congestion control needs another pre-transmit call. The
+    /// latter is only checked on an existing poll and never wakes the CPU.
+    #[cfg(feature = "alloc")]
+    pub(crate) fn idle_schedule(
+        &self,
+        cx: &mut Context,
+        stable_path: bool,
+    ) -> Option<(PollAt, i64)> {
+        if self.is_listening() && self.tuple.is_none() && self.output_ip_mtu.is_none() {
+            return Some((PollAt::Ingress, i64::MAX));
+        }
+        if !stable_path
+            || self.state != State::Established
+            || self.output_ip_mtu.is_none()
+            || self.tuple.is_none()
+            || self.remote_last_ts.is_none()
+            || self.send_queue() != 0
+            || self.remote_last_seq != self.local_seq_no
+            || self.mtu_retry_hint.is_some()
+            || self.mtu_retry_at.is_some()
+            || self.policy_retry_at.is_some()
+            || self.pmtu_retransmitting
+            || !matches!(self.timer, Timer::Idle { .. })
+            || self.ack_to_transmit()
+            || self.window_to_update()
+        {
+            return None;
+        }
+        let maintenance = match &self.congestion_controller {
+            #[cfg(feature = "socket-tcp-cubic")]
+            congestion::AnyController::Cubic(c) => c.next_update_ms()?,
+            #[cfg(feature = "socket-tcp-reno")]
+            congestion::AnyController::Reno(_) => i64::MAX,
+            congestion::AnyController::None(_) => i64::MAX,
+        };
+        Some((self.poll_at(cx), maintenance))
+    }
+
     pub fn output_ip_mtu(&self) -> Option<usize> {
         self.output_ip_mtu
     }
@@ -2364,6 +2420,10 @@ impl<'a> Socket<'a> {
         if let Some((_, state)) = self.rx_urgent.as_mut() {
             *state = UrgentState::Read;
         }
+    }
+
+    pub fn has_urgent_notification(&self) -> bool {
+        self.urgent_notification
     }
 
     pub fn take_urgent_notification(&mut self) -> bool {
@@ -4574,6 +4634,170 @@ mod test {
 
     fn socket_established() -> TestSocket {
         socket_established_with_buffer_sizes(64, 64)
+    }
+
+    #[cfg(all(feature = "alloc", feature = "medium-ip"))]
+    #[test]
+    fn idle_transport_refreshes_mtu_without_invalidating_retry_hints() {
+        for cache_path in [false, true] {
+            let (mut iface, mut set, mut device) = crate::tests::setup(crate::phy::Medium::Ip);
+            set.enable_deadlines();
+            let mut s = socket_established();
+            s.set_congestion_control(CongestionControl::None);
+            s.remote_last_ts = Some(Instant::ZERO);
+            let h = set.add(s.socket);
+            iface.poll_egress(Instant::ZERO, &mut device, &mut set);
+            assert_eq!(set.get::<Socket>(h).output_ip_mtu(), Some(1500));
+            device.cache_path = cache_path;
+            for (time, mtu) in [(1, 1280), (2, 1400), (3, 1500)] {
+                device.max_transmission_unit = mtu;
+                let now = Instant::from_millis(time);
+                iface.poll_egress(now, &mut device, &mut set);
+                assert_eq!(set.get::<Socket>(h).output_ip_mtu(), Some(mtu));
+                assert_eq!(iface.poll_at_after_egress(now, &mut set), None);
+            }
+            assert!(device.tx_queue.is_empty());
+        }
+    }
+
+    #[cfg(all(feature = "alloc", feature = "medium-ip"))]
+    #[test]
+    fn idle_transport_rechecks_a_path_that_becomes_uncacheable() {
+        let (mut iface, mut set, mut device) = crate::tests::setup(crate::phy::Medium::Ip);
+        set.enable_deadlines();
+        let mut s = socket_established();
+        s.set_congestion_control(CongestionControl::None);
+        s.remote_last_ts = Some(Instant::ZERO);
+        let h = set.add(s.socket);
+        iface.poll_egress(Instant::ZERO, &mut device, &mut set);
+        let now = Instant::from_millis(1);
+        assert_eq!(set.next_due(0, now), None);
+
+        // The first probe still sees the old path. The last probe finds
+        // that translation or MTU exceptions now require a full dispatch.
+        device.first_path.set(Some(1500));
+        device.cache_path = false;
+        device.max_transmission_unit = 1280;
+        iface.poll_egress(now, &mut device, &mut set);
+        assert_eq!(
+            iface.poll_at_after_egress(now, &mut set),
+            Some(Instant::ZERO)
+        );
+        assert_eq!(set.next_due(0, now), Some(h));
+
+        // While there is no generation, even a second change must be
+        // observed. Restore the original generation on the same connection.
+        for (ms, cache, mtu) in [(1, false, 1280), (2, false, 1400), (3, true, 1500)] {
+            device.cache_path = cache;
+            device.max_transmission_unit = mtu;
+            let at = Instant::from_millis(ms);
+            iface.poll_egress(at, &mut device, &mut set);
+            assert_eq!(set.get::<Socket>(h).output_ip_mtu(), Some(mtu));
+            assert_eq!(iface.poll_at_after_egress(at, &mut set), None);
+            assert_eq!(set.next_due(0, at), (!cache).then_some(h));
+        }
+        assert!(device.tx_queue.is_empty());
+    }
+
+    #[cfg(all(feature = "alloc", feature = "medium-ip"))]
+    #[test]
+    fn sleep_until_timeout_or_mutable_access() {
+        let (mut iface, mut set, mut device) = crate::tests::setup(crate::phy::Medium::Ip);
+        set.enable_deadlines();
+        let mut s = socket_established();
+        s.set_congestion_control(CongestionControl::None);
+        s.remote_last_ts = Some(Instant::ZERO);
+        s.set_timeout(Some(Duration::from_millis(50)));
+        let h = set.add(s.socket);
+        iface.poll_egress(Instant::ZERO, &mut device, &mut set);
+        assert_eq!(set.next_due(0, Instant::from_millis(49)), None);
+        let due = Instant::from_millis(50);
+        assert_eq!(iface.poll_at(Instant::ZERO, &set), Some(due));
+        assert_eq!(set.get::<Socket>(h).state(), State::Established);
+        assert_eq!(set.next_due(0, Instant::from_millis(49)), None);
+        let _ = set.get_mut::<Socket>(h);
+        assert_eq!(set.next_due(0, Instant::from_millis(49)), Some(h));
+        iface.poll_egress(Instant::from_millis(10), &mut device, &mut set);
+        assert_eq!(set.next_due(0, Instant::from_millis(49)), None);
+        iface.poll_egress(due, &mut device, &mut set);
+        assert_eq!(set.get::<Socket>(h).state(), State::Closed);
+        assert_eq!(set.next_due(0, Instant::from_millis(49)), Some(h));
+    }
+
+    #[cfg(all(feature = "alloc", feature = "medium-ip", feature = "socket-tcp-cubic"))]
+    #[test]
+    fn cubic_idle_maintenance_matches_full_dispatch() {
+        let run = |indexed| {
+            let (mut iface, mut set, mut device) = crate::tests::setup(crate::phy::Medium::Ip);
+            if indexed {
+                set.enable_deadlines();
+            }
+            let mut s = socket_established();
+            s.set_congestion_control(CongestionControl::Cubic);
+            s.remote_last_ts = Some(Instant::ZERO);
+            s.set_timeout(Some(Duration::from_millis(2000)));
+            let h = set.add(s.socket);
+            let mut snapshots = alloc::vec::Vec::new();
+            for us in [
+                0, 1700, 100999, 101000, 201000, 490000, 510000, 700000, 701000,
+            ] {
+                if us == 510000 {
+                    device.max_transmission_unit = 1280;
+                }
+                if us == 701000 {
+                    set.get_mut::<Socket>(h).send_slice(b"later").unwrap();
+                }
+                let now = Instant::from_micros(us);
+                let _ = iface.poll_egress(now, &mut device, &mut set);
+                let wake = iface.poll_at_after_egress(now, &mut set);
+                assert_eq!(wake, iface.poll_at(now, &set));
+                let socket = set.get::<Socket>(h);
+                let congestion::AnyController::Cubic(c) = &socket.congestion_controller else {
+                    panic!()
+                };
+                snapshots.push((
+                    socket.state(),
+                    socket.cwnd(),
+                    c.next_update_ms(),
+                    wake,
+                    socket.output_ip_mtu(),
+                    device.tx_queue.len(),
+                ));
+            }
+            assert_eq!(device.tx_queue.len(), 1);
+            snapshots
+        };
+        assert_eq!(run(false), run(true));
+    }
+
+    #[cfg(all(feature = "alloc", feature = "medium-ip", feature = "socket-tcp-cubic"))]
+    #[test]
+    fn cubic_maintenance_does_not_wake_idle_transport() {
+        let (mut iface, mut set, mut device) = crate::tests::setup(crate::phy::Medium::Ip);
+        set.enable_deadlines();
+        let mut s = socket_established();
+        s.set_congestion_control(CongestionControl::Cubic);
+        s.remote_last_ts = Some(Instant::ZERO);
+        let h = set.add(s.socket);
+        iface.poll_egress(Instant::ZERO, &mut device, &mut set);
+        assert_eq!(set.next_due(0, Instant::from_millis(102)), Some(h));
+        let now = Instant::from_millis(1);
+        iface.poll_egress(now, &mut device, &mut set);
+        assert_eq!(set.next_due(0, Instant::from_millis(100)), None);
+        assert_eq!(iface.poll_at(now, &set), None);
+        for (at, next) in [(100, 101), (101, 201)] {
+            iface.poll_egress(Instant::from_millis(at), &mut device, &mut set);
+            let congestion::AnyController::Cubic(c) = &set.get::<Socket>(h).congestion_controller
+            else {
+                panic!()
+            };
+            assert_eq!(c.next_update_ms(), Some(next));
+        }
+        assert!(device.tx_queue.is_empty());
+        set.get_mut::<Socket>(h).send_slice(b"hello").unwrap();
+        iface.poll_egress(Instant::from_millis(102), &mut device, &mut set);
+        assert_eq!(device.tx_queue.len(), 1);
+        assert_eq!(set.next_due(0, Instant::from_millis(102)), Some(h));
     }
 
     fn pmtu_dispatch(

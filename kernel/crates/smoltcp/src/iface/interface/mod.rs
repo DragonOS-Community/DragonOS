@@ -44,7 +44,7 @@ use super::fragmentation::{Fragmenter, FragmentsBuffer};
 
 #[cfg(any(feature = "medium-ethernet", feature = "medium-ieee802154"))]
 use super::neighbor::{Answer as NeighborAnswer, Cache as NeighborCache};
-use super::socket_set::SocketSet;
+use super::socket_set::{Item, SocketSet};
 use crate::config::IFACE_MAX_ADDR_COUNT;
 #[cfg(feature = "proto-sixlowpan")]
 use crate::config::IFACE_MAX_SIXLOWPAN_ADDRESS_CONTEXT_COUNT;
@@ -1012,6 +1012,11 @@ impl Interface {
         device: &mut (impl Device + ?Sized),
         sockets: &mut SocketSet<'_, '_>,
     ) -> PollResult {
+        #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+        {
+            sockets.completed_egress = None;
+            sockets.retry_path = false;
+        }
         self.inner.now = timestamp;
 
         if !device.policy_current() {
@@ -1094,6 +1099,34 @@ impl Interface {
     /// [poll]: #method.poll
     /// [Instant]: struct.Instant.html
     pub fn poll_at(&mut self, timestamp: Instant, sockets: &SocketSet<'_, '_>) -> Option<Instant> {
+        self.poll_at_inner(timestamp, sockets, None)
+    }
+
+    /// Query in the same transport transaction as poll_egress. Close processing
+    /// may remove or modify slots between the two calls.
+    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+    pub fn poll_at_after_egress(
+        &mut self,
+        timestamp: Instant,
+        sockets: &mut SocketSet<'_, '_>,
+    ) -> Option<Instant> {
+        if core::mem::take(&mut sockets.retry_path) {
+            return Some(Instant::ZERO);
+        }
+        let cached = if sockets.completed_egress.take() == Some(timestamp) {
+            sockets.earliest_deadline().ok()
+        } else {
+            None
+        };
+        self.poll_at_inner(timestamp, sockets, cached)
+    }
+
+    fn poll_at_inner(
+        &mut self,
+        timestamp: Instant,
+        sockets: &SocketSet<'_, '_>,
+        cached: Option<Option<Instant>>,
+    ) -> Option<Instant> {
         self.inner.now = timestamp;
 
         #[cfg(feature = "_proto-fragmentation")]
@@ -1106,22 +1139,12 @@ impl Interface {
         #[cfg(not(feature = "multicast"))]
         let multicast_retry_at: Option<Instant> = None;
 
-        let inner = &mut self.inner;
-
-        let active = sockets
-            .items()
-            .filter_map(move |item| {
-                let socket_poll_at = item.socket.poll_at(inner);
-                match item
-                    .meta
-                    .poll_at(socket_poll_at, |ip_addr| inner.has_neighbor(&ip_addr))
-                {
-                    PollAt::Ingress => None,
-                    PollAt::Time(instant) => Some(instant),
-                    PollAt::Now => Some(Instant::from_millis(0)),
-                }
-            })
-            .min();
+        let active = cached.unwrap_or_else(|| {
+            sockets
+                .items()
+                .filter_map(|item| self.socket_poll_at(item))
+                .min()
+        });
         #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
         {
             active
@@ -1133,6 +1156,15 @@ impl Interface {
         #[cfg(not(all(feature = "alloc", feature = "socket-tcp")))]
         {
             active.into_iter().chain(multicast_retry_at).min()
+        }
+    }
+
+    fn socket_poll_at(&mut self, item: &Item<'_>) -> Option<Instant> {
+        let at = item.socket.poll_at(&mut self.inner);
+        match item.meta.poll_at(at, |addr| self.inner.has_neighbor(&addr)) {
+            PollAt::Ingress => None,
+            PollAt::Time(instant) => Some(instant),
+            PollAt::Now => Some(Instant::ZERO),
         }
     }
 
@@ -1304,163 +1336,244 @@ impl Interface {
         #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
         sockets.expire_tcp_time_wait(self.inner.now);
 
+        let mut result = PollResult::None;
+        #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+        if sockets.has_deadlines() {
+            let path = device.stable_tcp_path();
+            sockets.prepare_egress(path);
+            let mut start = 0;
+            let mut probes = if path.is_some() {
+                sockets.probe_budget()
+            } else {
+                0
+            };
+            let mut linear = false;
+            let mut complete = true;
+            while let Some(handle) = if probes == 0 {
+                sockets.next_linear(start, self.inner.now)
+            } else {
+                sockets.next_due(start, self.inner.now)
+            } {
+                linear = probes == 0;
+                probes = probes.saturating_sub(1);
+                let (item, next, maintenance_due) = sockets.due_item(handle, self.inner.now);
+                start = next;
+                // A scheduled congestion update must still observe intervening
+                // policy and path changes, including shared MTU exceptions.
+                if maintenance_due && device.stable_tcp_path() != path {
+                    sockets.rebuild_deadlines(true);
+                    sockets.retry_path = true;
+                    return result;
+                }
+                let maintained = maintenance_due
+                    && device.policy_current()
+                    && item.meta.neighbor_active()
+                    && crate::socket::tcp::Socket::downcast_mut(&mut item.socket)
+                        .is_some_and(|socket| socket.maintain_idle(&mut self.inner));
+                if !maintained && self.socket_egress_one(device, item, &mut result).is_break() {
+                    sockets.recheck_slot(handle);
+                    complete = false;
+                    break;
+                }
+                if !item.meta.neighbor_active() {
+                    sockets.recheck_slot(handle);
+                    continue;
+                }
+                let (wake, maintenance) = match crate::socket::tcp::Socket::downcast(&item.socket)
+                    .and_then(|socket| socket.idle_schedule(&mut self.inner, path.is_some()))
+                {
+                    Some((at, ms)) => {
+                        let at = match at {
+                            PollAt::Ingress => None,
+                            PollAt::Time(t) => Some(t),
+                            PollAt::Now => Some(Instant::ZERO),
+                        };
+                        (at, ms.saturating_mul(1000))
+                    }
+                    None => (self.socket_poll_at(item), i64::MIN),
+                };
+                sockets.record_schedule(handle, wake, maintenance, linear);
+            }
+            if path.is_some() && device.stable_tcp_path() != path {
+                sockets.rebuild_deadlines(true);
+                sockets.retry_path = true;
+                return result;
+            }
+            if linear {
+                sockets.rebuild_deadlines(false);
+            }
+            sockets.completed_egress = complete.then_some(self.inner.now);
+            return result;
+        }
+        for item in sockets.items_mut() {
+            if self.socket_egress_one(device, item, &mut result).is_break() {
+                break;
+            }
+        }
+        result
+    }
+
+    fn socket_egress_one(
+        &mut self,
+        device: &mut (impl Device + ?Sized),
+        item: &mut Item<'_>,
+        progress: &mut PollResult,
+    ) -> core::ops::ControlFlow<()> {
+        use core::ops::ControlFlow;
+
         enum EgressError {
             MtuRetry(usize),
             Exhausted,
             Dispatch,
         }
 
-        let mut result = PollResult::None;
-        for item in sockets.items_mut() {
-            // A changed policy may require a different route, interface name,
-            // or NAT view. Leave this socket and every later one untouched;
-            // the integration will restart the poll with a fresh snapshot.
-            if !device.policy_current() {
-                break;
-            }
-            if !item
-                .meta
-                .egress_permitted(self.inner.now, |ip_addr| self.inner.has_neighbor(&ip_addr))
-            {
-                continue;
-            }
-
-            let mut neighbor_addr = None;
-            let policy_dropped = core::cell::Cell::new(false);
-            #[cfg(feature = "socket-tcp")]
-            #[allow(unreachable_patterns)]
-            let tcp_mtu =
-                match &item.socket {
-                    Socket::Tcp(socket) => socket
-                        .local_endpoint()
-                        .zip(socket.remote_endpoint())
-                        .map(|(local, remote)| {
-                            device.outbound_tcp_mtu(local, remote, socket.egress_meta())
-                        }),
-                    _ => None,
-                };
-            #[cfg(feature = "socket-tcp")]
-            let tcp_mtu_generation = device.outbound_tcp_mtu_generation();
-            let mut respond = |inner: &mut InterfaceInner, meta: PacketMeta, response: Packet| {
-                neighbor_addr = Some(response.ip_repr().dst_addr());
-                let t = device.transmit(inner.now).ok_or_else(|| {
-                    net_debug!("failed to transmit IP: device exhausted");
-                    EgressError::Exhausted
-                })?;
-
-                match inner.dispatch_ip(t, meta, response, &mut self.fragmenter) {
-                    Ok(()) => {}
-                    Err(DispatchError::PolicyDrop) => policy_dropped.set(true),
-                    Err(DispatchError::Exhausted) => return Err(EgressError::Exhausted),
-                    Err(DispatchError::MtuRetry(mtu)) => return Err(EgressError::MtuRetry(mtu)),
-                    Err(DispatchError::NoRoute | DispatchError::NeighborPending) => {
-                        return Err(EgressError::Dispatch);
-                    }
-                }
-
-                result = PollResult::SocketStateChanged;
-
-                Ok(())
-            };
-
-            let result = match &mut item.socket {
-                #[cfg(feature = "socket-raw")]
-                Socket::Raw(socket) => socket.dispatch(&mut self.inner, |inner, (ip, raw)| {
-                    respond(
-                        inner,
-                        PacketMeta::default(),
-                        Packet::new(ip, IpPayload::Raw(raw)),
-                    )
-                }),
-                #[cfg(feature = "socket-icmp")]
-                Socket::Icmp(socket) => {
-                    socket.dispatch(&mut self.inner, |inner, response| match response {
-                        #[cfg(feature = "proto-ipv4")]
-                        (IpRepr::Ipv4(ipv4_repr), IcmpRepr::Ipv4(icmpv4_repr)) => respond(
-                            inner,
-                            PacketMeta::default(),
-                            Packet::new_ipv4(ipv4_repr, IpPayload::Icmpv4(icmpv4_repr)),
-                        ),
-                        #[cfg(feature = "proto-ipv6")]
-                        (IpRepr::Ipv6(ipv6_repr), IcmpRepr::Ipv6(icmpv6_repr)) => respond(
-                            inner,
-                            PacketMeta::default(),
-                            Packet::new_ipv6(ipv6_repr, IpPayload::Icmpv6(icmpv6_repr)),
-                        ),
-                        #[allow(unreachable_patterns)]
-                        _ => unreachable!(),
-                    })
-                }
-                #[cfg(feature = "socket-udp")]
-                Socket::Udp(socket) => {
-                    socket.dispatch(&mut self.inner, |inner, meta, (ip, udp, payload)| {
-                        respond(inner, meta, Packet::new(ip, IpPayload::Udp(udp, payload)))
-                    })
-                }
-                #[cfg(feature = "socket-tcp")]
-                Socket::Tcp(socket) => {
-                    let meta = socket.egress_meta();
-                    let mtu = tcp_mtu.unwrap_or_else(|| self.inner.ip_mtu());
-                    socket
-                        .dispatch_with_mtu_policy_generation(
-                            &mut self.inner,
-                            mtu,
-                            tcp_mtu_generation,
-                            |inner, (ip, tcp)| {
-                                match respond(inner, meta, Packet::new(ip, IpPayload::Tcp(tcp))) {
-                                    Err(EgressError::MtuRetry(mtu)) => {
-                                        return Ok(
-                                            crate::socket::tcp::TcpPacketAdmission::MtuRetry(mtu),
-                                        )
-                                    }
-                                    result => result?,
-                                }
-                                Ok(if policy_dropped.replace(false) {
-                                    crate::socket::tcp::TcpPacketAdmission::PolicyDropped
-                                } else {
-                                    crate::socket::tcp::TcpPacketAdmission::Admitted
-                                })
-                            },
-                        )
-                        .map(|_| ())
-                }
-                #[cfg(feature = "socket-dhcpv4")]
-                Socket::Dhcpv4(socket) => {
-                    socket.dispatch(&mut self.inner, |inner, (ip, udp, dhcp)| {
-                        respond(
-                            inner,
-                            PacketMeta::default(),
-                            Packet::new_ipv4(ip, IpPayload::Dhcpv4(udp, dhcp)),
-                        )
-                    })
-                }
-                #[cfg(feature = "socket-dns")]
-                Socket::Dns(socket) => socket.dispatch(&mut self.inner, |inner, (ip, udp, dns)| {
-                    respond(
-                        inner,
-                        PacketMeta::default(),
-                        Packet::new(ip, IpPayload::Udp(udp, dns)),
-                    )
-                }),
-            };
-
-            match result {
-                Err(EgressError::Exhausted) => break, // Device buffer full.
-                Err(EgressError::Dispatch) => {
-                    // `NeighborCache` already takes care of rate limiting the neighbor discovery
-                    // requests from the socket. However, without an additional rate limiting
-                    // mechanism, we would spin on every socket that has yet to discover its
-                    // neighbor.
-                    item.meta.neighbor_missing(
-                        self.inner.now,
-                        neighbor_addr.expect("non-IP response packet"),
-                    );
-                }
-                Err(EgressError::MtuRetry(_)) => {}
-                Ok(()) => {}
-            }
+        // A changed policy may require a different route, interface name,
+        // or NAT view. Leave this socket and every later one untouched;
+        // the integration will restart the poll with a fresh snapshot.
+        if !device.policy_current() {
+            return ControlFlow::Break(());
         }
-        result
+        if !item
+            .meta
+            .egress_permitted(self.inner.now, |ip_addr| self.inner.has_neighbor(&ip_addr))
+        {
+            return ControlFlow::Continue(());
+        }
+
+        let mut neighbor_addr = None;
+        let policy_dropped = core::cell::Cell::new(false);
+        #[cfg(feature = "socket-tcp")]
+        #[allow(unreachable_patterns)]
+        let tcp_mtu = match &item.socket {
+            Socket::Tcp(socket) => {
+                socket
+                    .local_endpoint()
+                    .zip(socket.remote_endpoint())
+                    .map(|(local, remote)| {
+                        device.outbound_tcp_mtu(local, remote, socket.egress_meta())
+                    })
+            }
+            _ => None,
+        };
+        #[cfg(feature = "socket-tcp")]
+        let tcp_mtu_generation = device.outbound_tcp_mtu_generation();
+        let mut respond = |inner: &mut InterfaceInner, meta: PacketMeta, response: Packet| {
+            neighbor_addr = Some(response.ip_repr().dst_addr());
+            let t = device.transmit(inner.now).ok_or_else(|| {
+                net_debug!("failed to transmit IP: device exhausted");
+                EgressError::Exhausted
+            })?;
+
+            match inner.dispatch_ip(t, meta, response, &mut self.fragmenter) {
+                Ok(()) => {}
+                Err(DispatchError::PolicyDrop) => policy_dropped.set(true),
+                Err(DispatchError::Exhausted) => return Err(EgressError::Exhausted),
+                Err(DispatchError::MtuRetry(mtu)) => return Err(EgressError::MtuRetry(mtu)),
+                Err(DispatchError::NoRoute | DispatchError::NeighborPending) => {
+                    return Err(EgressError::Dispatch);
+                }
+            }
+
+            *progress = PollResult::SocketStateChanged;
+
+            Ok(())
+        };
+
+        let result = match &mut item.socket {
+            #[cfg(feature = "socket-raw")]
+            Socket::Raw(socket) => socket.dispatch(&mut self.inner, |inner, (ip, raw)| {
+                respond(
+                    inner,
+                    PacketMeta::default(),
+                    Packet::new(ip, IpPayload::Raw(raw)),
+                )
+            }),
+            #[cfg(feature = "socket-icmp")]
+            Socket::Icmp(socket) => {
+                socket.dispatch(&mut self.inner, |inner, response| match response {
+                    #[cfg(feature = "proto-ipv4")]
+                    (IpRepr::Ipv4(ipv4_repr), IcmpRepr::Ipv4(icmpv4_repr)) => respond(
+                        inner,
+                        PacketMeta::default(),
+                        Packet::new_ipv4(ipv4_repr, IpPayload::Icmpv4(icmpv4_repr)),
+                    ),
+                    #[cfg(feature = "proto-ipv6")]
+                    (IpRepr::Ipv6(ipv6_repr), IcmpRepr::Ipv6(icmpv6_repr)) => respond(
+                        inner,
+                        PacketMeta::default(),
+                        Packet::new_ipv6(ipv6_repr, IpPayload::Icmpv6(icmpv6_repr)),
+                    ),
+                    #[allow(unreachable_patterns)]
+                    _ => unreachable!(),
+                })
+            }
+            #[cfg(feature = "socket-udp")]
+            Socket::Udp(socket) => {
+                socket.dispatch(&mut self.inner, |inner, meta, (ip, udp, payload)| {
+                    respond(inner, meta, Packet::new(ip, IpPayload::Udp(udp, payload)))
+                })
+            }
+            #[cfg(feature = "socket-tcp")]
+            Socket::Tcp(socket) => {
+                let meta = socket.egress_meta();
+                let mtu = tcp_mtu.unwrap_or_else(|| self.inner.ip_mtu());
+                socket
+                    .dispatch_with_mtu_policy_generation(
+                        &mut self.inner,
+                        mtu,
+                        tcp_mtu_generation,
+                        |inner, (ip, tcp)| {
+                            match respond(inner, meta, Packet::new(ip, IpPayload::Tcp(tcp))) {
+                                Err(EgressError::MtuRetry(mtu)) => {
+                                    return Ok(crate::socket::tcp::TcpPacketAdmission::MtuRetry(
+                                        mtu,
+                                    ))
+                                }
+                                result => result?,
+                            }
+                            Ok(if policy_dropped.replace(false) {
+                                crate::socket::tcp::TcpPacketAdmission::PolicyDropped
+                            } else {
+                                crate::socket::tcp::TcpPacketAdmission::Admitted
+                            })
+                        },
+                    )
+                    .map(|_| ())
+            }
+            #[cfg(feature = "socket-dhcpv4")]
+            Socket::Dhcpv4(socket) => socket.dispatch(&mut self.inner, |inner, (ip, udp, dhcp)| {
+                respond(
+                    inner,
+                    PacketMeta::default(),
+                    Packet::new_ipv4(ip, IpPayload::Dhcpv4(udp, dhcp)),
+                )
+            }),
+            #[cfg(feature = "socket-dns")]
+            Socket::Dns(socket) => socket.dispatch(&mut self.inner, |inner, (ip, udp, dns)| {
+                respond(
+                    inner,
+                    PacketMeta::default(),
+                    Packet::new(ip, IpPayload::Udp(udp, dns)),
+                )
+            }),
+        };
+
+        match result {
+            Err(EgressError::Exhausted) => return ControlFlow::Break(()),
+            Err(EgressError::Dispatch) => {
+                // `NeighborCache` already takes care of rate limiting the neighbor discovery
+                // requests from the socket. However, without an additional rate limiting
+                // mechanism, we would spin on every socket that has yet to discover its
+                // neighbor.
+                item.meta.neighbor_missing(
+                    self.inner.now,
+                    neighbor_addr.expect("non-IP response packet"),
+                );
+            }
+            Err(EgressError::MtuRetry(_)) => {}
+            Ok(()) => {}
+        }
+        ControlFlow::Continue(())
     }
 }
 

@@ -1240,23 +1240,24 @@ impl Listening {
         // endpoint was validated when the listener was created.
         let policies = self.pmtu_policies;
         for bound in &mut self.inners {
-            let mut rearmed = false;
-            bound.with_mut::<tcp::Socket, _, _>(|socket| {
-                if socket.state() == tcp::State::Closed {
-                    socket.set_listen_keep_alive(self.keepalive);
-                    socket
-                        .set_listen_pmtu_policies(policies)
-                        .expect("validated PMTU policy");
-                    socket.set_listen_bound_device(NonZeroU32::new(
-                        self.device_binding.ifindex() as u32
-                    ));
-                    socket
-                        .listen(self.listen_addr)
-                        .expect("valid listener endpoint");
-                    rearmed = true;
-                }
-            });
-            if rearmed {
+            if bound
+                .update_if(
+                    |socket| socket.state() == tcp::State::Closed,
+                    |socket| {
+                        socket.set_listen_keep_alive(self.keepalive);
+                        socket
+                            .set_listen_pmtu_policies(policies)
+                            .expect("validated PMTU policy");
+                        socket.set_listen_bound_device(NonZeroU32::new(
+                            self.device_binding.ifindex() as u32,
+                        ));
+                        socket
+                            .listen(self.listen_addr)
+                            .expect("valid listener endpoint");
+                    },
+                )
+                .is_some()
+            {
                 bound.pmtu_policies = policies;
             }
         }
@@ -1579,7 +1580,7 @@ impl Established {
         broadcast: bool,
     ) -> super::TcpPoll {
         self.inner
-            .with_mut::<smoltcp::socket::tcp::Socket, _, _>(|socket| {
+            .with::<smoltcp::socket::tcp::Socket, _, _>(|socket| {
                 let state = socket.state();
                 // FIN received states: peer has closed their side
                 let fin_received = matches!(
@@ -1702,6 +1703,20 @@ impl Inner {
             Inner::Established(est) => est.with_mut(f),
             Inner::Closed(_) => {}
         }
+    }
+
+    pub(super) fn take_urgent_notification(&self) -> bool {
+        let bound = match self {
+            Inner::Connecting(conn) => &conn.inner,
+            Inner::Established(est) => &est.inner,
+            _ => return false,
+        };
+        bound
+            .update_if(
+                tcp::Socket::has_urgent_notification,
+                tcp::Socket::take_urgent_notification,
+            )
+            .unwrap_or(false)
     }
 
     pub(super) fn connect_inherited_binding(&self) -> bool {

@@ -5,7 +5,7 @@ use system_error::SystemError;
 
 use crate::{
     driver::irqchip::{riscv_intc::riscv_intc_init, riscv_sifive_plic::riscv_sifive_plic_init},
-    exception::{InterruptArch, IrqFlags, IrqFlagsGuard, IrqNumber},
+    exception::{InterruptArch, IrqFlagsGuard, IrqNumber},
     libs::align::align_up,
 };
 
@@ -41,16 +41,7 @@ impl InterruptArch for RiscV64InterruptArch {
     unsafe fn save_and_disable_irq() -> IrqFlagsGuard {
         let sie = riscv::register::sstatus::read().sie();
         riscv::register::sstatus::clear_sie();
-        IrqFlagsGuard::new(IrqFlags::new(sie.into()))
-    }
-
-    unsafe fn restore_irq(flags: IrqFlags) {
-        let sie: bool = flags.flags() != 0;
-        if sie {
-            riscv::register::sstatus::set_sie();
-        } else {
-            riscv::register::sstatus::clear_sie();
-        }
+        IrqFlagsGuard::new(sie)
     }
 
     fn probe_total_irq_num() -> u32 {

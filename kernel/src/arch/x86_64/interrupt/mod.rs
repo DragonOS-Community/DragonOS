@@ -16,7 +16,7 @@ use system_error::SystemError;
 
 use crate::{
     arch::CurrentIrqArch,
-    exception::{InterruptArch, IrqFlags, IrqFlagsGuard, IrqNumber},
+    exception::{InterruptArch, IrqFlagsGuard, IrqNumber},
     process::ProcessManager,
 };
 
@@ -76,7 +76,6 @@ pub fn sti() {
     }
 }
 
-#[cfg(not(feature = "pvm"))]
 const RFLAGS_IF: usize = 1 << 9;
 
 pub struct X86_64InterruptArch;
@@ -114,25 +113,9 @@ impl InterruptArch for X86_64InterruptArch {
     unsafe fn save_and_disable_irq() -> IrqFlagsGuard {
         compiler_fence(Ordering::SeqCst);
         let rflags = local_irq_save();
-        let flags = IrqFlags::new(rflags);
-        let guard = IrqFlagsGuard::new(flags);
+        let guard = IrqFlagsGuard::new(rflags & RFLAGS_IF != 0);
         compiler_fence(Ordering::SeqCst);
         return guard;
-    }
-
-    unsafe fn restore_irq(flags: IrqFlags) {
-        compiler_fence(Ordering::SeqCst);
-        #[cfg(feature = "pvm")]
-        super::asm::irqflags::local_irq_restore(flags.flags());
-        // The guard owns IF only. Restore it even if the caller explicitly
-        // enabled interrupts inside a nested critical section.
-        #[cfg(not(feature = "pvm"))]
-        if flags.flags() & RFLAGS_IF != 0 {
-            sti();
-        } else {
-            cli();
-        }
-        compiler_fence(Ordering::SeqCst);
     }
 
     fn probe_total_irq_num() -> u32 {

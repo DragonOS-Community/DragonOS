@@ -23,11 +23,19 @@ pub struct SpinLock<T> {
 /// SpinLock的守卫
 /// 该守卫没有构造器，并且其信息均为私有的。我们只能通过SpinLock的lock()方法获得一个守卫。
 /// 因此我们可以认为，只要能够获得一个守卫，那么数据就在自旋锁的保护之下。
-#[derive(Debug)]
 pub struct SpinLockGuard<'a, T: 'a> {
     lock: &'a SpinLock<T>,
-    data: *mut T,
     irq_flag: Option<IrqFlagsGuard>,
+}
+
+impl<T: core::fmt::Debug> core::fmt::Debug for SpinLockGuard<'_, T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SpinLockGuard")
+            .field("lock", self.lock)
+            .field("data", &self.lock.data.get())
+            .field("irq_flag", &self.irq_flag)
+            .finish()
+    }
 }
 
 /// `spin_lock_bh` 风格的守卫：持锁期间屏蔽本 CPU 的 softirq/tasklet 执行（不关硬中断）。
@@ -116,7 +124,6 @@ impl<T> SpinLock<T> {
         if self.inner_try_lock() {
             return Ok(SpinLockGuard {
                 lock: self,
-                data: unsafe { &mut *self.data.get() },
                 irq_flag: None,
             });
         }
@@ -141,7 +148,6 @@ impl<T> SpinLock<T> {
         if self.inner_try_lock() {
             return Ok(SpinLockGuard {
                 lock: self,
-                data: unsafe { &mut *self.data.get() },
                 irq_flag: Some(irq_guard),
             });
         }
@@ -174,14 +180,14 @@ impl<T> Deref for SpinLockGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        return unsafe { &*self.data };
+        return unsafe { &*self.lock.data.get() };
     }
 }
 
 /// 实现DerefMut trait，支持通过获取SpinLockGuard来获取临界区数据的可变引用
 impl<T> DerefMut for SpinLockGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        return unsafe { &mut *self.data };
+        return unsafe { &mut *self.lock.data.get() };
     }
 }
 

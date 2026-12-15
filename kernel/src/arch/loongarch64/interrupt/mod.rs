@@ -7,7 +7,7 @@ use core::any::Any;
 use kprobe::ProbeArgs;
 use loongArch64::register::CpuMode;
 
-use crate::exception::{InterruptArch, IrqFlags, IrqFlagsGuard, IrqNumber};
+use crate::exception::{InterruptArch, IrqFlagsGuard, IrqNumber};
 
 pub struct LoongArch64InterruptArch;
 
@@ -31,11 +31,7 @@ impl InterruptArch for LoongArch64InterruptArch {
     unsafe fn save_and_disable_irq() -> IrqFlagsGuard {
         let ie = loongArch64::register::crmd::read().ie();
         loongArch64::register::crmd::set_ie(false);
-        IrqFlagsGuard::new(IrqFlags::new(if ie { 1 } else { 0 }))
-    }
-
-    unsafe fn restore_irq(flags: IrqFlags) {
-        loongArch64::register::crmd::set_ie(flags.flags() == 1);
+        IrqFlagsGuard::new(ie)
     }
 
     fn probe_total_irq_num() -> u32 {

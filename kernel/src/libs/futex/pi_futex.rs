@@ -141,7 +141,7 @@ impl FutexRegistry {
         self.task_mut(task).unwrap().upstream_depth = depth;
     }
     fn refresh_blocked_waiter(&mut self, task: &Arc<ProcessControlBlock>) {
-        let Some(key) = self.task(task).and_then(|entry| entry.blocked.clone()) else {
+        let Some(key) = self.task(task).and_then(|entry| entry.blocked) else {
             return;
         };
         let priority = PiWaiter::task_order_priority(task);
@@ -272,7 +272,7 @@ pub(crate) fn refresh_priority_locked(
         // An unplaced fork child cannot own/await a PI futex; exit retains its rq.
         ProcessManager::set_pi_priority(&task, donor).expect("placed PI task");
         registry.refresh_blocked_waiter(&task);
-        let Some(key) = registry.task(&task).and_then(|entry| entry.blocked.clone()) else {
+        let Some(key) = registry.task(&task).and_then(|entry| entry.blocked) else {
             return;
         };
         let Some(owner) = registry
@@ -358,7 +358,7 @@ impl PreparedPiWait {
                 node,
                 task_node: Some(PiTask::prepare(task)?),
                 owner_node: None,
-                owned_node: Some(Node::try_new(key.clone())?),
+                owned_node: Some(Node::try_new(*key)?),
             },
             activation,
             timer,
@@ -381,13 +381,10 @@ pub(crate) fn finish_task_cleanup(task: &Arc<ProcessControlBlock>) {
     // Each transferred waiter node doubles as a deferred wake node; no exit allocation.
     let mut wakes = Queue::new();
     let mut registry = FutexData::futex_map();
-    loop {
-        let Some(key) = registry
-            .task(task)
-            .and_then(|entry| entry.owned.front().cloned())
-        else {
-            break;
-        };
+    while let Some(key) = registry
+        .task(task)
+        .and_then(|entry| entry.owned.front().copied())
+    {
         let next = registry.top(&key);
         if let Some(next) = &next {
             let mut removed = registry
@@ -663,13 +660,13 @@ impl Futex {
             .or_insert_with(|| prepared.task_node.take().expect("prepared waiter"));
         registry
             .buckets
-            .entry(key.clone())
+            .entry(*key)
             .or_insert_with(FutexHashBucket::new);
         if registry.buckets.get(key).unwrap().pi_owner.is_none() {
             registry.move_owner(key, Some(owner.clone()), &mut prepared.owned_node);
         }
         if !acquired {
-            registry.task_mut(&object.task).unwrap().blocked = Some(key.clone());
+            registry.task_mut(&object.task).unwrap().blocked = Some(*key);
         }
         let bucket = registry.buckets.get_mut(key).unwrap();
         bucket.pi_refs += 1;

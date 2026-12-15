@@ -1,7 +1,4 @@
-use alloc::{
-    boxed::Box,
-    sync::{Arc, Weak},
-};
+use alloc::{boxed::Box, sync::Arc};
 #[cfg(any(
     target_arch = "x86_64",
     target_arch = "riscv64",
@@ -9,7 +6,6 @@ use alloc::{
 ))]
 use core::arch::asm;
 use core::{
-    hash::{Hash, Hasher},
     intrinsics::unlikely,
     mem,
     ops::{Deref, DerefMut},
@@ -17,7 +13,7 @@ use core::{
 };
 use log::warn;
 
-use hashbrown::HashMap;
+use hashbrown::{hash_map::Entry, HashMap};
 use system_error::SystemError;
 
 use crate::{
@@ -239,10 +235,10 @@ impl FutexHashBucket {
             let mut location = waiter.key.lock();
             let matches = location.as_ref() == Some(&key)
                 && bitset.is_none_or(|mask| waiter.bitset & mask != 0);
-            let retired_location = if matches { location.take() } else { None };
+            if matches {
+                *location = None;
+            }
             drop(location);
-            // The selection argument owns the same key while this old copy retires.
-            drop(retired_location);
             if matches {
                 // Selection/unqueue wins against timeout or signal even if
                 // their notification already made the task runnable. Count the
@@ -294,69 +290,25 @@ pub enum FutexAccess {
     FutexWrite,
 }
 
-#[allow(dead_code)]
-#[derive(Hash, PartialEq, Eq, Clone, Debug)]
-/// ### 用于定位内核唯一的futex
-pub enum InnerFutexKey {
-    Shared(SharedKey),
-    Private(PrivateKey),
-}
-
-#[derive(Hash, PartialEq, Eq, Clone, Debug)]
-pub struct FutexKey {
-    ptr: u64,
-    word: u64,
-    offset: u32,
-    key: InnerFutexKey,
-}
-
-/// 共享 futex 的类型
-#[derive(Hash, PartialEq, Eq, Clone, Debug)]
-pub enum SharedKeyKind {
-    /// 文件映射的 futex
-    File { dev: u64, ino: u64 },
-    /// 私有匿名映射上的 FUTEX_SHARED（栈、堆等）
-    /// 只能在同一进程的线程间同步
-    PrivateAnonShared { as_id: u64 },
-}
-
-/// 不同进程间通过文件或共享内存共享futex变量
-#[derive(Hash, PartialEq, Eq, Clone, Debug)]
-pub struct SharedKey {
-    kind: SharedKeyKind,
-    page_offset: u64,
-}
-
-/// 同一进程的不同线程共享futex变量，表明该变量在进程地址空间中的位置
-#[derive(Clone, Debug)]
-pub struct PrivateKey {
-    // 所在的地址空间
-    address_space: Option<Weak<AddressSpace>>,
-    // 表示所在页面的初始地址
-    address: u64,
-}
-
-impl Hash for PrivateKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.address.hash(state);
-    }
-}
-
-impl Eq for PrivateKey {}
-
-impl PartialEq for PrivateKey {
-    fn eq(&self, other: &Self) -> bool {
-        if self.address_space.is_none() && other.address_space.is_none() {
-            return self.address == other.address;
-        } else {
-            return self
-                .address_space
-                .as_ref()
-                .unwrap_or(&Weak::default())
-                .ptr_eq(other.address_space.as_ref().unwrap_or(&Weak::default()))
-                && self.address == other.address;
-        }
-    }
+/// A virtual address identifies a word only within its address space.
+/// Keep shared anonymous and private operations in distinct namespaces.
+/// File aliases instead match by backing page and byte offset.
+#[derive(Hash, PartialEq, Eq, Clone, Copy, Debug)]
+pub enum FutexKey {
+    Private {
+        as_id: u64,
+        address: u64,
+    },
+    SharedAnonymous {
+        as_id: u64,
+        address: u64,
+    },
+    SharedFile {
+        dev: u64,
+        ino: u64,
+        page_offset: u64,
+        offset: u32,
+    },
 }
 
 impl Futex {
@@ -477,6 +429,38 @@ impl Futex {
         }
     }
 
+    // Only a successful comparison transfers the caller's guard to registration.
+    fn check_wait_value<G>(
+        uaddr: VirtAddr,
+        expected: u32,
+        private_key: Option<FutexKey>,
+        lock: impl Fn() -> G,
+    ) -> Result<(FutexKey, G), SystemError> {
+        loop {
+            // A shared mapping can change during preparation or fault recovery.
+            let key = match private_key {
+                Some(key) => key,
+                None => Self::get_futex_key(uaddr, true, FutexAccess::FutexRead)?,
+            };
+            let guard = lock();
+            match Self::read_user_u32_nofault(uaddr) {
+                Ok(value) if value == expected => return Ok((key, guard)),
+                Ok(_) => return Err(SystemError::EAGAIN_OR_EWOULDBLOCK),
+                Err(SystemError::EFAULT) => {
+                    drop(guard);
+                    // Fault recovery may allocate. Discard its value and retry.
+                    let reader = UserBufferReader::new(
+                        uaddr.as_ptr::<u32>(),
+                        core::mem::size_of::<u32>(),
+                        true,
+                    )?;
+                    let _ = reader.read_one_from_user::<u32>(0)?;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     /// ### 让当前进程在指定futex上等待直到futex_wake显式唤醒
     pub fn futex_wait(
         uaddr: VirtAddr,
@@ -496,35 +480,17 @@ impl Futex {
             AbsoluteClock::Monotonic
         };
         let expired = || abs_time.is_some_and(|time| time.to_ktime_ns() <= clock.now_ns());
-        let (key, futex_map_guard, uval) = loop {
-            let key = Self::get_futex_key(
-                uaddr,
-                flags.contains(FutexFlag::FLAGS_SHARED),
-                FutexAccess::FutexRead,
-            )?;
-            let map = FutexData::futex_map();
-            match Self::read_user_u32_nofault(uaddr) {
-                Ok(value) => break (key, map, value),
-                Err(SystemError::EFAULT) => {
-                    drop(map);
-                    // Faulting and charge recovery must never hold the map lock.
-                    // This value only faults the page in; retry both identity and
-                    // the final comparison after reacquiring the map lock.
-                    let reader = UserBufferReader::new(
-                        uaddr.as_ptr::<u32>(),
-                        core::mem::size_of::<u32>(),
-                        true,
-                    )?;
-                    let _ = reader.read_one_from_user::<u32>(0)?;
-                }
-                Err(error) => return Err(error),
-            }
+        let shared = flags.contains(FutexFlag::FLAGS_SHARED);
+        // The private identity is fixed for this syscall, even across a refault.
+        let private_key = if shared {
+            None
+        } else {
+            Some(Self::get_futex_key(uaddr, false, FutexAccess::FutexRead)?)
         };
-
-        // 不满足wait条件，返回错误
-        if uval != val {
-            return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
-        }
+        // Reject mismatches before allocation. Only the final check publishes.
+        drop(Self::check_wait_value(uaddr, val, private_key, || {
+            shared.then(FutexData::futex_map)
+        })?);
 
         // Validate before creating either a waiter or a bucket.
         if let Some(time) = abs_time {
@@ -535,10 +501,6 @@ impl Futex {
                 return Err(SystemError::ETIMEDOUT);
             }
         }
-        // Preparation may allocate, so release the resource lock and keep all
-        // unpublished owners outside the final registration guard's lifetime.
-        drop(futex_map_guard);
-        drop(key); // Final publication resolves the key again after preparation.
         let (waiter, waker) = Waiter::try_new_pair()?;
         let mut prepared_timer = if let Some(deadline) = abs_time {
             Some(AbsoluteTimer::try_prepare_wake(
@@ -556,7 +518,7 @@ impl Futex {
             }
         });
         let futex_q = Arc::try_new(FutexObj {
-            waker: waker.clone(),
+            waker,
             key: SpinLock::new(None),
             bitset,
             source_priority: AtomicI32::new(100),
@@ -568,44 +530,13 @@ impl Futex {
             // Waker. Preparation remains outside the registry lock.
             let node = WaitNode::try_new(futex_q.clone())?;
 
-            // Both the shared mapping identity and the value may have changed while
-            // preparing. Refault without the map guard, then resolve both anew.
-            let (key, mut futex_map_guard) = loop {
-                let key = Self::get_futex_key(
-                    uaddr,
-                    flags.contains(FutexFlag::FLAGS_SHARED),
-                    FutexAccess::FutexRead,
-                )?;
-                let map = FutexData::futex_map();
-                match Self::read_user_u32_nofault(uaddr) {
-                    Ok(value) if value != val => return Err(SystemError::EAGAIN_OR_EWOULDBLOCK),
-                    Ok(_) => break (key, map),
-                    Err(SystemError::EFAULT) => {
-                        drop(map);
-                        let reader = UserBufferReader::new(
-                            uaddr.as_ptr::<u32>(),
-                            core::mem::size_of::<u32>(),
-                            true,
-                        )?;
-                        let _ = reader.read_one_from_user::<u32>(0)?;
-                    }
-                    Err(error) => return Err(error),
-                }
-            };
+            // Serialize the final comparison and queue publication with WAKE.
+            let (key, mut futex_map_guard) =
+                Self::check_wait_value(uaddr, val, private_key, FutexData::futex_map)?;
             if expired() {
                 return Err(SystemError::ETIMEDOUT);
             }
-            if !futex_map_guard.contains_key(&key) {
-                futex_map_guard
-                    .try_reserve(1)
-                    .map_err(|_| SystemError::ENOMEM)?;
-            }
-            if futex_map_guard
-                .get(&key)
-                .is_some_and(|bucket| bucket.pi_refs != 0)
-            {
-                return Err(SystemError::EINVAL);
-            }
+            let bucket = Self::wait_bucket(&mut futex_map_guard, key)?;
             futex_q.source_priority.store(
                 ProcessManager::current_pcb()
                     .sched_info()
@@ -613,11 +544,8 @@ impl Futex {
                     .min(100),
                 Ordering::Relaxed,
             );
-            *futex_q.key.lock() = Some(key.clone());
-            futex_map_guard
-                .entry(key)
-                .or_insert_with(FutexHashBucket::new)
-                .enqueue_node(node);
+            *futex_q.key.lock() = Some(key);
+            bucket.enqueue_node(node);
             // Queue publication and timer activation are now allocation-free.
             if let Some(prepared) = prepared_timer.take() {
                 prepared.activate();
@@ -645,11 +573,9 @@ impl Futex {
                 return Ok(0);
             }
             let mut futex_map_guard = FutexData::futex_map();
-            let (in_queue, retired, retired_location) =
-                Self::unqueue_waiter(&mut futex_map_guard, &futex_q)?;
+            let (in_queue, retired) = Self::unqueue_waiter(&mut futex_map_guard, &futex_q)?;
             drop(futex_map_guard);
             drop(retired);
-            drop(retired_location);
 
             // Linux gives successful unqueue by WAKE priority over a racing timer
             // or signal. Only a waiter still queued can report either interruption.
@@ -697,15 +623,23 @@ impl Futex {
         let mut pending = WaitQueueNodes::new();
         let mut binding = FutexData::futex_map();
         let result = Self::wake_existing(&mut binding, &key, nr_wake, bitset, &mut pending);
-        let retired = if matches!(result, Ok(Some(_))) {
-            FutexData::remove_empty_locked(&mut binding, &key)
-        } else {
-            None
-        };
         drop(binding);
         Self::notify_selected(&mut pending);
-        drop(retired);
-        result.map(|count| count.unwrap_or(0))
+        result.map(|(count, _retired)| count)
+    }
+
+    /// The ordinary wait queue also holds WAIT_REQUEUE_PI source waiters.
+    /// Only a new key needs capacity. Reacquire the entry after any resize.
+    pub(super) fn wait_bucket(
+        map: &mut HashMap<FutexKey, FutexHashBucket>,
+        key: FutexKey,
+    ) -> Result<&mut FutexHashBucket, SystemError> {
+        match map.get(&key) {
+            Some(bucket) if bucket.pi_refs != 0 => return Err(SystemError::EINVAL),
+            Some(_) => {}
+            None => map.try_reserve(1).map_err(|_| SystemError::ENOMEM)?,
+        }
+        Ok(map.entry(key).or_insert_with(FutexHashBucket::new))
     }
 
     /// Fulfil selections only after the registry guard has been released.
@@ -722,42 +656,41 @@ impl Futex {
     pub(super) fn unqueue_waiter(
         map: &mut HashMap<FutexKey, FutexHashBucket>,
         waiter: &Arc<FutexObj>,
-    ) -> Result<(bool, Option<FutexHashBucket>, Option<FutexKey>), SystemError> {
-        let current_key = waiter.key.lock().clone();
-        let Some(current_key) = current_key else {
-            return Ok((false, None, None));
+    ) -> Result<(bool, Option<FutexHashBucket>), SystemError> {
+        let Some(key) = *waiter.key.lock() else {
+            return Ok((false, None));
         };
-        let removed = map
-            .get_mut(&current_key)
-            .is_some_and(|bucket| bucket.remove_by_waker(&waiter.waker));
-        // Some with no node violates publication: never report a false WAKE success.
-        if !removed {
+        // A published location must still have its node under the registry lock.
+        let Entry::Occupied(mut entry) = map.entry(key) else {
+            return Err(SystemError::EINVAL);
+        };
+        if !entry.get_mut().remove_by_waker(&waiter.waker) {
             return Err(SystemError::EINVAL);
         }
-        let retired_location = waiter.key.lock().take();
-        let retired = FutexData::remove_empty_locked(map, &current_key);
-        // retired_location keeps the private Weak alive past this local clone.
-        Ok((true, retired, retired_location))
+        *waiter.key.lock() = None;
+        let retired = entry.get().is_empty().then(|| entry.remove());
+        Ok((true, retired))
     }
 
-    /// Wake only an already registered key. Some(0) also covers an existing
-    /// empty/PI-only bucket: the caller must still run ordinary empty cleanup.
+    /// Keep the occupied entry through selection to retire it without rehashing.
     fn wake_existing(
         map: &mut HashMap<FutexKey, FutexHashBucket>,
         key: &FutexKey,
         nr_wake: u32,
         bitset: u32,
         pending: &mut WaitQueueNodes<Arc<FutexObj>>,
-    ) -> Result<Option<usize>, SystemError> {
-        let Some(bucket) = map.get_mut(key) else {
-            return Ok(None);
+    ) -> Result<(usize, Option<FutexHashBucket>), SystemError> {
+        let Entry::Occupied(mut entry) = map.entry(*key) else {
+            return Ok((0, None));
         };
         // Preserve Linux FUTEX_WAKE's nr_wake == 0 behavior. Other bucket
         // users (for example requeue) retain their literal zero-wake budget.
         let effective_nr_wake = nr_wake.max(1);
-        bucket
-            .select_wake(key.clone(), Some(bitset), effective_nr_wake, pending)
-            .map(Some)
+        let count = entry
+            .get_mut()
+            .select_wake(*key, Some(bitset), effective_nr_wake, pending)?;
+        let retired = entry.get().is_empty().then(|| entry.remove());
+        Ok((count, retired))
     }
 
     #[cfg(feature = "mm_selftest")]
@@ -867,7 +800,7 @@ impl Futex {
             map.try_reserve(1).map_err(|_| SystemError::ENOMEM)?;
         }
         let source = map.get_mut(key1).unwrap();
-        let woken = source.select_wake(key1.clone(), None, nr_wake as u32, pending)?;
+        let woken = source.select_wake(*key1, None, nr_wake as u32, pending)?;
         let count = source.chain.len().min(nr_requeue);
         let eligible = source
             .chain
@@ -879,10 +812,9 @@ impl Futex {
             let rest = source.chain.split_off(eligible);
             let mut moved = mem::replace(&mut source.chain, rest);
             for waiter in &moved {
-                let old_location = waiter.key.lock().replace(key2.clone());
-                drop(old_location);
+                *waiter.key.lock() = Some(*key2);
             }
-            map.entry(key2.clone())
+            map.entry(*key2)
                 .or_insert_with(FutexHashBucket::new)
                 .merge_chain(&mut moved);
         }
@@ -965,11 +897,11 @@ impl Futex {
     ) -> Result<usize, SystemError> {
         let mut count = 0;
         if let Some(bucket) = map.get_mut(key1) {
-            count += bucket.select_wake(key1.clone(), None, nr_wake, pending)?;
+            count += bucket.select_wake(*key1, None, nr_wake, pending)?;
         }
         if op_ret {
             if let Some(bucket) = map.get_mut(key2) {
-                count += bucket.select_wake(key2.clone(), None, nr_wake2, pending)?;
+                count += bucket.select_wake(*key2, None, nr_wake2, pending)?;
             }
         }
         Ok(count)
@@ -980,10 +912,6 @@ impl Futex {
         fshared: bool,
         access: FutexAccess,
     ) -> Result<FutexKey, SystemError> {
-        let mut address = uaddr.data();
-
-        // 计算相对页的偏移量
-        let offset = address & (MMArch::PAGE_SIZE - 1);
         // 判断内存对齐
         if uaddr.data() & (core::mem::size_of::<u32>() - 1) != 0 {
             return Err(SystemError::EINVAL);
@@ -991,27 +919,13 @@ impl Futex {
 
         access_ok(uaddr, core::mem::size_of::<u32>())?;
 
-        // 目前address指向所在页面的起始地址
-        address -= offset;
-
-        // 非共享：使用地址空间+页首虚拟地址作为私有键
+        let address_space = AddressSpace::current()?;
+        let as_id = address_space.id();
+        let address = uaddr.data() as u64;
         if !fshared {
-            let address_space = AddressSpace::current()?;
-            let key = FutexKey {
-                ptr: 0,
-                word: 0,
-                offset: offset as u32,
-                key: InnerFutexKey::Private(PrivateKey {
-                    address: address as u64,
-                    address_space: Some(Arc::downgrade(&address_space)),
-                }),
-            };
-            return Ok(key);
+            return Ok(FutexKey::Private { as_id, address });
         }
 
-        // 共享：需要生成能跨进程匹配的键
-        // 按照 Linux 语义，共享 futex 基于物理页帧号（PFN）或文件身份
-        let address_space = AddressSpace::current()?;
         let as_guard = address_space
             .read_guard_no_reservation_conflict(VirtRegion::new(uaddr, MMArch::PAGE_SIZE));
         let vma = as_guard
@@ -1024,10 +938,6 @@ impl Futex {
         {
             return Err(SystemError::EFAULT);
         }
-
-        // 页内索引（相对VMA起始地址）
-        let page_index =
-            ((uaddr.data() - vma_guard.region().start().data()) >> MMArch::PAGE_SHIFT) as u64;
 
         if !vma_guard
             .vm_flags()
@@ -1051,56 +961,16 @@ impl Futex {
             let dev = dev as u64;
             let ino = ino.into() as u64;
             let base_pgoff = vma_guard.backing_page_offset().unwrap_or(0) as u64;
-            let shared = SharedKey {
-                kind: SharedKeyKind::File { dev, ino },
-                page_offset: base_pgoff + page_index,
-            };
-            let key = FutexKey {
-                ptr: 0,
-                word: 0,
-                offset: offset as u32,
-                key: InnerFutexKey::Shared(shared),
-            };
-            return Ok(key);
-        } else {
-            // 匿名映射（包括栈、堆、匿名mmap等）
-            // 私有匿名映射（栈、堆等）+ FUTEX_SHARED 标志
-            //
-            // 按照 Linux 内核的实际实现（kernel/futex/core.c: get_futex_key）：
-            // 对于匿名页的 FUTEX_SHARED，Linux 仍然使用 mm + 虚拟地址作为 key
-            // （只是添加了一个 FUT_OFF_MMSHARED 标记）
-            //
-            // 这种设计的原因：
-            // 1. 栈/堆这种私有匿名映射本质上不能跨进程共享
-            // 2. 只能在同一进程的线程间同步（它们共享地址空间）
-            // 3. 使用虚拟地址而非物理地址，与 swap 机制兼容
-            //
-            // DragonOS 的实现：
-            // 使用 AddressSpace 的全局唯一 ID + 虚拟页号作为 shared key
-            // - 同一进程的线程共享 AddressSpace，因此会生成相同的 key
-            // - 不同进程的 AddressSpace 有不同的 ID，即使虚拟地址相同也不会冲突
-            // - AddressSpace ID 是递增分配的，永不重复，避免了地址重用问题
-
-            let address_space = AddressSpace::current()?;
-            let as_id = address_space.id();
-
-            drop(vma_guard);
-            drop(as_guard);
-
-            let shared = SharedKey {
-                kind: SharedKeyKind::PrivateAnonShared { as_id },
-                // 使用虚拟页号（不是物理页号！）
-                page_offset: (address >> MMArch::PAGE_SHIFT) as u64,
-            };
-
-            let key = FutexKey {
-                ptr: 0,
-                word: 0,
-                offset: offset as u32,
-                key: InnerFutexKey::Shared(shared),
-            };
-            return Ok(key);
+            let page_index =
+                (uaddr.data() - vma_guard.region().start().data()) >> MMArch::PAGE_SHIFT;
+            return Ok(FutexKey::SharedFile {
+                dev,
+                ino,
+                page_offset: base_pgoff + page_index as u64,
+                offset: (uaddr.data() & (MMArch::PAGE_SIZE - 1)) as u32,
+            });
         }
+        Ok(FutexKey::SharedAnonymous { as_id, address })
     }
 
     pub fn futex_atomic_op_inuser(encoded_op: u32, uaddr: VirtAddr) -> Result<bool, SystemError> {

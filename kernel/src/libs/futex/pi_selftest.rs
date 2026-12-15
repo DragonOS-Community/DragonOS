@@ -103,13 +103,13 @@ pub(super) fn run() -> Result<bool, SystemError> {
             bucket
                 .pi_waiters
                 .push_node(prepared.registration.node.take().unwrap());
-            graph.buckets.insert(key.clone(), bucket);
+            graph.buckets.insert(key, bucket);
             graph
                 .task_mut(&owner)
                 .unwrap()
                 .owned
                 .push_node(prepared.registration.owned_node.take().unwrap());
-            graph.task_mut(&task).unwrap().blocked = Some(key.clone());
+            graph.task_mut(&task).unwrap().blocked = Some(key);
             prepared.activation.take().unwrap().activate();
             let published = graph
                 .top(&key)

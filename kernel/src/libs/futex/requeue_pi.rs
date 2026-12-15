@@ -71,7 +71,7 @@ impl Futex {
         let mut prepared =
             PreparedPiWait::for_task(task.clone(), &target_key, Self::pi_clock(flags), deadline)?;
         let proxy = Arc::try_new(RequeuePiWaiter {
-            target: target_key.clone(),
+            target: target_key,
             pi: prepared.object.clone(),
             resources: SpinLock::new(ProxyResources {
                 phase: Phase::Source,
@@ -109,18 +109,12 @@ impl Futex {
             if key == target_key {
                 return Err(SystemError::EINVAL);
             }
-            if registry.get(&key).is_some_and(|b| b.pi_refs != 0) {
-                return Err(SystemError::EINVAL);
-            }
-            registry.try_reserve(1).map_err(|_| SystemError::ENOMEM)?;
+            let bucket = Self::wait_bucket(&mut registry, key)?;
             object
                 .source_priority
                 .store(task.sched_info().normal_prio().min(100), Ordering::Relaxed);
-            *object.key.lock() = Some(key.clone());
-            registry
-                .entry(key)
-                .or_insert_with(FutexHashBucket::new)
-                .enqueue_node(node);
+            *object.key.lock() = Some(key);
+            bucket.enqueue_node(node);
             if let Some(activation) = prepared.activation.take() {
                 activation.activate();
             }
@@ -147,10 +141,9 @@ impl Futex {
                 let expired = prepared.timer.as_ref().is_some_and(|timer| timer.fired());
                 let interrupted =
                     waited.is_err() || Signal::signal_pending_state(true, false, &task);
-                let (_, retired, location) = Self::unqueue_waiter(&mut registry, &object)?;
+                let (_, retired) = Self::unqueue_waiter(&mut registry, &object)?;
                 drop(registry);
                 drop(retired);
-                drop(location);
                 Err(if expired {
                     SystemError::ETIMEDOUT
                 } else if interrupted {
@@ -341,8 +334,7 @@ impl Futex {
                         .chain
                         .pop_node()
                         .unwrap();
-                    let old_location = object.key.lock().take();
-                    drop(old_location);
+                    *object.key.lock() = None;
                     retired_nodes.push_node(node);
                     count += 1;
                 }

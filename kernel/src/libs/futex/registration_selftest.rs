@@ -132,7 +132,7 @@ fn prepared_stages() -> Result<bool, SystemError> {
         denial::probe_denied()
             && Arc::try_new(FutexObj {
                 waker: object.waker.clone(),
-                key: SpinLock::new(object.key.lock().clone()),
+                key: SpinLock::new(*object.key.lock()),
                 bitset: u32::MAX,
                 source_priority: core::sync::atomic::AtomicI32::new(100),
                 requeue_pi: None,

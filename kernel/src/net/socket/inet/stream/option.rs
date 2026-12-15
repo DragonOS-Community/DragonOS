@@ -181,7 +181,7 @@ impl super::TcpSocket {
             smoltcp::wire::IpProtocol::Tcp,
         );
         let router = netns.router();
-        let routes = crate::net::route::lock_output_routes(&router, netns.device_list());
+        let routes = crate::net::route::lock_output_routes(router, netns.device_list());
         let route = crate::net::route::pmtu::lookup_output_route(
             &routes,
             required_oif,

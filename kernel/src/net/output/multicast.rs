@@ -9,7 +9,7 @@ fn post_clone(ct: &LocalOutputCt<'_>, bytes: &mut [u8], oifname: [u8; 16], oif: 
     let routes = ct
         .ruleset
         .ipv6_hook_requires_route_lookup(NftIpv4Hook::PostRouting)
-        .then(|| super::super::route::lock_output_routes(&router, ct.netns.device_list()));
+        .then(|| super::super::route::lock_output_routes(router, ct.netns.device_list()));
     let resolve = |address, source, device| {
         routes
             .as_ref()

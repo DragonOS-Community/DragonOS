@@ -5,7 +5,6 @@ use crate::exception::workqueue::{Work, WorkQueue};
 use crate::init::initcall::INITCALL_SUBSYS;
 use crate::libs::mutex::Mutex;
 use crate::libs::paged_vec::PagedVec;
-use crate::libs::rwlock::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use crate::libs::rwsem::{RwSem, RwSemReadGuard, RwSemWriteGuard};
 use crate::libs::spinlock::SpinLock;
 use crate::libs::wait_queue::WaitQueue;
@@ -250,7 +249,7 @@ pub struct NetNamespace {
     ns_common: NsCommon,
     self_ref: Weak<NetNamespace>,
     _user_ns: Arc<UserNamespace>,
-    inner: RwLock<InnerNetNamespace>,
+    router: Arc<Router>,
     /// # 轮询线程控制器
     /// 使用弱引用避免 poll 线程持有 netns 强引用，阻止 Drop
     poller: Arc<NetnsPoller>,
@@ -369,11 +368,6 @@ impl PacketSocketRegistryWriter {
                 .expect("fanout group id allocator"),
         }
     }
-}
-
-#[derive(Debug)]
-pub struct InnerNetNamespace {
-    router: Arc<Router>,
 }
 
 struct DefaultIfaceRef {
@@ -1534,12 +1528,6 @@ impl NetnsPoller {
     }
 }
 
-impl InnerNetNamespace {
-    pub fn router(&self) -> &Arc<Router> {
-        &self.router
-    }
-}
-
 impl NetNamespace {
     pub(crate) fn has_explicit_ipv4_broadcast(&self) -> bool {
         self.explicit_ipv4_broadcasts.load(Ordering::Acquire) != 0
@@ -1561,9 +1549,7 @@ impl NetNamespace {
 
     pub fn new_root() -> Arc<Self> {
         let bounds = Arc::new(crate::net::tcp_bounds::BoundRegistry::new());
-        let inner = InnerNetNamespace {
-            router: Router::new("root_netns_router".to_string()),
-        };
+        let router = Router::new("root_netns_router".to_string());
 
         let ns_common = NsCommon::new(0, NamespaceType::Net);
         let unix_abstract_table = UnixAbstractTable::new(ns_common.nsid.data());
@@ -1572,7 +1558,7 @@ impl NetNamespace {
             ns_common: ns_common.clone(),
             self_ref: self_ref.clone(),
             _user_ns: crate::process::namespace::user_namespace::INIT_USER_NAMESPACE.clone(),
-            inner: RwLock::new(inner),
+            router,
             poller: NetnsPoller::new(self_ref.clone()),
             device_list: RwSem::new(BTreeMap::new()),
             explicit_ipv4_broadcasts: AtomicUsize::new(0),
@@ -1632,9 +1618,7 @@ impl NetNamespace {
             crate::driver::net::loopback::LoopbackDriver::default(),
             crate::net::LOOPBACK_IFINDEX,
         );
-        let inner = InnerNetNamespace {
-            router: Router::new(format!("netns_router_{}", counter)),
-        };
+        let router = Router::new(format!("netns_router_{}", counter));
 
         let ns_common = NsCommon::new(0, NamespaceType::Net);
         let unix_abstract_table = UnixAbstractTable::new(ns_common.nsid.data());
@@ -1643,7 +1627,7 @@ impl NetNamespace {
             ns_common: ns_common.clone(),
             self_ref: self_ref.clone(),
             _user_ns: user_ns,
-            inner: RwLock::new(inner),
+            router,
             poller: NetnsPoller::new(self_ref.clone()),
             device_list: RwSem::new(BTreeMap::new()),
             explicit_ipv4_broadcasts: AtomicUsize::new(0),
@@ -2315,14 +2299,6 @@ impl NetNamespace {
         self.ipv6_forwarding.store(value, Ordering::Release);
     }
 
-    pub fn inner(&self) -> RwLockReadGuard<'_, InnerNetNamespace> {
-        self.inner.read()
-    }
-
-    pub fn inner_mut(&self) -> RwLockWriteGuard<'_, InnerNetNamespace> {
-        self.inner.write()
-    }
-
     pub fn set_loopback_iface(&self, loopback: Arc<LoopbackInterface>) {
         self.loopback_iface.store_deferred(Some(loopback));
     }
@@ -2342,8 +2318,8 @@ impl NetNamespace {
             .map(|current| current.iface.clone())
     }
 
-    pub fn router(&self) -> Arc<Router> {
-        self.inner().router.clone()
+    pub fn router(&self) -> &Arc<Router> {
+        &self.router
     }
 
     pub fn netlink_socket_table(&self) -> &NetlinkSocketTable {

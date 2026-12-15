@@ -1399,7 +1399,7 @@ impl UdpSocket {
             ));
         }
         let router = self.netns.router();
-        let routes = crate::net::route::lock_output_routes(&router, self.netns.device_list());
+        let routes = crate::net::route::lock_output_routes(router, self.netns.device_list());
         let lookup_source = if matches!(source, Ipv6(_)) {
             local.addr
         } else {

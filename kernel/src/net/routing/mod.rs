@@ -516,7 +516,7 @@ pub trait RouterEnableDevice: Iface {
     /// todo 这里实现有误，不应该判断是否当前接口的IP，而是应该判断是否是当前网络命名空间的IP
     fn netns_router(&self) -> Arc<Router> {
         self.net_namespace()
-            .map_or_else(init_netns_router, |ns| ns.router())
+            .map_or_else(init_netns_router, |ns| ns.router().clone())
     }
 }
 

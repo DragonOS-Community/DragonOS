@@ -350,7 +350,7 @@ impl RawSocket {
             let router = self.netns.router();
             let route = {
                 let routes =
-                    crate::net::route::lock_output_routes(&router, self.netns.device_list());
+                    crate::net::route::lock_output_routes(router, self.netns.device_list());
                 routes
                     .lookup_with_source(
                         hint.actual.destination,

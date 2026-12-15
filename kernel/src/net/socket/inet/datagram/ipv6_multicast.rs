@@ -90,7 +90,7 @@ impl UdpSocket {
         // require a configured unicast source or consult MULTICAST_IF.
         let ifindex = if requested == 0 {
             let router = self.netns.router();
-            let routes = crate::net::route::lock_output_routes(&router, self.netns.device_list());
+            let routes = crate::net::route::lock_output_routes(router, self.netns.device_list());
             routes
                 .lookup(IpAddress::Ipv6(group), None)
                 .and_then(|route| route.require_reachable().ok())

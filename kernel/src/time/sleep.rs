@@ -21,9 +21,9 @@ use super::{
 #[derive(Debug)]
 struct SleepWake(Arc<Waker>);
 
-impl DeadlineCallback for SleepWake {
+impl DeadlineCallback for Waker {
     fn expire(&self, _now_ns: u64) -> Option<u64> {
-        self.0.wake();
+        self.wake();
         None
     }
 }
@@ -60,8 +60,8 @@ fn arm_sleep(deadline_ns: u64, waker: &Arc<Waker>) -> Result<SleepTimer, SystemE
     // All allocation/reclaim happens after restoring IRQs. x86 can arm the
     // fixed owner remotely; RISC-V admits deadline users only on a single CPU.
     if capable {
-        let callback = Arc::try_new(SleepWake(waker.clone())).map_err(|_| SystemError::ENOMEM)?;
-        let event = DeadlineEvent::try_new(owner, callback).map_err(|_| SystemError::ENOMEM)?;
+        let event =
+            DeadlineEvent::try_new(owner, waker.clone()).map_err(|_| SystemError::ENOMEM)?;
         match event.arm(deadline_ns) {
             Ok(()) => return Ok(SleepTimer::Deadline(event)),
             Err(SystemError::EOPNOTSUPP_OR_ENOTSUP) => event.cancel(),

@@ -37,7 +37,6 @@ use crate::{
     syscall::user_access::{UserBufferReader, UserBufferWriter},
     time::{
         absolute_timer::{AbsoluteClock, AbsoluteTimer},
-        timer::TimerFunction,
         PosixTimeSpec,
     },
 };
@@ -288,18 +287,6 @@ pub struct FutexObj {
     // of target PI effective priority and subsequent donation changes.
     pub(super) source_priority: AtomicI32,
     pub(super) requeue_pi: Option<Arc<super::pi_futex::RequeuePiWaiter>>,
-}
-
-#[derive(Debug)]
-struct WakerTimer {
-    waker: Arc<Waker>,
-}
-
-impl TimerFunction for WakerTimer {
-    fn run(&mut self) -> Result<(), SystemError> {
-        self.waker.wake();
-        Ok(())
-    }
 }
 
 pub enum FutexAccess {
@@ -554,11 +541,11 @@ impl Futex {
         drop(key); // Final publication resolves the key again after preparation.
         let (waiter, waker) = Waiter::try_new_pair()?;
         let mut prepared_timer = if let Some(deadline) = abs_time {
-            let callback = Box::try_new(WakerTimer {
-                waker: waker.clone(),
-            })
-            .map_err(|_| SystemError::ENOMEM)?;
-            Some(AbsoluteTimer::try_prepare(clock, deadline, callback)?)
+            Some(AbsoluteTimer::try_prepare_wake(
+                clock,
+                deadline,
+                waker.clone(),
+            )?)
         } else {
             None
         };

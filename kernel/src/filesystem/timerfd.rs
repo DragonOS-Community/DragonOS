@@ -66,7 +66,7 @@ struct TimerFdState {
     interval_ns: u64,
     next_expiry_ns: Option<u64>,
     deadline_domain: AbsoluteClock,
-    timer: Option<Arc<AbsoluteTimer>>,
+    timer: Option<AbsoluteTimer>,
     ticks: u64,
     expired: bool,
     cancel_pending: bool,

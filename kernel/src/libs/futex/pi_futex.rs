@@ -15,7 +15,6 @@ use crate::{
     process::{ProcessControlBlock, ProcessManager, RawPid},
     time::{
         absolute_timer::{AbsoluteClock, AbsoluteTimer, PreparedAbsoluteTimer},
-        timer::TimerFunction,
         PosixTimeSpec,
     },
 };
@@ -288,17 +287,6 @@ pub(crate) fn refresh_priority_locked(
     unreachable!("PI registration validates acyclic bounded dependency graph")
 }
 
-#[derive(Debug)]
-struct WakerTimer {
-    waker: Arc<Waker>,
-}
-impl TimerFunction for WakerTimer {
-    fn run(&mut self) -> Result<(), SystemError> {
-        self.waker.wake();
-        Ok(())
-    }
-}
-
 pub(super) struct PiWaiter {
     pub(super) waker: Arc<Waker>,
     task: Arc<ProcessControlBlock>,
@@ -328,7 +316,7 @@ struct PreparedPiWait {
     object: Arc<PiWaiter>,
     registration: PiRegistration,
     activation: Option<PreparedAbsoluteTimer>,
-    timer: Option<Arc<AbsoluteTimer>>,
+    timer: Option<AbsoluteTimer>,
 }
 impl PreparedPiWait {
     fn try_new(
@@ -358,11 +346,7 @@ impl PreparedPiWait {
         .map_err(|_| SystemError::ENOMEM)?;
         let node = Some(Node::try_new(object.clone())?);
         let activation = if let Some(deadline) = deadline {
-            Some(AbsoluteTimer::try_prepare(
-                clock,
-                deadline,
-                Box::try_new(WakerTimer { waker }).map_err(|_| SystemError::ENOMEM)?,
-            )?)
+            Some(AbsoluteTimer::try_prepare_wake(clock, deadline, waker)?)
         } else {
             None
         };

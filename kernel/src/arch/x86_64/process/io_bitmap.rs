@@ -49,11 +49,11 @@ impl TaskIoBitmap {
         &self.bitmap
     }
 
-    pub fn allow_range(&mut self, from: usize, num: usize) {
+    fn allow_range(&mut self, from: usize, num: usize) {
         self.update_range(from, num, false);
     }
 
-    pub fn deny_range(&mut self, from: usize, num: usize) {
+    fn deny_range(&mut self, from: usize, num: usize) {
         self.update_range(from, num, true);
     }
 
@@ -146,6 +146,12 @@ pub fn do_ioperm(from: usize, num: usize, turn_on: bool) -> Result<usize, System
 
     let all_denied = {
         let mut guard = bitmap.lock_irqsave();
+        // The guard pins this task until the permission change is complete.
+        // Revoke the old hardware view before modifying even a single bit.
+        #[cfg(not(feature = "pvm"))]
+        unsafe {
+            super::table::TSSManager::current_tss().prepare_io_bitmap(true);
+        }
         if turn_on {
             guard.allow_range(from, num);
         } else {

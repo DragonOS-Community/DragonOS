@@ -404,8 +404,8 @@ pub fn cleanup_task_active_xol(pcb: &ProcessControlBlock) {
 /// Signal delivery gate: returning `false` means an ordinary asynchronous signal must be
 /// deferred until this XOL instruction completes. A fatal path, or one already marked
 /// Trapped, aborts first and then allows the signal to build the user frame.
-pub fn signal_gate(frame: &mut TrapFrame) -> bool {
-    let pcb = ProcessManager::current_pcb();
+/// Pass the current task because XOL abort operates on the running thread.
+pub fn signal_gate(frame: &mut TrapFrame, pcb: &Arc<ProcessControlBlock>) -> bool {
     let state = pcb.uprobe.phase();
     if state == TaskXolPhase::Idle {
         return true;
@@ -414,7 +414,7 @@ pub fn signal_gate(frame: &mut TrapFrame) -> bool {
     // group-exit and thread/shared SIGKILL must terminate XOL immediately. Although this
     // helper is named for OOM, its semantics are exactly the full fatal-pending query
     // needed here.
-    let fatal = Signal::oom_fatal_signal_pending(&pcb);
+    let fatal = Signal::oom_fatal_signal_pending(pcb);
     if state == TaskXolPhase::Running && !fatal {
         // The pending queue stays unchanged; only the fast flag is temporarily cleared to
         // avoid re-entering the exit-to-user loop in place. The immediately following #DB
@@ -424,7 +424,7 @@ pub fn signal_gate(frame: &mut TrapFrame) -> bool {
         // first query and clearing the flag, it must abort now; if it arrives after this
         // query, the sender will re-set HAS_PENDING_SIGNAL, and the exit-to-user loop will
         // re-enter this gate.
-        if Signal::oom_fatal_signal_pending(&pcb) {
+        if Signal::oom_fatal_signal_pending(pcb) {
             mark_current_xol_trapped();
             abort_current_xol(frame);
             return true;

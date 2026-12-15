@@ -23,6 +23,7 @@ use crate::{
     process::{ptrace, rseq::Rseq, ProcessControlBlock, ProcessFlags, ProcessManager},
     syscall::user_access::{UserBufferReader, UserBufferWriter},
 };
+use alloc::sync::Arc;
 use core::{
     ffi::c_void,
     intrinsics::unlikely,
@@ -751,23 +752,21 @@ struct SignalFrameLocation {
     fpstate: *mut UserXState,
 }
 
-unsafe fn do_signal(frame: &mut TrapFrame, got_signal: &mut bool) {
-    let pcb = ProcessManager::current_pcb();
-
-    // Linux uprobe_deny_signal(): a normal asynchronous signal cannot build a
-    // signal frame in the middle of a single XOL instruction; a synchronous trap
-    // or fatal signal must first restore RIP to the original probe address.
-    if !crate::exception::uprobe::signal_gate(frame) {
-        return;
+fn handle_user_stops(pcb: &Arc<ProcessControlBlock>) {
+    loop {
+        while pcb.ptrace_handle_pending_stop() {}
+        pcb.handle_pending_group_stop();
+        crate::cgroup::freezer::handle_user_return(pcb);
+        if !pcb
+            .flags()
+            .intersects(ProcessFlags::PENDING_PTRACE_STOP | ProcessFlags::PENDING_GROUP_STOP)
+        {
+            break;
+        }
     }
+}
 
-    // Pending publication and current's clearing are serialized by the pending
-    // locks. The outer return path still handles stops, restart and saved masks
-    // even when there is no signal queue work to inspect here.
-    if !pcb.has_pending_signal_fast() {
-        return;
-    }
-
+unsafe fn do_signal(frame: &mut TrapFrame, got_signal: &mut bool, pcb: Arc<ProcessControlBlock>) {
     // Read the process-level shared_pending bitmap first (the sighand read lock
     // is released right after).
     // This must complete before taking the sig_info read lock: otherwise do_signal
@@ -1041,41 +1040,25 @@ impl SignalArch for X86_64SignalArch {
         }
         // Before returning to user space, check PENDING_PTRACE_STOP and initiate a
         // PTRACE_EVENT_STOP ptrace_stop.
-        loop {
-            while pcb.ptrace_handle_pending_stop() {}
-            pcb.handle_pending_group_stop();
-            crate::cgroup::freezer::handle_user_return();
-            if !pcb
-                .flags()
-                .load()
-                .intersects(ProcessFlags::PENDING_PTRACE_STOP | ProcessFlags::PENDING_GROUP_STOP)
-            {
-                break;
-            }
-        }
+        handle_user_stops(&pcb);
 
-        // A fatal default action does not return to this signal-entry frame.
-        drop(pcb);
-
+        // The XOL gate can suppress asynchronous delivery or restore the
+        // original instruction pointer before a fatal or synchronous signal.
         let mut got_signal = false;
-        do_signal(frame, &mut got_signal);
+        let pcb = if crate::exception::uprobe::signal_gate(frame, &pcb)
+            && pcb.has_pending_signal_fast()
+        {
+            // Transfer ownership since a fatal default action does not unwind.
+            do_signal(frame, &mut got_signal, pcb);
+            ProcessManager::current_pcb()
+        } else {
+            pcb
+        };
 
-        // A stop or ptrace signal-delivery-stop may resume inside do_signal.
-        // Recheck the freezer before executing even a newly built user handler.
-        loop {
-            {
-                let current = ProcessManager::current_pcb();
-                while current.ptrace_handle_pending_stop() {}
-                current.handle_pending_group_stop();
-            }
-            crate::cgroup::freezer::handle_user_return();
-            let flags = ProcessManager::current_pcb().flags().load();
-            if !flags
-                .intersects(ProcessFlags::PENDING_GROUP_STOP | ProcessFlags::PENDING_PTRACE_STOP)
-            {
-                break;
-            }
-        }
+        // A delivery stop may have resumed inside do_signal. Recheck even
+        // before entering a newly installed user handler.
+        handle_user_stops(&pcb);
+        drop(pcb);
 
         if got_signal {
             return;

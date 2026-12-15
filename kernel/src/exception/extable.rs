@@ -45,8 +45,10 @@ impl ExceptionTableManager {
     /// - `None`: 未找到(说明不是预期的用户空间访问错误)
     pub fn search_exception_table(fault_addr: usize) -> Option<usize> {
         unsafe {
-            let start = &__start___ex_table as *const ExceptionTableEntry;
-            let end = &__stop___ex_table as *const ExceptionTableEntry;
+            // No reference to `__stop___ex_table`: it is the end of the
+            // section, where there is no entry.
+            let start = &raw const __start___ex_table;
+            let end = &raw const __stop___ex_table;
 
             let count =
                 ((end as usize) - (start as usize)) / core::mem::size_of::<ExceptionTableEntry>();

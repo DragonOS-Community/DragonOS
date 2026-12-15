@@ -6,7 +6,7 @@ use core::{
 use crate::{
     mm::percpu::PerCpu,
     process::{ProcessFlags, ProcessManager},
-    rcu::{irq_enter, irq_exit, RcuIrqDisposition},
+    rcu::{irq_enter_hardirq, irq_exit, RcuIrqDisposition},
     sched::{SchedMode, __schedule_with_current},
     smp::{core::smp_get_processor_id, cpu::ProcessorId},
 };
@@ -60,6 +60,13 @@ pub fn in_interrupt() -> bool {
     in_hardirq() || super::softirq::in_softirq()
 }
 
+impl HardirqContextGuard {
+    #[inline]
+    pub(crate) fn cpu(&self) -> ProcessorId {
+        self.cpu_id
+    }
+}
+
 impl Drop for HardirqContextGuard {
     fn drop(&mut self) {
         assert_eq!(smp_get_processor_id(), self.cpu_id);
@@ -83,13 +90,14 @@ pub(crate) enum IrqReturn {
 #[inline]
 pub(crate) fn handle_irq(dispatch: impl FnOnce(bool) -> IrqReturn) {
     let hardirq = enter_hardirq();
-    let token = irq_enter();
+    let token = irq_enter_hardirq(&hardirq);
     let outermost = token.is_outermost();
     let target = dispatch(outermost);
     // User return checks NEED_SCHEDULE before signals and other work.
     // Only the outermost interrupt may drain softirqs or preempt here.
     let interrupted = if outermost {
-        let executor = super::softirq::do_softirq();
+        // SAFETY: dispatch returns IRQ-off on the interrupted CPU.
+        let executor = unsafe { super::softirq::do_softirq(hardirq.cpu()) };
         match target {
             IrqReturn::Preempt { forced } if ProcessManager::initialized() => {
                 let task = executor.unwrap_or_else(ProcessManager::current_pcb);

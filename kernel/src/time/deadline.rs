@@ -90,6 +90,24 @@ impl Queue {
         let tick = self.idle_wake.unwrap_or(tick);
         self.pending.first_key().map_or(tick, |key| key.0.min(tick))
     }
+
+    /// Decide under the owner lock. The producer can migrate as soon as the
+    /// lock is released, so return the remote destination, not a need to recheck.
+    fn commit_change(
+        &self,
+        previous: u64,
+        owner: ProcessorId,
+        cpu: ProcessorId,
+    ) -> Option<ProcessorId> {
+        if previous == self.next_deadline() {
+            return None;
+        }
+        if cpu != owner {
+            return Some(owner);
+        }
+        program_locked(cpu, self);
+        None
+    }
 }
 
 /// The callback runs on the event owner with IRQs disabled, without queue or
@@ -142,15 +160,13 @@ impl DeadlineEvent {
         {
             return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
         }
-        if self.owner != smp_get_processor_id() && !remote_supported() {
-            return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
-        }
         let mut queue = QUEUES[self.owner.data() as usize].lock_irqsave();
-        if !queue.ready {
+        // Admission and device selection must observe the same pinned CPU.
+        let cpu = smp_get_processor_id();
+        if !queue.ready || (self.owner != cpu && !remote_supported()) {
             return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
         }
         let previous_deadline = queue.next_deadline();
-        let local = self.owner == smp_get_processor_id();
         let mut state = self.state.lock_irqsave();
         let mut node = if let Some(key) = state.queued.take() {
             queue
@@ -173,16 +189,11 @@ impl DeadlineEvent {
         }
         queue.pending.insert(node);
         state.queued = Some(key);
-        let reprogram = previous_deadline != queue.next_deadline();
-        if reprogram && local {
-            program_locked(&queue);
-        }
+        let notify = queue.commit_change(previous_deadline, self.owner, cpu);
         drop(state);
         drop(queue);
-        // Unlocking can permit migration. Use the remote decision made while
-        // pinned by the owner queue guard, even if we now run on the owner.
-        if reprogram && !local {
-            notify_owner(self.owner);
+        if let Some(owner) = notify {
+            notify_owner(owner);
         }
         Ok(())
     }
@@ -195,7 +206,7 @@ impl DeadlineEvent {
         };
         let mut queue = owner_queue.lock_irqsave();
         let previous_deadline = queue.next_deadline();
-        let local = self.owner == smp_get_processor_id();
+        let cpu = smp_get_processor_id();
         let mut state = self.state.lock_irqsave();
         state.generation = state.generation.wrapping_add(1);
         let Some(key) = state.queued.take() else {
@@ -208,15 +219,12 @@ impl DeadlineEvent {
         let retired = node.pending.take();
         assert!(state.spare.is_none());
         state.spare = Some(node);
-        let reprogram = previous_deadline != queue.next_deadline();
-        if reprogram && local {
-            program_locked(&queue);
-        }
+        let notify = queue.commit_change(previous_deadline, self.owner, cpu);
         drop(state);
         drop(queue);
         drop(retired);
-        if reprogram && !local {
-            notify_owner(self.owner);
+        if let Some(owner) = notify {
+            notify_owner(owner);
         }
     }
 }
@@ -226,6 +234,10 @@ pub fn now_ns() -> u64 {
 }
 
 pub fn supported() -> bool {
+    supported_on(smp_get_processor_id())
+}
+
+fn supported_on(cpu: ProcessorId) -> bool {
     #[cfg(target_arch = "riscv64")]
     if crate::smp::cpu::smp_cpu_manager_initialized()
         && crate::smp::cpu::smp_cpu_manager().present_cpus_count() > 1
@@ -235,7 +247,7 @@ pub fn supported() -> bool {
     }
     cfg!(any(target_arch = "x86_64", target_arch = "riscv64"))
         && CONTINUOUS.load(Ordering::Acquire)
-        && CAPABLE[smp_get_processor_id().data() as usize].load(Ordering::Acquire)
+        && CAPABLE[cpu.data() as usize].load(Ordering::Acquire)
 }
 const fn remote_supported() -> bool {
     cfg!(target_arch = "x86_64")
@@ -300,7 +312,7 @@ pub fn init_local() {
     let mut queue = QUEUES[cpu.data() as usize].lock_irqsave();
     queue.next_tick = now_ns().saturating_add(TICK_NS);
     queue.ready = true;
-    program_locked(&queue);
+    program_locked(cpu, &queue);
     drop(queue);
     super::absolute_timer::refresh_deadline_driver();
 }
@@ -313,10 +325,15 @@ pub(crate) fn cancel_local_cpu_start() {
 }
 
 pub fn reprogram_local() {
-    let queue = QUEUES[smp_get_processor_id().data() as usize].lock_irqsave();
-    if queue.ready {
-        program_locked(&queue);
-    }
+    // Pin before selecting the queue, including for task-context callers.
+    let _irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
+    reprogram_pinned(smp_get_processor_id());
+}
+
+fn reprogram_pinned(cpu: ProcessorId) {
+    debug_assert!(!CurrentIrqArch::is_irq_enabled());
+    let queue = QUEUES[cpu.data() as usize].lock_irqsave();
+    program_locked(cpu, &queue);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -331,10 +348,10 @@ fn all_other_online_cpus_idle(idle: u64) -> bool {
 /// Prepare the local clockevent before the IRQ-off final idle check.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn enter_idle() {
-    if !supported() || crate::exception::softirq::softirq_vectors().local_pending() {
+    let owner = smp_get_processor_id();
+    if !supported_on(owner) || crate::exception::softirq::softirq_vectors().local_pending() {
         return;
     }
-    let owner = smp_get_processor_id();
     let cpu = owner.data();
     let replenish = crate::sched::idle::prepare_idle(cpu as usize);
     let mut queue = QUEUES[cpu as usize].lock_irqsave();
@@ -380,7 +397,7 @@ pub(crate) fn enter_idle() {
         cap
     };
     queue.idle_wake = Some(wake);
-    program_locked(&queue);
+    program_locked(owner, &queue);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -419,7 +436,8 @@ fn account_idle(cpu: u32, idle: u64, skipped_ticks: u64) {
 /// will follow, so charge every elapsed boundary to the idle task here.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn exit_idle(clockevent_ipi: bool) {
-    let cpu = smp_get_processor_id().data();
+    let owner = smp_get_processor_id();
+    let cpu = owner.data();
     let Some(idle) = take_idle(cpu, false) else {
         return;
     };
@@ -433,7 +451,7 @@ pub(crate) fn exit_idle(clockevent_ipi: bool) {
         run_global_maintenance();
     }
     if !clockevent_ipi {
-        reprogram_local();
+        reprogram_pinned(owner);
     }
 }
 
@@ -451,13 +469,13 @@ pub(crate) fn kick_timer_owner(expire_jiffies: u64) {
     }
 }
 
-fn program_locked(queue: &Queue) {
+fn program_locked(cpu: ProcessorId, queue: &Queue) {
     if !queue.ready {
         return;
     }
     #[cfg(feature = "mm_selftest")]
-    PROGRAM_ATTEMPTS[smp_get_processor_id().data() as usize].fetch_add(1, Ordering::Relaxed);
-    if !supported() {
+    PROGRAM_ATTEMPTS[cpu.data() as usize].fetch_add(1, Ordering::Relaxed);
+    if !supported_on(cpu) {
         #[cfg(target_arch = "x86_64")]
         crate::arch::driver::apic::apic_timer::restore_periodic();
         #[cfg(target_arch = "riscv64")]
@@ -506,7 +524,7 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, _outermost: bool) {
     } else {
         None
     };
-    let fallback = !supported();
+    let fallback = !supported_on(cpu);
     let mut elapsed = 0;
     let mut maintenance = false;
     {
@@ -552,7 +570,7 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, _outermost: bool) {
             let mut queue = QUEUES[cpu.data() as usize].lock_irqsave();
             if queue.pending.first_key().is_none_or(|key| key.0 > now) {
                 // Commit the next clockevent while the observed head is stable.
-                program_locked(&queue);
+                program_locked(cpu, &queue);
                 return;
             }
             restore_spare(queue.pending.pop_first().unwrap())
@@ -560,7 +578,7 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, _outermost: bool) {
         dispatch_pending(key, pending, now);
     }
     // The last callback may have changed the head after exhausting the budget.
-    reprogram_local();
+    reprogram_pinned(cpu);
 }
 
 /// Caller holds the owner queue. Restore the single spare before releasing it,
@@ -925,6 +943,13 @@ fn deadline_queue_selftest() {
     assert_eq!(queue.next_deadline(), 100);
     queue.pending.remove(&(200, 1)).unwrap();
     assert_eq!(queue.next_deadline(), 100);
+
+    // A remote update needs exactly one notification if the head changes.
+    // The destination is fixed even when the producer later migrates.
+    let owner = ProcessorId::new(0);
+    let producer = ProcessorId::new(1);
+    assert_eq!(queue.commit_change(100, owner, producer), None);
+    assert_eq!(queue.commit_change(101, owner, producer), Some(owner));
 
     assert_eq!(queue.consume_ticks(99), 0);
     assert_eq!(queue.consume_ticks(100), 1);

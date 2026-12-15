@@ -147,7 +147,8 @@ fn worker(index: usize) -> i32 {
         }
         let irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
         slot.draining.store(true, Ordering::Release);
-        super::do_softirq();
+        // SAFETY: the permanent worker is bound to cpu and holds the IRQ guard.
+        unsafe { super::do_softirq(cpu) };
         // Must precede restoring IRQs, cond_resched, and any wait preparation.
         // A current-but-already-Blocked worker still needs a real Waker kick.
         slot.draining.store(false, Ordering::Release);
@@ -175,15 +176,15 @@ pub(super) fn kick_local() {
 pub(super) fn is_current_worker() -> bool {
     let irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
     let current = ProcessManager::current_pcb();
-    let is_worker = is_local_worker(&current);
+    let is_worker = is_local_worker(smp_get_processor_id(), &current);
     drop(current);
     drop(irq);
     is_worker
 }
 
 /// Compare the running task with its local daemon while IRQs are disabled.
-pub(super) fn is_local_worker(current: &Arc<ProcessControlBlock>) -> bool {
-    let slot = &SLOTS[smp_get_processor_id().data() as usize];
+pub(super) fn is_local_worker(cpu: ProcessorId, current: &Arc<ProcessControlBlock>) -> bool {
+    let slot = &SLOTS[cpu.data() as usize];
     let state = slot.state.lock();
     state
         .owner

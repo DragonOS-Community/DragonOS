@@ -1983,14 +1983,13 @@ fn context_transition_or_panic<T>(operation: &str, result: Result<T, ContextTran
 
 /// Credits an EQS boundary without executing callbacks inline. After the
 /// transition, this path must remain free of ordinary RCU read-side use.
-fn note_context_eqs_transition(transition: ContextTransition) {
+fn note_context_eqs_transition(cpu: ProcessorId, transition: ContextTransition) {
     if !rcu_enabled() || !transition.entered_eqs() {
         return;
     }
 
     // This SeqCst load participates in the GP-start/context-transition
     // handshake documented in docs/kernel/libs/rcu-context-tracking.md.
-    let cpu = smp_get_processor_id();
     let context = &RCU_STATE.contexts[cpu.data() as usize];
     if !RCU_STATE.gp_active.load(Ordering::SeqCst) || !context.gp_report_needed() {
         return;
@@ -2025,7 +2024,7 @@ pub fn user_enter() {
         "user_enter",
         RCU_STATE.contexts[cpu.data() as usize].user_enter(),
     );
-    note_context_eqs_transition(transition);
+    note_context_eqs_transition(cpu, transition);
 }
 
 pub fn user_exit() {
@@ -2048,7 +2047,7 @@ pub fn idle_enter() -> RcuIdleToken {
         "idle_enter",
         RCU_STATE.contexts[cpu.data() as usize].idle_enter(),
     );
-    note_context_eqs_transition(transition.transition());
+    note_context_eqs_transition(cpu, transition.transition());
     RcuIdleToken {
         cpu,
         _not_send: PhantomData,
@@ -2071,7 +2070,17 @@ pub fn idle_exit(token: RcuIdleToken) {
 }
 
 pub fn irq_enter() -> RcuIrqToken {
-    let cpu = smp_get_processor_id();
+    irq_enter_on(smp_get_processor_id())
+}
+
+#[inline]
+pub(crate) fn irq_enter_hardirq(
+    guard: &crate::exception::interrupt_context::HardirqContextGuard,
+) -> RcuIrqToken {
+    irq_enter_on(guard.cpu())
+}
+
+fn irq_enter_on(cpu: ProcessorId) -> RcuIrqToken {
     let entry = context_transition_or_panic(
         "irq_enter",
         RCU_STATE.contexts[cpu.data() as usize].irq_enter(),
@@ -2094,7 +2103,7 @@ pub fn irq_exit(token: RcuIrqToken, disposition: RcuIrqDisposition) {
         "irq_exit",
         RCU_STATE.contexts[cpu.data() as usize].irq_exit(&token.entry, disposition),
     );
-    note_context_eqs_transition(transition);
+    note_context_eqs_transition(cpu, transition);
 }
 
 /// Prepares an AP's context before the SMP coordinator publishes Starting.

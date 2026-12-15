@@ -6,7 +6,7 @@ use core::{
 use alloc::{
     collections::LinkedList,
     string::{String, ToString},
-    sync::Arc,
+    sync::{Arc, Weak},
     vec::Vec,
 };
 use log::{debug, info, warn};
@@ -18,12 +18,12 @@ use crate::{
     debug::klog::loglevel::LogLevel,
     exception::InterruptArch,
     init::initcall::INITCALL_LATE,
-    libs::{printk::Logger, spinlock::SpinLock},
+    libs::{lazy_init::Lazy, printk::Logger, spinlock::SpinLock},
     process::{
         kthread::{KernelThreadClosure, KernelThreadMechanism},
-        ProcessControlBlock, ProcessManager,
+        ProcessControlBlock, ProcessManager, ProcessState,
     },
-    sched::{schedule, SchedMode},
+    sched::PreparedSleep,
 };
 
 use super::{timekeeping, timer::clock, NSEC_PER_SEC, NSEC_PER_USEC};
@@ -61,7 +61,36 @@ pub fn handle_clocksource_cmdline_param() {
     debug!("clocksource: boot override set to {}", name);
 }
 
-static mut WATCHDOG_KTHREAD: Option<Arc<ProcessControlBlock>> = None;
+// One scan handles every unstable source. Keep requests arriving during a
+// scan pending until the next pass, even if the worker is still running.
+struct WatchdogWork {
+    worker: Lazy<Weak<ProcessControlBlock>>,
+    pending: AtomicBool,
+}
+
+impl WatchdogWork {
+    const fn new() -> Self {
+        Self {
+            worker: Lazy::new(),
+            // Cover requests before the worker publishes its identity.
+            pending: AtomicBool::new(true),
+        }
+    }
+
+    fn request(&self) -> Option<Arc<ProcessControlBlock>> {
+        if self.pending.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        // Only the worker can clear pending, after publishing its weak link.
+        self.worker.upgrade()
+    }
+
+    fn take_pending(&self) -> bool {
+        self.pending.swap(false, Ordering::AcqRel)
+    }
+}
+
+static WATCHDOG_WORK: WatchdogWork = WatchdogWork::new();
 
 /// 正在被使用时钟源
 static CLOCKSOURCE_CONTROL_LOCK: SpinLock<()> = SpinLock::new(());
@@ -1191,20 +1220,27 @@ fn __clocksource_watchdog_kthread() {
 }
 
 /// # watchdog线程的逻辑，执行unstable的后续操作
-pub fn clocksource_watchdog_kthread() -> i32 {
-    // return 0;
+fn clocksource_watchdog_kthread() -> i32 {
+    WATCHDOG_WORK
+        .worker
+        .init(Arc::downgrade(&ProcessManager::current_pcb()));
     loop {
-        // debug!("clocksource_watchdog_kthread start");
-        __clocksource_watchdog_kthread();
-        if KernelThreadMechanism::should_stop(&ProcessManager::current_pcb()) {
+        let irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
+        let sleep = PreparedSleep::new(irq, ProcessState::Blocked(true))
+            .expect("clocksource watchdog cannot prepare sleep");
+        // A stop published before Blocked cannot rely on waking us.
+        if KernelThreadMechanism::should_stop(sleep.current()) {
+            sleep.cancel();
             break;
         }
-        let irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
-        ProcessManager::mark_sleep(true).expect("clocksource_watchdog_kthread:mark sleep failed");
-        drop(irq_guard);
-        schedule(SchedMode::SM_NONE);
+        if WATCHDOG_WORK.take_pending() {
+            sleep.cancel();
+            __clocksource_watchdog_kthread();
+        } else {
+            sleep.schedule(false);
+        }
     }
-    return 0;
+    0
 }
 
 /// # 清空所有时钟源的watchdog标志位
@@ -1288,7 +1324,7 @@ pub fn clocksource_boot_finish() {
 }
 
 fn run_watchdog_kthread() {
-    if let Some(watchdog_kthread) = unsafe { WATCHDOG_KTHREAD.clone() } {
+    if let Some(watchdog_kthread) = WATCHDOG_WORK.request() {
         ProcessManager::wakeup(&watchdog_kthread).ok();
     }
 }
@@ -1300,11 +1336,8 @@ pub fn init_watchdog_kthread() -> Result<(), SystemError> {
         &(clocksource_watchdog_kthread as fn() -> i32),
         (),
     ));
-    let pcb = KernelThreadMechanism::create_and_run(closure, "clocksource watchdog".to_string())
+    KernelThreadMechanism::create_and_run(closure, "clocksource watchdog".to_string())
         .ok_or(SystemError::EPERM)?;
-    unsafe {
-        WATCHDOG_KTHREAD.replace(pcb);
-    }
 
     return Ok(());
 }

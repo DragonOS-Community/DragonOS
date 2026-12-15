@@ -20,7 +20,7 @@ use crate::{
         spinlock::{SpinLock, SpinLockGuard},
     },
     process::{ProcessControlBlock, ProcessManager},
-    sched::schedule_prepared,
+    sched::PreparedSleep,
 };
 
 use super::{
@@ -353,8 +353,7 @@ pub fn schedule_timeout(mut timeout: i64) -> Result<i64, SystemError> {
     // debug!("schedule_timeout");
     if timeout == MAX_TIMEOUT {
         let irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
-        ProcessManager::mark_sleep(true).ok();
-        schedule_prepared(irq_guard);
+        PreparedSleep::for_timeout(irq_guard).schedule(false);
         return Ok(MAX_TIMEOUT);
     } else if timeout < 0 {
         error!("timeout can't less than 0");
@@ -368,10 +367,10 @@ pub fn schedule_timeout(mut timeout: i64) -> Result<i64, SystemError> {
             WakeUpHelper::new(ProcessManager::current_pcb()),
             timeout as u64,
         );
-        ProcessManager::mark_sleep(true).ok();
+        let sleep = PreparedSleep::for_timeout(irq_guard);
         timer.activate();
 
-        schedule_prepared(irq_guard);
+        sleep.schedule(false);
 
         // 如果定时器没有超时（被信号中断或其他原因唤醒），则取消定时器
         if !timer.timeout() {

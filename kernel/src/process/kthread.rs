@@ -19,7 +19,7 @@ use crate::{
     init::initial_kthread::{initial_kernel_thread, set_system_state, SystemState},
     libs::{once::Once, spinlock::SpinLock, wait_queue::WaitQueue},
     process::{ProcessManager, ProcessState},
-    sched::{completion::Completion, schedule, SchedMode},
+    sched::{completion::Completion, schedule, PreparedSleep, SchedMode},
     smp::cpu::ProcessorId,
 };
 
@@ -880,16 +880,29 @@ fn selftest_prepared_sleep_irq() -> bool {
     for nested in [false, true] {
         let outer = nested.then(|| unsafe { CurrentIrqArch::save_and_disable_irq() });
         let irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
-        if ProcessManager::mark_sleep(true).is_err() {
+        let inner = unsafe { CurrentIrqArch::save_and_disable_irq() };
+        let Ok(cancelled) = PreparedSleep::new(inner, ProcessState::Blocked(true)) else {
+            return false;
+        };
+        // Cancellation must not consume a concurrent reschedule request.
+        current.flags().insert(ProcessFlags::NEED_SCHEDULE);
+        cancelled.cancel();
+        if CurrentIrqArch::is_irq_enabled()
+            || !current.flags().contains(ProcessFlags::NEED_SCHEDULE)
+            || !current.sched_info().state().is_runnable()
+        {
             return false;
         }
+        let Ok(sleep) = PreparedSleep::new(irq, ProcessState::Blocked(true)) else {
+            return false;
+        };
         // A wake after state publication but before dequeue must not require
         // another notification to finish the voluntary scheduling point.
         if ProcessManager::wakeup(&current).is_err() {
-            ProcessManager::undo_mark_sleep();
+            sleep.cancel();
             return false;
         }
-        crate::sched::schedule_prepared(irq);
+        sleep.schedule(false);
         if CurrentIrqArch::is_irq_enabled() == nested || current.preempt_count() != 0 {
             return false;
         }
@@ -1078,11 +1091,11 @@ pub unsafe extern "C" fn kernel_thread_bootstrap_stage2(ptr: *const KernelThread
         // then either keeps this current task runnable or re-enqueues it after
         // schedule has dequeued it; it can no longer be lost.
         let irq_guard = CurrentIrqArch::save_and_disable_irq();
-        ProcessManager::mark_sleep(false).expect("Failed to mark sleep");
+        let sleep = PreparedSleep::new(irq_guard, ProcessState::Blocked(false))
+            .expect("Failed to mark sleep");
         info.set_create_ok(current.clone());
         drop(info);
-        drop(irq_guard);
-        schedule(SchedMode::SM_NONE);
+        sleep.schedule(false);
     } else {
         info.set_create_ok(current.clone());
         drop(info);

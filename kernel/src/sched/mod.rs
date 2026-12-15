@@ -1253,18 +1253,9 @@ pub fn scheduler_tick() {
 #[inline]
 pub fn schedule(sched_mod: SchedMode) {
     let _guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
-    schedule_checked(sched_mod);
-}
-
-/// Keep IRQs disabled between publishing sleep and checking pending signals.
-pub(crate) fn schedule_prepared(_irq: IrqFlagsGuard) {
-    schedule_checked(SchedMode::SM_NONE);
-}
-
-fn schedule_checked(mode: SchedMode) {
     let current = ProcessManager::current_pcb();
     assert_eq!(current.preempt_count(), 0);
-    schedule_switch(mode, current);
+    schedule_switch(sched_mod, current);
 }
 
 /// Keep the current task and its IRQ guard together from publication through
@@ -1276,9 +1267,23 @@ pub(crate) struct PreparedSleep {
 }
 
 impl PreparedSleep {
+    fn publish(irq: IrqFlagsGuard, state: ProcessState) -> (Self, Result<(), SystemError>) {
+        let current = ProcessManager::current_pcb();
+        let result = ProcessManager::mark_sleep_state(&current, state, false);
+        (Self { current, irq }, result)
+    }
+
     pub(crate) fn new(irq: IrqFlagsGuard, state: ProcessState) -> Result<Self, SystemError> {
-        let current = ProcessManager::mark_sleep_state(state)?;
-        Ok(Self { current, irq })
+        let (sleep, result) = Self::publish(irq, state);
+        result?;
+        Ok(sleep)
+    }
+
+    /// schedule_timeout must still schedule an exiting task. Publication
+    /// leaves its terminal state intact, so the scheduler can retire it.
+    pub(crate) fn for_timeout(irq: IrqFlagsGuard) -> Self {
+        let (sleep, _) = Self::publish(irq, ProcessState::Blocked(true));
+        sleep
     }
 
     pub(crate) fn current(&self) -> &Arc<ProcessControlBlock> {
@@ -1286,7 +1291,7 @@ impl PreparedSleep {
     }
 
     pub(crate) fn cancel(self) {
-        ProcessManager::undo_mark_sleep();
+        ProcessManager::cancel_sleep(&self.current);
     }
 
     pub(crate) fn schedule(self, io: bool) {

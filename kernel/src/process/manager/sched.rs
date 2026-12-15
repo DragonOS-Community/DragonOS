@@ -791,43 +791,56 @@ impl ProcessManager {
     /// - After entering this function, the caller must ensure logical
     ///   correctness to prevent the task from being re-added to the run queue.
     pub fn mark_sleep(interruptable: bool) -> Result<(), SystemError> {
-        Self::mark_sleep_state(ProcessState::Blocked(interruptable)).map(drop)
+        Self::mark_sleep_state(
+            &ProcessManager::current_pcb(),
+            ProcessState::Blocked(interruptable),
+            true,
+        )
     }
 
     /// Publish a fatal-signal-only resource wait under the usual sleep protocol.
     /// Like `mark_sleep`, this requires interrupts to be disabled.
     pub fn mark_sleep_killable() -> Result<(), SystemError> {
-        Self::mark_sleep_state(ProcessState::BlockedKillable).map(drop)
+        Self::mark_sleep_state(
+            &ProcessManager::current_pcb(),
+            ProcessState::BlockedKillable,
+            true,
+        )
     }
 
-    /// Publish sleep and hand the current task to the voluntary scheduler.
+    /// Publish the current task's sleep state before the final condition check.
+    /// Callers that release IRQ protection before scheduling also need a
+    /// reschedule request. A direct voluntary switch does not.
     pub(crate) fn mark_sleep_state(
+        pcb: &ProcessControlBlock,
         sleep_state: ProcessState,
-    ) -> Result<Arc<ProcessControlBlock>, SystemError> {
+        request_reschedule: bool,
+    ) -> Result<(), SystemError> {
         assert!(sleep_state.is_blocked());
         assert!(
             !CurrentIrqArch::is_irq_enabled(),
             "interrupt must be disabled before enter ProcessManager::mark_sleep()"
         );
-        let pcb = ProcessManager::current_pcb();
-        {
-            let _pi_guard = pcb.sched_info().pi_lock_irqsave();
-            let state = pcb.sched_info().state();
-            if state.is_exited() {
-                return Err(SystemError::EINTR);
-            }
-            if !state.is_stopped() {
-                pcb.sched_info().set_state(sleep_state);
-                pcb.flags().insert(ProcessFlags::NEED_SCHEDULE);
-                fence(Ordering::SeqCst);
-            }
+        let _pi_guard = pcb.sched_info().pi_lock_irqsave();
+        let state = pcb.sched_info().state();
+        if state.is_exited() {
+            return Err(SystemError::EINTR);
         }
-        Ok(pcb)
+        if !state.is_stopped() {
+            pcb.sched_info().set_state(sleep_state);
+            if request_reschedule {
+                pcb.flags().insert(ProcessFlags::NEED_SCHEDULE);
+            }
+            fence(Ordering::SeqCst);
+        }
+        Ok(())
     }
 
-    /// Undo a just-completed Self::mark_sleep: handles a wakeup arriving between prepare_sleep and mark_sleep.
     pub fn undo_mark_sleep() {
-        let pcb = ProcessManager::current_pcb();
+        Self::cancel_sleep(&Self::current_pcb());
+    }
+
+    pub(crate) fn cancel_sleep(pcb: &ProcessControlBlock) {
         let _pi_guard = pcb.sched_info().pi_lock_irqsave();
         let state = pcb.sched_info().state();
         if state.is_stopped() {

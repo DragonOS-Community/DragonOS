@@ -1111,6 +1111,9 @@ impl SignalArch for X86_64SignalArch {
 
         // 3. 恢复通用寄存器
         ucontext.restore_to_trapframe(trap_frame);
+        // The restored accumulator belongs to user space, even if it holds
+        // an internal restart code. End syscall context as in restore_sigcontext.
+        trap_frame.errcode = u64::MAX;
 
         // 4. Restore FP state.
         if let Some(kernel_fp) = kernel_fp {

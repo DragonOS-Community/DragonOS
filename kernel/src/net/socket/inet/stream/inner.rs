@@ -657,16 +657,29 @@ impl Init {
         match self {
             Init::Unbound((_, version)) => Closed::new(version),
             Init::Bound((inner, endpoint, reservation)) => {
-                drop(reservation);
-                let version = match endpoint.addr {
-                    smoltcp::wire::IpAddress::Ipv4(_) => smoltcp::wire::IpVersion::Ipv4,
-                    smoltcp::wire::IpAddress::Ipv6(_) => smoltcp::wire::IpVersion::Ipv6,
-                };
-                let _ = inner.into_socket();
-                Closed::new(version)
+                Self::close_bound(inner, endpoint.addr, reservation)
             }
         }
     }
+
+    fn close_bound(
+        inner: super::bound::TcpBound,
+        addr: smoltcp::wire::IpAddress,
+        reservation: TcpPortReservation,
+    ) -> Closed {
+        drop(reservation);
+        let version = match addr {
+            smoltcp::wire::IpAddress::Ipv4(_) => smoltcp::wire::IpVersion::Ipv4,
+            smoltcp::wire::IpAddress::Ipv6(_) => smoltcp::wire::IpVersion::Ipv6,
+        };
+        inner.release();
+        Closed::new(version)
+    }
+}
+
+pub(super) enum ConnectingClose {
+    Closed(Closed),
+    Abort(Established),
 }
 
 #[derive(Debug, Default, Clone)]
@@ -799,12 +812,28 @@ impl Connecting {
         )
     }
 
-    /// Converts a Connecting socket after its iface registration was removed
-    /// by the close path. A delayed publisher observes cancellation and rolls
-    /// back any registration racing with close.
-    pub unsafe fn into_established_after_unbind(self) -> Established {
-        self.registration.cancel();
-        Established::new(self.inner, Some(self.reservation))
+    /// The owner has removed its notification slot and holds the socket
+    /// writer. A failed handshake cannot be retried after this close.
+    pub(super) fn close_after_unbind(mut self, owner: &super::TcpSocket) -> ConnectingClose {
+        let _ = self.update_io_events(owner);
+        if !matches!(self.result.get_mut(), ConnectResult::Failed(_)) {
+            self.registration.cancel();
+            return ConnectingClose::Abort(Established::new(self.inner, Some(self.reservation)));
+        }
+
+        let closed = if let Some(domain) = self.reservation.locked_bind_domain {
+            // Restore the original binding before retiring a racing publisher.
+            self.reservation.update_domain(domain);
+            drop(self.registration);
+            Init::close_bound(self.inner, domain.addr, self.reservation)
+        } else {
+            drop(self.reservation);
+            let socket = self.inner.into_socket();
+            drop(self.registration);
+            drop(socket);
+            Closed::new(self.ver)
+        };
+        ConnectingClose::Closed(closed)
     }
 
     /// Resolve the handshake before an error consumer can remove the reset.

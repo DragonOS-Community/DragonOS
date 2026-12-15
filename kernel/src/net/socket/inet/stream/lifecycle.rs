@@ -1028,22 +1028,11 @@ impl TcpSocket {
         }
 
         match inner {
-            // complete connecting socket close logic
-            inner::Inner::Connecting(conn) => {
-                // Ensure we have the latest state from smoltcp
-                let _ = conn.update_io_events(self);
-
-                if conn.failure_reason().is_some() || conn.is_refused_consumed() {
-                    let _ = conn.take_error();
-                    let (new_inner, _) = conn.into_result();
-                    let inner::Inner::Init(init) = new_inner else {
-                        unreachable!("failed connection returns an initial socket");
-                    };
-                    // A failed explicit connect retains its binding for retry,
-                    // but close must still remove the protocol handle.
-                    writer.replace(inner::Inner::Closed(init.close()));
-                } else {
-                    let mut conn = unsafe { conn.into_established_after_unbind() };
+            inner::Inner::Connecting(conn) => match conn.close_after_unbind(self) {
+                inner::ConnectingClose::Closed(closed) => {
+                    writer.replace(inner::Inner::Closed(closed));
+                }
+                inner::ConnectingClose::Abort(mut conn) => {
                     let handle = conn.handle();
                     let local_port = conn.get_name().port;
                     let iface = conn.stack().clone();
@@ -1066,7 +1055,7 @@ impl TcpSocket {
                     post_poll_iface = Some(iface);
                     writer.replace(inner::Inner::Established(conn));
                 }
-            }
+            },
             inner::Inner::Established(mut es) => {
                 // A successful connect can still have a publisher racing from
                 // start_connect(). Cancel its transferable lease before this

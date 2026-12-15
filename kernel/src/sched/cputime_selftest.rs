@@ -66,6 +66,7 @@ pub(crate) fn run_virtual_time_selftests() -> (usize, usize, String) {
             "sched_clock",
             crate::sched::clock::run_sched_clock_selftests().is_ok(),
         ),
+        ("rq_wait", crate::sched::stats::wait_accounting_selftest()),
         ("rq_bounded", rq_bounded()),
         ("rq_reset", rq_reset()),
         ("usage_balance", usage_balance()),

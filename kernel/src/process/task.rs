@@ -193,7 +193,7 @@ pub struct ProcessControlBlockData {
     /// Nesting count for no-fault user access sections.
     pub(super) pagefault_disabled: AtomicUsize,
     /// RCU read-side nesting depth of the current process.
-    pub(super) rcu_read_depth: AtomicUsize,
+    rcu_read_depth: AtomicUsize,
     pub(crate) srcu_task_state: SpinLock<SrcuTaskState>,
     pub(crate) tracepoint_srcu_depth: AtomicUsize,
     pub(crate) srcu_callback_domain: AtomicU64,
@@ -670,10 +670,50 @@ impl ProcessManager {
     }
 
     /// Restore the local depth after an unbalanced softirq callback.
-    pub(crate) unsafe fn restore_preempt_count(count: usize) {
+    pub(crate) unsafe fn restore_non_rcu_preempt_count(count: usize) {
         Self::current_pcb()
             .preempt_count
             .store(count, Ordering::SeqCst);
+    }
+}
+
+/// Only the running task can enter a read section. Its depth also pins
+/// the task against preemption until this guard releases the same PCB.
+#[must_use]
+pub struct RcuReadGuard {
+    task: Option<Arc<ProcessControlBlock>>,
+    _not_send: core::marker::PhantomData<alloc::rc::Rc<()>>,
+}
+
+impl RcuReadGuard {
+    pub(crate) fn enter(enabled: bool) -> Self {
+        let task = enabled.then(ProcessManager::current_pcb);
+        if let Some(pcb) = &task {
+            pcb.rcu_read_depth.fetch_add(1, Ordering::SeqCst);
+        }
+        Self {
+            task,
+            _not_send: core::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for RcuReadGuard {
+    fn drop(&mut self) {
+        let Some(task) = &self.task else { return };
+        let mut current = task.rcu_read_depth.load(Ordering::SeqCst);
+        loop {
+            assert!(current > 0, "rcu_read_unlock underflow");
+            match task.rcu_read_depth.compare_exchange(
+                current,
+                current - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
     }
 }
 
@@ -1178,10 +1218,17 @@ impl ProcessControlBlock {
         Ok(cur)
     }
 
-    /// Returns the current process's lock hold count.
+    /// Effective nesting for local scheduling decisions. Remote diagnostics
+    /// can observe the two counters at different points in time.
     #[inline(always)]
     pub fn preempt_count(&self) -> usize {
-        return self.preempt_count.load(Ordering::SeqCst);
+        self.non_rcu_preempt_count()
+            .saturating_add(self.rcu_read_depth())
+    }
+
+    #[inline(always)]
+    pub(crate) fn non_rcu_preempt_count(&self) -> usize {
+        self.preempt_count.load(Ordering::SeqCst)
     }
 
     /// Returns the current task's no-fault user access nesting depth.
@@ -1203,28 +1250,6 @@ impl ProcessControlBlock {
     #[inline(always)]
     pub fn pagefault_enable(&self) {
         self.pagefault_disabled.fetch_sub(1, Ordering::SeqCst);
-    }
-
-    #[inline(always)]
-    pub fn rcu_read_lock(&self) {
-        self.rcu_read_depth.fetch_add(1, Ordering::SeqCst);
-    }
-
-    #[inline(always)]
-    pub fn rcu_read_unlock(&self) {
-        let mut current = self.rcu_read_depth.load(Ordering::SeqCst);
-        loop {
-            assert!(current > 0, "rcu_read_unlock underflow");
-            match self.rcu_read_depth.compare_exchange(
-                current,
-                current - 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => break,
-                Err(observed) => current = observed,
-            }
-        }
     }
 
     #[inline(always)]

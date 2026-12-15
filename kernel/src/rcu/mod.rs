@@ -72,10 +72,7 @@ pub(crate) use torture::{run_torture, RcuTortureConfig};
 
 pub(crate) type RcuRawCallback = unsafe fn(NonNull<RcuHead>);
 
-pub struct RcuReadGuard {
-    active: bool,
-    _not_send: PhantomData<Rc<()>>,
-}
+pub use crate::process::RcuReadGuard;
 
 #[must_use = "RCU idle entry must be paired with idle_exit(token)"]
 pub struct RcuIdleToken {
@@ -101,14 +98,6 @@ impl RcuIrqToken {
 pub enum RcuIrqDisposition {
     ResumeInterrupted,
     ToKernel,
-}
-
-impl Drop for RcuReadGuard {
-    fn drop(&mut self) {
-        if self.active {
-            rcu_read_unlock();
-        }
-    }
 }
 
 /// Preallocate an intrusive callback before an irreversible publication.
@@ -1706,16 +1695,10 @@ pub fn shutdown_worker() {
 /// the task that created it. Do not block or call an RCU synchronization API
 /// while the guard is alive.
 pub fn rcu_read_lock() -> RcuReadGuard {
-    if !rcu_enabled() {
-        return RcuReadGuard {
-            active: false,
-            _not_send: PhantomData,
-        };
-    }
-
-    ProcessManager::preempt_disable();
+    let enabled = rcu_enabled();
+    let guard = RcuReadGuard::enter(enabled);
     #[cfg(debug_assertions)]
-    {
+    if enabled {
         let cpu = smp_get_processor_id();
         let watching = RCU_STATE.contexts[cpu.data() as usize]
             .snapshot()
@@ -1725,21 +1708,7 @@ pub fn rcu_read_lock() -> RcuReadGuard {
             debug_assert!(watching, "ordinary RCU reader entered from an EQS");
         }
     }
-    ProcessManager::current_pcb().rcu_read_lock();
-    RcuReadGuard {
-        active: true,
-        _not_send: PhantomData,
-    }
-}
-
-pub fn rcu_read_unlock() {
-    if !rcu_enabled() {
-        return;
-    }
-
-    let pcb = ProcessManager::current_pcb();
-    pcb.rcu_read_unlock();
-    ProcessManager::preempt_enable();
+    guard
 }
 
 pub fn rcu_read_lock_held() -> bool {

@@ -5,7 +5,7 @@ use crate::mm::VirtAddr;
 use crate::process::ProcessManager;
 use crate::syscall::table::{FormattedSyscallParam, Syscall};
 use crate::syscall::user_access::{UserBufferReader, UserBufferWriter};
-use crate::time::sleep::nanosleep;
+use crate::time::sleep::sleep_until_monotonic;
 use crate::time::syscall::PosixClockID;
 use crate::time::timekeeping::monotonic_now;
 use crate::time::PosixTimeSpec;
@@ -35,20 +35,18 @@ impl Syscall for SysNanosleep {
             core::mem::size_of::<PosixTimeSpec>(),
             true,
         )?;
-        let sleep_time = sleep_time_reader.read_one_from_user::<PosixTimeSpec>(0)?;
-
-        let slt_spec = PosixTimeSpec {
-            tv_sec: sleep_time.tv_sec,
-            tv_nsec: sleep_time.tv_nsec,
-        };
+        let slt_spec = sleep_time_reader.read_one_from_user::<PosixTimeSpec>(0)?;
         if !slt_spec.is_valid_timeout() {
             return Err(SystemError::EINVAL);
         }
 
+        if slt_spec.is_empty() {
+            return Ok(0);
+        }
         let deadline = monotonic_now().saturating_add_ktime(&slt_spec);
         // Linux only writes `rem` when the sleep is interrupted. A successful
         // nanosleep must leave the user buffer untouched.
-        match nanosleep(slt_spec) {
+        match sleep_until_monotonic(deadline) {
             Ok(()) => return Ok(0),
             Err(SystemError::ERESTARTSYS) => {}
             Err(error) => return Err(error),

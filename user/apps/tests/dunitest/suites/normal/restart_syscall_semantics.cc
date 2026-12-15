@@ -115,7 +115,8 @@ TEST(RestartSyscallSemantics, RestartBlockDeliveredHandlerReturnsEintrEvenWithSa
     EXPECT_EQ(0, sigaction(SIGUSR1, &old_action, nullptr));
 }
 
-TEST(RestartSyscallSemantics, NanosleepInterruptionReportsRemainingFromOriginalDeadline) {
+template <typename Sleep>
+static void CheckInterruptedSleep(Sleep sleep_call) {
     struct sigaction action {};
     struct sigaction old_action {};
     action.sa_handler = SignalHandler;
@@ -143,7 +144,7 @@ TEST(RestartSyscallSemantics, NanosleepInterruptionReportsRemainingFromOriginalD
     remain.tv_sec = 123;
     remain.tv_nsec = 456;
     errno = 0;
-    int ret = nanosleep(&request, &remain);
+    const long ret = sleep_call(&request, &remain);
     int saved_errno = errno;
 
     ASSERT_EQ(0, clock_gettime(CLOCK_MONOTONIC, &finished));
@@ -168,11 +169,27 @@ TEST(RestartSyscallSemantics, NanosleepInterruptionReportsRemainingFromOriginalD
     EXPECT_GT(remain_ns, 0);
     EXPECT_LT(remain_ns, 2000000000LL);
     EXPECT_GE(elapsed_ns, 0);
+    // The measured interval brackets the call, including signal delivery.
+    EXPECT_GE(elapsed_ns + remain_ns, 2000000000LL);
+    EXPECT_LE(elapsed_ns + remain_ns, 2250000000LL);
     EXPECT_LT(elapsed_ns, 1500000000LL)
         << "interrupted nanosleep appears to have restarted the full duration";
 
     EXPECT_EQ(0, sigaction(SIGUSR1, &old_action, nullptr));
 }
+
+TEST(RestartSyscallSemantics, NanosleepInterruptionReportsRemainingFromOriginalDeadline) {
+    CheckInterruptedSleep(nanosleep);
+}
+
+#ifdef SYS_nanosleep
+// libc may implement nanosleep through clock_nanosleep.
+TEST(RestartSyscallSemantics, RawNanosleepReportsRemainingFromOriginalDeadline) {
+    CheckInterruptedSleep([](const timespec* request, timespec* remaining) {
+        return syscall(SYS_nanosleep, request, remaining);
+    });
+}
+#endif
 
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);

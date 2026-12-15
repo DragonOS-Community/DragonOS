@@ -222,10 +222,7 @@ impl DeadlineEvent {
 }
 
 pub fn now_ns() -> u64 {
-    let ts = timekeeping::monotonic_now();
-    (ts.tv_sec as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(ts.tv_nsec as u64)
+    timekeeping::monotonic_ns()
 }
 
 pub fn supported() -> bool {

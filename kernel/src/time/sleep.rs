@@ -52,7 +52,7 @@ impl Drop for SleepTimer {
     }
 }
 
-fn arm_sleep(deadline: PosixTimeSpec, waker: &Arc<Waker>) -> Result<SleepTimer, SystemError> {
+fn arm_sleep(deadline_ns: u64, waker: &Arc<Waker>) -> Result<SleepTimer, SystemError> {
     let (owner, capable) = {
         let _irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
         (smp_get_processor_id(), deadline::supported())
@@ -62,15 +62,15 @@ fn arm_sleep(deadline: PosixTimeSpec, waker: &Arc<Waker>) -> Result<SleepTimer, 
     if capable {
         let callback = Arc::try_new(SleepWake(waker.clone())).map_err(|_| SystemError::ENOMEM)?;
         let event = DeadlineEvent::try_new(owner, callback).map_err(|_| SystemError::ENOMEM)?;
-        match event.arm(deadline.to_ktime_ns()) {
+        match event.arm(deadline_ns) {
             Ok(()) => return Ok(SleepTimer::Deadline(event)),
             Err(SystemError::EOPNOTSUPP_OR_ENOTSUP) => event.cancel(),
             Err(err) => return Err(err),
         }
     }
 
-    let remaining = deadline.saturating_sub_timespec(&monotonic_now());
-    let expiry = next_n_us_timer_jiffies(remaining.to_ktime_ns().div_ceil(1000));
+    let remaining = deadline_ns.saturating_sub(deadline::now_ns());
+    let expiry = next_n_us_timer_jiffies(remaining.div_ceil(1000));
     let callback = Box::try_new(SleepWake(waker.clone())).map_err(|_| SystemError::ENOMEM)?;
     let prepared = Timer::try_prepare(callback, expiry)?;
     let timer = prepared.timer();
@@ -88,21 +88,24 @@ pub fn nanosleep(sleep_time: PosixTimeSpec) -> Result<(), SystemError> {
         return Ok(());
     }
 
-    let deadline = monotonic_now().saturating_add_ktime(&sleep_time);
+    sleep_until_monotonic(monotonic_now().saturating_add_ktime(&sleep_time))
+}
+
+/// Use the original monotonic deadline across preparation, retries and
+/// syscall restarts. Callers validate the timespec before entering here.
+pub(crate) fn sleep_until_monotonic(deadline: PosixTimeSpec) -> Result<(), SystemError> {
+    let deadline_ns = deadline.to_ktime_ns();
+    if deadline_ns <= deadline::now_ns() {
+        return Ok(());
+    }
     let (waiter, waker) = Waiter::try_new_pair()?;
     loop {
-        if deadline
-            .saturating_sub_timespec(&monotonic_now())
-            .is_empty()
-        {
+        if deadline_ns <= deadline::now_ns() {
             return Ok(());
         }
-        let timer = arm_sleep(deadline, &waker)?;
+        let timer = arm_sleep(deadline_ns, &waker)?;
         // Preparation may itself consume the remaining interval.
-        if deadline
-            .saturating_sub_timespec(&monotonic_now())
-            .is_empty()
-        {
+        if deadline_ns <= deadline::now_ns() {
             return Ok(());
         }
         let result = waiter.wait(true);
@@ -113,10 +116,7 @@ pub fn nanosleep(sleep_time: PosixTimeSpec) -> Result<(), SystemError> {
             Err(err) => return Err(err),
         };
         // Completion wins a race with signal delivery, as in Linux nanosleep.
-        if deadline
-            .saturating_sub_timespec(&monotonic_now())
-            .is_empty()
-        {
+        if deadline_ns <= deadline::now_ns() {
             return Ok(());
         }
         if interrupted {

@@ -35,6 +35,7 @@ pub const UNSPECIFIED_LOCAL_ENDPOINT_V6: IpEndpoint =
 pub enum TcpPoll {
     IdleListener,
     WaitersOnly,
+    ConnectFailed,
     Notify,
 }
 
@@ -64,12 +65,21 @@ pub trait InetSocket: Socket {
     }
 
     fn notify_waiters(&self) {
+        self.notify_waiters_with_hint(false);
+    }
+
+    fn notify_waiters_with_hint(&self, sync: bool) {
         // Wake threads blocked on this socket (send/recv/connect/accept).
         // Without this, only epoll waiters are woken and blocking syscalls can hang.
-        let _woken = self.wait_queue().wake_all();
+        let woken = self.wait_queue().wake_all();
 
         let events = self.check_io_event();
-        if let Err(e) = EventPoll::wakeup_epoll(self.epoll_items().as_ref(), events) {
+        if let Err(e) = EventPoll::wakeup_epoll_with_hint(
+            self.epoll_items().as_ref(),
+            events,
+            sync && woken == 0
+                && events.contains(crate::filesystem::epoll::EPollEventType::EPOLLERR),
+        ) {
             log::warn!(
                 "InetSocket::notify: wakeup_epoll failed: {:?}, events={:?}",
                 e,

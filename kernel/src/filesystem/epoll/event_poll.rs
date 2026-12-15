@@ -981,7 +981,15 @@ impl EventPoll {
         epitems: &EPollItemList,
         pollflags: EPollEventType,
     ) -> Result<(), SystemError> {
-        Self::dispatch_notifications(epitems, pollflags, false)
+        Self::wakeup_epoll_with_hint(epitems, pollflags, false)
+    }
+
+    pub(crate) fn wakeup_epoll_with_hint(
+        epitems: &EPollItemList,
+        pollflags: EPollEventType,
+        sync: bool,
+    ) -> Result<(), SystemError> {
+        Self::dispatch_notifications(epitems, pollflags, false, sync)
     }
 
     /// A source broadcast (e.g. the last pipe endpoint closing) must visit
@@ -990,13 +998,14 @@ impl EventPoll {
         epitems: &EPollItemList,
         pollflags: EPollEventType,
     ) -> Result<(), SystemError> {
-        Self::dispatch_notifications(epitems, pollflags, true)
+        Self::dispatch_notifications(epitems, pollflags, true, false)
     }
 
     fn dispatch_notifications(
         epitems: &EPollItemList,
         pollflags: EPollEventType,
         broadcast: bool,
+        sync: bool,
     ) -> Result<(), SystemError> {
         // Release the source lock before any callback or nested notification.
         let through = epitems.last_id();
@@ -1005,6 +1014,8 @@ impl EventPoll {
         for exclusive in [false, true] {
             let mut after = 0;
             while let Some((id, item)) = epitems.next(after, through) {
+                // Only predict a handoff for a single visible registration.
+                let handoff = sync && !exclusive && after == 0 && id == through;
                 after = id;
                 let Some(epitem) = item.upgrade() else {
                     continue;
@@ -1017,7 +1028,7 @@ impl EventPoll {
                 if is_exclusive != exclusive {
                     continue;
                 }
-                if Self::notify_epitem(&epitem, ep_events, pollflags) && !broadcast {
+                if Self::notify_epitem(&epitem, ep_events, pollflags, handoff) && !broadcast {
                     break;
                 }
             }
@@ -1031,6 +1042,7 @@ impl EventPoll {
         epitem: &Arc<EPollItem>,
         ep_events: EPollEventType,
         pollflags: EPollEventType,
+        sync: bool,
     ) -> bool {
         // 通过 EPollItem 的 ready_state Weak 直接访问 ReadyState — 不需要 Mutex
         let Some(rs_arc) = epitem.ready_state().upgrade() else {
@@ -1051,6 +1063,14 @@ impl EventPoll {
         {
             return false;
         }
+
+        // Nested observers may wake additional tasks. Sample their list
+        // outside the ready lock. Always forward notifications below.
+        let sync = sync
+            && epitem
+                .poll_epitems()
+                .upgrade()
+                .is_some_and(|items| items.last_id() == 0);
 
         let consumed = {
             // 仅获取 SpinLock（irqsave）— hardirq-safe
@@ -1073,7 +1093,7 @@ impl EventPoll {
                         || direction == EPollEventType::EPOLLIN && ep_events.contains(direction)
                         || direction == EPollEventType::EPOLLOUT && ep_events.contains(direction))
             } else {
-                rs.epoll_wq.wakeup_all(None);
+                rs.epoll_wq.wake_all_with_hint(sync);
                 false
             }
         };

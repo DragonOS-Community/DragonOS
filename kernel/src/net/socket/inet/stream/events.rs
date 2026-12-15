@@ -21,9 +21,10 @@ impl TcpSocket {
             let _ = self.flush_cork_buffer();
         }
 
+        let mut failed = false;
         let mut inner_guard = self.inner.read();
         if let Some(inner::Inner::Connecting(connecting)) = inner_guard.as_ref() {
-            let _ = connecting.update_io_events(&self.pollee);
+            failed |= connecting.update_io_events(&self.pollee);
             if connecting.is_connected() {
                 // Completion belongs to the socket state machine, not to a
                 // subsequent send(). Otherwise a peer's first data/FIN stays
@@ -108,7 +109,7 @@ impl TcpSocket {
                 );
             }
             Some(inner::Inner::Connecting(connecting)) => {
-                let _ = connecting.update_io_events(&self.pollee);
+                failed |= connecting.update_io_events(&self.pollee);
             }
             Some(inner::Inner::Established(established)) => {
                 action =
@@ -121,6 +122,8 @@ impl TcpSocket {
                 EP::EPOLLERR.bits() as usize,
                 core::sync::atomic::Ordering::Release,
             );
+        } else if failed && matches!(action, TcpPoll::Notify) {
+            action = TcpPoll::ConnectFailed;
         }
         action
     }

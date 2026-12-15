@@ -1,8 +1,6 @@
 use core::intrinsics::unlikely;
-use core::mem::swap;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::libs::spinlock::SpinLock;
 use crate::process::ProcessControlBlock;
 use crate::process::ProcessFlags;
 use crate::sched::clock::ClockUpdataFlag;
@@ -415,18 +413,8 @@ pub struct CfsRunQueue {
     pub throttled: bool,
     pub throttled_count: u64,
 
-    pub removed: SpinLock<CfsRemoved>,
-
     pub propagate: isize,
     pub prop_runnable_sum: isize,
-}
-
-#[derive(Debug, Default)]
-pub struct CfsRemoved {
-    pub nr: u32,
-    pub load_avg: usize,
-    pub util_avg: usize,
-    pub runnable_avg: usize,
 }
 
 impl CfsRunQueue {
@@ -465,7 +453,6 @@ impl CfsRunQueue {
             throttled_pelt_idle: 0,
             throttled: false,
             throttled_count: 0,
-            removed: SpinLock::new(CfsRemoved::default()),
             propagate: 0,
             prop_runnable_sum: 0,
             runtime_remaining: 0,
@@ -1097,14 +1084,10 @@ impl CfsRunQueue {
         return min_vruntime;
     }
 
-    // 判断是否为当前任务
-    pub fn is_curr(&self, se: &Arc<FairSchedEntity>) -> bool {
-        if self.current().is_none() {
-            false
-        } else {
-            // 判断当前和传入的se是否相等
-            Arc::ptr_eq(se, self.current().as_ref().unwrap())
-        }
+    /// The caller keeps the entity alive and the weak reference retains
+    /// its allocation. Comparing identities needs no temporary owner.
+    pub fn is_curr(&self, se: &FairSchedEntity) -> bool {
+        core::ptr::eq(self.current.as_ptr(), se)
     }
 
     // 修改后
@@ -1334,76 +1317,20 @@ impl CfsRunQueue {
         self.prop_runnable_sum -= se.avg.load_sum as isize;
     }
 
+    // Migration and exit detach contributions synchronously under the
+    // source rq lock, so there is no deferred removal list to drain.
     fn update_self_load_avg(&mut self, now: u64) -> u32 {
-        let mut removed_load = 0;
-        let mut removed_util = 0;
-        let mut removed_runnable = 0;
-
-        let mut decayed = 0;
-
-        if self.removed.lock().nr > 0 {
-            let mut removed_guard = self.removed.lock();
-            let divider = self.avg.get_pelt_divider();
-
-            swap::<usize>(&mut removed_guard.util_avg, &mut removed_util);
-            swap::<usize>(&mut removed_guard.load_avg, &mut removed_load);
-            swap::<usize>(&mut removed_guard.runnable_avg, &mut removed_runnable);
-
-            removed_guard.nr = 0;
-
-            let mut r = removed_load;
-
-            sub_positive(&mut self.avg.load_avg, r);
-            self.avg.load_sum = self.avg.load_sum.saturating_sub((r * divider) as u64);
-
-            self.avg.load_sum = self
-                .avg
-                .load_sum
-                .max((self.avg.load_avg * PELT_MIN_DIVIDER) as u64);
-
-            r = removed_util;
-            sub_positive(&mut self.avg.util_avg, r);
-            self.avg.util_sum = self.avg.util_sum.saturating_sub((r * divider) as u64);
-            self.avg.util_sum = self
-                .avg
-                .util_sum
-                .max((self.avg.util_avg * PELT_MIN_DIVIDER) as u64);
-
-            r = removed_runnable;
-            sub_positive(&mut self.avg.runnable_avg, r);
-            self.avg.runnable_sum = self.avg.runnable_sum.saturating_sub((r * divider) as u64);
-            self.avg.runnable_sum = self
-                .avg
-                .runnable_sum
-                .max((self.avg.runnable_avg * PELT_MIN_DIVIDER) as u64);
-
-            drop(removed_guard);
-            self.add_task_group_propagate(
-                -(removed_runnable as isize * divider as isize) >> SCHED_CAPACITY_SHIFT,
-            );
-
-            decayed = 1;
-        }
-
-        decayed |= self.__update_load_avg(now) as u32;
-
-        self.last_update_time_copy = self.avg.last_update_time;
-
-        return decayed;
-    }
-
-    fn __update_load_avg(&mut self, now: u64) -> bool {
-        if self.avg.update_load_sum(
+        let decayed = self.avg.update_load_sum(
             now,
             LoadWeight::scale_load_down(self.load.weight),
             self.h_nr_running,
-            self.current().is_some() as u32,
-        ) {
+            (self.current.strong_count() != 0) as u32,
+        );
+        if decayed {
             self.avg.update_load_avg(1);
-            return true;
         }
-
-        return false;
+        self.last_update_time_copy = self.avg.last_update_time;
+        decayed as u32
     }
 
     fn add_task_group_propagate(&mut self, runnable_sum: isize) {

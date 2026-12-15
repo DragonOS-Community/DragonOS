@@ -774,9 +774,9 @@ pub(crate) fn run_debug_selftests() -> Result<String, SystemError> {
         Ok(result) => {
             append_kthread_selftest_case(&mut report, "group_switch", result.ok(), &mut failures);
             report.push_str(&alloc::format!(
-                "group_switch_setup={} leaf_switch={} token_preserved={} b_eligible={} edf_b={} winner_b={} cleanup={} old_token={} observed_token={} deadline={}\n",
+                "group_switch_setup={} leaf_switch={} token_preserved={} b_eligible={} edf_b={} winner_b={} cleanup={} current_accounting={} old_token={} observed_token={} deadline={}\n",
                 result.setup, result.leaf_switch, result.token_preserved, result.b_eligible,
-                result.edf_b, result.winner_b, result.cleanup, result.old_token,
+                result.edf_b, result.winner_b, result.cleanup, result.current_accounting, result.old_token,
                 result.observed_token, result.deadline,
             ));
         }

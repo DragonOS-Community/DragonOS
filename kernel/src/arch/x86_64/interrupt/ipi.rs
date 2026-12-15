@@ -264,35 +264,38 @@ fn do_init_irq_handler(irq: IrqNumber) {
 }
 
 #[derive(Debug)]
-struct X86_64IpiIrqFlowHandler;
+pub(super) struct X86_64IpiIrqFlowHandler;
 
 impl IrqFlowHandler for X86_64IpiIrqFlowHandler {
     fn handle(&self, irq_desc: &Arc<IrqDesc>, _trap_frame: &mut TrapFrame) {
-        let irq = irq_desc.irq_data().irq();
-        match irq {
-            IPI_NUM_KICK_CPU => {
-                KickCpuIpiHandler.handle(irq, None, None).ok();
-            }
-            IPI_NUM_FLUSH_TLB => {
-                FlushTLBIpiHandler.handle(irq, None, None).ok();
-                CurrentApic.send_eoi();
-            }
-            IPI_NUM_STOP_CPU => {
-                CurrentApic.send_eoi();
-                stop_this_cpu();
-            }
-            IPI_NUM_LOADED_VMCS_CLEAR => {
-                crate::arch::vm::vmx::VmxKvmFunc::handle_remote_loaded_vmcs_clear();
-                CurrentApic.send_eoi();
-            }
-            IPI_NUM_CLOCKEVENT => {
-                crate::time::deadline::reprogram_local();
-                CurrentApic.send_eoi();
-            }
-            _ => {
-                error!("Unknown IPI: {}", irq.data());
-                CurrentApic.send_eoi();
-            }
+        dispatch_ipi(irq_desc.irq());
+    }
+}
+
+pub(super) fn dispatch_ipi(irq: IrqNumber) {
+    match irq {
+        IPI_NUM_KICK_CPU => {
+            KickCpuIpiHandler.handle(irq, None, None).ok();
+        }
+        IPI_NUM_FLUSH_TLB => {
+            FlushTLBIpiHandler.handle(irq, None, None).ok();
+            CurrentApic.send_eoi();
+        }
+        IPI_NUM_STOP_CPU => {
+            CurrentApic.send_eoi();
+            stop_this_cpu();
+        }
+        IPI_NUM_LOADED_VMCS_CLEAR => {
+            crate::arch::vm::vmx::VmxKvmFunc::handle_remote_loaded_vmcs_clear();
+            CurrentApic.send_eoi();
+        }
+        IPI_NUM_CLOCKEVENT => {
+            crate::time::deadline::reprogram_local();
+            CurrentApic.send_eoi();
+        }
+        _ => {
+            error!("Unknown IPI: {}", irq.data());
+            CurrentApic.send_eoi();
         }
     }
 }

@@ -76,6 +76,8 @@ pub struct IrqDesc {
     inner: SpinLock<InnerIrqDesc>,
 
     handler: RwLock<Option<&'static dyn IrqFlowHandler>>,
+    #[cfg(target_arch = "x86_64")]
+    system_flow: crate::arch::interrupt::AtomicSystemFlow,
     /// 一个用于串行化 request_irq()和free_irq() 的互斥锁
     request_mutex: Mutex<()>,
     kobj_state: LockedKObjectState,
@@ -118,6 +120,10 @@ impl IrqDesc {
             }),
             request_mutex: Mutex::new(()),
             handler: RwLock::new(None),
+            #[cfg(target_arch = "x86_64")]
+            system_flow: crate::arch::interrupt::AtomicSystemFlow::new(
+                crate::arch::interrupt::SystemFlow::Generic,
+            ),
             kobj_state: LockedKObjectState::new(Some(KObjectState::INITIALIZED)),
             threads_active: AtomicI64::new(0),
         };
@@ -148,9 +154,7 @@ impl IrqDesc {
 
     pub fn set_handler(&self, handler: &'static dyn IrqFlowHandler) {
         self.chip_bus_lock();
-        let mut guard = self.handler.write_irqsave();
-        *guard = Some(handler);
-        self.chip_bus_sync_unlock();
+        self.replace_handler(handler, || self.chip_bus_sync_unlock());
     }
 
     /// 设置中断处理程序（不对desc->inner）
@@ -166,9 +170,32 @@ impl IrqDesc {
         chip: &Arc<dyn IrqChip>,
     ) {
         chip.irq_bus_lock(irq_data).ok();
+        self.replace_handler(handler, || {
+            chip.irq_bus_sync_unlock(irq_data).ok();
+        });
+    }
+
+    fn replace_handler(&self, handler: &'static dyn IrqFlowHandler, sync: impl FnOnce()) {
         let mut guard = self.handler.write_irqsave();
+        // An IRQ that already observed a static flow can finish it, just as
+        // a reader that dropped the read guard can still invoke its handler.
+        #[cfg(target_arch = "x86_64")]
+        self.system_flow.store(
+            crate::arch::interrupt::SystemFlow::Generic,
+            Ordering::Release,
+        );
         *guard = Some(handler);
-        chip.irq_bus_sync_unlock(irq_data).ok();
+        sync();
+        #[cfg(target_arch = "x86_64")]
+        self.system_flow.store(
+            crate::arch::interrupt::SystemFlow::classify(handler),
+            Ordering::Release,
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn system_flow(&self) -> crate::arch::interrupt::SystemFlow {
+        self.system_flow.load(Ordering::Acquire)
     }
 
     pub fn handler(&self) -> Option<&'static dyn IrqFlowHandler> {

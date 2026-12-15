@@ -349,6 +349,26 @@ pub(super) fn run_one_due(domain: AbsoluteClock) -> bool {
     true
 }
 
+/// A contended base may hide a due timer. Let the softirq recheck it.
+#[cfg(target_arch = "x86_64")]
+pub(super) fn may_have_due_timer() -> bool {
+    let domains = [
+        AbsoluteClock::Monotonic,
+        AbsoluteClock::Realtime,
+        AbsoluteClock::Boottime,
+    ];
+    let heads = {
+        let Ok(base) = BASE.try_lock_irqsave() else {
+            return true;
+        };
+        domains.map(|domain| base.head_deadline(domain))
+    };
+    domains
+        .into_iter()
+        .zip(heads)
+        .any(|(domain, head)| head.is_some_and(|deadline| deadline <= domain.now_ns()))
+}
+
 pub(super) fn first_expire(domain: AbsoluteClock) -> Result<Option<u64>, SystemError> {
     let Some(candidate) = pin_head(domain)? else {
         return Ok(None);

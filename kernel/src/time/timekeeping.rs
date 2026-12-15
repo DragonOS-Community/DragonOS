@@ -41,6 +41,14 @@ struct TimekeeperReadBase {
     fraction: u64,
 }
 
+// Valid only while the timekeeper lock protects the sampled conversion.
+struct TimekeeperSample {
+    cycle: u64,
+    delta: u64,
+    ns: u64,
+    fraction: u64,
+}
+
 impl TimekeeperReadBase {
     fn new(
         clock: Arc<dyn Clocksource>,
@@ -82,19 +90,26 @@ impl TimekeeperReadBase {
     }
 
     #[inline]
-    fn read_ns(&self, cycle_now: u64) -> u64 {
-        let (elapsed, _) = scale_delta(self.delta(cycle_now), self.mult, self.shift, self.fraction)
+    fn project(&self, delta: u64) -> (u64, u64) {
+        let (elapsed, fraction) = scale_delta(delta, self.mult, self.shift, self.fraction)
             .expect("validated timekeeper conversion became invalid");
-        add_elapsed(self.base_ns, elapsed).expect("timekeeper read overflow")
+        (
+            add_elapsed(self.base_ns, elapsed).expect("timekeeper read overflow"),
+            fraction,
+        )
     }
 
-    fn forward(&mut self, cycle_now: u64) {
-        let (elapsed, fraction) =
-            scale_delta(self.delta(cycle_now), self.mult, self.shift, self.fraction)
-                .expect("validated timekeeper conversion became invalid");
-        self.base_ns = add_elapsed(self.base_ns, elapsed).expect("timekeeper forward overflow");
-        self.fraction = fraction;
-        self.cycle_last = cycle_now;
+    #[inline]
+    fn sample(&self) -> TimekeeperSample {
+        let cycle = self.clock.read().data();
+        let delta = self.delta(cycle);
+        let (ns, fraction) = self.project(delta);
+        TimekeeperSample {
+            cycle,
+            delta,
+            ns,
+            fraction,
+        }
     }
 }
 
@@ -124,16 +139,25 @@ impl TimekeeperData {
     }
 
     fn forward(&mut self) {
-        let Some(mono) = self.mono.as_mut() else {
-            return;
-        };
+        if let Some(mono) = self.mono.as_ref() {
+            self.commit_sample(mono.sample());
+        }
+    }
+
+    fn commit_sample(&mut self, sample: TimekeeperSample) {
+        let mono = self.mono.as_mut().expect("timekeeper not initialized");
         let raw = self.raw.as_mut().expect("raw timekeeper base missing");
+        // Both bases track the same counter, with independent conversion
+        // factors and fractional remainders.
         debug_assert!(Arc::ptr_eq(&mono.clock, &raw.clock));
         debug_assert_eq!(mono.cycle_last, raw.cycle_last);
-        let cycle_now = mono.clock.read().data();
-        mono.forward(cycle_now);
-        raw.forward(cycle_now);
-        debug_assert_eq!(mono.cycle_last, raw.cycle_last);
+        debug_assert_eq!(mono.mask.bits(), raw.mask.bits());
+        debug_assert_eq!(mono.max_cycles, raw.max_cycles);
+        (raw.base_ns, raw.fraction) = raw.project(sample.delta);
+        mono.base_ns = sample.ns;
+        mono.fraction = sample.fraction;
+        mono.cycle_last = sample.cycle;
+        raw.cycle_last = sample.cycle;
     }
 
     // Caller has forwarded the old base and validated the new conversion.
@@ -160,12 +184,12 @@ impl TimekeeperData {
 
     fn monotonic_ns(&self) -> u64 {
         let mono = self.mono.as_ref().expect("timekeeper not initialized");
-        mono.read_ns(mono.clock.read().data())
+        mono.sample().ns
     }
 
     fn raw_ns(&self) -> u64 {
         let raw = self.raw.as_ref().expect("raw timekeeper not initialized");
-        raw.read_ns(raw.clock.read().data())
+        raw.sample().ns
     }
 
     fn boottime_ns(&self) -> u64 {
@@ -443,25 +467,37 @@ pub(super) fn jiffies_deadline_ns(expire: u64) -> u64 {
 // Classify the local tick using the same monotonic sample. The classifier
 // runs under the timekeeper write lock and must only do arithmetic.
 pub(super) fn advance_jiffies(classify: impl FnOnce(u64) -> bool) -> bool {
-    let mut tk = timekeeper().inner.write_irqsave();
+    advance_jiffies_locked(
+        &mut timekeeper().inner.write_irqsave(),
+        classify,
+        super::timer::add_timer_jiffies,
+        &TIMEKEEPING_SUSPENDED,
+    )
+}
+
+fn advance_jiffies_locked(
+    tk: &mut TimekeeperData,
+    classify: impl FnOnce(u64) -> bool,
+    publish: impl FnOnce(u64),
+    suspended: &AtomicBool,
+) -> bool {
     let next = tk.next_jiffy_ns.expect("jiffy tick not initialized");
-    let flags = tk
-        .mono
-        .as_ref()
-        .expect("tick source missing")
-        .clock
-        .clocksource_data()
-        .flags;
-    let now = tk.monotonic_ns();
-    let local_tick = classify(now);
-    let (add, next) = jiffy_advance(next, now, continuous_source(&flags), local_tick)
-        .expect("jiffy phase overflow");
-    super::timer::add_timer_jiffies(add);
+    let mono = tk.mono.as_ref().expect("tick source missing");
+    let continuous = continuous_source(&mono.clock.clocksource_data().flags);
+    let sample = mono.sample();
+    let local_tick = classify(sample.ns);
+    let (add, next) =
+        jiffy_advance(next, sample.ns, continuous, local_tick).expect("jiffy phase overflow");
+    publish(add);
     tk.next_jiffy_ns = Some(next);
     // Preserve update_wall_time's original suspend guard. In particular a
     // jiffies source must be forwarded after publishing its new count.
-    if (add != 0 || local_tick) && !TIMEKEEPING_SUSPENDED.load(Ordering::Acquire) {
-        tk.forward();
+    if (add != 0 || local_tick) && !suspended.load(Ordering::Acquire) {
+        if continuous {
+            tk.commit_sample(sample);
+        } else {
+            tk.forward();
+        }
     }
     add != 0
 }

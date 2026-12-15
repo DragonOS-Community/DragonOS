@@ -117,6 +117,52 @@ impl Report {
 // Only local clocks, timekeepers and synthetic counter samples below. These
 // fixtures exercise the production pure helpers and conversion installation,
 // not the global atomic commit, hardware notification or CPU sample count.
+fn tick_sample_commit(
+    flags: ClocksourceFlags,
+    suspended: bool,
+    expected_reads: u64,
+    expected_cycle: u64,
+) -> bool {
+    let clock = FakeClock::new("tick-sample", u64::MAX, 3, 1, 5);
+    clock.inner.lock_irqsave().data.flags = flags;
+    let local = Timekeeper::new();
+    if local.timekeeper_setup_internals(clock.clone()).is_err() {
+        return false;
+    }
+    let mut tk = local.inner.write_irqsave();
+    tk.next_jiffy_ns = Some(7);
+    let Some(raw) = tk.raw.as_mut() else {
+        return false;
+    };
+    raw.fraction = 1;
+    let reads = clock.reads();
+    // The delta is capped at five but the actual cycle must be committed.
+    clock.set_cycle(9);
+    let mut published = None;
+    let advanced = advance_jiffies_locked(
+        &mut tk,
+        |now| now == 7,
+        |add| {
+            published = Some(add);
+            clock.set_cycle(9 + add);
+        },
+        &AtomicBool::new(suspended),
+    );
+    let matches = |base: &Option<TimekeeperReadBase>, ns, fraction, cycle| {
+        base.as_ref()
+            .is_some_and(|b| (b.base_ns, b.fraction, b.cycle_last) == (ns, fraction, cycle))
+    };
+    advanced
+        && published == Some(1)
+        && clock.reads() == reads + expected_reads
+        && tk.next_jiffy_ns == Some(7 + JIFFY_NS)
+        && if suspended {
+            matches(&tk.mono, 0, 0, 0) && matches(&tk.raw, 0, 1, 0)
+        } else {
+            matches(&tk.mono, 7, 1, expected_cycle) && matches(&tk.raw, 8, 0, expected_cycle)
+        }
+}
+
 fn jiffies_handoff_continuity() -> bool {
     let old = FakeClock::new("jiffy-old", u64::MAX, 1, 1, u64::MAX / 2);
     old.set_cycle(100);
@@ -279,6 +325,27 @@ pub(crate) fn run_timekeeping_selftests() -> (usize, usize, String) {
             && jiffy_advance(u64::MAX, 0, false, true) == Err(SystemError::EOVERFLOW)
             && jiffy_handoff(0, u64::MAX, &ClocksourceFlags::CLOCK_SOURCE_UNSTABLE)
                 == Err(SystemError::EOVERFLOW),
+    );
+    report.case(
+        "tick_sample_commit",
+        tick_sample_commit(ClocksourceFlags::CLOCK_SOURCE_IS_CONTINUOUS, false, 1, 9),
+    );
+    report.case(
+        "tick_sample_after_publish",
+        tick_sample_commit(ClocksourceFlags::empty(), false, 2, 10),
+    );
+    report.case(
+        "tick_sample_unstable",
+        tick_sample_commit(
+            ClocksourceFlags::CLOCK_SOURCE_IS_CONTINUOUS | ClocksourceFlags::CLOCK_SOURCE_UNSTABLE,
+            false,
+            2,
+            10,
+        ),
+    );
+    report.case(
+        "tick_sample_suspend",
+        tick_sample_commit(ClocksourceFlags::empty(), true, 1, 0),
     );
     report.case("jiffies_source_handoff", jiffies_handoff_continuity());
     report.case("jiffies_unstable_handoff", jiffies_unstable_handoff());

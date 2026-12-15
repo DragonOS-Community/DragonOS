@@ -597,7 +597,6 @@ impl Init {
             refill_requested: false,
             refill_retry_at: 0,
             target_slots: backlog,
-            shrink_pending: false,
             listen_addr,
             local,
             domain,
@@ -824,7 +823,10 @@ impl Connecting {
 
     /// Decide promotion and notification from the same handshake result.
     #[must_use]
-    pub(super) fn update_io_events(&self, owner: &super::TcpSocket) -> (bool, super::TcpPoll) {
+    pub(super) fn update_io_events(
+        &self,
+        owner: &super::TcpSocket,
+    ) -> (bool, super::events::Refresh) {
         self.inner.with_mut(|socket: &mut tcp::Socket| {
             let mut result = self.result.write();
             let pending = matches!(*result, ConnectResult::Connecting);
@@ -856,7 +858,7 @@ impl Connecting {
             };
             (
                 matches!(*result, ConnectResult::Connected),
-                owner.publish_events(events, action),
+                super::events::Refresh::transport(owner.publish_events(events, action), socket),
             )
         })
     }
@@ -949,7 +951,6 @@ pub struct Listening {
     refill_retry_at: u64,
     // Pending connections may temporarily keep the vector above this target.
     target_slots: usize,
-    shrink_pending: bool,
     listen_addr: smoltcp::wire::IpListenEndpoint,
     local: smoltcp::wire::IpEndpoint,
     pub domain: TcpBindDomain,
@@ -960,6 +961,12 @@ pub struct Listening {
     pmtu_policies: [u8; 2],
     recv_error_policies: [bool; 2],
     pub(super) keepalive: Option<smoltcp::time::Duration>,
+}
+
+#[derive(Default)]
+struct ListenerState {
+    listening: bool,
+    acceptable: bool,
 }
 
 impl Listening {
@@ -1165,73 +1172,54 @@ impl Listening {
         {
             return false;
         }
-        if self.shrink_pending {
-            self.trim_excess();
-        } else {
-            self.rearm_closed_slots();
-        }
-        // Actual SYN matching selects its family policy inside smoltcp. This
-        // hook rearms existing stock and requests preparation outside inner.
-        if self.inners.len() >= self.target_slots
-            || self.inners.iter().any(|bound| {
-                bound.with::<tcp::Socket, _, _>(|socket| socket.state() == tcp::State::Listen)
-            })
-        {
+        let slots = self.refresh_slots();
+        if !self.can_refill() || slots.listening {
             return false;
         }
+        // A previously queued refill can also serve this SYN synchronously.
         self.request_refill();
         self.refill_requested
     }
 
-    pub(super) fn has_excess_slots(&self) -> bool {
-        self.shrink_pending
-    }
-
-    fn can_remove_slot(&self, _index: usize) -> bool {
-        self.inners.len() > self.target_slots
-    }
-
-    pub(super) fn trim_excess(&mut self) {
-        // Reap dead children before idle slots, so shrinking does not retain a
-        // dead handle instead of a healthy listener on that interface.
+    fn trim_excess(&mut self) {
+        // Pending children survive a shrink. Retire dead slots before listeners.
         for state in [tcp::State::Closed, tcp::State::Listen] {
             let mut index = 0;
-            while index < self.inners.len() {
-                let remove = self.can_remove_slot(index)
-                    && self.inners[index].with_mut::<tcp::Socket, _, _>(|socket| {
-                        if socket.state() == state {
-                            // Check and close under the same SocketSet lock so a
-                            // concurrent poll cannot consume the slot in between.
-                            socket.close();
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                if remove {
+            while self.inners.len() > self.target_slots && index < self.inners.len() {
+                let removed = self.inners[index]
+                    .update_if(|socket| socket.state() == state, tcp::Socket::close)
+                    .is_some();
+                if removed {
+                    // Removing the handle reacquires the socket table.
                     self.inners.remove(index).release();
                 } else {
                     index += 1;
                 }
             }
         }
-        self.shrink_pending = (0..self.inners.len()).any(|index| self.can_remove_slot(index));
-        self.rearm_closed_slots();
     }
 
-    fn rearm_closed_slots(&mut self) {
-        // A retained child may have reset while other slots were removed.
-        // Rearm it under the same lock as the state check. The nonzero local
-        // endpoint was validated when the listener was created.
-        let policies = self.pmtu_policies;
-        for bound in &mut self.inners {
-            if bound
-                .update_if(
-                    |socket| socket.state() == tcp::State::Closed,
-                    |socket| {
+    /// The listener writer pins all handles. Bound each table critical section
+    /// even when a large backlog holds many completed handshakes.
+    fn refresh_slots(&mut self) -> ListenerState {
+        if self.inners.len() > self.target_slots {
+            self.trim_excess();
+        }
+        let mut state = ListenerState::default();
+        const SLOTS_PER_BATCH: usize = 32;
+        for batch in self.inners.chunks_mut(SLOTS_PER_BATCH) {
+            let mut sockets = self.stack.sockets().lock();
+            for bound in batch {
+                let handle = bound.handle();
+                let socket = sockets.get::<tcp::Socket>(handle);
+                match socket.state() {
+                    tcp::State::Closed => {
+                        // Only a reset slot needs a mutable borrow. Merely
+                        // observing a child must preserve its cached deadline.
+                        let socket = sockets.get_mut::<tcp::Socket>(handle);
                         socket.set_listen_keep_alive(self.keepalive);
                         socket
-                            .set_listen_pmtu_policies(policies)
+                            .set_listen_pmtu_policies(self.pmtu_policies)
                             .expect("validated PMTU policy");
                         socket.set_listen_bound_device(NonZeroU32::new(
                             self.device_binding.ifindex() as u32,
@@ -1239,26 +1227,30 @@ impl Listening {
                         socket
                             .listen(self.listen_addr)
                             .expect("valid listener endpoint");
-                    },
-                )
-                .is_some()
-            {
-                bound.pmtu_policies = policies;
+                        bound.pmtu_policies = self.pmtu_policies;
+                        state.listening = true;
+                    }
+                    tcp::State::Listen => state.listening = true,
+                    _ => state.acceptable |= Self::accept_endpoints(socket).is_some(),
+                }
             }
         }
+        state
+    }
+
+    fn can_refill(&self) -> bool {
+        self.reservation.is_some() && self.inners.len() < self.target_slots
     }
 
     fn needs_refill(&self) -> bool {
-        self.reservation.is_some()
-            && self.inners.len() < self.target_slots
+        self.can_refill()
             && !self.inners.iter().any(|bound| {
                 bound.with::<tcp::Socket, _, _>(|socket| socket.state() == tcp::State::Listen)
             })
     }
 
     fn request_refill(&mut self) {
-        if self.needs_refill()
-            && !self.refill_requested
+        if !self.refill_requested
             && crate::time::Instant::now().total_micros() as u64 >= self.refill_retry_at
         {
             self.refill_requested = true;
@@ -1267,9 +1259,8 @@ impl Listening {
     }
 
     pub(super) fn set_backlog(&mut self, backlog: usize) -> Result<(), SystemError> {
-        let target = Self::slot_capacity(backlog);
-        self.target_slots = target;
-        self.trim_excess();
+        self.target_slots = Self::slot_capacity(backlog);
+        self.refresh_slots();
         Ok(())
     }
 
@@ -1330,7 +1321,9 @@ impl Listening {
             (reservation, local, remote, retired)
         };
         let connected = self.inners.remove(index);
-        self.request_refill();
+        if self.needs_refill() {
+            self.request_refill();
+        }
         Ok((
             Established::with_endpoints(connected, Some(reservation), local, remote),
             remote,
@@ -1339,17 +1332,12 @@ impl Listening {
     }
 
     pub fn update_io_events(&mut self, pollee: &AtomicUsize) {
-        // A retained pending child can reset after shrink has completed. It
-        // must become a listen slot again, not permanently consume capacity.
-        self.rearm_closed_slots();
-        self.request_refill();
-        // LISTEN reports only accept readiness. Replace the entire mask
-        // so neither writable nor hangup bits survive the transition.
-        let ready = self.inners.iter().any(|inner| {
-            inner.with::<tcp::Socket, _, _>(|socket| Self::accept_endpoints(socket).is_some())
-        });
-
-        let events = if ready {
+        let slots = self.refresh_slots();
+        if self.can_refill() && !slots.listening {
+            self.request_refill();
+        }
+        // Replace the entire mask. LISTEN only reports accept readiness.
+        let events = if slots.acceptable {
             EPollEventType::EPOLL_LISTEN_CAN_ACCEPT
         } else {
             EPollEventType::empty()
@@ -1557,7 +1545,7 @@ impl Established {
         owner: &super::TcpSocket,
         shutdown: crate::net::socket::common::ShutdownBit,
         broadcast: bool,
-    ) -> super::TcpPoll {
+    ) -> super::events::Refresh {
         self.inner
             .with::<smoltcp::socket::tcp::Socket, _, _>(|socket| {
                 let state = socket.state();
@@ -1614,7 +1602,7 @@ impl Established {
                         action = super::TcpPoll::WaitersOnly;
                     }
                 }
-                owner.publish_events(events, action)
+                super::events::Refresh::transport(owner.publish_events(events, action), socket)
             })
     }
 }

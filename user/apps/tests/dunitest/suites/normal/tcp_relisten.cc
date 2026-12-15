@@ -213,12 +213,16 @@ TEST_P(TcpRelisten, GrowAgainAfterPendingShrink) {
 }
 
 TEST_P(TcpRelisten, CancelPendingDuringShrink) {
-    ASSERT_EQ(0, listen(listener, 4));
-    int cancelled = Connect();
+    // Put a surviving connection beyond the first group of pending children.
+    // Resets on both sides must leave it visible when the backlog shrinks.
+    constexpr int kCancelled = 34;
+    ASSERT_EQ(0, listen(listener, kCancelled + 1));
+    std::vector<int> cancelled;
+    for (int i = 0; i < kCancelled - 1; ++i) cancelled.push_back(Connect());
     int survivor = Connect();
-    int cancelled2 = Connect();
+    cancelled.push_back(Connect());
     ASSERT_EQ(0, listen(listener, 0));
-    for (int fd : {cancelled, cancelled2}) {
+    for (int fd : cancelled) {
         linger reset{1, 0};
         ASSERT_EQ(0, setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)));
         ASSERT_EQ(0, close(fd));
@@ -261,7 +265,7 @@ TEST_P(TcpRelisten, CancelPendingDuringShrink) {
                 delivered = true;
             } else {
                 ASSERT_TRUE(count == 0 || (count == -1 && errno == ECONNRESET));
-                ASSERT_LE(++reset_children, 2);
+                ASSERT_LE(++reset_children, kCancelled);
             }
         }
     };

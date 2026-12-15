@@ -3,7 +3,38 @@ use super::{TcpPoll, TcpSocket};
 
 type EP = crate::filesystem::epoll::EPollEventType;
 
+pub(super) struct Refresh {
+    action: TcpPoll,
+    urgent: bool,
+}
+
+impl Refresh {
+    fn plain(action: TcpPoll) -> Self {
+        Self {
+            action,
+            urgent: false,
+        }
+    }
+
+    pub(super) fn transport(action: TcpPoll, socket: &smoltcp::socket::tcp::Socket) -> Self {
+        Self {
+            action,
+            urgent: socket.has_urgent_notification(),
+        }
+    }
+}
+
 impl TcpSocket {
+    pub(super) fn notify_events(&self, broadcast: bool) -> TcpPoll {
+        let refresh = self.refresh_events(broadcast);
+        // Ordinary polls never consume SIGURG. Recheck under the transport
+        // lock only when the readiness snapshot saw a pending notification.
+        if refresh.urgent {
+            self.notify_urgent_owner();
+        }
+        refresh.action
+    }
+
     pub(super) fn update_events(&self) {
         self.refresh_events(false);
     }
@@ -27,7 +58,7 @@ impl TcpSocket {
         action
     }
 
-    pub(super) fn refresh_events(&self, broadcast: bool) -> TcpPoll {
+    fn refresh_events(&self, broadcast: bool) -> Refresh {
         // If cork was disabled or SHUT_WR was requested while there are still cork-buffered bytes,
         // opportunistically flush them so the data does not become unreachable and FIN can be sent.
         if (!self
@@ -63,21 +94,6 @@ impl TcpSocket {
             }
             inner_guard = self.inner.read();
         }
-        if matches!(inner_guard.as_ref(), Some(inner::Inner::Listening(ls)) if ls.has_excess_slots())
-        {
-            // A pending handshake can return to LISTEN after RST without an
-            // accept. Reclaim its surplus slot through the existing event path.
-            // Never upgrade while retaining the read lock; close/listen may
-            // change the state before the write lock is acquired.
-            drop(inner_guard);
-            {
-                let mut writer = self.inner.write();
-                if let Some(inner::Inner::Listening(listening)) = writer.as_mut() {
-                    listening.trim_excess();
-                }
-            }
-            inner_guard = self.inner.read();
-        }
         if matches!(inner_guard.as_ref(), Some(inner::Inner::Listening(_))) {
             // Rearming an idle slot and requesting task-context refill mutate
             // listener state. Never upgrade while retaining the read guard.
@@ -87,11 +103,11 @@ impl TcpSocket {
                 listening.update_io_events(&self.pollee);
                 // Decide under the listener write lock. A later handshake
                 // publishes its own readiness through the next notification.
-                return if self.do_poll() == 0 {
+                return Refresh::plain(if self.do_poll() == 0 {
                     TcpPoll::IdleListener
                 } else {
                     TcpPoll::Notify
-                };
+                });
             }
             drop(writer);
             // Concurrent close changed the state; use a fresh read rather
@@ -99,7 +115,7 @@ impl TcpSocket {
             inner_guard = self.inner.read();
         }
         match inner_guard.as_ref() {
-            None | Some(inner::Inner::Listening(_)) => TcpPoll::Notify,
+            None | Some(inner::Inner::Listening(_)) => Refresh::plain(TcpPoll::Notify),
             Some(inner::Inner::Init(_)) => {
                 // TCP_CLOSE is writable and hung up. A failed connect may
                 // have returned this socket to Init with stale receive bits.
@@ -107,13 +123,13 @@ impl TcpSocket {
                 if self.is_recv_shutdown() {
                     events |= EP::EPOLLIN | EP::EPOLLRDNORM | EP::EPOLLRDHUP;
                 }
-                self.publish_events(events, TcpPoll::Notify)
+                Refresh::plain(self.publish_events(events, TcpPoll::Notify))
             }
             Some(inner::Inner::Closed(_)) => {
                 // No transport remains. Only the queue can still report an error.
                 let mut events = EP::from_bits_truncate(self.do_poll() as u32);
                 events.remove(EP::EPOLLERR);
-                self.publish_events(events | EP::EPOLLHUP, TcpPoll::Notify)
+                Refresh::plain(self.publish_events(events | EP::EPOLLHUP, TcpPoll::Notify))
             }
             // Promotion or listener maintenance dropped the original read
             // guard. A new attempt must publish its own result.

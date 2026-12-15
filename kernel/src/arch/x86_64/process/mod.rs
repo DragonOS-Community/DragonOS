@@ -728,33 +728,6 @@ impl ProcessManager {
     ) {
         assert!(!CurrentIrqArch::is_irq_enabled());
 
-        // 保存浮点寄存器
-        prev.arch_info_irqsave().save_fp_state();
-        // 切换浮点寄存器
-        next.arch_info_irqsave().restore_fp_state();
-
-        // Loading a selector can replace its hidden base. Preserve Linux's
-        // selector-before-base ordering when installing the next FS state.
-        let prev_fs_selector = {
-            let mut prev_arch = prev.arch_info_irqsave();
-            prev_arch.save_fs_selector();
-            prev_arch.save_fsbase();
-            prev_arch.fs_selector()
-        };
-        {
-            let mut next_arch = next.arch_info_irqsave();
-            let requested_fs_selector = next_arch.fs_selector();
-            if prev_fs_selector != 0 || requested_fs_selector != 0 {
-                next_arch.restore_fs_selector();
-            }
-            if task_fsgsbase_enabled() || requested_fs_selector <= 3 {
-                next_arch.restore_fsbase();
-            }
-        }
-
-        // 切换gsbase
-        Self::switch_gsbase(&prev, &next);
-
         // Disarm the old owner before switching address spaces. The switch
         // tail installs the next owner's state on its own kernel stack.
         if cpu_dr7().load(Ordering::Relaxed) != 0 {
@@ -825,6 +798,9 @@ impl ProcessManager {
         // 切换内核栈
 
         let (prev_arch, next_arch) = Self::lock_switch_contexts(&prev, &next);
+        // The stack handoff already owns both contexts. Keep the register
+        // transfer under those locks, after all address-space work is done.
+        Self::switch_registers(&mut *prev_arch, &mut *next_arch);
         (*prev_arch).rip = switch_back as usize;
 
         // 切换tss
@@ -843,40 +819,47 @@ impl ProcessManager {
         switch_to_inner(prev, next, target, prev_arch, next_arch);
     }
 
-    #[cfg(not(feature = "pvm"))]
-    unsafe fn switch_gsbase(prev: &Arc<ProcessControlBlock>, next: &Arc<ProcessControlBlock>) {
-        asm!("swapgs", options(nostack, preserves_flags));
-        let prev_gs_selector = {
-            let mut prev_arch = prev.arch_info_irqsave();
-            prev_arch.save_gs_selector();
-            prev_arch.save_gsbase();
-            prev_arch.gs_selector()
-        };
-        {
-            let mut next_arch = next.arch_info_irqsave();
-            let requested_gs_selector = next_arch.gs_selector();
-            if prev_gs_selector != 0 || requested_gs_selector != 0 {
-                next_arch.restore_gs_selector();
-            }
-            if task_fsgsbase_enabled() || requested_gs_selector <= 3 {
-                next_arch.restore_gsbase();
-            }
-            // 将下一个进程的kstack写入kernel_gsbase
-            next_arch.store_kernel_gsbase();
+    unsafe fn switch_registers(prev: &mut ArchPCBInfo, next: &mut ArchPCBInfo) {
+        prev.save_fp_state();
+        next.restore_fp_state();
+
+        // Loading a selector can replace its hidden base. Install the
+        // selector before restoring the next task's explicit base.
+        prev.save_fs_selector();
+        prev.save_fsbase();
+        let selector = next.fs_selector();
+        if prev.fs_selector() != 0 || selector != 0 {
+            next.restore_fs_selector();
         }
+        if task_fsgsbase_enabled() || selector <= 3 {
+            next.restore_fsbase();
+        }
+
+        Self::switch_gsbase(prev, next);
+    }
+
+    #[cfg(not(feature = "pvm"))]
+    unsafe fn switch_gsbase(prev: &mut ArchPCBInfo, next: &mut ArchPCBInfo) {
+        asm!("swapgs", options(nostack, preserves_flags));
+        prev.save_gs_selector();
+        prev.save_gsbase();
+        let selector = next.gs_selector();
+        if prev.gs_selector() != 0 || selector != 0 {
+            next.restore_gs_selector();
+        }
+        if task_fsgsbase_enabled() || selector <= 3 {
+            next.restore_gsbase();
+        }
+        next.store_kernel_gsbase();
         asm!("swapgs", options(nostack, preserves_flags));
     }
 
     #[cfg(feature = "pvm")]
-    unsafe fn switch_gsbase(prev: &Arc<ProcessControlBlock>, next: &Arc<ProcessControlBlock>) {
-        let prev_selector = {
-            let mut prev_arch = prev.arch_info_irqsave();
-            prev_arch.save_gs_selector();
-            prev_arch.gs_selector()
-        };
-        let next_selector = next.arch_info_irqsave().gs_selector();
-        if prev_selector != next_selector {
-            super::pvm::load_gs_selector(next_selector);
+    unsafe fn switch_gsbase(prev: &mut ArchPCBInfo, next: &mut ArchPCBInfo) {
+        prev.save_gs_selector();
+        let selector = next.gs_selector();
+        if prev.gs_selector() != selector {
+            super::pvm::load_gs_selector(selector);
         }
     }
 }

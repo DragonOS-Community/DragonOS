@@ -277,19 +277,22 @@ impl SoftirqVec for DoTimerSoftirq {
         let mut completed = 0;
         let mut idle = 0;
         let mut domain = 0;
-        while completed < TIMER_RUN_CYCLE_THRESHOLD && idle < 4 {
-            let ran = match domain {
-                0 => run_one_jiffies_timer(),
-                1 => absolute_timer::run_one_due(AbsoluteClock::Monotonic),
-                2 => absolute_timer::run_one_due(AbsoluteClock::Realtime),
-                _ => absolute_timer::run_one_due(AbsoluteClock::Boottime),
+        const QUEUES: usize = 1 + absolute_timer::DOMAINS.len();
+        while completed < TIMER_RUN_CYCLE_THRESHOLD && idle < QUEUES {
+            let (visited, ran) = if domain == 0 {
+                (1, run_one_jiffies_timer())
+            } else {
+                // Stop at the ordinary queue or after one full idle rotation.
+                let count = (QUEUES - domain).min(QUEUES - idle);
+                let start = domain - 1;
+                absolute_timer::run_one_due(&absolute_timer::DOMAINS[start..start + count])
             };
-            domain = (domain + 1) % 4;
+            domain = (domain + visited) % QUEUES;
             if ran {
                 completed += 1;
                 idle = 0;
             } else {
-                idle += 1;
+                idle += visited;
             }
         }
         self.clear_run();

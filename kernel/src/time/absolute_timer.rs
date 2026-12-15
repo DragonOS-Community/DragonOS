@@ -14,7 +14,7 @@ use crate::{
     exception::softirq::{softirq_vectors, SoftirqNumber},
     libs::{
         rbtree::{PreparedNode, RBTree},
-        spinlock::SpinLock,
+        spinlock::{SpinLock, SpinLockGuard},
     },
     smp::cpu::ProcessorId,
 };
@@ -299,81 +299,72 @@ fn cancel_in(tree: &mut TimerTree, timer: &AbsoluteTimer) -> (bool, Option<Timer
     (true, tree.extract(&timer.key()))
 }
 
-fn pin_head(domain: AbsoluteClock) -> Result<Option<Arc<AbsoluteTimer>>, SystemError> {
+fn try_base() -> Result<SpinLockGuard<'static, AbsoluteBase>, SystemError> {
     for _ in 0..10 {
         if let Ok(base) = BASE.try_lock_irqsave() {
-            return Ok(base
-                .tree(domain)
-                .get_first()
-                .map(|(_, timer)| timer.clone()));
+            return Ok(base);
         }
     }
     Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
 }
 
-// Validate and sample under the same base guard. The detached node must be
-// consumed after unlocking, including its allocation and last callback owner.
-fn take_sampled_due(
-    tree: &mut TimerTree,
-    candidate: &Arc<AbsoluteTimer>,
-    sample_clock: impl FnOnce() -> u64,
-) -> Option<TimerNode> {
-    if tree
-        .get_first()
-        .is_none_or(|(_, timer)| !Arc::ptr_eq(timer, candidate))
-    {
+// Sample only after selecting the current head under BASE. A clock step or
+// queue replacement before locking must not supply a stale expiry decision.
+fn take_sampled_due(tree: &mut TimerTree, sample_clock: impl FnOnce() -> u64) -> Option<TimerNode> {
+    let (&key, timer) = tree.get_first()?;
+    if key.0 > sample_clock() {
         return None;
     }
-    if candidate.deadline_ns > sample_clock() {
-        return None;
-    }
-    candidate.state.store(FIRED, Ordering::Release);
-    tree.extract(&candidate.key())
+    timer.state.store(FIRED, Ordering::Release);
+    tree.extract(&key)
 }
 
-pub(super) fn run_one_due(domain: AbsoluteClock) -> bool {
-    let Ok(Some(candidate)) = pin_head(domain) else {
-        return false;
+pub(super) const DOMAINS: [AbsoluteClock; 3] = [
+    AbsoluteClock::Monotonic,
+    AbsoluteClock::Realtime,
+    AbsoluteClock::Boottime,
+];
+
+/// Return the number of domains visited and whether a callback ran.
+/// Release BASE before retiring the node. A callback may change any queue,
+/// so never detach a second timer or carry a head across the callback.
+pub(super) fn run_one_due(domains: &[AbsoluteClock]) -> (usize, bool) {
+    let Ok(mut base) = try_base() else {
+        // Let the next domain retry independently on contention.
+        return (1, false);
     };
-    let retired = {
-        let Ok(mut base) = BASE.try_lock_irqsave() else {
-            return false;
-        };
-        take_sampled_due(base.tree_mut(domain), &candidate, || domain.now_ns())
-    };
-    let Some(node) = retired else {
-        return false;
-    };
-    let (_, timer) = node.into_pair();
-    timer.run();
-    true
+    for (index, &domain) in domains.iter().enumerate() {
+        if let Some(node) = take_sampled_due(base.tree_mut(domain), || domain.now_ns()) {
+            drop(base);
+            let (_, timer) = node.into_pair();
+            timer.run();
+            return (index + 1, true);
+        }
+    }
+    (domains.len(), false)
 }
 
 /// A contended base may hide a due timer. Let the softirq recheck it.
 #[cfg(target_arch = "x86_64")]
 pub(super) fn may_have_due_timer() -> bool {
-    let domains = [
-        AbsoluteClock::Monotonic,
-        AbsoluteClock::Realtime,
-        AbsoluteClock::Boottime,
-    ];
     let heads = {
         let Ok(base) = BASE.try_lock_irqsave() else {
             return true;
         };
-        domains.map(|domain| base.head_deadline(domain))
+        DOMAINS.map(|domain| base.head_deadline(domain))
     };
-    domains
+    DOMAINS
         .into_iter()
         .zip(heads)
         .any(|(domain, head)| head.is_some_and(|deadline| deadline <= domain.now_ns()))
 }
 
 pub(super) fn first_expire(domain: AbsoluteClock) -> Result<Option<u64>, SystemError> {
-    let Some(candidate) = pin_head(domain)? else {
+    let head = try_base()?.head_deadline(domain);
+    let Some(deadline) = head else {
         return Ok(None);
     };
-    let remaining = candidate.deadline_ns.saturating_sub(domain.now_ns());
+    let remaining = deadline.saturating_sub(domain.now_ns());
     Ok(Some(relative_timer_jiffies(clock(), remaining as u128)))
 }
 
@@ -382,7 +373,7 @@ pub(super) fn first_expire(domain: AbsoluteClock) -> Result<Option<u64>, SystemE
 /// softirq's running gate, so concurrent clock-set/softirq drains are safe.
 pub(super) fn clock_was_set() {
     for _ in 0..CLOCK_SET_BUDGET {
-        if !run_one_due(AbsoluteClock::Realtime) {
+        if !run_one_due(&[AbsoluteClock::Realtime]).1 {
             break;
         }
     }
@@ -437,33 +428,27 @@ pub(super) fn queue_selftest() -> Result<bool, SystemError> {
             .get_first()
             .map(|(_, timer)| timer.clone()))
     }
-    fn take_sampled_due(
-        queue: &Queue,
-        timer: &Arc<AbsoluteTimer>,
-        now: impl FnOnce() -> u64,
-    ) -> Option<Arc<AbsoluteTimer>> {
-        let node = super::absolute_timer::take_sampled_due(&mut queue.lock_irqsave(), timer, now);
+    fn take_sampled_due(queue: &Queue, now: impl FnOnce() -> u64) -> Option<Arc<AbsoluteTimer>> {
+        let node = super::absolute_timer::take_sampled_due(&mut queue.lock_irqsave(), now);
         node.map(|node| node.into_pair().1)
     }
     let queue = SpinLock::new(RBTree::new());
     let counter = Arc::try_new(AtomicU32::new(0)).map_err(|_| SystemError::ENOMEM)?;
     let old = activate_in(&queue, prepare(100, &counter)?);
-    let sampled = pin_head(&queue)?.ok_or(SystemError::EINVAL)?;
     if !cancel_in(&queue, &old) || old.fired() {
         return Ok(false);
     }
-    // A clock step and a newly published earlier event invalidate the old
-    // candidate: its old sample of 100 cannot expire the new deadline of 75.
+    // Replacing the head and stepping back must leave the new timer queued.
     let new = activate_in(&queue, prepare(75, &counter)?);
-    if take_sampled_due(&queue, &sampled, || 100).is_some() || new.fired() {
+    if take_sampled_due(&queue, || 50).is_some() || new.fired() {
         return Ok(false);
     }
-    let sampled = pin_head(&queue)?.ok_or(SystemError::EINVAL)?;
-    if take_sampled_due(&queue, &sampled, || 50).is_some() {
-        return Ok(false);
-    }
-    let due = take_sampled_due(&queue, &sampled, || 75).ok_or(SystemError::EINVAL)?;
-    if !due.fired() || cancel_in(&queue, &due) || pin_head(&queue)?.is_some() {
+    let due = take_sampled_due(&queue, || 75).ok_or(SystemError::EINVAL)?;
+    if !Arc::ptr_eq(&due, &new)
+        || !due.fired()
+        || cancel_in(&queue, &due)
+        || pin_head(&queue)?.is_some()
+    {
         return Ok(false);
     }
     // Firing is irreversible even if the wall clock subsequently steps back.
@@ -492,8 +477,7 @@ pub(super) fn queue_selftest() -> Result<bool, SystemError> {
     if !cancel_in(&queue, &cancelled) {
         return Ok(false);
     }
-    let sampled = pin_head(&queue)?.ok_or(SystemError::EINVAL)?;
-    let due = take_sampled_due(&queue, &sampled, || 100).ok_or(SystemError::EINVAL)?;
+    let due = take_sampled_due(&queue, || 100).ok_or(SystemError::EINVAL)?;
     due.run();
     Ok(Arc::ptr_eq(&due, &fired)
         && due.fired()

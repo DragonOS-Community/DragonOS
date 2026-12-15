@@ -25,6 +25,104 @@ pub static TIMEKEEPING_SUSPENDED: AtomicBool = AtomicBool::new(false);
 
 static mut __TIMEKEEPER: Option<Timekeeper> = None;
 
+#[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+use core::sync::atomic::{fence, AtomicU64};
+
+/// Mirror only identity-scale nanosecond clocks with a permanent reader.
+/// No pointer or reference to the replaceable clock escapes the write lock.
+#[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+#[derive(Debug)]
+#[repr(align(64))]
+struct ClockSnapshot {
+    seq: AtomicU64,
+    last: AtomicU64,
+    base: AtomicU64,
+    limit: AtomicU64,
+    epoch: AtomicU64,
+    wall_hi: AtomicU64,
+    wall_lo: AtomicU64,
+    boot: AtomicU64,
+}
+
+#[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+impl ClockSnapshot {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            last: AtomicU64::new(0),
+            base: AtomicU64::new(0),
+            limit: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
+            wall_hi: AtomicU64::new(0),
+            wall_lo: AtomicU64::new(0),
+            boot: AtomicU64::new(0),
+        }
+    }
+
+    fn begin(&self) -> u64 {
+        // A previous writer may have unwound before publishing. Keep readers
+        // on the locked path until the next complete publication.
+        let odd = self.seq.load(Ordering::Relaxed) | 1;
+        self.seq.store(odd, Ordering::Relaxed);
+        // Publish the odd version before sampling the old source.
+        fence(Ordering::SeqCst);
+        odd.wrapping_add(1)
+    }
+
+    fn publish(&self, version: u64, tk: &TimekeeperData) {
+        let limit = if let Some(m) = tk.mono.as_ref().filter(|m| {
+            m.clock.uses_pvclock()
+                && m.mask.bits() == u64::MAX
+                && u64::from(m.mult) == 1u64 << m.shift
+        }) {
+            // The sub-nanosecond remainder cannot change an integer delta.
+            self.last.store(m.cycle_last, Ordering::Relaxed);
+            self.base.store(m.base_ns, Ordering::Relaxed);
+            self.boot.store(tk.boottime_offset_ns, Ordering::Relaxed);
+            self.wall_lo
+                .store(tk.realtime_offset_ns as u64, Ordering::Relaxed);
+            self.wall_hi
+                .store((tk.realtime_offset_ns >> 64) as u64, Ordering::Relaxed);
+            self.epoch.store(tk.clock_was_set_seq, Ordering::Relaxed);
+            m.max_cycles
+        } else {
+            0
+        };
+        self.limit.store(limit, Ordering::Relaxed);
+        self.seq.store(version, Ordering::Release);
+    }
+
+    fn read(&self, sample: impl FnOnce() -> Option<u64>) -> Option<ClockReading> {
+        let version = self.seq.load(Ordering::Acquire);
+        if version & 1 != 0 {
+            return None;
+        }
+        let limit = self.limit.load(Ordering::Relaxed);
+        if limit == 0 {
+            return None;
+        }
+        let last = self.last.load(Ordering::Relaxed);
+        let base = self.base.load(Ordering::Relaxed);
+        let boot = self.boot.load(Ordering::Relaxed);
+        let lo = self.wall_lo.load(Ordering::Relaxed);
+        let hi = self.wall_hi.load(Ordering::Relaxed);
+        let epoch = self.epoch.load(Ordering::Relaxed);
+        let now = sample()?;
+        // Observing any new field pairs with the writer's opening fence.
+        fence(Ordering::Acquire);
+        if self.seq.load(Ordering::Relaxed) != version {
+            return None;
+        }
+        let elapsed = clocksource_delta(now, last, u64::MAX, limit).ok()?;
+        Some(ClockReading {
+            monotonic: add_elapsed(base, elapsed).ok()?,
+            boottime_offset_ns: boot,
+            realtime_offset_ns: ((hi as i128) << 64) | lo as i128,
+            clock_was_set_seq: epoch,
+        })
+    }
+}
+
 const JIFFY_NS: u64 = 1_000_000_000 / HZ;
 
 const TIME_SETTOD_SEC_MAX: i64 = i64::MAX / NSEC_PER_SEC as i64 - 30 * 365 * 24 * 60 * 60;
@@ -192,27 +290,71 @@ impl TimekeeperData {
         raw.sample().ns
     }
 
+    fn reading(&self) -> ClockReading {
+        ClockReading {
+            monotonic: self.monotonic_ns(),
+            boottime_offset_ns: self.boottime_offset_ns,
+            realtime_offset_ns: self.realtime_offset_ns,
+            clock_was_set_seq: self.clock_was_set_seq,
+        }
+    }
+}
+
+struct ClockReading {
+    monotonic: u64,
+    boottime_offset_ns: u64,
+    realtime_offset_ns: i128,
+    clock_was_set_seq: u64,
+}
+
+impl ClockReading {
     fn boottime_ns(&self) -> u64 {
-        self.monotonic_ns()
+        self.monotonic
             .checked_add(self.boottime_offset_ns)
             .expect("boottime overflow")
     }
 
     fn realtime_ns(&self) -> i128 {
-        self.monotonic_ns() as i128 + self.realtime_offset_ns
+        self.monotonic as i128 + self.realtime_offset_ns
     }
 }
 
 #[derive(Debug)]
 pub struct Timekeeper {
     inner: RwLock<TimekeeperData>,
+    #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+    snapshot: ClockSnapshot,
 }
 
 impl Timekeeper {
     const fn new() -> Self {
         Self {
             inner: RwLock::new(TimekeeperData::new()),
+            #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+            snapshot: ClockSnapshot::new(),
         }
+    }
+
+    // Even a failed wall clock update can advance the monotonic base.
+    fn update<R>(&self, change: impl FnOnce(&mut TimekeeperData) -> R) -> R {
+        let mut tk = self.inner.write_irqsave();
+        #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+        let version = self.snapshot.begin();
+        let result = change(&mut tk);
+        #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+        self.snapshot.publish(version, &tk);
+        result
+    }
+
+    fn read(&self) -> ClockReading {
+        #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+        if let Some(reading) = self
+            .snapshot
+            .read(crate::driver::clocksource::kvm_clock::snapshot_read)
+        {
+            return reading;
+        }
+        self.inner.read_irqsave().reading()
     }
 
     pub fn timekeeper_setup_internals(
@@ -220,17 +362,17 @@ impl Timekeeper {
         clock: Arc<dyn Clocksource>,
     ) -> Result<(), SystemError> {
         let data = validated_clocksource_data(&clock)?;
-        let mut tk = self.inner.write_irqsave();
-        if let Some(current) = tk.mono.as_ref() {
-            if Arc::ptr_eq(&current.clock, &clock) {
-                return Ok(());
+        self.update(|tk| {
+            if let Some(current) = tk.mono.as_ref() {
+                if Arc::ptr_eq(&current.clock, &clock) {
+                    return Ok(());
+                }
+                tk.forward();
             }
-            tk.forward();
-        }
 
-        tk.install_forwarded(clock, &data);
-        drop(tk);
-        Ok(())
+            tk.install_forwarded(clock, &data);
+            Ok(())
+        })
     }
 
     pub fn current_clocksource(&self) -> Option<Arc<dyn Clocksource>> {
@@ -361,8 +503,7 @@ pub fn timekeeper() -> &'static Timekeeper {
 /// Independent Timekeeper instances (including selftests) have no such effect.
 pub(crate) fn install_clocksource(clock: Arc<dyn Clocksource>) -> Result<(), SystemError> {
     let data = validated_clocksource_data(&clock)?;
-    {
-        let mut tk = timekeeper().inner.write_irqsave();
+    timekeeper().update(|tk| {
         if !tk
             .mono
             .as_ref()
@@ -374,7 +515,7 @@ pub(crate) fn install_clocksource(clock: Arc<dyn Clocksource>) -> Result<(), Sys
             let old_flags = candidate
                 .mono
                 .as_ref()
-                .map(|base| base.clock.clocksource_data().flags);
+                .map(|base| base.clock.current_flags());
             // As before, switching sources forwards the old base exactly once.
             candidate.forward();
             if let Some(next) = candidate.next_jiffy_ns {
@@ -392,8 +533,8 @@ pub(crate) fn install_clocksource(clock: Arc<dyn Clocksource>) -> Result<(), Sys
             candidate.install_forwarded(clock.clone(), &data);
             *tk = candidate;
         }
-    }
-    let flags = clock.clocksource_data().flags;
+    });
+    let flags = clock.current_flags();
     super::deadline::clocksource_changed(
         flags.contains(super::clocksource::ClocksourceFlags::CLOCK_SOURCE_IS_CONTINUOUS)
             && !flags.contains(super::clocksource::ClocksourceFlags::CLOCK_SOURCE_UNSTABLE),
@@ -472,12 +613,14 @@ pub(super) fn jiffies_deadline_ns(expire: u64) -> u64 {
 // Classify the local tick using the same monotonic sample. The classifier
 // runs under the timekeeper write lock and must only do arithmetic.
 pub(super) fn advance_jiffies(classify: impl FnOnce(u64) -> bool) -> bool {
-    advance_jiffies_locked(
-        &mut timekeeper().inner.write_irqsave(),
-        classify,
-        super::timer::add_timer_jiffies,
-        &TIMEKEEPING_SUSPENDED,
-    )
+    timekeeper().update(|tk| {
+        advance_jiffies_locked(
+            tk,
+            classify,
+            super::timer::add_timer_jiffies,
+            &TIMEKEEPING_SUSPENDED,
+        )
+    })
 }
 
 fn advance_jiffies_locked(
@@ -488,7 +631,7 @@ fn advance_jiffies_locked(
 ) -> bool {
     let next = tk.next_jiffy_ns.expect("jiffy tick not initialized");
     let mono = tk.mono.as_ref().expect("tick source missing");
-    let continuous = continuous_source(&mono.clock.clocksource_data().flags);
+    let continuous = continuous_source(&mono.clock.current_flags());
     let sample = mono.sample();
     let local_tick = classify(sample.ns);
     let (add, next) =
@@ -526,7 +669,7 @@ pub fn timekeeper_init() {
 }
 
 pub fn realtime_now() -> PosixTimeSpec {
-    let tk = timekeeper().inner.read_irqsave();
+    let tk = timekeeper().read();
     ns_to_timespec(tk.realtime_ns())
 }
 
@@ -534,12 +677,12 @@ pub fn realtime_now() -> PosixTimeSpec {
 /// Timerfd uses the epoch to distinguish a delayed notification from a clock
 /// change that happened before the timer was armed.
 pub fn realtime_now_with_clock_set_seq() -> (PosixTimeSpec, u64) {
-    let tk = timekeeper().inner.read_irqsave();
+    let tk = timekeeper().read();
     (ns_to_timespec(tk.realtime_ns()), tk.clock_was_set_seq)
 }
 
 pub(super) fn monotonic_ns() -> u64 {
-    timekeeper().inner.read_irqsave().monotonic_ns()
+    timekeeper().read().monotonic
 }
 
 pub fn monotonic_now() -> PosixTimeSpec {
@@ -554,14 +697,11 @@ pub(super) struct TimerClockSnapshot {
 
 /// Derive all clock values from one instant and one offset snapshot.
 pub(super) fn timer_clock_snapshot() -> TimerClockSnapshot {
-    let tk = timekeeper().inner.read_irqsave();
-    let monotonic = tk.monotonic_ns();
+    let tk = timekeeper().read();
     TimerClockSnapshot {
-        monotonic,
-        boottime: monotonic
-            .checked_add(tk.boottime_offset_ns)
-            .expect("boottime overflow"),
-        realtime: i128::from(monotonic) + tk.realtime_offset_ns,
+        monotonic: tk.monotonic,
+        boottime: tk.boottime_ns(),
+        realtime: tk.realtime_ns(),
     }
 }
 
@@ -571,7 +711,7 @@ pub fn monotonic_raw_now() -> PosixTimeSpec {
 }
 
 pub(crate) fn boottime_ns() -> u64 {
-    timekeeper().inner.read_irqsave().boottime_ns()
+    timekeeper().read().boottime_ns()
 }
 
 pub fn boottime_now() -> PosixTimeSpec {
@@ -604,10 +744,7 @@ pub fn do_gettimeofday() -> PosixTimeval {
 
 pub fn do_settimeofday64(time: PosixTimeSpec) -> Result<(), SystemError> {
     let requested = validate_settimeofday(time)?;
-    {
-        let mut tk = timekeeper().inner.write_irqsave();
-        settimeofday_locked(&mut tk, requested)?;
-    }
+    timekeeper().update(|tk| settimeofday_locked(tk, requested))?;
     // timerfd may read the timekeeper while rebasing its monotonic backend;
     // never call into it while holding the timekeeper write lock.
     crate::filesystem::timerfd::timerfd_clock_was_set();

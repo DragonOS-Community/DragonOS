@@ -302,6 +302,72 @@ fn jiffies_unstable_handoff() -> bool {
 
 pub(crate) fn run_timekeeping_selftests() -> (usize, usize, String) {
     let mut report = Report::new();
+    #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+    {
+        let snapshot = ClockSnapshot::new();
+        let mut data = TimekeeperData::new();
+        data.mono = Some(TimekeeperReadBase {
+            clock: crate::driver::clocksource::kvm_clock::KvmClock::new(),
+            mask: ClocksourceMask::new(u64::MAX),
+            cycle_last: 100,
+            base_ns: 400,
+            shift: 2,
+            mult: 4,
+            fraction: 3,
+            max_cycles: 20,
+        });
+        data.boottime_offset_ns = 17;
+        data.realtime_offset_ns = -33;
+        data.clock_was_set_seq = 9;
+        snapshot.begin();
+        let unavailable = snapshot.read(|| Some(103)).is_none();
+        snapshot.publish(snapshot.begin(), &data);
+        report.case(
+            "snapshot_recovery",
+            unavailable
+                && snapshot.read(|| Some(103)).is_some_and(|r| {
+                    r.monotonic == 403
+                        && r.boottime_ns() == 420
+                        && r.realtime_ns() == 370
+                        && r.clock_was_set_seq == 9
+                }),
+        );
+        report.case(
+            "snapshot_bounds",
+            [(98, 400), (100, 400), (120, 420), (121, 420)]
+                .into_iter()
+                .all(|(now, expected)| {
+                    snapshot
+                        .read(|| Some(now))
+                        .is_some_and(|r| r.monotonic == expected)
+                }),
+        );
+        let stale = snapshot.read(|| {
+            let version = snapshot.begin();
+            data.realtime_offset_ns = (1i128 << 64) - 1;
+            data.clock_was_set_seq += 1;
+            snapshot.publish(version, &data);
+            Some(103)
+        });
+        report.case(
+            "snapshot_wall_change",
+            stale.is_none()
+                && snapshot.read(|| Some(103)).is_some_and(|r| {
+                    r.realtime_ns() == (1i128 << 64) + 402 && r.clock_was_set_seq == 10
+                }),
+        );
+        data.mono.as_mut().unwrap().mult = 3;
+        snapshot.publish(snapshot.begin(), &data);
+        report.case(
+            "snapshot_non_identity",
+            snapshot.read(|| Some(103)).is_none(),
+        );
+        let mono = data.mono.as_mut().unwrap();
+        mono.mult = 4;
+        mono.clock = FakeClock::new("fallback", u64::MAX, 4, 2, 20);
+        snapshot.publish(snapshot.begin(), &data);
+        report.case("snapshot_replaced", snapshot.read(|| Some(103)).is_none());
+    }
 
     report.case(
         "jiffies_phase_elapsed",
@@ -421,8 +487,8 @@ pub(crate) fn run_timekeeping_selftests() -> (usize, usize, String) {
             (Some(mono), Some(raw)) => {
                 state.monotonic_ns() == 0
                     && state.raw_ns() == 0
-                    && state.realtime_ns() == 0
-                    && state.boottime_ns() == 0
+                    && state.reading().realtime_ns() == 0
+                    && state.reading().boottime_ns() == 0
                     && mono.base_ns == 0
                     && raw.base_ns == 0
                     && mono.fraction == 0
@@ -692,7 +758,7 @@ pub(crate) fn run_timekeeping_selftests() -> (usize, usize, String) {
             .as_ref()
             .is_some_and(|base| base.base_ns == 50)
         && wall_state.boottime_offset_ns == 0
-        && wall_state.realtime_ns() == NSEC_PER_SEC as i128;
+        && wall_state.reading().realtime_ns() == NSEC_PER_SEC as i128;
     drop(wall_state);
     report.case(
         "settimeofday_domains",
@@ -738,9 +804,9 @@ pub(crate) fn run_timekeeping_selftests() -> (usize, usize, String) {
         "settimeofday_allows_realtime_before_boottime",
         suspended_setup_ok
             && realtime_before_boottime_ok
-            && suspended_state.realtime_ns() == 120
+            && suspended_state.reading().realtime_ns() == 120
             && suspended_state.monotonic_ns() == 50
-            && suspended_state.boottime_ns() == 150,
+            && suspended_state.reading().boottime_ns() == 150,
     );
     drop(suspended_state);
 

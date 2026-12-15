@@ -7,6 +7,7 @@ use system_error::SystemError;
 pub(crate) struct Report {
     pub(crate) setup: bool,
     pub(crate) leaf_switch: bool,
+    pub(crate) current_accounting: bool,
     pub(crate) token_preserved: bool,
     pub(crate) b_eligible: bool,
     pub(crate) edf_b: bool,
@@ -20,6 +21,7 @@ pub(crate) struct Report {
 impl Report {
     pub(crate) fn ok(&self) -> bool {
         self.setup
+            && self.current_accounting
             && self.leaf_switch
             && self.token_preserved
             && self.b_eligible
@@ -27,6 +29,42 @@ impl Report {
             && self.winner_b
             && self.cleanup
     }
+}
+
+// Use an unpublished queue so the synthetic clock never reaches a live rq.
+fn current_accounting(other: &FairSchedEntity) -> Result<bool, SystemError> {
+    let mut queue = CfsRunQueue::try_new().map_err(|_| SystemError::ENOMEM)?;
+    let entity = FairSchedEntity::try_new().map_err(|_| SystemError::ENOMEM)?;
+    queue.load.weight = LoadWeight::NICE_0_LOAD;
+    queue.h_nr_running = 1;
+    const PERIOD: u64 = 1 << 20;
+
+    let mut ok = !queue.is_curr(other);
+    queue.set_current(Arc::downgrade(&entity));
+    ok &= queue.is_curr(&entity) && !queue.is_curr(other);
+    ok &= queue.update_self_load_avg(PERIOD) != 0 && queue.avg.util_sum > 0;
+
+    let current = entity.force_mut();
+    current.on_rq = OnRq::Queued;
+    ok &= current.update_load_avg(&mut queue, PERIOD) && current.avg.util_sum == queue.avg.util_sum;
+    // A queued entity contributes runnable time even when it isn't running.
+    queue.set_current(Weak::new());
+    current.avg = SchedulerAvg::default();
+    ok &= current.update_load_avg(&mut queue, PERIOD)
+        && current.avg.runnable_sum > 0
+        && current.avg.util_sum == 0;
+    current.on_rq = OnRq::None;
+    queue.set_current(Arc::downgrade(&entity));
+
+    // Keep runnable work but expire the weak current reference.
+    drop(entity);
+    queue.avg = SchedulerAvg::default();
+    ok &= !queue.is_curr(other);
+    ok &= queue.update_self_load_avg(PERIOD) != 0
+        && queue.avg.runnable_sum > 0
+        && queue.avg.util_sum == 0;
+    ok &= queue.update_self_load_avg(PERIOD / 2) == 0 && queue.last_update_time_copy == PERIOD / 2;
+    Ok(ok)
 }
 
 pub(crate) fn run() -> Result<Report, SystemError> {
@@ -55,7 +93,10 @@ pub(crate) fn run() -> Result<Report, SystemError> {
     ];
     let dead_queues = [Arc::downgrade(&root), Arc::downgrade(&child)];
     let dead_rq = Arc::downgrade(&rq);
-    let mut report = Report::default();
+    let mut report = Report {
+        current_accounting: current_accounting(&one)?,
+        ..Report::default()
+    };
     let retired;
     {
         let (locked, guard) = rq.self_lock();
@@ -107,6 +148,9 @@ pub(crate) fn run() -> Result<Report, SystemError> {
         report.old_token = group.vlag;
         report.deadline = group.deadline;
         report.setup = SCHED_FEATURES.contains(SchedFeature::RUN_TO_PARITY)
+            && child.is_curr(&one)
+            && !child.is_curr(&two)
+            && root.is_curr(&group)
             && slice > 1
             && group.deadline > base
             && group.vlag != group.deadline as i64
@@ -120,6 +164,9 @@ pub(crate) fn run() -> Result<Report, SystemError> {
         // Same entry and input will remain unchanged in the production fix.
         let selected = locked.pick_next_task(first.clone());
         report.leaf_switch = Arc::ptr_eq(&selected, &second)
+            && !child.is_curr(&one)
+            && child.is_curr(&two)
+            && root.is_curr(&group)
             && child.current().is_some_and(|e| Arc::ptr_eq(&e, &two))
             && root.current().is_some_and(|e| Arc::ptr_eq(&e, &group));
         report.observed_token = group.vlag;

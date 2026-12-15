@@ -218,12 +218,11 @@ impl CfsRunQueue {
 
 impl FairSchedEntity {
     pub fn update_load_avg(&mut self, cfs_rq: &mut CfsRunQueue, now: u64) -> bool {
-        if self.avg.update_load_sum(
-            now,
-            self.on_rq() as u64,
-            self.runnable(),
-            cfs_rq.is_curr(&self.self_arc()) as u32,
-        ) {
+        let running = cfs_rq.is_curr(self) as u32;
+        if self
+            .avg
+            .update_load_sum(now, self.on_rq() as u64, self.runnable(), running)
+        {
             self.avg
                 .update_load_avg(LoadWeight::scale_load_down(self.load.weight));
 

@@ -287,17 +287,10 @@ impl TcpSocket {
         memory: crate::net::socket::buffer::SocketMemory,
         prepared_owner: Option<(TcpPortOwner, Arc<SocketDeviceBinding>)>,
     ) -> TcpSocketData {
-        let port_owner = match prepared_owner.as_ref() {
-            Some((owner, _)) => owner.clone(),
-            None => match &inner {
-                Some(inner::Inner::Established(est)) => est.port_owner(),
-                _ => netns
-                    .tcp_ports()
-                    .new_owner(Arc::new(SocketDeviceBinding::from_ifindex(0))),
-            },
-        };
-        let device_binding =
-            prepared_owner.map_or_else(|| port_owner.device_binding(), |(_, device)| device);
+        let (port_owner, device_binding) = prepared_owner.unwrap_or_else(|| {
+            let device = Arc::new(SocketDeviceBinding::from_ifindex(0));
+            (netns.tcp_ports().new_owner(device.clone()), device)
+        });
         let options = TcpSocketOptions::new();
         if let Some(inner) = &inner {
             if let Some((nagle, cc, urgent_inline)) = inner.with_socket(|socket| {
@@ -315,28 +308,6 @@ impl TcpSocket {
                     .so_oobinline
                     .store(urgent_inline, core::sync::atomic::Ordering::Relaxed);
             }
-        }
-        if let Some(inner::Inner::Established(established)) = &inner {
-            let policies = established.pmtu_policies();
-            options
-                .ip_mtu_discover
-                .store(policies[0] as i32, core::sync::atomic::Ordering::Relaxed);
-            options
-                .ipv6_mtu_discover
-                .store(policies[1] as i32, core::sync::atomic::Ordering::Relaxed);
-            let (version, policy) = established.with(|socket| {
-                (
-                    socket
-                        .local_endpoint()
-                        .map_or(ip_version, |local| local.addr.version()),
-                    socket.pmtu_discover(),
-                )
-            });
-            let atomic = match version {
-                smoltcp::wire::IpVersion::Ipv4 => &options.ip_mtu_discover,
-                smoltcp::wire::IpVersion::Ipv6 => &options.ipv6_mtu_discover,
-            };
-            atomic.store(policy as i32, core::sync::atomic::Ordering::Relaxed);
         }
         let inode_id = generate_inode_id();
         TcpSocketData {

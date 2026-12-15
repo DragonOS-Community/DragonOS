@@ -662,13 +662,7 @@ impl TcpSocket {
         }
         let (init, result) = match inner {
             inner::Inner::Init(init) => {
-                match init.connect(
-                    remote_endpoint,
-                    self.netns(),
-                    &mut prepared_registration,
-                    self.ip_version,
-                    &self.port_owner,
-                ) {
+                match init.connect(remote_endpoint, self, &mut prepared_registration) {
                     Ok(connecting) => (
                         inner::Inner::Connecting(connecting),
                         if self.is_nonblock() {

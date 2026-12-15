@@ -10,9 +10,8 @@ use core::{
 use system_error::SystemError;
 
 use crate::{
-    arch::CurrentIrqArch,
     exception::bottom_half::{local_bh_disable, LocalBhDisableGuard},
-    exception::{in_interrupt, InterruptArch, IrqFlagsGuard},
+    exception::{in_interrupt, IrqFlagsGuard},
     process::ProcessManager,
 };
 
@@ -256,8 +255,8 @@ impl<T> RwLock<T> {
     ///
     /// 等价于 Linux `__raw_read_lock_irqsave`：先关 IRQ 再关抢占，自旋期间两者始终关闭。
     pub fn read_irqsave(&self) -> RwLockReadGuard<'_, T> {
-        let irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
-        ProcessManager::preempt_disable();
+        // SAFETY: Acquisition executes a CAS. Failure rolls back before IRQ restore.
+        let irq_guard = unsafe { ProcessManager::irq_lock_enter() };
         let bypass_waiting_writer = Self::interrupt_reader();
         loop {
             match self.inner_try_read(bypass_waiting_writer) {
@@ -281,8 +280,8 @@ impl<T> RwLock<T> {
 
     /// 尝试关闭中断并获取读者守卫
     pub fn try_read_irqsave(&self) -> Option<RwLockReadGuard<'_, T>> {
-        let irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
-        ProcessManager::preempt_disable();
+        // SAFETY: Acquisition executes a CAS. Failure rolls back before IRQ restore.
+        let irq_guard = unsafe { ProcessManager::irq_lock_enter() };
         let bypass_waiting_writer = Self::interrupt_reader();
         if let Some(mut guard) = self.inner_try_read(bypass_waiting_writer) {
             guard.irq_guard = Some(irq_guard);
@@ -324,17 +323,15 @@ impl<T> RwLock<T> {
     #[allow(dead_code)]
     #[inline]
     pub fn try_write_irqsave(&self) -> Option<RwLockWriteGuard<'_, T>> {
-        let irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
-        ProcessManager::preempt_disable();
-        let r = self.inner_try_write().map(|mut g| {
-            g.irq_guard = Some(irq_guard);
-            g
-        });
-        if r.is_none() {
+        // SAFETY: Acquisition executes a CAS. Failure rolls back before IRQ restore.
+        let irq_guard = unsafe { ProcessManager::irq_lock_enter() };
+        if let Some(mut guard) = self.inner_try_write() {
+            guard.irq_guard = Some(irq_guard);
+            Some(guard)
+        } else {
             ProcessManager::preempt_enable();
+            None
         }
-
-        return r;
     }
 
     #[allow(dead_code)]
@@ -406,8 +403,8 @@ impl<T> RwLock<T> {
     ///
     /// 等价于 Linux `__raw_write_lock_irqsave`：先关 IRQ 再关抢占，自旋期间两者始终关闭。
     pub fn write_irqsave(&self) -> RwLockWriteGuard<'_, T> {
-        let irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
-        ProcessManager::preempt_disable();
+        // SAFETY: Acquisition executes a CAS. Failure rolls back before IRQ restore.
+        let irq_guard = unsafe { ProcessManager::irq_lock_enter() };
         let ticket = self
             .register_waiting_writer()
             .expect("too many pending RwLock writers");
@@ -442,8 +439,8 @@ impl<T> RwLock<T> {
 
     #[allow(dead_code)]
     pub fn try_upgradeable_read_irqsave(&self) -> Option<RwLockUpgradableGuard<'_, T>> {
-        let irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
-        ProcessManager::preempt_disable();
+        // SAFETY: Acquisition executes a CAS. Failure rolls back before IRQ restore.
+        let irq_guard = unsafe { ProcessManager::irq_lock_enter() };
         let mut r = self.inner_try_upgradeable_read();
         if let Some(r) = &mut r {
             r.irq_guard = Some(irq_guard);
@@ -499,8 +496,8 @@ impl<T> RwLock<T> {
     ///
     /// 等价于 Linux irqsave 模式：先关 IRQ 再关抢占，自旋期间两者始终关闭。
     pub fn upgradeable_read_irqsave(&self) -> RwLockUpgradableGuard<'_, T> {
-        let irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
-        ProcessManager::preempt_disable();
+        // SAFETY: Acquisition executes a CAS. Failure rolls back before IRQ restore.
+        let irq_guard = unsafe { ProcessManager::irq_lock_enter() };
         loop {
             match self.inner_try_upgradeable_read() {
                 Some(mut guard) => {

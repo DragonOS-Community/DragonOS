@@ -229,8 +229,8 @@ impl ProcessManager {
         let prev_arch = SpinLockGuard::leak(prev.arch_info_irqsave()) as *mut ArchPCBInfo;
 
         // 恢复当前的 preempt count*2
-        ProcessManager::current_pcb().preempt_enable();
-        ProcessManager::current_pcb().preempt_enable();
+        ProcessManager::preempt_enable_current();
+        ProcessManager::preempt_enable_current();
         PROCESS_SWITCH_RESULT.as_mut().unwrap().get_mut().prev_pcb = Some(prev);
         PROCESS_SWITCH_RESULT.as_mut().unwrap().get_mut().next_pcb = Some(next);
         // debug!("riscv switch process: before to inner");

@@ -719,7 +719,7 @@ impl ProcessManager {
     /// - `pcb`: The PCB of the process.
     #[allow(dead_code)]
     pub fn kick(pcb: &Arc<ProcessControlBlock>) {
-        ProcessManager::current_pcb().preempt_disable();
+        ProcessManager::preempt_disable_current();
         let cpu_id = pcb.sched_info().on_cpu();
 
         if let Some(cpu_id) = cpu_id {
@@ -741,6 +741,6 @@ impl ProcessManager {
             }
         }
 
-        ProcessManager::current_pcb().preempt_enable();
+        ProcessManager::preempt_enable_current();
     }
 }

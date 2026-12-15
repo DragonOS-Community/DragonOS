@@ -14,7 +14,7 @@ use system_error::SystemError;
 
 use super::{
     clocksource::HZ,
-    tick_common::{tick_handle_global, tick_handle_periodic},
+    tick_common::{run_global_maintenance, tick_handle_periodic},
     timekeeping,
 };
 use crate::{
@@ -387,15 +387,15 @@ pub(crate) fn enter_idle() {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn take_idle(cpu: u32) -> Option<u64> {
+fn take_idle(cpu: u32, time_published: bool) -> Option<u64> {
     let bit = 1u64 << cpu;
     if IDLE_CPUS.load(Ordering::Relaxed) & bit == 0 {
         return None;
     }
     // An AP that sees CPU0's bit clear must be able to use the refreshed
     // jiffies immediately. Publish the catch-up before clearing that bit.
-    if cpu == 0 {
-        timekeeping::advance_jiffies(false);
+    if cpu == 0 && !time_published {
+        timekeeping::advance_jiffies(|_| false);
     }
     Some(IDLE_CPUS.fetch_and(!bit, Ordering::AcqRel))
 }
@@ -413,7 +413,7 @@ fn account_idle(cpu: u32, idle: u64, skipped_ticks: u64) {
     if cpu != 0 && idle & 1 != 0 {
         // The IPI is asynchronous. Refresh the coarse time base locally
         // before an IRQ handler or a new task can arm a relative timer.
-        timekeeping::advance_jiffies(false);
+        timekeeping::advance_jiffies(|_| false);
         notify_owner(ProcessorId::new(0));
     }
 }
@@ -423,7 +423,9 @@ fn account_idle(cpu: u32, idle: u64, skipped_ticks: u64) {
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn exit_idle(clockevent_ipi: bool) {
     let cpu = smp_get_processor_id().data();
-    let Some(idle) = take_idle(cpu) else { return };
+    let Some(idle) = take_idle(cpu, false) else {
+        return;
+    };
     let skipped = {
         let mut queue = QUEUES[cpu as usize].lock_irqsave();
         queue.idle_wake = None;
@@ -431,7 +433,7 @@ pub(crate) fn exit_idle(clockevent_ipi: bool) {
     };
     account_idle(cpu, idle, skipped);
     if cpu == 0 {
-        super::tick_common::run_global_maintenance();
+        run_global_maintenance();
     }
     if !clockevent_ipi {
         reprogram_local();
@@ -500,34 +502,47 @@ pub fn handle_irq(frame: &TrapFrame) {
 
 pub(crate) fn handle_clockevent(frame: &TrapFrame, _outermost: bool) {
     let cpu = smp_get_processor_id();
+    let owner = cpu.data() == 0;
     #[cfg(target_arch = "x86_64")]
-    let idle = if _outermost {
-        take_idle(cpu.data())
+    let mut idle = if _outermost && !owner {
+        take_idle(cpu.data(), false)
     } else {
         None
     };
     let fallback = !supported();
-    let elapsed = {
+    let mut elapsed = 0;
+    let mut maintenance = false;
+    {
         let mut queue = QUEUES[cpu.data() as usize].lock_irqsave();
+        if owner {
+            // Queue before timekeeper, as in deadline programming. Publish
+            // the global count before any AP can observe our idle bit clear.
+            let advanced = timekeeping::advance_jiffies(|now| {
+                elapsed = queue.consume_ticks(now);
+                fallback || elapsed != 0
+            });
+            maintenance = advanced || fallback || elapsed != 0;
+            #[cfg(target_arch = "x86_64")]
+            if _outermost {
+                idle = take_idle(cpu.data(), true);
+                maintenance |= idle.is_some();
+            }
+        } else {
+            elapsed = queue.consume_ticks(now_ns());
+        }
         #[cfg(target_arch = "x86_64")]
         if idle.is_some() {
             queue.idle_wake = None;
         }
-        queue.consume_ticks(now_ns())
-    };
+    }
     #[cfg(target_arch = "x86_64")]
-    let maintenance_due = if let Some(mask) = idle {
-        // The periodic handler owns the last boundary. Classify it using
-        // the same sample that closed the halted interval.
+    if let Some(mask) = idle {
         account_idle(cpu.data(), mask, elapsed.saturating_sub(1));
-        cpu.data() == 0
-    } else {
-        false
-    };
-    #[cfg(not(target_arch = "x86_64"))]
-    let maintenance_due = false;
+    }
+    if maintenance {
+        run_global_maintenance();
+    }
     let tick = fallback || elapsed != 0;
-    tick_handle_global(tick, maintenance_due);
     if tick {
         tick_handle_periodic(frame);
     }

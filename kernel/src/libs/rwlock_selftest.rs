@@ -13,6 +13,18 @@ use crate::{
 
 use super::*;
 
+// Keep optional IRQ state and the lock reference within two words.
+const _: () = {
+    use crate::libs::spinlock::SpinLockGuard;
+    use core::mem::size_of;
+
+    const LIMIT: usize = 2 * size_of::<usize>();
+    assert!(size_of::<SpinLockGuard<'_, ()>>() <= LIMIT);
+    assert!(size_of::<RwLockReadGuard<'_, ()>>() <= LIMIT);
+    assert!(size_of::<RwLockWriteGuard<'_, ()>>() <= LIMIT);
+    assert!(size_of::<RwLockUpgradableGuard<'_, ()>>() <= LIMIT);
+};
+
 struct Report {
     text: String,
     passed: usize,
@@ -251,6 +263,20 @@ pub(crate) fn run_rwlock_selftests() -> (usize, usize, String) {
         balanced
             && task.preempt_count() == initial
             && CurrentIrqArch::is_irq_enabled() == irq_enabled,
+    );
+
+    let value = RwLock::new(1usize);
+    let mut writer = value.upgradeable_read_irqsave().upgrade();
+    *writer += 1;
+    let reader = writer.downgrade_to_upgradeable().downgrade();
+    let transferred =
+        *reader == 2 && !CurrentIrqArch::is_irq_enabled() && task.preempt_count() == initial + 1;
+    drop(reader);
+    report.case(
+        "irq_guard_transfer",
+        transferred
+            && CurrentIrqArch::is_irq_enabled() == irq_enabled
+            && task.preempt_count() == initial,
     );
 
     let fifo = WriterTickets::new();

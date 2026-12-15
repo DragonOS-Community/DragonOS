@@ -49,6 +49,7 @@ TEST(TimekeepingSelftest, KernelPureAndTransactionalChecksPass) {
     EXPECT_NE(std::string::npos, report.find("timekeeping.switch_continuity=ok\n")) << report;
     EXPECT_NE(std::string::npos, report.find("timekeeping.settimeofday_domains=ok\n")) << report;
     EXPECT_NE(std::string::npos, report.find("rwlock.irq_lock_preempt_balance=ok\n")) << report;
+    EXPECT_NE(std::string::npos, report.find("rwlock.irq_guard_transfer=ok\n")) << report;
     EXPECT_NE(std::string::npos, report.find("rwlock.ticket_fifo=ok\n")) << report;
     EXPECT_NE(std::string::npos, report.find("rwlock.upgrader_reader_limit=ok\n")) << report;
     EXPECT_NE(std::string::npos, report.find("rwlock.pending_blocks_new_owners=ok\n")) << report;

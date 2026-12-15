@@ -81,8 +81,7 @@ impl WriterTickets {
 /// @brief  READER守卫的数据结构
 /// @param lock 是对RwLock的lock属性值的只读引用
 pub struct RwLockReadGuard<'a, T: 'a> {
-    data: *const T,
-    lock: &'a AtomicU64,
+    inner: &'a RwLock<T>,
     irq_guard: Option<IrqFlagsGuard>,
 }
 
@@ -91,7 +90,6 @@ pub struct RwLockReadGuard<'a, T: 'a> {
 ///        但是当UPGRADED守卫注册后,不允许有新的读者锁注册
 /// @param inner    是对RwLock数据结构的只读引用
 pub struct RwLockUpgradableGuard<'a, T: 'a> {
-    data: *const T,
     inner: &'a RwLock<T>,
     irq_guard: Option<IrqFlagsGuard>,
 }
@@ -100,7 +98,6 @@ pub struct RwLockUpgradableGuard<'a, T: 'a> {
 /// @param data     RwLock的data的可变引用
 /// @param inner    是对RwLock数据结构的只读引用    
 pub struct RwLockWriteGuard<'a, T: 'a> {
-    data: *mut T,
     inner: &'a RwLock<T>,
     irq_guard: Option<IrqFlagsGuard>,
 }
@@ -232,8 +229,7 @@ impl<T> RwLock<T> {
             return None;
         } else {
             return Some(RwLockReadGuard {
-                data: unsafe { &*self.data.get() },
-                lock: &self.lock,
+                inner: self,
                 irq_guard: None,
             });
         }
@@ -340,7 +336,6 @@ impl<T> RwLock<T> {
             .compare_exchange(0, WRITER, Ordering::Acquire, Ordering::Relaxed)
             .ok()
             .map(|_| RwLockWriteGuard {
-                data: unsafe { &mut *self.data.get() },
                 inner: self,
                 irq_guard: None,
             })
@@ -362,7 +357,6 @@ impl<T> RwLock<T> {
             ) {
                 Ok(_) => {
                     return Some(RwLockWriteGuard {
-                        data: unsafe { &mut *self.data.get() },
                         inner: self,
                         irq_guard: None,
                     })
@@ -474,7 +468,6 @@ impl<T> RwLock<T> {
 
         return Some(RwLockUpgradableGuard {
             inner: self,
-            data: self.data.get().cast_const(),
             irq_guard: None,
         });
     }
@@ -593,7 +586,7 @@ impl<'rwlock, T> RwLockReadGuard<'rwlock, T> {
     #[inline]
     pub unsafe fn leak(this: Self) -> &'rwlock T {
         let this = ManuallyDrop::new(this);
-        return unsafe { &*this.data };
+        return unsafe { &*this.inner.data.get() };
     }
 }
 
@@ -625,11 +618,7 @@ impl<'rwlock, T> RwLockUpgradableGuard<'rwlock, T> {
             let irq_guard = self.irq_guard.take();
             mem::forget(self);
 
-            Ok(RwLockWriteGuard {
-                data: unsafe { &mut *inner.data.get() },
-                inner,
-                irq_guard,
-            })
+            Ok(RwLockWriteGuard { inner, irq_guard })
         } else {
             Err(self)
         }
@@ -683,11 +672,7 @@ impl<'rwlock, T> RwLockUpgradableGuard<'rwlock, T> {
         // 新的 ReadGuard 接管 preempt_count 所有权
         mem::forget(self);
 
-        RwLockReadGuard {
-            data: unsafe { &*inner.data.get() },
-            lock: &inner.lock,
-            irq_guard,
-        }
+        RwLockReadGuard { inner, irq_guard }
     }
 
     #[allow(dead_code)]
@@ -703,7 +688,7 @@ impl<'rwlock, T> RwLockUpgradableGuard<'rwlock, T> {
     pub unsafe fn leak(this: Self) -> &'rwlock T {
         let this: ManuallyDrop<RwLockUpgradableGuard<'_, T>> = ManuallyDrop::new(this);
 
-        unsafe { &*this.data }
+        unsafe { &*this.inner.data.get() }
     }
 }
 
@@ -721,7 +706,7 @@ impl<'rwlock, T> RwLockWriteGuard<'rwlock, T> {
     pub unsafe fn leak(this: Self) -> &'rwlock T {
         let this = ManuallyDrop::new(this);
 
-        return unsafe { &*this.data };
+        return unsafe { &*this.inner.data.get() };
     }
 
     #[allow(dead_code)]
@@ -752,11 +737,7 @@ impl<'rwlock, T> RwLockWriteGuard<'rwlock, T> {
         // 新的 ReadGuard 接管 preempt_count 所有权
         mem::forget(self);
 
-        return RwLockReadGuard {
-            data: unsafe { &*inner.data.get() },
-            lock: &inner.lock,
-            irq_guard,
-        };
+        return RwLockReadGuard { inner, irq_guard };
     }
 
     #[allow(dead_code)]
@@ -788,11 +769,7 @@ impl<'rwlock, T> RwLockWriteGuard<'rwlock, T> {
         let irq_guard = self.irq_guard.take();
         mem::forget(self);
 
-        return RwLockUpgradableGuard {
-            inner,
-            data: unsafe { &*inner.data.get() },
-            irq_guard,
-        };
+        return RwLockUpgradableGuard { inner, irq_guard };
     }
 }
 
@@ -800,7 +777,7 @@ impl<T> Deref for RwLockReadGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        return unsafe { &*self.data };
+        return unsafe { &*self.inner.data.get() };
     }
 }
 
@@ -808,7 +785,7 @@ impl<T> Deref for RwLockUpgradableGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        return unsafe { &*self.data };
+        return unsafe { &*self.inner.data.get() };
     }
 }
 
@@ -816,20 +793,20 @@ impl<T> Deref for RwLockWriteGuard<'_, T> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        return unsafe { &*self.data };
+        return unsafe { &*self.inner.data.get() };
     }
 }
 
 impl<T> DerefMut for RwLockWriteGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        return unsafe { &mut *self.data };
+        return unsafe { &mut *self.inner.data.get() };
     }
 }
 
 impl<T> Drop for RwLockReadGuard<'_, T> {
     fn drop(&mut self) {
-        debug_assert!(self.lock.load(Ordering::Relaxed) & READER_MASK > 0);
-        self.lock.fetch_sub(READER, Ordering::Release);
+        debug_assert!(self.inner.lock.load(Ordering::Relaxed) & READER_MASK > 0);
+        self.inner.lock.fetch_sub(READER, Ordering::Release);
         // 先恢复中断，再启用抢占
         self.irq_guard.take();
         ProcessManager::preempt_enable();

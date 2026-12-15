@@ -1,14 +1,14 @@
 //! Deadline-specific AVL storage. Nodes are prepared once by their event and
 //! moved between its spare slot and this queue; tree operations never allocate.
-use alloc::boxed::Box;
+use alloc::{boxed::Box, sync::Arc};
 use core::alloc::AllocError;
 
-use super::{Key, Pending};
+use super::{DeadlineEvent, Key};
 
 #[derive(Debug)]
 pub(super) struct Node {
     pub(super) key: Key,
-    pub(super) pending: Option<Pending>,
+    pub(super) event: Option<Arc<DeadlineEvent>>,
     left: Option<Box<Node>>,
     right: Option<Box<Node>>,
     height: i32,
@@ -18,7 +18,7 @@ impl Node {
     pub(super) fn try_new() -> Result<Box<Self>, AllocError> {
         Box::try_new(Self {
             key: (0, 0),
-            pending: None,
+            event: None,
             left: None,
             right: None,
             height: 1,

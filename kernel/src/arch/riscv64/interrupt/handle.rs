@@ -11,11 +11,10 @@ use crate::exception::{ebreak::EBreak, extable::ExceptionTableManager};
 use crate::{
     arch::{ipc::signal::Signal, syscall::syscall_handler, CurrentIrqArch, MMArch},
     driver::{clocksource::timer_riscv::RiscVSbiTimer, irqchip::riscv_intc::riscv_intc_irq},
-    exception::{softirq::do_softirq, InterruptArch},
+    exception::{interrupt_context::handle_irq, InterruptArch},
     ipc::{signal::force_sig_fault_to_current, signal_types::SEGV_ACCERR},
     mm::VirtAddr,
-    process::{utils::current_pcb_flags, ProcessFlags, ProcessManager},
-    sched::{SchedMode, __schedule},
+    process::ProcessManager,
 };
 
 type ExceptionHandler = fn(&mut TrapFrame) -> Result<(), SystemError>;
@@ -89,27 +88,10 @@ unsafe extern "C" fn riscv64_do_irq(trap_frame: &mut TrapFrame) {
     }
 
     if trap_frame.cause.is_interrupt() {
-        let hardirq_guard = crate::exception::enter_hardirq();
-        let rcu_irq = crate::rcu::irq_enter();
-        riscv64_do_interrupt(trap_frame);
-        let irq_outermost = rcu_irq.is_outermost();
-        if irq_outermost {
-            do_softirq();
-        }
-
-        let should_schedule = current_pcb_flags().contains(ProcessFlags::NEED_SCHEDULE)
-            || trap_frame.cause.code() as u32 == RiscVSbiTimer::TIMER_IRQ.data();
-        let disposition = if should_schedule && irq_outermost {
-            crate::rcu::RcuIrqDisposition::ToKernel
-        } else {
-            crate::rcu::RcuIrqDisposition::ResumeInterrupted
-        };
-        crate::rcu::irq_exit(rcu_irq, disposition);
-        drop(hardirq_guard);
-
-        if should_schedule && irq_outermost {
-            __schedule(SchedMode::SM_PREEMPT);
-        }
+        handle_irq(|_| {
+            riscv64_do_interrupt(trap_frame);
+            trap_frame.cause.code() as u32 == RiscVSbiTimer::TIMER_IRQ.data()
+        });
     } else if trap_frame.cause.is_exception() {
         riscv64_do_exception(trap_frame);
     }

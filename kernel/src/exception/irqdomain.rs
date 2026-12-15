@@ -22,7 +22,7 @@ use super::{
     dummychip::no_irq_chip,
     irqchip::{IrqChip, IrqChipData, IrqChipGeneric, IrqGcFlags},
     irqdata::{IrqData, IrqHandlerData},
-    irqdesc::{IrqDesc, IrqFlowHandler},
+    irqdesc::{IrqDesc, IrqFlow},
     HardwareIrqNumber, IrqNumber,
 };
 
@@ -339,7 +339,7 @@ impl IrqDomainManager {
         hwirq: HardwareIrqNumber,
         chip: Arc<dyn IrqChip>,
         chip_data: Option<Arc<dyn IrqChipData>>,
-        flow_handler: &'static dyn IrqFlowHandler,
+        flow_handler: IrqFlow,
         handler_data: Option<Arc<dyn IrqHandlerData>>,
         handler_name: Option<String>,
     ) {

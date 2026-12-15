@@ -10,10 +10,9 @@ use system_error::SystemError;
 use crate::{
     driver::acpi::acpi_manager,
     exception::{
-        handle::{edge_irq_handler, fast_eoi_irq_handler},
         irqchip::{IrqChip, IrqChipData, IrqChipFlags, IrqChipSetMaskResult, IrqChipState},
         irqdata::{IrqData, IrqLineStatus},
-        irqdesc::{irq_desc_manager, IrqDesc, IrqFlowHandler},
+        irqdesc::{irq_desc_manager, IrqDesc, IrqFlow},
         manage::irq_manager,
         IrqNumber,
     },
@@ -437,10 +436,10 @@ fn register_handler(desc: &Arc<IrqDesc>, level_triggered: bool) {
         false
     };
 
-    let handler: &dyn IrqFlowHandler = if fasteoi {
-        fast_eoi_irq_handler()
+    let handler = if fasteoi {
+        IrqFlow::FastEoi
     } else {
-        edge_irq_handler()
+        IrqFlow::Edge
     };
     desc.set_handler(handler);
 }

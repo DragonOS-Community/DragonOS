@@ -32,9 +32,9 @@ use crate::{
     arch::interrupt::TrapFrame,
     driver::open_firmware::fdt::open_firmware_fdt_driver,
     exception::{
-        handle::fast_eoi_irq_handler,
         irqchip::{IrqChip, IrqChipData, IrqChipFlags, IrqChipSetMaskResult},
         irqdata::IrqData,
+        irqdesc::IrqFlow,
         irqdesc::{irq_desc_manager, GenericIrqHandler},
         irqdomain::{irq_domain_manager, IrqDomain, IrqDomainOps},
         manage::irq_manager,
@@ -597,7 +597,7 @@ impl IrqDomainOps for PlicIrqDomainOps {
             hwirq,
             plic_irq_chip(),
             irq_domain.host_data(),
-            fast_eoi_irq_handler(),
+            IrqFlow::FastEoi,
             None,
             None,
         );

@@ -16,144 +16,130 @@ use super::{
     irqchip::IrqChip,
     irqdata::{IrqData, IrqHandlerData, IrqStatus},
     irqdesc::{
-        InnerIrqAction, IrqAction, IrqDesc, IrqDescState, IrqFlowHandler, IrqReturn,
-        ThreadedHandlerFlags,
+        InnerIrqAction, IrqAction, IrqDesc, IrqDescState, IrqFlow, IrqReturn, ThreadedHandlerFlags,
     },
     manage::{irq_manager, IrqManager},
     InterruptArch, IrqNumber,
 };
 
-/// 获取用于处理错误的中断的处理程序
-#[inline(always)]
-pub fn bad_irq_handler() -> &'static dyn IrqFlowHandler {
-    &HandleBadIrq
-}
-
-/// 获取用于处理快速EOI的中断的处理程序
-#[inline(always)]
-pub fn fast_eoi_irq_handler() -> &'static dyn IrqFlowHandler {
-    &FastEOIIrqHandler
-}
-
-/// 获取用于处理边沿触发中断的处理程序
-#[inline(always)]
-#[allow(dead_code)]
-pub fn edge_irq_handler() -> &'static dyn IrqFlowHandler {
-    &EdgeIrqHandler
-}
-
-/// handle spurious and unhandled irqs
-#[derive(Debug)]
-struct HandleBadIrq;
-
-impl IrqFlowHandler for HandleBadIrq {
-    /// 参考: https://code.dragonos.org.cn/xref/linux-6.1.9/kernel/irq/handle.c?fi=handle_bad_irq#33
-    fn handle(&self, irq_desc: &Arc<IrqDesc>, _trap_frame: &mut TrapFrame) {
-        // todo: print_irq_desc
-        // todo: 增加kstat计数
-        CurrentIrqArch::ack_bad_irq(irq_desc.irq());
+impl IrqFlow {
+    #[inline]
+    pub(crate) fn handle(
+        self,
+        desc: &Arc<IrqDesc>,
+        irq: IrqNumber,
+        _frame: &mut TrapFrame,
+        _maintenance_due: bool,
+    ) {
+        match self {
+            Self::Bad => CurrentIrqArch::ack_bad_irq(irq),
+            Self::FastEoi => handle_fast_eoi(desc),
+            Self::Edge => handle_edge(desc),
+            Self::PerCpuDevId => handle_percpu_devid(desc),
+            #[cfg(target_arch = "x86_64")]
+            Self::LocalTimer => {
+                crate::arch::driver::apic::apic_timer::dispatch_timer(_frame, _maintenance_due)
+            }
+            #[cfg(target_arch = "x86_64")]
+            Self::Ipi => crate::arch::interrupt::ipi::dispatch_ipi(irq),
+            #[cfg(target_arch = "riscv64")]
+            Self::LocalTimer => {
+                crate::driver::clocksource::timer_riscv::RiscVSbiTimer::handle_irq(_frame)
+            }
+        }
     }
 }
 
-#[derive(Debug)]
-struct FastEOIIrqHandler;
+// Keep device handling out of the shared timer and IPI entry path.
+#[inline(never)]
+fn handle_fast_eoi(irq_desc: &Arc<IrqDesc>) {
+    let chip = irq_desc.irq_data().chip_info_read_irqsave().chip();
 
-impl IrqFlowHandler for FastEOIIrqHandler {
-    /// https://code.dragonos.org.cn/xref/linux-6.1.9/kernel/irq/chip.c?r=&mo=17578&fi=689#689
-    fn handle(&self, irq_desc: &Arc<IrqDesc>, _trap_frame: &mut TrapFrame) {
-        let chip = irq_desc.irq_data().chip_info_read_irqsave().chip();
-
-        let mut desc_inner = irq_desc.inner();
-        let out = |din: SpinLockGuard<InnerIrqDesc>| {
-            if !chip.flags().contains(IrqChipFlags::IRQCHIP_EOI_IF_HANDLED) {
-                chip.irq_eoi(din.irq_data());
-            }
-        };
-        if !irq_may_run(&desc_inner) {
-            out(desc_inner);
-            return;
+    let mut desc_inner = irq_desc.inner();
+    let out = |din: SpinLockGuard<InnerIrqDesc>| {
+        if !chip.flags().contains(IrqChipFlags::IRQCHIP_EOI_IF_HANDLED) {
+            chip.irq_eoi(din.irq_data());
         }
-
-        desc_inner
-            .internal_state_mut()
-            .remove(IrqDescState::IRQS_REPLAY | IrqDescState::IRQS_WAITING);
-
-        if desc_inner.actions().is_empty() || desc_inner.common_data().disabled() {
-            desc_inner
-                .internal_state_mut()
-                .insert(IrqDescState::IRQS_PENDING);
-            mask_irq(desc_inner.irq_data());
-            out(desc_inner);
-            return;
-        }
-
-        desc_inner = handle_irq_event(irq_desc, desc_inner);
-        cond_unmask_eoi_irq(&desc_inner, &chip);
-
+    };
+    if !irq_may_run(&desc_inner) {
+        out(desc_inner);
         return;
     }
+
+    desc_inner
+        .internal_state_mut()
+        .remove(IrqDescState::IRQS_REPLAY | IrqDescState::IRQS_WAITING);
+
+    if desc_inner.actions().is_empty() || desc_inner.common_data().disabled() {
+        desc_inner
+            .internal_state_mut()
+            .insert(IrqDescState::IRQS_PENDING);
+        mask_irq(desc_inner.irq_data());
+        out(desc_inner);
+        return;
+    }
+
+    desc_inner = handle_irq_event(irq_desc, desc_inner);
+    cond_unmask_eoi_irq(&desc_inner, &chip);
+
+    return;
 }
 
-#[derive(Debug)]
-struct EdgeIrqHandler;
+#[inline(never)]
+fn handle_edge(irq_desc: &Arc<IrqDesc>) {
+    let mut desc_inner_guard: SpinLockGuard<'_, InnerIrqDesc> = irq_desc.inner();
+    if !irq_may_run(&desc_inner_guard) {
+        // debug!("!irq_may_run");
+        desc_inner_guard
+            .internal_state_mut()
+            .insert(IrqDescState::IRQS_PENDING);
+        mask_ack_irq(desc_inner_guard.irq_data());
+        return;
+    }
 
-impl IrqFlowHandler for EdgeIrqHandler {
-    // https://code.dragonos.org.cn/xref/linux-6.1.9/kernel/irq/chip.c?fi=handle_edge_irq#775
-    fn handle(&self, irq_desc: &Arc<IrqDesc>, _trap_frame: &mut TrapFrame) {
-        let mut desc_inner_guard: SpinLockGuard<'_, InnerIrqDesc> = irq_desc.inner();
-        if !irq_may_run(&desc_inner_guard) {
-            // debug!("!irq_may_run");
-            desc_inner_guard
-                .internal_state_mut()
-                .insert(IrqDescState::IRQS_PENDING);
-            mask_ack_irq(desc_inner_guard.irq_data());
+    if desc_inner_guard.common_data().disabled() {
+        // debug!("desc_inner_guard.common_data().disabled()");
+        desc_inner_guard
+            .internal_state_mut()
+            .insert(IrqDescState::IRQS_PENDING);
+        mask_ack_irq(desc_inner_guard.irq_data());
+        return;
+    }
+
+    let irq_data = desc_inner_guard.irq_data();
+    irq_data.chip_info_read_irqsave().chip().irq_ack(irq_data);
+
+    loop {
+        if unlikely(desc_inner_guard.actions().is_empty()) {
+            let irq_data = desc_inner_guard.irq_data();
+            debug!("no action for irq {}", irq_data.irq().data());
+            irq_manager().mask_irq(irq_data);
             return;
         }
 
-        if desc_inner_guard.common_data().disabled() {
-            // debug!("desc_inner_guard.common_data().disabled()");
-            desc_inner_guard
-                .internal_state_mut()
-                .insert(IrqDescState::IRQS_PENDING);
-            mask_ack_irq(desc_inner_guard.irq_data());
-            return;
+        // 当我们在处理一个中断时，如果另一个中断到来，我们本可以屏蔽它.
+        // 如果在此期间没有被禁用，请重新启用它。
+        if desc_inner_guard
+            .internal_state()
+            .contains(IrqDescState::IRQS_PENDING)
+        {
+            let status = desc_inner_guard.common_data().status();
+            if !status.disabled() && status.masked() {
+                // debug!("re-enable irq");
+                irq_manager().unmask_irq(&desc_inner_guard);
+            }
         }
 
-        let irq_data = desc_inner_guard.irq_data();
-        irq_data.chip_info_read_irqsave().chip().irq_ack(irq_data);
+        // debug!("handle_irq_event");
 
-        loop {
-            if unlikely(desc_inner_guard.actions().is_empty()) {
-                let irq_data = desc_inner_guard.irq_data();
-                debug!("no action for irq {}", irq_data.irq().data());
-                irq_manager().mask_irq(irq_data);
-                return;
-            }
+        desc_inner_guard = handle_irq_event(irq_desc, desc_inner_guard);
 
-            // 当我们在处理一个中断时，如果另一个中断到来，我们本可以屏蔽它.
-            // 如果在此期间没有被禁用，请重新启用它。
-            if desc_inner_guard
-                .internal_state()
-                .contains(IrqDescState::IRQS_PENDING)
-            {
-                let status = desc_inner_guard.common_data().status();
-                if !status.disabled() && status.masked() {
-                    // debug!("re-enable irq");
-                    irq_manager().unmask_irq(&desc_inner_guard);
-                }
-            }
-
-            // debug!("handle_irq_event");
-
-            desc_inner_guard = handle_irq_event(irq_desc, desc_inner_guard);
-
-            if !desc_inner_guard
-                .internal_state()
-                .contains(IrqDescState::IRQS_PENDING)
-                || desc_inner_guard.common_data().disabled()
-            {
-                break;
-            }
+        if !desc_inner_guard
+            .internal_state()
+            .contains(IrqDescState::IRQS_PENDING)
+            || desc_inner_guard.common_data().disabled()
+        {
+            break;
         }
     }
 }
@@ -357,64 +343,59 @@ fn warn_no_thread(irq: IrqNumber, action_inner: &mut SpinLockGuard<'_, InnerIrqA
 ///
 /// `action->percpu_dev_id`是一个指向per-cpu变量的指针，这些变量
 /// 包含调用此处理程序的cpu的真实设备id
-#[derive(Debug)]
-#[allow(dead_code)]
-pub struct PerCpuDevIdIrqHandler;
+#[inline(never)]
+fn handle_percpu_devid(irq_desc: &Arc<IrqDesc>) {
+    let desc_inner_guard = irq_desc.inner();
+    let irq_data = desc_inner_guard.irq_data().clone();
+    let chip = irq_data.chip_info_read().chip();
 
-impl IrqFlowHandler for PerCpuDevIdIrqHandler {
-    fn handle(&self, irq_desc: &Arc<IrqDesc>, _trap_frame: &mut TrapFrame) {
-        let desc_inner_guard = irq_desc.inner();
-        let irq_data = desc_inner_guard.irq_data().clone();
-        let chip = irq_data.chip_info_read().chip();
+    chip.irq_ack(&irq_data);
 
-        chip.irq_ack(&irq_data);
+    let irq = irq_data.irq();
 
-        let irq = irq_data.irq();
+    let action = desc_inner_guard.actions().first().cloned();
 
-        let action = desc_inner_guard.actions().first().cloned();
+    drop(desc_inner_guard);
 
-        drop(desc_inner_guard);
+    if let Some(action) = action {
+        let action_inner = action.inner();
+        let per_cpu_devid = action_inner.per_cpu_dev_id().cloned();
 
-        if let Some(action) = action {
-            let action_inner = action.inner();
-            let per_cpu_devid = action_inner.per_cpu_dev_id().cloned();
+        let handler = action_inner.handler().unwrap();
+        drop(action_inner);
 
-            let handler = action_inner.handler().unwrap();
-            drop(action_inner);
+        let _r = handler.handle(
+            irq,
+            None,
+            per_cpu_devid.map(|d| d as Arc<dyn IrqHandlerData>),
+        );
+    } else {
+        let cpu = smp_get_processor_id();
 
-            let _r = handler.handle(
-                irq,
-                None,
-                per_cpu_devid.map(|d| d as Arc<dyn IrqHandlerData>),
-            );
-        } else {
-            let cpu = smp_get_processor_id();
+        let enabled = irq_desc
+            .inner()
+            .percpu_enabled()
+            .as_ref()
+            .unwrap()
+            .get(cpu)
+            .unwrap_or(false);
 
-            let enabled = irq_desc
-                .inner()
-                .percpu_enabled()
-                .as_ref()
-                .unwrap()
-                .get(cpu)
-                .unwrap_or(false);
-
-            if enabled {
-                irq_manager().irq_percpu_disable(irq_desc, &irq_data, &chip, cpu);
-            }
-            static ONCE: Once = Once::new();
-
-            ONCE.call_once(|| {
-                error!(
-                    "Spurious percpu irq {} on cpu {:?}, enabled: {}",
-                    irq.data(),
-                    cpu,
-                    enabled
-                );
-            });
+        if enabled {
+            irq_manager().irq_percpu_disable(irq_desc, &irq_data, &chip, cpu);
         }
+        static ONCE: Once = Once::new();
 
-        chip.irq_eoi(&irq_data);
+        ONCE.call_once(|| {
+            error!(
+                "Spurious percpu irq {} on cpu {:?}, enabled: {}",
+                irq.data(),
+                cpu,
+                enabled
+            );
+        });
     }
+
+    chip.irq_eoi(&irq_data);
 }
 
 #[cfg(feature = "mm_selftest")]

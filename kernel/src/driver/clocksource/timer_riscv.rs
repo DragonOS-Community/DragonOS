@@ -12,9 +12,7 @@ use crate::{
     },
     exception::{
         irqdata::{IrqHandlerData, IrqLineStatus},
-        irqdesc::{
-            irq_desc_manager, IrqDesc, IrqFlowHandler, IrqHandleFlags, IrqHandler, IrqReturn,
-        },
+        irqdesc::{irq_desc_manager, IrqFlow, IrqHandleFlags, IrqHandler, IrqReturn},
         manage::irq_manager,
         HardwareIrqNumber, InterruptArch, IrqNumber,
     },
@@ -34,7 +32,7 @@ static mut INTERVAL_CNT: usize = 0;
 impl RiscVSbiTimer {
     pub const TIMER_IRQ: HardwareIrqNumber = HardwareIrqNumber::new(5);
 
-    fn handle_irq(trap_frame: &mut TrapFrame) -> Result<(), SystemError> {
+    pub(crate) fn handle_irq(trap_frame: &mut TrapFrame) {
         // 更新下一次中断时间
         // debug!(
         //     "riscv_sbi_timer: handle_irq: cpu_id: {}, time: {}",
@@ -43,7 +41,7 @@ impl RiscVSbiTimer {
         // );
         crate::time::deadline::handle_irq(trap_frame);
         compiler_fence(Ordering::SeqCst);
-        Ok(())
+        fence(Ordering::SeqCst);
     }
 
     fn enable() {
@@ -114,7 +112,7 @@ pub fn riscv_sbi_timer_irq_desc_init() {
     let desc = irq_desc_manager().lookup(virq).unwrap();
 
     desc.modify_status(IrqLineStatus::IRQ_LEVEL, IrqLineStatus::empty());
-    desc.set_handler(&RiscvSbiTimerIrqFlowHandler);
+    desc.set_handler(IrqFlow::LocalTimer);
 }
 
 #[derive(Debug)]
@@ -127,17 +125,7 @@ impl IrqHandler for RiscvSbiTimerHandler {
         _static_data: Option<&dyn IrqHandlerData>,
         _dynamic_data: Option<Arc<dyn IrqHandlerData>>,
     ) -> Result<IrqReturn, SystemError> {
-        // empty (只是为了让编译通过，不会被调用到。真正的处理函数在 RiscvSbiTimerIrqFlowHandler 中)
+        // empty (只是为了让编译通过，不会被调用到。真正的处理函数在 RiscVSbiTimer::handle_irq 中)
         Ok(IrqReturn::NotHandled)
-    }
-}
-
-#[derive(Debug)]
-struct RiscvSbiTimerIrqFlowHandler;
-
-impl IrqFlowHandler for RiscvSbiTimerIrqFlowHandler {
-    fn handle(&self, _irq_desc: &Arc<IrqDesc>, trap_frame: &mut TrapFrame) {
-        RiscVSbiTimer::handle_irq(trap_frame).unwrap();
-        fence(Ordering::SeqCst)
     }
 }

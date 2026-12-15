@@ -1,7 +1,7 @@
 use core::{
     any::Any,
     fmt::Debug,
-    sync::atomic::{AtomicI64, Ordering},
+    sync::atomic::{AtomicI64, AtomicU8, Ordering},
 };
 
 use alloc::{
@@ -9,6 +9,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
+use num_traits::FromPrimitive;
 use system_error::SystemError;
 
 use crate::{
@@ -22,7 +23,6 @@ use crate::{
     libs::{
         cpumask::CpuMask,
         mutex::{Mutex, MutexGuard},
-        rwlock::RwLock,
         rwsem::{RwSemReadGuard, RwSemWriteGuard},
         spinlock::{SpinLock, SpinLockGuard},
     },
@@ -34,7 +34,6 @@ use crate::{
 
 use super::{
     dummychip::no_irq_chip,
-    handle::bad_irq_handler,
     irqchip::IrqChip,
     irqdata::{IrqCommonData, IrqData, IrqHandlerData, IrqLineStatus, IrqStatus},
     irqdomain::{irq_domain_manager, IrqDomain},
@@ -42,9 +41,19 @@ use super::{
     HardwareIrqNumber, InterruptArch, IrqNumber,
 };
 
-/// 中断流处理程序
-pub trait IrqFlowHandler: Debug + Send + Sync + Any {
-    fn handle(&self, irq_desc: &Arc<IrqDesc>, trap_frame: &mut TrapFrame);
+/// The interrupt control flow is fixed code. Drivers register their
+/// dynamic actions separately through IrqHandler.
+#[derive(FromPrimitive, Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum IrqFlow {
+    Bad,
+    Edge,
+    FastEoi,
+    PerCpuDevId,
+    #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
+    LocalTimer,
+    #[cfg(target_arch = "x86_64")]
+    Ipi,
 }
 
 /// 中断处理程序
@@ -75,9 +84,8 @@ pub enum IrqReturn {
 pub struct IrqDesc {
     inner: SpinLock<InnerIrqDesc>,
 
-    handler: RwLock<Option<&'static dyn IrqFlowHandler>>,
-    #[cfg(target_arch = "x86_64")]
-    system_flow: crate::arch::interrupt::AtomicSystemFlow,
+    flow: AtomicU8,
+    flow_writer: SpinLock<()>,
     /// 一个用于串行化 request_irq()和free_irq() 的互斥锁
     request_mutex: Mutex<()>,
     kobj_state: LockedKObjectState,
@@ -119,17 +127,13 @@ impl IrqDesc {
                 threads_oneshot: 0,
             }),
             request_mutex: Mutex::new(()),
-            handler: RwLock::new(None),
-            #[cfg(target_arch = "x86_64")]
-            system_flow: crate::arch::interrupt::AtomicSystemFlow::new(
-                crate::arch::interrupt::SystemFlow::Generic,
-            ),
+            flow: AtomicU8::new(IrqFlow::Bad as u8),
+            flow_writer: SpinLock::new(()),
             kobj_state: LockedKObjectState::new(Some(KObjectState::INITIALIZED)),
             threads_active: AtomicI64::new(0),
         };
         let irq_desc = Arc::new(irq_desc);
         irq_desc.irq_data().set_irq_desc(Arc::downgrade(&irq_desc));
-        irq_desc.set_handler(bad_irq_handler());
         irq_desc.inner().irq_data.irqd_set(irqd_flags);
 
         return irq_desc;
@@ -152,55 +156,41 @@ impl IrqDesc {
         self.threads_active.fetch_sub(1, Ordering::SeqCst)
     }
 
-    pub fn set_handler(&self, handler: &'static dyn IrqFlowHandler) {
-        self.chip_bus_lock();
-        self.replace_handler(handler, || self.chip_bus_sync_unlock());
+    // The transient state is internal to publication, never a valid registration.
+    const FLOW_UPDATING: u8 = u8::MAX;
+
+    pub fn set_handler(&self, flow: IrqFlow) {
+        let data = self.irq_data();
+        let chip = data.chip_info_read_irqsave().chip();
+        self.set_handler_no_lock_inner(flow, &data, &chip);
     }
 
-    /// 设置中断处理程序（不对desc->inner）
-    ///
-    ///
-    /// ## Safety
-    ///
-    /// 需要保证irq_data和chip是当前irqdesc的
+    /// Use the caller's binding when the descriptor is already locked.
     pub fn set_handler_no_lock_inner(
         &self,
-        handler: &'static dyn IrqFlowHandler,
+        flow: IrqFlow,
         irq_data: &Arc<IrqData>,
         chip: &Arc<dyn IrqChip>,
     ) {
         chip.irq_bus_lock(irq_data).ok();
-        self.replace_handler(handler, || {
-            chip.irq_bus_sync_unlock(irq_data).ok();
-        });
+        let _writer = self.flow_writer.lock_irqsave();
+        // A reader that already acquired the old flow may finish it.
+        // New readers must wait for chip synchronization to complete.
+        self.flow.store(Self::FLOW_UPDATING, Ordering::Release);
+        chip.irq_bus_sync_unlock(irq_data).ok();
+        self.flow.store(flow as u8, Ordering::Release);
     }
 
-    fn replace_handler(&self, handler: &'static dyn IrqFlowHandler, sync: impl FnOnce()) {
-        let mut guard = self.handler.write_irqsave();
-        // An IRQ that already observed a static flow can finish it, just as
-        // a reader that dropped the read guard can still invoke its handler.
-        #[cfg(target_arch = "x86_64")]
-        self.system_flow.store(
-            crate::arch::interrupt::SystemFlow::Generic,
-            Ordering::Release,
-        );
-        *guard = Some(handler);
-        sync();
-        #[cfg(target_arch = "x86_64")]
-        self.system_flow.store(
-            crate::arch::interrupt::SystemFlow::classify(handler),
-            Ordering::Release,
-        );
+    #[inline]
+    pub(crate) fn flow(&self) -> IrqFlow {
+        let value = self.flow.load(Ordering::Acquire);
+        IrqFlow::from_u8(value).unwrap_or_else(|| self.wait_for_flow())
     }
 
-    #[cfg(target_arch = "x86_64")]
-    pub(crate) fn system_flow(&self) -> crate::arch::interrupt::SystemFlow {
-        self.system_flow.load(Ordering::Acquire)
-    }
-
-    pub fn handler(&self) -> Option<&'static dyn IrqFlowHandler> {
-        let guard = self.handler.read_irqsave();
-        *guard
+    #[cold]
+    fn wait_for_flow(&self) -> IrqFlow {
+        let _writer = self.flow_writer.lock_irqsave();
+        IrqFlow::from_u8(self.flow.load(Ordering::Relaxed)).expect("invalid IRQ flow")
     }
 
     pub fn inner(&self) -> SpinLockGuard<'_, InnerIrqDesc> {
@@ -1049,10 +1039,9 @@ impl GenericIrqHandler {
         hwirq: HardwareIrqNumber,
         trap_frame: &mut TrapFrame,
     ) -> Result<(), SystemError> {
-        let (irq_desc, _) =
-            irq_domain_manager().resolve_irq_mapping(Some(domain.clone()), hwirq)?;
+        let (irq_desc, irq) = irq_domain_manager().resolve_irq_mapping(Some(domain), hwirq)?;
 
-        irq_desc.handler().unwrap().handle(&irq_desc, trap_frame);
+        irq_desc.flow().handle(&irq_desc, irq, trap_frame, false);
 
         return Ok(());
     }

@@ -5,6 +5,9 @@ use core::{
 
 use crate::{
     mm::percpu::PerCpu,
+    process::{utils::current_pcb_flags, ProcessFlags},
+    rcu::{irq_enter, irq_exit, RcuIrqDisposition},
+    sched::{SchedMode, __schedule},
     smp::{core::smp_get_processor_id, cpu::ProcessorId},
 };
 
@@ -31,11 +34,16 @@ fn depth(cpu_id: ProcessorId) -> &'static AtomicU32 {
     &HARDIRQ_DEPTH[cpu_id.data() as usize].0
 }
 
+/// Stay on this CPU until the guard is dropped. Only the local CPU writes
+/// its slot. An interrupt between a load and store must finish and restore
+/// the previous depth before the interrupted operation can resume.
 #[inline]
 pub(crate) fn enter_hardirq() -> HardirqContextGuard {
     let cpu_id = smp_get_processor_id();
-    let previous = depth(cpu_id).fetch_add(1, Ordering::Relaxed);
+    let slot = depth(cpu_id);
+    let previous = slot.load(Ordering::Relaxed);
     assert_ne!(previous, u32::MAX, "hardirq nesting depth overflow");
+    slot.store(previous + 1, Ordering::Relaxed);
     HardirqContextGuard {
         cpu_id,
         _not_send: PhantomData,
@@ -55,7 +63,36 @@ pub fn in_interrupt() -> bool {
 impl Drop for HardirqContextGuard {
     fn drop(&mut self) {
         assert_eq!(smp_get_processor_id(), self.cpu_id);
-        let previous = depth(self.cpu_id).fetch_sub(1, Ordering::Relaxed);
+        let slot = depth(self.cpu_id);
+        let previous = slot.load(Ordering::Relaxed);
         assert_ne!(previous, 0, "unbalanced hardirq context exit");
+        slot.store(previous - 1, Ordering::Relaxed);
+    }
+}
+
+/// Run a hardware interrupt with local IRQs disabled. The architecture
+/// receives the outermost flag and can request an additional reschedule.
+#[inline]
+pub(crate) fn handle_irq(dispatch: impl FnOnce(bool) -> bool) {
+    let hardirq = enter_hardirq();
+    let token = irq_enter();
+    let outermost = token.is_outermost();
+    let force_schedule = dispatch(outermost);
+
+    if outermost {
+        super::softirq::do_softirq();
+    }
+    let schedule =
+        outermost && (force_schedule || current_pcb_flags().contains(ProcessFlags::NEED_SCHEDULE));
+    let disposition = if schedule {
+        RcuIrqDisposition::ToKernel
+    } else {
+        RcuIrqDisposition::ResumeInterrupted
+    };
+    // RCU can still wake waiters while reporting a quiescent state.
+    irq_exit(token, disposition);
+    drop(hardirq);
+    if schedule {
+        __schedule(SchedMode::SM_PREEMPT);
     }
 }

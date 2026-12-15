@@ -20,6 +20,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use system_error::SystemError;
 
 use crate::{
+    libs::rwlock::RwLock,
     mm::VirtAddr,
     process::{ProcessControlBlock, ProcessFlags, ProcessManager},
     smp::core::smp_get_processor_id,
@@ -336,9 +337,9 @@ impl UserRseqAccess {
 #[derive(Debug)]
 pub struct RseqState {
     /// 注册信息（不可变部分，通过替换整体来修改）
-    registration: Option<RseqRegistration>,
+    registration: RwLock<Option<RseqRegistration>>,
     /// 事件掩码（原子操作，无需锁）
-    event_mask: AtomicU32,
+    events: AtomicU32,
 }
 
 /// rseq 注册信息
@@ -358,46 +359,48 @@ impl Default for RseqState {
     }
 }
 
-impl Clone for RseqState {
-    fn clone(&self) -> Self {
-        Self {
-            registration: self.registration,
-            event_mask: AtomicU32::new(self.event_mask.load(Ordering::Relaxed)),
-        }
-    }
-}
-
 impl RseqState {
-    /// 创建新的未注册状态
+    // The scheduler only needs registration presence, never the user address.
+    const REGISTERED: u32 = 1 << 31;
+
     pub const fn new() -> Self {
         Self {
-            registration: None,
-            event_mask: AtomicU32::new(0),
+            registration: RwLock::new(None),
+            events: AtomicU32::new(0),
         }
     }
 
-    /// 检查是否已注册
     #[inline]
     pub fn is_registered(&self) -> bool {
-        self.registration.is_some()
+        self.events.load(Ordering::Acquire) & Self::REGISTERED != 0
     }
 
-    /// 获取注册信息
-    #[inline]
-    fn registration(&self) -> Option<&RseqRegistration> {
-        self.registration.as_ref()
+    fn replace(&self, registration: Option<RseqRegistration>, events: RseqEventMask) {
+        let mut slot = self.registration.write_irqsave();
+        *slot = registration;
+        let bits = if registration.is_some() {
+            Self::REGISTERED | events.bits()
+        } else {
+            0
+        };
+        self.events.store(bits, Ordering::Release);
     }
 
-    /// 设置事件掩码（原子操作）
+    // Only the running task changes its registration. A remote migration
+    // records the event under the source rq lock before making a queued task
+    // runnable elsewhere. Migration of a running task is deferred to switch-out.
     #[inline]
-    pub fn set_event(&self, event: RseqEventMask) {
-        self.event_mask.fetch_or(event.bits(), Ordering::SeqCst);
+    fn record(&self, event: RseqEventMask) -> bool {
+        if !self.is_registered() {
+            return false;
+        }
+        self.events.fetch_or(event.bits(), Ordering::SeqCst);
+        true
     }
 
-    /// 获取并清除事件掩码（原子操作）
     #[inline]
-    pub fn fetch_clear_event_mask(&self) -> RseqEventMask {
-        let bits = self.event_mask.swap(0, Ordering::SeqCst);
+    fn fetch_clear_event_mask(&self) -> RseqEventMask {
+        let bits = self.events.fetch_and(Self::REGISTERED, Ordering::SeqCst);
         RseqEventMask::from_bits_truncate(bits)
     }
 }
@@ -464,10 +467,10 @@ impl Rseq {
     ) -> Result<usize, SystemError> {
         use crate::{arch::MMArch, mm::MemoryManagementArch};
 
-        let mut rseq_state = pcb.rseq_state_mut();
+        let mut slot = pcb.rseq_state().registration.write_irqsave();
 
         // 检查是否已注册
-        if let Some(reg) = rseq_state.registration() {
+        if let Some(reg) = slot.as_ref() {
             if reg.ptr != rseq_ptr || reg.len != rseq_len {
                 return Err(SystemError::EINVAL);
             }
@@ -504,13 +507,15 @@ impl Rseq {
         }
 
         // 执行注册
-        rseq_state.registration = Some(RseqRegistration {
+        *slot = Some(RseqRegistration {
             ptr: rseq_ptr,
             len: rseq_len,
             sig,
         });
-        rseq_state.event_mask.store(0, Ordering::SeqCst);
-        drop(rseq_state);
+        pcb.rseq_state()
+            .events
+            .store(RseqState::REGISTERED, Ordering::Release);
+        drop(slot);
 
         // 设置 NEED_RSEQ 标志
         pcb.flags().insert(ProcessFlags::NEED_RSEQ);
@@ -525,9 +530,9 @@ impl Rseq {
         rseq_len: u32,
         sig: u32,
     ) -> Result<usize, SystemError> {
-        let rseq_state = pcb.rseq_state_mut();
+        let slot = pcb.rseq_state().registration.read_irqsave();
 
-        let reg = rseq_state.registration().ok_or(SystemError::EINVAL)?;
+        let reg = slot.as_ref().ok_or(SystemError::EINVAL)?;
 
         // 验证参数匹配
         if reg.ptr != rseq_ptr {
@@ -541,18 +546,14 @@ impl Rseq {
         }
 
         let ptr = reg.ptr;
-        drop(rseq_state);
+        drop(slot);
 
         // 重置用户态结构
         let access = UserRseqAccess::new(ptr);
         unsafe { access.reset() }.map_err(|_| SystemError::EFAULT)?;
 
         // 清除注册
-        let mut rseq_state = pcb.rseq_state_mut();
-        rseq_state.registration = None;
-        rseq_state.event_mask.store(0, Ordering::SeqCst);
-        drop(rseq_state);
-        pcb.flags().remove(ProcessFlags::NEED_RSEQ);
+        clear_registration(pcb);
 
         Ok(0)
     }
@@ -575,8 +576,8 @@ impl Rseq {
         }
 
         let (ptr, sig) = {
-            let rseq_state = pcb.rseq_state();
-            match rseq_state.registration() {
+            let slot = pcb.rseq_state().registration.read_irqsave();
+            match slot.as_ref() {
                 Some(reg) => (reg.ptr, reg.sig),
                 None => {
                     return Ok(());
@@ -702,8 +703,7 @@ impl Rseq {
     /// 在抢占/调度切换时调用
     #[inline]
     pub fn on_preempt(pcb: &ProcessControlBlock) {
-        if pcb.rseq_state().is_registered() {
-            pcb.rseq_state().set_event(RseqEventMask::PREEMPT);
+        if pcb.rseq_state().record(RseqEventMask::PREEMPT) {
             pcb.flags().insert(ProcessFlags::NEED_RSEQ);
         }
     }
@@ -711,8 +711,7 @@ impl Rseq {
     /// 在信号递送时调用
     pub fn on_signal<F: RseqTrapFrame>(frame: &mut F) -> Result<(), ()> {
         let pcb = ProcessManager::current_pcb();
-        if pcb.rseq_state().is_registered() {
-            pcb.rseq_state().set_event(RseqEventMask::SIGNAL);
+        if pcb.rseq_state().record(RseqEventMask::SIGNAL) {
             return Self::handle_notify_resume(Some(frame));
         }
         Ok(())
@@ -722,8 +721,7 @@ impl Rseq {
     #[inline]
     #[allow(dead_code)]
     pub fn on_migrate(pcb: &ProcessControlBlock) {
-        if pcb.rseq_state().is_registered() {
-            pcb.rseq_state().set_event(RseqEventMask::MIGRATE);
+        if pcb.rseq_state().record(RseqEventMask::MIGRATE) {
             pcb.flags().insert(ProcessFlags::NEED_RSEQ);
         }
     }
@@ -736,40 +734,30 @@ impl Rseq {
 /// fork 时处理 rseq 状态
 pub fn rseq_fork(child: &ProcessControlBlock, clone_vm: bool) {
     if clone_vm {
-        // 线程共享地址空间，子线程需要重新注册
-        let mut child_state = child.rseq_state_mut();
-        child_state.registration = None;
-        child_state.event_mask.store(0, Ordering::SeqCst);
-        drop(child_state);
-        child.flags().remove(ProcessFlags::NEED_RSEQ);
-    } else {
-        // 进程 fork，继承父进程的 rseq 状态
-        // 先获取父进程的注册信息副本，然后释放读锁
-        let (parent_reg, parent_event_mask) = {
-            let pcb = ProcessManager::current_pcb();
-            let parent_state = pcb.rseq_state();
-            (
-                parent_state.registration().copied(),
-                parent_state.event_mask.load(Ordering::SeqCst),
-            )
-        };
-        let mut child_state = child.rseq_state_mut();
-        child_state.registration = parent_reg;
-        child_state
-            .event_mask
-            .store(parent_event_mask, Ordering::SeqCst);
-        drop(child_state);
-        if parent_reg.is_some() {
-            child.flags().insert(ProcessFlags::NEED_RSEQ);
-        }
+        clear_registration(child);
+        return;
+    }
+    let (registration, events) = {
+        let parent = ProcessManager::current_pcb();
+        let state = parent.rseq_state();
+        let slot = state.registration.read_irqsave();
+        (
+            *slot,
+            RseqEventMask::from_bits_truncate(state.events.load(Ordering::SeqCst)),
+        )
+    };
+    child.rseq_state().replace(registration, events);
+    if registration.is_some() {
+        child.flags().insert(ProcessFlags::NEED_RSEQ);
     }
 }
 
 /// exec 时清除 rseq 状态
 pub fn rseq_execve(pcb: &ProcessControlBlock) {
-    let mut rseq_state = pcb.rseq_state_mut();
-    rseq_state.registration = None;
-    rseq_state.event_mask.store(0, Ordering::SeqCst);
-    drop(rseq_state);
+    clear_registration(pcb);
+}
+
+fn clear_registration(pcb: &ProcessControlBlock) {
+    pcb.rseq_state().replace(None, RseqEventMask::empty());
     pcb.flags().remove(ProcessFlags::NEED_RSEQ);
 }

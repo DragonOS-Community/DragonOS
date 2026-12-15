@@ -133,9 +133,10 @@ impl SrcuTaskState {
 
 #[derive(Debug)]
 pub struct ProcessControlBlock {
-    data: crate::libs::lazy_init::Lazy<
-        crate::cgroup::memory::owned::OwnedBox<ProcessControlBlockData>,
-    >,
+    // Interrupt return and remote rescheduling only need the work flags.
+    // Keep the single authoritative word directly on the task identity.
+    pub(super) flags: AtomicProcessFlags,
+    data: OwnedBox<ProcessControlBlockData>,
 }
 
 impl core::ops::Deref for ProcessControlBlock {
@@ -170,7 +171,7 @@ pub struct ProcessControlBlockData {
     pub(super) pid: AtomicRawPid,
     /// The thread group ID of the current process (this value never changes
     /// within the same thread group).
-    pub(super) tgid: RawPid,
+    tgid: AtomicRawPid,
 
     pub(super) thread_pid: RwLock<Option<Arc<Pid>>>,
     /// Array of PID links.
@@ -198,7 +199,6 @@ pub struct ProcessControlBlockData {
     pub(crate) tracepoint_srcu_depth: AtomicUsize,
     pub(crate) srcu_callback_domain: AtomicU64,
 
-    pub(super) flags: AtomicProcessFlags,
     /// Per-task uprobe XOL state. Kept in the process subsystem so exception
     /// routing does not become process state ownership.
     #[cfg(target_arch = "x86_64")]
@@ -343,7 +343,7 @@ pub struct ProcessControlBlockData {
     pub(super) robust_list: RwLock<Option<RobustListHead>>,
 
     /// rseq (Restartable Sequences) state.
-    pub(super) rseq_state: RwLock<rseq::RseqState>,
+    pub(super) rseq_state: rseq::RseqState,
 
     /// Published objective credentials, visible to other tasks under RCU.
     pub(super) cred: RcuArcSlot<Cred>,
@@ -353,7 +353,7 @@ pub struct ProcessControlBlockData {
     /// KEYCTL_SESSION_TO_PARENT handoff.  Consumed by this task at its next
     /// return-to-userspace boundary, never by the child in another context.
     pending_session_keyring: SpinLock<Option<crate::security::keys::KeyRef>>,
-    pub(super) self_ref: Weak<ProcessControlBlock>,
+    pub(super) self_ref: crate::libs::lazy_init::Lazy<Weak<ProcessControlBlock>>,
 
     pub(super) restart_block: SpinLock<Option<RestartBlock>>,
 
@@ -505,13 +505,9 @@ pub(crate) fn run_resource_birth_selftest(
         object::ObjectAccount,
     };
     use crate::process::fork::CloneFlags;
-    // Arc::try_new drops its input if header allocation fails. Exercise that
-    // same uninitialized value's destructor without reading task state or
-    // fabricating a published PCB. This is not allocator fault injection.
-    let identity = Arc::try_new(ProcessControlBlock {
-        data: crate::libs::lazy_init::Lazy::new(),
-    })
-    .map_err(|_| SystemError::ENOMEM)?;
+    // An unpublished header owns neither a task body nor a sighand reference.
+    // Exercise cancellation before construction, without fabricating a PCB.
+    let identity = Arc::<ProcessControlBlock>::try_new_uninit().map_err(|_| SystemError::ENOMEM)?;
     let identity_weak = Arc::downgrade(&identity);
     drop(identity);
     if identity_weak.upgrade().is_some() {
@@ -743,21 +739,10 @@ impl Drop for RcuReadGuard {
 }
 
 impl ProcessControlBlock {
-    /// Complete the legacy fork-only immutable group fields before any PID,
-    /// task-list, scheduler or stack-user publication can expose this task.
-    ///
-    /// # Safety
-    /// The caller owns this unborn task and has released every entity borrow,
-    /// including the child thread guard. No simultaneous body access may exist;
-    /// unpublished alone is not sufficient. This never borrows the entire PCB
-    /// or Data mutably, nor stores a raw pointer past this initialization.
-    pub(super) unsafe fn initialize_unpublished_group(pcb: &Arc<Self>, tgid: RawPid) {
-        let header = Arc::as_ptr(pcb).cast_mut();
-        let body = unsafe {
-            let slot = &mut *core::ptr::addr_of_mut!((*header).data);
-            crate::cgroup::memory::owned::OwnedBox::unpublished_value_ptr(slot.get_mut())
-        };
-        unsafe { core::ptr::addr_of_mut!((*body).tgid).write(tgid) };
+    /// Complete the group identity before publishing the child. The child
+    /// already has weak references, so its body cannot be borrowed mutably.
+    pub(super) fn initialize_unpublished_group(&self, tgid: RawPid) {
+        self.tgid.store(tgid, Ordering::Release);
     }
 
     /// Create a new PCB.
@@ -983,22 +968,17 @@ impl ProcessControlBlock {
             .unwrap_or_default();
 
         let cpu_time = ProcessCpuTime::try_new_for(&creator)?;
-        // No weak identity may escape or be upgraded before init. A failed
-        // thin-header allocation drops an uninitialized PCB without entering
-        // task cleanup; its still-private resources remain local RAII owners.
-        let pcb = Arc::try_new(Self {
-            data: crate::libs::lazy_init::Lazy::new(),
-        })
-        .map_err(|_| SystemError::ENOMEM)?;
-        let weak = Arc::downgrade(&pcb);
+        // Reserve the thin header before attaching the logical task reference.
+        // Allocation failure must never run task cleanup on private resources.
+        let mut header = Arc::<Self>::try_new_uninit().map_err(|_| SystemError::ENOMEM)?;
         initial_sighand.attach_task_ref();
-        {
+        let pcb = {
             let arch_info = SpinLock::new(ArchPCBInfo::new(&kstack));
 
             let data = ProcessControlBlockData {
                 start_boottime_ns: AtomicU64::new(0),
                 pid: AtomicRawPid::new(raw_pid),
-                tgid: raw_pid,
+                tgid: AtomicRawPid::new(raw_pid),
                 thread_pid: RwLock::new(None),
                 basic: basic_info,
                 exec_update_lock: RwSem::new(()),
@@ -1019,7 +999,6 @@ impl ProcessControlBlock {
                 srcu_task_state: SpinLock::new(SrcuTaskState::new()),
                 tracepoint_srcu_depth: AtomicUsize::new(0),
                 srcu_callback_domain: AtomicU64::new(0),
-                flags,
                 visible_thread_accounted: AtomicBool::new(false),
                 task_lock: SpinLock::new(()),
                 futex_lifecycle: core::sync::atomic::AtomicU8::new(0),
@@ -1064,12 +1043,12 @@ impl ProcessControlBlock {
                 historical_maxrss_pages: AtomicUsize::new(0),
                 children_rusage: SpinLock::new(RUsage::default()),
                 robust_list: RwLock::new(None),
-                rseq_state: RwLock::new(rseq::RseqState::new()),
+                rseq_state: rseq::RseqState::new(),
                 cred: RcuArcSlot::new(cred),
                 credential_override: SpinLock::new(None),
                 credential_override_active: AtomicBool::new(false),
                 pending_session_keyring: SpinLock::new(None),
-                self_ref: weak.clone(),
+                self_ref: crate::libs::lazy_init::Lazy::new(),
                 restart_block: SpinLock::new(None),
                 executable_path: RwLock::new(name),
                 cmdline: RwLock::new(None),
@@ -1078,7 +1057,16 @@ impl ProcessControlBlock {
                 uprobe: super::uprobe::TaskXolState::new(),
             };
 
-            pcb.data.init(prepared_body.init(data));
+            Arc::get_mut(&mut header)
+                .expect("new task header is exclusive")
+                .write(Self {
+                    flags,
+                    data: prepared_body.init(data),
+                });
+            // SAFETY: the unique slot above was initialized in full. No weak
+            // reference exists until the task body is ready to dereference.
+            let pcb = unsafe { header.assume_init() };
+            pcb.self_ref.init(Arc::downgrade(&pcb));
             pcb.sig_info.write().set_tty(tty);
 
             // Initialize the system call stack.
@@ -1086,7 +1074,8 @@ impl ProcessControlBlock {
             pcb.arch_info
                 .lock()
                 .init_syscall_stack(&pcb.syscall_stack.read());
-        }
+            pcb
+        };
 
         // A user task cannot start charging and then discover it has no
         // memory.high waiter under pressure. Birth is fallible while this PCB
@@ -1467,7 +1456,7 @@ impl ProcessControlBlock {
 
     #[inline(always)]
     pub fn raw_tgid(&self) -> RawPid {
-        return self.tgid;
+        self.tgid.load(Ordering::Acquire)
     }
 
     #[inline(always)]
@@ -1914,17 +1903,17 @@ impl ProcessControlBlock {
         let should_reparent = child
             .parent_pcb()
             .as_ref()
-            .map(|parent| parent.tgid == old_tgid)
+            .map(|parent| parent.raw_tgid() == old_tgid)
             .unwrap_or(false)
             || child
                 .real_parent_pcb()
                 .as_ref()
-                .map(|parent| parent.tgid == old_tgid)
+                .map(|parent| parent.raw_tgid() == old_tgid)
                 .unwrap_or(false)
             || child
                 .wait_parent_pcb()
                 .as_ref()
-                .map(|parent| parent.tgid == old_tgid)
+                .map(|parent| parent.raw_tgid() == old_tgid)
                 .unwrap_or(false);
 
         if should_reparent {
@@ -1980,7 +1969,7 @@ impl ProcessControlBlock {
 
                 if let Some(wait_parent) = child.wait_parent_pcb() {
                     if !Arc::ptr_eq(&wait_parent, exiting)
-                        && wait_parent.tgid == exiting.tgid
+                        && wait_parent.raw_tgid() == exiting.raw_tgid()
                         && ProcessControlBlock::is_alive_reparent_target(&wait_parent)
                     {
                         ProcessControlBlock::reparent_child_to_locked(&child, &wait_parent);
@@ -2128,16 +2117,9 @@ impl ProcessControlBlock {
         self.thread.read_irqsave().vfork_done.is_some()
     }
 
-    /// Returns a read-only reference to the rseq state.
     #[inline]
-    pub fn rseq_state(&self) -> RwLockReadGuard<'_, rseq::RseqState> {
-        self.rseq_state.read_irqsave()
-    }
-
-    /// Returns a mutable reference to the rseq state.
-    #[inline]
-    pub fn rseq_state_mut(&self) -> RwLockWriteGuard<'_, rseq::RseqState> {
-        self.rseq_state.write_irqsave()
+    pub fn rseq_state(&self) -> &rseq::RseqState {
+        &self.rseq_state
     }
 
     /// Consume the first-run child TID address before faultable user access.
@@ -2644,9 +2626,6 @@ impl ProcessControlBlock {
 
 impl Drop for ProcessControlBlock {
     fn drop(&mut self) {
-        if !self.data.initialized() {
-            return;
-        }
         let irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
         // log::debug!("Drop ProcessControlBlock: pid: {}", self.raw_pid(),);
         self.__exit_signal();

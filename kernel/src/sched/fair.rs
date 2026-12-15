@@ -905,10 +905,16 @@ impl CfsRunQueue {
         }
 
         if self.nr_running <= 1 {
-            // rseq critical sections need a bounded preempt notification even
-            // when the scheduler ultimately has no other CFS entity to select.
-            if curr.is_task() && curr.pcb().rseq_state().is_registered() {
-                self.rq().resched_current();
+            // A lone task still needs a bounded rseq abort. Publish it
+            // directly without scheduling the same task back in. A sibling
+            // group may be runnable even when this leaf has no competition.
+            if curr.is_task() {
+                let task = curr.pcb();
+                if self.rq().nr_running() == 1 {
+                    crate::process::rseq::Rseq::on_preempt(&task);
+                } else if task.rseq_state().is_registered() {
+                    self.rq().resched_current();
+                }
             }
             return;
         }

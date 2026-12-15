@@ -181,6 +181,32 @@ TEST(UserReturnWork, RseqInheritedPrivatePageRemainsUsableAfterFork) {
     ExpectChildSuccess(worker);
 }
 
+TEST(UserReturnWork, RseqResumeUsesOnlyTheLiveRegistration) {
+    pid_t worker = fork();
+    ASSERT_GE(worker, 0) << strerror(errno);
+    if (worker == 0) {
+        alarm(10);
+        RseqAbi* first = RegisterPrivateRseq();
+        if (first == nullptr) _exit(30);
+        if (syscall(SYS_rseq, first, sizeof(*first), 1, kRseqSignature ^ 1) != -1 ||
+            errno != EPERM) _exit(31);
+        if (syscall(SYS_rseq, first, sizeof(*first), 0, kRseqSignature) != -1 ||
+            errno != EBUSY) _exit(32);
+        if (syscall(SYS_rseq, first, sizeof(*first), 1, kRseqSignature) != 0) _exit(33);
+        // A stale resume after either sleep would fault on the retired area.
+        if (mprotect(first, 4096, PROT_NONE) != 0) _exit(34);
+        if (usleep(1000) != 0) _exit(35);
+        RseqAbi second = {};
+        second.cpu_id = UINT32_MAX;
+        if (syscall(SYS_rseq, &second, sizeof(second), 0, kRseqSignature) != 0) _exit(36);
+        if (usleep(1000) != 0) _exit(37);
+        if (second.cpu_id == UINT32_MAX) _exit(38);
+        if (syscall(SYS_rseq, &second, sizeof(second), 1, kRseqSignature) != 0) _exit(39);
+        _exit(0);
+    }
+    ExpectChildSuccess(worker);
+}
+
 TEST(UserReturnWork, MigrationNotificationSurvivesRealResumeHandler) {
     constexpr const char* path = "/sys/kernel/debug/sched/rseq_notify_selftest";
     if (access(path, R_OK) != 0 && errno == ENOENT) {

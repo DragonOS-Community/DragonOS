@@ -698,7 +698,7 @@ fn de_thread(
         for child in moved_children {
             ProcessControlBlock::reparent_child_links_from_thread_group_locked(
                 &child,
-                current.tgid,
+                current.raw_tgid(),
                 &current,
             );
         }

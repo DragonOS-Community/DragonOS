@@ -135,9 +135,9 @@ impl ProcessControlBlock {
                 warn!(
                     "process_cputime_ns fallback: invalid thread-group relation (pid={:?} tgid={:?} leader_pid={:?} leader_tgid={:?})",
                     self.raw_pid(),
-                    self.tgid,
+                    self.raw_tgid(),
                     leader.raw_pid(),
-                    leader.tgid,
+                    leader.raw_tgid(),
                 );
             }
             return self.settled_cputime();

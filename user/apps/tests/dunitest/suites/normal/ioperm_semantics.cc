@@ -140,6 +140,74 @@ TEST_F(IopermSemantics, GrantAllowsImmediateOutbAndRevokeDenies) {
     expect_outb_sigsegv(kPort);
 }
 
+TEST_F(IopermSemantics, RevokeAppliesBeforeNextUserInstructionInSameTask) {
+    for (int count : {1, 2}) {
+        pid_t child = fork();
+        ASSERT_GE(child, 0);
+        if (child == 0) {
+            if (ioperm_errno(kPort, count, 1) || ioperm_errno(kPort, 1, 0)) {
+                _exit(1);
+            }
+            // No intervening fork or yield to refresh a stale hardware bitmap.
+            outb(kPort);
+            _exit(2);
+        }
+        int status = wait_for_child(child);
+        ASSERT_GE(status, 0);
+        ASSERT_TRUE(WIFSIGNALED(status)) << "status=" << status;
+        EXPECT_EQ(SIGSEGV, WTERMSIG(status));
+    }
+}
+
+TEST_F(IopermSemantics, PartialRevokePreservesOtherPermissions) {
+    pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        if (ioperm_errno(kPort, 2, 1) || ioperm_errno(kSecondPort, 1, 0)) {
+            _exit(1);
+        }
+        outb(kPort);
+        _exit(0);
+    }
+    int status = wait_for_child(child);
+    ASSERT_GE(status, 0);
+    ASSERT_TRUE(WIFEXITED(status)) << "status=" << status;
+    EXPECT_EQ(0, WEXITSTATUS(status));
+}
+
+TEST_F(IopermSemantics, PermissionFollowsTaskAcrossCpus) {
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    ASSERT_EQ(0, sched_getaffinity(0, sizeof(allowed), &allowed));
+    if (CPU_COUNT(&allowed) < 2) {
+        GTEST_SKIP() << "requires two allowed CPUs";
+    }
+    pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        if (ioperm_errno(kPort, 1, 1)) {
+            _exit(1);
+        }
+        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+            if (!CPU_ISSET(cpu, &allowed)) {
+                continue;
+            }
+            cpu_set_t target;
+            CPU_ZERO(&target);
+            CPU_SET(cpu, &target);
+            if (sched_setaffinity(0, sizeof(target), &target) || sched_getcpu() != cpu) {
+                _exit(2);
+            }
+            outb(kPort);
+        }
+        _exit(0);
+    }
+    int status = wait_for_child(child);
+    ASSERT_GE(status, 0);
+    ASSERT_TRUE(WIFEXITED(status)) << "status=" << status;
+    EXPECT_EQ(0, WEXITSTATUS(status));
+}
+
 TEST_F(IopermSemantics, ForkInheritsPermissionAndMutationIsCopyOnWrite) {
     ASSERT_EQ(0, ioperm_errno(kPort, 1, 1));
 

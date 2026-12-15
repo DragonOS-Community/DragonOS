@@ -325,13 +325,13 @@ pub(crate) fn end_safe_wait(task: &ProcessControlBlock) {
 /// Lock-free user boundary, never called while holding a subsystem guard.
 /// It may return for a fatal signal or ptrace trap, which the caller services
 /// before revisiting this boundary. Normal signals cannot escape the freezer.
-pub(crate) fn handle_user_return() {
-    let task = ProcessManager::current_pcb();
+/// The task must be current because freezing can schedule the caller.
+pub(crate) fn handle_user_return(task: &Arc<ProcessControlBlock>) {
     if !task.flags().contains(ProcessFlags::NEED_CGROUP_FREEZE) {
         return;
     }
     loop {
-        let fatal = Signal::oom_fatal_signal_pending(&task);
+        let fatal = Signal::oom_fatal_signal_pending(task);
         let stop_pending = task
             .flags()
             .intersects(ProcessFlags::PENDING_PTRACE_STOP | ProcessFlags::PENDING_GROUP_STOP);

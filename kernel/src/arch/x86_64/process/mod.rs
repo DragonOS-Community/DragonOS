@@ -553,15 +553,15 @@ impl ArchPCBInfo {
         &mut self.fp_state
     }
 
-    pub fn io_bitmap(&self) -> Option<Arc<SpinLock<TaskIoBitmap>>> {
+    pub(in crate::arch::x86_64) fn io_bitmap(&self) -> Option<Arc<SpinLock<TaskIoBitmap>>> {
         self.io_bitmap.clone()
     }
 
-    pub fn io_bitmap_ref(&self) -> Option<&Arc<SpinLock<TaskIoBitmap>>> {
+    fn io_bitmap_ref(&self) -> Option<&Arc<SpinLock<TaskIoBitmap>>> {
         self.io_bitmap.as_ref()
     }
 
-    pub fn set_io_bitmap(&mut self, bitmap: Option<Arc<SpinLock<TaskIoBitmap>>>) {
+    fn set_io_bitmap(&mut self, bitmap: Option<Arc<SpinLock<TaskIoBitmap>>>) {
         self.io_bitmap = bitmap;
     }
 
@@ -833,11 +833,10 @@ impl ProcessManager {
         // 切换tss
         #[cfg(not(feature = "pvm"))]
         {
-            TSSManager::current_tss().set_rsp(
-                x86::Ring::Ring0,
-                next.kernel_stack().stack_max_address().data() as u64,
-            );
-            TSSManager::invalidate_io_bitmap();
+            let stack = next.kernel_stack().stack_max_address().data() as u64;
+            let tss = TSSManager::current_tss();
+            tss.set_rsp(x86::Ring::Ring0, stack);
+            tss.prepare_io_bitmap((*next_arch).io_bitmap.is_some());
         }
         PROCESS_SWITCH_RESULT.as_mut().unwrap().get_mut().prev_pcb = Some(prev);
         PROCESS_SWITCH_RESULT.as_mut().unwrap().get_mut().next_pcb = Some(next);

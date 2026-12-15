@@ -3,17 +3,14 @@ use core::{cmp, ptr::addr_of};
 use x86::{current::task::TaskStateSegment, segmentation::SegmentSelector, Ring};
 
 use crate::{
-    arch::{
-        process::io_bitmap::{TaskIoBitmap, IO_BITMAP_BYTES, IO_BITMAP_TERMINATOR_BYTES},
-        CurrentIrqArch,
-    },
-    exception::InterruptArch,
+    arch::process::io_bitmap::{TaskIoBitmap, IO_BITMAP_BYTES, IO_BITMAP_TERMINATOR_BYTES},
     mm::percpu::PerCpu,
-    process::ProcessManager,
     smp::core::smp_get_processor_id,
 };
 
 use super::super::init::native_bsp;
+#[cfg(not(feature = "pvm"))]
+use crate::{arch::CurrentIrqArch, exception::InterruptArch, process::ProcessManager};
 
 // === 段选择子在GDT中的索引 ===
 /// kernel code segment selector
@@ -61,6 +58,8 @@ pub struct DragonOsTss {
     io_bitmap: [u8; IO_BITMAP_TOTAL_BYTES],
     prev_sequence: u64,
     prev_max_bytes: usize,
+    #[cfg(not(feature = "pvm"))]
+    io_bitmap_pending: bool,
 }
 
 impl DragonOsTss {
@@ -73,6 +72,8 @@ impl DragonOsTss {
             io_bitmap: [0xff; IO_BITMAP_TOTAL_BYTES],
             prev_sequence: 0,
             prev_max_bytes: 0,
+            #[cfg(not(feature = "pvm"))]
+            io_bitmap_pending: false,
         }
     }
 
@@ -95,6 +96,14 @@ impl DragonOsTss {
 
     pub fn set_ist(&mut self, index: usize, stack_ptr: u64) {
         self.hw_tss.set_ist(index, stack_ptr);
+    }
+
+    // A switch or a local permission change invalidates the hardware view
+    // immediately. A task without a bitmap needs no further return work.
+    #[cfg(not(feature = "pvm"))]
+    pub(super) fn prepare_io_bitmap(&mut self, pending: bool) {
+        self.invalidate_io_bitmap();
+        self.io_bitmap_pending = pending;
     }
 
     pub(in crate::arch::x86_64) fn invalidate_io_bitmap(&mut self) {
@@ -215,25 +224,25 @@ impl TSSManager {
         load_task_register(SegmentSelector::new(index as u16, Ring::Ring0));
     }
 
-    pub unsafe fn invalidate_io_bitmap() {
-        Self::current_tss().invalidate_io_bitmap();
-    }
+    /// The caller keeps IRQs masked until the return to user mode. Only the
+    /// running task can change its permissions. A migration always goes
+    /// through switch_process and prepares the destination TSS afresh.
+    #[cfg(not(feature = "pvm"))]
+    pub(crate) unsafe fn update_io_bitmap_from_current() {
+        debug_assert!(!CurrentIrqArch::is_irq_enabled());
+        if !Self::current_tss().io_bitmap_pending {
+            return;
+        }
 
-    pub fn update_io_bitmap_from_current() {
-        let bitmap = {
-            let current = ProcessManager::current_pcb();
-            let arch = current.arch_info_irqsave();
-            arch.io_bitmap()
-        };
-
-        let _irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
-        let tss = unsafe { Self::current_tss() };
+        let bitmap = ProcessManager::current_pcb()
+            .arch_info_irqsave()
+            .io_bitmap();
         if let Some(bitmap) = bitmap {
             let guard = bitmap.lock_irqsave();
-            tss.load_io_bitmap(&guard);
-        } else {
-            tss.invalidate_io_bitmap();
+            Self::current_tss().load_io_bitmap(&guard);
         }
+        // Full revocation leaves the already invalidated TSS disabled.
+        Self::current_tss().io_bitmap_pending = false;
     }
 }
 

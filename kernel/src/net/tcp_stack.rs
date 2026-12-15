@@ -157,13 +157,8 @@ impl TcpStack {
             // Pins are obtained in bounded batches without holding the
             // registry lock. Owners acquire inner -> SocketSet and recheck
             // the quote, preserving connect/accept/close lifetime rules.
-            let end = self.bounds.end();
-            for start in (0..end).step_by(crate::net::tcp_bounds::BOUND_BATCH) {
-                let pins = self.bounds.snapshot(start, end);
-                for owner in pins.iter().flatten() {
-                    owner.handle_tcp_icmp(feedback);
-                }
-            }
+            self.bounds
+                .for_each(|owner| owner.handle_tcp_icmp(feedback));
             return;
         };
         let (source, destination) = crate::net::icmp_error::routed_quote_flow(namespace, feedback);
@@ -363,45 +358,41 @@ impl TcpStack {
     }
 
     fn notify_bound_sockets(&self, mut handoff: bool) {
-        let end = self.bounds.end();
-        for start in (0..end).step_by(crate::net::tcp_bounds::BOUND_BATCH) {
-            let pins = self.bounds.snapshot(start, end);
-            for socket in pins.iter().flatten() {
-                match socket.on_tcp_poll() {
-                    TcpPoll::IdleListener => continue,
-                    TcpPoll::WaitersOnly => {
-                        // Idle established sockets often have no waiters.
-                        // Preserve eligibility only if both wakes find none.
-                        let woken = socket.wait_queue().wake_all();
-                        handoff &= woken == 0;
-                    }
-                    TcpPoll::Notify => {
-                        handoff = false;
-                        socket.notify_waiters();
-                    }
-                    TcpPoll::ConnectFailed => {
-                        socket.notify_waiters_with_hint(core::mem::take(&mut handoff));
-                    }
+        self.bounds.for_each(|socket| {
+            match socket.on_tcp_poll() {
+                TcpPoll::IdleListener => return,
+                TcpPoll::WaitersOnly => {
+                    // Idle established sockets often have no waiters.
+                    // Preserve eligibility only if both wakes find none.
+                    let woken = socket.wait_queue().wake_all();
+                    handoff &= woken == 0;
                 }
-                let woken = socket
-                    .wait_queue()
-                    .wakeup(Some(ProcessState::Blocked(true)));
-                handoff &= !woken;
+                TcpPoll::Notify => {
+                    handoff = false;
+                    socket.notify_waiters();
+                }
+                TcpPoll::ConnectFailed => {
+                    socket.notify_waiters_with_hint(core::mem::take(&mut handoff));
+                }
             }
-        }
+            let woken = socket
+                .wait_queue()
+                .wakeup(Some(ProcessState::Blocked(true)));
+            handoff &= !woken;
+        });
     }
 
-    pub(crate) fn refill_listeners(&self) {
-        let Some(batch) = self.refill_requests.next_batch(self.bounds.end()) else {
-            return;
-        };
-        let pins = self.bounds.snapshot(batch.start, batch.end);
-        for socket in pins.iter().flatten() {
-            socket.refill_tcp_listener();
-        }
-        // This method is called before poll serialization, not from an IRQ.
-        drop(pins);
-        self.refill_requests.finish_batch(batch);
+    pub(crate) fn refill_listeners(&self, sweep: &mut crate::net::tcp_bounds::RefillSweep) {
+        self.refill_requests.run_batch(
+            sweep,
+            || self.bounds.end(),
+            |start, end| {
+                let pins = self.bounds.snapshot(start, end);
+                for socket in pins.iter().flatten() {
+                    socket.refill_tcp_listener();
+                }
+            },
+        );
     }
 
     pub(crate) fn request_listener_refill(&self) {
@@ -538,13 +529,8 @@ impl TcpStack {
                     // but before this SYN is matched. Refill is task-context
                     // TryOnly and takes no reclaim/OOM path; all preparation
                     // and retirement remain outside inner/SocketSet/FIB locks.
-                    let end = self.bounds.end();
-                    for start in (0..end).step_by(crate::net::tcp_bounds::BOUND_BATCH) {
-                        let pins = self.bounds.snapshot(start, end);
-                        for socket in pins.iter().flatten() {
-                            socket.prepare_tcp_syn(local, packet.meta.id);
-                        }
-                    }
+                    self.bounds
+                        .for_each(|socket| socket.prepare_tcp_syn(local, packet.meta.id));
                 }
             }
             let router = namespace.router();

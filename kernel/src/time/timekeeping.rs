@@ -440,7 +440,9 @@ pub(super) fn jiffies_deadline_ns(expire: u64) -> u64 {
 
 // CPU0 is the ordinary update owner. An AP leaving tickless idle may
 // catch up before CPU0 gets its wakeup IPI, under the same write lock.
-pub(crate) fn advance_jiffies(local_tick: bool) -> bool {
+// Classify the local tick using the same monotonic sample. The classifier
+// runs under the timekeeper write lock and must only do arithmetic.
+pub(super) fn advance_jiffies(classify: impl FnOnce(u64) -> bool) -> bool {
     let mut tk = timekeeper().inner.write_irqsave();
     let next = tk.next_jiffy_ns.expect("jiffy tick not initialized");
     let flags = tk
@@ -450,13 +452,10 @@ pub(crate) fn advance_jiffies(local_tick: bool) -> bool {
         .clock
         .clocksource_data()
         .flags;
-    let (add, next) = jiffy_advance(
-        next,
-        tk.monotonic_ns(),
-        continuous_source(&flags),
-        local_tick,
-    )
-    .expect("jiffy phase overflow");
+    let now = tk.monotonic_ns();
+    let local_tick = classify(now);
+    let (add, next) = jiffy_advance(next, now, continuous_source(&flags), local_tick)
+        .expect("jiffy phase overflow");
     super::timer::add_timer_jiffies(add);
     tk.next_jiffy_ns = Some(next);
     // Preserve update_wall_time's original suspend guard. In particular a

@@ -6,21 +6,7 @@ use crate::{
     time::timer::run_local_timer,
 };
 
-use super::{
-    timekeeping,
-    timer::{clock, timer_tick_maintenance},
-};
-
-/// Called on every real clockevent IRQ, including early precise events.
-pub(crate) fn tick_handle_global(local_tick: bool, maintenance_due: bool) {
-    if smp_get_processor_id().data() != 0 {
-        return;
-    }
-    let advanced = timekeeping::advance_jiffies(local_tick);
-    if advanced || local_tick || maintenance_due {
-        run_global_maintenance();
-    }
-}
+use super::timer::{clock, timer_tick_maintenance};
 
 pub(crate) fn run_global_maintenance() {
     timer_tick_maintenance();

@@ -260,7 +260,7 @@ impl Softirq {
                         "entered softirq {:?} with preempt_count {:?},exited with {:?}",
                         i, prev_count, count
                     );
-                    unsafe { current.set_preempt_count(prev_count) };
+                    unsafe { ProcessManager::restore_preempt_count(prev_count) };
                 }
             }
             unsafe { CurrentIrqArch::interrupt_disable() };

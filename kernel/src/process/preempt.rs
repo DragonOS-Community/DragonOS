@@ -1,4 +1,6 @@
 use core::intrinsics::likely;
+#[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+use core::sync::atomic::{compiler_fence, Ordering};
 
 use crate::process::{ProcessManager, __PROCESS_MANAGEMENT_INIT_DONE};
 
@@ -43,14 +45,42 @@ impl ProcessManager {
     /// 增加当前进程的锁持有计数
     #[inline(always)]
     pub fn preempt_disable() {
+        Self::disable_preemption::<false>();
+    }
+
+    /// Mask interrupts and pin the current task for lock acquisition.
+    ///
+    /// # Safety
+    /// Keep IRQs masked until a successful atomic lock operation or the
+    /// SeqCst preempt_enable rollback. The native x86 fast path relies on
+    /// that RMW for StoreLoad ordering before returning to the caller.
+    #[inline(always)]
+    pub(crate) unsafe fn irq_lock_enter() -> crate::exception::IrqFlagsGuard {
+        use crate::exception::InterruptArch;
+        let irq = unsafe { crate::arch::CurrentIrqArch::save_and_disable_irq() };
+        Self::disable_preemption::<true>();
+        irq
+    }
+
+    #[inline(always)]
+    fn disable_preemption<const IRQ_LOCK: bool>() {
         if likely(unsafe { __PROCESS_MANAGEMENT_INIT_DONE }) {
             #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
             if slots::try_with_current(|count| {
-                count.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+                if IRQ_LOCK {
+                    // Only this stack writes the slot. IRQ masking keeps the
+                    // update local while atomic accesses allow remote sampling.
+                    // The lock operation supplies the x86 StoreLoad barrier.
+                    let depth = count.load(Ordering::Acquire);
+                    count.store(depth.wrapping_add(1), Ordering::Release);
+                    compiler_fence(Ordering::SeqCst);
+                } else {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
             }) {
                 return;
             }
-            ProcessManager::current_pcb().preempt_disable();
+            Self::preempt_disable_current();
         }
     }
 
@@ -64,7 +94,7 @@ impl ProcessManager {
             }) {
                 return;
             }
-            ProcessManager::current_pcb().preempt_enable();
+            ProcessManager::preempt_enable_current();
         }
     }
 

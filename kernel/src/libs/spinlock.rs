@@ -6,9 +6,8 @@ use core::ops::{Deref, DerefMut};
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::arch::CurrentIrqArch;
 use crate::exception::bottom_half::{local_bh_disable, LocalBhDisableGuard};
-use crate::exception::{InterruptArch, IrqFlagsGuard};
+use crate::exception::IrqFlagsGuard;
 use crate::process::ProcessManager;
 use system_error::SystemError;
 
@@ -137,8 +136,8 @@ impl<T> SpinLock<T> {
     }
 
     pub fn try_lock_irqsave(&self) -> Result<SpinLockGuard<'_, T>, SystemError> {
-        let irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
-        ProcessManager::preempt_disable();
+        // SAFETY: Acquisition executes a CAS. Failure rolls back before IRQ restore.
+        let irq_guard = unsafe { ProcessManager::irq_lock_enter() };
         if self.inner_try_lock() {
             return Ok(SpinLockGuard {
                 lock: self,

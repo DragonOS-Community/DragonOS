@@ -652,6 +652,31 @@ pub(crate) fn run_resource_birth_selftest(
     Ok(result)
 }
 
+// A remote observer may sample a task's depth, but only the executing
+// task may change it. Resolve the running stack even during a switch.
+impl ProcessManager {
+    #[inline(always)]
+    pub(super) fn preempt_disable_current() {
+        Self::current_pcb()
+            .preempt_count
+            .fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[inline(always)]
+    pub(crate) fn preempt_enable_current() {
+        Self::current_pcb()
+            .preempt_count
+            .fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Restore the local depth after an unbalanced softirq callback.
+    pub(crate) unsafe fn restore_preempt_count(count: usize) {
+        Self::current_pcb()
+            .preempt_count
+            .store(count, Ordering::SeqCst);
+    }
+}
+
 impl ProcessControlBlock {
     /// Complete the legacy fork-only immutable group fields before any PID,
     /// task-list, scheduler or stack-user publication can expose this task.
@@ -1170,18 +1195,6 @@ impl ProcessControlBlock {
         self.rcu_read_depth.load(Ordering::SeqCst)
     }
 
-    /// Increments the current process's lock hold count.
-    #[inline(always)]
-    pub fn preempt_disable(&self) {
-        self.preempt_count.fetch_add(1, Ordering::SeqCst);
-    }
-
-    /// Decrements the current process's lock hold count.
-    #[inline(always)]
-    pub fn preempt_enable(&self) {
-        self.preempt_count.fetch_sub(1, Ordering::SeqCst);
-    }
-
     #[inline(always)]
     pub fn pagefault_disable(&self) {
         self.pagefault_disabled.fetch_add(1, Ordering::SeqCst);
@@ -1212,11 +1225,6 @@ impl ProcessControlBlock {
                 Err(observed) => current = observed,
             }
         }
-    }
-
-    #[inline(always)]
-    pub unsafe fn set_preempt_count(&self, count: usize) {
-        self.preempt_count.store(count, Ordering::SeqCst);
     }
 
     #[inline(always)]

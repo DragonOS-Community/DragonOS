@@ -222,6 +222,37 @@ fn concurrent_reader_flood_writer_progress() -> bool {
 pub(crate) fn run_rwlock_selftests() -> (usize, usize, String) {
     let mut report = Report::new();
 
+    let task = ProcessManager::current_pcb();
+    let initial = task.preempt_count();
+    let irq_enabled = CurrentIrqArch::is_irq_enabled();
+    let spin = crate::libs::spinlock::SpinLock::new(());
+    let rw = RwLock::new(());
+    let balanced = {
+        let _outer = spin.lock_irqsave();
+        let ok = spin.try_lock_irqsave().is_err() && task.preempt_count() == initial + 1;
+        let reader = rw.read_irqsave();
+        let nested = rw.try_write_irqsave().is_none()
+            && task.preempt_count() == initial + 2
+            && !CurrentIrqArch::is_irq_enabled();
+        drop(reader);
+        let writer = rw.write_irqsave();
+        let writing = rw.try_read_irqsave().is_none()
+            && rw.try_upgradeable_read_irqsave().is_none()
+            && !CurrentIrqArch::is_irq_enabled()
+            && task.preempt_count() == initial + 2;
+        drop(writer);
+        let upgradeable = rw.upgradeable_read_irqsave();
+        let upgrading = task.preempt_count() == initial + 2;
+        drop(upgradeable);
+        ok && nested && writing && upgrading && task.preempt_count() == initial + 1
+    };
+    report.case(
+        "irq_lock_preempt_balance",
+        balanced
+            && task.preempt_count() == initial
+            && CurrentIrqArch::is_irq_enabled() == irq_enabled,
+    );
+
     let fifo = WriterTickets::new();
     let first = fifo.issue();
     let second = fifo.issue();

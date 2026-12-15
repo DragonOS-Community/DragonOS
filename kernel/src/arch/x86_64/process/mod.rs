@@ -827,8 +827,8 @@ impl ProcessManager {
         (*prev_arch).rip = switch_back as usize;
 
         // 恢复当前的 preempt count*2
-        ProcessManager::current_pcb().preempt_enable();
-        ProcessManager::current_pcb().preempt_enable();
+        ProcessManager::preempt_enable_current();
+        ProcessManager::preempt_enable_current();
 
         // 切换tss
         #[cfg(not(feature = "pvm"))]

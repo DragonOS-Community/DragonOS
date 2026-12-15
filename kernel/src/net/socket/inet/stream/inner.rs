@@ -332,148 +332,123 @@ impl Init {
 
     #[expect(
         clippy::result_large_err,
-        reason = "Failed automatic bind returns the original protocol inventory"
-    )]
-    fn bind_to_ephemeral(
-        self,
-        remote_endpoint: smoltcp::wire::IpEndpoint,
-        netns: Arc<NetNamespace>,
-        device_binding: Arc<SocketDeviceBinding>,
-        owner: &TcpPortOwner,
-        scan: &mut PortScan,
-    ) -> Result<
-        (
-            super::bound::TcpBound,
-            smoltcp::wire::IpEndpoint,
-            TcpPortReservation,
-            RouteCookie,
-        ),
-        (Self, SystemError),
-    > {
-        match self {
-            Init::Unbound((mut socket, ver)) => {
-                let device = match device_binding.resolve_iface(&netns) {
-                    Ok(device) => device,
-                    Err(err) => return Err((Self::Unbound((socket, ver)), err)),
-                };
-                socket.set_bound_device(NonZeroU32::new(device_binding.ifindex() as u32));
-                let (bound, address, route_cookie) =
-                    match super::bound::TcpBound::bind_ephemeral_recoverable_on_device(
-                        socket,
-                        remote_endpoint.addr,
-                        netns.clone(),
-                        device,
-                    ) {
-                        Ok(result) => result,
-                        Err((socket, err)) => return Err((Self::Unbound((socket, ver)), err)),
-                    };
-                let reservation = match owner.reserve_connect(
-                    TcpBindDomain::new(address, false),
-                    remote_endpoint,
-                    scan,
-                ) {
-                    Ok(reservation) => reservation,
-                    Err(err) => {
-                        let smoltcp::socket::Socket::Tcp(socket) = bound.into_socket() else {
-                            unreachable!("TCP BoundInner should contain a TCP socket");
-                        };
-                        return Err((Self::Unbound((socket, ver)), err));
-                    }
-                };
-                let endpoint = smoltcp::wire::IpEndpoint::new(address, reservation.port);
-                Ok((bound, endpoint, reservation, route_cookie))
-            }
-            Init::Bound(_) => Err((self, SystemError::EINVAL)),
-        }
-    }
-
-    #[expect(
-        clippy::result_large_err,
-        reason = "Retry owns the original socket; failure cannot allocate a replacement owner"
+        reason = "Failure restores the original protocol state without allocation"
     )]
     pub(super) fn connect(
         self,
         remote_endpoint: smoltcp::wire::IpEndpoint,
-        netns: Arc<NetNamespace>,
+        owner: &super::TcpSocket,
         registration: &mut Option<ConnectingRegistration>,
-        ver: smoltcp::wire::IpVersion,
-        owner: &TcpPortOwner,
     ) -> Result<Connecting, (Self, SystemError)> {
-        let automatic = matches!(self, Init::Unbound(_));
-        let mut scan = automatic.then(|| PortScan::new(netns.local_port_range()));
+        let netns = &owner.netns;
+        let device_binding = &owner.device_binding;
+        let mut scan =
+            matches!(self, Init::Unbound(_)).then(|| PortScan::new(netns.local_port_range()));
         let mut pending = self;
         loop {
-            match pending.connect_once(
-                remote_endpoint,
-                netns.clone(),
-                registration,
-                ver,
+            let (inner, original, mut reservation, cookie) = match pending {
+                Init::Bound((inner, local, reservation)) => {
+                    (inner, local, reservation, EMPTY_ROUTE_COOKIE)
+                }
+                Init::Unbound((mut socket, ver)) => {
+                    let device = match device_binding.resolve_iface(netns) {
+                        Ok(device) => device,
+                        Err(err) => return Err((Self::Unbound((socket, ver)), err)),
+                    };
+                    socket.set_bound_device(NonZeroU32::new(device_binding.ifindex() as u32));
+                    let target = match socket::inet::common::tcp_connect_target(
+                        &remote_endpoint.addr,
+                        netns,
+                        device,
+                    ) {
+                        Ok(target) => target,
+                        Err(err) => return Err((Self::Unbound((socket, ver)), err)),
+                    };
+                    let bound = match super::bound::TcpBound::new(socket, netns.clone()) {
+                        Ok(bound) => bound,
+                        Err((socket, err)) => return Err((Self::Unbound((socket, ver)), err)),
+                    };
+                    let reservation = match owner.port_owner.reserve_connect(
+                        TcpBindDomain::new(target.local_addr, false),
+                        remote_endpoint,
+                        scan.as_mut().expect("unbound connect has a port scan"),
+                    ) {
+                        Ok(reservation) => reservation,
+                        Err(err) => {
+                            let smoltcp::socket::Socket::Tcp(socket) = bound.into_socket() else {
+                                unreachable!("TCP connection candidate");
+                            };
+                            return Err((Self::Unbound((socket, ver)), err));
+                        }
+                    };
+                    let local = smoltcp::wire::IpEndpoint::new(target.local_addr, reservation.port);
+                    (bound, local, reservation, target.route_cookie)
+                }
+            };
+            match Self::connect_bound(
                 owner,
-                scan.as_mut(),
+                &inner,
+                &reservation,
+                original,
+                remote_endpoint,
+                cookie,
+                scan.is_some(),
             ) {
-                Err((Init::Bound((inner, _, reservation)), SystemError::EADDRNOTAVAIL))
-                    if automatic =>
-                {
-                    // A candidate may collide with a protected TIME_WAIT after
-                    // reservation. Retry the next ephemeral port without
-                    // changing an explicit user binding or bypassing protection.
+                Ok(local) => {
+                    // Narrow only after the last fallible step. Widening on rollback
+                    // could overlap a bind admitted while the domain was narrower.
+                    if original.addr.is_unspecified() {
+                        reservation.update_domain(TcpBindDomain::new(local.addr, false));
+                    }
+                    return Ok(Connecting::new(
+                        inner,
+                        registration
+                            .take()
+                            .expect("task prepared connection registration"),
+                        local,
+                        remote_endpoint,
+                        reservation,
+                        owner.ip_version,
+                    ));
+                }
+                Err(SystemError::EADDRNOTAVAIL) if scan.is_some() => {
+                    // Only an automatic candidate can retry a protected TIME_WAIT collision.
                     let smoltcp::socket::Socket::Tcp(mut socket) = inner.into_socket() else {
                         unreachable!("TCP connection candidate");
                     };
                     socket.set_lifecycle_observer(None);
                     drop(reservation);
-                    pending = Init::Unbound((socket, ver));
+                    pending = Init::Unbound((socket, owner.ip_version));
                     if scan.as_ref().is_some_and(PortScan::exhausted) {
                         return Err((pending, SystemError::EADDRNOTAVAIL));
                     }
                 }
-                result => return result,
+                Err(err) => return Err((Init::Bound((inner, original, reservation)), err)),
             }
         }
     }
 
-    #[expect(
-        clippy::result_large_err,
-        reason = "Failed connection attempt returns original state without a failure-path allocation"
-    )]
-    fn connect_once(
-        self,
+    /// Borrow the candidate through the SYN transaction. Only the caller
+    /// owns the transport and decides whether to retry or restore the bind.
+    fn connect_bound(
+        owner: &super::TcpSocket,
+        inner: &super::bound::TcpBound,
+        reservation: &TcpPortReservation,
+        mut local: smoltcp::wire::IpEndpoint,
         remote_endpoint: smoltcp::wire::IpEndpoint,
-        netns: Arc<NetNamespace>,
-        prepared_registration: &mut Option<ConnectingRegistration>,
-        ver: smoltcp::wire::IpVersion,
-        owner: &TcpPortOwner,
-        scan: Option<&mut PortScan>,
-    ) -> Result<Connecting, (Self, SystemError)> {
-        let automatic = scan.is_some();
-        let device_binding = owner.device_binding();
-        let (inner, mut local, mut reservation, mut route_cookie) = match self {
-            Init::Unbound(_) => self.bind_to_ephemeral(
-                remote_endpoint,
-                netns.clone(),
-                device_binding.clone(),
-                owner,
-                scan.expect("unbound connect has a port scan"),
-            )?,
-            Init::Bound((inner, local, reservation)) => {
-                (inner, local, reservation, EMPTY_ROUTE_COOKIE)
-            }
-        };
-        if let Err(err) = socket::inet::common::ensure_bound_dual_stack_remote_compatible(
+        mut route_cookie: RouteCookie,
+        automatic: bool,
+    ) -> Result<smoltcp::wire::IpEndpoint, SystemError> {
+        let netns = &owner.netns;
+        let device_binding = &owner.device_binding;
+        socket::inet::common::ensure_bound_dual_stack_remote_compatible(
             local.addr,
             remote_endpoint.addr,
-        ) {
-            return Err((Init::Bound((inner, local, reservation)), err));
-        }
-        let original_local = local;
+        )?;
         if local.addr.is_unspecified() {
-            let target = device_binding.resolve_iface(&netns).and_then(|device| {
-                socket::inet::common::tcp_connect_target(&remote_endpoint.addr, &netns, device)
-            });
-            let target = match target {
-                Ok(target) => target,
-                Err(err) => return Err((Init::Bound((inner, local, reservation)), err)),
-            };
+            let device = device_binding.resolve_iface(netns)?;
+            let target =
+                socket::inet::common::tcp_connect_target(&remote_endpoint.addr, netns, device)?;
             local.addr = target.local_addr;
             route_cookie = target.route_cookie;
         }
@@ -481,7 +456,7 @@ impl Init {
         // visible to poll. The RAII reservation survives until Connecting is
         // replaced, while normal `bounds` registration covers the rest of the
         // socket lifetime.
-        let result = {
+        {
             let mut sockets = inner.stack().sockets().lock();
             let socket = sockets.get_mut::<tcp::Socket>(inner.handle());
             socket.set_bound_device(NonZeroU32::new(device_binding.ifindex() as u32));
@@ -518,28 +493,9 @@ impl Init {
                     tcp::ConnectError::AddressInUse => SystemError::EADDRNOTAVAIL,
                     tcp::ConnectError::InvalidState => SystemError::EINVAL,
                     tcp::ConnectError::Unaddressable => SystemError::ECONNREFUSED,
-                })
-        };
-        match result {
-            Ok(_) => {
-                // Narrow only after the last fallible step. Widening on rollback
-                // could overlap a bind admitted while the domain was narrower.
-                if original_local.addr.is_unspecified() {
-                    reservation.update_domain(TcpBindDomain::new(local.addr, false));
-                }
-                Ok(Connecting::new(
-                    inner,
-                    prepared_registration
-                        .take()
-                        .expect("task prepared connection registration"),
-                    local,
-                    remote_endpoint,
-                    reservation,
-                    ver,
-                ))
-            }
-            Err(err) => Err((Init::Bound((inner, original_local, reservation)), err)),
+                })?;
         }
+        Ok(local)
     }
 
     /// # `listen`
@@ -657,16 +613,29 @@ impl Init {
         match self {
             Init::Unbound((_, version)) => Closed::new(version),
             Init::Bound((inner, endpoint, reservation)) => {
-                drop(reservation);
-                let version = match endpoint.addr {
-                    smoltcp::wire::IpAddress::Ipv4(_) => smoltcp::wire::IpVersion::Ipv4,
-                    smoltcp::wire::IpAddress::Ipv6(_) => smoltcp::wire::IpVersion::Ipv6,
-                };
-                let _ = inner.into_socket();
-                Closed::new(version)
+                Self::close_bound(inner, endpoint.addr, reservation)
             }
         }
     }
+
+    fn close_bound(
+        inner: super::bound::TcpBound,
+        addr: smoltcp::wire::IpAddress,
+        reservation: TcpPortReservation,
+    ) -> Closed {
+        drop(reservation);
+        let version = match addr {
+            smoltcp::wire::IpAddress::Ipv4(_) => smoltcp::wire::IpVersion::Ipv4,
+            smoltcp::wire::IpAddress::Ipv6(_) => smoltcp::wire::IpVersion::Ipv6,
+        };
+        inner.release();
+        Closed::new(version)
+    }
+}
+
+pub(super) enum ConnectingClose {
+    Closed(Closed),
+    Abort(Established),
 }
 
 #[derive(Debug, Default, Clone)]
@@ -799,12 +768,28 @@ impl Connecting {
         )
     }
 
-    /// Converts a Connecting socket after its iface registration was removed
-    /// by the close path. A delayed publisher observes cancellation and rolls
-    /// back any registration racing with close.
-    pub unsafe fn into_established_after_unbind(self) -> Established {
-        self.registration.cancel();
-        Established::new(self.inner, Some(self.reservation))
+    /// The owner has removed its notification slot and holds the socket
+    /// writer. A failed handshake cannot be retried after this close.
+    pub(super) fn close_after_unbind(mut self, owner: &super::TcpSocket) -> ConnectingClose {
+        let _ = self.update_io_events(owner);
+        if !matches!(self.result.get_mut(), ConnectResult::Failed(_)) {
+            self.registration.cancel();
+            return ConnectingClose::Abort(Established::new(self.inner, Some(self.reservation)));
+        }
+
+        let closed = if let Some(domain) = self.reservation.locked_bind_domain {
+            // Restore the original binding before retiring a racing publisher.
+            self.reservation.update_domain(domain);
+            drop(self.registration);
+            Init::close_bound(self.inner, domain.addr, self.reservation)
+        } else {
+            drop(self.reservation);
+            let socket = self.inner.into_socket();
+            drop(self.registration);
+            drop(socket);
+            Closed::new(self.ver)
+        };
+        ConnectingClose::Closed(closed)
     }
 
     /// Resolve the handshake before an error consumer can remove the reset.
@@ -1410,12 +1395,6 @@ pub struct Established {
 impl Established {
     pub(super) fn pmtu_policies(&self) -> [u8; 2] {
         self.inner.pmtu_policies
-    }
-    pub fn port_owner(&self) -> TcpPortOwner {
-        self.reservation
-            .as_ref()
-            .expect("established FD owns its TCP binding")
-            .owner()
     }
     pub fn new(inner: super::bound::TcpBound, reservation: Option<TcpPortReservation>) -> Self {
         let local = inner

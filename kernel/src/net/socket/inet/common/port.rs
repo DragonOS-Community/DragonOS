@@ -276,6 +276,7 @@ impl TcpPortOwner {
         }
         Ok(owner.0.observer())
     }
+    #[cfg(test)]
     pub fn device_binding(&self) -> Arc<SocketDeviceBinding> {
         self.0.manager.bindings.lock().owners[&self.0.id]
             .device

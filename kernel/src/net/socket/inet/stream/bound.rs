@@ -1,11 +1,10 @@
 //! TCP protocol handles belong to a namespace, not an address-owning device.
 
 use alloc::sync::Arc;
-use smoltcp::phy::RouteCookie;
 use smoltcp::{iface::SocketHandle, socket::tcp, wire::IpAddress};
 use system_error::SystemError;
 
-use crate::net::{socket::inet::common, tcp_stack::TcpStack, Iface};
+use crate::net::{socket::inet::common, tcp_stack::TcpStack};
 use crate::process::namespace::net_namespace::NetNamespace;
 
 #[derive(Debug)]
@@ -75,23 +74,6 @@ impl TcpBound {
             bound.bind_registered = true;
             bound
         })
-    }
-
-    #[expect(
-        clippy::result_large_err,
-        reason = "Failed ephemeral bind returns the original socket without locked allocation"
-    )]
-    pub fn bind_ephemeral_recoverable_on_device(
-        socket: tcp::Socket<'static>,
-        remote: IpAddress,
-        netns: Arc<NetNamespace>,
-        device: Option<Arc<dyn Iface>>,
-    ) -> Result<(Self, IpAddress, RouteCookie), (tcp::Socket<'static>, SystemError)> {
-        let target = match common::tcp_connect_target(&remote, &netns, device) {
-            Ok(target) => target,
-            Err(error) => return Err((socket, error)),
-        };
-        Self::new(socket, netns).map(|bound| (bound, target.local_addr, target.route_cookie))
     }
 
     /// Observe and conditionally change the transport under one lock. A

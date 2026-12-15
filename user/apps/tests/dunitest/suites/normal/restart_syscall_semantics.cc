@@ -6,6 +6,9 @@
 #include <stdint.h>
 #include <string.h>
 #include <sys/syscall.h>
+#if defined(__x86_64__)
+#include <sys/ucontext.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -59,6 +62,38 @@ long RawClockNanosleep(clockid_t clockid, int flags, const timespec* request,
 }
 
 }  // namespace
+
+#if defined(__x86_64__)
+TEST(RestartSyscallSemantics, LargeSuccessfulOffsetIsNotARestartCode) {
+    int fd = static_cast<int>(syscall(SYS_memfd_create, "restart-offset", 0));
+    ASSERT_GE(fd, 0);
+
+    // The low word alone looks like -ERESTART_RESTARTBLOCK.
+    constexpr off_t offset = (off_t{1} << 32) - 516;
+    EXPECT_EQ(offset, lseek(fd, offset, SEEK_SET));
+    EXPECT_EQ(0, close(fd));
+}
+
+TEST(RestartSyscallSemantics, SigreturnPreservesRestoredAccumulator) {
+    struct sigaction action {}, saved {};
+    action.sa_flags = SA_SIGINFO;
+    action.sa_sigaction = [](int, siginfo_t*, void* context) {
+        static_cast<ucontext_t*>(context)->uc_mcontext.gregs[REG_RAX] = -516;
+    };
+    sigemptyset(&action.sa_mask);
+    ASSERT_EQ(0, sigaction(SIGUSR1, &action, &saved));
+
+    // Read the raw result immediately after signal return, before libc
+    // converts a negative register value into errno.
+    long result = SYS_tgkill;
+    const long tid = syscall(SYS_gettid);
+    const long pid = getpid();
+    asm volatile("syscall" : "+a"(result) : "D"(pid), "S"(tid), "d"(SIGUSR1)
+                 : "rcx", "r11", "memory", "cc");
+    EXPECT_EQ(0, sigaction(SIGUSR1, &saved, nullptr));
+    EXPECT_EQ(-516, result);
+}
+#endif
 
 TEST(RestartSyscallSemantics, DirectCallWithoutRestartBlockReturnsEintr) {
     errno = 0;

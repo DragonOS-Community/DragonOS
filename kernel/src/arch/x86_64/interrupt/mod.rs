@@ -269,8 +269,12 @@ impl TrapFrame {
     /// # Returns
     /// 返回一个 `Option<SystemError>`，表示系统调用的错误码。
     pub unsafe fn syscall_error(&self) -> Option<SystemError> {
-        let val = self.rax as i32;
-        SystemError::from_posix_errno(val)
+        // A successful 64-bit result may have an errno in its low word.
+        let result = self.rax as i64;
+        if !SystemError::is_valid_posix_errno(result) {
+            return None;
+        }
+        SystemError::from_posix_errno(result as i32)
     }
 
     /// On x86_64, rax is both the syscall-number input and the return value

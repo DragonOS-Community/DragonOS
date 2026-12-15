@@ -13,7 +13,7 @@ use crate::driver::base::device::DeviceId;
 use crate::driver::clocksource::acpi_pm::PMTMR_IO_PORT;
 use crate::exception::irqdata::{IrqHandlerData, IrqLineStatus};
 use crate::exception::irqdesc::{
-    irq_desc_manager, IrqDesc, IrqFlowHandler, IrqHandleFlags, IrqHandler, IrqReturn,
+    irq_desc_manager, IrqDesc, IrqFlow, IrqHandleFlags, IrqHandler, IrqReturn,
 };
 use crate::exception::manage::irq_manager;
 use crate::exception::IrqNumber;
@@ -67,22 +67,9 @@ impl IrqHandler for LocalApicTimerHandler {
         _static_data: Option<&dyn IrqHandlerData>,
         _dynamic_data: Option<Arc<dyn IrqHandlerData>>,
     ) -> Result<IrqReturn, SystemError> {
-        // empty (只是为了让编译通过，不会被调用到。真正的处理函数在LocalApicTimerIrqFlowHandler中)
+        // empty (只是为了让编译通过，不会被调用到。真正的处理函数在dispatch_timer中)
         Ok(IrqReturn::NotHandled)
     }
-}
-
-#[derive(Debug)]
-struct LocalApicTimerIrqFlowHandler;
-
-impl IrqFlowHandler for LocalApicTimerIrqFlowHandler {
-    fn handle(&self, _irq_desc: &Arc<IrqDesc>, trap_frame: &mut TrapFrame) {
-        dispatch_timer(trap_frame, false);
-    }
-}
-
-pub(crate) fn is_timer_handler(handler: &dyn IrqFlowHandler) -> bool {
-    handler.type_id() == core::any::TypeId::of::<LocalApicTimerIrqFlowHandler>()
 }
 
 pub(crate) fn dispatch_timer(frame: &TrapFrame, maintenance_due: bool) {
@@ -93,27 +80,27 @@ pub(crate) fn dispatch_timer(frame: &TrapFrame, maintenance_due: bool) {
 
 /// Exercise registration on a private descriptor without touching the APIC.
 pub(crate) fn timer_flow_selftest() -> bool {
-    use crate::arch::interrupt::SystemFlow;
-    use crate::exception::{handle::edge_irq_handler, irqdata::IrqStatus};
+    use crate::exception::irqdata::IrqStatus;
 
     let desc = IrqDesc::new(APIC_TIMER_IRQ_NUM, None, IrqStatus::empty());
-    desc.set_handler(&LocalApicTimerIrqFlowHandler);
-    if !matches!(desc.system_flow(), SystemFlow::Timer) {
+    if desc.flow() != IrqFlow::Bad {
+        return false;
+    }
+    desc.set_handler(IrqFlow::LocalTimer);
+    if desc.flow() != IrqFlow::LocalTimer {
         return false;
     }
     {
         let inner = desc.inner();
         let data = inner.irq_data();
         let chip = data.chip_info_read_irqsave().chip();
-        desc.set_handler_no_lock_inner(edge_irq_handler(), data, &chip);
+        desc.set_handler_no_lock_inner(IrqFlow::Edge, data, &chip);
     }
-    if !matches!(desc.system_flow(), SystemFlow::Generic)
-        || desc.handler().is_none_or(is_timer_handler)
-    {
+    if desc.flow() != IrqFlow::Edge {
         return false;
     }
-    desc.set_handler(&LocalApicTimerIrqFlowHandler);
-    matches!(desc.system_flow(), SystemFlow::Timer) && desc.handler().is_some_and(is_timer_handler)
+    desc.set_handler(IrqFlow::LocalTimer);
+    desc.flow() == IrqFlow::LocalTimer
 }
 
 pub fn apic_timer_init() {
@@ -150,7 +137,7 @@ pub(super) fn local_apic_timer_irq_desc_init() {
 
     desc.modify_status(IrqLineStatus::IRQ_LEVEL, IrqLineStatus::empty());
     drop(chip_info_guard);
-    desc.set_handler(&LocalApicTimerIrqFlowHandler);
+    desc.set_handler(IrqFlow::LocalTimer);
 }
 
 /// 初始化BSP的APIC定时器

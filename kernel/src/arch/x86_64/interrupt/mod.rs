@@ -2,7 +2,6 @@ pub(super) mod entry;
 mod handle;
 #[cfg(feature = "pvm")]
 pub(super) use handle::{check_fatal_stop, dispatch_pvm_irq};
-pub(crate) use handle::{AtomicSystemFlow, SystemFlow};
 pub mod ipi;
 pub mod msi;
 pub mod trap;

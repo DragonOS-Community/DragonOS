@@ -6,9 +6,9 @@ use crate::{
     arch::interrupt::TrapFrame,
     driver::clocksource::timer_riscv::riscv_sbi_timer_irq_desc_init,
     exception::{
-        handle::PerCpuDevIdIrqHandler,
         irqchip::{IrqChip, IrqChipFlags},
         irqdata::IrqData,
+        irqdesc::IrqFlow,
         irqdesc::{irq_desc_manager, GenericIrqHandler},
         irqdomain::{irq_domain_manager, IrqDomain, IrqDomainOps},
         HardwareIrqNumber, IrqNumber,
@@ -126,7 +126,7 @@ impl IrqDomainOps for RiscvIntcDomainOps {
             hwirq,
             riscv_intc_chip().unwrap().clone() as Arc<dyn IrqChip>,
             irq_domain.host_data(),
-            &PerCpuDevIdIrqHandler,
+            IrqFlow::PerCpuDevId,
             None,
             None,
         );

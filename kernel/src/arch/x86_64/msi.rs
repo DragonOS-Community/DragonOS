@@ -5,9 +5,7 @@ use system_error::SystemError;
 use crate::{
     arch::driver::apic::lapic_vector::local_apic_chip,
     driver::pci::pci_irq::TriggerMode,
-    exception::{
-        handle::edge_irq_handler, irqdata::IrqLineStatus, irqdesc::irq_desc_manager, IrqNumber,
-    },
+    exception::{irqdata::IrqLineStatus, irqdesc::irq_desc_manager, irqdesc::IrqFlow, IrqNumber},
 };
 
 const PCI_MSI_VECTOR_FIRST: u32 = 64;
@@ -88,7 +86,7 @@ pub fn arch_pci_msi_vector_setup(vector: IrqNumber) -> Result<(), SystemError> {
     chip_info.set_chip_data(None);
     drop(chip_info);
     desc.modify_status(IrqLineStatus::IRQ_LEVEL, IrqLineStatus::empty());
-    desc.set_handler(edge_irq_handler());
+    desc.set_handler(IrqFlow::Edge);
     Ok(())
 }
 /// @brief 获得MSI Message Address

@@ -10,11 +10,8 @@ use system_error::SystemError;
 
 use crate::{
     exception::{
-        dummychip::no_irq_chip,
-        handle::{bad_irq_handler, mask_ack_irq},
-        irqdata::IrqStatus,
-        irqdesc::irq_desc_manager,
-        manage::irq_manager,
+        dummychip::no_irq_chip, handle::mask_ack_irq, irqdata::IrqStatus,
+        irqdesc::irq_desc_manager, manage::irq_manager,
     },
     libs::{
         cpumask::CpuMask,
@@ -27,7 +24,7 @@ use crate::{
 
 use super::{
     irqdata::{IrqData, IrqHandlerData, IrqLineStatus},
-    irqdesc::{InnerIrqDesc, IrqAction, IrqDesc, IrqFlowHandler, IrqHandler, IrqReturn},
+    irqdesc::{InnerIrqDesc, IrqAction, IrqDesc, IrqFlow, IrqHandler, IrqReturn},
     irqdomain::IrqDomain,
     manage::IrqManager,
     msi::MsiMsg,
@@ -386,83 +383,43 @@ impl IrqManager {
     pub(super) fn __irq_set_handler(
         &self,
         irq: IrqNumber,
-        handler: &'static dyn IrqFlowHandler,
+        handler: IrqFlow,
         is_chained: bool,
         name: Option<String>,
     ) {
-        let r = irq_desc_manager().lookup_and_lock_bus(irq, false, false);
-        if r.is_none() {
+        let Some(desc) = irq_desc_manager().lookup_and_lock_bus(irq, false, false) else {
             return;
-        }
-
-        let irq_desc = r.unwrap();
-
-        let mut desc_inner = irq_desc.inner();
-        self.__irq_do_set_handler(&irq_desc, &mut desc_inner, Some(handler), is_chained, name);
-
-        drop(desc_inner);
-        irq_desc.chip_bus_sync_unlock();
+        };
+        self.__irq_do_set_handler(&desc, &mut desc.inner(), handler, is_chained, name);
+        desc.chip_bus_sync_unlock();
     }
 
     fn __irq_do_set_handler(
         &self,
         desc: &Arc<IrqDesc>,
         desc_inner: &mut SpinLockGuard<'_, InnerIrqDesc>,
-        mut handler: Option<&'static dyn IrqFlowHandler>,
+        handler: IrqFlow,
         is_chained: bool,
         name: Option<String>,
     ) {
-        if handler.is_none() {
-            handler = Some(bad_irq_handler());
-        } else {
-            let mut irq_data = Some(desc_inner.irq_data().clone());
-
-            /*
-             * 在具有中断域继承的domain中，我们可能会遇到这样的情况，
-             * 最外层的芯片还没有设置好，但是内部的芯片已经存在了。
-             * 我们选择安装处理程序，而不是退出，
-             * 但显然我们此时无法启用/启动中断。
-             */
-            while irq_data.is_some() {
-                let dt = irq_data.as_ref().unwrap().clone();
-
-                let chip_info = dt.chip_info_read_irqsave();
-
-                if !Arc::ptr_eq(&chip_info.chip(), &no_irq_chip()) {
-                    break;
-                }
-
-                /*
-                 * 如果最外层的芯片没有设置好，并且预期立即开始中断，
-                 * 则放弃。
-                 */
-                if unlikely(is_chained) {
-                    warn!(
-                        "Chained handler for irq {} is not supported",
-                        dt.irq().data()
-                    );
-                    return;
-                }
-
-                //  try the parent
-                let parent_data = dt.parent_data().and_then(|p| p.upgrade());
-
-                irq_data = parent_data;
-            }
-
-            if unlikely(
-                irq_data.is_none()
-                    || Arc::ptr_eq(
-                        &irq_data.as_ref().unwrap().chip_info_read_irqsave().chip(),
-                        &no_irq_chip(),
-                    ),
-            ) {
-                warn!("No irq chip for irq {}", desc_inner.irq_data().irq().data());
+        // A non-chained domain may inherit a chip from an ancestor.
+        // Chained handlers must be ready for immediate activation.
+        let mut data = desc_inner.irq_data().clone();
+        while Arc::ptr_eq(&data.chip_info_read_irqsave().chip(), &no_irq_chip()) {
+            if unlikely(is_chained) {
+                warn!(
+                    "Chained handler for irq {} is not supported",
+                    data.irq().data()
+                );
                 return;
             }
+            let Some(parent) = data.parent_data().and_then(|p| p.upgrade()) else {
+                warn!("No irq chip for irq {}", desc_inner.irq_data().irq().data());
+                return;
+            };
+            data = parent;
         }
-        let handler = handler.unwrap();
-        if handler.type_id() == bad_irq_handler().type_id()
+        if handler == IrqFlow::Bad
             && Arc::ptr_eq(
                 &desc_inner.irq_data().chip_info_read_irqsave().chip(),
                 &no_irq_chip(),
@@ -482,7 +439,7 @@ impl IrqManager {
         desc.set_handler_no_lock_inner(handler, desc_inner.irq_data(), &chip);
         desc_inner.set_name(name);
 
-        if handler.type_id() != bad_irq_handler().type_id() && is_chained {
+        if handler != IrqFlow::Bad && is_chained {
             let trigger_type = desc_inner.common_data().trigger_type();
 
             /*
@@ -498,7 +455,9 @@ impl IrqManager {
                 irq_manager()
                     .do_set_irq_trigger(desc.clone(), desc_inner, trigger_type)
                     .ok();
-                desc.set_handler(handler);
+                let data = desc_inner.irq_data();
+                let chip = data.chip_info_read_irqsave().chip();
+                desc.set_handler_no_lock_inner(handler, data, &chip);
             }
 
             desc_inner.set_noprobe();

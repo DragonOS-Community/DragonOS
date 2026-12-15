@@ -12,13 +12,11 @@ use crate::{
     exception::{
         ipi::{FlushTLBIpiHandler, IpiKind, IpiTarget, KickCpuIpiHandler},
         irqdata::{IrqData, IrqLineStatus},
-        irqdesc::{irq_desc_manager, IrqDesc, IrqFlowHandler, IrqHandler},
+        irqdesc::{irq_desc_manager, IrqFlow, IrqHandler},
         HardwareIrqNumber, IrqNumber,
     },
     smp::cpu::ProcessorId,
 };
-
-use super::TrapFrame;
 
 pub const IPI_NUM_KICK_CPU: IrqNumber = IrqNumber::new(200);
 pub const IPI_NUM_FLUSH_TLB: IrqNumber = IrqNumber::new(201);
@@ -260,19 +258,10 @@ fn do_init_irq_handler(irq: IrqNumber) {
 
     desc.modify_status(IrqLineStatus::IRQ_LEVEL, IrqLineStatus::empty());
     drop(chip_info_guard);
-    desc.set_handler(&X86_64IpiIrqFlowHandler);
+    desc.set_handler(IrqFlow::Ipi);
 }
 
-#[derive(Debug)]
-pub(super) struct X86_64IpiIrqFlowHandler;
-
-impl IrqFlowHandler for X86_64IpiIrqFlowHandler {
-    fn handle(&self, irq_desc: &Arc<IrqDesc>, _trap_frame: &mut TrapFrame) {
-        dispatch_ipi(irq_desc.irq());
-    }
-}
-
-pub(super) fn dispatch_ipi(irq: IrqNumber) {
+pub(crate) fn dispatch_ipi(irq: IrqNumber) {
     match irq {
         IPI_NUM_KICK_CPU => {
             KickCpuIpiHandler.handle(irq, None, None).ok();

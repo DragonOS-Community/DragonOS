@@ -12,7 +12,7 @@ use system_error::SystemError;
 use crate::{
     arch::CurrentIrqArch,
     exception::{
-        softirq::{softirq_vectors, SoftirqNumber, SoftirqVec},
+        softirq::{softirq_vectors, SoftirqNumber, SoftirqVec, StaticAction},
         InterruptArch,
     },
     libs::{
@@ -249,7 +249,7 @@ pub struct DoTimerSoftirq {
 }
 
 impl DoTimerSoftirq {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         return DoTimerSoftirq {
             running: AtomicBool::new(false),
         };
@@ -306,10 +306,10 @@ impl SoftirqVec for DoTimerSoftirq {
 /// 初始化系统定时器
 #[inline(never)]
 pub fn timer_init() {
-    // FIXME 调用register_trap
-    let do_timer_softirq = Arc::new(DoTimerSoftirq::new());
+    static TIMER: DoTimerSoftirq = DoTimerSoftirq::new();
+    static ACTION: StaticAction = StaticAction(&TIMER);
     softirq_vectors()
-        .register_softirq(SoftirqNumber::TIMER, do_timer_softirq)
+        .register_static(SoftirqNumber::TIMER, &ACTION)
         .expect("Failed to register timer softirq");
     if let Err(error) = absolute_timer::init_deadline_driver() {
         warn!("absolute timer clockevent unavailable: {error:?}");

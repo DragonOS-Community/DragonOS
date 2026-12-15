@@ -25,7 +25,7 @@ use system_error::SystemError;
 use crate::{
     exception::{
         in_interrupt,
-        softirq::{softirq_vectors, SoftirqNumber, SoftirqVec},
+        softirq::{softirq_vectors, SoftirqNumber, SoftirqVec, StaticAction},
     },
     libs::{mutex::Mutex, spinlock::SpinLock, wait_queue::WaitQueue},
     mm::percpu::PerCpu,
@@ -886,8 +886,9 @@ pub(super) fn start_worker() {
     {
         return;
     }
+    static ACTION: StaticAction = StaticAction(&SrcuSoftirq);
     softirq_vectors()
-        .register_softirq(SoftirqNumber::SRCU, Arc::new(SrcuSoftirq))
+        .register_static(SoftirqNumber::SRCU, &ACTION)
         .expect("failed to register SRCU softirq");
     let closure = KernelThreadClosure::EmptyClosure((Box::new(worker_main), ()));
     if KernelThreadMechanism::create_and_run(closure, "srcu_gp".to_string()).is_none() {

@@ -2,7 +2,7 @@
 //! Schedule/dequeue/requeue never allocate; callbacks retain their own contracts.
 use crate::{
     cgroup::memory::{accounting::KernelByteKind, object::ObjectAccount, owned::OwnedBox},
-    exception::softirq::{softirq_vectors, SoftirqNumber, SoftirqVec},
+    exception::softirq::{softirq_vectors, SoftirqNumber, SoftirqVec, StaticAction},
     libs::spinlock::SpinLock,
     mm::{allocation::MemoryAllocationError, percpu::PerCpu},
     process::preempt::PreemptGuard,
@@ -221,7 +221,7 @@ impl SoftirqVec for TaskletSoftirq {
 }
 #[inline(never)]
 pub fn tasklet_init() -> Result<(), SystemError> {
-    let handler = Arc::new(TaskletSoftirq);
-    softirq_vectors().register_softirq(SoftirqNumber::TASKLET, handler)?;
+    static ACTION: StaticAction = StaticAction(&TaskletSoftirq);
+    softirq_vectors().register_static(SoftirqNumber::TASKLET, &ACTION)?;
     Ok(())
 }

@@ -11,7 +11,7 @@ use system_error::SystemError;
 use unified_init::macros::unified_init;
 
 use crate::{
-    exception::softirq::{softirq_vectors, SoftirqNumber, SoftirqVec},
+    exception::softirq::{softirq_vectors, SoftirqNumber, SoftirqVec, StaticAction},
     init::initcall::INITCALL_CORE,
     libs::{
         spinlock::SpinLock,
@@ -161,7 +161,7 @@ fn init_memory_notifier() -> Result<(), SystemError> {
 }
 
 fn start_memory_notifier() -> Result<(), SystemError> {
-    let handler = Arc::try_new(MemoryNotifySoftirq).map_err(|_| SystemError::ENOMEM)?;
+    static ACTION: StaticAction = StaticAction(&MemoryNotifySoftirq);
     let closure =
         KernelThreadClosure::StaticEmptyClosure((&(notification_loop as fn() -> i32), ()));
     // The existing per-CPU kthread contract also forbids cgroup migration.
@@ -174,7 +174,7 @@ fn start_memory_notifier() -> Result<(), SystemError> {
     )
     .ok_or(SystemError::ENOMEM)?;
     *WORKER.lock_irqsave() = Some(worker.clone());
-    softirq_vectors().register_softirq(SoftirqNumber::MemoryNotify, handler)?;
+    softirq_vectors().register_static(SoftirqNumber::MemoryNotify, &ACTION)?;
     ProcessManager::wakeup(&worker)?;
     STARTED.wait_for_completion()?;
     assert!(

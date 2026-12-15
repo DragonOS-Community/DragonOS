@@ -377,17 +377,14 @@ impl ProcessControlBlock {
         if on_syscall_stack {
             #[cfg(target_arch = "x86_64")]
             {
-                let s = self.syscall_stack();
-                Self::trap_frame_ptr_on_syscall_stack(&s)
+                Self::trap_frame_ptr_on_syscall_stack(self.syscall_stack())
             }
             #[cfg(not(target_arch = "x86_64"))]
             {
-                let s = self.kernel_stack();
-                Self::trap_frame_ptr_on_kernel_stack(&s)
+                Self::trap_frame_ptr_on_kernel_stack(self.kernel_stack())
             }
         } else {
-            let s = self.kernel_stack();
-            Self::trap_frame_ptr_on_kernel_stack(&s)
+            Self::trap_frame_ptr_on_kernel_stack(self.kernel_stack())
         }
     }
 

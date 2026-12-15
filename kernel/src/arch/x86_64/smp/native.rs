@@ -48,7 +48,7 @@ unsafe extern "C" fn smp_ap_start() -> ! {
         .cpuhp_state(smp_get_processor_id())
         .thread()
     {
-        t.kernel_stack_force_ref().stack_max_address().data() - 16
+        t.kernel_stack().stack_max_address().data() - 16
     } else {
         // 没有设置ap核心的栈，那么就进入死循环。
         loop {

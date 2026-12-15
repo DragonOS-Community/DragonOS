@@ -208,9 +208,7 @@ pub(in crate::arch::x86_64) fn start(
     state: &CpuHpCpuState,
 ) -> Result<(), SystemError> {
     let thread = state.thread().as_ref().ok_or(SystemError::EINVAL)?;
-    let stack = unsafe { thread.kernel_stack_force_ref() }
-        .stack_max_address()
-        .data();
+    let stack = thread.kernel_stack().stack_max_address().data();
     let context = VcpuLocal::allocate(cpu.data())?;
     let gpa = context.phys_addr().ok_or(SystemError::EFAULT)?;
     let idle = IDLE_PROCESS_ADDRESS_SPACE();

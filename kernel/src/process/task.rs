@@ -215,10 +215,10 @@ pub struct ProcessControlBlockData {
     pub(crate) resource_wait_link: SpinLock<crate::libs::resource_wait::ResourceWaitLink>,
     pub(super) worker_private: SpinLock<Option<WorkerPrivate>>,
     /// Kernel stack of the process.
-    kernel_stack: RwLock<KernelStack>,
+    kernel_stack: KernelStack,
 
     /// System call stack.
-    syscall_stack: RwLock<KernelStack>,
+    syscall_stack: KernelStack,
 
     /// Scheduling-related information.
     pub(super) sched_info: ProcessSchedulerInfo,
@@ -1004,8 +1004,8 @@ impl ProcessControlBlock {
                 futex_lifecycle: core::sync::atomic::AtomicU8::new(0),
                 futex_cleanup_wait: crate::libs::resource_wait::ResourceWaitQueue::new(),
                 resource_wait_link: SpinLock::new(Default::default()),
-                kernel_stack: RwLock::new(kstack),
-                syscall_stack: RwLock::new(syscall_stack),
+                kernel_stack: kstack,
+                syscall_stack,
                 worker_private: SpinLock::new(None),
                 sched_info,
                 arch_info,
@@ -1071,9 +1071,7 @@ impl ProcessControlBlock {
 
             // Initialize the system call stack.
             #[cfg(target_arch = "x86_64")]
-            pcb.arch_info
-                .lock()
-                .init_syscall_stack(&pcb.syscall_stack.read());
+            pcb.arch_info.lock().init_syscall_stack(pcb.syscall_stack());
             pcb
         };
 
@@ -1093,18 +1091,12 @@ impl ProcessControlBlock {
             .sched_entity()
             .force_mut()
             .set_pcb(Arc::downgrade(&pcb));
-        // Store the process's Arc pointer at the lowest address of the kernel
-        // stack and system call stack.
+        // SAFETY: Neither stack is published yet. Only this constructor
+        // accesses the reserved weak pointer slots until both are bound.
         unsafe {
-            pcb.kernel_stack
-                .write()
-                .set_pcb(Arc::downgrade(&pcb))
-                .unwrap();
+            pcb.kernel_stack.set_pcb(Arc::downgrade(&pcb)).unwrap();
 
-            pcb.syscall_stack
-                .write()
-                .set_pcb(Arc::downgrade(&pcb))
-                .unwrap()
+            pcb.syscall_stack.set_pcb(Arc::downgrade(&pcb)).unwrap()
         };
 
         return Ok(pcb);
@@ -1418,17 +1410,13 @@ impl ProcessControlBlock {
     }
 
     #[inline(always)]
-    pub fn kernel_stack(&self) -> RwLockReadGuard<'_, KernelStack> {
-        return self.kernel_stack.read();
-    }
-
-    pub unsafe fn kernel_stack_force_ref(&self) -> &KernelStack {
-        self.kernel_stack.force_get_ref()
+    pub fn kernel_stack(&self) -> &KernelStack {
+        &self.kernel_stack
     }
 
     #[inline(always)]
-    pub(super) fn syscall_stack(&self) -> RwLockReadGuard<'_, KernelStack> {
-        self.syscall_stack.read()
+    pub(super) fn syscall_stack(&self) -> &KernelStack {
+        &self.syscall_stack
     }
 
     #[inline(always)]

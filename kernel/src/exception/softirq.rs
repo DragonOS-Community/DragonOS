@@ -20,7 +20,7 @@ use crate::{
     exception::InterruptArch,
     libs::rwlock::RwLock,
     mm::percpu::{PerCpu, PerCpuVar},
-    process::{ProcessFlags, ProcessManager},
+    process::{ProcessControlBlock, ProcessFlags, ProcessManager},
     sched::cputime::IrqTime,
     smp::{core::smp_get_processor_id, cpu::ProcessorId},
     time::{clocksource::HZ, timer::clock},
@@ -205,7 +205,7 @@ impl Softirq {
     }
 
     #[inline(never)]
-    fn run_pending(&self, active: &AtomicBool) {
+    fn run_pending(&self, active: &AtomicBool, current: &ProcessControlBlock) {
         ProcessManager::preempt_disable();
         let _preempt_guard = SoftirqPreemptGuard;
         active.store(true, Ordering::Relaxed);
@@ -223,31 +223,25 @@ impl Softirq {
             compiler_fence(Ordering::SeqCst);
 
             unsafe { CurrentIrqArch::interrupt_enable() };
-            if pending != 0 {
-                for i in 0..MAX_SOFTIRQ_NUM {
-                    if pending & (1 << i) == 0 {
-                        continue;
-                    }
+            // Consume only this snapshot. New raises belong to the next pass.
+            let mut remaining = pending;
+            while remaining != 0 {
+                let i = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
+                let handler = self.table.read_irqsave()[i].clone();
+                let Some(handler) = handler else {
+                    continue;
+                };
 
-                    let table_guard = self.table.read_irqsave();
-                    let softirq_func = table_guard[i as usize].clone();
-                    drop(table_guard);
-                    if softirq_func.is_none() {
-                        continue;
-                    }
-
-                    let prev_count: usize = ProcessManager::current_pcb().preempt_count();
-
-                    softirq_func.as_ref().unwrap().run();
-                    if unlikely(prev_count != ProcessManager::current_pcb().preempt_count()) {
-                        debug!(
-                            "entered softirq {:?} with preempt_count {:?},exited with {:?}",
-                            i,
-                            prev_count,
-                            ProcessManager::current_pcb().preempt_count()
-                        );
-                        unsafe { ProcessManager::current_pcb().set_preempt_count(prev_count) };
-                    }
+                let prev_count = current.preempt_count();
+                handler.run();
+                let count = current.preempt_count();
+                if unlikely(prev_count != count) {
+                    debug!(
+                        "entered softirq {:?} with preempt_count {:?},exited with {:?}",
+                        i, prev_count, count
+                    );
+                    unsafe { current.set_preempt_count(prev_count) };
                 }
             }
             unsafe { CurrentIrqArch::interrupt_disable() };
@@ -257,9 +251,7 @@ impl Softirq {
             compiler_fence(Ordering::SeqCst);
             if has_pending
                 && clock().wrapping_sub(start) < MAX_SOFTIRQ_TIME_JIFFIES
-                && !ProcessManager::current_pcb()
-                    .flags()
-                    .contains(ProcessFlags::NEED_SCHEDULE)
+                && !current.flags().contains(ProcessFlags::NEED_SCHEDULE)
                 && max_restart > 0
             {
                 continue;
@@ -348,13 +340,14 @@ pub(crate) fn do_softirq() {
     fence(Ordering::SeqCst);
     // Like Linux ksoftirqd, charge daemon work to its schedulable task.
     // Identity also covers IRQ-exit softirqs outside its draining section.
-    let account_irq = !is_current_softirqd();
+    let current = ProcessManager::current_pcb();
+    let account_irq = !softirqd::is_local_worker(&current);
     if account_irq {
         IrqTime::irqtime_start();
     }
-    vectors.run_pending(active);
+    vectors.run_pending(active, &current);
     if account_irq {
-        IrqTime::irqtime_account_irq(ProcessManager::current_pcb(), false);
+        IrqTime::irqtime_account_irq(false);
     }
     fence(Ordering::SeqCst);
 }

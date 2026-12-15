@@ -313,7 +313,7 @@ impl IrqTime {
         });
     }
 
-    pub(crate) fn irqtime_account_irq(_pcb: Arc<ProcessControlBlock>, is_hardirq: bool) {
+    pub(crate) fn irqtime_account_irq(is_hardirq: bool) {
         let cpu = smp_get_processor_id();
         let irq_time = cpu_irq_time(cpu);
         let irq_start_time = irq_time.with_local(|local| local.irq_start_time);

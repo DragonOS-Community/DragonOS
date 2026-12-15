@@ -19,6 +19,7 @@ use super::{
 };
 use crate::{
     arch::{interrupt::TrapFrame, CurrentIrqArch},
+    exception::interrupt_context::IrqContext,
     exception::InterruptArch,
     libs::spinlock::SpinLock,
     mm::percpu::PerCpu,
@@ -508,16 +509,11 @@ fn notify_owner(owner: ProcessorId) {
     );
 }
 
-#[cfg(target_arch = "riscv64")]
-pub fn handle_irq(frame: &TrapFrame) {
-    handle_clockevent(frame, false);
-}
-
-pub(crate) fn handle_clockevent(frame: &TrapFrame, _outermost: bool) {
-    let cpu = smp_get_processor_id();
+pub(crate) fn handle_clockevent(frame: &TrapFrame, context: &mut IrqContext) {
+    let cpu = context.cpu();
     let owner = cpu.data() == 0;
     #[cfg(target_arch = "x86_64")]
-    let mut idle = if _outermost && !owner {
+    let mut idle = if context.outermost() && !owner {
         take_idle(cpu.data(), false)
     } else {
         None
@@ -536,7 +532,7 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, _outermost: bool) {
             });
             maintenance = advanced || fallback || elapsed != 0;
             #[cfg(target_arch = "x86_64")]
-            if _outermost {
+            if context.outermost() {
                 idle = take_idle(cpu.data(), true);
                 maintenance |= idle.is_some();
             }
@@ -557,7 +553,7 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, _outermost: bool) {
     }
     let tick = fallback || elapsed != 0;
     if tick {
-        tick_handle_periodic(cpu, frame);
+        tick_handle_periodic(cpu, frame, context.current());
     }
     if fallback {
         QUEUES[cpu.data() as usize].lock_irqsave().next_tick = now_ns().saturating_add(TICK_NS);

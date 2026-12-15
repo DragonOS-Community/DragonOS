@@ -72,8 +72,11 @@ impl IrqHandler for LocalApicTimerHandler {
     }
 }
 
-pub(crate) fn dispatch_timer(frame: &TrapFrame, outermost: bool) {
-    crate::time::deadline::handle_clockevent(frame, outermost);
+pub(crate) fn dispatch_timer(
+    frame: &TrapFrame,
+    context: &mut crate::exception::interrupt_context::IrqContext,
+) {
+    crate::time::deadline::handle_clockevent(frame, context);
     CurrentApic.send_eoi();
     fence(Ordering::SeqCst);
 }

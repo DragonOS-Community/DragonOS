@@ -6,6 +6,7 @@ use system_error::SystemError;
 
 use crate::{
     arch::{interrupt::TrapFrame, CurrentIrqArch},
+    exception::interrupt_context::IrqContext,
     exception::{irqchip::IrqChipFlags, irqdesc::InnerIrqDesc},
     libs::{once::Once, spinlock::SpinLockGuard},
     process::{ProcessFlags, ProcessManager},
@@ -29,7 +30,7 @@ impl IrqFlow {
         desc: &Arc<IrqDesc>,
         irq: IrqNumber,
         _frame: &mut TrapFrame,
-        _outermost: bool,
+        _context: &mut IrqContext,
     ) {
         match self {
             Self::Bad => CurrentIrqArch::ack_bad_irq(irq),
@@ -38,13 +39,13 @@ impl IrqFlow {
             Self::PerCpuDevId => handle_percpu_devid(desc),
             #[cfg(target_arch = "x86_64")]
             Self::LocalTimer => {
-                crate::arch::driver::apic::apic_timer::dispatch_timer(_frame, _outermost)
+                crate::arch::driver::apic::apic_timer::dispatch_timer(_frame, _context)
             }
             #[cfg(target_arch = "x86_64")]
             Self::Ipi => crate::arch::interrupt::ipi::dispatch_ipi(irq),
             #[cfg(target_arch = "riscv64")]
             Self::LocalTimer => {
-                crate::driver::clocksource::timer_riscv::RiscVSbiTimer::handle_irq(_frame)
+                crate::driver::clocksource::timer_riscv::RiscVSbiTimer::handle_irq(_frame, _context)
             }
         }
     }

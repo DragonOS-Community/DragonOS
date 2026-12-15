@@ -148,7 +148,7 @@ fn worker(index: usize) -> i32 {
         let irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
         slot.draining.store(true, Ordering::Release);
         // SAFETY: the permanent worker is bound to cpu and holds the IRQ guard.
-        unsafe { super::do_softirq(cpu) };
+        unsafe { super::do_softirq(cpu, &mut None) };
         // Must precede restoring IRQs, cond_resched, and any wait preparation.
         // A current-but-already-Blocked worker still needs a real Waker kick.
         slot.draining.store(false, Ordering::Release);

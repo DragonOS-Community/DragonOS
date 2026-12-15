@@ -19,6 +19,7 @@ use crate::{
         kobject::{KObjType, KObject, KObjectState, LockedKObjectState},
         kset::KSet,
     },
+    exception::interrupt_context::IrqContext,
     filesystem::kernfs::KernFSInode,
     libs::{
         cpumask::CpuMask,
@@ -1034,14 +1035,15 @@ impl GenericIrqHandler {
     /// 此函数必须在初始化了中断寄存器的中断上下文中调用
     ///
     /// 参考 https://code.dragonos.org.cn/xref/linux-6.6.21/kernel/irq/irqdesc.c?fi=generic_handle_domain_irq#726
-    pub fn handle_domain_irq(
+    pub(crate) fn handle_domain_irq(
         domain: Arc<IrqDomain>,
         hwirq: HardwareIrqNumber,
         trap_frame: &mut TrapFrame,
+        context: &mut IrqContext,
     ) -> Result<(), SystemError> {
         let (irq_desc, irq) = irq_domain_manager().resolve_irq_mapping(Some(domain), hwirq)?;
 
-        irq_desc.flow().handle(&irq_desc, irq, trap_frame, false);
+        irq_desc.flow().handle(&irq_desc, irq, trap_frame, context);
 
         return Ok(());
     }

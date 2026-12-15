@@ -5,6 +5,7 @@ use system_error::SystemError;
 use crate::{
     arch::interrupt::TrapFrame,
     driver::clocksource::timer_riscv::riscv_sbi_timer_irq_desc_init,
+    exception::interrupt_context::IrqContext,
     exception::{
         irqchip::{IrqChip, IrqChipFlags},
         irqdata::IrqData,
@@ -208,16 +209,17 @@ pub fn riscv_intc_assicate_irq(hwirq: HardwareIrqNumber) -> Option<IrqNumber> {
 }
 
 /// 参考 https://code.dragonos.org.cn/xref/linux-6.6.21/drivers/irqchip/irq-riscv-intc.c#23
-pub fn riscv_intc_irq(trap_frame: &mut TrapFrame) {
+pub(crate) fn riscv_intc_irq(trap_frame: &mut TrapFrame, context: &mut IrqContext) {
     let hwirq = HardwareIrqNumber::new(trap_frame.cause.code() as u32);
     if hwirq.data() == 9 {
         // external interrupt
-        do_plic_irq(trap_frame);
+        do_plic_irq(trap_frame, context);
     } else {
         GenericIrqHandler::handle_domain_irq(
             riscv_intc_domain().clone().unwrap(),
             hwirq,
             trap_frame,
+            context,
         )
         .ok();
     }

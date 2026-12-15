@@ -109,7 +109,7 @@ impl Drop for LocalBhDisableGuard {
             Ok(1) if may_run_softirq => {
                 // 本次 drop 让计数归零，且来自 task context（IRQ was enabled）=> 补跑 softirq。
                 // SAFETY: IRQs are masked and preemption remains disabled.
-                unsafe { softirq::do_softirq(cpu) };
+                unsafe { softirq::do_softirq(cpu, &mut None) };
             }
             Ok(_) => {}
             Err(_old /* == 0 */) => panic!("local_bh_enable underflow"),

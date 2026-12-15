@@ -10,6 +10,7 @@ use crate::{
         base::device::DeviceId,
         irqchip::riscv_intc::{riscv_intc_assicate_irq, riscv_intc_hwirq_to_virq},
     },
+    exception::interrupt_context::IrqContext,
     exception::{
         irqdata::{IrqHandlerData, IrqLineStatus},
         irqdesc::{irq_desc_manager, IrqFlow, IrqHandleFlags, IrqHandler, IrqReturn},
@@ -32,14 +33,14 @@ static mut INTERVAL_CNT: usize = 0;
 impl RiscVSbiTimer {
     pub const TIMER_IRQ: HardwareIrqNumber = HardwareIrqNumber::new(5);
 
-    pub(crate) fn handle_irq(trap_frame: &mut TrapFrame) {
+    pub(crate) fn handle_irq(trap_frame: &mut TrapFrame, context: &mut IrqContext) {
         // 更新下一次中断时间
         // debug!(
         //     "riscv_sbi_timer: handle_irq: cpu_id: {}, time: {}",
         //     smp_get_processor_id().data(),
         //     CurrentTimeArch::get_cycles() as u64
         // );
-        crate::time::deadline::handle_irq(trap_frame);
+        crate::time::deadline::handle_clockevent(trap_frame, context);
         compiler_fence(Ordering::SeqCst);
         fence(Ordering::SeqCst);
     }

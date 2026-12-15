@@ -58,7 +58,7 @@ use crate::{
 
 use self::{
     clock::{ClockUpdataFlag, SchedClock},
-    cputime::{irq_time_read, CpuTimeFunc, IrqTime},
+    cputime::{irq_time_read, IrqTime},
     fair::{CfsRunQueue, CompletelyFairScheduler, FairSchedEntity},
     prio::{PrioUtil, DEFAULT_PRIO, MAX_PRIO, MAX_RT_PRIO, NICE_WIDTH},
     realtime::RealtimeScheduler,
@@ -1204,20 +1204,12 @@ pub enum OnRq {
     None,
 }
 
-impl ProcessManager {
-    pub fn update_process_times(user_tick: bool) {
-        let pcb = Self::current_pcb();
-        CpuTimeFunc::irqtime_account_process_tick(&pcb, user_tick, 1);
-
-        scheduler_tick();
-    }
-}
-
-/// ## 时钟tick时调用此函数
-pub fn scheduler_tick() {
+/// The clockevent handler keeps local interrupts disabled through accounting
+/// and scheduler maintenance, even if IRQ time consumes the entire tick.
+pub(crate) fn scheduler_tick(cpu: ProcessorId, user_tick: bool) {
+    cputime::account_tick(cputime::Tick::Current { user_tick });
     fence(Ordering::SeqCst);
-    // 获取当前CPU索引
-    let cpu_idx = smp_get_processor_id().data() as usize;
+    let cpu_idx = cpu.data() as usize;
 
     // 获取当前CPU的请求队列
     let rq = cpu_rq(cpu_idx);

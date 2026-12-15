@@ -363,7 +363,7 @@ pub(super) unsafe fn do_softirq(cpu: ProcessorId) -> Option<Arc<ProcessControlBl
     // Identity also covers IRQ-exit softirqs outside its draining section.
     let current = ProcessManager::current_pcb();
     let run = || vectors.run_pending(local, &current);
-    if softirqd::is_local_worker(cpu, &current) {
+    if is_current_softirqd(cpu, &current) {
         run();
     } else {
         // SAFETY: IRQs are disabled on entry. run_pending disables preemption
@@ -380,8 +380,9 @@ pub(crate) fn start_workers() -> Result<(), SystemError> {
 }
 
 /// Local permanent daemon identity shared by IRQ and task CPU accounting.
-pub(crate) fn is_current_softirqd() -> bool {
-    softirqd::is_current_worker()
+/// Caller holds local IRQs disabled and supplies the running task.
+pub(crate) fn is_current_softirqd(cpu: ProcessorId, current: &Arc<ProcessControlBlock>) -> bool {
+    softirqd::is_local_worker(cpu, current)
 }
 
 #[cfg(test)]

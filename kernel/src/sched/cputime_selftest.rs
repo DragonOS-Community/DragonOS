@@ -49,6 +49,30 @@ fn zero_limit_observes_reset() -> bool {
         && stat.get(CpuUsageStat::Steal) == 5
 }
 
+fn irq_balance() -> bool {
+    let mut irq = IrqTimeLocal {
+        hardirq_delta: 7,
+        softirq_delta: 9,
+    };
+    let stat = KernelCpuStat::new();
+    irq.consume(0) == (0, 0)
+        && irq.consume(4) == (4, 0)
+        && irq.consume(5) == (3, 2)
+        && stat.remaining_tick_time(10, 6, &mut irq) == 0
+        && stat.get(CpuUsageStat::Softirq) == 7
+        && stat.remaining_tick_time(10, 1, &mut irq) == 9
+        && irq.consume(u64::MAX) == (0, 0)
+}
+
+fn idle_usage() -> bool {
+    let stat = KernelCpuStat::new();
+    stat.account_idle(0, 40);
+    stat.account_idle(2, 13);
+    stat.get(CpuUsageStat::Idle) == 40
+        && stat.get(CpuUsageStat::IoWait) == 13
+        && stat.get(CpuUsageStat::System) == 0
+}
+
 fn independent_consumers() -> bool {
     let stat = KernelCpuStat::new();
     let mut rq_previous = 0;
@@ -69,6 +93,8 @@ pub(crate) fn run_virtual_time_selftests() -> (usize, usize, String) {
         ("rq_wait", crate::sched::stats::wait_accounting_selftest()),
         ("rq_bounded", rq_bounded()),
         ("rq_reset", rq_reset()),
+        ("irq_balance", irq_balance()),
+        ("idle_usage", idle_usage()),
         ("usage_balance", usage_balance()),
         ("usage_reset_with_balance", usage_reset_with_balance()),
         ("zero_limit_observes_reset", zero_limit_observes_reset()),

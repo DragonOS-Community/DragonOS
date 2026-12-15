@@ -1348,12 +1348,10 @@ fn publish_gp_active(active: bool) {
 /// The inactive path performs only two cold atomic loads. Deadline work uses
 /// a try-lock so a diagnostic facility cannot make a timer interrupt spin on
 /// a remote CPU holding the RCU coordinator lock.
-pub fn scheduler_tick() {
+pub(crate) fn scheduler_tick(cpu: ProcessorId) {
     if !rcu_enabled() {
         return;
     }
-
-    let cpu = smp_get_processor_id();
     if RCU_STATE.contexts[cpu.data() as usize].urgent_qs() {
         ProcessManager::current_pcb()
             .flags()

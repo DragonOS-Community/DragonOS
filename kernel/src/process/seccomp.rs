@@ -309,12 +309,13 @@ pub enum SeccompDecision {
 /// - `Skip(ret)`: 跳过系统调用并直接返回 `ret`
 ///
 /// 对于 KILL 动作，此函数不会返回，而是按 Linux seccomp 语义终止线程/线程组。
-pub fn secure_computing(
+pub(crate) fn secure_computing(
+    pcb: Arc<ProcessControlBlock>,
     syscall_num: usize,
     args: &[usize; 6],
     frame: &mut TrapFrame,
 ) -> Result<SeccompDecision, SystemError> {
-    let pcb = ProcessManager::current_pcb();
+    debug_assert!(ProcessManager::is_current(&pcb));
     let mode_val = pcb.seccomp_mode.load(Ordering::Relaxed);
     let mode = SeccompMode::from(mode_val);
 

@@ -7,7 +7,7 @@ use system_error::SystemError;
 use crate::process::{
     cred::{Cred, Kgid, Kuid},
     namespace::user_namespace::{map_id_up, UserNamespace},
-    ProcessManager,
+    ProcessControlBlock, ProcessManager,
 };
 
 use super::{
@@ -483,8 +483,8 @@ pub fn session_to_parent() -> Result<usize, SystemError> {
 
 /// Runs in the parent task, outside the child's context.  Only the session
 /// reference is transferred; UID/caps/other keyrings remain current.
-pub fn apply_pending_session_keyring() {
-    let current = ProcessManager::current_pcb();
+pub(crate) fn apply_pending_session_keyring(current: &alloc::sync::Arc<ProcessControlBlock>) {
+    debug_assert!(ProcessManager::is_current(current));
     current.assert_no_credential_override();
     let Some(ring) = current.take_pending_session_keyring() else {
         return;

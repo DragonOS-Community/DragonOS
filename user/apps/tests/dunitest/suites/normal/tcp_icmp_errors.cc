@@ -8,8 +8,10 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstring>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -251,11 +253,37 @@ void CheckSynErrorQueue(int family, bool enabled, int scalar_mode) {
     message.msg_iov = &iov; message.msg_iovlen = 1;
     message.msg_control = control.data(); message.msg_controllen = control.size();
     const bool queued = family == AF_INET || enabled;
+    // SO_ERROR consumes the handshake error, but not the extended error.
+    // A concurrent SO_ERROR refresh must never hide a queued error.
+    auto check_error = [&](bool expected) {
+        pollfd event{client.get(), POLLOUT, 0};
+        ASSERT_EQ(poll(&event, 1, 0), 1);
+        EXPECT_EQ((event.revents & POLLERR) != 0, expected);
+    };
     sockaddr_storage error_destination{};
     socklen_t error_destination_length = sizeof(error_destination);
     ssize_t got;
     if (scalar_mode == 0) {
+        std::atomic<bool> started{false}, drained{false};
+        std::thread other([&] {
+            // Poll calls on one file can serialize. Reading SO_ERROR also
+            // refreshes readiness without consuming the extended error.
+            do {
+                int value = -1;
+                socklen_t len = sizeof(value);
+                EXPECT_EQ(getsockopt(client.get(), SOL_SOCKET, SO_ERROR, &value, &len), 0);
+                EXPECT_EQ(value, 0);
+                started.store(true);
+            } while (!drained.load());
+            check_error(false);
+        });
+        while (!started.load()) std::this_thread::yield();
+        for (int i = 0; i < 2048; ++i) check_error(queued);
         got = recvmsg(client.get(), &message, MSG_ERRQUEUE | MSG_DONTWAIT);
+        const int error = errno;
+        drained.store(true);
+        other.join();
+        errno = error;
     } else if (scalar_mode == 1) {
         got = recvfrom(client.get(), payload.data(), payload.size(), MSG_ERRQUEUE | MSG_OOB | MSG_PEEK,
                        reinterpret_cast<sockaddr*>(&error_destination), &error_destination_length);
@@ -316,6 +344,7 @@ void CheckSynErrorQueue(int family, bool enabled, int scalar_mode) {
     } else {
         EXPECT_EQ(got, -1); EXPECT_EQ(errno, EAGAIN);
     }
+    check_error(false);
     // PEEK/TRUNC are not errorqueue retention requests. Fault/zero also consume
     // a dequeued error packet, independently of ordinary receive fault policy.
     errno = 0;

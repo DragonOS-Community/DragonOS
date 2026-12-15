@@ -391,22 +391,48 @@ impl BoundRegistry {
         self.storage.read().slots.len()
     }
 
+    /// Freeze the physical range with the first pins. Later batches see
+    /// replacements in that range, but growth cannot extend a running walk.
+    pub(crate) fn for_each(&self, mut visit: impl FnMut(&Arc<dyn InetSocket>)) {
+        let mut start = 0;
+        let mut end = usize::MAX;
+        while start < end {
+            let mut pins = [const { None }; BOUND_BATCH];
+            end = self.pin_batch(start, end, &mut pins);
+            for socket in pins.iter().flatten() {
+                visit(socket);
+            }
+            start = start.saturating_add(BOUND_BATCH);
+        }
+    }
+
     pub(crate) fn snapshot(
         &self,
         start: usize,
         end: usize,
     ) -> [Option<Arc<dyn InetSocket>>; BOUND_BATCH] {
-        let mut pins = core::array::from_fn(|_| None);
+        let mut pins = [const { None }; BOUND_BATCH];
+        self.pin_batch(start, end, &mut pins);
+        pins
+    }
+
+    /// The caller provides fresh empty slots. Keep all pins until the
+    /// batch finishes and never invoke callbacks under the registry lock.
+    fn pin_batch(
+        &self,
+        start: usize,
+        end: usize,
+        pins: &mut [Option<Arc<dyn InetSocket>>],
+    ) -> usize {
         let storage = self.storage.read_irqsave();
-        for (offset, pin) in pins.iter_mut().enumerate() {
-            let Some(index) = start.checked_add(offset).filter(|index| *index < end) else {
-                break;
-            };
-            if let Some(Slot::Bound(_, socket)) = storage.slots.get(index) {
+        let end = end.min(storage.slots.len());
+        for (pin, slot) in pins.iter_mut().zip(&storage.slots[start.min(end)..end]) {
+            if let Slot::Bound(_, socket) = slot {
+                debug_assert!(pin.is_none());
                 *pin = Some(socket.clone());
             }
         }
-        pins
+        end
     }
 }
 

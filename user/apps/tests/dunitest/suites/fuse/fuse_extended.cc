@@ -2984,6 +2984,19 @@ fail_no_umount:
     return -1;
 }
 
+// A FORGET has no reply. Observing the daemon's completion counters is
+// what makes the corresponding request details available to these tests.
+static bool wait_for_create_cleanup(volatile uint32_t *releases, uint32_t expected,
+                                    volatile uint32_t *forgets) {
+    for (int i = 0;; ++i) {
+        if (__atomic_load_n(releases, __ATOMIC_ACQUIRE) >= expected &&
+            (!forgets || __atomic_load_n(forgets, __ATOMIC_ACQUIRE) >= 1))
+            return true;
+        if (i == 200) return false;
+        usleep(10 * 1000);
+    }
+}
+
 static int ext_test_create_reuses_fuse_handle(bool exclusive) {
     const char *mp = "/tmp/test_fuse_create_handle";
     const uint64_t create_fh = 0xcafe2019ULL;
@@ -3055,21 +3068,25 @@ static int ext_test_create_reuses_fuse_handle(bool exclusive) {
     if (write(f, "x", 1) != 1 || pread(f, &data, 1, 0) != 1 || data != 'x') goto fail;
     close(f);
     f = -1;
-    for (int i = 0; i < 200 && release_count < 1; i++) {
-        usleep(10 * 1000);
-    }
-
-    if (create_count != 1 || open_count != 0 || write_count != 1 || flush_count != 1 ||
-        release_count != 1 || create_flags != expected_create ||
-        write_fh != create_fh || flush_fh != create_fh || release_fh != create_fh
-        || read_flags != (uint32_t)ofd_flags || write_flags != (uint32_t)ofd_flags
-        || release_flags != (uint32_t)ofd_flags) {
-        printf("[FAIL] create handle reuse create=%u open=%u write=%u flush=%u release=%u "
-               "flags=0%o expected=0%o fhs=%llx/%llx/%llx setattr=%u io=0%o/0%o/0%o ofd=0%o\n",
-               create_count, open_count, write_count, flush_count, release_count, create_flags,
-               expected_create, (unsigned long long)write_fh, (unsigned long long)flush_fh,
-               (unsigned long long)release_fh, setattr_count, read_flags, write_flags, release_flags, ofd_flags);
-        goto fail;
+    if (!wait_for_create_cleanup(&release_count, 1, nullptr)) goto fail;
+    {
+        const auto releases = __atomic_load_n(&release_count, __ATOMIC_ACQUIRE);
+        const auto creates = __atomic_load_n(&create_count, __ATOMIC_RELAXED);
+        const auto opens = __atomic_load_n(&open_count, __ATOMIC_RELAXED);
+        const auto released_flags = __atomic_load_n(&release_flags, __ATOMIC_RELAXED);
+        const auto fh = __atomic_load_n(&release_fh, __ATOMIC_RELAXED);
+        if (creates != 1 || opens != 0 || write_count != 1 || flush_count != 1 ||
+            releases != 1 || create_flags != expected_create ||
+            write_fh != create_fh || flush_fh != create_fh || fh != create_fh
+            || read_flags != (uint32_t)ofd_flags || write_flags != (uint32_t)ofd_flags
+            || released_flags != (uint32_t)ofd_flags) {
+            printf("[FAIL] create handle reuse create=%u open=%u write=%u flush=%u release=%u "
+                   "flags=0%o expected=0%o fhs=%llx/%llx/%llx setattr=%u io=0%o/0%o/0%o ofd=0%o\n",
+                   creates, opens, write_count, flush_count, releases, create_flags,
+                   expected_create, (unsigned long long)write_fh, (unsigned long long)flush_fh,
+                   (unsigned long long)fh, setattr_count, read_flags, write_flags, released_flags, ofd_flags);
+            goto fail;
+        }
     }
     if (unlink(path) != 0) goto fail;
     if (umount(mp) != 0) goto fail_no_umount;
@@ -3129,13 +3146,16 @@ static int ext_test_create_enosys_falls_back_and_caches() {
         if (f < 0) goto fail;
         close(f);
     }
-    for (int i = 0; i < 200 && release_count < 2; i++) {
-        usleep(10 * 1000);
-    }
-    if (create_count != 1 || mknod_count != 2 || open_count != 2 || release_count != 2) {
-        printf("[FAIL] create ENOSYS cache create=%u mknod=%u open=%u release=%u\n",
-               create_count, mknod_count, open_count, release_count);
-        goto fail;
+    if (!wait_for_create_cleanup(&release_count, 2, nullptr)) goto fail;
+    {
+        const auto releases = __atomic_load_n(&release_count, __ATOMIC_ACQUIRE);
+        const auto creates = __atomic_load_n(&create_count, __ATOMIC_RELAXED);
+        const auto opens = __atomic_load_n(&open_count, __ATOMIC_RELAXED);
+        if (creates != 1 || mknod_count != 2 || opens != 2 || releases != 2) {
+            printf("[FAIL] create ENOSYS cache create=%u mknod=%u open=%u release=%u\n",
+                   creates, mknod_count, opens, releases);
+            goto fail;
+        }
     }
     if (umount(mp) != 0) goto fail_no_umount;
     stop = 1;
@@ -3200,16 +3220,22 @@ static int ext_test_invalid_create_reply_cleans_resources() {
         goto fail;
     }
     if (errno != EIO) goto fail;
-    for (int i = 0; i < 200 && (release_count < 1 || forget_count < 1); i++) {
-        usleep(10 * 1000);
-    }
-    if (create_count != 1 || open_count != 0 || release_count != 1 || release_fh != create_fh ||
-        forget_count != 1 || forget_nlookup != 1) {
-        printf("[FAIL] invalid CREATE cleanup create=%u open=%u release=%u fh=%llx "
-               "forget=%u nlookup=%llu\n",
-               create_count, open_count, release_count, (unsigned long long)release_fh,
-               forget_count, (unsigned long long)forget_nlookup);
-        goto fail;
+    {
+        const bool completed = wait_for_create_cleanup(&release_count, 1, &forget_count);
+        const auto releases = __atomic_load_n(&release_count, __ATOMIC_ACQUIRE);
+        const auto forgets = __atomic_load_n(&forget_count, __ATOMIC_ACQUIRE);
+        const auto creates = __atomic_load_n(&create_count, __ATOMIC_RELAXED);
+        const auto opens = __atomic_load_n(&open_count, __ATOMIC_RELAXED);
+        const auto fh = __atomic_load_n(&release_fh, __ATOMIC_RELAXED);
+        const auto nlookup = __atomic_load_n(&forget_nlookup, __ATOMIC_RELAXED);
+        if (!completed || creates != 1 || opens != 0 || releases != 1 || fh != create_fh ||
+            forgets != 1 || nlookup != 1) {
+            printf("[FAIL] invalid CREATE cleanup completed=%d create=%u open=%u release=%u "
+                   "fh=%llx forget=%u nlookup=%llu\n",
+                   completed, creates, opens, releases, (unsigned long long)fh, forgets,
+                   (unsigned long long)nlookup);
+            goto fail;
+        }
     }
     if (umount(mp) != 0) goto fail_no_umount;
     stop = 1;

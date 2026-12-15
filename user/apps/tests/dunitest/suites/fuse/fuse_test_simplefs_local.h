@@ -1030,18 +1030,17 @@ static inline int fuse_handle_one(struct fuse_daemon_args *a, const unsigned cha
         if (payload_len < sizeof(struct fuse_forget_in))
             return -1;
         const struct fuse_forget_in *in = (const struct fuse_forget_in *)payload;
-        uint32_t idx = 0;
-        if (a->forget_count)
-            idx = *a->forget_count;
-        if (a->forget_count)
-            (*a->forget_count)++;
+        // The single daemon publishes completion only after recording the payload.
+        uint32_t idx = a->forget_count ? __atomic_load_n(a->forget_count, __ATOMIC_RELAXED) : 0;
         if (a->forget_nlookup_sum)
-            (*a->forget_nlookup_sum) += in->nlookup;
+            __atomic_fetch_add(a->forget_nlookup_sum, in->nlookup, __ATOMIC_RELAXED);
         if (a->forget_trace_nodeids && a->forget_trace_nlookups &&
             idx < a->forget_trace_capacity) {
             a->forget_trace_nodeids[idx] = h->nodeid;
             a->forget_trace_nlookups[idx] = in->nlookup;
         }
+        if (a->forget_count)
+            __atomic_store_n(a->forget_count, idx + 1, __ATOMIC_RELEASE);
         return 0;
     }
     case FUSE_LOOKUP: {
@@ -1117,7 +1116,7 @@ static inline int fuse_handle_one(struct fuse_daemon_args *a, const unsigned cha
             return fuse_write_reply(a->fd, h->unique, -ENOENT, NULL, 0);
         }
         if (h->opcode == FUSE_OPEN && a->open_count) {
-            (*a->open_count)++;
+            __atomic_fetch_add(a->open_count, 1, __ATOMIC_RELAXED);
         }
         if (h->opcode == FUSE_OPENDIR && a->opendir_count) {
             (*a->opendir_count)++;
@@ -1462,14 +1461,11 @@ static inline int fuse_handle_one(struct fuse_daemon_args *a, const unsigned cha
             return -1;
         }
         const struct fuse_release_in *in = (const struct fuse_release_in *)payload;
-        if (a->release_count) {
-            (*a->release_count)++;
-        }
         if (a->last_release_in_flags) {
-            *a->last_release_in_flags = in->flags;
+            __atomic_store_n(a->last_release_in_flags, in->flags, __ATOMIC_RELAXED);
         }
         if (a->last_release_fh) {
-            *a->last_release_fh = in->fh;
+            __atomic_store_n(a->last_release_fh, in->fh, __ATOMIC_RELAXED);
         }
         if (a->last_release_uid) {
             *a->last_release_uid = h->uid;
@@ -1479,6 +1475,9 @@ static inline int fuse_handle_one(struct fuse_daemon_args *a, const unsigned cha
         }
         if (a->last_release_pid) {
             *a->last_release_pid = h->pid;
+        }
+        if (a->release_count) {
+            __atomic_fetch_add(a->release_count, 1, __ATOMIC_RELEASE);
         }
         return fuse_write_reply(a->fd, h->unique, 0, NULL, 0);
     }
@@ -1758,7 +1757,7 @@ static inline int fuse_handle_one(struct fuse_daemon_args *a, const unsigned cha
             return -1;
         }
         if (a->create_count) {
-            (*a->create_count)++;
+            __atomic_fetch_add(a->create_count, 1, __ATOMIC_RELAXED);
         }
         if (a->last_create_in_flags) {
             *a->last_create_in_flags = in->flags;

@@ -1150,16 +1150,31 @@ impl LocalInputQueue {
         })
     }
 
-    pub(super) fn pop_ready_output(
+    pub(super) fn pop_ready_output(&self, prefer_deferred: bool) -> LocalOutputPop<'_> {
+        self.pop_ready_output_with(prefer_deferred, || crate::time::Instant::now().into())
+    }
+
+    fn pop_ready_output_with(
         &self,
-        now: smoltcp::time::Instant,
         prefer_deferred: bool,
+        clock: impl FnOnce() -> smoltcp::time::Instant,
     ) -> LocalOutputPop<'_> {
         let mut output = self.output.lock();
+        // Ordinary FIFO service has no time dependency. Never nest the
+        // timekeeper lock under the output lock. Recheck both queues after
+        // sampling since a producer can release backpressure concurrently.
+        let now = if output.backpressured.is_empty() && output.deferred_routes.is_empty() {
+            None
+        } else {
+            drop(output);
+            let now = clock();
+            output = self.output.lock();
+            Some(now)
+        };
         while output
             .backpressured
             .front()
-            .is_some_and(|queued| queued.retry_at <= now)
+            .is_some_and(|queued| now.is_some_and(|at| queued.retry_at <= at))
         {
             let queued = output
                 .backpressured
@@ -1169,9 +1184,10 @@ impl LocalInputQueue {
         }
         // Give one due neighbor bucket priority per drain round. The rest of
         // the round preserves FIFO service for ready output.
-        let take_deferred =
-            (prefer_deferred || output.packets.is_empty()) && output.deferred_routes.has_due(now);
-        let (packet, probe_key) = if take_deferred {
+        let due = now.filter(|&at| {
+            (prefer_deferred || output.packets.is_empty()) && output.deferred_routes.has_due(at)
+        });
+        let (packet, probe_key) = if let Some(now) = due {
             let LocalOutputQueueState {
                 packets,
                 deferred_routes,
@@ -1472,13 +1488,13 @@ mod output_ct_context_tests {
         }
         // A later datagram must not move the existing probe deadline.
         assert!(matches!(
-            queue.pop_ready_output(now, true),
+            queue.pop_ready_output_with(true, || now),
             LocalOutputPop::DeferredUntil(deadline)
                 if deadline == now + smoltcp::time::Duration::from_millis(1000)
         ));
         let due = now + smoltcp::time::Duration::from_millis(1000);
         let LocalOutputPop::Ready(fragment, reservation, Some(key)) =
-            queue.pop_ready_output(due, true)
+            queue.pop_ready_output_with(true, || due)
         else {
             panic!("the first prepared datagram must own the probe");
         };
@@ -1489,7 +1505,7 @@ mod output_ct_context_tests {
         assert!(!queue.has_deferred_output());
         for expected_mark in [1, 2] {
             let LocalOutputPop::Ready(packet, reservation, None) =
-                queue.pop_ready_output(due, false)
+                queue.pop_ready_output_with(false, || due)
             else {
                 panic!("fragment continuation and its peer must both progress");
             };
@@ -1507,6 +1523,10 @@ mod output_ct_context_tests {
     #[test]
     fn deferred_output_keeps_its_packet_context_across_retry() {
         let queue = LocalInputQueue::new();
+        assert!(matches!(
+            queue.pop_ready_output_with(false, || panic!("empty queue read the clock")),
+            LocalOutputPop::Empty
+        ));
         let mut reservation = queue.reserve_output().unwrap();
         let mut frame = PacketBuffer::new();
         frame.try_reserve_exact(20).unwrap();
@@ -1530,7 +1550,8 @@ mod output_ct_context_tests {
         });
 
         let now = smoltcp::time::Instant::from_millis(0);
-        let LocalOutputPop::Ready(packet, reservation, _) = queue.pop_ready_output(now, false)
+        let LocalOutputPop::Ready(packet, reservation, _) =
+            queue.pop_ready_output_with(false, || panic!("ready FIFO read the clock"))
         else {
             panic!("committed packet must be ready")
         };
@@ -1542,10 +1563,14 @@ mod output_ct_context_tests {
         let retry_at = now + smoltcp::time::Duration::from_millis(1);
         reservation.requeue_backpressured(packet, retry_at);
         assert!(matches!(
-            queue.pop_ready_output(now, false),
+            queue.pop_ready_output_with(false, || now),
             LocalOutputPop::DeferredUntil(_)
         ));
-        let LocalOutputPop::Ready(packet, reservation, _) = queue.pop_ready_output(retry_at, false)
+        let LocalOutputPop::Ready(packet, reservation, _) =
+            queue.pop_ready_output_with(false, || {
+                assert!(queue.release_backpressured_outputs());
+                now
+            })
         else {
             panic!("retried packet must be ready")
         };
@@ -1577,7 +1602,8 @@ mod output_ct_context_tests {
             0x8765_4321,
         );
         let now = smoltcp::time::Instant::from_millis(0);
-        let LocalOutputPop::Ready(packet, reservation, _) = queue.pop_ready_output(now, false)
+        let LocalOutputPop::Ready(packet, reservation, _) =
+            queue.pop_ready_output_with(false, || now)
         else {
             panic!("prepared packet must be ready")
         };
@@ -1588,7 +1614,8 @@ mod output_ct_context_tests {
         assert_eq!(packet.mark, 0x8765_4321);
         let retry_at = now + smoltcp::time::Duration::from_millis(1);
         reservation.requeue_backpressured(packet, retry_at);
-        let LocalOutputPop::Ready(packet, reservation, _) = queue.pop_ready_output(retry_at, false)
+        let LocalOutputPop::Ready(packet, reservation, _) =
+            queue.pop_ready_output_with(false, || retry_at)
         else {
             panic!("prepared packet must survive retry")
         };

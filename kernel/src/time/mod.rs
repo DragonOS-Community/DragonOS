@@ -7,7 +7,7 @@ use core::{
 use crate::arch::CurrentTimeArch;
 use crate::time::syscall::PosixTimeval;
 
-use self::timekeeping::{getnstimeofday, monotonic_now};
+use self::timekeeping::getnstimeofday;
 
 pub(crate) mod absolute_timer;
 pub mod clocksource;
@@ -302,8 +302,7 @@ impl Instant {
 
     /// Create a new `Instant` from the current time
     pub fn now() -> Instant {
-        let tm = monotonic_now();
-        Self::from_micros(tm.tv_sec * 1000000 + tm.tv_nsec / 1000)
+        Self::from_micros((timekeeping::monotonic_ns() / 1_000) as i64)
     }
 
     /// The fractional number of milliseconds that have passed

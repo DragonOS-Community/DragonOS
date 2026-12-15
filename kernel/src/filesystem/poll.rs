@@ -3,7 +3,7 @@ use core::ffi::c_int;
 use crate::{
     filesystem::epoll::{event_poll::EventPoll, EPollCtlOption, EPollEvent, EPollEventType},
     ipc::signal::{restore_saved_sigmask_unless, RestartBlock, RestartBlockData, RestartFn},
-    libs::wait_queue::{WaitTimeout, Waiter},
+    libs::wait_queue::{WaitDeadline, WaitTimeout, Waiter},
     process::ProcessManager,
     syscall::user_access::UserBufferWriter,
     syscall::user_buffer::UserBuffer,
@@ -224,13 +224,13 @@ impl<'a> PollAdapter<'a> {
         // 如果已经有无效 fd，使用非阻塞模式检查有效 fd
         // 这样可以立即返回所有结果，而不会因等待有效 fd 而延迟报告无效 fd
         let deadline = if has_invalid_fds {
-            Some(PosixTimeSpec::default()) // polling sentinel
+            Some(WaitDeadline::POLL)
         } else {
-            timeout.map(|end| {
-                if end.is_empty() || WaitTimeout::deadline_reached(end) {
+            timeout.map(WaitDeadline::from_absolute).map(|end| {
+                if end == WaitDeadline::POLL || end.reached() {
                     // Preserve the nonblocking ready/signal ordering for an
                     // exhausted budget, including time spent registering FDs.
-                    PosixTimeSpec::default()
+                    WaitDeadline::POLL
                 } else {
                     end
                 }
@@ -300,6 +300,7 @@ pub fn do_sys_poll(
 /// - 如果 timeout>0，等待指定时间后返回 0
 /// - 如果 timeout=-1(None)，无限等待直到被信号中断，返回 ERESTARTNOHAND
 fn poll_wait_timeout_only(deadline: Option<PosixTimeSpec>) -> Result<usize, SystemError> {
+    let deadline = deadline.map(WaitDeadline::from_absolute);
     let mut wait_pair = None;
     let mut timer: Option<WaitTimeout> = None;
     loop {
@@ -307,7 +308,7 @@ fn poll_wait_timeout_only(deadline: Option<PosixTimeSpec>) -> Result<usize, Syst
         if current_pcb.has_pending_signal_fast() && current_pcb.has_pending_not_masked_signal() {
             return Err(SystemError::ERESTARTNOHAND);
         }
-        if deadline.is_some_and(WaitTimeout::deadline_reached)
+        if deadline.is_some_and(WaitDeadline::reached)
             || timer.as_ref().is_some_and(WaitTimeout::fired)
         {
             return Ok(0);
@@ -321,7 +322,7 @@ fn poll_wait_timeout_only(deadline: Option<PosixTimeSpec>) -> Result<usize, Syst
         }
         // Preparation consumes the same deadline; do not sleep if it expired
         // while allocating, even when softirq has not run the callback yet.
-        if deadline.is_some_and(WaitTimeout::deadline_reached)
+        if deadline.is_some_and(WaitDeadline::reached)
             || timer.as_ref().is_some_and(WaitTimeout::fired)
         {
             continue; // retain the loop's signal-before-timeout priority

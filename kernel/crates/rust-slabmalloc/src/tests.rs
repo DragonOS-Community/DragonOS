@@ -947,3 +947,45 @@ fn allocation_searches_past_misaligned_empty_page() {
         1
     );
 }
+
+#[test]
+fn relayout_preserves_live_slot_until_final_release() -> Result<(), AllocationError> {
+    for (bytes, align, width) in [
+        (129, 16, 176),
+        (177, 16, 208),
+        (129, 32, 256),
+        (257, 64, 320),
+        (257, 128, 512),
+    ] {
+        let mut pager = Pager::new();
+        let mut zone = ZoneAllocator::new();
+        let narrow = Layout::from_size_align(bytes, align).unwrap();
+        let index = ZoneAllocator::class_index(narrow).unwrap();
+        let slot = ZoneAllocator::class_layout(index).unwrap();
+        assert_eq!(slot.size(), width);
+        assert_eq!(ZoneAllocator::class_index(slot), Some(index));
+        unsafe { zone.refill(narrow, pager.allocate_page().unwrap())? };
+        let object = zone.allocate(narrow)?;
+        let neighbor = zone.allocate(narrow)?;
+        unsafe {
+            neighbor.as_ptr().write_bytes(0xab, bytes);
+            let slice = core::slice::from_raw_parts_mut(object.as_ptr(), bytes);
+            let parked =
+                ZoneAllocator::relayout_slot(core::ptr::NonNull::from(slice).cast(), narrow, slot);
+            assert_eq!(parked, object);
+            let wide = Layout::from_size_align(width, align).unwrap();
+            let reused = ZoneAllocator::relayout_slot(parked, slot, wide);
+            assert_eq!(reused.as_ptr().addr() % align, 0);
+            reused.as_ptr().write_bytes(0x5a, width);
+            assert!(core::slice::from_raw_parts(neighbor.as_ptr(), bytes)
+                .iter()
+                .all(|&v| v == 0xab));
+            zone.deallocate(neighbor, narrow, &SlabCallback)?;
+            zone.try_reclaim_base_pages(usize::MAX, |_| panic!("live slot reclaimed"));
+            assert_eq!(*reused.as_ptr().add(width - 1), 0x5a);
+            zone.deallocate(reused, wide, &SlabCallback)?;
+        }
+        pager.reclaim_zone(&mut zone);
+    }
+    Ok(())
+}

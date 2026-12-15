@@ -73,6 +73,40 @@ impl<'a> ZoneAllocator<'a> {
         Self::slot_size(layout.size(), layout.align())
     }
 
+    /// Physical class shared by allocations of the same stride.
+    #[inline]
+    pub fn class_index(layout: Layout) -> Option<usize> {
+        match Self::get_slab(layout.size(), layout.align()) {
+            Slab::Base(i) => Some(i),
+            Slab::Unsupported => None,
+        }
+    }
+
+    #[inline]
+    pub fn class_layout(index: usize) -> Option<Layout> {
+        Layout::from_size_align(*SIZE_CLASSES.get(index)?, 1).ok()
+    }
+
+    /// Transfer a live slot to a new layout without changing its allocation bit.
+    /// The new layout replaces the old one for all uses, including deallocation.
+    /// No contents are initialized by the transfer.
+    ///
+    /// # Safety
+    /// The caller exclusively owns a live slot of this allocator with layout
+    /// `old`. All object borrows must have ended. Both layouts must identify
+    /// the same supported class and the address must satisfy the new alignment.
+    #[inline]
+    pub unsafe fn relayout_slot(ptr: NonNull<u8>, old: Layout, new: Layout) -> NonNull<u8> {
+        debug_assert!(Self::class_index(old).is_some());
+        debug_assert_eq!(Self::class_index(old), Self::class_index(new));
+        let addr = ptr.as_ptr().addr();
+        debug_assert!(addr.is_multiple_of(new.align()));
+        // Only the page exposed by refill covers the complete slot. The
+        // incoming pointer can be derived from a narrower object borrow.
+        let base = core::ptr::with_exposed_provenance_mut::<u8>(addr & !(ObjectPage::SIZE - 1));
+        NonNull::new_unchecked(base.with_addr(addr))
+    }
+
     fn slot_size(size: usize, align: usize) -> Option<usize> {
         match Self::get_slab(size, align) {
             Slab::Base(idx) => Some(SIZE_CLASSES[idx]),

@@ -1209,6 +1209,9 @@ fn page_reclaim_thread() -> i32 {
         if crate::net::socket::buffer::cache::drain_under_pressure(pressure) {
             pressure = LockedFrameAllocator::pressure_snapshot();
         }
+        if pressure.total_deficit() != 0 && crate::mm::allocator::slab::drain_spares() {
+            pressure = LockedFrameAllocator::pressure_snapshot();
+        }
         let page_to_free = pressure.total_deficit();
         if page_to_free != 0 {
             let writeback_generation = async_writeback_progress_snapshot();

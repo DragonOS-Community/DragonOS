@@ -1348,37 +1348,18 @@ impl Listening {
         // must become a listen slot again, not permanently consume capacity.
         self.rearm_closed_slots();
         self.request_refill();
-        // Linux 6.6: tcp_poll() 对 TCP_LISTEN 直接早返回 inet_csk_listen_poll()，其返回值
-        // 只可能是 EPOLLIN | EPOLLRDNORM（accept 队列非空）或 0 —— LISTEN 套接字的就绪掩码
-        // 每次都是重算的，永远不会出现 EPOLLHUP / EPOLLRDHUP / EPOLLERR。
-        //
-        // DragonOS 的 pollee 是累积式（置位/清除）的，所以必须显式清掉历史残留：
-        // 套接字在 bind() 后就注册进了 iface 的通知链，而那时它还处于 Init 状态，
-        // Init 分支按 Linux 非 LISTEN（TCP_CLOSE）的语义打过 EPOLLHUP。
-        // 不清理的话，这个 HUP 会粘滞整个 listen 生命周期，使
-        // poll(listen_fd, POLLIN, 0) 恒返回就绪（gVisor PollAroundAccept）。
-        pollee.fetch_and(
-            !(EPollEventType::EPOLLHUP | EPollEventType::EPOLLRDHUP | EPollEventType::EPOLLERR)
-                .bits() as usize,
-            core::sync::atomic::Ordering::Relaxed,
-        );
-
-        // log::info!("Listening::update_io_events");
+        // LISTEN reports only accept readiness. Replace the entire mask
+        // so neither writable nor hangup bits survive the transition.
         let ready = self.inners.iter().any(|inner| {
             inner.with::<tcp::Socket, _, _>(|socket| Self::accept_endpoints(socket).is_some())
         });
 
-        if ready {
-            pollee.fetch_or(
-                EPollEventType::EPOLL_LISTEN_CAN_ACCEPT.bits() as usize,
-                core::sync::atomic::Ordering::Relaxed,
-            );
+        let events = if ready {
+            EPollEventType::EPOLL_LISTEN_CAN_ACCEPT
         } else {
-            pollee.fetch_and(
-                !EPollEventType::EPOLL_LISTEN_CAN_ACCEPT.bits() as usize,
-                core::sync::atomic::Ordering::Relaxed,
-            );
-        }
+            EPollEventType::empty()
+        };
+        pollee.store(events.bits() as usize, Ordering::Release);
     }
 
     pub fn get_name(&self) -> smoltcp::wire::IpEndpoint {

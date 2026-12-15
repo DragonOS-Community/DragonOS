@@ -22,6 +22,92 @@ class Fd {
     int fd_ = -1;
 };
 
+class TcpDisconnectedPoll : public testing::TestWithParam<int> {
+ protected:
+    static constexpr short kRequested = POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM | POLLRDHUP;
+    static constexpr short kDisconnected = POLLHUP | POLLOUT | POLLWRNORM;
+
+    void ExpectEvents(int fd, short expected) {
+        pollfd event{fd, kRequested, 0};
+        ASSERT_EQ(poll(&event, 1, 0), expected ? 1 : 0) << strerror(errno);
+        EXPECT_EQ(event.revents, expected);
+    }
+
+    void BindLocal(int fd) {
+        sockaddr_storage local{};
+        socklen_t size;
+        if (GetParam() == AF_INET) {
+            auto* addr = reinterpret_cast<sockaddr_in*>(&local);
+            addr->sin_family = AF_INET;
+            addr->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            size = sizeof(*addr);
+        } else {
+            auto* addr = reinterpret_cast<sockaddr_in6*>(&local);
+            addr->sin6_family = AF_INET6;
+            addr->sin6_addr = in6addr_loopback;
+            size = sizeof(*addr);
+        }
+        ASSERT_EQ(bind(fd, reinterpret_cast<sockaddr*>(&local), size), 0) << strerror(errno);
+    }
+};
+
+TEST_P(TcpDisconnectedPoll, EmptyListenerReplacesDisconnectedMask) {
+    Fd fd;
+    fd.Set(socket(GetParam(), SOCK_STREAM, 0));
+    ASSERT_GE(fd.get(), 0);
+    ExpectEvents(fd.get(), kDisconnected);
+    ASSERT_NO_FATAL_FAILURE(BindLocal(fd.get()));
+    ExpectEvents(fd.get(), kDisconnected);
+    ASSERT_EQ(listen(fd.get(), 1), 0);
+    ExpectEvents(fd.get(), 0);
+    ASSERT_EQ(shutdown(fd.get(), SHUT_RD), 0);
+    ExpectEvents(fd.get(), kDisconnected);
+    ASSERT_EQ(listen(fd.get(), 1), 0);
+    ExpectEvents(fd.get(), 0);
+}
+
+TEST_P(TcpDisconnectedPoll, RetryDiscardsRefusedHandshakeEvents) {
+    // Keep the destination bound without listening throughout the test.
+    Fd destination;
+    destination.Set(socket(GetParam(), SOCK_STREAM, 0));
+    ASSERT_GE(destination.get(), 0);
+    ASSERT_NO_FATAL_FAILURE(BindLocal(destination.get()));
+    sockaddr_storage address{};
+    auto* peer = reinterpret_cast<sockaddr*>(&address);
+    socklen_t size = sizeof(address);
+    ASSERT_EQ(getsockname(destination.get(), peer, &size), 0);
+    for (bool bound : {false, true}) {
+        for (bool consume : {false, true}) {
+            SCOPED_TRACE(testing::Message() << "bound=" << bound << " consume=" << consume);
+            Fd fd;
+            fd.Set(socket(GetParam(), SOCK_STREAM | SOCK_NONBLOCK, 0));
+            ASSERT_GE(fd.get(), 0);
+            if (bound) {
+                ASSERT_NO_FATAL_FAILURE(BindLocal(fd.get()));
+            }
+            ASSERT_EQ(connect(fd.get(), peer, size), -1);
+            ASSERT_EQ(errno, EINPROGRESS);
+            pollfd event{fd.get(), 0, 0};
+            ASSERT_EQ(poll(&event, 1, 3000), 1);
+            ASSERT_NE(event.revents & POLLERR, 0);
+            int error = -1;
+            socklen_t len = sizeof(error);
+            if (consume) {
+                ASSERT_EQ(getsockopt(fd.get(), SOL_SOCKET, SO_ERROR, &error, &len), 0);
+                ASSERT_EQ(error, ECONNREFUSED);
+            }
+            ASSERT_EQ(connect(fd.get(), peer, size), -1);
+            EXPECT_EQ(errno, consume ? ECONNABORTED : ECONNREFUSED);
+            ExpectEvents(fd.get(), kDisconnected);
+            ASSERT_EQ(getsockopt(fd.get(), SOL_SOCKET, SO_ERROR, &error, &len), 0);
+            EXPECT_EQ(error, 0);
+            ExpectEvents(fd.get(), kDisconnected);
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(IpFamilies, TcpDisconnectedPoll, testing::Values(AF_INET, AF_INET6));
+
 class TcpConnectCompletion : public testing::TestWithParam<int> {
  protected:
     Fd listener_, client_, accepted_;

@@ -575,8 +575,23 @@ pub(super) struct LocalOutputQueueState {
     pub(super) deferred_routes: DeferredRouteQueue,
     pub(super) frames: usize,
     pub(super) bytes: usize,
+    // Detached metadata only. No packet, completion owner or retry deadline.
+    spare: Option<OutputNode>,
     pub(super) reserved_frames: usize,
     pub(super) reserved_bytes: usize,
+}
+
+impl LocalOutputQueueState {
+    fn release_reservation(&mut self, bytes: usize) {
+        self.reserved_frames -= 1;
+        self.reserved_bytes -= bytes;
+    }
+
+    fn publish_reservation(&mut self, bytes: usize) {
+        self.release_reservation(bytes);
+        self.frames += 1;
+        self.bytes += bytes;
+    }
 }
 
 #[derive(Debug, Default)]
@@ -618,7 +633,7 @@ impl core::ops::Deref for OutputQueueRef<'_> {
 pub(super) struct LocalOutputReservation<'a> {
     output: OutputQueueRef<'a>,
     pub(super) bytes: usize,
-    pub(super) active: bool,
+    // Owning the empty node carries the obligation to release the reservation.
     node: Option<OutputNode>,
 }
 
@@ -816,10 +831,7 @@ impl<'a> LocalOutputReservation<'a> {
     ) {
         debug_assert_eq!(packet.frame.capacity(), self.bytes);
         let mut output = self.output.lock();
-        output.reserved_frames -= 1;
-        output.reserved_bytes -= self.bytes;
-        output.frames += 1;
-        output.bytes += self.bytes;
+        output.publish_reservation(self.bytes);
         let mut node = Self::install_packet(&mut self.node, packet);
         node.value_mut().retry_at = retry_at;
         if let Some(index) = output
@@ -833,7 +845,6 @@ impl<'a> LocalOutputReservation<'a> {
         } else {
             output.backpressured.push_node(node);
         }
-        self.active = false;
     }
 
     pub(super) fn requeue_native_backpressured(
@@ -877,12 +888,8 @@ impl<'a> LocalOutputReservation<'a> {
         debug_assert_eq!(packet.frame.capacity(), self.bytes);
         let node = Self::install_packet(&mut self.node, packet);
         let mut output = self.output.lock();
-        output.reserved_frames -= 1;
-        output.reserved_bytes -= self.bytes;
-        output.frames += 1;
-        output.bytes += self.bytes;
+        output.publish_reservation(self.bytes);
         output.packets.push_node(node);
-        self.active = false;
     }
 
     /// Keep the same reservation across successive fragments. No second
@@ -917,11 +924,7 @@ impl<'a> LocalOutputReservation<'a> {
         ) {
             return Err(Self::restore_node(&mut self.node, node));
         }
-        output.reserved_frames -= 1;
-        output.reserved_bytes -= self.bytes;
-        output.frames += 1;
-        output.bytes += self.bytes;
-        self.active = false;
+        output.publish_reservation(self.bytes);
         Ok(())
     }
 
@@ -954,11 +957,7 @@ impl<'a> LocalOutputReservation<'a> {
                 return ExistingDeferredCommit::Full(packet, self);
             }
         };
-        output.reserved_frames -= 1;
-        output.reserved_bytes -= self.bytes;
-        output.frames += 1;
-        output.bytes += self.bytes;
-        self.active = false;
+        output.publish_reservation(self.bytes);
         ExistingDeferredCommit::Queued(retry_at)
     }
 
@@ -987,23 +986,24 @@ impl<'a> LocalOutputReservation<'a> {
             Ok(resolved) => resolved,
             Err(node) => return Err(Self::restore_node(&mut self.node, node)),
         };
-        output.reserved_frames -= 1;
-        output.reserved_bytes -= self.bytes;
-        output.frames += 1;
-        output.bytes += self.bytes;
-        self.active = false;
+        output.publish_reservation(self.bytes);
         Ok(resolved)
     }
 }
 
 impl Drop for LocalOutputReservation<'_> {
     fn drop(&mut self) {
-        if !self.active {
+        let Some(mut node) = self.node.take() else {
             return;
-        }
+        };
+        debug_assert!(node.value().packet.is_none());
+        node.value_mut().retry_at = smoltcp::time::Instant::from_micros(0);
         let mut output = self.output.lock();
-        output.reserved_frames -= 1;
-        output.reserved_bytes -= self.bytes;
+        output.release_reservation(self.bytes);
+        if output.spare.is_none() {
+            output.spare = Some(node);
+        }
+        // A surplus node is dropped after the output guard.
     }
 }
 
@@ -1134,14 +1134,11 @@ impl LocalInputQueue {
     ) -> Option<LocalOutputReservation<'static>> {
         let mut reservation = iface.common().local_input_queue.reserve_output()?;
         let bytes = reservation.bytes;
-        let active = reservation.active;
         let node = reservation.node.take();
-        reservation.active = false;
         drop(reservation);
         Some(LocalOutputReservation {
             output: OutputQueueRef::Owned(iface),
             bytes,
-            active,
             node,
         })
     }
@@ -1154,15 +1151,17 @@ impl LocalInputQueue {
         if output.frames.saturating_add(output.reserved_frames) >= Self::MAX_FRAMES {
             return None;
         }
-        let node = PreparedNode::try_new(OutputEnvelope::empty()).ok()?;
+        // Keep the node available if deferred-route preparation fails.
+        if output.spare.is_none() {
+            output.spare = Some(PreparedNode::try_new(OutputEnvelope::empty()).ok()?);
+        }
         let frames = output.frames + output.reserved_frames + 1;
         output.deferred_routes.prepare_capacity(frames).ok()?;
         output.reserved_frames += 1;
         Some(LocalOutputReservation {
             output: OutputQueueRef::Borrowed(&self.output),
             bytes: 0,
-            active: true,
-            node: Some(node),
+            node: output.spare.take(),
         })
     }
 
@@ -1234,7 +1233,6 @@ impl LocalInputQueue {
                 LocalOutputReservation {
                     output: OutputQueueRef::Borrowed(&self.output),
                     bytes,
-                    active: true,
                     node: Some(node),
                 },
                 probe_key,
@@ -1452,6 +1450,36 @@ pub(crate) fn input_residency_selftest() -> bool {
         if raced.is_some() || !drained || queue.output.lock().reserved_frames != 0 {
             return Ok(false);
         }
+        // The raced reply returned its empty node. Reuse it without heap
+        // access, but never lend it to two simultaneous reservations.
+        let mut reply = queue.reserve_output().ok_or(SystemError::ENOMEM)?;
+        reply.node.as_mut().unwrap().value_mut().retry_at = smoltcp::time::Instant::from_millis(42);
+        if !reply.try_resize(64) {
+            return Ok(false);
+        }
+        drop(reply);
+        let denied = crate::mm::oom::denial::Scope::enter(true);
+        let reply = queue.reserve_output().ok_or(SystemError::ENOMEM)?;
+        if reply.node.as_ref().unwrap().value().retry_at != smoltcp::time::Instant::from_micros(0)
+            || queue.reserve_output().is_some()
+        {
+            return Ok(false);
+        }
+        drop(reply);
+        drop(denied);
+        {
+            let output = queue.output.lock();
+            if output.reserved_frames != 0 || output.reserved_bytes != 0 || output.spare.is_none() {
+                return Ok(false);
+            }
+        }
+        queue.retire_for_netns_move();
+        let retained = queue.output.lock().spare.is_some();
+        if retained || queue.reserve_output().is_some() {
+            return Ok(false);
+        }
+        queue.activate_after_netns_move();
+        drop(queue.reserve_output().ok_or(SystemError::ENOMEM)?);
         let input = packet(LocalInputQueue::MAX_BYTES)?;
         let pointer = input.ip_packet.as_ptr();
         queue.enqueue(input, || true)?;

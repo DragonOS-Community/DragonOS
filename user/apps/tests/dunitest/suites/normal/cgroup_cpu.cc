@@ -205,6 +205,13 @@ std::string WaitForCpuPeriod(const std::string& group, uint64_t previous) {
 
 class CgroupCpuTest : public ::testing::Test {
  protected:
+  struct RestoreAffinity {
+    cpu_set_t mask;
+    ~RestoreAffinity() {
+      EXPECT_EQ(0, sched_setaffinity(0, sizeof(mask), &mask));
+    }
+  };
+
   void SetUp() override {
     const char* configured = std::getenv("DUNITEST_CPU_PARENT");
     parent_ = configured ? configured : "/sys/fs/cgroup";
@@ -644,12 +651,7 @@ TEST_F(CgroupCpuTest, BlockedSameCpuTaskUsesNewCpuCssOnWake) {
   const int cpu = OneCpu(); ASSERT_GE(cpu, 0);
   cpu_set_t original;
   ASSERT_EQ(0, sched_getaffinity(0, sizeof(original), &original));
-  struct RestoreAffinity {
-    cpu_set_t mask;
-    ~RestoreAffinity() {
-      EXPECT_EQ(0, sched_setaffinity(0, sizeof(mask), &mask));
-    }
-  } restore{original};
+  RestoreAffinity restore{original};
   cpu_set_t singleton;
   CPU_ZERO(&singleton); CPU_SET(cpu, &singleton);
   ASSERT_EQ(0, sched_setaffinity(0, sizeof(singleton), &singleton));
@@ -943,8 +945,30 @@ TEST_F(CgroupCpuTest, CreateChildAndMigrateRunnableTaskWhileAncestorIsThrottled)
   const std::string original = NewChild("limited/original");
   ASSERT_FALSE(original.empty());
   ASSERT_EQ(0, Write(limited + "/cpu.max", "1000 1000000"));
-  int cpu = OneCpu(); ASSERT_GE(cpu, 0);
-  BusyWorker worker(original, 1, cpu); ASSERT_GT(worker.pid(), 0);
+  const int controller = OneCpu();
+  ASSERT_GE(controller, 0);
+  cpu_set_t allowed;
+  ASSERT_EQ(0, sched_getaffinity(0, sizeof(allowed), &allowed));
+  RestoreAffinity restore{allowed};
+  int cpu = controller;
+  for (int i = controller + 1; i < CPU_SETSIZE; ++i) {
+    if (CPU_ISSET(i, &allowed)) {
+      cpu = i;
+      break;
+    }
+  }
+
+  // Inherit the worker CPU before the short quota can run out. Keep the
+  // controller off that CPU so it cannot wake it by running there itself.
+  cpu_set_t singleton;
+  CPU_ZERO(&singleton);
+  CPU_SET(cpu, &singleton);
+  ASSERT_EQ(0, sched_setaffinity(0, sizeof(singleton), &singleton));
+  BusyWorker worker(original, 1, cpu);
+  ASSERT_GT(worker.pid(), 0);
+  CPU_ZERO(&singleton);
+  CPU_SET(controller, &singleton);
+  ASSERT_EQ(0, sched_setaffinity(0, sizeof(singleton), &singleton));
   const uint64_t deadline = Clock(CLOCK_MONOTONIC) + 500000000ULL;
   bool frozen_now = false;
   do {

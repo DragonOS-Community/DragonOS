@@ -333,6 +333,7 @@ pub(crate) fn attach_cpu_group(task: &Arc<ProcessControlBlock>, group: Option<Ar
             task.replace_cpu_accounting_locked(accounting);
             return;
         }
+        let was_idle = fair && queued && super::rq_is_idle_cpu(rq);
         if fair {
             if queued {
                 CompletelyFairScheduler::dequeue(
@@ -361,6 +362,11 @@ pub(crate) fn attach_cpu_group(task: &Arc<ProcessControlBlock>, group: Option<Ar
             }
             if current {
                 CompletelyFairScheduler::set_next_task(rq, task.clone());
+                rq.resched_current();
+            } else if was_idle && rq.nr_running() != 0 {
+                // Moving out of a throttled subtree can expose the first
+                // runnable task without a wakeup. The idle CPU may be halted.
+                super::IDLE_CPUS.clear(cpu);
                 rq.resched_current();
             }
         }

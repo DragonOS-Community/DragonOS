@@ -3,7 +3,6 @@
 use crate::{
     arch::{ipc::signal::X86_64SignalArch, CurrentIrqArch},
     exception::InterruptArch,
-    ipc::signal_types::SignalArch,
     libs::align::SafeForZero,
     mm::VirtAddr,
     process::ProcessManager,
@@ -101,19 +100,22 @@ pub extern "sysv64" fn syscall_handler(frame: &mut TrapFrame) {
     };
     let _ = syscall_handle();
 
-    if ProcessManager::current_pcb()
+    let mut pcb = ProcessManager::current_pcb();
+    if pcb
         .flags()
         .contains(crate::process::ProcessFlags::NEED_MEMORY_HIGH)
     {
         unsafe {
             CurrentIrqArch::interrupt_enable();
         }
+        drop(pcb);
         crate::cgroup::memory::high::handle_user_return();
+        pcb = ProcessManager::current_pcb();
     }
 
     // Handle signals/ptrace-stop before returning to user mode
     unsafe {
-        <X86_64SignalArch as SignalArch>::do_signal_or_restart(frame);
+        X86_64SignalArch::do_signal_or_restart_for_current(frame, pcb);
     }
     syscall_return!(frame.rax as usize, frame, show);
 }

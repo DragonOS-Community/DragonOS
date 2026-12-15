@@ -14,7 +14,9 @@ use crate::{
     exception::InterruptArch,
     ipc::{
         kill::send_signal_to_pid,
-        signal::{force_sig_fault_to_current, restore_saved_sigmask, set_current_blocked},
+        signal::{
+            force_sig_fault_to_current, restore_saved_sigmask_for_current, set_current_blocked,
+        },
         signal_types::{
             PosixSigInfo, SaHandlerType, SigInfo, Sigaction, SigactionType, SignalArch, SignalFlags,
         },
@@ -970,10 +972,10 @@ unsafe fn do_signal(frame: &mut TrapFrame, got_signal: &mut bool, pcb: Arc<Proce
     }
 }
 
-fn try_restart_syscall(frame: &mut TrapFrame) {
+fn try_restart_syscall(frame: &mut TrapFrame, pcb: &Arc<ProcessControlBlock>) {
     defer!({
         // 如果没有信号需要传递，我们只需恢复保存的信号掩码
-        restore_saved_sigmask();
+        restore_saved_sigmask_for_current(pcb);
     });
 
     if unsafe { frame.syscall_nr() }.is_none() {
@@ -1001,16 +1003,17 @@ fn try_restart_syscall(frame: &mut TrapFrame) {
 
 pub struct X86_64SignalArch;
 
-impl SignalArch for X86_64SignalArch {
-    /// 处理信号，并尝试重启系统调用
-    ///
-    /// 参考： https://code.dragonos.org.cn/xref/linux-6.1.9/arch/x86/kernel/signal.c#865
-    unsafe fn do_signal_or_restart(frame: &mut TrapFrame) {
-        crate::security::keys::apply_pending_session_keyring();
+impl X86_64SignalArch {
+    /// The caller must transfer its current task reference. Fatal signal
+    /// delivery can terminate the task without unwinding the kernel stack.
+    pub(crate) unsafe fn do_signal_or_restart_for_current(
+        frame: &mut TrapFrame,
+        pcb: Arc<ProcessControlBlock>,
+    ) {
+        crate::security::keys::apply_pending_session_keyring(&pcb);
         // Before returning to user space, check JOBCTL_TRAP_STOP and initiate a
         // PTRACE_EVENT_STOP ptrace_stop.
         // Sources: a fork'd seized child's initial stop, PTRACE_INTERRUPT, ptraced group-stop.
-        let pcb = ProcessManager::current_pcb();
         let debug_restore = pcb.flags().contains(ProcessFlags::PENDING_DEBUG);
         defer! {
             if debug_restore {
@@ -1058,12 +1061,15 @@ impl SignalArch for X86_64SignalArch {
         // A delivery stop may have resumed inside do_signal. Recheck even
         // before entering a newly installed user handler.
         handle_user_stops(&pcb);
-        drop(pcb);
-
-        if got_signal {
-            return;
+        if !got_signal {
+            try_restart_syscall(frame, &pcb);
         }
-        try_restart_syscall(frame);
+    }
+}
+
+impl SignalArch for X86_64SignalArch {
+    unsafe fn do_signal_or_restart(frame: &mut TrapFrame) {
+        Self::do_signal_or_restart_for_current(frame, ProcessManager::current_pcb());
     }
 
     fn sys_rt_sigreturn(trap_frame: &mut TrapFrame) -> u64 {

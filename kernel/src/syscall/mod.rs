@@ -87,13 +87,18 @@ impl Syscall {
             let _ = current_pcb.ptrace_report_syscall(false, nr_raw as u64, &seccomp_args);
             return Ok(frame.get_syscall_return());
         }
-        // Seccomp and syscall handlers may terminate without unwinding this stack.
-        drop(current_pcb);
         let mut dispatch_nr = nr_raw as usize;
         let mut dispatch_args = crate::process::seccomp::frame_syscall_args(frame);
         seccomp_args = dispatch_args;
         let mut seccomp_skipped = false;
-        match crate::process::seccomp::secure_computing(dispatch_nr, &seccomp_args, frame) {
+        // Transfer ownership so a fatal filter action can drop the last local
+        // reference before exiting without unwinding this stack.
+        match crate::process::seccomp::secure_computing(
+            current_pcb,
+            dispatch_nr,
+            &seccomp_args,
+            frame,
+        ) {
             Ok(crate::process::seccomp::SeccompDecision::Allow) => {}
             Ok(crate::process::seccomp::SeccompDecision::AllowAfterTrace) => {
                 // Linux reloads the syscall number after entry work because

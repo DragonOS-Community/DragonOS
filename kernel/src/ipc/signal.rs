@@ -1016,7 +1016,11 @@ impl ProcessControlBlock {
 }
 /// 参考 https://code.dragonos.org.cn/xref/linux-6.1.9/include/linux/sched/signal.h?fi=restore_saved_sigmask#547
 pub fn restore_saved_sigmask() {
-    let pcb = ProcessManager::current_pcb();
+    restore_saved_sigmask_for_current(&ProcessManager::current_pcb());
+}
+
+pub(crate) fn restore_saved_sigmask_for_current(pcb: &Arc<ProcessControlBlock>) {
+    debug_assert!(ProcessManager::is_current(pcb));
     // Only current publishes RESTORE_SIG_MASK. Avoid a flags RMW on the usual
     // return path; retain the atomic clear to preserve other CPUs' flag updates.
     if pcb.flags().contains(ProcessFlags::RESTORE_SIG_MASK)

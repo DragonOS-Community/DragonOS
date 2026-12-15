@@ -486,7 +486,7 @@ impl SignalArch for RiscV64SignalArch {
             return;
         }
         CurrentIrqArch::interrupt_enable();
-        crate::security::keys::apply_pending_session_keyring();
+        crate::security::keys::apply_pending_session_keyring(&ProcessManager::current_pcb());
         while ProcessManager::current_pcb().ptrace_handle_pending_stop() {}
 
         let mut got_signal = false;

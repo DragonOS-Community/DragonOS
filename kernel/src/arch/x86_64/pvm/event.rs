@@ -220,7 +220,7 @@ unsafe extern "C" fn pvm_dispatch_user_event(regs: &mut TrapFrame, syscall: u32)
         None => syscall_handler(regs),
         Some(14) => handle_page_fault(regs, error, VirtAddr::new(fault_address.unwrap() as usize)),
         Some(0x80) => do_general_protection(regs, 0),
-        Some(vector @ 32..=255) => dispatch_pvm_irq(regs, vector),
+        Some(vector @ 32..=255) => dispatch_pvm_irq(regs, vector, true),
         Some(vector) => {
             if !dispatch_pvm_user_exception(regs, vector, error) {
                 pvm_unhandled_runtime_event();
@@ -284,7 +284,7 @@ unsafe extern "C" fn pvm_dispatch_supervisor_event(
     };
     let vector = (event.vector_error >> 32) as u32;
     if interrupt != 0 {
-        dispatch_pvm_irq(&mut regs, vector);
+        dispatch_pvm_irq(&mut regs, vector, false);
         if vector == crate::arch::driver::apic::apic_timer::APIC_TIMER_IRQ_NUM.data() {
             super::bsp::note_timer_event();
         }

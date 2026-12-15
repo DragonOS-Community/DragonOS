@@ -11,7 +11,10 @@ use crate::exception::{ebreak::EBreak, extable::ExceptionTableManager};
 use crate::{
     arch::{ipc::signal::Signal, syscall::syscall_handler, CurrentIrqArch, MMArch},
     driver::{clocksource::timer_riscv::RiscVSbiTimer, irqchip::riscv_intc::riscv_intc_irq},
-    exception::{interrupt_context::handle_irq, InterruptArch},
+    exception::{
+        interrupt_context::{handle_irq, IrqReturn},
+        InterruptArch,
+    },
     ipc::{signal::force_sig_fault_to_current, signal_types::SEGV_ACCERR},
     mm::VirtAddr,
     process::ProcessManager,
@@ -90,7 +93,13 @@ unsafe extern "C" fn riscv64_do_irq(trap_frame: &mut TrapFrame) {
     if trap_frame.cause.is_interrupt() {
         handle_irq(|_| {
             riscv64_do_interrupt(trap_frame);
-            trap_frame.cause.code() as u32 == RiscVSbiTimer::TIMER_IRQ.data()
+            if trap_frame.cause.code() as u32 == RiscVSbiTimer::TIMER_IRQ.data() {
+                IrqReturn::Preempt { forced: true }
+            } else if from_user && trap_frame.is_from_user() {
+                IrqReturn::User
+            } else {
+                IrqReturn::Preempt { forced: false }
+            }
         });
     } else if trap_frame.cause.is_exception() {
         riscv64_do_exception(trap_frame);

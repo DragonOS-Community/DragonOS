@@ -334,10 +334,11 @@ impl Drop for SoftirqActiveGuard<'_> {
 ///
 /// Callers must enter with local IRQs disabled.  Handlers may temporarily
 /// enable IRQs, but this function always returns with them disabled.
-pub(crate) fn do_softirq() {
+/// Pass the pinned executor back to IRQ exit for its reschedule check.
+pub(crate) fn do_softirq() -> Option<Arc<ProcessControlBlock>> {
     // BH disabled => 不执行 softirq（避免进程态持锁被打断后在 softirq 再取锁死锁）
     if bottom_half::is_local_bh_disabled() {
-        return;
+        return None;
     }
 
     let vectors = softirq_vectors();
@@ -345,13 +346,13 @@ pub(crate) fn do_softirq() {
     let cpu = smp_get_processor_id();
     let local = vectors.local(cpu);
     if local.pending.load(Ordering::Acquire) == 0 {
-        return;
+        return None;
     }
 
     // IRQ exit can interrupt BH restoration or softirqd. Keep pending intact
     // for the outer executor and preserve its per-CPU accounting start time.
     if local.active.load(Ordering::Relaxed) {
-        return;
+        return None;
     }
 
     fence(Ordering::SeqCst);
@@ -367,6 +368,7 @@ pub(crate) fn do_softirq() {
         unsafe { IrqTime::account_softirq(cpu, run) };
     }
     fence(Ordering::SeqCst);
+    Some(current)
 }
 
 /// Start permanent per-CPU residual-work executors after SMP initialization.

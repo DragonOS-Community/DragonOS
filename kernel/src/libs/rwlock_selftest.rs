@@ -358,6 +358,10 @@ pub(crate) fn run_rwlock_selftests() -> (usize, usize, String) {
     let ticket = lock.register_waiting_writer().unwrap();
     let preempt_before = ProcessManager::current_pcb().preempt_count();
     let irq_before = CurrentIrqArch::is_irq_enabled();
+    // A writer queued after the reader sampled an empty lock. The failed
+    // CAS must recheck admission against the newly published pending count.
+    let stale_reader_blocked = !admit_reader_slow(&lock.lock, 0, false)
+        && lock.lock.load(Ordering::Relaxed) == PENDING_WRITER_ONE;
     let reader_blocked = lock.try_read().is_none();
     let upgradeable_blocked = lock.try_upgradeable_read().is_none();
     let writer_barge_blocked = lock.try_write().is_none();
@@ -391,6 +395,16 @@ pub(crate) fn run_rwlock_selftests() -> (usize, usize, String) {
     let interrupt_reader = lock.try_read();
     let interrupt_reader_ok = interrupt_reader.as_ref().is_some_and(|guard| **guard == 7);
     drop(interrupt_reader);
+    let irq_reader_ok = lock
+        .try_read_irqsave()
+        .is_some_and(|reader| !CurrentIrqArch::is_irq_enabled() && *reader == 7);
+    let limits = RwLock::new(());
+    let irq_rejects_owners = [WRITER, UPGRADED, READER_MASK].into_iter().all(|blocked| {
+        let state = blocked | PENDING_WRITER_ONE;
+        limits.lock.store(state, Ordering::Relaxed);
+        limits.try_read_irqsave().is_none() && limits.lock.load(Ordering::Relaxed) == state
+    });
+    limits.lock.store(0, Ordering::Relaxed);
     drop(hardirq);
     ProcessManager::preempt_enable();
 
@@ -400,7 +414,8 @@ pub(crate) fn run_rwlock_selftests() -> (usize, usize, String) {
     drop(writer);
     report.case(
         "pending_blocks_new_owners",
-        reader_blocked
+        stale_reader_blocked
+            && reader_blocked
             && upgradeable_blocked
             && writer_barge_blocked
             && irq_reader_blocked
@@ -408,6 +423,9 @@ pub(crate) fn run_rwlock_selftests() -> (usize, usize, String) {
             && nested_reader_blocked
             && nested_state_restored
             && interrupt_reader_ok
+            && irq_reader_ok
+            && irq_rejects_owners
+            && CurrentIrqArch::is_irq_enabled() == irq_before
             && writer_acquired
             && ProcessManager::current_pcb().preempt_count() == preempt_before
             && !lock.has_waiting_writer(),

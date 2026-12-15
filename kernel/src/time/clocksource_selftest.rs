@@ -93,6 +93,22 @@ pub(crate) fn run_clocksource_selftests() -> (usize, usize, String) {
         failed: 0,
     };
 
+    let work = WatchdogWork::new();
+    let early = work.request();
+    let worker = ProcessManager::current_pcb();
+    work.worker.init(Arc::downgrade(&worker));
+    report.case(
+        "watchdog_work_handoff",
+        early.is_none()
+            && work.take_pending()
+            && work
+                .request()
+                .is_some_and(|task| Arc::ptr_eq(&worker, &task))
+            && work.request().is_none()
+            && work.take_pending()
+            && !work.take_pending(),
+    );
+
     let valid = ClocksourceData {
         name: "valid".into(),
         rating: 100,

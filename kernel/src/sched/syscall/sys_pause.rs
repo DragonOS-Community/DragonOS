@@ -4,7 +4,11 @@ use crate::arch::{interrupt::TrapFrame, CurrentIrqArch};
 use crate::exception::InterruptArch;
 use crate::syscall::table::FormattedSyscallParam;
 use crate::syscall::table::Syscall;
-use crate::{arch::syscall::nr::SYS_PAUSE, process::ProcessManager};
+use crate::{
+    arch::syscall::nr::SYS_PAUSE,
+    process::{ProcessManager, ProcessState},
+    sched::PreparedSleep,
+};
 use system_error::SystemError;
 
 /// pause系统调用处理器
@@ -30,10 +34,7 @@ impl Syscall for SysPauseHandle {
         // 禁用中断
         let irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
 
-        // 设置进程为可中断睡眠状态
-        ProcessManager::mark_sleep(true)?;
-
-        crate::sched::schedule_prepared(irq_guard);
+        PreparedSleep::new(irq_guard, ProcessState::Blocked(true))?.schedule(false);
 
         // After POKEUSER changes rax, try_restart_syscall uses it to decide whether to restart.
         Err(SystemError::ERESTARTNOHAND)

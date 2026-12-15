@@ -6,8 +6,8 @@ use crate::arch::syscall::nr::SYS_RT_SIGSUSPEND;
 use crate::arch::CurrentIrqArch;
 use crate::exception::InterruptArch;
 use crate::ipc::signal::set_user_sigmask;
-use crate::process::ProcessManager;
-use crate::sched::schedule_prepared;
+use crate::process::ProcessState;
+use crate::sched::PreparedSleep;
 use crate::{
     mm::VirtAddr,
     syscall::{
@@ -45,18 +45,16 @@ impl Syscall for SysRtSigSuspend {
         mask -= SigSet::SIGKILL;
         mask -= SigSet::SIGSTOP;
 
-        let pcb = ProcessManager::current_pcb();
-
         set_user_sigmask(&mut mask);
         log::trace!("Process enter rt_sigsuspend, new mask: {mask:?}");
         loop {
             let irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
-            ProcessManager::mark_sleep(true)?;
-            if Signal::signal_pending_state(true, false, &pcb) {
-                ProcessManager::undo_mark_sleep();
+            let sleep = PreparedSleep::new(irq_guard, ProcessState::Blocked(true))?;
+            if Signal::signal_pending_state(true, false, sleep.current()) {
+                sleep.cancel();
                 return Err(SystemError::ERESTARTNOHAND);
             }
-            schedule_prepared(irq_guard);
+            sleep.schedule(false);
         }
     }
 

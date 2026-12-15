@@ -7,6 +7,7 @@ use system_error::SystemError;
 pub(crate) struct Report {
     pub(crate) setup: bool,
     pub(crate) leaf_switch: bool,
+    pub(crate) migration_sibling: bool,
     pub(crate) current_accounting: bool,
     pub(crate) token_preserved: bool,
     pub(crate) b_eligible: bool,
@@ -23,6 +24,7 @@ impl Report {
         self.setup
             && self.current_accounting
             && self.leaf_switch
+            && self.migration_sibling
             && self.token_preserved
             && self.b_eligible
             && self.edf_b
@@ -191,6 +193,42 @@ pub(crate) fn run() -> Result<Report, SystemError> {
             .pick_eevdf_entity(Some(&group))
             .is_some_and(|e| Arc::ptr_eq(&e, &competitor));
 
+        // Leave just the running group at the root and migrate its current
+        // leaf. Use the private CFS dequeue to avoid changing global load.
+        root.force_mut().inner_dequeue_entity(&competitor);
+        root.force_mut().account_entity_dequeue(&competitor);
+        competitor.force_mut().on_rq = OnRq::None;
+        locked.set_current(Arc::downgrade(&second));
+        second.sched_info().set_on_rq(OnRq::Migrating);
+        child
+            .force_mut()
+            .dequeue_entity(&two, DequeueFlag::DEQUEUE_MOVE);
+        child.force_mut().h_nr_running = 1;
+        root.force_mut().h_nr_running = 1;
+        locked.nr_running.store(1, Ordering::Relaxed);
+
+        // With no queued root or buddy, clearing current before selection
+        // would hide the sibling even though it is runnable.
+        let sole_group = root.is_curr(&group)
+            && root.entities.leftmost().is_none()
+            && root.next().is_none()
+            && child.next().is_none();
+        root.force_mut().set_current(Weak::new());
+        let hidden = CompletelyFairScheduler::pick_next_task(locked).is_none();
+        root.force_mut().set_current(Arc::downgrade(&group));
+        let token = group.vlag;
+        let sibling = CompletelyFairScheduler::pick_next_task(locked);
+        if let Some(next) = sibling.filter(|_| report.leaf_switch) {
+            CompletelyFairScheduler::switch_task(&second, &next);
+            report.migration_sibling = sole_group
+                && hidden
+                && Arc::ptr_eq(&next, &first)
+                && root.is_curr(&group)
+                && child.is_curr(&one)
+                && group.vlag == token
+                && two.timeline_node.is_some();
+        }
+
         // Retrieve each real prepared node; retain every payload owner until
         // after unlocking, including any unexpected retired PELT node chain.
         root.force_mut().set_current(Weak::new());
@@ -200,12 +238,7 @@ pub(crate) fn run() -> Result<Report, SystemError> {
                 queue.force_mut().inner_dequeue_entity(&entity);
             }
         }
-        for (queue, entity) in [
-            (&root, &group),
-            (&root, &competitor),
-            (&child, &one),
-            (&child, &two),
-        ] {
+        for (queue, entity) in [(&root, &group), (&child, &one)] {
             queue.force_mut().account_entity_dequeue(entity);
             entity.force_mut().on_rq = OnRq::None;
         }

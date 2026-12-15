@@ -305,7 +305,7 @@ pub trait Scheduler {
     /// ## 在进程fork时，如需加入cfs，则调用
     fn task_fork(pcb: Arc<ProcessControlBlock>);
 
-    fn put_prev_task(rq: &mut CpuRunQueue, prev: Arc<ProcessControlBlock>);
+    fn put_prev_task(rq: &mut CpuRunQueue, prev: &Arc<ProcessControlBlock>);
 }
 
 #[derive(Debug)]
@@ -707,10 +707,10 @@ impl CpuRunQueue {
     pub(crate) fn put_prev_task_for_class(
         &mut self,
         class: SchedClass,
-        pcb: Arc<ProcessControlBlock>,
+        pcb: &Arc<ProcessControlBlock>,
     ) {
         match class {
-            SchedClass::Stop => self.account_stop_runtime(&pcb),
+            SchedClass::Stop => self.account_stop_runtime(pcb),
             SchedClass::Realtime => RealtimeScheduler::put_prev_task(self, pcb),
             SchedClass::Fair => CompletelyFairScheduler::put_prev_task(self, pcb),
             SchedClass::Idle => IdleScheduler::put_prev_task(self, pcb),
@@ -720,7 +720,7 @@ impl CpuRunQueue {
     pub(crate) fn set_next_task_for_class(
         &mut self,
         class: SchedClass,
-        pcb: Arc<ProcessControlBlock>,
+        pcb: &Arc<ProcessControlBlock>,
     ) {
         match class {
             SchedClass::Stop => {
@@ -1092,8 +1092,8 @@ impl CpuRunQueue {
                     CompletelyFairScheduler::switch_task(prev, &next);
                 }
                 (previous_class, selected_class) => {
-                    self.put_prev_task_for_class(previous_class, prev.clone());
-                    self.set_next_task_for_class(selected_class, next.clone());
+                    self.put_prev_task_for_class(previous_class, prev);
+                    self.set_next_task_for_class(selected_class, &next);
                 }
             }
         }
@@ -1424,14 +1424,9 @@ fn schedule_switch(sched_mod: SchedMode, prev: Arc<ProcessControlBlock>) {
                 DequeueFlag::DEQUEUE_MOVE | DequeueFlag::DEQUEUE_NOCLOCK,
             );
 
-            if prev.sched_info().sched_class() == SchedClass::Fair {
-                let mut se = prev.sched_info().sched_entity();
-                crate::sched::fair::FairSchedEntity::for_each_in_group(&mut se, |se| {
-                    se.cfs_rq().force_mut().set_current(Weak::default());
-                    (true, true)
-                });
-            }
-
+            // A runnable parent is still current and therefore absent from
+            // its timeline. Leave the chain intact until pick_next_task
+            // selects a sibling or puts the previous group back on the tree.
             // Keep task_cpu unstable until the switch tail owns pi_lock and
             // commits the destination enqueue. External task_rq_lock-style
             // operations must not mutate scheduler state against the old rq

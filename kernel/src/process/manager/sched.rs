@@ -439,7 +439,7 @@ impl ProcessManager {
                 );
             }
             if running {
-                rq.put_prev_task_for_class(old_class, pcb.clone());
+                rq.put_prev_task_for_class(old_class, pcb);
             }
             if account_class_change
                 && old_class == SchedClass::Fair
@@ -481,7 +481,7 @@ impl ProcessManager {
                 rq.enqueue_task(pcb.clone(), flags);
             }
             if running {
-                rq.set_next_task_for_class(new_class, pcb.clone());
+                rq.set_next_task_for_class(new_class, pcb);
             }
 
             rq.check_scheduler_changed(pcb, old_class, old_prio);
@@ -608,7 +608,7 @@ impl ProcessManager {
             );
         }
         if running {
-            rq.put_prev_task_for_class(class, pcb.clone());
+            rq.put_prev_task_for_class(class, pcb);
         }
 
         let old_prio = pcb.sched_info().prio();
@@ -639,7 +639,7 @@ impl ProcessManager {
             );
         }
         if running {
-            rq.set_next_task_for_class(class, pcb.clone());
+            rq.set_next_task_for_class(class, pcb);
         }
 
         rq.check_scheduler_changed(pcb, class, old_prio);

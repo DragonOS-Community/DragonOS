@@ -456,7 +456,7 @@ impl RealtimeScheduler {
     /// Start charging the selected realtime task on this runqueue.
     pub fn set_next_task(
         rq: &mut super::CpuRunQueue,
-        _pcb: alloc::sync::Arc<crate::process::ProcessControlBlock>,
+        _pcb: &alloc::sync::Arc<crate::process::ProcessControlBlock>,
     ) {
         rq.rt.set_current(rq.clock_task);
         if rq.rt.is_throttled() {
@@ -557,7 +557,7 @@ impl Scheduler for RealtimeScheduler {
 
     fn task_fork(_pcb: Arc<ProcessControlBlock>) {}
 
-    fn put_prev_task(rq: &mut CpuRunQueue, _prev: Arc<ProcessControlBlock>) {
+    fn put_prev_task(rq: &mut CpuRunQueue, _prev: &Arc<ProcessControlBlock>) {
         Self::update_bandwidth(rq, SchedClass::Realtime);
         rq.rt.clear_current();
     }

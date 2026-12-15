@@ -8,14 +8,16 @@ use core::{
 use x86::{
     dtables::{lgdt, DescriptorTablePointer},
     segmentation::SegmentSelector,
-    task::load_tr,
     Ring,
 };
 
 use crate::{
     arch::{
         mm::{LockedFrameAllocator, PageMapper},
-        process::{io_bitmap::TaskIoBitmap, table::DragonOsTss},
+        process::{
+            io_bitmap::TaskIoBitmap,
+            table::{load_task_register, DragonOsTss},
+        },
         MMArch,
     },
     libs::spinlock::SpinLock,
@@ -186,7 +188,7 @@ pub(super) unsafe fn bind_virtual_tr() {
         limit: (size_of::<[u64; GDT.len()]>() - 1) as u16,
     };
     lgdt(&pointer);
-    load_tr(SegmentSelector::new(TSS_SELECTOR_INDEX as u16, Ring::Ring0));
+    load_task_register(SegmentSelector::new(TSS_SELECTOR_INDEX as u16, Ring::Ring0));
 }
 
 /// Caller keeps virtual IRQs masked through the return to user mode.

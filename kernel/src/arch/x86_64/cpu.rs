@@ -29,17 +29,20 @@ use crate::{
 };
 
 /// 获取当前CPU的逻辑编号
-#[inline]
+#[inline(never)]
 #[cfg(not(feature = "pvm"))]
 pub fn current_cpu_id() -> ProcessorId {
     if !SMP_BOOT_DATA.is_initialized() {
         return ProcessorId::new(0);
     }
 
-    if let Some(cpu) = TSSManager::current_cpu_from_tr() {
-        return cpu;
-    }
+    TSSManager::current_cpu_from_tr().unwrap_or_else(cpu_from_apic)
+}
 
+#[cfg(not(feature = "pvm"))]
+#[cold]
+#[inline(never)]
+fn cpu_from_apic() -> ProcessorId {
     let x2apic_id = current_x2apic_physical_id();
     if let Some(apic_id) = x2apic_id {
         if let Some(cpu_id) = phys_apic_id_to_cpu_id(apic_id) {

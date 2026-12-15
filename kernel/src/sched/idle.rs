@@ -69,7 +69,7 @@ impl Scheduler for IdleScheduler {
 
     fn put_prev_task(
         _rq: &mut super::CpuRunQueue,
-        _prev: alloc::sync::Arc<crate::process::ProcessControlBlock>,
+        _prev: &alloc::sync::Arc<crate::process::ProcessControlBlock>,
     ) {
         // Nothing todo
     }

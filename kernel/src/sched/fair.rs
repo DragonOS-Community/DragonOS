@@ -223,12 +223,12 @@ impl FairSchedEntity {
             let cfs_rq = binding.force_mut();
 
             if let Some(next) = cfs_rq.next.upgrade() {
-                if !Arc::ptr_eq(&next, &se) {
-                    return (false, true);
+                if !Arc::ptr_eq(&next, se) {
+                    return false;
                 }
             }
             cfs_rq.next = Weak::new();
-            return (true, true);
+            true
         });
     }
 
@@ -263,42 +263,14 @@ impl FairSchedEntity {
         }
     }
 
-    /// 遍历se组，如果返回false则需要调用的函数return，
-    /// 会将se指向其顶层parent
-    /// 该函数会改变se指向
-    /// 参数：
-    /// - se: 对应调度实体
-    /// - f: 对调度实体执行操作的闭包，返回值对应(no_break,should_continue),no_break为假时，退出循环，should_continue为假时表示需要将调用者return
-    ///
-    /// 返回值：
-    /// - bool: 是否需要调度者return
-    /// - Option<Arc<FairSchedEntity>>：最终se的指向
-    pub fn for_each_in_group(
-        se: &mut Arc<FairSchedEntity>,
-        mut f: impl FnMut(Arc<FairSchedEntity>) -> (bool, bool),
-    ) -> (bool, Option<Arc<FairSchedEntity>>) {
-        let mut should_continue;
-        let ret;
-        // 这一步是循环计算,直到根节点
-        // 比如有任务组 A ，有进程B，B属于A任务组，那么B的时间分配依赖于A组的权重以及B进程自己的权重
-        loop {
-            let (no_break, flag) = f(se.clone());
-            should_continue = flag;
-            if !no_break || !should_continue {
-                ret = Some(se.clone());
-                break;
-            }
-
-            let parent = se.parent();
-            if parent.is_none() {
-                ret = None;
-                break;
-            }
-
-            *se = parent.unwrap();
+    /// Visit each level under the runqueue lock. Stop at the first
+    /// rejected entity or the root, leaving the cursor there for callers
+    /// that continue comparing scheduling groups.
+    pub(super) fn for_each_in_group(se: &mut Arc<Self>, mut visit: impl FnMut(&Arc<Self>) -> bool) {
+        while visit(se) {
+            let Some(parent) = se.parent() else { break };
+            *se = parent;
         }
-
-        (should_continue, ret)
     }
 
     pub fn runnable(&self) -> u64 {
@@ -578,7 +550,7 @@ impl CfsRunQueue {
         let mut se = entity.clone();
         FairSchedEntity::for_each_in_group(&mut se, |se| {
             if !se.on_rq() {
-                return (false, true);
+                return false;
             }
             let binding = se.cfs_rq();
             let parent = binding.force_mut();
@@ -587,7 +559,7 @@ impl CfsRunQueue {
             } else {
                 parent.idle_h_nr_running -= delta;
             }
-            (!parent.is_idle(), true)
+            !parent.is_idle()
         });
     }
 
@@ -880,7 +852,7 @@ impl CfsRunQueue {
                 .load
                 .calculate_delta(slice, se.load.weight);
 
-            (true, true)
+            true
         });
 
         if SCHED_FEATURES.contains(SchedFeature::BASE_SLICE) {
@@ -895,7 +867,7 @@ impl CfsRunQueue {
 
     /// ## 在时间片到期时检查当前任务是否需要被抢占，
     /// 如果需要，则抢占当前任务，并确保不会由于与其他任务的“好友偏爱（buddy favours）”而重新选举为下一个运行的任务。
-    pub fn check_preempt_tick(&mut self, curr: Arc<FairSchedEntity>) {
+    pub fn check_preempt_tick(&mut self, curr: &Arc<FairSchedEntity>) {
         let delta_exec = curr
             .sum_exec_runtime
             .saturating_sub(curr.prev_sum_exec_runtime);
@@ -919,13 +891,13 @@ impl CfsRunQueue {
             return;
         }
 
-        let Some(next) = self.pick_eevdf_entity(Some(&curr)) else {
+        let Some(next) = self.pick_eevdf_entity(Some(curr)) else {
             return;
         };
 
-        if !Arc::ptr_eq(&next, &curr) {
+        if !Arc::ptr_eq(&next, curr) {
             self.rq().resched_current();
-            self.clear_buddies(&curr);
+            self.clear_buddies(curr);
         }
     }
 
@@ -938,11 +910,11 @@ impl CfsRunQueue {
     }
 
     /// 处理调度实体的时间片到期事件
-    pub fn entity_tick(&mut self, curr: Arc<FairSchedEntity>, queued: bool) {
+    pub fn entity_tick(&mut self, curr: &Arc<FairSchedEntity>, queued: bool) {
         // 更新当前调度实体的运行时间统计信息
         self.update_current();
 
-        self.update_load_avg(&curr, UpdateAvgFlags::UPDATE_TG);
+        self.update_load_avg(curr, UpdateAvgFlags::UPDATE_TG);
 
         // 更新组调度相关
         curr.update_cfs_group();
@@ -1435,7 +1407,7 @@ impl CfsRunQueue {
     }
 
     /// 将前一个调度的task放回队列
-    pub fn put_prev_entity(&mut self, prev: Arc<FairSchedEntity>) {
+    pub fn put_prev_entity(&mut self, prev: &Arc<FairSchedEntity>) {
         if prev.on_rq() {
             self.update_current();
         }
@@ -1445,7 +1417,7 @@ impl CfsRunQueue {
         self.check_runtime();
 
         if prev.on_rq() {
-            self.inner_enqueue_entity(&prev);
+            self.inner_enqueue_entity(prev);
         }
 
         self.set_current(Weak::default());
@@ -1829,7 +1801,7 @@ impl CompletelyFairScheduler {
         let mut entity = task.sched_info().sched_entity();
         FairSchedEntity::for_each_in_group(&mut entity, |entity| {
             entity.cfs_rq().force_mut().update_current();
-            (true, true)
+            true
         });
     }
 
@@ -1928,12 +1900,12 @@ impl CompletelyFairScheduler {
         }
     }
 
-    pub fn set_next_task(_rq: &mut CpuRunQueue, next: Arc<ProcessControlBlock>) {
+    pub fn set_next_task(_rq: &mut CpuRunQueue, next: &Arc<ProcessControlBlock>) {
         let mut se = next.sched_info().sched_entity();
         FairSchedEntity::for_each_in_group(&mut se, |se| {
             let cfs = se.cfs_rq();
-            cfs.force_mut().set_next_entity(&se);
-            (true, true)
+            cfs.force_mut().set_next_entity(se);
+            true
         });
     }
 
@@ -1947,7 +1919,7 @@ impl CompletelyFairScheduler {
             let previous_rq = previous.cfs_rq();
             let selected_rq = selected.cfs_rq();
             if Arc::ptr_eq(&previous_rq, &selected_rq) {
-                previous_rq.force_mut().put_prev_entity(previous);
+                previous_rq.force_mut().put_prev_entity(&previous);
                 previous_rq.force_mut().set_next_entity(&selected);
                 return;
             }
@@ -1958,7 +1930,7 @@ impl CompletelyFairScheduler {
             let selected_depth = selected.depth;
             if previous_depth >= selected_depth {
                 let parent = previous.parent().expect("disjoint Fair entity roots");
-                previous_rq.force_mut().put_prev_entity(previous);
+                previous_rq.force_mut().put_prev_entity(&previous);
                 previous = parent;
             }
             if selected_depth >= previous_depth {
@@ -2135,16 +2107,16 @@ impl Scheduler for CompletelyFairScheduler {
         {
             FairSchedEntity::for_each_in_group(&mut pse, |se| {
                 if !se.on_rq() {
-                    return (false, true);
+                    return false;
                 }
 
                 if se.is_idle() {
-                    return (false, true);
+                    return false;
                 }
 
-                se.cfs_rq().force_mut().next = Arc::downgrade(&se);
+                se.cfs_rq().force_mut().next = Arc::downgrade(se);
 
-                return (true, true);
+                true
             });
             true
         } else {
@@ -2230,12 +2202,11 @@ impl Scheduler for CompletelyFairScheduler {
         let mut se = pcb.sched_info().sched_entity();
 
         FairSchedEntity::for_each_in_group(&mut se, |se| {
-            let binding = se.clone();
-            let binding = binding.cfs_rq();
+            let binding = se.cfs_rq();
             let cfs_rq = binding.force_mut();
 
             cfs_rq.entity_tick(se, queued);
-            (true, true)
+            true
         });
     }
 
@@ -2283,14 +2254,14 @@ impl Scheduler for CompletelyFairScheduler {
         }
     }
 
-    fn put_prev_task(_rq: &mut CpuRunQueue, prev: Arc<ProcessControlBlock>) {
+    fn put_prev_task(_rq: &mut CpuRunQueue, prev: &Arc<ProcessControlBlock>) {
         let mut se = prev.sched_info().sched_entity();
 
         FairSchedEntity::for_each_in_group(&mut se, |se| {
             let cfs = se.cfs_rq();
             cfs.force_mut().put_prev_entity(se);
 
-            return (true, true);
+            true
         });
     }
 }

@@ -1005,6 +1005,48 @@ TEST_F(CgroupCpuTest, CreateChildAndMigrateRunnableTaskWhileAncestorIsThrottled)
   // also checks retirement of an empty queue with inherited throttle state.
 }
 
+TEST_F(CgroupCpuTest, CurrentMigrationLeavesRunnableSiblingOnSource) {
+  cpu_set_t allowed;
+  ASSERT_EQ(0, sched_getaffinity(0, sizeof(allowed), &allowed));
+  std::vector<int> cpus;
+  for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+    if (CPU_ISSET(cpu, &allowed)) cpus.push_back(cpu);
+  }
+  if (cpus.size() < 2) GTEST_SKIP() << "requires two allowed CPUs";
+
+  // Keep the observer off the source CPU so polling cannot wake it.
+  RestoreAffinity restore{allowed};
+  cpu_set_t source, target;
+  CPU_ZERO(&source); CPU_SET(cpus[1], &source);
+  CPU_ZERO(&target); CPU_SET(cpus[0], &target);
+  ASSERT_EQ(0, sched_setaffinity(0, sizeof(target), &target));
+  BusyWorker sibling(node_, 1, cpus[1]);
+  ASSERT_GT(sibling.pid(), 0);
+  const uint64_t ready = Clock(CLOCK_MONOTONIC) + 1000000000ULL;
+  while (Usage(node_) < 10000 && Clock(CLOCK_MONOTONIC) < ready) usleep(1000);
+  ASSERT_GE(Usage(node_), 10000U);
+
+  child_ = fork();
+  ASSERT_GE(child_, 0);
+  if (child_ == 0) {
+    if (Write(node_ + "/cgroup.procs", std::to_string(getpid())) != 0) _exit(1);
+    if (sched_setaffinity(0, sizeof(source), &source) != 0) _exit(2);
+    if (sched_getcpu() != cpus[1]) _exit(3);
+    if (sched_setaffinity(0, sizeof(target), &target) != 0) _exit(4);
+    _exit(sched_getcpu() == cpus[0] ? 0 : 5);
+  }
+  int status;
+  ASSERT_TRUE(ReapChild(&status));
+  ASSERT_TRUE(WIFEXITED(status));
+  ASSERT_EQ(0, WEXITSTATUS(status));
+
+  // Only the sibling can advance this group's runtime now.
+  const uint64_t before = Usage(node_);
+  const uint64_t deadline = Clock(CLOCK_MONOTONIC) + 1000000000ULL;
+  while (Usage(node_) <= before && Clock(CLOCK_MONOTONIC) < deadline) usleep(1000);
+  EXPECT_GT(Usage(node_), before);
+}
+
 TEST_F(CgroupCpuTest, CpuPlacementAndGroupMigrationCanRace) {
   cpu_set_t allowed;
   CPU_ZERO(&allowed);

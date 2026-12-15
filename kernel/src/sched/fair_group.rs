@@ -186,8 +186,8 @@ impl TaskGroup {
             rq.update_rq_clock();
             let mut se = self.entities[cpu].clone();
             FairSchedEntity::for_each_in_group(&mut se, |se| {
-                se.cfs_rq().force_mut().refresh_group_entity(&se);
-                (true, true)
+                se.cfs_rq().force_mut().refresh_group_entity(se);
+                true
             });
             rq.resched_current();
         }
@@ -343,7 +343,7 @@ pub(crate) fn attach_cpu_group(task: &Arc<ProcessControlBlock>, group: Option<Ar
                 );
             }
             if current {
-                CompletelyFairScheduler::put_prev_task(rq, task.clone());
+                CompletelyFairScheduler::put_prev_task(rq, task);
             }
             CompletelyFairScheduler::switched_from_fair(rq, task);
             task.sched_info()
@@ -361,7 +361,7 @@ pub(crate) fn attach_cpu_group(task: &Arc<ProcessControlBlock>, group: Option<Ar
                 CompletelyFairScheduler::enqueue(rq, task.clone(), EnqueueFlag::ENQUEUE_WAKEUP);
             }
             if current {
-                CompletelyFairScheduler::set_next_task(rq, task.clone());
+                CompletelyFairScheduler::set_next_task(rq, task);
                 rq.resched_current();
             } else if was_idle && rq.nr_running() != 0 {
                 // Moving out of a throttled subtree can expose the first

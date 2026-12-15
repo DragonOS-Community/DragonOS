@@ -58,19 +58,6 @@ fn user_return_entry() -> usize {
     return super::pvm::first_user_return as usize;
 }
 
-#[allow(dead_code)]
-#[repr(align(32768))]
-union InitProcUnion {
-    /// 用于存放idle进程的内核栈
-    idle_stack: [u8; 32768],
-}
-
-#[link_section = ".data.init_proc_union"]
-#[no_mangle]
-static BSP_IDLE_STACK_SPACE: InitProcUnion = InitProcUnion {
-    idle_stack: [0; 32768],
-};
-
 /// x86 debug register primitives (ptrace hardware breakpoints).
 ///
 /// DR0-3/DR7 are loaded per task by the context switch.

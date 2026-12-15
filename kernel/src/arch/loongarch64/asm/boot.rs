@@ -48,8 +48,8 @@ unsafe extern "C" fn _start() -> ! {
         bne         $t0, $t1, 1b
         jirl        $zero, $t1, 0
         ",
-        boot_stack_size = const size_of_val(&crate::arch::process::BSP_IDLE_STACK_SPACE),
-        boot_stack = sym crate::arch::process::BSP_IDLE_STACK_SPACE,
+        boot_stack_size = const crate::process::KernelStack::SIZE,
+        boot_stack = sym crate::process::BSP_IDLE_STACK_SPACE,
         MBUF0 = const loongArch64::consts::LOONGARCH_CSR_MAIL_BUF0,
         entry = sym rust_tmp_main,
         sec_entry = sym _start_secondary,

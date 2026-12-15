@@ -4,12 +4,11 @@ mod softirqd;
 use core::{
     fmt::Debug,
     intrinsics::unlikely,
-    mem::{self, MaybeUninit},
     ptr::null_mut,
     sync::atomic::{compiler_fence, fence, AtomicBool, AtomicPtr, AtomicU64, Ordering},
 };
 
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 use log::{debug, info};
 use num_traits::FromPrimitive;
 use system_error::SystemError;
@@ -19,40 +18,36 @@ use crate::{
     exception::bottom_half,
     exception::InterruptArch,
     libs::rwlock::RwLock,
-    mm::percpu::{PerCpu, PerCpuVar},
+    mm::percpu::PerCpu,
     process::{ProcessControlBlock, ProcessFlags, ProcessManager},
     sched::cputime::IrqTime,
     smp::{core::smp_get_processor_id, cpu::ProcessorId},
     time::{clocksource::HZ, timer::clock},
 };
 
-const MAX_SOFTIRQ_NUM: u64 = 64;
+const MAX_SOFTIRQ_NUM: usize = u64::BITS as usize;
 const MAX_SOFTIRQ_RESTART: i32 = 20;
 // Match Linux msecs_to_jiffies(2), rounding up to the current tick granularity.
 const MAX_SOFTIRQ_TIME_JIFFIES: u64 = (2 * HZ).div_ceil(1000);
 
-static SOFTIRQ_VECTORS: AtomicPtr<Softirq> = AtomicPtr::new(null_mut());
+static SOFTIRQ_VECTORS: Softirq = Softirq::new();
+static INITIALIZED: AtomicBool = AtomicBool::new(false);
 
-#[inline(never)]
 pub fn softirq_init() -> Result<(), SystemError> {
-    info!("Initializing softirq...");
-    let softirq = Box::into_raw(Box::new(Softirq::new()));
-    if SOFTIRQ_VECTORS
-        .compare_exchange(null_mut(), softirq, Ordering::Release, Ordering::Acquire)
-        .is_err()
-    {
-        unsafe { drop(Box::from_raw(softirq)) };
-        return Err(SystemError::EBUSY);
-    }
+    INITIALIZED
+        .compare_exchange(false, true, Ordering::Release, Ordering::Relaxed)
+        .map_err(|_| SystemError::EBUSY)?;
     info!("Softirq initialized.");
-    return Ok(());
+    Ok(())
 }
 
-#[inline(always)]
+#[inline]
 pub fn softirq_vectors() -> &'static Softirq {
-    let softirq = SOFTIRQ_VECTORS.load(Ordering::Acquire);
-    assert!(!softirq.is_null(), "softirq used before initialization");
-    unsafe { &*softirq }
+    assert!(
+        INITIALIZED.load(Ordering::Acquire),
+        "softirq used before initialization"
+    );
+    &SOFTIRQ_VECTORS
 }
 
 /// Returns whether the current CPU is executing a softirq callback.
@@ -61,8 +56,11 @@ pub fn softirq_vectors() -> &'static Softirq {
 /// task as interrupt context. It is also safe before softirq initialization.
 #[inline]
 pub fn in_softirq() -> bool {
-    let softirq = SOFTIRQ_VECTORS.load(Ordering::Acquire);
-    !softirq.is_null() && unsafe { &*softirq }.active.get().load(Ordering::Relaxed)
+    INITIALIZED.load(Ordering::Acquire)
+        && SOFTIRQ_VECTORS
+            .local(smp_get_processor_id())
+            .active
+            .load(Ordering::Relaxed)
 }
 
 /// 软中断向量号码
@@ -107,105 +105,127 @@ pub trait SoftirqVec: Send + Sync + Debug {
     fn run(&self);
 }
 
+/// A thin, permanently valid publication target for a built-in handler.
+#[derive(Debug)]
+pub(crate) struct StaticAction(pub &'static dyn SoftirqVec);
+
+enum Handler {
+    Static(&'static StaticAction),
+    Dynamic(Arc<dyn SoftirqVec>),
+}
+
+impl Handler {
+    fn run(&self) {
+        match self {
+            Self::Static(action) => action.0.run(),
+            Self::Dynamic(handler) => handler.run(),
+        }
+    }
+}
+
+#[repr(align(64))]
+#[derive(Debug)]
+struct LocalState {
+    pending: AtomicU64,
+    active: AtomicBool,
+}
+
 #[derive(Debug)]
 pub struct Softirq {
-    table: RwLock<[Option<Arc<dyn SoftirqVec>>; MAX_SOFTIRQ_NUM as usize]>,
-    /// Per-CPU pending vector. IRQ exclusion gives the local read/clear
-    /// transaction its ordering; atomics avoid manufacturing aliased mutable
-    /// references to a global array across CPUs.
-    cpu_pending: PerCpuVar<AtomicU64>,
-    /// Set while the local CPU is serving a batch. Local IRQs may nest, but
-    /// their exit must leave newly raised softirqs for the active executor.
-    active: PerCpuVar<AtomicBool>,
+    // The table lock serializes all writers, including static publication.
+    dynamic: RwLock<[Option<Arc<dyn SoftirqVec>>; MAX_SOFTIRQ_NUM]>,
+    builtins: [AtomicPtr<StaticAction>; MAX_SOFTIRQ_NUM],
+    cpus: [LocalState; PerCpu::MAX_CPU_NUM as usize],
 }
+
 impl Softirq {
-    fn new() -> Softirq {
-        let mut data: [MaybeUninit<Option<Arc<dyn SoftirqVec>>>; MAX_SOFTIRQ_NUM as usize] =
-            unsafe { MaybeUninit::uninit().assume_init() };
-
-        for i in 0..MAX_SOFTIRQ_NUM {
-            data[i as usize] = MaybeUninit::new(None);
+    const fn new() -> Self {
+        Self {
+            dynamic: RwLock::new([const { None }; MAX_SOFTIRQ_NUM]),
+            builtins: [const { AtomicPtr::new(null_mut()) }; MAX_SOFTIRQ_NUM],
+            cpus: [const {
+                LocalState {
+                    pending: AtomicU64::new(0),
+                    active: AtomicBool::new(false),
+                }
+            }; PerCpu::MAX_CPU_NUM as usize],
         }
-
-        let data: [Option<Arc<dyn SoftirqVec>>; MAX_SOFTIRQ_NUM as usize] = unsafe {
-            mem::transmute::<_, [Option<Arc<dyn SoftirqVec>>; MAX_SOFTIRQ_NUM as usize]>(data)
-        };
-
-        let mut active = Vec::with_capacity(PerCpu::MAX_CPU_NUM as usize);
-        active.resize_with(PerCpu::MAX_CPU_NUM as usize, || AtomicBool::new(false));
-        let active = PerCpuVar::new(active).unwrap();
-
-        let mut pending = Vec::with_capacity(PerCpu::MAX_CPU_NUM as usize);
-        pending.resize_with(PerCpu::MAX_CPU_NUM as usize, || AtomicU64::new(0));
-        let cpu_pending = PerCpuVar::new(pending).unwrap();
-
-        return Softirq {
-            table: RwLock::new(data),
-            cpu_pending,
-            active,
-        };
     }
 
     #[inline]
-    fn pending_for(&self, cpu_id: ProcessorId) -> &AtomicU64 {
-        // `cpu_id` comes from the architecture CPU-id provider and PerCpuVar
-        // was initialized for the same CPU set.  The returned value is atomic,
-        // so exposing a shared reference across CPUs does not create aliases.
-        unsafe { self.cpu_pending.force_get(cpu_id) }
+    fn local(&self, cpu: ProcessorId) -> &LocalState {
+        &self.cpus[cpu.data() as usize]
     }
 
-    /// @brief 注册软中断向量
-    ///
-    /// @param softirq_num 中断向量号
-    ///
-    /// @param hanlder 中断函数对应的结构体
+    #[inline]
+    fn pending_for(&self, cpu: ProcessorId) -> &AtomicU64 {
+        &self.local(cpu).pending
+    }
+
     pub fn register_softirq(
         &self,
-        softirq_num: SoftirqNumber,
+        number: SoftirqNumber,
         handler: Arc<dyn SoftirqVec>,
     ) -> Result<i32, SystemError> {
-        // debug!("register_softirq softirq_num = {:?}", softirq_num as u64);
-
-        // let self = &mut SOFTIRQ_VECTORS.lock();
-        // 判断该软中断向量是否已经被注册
-        let mut table_guard = self.table.write_irqsave();
-        if table_guard[softirq_num as usize].is_some() {
-            // debug!("register_softirq failed");
-
-            return Err(SystemError::EINVAL);
-        }
-        table_guard[softirq_num as usize] = Some(handler);
-        drop(table_guard);
-
-        // debug!(
-        //     "register_softirq successfully, softirq_num = {:?}",
-        //     softirq_num as u64
-        // );
-        compiler_fence(Ordering::SeqCst);
-        return Ok(0);
+        self.register(number, Handler::Dynamic(handler)).map(|()| 0)
     }
 
-    /// @brief 解注册软中断向量
-    ///
-    /// @param irq_num 中断向量号码  
-    #[allow(dead_code)]
-    pub fn unregister_softirq(&self, softirq_num: SoftirqNumber) {
-        // debug!("unregister_softirq softirq_num = {:?}", softirq_num as u64);
-        let mut table_guard = self.table.write_irqsave();
-        // 将软中断向量清空
-        table_guard[softirq_num as usize] = None;
-        drop(table_guard);
-        // 将对应位置的pending和runing都置0
-        // self.running.lock().set(VecStatus::from(softirq_num), false);
-        // 将对应CPU的pending置0
-        compiler_fence(Ordering::SeqCst);
+    pub(crate) fn register_static(
+        &self,
+        number: SoftirqNumber,
+        handler: &'static StaticAction,
+    ) -> Result<(), SystemError> {
+        self.register(number, Handler::Static(handler))
+    }
+
+    fn register(&self, number: SoftirqNumber, handler: Handler) -> Result<(), SystemError> {
+        let i = number as usize;
+        let mut table = self.dynamic.write_irqsave();
+        if table[i].is_some() || !self.builtins[i].load(Ordering::Relaxed).is_null() {
+            return Err(SystemError::EINVAL);
+        }
+        match handler {
+            Handler::Static(action) => {
+                self.builtins[i].store(core::ptr::from_ref(action).cast_mut(), Ordering::Release)
+            }
+            Handler::Dynamic(action) => table[i] = Some(action),
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn builtin(&self, i: usize) -> Option<Handler> {
+        let ptr = self.builtins[i].load(Ordering::Acquire);
+        // SAFETY: Only shared references to static actions are published.
+        // Unregistering removes visibility but never frees the action.
+        unsafe { ptr.as_ref() }.map(Handler::Static)
+    }
+
+    #[cold]
+    fn lookup_slow(&self, i: usize) -> Option<Handler> {
+        let table = self.dynamic.read_irqsave();
+        self.builtin(i)
+            .or_else(|| table[i].clone().map(Handler::Dynamic))
+    }
+
+    /// A callback already acquired can finish. A bit already taken by the
+    /// executor resolves to the handler installed when that bit is dispatched.
+    pub fn unregister_softirq(&self, number: SoftirqNumber) {
+        let i = number as usize;
+        let mut table = self.dynamic.write_irqsave();
+        self.builtins[i].store(null_mut(), Ordering::Release);
+        let retired = table[i].take();
+        // Keep the CPU pinned and exclude re-registration until the old
+        // local pending bit is gone. Other CPUs own their respective bits.
         self.pending_for(smp_get_processor_id())
-            .fetch_and(!VecStatus::from(softirq_num).bits(), Ordering::SeqCst);
-        compiler_fence(Ordering::SeqCst);
+            .fetch_and(!VecStatus::from(number).bits(), Ordering::SeqCst);
+        drop(table);
+        drop(retired);
     }
 
     #[inline(never)]
-    fn run_pending(&self, cpu_id: ProcessorId, active: &AtomicBool, current: &ProcessControlBlock) {
+    fn run_pending(&self, local: &LocalState, current: &ProcessControlBlock) {
+        let active = &local.active;
         ProcessManager::preempt_disable();
         let _preempt_guard = SoftirqPreemptGuard;
         active.store(true, Ordering::Relaxed);
@@ -218,7 +238,7 @@ impl Softirq {
         let mut max_restart = MAX_SOFTIRQ_RESTART;
         loop {
             compiler_fence(Ordering::SeqCst);
-            let pending = self.pending_for(cpu_id).swap(0, Ordering::SeqCst);
+            let pending = local.pending.swap(0, Ordering::SeqCst);
             compiler_fence(Ordering::SeqCst);
 
             unsafe { CurrentIrqArch::interrupt_enable() };
@@ -227,7 +247,7 @@ impl Softirq {
             while remaining != 0 {
                 let i = remaining.trailing_zeros() as usize;
                 remaining &= remaining - 1;
-                let handler = self.table.read_irqsave()[i].clone();
+                let handler = self.builtin(i).or_else(|| self.lookup_slow(i));
                 let Some(handler) = handler else {
                     continue;
                 };
@@ -246,7 +266,7 @@ impl Softirq {
             unsafe { CurrentIrqArch::interrupt_disable() };
             max_restart -= 1;
             compiler_fence(Ordering::SeqCst);
-            let has_pending = self.pending_for(cpu_id).load(Ordering::SeqCst) != 0;
+            let has_pending = local.pending.load(Ordering::SeqCst) != 0;
             compiler_fence(Ordering::SeqCst);
             if has_pending
                 && clock().wrapping_sub(start) < MAX_SOFTIRQ_TIME_JIFFIES
@@ -326,14 +346,14 @@ pub(crate) fn do_softirq() {
     let vectors = softirq_vectors();
     // Local IRQs are disabled, so a local raise cannot race this check.
     let cpu = smp_get_processor_id();
-    if vectors.pending_for(cpu).load(Ordering::Acquire) == 0 {
+    let local = vectors.local(cpu);
+    if local.pending.load(Ordering::Acquire) == 0 {
         return;
     }
 
     // IRQ exit can interrupt BH restoration or softirqd. Keep pending intact
     // for the outer executor and preserve its per-CPU accounting start time.
-    let active = vectors.active.get();
-    if active.load(Ordering::Relaxed) {
+    if local.active.load(Ordering::Relaxed) {
         return;
     }
 
@@ -341,7 +361,7 @@ pub(crate) fn do_softirq() {
     // Like Linux ksoftirqd, charge daemon work to its schedulable task.
     // Identity also covers IRQ-exit softirqs outside its draining section.
     let current = ProcessManager::current_pcb();
-    let run = || vectors.run_pending(cpu, active, &current);
+    let run = || vectors.run_pending(local, &current);
     if softirqd::is_local_worker(&current) {
         run();
     } else {
@@ -360,4 +380,63 @@ pub(crate) fn start_workers() -> Result<(), SystemError> {
 /// Local permanent daemon identity shared by IRQ and task CPU accounting.
 pub(crate) fn is_current_softirqd() -> bool {
     softirqd::is_current_worker()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct Probe(AtomicU64);
+
+    impl SoftirqVec for Probe {
+        fn run(&self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn replace_softirq_while_previous_handler_is_in_flight() {
+        static TABLE: Softirq = Softirq::new();
+        static FIXED: Probe = Probe(AtomicU64::new(0));
+        static ACTION: StaticAction = StaticAction(&FIXED);
+        let vector = SoftirqNumber::TIMER;
+        let i = vector as usize;
+        let dynamic = Arc::new(Probe(AtomicU64::new(0)));
+        let lookup = || TABLE.builtin(i).or_else(|| TABLE.lookup_slow(i));
+        assert!(lookup().is_none());
+        TABLE.register_static(vector, &ACTION).unwrap();
+        assert_eq!(
+            TABLE.register_softirq(vector, dynamic.clone()),
+            Err(SystemError::EINVAL)
+        );
+        let first = lookup().unwrap();
+        let irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
+        TABLE.raise_softirq(vector);
+        TABLE.unregister_softirq(vector);
+        assert!(!TABLE.local_pending());
+        TABLE.register_softirq(vector, dynamic.clone()).unwrap();
+        TABLE.raise_softirq(vector);
+        assert!(TABLE.local_pending());
+        TABLE.unregister_softirq(vector);
+        drop(irq);
+        first.run();
+        assert_eq!(FIXED.0.load(Ordering::Relaxed), 1);
+
+        TABLE.register_softirq(vector, dynamic.clone()).unwrap();
+        assert_eq!(
+            TABLE.register_static(vector, &ACTION),
+            Err(SystemError::EINVAL)
+        );
+        let second = lookup().unwrap();
+        TABLE.unregister_softirq(vector);
+        TABLE.register_static(vector, &ACTION).unwrap();
+        assert_eq!(Arc::strong_count(&dynamic), 2);
+        second.run();
+        drop(second);
+        assert_eq!(dynamic.0.load(Ordering::Relaxed), 1);
+        assert_eq!(Arc::strong_count(&dynamic), 1);
+        TABLE.unregister_softirq(vector);
+        assert!(lookup().is_none());
+    }
 }

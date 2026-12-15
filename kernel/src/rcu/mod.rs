@@ -31,7 +31,7 @@ use core::{
 use log::warn;
 
 use crate::{
-    exception::softirq::{softirq_vectors, SoftirqNumber, SoftirqVec},
+    exception::softirq::{softirq_vectors, SoftirqNumber, SoftirqVec, StaticAction},
     libs::{mutex::Mutex, spinlock::SpinLock, wait_queue::WaitQueue},
     mm::percpu::PerCpu,
     process::{
@@ -1663,8 +1663,9 @@ pub fn start_worker() {
         RCU_STATE.worker_starting.store(true, Ordering::Release);
     }
 
+    static ACTION: StaticAction = StaticAction(&RcuSoftirq);
     softirq_vectors()
-        .register_softirq(SoftirqNumber::RCU, Arc::new(RcuSoftirq))
+        .register_static(SoftirqNumber::RCU, &ACTION)
         .expect("failed to register the RCU softirq");
 
     let closure = KernelThreadClosure::EmptyClosure((Box::new(worker_main), ()));

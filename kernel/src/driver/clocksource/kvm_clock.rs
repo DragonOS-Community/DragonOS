@@ -1,7 +1,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     cell::UnsafeCell,
-    sync::atomic::{compiler_fence, fence, AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{compiler_fence, fence, AtomicBool, AtomicU32, AtomicU8, Ordering},
 };
 
 use log::{info, warn};
@@ -10,10 +10,7 @@ use system_error::SystemError;
 use crate::{
     arch::{
         kvm_para,
-        pvclock::{
-            self, PvclockVcpuTimeInfo, PvclockVsyscallTimeInfo, PvclockWallClock,
-            PVCLOCK_TSC_STABLE_BIT,
-        },
+        pvclock::{self, PvclockVsyscallTimeInfo, PvclockWallClock, PVCLOCK_TSC_STABLE_BIT},
         MMArch,
     },
     libs::spinlock::SpinLock,
@@ -62,8 +59,33 @@ static MSR_KVM_SYSTEM_TIME: AtomicU32 = AtomicU32::new(0);
 static KVM_CLOCK_READY: AtomicBool = AtomicBool::new(false);
 // Allocating an AP's page does not register it with that vCPU. Publish local
 // eligibility only after its MSR is installed; pages live for the kernel's life.
-static KVM_CLOCK_REGISTERED: [AtomicBool; PerCpu::MAX_CPU_NUM as usize] =
-    [const { AtomicBool::new(false) }; PerCpu::MAX_CPU_NUM as usize];
+const UNREGISTERED: u8 = 0;
+const REGISTERED: u8 = 1;
+const REGISTERED_LFENCE: u8 = 2;
+static KVM_CLOCK_MODE: [AtomicU8; PerCpu::MAX_CPU_NUM as usize] =
+    [const { AtomicU8::new(UNREGISTERED) }; PerCpu::MAX_CPU_NUM as usize];
+
+fn publish_registration(cpu: ProcessorId) {
+    let mode = registration_mode();
+    KVM_CLOCK_MODE[cpu.data() as usize].store(mode, Ordering::Release);
+}
+
+fn registration_mode() -> u8 {
+    // SSE2 alone does not imply that LFENCE serializes RDTSC on every
+    // vendor. Check the registering CPU and keep the old path otherwise.
+    #[cfg(not(feature = "pvm"))]
+    {
+        let cpuid = raw_cpuid::CpuId::new();
+        if cpuid
+            .get_vendor_info()
+            .is_some_and(|v| v.as_str() == "GenuineIntel")
+            && cpuid.get_feature_info().is_some_and(|f| f.has_sse2())
+        {
+            return REGISTERED_LFENCE;
+        }
+    }
+    REGISTERED
+}
 
 #[derive(Debug)]
 pub struct KvmClock(SpinLock<InnerKvmClock>);
@@ -259,18 +281,22 @@ fn rollback_clock_pages(cpu_ids: &[ProcessorId]) {
     }
 }
 
-fn this_cpu_pvti() -> Option<&'static PvclockVcpuTimeInfo> {
-    pvti_for(smp_get_processor_id())
-}
-
-fn pvti_for(cpu_id: ProcessorId) -> Option<&'static PvclockVcpuTimeInfo> {
-    let page = unsafe { kvm_clock_pages().force_get(cpu_id) };
+#[inline]
+fn with_pvti<T>(cpu: ProcessorId, read: impl FnOnce(&PvclockVsyscallTimeInfo) -> T) -> Option<T> {
+    let page = unsafe { kvm_clock_pages().force_get(cpu) };
     if !page.is_valid() {
         return None;
     }
 
+    // SAFETY: registration uses a page-aligned, directly mapped frame. Boot
+    // rollback only releases staged pages after synchronous reads finish.
+    // Published pages stay mapped. No page borrow escapes the callback.
     let ptr = page.virt.data() as *const PvclockVsyscallTimeInfo;
-    Some(unsafe { &(*ptr).pvti })
+    Some(read(unsafe { &*ptr }))
+}
+
+fn this_cpu_tsc_khz() -> Option<u64> {
+    with_pvti(smp_get_processor_id(), pvclock::pvclock_tsc_khz).flatten()
 }
 
 fn write_system_time_msr(value: u64) -> bool {
@@ -284,6 +310,13 @@ fn clear_system_time_msr() {
     unsafe { kvm_para::clear_pv_msr(msr) };
 }
 
+#[inline]
+fn read_cpu_clock(cpu: ProcessorId, mode: u8) -> Option<u64> {
+    with_pvti(cpu, |page| {
+        pvclock::pvclock_clocksource_read_nowd(page, mode == REGISTERED_LFENCE)
+    })
+}
+
 fn kvm_clock_read() -> Option<u64> {
     use crate::{arch::CurrentIrqArch, exception::InterruptArch};
 
@@ -292,7 +325,10 @@ fn kvm_clock_read() -> Option<u64> {
     let _guard =
         (cfg!(feature = "pvm") || CurrentIrqArch::is_irq_enabled()).then(PreemptGuard::new);
     compiler_fence(Ordering::SeqCst);
-    let now = this_cpu_pvti().map(pvclock::pvclock_clocksource_read_nowd);
+    let cpu = smp_get_processor_id();
+    // Clocksource registration itself can read the page before publication.
+    let mode = KVM_CLOCK_MODE[cpu.data() as usize].load(Ordering::Acquire);
+    let now = read_cpu_clock(cpu, mode);
     compiler_fence(Ordering::SeqCst);
     now
 }
@@ -311,20 +347,21 @@ pub(crate) fn sched_clock_read(local_cpu: ProcessorId) -> Option<u64> {
         return None;
     }
     debug_assert_eq!(local_cpu, smp_get_processor_id());
-    if !KVM_CLOCK_REGISTERED[local_cpu.data() as usize].load(Ordering::Acquire) {
+    let mode = KVM_CLOCK_MODE[local_cpu.data() as usize].load(Ordering::Acquire);
+    if mode == UNREGISTERED {
         return None;
     }
-    let pvti = pvti_for(local_cpu).expect("registered kvm-clock CPU lost its pvclock page");
-    Some(pvclock::pvclock_clocksource_read_nowd(pvti))
+    let now = read_cpu_clock(local_cpu, mode);
+    Some(now.expect("registered kvm-clock CPU lost its pvclock page"))
 }
 
 /// Stop host writes before this CPU terminates or old kernel RAM is reused.
 /// The caller has IRQs disabled and must not resume ordinary kernel execution.
 pub(crate) fn shutdown_current_cpu() {
-    let registered = &KVM_CLOCK_REGISTERED[smp_get_processor_id().data() as usize];
-    if registered.load(Ordering::Acquire) {
+    let mode = &KVM_CLOCK_MODE[smp_get_processor_id().data() as usize];
+    if mode.load(Ordering::Acquire) != UNREGISTERED {
         clear_system_time_msr();
-        registered.store(false, Ordering::Release);
+        mode.store(UNREGISTERED, Ordering::Release);
     }
 }
 
@@ -427,7 +464,7 @@ pub fn kvmclock_init() -> bool {
 
     #[cfg(feature = "pvm")]
     let tsc_khz = {
-        let Some(tsc_khz) = this_cpu_pvti().and_then(pvclock::pvclock_tsc_khz) else {
+        let Some(tsc_khz) = this_cpu_tsc_khz() else {
             warn!("kvm-clock: no valid initial pvclock sample");
             clear_system_time_msr();
             rollback_clock_pages(&committed_pages);
@@ -448,11 +485,11 @@ pub fn kvmclock_init() -> bool {
         return false;
     }
 
-    KVM_CLOCK_REGISTERED[smp_get_processor_id().data() as usize].store(true, Ordering::Release);
+    publish_registration(smp_get_processor_id());
     KVM_CLOCK_READY.store(true, Ordering::Release);
 
     #[cfg(not(feature = "pvm"))]
-    let tsc_khz = this_cpu_pvti().and_then(pvclock::pvclock_tsc_khz);
+    let tsc_khz = this_cpu_tsc_khz();
     if let Some(tsc_khz) = tsc_khz {
         TSCManager::set_khz_from_kvm(tsc_khz);
     }
@@ -476,11 +513,11 @@ pub fn kvmclock_init_secondary() -> Result<(), SystemError> {
         return Err(SystemError::EIO);
     }
     #[cfg(feature = "pvm")]
-    if this_cpu_pvti().and_then(pvclock::pvclock_tsc_khz).is_none() {
+    if this_cpu_tsc_khz().is_none() {
         clear_system_time_msr();
         return Err(SystemError::EIO);
     }
-    KVM_CLOCK_REGISTERED[cpu_id.data() as usize].store(true, Ordering::Release);
+    publish_registration(cpu_id);
     Ok(())
 }
 

@@ -1,3 +1,4 @@
+use core::cell::UnsafeCell;
 use core::sync::atomic::{fence, AtomicU64, AtomicU8, Ordering};
 use x86::time::rdtsc;
 
@@ -27,10 +28,36 @@ pub struct PvclockWallClock {
     pub nsec: u32,
 }
 
+/// The hypervisor updates this record while the guest is reading it.
+/// Only the outer cell may be borrowed, never its contents.
 #[repr(C, align(64))]
-#[derive(Clone, Copy, Debug)]
-pub struct PvclockVsyscallTimeInfo {
-    pub pvti: PvclockVcpuTimeInfo,
+pub(crate) struct PvclockVsyscallTimeInfo {
+    pvti: UnsafeCell<PvclockVcpuTimeInfo>,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<PvclockVcpuTimeInfo>() == 32);
+    assert!(core::mem::offset_of!(PvclockVsyscallTimeInfo, pvti) == 0);
+    assert!(core::mem::size_of::<PvclockVsyscallTimeInfo>() == 64);
+    assert!(core::mem::align_of::<PvclockVsyscallTimeInfo>() == 64);
+};
+
+impl PvclockVsyscallTimeInfo {
+    #[inline]
+    fn try_read<T>(&self, read: impl FnOnce(*const PvclockVcpuTimeInfo) -> T) -> Option<T> {
+        let src = self.pvti.get().cast_const();
+        // SAFETY: the caller holds a live, aligned page for this attempt.
+        // Keep both volatile version loads outside the field reads.
+        let version = unsafe { &raw const (*src).version };
+        let before = unsafe { version.read_volatile() };
+        if before & 1 != 0 {
+            return None;
+        }
+        fence(Ordering::Acquire);
+        let sample = read(src);
+        fence(Ordering::Acquire);
+        (unsafe { version.read_volatile() } == before).then_some(sample)
+    }
 }
 
 static VALID_FLAGS: AtomicU8 = AtomicU8::new(0);
@@ -38,32 +65,6 @@ static LAST_VALUE: AtomicU64 = AtomicU64::new(0);
 
 pub fn pvclock_set_flags(flags: u8) {
     VALID_FLAGS.store(flags, Ordering::Relaxed);
-}
-
-pub fn pvclock_read_begin(src: &PvclockVcpuTimeInfo) -> u32 {
-    let version = unsafe { core::ptr::read_volatile(&src.version) } & !1;
-    fence(Ordering::Acquire);
-    version
-}
-
-pub fn pvclock_read_retry(src: &PvclockVcpuTimeInfo, version: u32) -> bool {
-    fence(Ordering::Acquire);
-    let cur = unsafe { core::ptr::read_volatile(&src.version as *const u32) };
-    cur != version
-}
-
-#[allow(dead_code)]
-pub fn pvclock_read_flags(src: &PvclockVcpuTimeInfo) -> u8 {
-    let mut flags;
-    loop {
-        let version = pvclock_read_begin(src);
-        flags = unsafe { core::ptr::read_volatile(&src.flags as *const u8) };
-        if !pvclock_read_retry(src, version) {
-            break;
-        }
-    }
-
-    flags & VALID_FLAGS.load(Ordering::Relaxed)
 }
 
 pub fn pvclock_scale_delta(mut delta: u64, mul_frac: u32, shift: i8) -> u64 {
@@ -77,13 +78,14 @@ pub fn pvclock_scale_delta(mut delta: u64, mul_frac: u32, shift: i8) -> u64 {
     product as u64
 }
 
-pub fn pvclock_read_cycles(src: &PvclockVcpuTimeInfo, tsc: u64) -> u64 {
-    let tsc_timestamp = unsafe { core::ptr::read_volatile(&src.tsc_timestamp as *const u64) };
-    let system_time = unsafe { core::ptr::read_volatile(&src.system_time as *const u64) };
-    let tsc_to_system_mul =
-        unsafe { core::ptr::read_volatile(&src.tsc_to_system_mul as *const u32) };
-    let tsc_shift = unsafe { core::ptr::read_volatile(&src.tsc_shift as *const i8) };
-
+#[inline]
+fn pvclock_read_cycles(
+    tsc: u64,
+    tsc_timestamp: u64,
+    system_time: u64,
+    tsc_to_system_mul: u32,
+    tsc_shift: i8,
+) -> u64 {
     // A PVM TSC below the page's reference contributes no elapsed time.
     // Wrapping here can turn a small backward step into a large forward jump.
     #[cfg(feature = "pvm")]
@@ -98,9 +100,18 @@ pub fn pvclock_read_cycles(src: &PvclockVcpuTimeInfo, tsc: u64) -> u64 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn pvclock_scales_tsc_relative_to_page_reference() {
-        let mut page = PvclockVcpuTimeInfo {
+    fn cycles(page: &PvclockVcpuTimeInfo, tsc: u64) -> u64 {
+        pvclock_read_cycles(
+            tsc,
+            page.tsc_timestamp,
+            page.system_time,
+            page.tsc_to_system_mul,
+            page.tsc_shift,
+        )
+    }
+
+    fn sample_page() -> PvclockVcpuTimeInfo {
+        PvclockVcpuTimeInfo {
             version: 2,
             pad0: 0,
             tsc_timestamp: 1_000,
@@ -109,39 +120,92 @@ mod tests {
             tsc_shift: -1,
             flags: 0,
             pad: [0; 2],
-        };
+        }
+    }
 
+    #[test]
+    fn odd_and_changed_versions_discard_the_sample() {
+        let mut page = PvclockVsyscallTimeInfo {
+            pvti: UnsafeCell::new(sample_page()),
+        };
+        page.pvti.get_mut().version = 3;
+        assert_eq!(page.try_read(|_| panic!("read during update")), None::<()>);
+        assert_eq!(pvclock_tsc_khz(&page), None);
+        page.pvti.get_mut().version = 4;
+        let result = page.try_read(|_| {
+            // Simulate a host update between the two version reads.
+            unsafe { (&raw mut (*page.pvti.get()).version).write_volatile(6) };
+            42
+        });
+        assert_eq!(result, None);
+        assert_eq!(pvclock_tsc_khz(&page), Some(4_000_000));
+        page.pvti.get_mut().tsc_to_system_mul = 0;
+        assert_eq!(pvclock_tsc_khz(&page), None);
+    }
+
+    #[test]
+    fn pvclock_scales_tsc_relative_to_page_reference() {
+        let mut page = sample_page();
         #[cfg(feature = "pvm")]
         let early = page.system_time;
         #[cfg(not(feature = "pvm"))]
         let early = page.system_time + (u64::MAX >> 2);
-        assert_eq!(pvclock_read_cycles(&page, 999), early);
-        assert_eq!(pvclock_read_cycles(&page, 1_000), page.system_time);
-        assert_eq!(pvclock_read_cycles(&page, 1_003), page.system_time);
-        assert_eq!(pvclock_read_cycles(&page, 1_008), page.system_time + 2);
+        assert_eq!(cycles(&page, 999), early);
+        assert_eq!(cycles(&page, 1_000), page.system_time);
+        assert_eq!(cycles(&page, 1_003), page.system_time);
+        assert_eq!(cycles(&page, 1_008), page.system_time + 2);
 
         page.tsc_shift = 1;
-        assert_eq!(pvclock_read_cycles(&page, 1_004), page.system_time + 4);
+        assert_eq!(cycles(&page, 1_004), page.system_time + 4);
     }
 }
 
-fn rdtsc_ordered() -> u64 {
+#[inline]
+fn rdtsc_ordered(use_lfence: bool) -> u64 {
+    if use_lfence {
+        // Order the sample after the initial version load and before the
+        // page fields and final version check. Keep compiler memory ordering.
+        let (lo, hi): (u32, u32);
+        unsafe {
+            core::arch::asm!(
+                "lfence",
+                "rdtsc",
+                "lfence",
+                out("eax") lo, out("edx") hi,
+                options(nostack, preserves_flags),
+            );
+        }
+        return (u64::from(hi) << 32) | u64::from(lo);
+    }
     fence(Ordering::SeqCst);
     unsafe { rdtsc() }
 }
 
-pub fn pvclock_clocksource_read_nowd(src: &PvclockVcpuTimeInfo) -> u64 {
-    let mut ret;
-    let mut flags;
-
-    loop {
-        let version = pvclock_read_begin(src);
-        ret = pvclock_read_cycles(src, rdtsc_ordered());
-        flags = unsafe { core::ptr::read_volatile(&src.flags as *const u8) };
-        if !pvclock_read_retry(src, version) {
-            break;
+pub(crate) fn pvclock_clocksource_read_nowd(
+    src: &PvclockVsyscallTimeInfo,
+    use_lfence: bool,
+) -> u64 {
+    let (tsc, stamp, system, mul, shift, flags) = loop {
+        let sample = src.try_read(|p| {
+            let tsc = rdtsc_ordered(use_lfence);
+            // SAFETY: read only ABI fields within this version attempt.
+            unsafe {
+                (
+                    tsc,
+                    (&raw const (*p).tsc_timestamp).read_volatile(),
+                    (&raw const (*p).system_time).read_volatile(),
+                    (&raw const (*p).tsc_to_system_mul).read_volatile(),
+                    (&raw const (*p).tsc_shift).read_volatile(),
+                    (&raw const (*p).flags).read_volatile(),
+                )
+            }
+        });
+        if let Some(sample) = sample {
+            break sample;
         }
-    }
+        core::hint::spin_loop();
+    };
+    let ret = pvclock_read_cycles(tsc, stamp, system, mul, shift);
 
     let valid = VALID_FLAGS.load(Ordering::Relaxed);
     if (valid & PVCLOCK_TSC_STABLE_BIT) != 0 && (flags & PVCLOCK_TSC_STABLE_BIT) != 0 {
@@ -162,12 +226,16 @@ pub fn pvclock_clocksource_read_nowd(src: &PvclockVcpuTimeInfo) -> u64 {
     }
 }
 
-pub fn pvclock_tsc_khz(src: &PvclockVcpuTimeInfo) -> Option<u64> {
+pub(crate) fn pvclock_tsc_khz(src: &PvclockVsyscallTimeInfo) -> Option<u64> {
     for _ in 0..64 {
-        let version = pvclock_read_begin(src);
-        let multiplier = unsafe { (&raw const src.tsc_to_system_mul).read_volatile() };
-        let shift = unsafe { (&raw const src.tsc_shift).read_volatile() };
-        if !pvclock_read_retry(src, version) && multiplier != 0 {
+        // SAFETY: the page is live throughout the bounded version attempt.
+        let sample = src.try_read(|p| unsafe {
+            (
+                (&raw const (*p).tsc_to_system_mul).read_volatile(),
+                (&raw const (*p).tsc_shift).read_volatile(),
+            )
+        });
+        if let Some((multiplier, shift)) = sample.filter(|(mul, _)| *mul != 0) {
             let scale = 1u64.checked_shl(u32::from(shift.unsigned_abs()))?;
             let khz = (1_000_000u64 << 32) / u64::from(multiplier);
             return if shift < 0 {

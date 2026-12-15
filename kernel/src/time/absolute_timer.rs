@@ -235,9 +235,17 @@ impl AbsoluteTimer {
         if !deadline.is_valid_timeout() {
             return Err(SystemError::EINVAL);
         }
+        Self::try_prepare_ns(clock, deadline.to_ktime_ns(), callback)
+    }
+
+    pub(crate) fn try_prepare_ns(
+        clock: AbsoluteClock,
+        deadline_ns: u64,
+        callback: Box<dyn TimerFunction>,
+    ) -> Result<PreparedAbsoluteTimer, SystemError> {
         let timer = Arc::try_new(Self {
             clock,
-            deadline_ns: deadline.to_ktime_ns(),
+            deadline_ns: deadline_ns.min(i64::MAX as u64),
             state: AtomicU8::new(PREPARED),
             callback: SpinLock::new(Some(callback)),
         })

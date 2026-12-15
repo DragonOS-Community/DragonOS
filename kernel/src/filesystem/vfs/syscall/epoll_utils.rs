@@ -2,19 +2,18 @@ use crate::arch::ipc::signal::SigSet;
 use crate::filesystem::epoll::event_poll::EventPoll;
 use crate::filesystem::epoll::EPollEvent;
 use crate::ipc::signal::{restore_saved_sigmask_unless, set_user_sigmask};
+use crate::libs::wait_queue::WaitDeadline;
 use crate::mm::{access_ok, VirtAddr};
 use crate::syscall::user_access::{read_one_from_user_protected, write_one_to_user_protected};
-use crate::time::PosixTimeSpec;
 use system_error::SystemError;
 
 /// Convert the legacy millisecond ABI at the syscall boundary.
-pub(super) fn epoll_msec_deadline(timeout: i32) -> Option<PosixTimeSpec> {
-    (timeout >= 0).then(|| {
-        EventPoll::timeout_to_deadline(PosixTimeSpec::new(
-            (timeout / 1000) as i64,
-            (timeout % 1000) as i64 * 1_000_000,
-        ))
-    })
+pub(super) fn epoll_msec_deadline(timeout: i32) -> Option<WaitDeadline> {
+    match timeout {
+        ..0 => None,
+        0 => Some(WaitDeadline::POLL),
+        _ => Some(WaitDeadline::after_ns(timeout as u64 * 1_000_000)),
+    }
 }
 
 /// `deadline` is absolute CLOCK_MONOTONIC; None waits forever, zero polls.
@@ -22,7 +21,7 @@ pub(super) fn do_epoll_wait(
     epfd: i32,
     events: VirtAddr,
     max_events: i32,
-    deadline: Option<PosixTimeSpec>,
+    deadline: Option<WaitDeadline>,
 ) -> Result<usize, SystemError> {
     if max_events <= 0 || max_events as u32 > EventPoll::EP_MAX_EVENTS {
         return Err(SystemError::EINVAL);
@@ -50,7 +49,7 @@ pub(super) fn do_epoll_pwait(
     epfd: i32,
     events: VirtAddr,
     max_events: i32,
-    deadline: Option<PosixTimeSpec>,
+    deadline: Option<WaitDeadline>,
     sigmask: VirtAddr,
     sigsetsize: usize,
 ) -> Result<usize, SystemError> {

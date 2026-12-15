@@ -1807,8 +1807,7 @@ impl IfaceCommon {
             // the smoltcp -> local-output lock order.
             let pop = {
                 let _interface = self.smol_iface.lock();
-                self.local_input_queue
-                    .pop_ready_output(crate::time::Instant::now().into(), prefer_deferred)
+                self.local_input_queue.pop_ready_output(prefer_deferred)
             };
             let (mut output, mut in_flight, deferred_probe) = match pop {
                 LocalOutputPop::Ready(output, in_flight, deferred_probe) => {

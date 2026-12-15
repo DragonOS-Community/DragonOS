@@ -30,7 +30,6 @@ use crate::{
     sched::{io_schedule, schedule_prepared},
     time::{
         absolute_timer::{AbsoluteClock, AbsoluteTimer},
-        timekeeping::monotonic_now,
         timer::{clock, Timer},
         Duration, PosixTimeSpec,
     },
@@ -434,7 +433,7 @@ impl WaitQueue {
         loop {
             // Check timeout
             if deadline_ticks.is_some_and(|deadline| clock() >= deadline)
-                || deadline.is_some_and(WaitTimeout::deadline_reached)
+                || deadline.is_some_and(WaitDeadline::reached)
                 || highres_timer.as_ref().is_some_and(WaitTimeout::fired)
             {
                 self.remove_waker(&waker);
@@ -497,7 +496,7 @@ impl WaitQueue {
                 }
             }
             if highres_timer.as_ref().is_some_and(WaitTimeout::fired)
-                || deadline.is_some_and(WaitTimeout::deadline_reached)
+                || deadline.is_some_and(WaitDeadline::reached)
             {
                 self.remove_waker(&waker);
                 return cancel_or_timeout(&mut cond, &waker, SystemError::EAGAIN_OR_EWOULDBLOCK);
@@ -1456,9 +1455,7 @@ impl EventWaitQueue {
         let (waiter, waker) = Waiter::new_pair();
         let mut timer: Option<WaitTimeout> = None;
         loop {
-            if WaitTimeout::deadline_reached(deadline)
-                || timer.as_ref().is_some_and(WaitTimeout::fired)
-            {
+            if WaitDeadline::reached(deadline) || timer.as_ref().is_some_and(WaitTimeout::fired) {
                 self.remove_waker(&waker);
                 waker.close();
                 if cond() {
@@ -1495,9 +1492,7 @@ impl EventWaitQueue {
             }
             // A timer notification can be consumed by an earlier iteration;
             // its sticky state must prevent sleeping again after expiry.
-            if timer.as_ref().is_some_and(WaitTimeout::fired)
-                || WaitTimeout::deadline_reached(deadline)
-            {
+            if timer.as_ref().is_some_and(WaitTimeout::fired) || WaitDeadline::reached(deadline) {
                 self.remove_waker(&waker);
                 waker.close();
                 return if cond() {
@@ -1582,26 +1577,47 @@ impl EventWaitQueue {
     }
 }
 
+/// Absolute CLOCK_MONOTONIC time in nanoseconds, capped at KTIME_MAX.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WaitDeadline(u64);
+
+impl WaitDeadline {
+    pub(crate) const POLL: Self = Self(0);
+
+    pub(crate) fn from_absolute(time: PosixTimeSpec) -> Self {
+        Self(time.to_ktime_ns())
+    }
+
+    pub(crate) fn after_ns(ns: u64) -> Self {
+        Self(
+            AbsoluteClock::Monotonic
+                .now_ns()
+                .saturating_add(ns)
+                .min(i64::MAX as u64),
+        )
+    }
+
+    pub(crate) fn reached(self) -> bool {
+        AbsoluteClock::Monotonic.now_ns() >= self.0
+    }
+}
+
 /// One monotonic timer owned by one logical wait operation. Dropping it
 /// cancels queued work; an already-selected callback owns its Waker safely.
 pub(crate) struct WaitTimeout(Arc<AbsoluteTimer>);
 
 impl WaitTimeout {
-    pub(crate) fn deadline_after(duration: Duration) -> PosixTimeSpec {
-        let ns = (duration.total_micros() as u128 * 1_000).min(i64::MAX as u128) as u64;
-        monotonic_now().saturating_add_ktime(&PosixTimeSpec::from_ns(ns))
+    pub(crate) fn deadline_after(duration: Duration) -> WaitDeadline {
+        WaitDeadline::after_ns(duration.total_micros().saturating_mul(1_000))
     }
 
-    pub(crate) fn deadline_reached(deadline: PosixTimeSpec) -> bool {
-        monotonic_now().to_ktime_ns() >= deadline.to_ktime_ns()
-    }
-
-    pub(crate) fn start(deadline: PosixTimeSpec, waker: &Arc<Waker>) -> Result<Self, SystemError> {
+    pub(crate) fn start(deadline: WaitDeadline, waker: &Arc<Waker>) -> Result<Self, SystemError> {
         let callback = Box::try_new(TimeoutWaker {
             waker: waker.clone(),
         })
         .map_err(|_| SystemError::ENOMEM)?;
-        let prepared = AbsoluteTimer::try_prepare(AbsoluteClock::Monotonic, deadline, callback)?;
+        let prepared =
+            AbsoluteTimer::try_prepare_ns(AbsoluteClock::Monotonic, deadline.0, callback)?;
         Ok(Self(prepared.activate()))
     }
 

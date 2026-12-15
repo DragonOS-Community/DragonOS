@@ -8,10 +8,10 @@ use crate::{
         prepared_queue::Queue,
         rbtree::RBTree,
         spinlock::SpinLock,
-        wait_queue::{WaitQueue, WaitTimeout, Waiter},
+        wait_queue::{WaitDeadline, WaitQueue, WaitTimeout, Waiter},
     },
     process::ProcessManager,
-    time::{timekeeping::monotonic_now, PosixTimeSpec},
+    time::PosixTimeSpec,
 };
 use core::fmt::Debug;
 
@@ -465,10 +465,10 @@ impl EventPoll {
         Self::do_epoll_ctl(ep_file, op, dstfd, dst_file, epds, nonblock)
     }
 
-    pub fn epoll_wait(
+    pub(crate) fn epoll_wait(
         epfd: i32,
         max_events: i32,
-        deadline: Option<PosixTimeSpec>,
+        deadline: Option<WaitDeadline>,
         output: &mut dyn FnMut(usize, &EPollEvent) -> Result<(), SystemError>,
     ) -> Result<usize, SystemError> {
         let current_pcb = ProcessManager::current_pcb();
@@ -489,7 +489,7 @@ impl EventPoll {
         ep_file: Arc<File>,
         epoll_event: &mut [EPollEvent],
         max_events: i32,
-        deadline: Option<PosixTimeSpec>,
+        deadline: Option<WaitDeadline>,
     ) -> Result<usize, SystemError> {
         if max_events <= 0 || epoll_event.len() < max_events as usize {
             return Err(SystemError::EINVAL);
@@ -501,11 +501,11 @@ impl EventPoll {
     }
 
     /// Convert a valid relative timeout once; zero remains the polling sentinel.
-    pub(crate) fn timeout_to_deadline(timeout: PosixTimeSpec) -> PosixTimeSpec {
+    pub(crate) fn timeout_to_deadline(timeout: PosixTimeSpec) -> WaitDeadline {
         if timeout.is_empty() {
-            timeout
+            WaitDeadline::POLL
         } else {
-            monotonic_now().saturating_add_ktime(&timeout)
+            WaitDeadline::after_ns(timeout.to_ktime_ns())
         }
     }
 
@@ -513,7 +513,7 @@ impl EventPoll {
     fn wait_with_output(
         ep_file: Arc<File>,
         max_events: i32,
-        deadline: Option<PosixTimeSpec>,
+        deadline: Option<WaitDeadline>,
         output: &mut dyn FnMut(usize, &EPollEvent) -> Result<(), SystemError>,
     ) -> Result<usize, SystemError> {
         let current_pcb = ProcessManager::current_pcb();
@@ -537,7 +537,7 @@ impl EventPoll {
                 ep_guard.ready_state.clone()
             };
 
-            let mut timeout = deadline.is_some_and(|time| time.is_empty());
+            let mut timeout = deadline == Some(WaitDeadline::POLL);
             // 判断epoll上有没有就绪事件（仅需 SpinLock）
             let mut available = Self::ep_events_available_rs(&rs_arc);
             // Allocate lazily after the ready/zero-timeout fast paths. Reuse
@@ -577,8 +577,7 @@ impl EventPoll {
                     return Err(SystemError::EINTR);
                 }
 
-                if deadline.is_some_and(|time| monotonic_now().to_ktime_ns() >= time.to_ktime_ns())
-                {
+                if deadline.is_some_and(WaitDeadline::reached) {
                     return Ok(0);
                 }
 
@@ -608,7 +607,7 @@ impl EventPoll {
                     }
                 }
                 if timer.as_ref().is_some_and(WaitTimeout::fired)
-                    || deadline.is_some_and(WaitTimeout::deadline_reached)
+                    || deadline.is_some_and(WaitDeadline::reached)
                 {
                     timeout = true;
                     available = Self::ep_events_available_rs(&rs_arc);

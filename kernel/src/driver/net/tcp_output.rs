@@ -54,11 +54,15 @@ impl TcpOutputQueue {
     /// packets through the shared fragmentation path. Neighbor waits and
     /// physical TX retries belong exclusively to the selected device.
     fn poll_state(&self) -> TcpOutputDrainResult {
-        let now: smoltcp::time::Instant = crate::time::Instant::now().into();
-        let output = self.queue.output.lock();
-        let retry_at = output.backpressured.front().map(|queued| queued.retry_at);
+        let (ready, retry_at) = {
+            let output = self.queue.output.lock();
+            (
+                !output.packets.is_empty(),
+                output.backpressured.front().map(|queued| queued.retry_at),
+            )
+        };
         TcpOutputDrainResult {
-            immediate: !output.packets.is_empty() || retry_at.is_some_and(|at| at <= now),
+            immediate: ready || retry_at.is_some_and(|at| at <= crate::time::Instant::now().into()),
             retry_at,
         }
     }
@@ -68,10 +72,7 @@ impl TcpOutputQueue {
             return self.poll_state();
         };
         for _ in 0..budget {
-            let (packet, reservation) = match self
-                .queue
-                .pop_ready_output(crate::time::Instant::now().into(), false)
-            {
+            let (packet, reservation) = match self.queue.pop_ready_output(false) {
                 LocalOutputPop::Ready(packet, reservation, _) => (packet, reservation),
                 LocalOutputPop::Empty => {
                     self.queue.finish_output_drain(guard);

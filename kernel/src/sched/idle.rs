@@ -57,7 +57,7 @@ impl Scheduler for IdleScheduler {
 
     fn tick(
         _rq: &mut super::CpuRunQueue,
-        _pcb: alloc::sync::Arc<crate::process::ProcessControlBlock>,
+        _pcb: &alloc::sync::Arc<crate::process::ProcessControlBlock>,
         _queued: bool,
     ) {
         // Nothing to do

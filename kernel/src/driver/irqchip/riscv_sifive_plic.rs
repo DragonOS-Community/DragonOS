@@ -31,6 +31,7 @@ use system_error::SystemError;
 use crate::{
     arch::interrupt::TrapFrame,
     driver::open_firmware::fdt::open_firmware_fdt_driver,
+    exception::interrupt_context::IrqContext,
     exception::{
         irqchip::{IrqChip, IrqChipData, IrqChipFlags, IrqChipSetMaskResult},
         irqdata::IrqData,
@@ -622,7 +623,7 @@ impl IrqDomainOps for PlicIrqDomainOps {
 }
 
 /// 处理PLIC中断
-pub(super) fn do_plic_irq(trap_frame: &mut TrapFrame) {
+pub(super) fn do_plic_irq(trap_frame: &mut TrapFrame, context: &mut IrqContext) {
     // debug!("plic: do_plic_irq");
 
     let handler = plic_handlers().get();
@@ -652,7 +653,9 @@ pub(super) fn do_plic_irq(trap_frame: &mut TrapFrame) {
         // debug!("plic: claim: {claim:?}");
 
         let hwirq = HardwareIrqNumber::new(claim);
-        if let Err(e) = GenericIrqHandler::handle_domain_irq(domain.clone(), hwirq, trap_frame) {
+        if let Err(e) =
+            GenericIrqHandler::handle_domain_irq(domain.clone(), hwirq, trap_frame, context)
+        {
             warn!("plic: can't find mapping for hwirq {hwirq:?}, {e:?}");
         }
     }

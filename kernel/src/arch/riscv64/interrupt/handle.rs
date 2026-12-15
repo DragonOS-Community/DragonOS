@@ -91,8 +91,8 @@ unsafe extern "C" fn riscv64_do_irq(trap_frame: &mut TrapFrame) {
     }
 
     if trap_frame.cause.is_interrupt() {
-        handle_irq(|_| {
-            riscv64_do_interrupt(trap_frame);
+        handle_irq(|context| {
+            riscv_intc_irq(trap_frame, context);
             if trap_frame.cause.code() as u32 == RiscVSbiTimer::TIMER_IRQ.data() {
                 IrqReturn::Preempt { forced: true }
             } else if from_user && trap_frame.is_from_user() {
@@ -104,11 +104,6 @@ unsafe extern "C" fn riscv64_do_irq(trap_frame: &mut TrapFrame) {
     } else if trap_frame.cause.is_exception() {
         riscv64_do_exception(trap_frame);
     }
-}
-
-/// 处理中断
-fn riscv64_do_interrupt(trap_frame: &mut TrapFrame) {
-    riscv_intc_irq(trap_frame);
 }
 
 /// 处理异常

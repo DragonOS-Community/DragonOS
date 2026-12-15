@@ -8,7 +8,7 @@ use crate::{
     exception::InterruptArch,
     libs::lazy_init::Lazy,
     mm::percpu::PerCpuVar,
-    process::{ProcessControlBlock, ProcessManager},
+    process::ProcessControlBlock,
     smp::{core::smp_get_processor_id, cpu::ProcessorId},
     time::jiffies::TICK_NESC,
 };
@@ -304,10 +304,11 @@ impl IrqTime {
     }
 }
 
-pub(crate) enum Tick {
+pub(crate) enum Tick<'a> {
     #[cfg(target_arch = "x86_64")]
     Idle(u64),
     Current {
+        pcb: &'a Arc<ProcessControlBlock>,
         user_tick: bool,
     },
 }
@@ -367,7 +368,7 @@ impl KernelCpuStat {
     }
 }
 
-pub(crate) fn account_tick(tick: Tick) {
+pub(crate) fn account_tick(tick: Tick<'_>) {
     assert!(!CurrentIrqArch::is_irq_enabled());
     // Select the owner here, after checking IRQ state. The IRQ balance is
     // local to this CPU and must never be consumed on behalf of a remote CPU.
@@ -388,10 +389,9 @@ pub(crate) fn account_tick(tick: Tick) {
     match tick {
         #[cfg(target_arch = "x86_64")]
         Tick::Idle(_) => {}
-        Tick::Current { user_tick } => {
-            let pcb = ProcessManager::current_pcb();
+        Tick::Current { pcb, user_tick } => {
             if pcb.sched_info().sched_class() != SchedClass::Idle {
-                return stat.account_task(cpu, &pcb, user_tick, delta);
+                return stat.account_task(cpu, pcb, user_tick, delta);
             }
         }
     }

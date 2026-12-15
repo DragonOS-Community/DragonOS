@@ -334,36 +334,37 @@ impl Drop for SoftirqActiveGuard<'_> {
 ///
 /// Callers must enter with local IRQs disabled.  Handlers may temporarily
 /// enable IRQs, but this function always returns with them disabled.
-/// Pass the pinned executor back to IRQ exit for its reschedule check.
+/// Share the interrupted task with the caller only when work runs.
 ///
 /// # Safety
+/// The task slot must be empty or hold the running task.
 /// The caller must be on `cpu` with local IRQs masked. Accounting uses
 /// that CPU's private clock and counters until the executor returns.
-pub(super) unsafe fn do_softirq(cpu: ProcessorId) -> Option<Arc<ProcessControlBlock>> {
+pub(super) unsafe fn do_softirq(cpu: ProcessorId, task: &mut Option<Arc<ProcessControlBlock>>) {
     // BH disabled => 不执行 softirq（避免进程态持锁被打断后在 softirq 再取锁死锁）
     if bottom_half::bh_disabled(cpu) {
-        return None;
+        return;
     }
 
     let vectors = softirq_vectors();
     // Local IRQs are disabled, so a local raise cannot race this check.
     let local = vectors.local(cpu);
     if local.pending.load(Ordering::Acquire) == 0 {
-        return None;
+        return;
     }
 
     // IRQ exit can interrupt BH restoration or softirqd. Keep pending intact
     // for the outer executor and preserve its per-CPU accounting start time.
     if local.active.load(Ordering::Relaxed) {
-        return None;
+        return;
     }
 
     fence(Ordering::SeqCst);
     // Like Linux ksoftirqd, charge daemon work to its schedulable task.
     // Identity also covers IRQ-exit softirqs outside its draining section.
-    let current = ProcessManager::current_pcb();
-    let run = || vectors.run_pending(local, &current);
-    if is_current_softirqd(cpu, &current) {
+    let current = task.get_or_insert_with(ProcessManager::current_pcb);
+    let run = || vectors.run_pending(local, current);
+    if is_current_softirqd(cpu, current) {
         run();
     } else {
         // SAFETY: IRQs are disabled on entry. run_pending disables preemption
@@ -371,7 +372,6 @@ pub(super) unsafe fn do_softirq(cpu: ProcessorId) -> Option<Arc<ProcessControlBl
         unsafe { IrqTime::account_softirq(cpu, run) };
     }
     fence(Ordering::SeqCst);
-    Some(current)
 }
 
 /// Start permanent per-CPU residual-work executors after SMP initialization.

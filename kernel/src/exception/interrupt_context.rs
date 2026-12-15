@@ -1,3 +1,4 @@
+use alloc::sync::Arc;
 use core::{
     marker::PhantomData,
     sync::atomic::{AtomicU32, Ordering},
@@ -5,7 +6,7 @@ use core::{
 
 use crate::{
     mm::percpu::PerCpu,
-    process::{ProcessFlags, ProcessManager},
+    process::{ProcessControlBlock, ProcessFlags, ProcessManager},
     rcu::{irq_enter_hardirq, irq_exit, RcuIrqDisposition},
     sched::{SchedMode, __schedule_with_current},
     smp::{core::smp_get_processor_id, cpu::ProcessorId},
@@ -86,21 +87,52 @@ pub(crate) enum IrqReturn {
     },
 }
 
+/// One stack-local context per interrupt. Nested handlers never share a
+/// slot. A tick, pending softirqs and preemption can use the same task
+/// because no switch is possible before the hardirq guard is released.
+pub(crate) struct IrqContext {
+    cpu: ProcessorId,
+    outermost: bool,
+    task: Option<Arc<ProcessControlBlock>>,
+}
+
+impl IrqContext {
+    pub(crate) fn cpu(&self) -> ProcessorId {
+        self.cpu
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn outermost(&self) -> bool {
+        self.outermost
+    }
+
+    pub(crate) fn current(&mut self) -> &Arc<ProcessControlBlock> {
+        self.task.get_or_insert_with(ProcessManager::current_pcb)
+    }
+}
+
 /// Run a hardware interrupt with local IRQs disabled.
 #[inline]
-pub(crate) fn handle_irq(dispatch: impl FnOnce(bool) -> IrqReturn) {
+pub(crate) fn handle_irq(dispatch: impl FnOnce(&mut IrqContext) -> IrqReturn) {
     let hardirq = enter_hardirq();
     let token = irq_enter_hardirq(&hardirq);
-    let outermost = token.is_outermost();
-    let target = dispatch(outermost);
+    let mut context = IrqContext {
+        cpu: hardirq.cpu(),
+        outermost: token.is_outermost(),
+        task: None,
+    };
+    let target = dispatch(&mut context);
     // User return checks NEED_SCHEDULE before signals and other work.
     // Only the outermost interrupt may drain softirqs or preempt here.
-    let interrupted = if outermost {
+    let interrupted = if context.outermost {
         // SAFETY: dispatch returns IRQ-off on the interrupted CPU.
-        let executor = unsafe { super::softirq::do_softirq(hardirq.cpu()) };
+        unsafe { super::softirq::do_softirq(context.cpu, &mut context.task) };
         match target {
             IrqReturn::Preempt { forced } if ProcessManager::initialized() => {
-                let task = executor.unwrap_or_else(ProcessManager::current_pcb);
+                let task = context
+                    .task
+                    .take()
+                    .unwrap_or_else(ProcessManager::current_pcb);
                 (forced || task.flags().contains(ProcessFlags::NEED_SCHEDULE)).then_some(task)
             }
             _ => None,
@@ -108,6 +140,7 @@ pub(crate) fn handle_irq(dispatch: impl FnOnce(bool) -> IrqReturn) {
     } else {
         None
     };
+    drop(context);
     let disposition = if interrupted.is_some() {
         RcuIrqDisposition::ToKernel
     } else {

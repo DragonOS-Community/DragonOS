@@ -300,7 +300,7 @@ pub trait Scheduler {
     fn pick_next_task(rq: &mut CpuRunQueue) -> Option<Arc<ProcessControlBlock>>;
 
     /// ## 被时间滴答函数调用，它可能导致进程切换。驱动了运行时抢占。
-    fn tick(rq: &mut CpuRunQueue, pcb: Arc<ProcessControlBlock>, queued: bool);
+    fn tick(rq: &mut CpuRunQueue, pcb: &Arc<ProcessControlBlock>, queued: bool);
 
     /// ## 在进程fork时，如需加入cfs，则调用
     fn task_fork(pcb: Arc<ProcessControlBlock>);
@@ -1206,8 +1206,15 @@ pub enum OnRq {
 
 /// The clockevent handler keeps local interrupts disabled through accounting
 /// and scheduler maintenance, even if IRQ time consumes the entire tick.
-pub(crate) fn scheduler_tick(cpu: ProcessorId, user_tick: bool) {
-    cputime::account_tick(cputime::Tick::Current { user_tick });
+pub(crate) fn scheduler_tick(
+    cpu: ProcessorId,
+    user_tick: bool,
+    current: &Arc<ProcessControlBlock>,
+) {
+    cputime::account_tick(cputime::Tick::Current {
+        pcb: current,
+        user_tick,
+    });
     fence(Ordering::SeqCst);
     let cpu_idx = cpu.data() as usize;
 
@@ -1216,8 +1223,8 @@ pub(crate) fn scheduler_tick(cpu: ProcessorId, user_tick: bool) {
 
     let (rq, guard) = rq.self_lock();
 
-    // 获取当前请求队列的当前请求
-    let current = rq.current();
+    // Task switches publish rq.current with local interrupts masked.
+    debug_assert_eq!(rq.current.as_ptr(), Arc::as_ptr(current));
 
     // 更新请求队列时钟
     rq.update_rq_clock();

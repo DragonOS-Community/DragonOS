@@ -1,7 +1,7 @@
 use crate::{
     arch::driver::apic::{CurrentApic, LocalAPIC},
     exception::{
-        interrupt_context::{handle_irq, IrqReturn},
+        interrupt_context::{handle_irq, IrqContext, IrqReturn},
         irqdesc::{irq_desc_manager, IrqFlow},
         IrqNumber,
     },
@@ -10,17 +10,17 @@ use crate::{
 use super::TrapFrame;
 
 #[inline]
-fn dispatch_vector(frame: &mut TrapFrame, irq: IrqNumber, outermost: bool) {
+fn dispatch_vector(frame: &mut TrapFrame, irq: IrqNumber, context: &mut IrqContext) {
     let desc = irq_desc_manager().lookup_ref(irq);
     let route = desc.map(|desc| (desc, desc.flow()));
-    if outermost && !matches!(route, Some((_, IrqFlow::LocalTimer))) {
+    if context.outermost() && !matches!(route, Some((_, IrqFlow::LocalTimer))) {
         // Only a live clockevent IPI route will program the device itself.
         let clockevent_ipi =
             irq == super::ipi::IPI_NUM_CLOCKEVENT && matches!(route, Some((_, IrqFlow::Ipi)));
         crate::time::deadline::exit_idle(clockevent_ipi);
     }
     if let Some((desc, flow)) = route {
-        flow.handle(desc, irq, frame, outermost);
+        flow.handle(desc, irq, frame, context);
     } else {
         CurrentApic.send_eoi();
     }
@@ -52,8 +52,8 @@ pub(in crate::arch::x86_64) unsafe fn dispatch_irq(
     vector: u32,
     from_user: bool,
 ) {
-    handle_irq(|irq_outermost| {
-        dispatch_vector(trap_frame, IrqNumber::new(vector), irq_outermost);
+    handle_irq(|context| {
+        dispatch_vector(trap_frame, IrqNumber::new(vector), context);
         if from_user && trap_frame.is_from_user() {
             IrqReturn::User
         } else {

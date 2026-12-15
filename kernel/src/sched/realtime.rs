@@ -522,14 +522,14 @@ impl Scheduler for RealtimeScheduler {
         rq.rt.pick_next()
     }
 
-    fn tick(rq: &mut CpuRunQueue, pcb: Arc<ProcessControlBlock>, _queued: bool) {
+    fn tick(rq: &mut CpuRunQueue, pcb: &Arc<ProcessControlBlock>, _queued: bool) {
         debug_assert_eq!(pcb.sched_info().sched_class(), SchedClass::Realtime);
 
         let Some(highest) = rq.rt.highest_prio() else {
             return;
         };
 
-        let curr_prio = Self::rt_prio(&pcb);
+        let curr_prio = Self::rt_prio(pcb);
         if PrioUtil::rt_prio(curr_prio) && (highest as i32) < curr_prio {
             rq.resched_current();
         }
@@ -550,7 +550,7 @@ impl Scheduler for RealtimeScheduler {
         // run next.
         pcb.sched_info()
             .set_rr_time_slice_remaining(RR_TIMESLICE_TICKS);
-        if rq.rt.requeue_to_tail_if_peer(&pcb) {
+        if rq.rt.requeue_to_tail_if_peer(pcb) {
             rq.resched_current();
         }
     }

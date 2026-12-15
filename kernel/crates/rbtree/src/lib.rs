@@ -1388,6 +1388,26 @@ impl<K: Ord + Debug, V: Debug> RBTree<K, V> {
         })
     }
 
+    /// Detach the first entry only if selected, without a second tree walk.
+    /// The caller owns the storage and can retire it after unlocking.
+    pub fn extract_first_if(
+        &mut self,
+        select: impl FnOnce(&K, &V) -> bool,
+    ) -> Option<PreparedNode<K, V>> {
+        let first = self.first_child();
+        if first.is_null() {
+            return None;
+        }
+        // SAFETY: the exclusive tree borrow keeps the first node linked and
+        // live until the predicate returns. Its borrows end before detachment.
+        unsafe {
+            if !select(&(*first.0).key, &(*first.0).value) {
+                return None;
+            }
+            Some(self.detach_node(first))
+        }
+    }
+
     /// Detach without deallocating, for retirement after releasing an IRQ lock.
     pub fn extract(&mut self, key: &K) -> Option<PreparedNode<K, V>> {
         let node = self.find_node(key);
@@ -1611,6 +1631,26 @@ impl<K: Ord + Debug, V: Debug> RBTree<K, V> {
 #[cfg(test)]
 mod tests {
     use alloc::vec::Vec;
+
+    #[test]
+    fn conditional_first_preserves_order_and_transfers_ownership() {
+        use alloc::sync::Arc;
+        let mut tree = crate::RBTree::new();
+        let owner = Arc::new(());
+        for key in [5, 1, 4, 2, 3, 0] {
+            tree.insert(key, owner.clone());
+        }
+        for expected in 0..6 {
+            assert!(tree.extract_first_if(|_, _| false).is_none());
+            let node = tree
+                .extract_first_if(|k, v| *k == expected && Arc::ptr_eq(v, &owner))
+                .unwrap();
+            assert_eq!(Arc::strong_count(&owner), 7 - expected);
+            assert_eq!(node.into_pair().0, expected);
+        }
+        assert_eq!(Arc::strong_count(&owner), 1);
+        assert!(tree.extract_first_if(|_, _| panic!()).is_none());
+    }
 
     #[test]
     fn test_insert() {

@@ -118,7 +118,7 @@ pub(super) fn run() -> Result<bool, SystemError> {
 /// Cover failures after earlier owners already exist, using the same factories
 /// as WAIT. A first-Waker rejection alone cannot prove the later boundaries.
 fn prepared_stages() -> Result<bool, SystemError> {
-    let (_, waker) = Waiter::try_new_pair()?;
+    let (_waiter, waker) = Waiter::try_new_pair()?;
     let object = Arc::try_new(FutexObj {
         waker: waker.clone(),
         key: SpinLock::new(None),
@@ -127,14 +127,9 @@ fn prepared_stages() -> Result<bool, SystemError> {
         requeue_pi: None,
     })
     .map_err(|_| SystemError::ENOMEM)?;
-    let callback = Box::try_new(WakerTimer {
-        waker: waker.clone(),
-    })
-    .map_err(|_| SystemError::ENOMEM)?;
     let stages = {
         let _deny = denial::Scope::enter(true);
         denial::probe_denied()
-            && Box::try_new(WakerTimer { waker }).is_err()
             && Arc::try_new(FutexObj {
                 waker: object.waker.clone(),
                 key: SpinLock::new(object.key.lock().clone()),
@@ -144,12 +139,14 @@ fn prepared_stages() -> Result<bool, SystemError> {
             })
             .is_err()
             && WaitNode::try_new(object).is_err()
-            && AbsoluteTimer::try_prepare(
-                AbsoluteClock::Monotonic,
-                PosixTimeSpec::KTIME_MAX,
-                callback,
+            && matches!(
+                AbsoluteTimer::try_prepare_wake(
+                    AbsoluteClock::Monotonic,
+                    PosixTimeSpec::KTIME_MAX,
+                    waker,
+                ),
+                Err(SystemError::ENOMEM)
             )
-            .is_err()
             && denial::probe_denied()
     };
     Ok(stages && crate::time::timer::heap_denied_activation_selftest()?)

@@ -1604,7 +1604,7 @@ impl WaitDeadline {
 
 /// One monotonic timer owned by one logical wait operation. Dropping it
 /// cancels queued work; an already-selected callback owns its Waker safely.
-pub(crate) struct WaitTimeout(Arc<AbsoluteTimer>);
+pub(crate) struct WaitTimeout(AbsoluteTimer);
 
 impl WaitTimeout {
     pub(crate) fn deadline_after(duration: Duration) -> WaitDeadline {
@@ -1612,12 +1612,11 @@ impl WaitTimeout {
     }
 
     pub(crate) fn start(deadline: WaitDeadline, waker: &Arc<Waker>) -> Result<Self, SystemError> {
-        let callback = Box::try_new(TimeoutWaker {
-            waker: waker.clone(),
-        })
-        .map_err(|_| SystemError::ENOMEM)?;
-        let prepared =
-            AbsoluteTimer::try_prepare_ns(AbsoluteClock::Monotonic, deadline.0, callback)?;
+        let prepared = AbsoluteTimer::try_prepare_wake_ns(
+            AbsoluteClock::Monotonic,
+            deadline.0,
+            waker.clone(),
+        )?;
         Ok(Self(prepared.activate()))
     }
 

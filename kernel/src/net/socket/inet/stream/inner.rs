@@ -134,7 +134,7 @@ impl PreparedListenerRefill {
         let device = Arc::try_new(SocketDeviceBinding::from_ifindex(snapshot.device))
             .map_err(|_| SystemError::ENOMEM)?;
         let observer = snapshot.owner.prepare_child(snapshot.port, device)?;
-        let mut socket = new_smoltcp_socket_with_size(rx, tx, &snapshot.memory)?;
+        let mut socket = PreparedBuffers::new(rx, tx, &snapshot.memory)?.into_socket();
         socket
             .set_listen_pmtu_policies(snapshot.pmtu_policies)
             .expect("validated listener policy");
@@ -200,38 +200,42 @@ impl Closed {
     }
 }
 
-fn new_smoltcp_socket_with_size(
-    rx_size: usize,
-    tx_size: usize,
-    memory: &SocketMemory,
-) -> Result<smoltcp::socket::tcp::Socket<'static>, MemoryAllocationError> {
-    let rx_buffer =
-        tcp::SocketBuffer::from_owned(try_owned_bytes(&memory.sock, &memory.creator, rx_size)?);
-    let tx_buffer =
-        tcp::SocketBuffer::from_owned(try_owned_bytes(&memory.sock, &memory.creator, tx_size)?);
-    let mut socket = socket_with_buffers(rx_buffer, tx_buffer);
-    assert!(socket.set_send_buffer_limit(tx_size));
-    assert!(socket.set_receive_buffer_limit(rx_size));
-    Ok(socket)
+/// Only buffer ownership crosses the allocation retry boundary.
+pub(super) struct PreparedBuffers {
+    rx: tcp::SocketBuffer<'static>,
+    tx: tcp::SocketBuffer<'static>,
+    rx_limit: usize,
+    tx_limit: usize,
 }
 
-fn socket_with_buffers(
-    rx_buffer: tcp::SocketBuffer<'static>,
-    tx_buffer: tcp::SocketBuffer<'static>,
-) -> tcp::Socket<'static> {
-    let mut socket = smoltcp::socket::tcp::Socket::new(rx_buffer, tx_buffer);
-    socket.set_time_wait_duration(smoltcp::time::Duration::from_secs(60));
-    socket.set_tsval_generator(Some(|| {
-        let now: smoltcp::time::Instant = crate::time::Instant::now().into();
-        now.total_millis() as u32
-    }));
-    socket
-}
+impl PreparedBuffers {
+    pub(super) fn new(
+        rx_limit: usize,
+        tx_limit: usize,
+        memory: &SocketMemory,
+    ) -> Result<Self, MemoryAllocationError> {
+        let buffer = |size| {
+            try_owned_bytes(&memory.sock, &memory.creator, size).map(tcp::SocketBuffer::from_owned)
+        };
+        Ok(Self {
+            rx: buffer(rx_limit)?,
+            tx: buffer(tx_limit)?,
+            rx_limit,
+            tx_limit,
+        })
+    }
 
-fn new_smoltcp_socket(
-    memory: &SocketMemory,
-) -> Result<smoltcp::socket::tcp::Socket<'static>, MemoryAllocationError> {
-    new_smoltcp_socket_with_size(DEFAULT_RX_BUF_SIZE, DEFAULT_TX_BUF_SIZE, memory)
+    pub(super) fn into_socket(self) -> tcp::Socket<'static> {
+        let mut socket = tcp::Socket::new(self.rx, self.tx);
+        socket.set_time_wait_duration(smoltcp::time::Duration::from_secs(60));
+        socket.set_tsval_generator(Some(|| {
+            let now: smoltcp::time::Instant = crate::time::Instant::now().into();
+            now.total_millis() as u32
+        }));
+        assert!(socket.set_send_buffer_limit(self.tx_limit));
+        assert!(socket.set_receive_buffer_limit(self.rx_limit));
+        socket
+    }
 }
 
 #[derive(Debug)]
@@ -271,13 +275,6 @@ impl Init {
             unreachable!("TCP binding contains TCP");
         };
         Self::Unbound((socket, ver))
-    }
-
-    pub(super) fn new(
-        ver: smoltcp::wire::IpVersion,
-        memory: &SocketMemory,
-    ) -> Result<Self, MemoryAllocationError> {
-        Ok(Init::Unbound((new_smoltcp_socket(memory)?, ver)))
     }
 
     #[expect(

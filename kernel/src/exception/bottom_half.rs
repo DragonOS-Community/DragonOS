@@ -15,38 +15,20 @@
 //! - 若同一把锁也会在 hardirq 中获取，仍必须使用 `*_irqsave`（`lock_bh` 不关硬中断）。
 //! - `local_bh_disable()` 同 Linux 一样同时禁止抢占，确保 per-CPU BH 状态不会迁移。
 
-use core::{
-    marker::PhantomData,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use core::{marker::PhantomData, sync::atomic::Ordering};
 
 use system_error::SystemError;
 
 use crate::{
     arch::CurrentIrqArch,
-    exception::{in_interrupt, softirq, tasklet, InterruptArch},
-    mm::percpu::PerCpu,
+    exception::{in_hardirq, softirq, tasklet, InterruptArch},
     process::ProcessManager,
-    smp::{core::smp_get_processor_id, cpu::ProcessorId},
+    smp::core::smp_get_processor_id,
 };
-
-// BH admission must work even before the softirq vectors are installed.
-static BH_DISABLE_COUNT: [AtomicUsize; PerCpu::MAX_CPU_NUM as usize] =
-    [const { AtomicUsize::new(0) }; PerCpu::MAX_CPU_NUM as usize];
-
-#[inline]
-fn count(cpu: ProcessorId) -> &'static AtomicUsize {
-    &BH_DISABLE_COUNT[cpu.data() as usize]
-}
-
-#[inline]
-pub(super) fn bh_disabled(cpu: ProcessorId) -> bool {
-    count(cpu).load(Ordering::SeqCst) != 0
-}
 
 #[inline]
 pub fn is_local_bh_disabled() -> bool {
-    bh_disabled(smp_get_processor_id())
+    softirq::bh_depth(smp_get_processor_id()).load(Ordering::SeqCst) != 0
 }
 
 /// 初始化中断下半部（bottom half）子系统。
@@ -82,7 +64,7 @@ pub struct LocalBhDisableGuard {
 #[inline(always)]
 pub fn local_bh_disable() -> LocalBhDisableGuard {
     ProcessManager::preempt_disable();
-    count(smp_get_processor_id()).fetch_add(1, Ordering::SeqCst);
+    softirq::bh_depth(smp_get_processor_id()).fetch_add(1, Ordering::SeqCst);
     LocalBhDisableGuard {
         _not_send: PhantomData,
     }
@@ -97,17 +79,15 @@ impl Drop for LocalBhDisableGuard {
         // 注意：
         // - 必须在 IRQ-off 区间完成“递减 + 是否归零”的判定，避免硬中断退出路径观察到中间态。
         // - 不能允许计数下溢；release 下也必须安全，因此用 checked decrement。
-        let irq_was_enabled = CurrentIrqArch::is_irq_enabled();
-        let may_run_softirq = irq_was_enabled && !in_interrupt();
-        let _irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
+        let irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
 
         let cpu = smp_get_processor_id();
-        let prev =
-            count(cpu).fetch_update(Ordering::SeqCst, Ordering::SeqCst, |x| x.checked_sub(1));
+        let prev = softirq::bh_depth(cpu)
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |x| x.checked_sub(1));
 
         match prev {
-            Ok(1) if may_run_softirq => {
-                // 本次 drop 让计数归零，且来自 task context（IRQ was enabled）=> 补跑 softirq。
+            Ok(1) if irq_guard.was_enabled && !in_hardirq() => {
+                // An active softirq rejects recursion at the shared admission check.
                 // SAFETY: IRQs are masked and preemption remains disabled.
                 unsafe { softirq::do_softirq(cpu, &mut None) };
             }
@@ -115,7 +95,7 @@ impl Drop for LocalBhDisableGuard {
             Err(_old /* == 0 */) => panic!("local_bh_enable underflow"),
         }
 
-        drop(_irq_guard);
+        drop(irq_guard);
         ProcessManager::preempt_enable();
     }
 }

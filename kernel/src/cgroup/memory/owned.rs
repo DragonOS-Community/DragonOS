@@ -9,7 +9,7 @@ use alloc::{boxed::Box, sync::Arc};
 use core::{
     alloc::{AllocError, Layout},
     marker::PhantomData,
-    mem::MaybeUninit,
+    mem::{ManuallyDrop, MaybeUninit},
     ops::{Deref, DerefMut},
 };
 
@@ -33,7 +33,7 @@ pub(crate) struct PreparedBox<T> {
 
 #[derive(Debug)]
 pub(crate) struct OwnedBox<T> {
-    value: Option<Box<T>>,
+    value: ManuallyDrop<Box<T>>,
     charge: Option<ObjectCharge>,
 }
 
@@ -50,21 +50,6 @@ impl<T> OwnedBox<T> {
     /// The receipt stays attached to this storage through its final drop.
     pub(crate) fn object_account(&self) -> Option<&Arc<ObjectAccount>> {
         self.charge.as_ref().map(ObjectCharge::owner)
-    }
-
-    /// Borrow the entity address for an unpublished constructor's raw field
-    /// initialization. Ownership and the charge receipt stay in this Box.
-    ///
-    /// # Safety
-    /// The caller must exclusively own the unpublished entity, with no live
-    /// references to this slot or its T (including guards derived from T).
-    /// The pointer must not outlive the Box, escape to concurrent users, or
-    /// be used to free/move T. Only the value slot is borrowed, not the whole
-    /// wrapper or T. The primitive Box dereference materializes no T reference.
-    pub(crate) unsafe fn unpublished_value_ptr(this: *mut Self) -> *mut T {
-        let slot = unsafe { &mut *core::ptr::addr_of_mut!((*this).value) };
-        let boxed = slot.as_mut().expect("unpublished owned value is present");
-        &raw mut **boxed
     }
 
     pub fn prepare(
@@ -187,7 +172,7 @@ impl<T> AllocatedBox<T> {
         OwnedBox {
             // SAFETY: write above initialized the entire T. No uninitialized
             // reference escapes and this transfers the unique Box once.
-            value: Some(unsafe { storage.assume_init() }),
+            value: ManuallyDrop::new(unsafe { storage.assume_init() }),
             charge: self.charge.take(),
         }
     }
@@ -228,7 +213,7 @@ impl<T, const N: usize> AllocatedBox<[T; N]> {
         drop(prefix);
         OwnedBox {
             // SAFETY: all N elements were written; prefix no longer drops them.
-            value: Some(unsafe { self.value.take().unwrap().assume_init() }),
+            value: ManuallyDrop::new(unsafe { self.value.take().unwrap().assume_init() }),
             charge: self.charge.take(),
         }
     }
@@ -246,27 +231,22 @@ impl<T> Deref for OwnedBox<T> {
     type Target = T;
 
     fn deref(&self) -> &T {
-        self.value
-            .as_deref()
-            .expect("owned Box is present until drop")
+        &self.value
     }
 }
 
 impl<T> DerefMut for OwnedBox<T> {
     fn deref_mut(&mut self) -> &mut T {
-        self.value
-            .as_deref_mut()
-            .expect("owned Box is present until drop")
+        &mut self.value
     }
 }
 
 impl<T> Drop for OwnedBox<T> {
     fn drop(&mut self) {
-        // Returning the Box allocation precedes uncharging. Keeping a receipt
-        // in T itself would instead uncharge before Box deallocation.
-        if let Some(storage) = self.value.take() {
-            heap::drop_box(storage, self.charge.take().map(AllocationCharge::Object));
-        }
+        // SAFETY: both constructors install a live Box. Only this destructor
+        // moves it out, exactly once, and nothing accesses the field afterward.
+        let storage = unsafe { ManuallyDrop::take(&mut self.value) };
+        heap::drop_box(storage, self.charge.take().map(AllocationCharge::Object));
     }
 }
 

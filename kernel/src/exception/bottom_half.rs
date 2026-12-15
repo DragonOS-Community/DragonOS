@@ -22,33 +22,31 @@ use core::{
 
 use system_error::SystemError;
 
-use alloc::vec::Vec;
-
 use crate::{
     arch::CurrentIrqArch,
     exception::{in_interrupt, softirq, tasklet, InterruptArch},
-    mm::percpu::{PerCpu, PerCpuVar},
+    mm::percpu::PerCpu,
     process::ProcessManager,
+    smp::{core::smp_get_processor_id, cpu::ProcessorId},
 };
 
-lazy_static! {
-    /// 每个 CPU 的 BH 禁用计数
-    static ref BH_DISABLE_COUNT: PerCpuVar<AtomicUsize> = {
-        let mut v = Vec::with_capacity(PerCpu::MAX_CPU_NUM as usize);
-        v.resize_with(PerCpu::MAX_CPU_NUM as usize, || AtomicUsize::new(0));
-        PerCpuVar::new(v).expect("PerCpuVar length mismatch")
-    };
+// BH admission must work even before the softirq vectors are installed.
+static BH_DISABLE_COUNT: [AtomicUsize; PerCpu::MAX_CPU_NUM as usize] =
+    [const { AtomicUsize::new(0) }; PerCpu::MAX_CPU_NUM as usize];
+
+#[inline]
+fn count(cpu: ProcessorId) -> &'static AtomicUsize {
+    &BH_DISABLE_COUNT[cpu.data() as usize]
 }
 
-#[inline(always)]
-fn local_cnt() -> &'static AtomicUsize {
-    BH_DISABLE_COUNT.get()
+#[inline]
+pub(super) fn bh_disabled(cpu: ProcessorId) -> bool {
+    count(cpu).load(Ordering::SeqCst) != 0
 }
 
-/// 返回本 CPU 是否允许执行 softirq/tasklet（bottom half）。
-#[inline(always)]
+#[inline]
 pub fn is_local_bh_disabled() -> bool {
-    local_cnt().load(Ordering::SeqCst) != 0
+    bh_disabled(smp_get_processor_id())
 }
 
 /// 初始化中断下半部（bottom half）子系统。
@@ -84,7 +82,7 @@ pub struct LocalBhDisableGuard {
 #[inline(always)]
 pub fn local_bh_disable() -> LocalBhDisableGuard {
     ProcessManager::preempt_disable();
-    local_cnt().fetch_add(1, Ordering::SeqCst);
+    count(smp_get_processor_id()).fetch_add(1, Ordering::SeqCst);
     LocalBhDisableGuard {
         _not_send: PhantomData,
     }
@@ -103,13 +101,15 @@ impl Drop for LocalBhDisableGuard {
         let may_run_softirq = irq_was_enabled && !in_interrupt();
         let _irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
 
+        let cpu = smp_get_processor_id();
         let prev =
-            local_cnt().fetch_update(Ordering::SeqCst, Ordering::SeqCst, |x| x.checked_sub(1));
+            count(cpu).fetch_update(Ordering::SeqCst, Ordering::SeqCst, |x| x.checked_sub(1));
 
         match prev {
             Ok(1) if may_run_softirq => {
                 // 本次 drop 让计数归零，且来自 task context（IRQ was enabled）=> 补跑 softirq。
-                softirq::do_softirq();
+                // SAFETY: IRQs are masked and preemption remains disabled.
+                unsafe { softirq::do_softirq(cpu) };
             }
             Ok(_) => {}
             Err(_old /* == 0 */) => panic!("local_bh_enable underflow"),

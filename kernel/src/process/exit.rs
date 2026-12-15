@@ -401,7 +401,7 @@ pub fn kernel_waitid(
 /// 返回 true 如果当前线程可以等待该子进程
 fn is_eligible_child(child_pcb: &Arc<ProcessControlBlock>, options: WaitOption) -> bool {
     let current = ProcessManager::current_pcb();
-    let current_tgid = current.tgid;
+    let current_tgid = current.raw_tgid();
 
     if options.contains(WaitOption::WNOTHREAD) {
         let wait_parent = match child_pcb.wait_parent_pcb() {
@@ -423,13 +423,13 @@ fn is_eligible_child(child_pcb: &Arc<ProcessControlBlock>, options: WaitOption) 
         };
         // 默认情况：线程组中的任何线程都可以等待同一线程组中任何线程创建的子进程
         // 检查子进程的 real_parent 的 tgid 是否与当前线程的 tgid 相同
-        let res = child_parent.tgid == current_tgid;
+        let res = child_parent.raw_tgid() == current_tgid;
         if !res {
             // log::warn!(
             //     "is_eligible_child failed: child={:?} child_parent={:?} (tgid={:?}) current={:?} (tgid={:?})",
             //     child_pcb.raw_pid(),
             //     child_parent.raw_pid(),
-            //     child_parent.tgid,
+            //     child_parent.raw_tgid(),
             //     current.raw_pid(),
             //     current_tgid
             // );

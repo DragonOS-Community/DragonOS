@@ -65,8 +65,16 @@ const REGISTERED_LFENCE: u8 = 2;
 static KVM_CLOCK_MODE: [AtomicU8; PerCpu::MAX_CPU_NUM as usize] =
     [const { AtomicU8::new(UNREGISTERED) }; PerCpu::MAX_CPU_NUM as usize];
 
+// A secondary CPU can also become a timekeeper writer.
+#[cfg(not(feature = "pvm"))]
+static REQUIRE_TIMEKEEPER_LOCK: AtomicBool = AtomicBool::new(false);
+
 fn publish_registration(cpu: ProcessorId) {
     let mode = registration_mode();
+    #[cfg(not(feature = "pvm"))]
+    if mode != REGISTERED_LFENCE {
+        REQUIRE_TIMEKEEPER_LOCK.store(true, Ordering::SeqCst);
+    }
     KVM_CLOCK_MODE[cpu.data() as usize].store(mode, Ordering::Release);
 }
 
@@ -129,6 +137,15 @@ impl Clocksource for KvmClock {
 
     fn enable(&self) -> Result<i32, SystemError> {
         Ok(0)
+    }
+
+    #[cfg(not(feature = "pvm"))]
+    fn uses_pvclock(&self) -> bool {
+        true
+    }
+
+    fn current_flags(&self) -> ClocksourceFlags {
+        self.0.lock_irqsave().data.flags
     }
 
     fn clocksource_data(&self) -> ClocksourceData {
@@ -318,6 +335,19 @@ fn read_cpu_clock(cpu: ProcessorId, mode: u8) -> Option<u64> {
 }
 
 fn kvm_clock_read() -> Option<u64> {
+    local_clock_read::<false>()
+}
+
+#[cfg(not(feature = "pvm"))]
+pub(crate) fn snapshot_read() -> Option<u64> {
+    if !KVM_CLOCK_READY.load(Ordering::Acquire) || REQUIRE_TIMEKEEPER_LOCK.load(Ordering::Acquire) {
+        return None;
+    }
+    let now = local_clock_read::<true>()?;
+    (!REQUIRE_TIMEKEEPER_LOCK.load(Ordering::Acquire)).then_some(now)
+}
+
+fn local_clock_read<const SNAPSHOT: bool>() -> Option<u64> {
     use crate::{arch::CurrentIrqArch, exception::InterruptArch};
 
     // With local IRQs off, the CPU lookup and pvclock retry loop cannot
@@ -328,6 +358,9 @@ fn kvm_clock_read() -> Option<u64> {
     let cpu = smp_get_processor_id();
     // Clocksource registration itself can read the page before publication.
     let mode = KVM_CLOCK_MODE[cpu.data() as usize].load(Ordering::Acquire);
+    if SNAPSHOT && mode != REGISTERED_LFENCE {
+        return None;
+    }
     let now = read_cpu_clock(cpu, mode);
     compiler_fence(Ordering::SeqCst);
     now

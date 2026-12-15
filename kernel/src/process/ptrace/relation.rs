@@ -372,7 +372,8 @@ pub fn is_wait_tracee_of(
     };
 
     let same_waiter = Arc::ptr_eq(&tracer, waiter);
-    let same_thread_group = !options.contains(WaitOption::WNOTHREAD) && tracer.tgid == waiter.tgid;
+    let same_thread_group =
+        !options.contains(WaitOption::WNOTHREAD) && tracer.raw_tgid() == waiter.raw_tgid();
     if !same_waiter && !same_thread_group {
         return false;
     }
@@ -395,7 +396,8 @@ pub(crate) fn consume_wait_ptrace_stop_report(
     let _relation_guard = PTRACE_RELATION_LOCK.lock_irqsave();
     let tracer = ptracer_of_locked(tracee)?;
     let same_waiter = Arc::ptr_eq(&tracer, waiter);
-    let same_thread_group = !options.contains(WaitOption::WNOTHREAD) && tracer.tgid == waiter.tgid;
+    let same_thread_group =
+        !options.contains(WaitOption::WNOTHREAD) && tracer.raw_tgid() == waiter.raw_tgid();
     if !same_waiter && !same_thread_group {
         return None;
     }
@@ -430,7 +432,7 @@ impl ProcessControlBlock {
         caller_cred: &crate::process::Cred,
     ) -> bool {
         // 1. The same thread group is always allowed access (introspection)
-        if self.tgid == tracee.tgid {
+        if self.raw_tgid() == tracee.raw_tgid() {
             return true;
         }
 

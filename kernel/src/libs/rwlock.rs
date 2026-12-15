@@ -32,6 +32,55 @@ const PENDING_WRITER_ONE: u64 = 1u64 << 32;
 const PENDING_WRITER_MASK: u64 = !((1u64 << 32) - 1);
 const MAX_READERS: u64 = READER_MASK / READER;
 
+/// No owner or queued writer: the reader count alone determines admission.
+/// Keep interrupt bookkeeping off the common path, including shared reads.
+#[inline]
+fn admit_reader(lock: &AtomicU64, wait: bool) -> bool {
+    let mut state = lock.load(Ordering::Relaxed);
+    if state & (OWNER_MASK | PENDING_WRITER_MASK) == 0 && state != READER_MASK {
+        match lock.compare_exchange_weak(
+            state,
+            state + READER,
+            Ordering::Acquire,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => state = actual,
+        }
+    }
+    admit_reader_slow(lock, state, wait)
+}
+
+/// Preemption stays disabled across retries. Only read_irqsave waits here.
+/// As in Linux qrwlock, an interrupt may bypass a queued writer that is
+/// waiting for an interrupted reader, but never an owner or a full count.
+#[inline(never)]
+fn admit_reader_slow(lock: &AtomicU64, mut state: u64, wait: bool) -> bool {
+    let mut interrupt = None;
+    loop {
+        if state & OWNER_MASK != 0
+            || state & READER_MASK == READER_MASK
+            || (state & PENDING_WRITER_MASK != 0 && !*interrupt.get_or_insert_with(in_interrupt))
+        {
+            if !wait {
+                return false;
+            }
+            spin_loop();
+            state = lock.load(Ordering::Relaxed);
+            continue;
+        }
+        state = match lock.compare_exchange_weak(
+            state,
+            state + READER,
+            Ordering::Acquire,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => actual,
+        };
+    }
+}
+
 /// @brief 读写锁的基本数据结构
 /// @param lock 64位原子变量。低32位保存所有者和读者状态，高32位保存等待写者数量。
 ///             对于标志位,0代表无, 1代表有
@@ -145,41 +194,9 @@ impl<T> RwLock<T> {
         return self.data.get();
     }
 
-    #[allow(dead_code)]
-    #[inline]
-    /// @brief 尝试原子注册读者；owner、reader 与 pending writer 使用同一状态快照判定。
-    fn current_reader(&self, bypass_waiting_writer: bool) -> Result<(), SystemError> {
-        let mut state = self.lock.load(Ordering::Relaxed);
-        loop {
-            if state & OWNER_MASK != 0
-                || (!bypass_waiting_writer && state & PENDING_WRITER_MASK != 0)
-            {
-                return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
-            }
-            if state & READER_MASK == MAX_READERS * READER {
-                return Err(SystemError::EOVERFLOW);
-            }
-            state = match self.lock.compare_exchange_weak(
-                state,
-                state + READER,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return Ok(()),
-                Err(actual) => actual,
-            };
-        }
-    }
-
     #[inline]
     fn has_waiting_writer(&self) -> bool {
         self.lock.load(Ordering::Acquire) & PENDING_WRITER_MASK != 0
-    }
-
-    /// Whether this reader executes in an actual hardirq or softirq callback.
-    #[inline]
-    fn interrupt_reader() -> bool {
-        in_interrupt()
     }
 
     #[inline]
@@ -210,29 +227,20 @@ impl<T> RwLock<T> {
     #[inline]
     /// @brief 尝试获取READER守卫
     pub fn try_read(&self) -> Option<RwLockReadGuard<'_, T>> {
-        // Like Linux qrwlock's interrupt slowpath, an interrupt-context
-        // reader must not wait behind a queued writer: the interrupted outer
-        // reader may be the reader that writer is waiting for.  DragonOS uses
-        // an explicit hardirq/softirq predicate; merely disabling preemption
-        // does not qualify for this exception.
         ProcessManager::preempt_disable();
-        let bypass_waiting_writer = Self::interrupt_reader();
-        let r = self.inner_try_read(bypass_waiting_writer);
-        if r.is_none() {
-            ProcessManager::preempt_enable();
-        }
-        return r;
+        self.inner_try_read(None)
     }
 
-    fn inner_try_read(&self, bypass_waiting_writer: bool) -> Option<RwLockReadGuard<'_, T>> {
-        if self.current_reader(bypass_waiting_writer).is_err() {
+    fn inner_try_read(&self, irq_guard: Option<IrqFlagsGuard>) -> Option<RwLockReadGuard<'_, T>> {
+        if !admit_reader(&self.lock, false) {
+            // Roll back the pin before restoring the caller's IRQ state.
+            ProcessManager::preempt_enable();
             return None;
-        } else {
-            return Some(RwLockReadGuard {
-                inner: self,
-                irq_guard: None,
-            });
         }
+        Some(RwLockReadGuard {
+            inner: self,
+            irq_guard,
+        })
     }
 
     #[allow(dead_code)]
@@ -253,15 +261,10 @@ impl<T> RwLock<T> {
     pub fn read_irqsave(&self) -> RwLockReadGuard<'_, T> {
         // SAFETY: Acquisition executes a CAS. Failure rolls back before IRQ restore.
         let irq_guard = unsafe { ProcessManager::irq_lock_enter() };
-        let bypass_waiting_writer = Self::interrupt_reader();
-        loop {
-            match self.inner_try_read(bypass_waiting_writer) {
-                Some(mut guard) => {
-                    guard.irq_guard = Some(irq_guard);
-                    return guard;
-                }
-                None => spin_loop(),
-            }
+        assert!(admit_reader(&self.lock, true));
+        RwLockReadGuard {
+            inner: self,
+            irq_guard: Some(irq_guard),
         }
     }
 
@@ -278,14 +281,7 @@ impl<T> RwLock<T> {
     pub fn try_read_irqsave(&self) -> Option<RwLockReadGuard<'_, T>> {
         // SAFETY: Acquisition executes a CAS. Failure rolls back before IRQ restore.
         let irq_guard = unsafe { ProcessManager::irq_lock_enter() };
-        let bypass_waiting_writer = Self::interrupt_reader();
-        if let Some(mut guard) = self.inner_try_read(bypass_waiting_writer) {
-            guard.irq_guard = Some(irq_guard);
-            return Some(guard);
-        } else {
-            ProcessManager::preempt_enable();
-            return None;
-        }
+        self.inner_try_read(Some(irq_guard))
     }
 
     #[allow(dead_code)]

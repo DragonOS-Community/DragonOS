@@ -400,6 +400,16 @@ pub trait Clocksource: Send + Sync + Debug {
     // 获取时钟源数据
     fn clocksource_data(&self) -> ClocksourceData;
 
+    /// Reads from the permanent KVM time pages, independently of this object's lifetime.
+    #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+    fn uses_pvclock(&self) -> bool {
+        false
+    }
+
+    fn current_flags(&self) -> ClocksourceFlags {
+        self.clocksource_data().flags
+    }
+
     fn update_clocksource_data(&self, _update: ClocksourceUpdate) -> Result<(), SystemError> {
         return Err(SystemError::ENOSYS);
     }

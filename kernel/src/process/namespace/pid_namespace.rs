@@ -322,7 +322,7 @@ impl PidNamespace {
                 let Some(task) = pid.pid_task(PidType::PID) else {
                     continue;
                 };
-                if task.tgid == current.tgid {
+                if task.raw_tgid() == current.raw_tgid() {
                     continue;
                 }
                 let mut info = SigInfo::new(

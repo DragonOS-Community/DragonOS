@@ -962,17 +962,10 @@ impl ProcessManager {
                 child_thread.group_leader = group_leader;
                 child_thread.thread_group_live = thread_group_live;
                 drop(child_thread);
-                unsafe {
-                    // All child guards are gone and no attach_pid/add_pcb or
-                    // scheduler publication has exposed the unborn body yet.
-                    ProcessControlBlock::initialize_unpublished_group(pcb, current_pcb.tgid);
-                }
+                pcb.initialize_unpublished_group(current_pcb.raw_tgid());
             } else {
                 pcb.thread.write_irqsave().group_leader = Arc::downgrade(pcb);
-
-                unsafe {
-                    ProcessControlBlock::initialize_unpublished_group(pcb, pcb.raw_pid());
-                }
+                pcb.initialize_unpublished_group(pcb.raw_pid());
             }
 
             // No global registry allocation can occur in the final PID attach

@@ -52,7 +52,7 @@ fn traceme_parent_for(
         return Ok(real_parent);
     };
 
-    if fork_parent.tgid == real_parent.tgid {
+    if fork_parent.raw_tgid() == real_parent.raw_tgid() {
         Ok(fork_parent)
     } else {
         Ok(real_parent)
@@ -360,7 +360,8 @@ pub(crate) fn claim_and_unlink_wait_zombie(
         return PtraceZombieClaim::Lost;
     };
     let same_waiter = Arc::ptr_eq(&tracer, waiter);
-    let same_thread_group = !options.contains(WaitOption::WNOTHREAD) && tracer.tgid == waiter.tgid;
+    let same_thread_group =
+        !options.contains(WaitOption::WNOTHREAD) && tracer.raw_tgid() == waiter.raw_tgid();
     if !same_waiter && !same_thread_group {
         return PtraceZombieClaim::Lost;
     }
@@ -1045,7 +1046,7 @@ impl ProcessControlBlock {
 
     pub fn ptrace_attach(&self, tracer: &Arc<ProcessControlBlock>) -> Result<isize, SystemError> {
         let _exec_guard = self.exec_update_read();
-        let is_same_thread_group = tracer.tgid == self.tgid;
+        let is_same_thread_group = tracer.raw_tgid() == self.raw_tgid();
 
         if !tracer.has_permission_to_trace(
             self,
@@ -1110,7 +1111,7 @@ impl ProcessControlBlock {
     ) -> Result<isize, SystemError> {
         let _exec_guard = self.exec_update_read();
         validate_ptrace_options(options)?;
-        let is_same_thread_group = tracer.tgid == self.tgid;
+        let is_same_thread_group = tracer.raw_tgid() == self.raw_tgid();
         if !tracer.has_permission_to_trace(
             self,
             PtraceAccessCreds::RealCreds,
@@ -1196,7 +1197,7 @@ impl ProcessControlBlock {
             return;
         };
         let real_parent_to_notify = match (ptracer, subject.real_parent_pcb()) {
-            (Some(ptracer), Some(rp)) if ptracer.tgid != rp.tgid => Some(rp),
+            (Some(ptracer), Some(rp)) if ptracer.raw_tgid() != rp.raw_tgid() => Some(rp),
             (None, Some(rp)) => Some(rp),
             _ => None,
         };

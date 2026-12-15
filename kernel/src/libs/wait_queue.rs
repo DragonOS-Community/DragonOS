@@ -47,11 +47,20 @@ enum WaitSignalMode {
 const DEFAULT_WAIT_TAG: usize = usize::MAX;
 const EMPTY_TAG_CACHE_LIMIT: usize = 8;
 
+type WaitList = VecDeque<Arc<Waker>>;
+
+/// Only explicit wait classes need an ordered index. An empty inline slot
+/// remembers the default bucket until broadcast, just like an empty FIFO.
 #[derive(Debug)]
-struct InnerWaitQueue {
-    dead: bool,
-    waiters: BTreeMap<usize, VecDeque<Arc<Waker>>>,
-    empty_tag_count: usize,
+enum InnerWaitQueue {
+    Empty,
+    Inline(Option<Arc<Waker>>),
+    Fifo(WaitList),
+    Tagged {
+        buckets: BTreeMap<usize, WaitList>,
+        empty_tags: usize,
+    },
+    Dead,
 }
 
 /// 等待队列：基于一次性 Waiter/Waker，避免唤醒丢失
@@ -92,29 +101,19 @@ struct WakerData {
 impl WaitQueue {
     pub const fn default() -> Self {
         WaitQueue {
-            inner: SpinLock::new(InnerWaitQueue::INIT),
+            inner: SpinLock::new(InnerWaitQueue::Empty),
             queue_state: AtomicUsize::new(0),
         }
     }
 
     pub fn register_waker(&self, waker: Arc<Waker>) -> Result<(), SystemError> {
         let mut guard = self.inner.lock_irqsave();
-        if guard.dead {
+        if let Err(rejected) = guard.push(waker) {
+            // Releasing the last reference may also release a memory charge.
+            drop(guard);
+            drop(rejected);
             return Err(SystemError::ECHILD);
         }
-        if waker.data().tag != DEFAULT_WAIT_TAG
-            && guard
-                .waiters
-                .get(&waker.data().tag)
-                .is_some_and(VecDeque::is_empty)
-        {
-            guard.empty_tag_count -= 1;
-        }
-        guard
-            .waiters
-            .entry(waker.data().tag)
-            .or_default()
-            .push_back(waker);
         // Only the lock holder can change the value. Acquire pairs with
         // empty wakeups before the waiter rechecks its predicate.
         let first = self.queue_state.load(Ordering::Relaxed) == 0;
@@ -125,23 +124,23 @@ impl WaitQueue {
 
     pub fn remove_waker(&self, target: &Arc<Waker>) {
         let mut guard = self.inner.lock_irqsave();
-        let (removed, became_empty) =
-            if let Some(waiters) = guard.waiters.get_mut(&target.data().tag) {
-                let before = waiters.len();
-                waiters.retain(|w| !Arc::ptr_eq(w, target));
-                let removed = before - waiters.len();
-                (removed, removed > 0 && waiters.is_empty())
-            } else {
-                (0, false)
-            };
-        if removed > 0 {
+        let tag = target.data().tag;
+        let removed = match &mut *guard {
+            InnerWaitQueue::Inline(slot) => {
+                usize::from(slot.take_if(|w| Arc::ptr_eq(w, target)).is_some())
+            }
+            InnerWaitQueue::Fifo(queue) => remove_all(queue, target),
+            InnerWaitQueue::Tagged { buckets, .. } => buckets
+                .get_mut(&tag)
+                .map_or(0, |queue| remove_all(queue, target)),
+            _ => 0,
+        };
+        if removed != 0 {
             self.queue_state.fetch_sub(removed, Ordering::AcqRel);
+            let evicted = guard.cache_empty_bucket(tag);
+            drop(guard);
+            drop(evicted);
         }
-        let evicted = became_empty
-            .then(|| guard.cache_or_evict_empty_tag(target.data().tag))
-            .flatten();
-        drop(guard);
-        drop(evicted);
     }
 
     /// Returns a transient, lockless snapshot of whether the queue is empty.
@@ -158,15 +157,18 @@ impl WaitQueue {
     /// This does not imply the target PCB has reached mark_sleep().
     #[cfg(feature = "sched_selftest")]
     pub(crate) fn has_sleeping_waiter(&self, tag: usize) -> bool {
-        self.inner
-            .lock_irqsave()
-            .waiters
-            .get(&tag)
-            .is_some_and(|waiters| {
-                waiters.iter().any(|waker| {
-                    waker.data().state.load(Ordering::Acquire) == Waker::STATE_SLEEPING
-                })
-            })
+        let sleeping =
+            |w: &Arc<Waker>| w.data().state.load(Ordering::Acquire) == Waker::STATE_SLEEPING;
+        match &*self.inner.lock_irqsave() {
+            InnerWaitQueue::Inline(slot) => {
+                tag == DEFAULT_WAIT_TAG && slot.as_ref().is_some_and(sleeping)
+            }
+            InnerWaitQueue::Fifo(queue) => tag == DEFAULT_WAIT_TAG && queue.iter().any(sleeping),
+            InnerWaitQueue::Tagged { buckets, .. } => buckets
+                .get(&tag)
+                .is_some_and(|queue| queue.iter().any(sleeping)),
+            _ => false,
+        }
     }
 
     // ==================== Core API: wait_until family ====================
@@ -775,56 +777,25 @@ impl WaitQueue {
         if self.publish_if_unused() {
             return false;
         }
-        loop {
-            let next = {
-                let mut guard = self.inner.lock_irqsave();
-                let tagged_waker = guard
-                    .waiters
-                    .iter_mut()
-                    .find_map(|(tag, waiters)| waiters.pop_front().map(|waker| (*tag, waker)));
-                let waker = tagged_waker.as_ref().map(|(_, waker)| waker);
-                if waker.is_some() {
-                    self.queue_state.fetch_sub(1, Ordering::AcqRel);
-                }
-                let evicted = tagged_waker
-                    .as_ref()
-                    .filter(|(tag, _)| guard.waiters.get(tag).is_some_and(VecDeque::is_empty))
-                    .and_then(|(tag, _)| guard.cache_or_evict_empty_tag(*tag));
-                drop(guard);
-                drop(evicted);
-                tagged_waker.map(|(_, waker)| waker)
-            };
-
-            let Some(waker) = next else { return false };
-            if waker.wake_with_hint(sync) {
-                return true;
-            }
-        }
+        self.wake_first(None, sync)
     }
 
     /// Wake the first live waiter in an exact caller-defined class.
     pub fn wake_one_tagged(&self, tag: usize) -> bool {
-        if tag == DEFAULT_WAIT_TAG {
-            return false;
-        }
-        loop {
-            let next = {
-                let mut guard = self.inner.lock_irqsave();
-                let waker = guard.waiters.get_mut(&tag).and_then(VecDeque::pop_front);
-                let Some(waker) = waker else { return false };
-                self.queue_state.fetch_sub(1, Ordering::AcqRel);
-                let evicted = guard
-                    .waiters
-                    .get(&tag)
-                    .is_some_and(VecDeque::is_empty)
-                    .then(|| guard.cache_or_evict_empty_tag(tag))
-                    .flatten();
-                drop(guard);
-                drop(evicted);
-                waker
-            };
+        tag != DEFAULT_WAIT_TAG && self.wake_first(Some(tag), false)
+    }
 
-            if next.wake() {
+    fn wake_first(&self, tag: Option<usize>, sync: bool) -> bool {
+        loop {
+            let mut guard = self.inner.lock_irqsave();
+            let Some(waker) = guard.pop(tag) else {
+                return false;
+            };
+            self.queue_state.fetch_sub(1, Ordering::AcqRel);
+            let evicted = guard.cache_empty_bucket(waker.data().tag);
+            drop(guard);
+            drop(evicted);
+            if waker.wake_with_hint(sync) {
                 return true;
             }
         }
@@ -843,47 +814,61 @@ impl WaitQueue {
         if self.publish_if_unused() {
             return 0;
         }
-        let drained;
-        {
-            let mut guard = self.inner.lock_irqsave();
-            drained = mem::take(&mut guard.waiters);
-            guard.empty_tag_count = 0;
-            self.queue_state.swap(0, Ordering::AcqRel);
-        }
-
-        let mut woken = 0;
-        let single = sync && drained.len() == 1;
-        for (_, wakers) in drained {
-            let single = single && wakers.len() == 1;
-            for waker in wakers {
-                let hint = single
-                    && waker.data().target.upgrade().is_some_and(|pcb| {
-                        !pcb.flags().contains(crate::process::ProcessFlags::KTHREAD)
-                    });
-                if waker.wake_with_hint(hint) {
-                    woken += 1;
-                }
-            }
-        }
-        woken
+        self.drain(false, sync)
     }
 
-    /// 标记等待队列失效，清空并唤醒剩余等待者
+    /// Mark the queue dead, wake existing waiters and reject new ones.
     pub fn mark_dead(&self) {
-        let drained;
-        {
+        self.drain(true, false);
+    }
+
+    fn drain(&self, close: bool, sync: bool) -> usize {
+        let drained = {
             let mut guard = self.inner.lock_irqsave();
-            guard.dead = true;
-            drained = mem::take(&mut guard.waiters);
-            guard.empty_tag_count = 0;
+            if matches!(*guard, InnerWaitQueue::Dead) {
+                return 0;
+            }
+            let next = if close {
+                InnerWaitQueue::Dead
+            } else {
+                InnerWaitQueue::Empty
+            };
+            let drained = mem::replace(&mut *guard, next);
             self.queue_state.swap(0, Ordering::AcqRel);
-        }
-        for (_, wakers) in drained {
-            for waker in wakers {
-                waker.wake();
+            drained
+        };
+        let mut woken = 0;
+        let mut notify = |waker: Arc<Waker>, single: bool| {
+            let hint = sync
+                && single
+                && waker.data().target.upgrade().is_some_and(|pcb| {
+                    !pcb.flags().contains(crate::process::ProcessFlags::KTHREAD)
+                });
+            woken += usize::from(waker.wake_with_hint(hint));
+            if close {
                 waker.close();
             }
+        };
+        match drained {
+            InnerWaitQueue::Inline(Some(waker)) => notify(waker, true),
+            InnerWaitQueue::Fifo(queue) => {
+                let single = queue.len() == 1;
+                for waker in queue {
+                    notify(waker, single);
+                }
+            }
+            InnerWaitQueue::Tagged { buckets, .. } => {
+                let single = buckets.len() == 1;
+                for queue in buckets.into_values() {
+                    let single = single && queue.len() == 1;
+                    for waker in queue {
+                        notify(waker, single);
+                    }
+                }
+            }
+            _ => {}
         }
+        woken
     }
 
     pub fn len(&self) -> usize {
@@ -947,22 +932,85 @@ impl WaitQueue {
     }
 }
 
-impl InnerWaitQueue {
-    pub const INIT: InnerWaitQueue = InnerWaitQueue {
-        dead: false,
-        waiters: BTreeMap::new(),
-        empty_tag_count: 0,
-    };
+fn remove_all(queue: &mut WaitList, target: &Arc<Waker>) -> usize {
+    let before = queue.len();
+    queue.retain(|w| !Arc::ptr_eq(w, target));
+    before - queue.len()
+}
 
-    fn cache_or_evict_empty_tag(&mut self, tag: usize) -> Option<VecDeque<Arc<Waker>>> {
-        if tag == DEFAULT_WAIT_TAG {
+impl InnerWaitQueue {
+    fn push(&mut self, waker: Arc<Waker>) -> Result<(), Arc<Waker>> {
+        let tag = waker.data().tag;
+        match self {
+            Self::Dead => return Err(waker),
+            Self::Tagged {
+                buckets,
+                empty_tags,
+            } => {
+                if tag != DEFAULT_WAIT_TAG && buckets.get(&tag).is_some_and(WaitList::is_empty) {
+                    *empty_tags -= 1;
+                }
+                buckets.entry(tag).or_default().push_back(waker);
+            }
+            _ if tag != DEFAULT_WAIT_TAG => {
+                let mut buckets = BTreeMap::new();
+                match mem::replace(self, Self::Empty) {
+                    Self::Inline(slot) => {
+                        buckets.insert(DEFAULT_WAIT_TAG, slot.into_iter().collect());
+                    }
+                    Self::Fifo(queue) => {
+                        buckets.insert(DEFAULT_WAIT_TAG, queue);
+                    }
+                    Self::Empty => {}
+                    _ => unreachable!(),
+                }
+                buckets.entry(tag).or_default().push_back(waker);
+                *self = Self::Tagged {
+                    buckets,
+                    empty_tags: 0,
+                };
+            }
+            Self::Empty | Self::Inline(None) => *self = Self::Inline(Some(waker)),
+            Self::Inline(slot) => {
+                let mut queue = WaitList::new();
+                queue.push_back(slot.take().unwrap());
+                queue.push_back(waker);
+                *self = Self::Fifo(queue);
+            }
+            Self::Fifo(queue) => queue.push_back(waker),
+        }
+        Ok(())
+    }
+
+    fn pop(&mut self, tag: Option<usize>) -> Option<Arc<Waker>> {
+        match self {
+            Self::Inline(slot) if tag.is_none() => slot.take(),
+            Self::Fifo(queue) if tag.is_none() => queue.pop_front(),
+            Self::Tagged { buckets, .. } => match tag {
+                Some(tag) => buckets.get_mut(&tag)?.pop_front(),
+                None => buckets.values_mut().find_map(WaitList::pop_front),
+            },
+            _ => None,
+        }
+    }
+
+    // Called only after removing at least one registration from this bucket.
+    fn cache_empty_bucket(&mut self, tag: usize) -> Option<WaitList> {
+        let Self::Tagged {
+            buckets,
+            empty_tags,
+        } = self
+        else {
+            return None;
+        };
+        if tag == DEFAULT_WAIT_TAG || !buckets.get(&tag)?.is_empty() {
             return None;
         }
-        if self.empty_tag_count < EMPTY_TAG_CACHE_LIMIT {
-            self.empty_tag_count += 1;
+        if *empty_tags < EMPTY_TAG_CACHE_LIMIT {
+            *empty_tags += 1;
             None
         } else {
-            self.waiters.remove(&tag)
+            buckets.remove(&tag)
         }
     }
 }
@@ -1615,6 +1663,16 @@ pub(crate) fn wait_queue_selftest() -> Result<bool, SystemError> {
         return Ok(false);
     }
 
+    // First registration and notification must not allocate a bucket.
+    let (_owner, first) = Waiter::new_pair();
+    {
+        let _deny = crate::mm::oom::denial::Scope::enter(true);
+        queue.register_waker(first.clone())?;
+        if queue.len() != 1 || queue.wake_all() != 1 || !first.consume_notification() {
+            return Ok(false);
+        }
+    }
+
     // Removing all copies leaves storage that the next broadcast must retire.
     let (_waiter, waker) = Waiter::new_pair();
     queue.register_waker(waker.clone())?;
@@ -1636,15 +1694,20 @@ pub(crate) fn wait_queue_selftest() -> Result<bool, SystemError> {
     }
     {
         let guard = queue.inner.lock_irqsave();
-        if guard.empty_tag_count != EMPTY_TAG_CACHE_LIMIT
-            || guard.waiters.contains_key(&EMPTY_TAG_CACHE_LIMIT)
-        {
+        let InnerWaitQueue::Tagged {
+            buckets,
+            empty_tags,
+        } = &*guard
+        else {
+            return Ok(false);
+        };
+        if *empty_tags != EMPTY_TAG_CACHE_LIMIT || buckets.contains_key(&EMPTY_TAG_CACHE_LIMIT) {
             return Ok(false);
         }
     }
     if queue.wake_all() != 0
         || !queue.publish_if_unused()
-        || !queue.inner.lock_irqsave().waiters.is_empty()
+        || !matches!(*queue.inner.lock_irqsave(), InnerWaitQueue::Empty)
     {
         return Ok(false);
     }
@@ -1658,6 +1721,42 @@ pub(crate) fn wait_queue_selftest() -> Result<bool, SystemError> {
     if queue.wake_all() != 1 || next.wake() || !queue.publish_if_unused() {
         return Ok(false);
     }
+    // An indexed queue must preserve the earlier default FIFO. Skip
+    // closed entries and prefer the lowest live tag for untargeted wakes.
+    let (_a, a) = Waiter::new_pair();
+    let (_b, b) = Waiter::new_pair();
+    let (_c, c) = Waiter::new_pair_tagged(2);
+    let (_d, d) = Waiter::new_pair_tagged(1);
+    queue.register_waker(a.clone())?;
+    queue.register_waker(b.clone())?;
+    if !matches!(*queue.inner.lock_irqsave(), InnerWaitQueue::Fifo(_)) || queue.wake_one_tagged(1) {
+        return Ok(false);
+    }
+    queue.register_waker(c.clone())?;
+    queue.register_waker(d.clone())?;
+    if !queue.wake_one()
+        || !d.consume_notification()
+        || !queue.wake_one_tagged(2)
+        || !c.consume_notification()
+        || !queue.wake_one()
+        || !a.consume_notification()
+        || queue.len() != 1
+        || queue.wake_all() != 1
+        || !b.consume_notification()
+    {
+        return Ok(false);
+    }
+
+    queue.register_waker(a.clone())?;
+    queue.register_waker(c.clone())?;
+    c.close();
+    if !queue.wake_one() || !a.consume_notification() || queue.wake_all() != 0 {
+        return Ok(false);
+    }
+    queue.register_waker(a.clone())?;
     queue.mark_dead();
+    if !a.is_closed() || queue.wake_all() != 0 {
+        return Ok(false);
+    }
     Ok(queue.register_waker(next) == Err(SystemError::ECHILD) && queue.is_empty())
 }

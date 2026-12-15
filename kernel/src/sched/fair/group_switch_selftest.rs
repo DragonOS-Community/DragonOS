@@ -114,8 +114,8 @@ pub(crate) fn run() -> Result<Report, SystemError> {
         second
             .sched_info()
             .set_state(crate::process::ProcessState::Runnable);
-        *first.sched_info().on_rq.lock_irqsave() = OnRq::Queued;
-        *second.sched_info().on_rq.lock_irqsave() = OnRq::Queued;
+        first.sched_info().set_on_rq(OnRq::Queued);
+        second.sched_info().set_on_rq(OnRq::Queued);
         locked.set_current(Arc::downgrade(&first));
         // Private count only: add_nr_running() would alter global loadavg.
         locked.nr_running.store(2, Ordering::Relaxed);
@@ -162,7 +162,7 @@ pub(crate) fn run() -> Result<Report, SystemError> {
                 .is_some_and(|e| Arc::ptr_eq(&e, &two));
 
         // Same entry and input will remain unchanged in the production fix.
-        let selected = locked.pick_next_task(first.clone());
+        let selected = locked.pick_next_task(&first);
         report.leaf_switch = Arc::ptr_eq(&selected, &second)
             && !child.is_curr(&one)
             && child.is_curr(&two)
@@ -220,8 +220,8 @@ pub(crate) fn run() -> Result<Report, SystemError> {
         child.force_mut().h_nr_running = 0;
         first.sched_info().set_on_cpu(None);
         second.sched_info().set_on_cpu(None);
-        *first.sched_info().on_rq.lock_irqsave() = OnRq::None;
-        *second.sched_info().on_rq.lock_irqsave() = OnRq::None;
+        first.sched_info().set_on_rq(OnRq::None);
+        second.sched_info().set_on_rq(OnRq::None);
         report.cleanup = retired.is_none()
             && root.entities.leftmost().is_none()
             && child.entities.leftmost().is_none()

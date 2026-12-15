@@ -296,10 +296,7 @@ pub trait Scheduler {
     fn pick_task(rq: &mut CpuRunQueue) -> Option<Arc<ProcessControlBlock>>;
 
     /// ## 选择接下来最适合运行的任务
-    fn pick_next_task(
-        rq: &mut CpuRunQueue,
-        pcb: Option<Arc<ProcessControlBlock>>,
-    ) -> Option<Arc<ProcessControlBlock>>;
+    fn pick_next_task(rq: &mut CpuRunQueue) -> Option<Arc<ProcessControlBlock>>;
 
     /// ## 被时间滴答函数调用，它可能导致进程切换。驱动了运行时抢占。
     fn tick(rq: &mut CpuRunQueue, pcb: Arc<ProcessControlBlock>, queued: bool);
@@ -753,7 +750,7 @@ impl CpuRunQueue {
         old_class: SchedClass,
         old_prio: i32,
     ) {
-        if *pcb.sched_info().on_rq.lock_irqsave() != OnRq::Queued {
+        if pcb.sched_info().on_rq() != OnRq::Queued {
             return;
         }
 
@@ -808,7 +805,7 @@ impl CpuRunQueue {
     /// 将任务加入运行队列，设置 on_rq = Queued。
     pub fn activate_task(&mut self, pcb: &Arc<ProcessControlBlock>, mut flags: EnqueueFlag) {
         // 1. 迁移标志处理
-        if *pcb.sched_info().on_rq.lock_irqsave() == OnRq::Migrating {
+        if pcb.sched_info().on_rq() == OnRq::Migrating {
             flags |= EnqueueFlag::ENQUEUE_MIGRATED;
         }
 
@@ -816,12 +813,13 @@ impl CpuRunQueue {
         self.enqueue_task(pcb.clone(), flags);
 
         // 3. 设置 on_rq = Queued
-        *pcb.sched_info().on_rq.lock_irqsave() = OnRq::Queued;
+        pcb.sched_info().set_on_rq(OnRq::Queued);
     }
 
     /// 检查对应的task是否可以抢占当前运行的task
     pub fn check_preempt_current(&mut self, pcb: &Arc<ProcessControlBlock>, flags: WakeupFlags) {
-        let current_class = self.current().sched_info().sched_class();
+        let current = self.current();
+        let current_class = current.sched_info().sched_class();
         let waking_class = pcb.sched_info().sched_class();
 
         if waking_class == SchedClass::Realtime && self.rt.is_throttled() {
@@ -842,12 +840,7 @@ impl CpuRunQueue {
             self.resched_current();
         }
 
-        if *self.current().sched_info().on_rq.lock_irqsave() == OnRq::Queued
-            && self.current().flags().contains(ProcessFlags::NEED_SCHEDULE)
-        {
-            self.clock_updata_flags
-                .insert(ClockUpdataFlag::RQCF_REQ_SKIP);
-        }
+        self.note_reschedule(&current);
     }
 
     /// 远端策略调整场景下的保守抢占检查。
@@ -889,8 +882,13 @@ impl CpuRunQueue {
             }
         }
 
-        if *self.current().sched_info().on_rq.lock_irqsave() == OnRq::Queued
-            && self.current().flags().contains(ProcessFlags::NEED_SCHEDULE)
+        self.note_reschedule(&current);
+    }
+
+    // The rq lock keeps the current task stable through the class check.
+    fn note_reschedule(&mut self, current: &ProcessControlBlock) {
+        if current.sched_info().on_rq() == OnRq::Queued
+            && current.flags().contains(ProcessFlags::NEED_SCHEDULE)
         {
             self.clock_updata_flags
                 .insert(ClockUpdataFlag::RQCF_REQ_SKIP);
@@ -900,12 +898,13 @@ impl CpuRunQueue {
     /// 设置 on_rq，将任务移出运行队列
     pub fn deactivate_task(&mut self, pcb: Arc<ProcessControlBlock>, flags: DequeueFlag) {
         // 1. 根据标志设置 on_rq 状态
-        *pcb.sched_info().on_rq.lock_irqsave() =
+        pcb.sched_info().set_on_rq(
             if flags.intersects(DequeueFlag::DEQUEUE_SLEEP | DequeueFlag::DEQUEUE_STOPPED) {
                 OnRq::None
             } else {
                 OnRq::Migrating
-            };
+            },
+        );
 
         // 2. dequeue_task
         self.dequeue_task(pcb, flags);
@@ -1067,7 +1066,7 @@ impl CpuRunQueue {
     }
 
     /// 选择下一个task
-    pub fn pick_next_task(&mut self, prev: Arc<ProcessControlBlock>) -> Arc<ProcessControlBlock> {
+    pub fn pick_next_task(&mut self, prev: &Arc<ProcessControlBlock>) -> Arc<ProcessControlBlock> {
         debug_assert_eq!(prev.sched_info().on_cpu(), Some(self.cpu));
 
         // RT runtime must be current before class selection. DragonOS picks
@@ -1079,36 +1078,36 @@ impl CpuRunQueue {
         let mut next = self.runnable_stop.clone();
 
         if next.is_none() && self.rt.nr_running() > 0 {
-            next = RealtimeScheduler::pick_next_task(self, Some(prev.clone()));
+            next = RealtimeScheduler::pick_next_task(self);
         }
 
         if next.is_none() {
-            next = CompletelyFairScheduler::pick_next_task(self, Some(prev.clone()));
+            next = CompletelyFairScheduler::pick_next_task(self);
         }
 
         if next.is_none()
-            && !task_is_idle(&prev)
+            && !task_is_idle(prev)
             && prev.sched_info().state().is_runnable()
-            && *prev.sched_info().on_rq.lock_irqsave() == OnRq::Queued
+            && prev.sched_info().on_rq() == OnRq::Queued
             && !(prev.sched_info().sched_class() == SchedClass::Realtime && self.rt.is_throttled())
             && !(prev.sched_info().sched_class() == SchedClass::Fair
-                && CompletelyFairScheduler::task_throttled(&prev))
+                && CompletelyFairScheduler::task_throttled(prev))
         {
             next = Some(prev.clone());
         }
 
         let next = next.unwrap_or_else(|| self.idle.upgrade().unwrap());
 
-        if !Arc::ptr_eq(&prev, &next) {
+        if !Arc::ptr_eq(prev, &next) {
             match (
                 prev.sched_info().sched_class(),
                 next.sched_info().sched_class(),
             ) {
                 (SchedClass::Fair, SchedClass::Fair) => {
-                    CompletelyFairScheduler::switch_task(&prev, &next);
+                    CompletelyFairScheduler::switch_task(prev, &next);
                 }
                 (previous_class, selected_class) => {
-                    self.put_prev_task_for_class(previous_class, prev);
+                    self.put_prev_task_for_class(previous_class, prev.clone());
                     self.set_next_task_for_class(selected_class, next.clone());
                 }
             }
@@ -1213,6 +1212,7 @@ bitflags! {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq)]
+#[repr(u8)]
 pub enum OnRq {
     Queued,
     Migrating,
@@ -1268,75 +1268,48 @@ pub fn scheduler_tick() {
 #[inline]
 pub fn schedule(sched_mod: SchedMode) {
     let _guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
-    assert_eq!(ProcessManager::current_pcb().preempt_count(), 0);
-    __schedule(sched_mod);
+    schedule_checked(sched_mod);
 }
 
-/// Complete a voluntary sleep without reopening the interrupt window after
-/// mark_sleep. An IRQ could otherwise preempt and dequeue the blocked task
-/// before the voluntary path checks pending signals.
+/// Keep IRQs disabled between publishing sleep and checking pending signals.
 pub(crate) fn schedule_prepared(_irq: IrqFlagsGuard) {
-    schedule_blocked();
+    schedule_checked(SchedMode::SM_NONE);
 }
 
-fn schedule_blocked() {
-    assert!(!CurrentIrqArch::is_irq_enabled());
+fn schedule_checked(mode: SchedMode) {
     let current = ProcessManager::current_pcb();
     assert_eq!(current.preempt_count(), 0);
-    let rq = cpu_rq(smp_get_processor_id().data() as usize);
-    schedule_switch(SchedMode::SM_NONE, rq, current);
+    schedule_switch(mode, current);
 }
 
 /// Account the entire voluntary sleep, including the dequeue, as I/O wait.
 pub(crate) fn io_schedule(_irq: IrqFlagsGuard) {
     let current = ProcessManager::current_pcb();
     current.flags().insert(ProcessFlags::IN_IOWAIT);
-    schedule_blocked();
+    assert_eq!(current.preempt_count(), 0);
+    schedule_switch(SchedMode::SM_NONE, current.clone());
     current.flags().remove(ProcessFlags::IN_IOWAIT);
 }
 
-/// ## 执行调度
-/// 此函数与schedule的区别为，该函数不会检查preempt_count
-/// 适用于时钟中断等场景
+/// Idle can enter with interrupts enabled. Pin the CPU before selecting its rq.
 pub fn __schedule(sched_mod: SchedMode) {
-    __schedule_inner(sched_mod, None);
+    let _guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
+    __schedule_with_current(sched_mod, ProcessManager::current_pcb());
 }
 
+/// IRQ return and terminal exit already hold the interrupted or exiting task
+/// with local interrupts disabled. Consume that reference before switching.
 pub(crate) fn __schedule_with_current(sched_mod: SchedMode, current: Arc<ProcessControlBlock>) {
-    __schedule_inner(sched_mod, Some(current));
-}
-
-fn __schedule_inner(sched_mod: SchedMode, current: Option<Arc<ProcessControlBlock>>) {
-    // 中断/IPI 路径上的抢占调度请求在 preempt_count 非零时不能直接切走当前任务，
-    // 否则会破坏依赖 preempt_disable() 的临界区（例如当前 RCU 实现的读侧临界区）。
-    if sched_mod.contains(SchedMode::SM_MASK_PREEMPT) {
-        let current = ProcessManager::current_pcb();
-        if current.preempt_count() > 0 {
-            current.flags().insert(ProcessFlags::NEED_SCHEDULE);
-            return;
-        }
+    if sched_mod.contains(SchedMode::SM_MASK_PREEMPT) && current.preempt_count() > 0 {
+        current.flags().insert(ProcessFlags::NEED_SCHEDULE);
+        return;
     }
-
-    let cpu = smp_get_processor_id().data() as usize;
-    let rq = cpu_rq(cpu);
-    let _irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
-    let prev = match current {
-        Some(current) => current,
-        None => {
-            let prev = rq.current();
-            if let ProcessState::Exited(_) = prev.clone().sched_info().state() {
-                // 从exit进的Schedule
-                ProcessManager::current_pcb()
-            } else {
-                prev
-            }
-        }
-    };
-    schedule_switch(sched_mod, rq, prev);
+    schedule_switch(sched_mod, current);
 }
 
-// Both callers keep local IRQs disabled through the switch and its tail.
-fn schedule_switch(sched_mod: SchedMode, rq: Arc<CpuRunQueue>, prev: Arc<ProcessControlBlock>) {
+fn schedule_switch(sched_mod: SchedMode, prev: Arc<ProcessControlBlock>) {
+    assert!(!CurrentIrqArch::is_irq_enabled());
+    let rq = cpu_rq(smp_get_processor_id().data() as usize);
     crate::rcu::note_context_switch(&prev);
 
     // TODO: hrtick_clear(rq);
@@ -1382,7 +1355,7 @@ fn schedule_switch(sched_mod: SchedMode, rq: Arc<CpuRunQueue>, prev: Arc<Process
         } else {
             let _ = take_current_migration_target(&prev);
 
-            if *prev.sched_info().on_rq.lock_irqsave() == OnRq::Queued {
+            if prev.sched_info().on_rq() == OnRq::Queued {
                 // sched_contributes_to_load 在 deactivate_task 之前
                 if prev_state.contributes_to_load() {
                     rq.nr_uninterruptible += 1;
@@ -1445,12 +1418,12 @@ fn schedule_switch(sched_mod: SchedMode, rq: Arc<CpuRunQueue>, prev: Arc<Process
             // commits the destination enqueue. External task_rq_lock-style
             // operations must not mutate scheduler state against the old rq
             // during this lockless migration interval.
-            debug_assert_eq!(*prev.sched_info().on_rq.lock_irqsave(), OnRq::Migrating);
+            debug_assert_eq!(prev.sched_info().on_rq(), OnRq::Migrating);
             migrate_prev_to = Some(dest_cpu);
         }
     }
 
-    let next = rq.pick_next_task(prev.clone());
+    let next = rq.pick_next_task(&prev);
     if task_is_idle(&next) {
         IDLE_CPUS.set(rq.cpu);
     } else if task_is_idle(&prev) {
@@ -1586,7 +1559,7 @@ fn __set_task_cpu(pcb: &Arc<ProcessControlBlock>, cpu: ProcessorId) {
         cpu
     );
 
-    let on_rq = *pcb.sched_info().on_rq.lock_irqsave();
+    let on_rq = pcb.sched_info().on_rq();
     let old_cpu = pcb.sched_info().on_cpu();
     // Sleeping tasks retain their binding; cgroup moves rebind under pi/rq.
     // Migrating tasks still need the original detach/rebind, even on return
@@ -1691,7 +1664,7 @@ pub fn request_task_migration(
         return Ok(());
     }
 
-    if *pcb.sched_info().on_rq.lock_irqsave() == OnRq::Queued {
+    if pcb.sched_info().on_rq() == OnRq::Queued {
         rq.deactivate_task(
             pcb.clone(),
             DequeueFlag::DEQUEUE_MOVE | DequeueFlag::DEQUEUE_NOCLOCK,
@@ -1729,7 +1702,7 @@ pub(crate) fn wait_cpu_placement(pcb: &Arc<ProcessControlBlock>) {
         // Pairs with the producer fence before its advisory queue-empty test.
         fence(Ordering::SeqCst);
         let pi = pcb.sched_info().pi_lock_irqsave();
-        let on_rq = *pcb.sched_info().on_rq.lock_irqsave();
+        let on_rq = pcb.sched_info().on_rq();
         if on_rq == OnRq::Migrating {
             return None;
         }

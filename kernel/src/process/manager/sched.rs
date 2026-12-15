@@ -97,7 +97,7 @@ impl ProcessManager {
 
         pcb.debug_assert_fork_cpu_binding();
 
-        if *pcb.sched_info().on_rq.lock_irqsave() == OnRq::Queued {
+        if pcb.sched_info().on_rq() == OnRq::Queued {
             if let Some(target_cpu) = pcb.sched_info().on_cpu() {
                 let rq = cpu_rq(target_cpu.data() as usize);
                 let (rq, _rq_guard) = rq.self_lock();
@@ -106,7 +106,7 @@ impl ProcessManager {
                 // not yet been dequeued by schedule(). Recheck on_rq under the
                 // target rq lock; if schedule() won the race and dequeued it,
                 // fall through to the full enqueue path below.
-                if *pcb.sched_info().on_rq.lock_irqsave() == OnRq::Queued {
+                if pcb.sched_info().on_rq() == OnRq::Queued {
                     if !Arc::ptr_eq(&rq.current(), pcb) {
                         rq.update_rq_clock();
                         rq.check_preempt_current(pcb, WakeupFlags::WF_TTWU);
@@ -151,7 +151,7 @@ impl ProcessManager {
     pub fn wake_up_new_task(pcb: &Arc<ProcessControlBlock>) -> Result<(), SystemError> {
         let _guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
 
-        debug_assert_eq!(*pcb.sched_info().on_rq.lock_irqsave(), OnRq::None);
+        debug_assert_eq!(pcb.sched_info().on_rq(), OnRq::None);
         debug_assert!(pcb.sched_info().is_new_task());
         debug_assert!(pcb.sched_info().on_cpu().is_none());
 
@@ -321,7 +321,7 @@ impl ProcessManager {
             let rq = cpu_rq(target_cpu.data() as usize);
             let (rq, rq_guard) = rq.self_lock();
 
-            let migrating = *pcb.sched_info().on_rq.lock_irqsave() == OnRq::Migrating;
+            let migrating = pcb.sched_info().on_rq() == OnRq::Migrating;
             let stable = pcb.sched_info().on_cpu() == Some(target_cpu) && !migrating;
             if !stable {
                 drop(rq_guard);
@@ -332,7 +332,7 @@ impl ProcessManager {
                 // clearing Migrating, after which the outer loop samples the
                 // task CPU again.
                 if migrating {
-                    while *pcb.sched_info().on_rq.lock_irqsave() == OnRq::Migrating {
+                    while pcb.sched_info().on_rq() == OnRq::Migrating {
                         core::hint::spin_loop();
                     }
                 }
@@ -422,7 +422,7 @@ impl ProcessManager {
                 return Ok(true);
             }
 
-            let queued = *pcb.sched_info().on_rq.lock_irqsave() == OnRq::Queued;
+            let queued = pcb.sched_info().on_rq() == OnRq::Queued;
             let running = Arc::ptr_eq(&rq.current(), pcb);
             // The final switch-out removes a dead Fair entity's PELT
             // contribution. Linux still permits scheduler parameter updates
@@ -588,7 +588,7 @@ impl ProcessManager {
             return Ok(());
         };
 
-        let queued = *pcb.sched_info().on_rq.lock_irqsave() == OnRq::Queued;
+        let queued = pcb.sched_info().on_rq() == OnRq::Queued;
         let running = Arc::ptr_eq(&rq.current(), pcb);
         // Mirrors the `account_class_change` reasoning in `update_scheduler`:
         // a dead task that has left the runqueue already had its PELT
@@ -747,10 +747,10 @@ impl ProcessManager {
         // remote CPU reaches schedule(). It is still queued on prev_cpu in
         // that window, so inspect and wake it under that rq lock; selecting a
         // different rq first would attempt to dequeue it from the wrong queue.
-        if *pcb.sched_info().on_rq.lock_irqsave() == OnRq::Queued {
+        if pcb.sched_info().on_rq() == OnRq::Queued {
             let rq = cpu_rq(prev_cpu.data() as usize);
             let (rq, _rq_guard) = rq.self_lock();
-            if *pcb.sched_info().on_rq.lock_irqsave() == OnRq::Queued {
+            if pcb.sched_info().on_rq() == OnRq::Queued {
                 let local = prev_cpu == smp_get_processor_id();
                 if !Arc::ptr_eq(&rq.current(), pcb) {
                     if local {
@@ -766,7 +766,7 @@ impl ProcessManager {
             }
         }
 
-        if *pcb.sched_info().on_rq.lock_irqsave() == OnRq::None {
+        if pcb.sched_info().on_rq() == OnRq::None {
             // An off-rq stopped task retains its previous task_cpu for
             // accounting, but sched_setaffinity may have changed its legal
             // placement while it slept. Select again under pi_lock exactly

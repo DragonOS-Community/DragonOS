@@ -300,7 +300,7 @@ pub(crate) fn attach_cpu_group(task: &Arc<ProcessControlBlock>, group: Option<Ar
         };
         let binding = cpu_rq(cpu.data() as usize);
         let (rq, _guard) = binding.self_lock();
-        let migrating = *task.sched_info().on_rq.lock_irqsave() == OnRq::Migrating;
+        let migrating = task.sched_info().on_rq() == OnRq::Migrating;
         if migrating || task.sched_info().on_cpu() != Some(cpu) {
             // The switch tail owns the detached entity while Migrating. It needs
             // pi_lock to publish destination placement, so release both locks
@@ -315,7 +315,7 @@ pub(crate) fn attach_cpu_group(task: &Arc<ProcessControlBlock>, group: Option<Ar
         rq.update_rq_clock();
         let class = task.sched_info().sched_class();
         let fair = class == SchedClass::Fair;
-        let queued = *task.sched_info().on_rq.lock_irqsave() == OnRq::Queued;
+        let queued = task.sched_info().on_rq() == OnRq::Queued;
         let current = Arc::ptr_eq(&rq.current(), task);
         if current {
             match class {

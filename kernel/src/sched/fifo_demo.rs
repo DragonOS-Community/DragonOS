@@ -42,9 +42,7 @@ fn wait_completion(completion: &Completion) -> bool {
 }
 
 fn wait_off_rq(pcb: &Arc<ProcessControlBlock>) -> bool {
-    wait_until(|| {
-        !pcb.sched_info().is_running() && *pcb.sched_info().on_rq.lock_irqsave() == OnRq::None
-    })
+    wait_until(|| !pcb.sched_info().is_running() && pcb.sched_info().on_rq() == OnRq::None)
 }
 
 fn reap_workers(workers: &[Arc<ProcessControlBlock>]) {
@@ -426,8 +424,8 @@ fn run_remote_class_transitions(cpu: ProcessorId) {
     ok &= ProcessManager::wakeup(&candidate).is_ok();
     ok &= ProcessManager::wakeup(&observer).is_ok();
     ok &= wait_until(|| {
-        *candidate.sched_info().on_rq.lock_irqsave() == OnRq::Queued
-            && *observer.sched_info().on_rq.lock_irqsave() == OnRq::Queued
+        candidate.sched_info().on_rq() == OnRq::Queued
+            && observer.sched_info().on_rq() == OnRq::Queued
             && task_is_current(&runner)
     });
 
@@ -435,7 +433,7 @@ fn run_remote_class_transitions(cpu: ProcessorId) {
         observer.sched_info().policy(),
         observer.sched_info().sched_class(),
         observer.sched_info().prio(),
-        *observer.sched_info().on_rq.lock_irqsave(),
+        observer.sched_info().on_rq(),
     );
     ok &= ProcessManager::set_scheduler(
         &observer,
@@ -449,7 +447,7 @@ fn run_remote_class_transitions(cpu: ProcessorId) {
             observer.sched_info().policy(),
             observer.sched_info().sched_class(),
             observer.sched_info().prio(),
-            *observer.sched_info().on_rq.lock_irqsave(),
+            observer.sched_info().on_rq(),
         );
 
     let ipi_before = crate::smp::kick_cpu_received(cpu);
@@ -614,8 +612,8 @@ fn run_priority_order_changes(cpu: ProcessorId) {
     ok &= ProcessManager::wakeup(&target).is_ok();
     ok &= ProcessManager::wakeup(&peer).is_ok();
     ok &= wait_until(|| {
-        *target.sched_info().on_rq.lock_irqsave() == OnRq::Queued
-            && *peer.sched_info().on_rq.lock_irqsave() == OnRq::Queued
+        target.sched_info().on_rq() == OnRq::Queued
+            && peer.sched_info().on_rq() == OnRq::Queued
             && task_is_current(&runner)
     });
 
@@ -624,7 +622,7 @@ fn run_priority_order_changes(cpu: ProcessorId) {
         target.sched_info().policy(),
         target.sched_info().sched_class(),
         target.sched_info().prio(),
-        *target.sched_info().on_rq.lock_irqsave(),
+        target.sched_info().on_rq(),
         reset_before,
     );
     ok &= ProcessManager::set_scheduler(
@@ -640,7 +638,7 @@ fn run_priority_order_changes(cpu: ProcessorId) {
             target.sched_info().policy(),
             target.sched_info().sched_class(),
             target.sched_info().prio(),
-            *target.sched_info().on_rq.lock_irqsave(),
+            target.sched_info().on_rq(),
             reset_after,
         );
 

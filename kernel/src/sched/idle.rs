@@ -49,7 +49,6 @@ impl Scheduler for IdleScheduler {
     /// 主要做一些统计工作
     fn pick_next_task(
         _rq: &mut super::CpuRunQueue,
-        _pcb: Option<alloc::sync::Arc<crate::process::ProcessControlBlock>>,
     ) -> Option<alloc::sync::Arc<crate::process::ProcessControlBlock>> {
         // TODO: Fixme
         // 做一些统计工作

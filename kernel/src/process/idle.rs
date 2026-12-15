@@ -71,7 +71,7 @@ impl ProcessManager {
             rq.set_idle(Arc::downgrade(&idle_pcb));
             IDLE_CPUS.set(ProcessorId::new(i));
 
-            *idle_pcb.sched_info().on_rq.lock_irqsave() = OnRq::Queued;
+            idle_pcb.sched_info().set_on_rq(OnRq::Queued);
 
             idle_pcb
                 .sched_info()

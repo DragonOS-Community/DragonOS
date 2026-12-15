@@ -19,7 +19,7 @@ use crate::{
 use super::boot::early_boot_init;
 
 extern "C" {
-    static mut GDT_Table: u64;
+    static mut GDT_Table: [u64; crate::arch::process::table::GDT_ENTRY_COUNT];
     static GDT_END: u8;
     static mut IDT_Table: u64;
     static head_stack_start: u64;
@@ -27,7 +27,7 @@ extern "C" {
 
 #[inline]
 pub(in crate::arch::x86_64) fn gdt_vaddr() -> VirtAddr {
-    VirtAddr::new(addr_of!(GDT_Table) as usize + MMArch::PHYS_OFFSET)
+    VirtAddr::new(core::ptr::addr_of_mut!(GDT_Table) as usize + MMArch::PHYS_OFFSET)
 }
 
 #[inline]

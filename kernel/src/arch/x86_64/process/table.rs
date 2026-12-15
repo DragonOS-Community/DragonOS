@@ -8,7 +8,7 @@ use crate::{
         CurrentIrqArch,
     },
     exception::InterruptArch,
-    mm::{percpu::PerCpu, VirtAddr},
+    mm::percpu::PerCpu,
     process::ProcessManager,
     smp::core::smp_get_processor_id,
 };
@@ -33,7 +33,7 @@ const TSS_LIMIT: u16 = (HARDWARE_TSS_SIZE + IO_BITMAP_TOTAL_BYTES - 1) as u16;
 const IO_BITMAP_OFFSET_INVALID: u16 = TSS_LIMIT + 1;
 const TSS_GDT_BASE_INDEX: usize = 10;
 const TSS_GDT_ENTRY_STRIDE: usize = 2;
-const GDT_ENTRY_COUNT: usize =
+pub(in crate::arch::x86_64) const GDT_ENTRY_COUNT: usize =
     TSS_GDT_BASE_INDEX + PerCpu::MAX_CPU_NUM as usize * TSS_GDT_ENTRY_STRIDE;
 
 const _: () = assert!(HARDWARE_TSS_SIZE <= u16::MAX as usize);
@@ -121,17 +121,40 @@ pub struct TSSManager {
     tss: [DragonOsTss; PerCpu::MAX_CPU_NUM as usize],
 }
 
-impl TSSManager {
-    #[inline]
-    fn selector_index(cpu: u32) -> Option<usize> {
-        let cpu = usize::try_from(cpu).ok()?;
-        if cpu >= PerCpu::MAX_CPU_NUM as usize {
+/// The active GDT must contain a writable, available TSS descriptor at
+/// this selector. LTR reads the descriptor and sets its busy bit, so the
+/// compiler must see a memory clobber even on a virtual CPU.
+pub(in crate::arch::x86_64) unsafe fn load_task_register(selector: SegmentSelector) {
+    core::arch::asm!("ltr {0:x}", in(reg) selector.bits(), options(nostack, preserves_flags));
+}
+
+/// One two-word entry in the native GDT per logical CPU.
+struct TssSlot(usize);
+
+impl TssSlot {
+    fn from_selector(selector: u16) -> Option<Self> {
+        const FIRST: usize = TSS_GDT_BASE_INDEX * size_of::<u64>();
+        const STRIDE: usize = TSS_GDT_ENTRY_STRIDE * size_of::<u64>();
+        let offset = usize::from(selector).wrapping_sub(FIRST);
+        // This also rejects LDT selectors, nonzero RPL and the upper word.
+        if offset >= PerCpu::MAX_CPU_NUM as usize * STRIDE || !offset.is_multiple_of(STRIDE) {
             return None;
         }
-
-        TSS_GDT_BASE_INDEX.checked_add(cpu.checked_mul(TSS_GDT_ENTRY_STRIDE)?)
+        Some(Self(offset / STRIDE))
     }
 
+    fn index(&self) -> usize {
+        TSS_GDT_BASE_INDEX + self.0 * TSS_GDT_ENTRY_STRIDE
+    }
+
+    fn base(&self) -> u64 {
+        unsafe { addr_of!(TSS_MANAGER.tss) }
+            .cast::<DragonOsTss>()
+            .wrapping_add(self.0) as u64
+    }
+}
+
+impl TSSManager {
     /// Returns the logical CPU encoded by a DragonOS-owned task register.
     ///
     /// The descriptor identity check rejects selectors left by firmware or a
@@ -140,21 +163,8 @@ impl TSSManager {
     #[inline]
     pub fn current_cpu_from_tr() -> Option<crate::smp::cpu::ProcessorId> {
         let selector = unsafe { x86::task::tr() }.bits();
-        if selector & 0x7 != 0 {
-            return None;
-        }
-
-        let index = usize::from(selector >> 3);
-        let relative = index.checked_sub(TSS_GDT_BASE_INDEX)?;
-        if relative % TSS_GDT_ENTRY_STRIDE != 0 {
-            return None;
-        }
-
-        let cpu = relative / TSS_GDT_ENTRY_STRIDE;
-        if cpu >= PerCpu::MAX_CPU_NUM as usize {
-            return None;
-        }
-
+        let slot = TssSlot::from_selector(selector)?;
+        let index = slot.index();
         let (low, high) = unsafe {
             let gdt = native_bsp::gdt_vaddr().data() as *const u64;
             (
@@ -162,23 +172,15 @@ impl TSSManager {
                 gdt.add(index + 1).read_volatile(),
             )
         };
-        let descriptor_type = (low >> 40) & 0xf;
-        let system = (low >> 44) & 1;
-        let present = (low >> 47) & 1;
-        if descriptor_type != 0xb || system != 0 || present == 0 {
+        // Check the base, type, system and present fields only. LTR has
+        // changed the available TSS type to busy. DPL and limits are not IDs.
+        const BUSY: u64 = 1 << 41;
+        const IDENTITY: u64 = (0xff << 56) | (0x9f << 40) | (0xff_ffff << 16);
+        let [expected, upper] = DragonOsTss::descriptor(slot.base());
+        if (low ^ (expected | BUSY)) & IDENTITY != 0 || high as u32 != upper as u32 {
             return None;
         }
-
-        let base = ((low >> 16) & 0xffff)
-            | (((low >> 32) & 0xff) << 16)
-            | (((low >> 56) & 0xff) << 24)
-            | ((high & 0xffff_ffff) << 32);
-        let expected = unsafe { addr_of!(TSS_MANAGER.tss).cast::<DragonOsTss>().add(cpu) as u64 };
-        if base != expected {
-            return None;
-        }
-
-        Some(crate::smp::cpu::ProcessorId::new(cpu as u32))
+        Some(crate::smp::cpu::ProcessorId::new(slot.0 as u32))
     }
 
     #[inline]
@@ -198,12 +200,19 @@ impl TSSManager {
 
     /// 加载当前CPU的TSS
     pub unsafe fn load_tr() {
-        let cpu = smp_get_processor_id();
-        let index = Self::selector_index(cpu.data()).expect("CPU ID exceeds the TSS table") as u16;
-        let selector = SegmentSelector::new(index, Ring::Ring0);
+        let cpu = smp_get_processor_id().data() as usize;
+        assert!(cpu < PerCpu::MAX_CPU_NUM as usize);
+        let slot = TssSlot(cpu);
+        let index = slot.index();
+        assert!(index + 1 < Self::gdt_entry_count());
 
-        Self::set_tss_descriptor(index, VirtAddr::new(Self::current_tss() as *mut _ as usize));
-        x86::task::load_tr(selector);
+        // Other CPUs can read their own entries during AP startup. Only
+        // this CPU installs its pair, once, before loading the selector.
+        let entry = (native_bsp::gdt_vaddr().data() as *mut u64).add(index);
+        let [low, high] = DragonOsTss::descriptor(slot.base());
+        entry.write(low);
+        entry.add(1).write(high);
+        load_task_register(SegmentSelector::new(index as u16, Ring::Ring0));
     }
 
     pub unsafe fn invalidate_io_bitmap() {
@@ -226,15 +235,21 @@ impl TSSManager {
             tss.invalidate_io_bitmap();
         }
     }
+}
 
-    unsafe fn set_tss_descriptor(index: u16, vaddr: VirtAddr) {
-        let entries = Self::gdt_entry_count();
-        assert!((index as usize + 1) < entries);
-        let gdt =
-            core::slice::from_raw_parts_mut(native_bsp::gdt_vaddr().data() as *mut u64, entries);
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        let [low, high] = DragonOsTss::descriptor(vaddr.data() as u64);
-        gdt[index as usize] = low;
-        gdt[index as usize + 1] = high;
+    #[test]
+    fn only_first_words_of_native_tss_pairs_are_selectors() {
+        for bits in 0..=u16::MAX {
+            let index = usize::from(bits >> 3);
+            let slot = TssSlot::from_selector(bits);
+            let valid = bits & 7 == 0
+                && (TSS_GDT_BASE_INDEX..GDT_ENTRY_COUNT).contains(&index)
+                && (index - TSS_GDT_BASE_INDEX).is_multiple_of(TSS_GDT_ENTRY_STRIDE);
+            assert_eq!(slot.map(|s| s.index()), valid.then_some(index));
+        }
     }
 }

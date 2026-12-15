@@ -171,17 +171,6 @@ pub(super) fn kick_local() {
     }
 }
 
-/// Scheduler accounting identity, independent of the notification suppression
-/// flag: nested IRQ exits can run softirqs anywhere on the daemon task.
-pub(super) fn is_current_worker() -> bool {
-    let irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
-    let current = ProcessManager::current_pcb();
-    let is_worker = is_local_worker(smp_get_processor_id(), &current);
-    drop(current);
-    drop(irq);
-    is_worker
-}
-
 /// Compare the running task with its local daemon while IRQs are disabled.
 pub(super) fn is_local_worker(cpu: ProcessorId, current: &Arc<ProcessControlBlock>) -> bool {
     let slot = &SLOTS[cpu.data() as usize];

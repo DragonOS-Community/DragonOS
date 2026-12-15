@@ -8,7 +8,7 @@ use crate::{
     exception::InterruptArch,
     libs::lazy_init::Lazy,
     mm::percpu::PerCpuVar,
-    process::ProcessControlBlock,
+    process::{ProcessControlBlock, ProcessManager},
     smp::{core::smp_get_processor_id, cpu::ProcessorId},
     time::jiffies::TICK_NESC,
 };
@@ -209,13 +209,6 @@ pub(super) fn rq_steal_time(total: u64, previous: &mut u64, delta: u64) -> u64 {
 
 static KERNEL_CPU_STAT: Lazy<PerCpuVar<KernelCpuStat>> = PerCpuVar::define_lazy();
 
-/// 获取当前 CPU 的统计结构
-#[inline]
-pub fn kcpustat_this_cpu() -> &'static KernelCpuStat {
-    KERNEL_CPU_STAT.ensure();
-    KERNEL_CPU_STAT.get().get()
-}
-
 /// 获取指定 CPU 的统计结构
 #[inline]
 pub fn kcpustat_cpu(cpu: ProcessorId) -> &'static KernelCpuStat {
@@ -241,9 +234,18 @@ pub fn irq_time_read(cpu: ProcessorId) -> u64 {
 
 #[derive(Debug, Default)]
 struct IrqTimeLocal {
-    tick_delta: u64,
     hardirq_delta: u64,
     softirq_delta: u64,
+}
+
+impl IrqTimeLocal {
+    fn consume(&mut self, max: u64) -> (u64, u64) {
+        let hard = self.hardirq_delta.min(max);
+        let soft = self.softirq_delta.min(max - hard);
+        self.hardirq_delta -= hard;
+        self.softirq_delta -= soft;
+        (hard, soft)
+    }
 }
 
 #[derive(Debug)]
@@ -279,8 +281,6 @@ impl IrqTime {
     fn account_delta(&self, delta: u64, is_hardirq: bool) {
         self.total.fetch_add(delta, Ordering::Relaxed);
         self.with_local(|local| {
-            local.tick_delta += delta;
-
             // 根据中断类型分别记录
             if is_hardirq {
                 local.hardirq_delta += delta;
@@ -288,20 +288,6 @@ impl IrqTime {
                 local.softirq_delta += delta;
             }
         });
-    }
-
-    fn irqtime_tick_accounted(&self, max: u64) -> (u64, u64, u64) {
-        self.with_local(|local| {
-            let total_delta = local.tick_delta.min(max);
-            let hardirq_delta = local.hardirq_delta.min(total_delta);
-            let softirq_delta = local.softirq_delta.min(total_delta - hardirq_delta);
-
-            local.tick_delta -= total_delta;
-            local.hardirq_delta -= hardirq_delta;
-            local.softirq_delta -= softirq_delta;
-
-            (total_delta, hardirq_delta, softirq_delta)
-        })
     }
 
     /// Keep the start sample on the stack while handlers temporarily enable IRQs.
@@ -318,105 +304,99 @@ impl IrqTime {
     }
 }
 
-pub struct CpuTimeFunc;
-impl CpuTimeFunc {
-    pub fn irqtime_account_process_tick(
-        pcb: &Arc<ProcessControlBlock>,
+pub(crate) enum Tick {
+    #[cfg(target_arch = "x86_64")]
+    Idle(u64),
+    Current {
         user_tick: bool,
-        ticks: u64,
-    ) {
-        let cputime = TICK_NESC as u64 * ticks;
+    },
+}
 
-        let other = Self::account_other_time(u64::MAX);
-
-        if other >= cputime {
-            return;
+impl KernelCpuStat {
+    fn remaining_tick_time(&self, budget: u64, steal: u64, irq: &mut IrqTimeLocal) -> u64 {
+        let (hard, soft) = irq.consume(u64::MAX - steal);
+        if hard != 0 {
+            self.account(CpuUsageStat::Irq, hard);
         }
+        if soft != 0 {
+            self.account(CpuUsageStat::Softirq, soft);
+        }
+        // Rounding can make the other time exceed the entire tick budget.
+        budget.saturating_sub(steal + hard + soft)
+    }
 
-        let accounted_cputime = cputime - other;
-
-        // 记账到全局 per-CPU 统计
-        let kcpustat = kcpustat_this_cpu();
-
-        // 判断是否是 idle 进程
-        let sched_class = pcb.sched_info().sched_class();
-        if sched_class == SchedClass::Idle {
-            // idle 进程：根据 nr_iowait 区分 IDLE 和 IOWAIT
-            let cpu_id = smp_get_processor_id();
-            let rq = cpu_rq(cpu_id.data() as usize);
-            let nr_iowait = rq.nr_iowait();
-
-            if nr_iowait > 0 {
-                // 有任务因 IO 阻塞，记入 IOWAIT
-                kcpustat.account(CpuUsageStat::IoWait, accounted_cputime);
-            } else {
-                // 纯空闲，记入 IDLE
-                kcpustat.account(CpuUsageStat::Idle, accounted_cputime);
-            }
-        } else if user_tick {
-            // 用户态时间：区分 NICE
-            // 获取进程的 nice 值（通过 static_prio 计算）
-            let static_prio = pcb.sched_info().static_prio();
-            // 使用 PrioUtil 将 prio 转换为 nice 值
-            let nice = PrioUtil::prio_to_nice(static_prio);
-
-            if nice > 0 {
-                // nice > 0 的进程记入 Nice
-                kcpustat.account(CpuUsageStat::Nice, accounted_cputime);
-            } else {
-                // nice <= 0 的进程记入 User
-                kcpustat.account(CpuUsageStat::User, accounted_cputime);
-            }
-            pcb.account_utime(accounted_cputime);
-            pcb.account_cgroup_cputime(true, accounted_cputime);
+    fn account_idle(&self, iowait: usize, delta: u64) {
+        let index = if iowait == 0 {
+            CpuUsageStat::Idle
         } else {
-            // Daemon execution remains task stime, but Linux classifies its
-            // global CPU time as SOFTIRQ instead of SYSTEM.
-            let index = if crate::exception::softirq::is_current_softirqd() {
+            CpuUsageStat::IoWait
+        };
+        self.account(index, delta);
+    }
+
+    fn account_task(
+        &self,
+        cpu: ProcessorId,
+        pcb: &Arc<ProcessControlBlock>,
+        user: bool,
+        delta: u64,
+    ) {
+        if user {
+            let nice = PrioUtil::prio_to_nice(pcb.sched_info().static_prio());
+            self.account(
+                if nice > 0 {
+                    CpuUsageStat::Nice
+                } else {
+                    CpuUsageStat::User
+                },
+                delta,
+            );
+            pcb.account_utime(delta);
+        } else {
+            // The daemon's system time belongs to SOFTIRQ in global statistics.
+            let index = if crate::exception::softirq::is_current_softirqd(cpu, pcb) {
                 CpuUsageStat::Softirq
             } else {
                 CpuUsageStat::System
             };
-            kcpustat.account(index, accounted_cputime);
-            pcb.account_stime(accounted_cputime);
-            pcb.account_cgroup_cputime(false, accounted_cputime);
+            self.account(index, delta);
+            pcb.account_stime(delta);
         }
+        pcb.account_cgroup_cputime(user, delta);
+        pcb.account_itimers(user, delta);
+    }
+}
 
-        pcb.account_itimers(user_tick, accounted_cputime);
+pub(crate) fn account_tick(tick: Tick) {
+    assert!(!CurrentIrqArch::is_irq_enabled());
+    // Select the owner here, after checking IRQ state. The IRQ balance is
+    // local to this CPU and must never be consumed on behalf of a remote CPU.
+    let cpu = smp_get_processor_id();
+    let stat = kcpustat_cpu(cpu);
+    let ticks = match tick {
+        #[cfg(target_arch = "x86_64")]
+        Tick::Idle(count) => count,
+        Tick::Current { .. } => 1,
+    };
+    let steal = steal_clock(cpu).map_or(0, |total| stat.account_steal(total, u64::MAX));
+    let delta = cpu_irq_time(cpu)
+        .with_local(|local| stat.remaining_tick_time(TICK_NESC as u64 * ticks, steal, local));
+    if delta == 0 {
+        return;
     }
 
-    pub fn account_other_time(max: u64) -> u64 {
-        assert!(!CurrentIrqArch::is_irq_enabled());
-
-        let mut accounted = Self::steal_account_process_time(max);
-
-        if accounted < max {
-            let irqtime = cpu_irq_time(smp_get_processor_id());
-            let (total_delta, hardirq_delta, softirq_delta) =
-                irqtime.irqtime_tick_accounted(max - accounted);
-
-            // 分别记账硬中断和软中断时间
-            let kcpustat = kcpustat_this_cpu();
-            if hardirq_delta > 0 {
-                kcpustat.account(CpuUsageStat::Irq, hardirq_delta);
+    match tick {
+        #[cfg(target_arch = "x86_64")]
+        Tick::Idle(_) => {}
+        Tick::Current { user_tick } => {
+            let pcb = ProcessManager::current_pcb();
+            if pcb.sched_info().sched_class() != SchedClass::Idle {
+                return stat.account_task(cpu, &pcb, user_tick, delta);
             }
-            if softirq_delta > 0 {
-                kcpustat.account(CpuUsageStat::Softirq, softirq_delta);
-            }
-
-            accounted += total_delta;
         }
-
-        accounted
     }
-
-    pub fn steal_account_process_time(max: u64) -> u64 {
-        debug_assert!(!CurrentIrqArch::is_irq_enabled());
-        let Some(total) = steal_clock(smp_get_processor_id()) else {
-            return 0;
-        };
-        kcpustat_this_cpu().account_steal(total, max)
-    }
+    // Idle time never advances a process CPU timer.
+    stat.account_idle(cpu_rq(cpu.data() as usize).nr_iowait(), delta);
 }
 
 #[path = "cputime_selftest.rs"]

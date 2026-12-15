@@ -417,11 +417,9 @@ fn take_idle(cpu: u32, time_published: bool) -> Option<u64> {
 #[cfg(target_arch = "x86_64")]
 fn account_idle(cpu: u32, idle: u64, skipped_ticks: u64) {
     if skipped_ticks != 0 {
-        crate::sched::cputime::CpuTimeFunc::irqtime_account_process_tick(
-            &crate::process::ProcessManager::current_pcb(),
-            false,
-            skipped_ticks,
-        );
+        // Only the idle loop publishes this CPU's bit. A regular tick, if
+        // due, still runs all maintenance after these skipped boundaries.
+        crate::sched::cputime::account_tick(crate::sched::cputime::Tick::Idle(skipped_ticks));
     }
 
     if cpu != 0 && idle & 1 != 0 {
@@ -559,7 +557,7 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, _outermost: bool) {
     }
     let tick = fallback || elapsed != 0;
     if tick {
-        tick_handle_periodic(frame);
+        tick_handle_periodic(cpu, frame);
     }
     if fallback {
         QUEUES[cpu.data() as usize].lock_irqsave().next_tick = now_ns().saturating_add(TICK_NS);

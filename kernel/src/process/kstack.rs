@@ -342,7 +342,13 @@ impl KernelStack {
         return VirtAddr::new(self.storage_ptr() as usize + Self::SIZE);
     }
 
-    pub unsafe fn set_pcb(&mut self, pcb: Weak<ProcessControlBlock>) -> Result<(), SystemError> {
+    /// Bind the task without changing the stack mapping.
+    ///
+    /// # Safety
+    /// The caller must have exclusive access to the reserved bottom slot
+    /// which must be zeroed before the first binding attempt. No concurrent
+    /// reader may observe the slot until initialization is complete.
+    pub(super) unsafe fn set_pcb(&self, pcb: Weak<ProcessControlBlock>) -> Result<(), SystemError> {
         // Place a Weak<ProcessControlBlock> pointer at the lowest address of the
         // kernel stack.
         let stack_bottom_ptr = self.storage_ptr().cast::<*const ProcessControlBlock>();

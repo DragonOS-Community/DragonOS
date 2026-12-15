@@ -101,9 +101,9 @@ impl ProcessManager {
 
         // 设置子进程的栈基址（开始执行中断返回流程时的栈基址）
         let mut new_arch_guard = unsafe { new_pcb.arch_info() };
-        let kernel_stack_guard = new_pcb.kernel_stack();
+        let kernel_stack = new_pcb.kernel_stack();
         let trap_frame_vaddr: VirtAddr =
-            kernel_stack_guard.stack_max_address() - core::mem::size_of::<TrapFrame>();
+            kernel_stack.stack_max_address() - core::mem::size_of::<TrapFrame>();
         new_arch_guard.set_stack(trap_frame_vaddr);
 
         // 拷贝栈帧

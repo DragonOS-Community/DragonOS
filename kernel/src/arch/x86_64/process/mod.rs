@@ -653,13 +653,13 @@ impl ProcessManager {
 
         // 设置子进程的栈基址（开始执行中断返回流程时的栈基址）
         let mut new_arch_guard = unsafe { new_pcb.arch_info() };
-        let kernel_stack_guard = new_pcb.kernel_stack();
+        let kernel_stack = new_pcb.kernel_stack();
 
         // 设置子进程在内核态开始执行时的rsp、rbp
-        new_arch_guard.set_stack_base(kernel_stack_guard.stack_max_address());
+        new_arch_guard.set_stack_base(kernel_stack.stack_max_address());
 
         let trap_frame_vaddr: VirtAddr =
-            kernel_stack_guard.stack_max_address() - core::mem::size_of::<TrapFrame>();
+            kernel_stack.stack_max_address() - core::mem::size_of::<TrapFrame>();
         new_arch_guard.set_stack(trap_frame_vaddr);
 
         // 拷贝栈帧

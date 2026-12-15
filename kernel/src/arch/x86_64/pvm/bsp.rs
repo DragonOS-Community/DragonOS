@@ -181,7 +181,6 @@ unsafe extern "C" fn pvm_bsp_main(
     {
         reject(b"DRAGONOS_PVM reject-bootstrap-task\r\n");
     }
-    drop(idle_stack);
     drop(idle);
     if !event::init_supervisor() {
         reject(b"DRAGONOS_PVM reject-runtime-event-setup\r\n");

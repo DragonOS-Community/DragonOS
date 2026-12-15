@@ -837,6 +837,10 @@ impl WaitQueue {
     }
 
     pub fn wake_all(&self) -> usize {
+        self.wake_all_with_hint(false)
+    }
+
+    pub(crate) fn wake_all_with_hint(&self, sync: bool) -> usize {
         if self.publish_if_unused() {
             return 0;
         }
@@ -849,9 +853,15 @@ impl WaitQueue {
         }
 
         let mut woken = 0;
+        let single = sync && drained.len() == 1;
         for (_, wakers) in drained {
+            let single = single && wakers.len() == 1;
             for waker in wakers {
-                if waker.wake() {
+                let hint = single
+                    && waker.data().target.upgrade().is_some_and(|pcb| {
+                        !pcb.flags().contains(crate::process::ProcessFlags::KTHREAD)
+                    });
+                if waker.wake_with_hint(hint) {
                     woken += 1;
                 }
             }

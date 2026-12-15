@@ -358,6 +358,10 @@ impl TcpStack {
     }
 
     pub fn notify_all_bound_sockets(&self) {
+        self.notify_bound_sockets(false);
+    }
+
+    fn notify_bound_sockets(&self, mut handoff: bool) {
         let end = self.bounds.end();
         for start in (0..end).step_by(crate::net::tcp_bounds::BOUND_BATCH) {
             let pins = self.bounds.snapshot(start, end);
@@ -365,13 +369,23 @@ impl TcpStack {
                 match socket.on_tcp_poll() {
                     TcpPoll::IdleListener => continue,
                     TcpPoll::WaitersOnly => {
-                        socket.wait_queue().wake_all();
+                        // Idle established sockets often have no waiters.
+                        // Preserve eligibility only if both wakes find none.
+                        let woken = socket.wait_queue().wake_all();
+                        handoff &= woken == 0;
                     }
-                    TcpPoll::Notify => socket.notify_waiters(),
+                    TcpPoll::Notify => {
+                        handoff = false;
+                        socket.notify_waiters();
+                    }
+                    TcpPoll::ConnectFailed => {
+                        socket.notify_waiters_with_hint(core::mem::take(&mut handoff));
+                    }
                 }
-                socket
+                let woken = socket
                     .wait_queue()
                     .wakeup(Some(ProcessState::Blocked(true)));
+                handoff &= !woken;
             }
         }
     }
@@ -392,7 +406,7 @@ impl TcpStack {
     pub(crate) fn request_listener_refill(&self) {
         self.refill_requests.request();
         if let Some(namespace) = self.namespace.upgrade() {
-            namespace.notify_deadline_changed();
+            namespace.notify_tcp_deadline_changed();
         }
     }
 
@@ -415,7 +429,7 @@ impl TcpStack {
     pub(crate) fn request_poll(&self) {
         self.pending.store(true, Ordering::Release);
         if let Some(namespace) = self.namespace.upgrade() {
-            namespace.notify_deadline_changed();
+            namespace.notify_tcp_deadline_changed();
         }
     }
 
@@ -438,6 +452,10 @@ impl TcpStack {
     /// for an idle stack: the next poll pass must run after that owner exits.
     /// No upper-layer notification runs under TCP locks.
     pub fn poll(&self) -> bool {
+        self.poll_batch(false)
+    }
+
+    pub(crate) fn poll_batch(&self, worker_handoff: bool) -> bool {
         let poll_guard = self.poll_lock.lock();
         let Some(namespace) = self.namespace.upgrade() else {
             return false;
@@ -459,6 +477,7 @@ impl TcpStack {
         });
         let mut input_blocked = false;
         let mut feedback_count = 0;
+        let mut packets = 0;
         for _ in 0..POLL_BUDGET {
             let Ok(device_names) = device_names.as_ref() else {
                 break;
@@ -485,7 +504,10 @@ impl TcpStack {
                     input.complete(event.value());
                     continue;
                 }
-                InputEvent::Packet(packet) => packet,
+                InputEvent::Packet(packet) => {
+                    packets += 1;
+                    packet
+                }
             };
             // IP admission and TCP validation already happened on the device.
             // Reserve listener capacity outside protocol/router locks, using
@@ -598,11 +620,21 @@ impl TcpStack {
         // Notification may flush a socket's TCP cork and call poll() again.
         // The protocol pass is complete, so release serialization first.
         drop(poll_guard);
-        self.notify_all_bound_sockets();
+        // The worker may sleep after draining a single packet. This is
+        // only a placement hint. All pending work is still checked below.
+        self.notify_bound_sockets(
+            worker_handoff
+                && packets == 1
+                && feedback_count == 0
+                && !input_blocked
+                && !snapshot_failed
+                && !immediate
+                && !self.pending.load(Ordering::Acquire),
+        );
         if immediate {
             self.request_poll();
         } else if previous_deadline != deadline {
-            namespace.notify_deadline_changed();
+            namespace.notify_tcp_deadline_changed();
         }
         immediate || self.pending.load(Ordering::Acquire)
     }

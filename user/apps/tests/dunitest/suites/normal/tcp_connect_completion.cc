@@ -3,11 +3,13 @@
 #include <gtest/gtest.h>
 #include <arpa/inet.h>
 #include <poll.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <cerrno>
 #include <cstring>
+#include <thread>
 
 namespace {
 class Fd {
@@ -49,6 +51,19 @@ class TcpDisconnectedPoll : public testing::TestWithParam<int> {
         }
         ASSERT_EQ(bind(fd, reinterpret_cast<sockaddr*>(&local), size), 0) << strerror(errno);
     }
+
+    // Keep the destination bound without listening throughout each refusal test.
+    void ReserveRefusedPort() {
+        destination.Set(socket(GetParam(), SOCK_STREAM, 0));
+        ASSERT_GE(destination.get(), 0);
+        ASSERT_NO_FATAL_FAILURE(BindLocal(destination.get()));
+        ASSERT_EQ(getsockname(destination.get(), peer, &size), 0);
+    }
+
+    Fd destination;
+    sockaddr_storage address{};
+    sockaddr* const peer = reinterpret_cast<sockaddr*>(&address);
+    socklen_t size = sizeof(address);
 };
 
 TEST_P(TcpDisconnectedPoll, EmptyListenerReplacesDisconnectedMask) {
@@ -67,15 +82,7 @@ TEST_P(TcpDisconnectedPoll, EmptyListenerReplacesDisconnectedMask) {
 }
 
 TEST_P(TcpDisconnectedPoll, RetryDiscardsRefusedHandshakeEvents) {
-    // Keep the destination bound without listening throughout the test.
-    Fd destination;
-    destination.Set(socket(GetParam(), SOCK_STREAM, 0));
-    ASSERT_GE(destination.get(), 0);
-    ASSERT_NO_FATAL_FAILURE(BindLocal(destination.get()));
-    sockaddr_storage address{};
-    auto* peer = reinterpret_cast<sockaddr*>(&address);
-    socklen_t size = sizeof(address);
-    ASSERT_EQ(getsockname(destination.get(), peer, &size), 0);
+    ASSERT_NO_FATAL_FAILURE(ReserveRefusedPort());
     for (bool bound : {false, true}) {
         for (bool consume : {false, true}) {
             SCOPED_TRACE(testing::Message() << "bound=" << bound << " consume=" << consume);
@@ -104,6 +111,70 @@ TEST_P(TcpDisconnectedPoll, RetryDiscardsRefusedHandshakeEvents) {
             ExpectEvents(fd.get(), kDisconnected);
         }
     }
+}
+
+TEST_P(TcpDisconnectedPoll, NestedEpollReportsEveryRefusedConnectOnce) {
+    Fd inner, outer;
+    ASSERT_NO_FATAL_FAILURE(ReserveRefusedPort());
+    inner.Set(epoll_create1(0));
+    outer.Set(epoll_create1(0));
+    ASSERT_GE(inner.get(), 0);
+    ASSERT_GE(outer.get(), 0);
+    epoll_event event{};
+    event.events = EPOLLIN;
+    ASSERT_EQ(epoll_ctl(outer.get(), EPOLL_CTL_ADD, inner.get(), &event), 0);
+
+    constexpr unsigned kCount = 40;
+    Fd clients[kCount];
+    bool seen[kCount]{};
+    for (unsigned i = 0; i < kCount; ++i) {
+        clients[i].Set(socket(GetParam(), SOCK_STREAM | SOCK_NONBLOCK, 0));
+        int fd = clients[i].get();
+        ASSERT_GE(fd, 0);
+        ASSERT_EQ(connect(fd, peer, size), -1);
+        ASSERT_EQ(errno, EINPROGRESS);
+        event.events = EPOLLOUT | EPOLLONESHOT;
+        event.data.u32 = i;
+        ASSERT_EQ(epoll_ctl(inner.get(), EPOLL_CTL_ADD, fd, &event), 0);
+    }
+    for (unsigned i = 0; i < kCount; ++i) {
+        ASSERT_EQ(epoll_wait(outer.get(), &event, 1, 3000), 1);
+        ASSERT_NE(event.events & EPOLLIN, 0u);
+        ASSERT_EQ(epoll_wait(inner.get(), &event, 1, 3000), 1);
+        unsigned index = event.data.u32;
+        ASSERT_LT(index, kCount);
+        ASSERT_FALSE(seen[index]);
+        seen[index] = true;
+        ASSERT_NE(event.events & EPOLLERR, 0u);
+        int error = 0;
+        socklen_t len = sizeof(error);
+        ASSERT_EQ(getsockopt(clients[index].get(), SOL_SOCKET, SO_ERROR, &error, &len), 0);
+        EXPECT_EQ(error, ECONNREFUSED);
+    }
+    EXPECT_EQ(epoll_wait(inner.get(), &event, 1, 0), 0);
+}
+
+TEST_P(TcpDisconnectedPoll, BlockingRefusalAlsoNotifiesEpoll) {
+    Fd client, ep;
+    ASSERT_NO_FATAL_FAILURE(ReserveRefusedPort());
+    client.Set(socket(GetParam(), SOCK_STREAM, 0));
+    ep.Set(epoll_create1(0));
+    ASSERT_GE(client.get(), 0);
+    ASSERT_GE(ep.get(), 0);
+    epoll_event event{};
+    event.events = EPOLLOUT | EPOLLET;
+    ASSERT_EQ(epoll_ctl(ep.get(), EPOLL_CTL_ADD, client.get(), &event), 0);
+    // Drain the initial disconnected state before observing the refusal.
+    ASSERT_EQ(epoll_wait(ep.get(), &event, 1, 0), 1);
+    int ready = 0;
+    std::thread observer([&] { ready = epoll_wait(ep.get(), &event, 1, 3000); });
+    int rc = connect(client.get(), peer, size);
+    int error = errno;
+    observer.join();
+    ASSERT_EQ(rc, -1);
+    EXPECT_EQ(error, ECONNREFUSED);
+    ASSERT_EQ(ready, 1);
+    EXPECT_NE(event.events & (EPOLLERR | EPOLLHUP | EPOLLOUT), 0u);
 }
 
 INSTANTIATE_TEST_SUITE_P(IpFamilies, TcpDisconnectedPoll, testing::Values(AF_INET, AF_INET6));

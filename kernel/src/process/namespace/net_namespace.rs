@@ -788,6 +788,45 @@ mod poller_tests {
     use super::*;
 
     #[test]
+    fn handoff_requires_no_other_pending_work() {
+        let poller = NetnsPoller::new(Weak::new());
+        let generation = poller.other_generation.load(Ordering::Acquire);
+        assert!(poller.can_handoff(generation, Some(11), 10));
+        assert!(!poller.can_handoff(generation, Some(11), 11));
+        for flag in [&poller.cleanup_pending, &poller.poll_pending] {
+            flag.store(true, Ordering::Release);
+            assert!(!poller.can_handoff(generation, None, 10));
+            flag.store(false, Ordering::Release);
+        }
+        poller.notify_deadline_changed();
+        assert!(!poller.can_handoff(generation, None, 10));
+    }
+
+    #[test]
+    fn only_tcp_can_reuse_a_future_deadline() {
+        let poller = NetnsPoller::new(Weak::new());
+        let generation = poller.other_generation.load(Ordering::Acquire);
+        poller.notify_tcp_or_other();
+        assert!(poller.can_reuse(generation, None, 10));
+        assert!(poller.can_reuse(generation, Some(11), 10));
+        assert!(!poller.can_reuse(generation, Some(10), 10));
+        poller.notify_deadline_changed();
+        assert!(!poller.can_reuse(generation, None, 10));
+    }
+
+    #[test]
+    fn pending_route_blocks_reuse_before_generation_changes() {
+        let poller = NetnsPoller::new(Weak::new());
+        let generation = poller.other_generation.load(Ordering::Acquire);
+        let observed = poller.deadline_generation.load(Ordering::Acquire);
+        poller
+            .ipv6_route_deadline_dirty
+            .store(true, Ordering::Release);
+        assert!(poller.should_wake(observed));
+        assert!(!poller.can_reuse(generation, None, 10));
+    }
+
+    #[test]
     fn tcp_resample_preserves_unscanned_route_deadline() {
         let poller = NetnsPoller::new(Weak::new());
         let before = poller.deadline_generation.load(Ordering::Acquire);
@@ -826,6 +865,8 @@ struct NetnsPoller {
     /// Monotonic notification sequence for future protocol deadline changes.
     /// Unlike `poll_pending`, this only requests a timeout rescan.
     deadline_generation: AtomicU64,
+    // Changes which invalidate the poller's non-TCP deadline snapshot.
+    other_generation: AtomicU64,
     /// NAPI only moves owned fragments into this preallocated ring. Reassembly
     /// and expiry run in the existing namespace polling thread, never here.
     defrag_pending: SpinLock<Option<DefragPending>>,
@@ -846,6 +887,7 @@ impl NetnsPoller {
             poll_pending: AtomicBool::new(false),
             cleanup_pending: AtomicBool::new(false),
             deadline_generation: AtomicU64::new(0),
+            other_generation: AtomicU64::new(0),
             defrag_pending: SpinLock::new(None),
             defrag_enabled: AtomicBool::new(false),
             ipv6_defrag_enabled: AtomicBool::new(false),
@@ -1103,6 +1145,11 @@ impl NetnsPoller {
     ///
     /// This path is NAPI-safe: it only touches atomics and the wait queue.
     fn notify_deadline_changed(&self) {
+        self.other_generation.fetch_add(1, Ordering::Release);
+        self.notify_tcp_or_other();
+    }
+
+    fn notify_tcp_or_other(&self) {
         self.deadline_generation.fetch_add(1, Ordering::AcqRel);
         self.wait_queue.wake_all();
     }
@@ -1140,6 +1187,18 @@ impl NetnsPoller {
         true
     }
 
+    fn can_reuse(&self, generation: u64, due: Option<u64>, now: u64) -> bool {
+        due.is_none_or(|at| now < at)
+            && self.other_generation.load(Ordering::Acquire) == generation
+            && !self.ipv6_route_deadline_dirty.load(Ordering::Acquire)
+    }
+
+    fn can_handoff(&self, generation: u64, due: Option<u64>, now: u64) -> bool {
+        !self.poll_pending.load(Ordering::Acquire)
+            && !self.cleanup_pending.load(Ordering::Acquire)
+            && self.can_reuse(generation, due, now)
+    }
+
     fn polling(&self) {
         let mut cleanup_retry_delay = TOPOLOGY_CLEANUP_RETRY_MIN;
         let mut cleanup_retry_at = None;
@@ -1162,7 +1221,8 @@ impl NetnsPoller {
                 }
             };
 
-            let nsid = netns.ns_common.nsid.data();
+            let other_generation = self.other_generation.load(Ordering::Acquire);
+            let mut reusable = true;
             let cleanup_now_us = Instant::now().total_micros() as u64;
             if cleanup_retry_at.is_none_or(|deadline| cleanup_now_us >= deadline) {
                 let bridge_recovered = netns.recover_bridge_mtu();
@@ -1265,10 +1325,7 @@ impl NetnsPoller {
             // Classify and atomically claim due protocol deadlines. The
             // device-list lock is only used for topology lookup; no direct
             // protocol poll or yield is performed while it is held.
-            let mut next_us = match (cleanup_retry_at, netns.tcp_stack.deadline_us()) {
-                (Some(cleanup), Some(tcp)) => Some(core::cmp::min(cleanup, tcp)),
-                (cleanup, tcp) => cleanup.or(tcp),
-            };
+            let mut next_us = cleanup_retry_at;
             if self.ipv6_autoconf_pending.swap(false, Ordering::AcqRel)
                 || ipv6_autoconf_deadline.is_some_and(|due| due <= deadline_now_us)
             {
@@ -1310,6 +1367,7 @@ impl NetnsPoller {
 
                     let napi = iface.napi_struct();
                     if napi.as_deref().is_some_and(napi_is_disabled) {
+                        reusable = false;
                         continue;
                     }
 
@@ -1332,6 +1390,7 @@ impl NetnsPoller {
                                 Some(napi) => match napi_schedule(napi) {
                                     NapiScheduleResult::Accepted => {}
                                     NapiScheduleResult::Disabled | NapiScheduleResult::Detached => {
+                                        reusable = false;
                                         iface.common().restore_poll_deadline(claims);
                                     }
                                 },
@@ -1358,38 +1417,86 @@ impl NetnsPoller {
                 continue;
             }
 
-            // Scheduling due interfaces can contend on device-side locks and
-            // a namespace may contain many interfaces. Re-sample immediately
-            // before sleeping so scan time is not added to the next deadline.
-            let sleep_now_us = Instant::now().total_micros() as u64;
-            let timeout = next_us.map(|us| {
-                let delta = us.saturating_sub(sleep_now_us);
-                Duration::from_micros(core::cmp::max(1, delta))
-            });
-            log::trace!(
-                "netns scheduler sleep: nsid={} timeout_us={:?}",
-                nsid,
-                timeout.map(|d| d.total_micros())
-            );
+            // TCP can change its own deadline without invalidating the
+            // earliest deadline of the other sources scanned above.
+            let other_due = next_us;
+            let mut current = netns;
+            let network_pending = loop {
+                let netns = current;
+                let nsid = netns.ns_common.nsid.data();
+                let next_us = match (other_due, netns.tcp_stack.deadline_us()) {
+                    (Some(other), Some(tcp)) => Some(other.min(tcp)),
+                    (other, tcp) => other.or(tcp),
+                };
+                // Scheduling due interfaces can contend on device-side locks and
+                // a namespace may contain many interfaces. Re-sample immediately
+                // before sleeping so scan time is not added to the next deadline.
+                let sleep_now_us = Instant::now().total_micros() as u64;
+                let timeout = next_us.map(|us| {
+                    let delta = us.saturating_sub(sleep_now_us);
+                    Duration::from_micros(core::cmp::max(1, delta))
+                });
+                log::trace!(
+                    "netns scheduler sleep: nsid={} timeout_us={:?}",
+                    nsid,
+                    timeout.map(|d| d.total_micros())
+                );
 
-            // 释放 netns 引用再进入等待，避免 poll 线程长期持有 netns 阻止 Drop。
-            drop(netns);
+                // 释放 netns 引用再进入等待，避免 poll 线程长期持有 netns 阻止 Drop。
+                drop(netns);
 
-            // 等待事件唤醒（IRQ/lo Tx 等）或 timeout（smoltcp timer deadline）。
-            // Keep cleanup and network wake reasons separate: only the latter
-            // should schedule interface NAPI below.
-            match self.wait_queue.wait_event_uninterruptible_timeout(
-                || self.should_wake(observed_generation),
-                timeout,
-            ) {
-                Ok(()) | Err(SystemError::EAGAIN_OR_EWOULDBLOCK) => {}
-                Err(e) => {
-                    log::warn!("netns scheduler sleep error: {:?}", e);
+                // 等待事件唤醒（IRQ/lo Tx 等）或 timeout（smoltcp timer deadline）。
+                // Keep cleanup and network wake reasons separate: only the latter
+                // should schedule interface NAPI below.
+                match self.wait_queue.wait_event_uninterruptible_timeout(
+                    || self.should_wake(observed_generation),
+                    timeout,
+                ) {
+                    Ok(()) | Err(SystemError::EAGAIN_OR_EWOULDBLOCK) => {}
+                    Err(e) => {
+                        log::warn!("netns scheduler sleep error: {:?}", e);
+                    }
                 }
-            }
 
-            let network_pending = self.poll_pending.swap(false, Ordering::AcqRel);
-            self.cleanup_pending.swap(false, Ordering::AcqRel);
+                let network_pending = self.poll_pending.swap(false, Ordering::AcqRel);
+                let cleanup = self.cleanup_pending.swap(false, Ordering::AcqRel);
+                if network_pending
+                    || cleanup
+                    || !reusable
+                    || KernelThreadMechanism::should_stop(&ProcessManager::current_pcb())
+                {
+                    break network_pending;
+                }
+                let Some(active) = self.netns.upgrade() else {
+                    return;
+                };
+                let now = Instant::now().total_micros() as u64;
+                if !self.can_reuse(other_generation, other_due, now) {
+                    break false;
+                }
+                if active.tcp_stack.poll_due(now) {
+                    active.tcp_stack.refill_listeners();
+                    // Refill may have exposed other work. Only predict sleep
+                    // while the non-TCP snapshot still permits a short pass.
+                    let handoff = self.can_handoff(
+                        other_generation,
+                        other_due,
+                        Instant::now().total_micros() as u64,
+                    );
+                    active.tcp_stack.poll_batch(handoff);
+                }
+                // Sample the wake sequence first. A concurrent publication
+                // either invalidates the snapshot or aborts the next wait.
+                observed_generation = self.deadline_generation.load(Ordering::Acquire);
+                if !self.can_reuse(
+                    other_generation,
+                    other_due,
+                    Instant::now().total_micros() as u64,
+                ) {
+                    break false;
+                }
+                current = active;
+            };
             if KernelThreadMechanism::should_stop(&ProcessManager::current_pcb()) {
                 break;
             }
@@ -1683,6 +1790,10 @@ impl NetNamespace {
 
     pub fn tcp_stack(&self) -> &Arc<crate::net::tcp_stack::TcpStack> {
         &self.tcp_stack
+    }
+
+    pub(crate) fn notify_tcp_deadline_changed(&self) {
+        self.poller.notify_tcp_or_other();
     }
 
     pub fn wakeup_tcp_poll(&self) {

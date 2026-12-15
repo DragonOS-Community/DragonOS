@@ -837,10 +837,12 @@ impl Connecting {
         }
     }
 
+    /// Return whether this refresh first published a handshake failure.
     #[must_use]
     pub(super) fn update_io_events(&self, pollee: &AtomicUsize) -> bool {
         self.inner.with_mut(|socket: &mut tcp::Socket| {
             let mut result = self.result.write();
+            let pending = matches!(*result, ConnectResult::Connecting);
             Self::refresh_result(socket, &mut result);
             let mut events = EPollEventType::empty();
             match &*result {
@@ -863,7 +865,7 @@ impl Connecting {
                 ConnectResult::Connecting => {}
             }
             pollee.store(events.bits() as usize, Ordering::Release);
-            !matches!(*result, ConnectResult::Connecting)
+            pending && matches!(*result, ConnectResult::Failed(Some(_)))
         })
     }
 

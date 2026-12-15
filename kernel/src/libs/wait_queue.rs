@@ -27,7 +27,7 @@ use crate::{
     exception::InterruptArch,
     libs::mutex::MutexGuard,
     process::{ProcessControlBlock, ProcessManager, ProcessState},
-    sched::{io_schedule, schedule_prepared},
+    sched::PreparedSleep,
     time::{
         absolute_timer::{AbsoluteClock, AbsoluteTimer},
         timer::{clock, Timer},
@@ -1038,7 +1038,7 @@ impl Waiter {
     }
 
     pub fn wait_killable(&self) -> Result<(), SystemError> {
-        block_current_killable(self)
+        block_current(self, WaitMode::Killable)
     }
 
     pub fn waker(&self) -> Arc<Waker> {
@@ -1083,7 +1083,7 @@ impl Waker {
             return Err(SystemError::EINVAL);
         }
         drop(current);
-        block_current_waker_killable(self)
+        block_current_waker(self, WaitMode::Killable)
     }
 
     /// Sleep on a permanent task-bound notification without adding to loadavg.
@@ -1108,30 +1108,12 @@ impl Waker {
             let state = self.data().state.load(Ordering::Acquire);
             match state {
                 Self::STATE_CLOSED | Self::STATE_NOTIFIED => return false,
-                Self::STATE_IDLE => {
+                Self::STATE_IDLE | Self::STATE_SLEEPING => {
                     if self
                         .data()
                         .state
                         .compare_exchange(
-                            Self::STATE_IDLE,
-                            Self::STATE_NOTIFIED,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        )
-                        .is_ok()
-                    {
-                        if let Some(pcb) = self.data().target.upgrade() {
-                            let _ = ProcessManager::wakeup_with_hint(&pcb, sync);
-                        }
-                        return true;
-                    }
-                }
-                Self::STATE_SLEEPING => {
-                    if self
-                        .data()
-                        .state
-                        .compare_exchange(
-                            Self::STATE_SLEEPING,
+                            state,
                             Self::STATE_NOTIFIED,
                             Ordering::AcqRel,
                             Ordering::Acquire,
@@ -1206,7 +1188,13 @@ impl Waker {
                     }
                 }
                 Self::STATE_SLEEPING => return WakerSleepState::Sleeping,
-                Self::STATE_NOTIFIED => return WakerSleepState::Notified,
+                Self::STATE_NOTIFIED => {
+                    // A wake after the initial check belongs to this wait.
+                    // Consume it before returning to a reusable waiter.
+                    if self.consume_notification() {
+                        return WakerSleepState::Notified;
+                    }
+                }
                 Self::STATE_CLOSED => return WakerSleepState::Closed,
                 _ => core::hint::spin_loop(),
             }
@@ -1237,6 +1225,7 @@ enum WaitMode {
     Normal(bool),
     Io(bool),
     Idle,
+    Killable,
 }
 
 /// 统一封装"标记阻塞 + 调度 + 信号检查"，避免各调用点重复逻辑
@@ -1245,105 +1234,50 @@ fn block_current(waiter: &Waiter, mode: WaitMode) -> Result<(), SystemError> {
 }
 
 fn block_current_waker(waker: &Waker, mode: WaitMode) -> Result<(), SystemError> {
-    let interruptible = match mode {
-        WaitMode::Normal(interruptible) | WaitMode::Io(interruptible) => interruptible,
-        WaitMode::Idle => false,
+    let state = match mode {
+        WaitMode::Normal(interruptible) | WaitMode::Io(interruptible) => {
+            ProcessState::Blocked(interruptible)
+        }
+        WaitMode::Idle => ProcessState::BlockedIdle,
+        WaitMode::Killable => ProcessState::BlockedKillable,
     };
+    let killable = state.is_killable();
+    let interruptible = state.is_blocked_interruptable();
     loop {
-        // 快路径：被提前唤醒
+        // Fatal signals take precedence over notifications on resource waits,
+        // both on entry and immediately after resuming.
+        if killable && Signal::oom_fatal_signal_pending(&ProcessManager::current_pcb()) {
+            return Err(SystemError::ERESTARTSYS);
+        }
         if waker.consume_notification() {
             return Ok(());
         }
 
-        let irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
-
-        // Build a waiter/waker handshake to avoid lost wakeups.
-        match waker.prepare_sleep() {
-            WakerSleepState::Notified | WakerSleepState::Closed => {
-                drop(irq_guard);
-                return Ok(());
-            }
-            WakerSleepState::Sleeping => {}
-        }
-
-        match mode {
-            WaitMode::Idle => ProcessManager::mark_sleep_idle()?,
-            WaitMode::Normal(_) | WaitMode::Io(_) => ProcessManager::mark_sleep(interruptible)?,
-        }
-
-        // Handle a wake racing between prepare_sleep and mark_sleep.
-        if waker.consume_notification() {
-            ProcessManager::undo_mark_sleep();
-            drop(irq_guard);
+        let irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
+        if waker.prepare_sleep() != WakerSleepState::Sleeping {
             return Ok(());
         }
-        // A signal sender may have seen Runnable just before mark_sleep and
-        // only kicked the task. Recheck after publishing Blocked, as in the
-        // killable handshake, so an infinite wait needs no polling timer.
+        let sleep = PreparedSleep::new(irq, state)?;
+
+        // A sender may have observed Runnable before we published sleep.
+        // Recheck in the original priority order before committing to switch.
+        if killable && Signal::oom_fatal_signal_pending(sleep.current()) {
+            sleep.cancel();
+            return Err(SystemError::ERESTARTSYS);
+        }
+        if waker.consume_notification() {
+            sleep.cancel();
+            return Ok(());
+        }
+        if interruptible && Signal::signal_pending_state(true, false, sleep.current()) {
+            sleep.cancel();
+            return Err(SystemError::ERESTARTSYS);
+        }
+
+        sleep.schedule(matches!(mode, WaitMode::Io(_)));
         if interruptible
             && Signal::signal_pending_state(true, false, &ProcessManager::current_pcb())
         {
-            ProcessManager::undo_mark_sleep();
-            drop(irq_guard);
-            return Err(SystemError::ERESTARTSYS);
-        }
-        // 根据是否是 IO 等待选择不同的调度函数
-        if matches!(mode, WaitMode::Io(_)) {
-            io_schedule(irq_guard);
-        } else {
-            schedule_prepared(irq_guard);
-        }
-
-        if interruptible
-            && Signal::signal_pending_state(true, false, &ProcessManager::current_pcb())
-        {
-            return Err(SystemError::ERESTARTSYS);
-        }
-    }
-}
-
-fn block_current_killable(waiter: &Waiter) -> Result<(), SystemError> {
-    block_current_waker_killable(&waiter.waker)
-}
-
-fn block_current_waker_killable(waker: &Waker) -> Result<(), SystemError> {
-    loop {
-        if Signal::oom_fatal_signal_pending(&ProcessManager::current_pcb()) {
-            return Err(SystemError::ERESTARTSYS);
-        }
-        if waker.consume_notification() {
-            return Ok(());
-        }
-
-        let irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
-
-        match waker.prepare_sleep() {
-            WakerSleepState::Notified | WakerSleepState::Closed => {
-                drop(irq_guard);
-                return Ok(());
-            }
-            WakerSleepState::Sleeping => {}
-        }
-
-        ProcessManager::mark_sleep_killable()?;
-
-        // A sender can queue SIGKILL and observe Runnable just before the
-        // blocked-state publication. Rechecking after mark_sleep pairs with
-        // its wakeup and prevents sleeping past an already committed kill.
-        if Signal::oom_fatal_signal_pending(&ProcessManager::current_pcb()) {
-            ProcessManager::undo_mark_sleep();
-            drop(irq_guard);
-            return Err(SystemError::ERESTARTSYS);
-        }
-
-        if waker.consume_notification() {
-            ProcessManager::undo_mark_sleep();
-            drop(irq_guard);
-            return Ok(());
-        }
-        schedule_prepared(irq_guard);
-
-        if Signal::oom_fatal_signal_pending(&ProcessManager::current_pcb()) {
             return Err(SystemError::ERESTARTSYS);
         }
     }
@@ -1660,6 +1594,24 @@ impl crate::time::timer::TimerFunction for TimeoutWaker {
 pub(crate) fn wait_queue_selftest() -> Result<bool, SystemError> {
     let queue = WaitQueue::default();
     if queue.wake_one() || queue.wake_all() != 0 || !queue.publish_if_unused() {
+        return Ok(false);
+    }
+
+    // Force a notification between the first check and sleep preparation.
+    // A second wait must see an empty notification slot.
+    let (_owner, race) = Waiter::new_pair();
+    if race.consume_notification()
+        || !race.wake()
+        || race.prepare_sleep() != WakerSleepState::Notified
+        || race.consume_notification()
+        || race.prepare_sleep() != WakerSleepState::Sleeping
+        || !race.wake()
+        || !race.consume_notification()
+    {
+        return Ok(false);
+    }
+    race.close();
+    if race.prepare_sleep() != WakerSleepState::Closed || race.wake() {
         return Ok(false);
     }
 

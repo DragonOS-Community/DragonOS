@@ -1278,13 +1278,42 @@ fn schedule_checked(mode: SchedMode) {
     schedule_switch(mode, current);
 }
 
-/// Account the entire voluntary sleep, including the dequeue, as I/O wait.
-pub(crate) fn io_schedule(_irq: IrqFlagsGuard) {
-    let current = ProcessManager::current_pcb();
-    current.flags().insert(ProcessFlags::IN_IOWAIT);
-    assert_eq!(current.preempt_count(), 0);
-    schedule_switch(SchedMode::SM_NONE, current.clone());
-    current.flags().remove(ProcessFlags::IN_IOWAIT);
+/// Keep the current task and its IRQ guard together from publication through
+/// the last notification and signal checks. Only the running task can enter.
+#[must_use = "cancel the prepared sleep or schedule it"]
+pub(crate) struct PreparedSleep {
+    current: Arc<ProcessControlBlock>,
+    irq: IrqFlagsGuard,
+}
+
+impl PreparedSleep {
+    pub(crate) fn new(irq: IrqFlagsGuard, state: ProcessState) -> Result<Self, SystemError> {
+        let current = ProcessManager::mark_sleep_state(state)?;
+        Ok(Self { current, irq })
+    }
+
+    pub(crate) fn current(&self) -> &Arc<ProcessControlBlock> {
+        &self.current
+    }
+
+    pub(crate) fn cancel(self) {
+        ProcessManager::undo_mark_sleep();
+    }
+
+    pub(crate) fn schedule(self, io: bool) {
+        let Self { current, irq } = self;
+        assert_eq!(current.preempt_count(), 0);
+        if io {
+            // Account the entire voluntary sleep, including the dequeue.
+            current.flags().insert(ProcessFlags::IN_IOWAIT);
+            schedule_switch(SchedMode::SM_NONE, current.clone());
+            current.flags().remove(ProcessFlags::IN_IOWAIT);
+            drop(current);
+        } else {
+            schedule_switch(SchedMode::SM_NONE, current);
+        }
+        drop(irq);
+    }
 }
 
 /// Idle can enter with interrupts enabled. Pin the CPU before selecting its rq.

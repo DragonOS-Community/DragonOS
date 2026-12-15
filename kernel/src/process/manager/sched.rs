@@ -791,38 +791,38 @@ impl ProcessManager {
     /// - After entering this function, the caller must ensure logical
     ///   correctness to prevent the task from being re-added to the run queue.
     pub fn mark_sleep(interruptable: bool) -> Result<(), SystemError> {
-        Self::mark_sleep_state(ProcessState::Blocked(interruptable))
-    }
-
-    /// Mark the current task as idle-sleeping without contributing to load average.
-    pub fn mark_sleep_idle() -> Result<(), SystemError> {
-        Self::mark_sleep_state(ProcessState::BlockedIdle)
+        Self::mark_sleep_state(ProcessState::Blocked(interruptable)).map(drop)
     }
 
     /// Publish a fatal-signal-only resource wait under the usual sleep protocol.
     /// Like `mark_sleep`, this requires interrupts to be disabled.
     pub fn mark_sleep_killable() -> Result<(), SystemError> {
-        Self::mark_sleep_state(ProcessState::BlockedKillable)
+        Self::mark_sleep_state(ProcessState::BlockedKillable).map(drop)
     }
 
-    fn mark_sleep_state(sleep_state: ProcessState) -> Result<(), SystemError> {
+    /// Publish sleep and hand the current task to the voluntary scheduler.
+    pub(crate) fn mark_sleep_state(
+        sleep_state: ProcessState,
+    ) -> Result<Arc<ProcessControlBlock>, SystemError> {
+        assert!(sleep_state.is_blocked());
         assert!(
             !CurrentIrqArch::is_irq_enabled(),
             "interrupt must be disabled before enter ProcessManager::mark_sleep()"
         );
         let pcb = ProcessManager::current_pcb();
-        let _pi_guard = pcb.sched_info().pi_lock_irqsave();
-        let state = pcb.sched_info().state();
-        if state.is_exited() {
-            return Err(SystemError::EINTR);
+        {
+            let _pi_guard = pcb.sched_info().pi_lock_irqsave();
+            let state = pcb.sched_info().state();
+            if state.is_exited() {
+                return Err(SystemError::EINTR);
+            }
+            if !state.is_stopped() {
+                pcb.sched_info().set_state(sleep_state);
+                pcb.flags().insert(ProcessFlags::NEED_SCHEDULE);
+                fence(Ordering::SeqCst);
+            }
         }
-        if state.is_stopped() {
-            return Ok(());
-        }
-        pcb.sched_info().set_state(sleep_state);
-        pcb.flags().insert(ProcessFlags::NEED_SCHEDULE);
-        fence(Ordering::SeqCst);
-        return Ok(());
+        Ok(pcb)
     }
 
     /// Undo a just-completed Self::mark_sleep: handles a wakeup arriving between prepare_sleep and mark_sleep.

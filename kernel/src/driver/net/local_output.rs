@@ -357,6 +357,15 @@ pub(super) struct LocalInputScratch<'a> {
 }
 
 impl<'a> LocalInputScratch<'a> {
+    /// Response length is unknown until emission. Consult the pool only
+    /// when try_ensure_capacity knows which buffers can actually be used.
+    fn empty(pool: &'a SpinLock<LocalOutputScratchPool>) -> Self {
+        Self {
+            buffer: Some(PacketBuffer::new()),
+            pool,
+        }
+    }
+
     fn take_pooled(
         pool: &SpinLock<LocalOutputScratchPool>,
         min_capacity: usize,
@@ -421,10 +430,17 @@ impl<'a> LocalInputScratch<'a> {
         let old_capacity = buffer.capacity();
         let mut replacement =
             Self::take_pooled(self.pool, capacity, capacity.saturating_add(capacity / 4));
-        let target = capacity.max(replacement.capacity());
+        let mut target = capacity.max(replacement.capacity());
         if !reservation.try_resize(target) {
+            // A pooled buffer can be larger than the packet. Its spare
+            // capacity must not turn a fitting response into backpressure.
             LocalInputQueue::recycle_scratch(self.pool, replacement);
-            return Err(SystemError::ENOBUFS);
+            if target == capacity || !reservation.try_resize(capacity) {
+                return Err(SystemError::ENOBUFS);
+            }
+            target = capacity;
+            // A more recent oversized entry may have hidden an exact fit.
+            replacement = Self::take_pooled(self.pool, capacity, capacity);
         }
         if let Err(error) = replacement.try_reserve_exact(capacity) {
             // Shrinking our own reservation cannot fail. Preserve both the
@@ -508,9 +524,7 @@ impl<'a> PreparedIpOutputReservation<'a> {
             .local_input_queue
             .reserve_output()
             .ok_or(SystemError::ENOBUFS)?;
-        let mut scratch =
-            LocalInputScratch::checkout(&common.local_input_queue.response_scratch, 0)
-                .ok_or(SystemError::ENOMEM)?;
+        let mut scratch = LocalInputScratch::empty(&common.local_input_queue.response_scratch);
         scratch.try_ensure_capacity(len, &mut reservation)?;
         scratch.resize(len);
         if common.namespace_epoch() != owner_epoch
@@ -1980,7 +1994,7 @@ pub(super) fn local_tx_token<'a>(
         .routes
         .ingress_device(backend_policy.owner_ifindex)
         .map_or(capabilities.ip_mtu(), |iface| iface.mtu());
-    let scratch = LocalInputScratch::checkout(&queue.response_scratch, 0)?;
+    let scratch = LocalInputScratch::empty(&queue.response_scratch);
     Some(LocalInputTxToken {
         medium: capabilities.medium,
         meta: PacketMeta::default(),
@@ -2018,8 +2032,10 @@ impl<D: SmolDevice + ?Sized> SmolDevice for LocalInputDevice<'_, D> {
         // Reserve response capacity before consuming ingress. If the bounded
         // output queue is full, smoltcp observes device backpressure and the
         // input remains queued for a later poll.
-        let tx_token = self.tx_token()?;
-        let mut packet = self.common.local_input_queue.pop()?;
+        let (mut packet, tx_token) = self
+            .common
+            .local_input_queue
+            .pop_with_reply(|| self.tx_token())?;
         let ingress_ifindex = packet.ingress_ifindex;
         let ingress_stage = packet.ingress_stage;
         let broadcast = packet.broadcast;
@@ -2460,9 +2476,56 @@ where
 }
 
 #[cfg(feature = "mm_selftest")]
+fn scratch_admission_selftest() -> Result<bool, SystemError> {
+    let queue = LocalInputQueue::new();
+    let pool = &queue.response_scratch;
+    drop(LocalInputScratch::empty(pool));
+    if !pool.lock().buffers.is_empty() {
+        return Ok(false);
+    }
+    let frame = PacketBuffer::try_with_capacity(80)?;
+    let ptr = frame.as_ptr();
+    LocalInputQueue::recycle_scratch(pool, frame);
+    let mut other = queue.reserve_output().ok_or(SystemError::ENOBUFS)?;
+    let mut reply = queue.reserve_output().ok_or(SystemError::ENOBUFS)?;
+    let mut scratch = LocalInputScratch::empty(pool);
+    scratch.try_ensure_capacity(32, &mut reply)?;
+    if !other.try_resize(LocalInputQueue::MAX_BYTES - 63)
+        || scratch.try_ensure_capacity(64, &mut reply) != Err(SystemError::ENOBUFS)
+        || reply.bytes != 32
+        || !other.try_resize(LocalInputQueue::MAX_BYTES - 64)
+    {
+        return Ok(false);
+    }
+    let denied = crate::mm::oom::denial::Scope::enter(true);
+    let failed = scratch.try_ensure_capacity(64, &mut reply);
+    drop(denied);
+    if failed != Err(SystemError::ENOMEM) || reply.bytes != 32 || scratch.capacity() != 32 {
+        return Ok(false);
+    }
+    // The newest (80-byte) entry cannot be admitted. An older exact
+    // fit must remain usable even while allocating a new buffer fails.
+    let large = LocalInputScratch::take_pooled(pool, 80, 80);
+    LocalInputQueue::recycle_scratch(pool, PacketBuffer::try_with_capacity(64)?);
+    LocalInputQueue::recycle_scratch(pool, large);
+    let denied = crate::mm::oom::denial::Scope::enter(true);
+    let reused = scratch.try_ensure_capacity(64, &mut reply);
+    drop(denied);
+    if reused.is_err() || scratch.capacity() != 64 || reply.bytes != 64 {
+        return Ok(false);
+    }
+    drop(other);
+    scratch.try_ensure_capacity(80, &mut reply)?;
+    Ok(reply.bytes == 80 && scratch.resize(80).as_ptr() == ptr)
+}
+
+#[cfg(feature = "mm_selftest")]
 pub(super) fn loopback_output_selftest() -> Result<bool, SystemError> {
     use crate::process::namespace::user_namespace::INIT_USER_NAMESPACE;
 
+    if !scratch_admission_selftest()? {
+        return Ok(false);
+    }
     let netns = NetNamespace::new_empty(INIT_USER_NAMESPACE.clone())?;
     let iface = netns.loopback_iface().ok_or(SystemError::ENODEV)?;
     let napi = iface.napi_struct().ok_or(SystemError::ENODEV)?;

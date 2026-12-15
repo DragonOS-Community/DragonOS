@@ -1009,7 +1009,7 @@ impl Drop for LocalOutputReservation<'_> {
 
 impl LocalInputQueue {
     const MAX_FRAMES: usize = MAX_LOCAL_OUTPUT_FRAMES;
-    const MAX_BYTES: usize = 4 * 1024 * 1024;
+    pub(super) const MAX_BYTES: usize = 4 * 1024 * 1024;
     const MAX_DEFERRED_FRAMES_PER_NEIGHBOR: usize = 64;
     const MAX_DEFERRED_BYTES_PER_NEIGHBOR: usize = 256 * 1024;
     const DEFERRED_ROUTE_LIMITS: DeferredRouteLimits = DeferredRouteLimits {
@@ -1067,6 +1067,22 @@ impl LocalInputQueue {
         }
         drop(state);
         drop(retired);
+    }
+
+    /// Probe before allocating a reply node. Producers schedule after enqueue,
+    /// so a packet arriving after an empty probe gets another poll. Do not
+    /// hold the input lock across output admission or device lookups.
+    #[inline]
+    pub(super) fn pop_with_reply<T>(
+        &self,
+        reserve: impl FnOnce() -> Option<T>,
+    ) -> Option<(LocalInputPacket, T)> {
+        if self.is_empty() {
+            return None;
+        }
+        let reply = reserve()?;
+        // A competing drain can win. Drop the unused receipt in that case.
+        Some((self.pop()?, reply))
     }
 
     pub(super) fn pop(&self) -> Option<LocalInputPacket> {
@@ -1377,7 +1393,9 @@ impl LocalInputQueue {
         pool: &SpinLock<LocalOutputScratchPool>,
         mut frame: PacketBuffer,
     ) {
-        if frame.capacity() > crate::libs::paged_vec::CHUNK_BYTES {
+        // An unused response token owns no storage. Caching its empty
+        // placeholder would consume a frame slot and could grow the pool.
+        if frame.capacity() == 0 || frame.capacity() > crate::libs::paged_vec::CHUNK_BYTES {
             return;
         }
 
@@ -1413,6 +1431,27 @@ pub(crate) fn input_residency_selftest() -> bool {
     }
     fn run() -> Result<bool, SystemError> {
         let queue = LocalInputQueue::new();
+        let mut attempted = false;
+        let empty = queue.pop_with_reply(|| {
+            attempted = true;
+            queue.reserve_output()
+        });
+        if empty.is_some() || attempted {
+            return Ok(false);
+        }
+        queue.enqueue(packet(20)?, || true)?;
+        if queue.pop_with_reply(|| None::<()>).is_some() || queue.is_empty() {
+            return Ok(false);
+        }
+        let mut drained = false;
+        let raced = queue.pop_with_reply(|| {
+            let reply = queue.reserve_output()?;
+            drained = queue.pop().is_some();
+            Some(reply)
+        });
+        if raced.is_some() || !drained || queue.output.lock().reserved_frames != 0 {
+            return Ok(false);
+        }
         let input = packet(LocalInputQueue::MAX_BYTES)?;
         let pointer = input.ip_packet.as_ptr();
         queue.enqueue(input, || true)?;

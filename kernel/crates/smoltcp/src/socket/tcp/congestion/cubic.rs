@@ -20,6 +20,11 @@ pub struct Cubic {
 }
 
 impl Cubic {
+    pub(crate) fn next_update_ms(&self) -> Option<i64> {
+        let start = self.recovery_start?;
+        (self.last_update > start).then(|| self.last_update.total_millis().saturating_add(100))
+    }
+
     pub fn new() -> Cubic {
         Cubic {
             cwnd: 1024 * 2,

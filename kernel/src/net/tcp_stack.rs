@@ -225,6 +225,7 @@ impl TcpStack {
     ) -> Self {
         let listeners = Arc::new(TcpListenerRegistry::new());
         let mut sockets = SocketSet::new(Vec::new());
+        sockets.enable_deadlines();
         sockets.set_tcp_listen_registry(Some(listeners.clone()));
         Self {
             namespace,
@@ -456,7 +457,7 @@ impl TcpStack {
         let now = crate::time::Instant::now().into();
         context.poll_egress(now, device, sockets);
         let close_deadline = self.close_defer.reap_closed(now, sockets);
-        match (context.poll_at(now, sockets), close_deadline) {
+        match (context.poll_at_after_egress(now, sockets), close_deadline) {
             (Some(protocol), Some(close)) => Some(core::cmp::min(protocol, close)),
             (protocol, close) => protocol.or(close),
         }

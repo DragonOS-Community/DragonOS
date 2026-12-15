@@ -1,0 +1,402 @@
+//! A leaf per physical slot. Internal nodes share the slot allocation but
+//! have no association with the socket stored alongside them.
+use super::{Item, SocketHandle, SocketSet};
+use crate::time::Instant;
+
+const NEVER: i64 = i64::MAX;
+const RECHECK: i64 = i64::MIN;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Schedule {
+    wake: i64,
+    visit: i64,
+}
+
+impl Schedule {
+    const EMPTY: Self = Self {
+        wake: NEVER,
+        visit: NEVER,
+    };
+    const DIRTY: Self = Self {
+        wake: RECHECK,
+        visit: RECHECK,
+    };
+
+    fn maintenance_due(self, now: Instant) -> bool {
+        self.visit != RECHECK
+            && self.visit != NEVER
+            && self.visit <= now.total_micros()
+            && now.total_micros() < self.wake
+    }
+
+    fn merge(self, other: Self) -> Self {
+        Self {
+            wake: self.wake.min(other.wake),
+            visit: self.visit.min(other.visit),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Deadlines {
+    leaf: Schedule,
+    branch: Schedule,
+}
+
+impl Deadlines {
+    pub(super) const EMPTY: Self = Self {
+        leaf: Schedule::EMPTY,
+        branch: Schedule::EMPTY,
+    };
+}
+
+impl Default for Deadlines {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
+    // Leaves occupy [n, 2n), branches [1, n). For one slot the root is a leaf.
+    fn node_at(&self, node: usize) -> Schedule {
+        let n = self.sockets.len();
+        if node < n {
+            self.sockets[node].deadlines.branch
+        } else {
+            self.sockets[node - n].deadlines.leaf
+        }
+    }
+
+    fn children_min(&self, node: usize) -> Schedule {
+        self.node_at(node * 2).merge(self.node_at(node * 2 + 1))
+    }
+
+    pub(in crate::iface) fn rebuild_deadlines(&mut self, invalidate: bool) {
+        if !self.indexed {
+            return;
+        }
+        if invalidate {
+            for slot in self.sockets.iter_mut() {
+                slot.deadlines.leaf = if slot.inner.is_some() {
+                    Schedule::DIRTY
+                } else {
+                    Schedule::EMPTY
+                };
+            }
+        }
+        for node in (1..self.sockets.len()).rev() {
+            self.sockets[node].deadlines.branch = self.children_min(node);
+        }
+    }
+
+    fn update_deadline(&mut self, index: usize, key: Schedule) {
+        let leaf = &mut self.sockets[index].deadlines.leaf;
+        if *leaf == key {
+            return;
+        }
+        *leaf = key;
+        let mut node = (self.sockets.len() + index) / 2;
+        while node != 0 {
+            let value = self.children_min(node);
+            let entry = &mut self.sockets[node].deadlines.branch;
+            if *entry == value {
+                break;
+            }
+            *entry = value;
+            node /= 2;
+        }
+    }
+
+    pub(in crate::iface) fn recheck_slot(&mut self, handle: SocketHandle) {
+        if self.indexed {
+            self.update_deadline(handle.0, Schedule::DIRTY);
+        }
+    }
+
+    pub(super) fn clear_slot(&mut self, handle: SocketHandle) {
+        if self.indexed {
+            self.update_deadline(handle.0, Schedule::EMPTY);
+        }
+    }
+
+    pub(in crate::iface) fn has_deadlines(&self) -> bool {
+        self.indexed
+    }
+
+    /// Enable per-slot deadlines only for the dedicated IP TCP transport set.
+    pub fn enable_deadlines(&mut self) {
+        self.indexed = true;
+        self.rebuild_deadlines(true);
+    }
+
+    pub(in crate::iface) fn prepare_egress(&mut self, generation: Option<u64>) {
+        if self.path_generation != generation {
+            self.path_generation = generation;
+            self.rebuild_deadlines(true);
+        }
+    }
+
+    // Bound tree probes by the cost of one linear pass. Once the budget
+    // is exhausted, walk the remaining leaves in physical order and rebuild
+    // the internal nodes once. A sparse pass never pays for the whole set.
+    pub(in crate::iface) fn probe_budget(&self) -> usize {
+        let n = self.sockets.len();
+        (n / (usize::BITS - n.leading_zeros()).max(1) as usize).max(8)
+    }
+
+    pub(in crate::iface) fn next_linear(&self, start: usize, now: Instant) -> Option<SocketHandle> {
+        let cutoff = now.total_micros().min(NEVER - 1);
+        self.sockets[start..]
+            .iter()
+            .position(|slot| slot.deadlines.leaf.visit <= cutoff)
+            .map(|offset| SocketHandle(start + offset))
+    }
+
+    pub(in crate::iface) fn due_item(
+        &mut self,
+        handle: SocketHandle,
+        now: Instant,
+    ) -> (&mut Item<'a>, usize, bool) {
+        let slot = &mut self.sockets[handle.0];
+        (
+            slot.inner.as_mut().unwrap(),
+            handle.0 + 1,
+            slot.deadlines.leaf.maintenance_due(now),
+        )
+    }
+
+    pub(in crate::iface) fn record_schedule(
+        &mut self,
+        handle: SocketHandle,
+        at: Option<Instant>,
+        maintenance: i64,
+        linear: bool,
+    ) {
+        debug_assert!(self.indexed && self.sockets[handle.0].inner.is_some());
+        let wake = at.map_or(NEVER, |t| t.total_micros());
+        let schedule = if at.is_some() && matches!(wake, RECHECK | NEVER) {
+            Schedule::DIRTY
+        } else {
+            Schedule {
+                wake,
+                visit: wake.min(maintenance),
+            }
+        };
+        if linear {
+            self.sockets[handle.0].deadlines.leaf = schedule;
+        } else {
+            self.update_deadline(handle.0, schedule);
+        }
+    }
+
+    #[cfg(test)]
+    fn record_deadline(&mut self, handle: SocketHandle, at: Option<Instant>) {
+        self.record_schedule(handle, at, NEVER, false);
+    }
+
+    pub(in crate::iface) fn earliest_deadline(&self) -> Result<Option<Instant>, ()> {
+        debug_assert!(self.indexed);
+        if self.sockets.is_empty() {
+            return Ok(None);
+        }
+        match self.node_at(1).wake {
+            RECHECK => Err(()),
+            NEVER => Ok(None),
+            key => Ok(Some(Instant::from_micros_const(key))),
+        }
+    }
+
+    pub(crate) fn next_due(&self, start: usize, now: Instant) -> Option<SocketHandle> {
+        let n = self.sockets.len();
+        let cutoff = now.total_micros().min(NEVER - 1);
+        if start >= n || self.node_at(1).visit > cutoff {
+            return None;
+        }
+        // The root wraps around for non-power-of-two sizes. Decompose the
+        // requested range first so traversal preserves physical slot order.
+        let mut left = n + start;
+        let mut right = n * 2;
+        let mut hit = None;
+        while left < right {
+            if left % 2 != 0 {
+                if self.node_at(left).visit <= cutoff {
+                    hit = Some(left);
+                    break;
+                }
+                left += 1;
+            }
+            if right % 2 != 0 {
+                right -= 1;
+                if self.node_at(right).visit <= cutoff {
+                    hit = Some(right);
+                }
+            }
+            left /= 2;
+            right /= 2;
+        }
+        let mut node = hit?;
+        while node < n {
+            node *= 2;
+            if self.node_at(node).visit > cutoff {
+                node += 1;
+            }
+        }
+        Some(SocketHandle(node - n))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{SocketSetStorage, SocketStorage};
+    use super::*;
+    use crate::{socket::tcp, storage::BufferStorage};
+    use alloc::{vec, vec::Vec};
+
+    fn tcp_socket() -> tcp::Socket<'static> {
+        tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 64]),
+            tcp::SocketBuffer::new(vec![0; 64]),
+        )
+    }
+
+    fn slots(count: usize) -> Vec<SocketStorage<'static>> {
+        (0..count).map(|_| SocketStorage::EMPTY).collect()
+    }
+
+    fn prepared(count: usize) -> SocketSetStorage<'static, 'static> {
+        SocketSetStorage {
+            slots: BufferStorage::Managed(slots(count).into()),
+        }
+    }
+
+    #[test]
+    fn maintenance_dirty_and_due_slots_share_one_pass() {
+        let mut set = SocketSet::new(slots(11));
+        set.enable_deadlines();
+        let now = Instant::from_micros_const(100);
+        let later = Instant::from_micros_const(200);
+        for id in 0..11 {
+            let h = set.add(tcp_socket());
+            let wake = if id == 10 { now } else { later };
+            set.record_schedule(h, Some(wake), 100, false);
+            if id == 9 {
+                set.get_mut::<tcp::Socket>(h);
+            }
+        }
+        assert_eq!(set.earliest_deadline(), Err(()));
+        for i in 0..11 {
+            let h = set.next_due(i, now).unwrap();
+            assert_eq!(h, SocketHandle(i));
+            assert_eq!(set.due_item(h, now).2, i < 9);
+            if i == 10 {
+                assert_eq!(set.earliest_deadline(), Ok(Some(now)));
+            }
+            set.record_schedule(h, Some(later), 150, false);
+        }
+        assert_eq!(set.next_due(0, now), None);
+        assert_eq!(set.earliest_deadline(), Ok(Some(later)));
+    }
+
+    #[test]
+    fn deadlines_match_linear_search_in_physical_order() {
+        for n in 0..=67 {
+            let mut set = SocketSet::new(slots(n));
+            set.enable_deadlines();
+            let mut keys = vec![RECHECK; n];
+            for _ in 0..n {
+                set.add(tcp_socket());
+            }
+            for pass in 0..8 {
+                for i in 0..n {
+                    let key = match (i * 19 + pass * 7) % 11 {
+                        0..=3 => NEVER,
+                        4..=6 => 3,
+                        k => k as i64,
+                    };
+                    keys[i] = key;
+                    set.record_deadline(
+                        SocketHandle(i),
+                        (key != NEVER).then(|| Instant::from_micros_const(key)),
+                    );
+                    let min = keys.iter().copied().min().unwrap();
+                    assert_eq!(
+                        set.earliest_deadline()
+                            .map(|at| at.map(|t| t.total_micros())),
+                        if min == RECHECK {
+                            Err(())
+                        } else {
+                            Ok((min != NEVER).then_some(min))
+                        }
+                    );
+                }
+                for now in [0, 3, 7, 10, i64::MAX] {
+                    for start in 0..=n + 1 {
+                        let expected = (start..n).find(|&i| keys[i] != NEVER && keys[i] <= now);
+                        if start <= n {
+                            assert_eq!(
+                                set.next_linear(start, Instant::from_micros_const(now)),
+                                expected.map(SocketHandle)
+                            );
+                        }
+                        assert_eq!(
+                            set.next_due(start, Instant::from_micros_const(now)),
+                            expected.map(SocketHandle)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn maintenance_does_not_arm_or_advance_protocol_timer() {
+        let mut set = SocketSet::new(slots(2));
+        let a = set.add(tcp_socket());
+        let b = set.add(tcp_socket());
+        set.enable_deadlines();
+        let now = Instant::from_micros_const(100);
+        set.record_schedule(a, None, 50, false);
+        set.record_schedule(b, Some(now), NEVER, false);
+        assert_eq!(set.earliest_deadline(), Ok(Some(now)));
+        assert_eq!(set.next_due(0, Instant::from_micros_const(50)), Some(a));
+        set.remove(b);
+        assert_eq!(set.earliest_deadline(), Ok(None));
+        set.prepare_egress(Some(42));
+        assert_eq!(set.earliest_deadline(), Err(()));
+        set.record_deadline(a, Some(Instant::from_micros_const(i64::MAX)));
+        assert_eq!(set.earliest_deadline(), Err(()));
+    }
+
+    #[test]
+    fn deadline_follows_live_slot_through_reservation_reuse_and_growth() {
+        let mut set = SocketSet::new(slots(3));
+        let first = set.try_add_no_grow(tcp_socket()).unwrap();
+        let second = set.add(tcp_socket());
+        set.enable_deadlines();
+        let now = Instant::from_micros_const(100);
+        assert_eq!(set.next_due(0, now), Some(first));
+        set.record_deadline(first, None);
+        set.record_deadline(second, Some(now));
+        set.reserve_existing(second);
+        assert_eq!(set.earliest_deadline(), Ok(Some(now)));
+        let socket = set.remove(second);
+        assert_eq!(set.earliest_deadline(), Ok(None));
+        assert_eq!(set.add_reserved_socket(second, socket), second);
+        assert_eq!(set.next_due(0, now), Some(second));
+        set.record_deadline(second, Some(now));
+        assert!(set.replace_prepared_storage(prepared(2)).is_err());
+        set.replace_prepared_storage(prepared(9)).unwrap();
+        assert_eq!(set.earliest_deadline(), Ok(Some(now)));
+        assert_eq!(set.next_due(0, now), Some(second));
+        set.get_mut::<tcp::Socket>(first);
+        assert_eq!(set.next_due(0, now), Some(first));
+        set.remove(first);
+        assert_eq!(set.earliest_deadline(), Ok(Some(now)));
+        assert_eq!(set.add(tcp_socket()), first);
+        set.record_deadline(first, None);
+        set.record_deadline(second, None);
+        let _ = set.iter_mut();
+        assert_eq!(set.next_due(0, now), Some(first));
+        assert_eq!(set.next_due(1, now), Some(second));
+    }
+}

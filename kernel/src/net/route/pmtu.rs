@@ -76,6 +76,13 @@ impl PmtuCache {
         self.generation
     }
 
+    /// Learning a smaller exception need not invalidate transport retry hints.
+    /// While exceptions exist, idle flows must still consult the route.
+    pub(crate) fn stable_generation(&mut self) -> Option<u64> {
+        let generation = self.generation();
+        self.entries.is_empty().then_some(generation)
+    }
+
     fn purge_expired(&mut self, now: Instant) {
         let old_len = self.entries.len();
         self.entries.retain(|item| item.expires > now);

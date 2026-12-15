@@ -149,8 +149,7 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
             return Err(tcp::ConnectError::Unaddressable);
         }
         let device = socket.lifecycle_device();
-        let mut matching = self.iter().filter_map(|(h, s)| {
-            let s = tcp::Socket::downcast(s)?;
+        let mut matching = self.tcp_sockets().filter_map(|(h, s)| {
             (h != handle
                 && s.local_endpoint() == Some(local)
                 && s.remote_endpoint() == Some(remote)
@@ -240,10 +239,7 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
         ip: &IpRepr,
         tcp: &TcpRepr<'_>,
     ) -> Option<Option<(PacketMeta, IpRepr, TcpRepr<'static>)>> {
-        let full = self.iter().find_map(|(h, s)| {
-            let s = tcp::Socket::downcast(s)?;
-            (!s.is_listening() && s.accepts_ingress(meta) && s.accepts(cx, ip, tcp)).then_some(h)
-        });
+        let full = self.find_tcp_socket(cx, meta, ip, tcp, false, |_| true);
         if let Some(h) = full {
             if self.get::<tcp::Socket>(h).state() != State::TimeWait {
                 let s = self.get_mut::<tcp::Socket>(h);
@@ -283,14 +279,8 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
             #[cfg(not(feature = "proto-ipv6"))]
             let can_listen = true;
             if can_listen && action == TimeWaitAction::Reopen && tcp.max_seg_size != Some(0) {
-                let listener = self.iter().find_map(|(h, s)| {
-                    let s = tcp::Socket::downcast(s)?;
-                    (s.is_listening()
-                        && s.accepts_ingress(meta)
-                        && s.accepts(cx, ip, tcp)
-                        && state.can_reopen_on(tcp, s))
-                    .then_some(h)
-                });
+                let listener =
+                    self.find_tcp_socket(cx, meta, ip, tcp, true, |s| state.can_reopen_on(tcp, s));
                 if let Some(h) = listener {
                     self.get_mut::<tcp::Socket>(h).process_with_reuse(
                         cx,

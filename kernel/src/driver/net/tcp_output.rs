@@ -309,6 +309,15 @@ impl SmolDevice for TcpOutputDevice<'_> {
             .min(self.capabilities().max_transmission_unit)
     }
 
+    fn stable_tcp_path(&self) -> Option<u64> {
+        // A confirmed translation can expire without a ruleset change.
+        if self.policy.netns.conntrack().is_active() {
+            return None;
+        }
+        let generation = self.policy.netns.router().pmtu.lock().stable_generation()?;
+        Some(generation.wrapping_add(u64::from(self.policy.ruleset?.generation)))
+    }
+
     fn outbound_tcp_mtu_generation(&self) -> u64 {
         self.policy.outbound_tcp_mtu_generation()
     }

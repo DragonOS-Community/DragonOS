@@ -59,7 +59,9 @@ pub struct TestingDevice {
     pub tx_queue: VecDeque<Vec<u8>>,
     pub rx_queue: VecDeque<Vec<u8>>,
     pub rx_meta: phy::PacketMeta,
-    max_transmission_unit: usize,
+    pub(crate) max_transmission_unit: usize,
+    pub(crate) cache_path: bool,
+    pub(crate) first_path: core::cell::Cell<Option<u64>>,
     medium: Medium,
 }
 
@@ -74,6 +76,8 @@ impl TestingDevice {
             tx_queue: VecDeque::new(),
             rx_queue: VecDeque::new(),
             rx_meta: phy::PacketMeta::default(),
+            cache_path: true,
+            first_path: core::cell::Cell::new(None),
             max_transmission_unit: match medium {
                 #[cfg(feature = "medium-ethernet")]
                 Medium::Ethernet => 1514,
@@ -88,6 +92,12 @@ impl TestingDevice {
 }
 
 impl Device for TestingDevice {
+    fn stable_tcp_path(&self) -> Option<u64> {
+        self.first_path
+            .take()
+            .or_else(|| self.cache_path.then_some(self.max_transmission_unit as u64))
+    }
+
     type RxToken<'a> = RxToken;
     type TxToken<'a> = TxToken<'a>;
 

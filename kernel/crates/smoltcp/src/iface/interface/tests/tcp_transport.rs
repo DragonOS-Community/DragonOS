@@ -27,9 +27,18 @@ impl TcpIngressHandler for Handler {
 struct TransportDevice {
     inner: crate::tests::TestingDevice,
     available: bool,
+    current: bool,
 }
 
 impl Device for TransportDevice {
+    fn stable_tcp_path(&self) -> Option<u64> {
+        self.inner.stable_tcp_path()
+    }
+
+    fn policy_current(&self) -> bool {
+        self.current
+    }
+
     type RxToken<'a> = crate::tests::RxToken;
     type TxToken<'a> = crate::tests::TxToken<'a>;
 
@@ -138,6 +147,72 @@ fn tcp_handler_consumed_suppresses_socket_and_reset() {
 
 #[test]
 #[cfg(feature = "proto-ipv6")]
+fn tcp_anycast_skips_listener_but_matches_existing_connection() {
+    let (mut iface, mut sockets, _) = setup(Medium::Ip);
+    let mut ip = addresses()
+        .into_iter()
+        .find(|ip| matches!(ip, IpRepr::Ipv6(_)))
+        .unwrap();
+    let bytes = segment(&mut ip);
+    let mut listener = tcp::Socket::new(
+        tcp::SocketBuffer::new(vec![0; 64]),
+        tcp::SocketBuffer::new(vec![0; 64]),
+    );
+    listener.listen(80).unwrap();
+    let handle = sockets.add(listener);
+    let anycast = PacketMeta {
+        ipv6_anycast: true,
+        ..PacketMeta::default()
+    };
+    assert!(iface
+        .inner
+        .process_tcp(&mut sockets, anycast, ip.clone(), &bytes)
+        .is_none());
+    assert!(sockets.get::<tcp::Socket>(handle).is_listening());
+    assert!(iface
+        .inner
+        .process_tcp(&mut sockets, PacketMeta::default(), ip.clone(), &bytes)
+        .is_none());
+    assert_eq!(
+        sockets.get::<tcp::Socket>(handle).state(),
+        tcp::State::SynReceived
+    );
+
+    let mut server_seq = None;
+    sockets
+        .get_mut::<tcp::Socket>(handle)
+        .dispatch(&mut iface.inner, |_, (_, repr)| {
+            server_seq = Some(repr.seq_number);
+            Ok::<(), ()>(())
+        })
+        .unwrap();
+    let packet = TcpPacket::new_checked(&bytes[..]).unwrap();
+    let mut ack = TcpRepr::parse(
+        &packet,
+        &ip.src_addr(),
+        &ip.dst_addr(),
+        &ChecksumCapabilities::default(),
+    )
+    .unwrap();
+    ack.control = TcpControl::None;
+    ack.seq_number += 1;
+    ack.ack_number = Some(server_seq.unwrap() + 1);
+    let mut reply = vec![0; ack.buffer_len()];
+    ack.emit(
+        &mut TcpPacket::new_unchecked(&mut reply),
+        &ip.src_addr(),
+        &ip.dst_addr(),
+        &ChecksumCapabilities::default(),
+    );
+    iface.inner.process_tcp(&mut sockets, anycast, ip, &reply);
+    assert_eq!(
+        sockets.get::<tcp::Socket>(handle).state(),
+        tcp::State::Established
+    );
+}
+
+#[test]
+#[cfg(feature = "proto-ipv6")]
 fn tcp_handler_normalizes_ipv6_extension_metadata() {
     let (mut iface, mut sockets, _) = setup(Medium::Ip);
     let handler = Arc::new(Handler {
@@ -241,6 +316,7 @@ fn tcp_transport_unconfigured_destination_capacity_and_routed_synack_mss() {
         let mut device = TransportDevice {
             inner: crate::tests::TestingDevice::new(Medium::Ip),
             available: false,
+            current: true,
         };
         let bytes = segment(&mut ip);
         assert!(!iface.process_tcp_ingress(
@@ -421,5 +497,250 @@ fn tcp_transport_mtu_retry_preserves_sequence_and_avoids_neighbor_wait() {
         assert!(sockets
             .get::<tcp::Socket>(handle)
             .accepts_pmtu_quote(local, remote, seq + 1, 0));
+    }
+}
+
+#[test]
+fn tcp_independent_egress_and_retry_deadlines() {
+    for ip in addresses() {
+        let (mut iface, mut sockets, _) = setup(Medium::Ip);
+        let mut device = TransportDevice {
+            inner: crate::tests::TestingDevice::new(Medium::Ip),
+            available: true,
+            current: true,
+        };
+        let remote = IpEndpoint::new(ip.dst_addr(), 80);
+        for port in [40000, 40001] {
+            let mut socket = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0; 256]),
+                tcp::SocketBuffer::new(vec![0; 256]),
+            );
+            let local = IpEndpoint::new(ip.src_addr(), port);
+            socket.connect(iface.context(), remote, local).unwrap();
+            sockets.add(socket);
+        }
+
+        let now = Instant::from_millis(100);
+        assert_eq!(iface.poll_at(now, &sockets), Some(Instant::ZERO));
+        let mut progress = PollResult::None;
+        let retry = {
+            let mut items = sockets.items_mut();
+            let first = items.next().unwrap();
+            let second = items.next().unwrap();
+            assert!(iface
+                .socket_egress_one(&mut device, second, &mut progress)
+                .is_continue());
+            assert_eq!(progress, PollResult::SocketStateChanged);
+            let retry = iface.socket_poll_at(second).unwrap();
+            assert!(retry > now);
+            assert_eq!(iface.socket_poll_at(first), Some(Instant::ZERO));
+
+            device.available = false;
+            assert!(iface
+                .socket_egress_one(&mut device, first, &mut progress)
+                .is_break());
+            assert_eq!(progress, PollResult::SocketStateChanged);
+            device.available = true;
+            device.current = false;
+            assert!(iface
+                .socket_egress_one(&mut device, first, &mut progress)
+                .is_break());
+            assert_eq!(iface.socket_poll_at(first), Some(Instant::ZERO));
+            retry
+        };
+        assert_eq!(device.inner.tx_queue.len(), 1);
+        let packet = TcpPacket::new_checked(&device.inner.tx_queue[0][ip.header_len()..]).unwrap();
+        assert_eq!(packet.src_port(), 40001);
+        device.current = true;
+        let later = now + Duration::from_millis(1);
+        assert_eq!(
+            iface.poll_egress(later, &mut device, &mut sockets),
+            PollResult::SocketStateChanged
+        );
+        assert_eq!(device.inner.tx_queue.len(), 2);
+        assert_eq!(iface.poll_at(later, &sockets), Some(retry));
+    }
+}
+
+#[test]
+fn indexed_egress_preserves_order_and_protocol_deadlines() {
+    for ip in addresses() {
+        let (mut iface, mut sockets, _) = setup(Medium::Ip);
+        let mut device = TransportDevice {
+            inner: crate::tests::TestingDevice::new(Medium::Ip),
+            available: true,
+            current: true,
+        };
+        let mut handles = Vec::new();
+        for port in 41000..41005 {
+            let mut socket = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0; 256]),
+                tcp::SocketBuffer::new(vec![0; 256]),
+            );
+            socket.listen(port).unwrap();
+            handles.push(sockets.add(socket));
+        }
+        sockets.enable_deadlines();
+        let now = Instant::from_millis(100);
+        iface.poll_egress(now, &mut device, &mut sockets);
+        assert_eq!(sockets.next_due(0, now), None);
+        assert_eq!(sockets.earliest_deadline(), Ok(None));
+        assert_eq!(sockets.completed_egress, Some(now));
+        device.current = false;
+        iface.poll_egress(now, &mut device, &mut sockets);
+        assert_eq!(sockets.completed_egress, None);
+        device.current = true;
+        iface.poll_egress(now, &mut device, &mut sockets);
+        let peer = IpEndpoint::new(ip.dst_addr(), 80);
+        for index in [4usize, 1] {
+            let socket = sockets.get_mut::<tcp::Socket>(handles[index]);
+            socket.abort();
+            socket
+                .connect(
+                    iface.context(),
+                    peer,
+                    IpEndpoint::new(ip.src_addr(), 41000 + index as u16),
+                )
+                .unwrap();
+        }
+        assert_eq!(sockets.next_due(0, now), Some(handles[1]));
+        assert_eq!(
+            iface.poll_at_after_egress(now, &mut sockets),
+            Some(Instant::ZERO)
+        );
+        device.available = false;
+        iface.poll_egress(now, &mut device, &mut sockets);
+        assert!(device.inner.tx_queue.is_empty());
+        assert_eq!(sockets.earliest_deadline(), Err(()));
+        assert_eq!(
+            iface.poll_at_after_egress(now, &mut sockets),
+            iface.poll_at(now, &sockets)
+        );
+        // Backpressure and a changed route must not preserve a stale
+        // schedule or consume any part of the unsent batch.
+        device.inner.first_path.set(Some(1));
+        iface.poll_egress(now, &mut device, &mut sockets);
+        assert!(device.inner.tx_queue.is_empty());
+        assert!(sockets.retry_path);
+        assert_eq!(sockets.completed_egress, None);
+        assert_eq!(
+            iface.poll_at_after_egress(now, &mut sockets),
+            Some(Instant::ZERO)
+        );
+        assert!(!sockets.retry_path);
+        device.available = true;
+        iface.poll_egress(now, &mut device, &mut sockets);
+        assert_eq!(device.inner.tx_queue.len(), 2);
+        for (packet, port) in device.inner.tx_queue.iter().zip([41001, 41004]) {
+            assert_eq!(
+                TcpPacket::new_checked(&packet[ip.header_len()..])
+                    .unwrap()
+                    .src_port(),
+                port
+            );
+        }
+        let retry = iface.poll_at(now, &sockets).unwrap();
+        assert!(retry > now);
+        assert_eq!(sockets.earliest_deadline(), Ok(Some(retry)));
+        assert_eq!(iface.poll_at_after_egress(now, &mut sockets), Some(retry));
+        assert_eq!(sockets.completed_egress, None);
+        iface.poll_egress(retry, &mut device, &mut sockets);
+        assert_eq!(device.inner.tx_queue.len(), 4);
+        assert_eq!(
+            iface.poll_at_after_egress(retry, &mut sockets),
+            iface.poll_at(retry, &sockets)
+        );
+        assert_eq!(
+            sockets.earliest_deadline(),
+            Ok(iface.poll_at(retry, &sockets))
+        );
+    }
+}
+
+#[test]
+fn dense_listeners_recover_after_path_changes_mid_pass() {
+    let (mut iface, mut sockets, mut device) = setup(Medium::Ip);
+    let mut handles = Vec::new();
+    for port in 41000..41019 {
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 64]),
+            tcp::SocketBuffer::new(vec![0; 64]),
+        );
+        socket.listen(port).unwrap();
+        handles.push(sockets.add(socket));
+    }
+    sockets.remove(handles[10]);
+    sockets.enable_deadlines();
+    let now = Instant::from_millis(100);
+    device.first_path.set(Some(1));
+    iface.poll_egress(now, &mut device, &mut sockets);
+    assert_eq!(sockets.completed_egress, None);
+    assert_eq!(
+        iface.poll_at_after_egress(now, &mut sockets),
+        Some(Instant::ZERO)
+    );
+    assert_eq!(sockets.next_due(0, now), Some(handles[0]));
+    iface.poll_egress(now, &mut device, &mut sockets);
+    assert_eq!(sockets.next_due(0, now), None);
+    assert_eq!(sockets.completed_egress, Some(now));
+    assert_eq!(iface.poll_at_after_egress(now, &mut sockets), None);
+    assert_eq!(sockets.completed_egress, None);
+    sockets.get_mut::<tcp::Socket>(handles[17]);
+    assert_eq!(sockets.next_due(0, now), Some(handles[17]));
+    iface.poll_egress(now, &mut device, &mut sockets);
+    assert_eq!(sockets.next_due(0, now), None);
+    assert_eq!(iface.poll_at_after_egress(now, &mut sockets), None);
+    assert!(device.tx_queue.is_empty());
+}
+
+#[test]
+fn dense_egress_resumes_at_blocked_socket() {
+    for ip in addresses() {
+        let (mut iface, mut sockets, inner) = setup(Medium::Ip);
+        let mut device = TransportDevice {
+            inner,
+            available: false,
+            current: true,
+        };
+        let mut handles = Vec::new();
+        for port in 41000..41013 {
+            let mut socket = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0; 256]),
+                tcp::SocketBuffer::new(vec![0; 256]),
+            );
+            if port < 41011 {
+                socket.listen(port).unwrap();
+            } else {
+                socket
+                    .connect(
+                        iface.context(),
+                        IpEndpoint::new(ip.dst_addr(), 80),
+                        IpEndpoint::new(ip.src_addr(), port),
+                    )
+                    .unwrap();
+            }
+            handles.push(sockets.add(socket));
+        }
+        sockets.enable_deadlines();
+        let now = Instant::from_millis(100);
+        iface.poll_egress(now, &mut device, &mut sockets);
+        assert!(device.inner.tx_queue.is_empty());
+        assert_eq!(sockets.completed_egress, None);
+        assert_eq!(sockets.next_due(0, now), Some(handles[11]));
+        assert_eq!(sockets.next_due(12, now), Some(handles[12]));
+        assert_eq!(
+            iface.poll_at_after_egress(now, &mut sockets),
+            Some(Instant::ZERO)
+        );
+        device.available = true;
+        iface.poll_egress(now, &mut device, &mut sockets);
+        assert_eq!(device.inner.tx_queue.len(), 2);
+        for (packet, port) in device.inner.tx_queue.iter().zip([41011, 41012]) {
+            let tcp = TcpPacket::new_checked(&packet[ip.header_len()..]).unwrap();
+            assert_eq!(tcp.src_port(), port);
+        }
+        let retry = iface.poll_at(now, &sockets).unwrap();
+        assert!(retry > now);
+        assert_eq!(iface.poll_at_after_egress(now, &mut sockets), Some(retry));
     }
 }

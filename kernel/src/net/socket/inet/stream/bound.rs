@@ -94,6 +94,17 @@ impl TcpBound {
         Self::new(socket, netns).map(|bound| (bound, target.local_addr, target.route_cookie))
     }
 
+    /// Observe and conditionally change the transport under one lock. A
+    /// read-only pass leaves the cached protocol deadline intact.
+    pub(super) fn update_if<R>(
+        &self,
+        test: impl FnOnce(&tcp::Socket<'static>) -> bool,
+        update: impl FnOnce(&mut tcp::Socket<'static>) -> R,
+    ) -> Option<R> {
+        let mut sockets = self.stack().sockets().lock();
+        test(sockets.get(self.handle)).then(|| update(sockets.get_mut(self.handle)))
+    }
+
     pub fn with_mut<T: smoltcp::socket::AnySocket<'static>, R, F: FnMut(&mut T) -> R>(
         &self,
         mut f: F,

@@ -414,6 +414,12 @@ pub trait Device {
         self.outbound_ip_mtu(remote.addr, meta)
     }
 
+    /// Reuse an idle connection's path only while this value stays equal.
+    /// A device with dynamic routing or translation may decline caching.
+    fn stable_tcp_path(&self) -> Option<u64> {
+        None
+    }
+
     /// Invalidate local MTU retry hints when routing or output policy changes.
     /// Integrations which return MTU retries must change this value whenever
     /// the path selected for a TCP flow may change.

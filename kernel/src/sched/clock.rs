@@ -40,7 +40,7 @@ impl SchedClockData {
         }
     }
 
-    fn initialize(&self, raw: u64, global: u64, source: u8) -> bool {
+    fn initialize(&self, raw: u64, global: impl FnOnce() -> u64, source: u8) -> bool {
         let state = self.state.load(Ordering::Acquire);
         if state == CLOCK_INITIALIZING {
             return false;
@@ -60,7 +60,7 @@ impl SchedClockData {
             Err(_) => return false,
         }
         let old = self.clock.load(Ordering::Acquire);
-        let anchor = advance_clock(self, later_clock(global, old));
+        let anchor = advance_clock(self, later_clock(global(), old));
         self.tick_raw.store(raw, Ordering::Relaxed);
         self.tick_clock.store(anchor, Ordering::Relaxed);
         self.source.store(source, Ordering::Relaxed);
@@ -104,8 +104,8 @@ const fn corrected_clock_value(raw: u64, tick_raw: u64, tick_clock: u64, old: u6
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn raw_sched_clock() -> (u64, u8) {
-    if let Some(now) = crate::driver::clocksource::kvm_clock::sched_clock_read() {
+fn raw_sched_clock(local_cpu: ProcessorId) -> (u64, u8) {
+    if let Some(now) = crate::driver::clocksource::kvm_clock::sched_clock_read(local_cpu) {
         return (now, SOURCE_PVCLOCK);
     }
     if crate::arch::driver::tsc::TSCManager::cpu_khz() == 0 {
@@ -138,13 +138,13 @@ impl SchedClock {
             use crate::{arch::CurrentIrqArch, exception::InterruptArch};
             debug_assert!(!CurrentIrqArch::is_irq_enabled());
             debug_assert_eq!(cpu, crate::smp::core::smp_get_processor_id());
-            let (raw, source) = raw_sched_clock();
+            let (raw, source) = raw_sched_clock(cpu);
             if raw == 0 {
                 return;
             }
             let global = global_tick_clock();
             let data = &SCHED_CLOCK_DATA[cpu.data() as usize];
-            if !data.initialize(raw, global, source) {
+            if !data.initialize(raw, || global, source) {
                 return;
             }
             let local = update_local_clock(data, raw);
@@ -183,12 +183,31 @@ impl SchedClock {
             // including callers outside the runqueue/IRQ accounting paths.
             let _irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
             let current_cpu = crate::smp::core::smp_get_processor_id();
+            return Self::read_clock(current_cpu, cpu);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        Self::local_clock_irq_disabled(cpu)
+    }
+
+    /// The caller stays on this CPU with interrupts disabled for the sample.
+    #[inline]
+    pub(crate) fn local_clock_irq_disabled(cpu: ProcessorId) -> u64 {
+        Self::read_clock(cpu, cpu)
+    }
+
+    #[inline]
+    fn read_clock(current_cpu: ProcessorId, cpu: ProcessorId) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use crate::{arch::CurrentIrqArch, exception::InterruptArch};
+            debug_assert!(!CurrentIrqArch::is_irq_enabled());
+            debug_assert_eq!(current_cpu, crate::smp::core::smp_get_processor_id());
             let local_data = &SCHED_CLOCK_DATA[current_cpu.data() as usize];
-            let (raw, source) = raw_sched_clock();
+            let (raw, source) = raw_sched_clock(current_cpu);
             if raw == 0 {
                 return local_data.clock.load(Ordering::Acquire);
             }
-            if !local_data.initialize(raw, global_tick_clock(), source) {
+            if !local_data.initialize(raw, global_tick_clock, source) {
                 return local_data.clock.load(Ordering::Acquire);
             }
             let local = update_local_clock(local_data, raw);
@@ -208,6 +227,7 @@ impl SchedClock {
 
         #[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
         {
+            let _ = (current_cpu, cpu);
             return CurrentTimeArch::cycles2ns(CurrentTimeArch::get_cycles()) as u64;
         }
     }
@@ -266,18 +286,18 @@ pub(crate) fn run_sched_clock_selftests() -> Result<(), &'static str> {
             return Err("sched clock lost a valid wrapping delta");
         }
         let data = SchedClockData::new();
-        if !data.initialize(9_000_000_000, global, SOURCE_TSC) {
+        if !data.initialize(9_000_000_000, || global, SOURCE_TSC) {
             return Err("sched clock could not initialize a raw source");
         }
         let before = update_local_clock(&data, 9_000_020_000);
-        if !data.initialize(100, global, SOURCE_PVCLOCK)
+        if !data.initialize(100, || global, SOURCE_PVCLOCK)
             || update_local_clock(&data, 120) != before + 20
         {
             return Err("sched clock mixed TSC and pvclock epochs");
         }
         let forward = SchedClockData::new();
-        forward.initialize(100, global, SOURCE_TSC);
-        if !forward.initialize(9_000_000_000, global, SOURCE_PVCLOCK)
+        forward.initialize(100, || global, SOURCE_TSC);
+        if !forward.initialize(9_000_000_000, || global, SOURCE_PVCLOCK)
             || update_local_clock(&forward, 9_000_000_020) != global + 20
         {
             return Err("sched clock charged a forward source-epoch handoff");

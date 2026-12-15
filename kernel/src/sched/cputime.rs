@@ -244,7 +244,6 @@ struct IrqTimeLocal {
     tick_delta: u64,
     hardirq_delta: u64,
     softirq_delta: u64,
-    irq_start_time: u64,
 }
 
 #[derive(Debug)]
@@ -305,21 +304,17 @@ impl IrqTime {
         })
     }
 
-    pub(crate) fn irqtime_start() {
-        let cpu = smp_get_processor_id();
-        let irq_time = cpu_irq_time(cpu);
-        irq_time.with_local(|local| {
-            local.irq_start_time = SchedClock::sched_clock_cpu(cpu) as u64;
-        });
-    }
-
-    pub(crate) fn irqtime_account_irq(is_hardirq: bool) {
-        let cpu = smp_get_processor_id();
-        let irq_time = cpu_irq_time(cpu);
-        let irq_start_time = irq_time.with_local(|local| local.irq_start_time);
-        let delta = SchedClock::sched_clock_cpu(cpu) as u64 - irq_start_time;
-
-        irq_time.account_delta(delta, is_hardirq);
+    /// Keep the start sample on the stack while handlers temporarily enable IRQs.
+    ///
+    /// # Safety
+    /// Enter on `cpu` with IRQs disabled. The callback must stay on this CPU
+    /// and return with IRQs disabled for exclusive access to local counters.
+    #[inline]
+    pub(crate) unsafe fn account_softirq(cpu: ProcessorId, run: impl FnOnce()) {
+        let start = SchedClock::local_clock_irq_disabled(cpu);
+        run();
+        let elapsed = SchedClock::local_clock_irq_disabled(cpu) - start;
+        cpu_irq_time(cpu).account_delta(elapsed, false);
     }
 }
 

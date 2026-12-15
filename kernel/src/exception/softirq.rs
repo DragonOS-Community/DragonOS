@@ -205,7 +205,7 @@ impl Softirq {
     }
 
     #[inline(never)]
-    fn run_pending(&self, active: &AtomicBool, current: &ProcessControlBlock) {
+    fn run_pending(&self, cpu_id: ProcessorId, active: &AtomicBool, current: &ProcessControlBlock) {
         ProcessManager::preempt_disable();
         let _preempt_guard = SoftirqPreemptGuard;
         active.store(true, Ordering::Relaxed);
@@ -215,7 +215,6 @@ impl Softirq {
         // This prevents a timer IRQ nested inside task-context softirq handling
         // from scheduling away before the softirq handler returns.
         let start = clock();
-        let cpu_id = smp_get_processor_id();
         let mut max_restart = MAX_SOFTIRQ_RESTART;
         loop {
             compiler_fence(Ordering::SeqCst);
@@ -326,7 +325,8 @@ pub(crate) fn do_softirq() {
 
     let vectors = softirq_vectors();
     // Local IRQs are disabled, so a local raise cannot race this check.
-    if !vectors.local_pending() {
+    let cpu = smp_get_processor_id();
+    if vectors.pending_for(cpu).load(Ordering::Acquire) == 0 {
         return;
     }
 
@@ -341,13 +341,13 @@ pub(crate) fn do_softirq() {
     // Like Linux ksoftirqd, charge daemon work to its schedulable task.
     // Identity also covers IRQ-exit softirqs outside its draining section.
     let current = ProcessManager::current_pcb();
-    let account_irq = !softirqd::is_local_worker(&current);
-    if account_irq {
-        IrqTime::irqtime_start();
-    }
-    vectors.run_pending(active, &current);
-    if account_irq {
-        IrqTime::irqtime_account_irq(false);
+    let run = || vectors.run_pending(cpu, active, &current);
+    if softirqd::is_local_worker(&current) {
+        run();
+    } else {
+        // SAFETY: IRQs are disabled on entry. run_pending disables preemption
+        // before enabling IRQs and masks them again before restoring preemption.
+        unsafe { IrqTime::account_softirq(cpu, run) };
     }
     fence(Ordering::SeqCst);
 }

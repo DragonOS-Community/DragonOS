@@ -260,7 +260,10 @@ fn rollback_clock_pages(cpu_ids: &[ProcessorId]) {
 }
 
 fn this_cpu_pvti() -> Option<&'static PvclockVcpuTimeInfo> {
-    let cpu_id = smp_get_processor_id();
+    pvti_for(smp_get_processor_id())
+}
+
+fn pvti_for(cpu_id: ProcessorId) -> Option<&'static PvclockVcpuTimeInfo> {
     let page = unsafe { kvm_clock_pages().force_get(cpu_id) };
     if !page.is_valid() {
         return None;
@@ -292,18 +295,19 @@ fn kvm_clock_read() -> Option<u64> {
 /// The caller keeps IRQs disabled through both this read and its local clock
 /// update. Successful registration is permanent, so an initialized CPU cannot
 /// silently fall back to a different raw clock epoch.
-pub(crate) fn sched_clock_read() -> Option<u64> {
+/// Use the CPU sampled with IRQs off, even when updating a remote clock.
+pub(crate) fn sched_clock_read(local_cpu: ProcessorId) -> Option<u64> {
     use crate::{arch::CurrentIrqArch, exception::InterruptArch};
 
     debug_assert!(!CurrentIrqArch::is_irq_enabled());
     if !KVM_CLOCK_READY.load(Ordering::Acquire) {
         return None;
     }
-    let cpu = smp_get_processor_id();
-    if !KVM_CLOCK_REGISTERED[cpu.data() as usize].load(Ordering::Acquire) {
+    debug_assert_eq!(local_cpu, smp_get_processor_id());
+    if !KVM_CLOCK_REGISTERED[local_cpu.data() as usize].load(Ordering::Acquire) {
         return None;
     }
-    let pvti = this_cpu_pvti().expect("registered kvm-clock CPU lost its pvclock page");
+    let pvti = pvti_for(local_cpu).expect("registered kvm-clock CPU lost its pvclock page");
     Some(pvclock::pvclock_clocksource_read_nowd(pvti))
 }
 

@@ -930,15 +930,6 @@ impl CpuRunQueue {
 
     /// 更新rq时钟
     pub fn update_rq_clock(&mut self) {
-        // Match Linux rq clock rules: callers may update a remote rq while
-        // holding that rq's lock. DragonOS sched_clock_cpu() returns a
-        // globally comparable clock on supported architectures, and irq time is
-        // tracked per CPU inside update_rq_clock_task().
-        let clock = SchedClock::sched_clock_cpu(self.cpu);
-        self.update_rq_clock_from_clock(clock);
-    }
-
-    pub fn update_rq_clock_from_clock(&mut self, clock: u64) {
         // 需要跳过这次时钟更新
         if self
             .clock_updata_flags
@@ -947,6 +938,11 @@ impl CpuRunQueue {
             return;
         }
 
+        // Match Linux rq clock rules: callers may update a remote rq while
+        // holding that rq's lock. DragonOS sched_clock_cpu() returns a
+        // globally comparable clock on supported architectures, and irq time is
+        // tracked per CPU inside update_rq_clock_task().
+        let clock = SchedClock::sched_clock_cpu(self.cpu);
         if clock < self.clock {
             return;
         }

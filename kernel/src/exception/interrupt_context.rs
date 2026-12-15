@@ -70,21 +70,36 @@ impl Drop for HardirqContextGuard {
     }
 }
 
-/// Run a hardware interrupt with local IRQs disabled. The architecture
-/// receives the outermost flag and can request an additional reschedule.
+pub(crate) enum IrqReturn {
+    /// The architecture has already left user RCU context and will run
+    /// exit_to_user_mode_prepare before restoring user registers.
+    User,
+    Preempt {
+        forced: bool,
+    },
+}
+
+/// Run a hardware interrupt with local IRQs disabled.
 #[inline]
-pub(crate) fn handle_irq(dispatch: impl FnOnce(bool) -> bool) {
+pub(crate) fn handle_irq(dispatch: impl FnOnce(bool) -> IrqReturn) {
     let hardirq = enter_hardirq();
     let token = irq_enter();
     let outermost = token.is_outermost();
-    let force_schedule = dispatch(outermost);
-
-    if outermost {
-        super::softirq::do_softirq();
-    }
-    let interrupted = (outermost && ProcessManager::initialized())
-        .then(ProcessManager::current_pcb)
-        .filter(|task| force_schedule || task.flags().contains(ProcessFlags::NEED_SCHEDULE));
+    let target = dispatch(outermost);
+    // User return checks NEED_SCHEDULE before signals and other work.
+    // Only the outermost interrupt may drain softirqs or preempt here.
+    let interrupted = if outermost {
+        let executor = super::softirq::do_softirq();
+        match target {
+            IrqReturn::Preempt { forced } if ProcessManager::initialized() => {
+                let task = executor.unwrap_or_else(ProcessManager::current_pcb);
+                (forced || task.flags().contains(ProcessFlags::NEED_SCHEDULE)).then_some(task)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     let disposition = if interrupted.is_some() {
         RcuIrqDisposition::ToKernel
     } else {

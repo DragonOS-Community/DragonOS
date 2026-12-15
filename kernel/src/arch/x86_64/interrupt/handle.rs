@@ -1,7 +1,7 @@
 use crate::{
     arch::driver::apic::{CurrentApic, LocalAPIC},
     exception::{
-        interrupt_context::handle_irq,
+        interrupt_context::{handle_irq, IrqReturn},
         irqdesc::{irq_desc_manager, IrqFlow},
         IrqNumber,
     },
@@ -43,18 +43,21 @@ unsafe extern "C" fn x86_64_do_irq(trap_frame: &mut TrapFrame, vector: u32) {
         x86_64::registers::segmentation::GS::swap();
         crate::rcu::user_exit();
     }
-    dispatch_irq(trap_frame, vector);
-}
-
-#[cfg(feature = "pvm")]
-pub(in crate::arch::x86_64) unsafe fn dispatch_pvm_irq(trap_frame: &mut TrapFrame, vector: u32) {
-    dispatch_irq(trap_frame, vector);
+    dispatch_irq(trap_frame, vector, from_user);
 }
 
 #[inline(always)]
-unsafe fn dispatch_irq(trap_frame: &mut TrapFrame, vector: u32) {
+pub(in crate::arch::x86_64) unsafe fn dispatch_irq(
+    trap_frame: &mut TrapFrame,
+    vector: u32,
+    from_user: bool,
+) {
     handle_irq(|irq_outermost| {
         dispatch_vector(trap_frame, IrqNumber::new(vector), irq_outermost);
-        false
+        if from_user && trap_frame.is_from_user() {
+            IrqReturn::User
+        } else {
+            IrqReturn::Preempt { forced: false }
+        }
     });
 }

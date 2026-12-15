@@ -1,7 +1,7 @@
 pub(super) mod entry;
 mod handle;
 #[cfg(feature = "pvm")]
-pub(super) use handle::{check_fatal_stop, dispatch_pvm_irq};
+pub(super) use handle::{check_fatal_stop, dispatch_irq as dispatch_pvm_irq};
 pub mod ipi;
 pub mod msi;
 pub mod trap;

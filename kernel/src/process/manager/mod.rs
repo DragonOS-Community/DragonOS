@@ -15,11 +15,7 @@ use crate::{
         rwsem::{RwSem, RwSemReadGuard, RwSemWriteGuard},
         spinlock::SpinLock,
     },
-    mm::{
-        percpu::{PerCpu, PerCpuVar},
-        set_IDLE_PROCESS_ADDRESS_SPACE,
-        ucontext::AddressSpace,
-    },
+    mm::{set_IDLE_PROCESS_ADDRESS_SPACE, ucontext::AddressSpace},
     process::{
         cred::SUID_DUMP_USER, namespace::user_namespace::INIT_USER_NAMESPACE, ProcessControlBlock,
         RawPid,
@@ -188,8 +184,6 @@ fn exchange_raw_pids_locked(
     map.insert(left_pid, right_entry);
 }
 
-pub static mut PROCESS_SWITCH_RESULT: Option<PerCpuVar<SwitchResult>> = None;
-
 /// A global flag that is set once when the process manager has finished
 /// initializing.
 pub(super) static mut __PROCESS_MANAGEMENT_INIT_DONE: bool = false;
@@ -223,22 +217,6 @@ pub(crate) fn lock_fs_refs_copy() -> FsRefsReadGuard {
 pub(crate) fn lock_fs_refs_pivot() -> FsRefsWriteGuard {
     FsRefsWriteGuard {
         _guard: FS_REFS_PUBLICATION_BARRIER.write(),
-    }
-}
-
-pub struct SwitchResult {
-    pub prev_pcb: Option<Arc<ProcessControlBlock>>,
-    pub next_pcb: Option<Arc<ProcessControlBlock>>,
-    pub migrate_prev_to: Option<ProcessorId>,
-}
-
-impl SwitchResult {
-    pub fn new() -> Self {
-        Self {
-            prev_pcb: None,
-            next_pcb: None,
-            migrate_prev_to: None,
-        }
     }
 }
 
@@ -364,7 +342,6 @@ impl ProcessManager {
         };
 
         ALL_PROCESS.lock_irqsave().replace(HashMap::new());
-        Self::init_switch_result();
         Self::arch_init();
         debug!("process arch init done.");
         Self::init_idle();
@@ -375,16 +352,6 @@ impl ProcessManager {
 
         unsafe { __PROCESS_MANAGEMENT_INIT_DONE = true };
         info!("Process Manager initialized.");
-    }
-
-    fn init_switch_result() {
-        let mut switch_res_vec: Vec<SwitchResult> = Vec::new();
-        for _ in 0..PerCpu::MAX_CPU_NUM {
-            switch_res_vec.push(SwitchResult::new());
-        }
-        unsafe {
-            PROCESS_SWITCH_RESULT = Some(PerCpuVar::new(switch_res_vec).unwrap());
-        }
     }
 
     /// Returns whether the process manager has finished initializing.
@@ -619,23 +586,11 @@ impl ProcessManager {
     }
 
     /// Hook function called after a context switch has completed.
-    pub(super) unsafe fn switch_finish_hook() {
-        // debug!("switch_finish_hook");
-        let prev_pcb = PROCESS_SWITCH_RESULT
-            .as_mut()
-            .unwrap()
-            .get_mut()
-            .prev_pcb
-            .take()
-            .expect("prev_pcb is None");
-        let next_pcb = PROCESS_SWITCH_RESULT
-            .as_mut()
-            .unwrap()
-            .get_mut()
-            .next_pcb
-            .take()
-            .expect("next_pcb is None");
-
+    pub(super) unsafe fn switch_finish_hook(
+        prev_pcb: Arc<ProcessControlBlock>,
+        next_pcb: Arc<ProcessControlBlock>,
+        migrate_prev_to: Option<ProcessorId>,
+    ) {
         // SpinLockGuard::leak() was used before the context switch, so the locks
         // must be manually released here.
         fence(Ordering::SeqCst);
@@ -655,13 +610,6 @@ impl ProcessManager {
 
         #[cfg(target_arch = "x86_64")]
         crate::arch::x86_64::process::load_task_debug_regs(&next_pcb);
-
-        let migrate_prev_to = PROCESS_SWITCH_RESULT
-            .as_mut()
-            .unwrap()
-            .get_mut()
-            .migrate_prev_to
-            .take();
 
         if let Some(dest_cpu) = migrate_prev_to {
             debug_assert!(!Arc::ptr_eq(&prev_pcb, &next_pcb));

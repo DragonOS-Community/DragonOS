@@ -1467,18 +1467,9 @@ fn schedule_switch(sched_mod: SchedMode, prev: Arc<ProcessControlBlock>) {
         rq.set_current(Arc::downgrade(&next));
         compiler_fence(Ordering::SeqCst);
         account_context_switch();
-        if let Some(dest_cpu) = migrate_prev_to {
-            unsafe {
-                crate::process::PROCESS_SWITCH_RESULT
-                    .as_mut()
-                    .unwrap()
-                    .get_mut()
-                    .migrate_prev_to = Some(dest_cpu);
-            }
-        }
         drop(guard);
 
-        unsafe { ProcessManager::switch_process(prev, next) };
+        unsafe { ProcessManager::switch_process(prev, next, migrate_prev_to) };
     } else {
         assert!(
             migrate_prev_to.is_none(),

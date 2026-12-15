@@ -426,6 +426,57 @@ TEST_F(SchedAffinityFixture, CurrentThreadCanMigrateItself) {
     EXPECT_TRUE(reached_dst) << "self migration did not reach destination CPU";
 }
 
+TEST_F(SchedAffinityFixture, OppositeMigrationsPreserveThreadIdentity) {
+    const int first = FirstCpu(original_);
+    const int second = NextCpu(original_, first);
+    if (second < 0) {
+        GTEST_SKIP() << "requires two allowed CPUs";
+    }
+
+    struct Worker {
+        int from;
+        int to;
+        std::atomic<int> ready{0};
+        std::atomic<int> start{0};
+        int completed = 0;
+
+        void Run() {
+            const long tid = syscall(SYS_gettid);
+            if (tid < 0 || SetOneCpu(0, from) != 0) {
+                return;
+            }
+            ready.store(1, std::memory_order_release);
+            if (!WaitUntil(start, 1, 200000)) {
+                return;
+            }
+            for (; completed < 64; ++completed) {
+                const int cpu = completed % 2 == 0 ? to : from;
+                if (SetOneCpu(0, cpu) != 0 || sched_yield() != 0 ||
+                    CurrentCpu() != cpu || syscall(SYS_gettid) != tid) {
+                    return;
+                }
+            }
+        }
+    };
+
+    Worker peer{second, first};
+    Worker local{first, second};
+    ASSERT_EQ(0, SetOneCpu(0, first));
+    pthread_t thread;
+    ASSERT_EQ(0, pthread_create(&thread, nullptr, [](void* arg) -> void* {
+        static_cast<Worker*>(arg)->Run();
+        return nullptr;
+    }, &peer));
+    const bool ready = WaitUntil(peer.ready, 1, 200000);
+    peer.start.store(1, std::memory_order_release);
+    local.start.store(1, std::memory_order_release);
+    local.Run();
+    ASSERT_EQ(0, pthread_join(thread, nullptr));
+    EXPECT_TRUE(ready);
+    EXPECT_EQ(64, peer.completed);
+    EXPECT_EQ(64, local.completed);
+}
+
 TEST_F(SchedAffinityFixture, SameUidParentCanUpdateChildAffinity) {
     int ready_pipe[2];
     ASSERT_EQ(0, pipe(ready_pipe)) << "pipe failed: errno=" << errno << " (" << strerror(errno)

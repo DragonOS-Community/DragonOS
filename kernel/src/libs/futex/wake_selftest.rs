@@ -4,29 +4,32 @@ use super::*;
 use crate::mm::oom::denial;
 
 fn key(address: u64) -> FutexKey {
-    FutexKey {
-        ptr: 0,
-        word: 0,
-        offset: 0,
-        key: InnerFutexKey::Private(PrivateKey {
-            address_space: None,
-            address,
-        }),
-    }
+    FutexKey::Private { as_id: 1, address }
 }
 
 pub(super) fn run() -> Result<bool, SystemError> {
+    let local = key(0);
+    if local
+        == (FutexKey::Private {
+            as_id: 2,
+            address: 0,
+        })
+        || local == key(4)
+        || local
+            == (FutexKey::SharedAnonymous {
+                as_id: 1,
+                address: 0,
+            })
+    {
+        return Ok(false);
+    }
     let target = key(1);
     let foreign = key(2);
     let pairs: [(Waiter, Arc<Waker>); 6] = core::array::from_fn(|_| Waiter::new_pair());
     let nodes: [Arc<FutexObj>; 6] = core::array::from_fn(|index| {
         Arc::new(FutexObj {
             waker: pairs[index].1.clone(),
-            key: SpinLock::new(Some(if index == 0 {
-                foreign.clone()
-            } else {
-                target.clone()
-            })),
+            key: SpinLock::new(Some(if index == 0 { foreign } else { target })),
             bitset: if index == 1 || index == 5 { 2 } else { 1 },
             source_priority: core::sync::atomic::AtomicI32::new(100),
             requeue_pi: None,
@@ -39,7 +42,7 @@ pub(super) fn run() -> Result<bool, SystemError> {
         bucket.enqueue(node.clone());
     }
     let mut present = HashMap::new();
-    present.insert(target.clone(), bucket);
+    present.insert(target, bucket);
     let capacity = present.capacity();
     let mut missing = HashMap::new();
     let originally_denied = denial::is_current_denied();
@@ -48,10 +51,10 @@ pub(super) fn run() -> Result<bool, SystemError> {
         let before = denial::probe_denied();
         let mut absent_ok = true;
         for address in 3..4099 {
-            absent_ok &= wake_existing(&mut missing, &key(address), 1, u32::MAX)?.is_none();
+            absent_ok &= wake_existing(&mut missing, &key(address), 1, u32::MAX)? == 0;
         }
         absent_ok &= missing.is_empty() && missing.capacity() == 0;
-        let first = wake_existing(&mut present, &target, 0, 1)? == Some(1);
+        let first = wake_existing(&mut present, &target, 0, 1)? == 1;
         let order = present.get(&target).is_some_and(|bucket| {
             bucket.chain.len() == 5
                 && bucket
@@ -61,16 +64,16 @@ pub(super) fn run() -> Result<bool, SystemError> {
                     .all(|(actual, expected)| Arc::ptr_eq(actual, expected))
         });
         let mut pending = WaitQueueNodes::new();
-        let literal_zero = present.get_mut(&target).unwrap().select_wake(
-            target.clone(),
-            Some(1),
-            0,
-            &mut pending,
-        )? == 0
-            && pending.is_empty();
+        let literal_zero =
+            present
+                .get_mut(&target)
+                .unwrap()
+                .select_wake(target, Some(1), 0, &mut pending)?
+                == 0
+                && pending.is_empty();
         Futex::notify_selected(&mut pending);
-        let second = wake_existing(&mut present, &target, 1, 1)? == Some(1);
-        let rest = wake_existing(&mut present, &target, u32::MAX, u32::MAX)? == Some(3);
+        let second = wake_existing(&mut present, &target, 1, 1)? == 1;
+        let rest = wake_existing(&mut present, &target, u32::MAX, u32::MAX)? == 3;
         let preserved = present.get(&target).is_some_and(|bucket| {
             bucket.chain.len() == 1 && Arc::ptr_eq(bucket.chain.front().unwrap(), &nodes[0])
         });
@@ -108,7 +111,7 @@ fn requeue() -> Result<bool, SystemError> {
     let nodes: [Arc<FutexObj>; 3] = core::array::from_fn(|index| {
         Arc::new(FutexObj {
             waker: pairs[index].1.clone(),
-            key: SpinLock::new(Some(source.clone())),
+            key: SpinLock::new(Some(source)),
             bitset: u32::MAX,
             source_priority: core::sync::atomic::AtomicI32::new(100),
             requeue_pi: None,
@@ -119,7 +122,7 @@ fn requeue() -> Result<bool, SystemError> {
     for node in &nodes {
         bucket.enqueue(node.clone());
     }
-    map.insert(source.clone(), bucket);
+    map.insert(source, bucket);
     let capacity = map.capacity();
     let result = {
         let _scope = denial::Scope::enter(true);
@@ -146,8 +149,7 @@ fn requeue() -> Result<bool, SystemError> {
         let removed = pairs.iter().zip(&nodes).all(|((_, waker), node)| {
             let removed = bucket.remove_by_waker(waker);
             if removed {
-                let retired_location = node.key.lock().take();
-                drop(retired_location);
+                *node.key.lock() = None;
             }
             removed
         });
@@ -178,10 +180,10 @@ fn requeue() -> Result<bool, SystemError> {
     let mut full = HashMap::with_capacity(3);
     let mut bucket = FutexHashBucket::new();
     for node in &nodes {
-        *node.key.lock() = Some(source.clone());
+        *node.key.lock() = Some(source);
         bucket.enqueue(node.clone());
     }
-    full.insert(source.clone(), bucket);
+    full.insert(source, bucket);
     full.insert(key(0x40), FutexHashBucket::new());
     full.insert(key(0x50), FutexHashBucket::new());
     let failed = {
@@ -205,11 +207,11 @@ fn wake_existing(
     key: &FutexKey,
     nr_wake: u32,
     bitset: u32,
-) -> Result<Option<usize>, SystemError> {
+) -> Result<usize, SystemError> {
     let mut pending = WaitQueueNodes::new();
     let result = Futex::wake_existing(map, key, nr_wake, bitset, &mut pending);
     Futex::notify_selected(&mut pending);
-    result
+    result.map(|(count, _)| count)
 }
 
 fn requeue_existing(
@@ -234,21 +236,21 @@ fn deferred_selection() -> Result<bool, SystemError> {
     for (_, waker) in &pairs {
         bucket.enqueue(Arc::new(FutexObj {
             waker: waker.clone(),
-            key: SpinLock::new(Some(first.clone())),
+            key: SpinLock::new(Some(first)),
             bitset: u32::MAX,
             source_priority: core::sync::atomic::AtomicI32::new(100),
             requeue_pi: None,
         }));
     }
-    map.insert(first.clone(), bucket);
+    map.insert(first, bucket);
     let mut pi = FutexHashBucket::new();
     pi.pi_refs = 1;
-    map.insert(second.clone(), pi);
+    map.insert(second, pi);
     pairs[2].1.close();
     let (_extra_waiter, extra_waker) = Waiter::new_pair();
     let extra = Arc::new(FutexObj {
         waker: extra_waker.clone(),
-        key: SpinLock::new(Some(first.clone())),
+        key: SpinLock::new(Some(first)),
         bitset: u32::MAX,
         source_priority: core::sync::atomic::AtomicI32::new(100),
         requeue_pi: None,
@@ -290,7 +292,7 @@ fn requeue_selected_transfer() -> Result<bool, SystemError> {
     let nodes: [Arc<FutexObj>; 3] = core::array::from_fn(|i| {
         Arc::new(FutexObj {
             waker: pairs[i].1.clone(),
-            key: SpinLock::new(Some(source.clone())),
+            key: SpinLock::new(Some(source)),
             bitset: u32::MAX,
             source_priority: core::sync::atomic::AtomicI32::new(100),
             requeue_pi: None,
@@ -301,7 +303,7 @@ fn requeue_selected_transfer() -> Result<bool, SystemError> {
     for node in &nodes {
         bucket.enqueue(node.clone());
     }
-    map.insert(source.clone(), bucket);
+    map.insert(source, bucket);
     let mut pending = WaitQueueNodes::new();
     let result = {
         let _scope = denial::Scope::enter(true);
@@ -348,7 +350,7 @@ fn location_return() -> Result<bool, SystemError> {
     let nodes: [Arc<FutexObj>; 2] = core::array::from_fn(|i| {
         Arc::new(FutexObj {
             waker: pairs[i].1.clone(),
-            key: SpinLock::new(Some(source.clone())),
+            key: SpinLock::new(Some(source)),
             bitset: u32::MAX,
             source_priority: core::sync::atomic::AtomicI32::new(100),
             requeue_pi: None,
@@ -359,7 +361,7 @@ fn location_return() -> Result<bool, SystemError> {
     for node in &nodes {
         bucket.enqueue(node.clone());
     }
-    map.insert(source.clone(), bucket);
+    map.insert(source, bucket);
     let mut pending = WaitQueueNodes::new();
     let _deny = denial::Scope::enter(true);
     // Some sampled before requeue: cancellation must use the new location.
@@ -376,8 +378,12 @@ fn location_return() -> Result<bool, SystemError> {
     // Some sampled before WAKE: marker becomes None before notification.
     let observed_some = nodes[1].key.lock().is_some();
     let selected = Futex::wake_existing(&mut map, &source, 1, u32::MAX, &mut pending)?;
-    let before_notify =
-        observed_some && selected == Some(1) && pending.len() == 1 && nodes[1].key.lock().is_none();
+    let before_notify = observed_some
+        && selected.0 == 1
+        && selected.1.is_some()
+        && !map.contains_key(&source)
+        && pending.len() == 1
+        && nodes[1].key.lock().is_none();
     let rechecked = Futex::unqueue_waiter(&mut map, &nodes[1])?;
     let wake_won = !rechecked.0;
     drop(rechecked);

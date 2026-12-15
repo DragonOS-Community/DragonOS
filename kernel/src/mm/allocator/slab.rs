@@ -1,4 +1,8 @@
-use core::{alloc::Layout, ptr::NonNull, sync::atomic::AtomicBool};
+use core::{
+    alloc::Layout,
+    ptr::NonNull,
+    sync::atomic::{AtomicBool, AtomicPtr, Ordering},
+};
 
 use alloc::boxed::Box;
 use log::debug;
@@ -17,6 +21,78 @@ pub(crate) static mut SLABINITSTATE: AtomicBool = AtomicBool::new(false);
 
 static SLAB_CALLBACK: SlabCallback = SlabCallback;
 
+// A parked slot stays allocated in its original page until it is drained.
+const GROUPS: usize = 10;
+const CAPACITY: usize = 8;
+type Slots = [AtomicPtr<u8>; CAPACITY];
+static SPARES: [Slots; GROUPS] =
+    [const { [const { AtomicPtr::new(core::ptr::null_mut()) }; CAPACITY] }; GROUPS];
+
+#[inline]
+fn slots(layout: Layout) -> Option<(&'static Slots, Layout)> {
+    if layout.size() == 0 || layout.size() > 512 {
+        return None;
+    }
+    let index = ZoneAllocator::class_index(layout)?;
+    let class = ZoneAllocator::class_layout(index)?;
+    class
+        .size()
+        .is_multiple_of(layout.align())
+        .then_some((SPARES.get(index)?, class))
+}
+
+#[inline]
+fn take(slot: &AtomicPtr<u8>) -> Option<NonNull<u8>> {
+    // The relaxed hint never grants ownership.
+    if slot.load(Ordering::Relaxed).is_null() {
+        return None;
+    }
+    NonNull::new(slot.swap(core::ptr::null_mut(), Ordering::Acquire))
+}
+
+#[inline]
+unsafe fn park(ptr: NonNull<u8>, layout: Layout) -> Option<NonNull<u8>> {
+    let Some((group, class)) = slots(layout) else {
+        return Some(ptr);
+    };
+    let full = ZoneAllocator::relayout_slot(ptr, layout, class);
+    for slot in group {
+        if slot.load(Ordering::Relaxed).is_null()
+            && slot
+                .compare_exchange(
+                    core::ptr::null_mut(),
+                    full.as_ptr(),
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            return None;
+        }
+    }
+    Some(ZoneAllocator::relayout_slot(full, class, layout))
+}
+
+#[inline]
+pub(super) unsafe fn deallocate(ptr: *mut u8, layout: Layout) {
+    let Some(object) = NonNull::new(ptr) else {
+        return;
+    };
+    let Some(ptr) = park(object, layout) else {
+        return;
+    };
+    if let Some(slab) = SLABALLOCATOR.lock_irqsave().as_mut() {
+        slab.deallocate(ptr.as_ptr(), layout).unwrap();
+    }
+}
+
+pub(crate) fn drain_spares() -> bool {
+    SLABALLOCATOR
+        .lock_irqsave()
+        .as_mut()
+        .is_some_and(|slab| slab.drain())
+}
+
 /// slab分配器，实际为一堆小的allocator，可以在里面装4K的page
 /// 利用这些allocator可以为对象分配不同大小的空间
 pub(crate) struct SlabAllocator {
@@ -34,7 +110,38 @@ impl SlabAllocator {
 
     /// Attempts only the existing size-class storage; never allocates backing pages.
     pub(crate) fn try_allocate(&mut self, layout: Layout) -> Result<NonNull<u8>, AllocationError> {
-        self.zone.allocate(layout)
+        match self.zone.allocate(layout) {
+            Err(AllocationError::OutOfMemory) if layout.size() <= 512 => {
+                let index =
+                    ZoneAllocator::class_index(layout).ok_or(AllocationError::InvalidLayout)?;
+                let Some(group) = SPARES.get(index) else {
+                    return Err(AllocationError::OutOfMemory);
+                };
+                let class = ZoneAllocator::class_layout(index).unwrap();
+                for ptr in group.iter().filter_map(take) {
+                    // Returning the last slot can retire the only page with
+                    // an aligned address. Transfer it before reclaiming.
+                    if ptr.as_ptr().addr().is_multiple_of(layout.align()) {
+                        return Ok(unsafe { ZoneAllocator::relayout_slot(ptr, class, layout) });
+                    }
+                    unsafe { self.deallocate(ptr.as_ptr(), class).unwrap() };
+                }
+                self.zone.allocate(layout)
+            }
+            result => result,
+        }
+    }
+
+    fn drain(&mut self) -> bool {
+        let mut released = false;
+        for (i, group) in SPARES.iter().enumerate() {
+            let layout = ZoneAllocator::class_layout(i).unwrap();
+            for ptr in group.iter().filter_map(take) {
+                unsafe { self.deallocate(ptr.as_ptr(), layout).unwrap() };
+                released = true;
+            }
+        }
+        released
     }
 
     /// Transfers a prepared buddy page to the size-class lists exactly once.
@@ -79,6 +186,11 @@ impl SlabAllocator {
 /// Prepare backing outside SLABALLOCATOR, through the explicit physical path.
 /// This is also the raw metadata path, so refill must never enter GlobalAlloc.
 pub(super) unsafe fn allocate(layout: Layout, no_retry: bool) -> *mut u8 {
+    if let Some((group, class)) = slots(layout) {
+        if let Some(ptr) = group.iter().find_map(take) {
+            return ZoneAllocator::relayout_slot(ptr, class, layout).as_ptr();
+        }
+    }
     let first = {
         let mut guard = SLABALLOCATOR.lock_irqsave();
         let Some(slab) = guard.as_mut() else {

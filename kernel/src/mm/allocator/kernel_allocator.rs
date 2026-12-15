@@ -16,7 +16,7 @@ use core::{
 use super::{
     footprint::uses_buddy as allocator_select_condition,
     page_frame::{FrameAllocator, PageFrameCount},
-    slab::{self, SLABALLOCATOR},
+    slab,
 };
 
 pub(crate) use super::footprint::{allocation_footprint, uses_buddy as allocation_uses_buddy};
@@ -241,10 +241,7 @@ impl LocalAlloc for KernelAllocator {
         if allocator_select_condition(layout) {
             self.dealloc_large(ptr, layout)
         } else {
-            let mut guard = SLABALLOCATOR.lock_irqsave();
-            if let Some(ref mut slab) = *guard {
-                slab.deallocate(ptr, layout).unwrap()
-            }
+            slab::deallocate(ptr, layout)
         }
     }
 }

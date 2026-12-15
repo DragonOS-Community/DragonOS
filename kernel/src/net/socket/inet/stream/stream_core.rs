@@ -95,12 +95,20 @@ pub struct TcpSocketOptions {
 }
 
 impl TcpSocketOptions {
-    fn new() -> Self {
+    fn new(protocol: Option<&smoltcp::socket::tcp::Socket<'_>>) -> Self {
+        let (nagle, congestion, inline) = protocol.map_or(
+            (true, smoltcp::socket::tcp::CongestionControl::Reno, false),
+            |socket| {
+                (
+                    socket.nagle_enabled(),
+                    socket.congestion_control(),
+                    socket.urgent_inline(),
+                )
+            },
+        );
         Self {
-            nagle_enabled: AtomicBool::new(true),
-            congestion_control: crate::libs::spinlock::SpinLock::new(
-                smoltcp::socket::tcp::CongestionControl::Reno,
-            ),
+            nagle_enabled: AtomicBool::new(nagle),
+            congestion_control: crate::libs::spinlock::SpinLock::new(congestion),
             ipv6_only: AtomicBool::new(false),
             send_timeout_us: AtomicU64::new(u64::MAX),
             recv_timeout_us: AtomicU64::new(u64::MAX),
@@ -135,7 +143,7 @@ impl TcpSocketOptions {
             linger_onoff: AtomicI32::new(0),
             linger_linger: AtomicI32::new(0),
 
-            so_oobinline: AtomicBool::new(false),
+            so_oobinline: AtomicBool::new(inline),
             tcp_linger2_secs: AtomicI32::new(0),
 
             ip_multicast_ttl: AtomicI32::new(constants::IP_MULTICAST_TTL_DEFAULT),
@@ -278,7 +286,7 @@ impl TcpSocket {
         reason = "Prepared owner, provenance and socket options have independent cancellation lifetimes"
     )]
     fn new_common(
-        inner: Option<inner::Inner>,
+        protocol: Option<&smoltcp::socket::tcp::Socket<'_>>,
         nonblock: bool,
         netns: Arc<NetNamespace>,
         pollee_bits: usize,
@@ -291,28 +299,11 @@ impl TcpSocket {
             let device = Arc::new(SocketDeviceBinding::from_ifindex(0));
             (netns.tcp_ports().new_owner(device.clone()), device)
         });
-        let options = TcpSocketOptions::new();
-        if let Some(inner) = &inner {
-            if let Some((nagle, cc, urgent_inline)) = inner.with_socket(|socket| {
-                (
-                    socket.nagle_enabled(),
-                    socket.congestion_control(),
-                    socket.urgent_inline(),
-                )
-            }) {
-                options
-                    .nagle_enabled
-                    .store(nagle, core::sync::atomic::Ordering::Relaxed);
-                *options.congestion_control.lock_irqsave() = cc;
-                options
-                    .so_oobinline
-                    .store(urgent_inline, core::sync::atomic::Ordering::Relaxed);
-            }
-        }
+        let options = TcpSocketOptions::new(protocol);
         let inode_id = generate_inode_id();
         TcpSocketData {
             memory,
-            inner: RwSem::new(inner),
+            inner: RwSem::new(None),
             shutdown: AtomicUsize::new(0),
             send_fin_deferred: AtomicBool::new(false),
             nonblock: AtomicBool::new(nonblock),
@@ -353,19 +344,26 @@ impl TcpSocket {
                 )?
                 .try_allocate()
                 .map_err(|_| SystemError::ENOMEM)?;
-                let init = inner::Init::new(ver, &memory)?;
+                let buffers = inner::PreparedBuffers::new(
+                    inner::DEFAULT_RX_BUF_SIZE,
+                    inner::DEFAULT_TX_BUF_SIZE,
+                    &memory,
+                )?;
                 let socket = Arc::try_new(Self {
                     data: crate::libs::lazy_init::Lazy::new(),
                 })
                 .map_err(|_| SystemError::ENOMEM)?;
-                Ok::<_, crate::mm::allocation::MemoryAllocationError>((memory, data, init, socket))
+                Ok::<_, crate::mm::allocation::MemoryAllocationError>((
+                    memory, data, buffers, socket,
+                ))
             })();
             match prepared {
-                Ok((memory, data, init, socket)) => {
+                Ok((memory, data, buffers, socket)) => {
                     // The only Weak is cloned into this private body. Nothing
                     // registers, upgrades, or publishes it before Lazy.init.
-                    socket.data.init(data.init(Self::new_common(
-                        Some(inner::Inner::Init(init)),
+                    let protocol = buffers.into_socket();
+                    let mut body = data.init(Self::new_common(
+                        Some(&protocol),
                         nonblock,
                         netns,
                         0,
@@ -373,7 +371,11 @@ impl TcpSocket {
                         &Arc::downgrade(&socket),
                         memory,
                         None,
-                    )));
+                    ));
+                    // Install the protocol once, after the charged body is in place.
+                    *body.inner.get_mut() =
+                        Some(inner::Inner::Init(inner::Init::Unbound((protocol, ver))));
+                    socket.data.init(body);
                     return Ok(socket);
                 }
                 Err(error) => error.recover(&mut recovery)?,

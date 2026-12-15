@@ -82,11 +82,22 @@ impl TcpSocket {
         match inner_guard.as_ref() {
             None | Some(inner::Inner::Listening(_)) => {}
             Some(inner::Inner::Init(_)) => {
-                // Linux: POLLHUP is set on fresh socket.
-                self.pollee.fetch_or(
-                    EP::EPOLLHUP.bits() as usize,
-                    core::sync::atomic::Ordering::Relaxed,
+                // TCP_CLOSE is writable and hung up. A failed connect may
+                // have returned this socket to Init with stale receive bits.
+                let mut events = EP::EPOLLHUP | EP::EPOLLOUT | EP::EPOLLWRNORM;
+                if self.is_recv_shutdown() {
+                    events |= EP::EPOLLIN | EP::EPOLLRDNORM | EP::EPOLLRDHUP;
+                }
+                // An error-queue reader can hold the same shared inner lock.
+                let queue = self.error_queue.lock();
+                if !queue.is_empty() {
+                    events |= EP::EPOLLERR;
+                }
+                self.pollee.store(
+                    events.bits() as usize,
+                    core::sync::atomic::Ordering::Release,
                 );
+                return TcpPoll::Notify;
             }
             Some(inner::Inner::Closed(_)) => {
                 // 显式关闭态：不再访问 smoltcp handle，只体现“已关闭”的可见事件。

@@ -71,7 +71,7 @@ pub(crate) use sched_info::NewTaskPlacement;
 #[allow(unused_imports)]
 pub use sched_info::{PiProtected, ProcessSchedulerInfo, SchedInfo};
 pub use state::{AtomicProcessFlags, ExitState, ProcessFlags, ProcessState};
-pub use task::ProcessControlBlock;
+pub use task::{ProcessControlBlock, RcuReadGuard};
 
 pub fn process_init() {
     ProcessManager::init();

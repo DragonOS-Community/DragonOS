@@ -1108,27 +1108,27 @@ fn run_pr1_on_cpu() -> Result<(), &'static str> {
         return Err("initial rcu_read_depth was not zero");
     }
 
+    let task = ProcessManager::current_pcb();
+    let base = task.preempt_count();
+    let outer = rcu_read_lock();
+    let pin = PreemptGuard::new();
+    let inner = rcu_read_lock();
+    if task.rcu_read_depth() != 2 || task.preempt_count() != base + 3 {
+        return Err("nested RCU and preemption depth mismatch");
+    }
+    drop(pin);
+    drop(inner);
+    if task.rcu_read_depth() != 1
+        || task.preempt_count() != base + 1
+        || task.non_rcu_preempt_count() != base
     {
-        let _outer = rcu_read_lock();
-        if ProcessManager::current_pcb().rcu_read_depth() != 1 {
-            return Err("outer rcu_read_lock depth mismatch");
-        }
-
-        {
-            let _inner = rcu_read_lock();
-            if ProcessManager::current_pcb().rcu_read_depth() != 2 {
-                return Err("nested rcu_read_lock depth mismatch");
-            }
-        }
-
-        if ProcessManager::current_pcb().rcu_read_depth() != 1 {
-            return Err("nested rcu_read_unlock depth mismatch");
-        }
+        return Err("outer RCU reader lost its preemption protection");
     }
-
-    if ProcessManager::current_pcb().rcu_read_depth() != 0 {
-        return Err("final rcu_read_depth was not zero");
+    drop(outer);
+    if task.rcu_read_depth() != 0 || task.preempt_count() != base {
+        return Err("final RCU and preemption depth mismatch");
     }
+    drop(task);
 
     rcu_barrier();
     let blocked_hits = Arc::new(AtomicUsize::new(0));

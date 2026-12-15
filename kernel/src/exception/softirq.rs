@@ -19,7 +19,7 @@ use crate::{
     exception::InterruptArch,
     libs::rwlock::RwLock,
     mm::percpu::PerCpu,
-    process::{ProcessControlBlock, ProcessFlags, ProcessManager},
+    process::{preempt::PreemptGuard, ProcessControlBlock, ProcessFlags, ProcessManager},
     sched::cputime::IrqTime,
     smp::{core::smp_get_processor_id, cpu::ProcessorId},
     time::{clocksource::HZ, timer::clock},
@@ -226,14 +226,18 @@ impl Softirq {
     #[inline(never)]
     fn run_pending(&self, local: &LocalState, current: &ProcessControlBlock) {
         let active = &local.active;
-        ProcessManager::preempt_disable();
-        let _preempt_guard = SoftirqPreemptGuard;
+        let _preempt_guard = PreemptGuard::new();
         active.store(true, Ordering::Relaxed);
         let _active_guard = SoftirqActiveGuard(active);
         // Match Linux softirq context accounting: softirq handlers run with a
         // non-zero preempt count even though local IRQs may be enabled below.
         // This prevents a timer IRQ nested inside task-context softirq handling
         // from scheduling away before the softirq handler returns.
+        // Each callback must leave the same pinned task balanced, including retries.
+        // Never copy an interrupted reader's depth into the lock count.
+        let entry_count = current.non_rcu_preempt_count();
+        #[cfg(debug_assertions)]
+        let readers = current.rcu_read_depth();
         let start = clock();
         let mut max_restart = MAX_SOFTIRQ_RESTART;
         loop {
@@ -252,15 +256,16 @@ impl Softirq {
                     continue;
                 };
 
-                let prev_count = current.preempt_count();
                 handler.run();
-                let count = current.preempt_count();
-                if unlikely(prev_count != count) {
+                #[cfg(debug_assertions)]
+                debug_assert_eq!(readers, current.rcu_read_depth(), "unbalanced RCU reader");
+                let count = current.non_rcu_preempt_count();
+                if unlikely(entry_count != count) {
                     debug!(
                         "entered softirq {:?} with preempt_count {:?},exited with {:?}",
-                        i, prev_count, count
+                        i, entry_count, count
                     );
-                    unsafe { ProcessManager::restore_preempt_count(prev_count) };
+                    unsafe { ProcessManager::restore_non_rcu_preempt_count(entry_count) };
                 }
             }
             unsafe { CurrentIrqArch::interrupt_disable() };
@@ -317,14 +322,6 @@ struct SoftirqActiveGuard<'a>(&'a AtomicBool);
 impl Drop for SoftirqActiveGuard<'_> {
     fn drop(&mut self) {
         self.0.store(false, Ordering::Relaxed);
-    }
-}
-
-struct SoftirqPreemptGuard;
-
-impl Drop for SoftirqPreemptGuard {
-    fn drop(&mut self) {
-        ProcessManager::preempt_enable();
     }
 }
 

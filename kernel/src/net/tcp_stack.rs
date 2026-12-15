@@ -391,17 +391,17 @@ impl TcpStack {
         }
     }
 
-    pub(crate) fn refill_listeners(&self) {
-        let Some(batch) = self.refill_requests.next_batch(self.bounds.end()) else {
-            return;
-        };
-        let pins = self.bounds.snapshot(batch.start, batch.end);
-        for socket in pins.iter().flatten() {
-            socket.refill_tcp_listener();
-        }
-        // This method is called before poll serialization, not from an IRQ.
-        drop(pins);
-        self.refill_requests.finish_batch(batch);
+    pub(crate) fn refill_listeners(&self, sweep: &mut crate::net::tcp_bounds::RefillSweep) {
+        self.refill_requests.run_batch(
+            sweep,
+            || self.bounds.end(),
+            |start, end| {
+                let pins = self.bounds.snapshot(start, end);
+                for socket in pins.iter().flatten() {
+                    socket.refill_tcp_listener();
+                }
+            },
+        );
     }
 
     pub(crate) fn request_listener_refill(&self) {

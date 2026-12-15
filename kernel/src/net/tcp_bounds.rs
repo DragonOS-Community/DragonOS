@@ -21,19 +21,14 @@ pub(crate) const BOUND_BATCH: usize = 32;
 pub(crate) struct RefillRequests {
     requested: AtomicU64,
     completed: AtomicU64,
-    sweep: crate::libs::mutex::Mutex<RefillSweep>,
 }
 
-struct RefillSweep {
+/// The namespace poller owns the cursor across both of its polling paths.
+#[derive(Default)]
+pub(crate) struct RefillSweep {
     epoch: u64,
     end: usize,
     cursor: usize,
-}
-pub(crate) struct RefillBatch {
-    pub start: usize,
-    pub end: usize,
-    epoch: u64,
-    last: bool,
 }
 
 impl RefillRequests {
@@ -41,53 +36,100 @@ impl RefillRequests {
         Self {
             requested: AtomicU64::new(0),
             completed: AtomicU64::new(0),
-            sweep: crate::libs::mutex::Mutex::new(RefillSweep {
-                epoch: 0,
-                end: 0,
-                cursor: 0,
-            }),
         }
     }
+
     pub(crate) fn request(&self) {
         self.requested.fetch_add(1, Ordering::Release);
     }
+
     pub(crate) fn pending(&self) -> bool {
         self.requested.load(Ordering::Acquire) != self.completed.load(Ordering::Acquire)
     }
-    pub(crate) fn next_batch(&self, current_end: usize) -> Option<RefillBatch> {
-        let mut sweep = self.sweep.lock();
-        if sweep.end == 0 {
+
+    pub(crate) fn run_batch(
+        &self,
+        sweep: &mut RefillSweep,
+        current_end: impl FnOnce() -> usize,
+        visit: impl FnOnce(usize, usize),
+    ) {
+        if sweep.cursor == sweep.end {
             let epoch = self.requested.load(Ordering::Acquire);
             if epoch == self.completed.load(Ordering::Acquire) {
-                return None;
+                return;
             }
-            if current_end == 0 {
-                self.completed.store(epoch, Ordering::Release);
-                return None;
-            }
+            // Capture the range after acquiring the request. Otherwise a
+            // listener published beyond an old end can be acknowledged unseen.
             sweep.epoch = epoch;
-            sweep.end = current_end;
+            sweep.end = current_end();
             sweep.cursor = 0;
         }
-        let start = sweep.cursor;
-        let end = start.saturating_add(16).min(sweep.end);
-        sweep.cursor = end;
-        Some(RefillBatch {
-            start,
-            end,
-            epoch: sweep.epoch,
-            last: end == sweep.end,
-        })
-    }
-    pub(crate) fn finish_batch(&self, batch: RefillBatch) {
-        if batch.last {
-            let mut sweep = self.sweep.lock();
-            debug_assert_eq!(batch.epoch, sweep.epoch);
-            // A request arriving at an already-visited slot remains pending:
-            // only this sweep's captured epoch, never the latest, is completed.
-            self.completed.store(batch.epoch, Ordering::Release);
-            sweep.end = 0;
+
+        if sweep.cursor < sweep.end {
+            let end = sweep.cursor.saturating_add(16).min(sweep.end);
+            visit(sweep.cursor, end);
+            sweep.cursor = end;
         }
+        if sweep.cursor == sweep.end {
+            // A request made during the scan belongs to the next sweep.
+            self.completed.store(sweep.epoch, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(test)]
+mod refill_tests {
+    use super::*;
+
+    #[test]
+    fn request_during_empty_snapshot_is_not_acknowledged() {
+        let requests = RefillRequests::new();
+        let mut sweep = RefillSweep::default();
+        requests.run_batch(&mut sweep, || panic!("idle scan"), |_, _| unreachable!());
+        requests.request();
+        requests.run_batch(
+            &mut sweep,
+            || {
+                requests.request();
+                0
+            },
+            |_, _| unreachable!(),
+        );
+        assert!(requests.pending());
+        requests.run_batch(
+            &mut sweep,
+            || 1,
+            |start, end| assert_eq!((start, end), (0, 1)),
+        );
+        assert!(!requests.pending());
+    }
+
+    #[test]
+    fn last_batch_only_completes_its_captured_epoch() {
+        let requests = RefillRequests::new();
+        let mut sweep = RefillSweep::default();
+        requests.request();
+        requests.run_batch(
+            &mut sweep,
+            || 17,
+            |start, end| assert_eq!((start, end), (0, 16)),
+        );
+        assert!(requests.pending());
+        requests.run_batch(
+            &mut sweep,
+            || panic!("resampled range"),
+            |start, end| {
+                assert_eq!((start, end), (16, 17));
+                requests.request();
+            },
+        );
+        assert!(requests.pending());
+        requests.run_batch(
+            &mut sweep,
+            || 2,
+            |start, end| assert_eq!((start, end), (0, 2)),
+        );
+        assert!(!requests.pending());
     }
 }
 

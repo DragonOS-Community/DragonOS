@@ -1200,6 +1200,7 @@ impl NetnsPoller {
         let mut ipv6_autoconf_deadline = None;
         // The namespace poller owns reassembly exclusively. Neither NAPI nor
         // the pending-ring spinlock performs fragment allocation or expiry.
+        let mut refill = crate::net::tcp_bounds::RefillSweep::default();
         let mut ipv4_defrag = Ipv4Defragmenter::new();
         let mut ipv6_defrag = Ipv6Defragmenter::new();
         loop {
@@ -1308,7 +1309,7 @@ impl NetnsPoller {
             // UP/NAPI state. One batch per scheduler iteration prevents every
             // interface from scanning the same TCP socket collection.
             if netns.tcp_stack.poll_due(deadline_now_us) {
-                netns.tcp_stack.refill_listeners();
+                netns.tcp_stack.refill_listeners(&mut refill);
                 netns.tcp_stack.poll();
                 // Still service physical work during sustained TCP input.
                 // Resnapshot after the batch before calculating our timeout.
@@ -1469,7 +1470,7 @@ impl NetnsPoller {
                     break false;
                 }
                 if active.tcp_stack.poll_due(now) {
-                    active.tcp_stack.refill_listeners();
+                    active.tcp_stack.refill_listeners(&mut refill);
                     // Refill may have exposed other work. Only predict sleep
                     // while the non-TCP snapshot still permits a short pass.
                     let handoff = self.can_handoff(

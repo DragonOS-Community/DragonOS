@@ -19,11 +19,11 @@ use x86::segmentation::SegmentSelector;
 
 use crate::{
     exception::InterruptArch,
-    libs::spinlock::{SpinLock, SpinLockGuard},
+    libs::spinlock::SpinLock,
     mm::{percpu::PerCpu, VirtAddr},
     process::{
         fork::{CloneFlags, KernelCloneArgs},
-        KernelStack, ProcessControlBlock, ProcessFlags, ProcessManager, PROCESS_SWITCH_RESULT,
+        KernelStack, ProcessControlBlock, ProcessFlags, ProcessManager, SwitchOwner, SwitchTarget,
     },
     smp::cpu::smp_cpu_manager,
     syscall::Syscall,
@@ -721,7 +721,11 @@ impl ProcessManager {
     ///
     /// - `prev`：上一个进程的pcb
     /// - `next`：下一个进程的pcb
-    pub unsafe fn switch_process(prev: Arc<ProcessControlBlock>, next: Arc<ProcessControlBlock>) {
+    pub unsafe fn switch_process(
+        prev: Arc<ProcessControlBlock>,
+        next: Arc<ProcessControlBlock>,
+        migrate_prev_to: Option<crate::smp::cpu::ProcessorId>,
+    ) {
         assert!(!CurrentIrqArch::is_irq_enabled());
 
         // 保存浮点寄存器
@@ -820,15 +824,8 @@ impl ProcessManager {
         compiler_fence(Ordering::SeqCst);
         // 切换内核栈
 
-        // 获取arch info的锁，并强制泄露其守卫（切换上下文后，在switch_finish_hook中会释放锁）
-        let next_arch = SpinLockGuard::leak(next.arch_info_irqsave()) as *mut ArchPCBInfo;
-        let prev_arch = SpinLockGuard::leak(prev.arch_info_irqsave()) as *mut ArchPCBInfo;
-
+        let (prev_arch, next_arch) = Self::lock_switch_contexts(&prev, &next);
         (*prev_arch).rip = switch_back as usize;
-
-        // 恢复当前的 preempt count*2
-        ProcessManager::preempt_enable_current();
-        ProcessManager::preempt_enable_current();
 
         // 切换tss
         #[cfg(not(feature = "pvm"))]
@@ -838,12 +835,12 @@ impl ProcessManager {
             tss.set_rsp(x86::Ring::Ring0, stack);
             tss.prepare_io_bitmap((*next_arch).io_bitmap.is_some());
         }
-        PROCESS_SWITCH_RESULT.as_mut().unwrap().get_mut().prev_pcb = Some(prev);
-        PROCESS_SWITCH_RESULT.as_mut().unwrap().get_mut().next_pcb = Some(next);
-        // debug!("switch tss ok");
+        let target = SwitchTarget::new(migrate_prev_to);
+        let prev = SwitchOwner::new(prev);
+        let next = SwitchOwner::new(next);
         compiler_fence(Ordering::SeqCst);
         // 正式切换上下文
-        switch_to_inner(prev_arch, next_arch);
+        switch_to_inner(prev, next, target, prev_arch, next_arch);
     }
 
     #[cfg(not(feature = "pvm"))]
@@ -884,62 +881,59 @@ impl ProcessManager {
     }
 }
 
-/// 保存上下文，然后切换进程，接着jmp到`switch_finish_hook`钩子函数
+/// Save the outgoing context and invoke the switch hook on the incoming stack.
 #[unsafe(naked)]
-unsafe extern "sysv64" fn switch_to_inner(prev: *mut ArchPCBInfo, next: *mut ArchPCBInfo) {
+unsafe extern "sysv64" fn switch_to_inner(
+    _prev: SwitchOwner,
+    _next: SwitchOwner,
+    _target: SwitchTarget,
+    prev: *mut ArchPCBInfo,
+    next: *mut ArchPCBInfo,
+) {
     core::arch::naked_asm!(
-        // As a quick reminder for those who are unfamiliar with the System V ABI (extern "C"):
-        //
-        // - the current parameters are passed in the registers `rdi`, `rsi`,
-        // - we can modify scratch registers, e.g. rax
-        // - we cannot change callee-preserved registers arbitrarily, e.g. rbx, which is why we
-        //   store them here in the first place.
+        // rdi, rsi and rdx pass straight through to the hook on the
+        // incoming stack. Only rcx and r8 address the architecture state.
         concat!("
         // Save old registers, and load new ones
-        mov [rdi + {off_rbx}], rbx
-        mov rbx, [rsi + {off_rbx}]
+        mov [rcx + {off_rbx}], rbx
+        mov rbx, [r8 + {off_rbx}]
 
-        mov [rdi + {off_r12}], r12
-        mov r12, [rsi + {off_r12}]
+        mov [rcx + {off_r12}], r12
+        mov r12, [r8 + {off_r12}]
 
-        mov [rdi + {off_r13}], r13
-        mov r13, [rsi + {off_r13}]
+        mov [rcx + {off_r13}], r13
+        mov r13, [r8 + {off_r13}]
 
-        mov [rdi + {off_r14}], r14
-        mov r14, [rsi + {off_r14}]
+        mov [rcx + {off_r14}], r14
+        mov r14, [r8 + {off_r14}]
 
-        mov [rdi + {off_r15}], r15
-        mov r15, [rsi + {off_r15}]
+        mov [rcx + {off_r15}], r15
+        mov r15, [r8 + {off_r15}]
 
-        mov [rdi + {off_rbp}], rbp
-        mov rbp, [rsi + {off_rbp}]
+        mov [rcx + {off_rbp}], rbp
+        mov rbp, [r8 + {off_rbp}]
 
-        mov [rdi + {off_rsp}], rsp
-        mov rsp, [rsi + {off_rsp}]
+        mov [rcx + {off_rsp}], rsp
+        mov rsp, [r8 + {off_rsp}]
 
         .if {native_flags}
         // // push RFLAGS (can only be modified via stack)
         pushfq
         // // pop RFLAGS into `self.rflags`
-        pop QWORD PTR [rdi + {off_rflags}]
+        pop QWORD PTR [rcx + {off_rflags}]
 
         // // push `next.rflags`
-        push QWORD PTR [rsi + {off_rflags}]
+        push QWORD PTR [r8 + {off_rflags}]
         // // pop into RFLAGS
         popfq
         .endif
 
         // push next rip to stack
-        push QWORD PTR [rsi + {off_rip}]
+        push QWORD PTR [r8 + {off_rip}]
 
 
-        // When we return, we cannot even guarantee that the return address on the stack, points to
-        // the calling function. Thus, we have to execute this Rust hook by
-        // ourselves, which will unlock the contexts before the later switch.
-
-        .if {native_flags}
-        jmp {switch_hook}
-        .else
+        // Fresh and resumed stacks can differ in alignment. Preserve the
+        // restored stack and r12 across an ABI-aligned call in both modes.
         push r12
         mov r12, rsp
         and rsp, -16
@@ -947,7 +941,6 @@ unsafe extern "sysv64" fn switch_to_inner(prev: *mut ArchPCBInfo, next: *mut Arc
         mov rsp, r12
         pop r12
         ret
-        .endif
         "),
 
         off_rflags = const(offset_of!(ArchPCBInfo, rflags)),

@@ -1,4 +1,3 @@
-use crate::libs::spinlock::SpinLockGuard;
 use alloc::sync::{Arc, Weak};
 use core::{
     arch::asm,
@@ -21,7 +20,7 @@ use crate::{
     process::{
         fork::{CloneFlags, KernelCloneArgs},
         switch_finish_hook, KernelStack, ProcessControlBlock, ProcessFlags, ProcessManager,
-        PROCESS_SWITCH_RESULT,
+        SwitchOwner, SwitchTarget,
     },
     smp::cpu::ProcessorId,
 };
@@ -34,6 +33,9 @@ use super::{
 pub mod idle;
 pub mod kthread;
 pub mod syscall;
+
+// First entry uses the trap frame address as the stack for the switch hook.
+const _: () = assert!(TrapFrame::SIZE == TrapFrame::SIZE_ON_STACK);
 
 pub unsafe fn arch_switch_to_user(trap_frame: TrapFrame) -> ! {
     // 以下代码不能发生中断
@@ -149,7 +151,11 @@ impl ProcessManager {
     /// - `next`：下一个进程的pcb
     ///
     /// 参考: https://code.dragonos.org.cn/xref/linux-6.6.21/arch/riscv/include/asm/switch_to.h#76
-    pub unsafe fn switch_process(prev: Arc<ProcessControlBlock>, next: Arc<ProcessControlBlock>) {
+    pub unsafe fn switch_process(
+        prev: Arc<ProcessControlBlock>,
+        next: Arc<ProcessControlBlock>,
+        migrate_prev_to: Option<crate::smp::cpu::ProcessorId>,
+    ) {
         assert!(!CurrentIrqArch::is_irq_enabled());
         // debug!(
         //     "riscv switch process: prev: {:?}, next: {:?}",
@@ -224,19 +230,13 @@ impl ProcessManager {
 
         // debug!("current sum={}, prev sum={}, next_sum={}", riscv::register::sstatus::read().sum(), prev.arch_info_irqsave().sstatus.sum(), next.arch_info_irqsave().sstatus.sum());
 
-        // 获取arch info的锁，并强制泄露其守卫（切换上下文后，在switch_finish_hook中会释放锁）
-        let next_arch = SpinLockGuard::leak(next.arch_info_irqsave()) as *mut ArchPCBInfo;
-        let prev_arch = SpinLockGuard::leak(prev.arch_info_irqsave()) as *mut ArchPCBInfo;
-
-        // 恢复当前的 preempt count*2
-        ProcessManager::preempt_enable_current();
-        ProcessManager::preempt_enable_current();
-        PROCESS_SWITCH_RESULT.as_mut().unwrap().get_mut().prev_pcb = Some(prev);
-        PROCESS_SWITCH_RESULT.as_mut().unwrap().get_mut().next_pcb = Some(next);
-        // debug!("riscv switch process: before to inner");
+        let (prev_arch, next_arch) = Self::lock_switch_contexts(&prev, &next);
+        let target = SwitchTarget::new(migrate_prev_to);
+        let prev = SwitchOwner::new(prev);
+        let next = SwitchOwner::new(next);
         compiler_fence(Ordering::SeqCst);
         // 正式切换上下文
-        switch_to_inner(prev_arch, next_arch);
+        switch_to_inner(prev, next, target, prev_arch, next_arch);
     }
 
     fn switch_process_fpu(prev: &Arc<ProcessControlBlock>, next: &Arc<ProcessControlBlock>) {
@@ -266,58 +266,58 @@ impl ProcessManager {
 ///
 /// 参考 https://code.dragonos.org.cn/xref/linux-6.6.21/arch/riscv/kernel/entry.S#233
 #[unsafe(naked)]
-unsafe extern "C" fn switch_to_inner(prev: *mut ArchPCBInfo, next: *mut ArchPCBInfo) {
+unsafe extern "C" fn switch_to_inner(
+    _prev: SwitchOwner,
+    _next: SwitchOwner,
+    _target: SwitchTarget,
+    prev: *mut ArchPCBInfo,
+    next: *mut ArchPCBInfo,
+) {
     core::arch::naked_asm!(concat!(
         "
-            sd ra, {off_ra}(a0)
-            sd sp, {off_sp}(a0)
-            sd s0, {off_s0}(a0)
-            sd s1, {off_s1}(a0)
-            sd s2, {off_s2}(a0)
-            sd s3, {off_s3}(a0)
-            sd s4, {off_s4}(a0)
-            sd s5, {off_s5}(a0)
-            sd s6, {off_s6}(a0)
-            sd s7, {off_s7}(a0)
-            sd s8, {off_s8}(a0)
-            sd s9, {off_s9}(a0)
-            sd s10, {off_s10}(a0)
-            sd s11, {off_s11}(a0)
+            sd ra, {off_ra}(a3)
+            sd sp, {off_sp}(a3)
+            sd s0, {off_s0}(a3)
+            sd s1, {off_s1}(a3)
+            sd s2, {off_s2}(a3)
+            sd s3, {off_s3}(a3)
+            sd s4, {off_s4}(a3)
+            sd s5, {off_s5}(a3)
+            sd s6, {off_s6}(a3)
+            sd s7, {off_s7}(a3)
+            sd s8, {off_s8}(a3)
+            sd s9, {off_s9}(a3)
+            sd s10, {off_s10}(a3)
+            sd s11, {off_s11}(a3)
 
             csrr t0, sstatus
-            sd t0, {off_sstatus}(a0)
+            sd t0, {off_sstatus}(a3)
 
 
-            ld sp, {off_sp}(a1)
-            ld s0, {off_s0}(a1)
-            ld s1, {off_s1}(a1)
-            ld s2, {off_s2}(a1)
-            ld s3, {off_s3}(a1)
-            ld s4, {off_s4}(a1)
-            ld s5, {off_s5}(a1)
-            ld s6, {off_s6}(a1)
-            ld s7, {off_s7}(a1)
-            ld s8, {off_s8}(a1)
-            ld s9, {off_s9}(a1)
-            ld s10, {off_s10}(a1)
-            ld s11, {off_s11}(a1)
+            ld sp, {off_sp}(a4)
+            ld s0, {off_s0}(a4)
+            ld s1, {off_s1}(a4)
+            ld s2, {off_s2}(a4)
+            ld s3, {off_s3}(a4)
+            ld s4, {off_s4}(a4)
+            ld s5, {off_s5}(a4)
+            ld s6, {off_s6}(a4)
+            ld s7, {off_s7}(a4)
+            ld s8, {off_s8}(a4)
+            ld s9, {off_s9}(a4)
+            ld s10, {off_s10}(a4)
+            ld s11, {off_s11}(a4)
 
-            // Preserve the next PCB pointer and keep the stack ABI-aligned.
+            // a0-a2 carry the owned handoff. Capture the continuation
+            // before the hook releases the incoming architecture lock.
+            ld t0, {off_ra}(a4)
             addi sp, sp, -16
-            sd a1, 0(sp)
-
-            ld a0, {off_sstatus}(a1)
-            csrw sstatus, a0
-            
-            // The hook can be outside the range of a JAL.
+            sd t0, 0(sp)
+            ld t0, {off_sstatus}(a4)
+            csrw sstatus, t0
             call {switch_finish_hook}
-
-            // restore a1
-            ld a1, 0(sp)
+            ld ra, 0(sp)
             addi sp, sp, 16
-            ld sp, {off_sp}(a1)
-            ld ra, {off_ra}(a1)
-            
             ret
 
         "

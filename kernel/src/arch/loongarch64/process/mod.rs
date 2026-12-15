@@ -75,7 +75,11 @@ impl ProcessManager {
     ///
     /// - `prev`：上一个进程的pcb
     /// - `next`：下一个进程的pcb
-    pub unsafe fn switch_process(prev: Arc<ProcessControlBlock>, next: Arc<ProcessControlBlock>) {
+    pub unsafe fn switch_process(
+        prev: Arc<ProcessControlBlock>,
+        next: Arc<ProcessControlBlock>,
+        _migrate_prev_to: Option<crate::smp::cpu::ProcessorId>,
+    ) {
         assert!(!CurrentIrqArch::is_irq_enabled());
         todo!("la64: switch_process");
     }

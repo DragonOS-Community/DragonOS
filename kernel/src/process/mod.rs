@@ -62,7 +62,6 @@ pub(crate) use manager::{
 #[allow(unused_imports)]
 pub use manager::{
     max_threads, nr_context_switches, nr_threads, set_max_threads, total_forks, ProcessManager,
-    SwitchResult, PROCESS_SWITCH_RESULT,
 };
 use manager::{PTRACE_RELATION_LOCK, __PROCESS_MANAGEMENT_INIT_DONE};
 pub(crate) use process_group::Pgid;
@@ -77,15 +76,50 @@ pub fn process_init() {
     ProcessManager::init();
 }
 
-/// Context switch hook function. When this function returns, a context switch
-/// will occur.
-#[cfg(target_arch = "x86_64")]
-#[inline(never)]
-pub unsafe extern "sysv64" fn switch_finish_hook() {
-    ProcessManager::switch_finish_hook();
+/// A single strong reference transferred through the switch ABI. The outgoing
+/// stack may never resume, so neither owner can be borrowed from that stack.
+#[repr(transparent)]
+pub(crate) struct SwitchOwner(*const ());
+
+impl SwitchOwner {
+    #[inline]
+    pub(crate) fn new(task: alloc::sync::Arc<ProcessControlBlock>) -> Self {
+        Self(alloc::sync::Arc::into_raw(task).cast())
+    }
+
+    #[inline]
+    unsafe fn into_task(self) -> alloc::sync::Arc<ProcessControlBlock> {
+        // SAFETY: the private constructor transferred exactly one Arc.
+        unsafe { alloc::sync::Arc::from_raw(self.0.cast()) }
+    }
 }
-#[cfg(target_arch = "riscv64")]
+
+/// Encode the optional destination in one register without depending on
+/// Option's layout or reserving any processor identifier.
+#[repr(transparent)]
+pub(crate) struct SwitchTarget(u64);
+
+impl SwitchTarget {
+    #[inline]
+    pub(crate) fn new(cpu: Option<crate::smp::cpu::ProcessorId>) -> Self {
+        Self(cpu.map_or(u64::MAX, |id| u64::from(id.data())))
+    }
+
+    #[inline]
+    fn cpu(self) -> Option<crate::smp::cpu::ProcessorId> {
+        (self.0 != u64::MAX).then(|| crate::smp::cpu::ProcessorId::new(self.0 as u32))
+    }
+}
+
+/// # Safety
+/// Only the switch trampoline may call this, once on the incoming stack,
+/// with both architecture locks held and the three arguments intact.
+#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
 #[inline(never)]
-pub unsafe extern "C" fn switch_finish_hook() {
-    ProcessManager::switch_finish_hook();
+pub(crate) unsafe extern "C" fn switch_finish_hook(
+    prev: SwitchOwner,
+    next: SwitchOwner,
+    target: SwitchTarget,
+) {
+    unsafe { ProcessManager::switch_finish_hook(prev.into_task(), next.into_task(), target.cpu()) };
 }

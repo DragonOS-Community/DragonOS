@@ -655,6 +655,31 @@ pub(crate) fn run_resource_birth_selftest(
 // A remote observer may sample a task's depth, but only the executing
 // task may change it. Resolve the running stack even during a switch.
 impl ProcessManager {
+    /// Lock both architecture contexts for the switch trampoline.
+    ///
+    /// # Safety
+    /// IRQs must stay masked. The caller must own both running slots, be
+    /// switching away from prev, and transfer the locks to switch_finish_hook
+    /// exactly once without scheduling or returning in between.
+    #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
+    #[inline]
+    pub(crate) unsafe fn lock_switch_contexts(
+        prev: &Arc<ProcessControlBlock>,
+        next: &Arc<ProcessControlBlock>,
+    ) -> (*mut ArchPCBInfo, *mut ArchPCBInfo) {
+        debug_assert!(!CurrentIrqArch::is_irq_enabled());
+        debug_assert!(Self::is_current(prev));
+        debug_assert!(!Arc::ptr_eq(prev, next));
+
+        let next_arch = SpinLockGuard::leak(next.arch_info_irqsave()) as *mut ArchPCBInfo;
+        let prev_arch = SpinLockGuard::leak(prev.arch_info_irqsave()) as *mut ArchPCBInfo;
+        // Both guards pinned the outgoing task. The incoming stack only
+        // unlocks the contexts and must not inherit either preemption pin.
+        let depth = prev.preempt_count.fetch_sub(2, Ordering::SeqCst);
+        debug_assert!(depth >= 2);
+        (prev_arch, next_arch)
+    }
+
     #[inline(always)]
     pub(super) fn preempt_disable_current() {
         Self::current_pcb()

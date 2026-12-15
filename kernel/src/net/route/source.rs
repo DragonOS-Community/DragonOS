@@ -349,7 +349,7 @@ pub(crate) fn resolve_ipv6_output_route(
     }
     let devices = netns.device_list();
     let router = netns.router();
-    let routes = super::lock_output_routes(&router, devices);
+    let routes = super::lock_output_routes(router, devices);
     let route = routes
         .lookup_with_source(destination, required_oif, fixed_source)
         .ok_or(SystemError::ENETUNREACH)?

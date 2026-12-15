@@ -602,7 +602,7 @@ fn lookup_ipv6_input_route(
 ) -> Result<Vec<RouteNlSegment>, SystemError> {
     let decision = {
         let router = netns.router();
-        let routes = route::lock_output_routes(&router, netns.device_list());
+        let routes = route::lock_output_routes(router, netns.device_list());
         if routes.ingress_device(iif).is_none() {
             return Err(SystemError::ENODEV);
         }

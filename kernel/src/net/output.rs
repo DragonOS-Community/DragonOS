@@ -101,7 +101,7 @@ fn route_after_output(
         return Ok((route, None));
     }
     let router = netns.router();
-    let mut routes = super::route::lock_output_routes(&router, netns.device_list());
+    let mut routes = super::route::lock_output_routes(router, netns.device_list());
     if initial_destination != new_destination {
         route = routes
             .lookup_with_source(new_destination, route.required_oif, source)
@@ -529,7 +529,7 @@ fn submit_ipv6(
     let router = netns.router();
     let output_routes = ruleset
         .ipv6_hook_requires_route_lookup(NftIpv4Hook::LocalOut)
-        .then(|| super::route::lock_output_routes(&router, netns.device_list()));
+        .then(|| super::route::lock_output_routes(router, netns.device_list()));
     let resolve = |address, source, device| {
         output_routes
             .as_ref()
@@ -602,7 +602,7 @@ fn submit_ipv6(
     )?;
     let post_routes = ruleset
         .ipv6_hook_requires_route_lookup(NftIpv4Hook::PostRouting)
-        .then(|| super::route::lock_output_routes(&router, netns.device_list()));
+        .then(|| super::route::lock_output_routes(router, netns.device_list()));
     let resolve = |address, source, device| {
         post_routes
             .as_ref()

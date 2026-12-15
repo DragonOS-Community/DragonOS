@@ -208,7 +208,7 @@ pub(crate) fn learn(
     let mtu = feedback.mtu()?;
     let (source, destination) = crate::net::icmp_error::routed_quote_flow(netns, feedback);
     let router = netns.router();
-    let routes = super::lock_output_routes(&router, netns.device_list());
+    let routes = super::lock_output_routes(router, netns.device_list());
     let route = lookup_output_route(
         &routes,
         required_oif,

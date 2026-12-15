@@ -113,7 +113,7 @@ impl<'a> BridgeIpHooks<'a> {
         let needs_addresses = masquerade || self.ruleset.requires_redirect(self.version, hook);
         let router = self.netns.router();
         let mut routes = (needs_lookup || needs_addresses)
-            .then(|| lock_output_routes(&router, self.netns.device_list()));
+            .then(|| lock_output_routes(router, self.netns.device_list()));
         if needs_addresses
             && routes.as_mut().is_some_and(|routes| {
                 if masquerade && self.version == IpVersion::Ipv4 {

@@ -255,7 +255,7 @@ impl BridgeDriver {
             let source = Ipv4Packet::new_unchecked(frame.ip()).src_addr();
             if source.is_loopback() || destination.is_loopback() {
                 let router = netns.router();
-                let routes = crate::net::route::lock_output_routes(&router, netns.device_list());
+                let routes = crate::net::route::lock_output_routes(router, netns.device_list());
                 if !routes.allows_ipv4_loopback_ingress(ingress_ifindex, source) {
                     return;
                 }

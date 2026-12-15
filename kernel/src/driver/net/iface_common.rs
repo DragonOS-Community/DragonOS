@@ -259,6 +259,18 @@ enum PollModeRecheck {
     Authoritative,
 }
 
+struct PollPolicy<'a> {
+    nft_ruleset: Option<Arc<crate::net::nftables::RulesetSnapshot>>,
+    nft_device_names: crate::net::nftables::NftDeviceNames,
+    authoritative_output: bool,
+    configured_output: bool,
+    ipv6_forwarding: bool,
+    explicit_broadcast_ingress: bool,
+    ct_active: bool,
+    needs_routed_poll: bool,
+    route_policy: Option<crate::net::route::OutputRouteGuard<'a>>,
+}
+
 impl fmt::Debug for IfaceCommon {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IfaceCommon")
@@ -941,6 +953,81 @@ impl IfaceCommon {
         }
     }
 
+    fn prepare_poll_policy<'a>(
+        &self,
+        netns: Option<&'a Arc<NetNamespace>>,
+        scope: IfacePollScope,
+        force_authoritative: bool,
+        route_ingress: bool,
+    ) -> Option<PollPolicy<'a>> {
+        let nft_ruleset = netns.map(|netns| netns.nftables().snapshot());
+        let nft_device_names = match (netns, nft_ruleset.as_ref()) {
+            (Some(netns), Some(ruleset)) if ruleset.requires_iface_names() => {
+                match crate::net::nftables::NftDeviceNames::snapshot(netns) {
+                    Ok(names) => names,
+                    Err(_) => return None,
+                }
+            }
+            _ => crate::net::nftables::NftDeviceNames::empty(),
+        };
+        let authoritative_output = force_authoritative
+            || netns.is_some_and(|netns| netns.router().requires_authoritative_output());
+        let configured_output = netns.is_some_and(crate::net::neighbor::has_ethernet_entries);
+        let ipv6_forwarding = netns.is_some_and(|netns| netns.ipv6_forwarding_enabled());
+        let explicit_broadcast_ingress =
+            netns.is_some_and(|netns| netns.has_explicit_ipv4_broadcast());
+        let ct_active = netns.is_some_and(|netns| netns.conntrack().is_active());
+        let requires_nat_addresses = nft_ruleset.as_ref().is_some_and(|ruleset| {
+            [
+                smoltcp::wire::IpVersion::Ipv4,
+                smoltcp::wire::IpVersion::Ipv6,
+            ]
+            .into_iter()
+            .any(|version| {
+                ruleset.requires_masquerade(version, crate::net::nftables::NftIpv4Hook::PostRouting)
+                    || ruleset
+                        .requires_redirect(version, crate::net::nftables::NftIpv4Hook::PreRouting)
+            })
+        });
+        let needs_routed_poll = self.needs_namespace_routing()
+            || route_ingress
+            || scope == IfacePollScope::LocalOnly
+            || authoritative_output
+            || configured_output
+            || ipv6_forwarding
+            || explicit_broadcast_ingress
+            || ct_active
+            || requires_nat_addresses
+            || nft_ruleset.as_ref().is_some_and(|ruleset| {
+                ruleset.requires_route_lookup() || ruleset.has_output_hook()
+            });
+        // ARP ownership needs the namespace FIB even on an otherwise
+        // unfiltered Ethernet fast path. A read view alone must not
+        // switch IP output backends or local-input polling modes.
+        let needs_route_view = needs_routed_poll || self.type_ == InterfaceType::ETHER;
+        let mut route_policy = netns
+            .filter(|_| needs_route_view)
+            .map(|ns| crate::net::route::lock_output_routes(ns.router(), ns.device_list()));
+        if requires_nat_addresses
+            && route_policy
+                .as_mut()
+                .is_none_or(|routes| routes.prepare_masquerade_addresses().is_err())
+        {
+            return None;
+        }
+        Some(PollPolicy {
+            nft_ruleset,
+            nft_device_names,
+            authoritative_output,
+            configured_output,
+            ipv6_forwarding,
+            explicit_broadcast_ingress,
+            ct_active,
+            needs_routed_poll,
+            route_policy,
+        })
+    }
+
     pub fn poll<D>(&self, device: &mut D) -> bool
     where
         D: smoltcp::phy::Device + ?Sized,
@@ -971,7 +1058,20 @@ impl IfaceCommon {
             let mut raw_batch = Box::try_new(RawIngressBatch::default()).ok();
             let mut raw_retirement = Vec::new();
             let netns = self.net_namespace();
-            let nft_ruleset = netns.as_ref().map(|netns| netns.nftables().snapshot());
+            let Some(PollPolicy {
+                nft_ruleset,
+                nft_device_names,
+                authoritative_output,
+                configured_output,
+                ipv6_forwarding,
+                explicit_broadcast_ingress,
+                ct_active,
+                needs_routed_poll,
+                route_policy,
+            }) = self.prepare_poll_policy(netns.as_ref(), scope, force_authoritative, false)
+            else {
+                return false;
+            };
             let nft_ruleset_changed = || {
                 netns
                     .as_ref()
@@ -980,83 +1080,11 @@ impl IfaceCommon {
                         pinned.generation != netns.nftables().generation()
                     })
             };
-            let nft_device_names = match (netns.as_ref(), nft_ruleset.as_ref()) {
-                (Some(netns), Some(ruleset)) if ruleset.requires_iface_names() => {
-                    match crate::net::nftables::NftDeviceNames::snapshot(netns) {
-                        Ok(names) => names,
-                        Err(_) => return false,
-                    }
-                }
-                _ => crate::net::nftables::NftDeviceNames::empty(),
-            };
-            let authoritative_output = force_authoritative
-                || netns
-                    .as_ref()
-                    .is_some_and(|netns| netns.router().requires_authoritative_output());
-            let configured_output = netns
-                .as_ref()
-                .is_some_and(crate::net::neighbor::has_ethernet_entries);
-            let ipv6_forwarding = netns
-                .as_ref()
-                .is_some_and(|netns| netns.ipv6_forwarding_enabled());
-            let explicit_broadcast_ingress = netns
-                .as_ref()
-                .is_some_and(|netns| netns.has_explicit_ipv4_broadcast());
-            let ct_active = netns
-                .as_ref()
-                .is_some_and(|netns| netns.conntrack().is_active());
-            let requires_nat_addresses = nft_ruleset.as_ref().is_some_and(|ruleset| {
-                [
-                    smoltcp::wire::IpVersion::Ipv4,
-                    smoltcp::wire::IpVersion::Ipv6,
-                ]
-                .into_iter()
-                .any(|version| {
-                    ruleset.requires_masquerade(
-                        version,
-                        crate::net::nftables::NftIpv4Hook::PostRouting,
-                    ) || ruleset
-                        .requires_redirect(version, crate::net::nftables::NftIpv4Hook::PreRouting)
-                })
-            });
-            let needs_routed_poll = self.needs_namespace_routing()
-                || scope == IfacePollScope::LocalOnly
-                || authoritative_output
-                || configured_output
-                || ipv6_forwarding
-                || explicit_broadcast_ingress
-                || ct_active
-                || requires_nat_addresses
-                || nft_ruleset.as_ref().is_some_and(|ruleset| {
-                    ruleset.requires_route_lookup() || ruleset.has_output_hook()
-                });
-            // ARP ownership needs the namespace FIB even on an otherwise
-            // unfiltered Ethernet fast path. A read view alone must not
-            // switch IP output backends or local-input polling modes.
-            let needs_route_view = needs_routed_poll || self.type_ == InterfaceType::ETHER;
-            let router = if needs_route_view {
-                netns.as_ref().map(|netns| netns.router())
-            } else {
-                None
-            };
-            let mut route_policy = router.as_ref().and_then(|router| {
-                netns
-                    .as_ref()
-                    .map(|netns| crate::net::route::lock_output_routes(router, netns.device_list()))
-            });
-            if requires_nat_addresses
-                && route_policy
-                    .as_mut()
-                    .is_none_or(|routes| routes.prepare_masquerade_addresses().is_err())
-            {
-                return false;
-            }
             let routed_this_round = needs_routed_poll && route_policy.is_some();
             let owner_is_up = scope == IfacePollScope::Full;
 
             let Some(_poll_guard) = self.enter_poll_epoch(namespace_epoch) else {
                 drop(route_policy);
-                drop(router);
                 continue;
             };
             let socket_set = self.sockets.read().clone();
@@ -1067,7 +1095,6 @@ impl IfaceCommon {
                 drop(interface);
                 drop(sockets);
                 drop(route_policy);
-                drop(router);
                 continue;
             }
             let configured_neighbors = netns.as_ref().and_then(|netns| {
@@ -1090,7 +1117,6 @@ impl IfaceCommon {
                 drop(interface);
                 drop(sockets);
                 drop(route_policy);
-                drop(router);
                 force_authoritative |= restart == PollModeRecheck::Authoritative;
                 continue;
             }
@@ -1253,7 +1279,6 @@ impl IfaceCommon {
             drop(interface);
             drop(sockets);
             drop(route_policy);
-            drop(router);
             for work in ingress_work.drain(..) {
                 work.execute();
             }
@@ -1368,7 +1393,21 @@ impl IfaceCommon {
             let mut raw_batch = Box::try_new(RawIngressBatch::default()).ok();
             let mut raw_retirement = Vec::new();
             let netns = self.net_namespace();
-            let nft_ruleset = netns.as_ref().map(|netns| netns.nftables().snapshot());
+            let Some(PollPolicy {
+                nft_ruleset,
+                nft_device_names,
+                authoritative_output,
+                configured_output,
+                ipv6_forwarding,
+                explicit_broadcast_ingress,
+                ct_active,
+                needs_routed_poll,
+                route_policy,
+            }) =
+                self.prepare_poll_policy(netns.as_ref(), scope, force_authoritative, route_ingress)
+            else {
+                return napi::NapiPollResult::new(0, true);
+            };
             let nft_ruleset_changed = || {
                 netns
                     .as_ref()
@@ -1377,83 +1416,11 @@ impl IfaceCommon {
                         pinned.generation != netns.nftables().generation()
                     })
             };
-            let nft_device_names = match (netns.as_ref(), nft_ruleset.as_ref()) {
-                (Some(netns), Some(ruleset)) if ruleset.requires_iface_names() => {
-                    match crate::net::nftables::NftDeviceNames::snapshot(netns) {
-                        Ok(names) => names,
-                        Err(_) => return napi::NapiPollResult::new(0, true),
-                    }
-                }
-                _ => crate::net::nftables::NftDeviceNames::empty(),
-            };
-            let authoritative_output = force_authoritative
-                || netns
-                    .as_ref()
-                    .is_some_and(|netns| netns.router().requires_authoritative_output());
-            let configured_output = netns
-                .as_ref()
-                .is_some_and(crate::net::neighbor::has_ethernet_entries);
-            let ipv6_forwarding = netns
-                .as_ref()
-                .is_some_and(|netns| netns.ipv6_forwarding_enabled());
-            let explicit_broadcast_ingress = netns
-                .as_ref()
-                .is_some_and(|netns| netns.has_explicit_ipv4_broadcast());
-            let ct_active = netns
-                .as_ref()
-                .is_some_and(|netns| netns.conntrack().is_active());
-            let requires_nat_addresses = nft_ruleset.as_ref().is_some_and(|ruleset| {
-                [
-                    smoltcp::wire::IpVersion::Ipv4,
-                    smoltcp::wire::IpVersion::Ipv6,
-                ]
-                .into_iter()
-                .any(|version| {
-                    ruleset.requires_masquerade(
-                        version,
-                        crate::net::nftables::NftIpv4Hook::PostRouting,
-                    ) || ruleset
-                        .requires_redirect(version, crate::net::nftables::NftIpv4Hook::PreRouting)
-                })
-            });
-            let needs_routed_poll = self.needs_namespace_routing()
-                || scope == IfacePollScope::LocalOnly
-                || authoritative_output
-                || configured_output
-                || route_ingress
-                || ipv6_forwarding
-                || explicit_broadcast_ingress
-                || ct_active
-                || requires_nat_addresses
-                || nft_ruleset.as_ref().is_some_and(|ruleset| {
-                    ruleset.requires_route_lookup() || ruleset.has_output_hook()
-                });
-            // Keep ARP address ownership independent of nft/conntrack and
-            // of the IP TX backend selected for this NAPI round.
-            let needs_route_view = needs_routed_poll || self.type_ == InterfaceType::ETHER;
-            let router = if needs_route_view {
-                netns.as_ref().map(|netns| netns.router())
-            } else {
-                None
-            };
-            let mut route_policy = router.as_ref().and_then(|router| {
-                netns
-                    .as_ref()
-                    .map(|netns| crate::net::route::lock_output_routes(router, netns.device_list()))
-            });
-            if requires_nat_addresses
-                && route_policy
-                    .as_mut()
-                    .is_none_or(|routes| routes.prepare_masquerade_addresses().is_err())
-            {
-                return napi::NapiPollResult::new(0, true);
-            }
             let routed_this_round = needs_routed_poll && route_policy.is_some();
             let owner_is_up = scope == IfacePollScope::Full;
 
             let Some(_poll_guard) = self.enter_poll_epoch(namespace_epoch) else {
                 drop(route_policy);
-                drop(router);
                 continue;
             };
             let socket_set = self.sockets.read().clone();
@@ -1464,7 +1431,6 @@ impl IfaceCommon {
                 drop(interface);
                 drop(sockets);
                 drop(route_policy);
-                drop(router);
                 continue;
             }
             let configured_neighbors = netns.as_ref().and_then(|netns| {
@@ -1484,7 +1450,6 @@ impl IfaceCommon {
                 drop(interface);
                 drop(sockets);
                 drop(route_policy);
-                drop(router);
                 force_authoritative |= restart == PollModeRecheck::Authoritative;
                 continue;
             }
@@ -1753,7 +1718,6 @@ impl IfaceCommon {
             drop(interface);
             drop(sockets);
             drop(route_policy);
-            drop(router);
             for work in ingress_work.drain(..) {
                 work.execute();
             }

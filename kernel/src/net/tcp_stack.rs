@@ -168,7 +168,7 @@ impl TcpStack {
         };
         let (source, destination) = crate::net::icmp_error::routed_quote_flow(namespace, feedback);
         let router = namespace.router();
-        let routes = crate::net::route::lock_output_routes(&router, namespace.device_list());
+        let routes = crate::net::route::lock_output_routes(router, namespace.device_list());
         let mut sockets = self.sockets.lock();
         for (_, socket) in sockets.iter_mut() {
             let smoltcp::socket::Socket::Tcp(socket) = socket else {
@@ -211,7 +211,7 @@ impl TcpStack {
                 continue;
             };
             let learned =
-                crate::net::route::pmtu::learn_on_route(&router, route, source, destination, mtu);
+                crate::net::route::pmtu::learn_on_route(router, route, source, destination, mtu);
             // Cache sharing and this socket's PMTU cookie are separate:
             // an unchanged exception can still require this TCP to shrink.
             socket.schedule_pmtu_retransmit(learned.path);
@@ -548,8 +548,7 @@ impl TcpStack {
                 }
             }
             let router = namespace.router();
-            let mut routes =
-                crate::net::route::lock_output_routes(&router, namespace.device_list());
+            let mut routes = crate::net::route::lock_output_routes(router, namespace.device_list());
             if needs_masquerade_addresses && routes.prepare_masquerade_addresses().is_err() {
                 drop(routes);
                 let mut input = self.input.lock();
@@ -594,7 +593,7 @@ impl TcpStack {
             Ok(device_names) => {
                 let router = namespace.router();
                 let mut routes =
-                    crate::net::route::lock_output_routes(&router, namespace.device_list());
+                    crate::net::route::lock_output_routes(router, namespace.device_list());
                 if needs_masquerade_addresses && routes.prepare_masquerade_addresses().is_err() {
                     snapshot_failed = true;
                     None

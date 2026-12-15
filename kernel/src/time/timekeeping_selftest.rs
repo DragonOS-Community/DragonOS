@@ -486,6 +486,13 @@ pub(crate) fn run_timekeeping_selftests() -> (usize, usize, String) {
         scale_delta(1, 3, 1, 1) == Ok((2, 0)) && scale_delta(7, 1, 3, 7) == Ok((1, 6)),
     );
     report.case(
+        "nanosecond_counter",
+        scale_delta(u64::MAX, 1, 0, 0) == Ok((u64::MAX, 0))
+            && scale_delta(u64::MAX, 1 << 31, 31, (1 << 31) - 1) == Ok((u64::MAX, (1 << 31) - 1))
+            && scale_delta(1, 2, 1, 2) == Err(SystemError::EINVAL)
+            && scale_delta(1, 1, 32, 0) == Ok((0, 1)),
+    );
+    report.case(
         "shift_boundaries",
         scale_delta(3, 2, 0, 0) == Ok((6, 0))
             && scale_delta(0, 1, 63, u64::MAX >> 1) == Ok((0, u64::MAX >> 1))

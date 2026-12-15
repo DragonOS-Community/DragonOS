@@ -1,7 +1,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::{
     cell::UnsafeCell,
-    sync::atomic::{fence, AtomicBool, AtomicU32, Ordering},
+    sync::atomic::{compiler_fence, fence, AtomicBool, AtomicU32, Ordering},
 };
 
 use log::{info, warn};
@@ -285,9 +285,16 @@ fn clear_system_time_msr() {
 }
 
 fn kvm_clock_read() -> Option<u64> {
-    let _guard = PreemptGuard::new();
-    let pvti = this_cpu_pvti()?;
-    Some(pvclock::pvclock_clocksource_read_nowd(pvti))
+    use crate::{arch::CurrentIrqArch, exception::InterruptArch};
+
+    // With local IRQs off, the CPU lookup and pvclock retry loop cannot
+    // migrate. Keep both inside the selected protection interval.
+    let _guard =
+        (cfg!(feature = "pvm") || CurrentIrqArch::is_irq_enabled()).then(PreemptGuard::new);
+    compiler_fence(Ordering::SeqCst);
+    let now = this_cpu_pvti().map(pvclock::pvclock_clocksource_read_nowd);
+    compiler_fence(Ordering::SeqCst);
+    now
 }
 
 /// Scheduler-only nanosecond read, independent of clocksource selection.

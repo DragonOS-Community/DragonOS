@@ -312,6 +312,11 @@ fn scale_delta(
     if mult == 0 || shift >= u64::BITS || fraction as u128 > fraction_mask(shift) {
         return Err(SystemError::EINVAL);
     }
+    // A nanosecond counter advances by whole nanoseconds. A fractional
+    // remainder inherited across a source switch cannot carry here.
+    if u64::from(mult) == (1u64 << shift) {
+        return Ok((delta, fraction));
+    }
     let scaled = delta as u128 * mult as u128 + fraction as u128;
     let elapsed = (scaled >> shift)
         .try_into()

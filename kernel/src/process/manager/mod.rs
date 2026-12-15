@@ -677,7 +677,7 @@ impl ProcessManager {
             // the task non-runnable first; wakeup_stop() may make it runnable
             // again, but leaves the migration enqueue to this owner.
             let still_owns_migration = prev_pcb.sched_info().state().is_runnable()
-                && *prev_pcb.sched_info().on_rq.lock_irqsave() == OnRq::Migrating;
+                && prev_pcb.sched_info().on_rq() == OnRq::Migrating;
             if still_owns_migration {
                 let allowed = pi_guard.cpus_allowed.clone();
                 let dest_cpu =
@@ -686,7 +686,7 @@ impl ProcessManager {
                 // class receives ENQUEUE_MIGRATED and publishes Queued only
                 // after its accounting is committed.
                 enqueue_task_on_cpu(&prev_pcb, dest_cpu, WakeupFlags::WF_MIGRATED, false);
-            } else if *prev_pcb.sched_info().on_rq.lock_irqsave() == OnRq::Migrating {
+            } else if prev_pcb.sched_info().on_rq() == OnRq::Migrating {
                 // An asynchronous stop can win after a Fair task detached
                 // from the source rq. Restore Linux's sleeping-task PELT
                 // attachment before publishing a genuine off-rq state.
@@ -702,9 +702,9 @@ impl ProcessManager {
                         src_rq, &prev_pcb,
                     );
                 }
-                *prev_pcb.sched_info().on_rq.lock_irqsave() = OnRq::None;
+                prev_pcb.sched_info().set_on_rq(OnRq::None);
             }
-            debug_assert_ne!(*prev_pcb.sched_info().on_rq.lock_irqsave(), OnRq::Migrating);
+            debug_assert_ne!(prev_pcb.sched_info().on_rq(), OnRq::Migrating);
             drop(pi_guard);
         }
 

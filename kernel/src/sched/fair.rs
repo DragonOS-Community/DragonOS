@@ -1387,7 +1387,7 @@ impl CfsRunQueue {
     pub fn dequeue_entity(&mut self, se: &Arc<FairSchedEntity>, flags: DequeueFlag) {
         let mut action = UpdateAvgFlags::UPDATE_TG;
 
-        if se.is_task() && *se.pcb().sched_info().on_rq.lock_irqsave() == OnRq::Migrating {
+        if se.is_task() && se.pcb().sched_info().on_rq() == OnRq::Migrating {
             action |= UpdateAvgFlags::DO_DETACH;
         }
 
@@ -1888,7 +1888,7 @@ impl CompletelyFairScheduler {
             return;
         }
 
-        if *pcb.sched_info().on_rq.lock_irqsave() != OnRq::Migrating {
+        if pcb.sched_info().on_rq() != OnRq::Migrating {
             let old_rq = se.cfs_rq().rq();
             let (old_rq, _old_rq_guard) = old_rq.self_lock();
             old_rq.update_rq_clock();
@@ -2251,10 +2251,7 @@ impl Scheduler for CompletelyFairScheduler {
         cfs_rq.place_entity(se.clone(), EnqueueFlag::ENQUEUE_INITIAL);
     }
 
-    fn pick_next_task(
-        rq: &mut CpuRunQueue,
-        _prev: Option<Arc<ProcessControlBlock>>,
-    ) -> Option<Arc<ProcessControlBlock>> {
+    fn pick_next_task(rq: &mut CpuRunQueue) -> Option<Arc<ProcessControlBlock>> {
         'retry: loop {
             let mut cfs_rq = rq.cfs_rq();
             if cfs_rq.nr_running() == 0 {

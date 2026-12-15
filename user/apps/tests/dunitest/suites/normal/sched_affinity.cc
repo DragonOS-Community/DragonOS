@@ -545,6 +545,53 @@ long long MonotonicMilliseconds() {
 
 }  // namespace
 
+TEST_F(SchedAffinityFixture, StoppedChildResumesOnNewCpuAndSleepsAgain) {
+    const int first = FirstCpu(original_);
+    const int second = NextCpu(original_, first);
+    if (second < 0) GTEST_SKIP() << "requires two allowed CPUs";
+
+    constexpr int rounds = 8;
+    WakeupChildren children;
+    children.pids.reserve(1);
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        if (SetOneCpu(0, first) != 0) _exit(1);
+        for (int i = 0; i < rounds; ++i) {
+            if (raise(SIGSTOP) != 0) _exit(2);
+            const int expected = i % 2 == 0 ? second : first;
+            if (CurrentCpu() != expected) _exit(3);
+            if (usleep(1000) != 0 || CurrentCpu() != expected) _exit(4);
+        }
+        _exit(0);
+    }
+    children.pids.push_back(child);
+    const auto start = MonotonicMilliseconds();
+    ASSERT_GE(start, 0);
+    for (int i = 0; i <= rounds; ++i) {
+        int status = 0;
+        for (;;) {
+            const pid_t result = waitpid(child, &status, WUNTRACED | WNOHANG);
+            if (result == child) break;
+            ASSERT_TRUE(result == 0 || (result < 0 && errno == EINTR));
+            const auto now = MonotonicMilliseconds();
+            ASSERT_GE(now, start);
+            ASSERT_LT(now - start, 5000) << "round " << i;
+            usleep(1000);
+        }
+        if (WIFEXITED(status) || WIFSIGNALED(status)) children.pids.clear();
+        if (i == rounds) {
+            ASSERT_TRUE(WIFEXITED(status));
+            EXPECT_EQ(0, WEXITSTATUS(status));
+            return;
+        }
+        ASSERT_TRUE(WIFSTOPPED(status)) << "round " << i << ", status " << status;
+        ASSERT_EQ(SIGSTOP, WSTOPSIG(status));
+        ASSERT_EQ(0, SetOneCpu(child, i % 2 == 0 ? second : first));
+        ASSERT_EQ(0, kill(child, SIGCONT));
+    }
+}
+
 TEST_F(SchedAffinityFixture, TimerWakeupsAndForkBurstCompleteOnBusyCpuPair) {
     const int first = FirstCpu(original_);
     const int second = NextCpu(original_, first);

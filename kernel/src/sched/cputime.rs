@@ -77,7 +77,7 @@ pub(crate) fn task_sched_runtime(task: &ProcessControlBlock) -> u64 {
         let Some(cpu) = task.sched_info().on_cpu() else {
             return task.cputime().sum_exec_runtime.load(Ordering::Relaxed);
         };
-        if *task.sched_info().on_rq.lock_irqsave() != super::OnRq::Queued {
+        if task.sched_info().on_rq() != super::OnRq::Queued {
             return task.cputime().sum_exec_runtime.load(Ordering::Relaxed);
         }
         let binding = cpu_rq(cpu.data() as usize);
@@ -86,7 +86,7 @@ pub(crate) fn task_sched_runtime(task: &ProcessControlBlock) -> u64 {
             continue;
         }
         if core::ptr::eq(Arc::as_ptr(&rq.current()), task)
-            && *task.sched_info().on_rq.lock_irqsave() == super::OnRq::Queued
+            && task.sched_info().on_rq() == super::OnRq::Queued
         {
             rq.update_rq_clock();
             match task.sched_info().sched_class() {

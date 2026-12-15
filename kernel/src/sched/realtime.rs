@@ -512,13 +512,10 @@ impl Scheduler for RealtimeScheduler {
     }
 
     fn pick_task(rq: &mut CpuRunQueue) -> Option<Arc<ProcessControlBlock>> {
-        RealtimeScheduler::pick_next_task(rq, None)
+        RealtimeScheduler::pick_next_task(rq)
     }
 
-    fn pick_next_task(
-        rq: &mut CpuRunQueue,
-        _pcb: Option<Arc<ProcessControlBlock>>,
-    ) -> Option<Arc<ProcessControlBlock>> {
+    fn pick_next_task(rq: &mut CpuRunQueue) -> Option<Arc<ProcessControlBlock>> {
         if rq.rt.is_throttled() {
             return None;
         }

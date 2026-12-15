@@ -60,7 +60,7 @@ pub struct ProcessSchedulerInfo {
     /// A task owns its empty RT node while detached. The owning runqueue
     /// consumes it while queued, even when the task initially uses Fair.
     rt_node: SpinLock<Option<Box<crate::sched::realtime::RtQueueNode>>>,
-    pub on_rq: SpinLock<OnRq>,
+    on_rq: AtomicU8,
     placement: SpinLock<NewTaskPlacement>,
     /// Effective CPU controller css. None uses the boot-safe root CFS rq.
     /// Semantic changes are serialized by pi_lock and the task's owner rq.
@@ -189,7 +189,7 @@ impl ProcessSchedulerInfo {
             sched_class: AtomicU8::new(initial_class.to_u8()),
             sched_entity,
             rt_node: SpinLock::new(Some(rt_node)),
-            on_rq: SpinLock::new(OnRq::None),
+            on_rq: AtomicU8::new(OnRq::None as u8),
             placement: SpinLock::new(NewTaskPlacement::default()),
             cpu_group: SpinLock::new(None),
             // A task starts at the Linux default priority (nice 0). `sched_fork`
@@ -283,6 +283,25 @@ impl ProcessSchedulerInfo {
         while self.running.load(Ordering::Acquire) {
             core::hint::spin_loop();
         }
+    }
+
+    /// Snapshot only. A wakeup must still recheck a queued task under the
+    /// owning rq lock and wait for switch-out before reusing an off-rq stack.
+    #[inline]
+    pub(crate) fn on_rq(&self) -> OnRq {
+        match self.on_rq.load(Ordering::SeqCst) {
+            x if x == OnRq::Queued as u8 => OnRq::Queued,
+            x if x == OnRq::Migrating as u8 => OnRq::Migrating,
+            x if x == OnRq::None as u8 => OnRq::None,
+            _ => unreachable!(),
+        }
+    }
+
+    /// The owner rq serializes transitions. During migration the switch
+    /// tail holds pi_lock until it publishes a stable queue or detaches.
+    #[inline]
+    pub(crate) fn set_on_rq(&self, state: OnRq) {
+        self.on_rq.store(state as u8, Ordering::SeqCst);
     }
 
     #[allow(dead_code)]

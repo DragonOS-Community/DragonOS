@@ -5,9 +5,9 @@ use core::{
 
 use crate::{
     mm::percpu::PerCpu,
-    process::{utils::current_pcb_flags, ProcessFlags},
+    process::{ProcessFlags, ProcessManager},
     rcu::{irq_enter, irq_exit, RcuIrqDisposition},
-    sched::{SchedMode, __schedule},
+    sched::{SchedMode, __schedule_with_current},
     smp::{core::smp_get_processor_id, cpu::ProcessorId},
 };
 
@@ -82,9 +82,10 @@ pub(crate) fn handle_irq(dispatch: impl FnOnce(bool) -> bool) {
     if outermost {
         super::softirq::do_softirq();
     }
-    let schedule =
-        outermost && (force_schedule || current_pcb_flags().contains(ProcessFlags::NEED_SCHEDULE));
-    let disposition = if schedule {
+    let interrupted = (outermost && ProcessManager::initialized())
+        .then(ProcessManager::current_pcb)
+        .filter(|task| force_schedule || task.flags().contains(ProcessFlags::NEED_SCHEDULE));
+    let disposition = if interrupted.is_some() {
         RcuIrqDisposition::ToKernel
     } else {
         RcuIrqDisposition::ResumeInterrupted
@@ -92,7 +93,7 @@ pub(crate) fn handle_irq(dispatch: impl FnOnce(bool) -> bool) {
     // RCU can still wake waiters while reporting a quiescent state.
     irq_exit(token, disposition);
     drop(hardirq);
-    if schedule {
-        __schedule(SchedMode::SM_PREEMPT);
+    if let Some(current) = interrupted {
+        __schedule_with_current(SchedMode::SM_PREEMPT, current);
     }
 }

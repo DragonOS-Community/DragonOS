@@ -47,6 +47,57 @@ OLDSS	=	0xb8
     .popsection
 .endm
 
+// Only native IDT setup references this section. Keep the PVM entry separate.
+.pushsection .text.native_irq,"ax",@progbits
+.balign 64
+ENTRY(native_irq_entries)
+    .set .Lvector, 32
+    .rept 256 - 32
+        // PUSH imm8 sign extends. Recover the unsigned vector below.
+        .byte 0x6a, .Lvector
+        jmp .Lnative_irq_common
+        .balign 8, 0xcc
+        .set .Lvector, .Lvector + 1
+    .endr
+ENTRY(native_irq_entries_end)
+
+.Lnative_irq_common:
+    cld
+    pushq %rax
+    pushq %rax
+    movq %es, %rax
+    pushq %rax
+    movq %ds, %rax
+    pushq %rax
+    pushq %rbp
+    pushq %rdi
+    pushq %rsi
+    pushq %rdx
+    pushq %rcx
+    pushq %rbx
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movl $0x10, %edx
+    movw %dx, %ds
+    movw %dx, %es
+
+    // The slot holds the vector only until the interrupted frame is complete.
+    movzbl ERRCODE(%rsp), %esi
+    movq $-1, ERRCODE(%rsp)
+    movq %rsp, %rdi
+    call x86_64_do_irq
+    cli
+    testb $3, CS(%rsp)
+    jz Restore_all
+    jmp ret_from_intr
+.popsection
+
 Restore_all:
     // === 恢复调用现场 ===
     popq %r15

@@ -68,7 +68,7 @@ pub(crate) use process_group::Pgid;
 #[allow(unused_imports)]
 pub(crate) use sched_info::NewTaskPlacement;
 #[allow(unused_imports)]
-pub use sched_info::{PiProtected, ProcessSchedulerInfo, SchedInfo};
+pub use sched_info::{PiProtected, ProcessSchedulerInfo};
 pub use state::{AtomicProcessFlags, ExitState, ProcessFlags, ProcessState};
 pub use task::{ProcessControlBlock, RcuReadGuard};
 

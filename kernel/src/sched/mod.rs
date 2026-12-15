@@ -16,6 +16,7 @@ mod pelt_list;
 pub mod policy;
 pub mod prio;
 pub mod realtime;
+pub(crate) mod stats;
 pub mod syscall;
 
 use core::{
@@ -45,7 +46,7 @@ use crate::{
     mm::percpu::{PerCpu, PerCpuVar},
     process::{
         account_context_switch, preempt::PreemptGuard, ProcessControlBlock, ProcessFlags,
-        ProcessManager, ProcessState, SchedInfo,
+        ProcessManager, ProcessState,
     },
     sched::idle::IdleScheduler,
     smp::{
@@ -557,8 +558,7 @@ pub struct CpuRunQueue {
     lost_idle_time: u64,
     clock_idle: u64,
 
-    /// 最近一次的调度信息
-    sched_info: SchedInfo,
+    stats: stats::RunQueueStats,
 
     /// 当前在运行队列上执行的进程
     current: Weak<ProcessControlBlock>,
@@ -596,7 +596,7 @@ impl CpuRunQueue {
             clock_pelt: 0,
             lost_idle_time: 0,
             clock_idle: 0,
-            sched_info: SchedInfo::default(),
+            stats: stats::RunQueueStats::default(),
             current: Weak::new(),
             idle: Weak::new(),
         }
@@ -650,10 +650,7 @@ impl CpuRunQueue {
         }
 
         if !flags.contains(EnqueueFlag::ENQUEUE_RESTORE) {
-            let sched_info = pcb.sched_info().sched_stat.upgradeable_read_irqsave();
-            if sched_info.last_queued == 0 {
-                sched_info.upgrade().last_queued = self.clock;
-            }
+            pcb.sched_info().sched_stat.enqueue(self.clock);
         }
 
         match pcb.sched_info().sched_class() {
@@ -678,17 +675,9 @@ impl CpuRunQueue {
         }
 
         if !flags.contains(DequeueFlag::DEQUEUE_SAVE) {
-            let sched_info = pcb.sched_info().sched_stat.upgradeable_read_irqsave();
-
-            if sched_info.last_queued > 0 {
-                let delta = self.clock - sched_info.last_queued;
-
-                let mut sched_info = sched_info.upgrade();
-                sched_info.last_queued = 0;
-                sched_info.run_delay += delta as usize;
-
-                self.sched_info.run_delay += delta as usize;
-            }
+            pcb.sched_info()
+                .sched_stat
+                .dequeue(&mut self.stats, self.clock);
         }
 
         match pcb.sched_info().sched_class() {
@@ -1449,9 +1438,11 @@ fn schedule_switch(sched_mod: SchedMode, prev: Arc<ProcessControlBlock>) {
     }
 
     let next = rq.pick_next_task(&prev);
-    if task_is_idle(&next) {
+    let next_idle = task_is_idle(&next);
+    let prev_idle = task_is_idle(&prev);
+    if next_idle {
         IDLE_CPUS.set(rq.cpu);
-    } else if task_is_idle(&prev) {
+    } else if prev_idle {
         IDLE_CPUS.clear(rq.cpu);
     }
 
@@ -1464,6 +1455,14 @@ fn schedule_switch(sched_mod: SchedMode, prev: Arc<ProcessControlBlock>) {
             next.sched_info().try_mark_running(),
             "scheduler selected a task which is still running on another CPU"
         );
+        // A preempted task stays queued. A sleeping or migrating task has
+        // already left this rq and will open a new interval on activation.
+        if !prev_idle && prev.sched_info().on_rq() == OnRq::Queued {
+            prev.sched_info().sched_stat.enqueue(rq.clock);
+        }
+        if !next_idle {
+            next.sched_info().sched_stat.arrive(&mut rq.stats, rq.clock);
+        }
         rq.set_current(Arc::downgrade(&next));
         compiler_fence(Ordering::SeqCst);
         account_context_switch();

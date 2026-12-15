@@ -7,7 +7,6 @@ use crate::{
     arch::cpu::current_cpu_id,
     libs::{
         cpumask::CpuMask,
-        rwlock::RwLock,
         spinlock::{SpinLock, SpinLockGuard},
     },
     process::{ProcessControlBlock, ProcessState},
@@ -15,6 +14,7 @@ use crate::{
         cpu_is_online,
         fair::FairSchedEntity,
         prio::{PrioUtil, DEFAULT_PRIO},
+        stats::TaskStats,
         LinuxSchedPolicy, OnRq, SchedClass, TaskGroup,
     },
     smp::cpu::{AtomicProcessorId, ProcessorId},
@@ -50,7 +50,7 @@ pub struct ProcessSchedulerInfo {
     /// atomic provides interior mutability consistent with the other
     /// scheduler fields; it is not an independent synchronization domain.
     rr_time_slice_remaining: AtomicU32,
-    pub sched_stat: RwLock<SchedInfo>,
+    pub(crate) sched_stat: TaskStats,
     /// Linux base scheduling policy (protected by rq_lock / pi_lock).
     sched_policy: AtomicU8,
     /// Effective scheduler class (protected by rq_lock / pi_lock).
@@ -76,19 +76,6 @@ pub struct ProcessSchedulerInfo {
 pub(crate) struct NewTaskPlacement {
     is_new_task: bool,
     target_cpu_hint: Option<ProcessorId>,
-}
-
-#[derive(Debug, Default)]
-#[allow(dead_code)]
-pub struct SchedInfo {
-    /// Number of times the task has run on a particular CPU.
-    pub pcount: usize,
-    /// Time the task has spent waiting on the run queue.
-    pub run_delay: usize,
-    /// Timestamp of when the task last ran on a CPU.
-    pub last_arrival: u64,
-    /// Timestamp of when the task was last added to the run queue.
-    pub last_queued: u64,
 }
 
 /// Fields protected by pi_lock.
@@ -184,7 +171,7 @@ impl ProcessSchedulerInfo {
             // virtual_runtime: AtomicIsize::new(0),
             rr_time_slice_remaining: AtomicU32::new(crate::sched::realtime::RR_TIMESLICE_TICKS),
             // priority: SchedPriority::new(100).unwrap(),
-            sched_stat: RwLock::new(SchedInfo::default()),
+            sched_stat: TaskStats::default(),
             sched_policy: AtomicU8::new(LinuxSchedPolicy::Normal.to_u8()),
             sched_class: AtomicU8::new(initial_class.to_u8()),
             sched_entity,

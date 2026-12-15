@@ -54,7 +54,7 @@ TEST(TimekeepingSelftest, KernelPureAndTransactionalChecksPass) {
     EXPECT_NE(std::string::npos, report.find("rwlock.upgrader_reader_limit=ok\n")) << report;
     EXPECT_NE(std::string::npos, report.find("rwlock.pending_blocks_new_owners=ok\n")) << report;
     EXPECT_NE(std::string::npos, report.find("kvm_allocator.staged_success=ok\n")) << report;
-    for (const char* name : {"sched_clock", "rq_bounded", "rq_reset", "usage_balance",
+    for (const char* name : {"sched_clock", "rq_wait", "rq_bounded", "rq_reset", "usage_balance",
                              "usage_reset_with_balance", "zero_limit_observes_reset",
                              "independent_consumers"}) {
         EXPECT_NE(std::string::npos,

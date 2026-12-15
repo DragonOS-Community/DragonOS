@@ -5,7 +5,9 @@ use core::{
     fmt::Debug,
     intrinsics::unlikely,
     ptr::null_mut,
-    sync::atomic::{compiler_fence, fence, AtomicBool, AtomicPtr, AtomicU64, Ordering},
+    sync::atomic::{
+        compiler_fence, fence, AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering,
+    },
 };
 
 use alloc::sync::Arc;
@@ -15,7 +17,6 @@ use system_error::SystemError;
 
 use crate::{
     arch::CurrentIrqArch,
-    exception::bottom_half,
     exception::InterruptArch,
     libs::rwlock::RwLock,
     mm::percpu::PerCpu,
@@ -128,6 +129,24 @@ impl Handler {
 struct LocalState {
     pending: AtomicU64,
     active: AtomicBool,
+    bh_depth: AtomicUsize,
+}
+
+impl LocalState {
+    // Called with local IRQs masked. Only the executor can consume pending
+    // bits. Nested IRQs and BH restores leave them for the active pass.
+    #[inline]
+    fn can_run(&self) -> bool {
+        self.pending.load(Ordering::Acquire) != 0
+            && self.bh_depth.load(Ordering::SeqCst) == 0
+            && !self.active.load(Ordering::Relaxed)
+    }
+}
+
+// BH guards can be used before handler registration.
+#[inline]
+pub(super) fn bh_depth(cpu: ProcessorId) -> &'static AtomicUsize {
+    &SOFTIRQ_VECTORS.local(cpu).bh_depth
 }
 
 #[derive(Debug)]
@@ -147,6 +166,7 @@ impl Softirq {
                 LocalState {
                     pending: AtomicU64::new(0),
                     active: AtomicBool::new(false),
+                    bh_depth: AtomicUsize::new(0),
                 }
             }; PerCpu::MAX_CPU_NUM as usize],
         }
@@ -341,24 +361,11 @@ impl Drop for SoftirqActiveGuard<'_> {
 /// The caller must be on `cpu` with local IRQs masked. Accounting uses
 /// that CPU's private clock and counters until the executor returns.
 pub(super) unsafe fn do_softirq(cpu: ProcessorId, task: &mut Option<Arc<ProcessControlBlock>>) {
-    // BH disabled => 不执行 softirq（避免进程态持锁被打断后在 softirq 再取锁死锁）
-    if bottom_half::bh_disabled(cpu) {
+    let local = SOFTIRQ_VECTORS.local(cpu);
+    if !local.can_run() {
         return;
     }
-
     let vectors = softirq_vectors();
-    // Local IRQs are disabled, so a local raise cannot race this check.
-    let local = vectors.local(cpu);
-    if local.pending.load(Ordering::Acquire) == 0 {
-        return;
-    }
-
-    // IRQ exit can interrupt BH restoration or softirqd. Keep pending intact
-    // for the outer executor and preserve its per-CPU accounting start time.
-    if local.active.load(Ordering::Relaxed) {
-        return;
-    }
-
     fence(Ordering::SeqCst);
     // Like Linux ksoftirqd, charge daemon work to its schedulable task.
     // Identity also covers IRQ-exit softirqs outside its draining section.
@@ -396,6 +403,47 @@ mod tests {
         fn run(&self) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[test]
+    fn nested_bh_restore_keeps_irqs_masked() {
+        use crate::exception::bottom_half::local_bh_disable;
+
+        let _irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
+        let depth = bh_depth(smp_get_processor_id());
+        let before = depth.load(Ordering::SeqCst);
+        let outer = local_bh_disable();
+        let inner = local_bh_disable();
+        assert_eq!(depth.load(Ordering::SeqCst), before + 2);
+        drop(inner);
+        assert_eq!(depth.load(Ordering::SeqCst), before + 1);
+        assert!(!CurrentIrqArch::is_irq_enabled());
+        drop(outer);
+        assert_eq!(depth.load(Ordering::SeqCst), before);
+        assert!(!CurrentIrqArch::is_irq_enabled());
+    }
+
+    #[test]
+    fn deferred_softirq_survives_nested_bh_and_active_executor() {
+        static TABLE: Softirq = Softirq::new();
+        let _irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
+        let local = TABLE.local(smp_get_processor_id());
+        assert!(!local.can_run());
+        local.bh_depth.store(2, Ordering::SeqCst);
+        TABLE.raise_softirq(SoftirqNumber::TIMER);
+        assert!(!local.can_run());
+        local.bh_depth.store(1, Ordering::SeqCst);
+        assert!(!local.can_run());
+        local.active.store(true, Ordering::Relaxed);
+        local.bh_depth.store(0, Ordering::SeqCst);
+        assert!(!local.can_run());
+        local.active.store(false, Ordering::Relaxed);
+        assert!(local.can_run());
+        assert_eq!(
+            local.pending.swap(0, Ordering::SeqCst),
+            VecStatus::TIMER.bits()
+        );
+        assert!(!local.can_run());
     }
 
     #[test]

@@ -29,7 +29,7 @@ impl IrqFlow {
         desc: &Arc<IrqDesc>,
         irq: IrqNumber,
         _frame: &mut TrapFrame,
-        _maintenance_due: bool,
+        _outermost: bool,
     ) {
         match self {
             Self::Bad => CurrentIrqArch::ack_bad_irq(irq),
@@ -38,7 +38,7 @@ impl IrqFlow {
             Self::PerCpuDevId => handle_percpu_devid(desc),
             #[cfg(target_arch = "x86_64")]
             Self::LocalTimer => {
-                crate::arch::driver::apic::apic_timer::dispatch_timer(_frame, _maintenance_due)
+                crate::arch::driver::apic::apic_timer::dispatch_timer(_frame, _outermost)
             }
             #[cfg(target_arch = "x86_64")]
             Self::Ipi => crate::arch::interrupt::ipi::dispatch_ipi(irq),

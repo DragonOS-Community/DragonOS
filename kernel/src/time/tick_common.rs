@@ -12,17 +12,17 @@ use super::{
 };
 
 /// Called on every real clockevent IRQ, including early precise events.
-pub(crate) fn tick_handle_global(local_tick: bool) {
+pub(crate) fn tick_handle_global(local_tick: bool, maintenance_due: bool) {
     if smp_get_processor_id().data() != 0 {
         return;
     }
     let advanced = timekeeping::advance_jiffies(local_tick);
-    if advanced || local_tick {
+    if advanced || local_tick || maintenance_due {
         run_global_maintenance();
     }
 }
 
-pub(super) fn run_global_maintenance() {
+pub(crate) fn run_global_maintenance() {
     timer_tick_maintenance();
     loadavg::calc_global_load(clock());
     run_local_timer();

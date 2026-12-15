@@ -305,6 +305,18 @@ pub(crate) fn run_timekeeping_selftests() -> (usize, usize, String) {
 
     #[cfg(target_arch = "x86_64")]
     {
+        use crate::time::timer::due_or_busy;
+        report.case(
+            "clockevent_route",
+            crate::arch::driver::apic::apic_timer::timer_flow_selftest(),
+        );
+        report.case(
+            "timer_notification",
+            due_or_busy(Err(SystemError::EAGAIN_OR_EWOULDBLOCK))
+                && due_or_busy(Ok(Some(0)))
+                && !due_or_busy(Ok(None))
+                && !due_or_busy(Ok(Some(u64::MAX))),
+        );
         report.case(
             "tsc_deadline_conversion",
             crate::arch::driver::apic::apic_timer::tsc_deadline_conversion_selftest(),

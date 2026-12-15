@@ -382,13 +382,15 @@ pub(crate) enum IdleWake {
 }
 
 /// Leave the halted interval before an IRQ handler or scheduling can run.
-/// A clockevent IRQ or IPI programs the device itself.
+/// A clockevent IRQ or IPI programs the device itself. Only a timer wake
+/// on CPU0 returns true: the caller must service global maintenance before
+/// dispatching callbacks, even if another CPU already advanced jiffies.
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn exit_idle(wake: IdleWake) {
+pub(crate) fn exit_idle(wake: IdleWake) -> bool {
     let cpu = smp_get_processor_id().data();
     let bit = 1u64 << cpu;
     if IDLE_CPUS.load(Ordering::Relaxed) & bit == 0 {
-        return;
+        return false;
     }
     // An AP that sees CPU0's bit clear must be able to use the refreshed
     // jiffies immediately. Publish the catch-up before clearing that bit.
@@ -421,6 +423,9 @@ pub(crate) fn exit_idle(wake: IdleWake) {
     if cpu == 0 {
         // An AP may already have advanced jiffies before the IPI arrived.
         // The maintenance associated with that advance still belongs to CPU0.
+        if matches!(wake, IdleWake::Timer) {
+            return true;
+        }
         super::tick_common::run_global_maintenance();
     } else if idle & 1 != 0 {
         // The IPI is asynchronous. Refresh the coarse time base locally
@@ -431,6 +436,7 @@ pub(crate) fn exit_idle(wake: IdleWake) {
     if matches!(wake, IdleWake::Other) {
         reprogram_local();
     }
+    false
 }
 
 /// Timer publication releases the timer-list lock before checking the owner
@@ -488,7 +494,12 @@ fn notify_owner(owner: ProcessorId) {
     );
 }
 
+#[cfg(target_arch = "riscv64")]
 pub fn handle_irq(frame: &TrapFrame) {
+    handle_clockevent(frame, false);
+}
+
+pub(crate) fn handle_clockevent(frame: &TrapFrame, maintenance_due: bool) {
     let cpu = smp_get_processor_id();
     let fallback = !supported();
     let tick = {
@@ -508,7 +519,7 @@ pub fn handle_irq(frame: &TrapFrame) {
             false
         }
     };
-    tick_handle_global(tick);
+    tick_handle_global(tick, maintenance_due);
     if tick {
         tick_handle_periodic(frame);
     }
@@ -517,20 +528,18 @@ pub fn handle_irq(frame: &TrapFrame) {
     }
     for _ in 0..MAX_CALLBACKS {
         let now = now_ns();
-        let pending = {
+        let (key, pending) = {
             let mut queue = QUEUES[cpu.data() as usize].lock_irqsave();
             if queue.pending.first_key().is_none_or(|key| key.0 > now) {
-                None
-            } else {
-                let node = queue.pending.pop_first().unwrap();
-                Some(restore_spare(node))
+                // Commit the next clockevent while the observed head is stable.
+                program_locked(&queue);
+                return;
             }
-        };
-        let Some((key, pending)) = pending else {
-            break;
+            restore_spare(queue.pending.pop_first().unwrap())
         };
         dispatch_pending(key, pending, now);
     }
+    // The last callback may have changed the head after exhausting the budget.
     reprogram_local();
 }
 

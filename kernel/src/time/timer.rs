@@ -483,9 +483,27 @@ pub fn try_raise_timer_softirq() {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+pub(super) fn due_or_busy(head: Result<Option<u64>, SystemError>) -> bool {
+    head.map_or(true, |value| value.is_some_and(|end| end <= clock()))
+}
+
 /// 处理本地定时器中断
 pub fn run_local_timer() {
     assert!(!CurrentIrqArch::is_irq_enabled());
+    #[cfg(target_arch = "x86_64")]
+    {
+        // IRQ-off maintenance gets one chance to notify. A busy queue may
+        // contain an earlier deadline than any visible one. Keep the bounded
+        // softirq budget recheck separate so contention cannot feed itself.
+        if due_or_busy(super::clocksource::watchdog_deadline())
+            || due_or_busy(first_expire_in(&TIMER_LIST))
+            || absolute_timer::may_have_due_timer()
+        {
+            softirq_vectors().raise_softirq(SoftirqNumber::TIMER);
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
     try_raise_timer_softirq();
 }
 

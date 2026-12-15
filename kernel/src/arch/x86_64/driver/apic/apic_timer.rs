@@ -77,10 +77,43 @@ struct LocalApicTimerIrqFlowHandler;
 
 impl IrqFlowHandler for LocalApicTimerIrqFlowHandler {
     fn handle(&self, _irq_desc: &Arc<IrqDesc>, trap_frame: &mut TrapFrame) {
-        LocalApicTimer::handle_irq(trap_frame).ok();
-        CurrentApic.send_eoi();
-        fence(Ordering::SeqCst)
+        dispatch_timer(trap_frame, false);
     }
+}
+
+pub(crate) fn is_timer_handler(handler: &dyn IrqFlowHandler) -> bool {
+    handler.type_id() == core::any::TypeId::of::<LocalApicTimerIrqFlowHandler>()
+}
+
+pub(crate) fn dispatch_timer(frame: &TrapFrame, maintenance_due: bool) {
+    crate::time::deadline::handle_clockevent(frame, maintenance_due);
+    CurrentApic.send_eoi();
+    fence(Ordering::SeqCst);
+}
+
+/// Exercise registration on a private descriptor without touching the APIC.
+pub(crate) fn timer_flow_selftest() -> bool {
+    use crate::arch::interrupt::SystemFlow;
+    use crate::exception::{handle::edge_irq_handler, irqdata::IrqStatus};
+
+    let desc = IrqDesc::new(APIC_TIMER_IRQ_NUM, None, IrqStatus::empty());
+    desc.set_handler(&LocalApicTimerIrqFlowHandler);
+    if !matches!(desc.system_flow(), SystemFlow::Timer) {
+        return false;
+    }
+    {
+        let inner = desc.inner();
+        let data = inner.irq_data();
+        let chip = data.chip_info_read_irqsave().chip();
+        desc.set_handler_no_lock_inner(edge_irq_handler(), data, &chip);
+    }
+    if !matches!(desc.system_flow(), SystemFlow::Generic)
+        || desc.handler().is_none_or(is_timer_handler)
+    {
+        return false;
+    }
+    desc.set_handler(&LocalApicTimerIrqFlowHandler);
+    matches!(desc.system_flow(), SystemFlow::Timer) && desc.handler().is_some_and(is_timer_handler)
 }
 
 pub fn apic_timer_init() {
@@ -404,12 +437,6 @@ impl LocalApicTimer {
 
     fn set_lvt_masked(&mut self, mode: LocalApicTimerMode) {
         self.setup_lvt(APIC_TIMER_IRQ_NUM.data() as u8, true, mode);
-    }
-
-    pub(super) fn handle_irq(trap_frame: &TrapFrame) -> Result<IrqReturn, SystemError> {
-        // sched_update_jiffies();
-        crate::time::deadline::handle_irq(trap_frame);
-        return Ok(IrqReturn::Handled);
     }
 }
 

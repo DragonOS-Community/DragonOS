@@ -450,18 +450,28 @@ impl Ext4 {
     /// To get the byte address within the inode table, use
     /// `offset = index * sb.inode_size`.
     pub(super) fn inode_disk_pos(&self, inode_id: InodeId) -> Result<(PBlockId, usize)> {
-        let super_block = self.read_super_block_cached();
-        let inodes_per_group = super_block.inodes_per_group();
+        Self::inode_disk_pos_with(&self.read_super_block_cached(), inode_id, |group| {
+            Ok(self.read_block_group(group)?.desc.inode_table_first_block())
+        })
+    }
 
-        let bg_id = ((inode_id - 1) / inodes_per_group) as BlockGroupId;
-        let inode_size = super_block.inode_size();
-        let bg = self.read_block_group(bg_id)?;
-        let id_in_bg = ((inode_id - 1) % inodes_per_group) as usize;
-
-        let block_id =
-            bg.desc.inode_table_first_block() + (id_in_bg * inode_size / BLOCK_SIZE) as PBlockId;
-        let offset = (id_in_bg * inode_size) % BLOCK_SIZE;
-        Ok((block_id, offset))
+    /// Locate a slot using the caller's metadata view. A publisher walking
+    /// adjacent inodes can reuse the same table base for a whole group.
+    pub(super) fn inode_disk_pos_with(
+        sb: &SuperBlock,
+        inode_id: InodeId,
+        table_start: impl FnOnce(BlockGroupId) -> Result<PBlockId>,
+    ) -> Result<(PBlockId, usize)> {
+        let index = inode_id
+            .checked_sub(1)
+            .ok_or_else(|| Ext4Error::new(ErrCode::EINVAL))?;
+        let per_group = sb.inodes_per_group();
+        let table = table_start(index / per_group)?;
+        let pos = (index % per_group) as usize * sb.inode_size();
+        let home = table
+            .checked_add((pos / BLOCK_SIZE) as PBlockId)
+            .ok_or_else(|| Ext4Error::new(ErrCode::EIO))?;
+        Ok((home, pos % BLOCK_SIZE))
     }
 
     /// Get disk position of a block group. Return block id and offset within the block.

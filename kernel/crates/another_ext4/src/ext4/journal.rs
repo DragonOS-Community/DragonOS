@@ -534,26 +534,45 @@ impl Ext4 {
         }
 
         let sb = self.read_super_block_cached();
-        let per_block = BLOCK_SIZE as u32 / sb.desc_size() as u32;
-        for (index, cached) in self.cached_block_groups.iter().enumerate() {
-            let block_id = sb.first_data_block() + index as u32 / per_block + 1;
-            let Some(image) = blocks.get(&(block_id as PBlockId)) else {
-                continue;
-            };
-            let offset = (index as u32 % per_block) * sb.desc_size() as u32;
-            *cached.lock() =
-                crate::ext4_defs::BlockGroupDesc::from_bytes(&image.bytes()[offset as usize..]);
+        // Only visit descriptor blocks actually present in this transaction.
+        // The last block can contain fewer groups than a full disk block.
+        let per_block = BLOCK_SIZE / sb.desc_size();
+        let first = PBlockId::from(sb.first_data_block()) + 1;
+        let end = first + self.cached_block_groups.len().div_ceil(per_block) as PBlockId;
+        for (&home, image) in blocks.range(first..end) {
+            let start = (home - first) as usize * per_block;
+            let descriptors = image.bytes().chunks_exact(sb.desc_size());
+            for (cached, bytes) in self.cached_block_groups[start..].iter().zip(descriptors) {
+                *cached.lock() = crate::ext4_defs::BlockGroupDesc::from_bytes(bytes);
+            }
         }
 
-        // A published inode-table block also contains neighboring inodes.
-        // Keep resident values whose complete on-disk slot is still current.
+        // BTreeMap visits inode numbers in order. Copy a table base on the
+        // first visit to each group; no group guard spans a slot comparison.
+        let mut last_table = None;
+        let mut table_start = |group: BlockGroupId| {
+            if let Some((id, table)) = last_table {
+                if id == group {
+                    return Ok(table);
+                }
+            }
+            let desc = self
+                .cached_block_groups
+                .get(group as usize)
+                .ok_or_else(|| Ext4Error::new(ErrCode::EIO))?;
+            let table = desc.lock().inode_table_first_block();
+            last_table = Some((group, table));
+            Ok(table)
+        };
         self.inode_cache.lock().entries.retain(|inode_id, cached| {
-            let Ok((home, offset)) = self.inode_disk_pos(*inode_id) else {
+            let Ok((home, offset)) = Self::inode_disk_pos_with(&sb, *inode_id, &mut table_start)
+            else {
                 return false;
             };
+            // A changed table block may still contain unchanged neighbors.
             blocks.get(&home).is_none_or(|image| {
                 let slot = cached.inode.to_bytes();
-                image.bytes()[offset..offset + slot.len()] == *slot
+                image.bytes().get(offset..offset + slot.len()) == Some(slot)
             })
         });
     }

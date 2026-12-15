@@ -6542,6 +6542,75 @@ mod tests {
     }
 
     #[test]
+    fn publication_uses_the_changed_descriptor_block_and_each_groups_table() {
+        use crate::ext4::ShortSpinLock;
+        use crate::ext4_defs::{AsBytes, BlockGroupDesc};
+
+        let mut fs = make_test_fs(8192);
+        let sb = SuperBlock::validation_fixture();
+        *fs.cached_super_block.lock() = sb;
+        let per_block = BLOCK_SIZE / sb.desc_size();
+        let last_group = per_block + 1;
+        let mut tail = Box::new([0; BLOCK_SIZE]);
+        for group in 0..=last_group {
+            let mut bytes = [0u8; 64];
+            // The table field is at byte eight. Keep neighboring groups
+            // physically disjoint and in descending disk order.
+            let table = 4096 - group as u32 * 32;
+            bytes[8..12].copy_from_slice(&table.to_le_bytes());
+            let mut desc = BlockGroupDesc::from_bytes(&bytes);
+            fs.cached_block_groups.push(ShortSpinLock::new(desc));
+            if group >= per_block {
+                desc.set_free_blocks_count(7);
+                let offset = (group - per_block) * sb.desc_size();
+                tail[offset..offset + sb.desc_size()].copy_from_slice(desc.to_bytes());
+            }
+        }
+        let previous = last_group as u32 * sb.inodes_per_group();
+        let changed = previous + sb.inodes_per_group();
+        let neighbor = changed - 1;
+        // Compare the same slot in two different groups and two adjacent
+        // slots in the last block. Only the last byte of one inode changes.
+        // Invalid cache keys must be discarded without reusing the last table.
+        for id in [0, previous, neighbor, changed, changed + 1] {
+            fs.inode_cache
+                .lock()
+                .insert(InodeRef::new(id, Box::default()));
+        }
+        let mut image = Box::new([0; BLOCK_SIZE]);
+        for slot in image.chunks_exact_mut(sb.inode_size()) {
+            slot.copy_from_slice(Inode::default().to_bytes());
+        }
+        image[BLOCK_SIZE - 1] ^= 1;
+        let mut tx = fs.transaction_start(2).unwrap();
+        tx.stage(2, tail).unwrap();
+        tx.stage(4096 - last_group as u64 * 32 + 15, image).unwrap();
+        fs.commit_metadata_operation(tx).unwrap();
+        assert_eq!(
+            fs.read_block_group(per_block as u32 - 1)
+                .unwrap()
+                .desc
+                .get_free_blocks_count(),
+            0
+        );
+        for group in per_block..=last_group {
+            assert_eq!(
+                fs.read_block_group(group as u32)
+                    .unwrap()
+                    .desc
+                    .get_free_blocks_count(),
+                7
+            );
+        }
+        let cache = fs.inode_cache.lock();
+        assert!(cache.get(0).is_none());
+        assert!(cache.get(changed + 1).is_none());
+        assert!(cache.get(previous).is_some());
+        assert!(cache.get(changed).is_none());
+        assert!(cache.get(neighbor).is_some());
+    }
+
+    #[test]
     fn block_group_cache_updates_only_after_disk_write_succeeds() {
         let (block_device, fs) = load_failing_test_fs();
         let mut bg = fs.read_block_group(0).unwrap();

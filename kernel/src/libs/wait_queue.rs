@@ -26,7 +26,7 @@ use crate::{
     arch::{ipc::signal::Signal, CurrentIrqArch},
     exception::InterruptArch,
     libs::mutex::MutexGuard,
-    process::{ProcessControlBlock, ProcessManager, ProcessState},
+    process::{CurrentTask, ProcessControlBlock, ProcessManager, ProcessState},
     sched::PreparedSleep,
     time::{
         absolute_timer::{AbsoluteClock, AbsoluteTimer},
@@ -1064,7 +1064,13 @@ impl Waiter {
     /// Prepare a waiter for allocation-constrained recovery paths. Queue
     /// registration, if needed, is a separate operation owned by the caller.
     pub(crate) fn try_new_pair() -> Result<(Self, Arc<Waker>), SystemError> {
-        let waker = Waker::try_new_current()?;
+        Self::try_new_pair_for_task(&CurrentTask::capture())
+    }
+
+    pub(crate) fn try_new_pair_for_task(
+        task: &CurrentTask,
+    ) -> Result<(Self, Arc<Waker>), SystemError> {
+        let waker = Waker::try_new_for(task.pcb())?;
         Ok((
             Self {
                 waker: waker.clone(),
@@ -1105,11 +1111,19 @@ impl Waiter {
     }
 
     fn new_pair_tagged(tag: usize) -> (Self, Arc<Waker>) {
+        Self::pair_for(&CurrentTask::capture(), tag)
+    }
+
+    pub(crate) fn new_pair_for_task(task: &CurrentTask) -> (Self, Arc<Waker>) {
+        Self::pair_for(task, DEFAULT_WAIT_TAG)
+    }
+
+    fn pair_for(task: &CurrentTask, tag: usize) -> (Self, Arc<Waker>) {
         let waker = Arc::new(Waker {
             body: WakerStorage::Bootstrap(WakerData {
                 state: AtomicU8::new(Waker::STATE_IDLE),
                 tag,
-                target: Arc::downgrade(&ProcessManager::current_pcb()),
+                target: Arc::downgrade(task.pcb()),
             }),
         });
         let waiter = Waiter {
@@ -1117,6 +1131,11 @@ impl Waiter {
             _nosend: PhantomData,
         };
         (waiter, waker)
+    }
+
+    pub(crate) fn wait_interruptible_for(&self, task: &CurrentTask) -> Result<(), SystemError> {
+        debug_assert_eq!(self.waker.data().target.as_ptr(), Arc::as_ptr(task.pcb()));
+        block_current_waker(&self.waker, WaitMode::Normal(true), Some(task))
     }
 
     pub fn wait(&self, interruptible: bool) -> Result<(), SystemError> {
@@ -1152,9 +1171,6 @@ impl Waker {
             WakerStorage::Accounted(data) => data,
         }
     }
-    pub(crate) fn try_new_current() -> Result<Arc<Self>, SystemError> {
-        Self::try_new_for(&ProcessManager::current_pcb())
-    }
 
     /// Bind prepared storage to an unpublished task without retaining it.
     pub(crate) fn try_new_for(task: &Arc<ProcessControlBlock>) -> Result<Arc<Self>, SystemError> {
@@ -1176,7 +1192,7 @@ impl Waker {
             return Err(SystemError::EINVAL);
         }
         drop(current);
-        block_current_waker(self, WaitMode::Killable)
+        block_current_waker(self, WaitMode::Killable, None)
     }
 
     /// Sleep on a permanent task-bound notification without adding to loadavg.
@@ -1184,7 +1200,7 @@ impl Waker {
         if self.data().target.as_ptr() != Arc::as_ptr(&ProcessManager::current_pcb()) {
             return Err(SystemError::EINVAL);
         }
-        block_current_waker(self, WaitMode::Idle)
+        block_current_waker(self, WaitMode::Idle, None)
     }
 
     const STATE_IDLE: u8 = 0;
@@ -1323,10 +1339,14 @@ enum WaitMode {
 
 /// 统一封装"标记阻塞 + 调度 + 信号检查"，避免各调用点重复逻辑
 fn block_current(waiter: &Waiter, mode: WaitMode) -> Result<(), SystemError> {
-    block_current_waker(&waiter.waker, mode)
+    block_current_waker(&waiter.waker, mode, None)
 }
 
-fn block_current_waker(waker: &Waker, mode: WaitMode) -> Result<(), SystemError> {
+fn block_current_waker(
+    waker: &Waker,
+    mode: WaitMode,
+    task: Option<&CurrentTask>,
+) -> Result<(), SystemError> {
     let state = match mode {
         WaitMode::Normal(interruptible) | WaitMode::Io(interruptible) => {
             ProcessState::Blocked(interruptible)
@@ -1350,7 +1370,7 @@ fn block_current_waker(waker: &Waker, mode: WaitMode) -> Result<(), SystemError>
         if waker.prepare_sleep() != WakerSleepState::Sleeping {
             return Ok(());
         }
-        let sleep = PreparedSleep::new(irq, state)?;
+        let sleep = PreparedSleep::new_for(irq, state, task)?;
 
         // A sender may have observed Runnable before we published sleep.
         // Recheck in the original priority order before committing to switch.
@@ -1368,10 +1388,12 @@ fn block_current_waker(waker: &Waker, mode: WaitMode) -> Result<(), SystemError>
         }
 
         sleep.schedule(matches!(mode, WaitMode::Io(_)));
-        if interruptible
-            && Signal::signal_pending_state(true, false, &ProcessManager::current_pcb())
-        {
-            return Err(SystemError::ERESTARTSYS);
+        if interruptible {
+            let pending =
+                |task: &CurrentTask| Signal::signal_pending_state(true, false, task.pcb());
+            if task.map_or_else(|| pending(&CurrentTask::capture()), pending) {
+                return Err(SystemError::ERESTARTSYS);
+            }
         }
     }
 }

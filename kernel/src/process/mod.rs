@@ -57,7 +57,7 @@ pub(crate) use manager::SchedChangeRequest;
 pub(crate) use manager::{
     account_context_switch, account_successful_fork, dec_visible_thread_count,
     inc_visible_thread_count, lock_fs_refs_copy, lock_fs_refs_pivot, snapshot_all_processes,
-    snapshot_all_processes_into, FsRefsReadGuard,
+    snapshot_all_processes_into, CurrentTask, FsRefsReadGuard,
 };
 #[allow(unused_imports)]
 pub use manager::{

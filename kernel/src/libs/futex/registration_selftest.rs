@@ -32,12 +32,17 @@ pub(super) fn run() -> Result<bool, SystemError> {
         }
         // The inner nofault read must restore the outer scope even when
         // allocation is unavailable.
-        let current = ProcessManager::current_pcb();
+        let task = CurrentTask::capture();
+        let current = task.pcb();
         let depth = current.pagefault_disabled();
         {
             let _outer = PageFaultDisabledGuard::new();
             if current.pagefault_disabled() != depth + 1
                 || Futex::read_user_u32_nofault(address)? != 0
+                || current.pagefault_disabled() != depth + 1
+                || Futex::read_user_u32_guarded(address, || {
+                    PageFaultDisabledGuard::for_current(&task)
+                })? != 0
                 || current.pagefault_disabled() != depth + 1
             {
                 return Ok(false);
@@ -46,7 +51,7 @@ pub(super) fn run() -> Result<bool, SystemError> {
         if current.pagefault_disabled() != depth {
             return Ok(false);
         }
-        drop(current);
+        drop(task);
         // Real WAIT values, unlike mismatch/expired prechecks, reach the
         // fallible preparation path. No bucket or timer may become visible.
         for timeout in [

@@ -10,7 +10,7 @@ use crate::{
         spinlock::SpinLock,
         wait_queue::{LockedWaiters, WaitDeadline, WaitTimeout, Waiter},
     },
-    process::ProcessManager,
+    process::{CurrentTask, ProcessManager},
     time::PosixTimeSpec,
 };
 use core::{
@@ -472,8 +472,8 @@ impl EventPoll {
         deadline: Option<WaitDeadline>,
         output: &mut dyn FnMut(usize, &EPollEvent) -> Result<(), SystemError>,
     ) -> Result<usize, SystemError> {
-        let current_pcb = ProcessManager::current_pcb();
-        let fd_table = current_pcb.fd_table();
+        let task = CurrentTask::capture();
+        let fd_table = task.pcb().fd_table();
         let fd_table_guard = fd_table.read();
 
         // 获取epoll文件
@@ -482,7 +482,7 @@ impl EventPoll {
             .ok_or(SystemError::EBADF)?;
 
         drop(fd_table_guard);
-        Self::wait_with_output(ep_file, max_events, deadline, output)
+        Self::wait_with_output(&task, ep_file, max_events, deadline, output)
     }
 
     /// Internal poll adapter; deadline is already absolute CLOCK_MONOTONIC.
@@ -495,10 +495,16 @@ impl EventPoll {
         if max_events <= 0 || epoll_event.len() < max_events as usize {
             return Err(SystemError::EINVAL);
         }
-        Self::wait_with_output(ep_file, max_events, deadline, &mut |index, event| {
-            epoll_event[index] = *event;
-            Ok(())
-        })
+        Self::wait_with_output(
+            &CurrentTask::capture(),
+            ep_file,
+            max_events,
+            deadline,
+            &mut |index, event| {
+                epoll_event[index] = *event;
+                Ok(())
+            },
+        )
     }
 
     /// Convert a valid relative timeout once; zero remains the polling sentinel.
@@ -512,12 +518,13 @@ impl EventPoll {
 
     /// Shared wait engine. The deadline is absolute CLOCK_MONOTONIC.
     fn wait_with_output(
+        task: &CurrentTask,
         ep_file: Arc<File>,
         max_events: i32,
         deadline: Option<WaitDeadline>,
         output: &mut dyn FnMut(usize, &EPollEvent) -> Result<(), SystemError>,
     ) -> Result<usize, SystemError> {
-        let current_pcb = ProcessManager::current_pcb();
+        let current_pcb = task.pcb();
 
         // 确保是epoll file
         if !Self::is_epoll_file(&ep_file) {
@@ -601,7 +608,8 @@ impl EventPoll {
                     continue;
                 }
 
-                let (waiter, waker) = wait_pair.get_or_insert_with(Waiter::new_pair);
+                let (waiter, waker) =
+                    wait_pair.get_or_insert_with(|| Waiter::new_pair_for_task(task));
                 if timer.is_none() {
                     if let Some(deadline) = deadline {
                         timer = Some(WaitTimeout::start(deadline, waker)?);
@@ -629,7 +637,7 @@ impl EventPoll {
                     continue;
                 }
 
-                let wait_res = match waiter.wait(true) {
+                let wait_res = match waiter.wait_interruptible_for(task) {
                     Err(SystemError::ERESTARTSYS) => Err(SystemError::EINTR),
                     other => other,
                 };

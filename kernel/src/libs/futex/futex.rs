@@ -29,7 +29,9 @@ use crate::{
         ucontext::AddressSpace,
         MemoryManagementArch, VirtAddr, VirtRegion, VmFaultReason, VmFlags,
     },
-    process::{preempt::PageFaultDisabledGuard, ProcessControlBlock, ProcessManager, RawPid},
+    process::{
+        preempt::PageFaultDisabledGuard, CurrentTask, ProcessControlBlock, ProcessManager, RawPid,
+    },
     syscall::user_access::{UserBufferReader, UserBufferWriter},
     time::{
         absolute_timer::{AbsoluteClock, AbsoluteTimer},
@@ -440,6 +442,7 @@ impl Futex {
 
     // Only a successful comparison transfers the caller's guard to registration.
     fn check_wait_value<G>(
+        task: &CurrentTask,
         uaddr: VirtAddr,
         expected: u32,
         private_key: Option<FutexKey>,
@@ -452,7 +455,7 @@ impl Futex {
                 None => Self::get_futex_key(uaddr, true, FutexAccess::FutexRead)?,
             };
             let guard = lock();
-            match Self::read_user_u32_nofault(uaddr) {
+            match Self::read_user_u32_guarded(uaddr, || PageFaultDisabledGuard::for_current(task)) {
                 Ok(value) if value == expected => return Ok((key, guard)),
                 Ok(_) => return Err(SystemError::EAGAIN_OR_EWOULDBLOCK),
                 Err(SystemError::EFAULT) => {
@@ -496,10 +499,15 @@ impl Futex {
         } else {
             Some(Self::get_futex_key(uaddr, false, FutexAccess::FutexRead)?)
         };
+        let task = CurrentTask::capture();
         // Reject mismatches before allocation. Only the final check publishes.
-        drop(Self::check_wait_value(uaddr, val, private_key, || {
-            shared.then(FutexData::futex_map)
-        })?);
+        drop(Self::check_wait_value(
+            &task,
+            uaddr,
+            val,
+            private_key,
+            || shared.then(FutexData::futex_map),
+        )?);
 
         // Validate before creating either a waiter or a bucket.
         if let Some(time) = abs_time {
@@ -510,7 +518,7 @@ impl Futex {
                 return Err(SystemError::ETIMEDOUT);
             }
         }
-        let (waiter, waker) = Waiter::try_new_pair()?;
+        let (waiter, waker) = Waiter::try_new_pair_for_task(&task)?;
         let mut prepared_timer = if let Some(deadline) = abs_time {
             Some(AbsoluteTimer::try_prepare_wake(
                 clock,
@@ -538,16 +546,13 @@ impl Futex {
         loop {
             // Serialize the final comparison and queue publication with WAKE.
             let (key, mut futex_map_guard) =
-                Self::check_wait_value(uaddr, val, private_key, FutexData::futex_map)?;
+                Self::check_wait_value(&task, uaddr, val, private_key, FutexData::futex_map)?;
             if expired() {
                 return Err(SystemError::ETIMEDOUT);
             }
             let bucket = Self::wait_bucket(&mut futex_map_guard, key)?;
             futex_q.source_priority.store(
-                ProcessManager::current_pcb()
-                    .sched_info()
-                    .normal_prio()
-                    .min(100),
+                task.pcb().sched_info().normal_prio().min(100),
                 Ordering::Relaxed,
             );
             *futex_q.key.lock() = Some(key);
@@ -563,7 +568,7 @@ impl Futex {
             let wait_res = if timer.as_ref().is_some_and(|t| t.fired()) {
                 Ok(())
             } else {
-                waiter.wait(true)
+                waiter.wait_interruptible_for(&task)
             };
 
             // ========== 被唤醒后的检查 ==========
@@ -597,7 +602,7 @@ impl Futex {
                 return Err(SystemError::ETIMEDOUT);
             }
 
-            if wait_res.is_err() || ProcessManager::current_pcb().has_pending_signal() {
+            if wait_res.is_err() || task.pcb().has_pending_signal() {
                 // 按 Linux 语义，将可中断唤醒视为 EINTR 而非内部重启错误
                 return Err(SystemError::EINTR);
             }
@@ -1055,11 +1060,18 @@ impl Futex {
 
     /// One aligned value load, with no prefault or sleeping fault under map.
     pub(super) fn read_user_u32_nofault(uaddr: VirtAddr) -> Result<u32, SystemError> {
+        Self::read_user_u32_guarded(uaddr, PageFaultDisabledGuard::new)
+    }
+
+    fn read_user_u32_guarded<T: core::ops::Deref<Target = ProcessControlBlock>>(
+        uaddr: VirtAddr,
+        disable: impl FnOnce() -> PageFaultDisabledGuard<T>,
+    ) -> Result<u32, SystemError> {
         if uaddr.data() & (core::mem::align_of::<u32>() - 1) != 0 {
             return Err(SystemError::EINVAL);
         }
         access_ok(uaddr, core::mem::size_of::<u32>()).map_err(|_| SystemError::EFAULT)?;
-        let _pagefault_guard = PageFaultDisabledGuard::new();
+        let _pagefault_guard = disable();
         unsafe { Self::arch_read_user_u32_nofault(uaddr.as_ptr::<u32>()) }
     }
 

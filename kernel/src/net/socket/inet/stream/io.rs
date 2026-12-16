@@ -673,22 +673,22 @@ impl TcpSocket {
         Ok(ReceiveAttempt::Ready(total))
     }
 
+    /// Run a bounded protocol batch on the receiving thread. Polling
+    /// serializes with the namespace worker and publishes changed deadlines
+    /// and residual work itself. Waking the worker first makes it compete
+    /// for the same poll lock even when the batch finishes synchronously.
+    pub(super) fn poll_recv_progress(&self) {
+        if let Some(stack) = self.stack_poll_snapshot() {
+            super::poll_util::poll_stack_batch(&stack);
+        }
+    }
+
     fn finish_recv_progress(&self, consumed: bool) {
         if consumed {
             self.notify();
         }
-
-        if let Some(iface) = self.stack_poll_snapshot() {
-            // After a successful TCP recv() we may have just freed a significant portion of the
-            // receive window. On loopback/blocking-large-send paths, sender progress depends on
-            // promptly turning that freed window into ACK/window-update processing and sender-side
-            // wakeups. A single poll is not always enough to complete the roundtrip, so mirror the
-            // send path and drive the stack until quiescent.
-            if let Some(netns) = iface.net_namespace() {
-                netns.wakeup_tcp_poll();
-            }
-            super::poll_util::poll_stack_batch(iface.as_ref());
-        }
+        // A freed receive window may require a full loopback ACK round trip.
+        self.poll_recv_progress();
     }
 
     pub(super) fn try_recv_target(
@@ -702,12 +702,7 @@ impl TcpSocket {
         let mut total_read = 0;
 
         loop {
-            if let Some(iface) = self.stack_poll_snapshot() {
-                if let Some(netns) = iface.net_namespace() {
-                    netns.wakeup_tcp_poll();
-                }
-                super::poll_util::poll_stack_batch(iface.as_ref());
-            }
+            self.poll_recv_progress();
 
             self.update_events();
             let iter_result = match self
@@ -830,12 +825,7 @@ impl TcpSocket {
         let mut total_read = offset;
 
         loop {
-            if let Some(iface) = self.stack_poll_snapshot() {
-                if let Some(netns) = iface.net_namespace() {
-                    netns.wakeup_tcp_poll();
-                }
-                super::poll_util::poll_stack_batch(iface.as_ref());
-            }
+            self.poll_recv_progress();
 
             self.update_events();
             let iter_result = match self
@@ -935,9 +925,7 @@ impl TcpSocket {
                             Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
                         };
                     }
-                    if let Some(iface) = self.stack_poll_snapshot() {
-                        super::poll_util::poll_stack_batch(iface.as_ref());
-                    }
+                    self.poll_recv_progress();
                     let wait_ret = timeout.wait_io(&self.wait_queue, || self.recv_wait_ready());
                     if let Err(error) = wait_ret {
                         if total_read > 0 {

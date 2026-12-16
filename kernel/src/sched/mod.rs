@@ -263,10 +263,10 @@ pub const SCHED_FEATURES: SchedFeature = SchedFeature::GENTLE_FAIR_SLEEPERS
 
 pub trait Scheduler {
     /// ## 加入当任务进入可运行状态时调用。它将调度实体（任务）放到红黑树中，增加nr_running变量的值。
-    fn enqueue(rq: &mut CpuRunQueue, pcb: Arc<ProcessControlBlock>, flags: EnqueueFlag);
+    fn enqueue(rq: &mut CpuRunQueue, pcb: &Arc<ProcessControlBlock>, flags: EnqueueFlag);
 
     /// ## 当任务不再可运行时被调用，对应的调度实体被移出红黑树。它减少nr_running变量的值。
-    fn dequeue(rq: &mut CpuRunQueue, pcb: Arc<ProcessControlBlock>, flags: DequeueFlag);
+    fn dequeue(rq: &mut CpuRunQueue, pcb: &Arc<ProcessControlBlock>, flags: DequeueFlag);
 
     /// ## 主动让出cpu，这个函数的行为基本上是出队，紧接着入队
     fn yield_task(rq: &mut CpuRunQueue);
@@ -649,7 +649,7 @@ impl CpuRunQueue {
         self.force_mut()
     }
 
-    pub fn enqueue_task(&mut self, pcb: Arc<ProcessControlBlock>, flags: EnqueueFlag) {
+    pub fn enqueue_task(&mut self, pcb: &Arc<ProcessControlBlock>, flags: EnqueueFlag) {
         if !flags.contains(EnqueueFlag::ENQUEUE_NOCLOCK) {
             self.update_rq_clock();
         }
@@ -661,7 +661,7 @@ impl CpuRunQueue {
         match pcb.sched_info().sched_class() {
             SchedClass::Stop => {
                 assert!(self.runnable_stop.is_none(), "duplicate stop task on rq");
-                self.runnable_stop = Some(pcb);
+                self.runnable_stop = Some(pcb.clone());
                 self.add_nr_running(1);
             }
             SchedClass::Realtime => RealtimeScheduler::enqueue(self, pcb, flags),
@@ -672,7 +672,7 @@ impl CpuRunQueue {
         // TODO:https://code.dragonos.org.cn/xref/linux-6.6.21/kernel/sched/core.c#239
     }
 
-    pub fn dequeue_task(&mut self, pcb: Arc<ProcessControlBlock>, flags: DequeueFlag) {
+    pub fn dequeue_task(&mut self, pcb: &Arc<ProcessControlBlock>, flags: DequeueFlag) {
         // TODO:sched_core
 
         if !flags.contains(DequeueFlag::DEQUEUE_NOCLOCK) {
@@ -688,7 +688,7 @@ impl CpuRunQueue {
         match pcb.sched_info().sched_class() {
             SchedClass::Stop => {
                 let queued = self.runnable_stop.take().expect("missing stop task on rq");
-                assert!(Arc::ptr_eq(&queued, &pcb));
+                assert!(Arc::ptr_eq(&queued, pcb));
                 self.sub_nr_running(1);
             }
             SchedClass::Realtime => RealtimeScheduler::dequeue(self, pcb, flags),
@@ -804,7 +804,7 @@ impl CpuRunQueue {
         }
 
         // 2. enqueue_task
-        self.enqueue_task(pcb.clone(), flags);
+        self.enqueue_task(pcb, flags);
 
         // 3. 设置 on_rq = Queued
         pcb.sched_info().set_on_rq(OnRq::Queued);
@@ -891,7 +891,7 @@ impl CpuRunQueue {
     }
 
     /// 设置 on_rq，将任务移出运行队列
-    pub fn deactivate_task(&mut self, pcb: Arc<ProcessControlBlock>, flags: DequeueFlag) {
+    pub fn deactivate_task(&mut self, pcb: &Arc<ProcessControlBlock>, flags: DequeueFlag) {
         // 1. 根据标志设置 on_rq 状态
         pcb.sched_info().set_on_rq(
             if flags.intersects(DequeueFlag::DEQUEUE_SLEEP | DequeueFlag::DEQUEUE_STOPPED) {
@@ -1397,7 +1397,7 @@ fn schedule_switch(sched_mod: SchedMode, prev: Arc<ProcessControlBlock>) {
                 }
 
                 rq.deactivate_task(
-                    prev.clone(),
+                    &prev,
                     DequeueFlag::DEQUEUE_SLEEP | DequeueFlag::DEQUEUE_NOCLOCK,
                 );
 
@@ -1436,7 +1436,7 @@ fn schedule_switch(sched_mod: SchedMode, prev: Arc<ProcessControlBlock>) {
             // without introducing rq_lock -> pi_lock inversion here.
 
             rq.deactivate_task(
-                prev.clone(),
+                &prev,
                 DequeueFlag::DEQUEUE_MOVE | DequeueFlag::DEQUEUE_NOCLOCK,
             );
 
@@ -1696,7 +1696,7 @@ pub(crate) fn request_task_migration(
 
     if pcb.sched_info().on_rq() == OnRq::Queued {
         rq.deactivate_task(
-            pcb.clone(),
+            pcb,
             DequeueFlag::DEQUEUE_MOVE | DequeueFlag::DEQUEUE_NOCLOCK,
         );
         crate::process::rseq::Rseq::on_migrate(pcb);

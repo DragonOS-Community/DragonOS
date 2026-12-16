@@ -469,21 +469,21 @@ impl RealtimeScheduler {
 }
 
 impl Scheduler for RealtimeScheduler {
-    fn enqueue(rq: &mut CpuRunQueue, pcb: Arc<ProcessControlBlock>, flags: EnqueueFlag) {
+    fn enqueue(rq: &mut CpuRunQueue, pcb: &Arc<ProcessControlBlock>, flags: EnqueueFlag) {
         let current_class = rq.current().sched_info().sched_class();
         Self::update_bandwidth(rq, current_class);
         if flags.contains(EnqueueFlag::ENQUEUE_HEAD) {
-            rq.rt.enqueue_head(pcb);
+            rq.rt.enqueue_head(pcb.clone());
         } else {
-            rq.rt.enqueue_tail(pcb);
+            rq.rt.enqueue_tail(pcb.clone());
         }
         if !rq.rt.is_throttled() {
             rq.add_nr_running(1);
         }
     }
 
-    fn dequeue(rq: &mut CpuRunQueue, pcb: Arc<ProcessControlBlock>, _flags: DequeueFlag) {
-        if rq.rt.dequeue(&pcb) && !rq.rt.is_throttled() {
+    fn dequeue(rq: &mut CpuRunQueue, pcb: &Arc<ProcessControlBlock>, _flags: DequeueFlag) {
+        if rq.rt.dequeue(pcb) && !rq.rt.is_throttled() {
             rq.sub_nr_running(1);
         }
     }

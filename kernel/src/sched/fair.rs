@@ -209,13 +209,18 @@ impl FairSchedEntity {
         delta
     }
 
-    /// Visit each level under the runqueue lock. Stop at the first
-    /// rejected entity or the root, leaving the cursor there for callers
-    /// that continue comparing scheduling groups.
-    pub(super) fn for_each_in_group(se: &mut Arc<Self>, mut visit: impl FnMut(&Arc<Self>) -> bool) {
-        while visit(se) {
-            let Some(parent) = se.parent() else { break };
-            *se = parent;
+    /// Borrow the starting entity from its owner. Upgrade each parent
+    /// only after the visitor chooses to continue under the runqueue lock.
+    pub(super) fn for_each_in_group(se: &Arc<Self>, mut visit: impl FnMut(&Arc<Self>) -> bool) {
+        if !visit(se) {
+            return;
+        }
+        let mut parent = se.parent();
+        while let Some(entity) = parent {
+            if !visit(&entity) {
+                break;
+            }
+            parent = entity.parent();
         }
     }
 
@@ -472,8 +477,7 @@ impl CfsRunQueue {
             }
         }
         let delta = self.h_nr_running - self.idle_h_nr_running;
-        let mut se = entity.clone();
-        FairSchedEntity::for_each_in_group(&mut se, |se| {
+        FairSchedEntity::for_each_in_group(entity, |se| {
             if !se.on_rq() {
                 return false;
             }
@@ -721,7 +725,7 @@ impl CfsRunQueue {
 
     /// ## 计算调度任务的实际运行时间片大小
     #[allow(dead_code)]
-    pub fn sched_slice(&self, mut entity: Arc<FairSchedEntity>) -> u64 {
+    pub fn sched_slice(&self, entity: Arc<FairSchedEntity>) -> u64 {
         let mut nr_running = self.nr_running;
         if SCHED_FEATURES.contains(SchedFeature::ALT_PERIOD) {
             nr_running = self.h_nr_running;
@@ -732,7 +736,7 @@ impl CfsRunQueue {
 
         // 这一步是循环计算,直到根节点
         // 比如有任务组 A ，有进程B，B属于A任务组，那么B的时间分配依赖于A组的权重以及B进程自己的权重
-        FairSchedEntity::for_each_in_group(&mut entity, |se| {
+        FairSchedEntity::for_each_in_group(&entity, |se| {
             if unlikely(!se.on_rq()) {
                 se.cfs_rq().force_mut().load.update_load_add(se.load.weight);
             }
@@ -1645,15 +1649,14 @@ impl CompletelyFairScheduler {
     }
 
     pub(crate) fn update_current_chain(task: &Arc<ProcessControlBlock>) {
-        let mut entity = task.sched_info().sched_entity();
-        FairSchedEntity::for_each_in_group(&mut entity, |entity| {
+        FairSchedEntity::for_each_in_group(&task.sched_info().sched_entity, |entity| {
             entity.cfs_rq().force_mut().update_current();
             true
         });
     }
 
     pub(crate) fn task_throttled(task: &Arc<ProcessControlBlock>) -> bool {
-        task.sched_info().sched_entity().cfs_rq().throttled_count > 0
+        task.sched_info().sched_entity.cfs_rq().throttled_count > 0
     }
     fn detach_task_load_avg(rq: &mut CpuRunQueue, pcb: &Arc<ProcessControlBlock>) {
         let se = pcb.sched_info().sched_entity();
@@ -1750,8 +1753,7 @@ impl CompletelyFairScheduler {
     }
 
     pub fn set_next_task(_rq: &mut CpuRunQueue, next: &Arc<ProcessControlBlock>) {
-        let mut se = next.sched_info().sched_entity();
-        FairSchedEntity::for_each_in_group(&mut se, |se| {
+        FairSchedEntity::for_each_in_group(&next.sched_info().sched_entity, |se| {
             let cfs = se.cfs_rq();
             cfs.force_mut().set_next_entity(se);
             true
@@ -1818,7 +1820,7 @@ impl CompletelyFairScheduler {
 impl Scheduler for CompletelyFairScheduler {
     fn enqueue(
         rq: &mut CpuRunQueue,
-        pcb: Arc<crate::process::ProcessControlBlock>,
+        pcb: &Arc<crate::process::ProcessControlBlock>,
         mut flags: EnqueueFlag,
     ) {
         let se = pcb.sched_info().sched_entity();
@@ -1861,7 +1863,7 @@ impl Scheduler for CompletelyFairScheduler {
 
     fn dequeue(
         rq: &mut CpuRunQueue,
-        pcb: Arc<crate::process::ProcessControlBlock>,
+        pcb: &Arc<crate::process::ProcessControlBlock>,
         mut flags: DequeueFlag,
     ) {
         let se = pcb.sched_info().sched_entity();
@@ -2020,9 +2022,7 @@ impl Scheduler for CompletelyFairScheduler {
     }
 
     fn tick(_rq: &mut CpuRunQueue, pcb: &Arc<crate::process::ProcessControlBlock>, queued: bool) {
-        let mut se = pcb.sched_info().sched_entity();
-
-        FairSchedEntity::for_each_in_group(&mut se, |se| {
+        FairSchedEntity::for_each_in_group(&pcb.sched_info().sched_entity, |se| {
             let binding = se.cfs_rq();
             let cfs_rq = binding.force_mut();
 
@@ -2075,9 +2075,7 @@ impl Scheduler for CompletelyFairScheduler {
     }
 
     fn put_prev_task(rq: &mut CpuRunQueue, prev: &Arc<ProcessControlBlock>) {
-        let mut se = prev.sched_info().sched_entity();
-
-        FairSchedEntity::for_each_in_group(&mut se, |se| {
+        FairSchedEntity::for_each_in_group(&prev.sched_info().sched_entity, |se| {
             let cfs = se.cfs_rq();
             cfs.put_prev_entity(rq, se);
 

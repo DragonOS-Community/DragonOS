@@ -427,7 +427,7 @@ impl ProcessManager {
 
             if queued {
                 rq.dequeue_task(
-                    pcb.clone(),
+                    pcb,
                     DequeueFlag::DEQUEUE_SAVE
                         | DequeueFlag::DEQUEUE_MOVE
                         | DequeueFlag::DEQUEUE_NOCLOCK,
@@ -473,7 +473,7 @@ impl ProcessManager {
                 if old_prio < new_prio {
                     flags |= EnqueueFlag::ENQUEUE_HEAD;
                 }
-                rq.enqueue_task(pcb.clone(), flags);
+                rq.enqueue_task(pcb, flags);
             }
             if running {
                 rq.set_next_task_for_class(new_class, pcb);
@@ -598,7 +598,7 @@ impl ProcessManager {
             // comment on it in Linux's `fair.c` — and the task would be placed
             // further back than it started when it is re-enqueued below.
             rq.dequeue_task(
-                pcb.clone(),
+                pcb,
                 DequeueFlag::DEQUEUE_SAVE | DequeueFlag::DEQUEUE_NOCLOCK,
             );
         }
@@ -629,7 +629,7 @@ impl ProcessManager {
 
         if queued {
             rq.enqueue_task(
-                pcb.clone(),
+                pcb,
                 EnqueueFlag::ENQUEUE_RESTORE | EnqueueFlag::ENQUEUE_NOCLOCK,
             );
         }

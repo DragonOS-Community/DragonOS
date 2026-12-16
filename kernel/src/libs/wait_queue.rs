@@ -143,13 +143,15 @@ impl WaitQueue {
         self.queue_state.load(Ordering::Acquire) <= 1
     }
 
-    /// Test-only exact registration evidence. SLEEPING is published only by
-    /// prepare_sleep(), after the queued waiter's predicate returned None.
-    /// This does not imply the target PCB has reached mark_sleep().
+    /// Check both the tagged registration and the actual blocking task.
     #[cfg(feature = "sched_selftest")]
-    pub(crate) fn has_sleeping_waiter(&self, tag: usize) -> bool {
-        let sleeping =
-            |w: &Arc<Waker>| w.data().state.load(Ordering::Acquire) == Waker::STATE_SLEEPING;
+    pub(crate) fn has_blocked_waiter(&self, tag: usize, task: &Arc<ProcessControlBlock>) -> bool {
+        let sleeping = |w: &Arc<Waker>| {
+            let data = w.data();
+            data.target.as_ptr() == Arc::as_ptr(task)
+                && task.sched_info().state().is_blocked()
+                && data.state.load(Ordering::Acquire) == Waker::STATE_IDLE
+        };
         match &*self.inner.lock_irqsave() {
             InnerWaitQueue::Inline(slot) => {
                 tag == DEFAULT_WAIT_TAG && slot.as_ref().is_some_and(sleeping)
@@ -1204,40 +1206,37 @@ impl Waker {
     }
 
     const STATE_IDLE: u8 = 0;
-    const STATE_SLEEPING: u8 = 1;
-    const STATE_NOTIFIED: u8 = 2;
-    const STATE_CLOSED: u8 = 3;
+    const STATE_NOTIFIED: u8 = 1;
+    const STATE_CLOSED: u8 = 2;
 
     pub fn wake(&self) -> bool {
         self.wake_with_hint(false)
     }
 
     fn wake_with_hint(&self, sync: bool) -> bool {
-        loop {
-            let state = self.data().state.load(Ordering::Acquire);
-            match state {
-                Self::STATE_CLOSED | Self::STATE_NOTIFIED => return false,
-                Self::STATE_IDLE | Self::STATE_SLEEPING => {
-                    if self
-                        .data()
-                        .state
-                        .compare_exchange(
-                            state,
-                            Self::STATE_NOTIFIED,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        )
-                        .is_ok()
-                    {
-                        if let Some(pcb) = self.data().target.upgrade() {
-                            let _ = ProcessManager::wakeup_with_hint(&pcb, sync);
-                        }
-                        return true;
-                    }
-                }
-                _ => core::hint::spin_loop(),
-            }
+        let data = self.data();
+        if data.state.load(Ordering::Acquire) != Self::STATE_IDLE
+            || data
+                .state
+                .compare_exchange(
+                    Self::STATE_IDLE,
+                    Self::STATE_NOTIFIED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_err()
+        {
+            return false;
         }
+
+        if let Some(pcb) = data.target.upgrade() {
+            // Publish the notification before the lockless task state check.
+            // On x86 the locked CAS already provides this ordering.
+            #[cfg(not(target_arch = "x86_64"))]
+            core::sync::atomic::fence(Ordering::SeqCst);
+            let _ = ProcessManager::wakeup_with_hint(&pcb, sync);
+        }
+        true
     }
 
     #[inline]
@@ -1276,46 +1275,6 @@ impl Waker {
             }
         }
     }
-
-    fn prepare_sleep(&self) -> WakerSleepState {
-        loop {
-            let state = self.data().state.load(Ordering::Acquire);
-            match state {
-                Self::STATE_IDLE => {
-                    if self
-                        .data()
-                        .state
-                        .compare_exchange(
-                            Self::STATE_IDLE,
-                            Self::STATE_SLEEPING,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        )
-                        .is_ok()
-                    {
-                        return WakerSleepState::Sleeping;
-                    }
-                }
-                Self::STATE_SLEEPING => return WakerSleepState::Sleeping,
-                Self::STATE_NOTIFIED => {
-                    // A wake after the initial check belongs to this wait.
-                    // Consume it before returning to a reusable waiter.
-                    if self.consume_notification() {
-                        return WakerSleepState::Notified;
-                    }
-                }
-                Self::STATE_CLOSED => return WakerSleepState::Closed,
-                _ => core::hint::spin_loop(),
-            }
-        }
-    }
-}
-
-#[derive(Copy, Clone, Debug, Eq, PartialEq)]
-enum WakerSleepState {
-    Sleeping,
-    Notified,
-    Closed,
 }
 
 fn before_sleep_check(max_preempt: usize) {
@@ -1367,7 +1326,9 @@ fn block_current_waker(
         }
 
         let irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
-        if waker.prepare_sleep() != WakerSleepState::Sleeping {
+        // The PCB owns the sleep state. A wake after this check either
+        // observes the blocked task or reaches the recheck after publication.
+        if waker.consume_notification() {
             return Ok(());
         }
         let sleep = PreparedSleep::new_for(irq, state, task)?;
@@ -1717,16 +1678,15 @@ pub(crate) fn wait_queue_selftest() -> Result<bool, SystemError> {
     let (_owner, race) = Waiter::new_pair();
     if race.consume_notification()
         || !race.wake()
-        || race.prepare_sleep() != WakerSleepState::Notified
+        || !race.consume_notification()
         || race.consume_notification()
-        || race.prepare_sleep() != WakerSleepState::Sleeping
         || !race.wake()
         || !race.consume_notification()
     {
         return Ok(false);
     }
     race.close();
-    if race.prepare_sleep() != WakerSleepState::Closed || race.wake() {
+    if !race.consume_notification() || race.wake() {
         return Ok(false);
     }
 

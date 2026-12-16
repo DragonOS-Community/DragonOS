@@ -137,7 +137,7 @@ fn cancel_after_registration(
     state.a_started.store(true, Ordering::Release);
     let tag = Arc::as_ptr(target) as usize;
     if !wait_poll(state, || {
-        if !super::CPU_PLACEMENT_WAIT.has_sleeping_waiter(tag)
+        if !super::CPU_PLACEMENT_WAIT.has_blocked_waiter(tag, a)
             || state.release_reason.load(Ordering::Acquire) != 0
         {
             return false;

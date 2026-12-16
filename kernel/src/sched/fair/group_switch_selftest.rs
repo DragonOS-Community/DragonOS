@@ -66,7 +66,20 @@ fn blocked_branch() -> Result<bool, SystemError> {
     parent.force_mut().update_cfs_group(&entity);
     ok &= entity.load.weight == shares && parent.load.weight == 0;
 
-    locked.register_cfs_pelt_queue(child.clone());
+    let in_order = |rq: &mut CpuRunQueue| {
+        let mut expected = queues.iter();
+        let mut matches = true;
+        let retired = rq.cfs_pelt_queues.sweep(|entry| {
+            matches &= expected
+                .next()
+                .is_some_and(|q| entry.as_ptr() == Arc::as_ptr(q));
+            PeltDisposition::Keep
+        });
+        matches && expected.next().is_none() && retired.is_none()
+    };
+    locked.register_cfs_pelt_queue(&child);
+    locked.register_cfs_pelt_queue(&child);
+    ok &= in_order(locked);
     // Attach blocked history, with no live task on the private queues.
     locked.clock_pelt = PERIOD;
     for queue in queues {
@@ -86,7 +99,7 @@ fn blocked_branch() -> Result<bool, SystemError> {
     locked.clock_pelt = 9 * PERIOD;
     let frozen = CompletelyFairScheduler::update_blocked_averages(locked);
     ok &= frozen.is_none()
-        && queues.iter().all(|q| q.on_pelt_list)
+        && queues.iter().all(|q| q.pelt_node.is_none())
         && child.avg.last_update_time == PERIOD
         && bottom.load_avg.load(Ordering::Relaxed) == 128;
     for queue in [&parent, &child] {
@@ -97,7 +110,7 @@ fn blocked_branch() -> Result<bool, SystemError> {
     let resumed = CompletelyFairScheduler::update_blocked_averages(locked);
     let contribution = child.tg_load_avg_contrib;
     ok &= resumed.is_none()
-        && queues.iter().all(|q| q.on_pelt_list)
+        && queues.iter().all(|q| q.pelt_node.is_none())
         && child.avg.last_update_time == 33 * PERIOD
         && child.propagate == 0
         && parent.propagate == 0
@@ -113,7 +126,7 @@ fn blocked_branch() -> Result<bool, SystemError> {
     // retirement may subtract the outstanding blocked contribution.
     child.force_mut().h_nr_running = 1;
     child.retire_group(locked, &entity);
-    ok &= child.on_pelt_list && bottom.load_avg.load(Ordering::Relaxed) == contribution;
+    ok &= child.pelt_node.is_none() && bottom.load_avg.load(Ordering::Relaxed) == contribution;
     task.force_mut()
         .update_load_avg(child.force_mut(), 33 * PERIOD);
     child.force_mut().detach_entity_load_avg(&task);
@@ -121,7 +134,7 @@ fn blocked_branch() -> Result<bool, SystemError> {
     bottom.retired.store(true, Ordering::Release);
     top.retired.store(true, Ordering::Release);
     CompletelyFairScheduler::retire_ancestors(locked, Some(bottom.clone()));
-    ok &= !child.on_pelt_list && bottom.load_avg.load(Ordering::Relaxed) == 0;
+    ok &= child.pelt_node.is_some() && bottom.load_avg.load(Ordering::Relaxed) == 0;
     CompletelyFairScheduler::retire_ancestors(locked, Some(bottom.clone()));
     ok &= bottom.load_avg.load(Ordering::Relaxed) == 0 && child.tg_load_avg_contrib == 0;
     ok &= entity.avg.last_update_time == 0 && parent.avg.util_avg == 0;
@@ -130,10 +143,13 @@ fn blocked_branch() -> Result<bool, SystemError> {
     // residual history to expire before checking that the list is empty.
     locked.clock_pelt += 2048 * PERIOD;
     let drained = CompletelyFairScheduler::update_blocked_averages(locked);
-    ok &= drained.is_none()
-        && queues
-            .iter()
-            .all(|q| !q.on_pelt_list && q.pelt_node.is_some());
+    ok &= drained.is_none() && queues.iter().all(|q| q.pelt_node.is_some());
+    // Reuse all three nodes and splice two levels before a listed root.
+    locked.register_cfs_pelt_queue(&root);
+    locked.register_cfs_pelt_queue(&child);
+    ok &= in_order(locked);
+    let recycled = CompletelyFairScheduler::update_blocked_averages(locked);
+    ok &= recycled.is_none() && queues.iter().all(|q| q.pelt_node.is_some());
     drop(guard);
     Ok(ok)
 }
@@ -254,6 +270,9 @@ pub(crate) fn run() -> Result<Report, SystemError> {
         // Input is a just-exhausted old request. Only the real production
         // update_deadline generates the new request; no post-switch vlag write.
         group.force_mut().vlag = base as i64;
+        // These synthetic queues have no TaskGroup linking them.
+        locked.register_cfs_pelt_queue(&root);
+        locked.register_cfs_pelt_queue(&child);
         root.force_mut().account_entity_enqueue(&group);
         root.force_mut().set_current(Arc::downgrade(&group));
         root.force_mut().h_nr_running = 2;
@@ -385,8 +404,6 @@ pub(crate) fn run() -> Result<Report, SystemError> {
             && child.load.weight == 0
             && root.pelt_node.is_some()
             && child.pelt_node.is_some()
-            && !root.on_pelt_list
-            && !child.on_pelt_list
             && [&group, &competitor, &one, &two]
                 .iter()
                 .all(|e| e.timeline_node.is_some());

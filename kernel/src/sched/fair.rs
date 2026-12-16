@@ -298,7 +298,6 @@ pub struct CfsRunQueue {
     /// 拥有此队列的taskgroup
     task_group: Weak<TaskGroup>,
     tg_load_avg_contrib: u64,
-    on_pelt_list: bool,
     /// Empty while this queue's unique prepared node is owned by its rq list.
     pelt_node: Option<Box<PeltNode>>,
 
@@ -338,7 +337,6 @@ impl CfsRunQueue {
             rq: Weak::new(),
             task_group: Weak::new(),
             tg_load_avg_contrib: 0,
-            on_pelt_list: false,
             pelt_node: Some(pelt_node),
             throttled_clock: 0,
             throttled_clock_pelt: 0,
@@ -353,10 +351,13 @@ impl CfsRunQueue {
         })
     }
 
-    fn take_pelt_node(&mut self) -> Box<PeltNode> {
-        self.pelt_node
-            .take()
-            .expect("listed CFS queue has no spare PELT node")
+    // The spare belongs either to this queue or to its owner's PELT list.
+    // The rq lock serializes transfers in both directions.
+    pub(super) fn take_pelt_node(self: &Arc<Self>) -> Option<Box<PeltNode>> {
+        self.pelt_node.as_ref()?;
+        let mut node = self.force_mut().pelt_node.take()?;
+        node.queue = Arc::downgrade(self);
+        Some(node)
     }
 
     pub(super) fn return_pelt_node(&mut self, mut node: Box<PeltNode>) {
@@ -365,7 +366,6 @@ impl CfsRunQueue {
         // The caller pins this live queue; clearing its Weak cannot free the
         // queue's Arc control block under rq. A detached spare has no payload.
         node.queue = Weak::new();
-        self.on_pelt_list = false;
         self.pelt_node = Some(node);
     }
 
@@ -392,18 +392,6 @@ impl CfsRunQueue {
 
     pub(crate) fn set_task_group(&mut self, group: Weak<TaskGroup>) {
         self.task_group = group;
-    }
-
-    fn register_pelt_queue(&mut self) {
-        if self.on_pelt_list {
-            return;
-        }
-        let binding = self.rq();
-        let rq = binding.force_mut_locked();
-        let leaf = self
-            .task_group_optional()
-            .map_or_else(|| rq.cfs_rq(), |group| group.cfs_rq(rq.cpu()));
-        rq.register_cfs_pelt_queue(leaf);
     }
 
     fn pelt_is_decayed(&self) -> bool {
@@ -528,7 +516,7 @@ impl CfsRunQueue {
                 .fetch_sub(leaf.tg_load_avg_contrib, Ordering::Relaxed);
         }
         leaf.tg_load_avg_contrib = 0;
-        if leaf.on_pelt_list {
+        if leaf.pelt_node.is_none() {
             debug_assert!(core::ptr::eq(leaf.rq.as_ptr(), rq));
             let node = rq
                 .cfs_pelt_queues
@@ -654,15 +642,14 @@ impl CfsRunQueue {
     }
 
     /// Restore a refilled group's representation, stopping at throttled parents.
-    pub(crate) fn unthrottle_bandwidth(&mut self) {
+    pub(crate) fn unthrottle_bandwidth(&mut self, rq: &mut CpuRunQueue) {
         if !self.throttled {
             return;
         }
         let Some(group) = self.task_group_optional() else {
             return;
         };
-        let binding = self.rq();
-        let rq = binding.force_mut_locked();
+        debug_assert!(core::ptr::eq(self.rq.as_ptr(), rq));
         let cpu = rq.cpu();
         let now = crate::time::deadline::now_ns();
         self.throttled = false;
@@ -706,6 +693,7 @@ impl CfsRunQueue {
                 break;
             }
             let parent = entity.cfs_rq();
+            rq.register_cfs_pelt_queue(&parent);
             let parent = parent.force_mut();
             parent.enqueue_entity(entity, EnqueueFlag::ENQUEUE_WAKEUP);
             if entity.my_cfs_rq.as_ref().is_some_and(|leaf| leaf.is_idle()) {
@@ -1144,7 +1132,7 @@ impl CfsRunQueue {
     ///
     /// The CFS rq average must be current before this method is called.
     fn attach_entity_load_avg(&mut self, se: &Arc<FairSchedEntity>) {
-        self.register_pelt_queue();
+        debug_assert!(self.pelt_node.is_none());
         let divider = self.avg.get_pelt_divider();
         let scaled_weight = LoadWeight::scale_load_down(se.load.weight);
 
@@ -1212,7 +1200,7 @@ impl CfsRunQueue {
     }
 
     /// 将实体加入队列
-    pub fn enqueue_entity(&mut self, se: &Arc<FairSchedEntity>, flags: EnqueueFlag) {
+    fn enqueue_entity(&mut self, se: &Arc<FairSchedEntity>, flags: EnqueueFlag) {
         #[cfg(any(debug_assertions, feature = "fifo_demo"))]
         if flags.contains(EnqueueFlag::ENQUEUE_MIGRATED) {
             assert_eq!(
@@ -1359,7 +1347,7 @@ impl CfsRunQueue {
     }
 
     fn account_entity_enqueue(&mut self, se: &Arc<FairSchedEntity>) {
-        self.register_pelt_queue();
+        debug_assert!(self.pelt_node.is_none());
         self.load.update_load_add(se.load.weight);
 
         // FairTimeline owns queued entities. Do not add a second owning task
@@ -1600,40 +1588,10 @@ impl Default for CfsRunQueue {
     }
 }
 impl CpuRunQueue {
-    /// Register only queues which have become active or acquired blocked
-    /// history. Connect the branch top-down, inserting each child immediately
-    /// before its parent; the resulting traversal remains bottom-up.
-    fn register_cfs_pelt_queue(&mut self, leaf: Arc<CfsRunQueue>) {
-        if leaf.on_pelt_list {
-            return;
-        }
-        let mut branch = None;
-        let mut cursor = leaf;
-        loop {
-            if cursor.on_pelt_list {
-                break;
-            }
-            let mut node = cursor.force_mut().take_pelt_node();
-            node.queue = Arc::downgrade(&cursor);
-            // Ancestors become the head of this temporary owned chain. Their
-            // nodes were all prepared at CFS birth, before any rq mutation.
-            node.next = branch;
-            branch = Some(node);
-            let Some(group) = cursor.task_group_optional() else {
-                break;
-            };
-            cursor = group.entity(self.cpu()).cfs_rq();
-        }
-        while let Some(mut node) = branch {
-            branch = node.next.take();
-            let queue = node.queue.upgrade().expect("registering live CFS branch");
-            let parent = queue
-                .task_group_optional()
-                .map(|group| group.entity(self.cpu()).cfs_rq());
-            queue.force_mut().on_pelt_list = true;
-            self.cfs_pelt_queues
-                .insert_before(node, parent.as_ref().map(Arc::as_ptr));
-        }
+    // Register before borrowing the leaf for enqueue or load attachment.
+    fn register_cfs_pelt_queue(&mut self, leaf: &Arc<CfsRunQueue>) {
+        debug_assert!(core::ptr::eq(leaf.rq.as_ptr(), self));
+        self.cfs_pelt_queues.register(leaf, self.cpu);
     }
 }
 
@@ -1728,6 +1686,7 @@ impl CompletelyFairScheduler {
         let se = pcb.sched_info().sched_entity();
         debug_assert_eq!(se.cfs_rq().rq().cpu(), rq.cpu());
         let cfs = se.cfs_rq();
+        rq.register_cfs_pelt_queue(&cfs);
         let cfs = cfs.force_mut();
         // Linux enables ATTACH_AGE_LOAD by default: age a detached entity to
         // the destination rq clock before restoring its contribution.
@@ -1870,6 +1829,7 @@ impl Scheduler for CompletelyFairScheduler {
                 break;
             }
             let binding = entity.cfs_rq();
+            rq.register_cfs_pelt_queue(&binding);
             let cfs = binding.force_mut();
             cfs.enqueue_entity(entity, flags);
             cfs.h_nr_running += 1;

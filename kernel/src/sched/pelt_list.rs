@@ -5,6 +5,7 @@ use alloc::{
 };
 
 use super::fair::CfsRunQueue;
+use crate::smp::cpu::ProcessorId;
 
 #[derive(Debug)]
 pub(super) struct PeltNode {
@@ -42,23 +43,38 @@ pub(super) enum PeltDisposition {
 }
 
 impl PeltList {
-    /// Insert a child immediately before its listed parent, or append a root.
-    /// Raw pointers are used only for Weak identity, never dereferenced.
-    pub(super) fn insert_before(
-        &mut self,
-        mut node: Box<PeltNode>,
-        parent: Option<*const CfsRunQueue>,
-    ) {
-        debug_assert!(node.next.is_none());
+    /// Splice the missing branch in postorder, immediately before its first
+    /// listed ancestor. A branch reaching the root goes at the end.
+    pub(super) fn register(&mut self, leaf: &Arc<CfsRunQueue>, cpu: ProcessorId) {
+        let Some(mut branch) = leaf.take_pelt_node() else {
+            return;
+        };
+        let parent_of = |queue: &CfsRunQueue| {
+            queue
+                .task_group_optional()
+                .map(|group| group.entity(cpu).cfs_rq())
+        };
+        let mut tail = &mut branch;
+        let mut parent = parent_of(leaf);
+        while let Some(queue) = &parent {
+            let Some(node) = queue.take_pelt_node() else {
+                break;
+            };
+            tail = tail.next.insert(node);
+            parent = parent_of(queue);
+        }
+
+        let before = parent.as_ref().map(Arc::as_ptr);
         let mut link = &mut self.head;
         while link
             .as_ref()
-            .is_some_and(|entry| Some(entry.queue.as_ptr()) != parent)
+            .is_some_and(|entry| Some(entry.queue.as_ptr()) != before)
         {
             link = &mut link.as_mut().unwrap().next;
         }
-        node.next = link.take();
-        *link = Some(node);
+        debug_assert!(before.is_none() || link.is_some());
+        tail.next = link.take();
+        *link = Some(branch);
     }
 
     pub(super) fn remove(&mut self, queue: *const CfsRunQueue) -> Option<Box<PeltNode>> {

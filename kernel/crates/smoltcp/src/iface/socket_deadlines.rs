@@ -1,6 +1,6 @@
 //! A leaf per physical slot. Internal nodes share the slot allocation but
 //! have no association with the socket stored alongside them.
-use super::{Item, SocketHandle, SocketSet};
+use super::{Item, SocketHandle, SocketSet, SocketStorage};
 use crate::time::Instant;
 
 const NEVER: i64 = i64::MAX;
@@ -57,26 +57,25 @@ impl Default for Deadlines {
 }
 
 impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
+    // Borrow the backing slice once per operation. Integration-owned storage
+    // otherwise requires dynamic dispatch for every length and index access.
     // Leaves occupy [n, 2n), branches [1, n). For one slot the root is a leaf.
-    fn node_at(&self, node: usize) -> Schedule {
-        let n = self.sockets.len();
+    fn node_at(slots: &[SocketStorage<'_>], node: usize) -> Schedule {
+        let n = slots.len();
         if node < n {
-            self.sockets[node].deadlines.branch
+            slots[node].deadlines.branch
         } else {
-            self.sockets[node - n].deadlines.leaf
+            slots[node - n].deadlines.leaf
         }
-    }
-
-    fn children_min(&self, node: usize) -> Schedule {
-        self.node_at(node * 2).merge(self.node_at(node * 2 + 1))
     }
 
     pub(in crate::iface) fn rebuild_deadlines(&mut self, invalidate: bool) {
         if !self.indexed {
             return;
         }
+        let slots = &mut self.sockets[..];
         if invalidate {
-            for slot in self.sockets.iter_mut() {
+            for slot in slots.iter_mut() {
                 slot.deadlines.leaf = if slot.inner.is_some() {
                     Schedule::DIRTY
                 } else {
@@ -84,38 +83,41 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
                 };
             }
         }
-        for node in (1..self.sockets.len()).rev() {
-            self.sockets[node].deadlines.branch = self.children_min(node);
+        for node in (1..slots.len()).rev() {
+            slots[node].deadlines.branch =
+                Self::node_at(slots, node * 2).merge(Self::node_at(slots, node * 2 + 1));
         }
     }
 
-    fn update_deadline(&mut self, index: usize, key: Schedule) {
-        let leaf = &mut self.sockets[index].deadlines.leaf;
+    fn update_deadline(slots: &mut [SocketStorage<'_>], index: usize, mut key: Schedule) {
+        let leaf = &mut slots[index].deadlines.leaf;
         if *leaf == key {
             return;
         }
         *leaf = key;
-        let mut node = (self.sockets.len() + index) / 2;
-        while node != 0 {
-            let value = self.children_min(node);
-            let entry = &mut self.sockets[node].deadlines.branch;
-            if *entry == value {
+        // Carry the updated subtree minimum up the tree. Only the sibling
+        // needs to be read at each level.
+        let mut node = slots.len() + index;
+        while node > 1 {
+            key = key.merge(Self::node_at(slots, node ^ 1));
+            node /= 2;
+            let entry = &mut slots[node].deadlines.branch;
+            if *entry == key {
                 break;
             }
-            *entry = value;
-            node /= 2;
+            *entry = key;
         }
     }
 
     pub(in crate::iface) fn recheck_slot(&mut self, handle: SocketHandle) {
         if self.indexed {
-            self.update_deadline(handle.0, Schedule::DIRTY);
+            Self::update_deadline(&mut self.sockets, handle.0, Schedule::DIRTY);
         }
     }
 
     pub(super) fn clear_slot(&mut self, handle: SocketHandle) {
         if self.indexed {
-            self.update_deadline(handle.0, Schedule::EMPTY);
+            Self::update_deadline(&mut self.sockets, handle.0, Schedule::EMPTY);
         }
     }
 
@@ -172,7 +174,8 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
         maintenance: i64,
         linear: bool,
     ) {
-        debug_assert!(self.indexed && self.sockets[handle.0].inner.is_some());
+        let slots = &mut self.sockets[..];
+        debug_assert!(self.indexed && slots[handle.0].inner.is_some());
         let wake = at.map_or(NEVER, |t| t.total_micros());
         let schedule = if at.is_some() && matches!(wake, RECHECK | NEVER) {
             Schedule::DIRTY
@@ -183,9 +186,9 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
             }
         };
         if linear {
-            self.sockets[handle.0].deadlines.leaf = schedule;
+            slots[handle.0].deadlines.leaf = schedule;
         } else {
-            self.update_deadline(handle.0, schedule);
+            Self::update_deadline(slots, handle.0, schedule);
         }
     }
 
@@ -196,10 +199,11 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
 
     pub(in crate::iface) fn earliest_deadline(&self) -> Result<Option<Instant>, ()> {
         debug_assert!(self.indexed);
-        if self.sockets.is_empty() {
+        let slots = &self.sockets[..];
+        if slots.is_empty() {
             return Ok(None);
         }
-        match self.node_at(1).wake {
+        match Self::node_at(slots, 1).wake {
             RECHECK => Err(()),
             NEVER => Ok(None),
             key => Ok(Some(Instant::from_micros_const(key))),
@@ -207,9 +211,10 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
     }
 
     pub(crate) fn next_due(&self, start: usize, now: Instant) -> Option<SocketHandle> {
-        let n = self.sockets.len();
+        let slots = &self.sockets[..];
+        let n = slots.len();
         let cutoff = now.total_micros().min(NEVER - 1);
-        if start >= n || self.node_at(1).visit > cutoff {
+        if start >= n || Self::node_at(slots, 1).visit > cutoff {
             return None;
         }
         // The root wraps around for non-power-of-two sizes. Decompose the
@@ -219,7 +224,7 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
         let mut hit = None;
         while left < right {
             if left % 2 != 0 {
-                if self.node_at(left).visit <= cutoff {
+                if Self::node_at(slots, left).visit <= cutoff {
                     hit = Some(left);
                     break;
                 }
@@ -227,7 +232,7 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
             }
             if right % 2 != 0 {
                 right -= 1;
-                if self.node_at(right).visit <= cutoff {
+                if Self::node_at(slots, right).visit <= cutoff {
                     hit = Some(right);
                 }
             }
@@ -237,7 +242,7 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
         let mut node = hit?;
         while node < n {
             node *= 2;
-            if self.node_at(node).visit > cutoff {
+            if Self::node_at(slots, node).visit > cutoff {
                 node += 1;
             }
         }
@@ -247,7 +252,7 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{SocketSetStorage, SocketStorage};
+    use super::super::SocketSetStorage;
     use super::*;
     use crate::{socket::tcp, storage::BufferStorage};
     use alloc::{vec, vec::Vec};
@@ -266,6 +271,50 @@ mod tests {
     fn prepared(count: usize) -> SocketSetStorage<'static, 'static> {
         SocketSetStorage {
             slots: BufferStorage::Managed(slots(count).into()),
+        }
+    }
+
+    #[test]
+    fn deadline_operations_borrow_owned_storage_once() {
+        use alloc::{boxed::Box, sync::Arc};
+        use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        #[derive(Debug)]
+        struct Counted(Vec<SocketStorage<'static>>, Arc<AtomicUsize>);
+
+        impl AsRef<[SocketStorage<'static>]> for Counted {
+            fn as_ref(&self) -> &[SocketStorage<'static>] {
+                self.1.fetch_add(1, Relaxed);
+                &self.0
+            }
+        }
+
+        impl AsMut<[SocketStorage<'static>]> for Counted {
+            fn as_mut(&mut self) -> &mut [SocketStorage<'static>] {
+                self.1.fetch_add(1, Relaxed);
+                &mut self.0
+            }
+        }
+
+        for n in [128, 63, 1] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut set = SocketSet::new(slots(0));
+            let owner = Counted(slots(n), calls.clone());
+            set.replace_prepared_storage(SocketSetStorage::from_owned(Box::new(owner)))
+                .unwrap();
+            let handle = set.add(tcp_socket());
+            calls.store(0, Relaxed);
+            set.enable_deadlines();
+            let rebuild = calls.swap(0, Relaxed);
+            set.record_deadline(handle, None);
+            let update = calls.swap(0, Relaxed);
+            set.recheck_slot(handle);
+            calls.store(0, Relaxed);
+            assert_eq!(set.next_due(0, Instant::ZERO), Some(handle));
+            let query = calls.swap(0, Relaxed);
+            assert_eq!(set.earliest_deadline(), Err(()));
+            let root = calls.swap(0, Relaxed);
+            assert_eq!([rebuild, update, query, root], [1; 4]);
         }
     }
 

@@ -55,6 +55,17 @@ fn blocked_branch() -> Result<bool, SystemError> {
     }
     let queues = [&child, &parent, &root];
     let (locked, guard) = rq.self_lock();
+    // A throttled child keeps its old weight until the parent can apply
+    // the new shares. An off-queue entity must not change runnable weight.
+    let shares = bottom.shares();
+    entity.force_mut().load.update_load_set(2 * shares);
+    child.force_mut().throttled_count = 1;
+    parent.force_mut().update_cfs_group(&entity);
+    let mut ok = entity.load.weight == 2 * shares;
+    child.force_mut().throttled_count = 0;
+    parent.force_mut().update_cfs_group(&entity);
+    ok &= entity.load.weight == shares && parent.load.weight == 0;
+
     locked.register_cfs_pelt_queue(child.clone());
     // Attach blocked history, with no live task on the private queues.
     locked.clock_pelt = PERIOD;
@@ -74,7 +85,7 @@ fn blocked_branch() -> Result<bool, SystemError> {
     }
     locked.clock_pelt = 9 * PERIOD;
     let frozen = CompletelyFairScheduler::update_blocked_averages(locked);
-    let mut ok = frozen.is_none()
+    ok &= frozen.is_none()
         && queues.iter().all(|q| q.on_pelt_list)
         && child.avg.last_update_time == PERIOD
         && bottom.load_avg.load(Ordering::Relaxed) == 128;

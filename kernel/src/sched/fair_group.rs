@@ -229,7 +229,7 @@ impl TaskGroup {
             leaf.runtime_enabled = false;
             leaf.runtime_remaining = 0;
             if leaf.throttled {
-                leaf.unthrottle_bandwidth();
+                leaf.unthrottle_bandwidth(rq);
             }
             self.cfs[cpu].retire_group(rq, &self.entities[cpu]);
         }

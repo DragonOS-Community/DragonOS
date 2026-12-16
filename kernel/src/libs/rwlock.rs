@@ -367,6 +367,19 @@ impl<T> RwLock<T> {
     /// @brief 获得WRITER守卫
     pub fn write(&self) -> RwLockWriteGuard<'_, T> {
         ProcessManager::preempt_disable();
+        self.inner_write()
+    }
+
+    /// The caller pins the task until the returned guard is dropped.
+    #[inline]
+    fn inner_write(&self) -> RwLockWriteGuard<'_, T> {
+        // A zero lock word excludes pending writers as well as active
+        // owners. Once a writer registers, all new writers must queue.
+        self.inner_try_write().unwrap_or_else(|| self.write_slow())
+    }
+
+    #[cold]
+    fn write_slow(&self) -> RwLockWriteGuard<'_, T> {
         let ticket = self
             .register_waiting_writer()
             .expect("too many pending RwLock writers");
@@ -395,23 +408,9 @@ impl<T> RwLock<T> {
     pub fn write_irqsave(&self) -> RwLockWriteGuard<'_, T> {
         // SAFETY: Acquisition executes a CAS. Failure rolls back before IRQ restore.
         let irq_guard = unsafe { ProcessManager::irq_lock_enter() };
-        let ticket = self
-            .register_waiting_writer()
-            .expect("too many pending RwLock writers");
-        loop {
-            if !self.writer_turn(ticket) {
-                spin_loop();
-                continue;
-            }
-            match self.inner_try_write_registered() {
-                Some(mut guard) => {
-                    self.finish_writer_turn(ticket);
-                    guard.irq_guard = Some(irq_guard);
-                    return guard;
-                }
-                None => spin_loop(),
-            }
-        }
+        let mut guard = self.inner_write();
+        guard.irq_guard = Some(irq_guard);
+        guard
     }
 
     #[allow(dead_code)]

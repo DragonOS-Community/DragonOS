@@ -355,7 +355,16 @@ pub(crate) fn run_rwlock_selftests() -> (usize, usize, String) {
     );
 
     let lock = RwLock::new(7u32);
+    let first_writer = lock.write();
     let ticket = lock.register_waiting_writer().unwrap();
+    drop(first_writer);
+    report.case(
+        "uncontended_writers_skip_tickets",
+        rw.writer_tickets.next.load(Ordering::Relaxed) == 0
+            && ticket == 0
+            && lock.writer_turn(ticket)
+            && lock.lock.load(Ordering::Relaxed) == PENDING_WRITER_ONE,
+    );
     let preempt_before = ProcessManager::current_pcb().preempt_count();
     let irq_before = CurrentIrqArch::is_irq_enabled();
     // A writer queued after the reader sampled an empty lock. The failed

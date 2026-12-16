@@ -30,7 +30,7 @@ use crate::{
         page::PageMapper,
         MemoryManagementArch, PageTableKind, PhysAddr, PhysMemoryArea, VirtAddr,
     },
-    process::{KernelStack, ProcessManager},
+    process::{preempt::PageFaultDisabledGuard, KernelStack, ProcessManager},
     sched::SchedArch,
     smp::{early_smp_init, SMPArch},
     time::{
@@ -188,9 +188,10 @@ unsafe extern "C" fn pvm_bsp_main(
     io_permissions::bind_virtual_tr();
     if boot_check {
         let mut byte = 0x5a;
-        ProcessManager::pagefault_disable();
-        let remaining = MMArch::copy_with_exception_table(&mut byte, 0x10000 as *const u8, 1);
-        ProcessManager::pagefault_enable();
+        let remaining = {
+            let _guard = PageFaultDisabledGuard::new();
+            MMArch::copy_with_exception_table(&mut byte, 0x10000 as *const u8, 1)
+        };
         if remaining != 1 || byte != 0x5a || CurrentIrqArch::is_irq_enabled() {
             reject(b"DRAGONOS_PVM reject-supervisor-fault-check\r\n");
         }

@@ -1,8 +1,9 @@
+use alloc::sync::Arc;
 use core::intrinsics::likely;
 #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
 use core::sync::atomic::{compiler_fence, Ordering};
 
-use crate::process::{ProcessManager, __PROCESS_MANAGEMENT_INIT_DONE};
+use crate::process::{ProcessControlBlock, ProcessManager, __PROCESS_MANAGEMENT_INIT_DONE};
 
 #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
 mod slots;
@@ -13,7 +14,12 @@ pub(super) type Count = core::sync::atomic::AtomicUsize;
 
 pub struct PreemptGuard;
 
-pub struct PageFaultDisabledGuard;
+/// Pair a nofault access with its entry task, including nested fixups.
+/// Early boot has no task to charge and must not decrement one on exit.
+#[must_use]
+pub struct PageFaultDisabledGuard(Option<Arc<ProcessControlBlock>>);
+
+impl !Send for PageFaultDisabledGuard {}
 
 impl PreemptGuard {
     pub fn new() -> Self {
@@ -24,8 +30,11 @@ impl PreemptGuard {
 
 impl PageFaultDisabledGuard {
     pub fn new() -> Self {
-        ProcessManager::pagefault_disable();
-        Self
+        let task = ProcessManager::initialized().then(ProcessManager::current_pcb);
+        if let Some(task) = &task {
+            task.pagefault_disable();
+        }
+        Self(task)
     }
 }
 
@@ -37,7 +46,9 @@ impl Drop for PreemptGuard {
 
 impl Drop for PageFaultDisabledGuard {
     fn drop(&mut self) {
-        ProcessManager::pagefault_enable();
+        if let Some(task) = &self.0 {
+            task.pagefault_enable();
+        }
     }
 }
 
@@ -104,22 +115,6 @@ impl ProcessManager {
                 return;
             }
             ProcessManager::preempt_enable_current();
-        }
-    }
-
-    /// Disable sleepable page-fault handling for kernel user-access fixup sections.
-    #[inline(always)]
-    pub fn pagefault_disable() {
-        if likely(unsafe { __PROCESS_MANAGEMENT_INIT_DONE }) {
-            ProcessManager::current_pcb().pagefault_disable();
-        }
-    }
-
-    /// Re-enable sleepable page-fault handling.
-    #[inline(always)]
-    pub fn pagefault_enable() {
-        if likely(unsafe { __PROCESS_MANAGEMENT_INIT_DONE }) {
-            ProcessManager::current_pcb().pagefault_enable();
         }
     }
 }

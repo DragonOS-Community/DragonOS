@@ -68,7 +68,7 @@ pub(crate) fn request_oom_progress() {
     // not pass a preceding progress store (Release/Acquire alone is not enough).
     fence(Ordering::SeqCst);
     if !RECOVERY_WAITERS.has_registrations()
-        && !crate::libs::resource_wait::has_waiters()
+        && !crate::libs::resource_wait::has_oom_waiters()
         && !crate::filesystem::cgroup2::events::has_memory_watchers()
     {
         return;

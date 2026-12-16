@@ -429,7 +429,9 @@ impl Device for VirtIONetDevice {
 
 impl VirtIODevice for VirtIONetDevice {
     fn handle_irq(&self, _irq: IrqNumber) -> Result<IrqReturn, SystemError> {
-        if !self.device_inner.ack_interrupt() && !self.irq_is_msix {
+        // MSI-X identifies the device without taking the queue lock for
+        // a read-to-clear access to the legacy PCI ISR.
+        if !self.irq_is_msix && !self.device_inner.ack_interrupt() {
             log::debug!(
                 "VirtIONetDevice '{:?}' ack_interrupt not set",
                 self.dev_id.id()

@@ -205,14 +205,20 @@ impl CpuRunQueue {
 
 impl CfsRunQueue {
     pub fn cfs_rq_clock_pelt(&self) -> u64 {
-        if unlikely(self.throttled_count > 0) {
-            return self.throttled_clock_pelt - self.throttled_clock_pelt_time;
-        }
+        self.pelt_clock_with(|| {
+            let rq = self.rq();
+            assert!(rq.lock.is_locked());
+            rq.rq_clock_pelt()
+        })
+    }
 
-        let rq = self.rq();
-        let rq = rq.force_mut_locked();
-
-        return rq.rq_clock_pelt() - self.throttled_clock_pelt_time;
+    pub(super) fn pelt_clock_with(&self, source: impl FnOnce() -> u64) -> u64 {
+        let now = if unlikely(self.throttled_count > 0) {
+            self.throttled_clock_pelt
+        } else {
+            source()
+        };
+        now - self.throttled_clock_pelt_time
     }
 }
 
@@ -259,6 +265,15 @@ pub fn sub_positive(x: &mut usize, y: usize) {
 pub(crate) fn run_selftests() {
     let entity = FairSchedEntity::new();
     let mut queue = CfsRunQueue::new();
+    queue.throttled_clock_pelt_time = 13;
+    assert_eq!(queue.pelt_clock_with(|| 100), 87);
+    queue.throttled_count = 1;
+    queue.throttled_clock_pelt = 71;
+    assert_eq!(queue.pelt_clock_with(|| unreachable!()), 58);
+    queue.throttled_count = 0;
+    queue.throttled_clock_pelt_time = 0;
+    queue.throttled_clock_pelt = 0;
+
     let se = entity.force_mut();
     se.on_rq = super::OnRq::Queued;
     assert!(se.on_rq());

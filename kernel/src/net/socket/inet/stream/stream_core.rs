@@ -66,7 +66,7 @@ pub struct TcpSocketOptions {
     /// SO_NO_CHECK
     pub(crate) so_no_check: AtomicBool,
     /// TCP_CORK
-    pub(crate) tcp_cork: AtomicBool,
+    pub(super) tcp_cork: super::io::AtomicCorkMode,
     /// TCP_QUICKACK
     pub(crate) tcp_quickack: AtomicBool,
     /// SO_KEEPALIVE
@@ -132,7 +132,7 @@ impl TcpSocketOptions {
             so_broadcast: AtomicBool::new(false),
             so_passcred: AtomicBool::new(false),
             so_no_check: AtomicBool::new(false),
-            tcp_cork: AtomicBool::new(false),
+            tcp_cork: super::io::AtomicCorkMode::new(super::io::CorkMode::Off),
             tcp_quickack: AtomicBool::new(true),
             so_keepalive: AtomicBool::new(false),
 

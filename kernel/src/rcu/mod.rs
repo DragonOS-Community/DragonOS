@@ -36,7 +36,7 @@ use crate::{
     mm::percpu::PerCpu,
     process::{
         kthread::KernelThreadClosure, kthread::KernelThreadMechanism, preempt::PreemptGuard,
-        ProcessFlags, ProcessManager,
+        CurrentTask, ProcessFlags, ProcessManager,
     },
     sched::{clock::SchedClock, cond_resched, sched_yield, SchedClass},
     smp::{
@@ -1402,8 +1402,13 @@ fn participating_context_snapshot(
 }
 
 #[inline]
-fn current_task_is_idle() -> bool {
-    ProcessManager::current_pcb().sched_info().sched_class() == SchedClass::Idle
+fn assert_idle_task(task: &CurrentTask) {
+    debug_assert!(ProcessManager::is_current(task.pcb()));
+    assert_eq!(
+        task.pcb().sched_info().sched_class(),
+        SchedClass::Idle,
+        "RCU idle transition outside the idle task"
+    );
 }
 
 #[inline]
@@ -2032,12 +2037,11 @@ pub fn user_exit() {
 }
 
 pub fn idle_enter() -> RcuIdleToken {
-    if !current_task_is_idle() {
-        warn!("rcu::idle_enter() must only be called from the idle task");
-        debug_assert!(current_task_is_idle());
-        panic!("RCU idle entry outside the idle task");
-    }
+    idle_enter_for(&CurrentTask::capture())
+}
 
+pub(crate) fn idle_enter_for(task: &CurrentTask) -> RcuIdleToken {
+    assert_idle_task(task);
     let cpu = smp_get_processor_id();
     let transition: IdleTransition = context_transition_or_panic(
         "idle_enter",
@@ -2051,12 +2055,11 @@ pub fn idle_enter() -> RcuIdleToken {
 }
 
 pub fn idle_exit(token: RcuIdleToken) {
-    if !current_task_is_idle() {
-        warn!("rcu::idle_exit() must only be called from the idle task");
-        debug_assert!(current_task_is_idle());
-        panic!("RCU idle exit outside the idle task");
-    }
+    idle_exit_for(token, &CurrentTask::capture())
+}
 
+pub(crate) fn idle_exit_for(token: RcuIdleToken, task: &CurrentTask) {
+    assert_idle_task(task);
     let cpu = smp_get_processor_id();
     assert_eq!(token.cpu, cpu, "RCU idle token migrated across CPUs");
     context_transition_or_panic(

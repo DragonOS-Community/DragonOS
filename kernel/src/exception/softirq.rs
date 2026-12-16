@@ -309,6 +309,7 @@ impl Softirq {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn local_pending(&self) -> bool {
         self.pending_for(smp_get_processor_id())
             .load(Ordering::Acquire)
@@ -381,6 +382,47 @@ pub(super) unsafe fn do_softirq(cpu: ProcessorId, task: &mut Option<Arc<ProcessC
     fence(Ordering::SeqCst);
 }
 
+/// Decision for one IRQ-off attempt to enter idle on this CPU.
+#[cfg(target_arch = "x86_64")]
+pub(crate) struct IdleSoftirqs<'a> {
+    pending: &'a AtomicU64,
+    residual: bool,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl !Send for IdleSoftirqs<'_> {}
+
+#[cfg(target_arch = "x86_64")]
+impl IdleSoftirqs<'_> {
+    pub(crate) fn can_stop_tick(&self) -> bool {
+        !self.residual
+    }
+
+    pub(crate) fn can_halt(&self) -> bool {
+        self.residual || self.pending.load(Ordering::Acquire) == 0
+    }
+}
+
+/// Service work raised outside IRQ exit before stopping the local tick.
+///
+/// # Safety
+/// The caller must be the current idle task, IRQ-off, outside RCU idle
+/// and without locks. Callbacks may enable IRQs and request scheduling.
+#[cfg(target_arch = "x86_64")]
+pub(crate) unsafe fn prepare_idle(idle: &crate::process::CurrentTask) -> IdleSoftirqs<'_> {
+    debug_assert!(!CurrentIrqArch::is_irq_enabled());
+    let cpu = smp_get_processor_id();
+    let pending = SOFTIRQ_VECTORS.pending_for(cpu);
+    let residual = if pending.load(Ordering::Acquire) != 0 {
+        // SAFETY: the caller pins the current idle task with IRQs disabled.
+        unsafe { do_softirq(cpu, &mut Some(idle.pcb().clone())) };
+        pending.load(Ordering::Acquire) != 0
+    } else {
+        false
+    };
+    IdleSoftirqs { pending, residual }
+}
+
 /// Start permanent per-CPU residual-work executors after SMP initialization.
 pub(crate) fn start_workers() -> Result<(), SystemError> {
     softirqd::start()
@@ -403,6 +445,24 @@ mod tests {
         fn run(&self) {
             self.0.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn idle_rechecks_new_work_and_preserves_the_residual_tick() {
+        let pending = AtomicU64::new(0);
+        let clean = IdleSoftirqs {
+            pending: &pending,
+            residual: false,
+        };
+        assert!(clean.can_stop_tick() && clean.can_halt());
+        pending.store(VecStatus::TIMER.bits(), Ordering::Release);
+        assert!(!clean.can_halt());
+        let busy = IdleSoftirqs {
+            pending: &pending,
+            residual: true,
+        };
+        assert!(!busy.can_stop_tick() && busy.can_halt());
     }
 
     #[test]

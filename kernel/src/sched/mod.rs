@@ -927,11 +927,8 @@ impl CpuRunQueue {
             return;
         }
 
-        // Match Linux rq clock rules: callers may update a remote rq while
-        // holding that rq's lock. DragonOS sched_clock_cpu() returns a
-        // globally comparable clock on supported architectures, and irq time is
-        // tracked per CPU inside update_rq_clock_task().
-        let clock = SchedClock::sched_clock_cpu(self.cpu);
+        // The caller holds the target rq lock with local IRQs disabled.
+        let clock = SchedClock::rq_clock_irq_disabled(self.cpu);
         if clock < self.clock {
             return;
         }

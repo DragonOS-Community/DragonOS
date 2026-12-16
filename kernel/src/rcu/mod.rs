@@ -1323,7 +1323,7 @@ fn rcu_enabled() -> bool {
 
 #[inline]
 fn rcu_now() -> u64 {
-    SchedClock::sched_clock_cpu(smp_get_processor_id())
+    SchedClock::local_clock()
 }
 
 fn publish_gp_active(active: bool) {

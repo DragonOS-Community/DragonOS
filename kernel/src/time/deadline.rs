@@ -379,8 +379,9 @@ pub(crate) fn enter_idle() {
     let now = now_ns();
     let mut cap = now.saturating_add(MAX_IDLE_NS);
     if let Some(replenish) = replenish {
-        let remaining =
-            replenish.saturating_sub(crate::sched::clock::SchedClock::sched_clock_cpu(owner));
+        let remaining = replenish.saturating_sub(
+            crate::sched::clock::SchedClock::local_clock_irq_disabled(owner),
+        );
         if remaining < TICK_NS {
             // Keep the regular tick, which runs the bandwidth update.
             return;

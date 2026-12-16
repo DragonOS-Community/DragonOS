@@ -591,11 +591,10 @@ impl ProcessManager {
         next_pcb: Arc<ProcessControlBlock>,
         migrate_prev_to: Option<ProcessorId>,
     ) {
-        // SpinLockGuard::leak() was used before the context switch, so the locks
-        // must be manually released here.
-        fence(Ordering::SeqCst);
-
+        // The trampoline has saved the outgoing context and captured the
+        // continuation on the incoming stack. Release publishes those saves.
         prev_pcb.arch_info.force_unlock();
+        // Order that publication before sampling the freezer state.
         fence(Ordering::SeqCst);
 
         // The old CPU no longer uses prev_pcb's architecture context or
@@ -603,8 +602,10 @@ impl ProcessManager {
         // remote ttwu may safely enqueue and run the task on another CPU.
         crate::cgroup::freezer::switched_out(&prev_pcb);
         prev_pcb.sched_info().finish_running();
-        fence(Ordering::SeqCst);
 
+        // This release follows the running-state publication. The full
+        // barrier orders both before incoming task accesses and the
+        // placement waiter check on a switch without migration.
         next_pcb.arch_info.force_unlock();
         fence(Ordering::SeqCst);
 
@@ -654,9 +655,12 @@ impl ProcessManager {
             }
             debug_assert_ne!(prev_pcb.sched_info().on_rq(), OnRq::Migrating);
             drop(pi_guard);
+            // Migration or cancellation changed placement after the switch
+            // barrier. Publish the final state after releasing the pi lock.
+            crate::sched::notify_cpu_placement(&prev_pcb);
+        } else {
+            crate::sched::wake_cpu_placement_after_barrier(&prev_pcb);
         }
-
-        crate::sched::notify_cpu_placement(&prev_pcb);
     }
 
     /// If the target process is running on a remote CPU, force that CPU into

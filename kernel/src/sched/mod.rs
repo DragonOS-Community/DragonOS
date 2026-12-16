@@ -1738,6 +1738,12 @@ pub(crate) fn wait_cpu_placement(pcb: &Arc<ProcessControlBlock>) {
 /// A mask change can make the current CPU legal without an actual switch.
 pub(crate) fn notify_cpu_placement(pcb: &Arc<ProcessControlBlock>) {
     fence(Ordering::SeqCst);
+    wake_cpu_placement_after_barrier(pcb);
+}
+
+/// The caller has executed a full barrier after the last placement change.
+/// Pair it with the registered waiter before testing the queue for emptiness.
+pub(crate) fn wake_cpu_placement_after_barrier(pcb: &Arc<ProcessControlBlock>) {
     if !CPU_PLACEMENT_WAIT.is_empty() {
         while CPU_PLACEMENT_WAIT.wake_one_tagged(Arc::as_ptr(pcb) as usize) {}
     }

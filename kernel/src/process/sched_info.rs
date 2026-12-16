@@ -260,9 +260,11 @@ impl ProcessSchedulerInfo {
     /// Release pairs with `wait_until_not_running()` in the remote wakeup
     /// path, after the old CPU has stopped using the task's kernel stack and
     /// released its saved architecture context.
-    pub fn finish_running(&self) {
-        let was_running = self.running.swap(false, Ordering::Release);
-        debug_assert!(was_running, "finishing a task which was not running");
+    pub(super) fn finish_running(&self) {
+        // Only the outgoing CPU clears this bit. A new owner must acquire
+        // it through try_mark_running after observing the release.
+        debug_assert!(self.running.load(Ordering::Relaxed));
+        self.running.store(false, Ordering::Release);
     }
 
     /// Wait until a task which has already left its rq has fully switched out.

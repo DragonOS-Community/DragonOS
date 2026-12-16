@@ -9,7 +9,7 @@ use core::{
     intrinsics::unlikely,
     mem,
     ops::{Deref, DerefMut},
-    sync::atomic::{AtomicI32, Ordering},
+    sync::atomic::{AtomicBool, AtomicI32, Ordering},
 };
 use log::warn;
 
@@ -241,6 +241,7 @@ impl FutexHashBucket {
                 && bitset.is_none_or(|mask| waiter.bitset & mask != 0);
             if matches {
                 *location = None;
+                waiter.selected.store(true, Ordering::Release);
             }
             drop(location);
             if matches {
@@ -286,14 +287,35 @@ impl FutexHashBucket {
 #[derive(Debug)]
 pub struct FutexObj {
     pub(super) waker: Arc<Waker>,
-    // Registry -> location lock. Some is a published queue location. None is
-    // unpublished or unqueued; only a published wait-return may treat it as WAKE.
+    // Registry -> location lock. A prepared private key is not visible
+    // until enqueue. Once published, the registry serializes every move.
     pub(super) key: SpinLock<Option<FutexKey>>,
+    // Only ordinary wake selection is terminal. A timeout, signal or
+    // self-removal can leave the same object available for another attempt.
+    selected: AtomicBool,
     pub(super) bitset: u32,
     // Linux source plist priority is captured at registration, independently
     // of target PI effective priority and subsequent donation changes.
     pub(super) source_priority: AtomicI32,
     pub(super) requeue_pi: Option<Arc<super::pi_futex::RequeuePiWaiter>>,
+}
+
+impl FutexObj {
+    pub(super) fn new(
+        waker: Arc<Waker>,
+        key: Option<FutexKey>,
+        bitset: u32,
+        requeue_pi: Option<Arc<super::pi_futex::RequeuePiWaiter>>,
+    ) -> Self {
+        Self {
+            waker,
+            key: SpinLock::new(key),
+            selected: AtomicBool::new(false),
+            bitset,
+            source_priority: AtomicI32::new(100),
+            requeue_pi,
+        }
+    }
 }
 
 pub enum FutexAccess {
@@ -534,14 +556,9 @@ impl Futex {
                 timer.cancel();
             }
         });
-        let futex_q = Arc::try_new(FutexObj {
-            waker,
-            key: SpinLock::new(None),
-            bitset,
-            source_priority: AtomicI32::new(100),
-            requeue_pi: None,
-        })
-        .map_err(|_| SystemError::ENOMEM)?;
+        let mut prepared_key = private_key;
+        let futex_q = Arc::try_new(FutexObj::new(waker, prepared_key, bitset, None))
+            .map_err(|_| SystemError::ENOMEM)?;
         let mut node = WaitNode::try_new(futex_q.clone())?;
         loop {
             // Serialize the final comparison and queue publication with WAKE.
@@ -555,7 +572,11 @@ impl Futex {
                 task.pcb().sched_info().normal_prio().min(100),
                 Ordering::Relaxed,
             );
-            *futex_q.key.lock() = Some(key);
+            // Only the first private registration has a prepared location.
+            // A retry may follow a requeue and must restore the original key.
+            if prepared_key.take() != Some(key) {
+                *futex_q.key.lock() = Some(key);
+            }
             bucket.enqueue_node(node);
             // Queue publication and timer activation are now allocation-free.
             if let Some(prepared) = prepared_timer.take() {
@@ -578,9 +599,9 @@ impl Futex {
             // 3. 信号唤醒 - futex_q 仍在队列中
             // 4. 伪唤醒 - futex_q 仍在队列中
 
-            // Only this already-published iteration may interpret None as WAKE.
-            // Drop the short location guard before taking the registry (never reverse).
-            if futex_q.key.lock().is_none() {
+            // A selected waiter never rejoins the queue. Otherwise recheck
+            // the current location under the registry, including racing wakes.
+            if futex_q.selected.load(Ordering::Acquire) {
                 return Ok(0);
             }
             let mut futex_map_guard = FutexData::futex_map();
@@ -665,7 +686,7 @@ impl Futex {
         }
     }
 
-    /// Registry held: re-read location after the unlocked fast check, since
+    /// Registry held: re-read location after the selection check, since
     /// WAKE or REQUEUE may have won. Return owners for retirement after unlock.
     pub(super) fn unqueue_waiter(
         map: &mut HashMap<FutexKey, FutexHashBucket>,

@@ -84,13 +84,12 @@ impl Futex {
             }),
         })
         .map_err(|_| SystemError::ENOMEM)?;
-        let object = Arc::try_new(FutexObj {
-            waker: prepared.object.waker.clone(),
-            key: SpinLock::new(None),
-            bitset: FUTEX_BITSET_MATCH_ANY,
-            source_priority: AtomicI32::new(100),
-            requeue_pi: Some(proxy.clone()),
-        })
+        let object = Arc::try_new(FutexObj::new(
+            prepared.object.waker.clone(),
+            None,
+            FUTEX_BITSET_MATCH_ANY,
+            Some(proxy.clone()),
+        ))
         .map_err(|_| SystemError::ENOMEM)?;
         let node = Node::try_new(object.clone())?;
         loop {

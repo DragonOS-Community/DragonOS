@@ -27,13 +27,12 @@ pub(super) fn run() -> Result<bool, SystemError> {
     let foreign = key(2);
     let pairs: [(Waiter, Arc<Waker>); 6] = core::array::from_fn(|_| Waiter::new_pair());
     let nodes: [Arc<FutexObj>; 6] = core::array::from_fn(|index| {
-        Arc::new(FutexObj {
-            waker: pairs[index].1.clone(),
-            key: SpinLock::new(Some(if index == 0 { foreign } else { target })),
-            bitset: if index == 1 || index == 5 { 2 } else { 1 },
-            source_priority: core::sync::atomic::AtomicI32::new(100),
-            requeue_pi: None,
-        })
+        Arc::new(FutexObj::new(
+            pairs[index].1.clone(),
+            Some(if index == 0 { foreign } else { target }),
+            if index == 1 || index == 5 { 2 } else { 1 },
+            None,
+        ))
     });
     // A previously notified entry still consumes one selected-waiter slot.
     let stale_prepared = pairs[2].1.wake();
@@ -109,13 +108,12 @@ fn requeue() -> Result<bool, SystemError> {
     let final_key = key(0x30);
     let pairs: [(Waiter, Arc<Waker>); 3] = core::array::from_fn(|_| Waiter::new_pair());
     let nodes: [Arc<FutexObj>; 3] = core::array::from_fn(|index| {
-        Arc::new(FutexObj {
-            waker: pairs[index].1.clone(),
-            key: SpinLock::new(Some(source)),
-            bitset: u32::MAX,
-            source_priority: core::sync::atomic::AtomicI32::new(100),
-            requeue_pi: None,
-        })
+        Arc::new(FutexObj::new(
+            pairs[index].1.clone(),
+            Some(source),
+            u32::MAX,
+            None,
+        ))
     });
     let mut map = HashMap::with_capacity(3);
     let mut bucket = FutexHashBucket::new();
@@ -251,13 +249,12 @@ fn deferred_selection() -> Result<bool, SystemError> {
     let mut map = HashMap::with_capacity(2);
     let mut bucket = FutexHashBucket::new();
     for (_, waker) in &pairs {
-        bucket.enqueue(Arc::new(FutexObj {
-            waker: waker.clone(),
-            key: SpinLock::new(Some(first)),
-            bitset: u32::MAX,
-            source_priority: core::sync::atomic::AtomicI32::new(100),
-            requeue_pi: None,
-        }));
+        bucket.enqueue(Arc::new(FutexObj::new(
+            waker.clone(),
+            Some(first),
+            u32::MAX,
+            None,
+        )));
     }
     map.insert(first, bucket);
     let mut pi = FutexHashBucket::new();
@@ -265,13 +262,12 @@ fn deferred_selection() -> Result<bool, SystemError> {
     map.insert(second, pi);
     pairs[2].1.close();
     let (_extra_waiter, extra_waker) = Waiter::new_pair();
-    let extra = Arc::new(FutexObj {
-        waker: extra_waker.clone(),
-        key: SpinLock::new(Some(first)),
-        bitset: u32::MAX,
-        source_priority: core::sync::atomic::AtomicI32::new(100),
-        requeue_pi: None,
-    });
+    let extra = Arc::new(FutexObj::new(
+        extra_waker.clone(),
+        Some(first),
+        u32::MAX,
+        None,
+    ));
     let extra_node = WaitNode::try_new(extra.clone())?;
     let mut pending = WaitQueueNodes::new();
     let _scope = denial::Scope::enter(true);
@@ -307,13 +303,12 @@ fn requeue_selected_transfer() -> Result<bool, SystemError> {
     let target = key(0xa0);
     let pairs: [(Waiter, Arc<Waker>); 3] = core::array::from_fn(|_| Waiter::new_pair());
     let nodes: [Arc<FutexObj>; 3] = core::array::from_fn(|i| {
-        Arc::new(FutexObj {
-            waker: pairs[i].1.clone(),
-            key: SpinLock::new(Some(source)),
-            bitset: u32::MAX,
-            source_priority: core::sync::atomic::AtomicI32::new(100),
-            requeue_pi: None,
-        })
+        Arc::new(FutexObj::new(
+            pairs[i].1.clone(),
+            Some(source),
+            u32::MAX,
+            None,
+        ))
     });
     let mut map = HashMap::with_capacity(2);
     let mut bucket = FutexHashBucket::new();
@@ -338,6 +333,7 @@ fn requeue_selected_transfer() -> Result<bool, SystemError> {
                         .zip(&nodes[1..])
                         .all(|(a, b)| Arc::ptr_eq(a, b))
             })
+            && nodes[0].selected.load(Ordering::Acquire)
             && nodes[0].key.lock().is_none()
             && nodes[1..]
                 .iter()
@@ -365,13 +361,12 @@ fn location_return() -> Result<bool, SystemError> {
     let target = key(0xc0);
     let pairs: [(Waiter, Arc<Waker>); 2] = core::array::from_fn(|_| Waiter::new_pair());
     let nodes: [Arc<FutexObj>; 2] = core::array::from_fn(|i| {
-        Arc::new(FutexObj {
-            waker: pairs[i].1.clone(),
-            key: SpinLock::new(Some(source)),
-            bitset: u32::MAX,
-            source_priority: core::sync::atomic::AtomicI32::new(100),
-            requeue_pi: None,
-        })
+        Arc::new(FutexObj::new(
+            pairs[i].1.clone(),
+            Some(source),
+            u32::MAX,
+            None,
+        ))
     });
     let mut map = HashMap::with_capacity(2);
     let mut bucket = FutexHashBucket::new();
@@ -388,6 +383,7 @@ fn location_return() -> Result<bool, SystemError> {
     let self_cancel = observed_some
         && moved.0 == 1
         && cancelled.0.is_some()
+        && !nodes[0].selected.load(Ordering::Acquire)
         && nodes[0].key.lock().is_none()
         && !map.contains_key(&target);
     drop(cancelled);
@@ -400,6 +396,7 @@ fn location_return() -> Result<bool, SystemError> {
         && selected.1.is_some()
         && !map.contains_key(&source)
         && pending.len() == 1
+        && nodes[1].selected.load(Ordering::Acquire)
         && nodes[1].key.lock().is_none();
     let rechecked = Futex::unqueue_waiter(&mut map, &nodes[1])?;
     let wake_won = rechecked.0.is_none();

@@ -23,10 +23,7 @@ use crate::{
     sched::PreparedSleep,
 };
 
-use super::{
-    absolute_timer::{self, AbsoluteClock},
-    jiffies::NSEC_PER_JIFFY,
-};
+use super::{absolute_timer, jiffies::NSEC_PER_JIFFY};
 
 const MAX_TIMEOUT: i64 = i64::MAX;
 const TIMER_RUN_CYCLE_THRESHOLD: usize = 20;
@@ -300,8 +297,10 @@ impl SoftirqVec for DoTimerSoftirq {
         // Recheck after releasing it, even when this pass did not exhaust its
         // budget. Publication after this check supplies its own notification.
         absolute_timer::refresh_deadline_driver();
-        if completed == TIMER_RUN_CYCLE_THRESHOLD {
-            try_raise_timer_softirq();
+        // The refresh above already notifies due absolute timers in all
+        // domains. Only the coarse sources need another budget check.
+        if completed == TIMER_RUN_CYCLE_THRESHOLD && coarse_timer_due() {
+            softirq_vectors().raise_softirq(SoftirqNumber::TIMER);
         }
     }
 }
@@ -408,38 +407,6 @@ pub(super) fn idle_wake_jiffies() -> Result<Option<u64>, SystemError> {
     .min())
 }
 
-/// Return the earliest deadline, distinguishing an empty queue from deadline 0.
-/// Contention remains bounded because the caller runs in timer IRQ context.
-pub fn timer_get_first_expire() -> Result<Option<u64>, SystemError> {
-    earliest_expire([
-        first_expire_in(&TIMER_LIST),
-        absolute_timer::first_expire(AbsoluteClock::Monotonic),
-        absolute_timer::first_expire(AbsoluteClock::Realtime),
-        absolute_timer::first_expire(AbsoluteClock::Boottime),
-    ])
-}
-
-fn earliest_expire<const N: usize>(
-    candidates: [Result<Option<u64>, SystemError>; N],
-) -> Result<Option<u64>, SystemError> {
-    let mut earliest: Option<u64> = None;
-    let mut contended = false;
-    for candidate in candidates {
-        match candidate {
-            Ok(Some(deadline)) => {
-                earliest = Some(earliest.map_or(deadline, |old| old.min(deadline)));
-            }
-            Ok(None) => {}
-            Err(_) => contended = true,
-        }
-    }
-    if earliest.is_none() && contended {
-        Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
-    } else {
-        Ok(earliest)
-    }
-}
-
 fn run_one_jiffies_timer() -> bool {
     let Ok(mut queue) = TIMER_LIST.try_lock_irqsave() else {
         return false;
@@ -472,17 +439,10 @@ fn pop_expired(timers: &mut RBTree<(u64, usize), Arc<Timer>>, now: u64) -> Optio
     timers.pop_first().map(|(_, timer)| timer)
 }
 
-/// 检查是否需要触发定时器软中断，如果需要则触发
-pub fn try_raise_timer_softirq() {
-    if super::clocksource::watchdog_due(clock()) {
-        softirq_vectors().raise_softirq(SoftirqNumber::TIMER);
-        return;
-    }
-    if let Ok(Some(first_expire)) = timer_get_first_expire() {
-        if first_expire <= clock() {
-            softirq_vectors().raise_softirq(SoftirqNumber::TIMER);
-        }
-    }
+// A contended queue alone must not cause an unbounded softirq restart.
+fn coarse_timer_due() -> bool {
+    super::clocksource::watchdog_due(clock())
+        || first_expire_in(&TIMER_LIST).is_ok_and(|head| head.is_some_and(|end| end <= clock()))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -506,7 +466,9 @@ pub fn run_local_timer() {
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
-    try_raise_timer_softirq();
+    if coarse_timer_due() || absolute_timer::may_have_due_timer() {
+        softirq_vectors().raise_softirq(SoftirqNumber::TIMER);
+    }
 }
 
 /// Pure count commit. Global timekeeping's write lock serializes all writers.
@@ -570,14 +532,7 @@ pub(crate) fn heap_denied_activation_selftest() -> Result<bool, SystemError> {
 /// No production queue membership, jiffies, pending bits or callbacks are changed.
 #[cfg(feature = "mm_selftest")]
 pub(crate) fn queue_frontier_selftest() -> Result<bool, SystemError> {
-    if earliest_expire([Ok(None), Ok(None), Ok(Some(0))]) != Ok(Some(0))
-        || earliest_expire([
-            Err(SystemError::EAGAIN_OR_EWOULDBLOCK),
-            Ok(Some(0)),
-            Ok(None),
-        ]) != Ok(Some(0))
-        || !absolute_timer::queue_selftest()?
-    {
+    if !absolute_timer::queue_selftest()? {
         return Ok(false);
     }
     #[derive(Debug)]

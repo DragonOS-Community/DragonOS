@@ -227,7 +227,8 @@ impl<T> RwLock<T> {
     #[inline]
     /// @brief 尝试获取READER守卫
     pub fn try_read(&self) -> Option<RwLockReadGuard<'_, T>> {
-        ProcessManager::preempt_disable();
+        // SAFETY: Success requires a CAS and failure rolls back the pin.
+        unsafe { ProcessManager::lock_enter() };
         self.inner_try_read(None)
     }
 
@@ -303,7 +304,8 @@ impl<T> RwLock<T> {
     #[inline]
     /// @brief 尝试获得WRITER守卫
     pub fn try_write(&self) -> Option<RwLockWriteGuard<'_, T>> {
-        ProcessManager::preempt_disable();
+        // SAFETY: Success requires a CAS and failure rolls back the pin.
+        unsafe { ProcessManager::lock_enter() };
         let r = self.inner_try_write();
         if r.is_none() {
             ProcessManager::preempt_enable();
@@ -366,7 +368,8 @@ impl<T> RwLock<T> {
     #[inline]
     /// @brief 获得WRITER守卫
     pub fn write(&self) -> RwLockWriteGuard<'_, T> {
-        ProcessManager::preempt_disable();
+        // SAFETY: Both direct acquisition and writer registration use a CAS.
+        unsafe { ProcessManager::lock_enter() };
         self.inner_write()
     }
 
@@ -417,7 +420,8 @@ impl<T> RwLock<T> {
     #[inline]
     /// @brief 尝试获得UPGRADER守卫
     pub fn try_upgradeable_read(&self) -> Option<RwLockUpgradableGuard<'_, T>> {
-        ProcessManager::preempt_disable();
+        // SAFETY: Success requires a CAS and failure rolls back the pin.
+        unsafe { ProcessManager::lock_enter() };
         let r = self.inner_try_upgradeable_read();
         if r.is_none() {
             ProcessManager::preempt_enable();

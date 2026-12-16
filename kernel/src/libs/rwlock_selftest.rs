@@ -239,6 +239,31 @@ pub(crate) fn run_rwlock_selftests() -> (usize, usize, String) {
     let irq_enabled = CurrentIrqArch::is_irq_enabled();
     let spin = crate::libs::spinlock::SpinLock::new(());
     let rw = RwLock::new(());
+    let ordinary = {
+        let _outer = spin.lock();
+        let ok = spin.try_lock().is_err() && task.preempt_count() == initial + 1;
+        let reader = rw.read();
+        let reading = rw.try_write().is_none() && task.preempt_count() == initial + 2;
+        drop(reader);
+        let writer = rw.write();
+        let writing = rw.try_read().is_none()
+            && rw.try_upgradeable_read().is_none()
+            && task.preempt_count() == initial + 2;
+        drop(writer);
+        let upgradeable = rw.upgradeable_read();
+        let nested = spin.try_lock_irqsave().is_err()
+            && task.preempt_count() == initial + 2
+            && CurrentIrqArch::is_irq_enabled() == irq_enabled;
+        drop(upgradeable);
+        ok && reading && writing && nested && task.preempt_count() == initial + 1
+    };
+    report.case(
+        "lock_preempt_balance",
+        ordinary
+            && task.preempt_count() == initial
+            && CurrentIrqArch::is_irq_enabled() == irq_enabled,
+    );
+
     let balanced = {
         let _outer = spin.lock_irqsave();
         let ok = spin.try_lock_irqsave().is_err() && task.preempt_count() == initial + 1;

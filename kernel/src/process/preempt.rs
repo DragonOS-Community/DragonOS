@@ -83,27 +83,30 @@ impl ProcessManager {
         use crate::exception::InterruptArch;
         let irq = unsafe { crate::arch::CurrentIrqArch::save_and_disable_irq() };
         // SAFETY: IRQs are masked and the caller supplies the lock operation.
-        unsafe { Self::irq_lock_enter_disabled() };
+        unsafe { Self::lock_enter() };
         irq
     }
 
     /// # Safety
-    /// Local IRQs must already be masked. The ordering and rollback
-    /// requirements of irq_lock_enter apply here as well.
+    /// Use only for lock admission. Before returning to the caller, execute
+    /// a locked RMW on success or roll back with SeqCst preempt_enable on
+    /// failure. Do not invoke callbacks between the pin and that operation.
     #[inline(always)]
-    pub(crate) unsafe fn irq_lock_enter_disabled() {
+    pub(crate) unsafe fn lock_enter() {
         Self::disable_preemption::<true>();
     }
 
     #[inline(always)]
-    fn disable_preemption<const IRQ_LOCK: bool>() {
+    fn disable_preemption<const LOCK_ENTRY: bool>() {
         if likely(unsafe { __PROCESS_MANAGEMENT_INIT_DONE }) {
             #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
             if slots::try_with_current(|count| {
-                if IRQ_LOCK {
-                    // Only this stack writes the slot. IRQ masking keeps the
-                    // update local while atomic accesses allow remote sampling.
-                    // The lock operation supplies the x86 StoreLoad barrier.
+                if LOCK_ENTRY {
+                    // Only the running task writes its slot. An interrupt
+                    // between the load and store restores the original depth
+                    // before returning. Preemption at depth zero resumes on
+                    // the same task stack even after migration. The lock RMW
+                    // or rollback supplies the x86 StoreLoad barrier.
                     let depth = count.load(Ordering::Acquire);
                     count.store(depth.wrapping_add(1), Ordering::Release);
                     compiler_fence(Ordering::SeqCst);

@@ -55,6 +55,21 @@ struct Pending {
     event: Arc<DeadlineEvent>,
     generation: u64,
 }
+
+// Borrows the detached generation only for the duration of the callback.
+pub struct Expiration<'a> {
+    pub now_ns: u64,
+    pending: &'a Pending,
+}
+
+impl Expiration<'_> {
+    /// A later explicit arm or cancellation supersedes this delivery.
+    /// Callers relying on this observation must serialize those updates.
+    pub fn is_current(&self) -> bool {
+        self.pending.event.generation.load(Ordering::Acquire) == self.pending.generation
+    }
+}
+
 struct Queue {
     ready: bool,
     // The clockevent handler will program the final head before returning.
@@ -132,7 +147,7 @@ impl Queue {
 /// owner queue lock. It must not sleep. Returning a deadline rearms the same
 /// generation, unless an explicit arm/cancel happened during the callback.
 pub trait DeadlineCallback: Debug + Send + Sync {
-    fn expire(&self, now_ns: u64) -> Option<u64>;
+    fn expire(&self, expiry: Expiration<'_>) -> Option<u64>;
 }
 
 #[derive(Debug)]
@@ -227,7 +242,7 @@ use owner::{EventState, OwnerGuard};
 #[derive(Debug)]
 pub struct DeadlineEvent {
     callback: Arc<dyn DeadlineCallback>,
-    // Only callback admission reads the generation outside the owner lock.
+    // Detached callbacks can check for explicit updates without the owner lock.
     generation: AtomicU64,
     state: EventState,
 }
@@ -671,9 +686,20 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, context: &mut IrqContext) {
         OwnerGuard::local_irq_disabled(cpu).queue().next_tick = now_ns().saturating_add(TICK_NS);
     }
     let mut remaining = MAX_CALLBACKS;
+    let mut rearm: Option<(Pending, u64)> = None;
     loop {
         let (pending, now) = {
             let mut guard = OwnerGuard::local_irq_disabled(cpu);
+            // Commit even at the callback limit, before selecting the head
+            // for the next dispatch or the final device write.
+            if let Some((pending, deadline)) = rearm.take() {
+                if let Err(stale) = pending.rearm(&mut guard, deadline) {
+                    // A callback destructor can itself acquire the queue.
+                    drop(guard);
+                    drop(stale);
+                    continue;
+                }
+            }
             let queue = guard.queue();
             // Sample after acquiring the queue. A remote publisher may have
             // replaced the head while we waited for the lock.
@@ -690,7 +716,7 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, context: &mut IrqContext) {
             (restore_spare(&mut guard, node), now)
         };
         remaining -= 1;
-        pending.dispatch(now);
+        rearm = pending.dispatch(now);
     }
     // A precise callback may already have delivered the wake. Check coarse
     // timers and the absolute fallback after dropping the owner queue lock,
@@ -715,30 +741,33 @@ fn restore_spare(guard: &mut OwnerGuard, mut node: Box<Node>) -> Pending {
 }
 
 impl Pending {
-    fn dispatch(self, now: u64) {
-        let Self { event, generation } = self;
-        // Admission pairs with explicit arm/cancel. Once admitted, the
-        // callback runs without the owner lock and can change its own event.
-        if event.generation.load(Ordering::Acquire) != generation {
-            return;
-        }
-        let Some(deadline) = event.callback.expire(now) else {
-            return;
+    fn dispatch(self, now_ns: u64) -> Option<(Self, u64)> {
+        let expiry = Expiration {
+            now_ns,
+            pending: &self,
         };
-        let mut guard = OwnerGuard::lock(event.state.owner());
-        let (_, state) = guard.parts(&event.state);
-        if event.generation.load(Ordering::Relaxed) != generation {
-            return;
+        if !expiry.is_current() {
+            return None;
         }
-        let key = (deadline, Arc::as_ptr(&event) as usize);
+        let deadline = self.event.callback.expire(expiry)?;
+        Some((self, deadline))
+    }
+
+    fn rearm(self, guard: &mut OwnerGuard, deadline: u64) -> Result<(), Self> {
+        let (_, state) = guard.parts(&self.event.state);
+        if self.event.generation.load(Ordering::Relaxed) != self.generation {
+            return Err(self);
+        }
+        let key = (deadline, Arc::as_ptr(&self.event) as usize);
         let State::Spare(mut node) = core::mem::replace(state, State::Queued(key)) else {
             unreachable!("a queued event must have a newer generation");
         };
         // The queue lock still excludes every mutation. Transfer the
         // dispatch reference back to the node without cloning it.
         node.key = key;
-        node.event = Some(event);
+        node.event = Some(self.event);
         guard.queue().pending.insert(node);
+        Ok(())
     }
 }
 
@@ -756,7 +785,8 @@ pub fn run_selftests() {
         event: SpinLock<Weak<DeadlineEvent>>,
     }
     impl DeadlineCallback for Probe {
-        fn expire(&self, now: u64) -> Option<u64> {
+        fn expire(&self, expiry: Expiration<'_>) -> Option<u64> {
+            let now = expiry.now_ns;
             self.calls.fetch_add(1, Ordering::Relaxed);
             if self.cancel.load(Ordering::Relaxed) {
                 let event = self.event.lock_irqsave().upgrade();
@@ -786,6 +816,14 @@ pub fn run_selftests() {
         let now = now_ns();
         let deadline = now.saturating_add(TICK_NS);
         let key = (deadline, Arc::as_ptr(&event) as usize);
+        let deliver = |pending: Pending| {
+            if let Some((pending, next)) = pending.dispatch(deadline) {
+                let mut guard = OwnerGuard::lock(event.state.owner());
+                let result = pending.rearm(&mut guard, next);
+                drop(guard);
+                drop(result);
+            }
+        };
         let pop = || {
             let mut guard = OwnerGuard::lock(event.state.owner());
             let node = guard.queue().pending.remove(&key).unwrap();
@@ -797,7 +835,7 @@ pub fn run_selftests() {
         let popped = pop();
         event.cancel();
 
-        popped.dispatch(deadline);
+        deliver(popped);
         assert_eq!(
             probe.calls.load(Ordering::Relaxed),
             0,
@@ -812,9 +850,9 @@ pub fn run_selftests() {
         event.arm(deadline).unwrap();
         let latest = pop();
         assert_eq!(latest.generation, stale.generation.wrapping_add(2));
-        stale.dispatch(deadline);
+        deliver(stale);
         assert_eq!(probe.calls.load(Ordering::Relaxed), 0);
-        latest.dispatch(deadline);
+        deliver(latest);
         assert_eq!(probe.calls.load(Ordering::Relaxed), 1);
         assert!(queued_key(&event).is_some(), "callback deadline must rearm");
         event.cancel();
@@ -824,14 +862,14 @@ pub fn run_selftests() {
         event.arm(deadline).unwrap();
         let popped = pop();
         event.arm(deadline.saturating_add(TICK_NS)).unwrap();
-        popped.dispatch(deadline);
+        deliver(popped);
         assert_eq!(probe.calls.load(Ordering::Relaxed), 1);
         event.cancel();
 
         probe.arm.store(true, Ordering::Relaxed);
         event.arm(deadline).unwrap();
         let popped = pop();
-        popped.dispatch(deadline);
+        deliver(popped);
         assert_eq!(probe.calls.load(Ordering::Relaxed), 2);
         assert_eq!(
             queued_key(&event).unwrap().0,
@@ -844,7 +882,7 @@ pub fn run_selftests() {
         probe.cancel.store(true, Ordering::Relaxed);
         event.arm(deadline).unwrap();
         let popped = pop();
-        popped.dispatch(deadline);
+        deliver(popped);
         assert_eq!(probe.calls.load(Ordering::Relaxed), 3);
         assert!(
             queued_key(&event).is_none(),
@@ -887,7 +925,8 @@ pub(crate) fn run_remote_owner_selftest() -> Option<bool> {
     }
     // No event/PCB reference: late callbacks retain only their own result data.
     impl DeadlineCallback for ResultState {
-        fn expire(&self, now: u64) -> Option<u64> {
+        fn expire(&self, expiry: Expiration<'_>) -> Option<u64> {
+            let now = expiry.now_ns;
             self.cpu
                 .store(smp_get_processor_id().data() as usize, Ordering::Relaxed);
             self.when.store(now, Ordering::Relaxed);
@@ -1122,7 +1161,7 @@ pub fn run_fallback_selftest() -> bool {
         delivered_in_fallback: AtomicBool,
     }
     impl DeadlineCallback for FallbackProbe {
-        fn expire(&self, _now: u64) -> Option<u64> {
+        fn expire(&self, _: Expiration<'_>) -> Option<u64> {
             self.delivered_in_fallback
                 .store(!supported(), Ordering::Release);
             self.calls.fetch_add(1, Ordering::Release);

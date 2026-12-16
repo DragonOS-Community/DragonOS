@@ -24,7 +24,7 @@ use crate::{
     },
     time::{
         clocksource::HZ,
-        deadline::{DeadlineCallback, DeadlineEvent},
+        deadline::{DeadlineCallback, DeadlineEvent, Expiration},
         timekeeping::monotonic_now,
     },
 };
@@ -36,7 +36,7 @@ static WAITERS: WeakRegistry<HighWait> = WeakRegistry::new();
 #[derive(Debug)]
 struct HighDeadline;
 impl DeadlineCallback for HighDeadline {
-    fn expire(&self, _now_ns: u64) -> Option<u64> {
+    fn expire(&self, _: Expiration<'_>) -> Option<u64> {
         crate::mm::memory_notify::request_high_deadline();
         None
     }

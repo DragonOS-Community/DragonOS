@@ -12,6 +12,7 @@
 #include <pthread.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <sys/mman.h>
 #include <cerrno>
 #include <climits>
 #include <cstdint>
@@ -419,6 +420,63 @@ TEST(FutexWaitDeadline, RestartDependsOnHandlerAndTimeout) {
 }
 
 void NoRestartSignal(int) {}
+void StopAndResumeWait(bool queue_handler) {
+    auto* word = static_cast<int*>(mmap(nullptr, sizeof(int), PROT_READ | PROT_WRITE,
+                                        MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+    ASSERT_NE(word, MAP_FAILED);
+    const pid_t child = fork();
+    if (child == 0) {
+        // A non-orphaned process group permits the default terminal stop.
+        if (setpgid(0, 0) != 0 || signal(SIGTSTP, SIG_DFL) == SIG_ERR) _exit(2);
+        struct sigaction action{};
+        action.sa_handler = NoRestartSignal;
+        sigemptyset(&action.sa_mask);
+        if (sigaction(SIGUSR1, &action, nullptr) != 0) _exit(3);
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, SIGTSTP);
+        sigaddset(&set, SIGUSR1);
+        if (sigprocmask(SIG_UNBLOCK, &set, nullptr) != 0) _exit(4);
+        const long ret = Wait(word, FUTEX_WAIT, 0, nullptr);
+        _exit(ret == -1 && errno == (queue_handler ? EINTR : EAGAIN) ? 0 : 5);
+    }
+    ASSERT_GT(child, 0);
+    const bool registered = Until([&] {
+        return syscall(SYS_futex, word, FUTEX_REQUEUE, 0, 1, word, 0) == 1;
+    }, 1000 * kMs);
+    int status = 0;
+    bool owned = true;
+    auto await_event = [&](int flags) {
+        return Until([&] {
+            pid_t pid = waitpid(child, &status, flags | WNOHANG);
+            if (pid == child && !WIFSTOPPED(status)) owned = false;
+            if (pid < 0 && errno == ECHILD) owned = false;
+            return !owned || pid == child;
+        }, 1000 * kMs);
+    };
+    const bool stopped = registered && kill(child, SIGTSTP) == 0 &&
+                         await_event(WUNTRACED) && owned && WIFSTOPPED(status);
+    EXPECT_TRUE(stopped);
+    if (stopped) {
+        EXPECT_EQ(WSTOPSIG(status), SIGTSTP);
+        __atomic_store_n(word, 1, __ATOMIC_RELAXED);
+        if (queue_handler) EXPECT_EQ(kill(child, SIGUSR1), 0);
+        EXPECT_EQ(kill(child, SIGCONT), 0);
+        EXPECT_TRUE(await_event(0));
+        EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
+    }
+    if (owned) {
+        kill(child, SIGKILL);
+        while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    }
+    EXPECT_EQ(munmap(word, sizeof(int)), 0);
+}
+
+TEST(FutexWaitDeadline, DefaultStopRechecksSignalsBeforeRestart) {
+    StopAndResumeWait(false);
+    StopAndResumeWait(true);
+}
+
 TEST(FutexWaitDeadline, RegisteredWaitIsInterruptedByUnblockedSignal) {
     EXPECT_TRUE(Isolated([] {
         struct sigaction action{};

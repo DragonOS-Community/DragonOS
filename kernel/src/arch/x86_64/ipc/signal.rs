@@ -768,7 +768,11 @@ fn handle_user_stops(pcb: &Arc<ProcessControlBlock>) {
     }
 }
 
-unsafe fn do_signal(frame: &mut TrapFrame, got_signal: &mut bool, pcb: Arc<ProcessControlBlock>) {
+unsafe fn do_signal(
+    frame: &mut TrapFrame,
+    got_signal: &mut bool,
+    mut pcb: Arc<ProcessControlBlock>,
+) {
     // Read the process-level shared_pending bitmap first (the sighand read lock
     // is released right after).
     // This must complete before taking the sig_info read lock: otherwise do_signal
@@ -798,7 +802,7 @@ unsafe fn do_signal(frame: &mut TrapFrame, got_signal: &mut bool, pcb: Arc<Proce
 
     let mut sig_number: Signal;
     let mut info: Option<SigInfo>;
-    let mut sigaction: Option<Sigaction>;
+    let mut sigaction: Sigaction;
     let mut first_iter = true;
     let mut sig_block: SigSet = *siginfo_read_guard.sig_blocked();
     let mut frame_oldset: SigSet = if pcb.flags().contains(ProcessFlags::RESTORE_SIG_MASK) {
@@ -842,93 +846,39 @@ unsafe fn do_signal(frame: &mut TrapFrame, got_signal: &mut bool, pcb: Arc<Proce
             }
         }
 
-        // 对 kernel-only 信号（如 SIGKILL/SIGSTOP）直接使用默认处理，避免任何用户帧构造
-        if sig_number.kernel_only() {
-            // log::error!(
-            //     "do_signal: kernel-only sig={} for pid={:?} -> default handler (no user frame)",
-            //     sig_number as i32,
-            //     pcb.raw_pid()
-            // );
-            // 释放锁，按常规路径在本线程上下文执行默认处理
-            let _oldset = sig_block;
-            drop(pcb);
-            CurrentIrqArch::interrupt_enable();
-            sig_number.handle_default();
-            return;
-        }
-        let sa = pcb.sighand().handler_for_delivery(sig_number).unwrap();
-
-        match sa.action() {
-            SigactionType::SaHandler(action_type) => match action_type {
-                SaHandlerType::Error => {
+        if !sig_number.kernel_only() {
+            let action = pcb.sighand().handler_for_delivery(sig_number).unwrap();
+            match action.action() {
+                SigactionType::SaHandler(SaHandlerType::Error) => {
                     error!("Trying to handle a Sigerror on Process:{:?}", pcb.raw_pid());
                     return;
                 }
-                SaHandlerType::Default => {
-                    sigaction = Some(sa);
+                SigactionType::SaHandler(SaHandlerType::Ignore) => continue,
+                SigactionType::SaHandler(SaHandlerType::Customized(_)) => {
+                    sigaction = action;
+                    break;
                 }
-                SaHandlerType::Ignore => continue,
-                SaHandlerType::Customized(_) => {
-                    sigaction = Some(sa);
+                SigactionType::SaHandler(SaHandlerType::Default) => {
+                    if pcb.process_signal().flags_contains(SignalFlags::UNKILLABLE) {
+                        continue;
+                    }
                 }
-            },
-            SigactionType::SaSigaction(_) => todo!(),
+                SigactionType::SaSigaction(_) => todo!(),
+            }
         }
 
-        /*
-         * Global init gets no signals it doesn't want.
-         * Container-init gets no signals it doesn't want from same
-         * container.
-         *
-         * Note that if global/container-init sees a sig_kernel_only()
-         * signal here, the signal must have been generated internally
-         * or must have come from an ancestor namespace. In either
-         * case, the signal cannot be dropped.
-         */
-        // todo: https://code.dragonos.org.cn/xref/linux-6.6.21/include/linux/signal.h?fi=sig_kernel_only#444
-        let is_customized_action = sigaction
-            .as_ref()
-            .is_some_and(|action| action.action().is_customized());
-        let drop_for_unkillable = pcb.process_signal().flags_contains(SignalFlags::UNKILLABLE)
-            && !sig_number.kernel_only()
-            && !is_customized_action;
-        if drop_for_unkillable {
-            continue;
-        }
-
-        if sigaction.is_some() {
-            break;
-        }
+        // A default action may exit without unwinding or resume after a
+        // group stop. No user frame consumes the saved mask or decides
+        // syscall restart. Check for signals queued during the stop first.
+        drop(pcb);
+        CurrentIrqArch::interrupt_enable();
+        sig_number.handle_default();
+        pcb = ProcessManager::current_pcb();
     }
 
-    // no sig_struct guard to drop
     pcb.flags().remove(ProcessFlags::RESTORE_SIG_MASK);
     drop(pcb);
-    // 做完上面的检查后，开中断
     CurrentIrqArch::interrupt_enable();
-
-    if sigaction.is_none() {
-        return;
-    }
-
-    let mut sigaction = sigaction.unwrap();
-    match sigaction.action() {
-        SigactionType::SaHandler(SaHandlerType::Default) => {
-            *got_signal = true;
-            sig_number.handle_default();
-            return;
-        }
-        SigactionType::SaHandler(SaHandlerType::Customized(_)) => {}
-        SigactionType::SaHandler(SaHandlerType::Ignore) => return,
-        _ => {
-            error!(
-                "Unsupported signal action for signal: {}, pid={:?}",
-                sig_number as i32,
-                ProcessManager::current_pcb().raw_pid()
-            );
-            return;
-        }
-    }
     *got_signal = true;
 
     let oldset = frame_oldset;

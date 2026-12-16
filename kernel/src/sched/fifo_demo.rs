@@ -390,6 +390,14 @@ fn remote_observer_closure(state: Arc<RemoteTransitionState>) -> KernelThreadClo
     ))
 }
 
+// Count scheduler notifications separately from forced kicks used by RCU.
+static RESCHEDULE_IPIS: [AtomicUsize; crate::mm::percpu::PerCpu::MAX_CPU_NUM as usize] =
+    [const { AtomicUsize::new(0) }; crate::mm::percpu::PerCpu::MAX_CPU_NUM as usize];
+
+pub(crate) fn note_reschedule_ipi() {
+    RESCHEDULE_IPIS[smp_get_processor_id().data() as usize].fetch_add(1, Ordering::Relaxed);
+}
+
 fn run_remote_class_transitions(cpu: ProcessorId) {
     const RUNNER_PRIO: i32 = 20;
     const OBSERVER_PRIO: i32 = 30;
@@ -450,7 +458,8 @@ fn run_remote_class_transitions(cpu: ProcessorId) {
             observer.sched_info().on_rq(),
         );
 
-    let ipi_before = crate::smp::kick_cpu_received(cpu);
+    let received = &RESCHEDULE_IPIS[cpu.data() as usize];
+    let ipi_before = received.load(Ordering::Relaxed);
     ok &= ProcessManager::set_scheduler(
         &candidate,
         SchedChangeRequest::Fifo {
@@ -460,8 +469,9 @@ fn run_remote_class_transitions(cpu: ProcessorId) {
     )
     .is_ok();
     ok &= wait_until(|| state.candidate_started.load(Ordering::Acquire));
-    if crate::smp::kick_cpu_supported() {
-        ok &= crate::smp::kick_cpu_received(cpu) > ipi_before;
+    if cfg!(target_arch = "x86_64") {
+        // A local interrupt can select the candidate before the IPI arrives.
+        ok &= wait_until(|| received.load(Ordering::Relaxed) != ipi_before);
     }
 
     ok &= wait_until(|| candidate.sched_info().state().is_blocked());

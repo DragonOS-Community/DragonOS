@@ -23,6 +23,7 @@ pub const IPI_NUM_FLUSH_TLB: IrqNumber = IrqNumber::new(201);
 pub const IPI_NUM_STOP_CPU: IrqNumber = IrqNumber::new(202);
 pub const IPI_NUM_LOADED_VMCS_CLEAR: IrqNumber = IrqNumber::new(203);
 pub const IPI_NUM_CLOCKEVENT: IrqNumber = IrqNumber::new(205);
+const IPI_NUM_RESCHEDULE: IrqNumber = IrqNumber::new(206);
 
 /// These vectors are owned by the local APIC, including during IOAPIC setup.
 pub(crate) const LOCAL_IPI_IRQS: &[IrqNumber] = &[
@@ -31,6 +32,7 @@ pub(crate) const LOCAL_IPI_IRQS: &[IrqNumber] = &[
     IPI_NUM_STOP_CPU,
     IPI_NUM_LOADED_VMCS_CLEAR,
     IPI_NUM_CLOCKEVENT,
+    IPI_NUM_RESCHEDULE,
 ];
 /// IPI的种类(架构相关，指定了向量号)
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -133,6 +135,15 @@ impl From<ArchIpiTarget> for x86::apic::DestinationShorthand {
             ArchIpiTarget::Other => x86::apic::DestinationShorthand::AllExcludingSelf,
         }
     }
+}
+
+/// Notify the target of a reschedule request already published under its rq lock.
+#[inline]
+pub(crate) fn send_reschedule(cpu: ProcessorId) {
+    send_ipi(
+        IpiKind::SpecVector(HardwareIrqNumber::new(IPI_NUM_RESCHEDULE.data())),
+        IpiTarget::Specified(cpu),
+    );
 }
 
 #[inline(always)]
@@ -263,6 +274,13 @@ fn do_init_irq_handler(irq: IrqNumber) {
 
 pub(crate) fn dispatch_ipi(irq: IrqNumber) {
     match irq {
+        IPI_NUM_RESCHEDULE => {
+            // The target may have scheduled before delivery. IRQ exit checks
+            // the outstanding request without marking a replacement task.
+            CurrentApic.send_eoi();
+            #[cfg(feature = "fifo_demo")]
+            crate::sched::fifo_demo::note_reschedule_ipi();
+        }
         IPI_NUM_KICK_CPU => {
             KickCpuIpiHandler.handle(irq, None, None).ok();
         }

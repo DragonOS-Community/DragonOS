@@ -31,11 +31,8 @@ use alloc::{
 use system_error::SystemError;
 
 use crate::{
-    arch::{cpu::current_cpu_id, interrupt::ipi::send_ipi, ipc::signal::Signal, CurrentIrqArch},
-    exception::{
-        ipi::{IpiKind, IpiTarget},
-        InterruptArch, IrqFlagsGuard,
-    },
+    arch::{cpu::current_cpu_id, ipc::signal::Signal, CurrentIrqArch},
+    exception::{InterruptArch, IrqFlagsGuard},
     init::initial_kthread::{get_system_state, SystemState},
     libs::{
         cpumask::{AtomicCpuMask, CpuMask},
@@ -1769,8 +1766,14 @@ pub fn sched_init() {
 }
 
 #[inline]
-pub fn send_resched_ipi(cpu: ProcessorId) {
-    send_ipi(IpiKind::KickCpu, IpiTarget::Specified(cpu));
+fn send_resched_ipi(cpu: ProcessorId) {
+    #[cfg(target_arch = "x86_64")]
+    crate::arch::interrupt::ipi::send_reschedule(cpu);
+    #[cfg(not(target_arch = "x86_64"))]
+    crate::arch::interrupt::ipi::send_ipi(
+        crate::exception::ipi::IpiKind::KickCpu,
+        crate::exception::ipi::IpiTarget::Specified(cpu),
+    );
 }
 
 pub fn sched_yield() {

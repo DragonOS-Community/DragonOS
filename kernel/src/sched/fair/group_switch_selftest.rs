@@ -163,8 +163,21 @@ fn current_accounting(other: &FairSchedEntity) -> Result<bool, SystemError> {
     current.on_rq = OnRq::None;
     queue.set_current(Arc::downgrade(&entity));
 
+    // The current entity advances the floor only while runnable.
+    let floor = queue.min_vruntime + PERIOD;
+    entity.force_mut().vruntime = floor;
+    entity.force_mut().on_rq = OnRq::Queued;
+    queue.update_min_vruntime_with_current(Some(&entity));
+    ok &= queue.min_vruntime == floor;
+    entity.force_mut().on_rq = OnRq::None;
+    entity.force_mut().vruntime = floor + PERIOD;
+    queue.update_min_vruntime();
+    ok &= queue.min_vruntime == floor && queue.pick_next_entity().is_none();
+
     // Keep runnable work but expire the weak current reference.
     drop(entity);
+    queue.update_min_vruntime();
+    ok &= queue.min_vruntime == floor && queue.pick_next_entity().is_none();
     queue.avg = SchedulerAvg::default();
     ok &= !queue.is_curr(other);
     ok &= queue.update_self_load_avg(PERIOD) != 0
@@ -313,12 +326,14 @@ pub(crate) fn run() -> Result<Report, SystemError> {
         root.force_mut().h_nr_running = 1;
         locked.nr_running.store(1, Ordering::Relaxed);
 
-        // With no queued root or buddy, clearing current before selection
+        // With no queued root entity, clearing current before selection
         // would hide the sibling even though it is runnable.
         let sole_group = root.is_curr(&group)
             && root.entities.leftmost().is_none()
-            && root.next().is_none()
-            && child.next().is_none();
+            && child
+                .entities
+                .leftmost()
+                .is_some_and(|se| Arc::ptr_eq(&se, &one));
         root.force_mut().set_current(Weak::new());
         let hidden = CompletelyFairScheduler::pick_next_task(locked).is_none();
         root.force_mut().set_current(Arc::downgrade(&group));

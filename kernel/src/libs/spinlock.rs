@@ -74,7 +74,7 @@ impl<T> SpinLock<T> {
         self.lock_with(|lock| {
             // SAFETY: The caller masks IRQs. Each attempt executes a CAS
             // and rolls back preemption before retrying on failure.
-            unsafe { ProcessManager::irq_lock_enter_disabled() };
+            unsafe { ProcessManager::lock_enter() };
             lock.try_lock_pinned(None)
         })
     }
@@ -117,7 +117,8 @@ impl<T> SpinLock<T> {
     }
 
     pub fn try_lock(&self) -> Result<SpinLockGuard<'_, T>, SystemError> {
-        ProcessManager::preempt_disable();
+        // SAFETY: Success requires a CAS and failure rolls back the pin.
+        unsafe { ProcessManager::lock_enter() };
         self.try_lock_pinned(None)
     }
 

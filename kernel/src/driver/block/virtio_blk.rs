@@ -1255,6 +1255,7 @@ impl VirtIODevice for VirtIOBlkDevice {
             return Ok(crate::exception::irqdesc::IrqReturn::NotHandled);
         }
 
+        let irq_is_msix = inner.irq_is_msix;
         let device_inner = match inner.device_inner.as_mut() {
             Some(device_inner) => device_inner,
             None => return Ok(crate::exception::irqdesc::IrqReturn::NotHandled),
@@ -1263,8 +1264,9 @@ impl VirtIODevice for VirtIOBlkDevice {
         if P6_2_STATS_ENABLED {
             self.stats.irq_entries.fetch_add(1, Ordering::Relaxed);
         }
-        let acked = device_inner.ack_interrupt();
-        if !acked && !inner.irq_is_msix {
+        // MSI-X dispatch already identifies the device. Other transports
+        // still need to acknowledge the interrupt before scheduling work.
+        if !irq_is_msix && !device_inner.ack_interrupt() {
             log::debug!(
                 "VirtIOBlkDevice '{:?}' ack_interrupt not set",
                 self.dev_id.id()

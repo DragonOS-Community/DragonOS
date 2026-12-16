@@ -3,6 +3,7 @@
 //! CPU hotplug and migration of pending vectors are not implemented here.
 use alloc::{format, sync::Arc};
 use core::sync::atomic::{AtomicBool, Ordering};
+use spin::Once;
 use system_error::SystemError;
 
 use crate::{
@@ -24,14 +25,16 @@ use crate::{
     },
 };
 
-struct WorkerState {
-    owner: Option<Arc<ProcessControlBlock>>,
-    waker: Option<Arc<Waker>>,
-    startup: Option<Result<(), SystemError>>,
+struct Worker {
+    owner: Arc<ProcessControlBlock>,
+    waker: Arc<Waker>,
 }
 
 struct Slot {
-    state: SpinLock<WorkerState>,
+    // Identity is visible from the first wake, including a failed startup
+    // until the creator has joined the worker.
+    starting: SpinLock<Option<Arc<ProcessControlBlock>>>,
+    startup: Once<Result<Worker, SystemError>>,
     started: Completion,
     // True only while this bound worker cannot sleep or be scheduled away.
     // Nested IRQ exits may omit a redundant kick during this interval.
@@ -41,14 +44,37 @@ struct Slot {
 impl Slot {
     const fn new() -> Self {
         Self {
-            state: SpinLock::new(WorkerState {
-                owner: None,
-                waker: None,
-                startup: None,
-            }),
+            starting: SpinLock::new(None),
+            startup: Once::new(),
             started: Completion::new(),
             draining: AtomicBool::new(false),
         }
+    }
+
+    fn worker(&self) -> Option<&Worker> {
+        self.startup.get()?.as_ref().ok()
+    }
+
+    fn publish(&self, waker: Arc<Waker>) {
+        let mut starting = self.starting.lock_irqsave();
+        self.startup.call_once(|| {
+            Ok(Worker {
+                owner: starting.take().expect("softirqd without a creator"),
+                waker,
+            })
+        });
+    }
+
+    fn owns(&self, current: &Arc<ProcessControlBlock>) -> bool {
+        if let Some(worker) = self.worker() {
+            return Arc::ptr_eq(&worker.owner, current);
+        }
+        // Publication may have moved the owner while we acquired the lock.
+        let starting = self.starting.lock();
+        starting
+            .as_ref()
+            .or_else(|| self.worker().map(|worker| &worker.owner))
+            .is_some_and(|owner| Arc::ptr_eq(owner, current))
     }
 }
 
@@ -77,22 +103,20 @@ pub(super) fn start() -> Result<(), SystemError> {
             );
             continue;
         };
-        slot.state.lock_irqsave().owner = Some(owner.clone());
+        *slot.starting.lock_irqsave() = Some(owner.clone());
         // A wake failure is fatal to initialization through the caller's Result;
         // never wait for a startup acknowledgement from an unstarted task.
         ProcessManager::wakeup(&owner)?;
         slot.started.wait_for_completion()?;
         let startup = slot
-            .state
-            .lock_irqsave()
             .startup
-            .clone()
+            .get()
             .expect("softirqd acknowledgement without result");
         if let Err(error) = startup {
             // Failed workers publish Err and then return, without a live waker.
             // Join before releasing the owner, and never drop it under the slot.
             KernelThreadMechanism::stop(&owner)?;
-            let retired = slot.state.lock_irqsave().owner.take();
+            let retired = slot.starting.lock_irqsave().take();
             drop(retired);
             log::warn!(
                 "softirqd/{} preparation failed: {:?}; retaining IRQ/BH service",
@@ -105,7 +129,7 @@ pub(super) fn start() -> Result<(), SystemError> {
 }
 
 fn publish_failure(slot: &Slot, error: SystemError) -> i32 {
-    slot.state.lock_irqsave().startup = Some(Err(error));
+    slot.startup.call_once(|| Err(error));
     slot.started.complete_all();
     1
 }
@@ -125,11 +149,7 @@ fn worker(index: usize) -> i32 {
         Ok(pair) => pair,
         Err(error) => return publish_failure(slot, error),
     };
-    {
-        let mut state = slot.state.lock_irqsave();
-        state.waker = Some(waker);
-        state.startup = Some(Ok(()));
-    }
+    slot.publish(waker);
     slot.started.complete_all();
     // Register before checking pending: early raises need not have a worker yet.
     loop {
@@ -159,24 +179,44 @@ fn worker(index: usize) -> i32 {
 
 /// Only the safe residual exit calls this, with IRQs disabled and no handler,
 /// table, timer-owner or scheduler lock retained. Never call from raise_softirq.
-pub(super) fn kick_local() {
-    let slot = &SLOTS[smp_get_processor_id().data() as usize];
+pub(super) fn kick_local(cpu: ProcessorId) {
+    let slot = &SLOTS[cpu.data() as usize];
     if slot.draining.load(Ordering::Acquire) {
         return;
     }
-    let waker = slot.state.lock_irqsave().waker.clone();
-    if let Some(waker) = waker {
-        // Slot lock is gone; permanent owner/waker pins exclude terminal drops.
-        waker.wake();
+    // Before publication the worker will check pending itself. Once
+    // published the slot permanently owns both the task and its waker.
+    if let Some(worker) = slot.worker() {
+        worker.waker.wake();
     }
 }
 
 /// Compare the running task with its local daemon while IRQs are disabled.
 pub(super) fn is_local_worker(cpu: ProcessorId, current: &Arc<ProcessControlBlock>) -> bool {
-    let slot = &SLOTS[cpu.data() as usize];
-    let state = slot.state.lock();
-    state
-        .owner
-        .as_ref()
-        .is_some_and(|owner| Arc::ptr_eq(owner, current))
+    SLOTS[cpu.data() as usize].owns(current)
+}
+
+#[cfg(test)]
+#[test]
+fn worker_identity_during_startup() {
+    let owner = ProcessManager::current_pcb();
+    let waker = Waker::try_new_for(&owner).unwrap();
+    let _irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
+    let slot = Slot::new();
+    assert!(!slot.owns(&owner));
+    *slot.starting.lock_irqsave() = Some(owner.clone());
+    assert!(slot.owns(&owner));
+    slot.publish(waker.clone());
+    assert!(slot.starting.lock_irqsave().is_none());
+    assert!(slot.owns(&owner));
+    assert!(Arc::ptr_eq(&slot.worker().unwrap().waker, &waker));
+
+    let failed = Slot::new();
+    *failed.starting.lock_irqsave() = Some(owner.clone());
+    publish_failure(&failed, SystemError::EINVAL);
+    assert!(failed.worker().is_none());
+    assert!(failed.owns(&owner));
+    let retired = failed.starting.lock_irqsave().take();
+    drop(retired);
+    assert!(!failed.owns(&owner));
 }

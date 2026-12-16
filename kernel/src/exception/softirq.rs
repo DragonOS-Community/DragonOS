@@ -244,7 +244,7 @@ impl Softirq {
     }
 
     #[inline(never)]
-    fn run_pending(&self, local: &LocalState, current: &ProcessControlBlock) {
+    fn run_pending(&self, cpu: ProcessorId, local: &LocalState, current: &ProcessControlBlock) {
         let active = &local.active;
         let _preempt_guard = PreemptGuard::new();
         active.store(true, Ordering::Relaxed);
@@ -303,7 +303,7 @@ impl Softirq {
             // Handlers and their guards have returned. Continue residual work
             // on this CPU without adding scheduler calls to atomic-only raises.
             if has_pending {
-                softirqd::kick_local();
+                softirqd::kick_local(cpu);
             }
             break;
         }
@@ -370,7 +370,7 @@ pub(super) unsafe fn do_softirq(cpu: ProcessorId, task: &mut Option<Arc<ProcessC
     // Like Linux ksoftirqd, charge daemon work to its schedulable task.
     // Identity also covers IRQ-exit softirqs outside its draining section.
     let current = task.get_or_insert_with(ProcessManager::current_pcb);
-    let run = || vectors.run_pending(local, current);
+    let run = || vectors.run_pending(cpu, local, current);
     if is_current_softirqd(cpu, current) {
         run();
     } else {

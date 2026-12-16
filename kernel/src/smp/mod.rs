@@ -35,7 +35,7 @@ pub const fn kick_cpu_supported() -> bool {
     cfg!(target_arch = "x86_64")
 }
 
-/// Records completed delivery of the generic reschedule IPI on this CPU.
+/// Records delivery of a forced kick on this CPU.
 pub(crate) fn note_kick_cpu_received() {
     let cpu = smp_get_processor_id();
     KICK_CPU_RECEIVED[cpu.data() as usize]

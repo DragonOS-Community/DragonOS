@@ -627,9 +627,6 @@ impl AddressSpace {
         )?
         .try_allocate()
         .map_err(|_| SystemError::ENOMEM)?;
-        let active_cpus = CpuMask::try_new().map_err(|_| SystemError::ENOMEM)?;
-        #[cfg(target_arch = "riscv64")]
-        let icache_stale_cpus = CpuMask::try_new().map_err(|_| SystemError::ENOMEM)?;
         #[cfg(target_arch = "x86_64")]
         let uprobe_list = UprobeSiteTable::try_new().map_err(|_| SystemError::ENOMEM)?;
         let inner = InnerAddressSpace::new(false, Some(creator))?;
@@ -642,9 +639,9 @@ impl AddressSpace {
             table_paddr,
             #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
             supervisor_paddr: inner.user_mapper.utable.pvm_supervisor_root(),
-            active_cpus: SpinLock::new(active_cpus),
+            active_cpus: SpinLock::new(CpuMask::new()),
             #[cfg(target_arch = "riscv64")]
-            icache_stale_cpus: SpinLock::new(icache_stale_cpus),
+            icache_stale_cpus: SpinLock::new(CpuMask::new()),
             tlb_gen: AtomicU64::new(0),
             page_table_edit_lock: ResourceMutex::new(()),
             resident_user_pages: AtomicUsize::new(0),

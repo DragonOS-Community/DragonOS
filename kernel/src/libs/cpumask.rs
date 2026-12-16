@@ -5,38 +5,24 @@ use core::{
 
 use alloc::{format, string::String};
 
-use bitmap::{traits::BitMapOps, AllocBitmap};
+use bitmap::{static_bitmap, traits::BitMapOps, StaticBitmap};
 
 use crate::{mm::percpu::PerCpu, smp::cpu::ProcessorId};
 
 #[derive(Clone)]
 pub struct CpuMask {
-    bmp: AllocBitmap,
+    bmp: static_bitmap!(PerCpu::MAX_CPU_NUM as usize),
 }
 
 #[allow(dead_code)]
 impl CpuMask {
-    pub fn try_new() -> Result<Self, alloc::collections::TryReserveError> {
-        Ok(Self {
-            bmp: AllocBitmap::try_new(PerCpu::MAX_CPU_NUM as usize)?,
-        })
-    }
+    pub const BYTE_LEN: usize = bitmap::static_bitmap_size::<{ PerCpu::MAX_CPU_NUM as usize }>()
+        * core::mem::size_of::<usize>();
 
-    pub fn try_clone(&self) -> Result<Self, alloc::collections::TryReserveError> {
-        Ok(Self {
-            bmp: self.bmp.try_clone()?,
-        })
-    }
-
-    pub fn try_from_cpu(cpu: ProcessorId) -> Result<Self, alloc::collections::TryReserveError> {
-        let mut mask = Self::try_new()?;
-        mask.set(cpu, true);
-        Ok(mask)
-    }
-
-    pub fn new() -> Self {
-        let bmp = AllocBitmap::new(PerCpu::MAX_CPU_NUM as usize);
-        Self { bmp }
+    pub const fn new() -> Self {
+        Self {
+            bmp: StaticBitmap::new(),
+        }
     }
 
     /// # from_cpu - 从指定的CPU创建CPU掩码
@@ -121,8 +107,11 @@ impl CpuMask {
         }
     }
 
-    pub fn inner(&self) -> &AllocBitmap {
-        &self.bmp
+    /// Native words for sched_getaffinity, including zeroed tail bits.
+    pub fn as_bytes(&self) -> &[u8] {
+        // SAFETY: The bitmap stores fully initialized usize words. The
+        // returned slice borrows the mask, preventing concurrent mutation.
+        unsafe { self.bmp.as_bytes() }
     }
 
     /// 将掩码格式化为 Linux cpulist（如 `0,2-3`），以换行结尾。
@@ -155,7 +144,9 @@ impl CpuMask {
     }
 
     pub fn bitand_assign(&mut self, rhs: &CpuMask) {
-        self.bmp.bitand_assign(&rhs.bmp);
+        for (word, other) in self.bmp.data.iter_mut().zip(&rhs.bmp.data) {
+            *word &= *other;
+        }
     }
 }
 
@@ -163,8 +154,9 @@ impl BitAnd for &CpuMask {
     type Output = CpuMask;
 
     fn bitand(self, rhs: &CpuMask) -> Self::Output {
-        let bmp = &self.bmp & &rhs.bmp;
-        CpuMask { bmp }
+        let mut result = self.clone();
+        result.bitand_assign(rhs);
+        result
     }
 }
 
@@ -196,23 +188,14 @@ impl Iterator for CpuMaskIter<'_> {
     type Item = ProcessorId;
 
     fn next(&mut self) -> Option<ProcessorId> {
-        if self.index.is_none() && self.begin {
-            if self.set {
-                self.index = self.mask.first();
-            } else {
-                self.index = self.mask.first_zero();
-            }
-
-            self.begin = false;
-        }
-        let result = self.index;
-        if self.set {
-            self.index = self.mask.next_index(self.index?);
-        } else {
-            self.index = self.mask.next_zero_index(self.index?);
-        }
-
-        result
+        self.index = match (self.begin, self.set) {
+            (true, true) => self.mask.first(),
+            (true, false) => self.mask.first_zero(),
+            (false, true) => self.mask.next_index(self.index?),
+            (false, false) => self.mask.next_zero_index(self.index?),
+        };
+        self.begin = false;
+        self.index
     }
 }
 
@@ -283,8 +266,41 @@ impl AtomicCpuMask {
 }
 
 #[cfg(test)]
-mod atomic_tests {
+mod tests {
     use super::*;
+
+    #[test]
+    fn inline_mask_preserves_word_layout_and_iteration_bounds() {
+        let mut mask = CpuMask::new();
+        assert_eq!(mask.as_bytes().len(), CpuMask::BYTE_LEN);
+        let last = ProcessorId::new(PerCpu::MAX_CPU_NUM - 1);
+        let end = ProcessorId::new(PerCpu::MAX_CPU_NUM);
+        assert_eq!(mask.get(end), None);
+        assert_eq!(mask.set(end, true), None);
+        assert_eq!(mask.iter_zero_cpu().count(), PerCpu::MAX_CPU_NUM as usize);
+        let single = CpuMask::from_cpu(last);
+        for id in 0..PerCpu::MAX_CPU_NUM {
+            mask.set(ProcessorId::new(id), true);
+        }
+        let mut zeros = mask.iter_zero_cpu();
+        assert_eq!(zeros.next(), None);
+        assert_eq!(zeros.next(), None);
+        let intersection = &mask & &single;
+        assert_eq!(mask.iter_cpu().count(), PerCpu::MAX_CPU_NUM as usize);
+        let mut cpus = intersection.iter_cpu();
+        assert_eq!(cpus.next(), Some(last));
+        assert_eq!(cpus.next(), None);
+        assert_eq!(cpus.next(), None);
+        let mut words = intersection
+            .as_bytes()
+            .chunks_exact(core::mem::size_of::<usize>());
+        let tail = words.next_back().unwrap();
+        assert_eq!(
+            usize::from_ne_bytes(tail.try_into().unwrap()),
+            1usize << (last.data() % usize::BITS)
+        );
+        assert!(words.all(|word| word.iter().all(|byte| *byte == 0)));
+    }
 
     #[test]
     fn fixed_iterator_empty_sparse_and_last_cpu() {

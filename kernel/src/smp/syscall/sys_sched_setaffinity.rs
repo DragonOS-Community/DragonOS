@@ -1,6 +1,5 @@
 use alloc::string::ToString;
 use alloc::vec::Vec;
-use bitmap::traits::BitMapOps;
 use system_error::SystemError;
 
 use crate::arch::interrupt::TrapFrame;
@@ -27,9 +26,8 @@ impl Syscall for SysSchedSetaffinity {
         // Linux copies the truncated user mask before looking up the task.
         // A zero length does not touch the pointer, but PID/permission errors
         // still take precedence over the eventual empty-mask error.
-        let kernel_mask_bytes = CpuMask::new().inner().size();
-        let copy_len = core::cmp::min(size, kernel_mask_bytes);
-        let mut user_set = vec![0u8; kernel_mask_bytes];
+        let copy_len = core::cmp::min(size, CpuMask::BYTE_LEN);
+        let mut user_set = [0u8; CpuMask::BYTE_LEN];
         if copy_len != 0 {
             unsafe {
                 copy_from_user_protected(&mut user_set[..copy_len], VirtAddr::new(set_vaddr))?

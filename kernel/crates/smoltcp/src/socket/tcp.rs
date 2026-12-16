@@ -3013,6 +3013,7 @@ impl<'a> Socket<'a> {
             return Some(Self::rst_reply(ip_repr, repr));
         }
 
+        let mut control = repr.control.quash_psh();
         let (payload, payload_offset) = match self.state {
             // In LISTEN and SYN-SENT states, we have not yet synchronized with the remote end.
             State::Listen | State::SynSent => (&[][..], 0),
@@ -3077,6 +3078,12 @@ impl<'a> Socket<'a> {
                     // the checks done above imply this.
                     debug_assert!(overlap_start <= overlap_end);
 
+                    // FIN follows the entire payload, including bytes beyond
+                    // our window. Accept the prefix and wait for the tail.
+                    if control == TcpControl::Fin && overlap_end != segment_end {
+                        control = TcpControl::None;
+                    }
+
                     self.local_rx_last_seq = Some(repr.seq_number);
 
                     (
@@ -3132,10 +3139,6 @@ impl<'a> Socket<'a> {
                     .on_ack(cx.now(), ack_len, &self.rtte);
             }
         }
-
-        // Disregard control flags we don't care about or shouldn't act on yet.
-        let mut control = repr.control;
-        control = control.quash_psh();
 
         // If a FIN is received at the end of the current segment, but
         // we have a hole in the assembler before the current segment, disregard this FIN.
@@ -7633,6 +7636,44 @@ mod test {
         // We should accept the FIN, because even though the last packet was partially
         // outside the receive window, there is no hole after adding its data to the assembler.
         assert_eq!(s.state, State::CloseWait);
+    }
+
+    #[test]
+    fn test_fin_after_clipped_payload_waits_for_retransmission() {
+        let mut s = socket_established_with_buffer_sizes(64, 3);
+        let segment = TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 1),
+            urgent_at: None,
+            control: TcpControl::Fin,
+            payload: b"abcd",
+            ..SEND_TEMPL
+        };
+
+        send!(s, segment);
+        assert_eq!(s.state, State::Established);
+        s.recv(|data| {
+            assert_eq!(data, b"abc");
+            (data.len(), ())
+        })
+        .unwrap();
+        assert_eq!(s.remote_seq_no, REMOTE_SEQ + 4);
+
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 4,
+                payload: b"d",
+                ..segment
+            }
+        );
+        assert_eq!(s.state, State::CloseWait);
+        s.recv(|data| {
+            assert_eq!(data, b"d");
+            (data.len(), ())
+        })
+        .unwrap();
+        assert_eq!(s.remote_seq_no, REMOTE_SEQ + 6);
     }
 
     #[test]

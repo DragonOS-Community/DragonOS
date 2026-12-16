@@ -624,8 +624,13 @@ impl Futex {
             }
 
             if wait_res.is_err() || task.pcb().has_pending_signal() {
-                // 按 Linux 语义，将可中断唤醒视为 EINTR 而非内部重启错误
-                return Err(SystemError::EINTR);
+                // Let signal delivery apply SA_RESTART to untimed waits.
+                // Replaying a timed WAIT would restart its relative budget.
+                return Err(if abs_time.is_none() {
+                    SystemError::ERESTARTSYS
+                } else {
+                    SystemError::EINTR
+                });
             }
 
             // No signal and no expiry: a spurious notification is not EINTR.

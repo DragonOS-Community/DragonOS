@@ -364,6 +364,60 @@ TEST(FutexWaitDeadline, WakeAndTimeoutRaceHasOneWinnerAndNoResidualWaiter) {
         }
     }));
 }
+// Change the futex only in the handler. EAGAIN then proves that the kernel
+// rechecked the word after signal delivery, without a userspace retry.
+static_assert(__atomic_always_lock_free(sizeof(int), nullptr));
+int restart_word;
+void ChangeWaitWord(int) {
+    __atomic_store_n(&restart_word, 1, __ATOMIC_RELAXED);
+}
+
+TEST(FutexWaitDeadline, RestartDependsOnHandlerAndTimeout) {
+    ASSERT_TRUE(Isolated([] {
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, SIGUSR1);
+        ASSERT_EQ(pthread_sigmask(SIG_UNBLOCK, &set, nullptr), 0);
+        for (int op : {FUTEX_WAIT_PRIVATE, FUTEX_WAIT_BITSET}) {
+            for (bool restart : {false, true}) {
+                for (bool timed : {false, true}) {
+                    SCOPED_TRACE(op);
+                    SCOPED_TRACE(restart);
+                    SCOPED_TRACE(timed);
+                    struct sigaction action{};
+                    action.sa_handler = ChangeWaitWord;
+                    action.sa_flags = restart ? SA_RESTART : 0;
+                    sigemptyset(&action.sa_mask);
+                    ASSERT_EQ(sigaction(SIGUSR1, &action, nullptr), 0);
+                    const timespec timeout = op == FUTEX_WAIT_PRIVATE
+                        ? timespec{2, 0} : At(Now() + 2000 * kMs);
+                    __atomic_store_n(&restart_word, 0, __ATOMIC_RELAXED);
+                    long result = 0;
+                    int error = 0;
+                    std::thread worker([&] {
+                        result = Wait(&restart_word, op, 0, timed ? &timeout : nullptr);
+                        error = errno;
+                    });
+                    // Observe registration without waking or moving the waiter.
+                    const int flags = op & FUTEX_PRIVATE_FLAG;
+                    const bool registered = Until([&] {
+                        return syscall(SYS_futex, &restart_word, FUTEX_REQUEUE | flags,
+                                       0, 1, &restart_word, 0) == 1;
+                    }, 1000 * kMs);
+                    EXPECT_TRUE(registered);
+                    EXPECT_EQ(pthread_kill(worker.native_handle(), SIGUSR1), 0);
+                    worker.join();
+                    EXPECT_EQ(__atomic_load_n(&restart_word, __ATOMIC_RELAXED), 1);
+                    EXPECT_EQ(result, -1);
+                    EXPECT_EQ(error, restart && !timed ? EAGAIN : EINTR);
+                    EXPECT_EQ(syscall(SYS_futex, &restart_word, FUTEX_WAKE | flags,
+                                      1, nullptr, nullptr, 0), 0);
+                }
+            }
+        }
+    }));
+}
+
 void NoRestartSignal(int) {}
 TEST(FutexWaitDeadline, RegisteredWaitIsInterruptedByUnblockedSignal) {
     EXPECT_TRUE(Isolated([] {

@@ -45,8 +45,10 @@ pub struct ExtentTail {
     pub checksum: u32,
 }
 
+// Extent nodes may start at any byte offset. Keep the on-disk records
+// byte-aligned and access their integer fields by value.
 #[derive(Debug, Default, Clone, Copy)]
-#[repr(C)]
+#[repr(C, packed)]
 pub struct ExtentHeader {
     /// Magic number, 0xF30A.
     magic: u16,
@@ -124,7 +126,7 @@ impl ExtentHeader {
 }
 
 #[derive(Debug, Default, Clone, Copy)]
-#[repr(C)]
+#[repr(C, packed)]
 pub struct ExtentIndex {
     /// This index node covers file blocks from ‘block’ onward.
     pub first_block: u32,
@@ -164,7 +166,7 @@ impl ExtentIndex {
 }
 
 #[derive(Debug, Default, Clone, Copy)]
-#[repr(C)]
+#[repr(C, packed)]
 pub struct Extent {
     /// First file block number that this extent covers.
     first_block: u32,
@@ -274,7 +276,7 @@ impl Extent {
 /// both be interpreted as the common type `FakeExtent`. This provides convenience
 /// to some tree operations.
 #[derive(Debug, Clone, Copy)]
-#[repr(C)]
+#[repr(C, packed)]
 pub struct FakeExtent {
     /// The `first_block` field in `Extent` and `ExtentIndex`
     first_block: u32,
@@ -294,6 +296,26 @@ impl From<ExtentIndex> for FakeExtent {
     }
 }
 
+// Each entry view covers one complete on-disk slot. Derive it from the
+// backing slice, not from a reference whose bounds end at the header.
+const ENTRY_SIZE: usize = size_of::<Extent>();
+const _: () = {
+    assert!(size_of::<ExtentHeader>() == 12);
+    assert!(ENTRY_SIZE == 12);
+    assert!(size_of::<ExtentIndex>() == ENTRY_SIZE);
+    assert!(size_of::<FakeExtent>() == ENTRY_SIZE);
+};
+
+fn entry_bytes(raw: &[u8], pos: usize) -> &[u8; ENTRY_SIZE] {
+    &raw[size_of::<ExtentHeader>()..].as_chunks::<ENTRY_SIZE>().0[pos]
+}
+
+fn entry_bytes_mut(raw: &mut [u8], pos: usize) -> &mut [u8; ENTRY_SIZE] {
+    &mut raw[size_of::<ExtentHeader>()..]
+        .as_chunks_mut::<ENTRY_SIZE>()
+        .0[pos]
+}
+
 /// Interpret an immutable byte slice as an extent node. Provide methods to
 /// access the extent header and the following extents or extent indices.
 ///
@@ -306,12 +328,14 @@ pub struct ExtentNode<'a> {
 impl<'a> ExtentNode<'a> {
     /// Interpret a byte slice as an extent node
     pub fn from_bytes(raw_data: &'a [u8]) -> Self {
+        assert!(raw_data.len() >= size_of::<ExtentHeader>());
         Self { raw_data }
     }
 
-    /// Get a immutable reference to the extent header
-    pub fn header(&self) -> &ExtentHeader {
-        unsafe { &*(self.raw_data.as_ptr() as *const ExtentHeader) }
+    /// Get an immutable reference to the extent header.
+    pub fn header(&self) -> &'a ExtentHeader {
+        // SAFETY: from_bytes guarantees a full header. All bit patterns are valid.
+        unsafe { &*self.raw_data.as_ptr().cast::<ExtentHeader>() }
     }
 
     pub fn entry_capacity(&self) -> usize {
@@ -322,14 +346,18 @@ impl<'a> ExtentNode<'a> {
         (node_size - size_of::<ExtentHeader>()) / size_of::<Extent>()
     }
 
-    /// Get a immutable reference to the extent at a given position
-    pub fn extent_at(&self, pos: usize) -> &Extent {
-        unsafe { &*((self.header() as *const ExtentHeader).add(1) as *const Extent).add(pos) }
+    /// Get an immutable reference to the extent at a given position.
+    pub fn extent_at(&self, pos: usize) -> &'a Extent {
+        let bytes = entry_bytes(self.raw_data, pos);
+        // SAFETY: Extent is byte-aligned, fills one slot and accepts any bit pattern.
+        unsafe { &*bytes.as_ptr().cast::<Extent>() }
     }
 
-    /// Get a immmutable reference to the extent indexat a given position
-    pub fn extent_index_at(&self, pos: usize) -> &ExtentIndex {
-        unsafe { &*((self.header() as *const ExtentHeader).add(1) as *const ExtentIndex).add(pos) }
+    /// Get an immutable reference to the extent index at a given position.
+    pub fn extent_index_at(&self, pos: usize) -> &'a ExtentIndex {
+        let bytes = entry_bytes(self.raw_data, pos);
+        // SAFETY: ExtentIndex is byte-aligned, fills one slot and accepts any bit pattern.
+        unsafe { &*bytes.as_ptr().cast::<ExtentIndex>() }
     }
 
     /// Find the extent that covers the given logical block number.
@@ -440,6 +468,7 @@ pub struct ExtentNodeMut<'a> {
 impl<'a> ExtentNodeMut<'a> {
     /// Interpret a byte slice as an extent node
     pub fn from_bytes(raw_data: &'a mut [u8]) -> Self {
+        assert!(raw_data.len() >= size_of::<ExtentHeader>());
         Self { raw_data }
     }
 
@@ -450,50 +479,55 @@ impl<'a> ExtentNodeMut<'a> {
         }
     }
 
-    /// Get a immutable reference to the extent header
+    /// Get an immutable reference to the extent header.
     pub fn header(&self) -> &ExtentHeader {
-        unsafe { &*(self.raw_data.as_ptr() as *const ExtentHeader) }
+        self.as_immut().header()
     }
 
     /// Get a mutable reference to the extent header
     pub fn header_mut(&mut self) -> &mut ExtentHeader {
-        unsafe { &mut *(self.raw_data.as_mut_ptr() as *mut ExtentHeader) }
+        // SAFETY: the slice exclusively owns a full, byte-aligned header.
+        unsafe { &mut *self.raw_data.as_mut_ptr().cast::<ExtentHeader>() }
     }
 
-    /// Get a immutable reference to the extent at a given position
+    /// Get an immutable reference to the extent at a given position.
     pub fn extent_at(&self, pos: usize) -> &Extent {
-        unsafe { &*((self.header() as *const ExtentHeader).add(1) as *const Extent).add(pos) }
+        self.as_immut().extent_at(pos)
     }
 
     /// Get a mutable reference to the extent at a given position
     pub fn extent_mut_at(&mut self, pos: usize) -> &mut Extent {
-        unsafe { &mut *((self.header_mut() as *mut ExtentHeader).add(1) as *mut Extent).add(pos) }
+        let bytes = entry_bytes_mut(self.raw_data, pos);
+        // SAFETY: Extent is byte-aligned, fills one slot and accepts any bit pattern.
+        unsafe { &mut *bytes.as_mut_ptr().cast::<Extent>() }
     }
 
     /// Get an immutable reference to the extent pos at a given position
     pub fn extent_index_at(&self, pos: usize) -> &ExtentIndex {
-        unsafe { &*((self.header() as *const ExtentHeader).add(1) as *const ExtentIndex).add(pos) }
+        self.as_immut().extent_index_at(pos)
     }
 
     /// Get a mutable reference to the extent pos at a given position
     pub fn extent_index_mut_at(&mut self, pos: usize) -> &mut ExtentIndex {
-        unsafe {
-            &mut *((self.header_mut() as *mut ExtentHeader).add(1) as *mut ExtentIndex).add(pos)
-        }
+        let bytes = entry_bytes_mut(self.raw_data, pos);
+        // SAFETY: ExtentIndex is byte-aligned, fills one slot and accepts any bit pattern.
+        unsafe { &mut *bytes.as_mut_ptr().cast::<ExtentIndex>() }
     }
 
     /// Get an immutable reference to the extent or extent index at a given position,
     /// ignore the detailed type information
     pub fn fake_extent_at(&self, pos: usize) -> &FakeExtent {
-        unsafe { &*((self.header() as *const ExtentHeader).add(1) as *const FakeExtent).add(pos) }
+        let bytes = entry_bytes(self.raw_data, pos);
+        // SAFETY: FakeExtent is byte-aligned, fills one slot and accepts any bit pattern.
+        unsafe { &*bytes.as_ptr().cast::<FakeExtent>() }
     }
 
     /// Get a mutable reference to the extent or extent index at a given position,
     /// ignore the detailed type information
     pub fn fake_extent_mut_at(&mut self, pos: usize) -> &mut FakeExtent {
-        unsafe {
-            &mut *((self.header_mut() as *mut ExtentHeader).add(1) as *mut FakeExtent).add(pos)
-        }
+        let bytes = entry_bytes_mut(self.raw_data, pos);
+        // SAFETY: FakeExtent is byte-aligned, fills one slot and accepts any bit pattern.
+        unsafe { &mut *bytes.as_mut_ptr().cast::<FakeExtent>() }
     }
 
     /// Remove the last entry from this node.
@@ -667,6 +701,41 @@ impl<'a> ExtentNodeMut<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unaligned_extent_nodes_round_trip_leaf_and_index_entries() {
+        #[repr(align(4))]
+        struct Buffer([u8; 62]);
+
+        let mut buf = Buffer([0xab; 62]);
+        // Start one byte past a known aligned address, even under Miri.
+        let raw = &mut buf.0[1..61];
+        let mut leaf = ExtentNodeMut::from_bytes(raw);
+        leaf.init(0, 42);
+        leaf.insert_extent(&Extent::new(3, 0x1234_5678_9abc, 2), 0)
+            .unwrap();
+        leaf.insert_extent(&Extent::new(1, 100, 1), 0).unwrap();
+        let view = leaf.as_immut();
+        assert!(view.header().check_magic());
+        assert_eq!(view.header().generation(), 42);
+        assert_eq!(view.header().max_entries_count(), 4);
+        assert_eq!(view.extent_at(1).start_pblock(), 0x1234_5678_9abc);
+        assert_eq!(view.extent_at(1).block_count(), 2);
+
+        let mut parent = ExtentNodeMut::from_bytes(raw);
+        parent.init(1, 0);
+        parent
+            .insert_extent_index(&ExtentIndex::new(3, 0xabcd_0123_4567), 0)
+            .unwrap();
+        *parent.fake_extent_mut_at(1) = *parent.fake_extent_at(0);
+        parent.header_mut().set_entries_count(2);
+        parent.extent_index_mut_at(1).first_block = 8;
+        let view = ExtentNode::from_bytes(raw);
+        assert_eq!(view.header().depth(), 1);
+        assert_eq!(view.extent_index_at(1).start_lblock(), 8);
+        assert_eq!(view.extent_index_at(1).leaf(), 0xabcd_0123_4567);
+        assert_eq!((buf.0[0], buf.0[61]), (0xab, 0xab));
+    }
 
     fn unwritten(start: u32, physical: u64, count: u16) -> Extent {
         let mut extent = Extent::new(start, physical, count);

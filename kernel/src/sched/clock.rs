@@ -174,22 +174,28 @@ impl SchedClock {
         let _ = cpu;
     }
 
+    /// Select the local CPU inside the same IRQ-off region as the raw sample.
     #[inline]
-    pub fn sched_clock_cpu(cpu: ProcessorId) -> u64 {
+    pub(crate) fn local_clock() -> u64 {
         #[cfg(target_arch = "x86_64")]
-        {
+        let _irq = unsafe {
             use crate::{arch::CurrentIrqArch, exception::InterruptArch};
-            // Keep the PV page, raw sample and local anchor on the same CPU,
-            // including callers outside the runqueue/IRQ accounting paths.
-            let _irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
-            let current_cpu = crate::smp::core::smp_get_processor_id();
-            return Self::read_clock(current_cpu, cpu);
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        Self::local_clock_irq_disabled(cpu)
+            CurrentIrqArch::save_and_disable_irq()
+        };
+        Self::local_clock_irq_disabled(crate::smp::core::smp_get_processor_id())
     }
 
-    /// The caller stays on this CPU with interrupts disabled for the sample.
+    /// The rq lock masks local IRQs, even when updating another CPU's queue.
+    #[inline]
+    pub(super) fn rq_clock_irq_disabled(target: ProcessorId) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        let local = crate::smp::core::smp_get_processor_id();
+        #[cfg(not(target_arch = "x86_64"))]
+        let local = target;
+        Self::read_clock(local, target)
+    }
+
+    /// On x86 the caller stays on this CPU with IRQs disabled for the sample.
     #[inline]
     pub(crate) fn local_clock_irq_disabled(cpu: ProcessorId) -> u64 {
         Self::read_clock(cpu, cpu)

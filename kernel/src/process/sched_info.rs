@@ -92,7 +92,7 @@ pub struct PiProtected {
 }
 
 impl PiProtected {
-    pub fn new(cpus_allowed: CpuMask) -> Self {
+    fn new(cpus_allowed: CpuMask) -> Self {
         let nr_cpus_allowed = cpus_allowed.iter_cpu().count();
         Self {
             cpus_allowed,

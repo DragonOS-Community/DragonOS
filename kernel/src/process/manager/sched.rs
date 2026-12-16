@@ -70,7 +70,6 @@ impl ProcessManager {
         pcb: &Arc<ProcessControlBlock>,
         sync: bool,
     ) -> Result<(), SystemError> {
-        let _guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
         let state = pcb.sched_info().state();
         if !state.is_blocked() {
             if state.is_exited() {
@@ -100,7 +99,7 @@ impl ProcessManager {
         if pcb.sched_info().on_rq() == OnRq::Queued {
             if let Some(target_cpu) = pcb.sched_info().on_cpu() {
                 let rq = cpu_rq(target_cpu.data() as usize);
-                let (rq, _rq_guard) = rq.self_lock();
+                let (rq, _rq_guard) = rq.lock_under_pi(&pi_guard);
 
                 // Linux ttwu_runnable(): a blocked-but-still-queued task has
                 // not yet been dequeued by schedule(). Recheck on_rq under the
@@ -133,7 +132,7 @@ impl ProcessManager {
 
         if contributed_to_load || pcb.flags().contains(ProcessFlags::IN_IOWAIT) {
             let prev_rq = cpu_rq(prev_cpu.data() as usize);
-            let (prev_rq, _prev_rq_guard) = prev_rq.self_lock();
+            let (prev_rq, _prev_rq_guard) = prev_rq.lock_under_pi(&pi_guard);
             if contributed_to_load {
                 prev_rq.dec_nr_uninterruptible();
             }
@@ -142,20 +141,18 @@ impl ProcessManager {
             }
         }
 
-        enqueue_task_on_cpu(pcb, target_cpu, flags, false);
+        enqueue_task_on_cpu(pcb, target_cpu, flags, &pi_guard);
 
         Ok(())
     }
 
     // Complete state write and CPU selection under pi_lock protection.
     pub fn wake_up_new_task(pcb: &Arc<ProcessControlBlock>) -> Result<(), SystemError> {
-        let _guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
-
+        let pi_guard = pcb.sched_info().pi_lock_irqsave();
         debug_assert_eq!(pcb.sched_info().on_rq(), OnRq::None);
         debug_assert!(pcb.sched_info().is_new_task());
         debug_assert!(pcb.sched_info().on_cpu().is_none());
 
-        let pi_guard = pcb.sched_info().pi_lock_irqsave();
         let starts_stopped = pcb.sched_info().state().is_stopped();
 
         let target_cpu = pcb.sched_info().consume_new_task_target_cpu(
@@ -183,7 +180,7 @@ impl ProcessManager {
 
         pcb.sched_info().set_state(ProcessState::Runnable);
 
-        enqueue_task_on_cpu(pcb, target_cpu, WakeupFlags::WF_FORK, false);
+        enqueue_task_on_cpu(pcb, target_cpu, WakeupFlags::WF_FORK, &pi_guard);
 
         debug_assert!(!pcb.sched_info().is_new_task());
         Ok(())
@@ -673,7 +670,8 @@ impl ProcessManager {
             crate::sched::notify_cpu_placement(pcb);
         });
         let mut pi_guard = pcb.sched_info().pi_lock_irqsave();
-        pi_guard.set_cpus_allowed(mask.clone());
+        pi_guard.set_cpus_allowed(mask);
+        let mask = &pi_guard.cpus_allowed;
 
         if pcb.sched_info().is_new_task() {
             return Ok(());
@@ -690,8 +688,8 @@ impl ProcessManager {
 
         if let Some(cpu) = pcb.sched_info().on_cpu() {
             if !mask.get(cpu).unwrap_or(false) {
-                let dest_cpu = select_task_rq(pcb, cpu, WakeupFlags::WF_TTWU, &mask);
-                crate::sched::request_task_migration(pcb, dest_cpu)?;
+                let dest_cpu = select_task_rq(pcb, cpu, WakeupFlags::WF_TTWU, mask);
+                crate::sched::request_task_migration(pcb, dest_cpu, &pi_guard)?;
             }
         }
 
@@ -700,7 +698,6 @@ impl ProcessManager {
 
     /// Wake up a stopped process.
     pub fn wakeup_stop(pcb: &Arc<ProcessControlBlock>) -> Result<(), SystemError> {
-        let _guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
         let state = pcb.sched_info().state();
         if !state.is_stopped() {
             return if state.is_runnable() {
@@ -724,7 +721,6 @@ impl ProcessManager {
     pub(crate) fn wakeup_stop_relation_locked(
         pcb: &Arc<ProcessControlBlock>,
     ) -> Result<(), SystemError> {
-        let _guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
         Self::wakeup_stop_locked(pcb)
     }
 
@@ -749,7 +745,7 @@ impl ProcessManager {
         // different rq first would attempt to dequeue it from the wrong queue.
         if pcb.sched_info().on_rq() == OnRq::Queued {
             let rq = cpu_rq(prev_cpu.data() as usize);
-            let (rq, _rq_guard) = rq.self_lock();
+            let (rq, _rq_guard) = rq.lock_under_pi(&pi_guard);
             if pcb.sched_info().on_rq() == OnRq::Queued {
                 let local = prev_cpu == smp_get_processor_id();
                 if !Arc::ptr_eq(&rq.current(), pcb) {
@@ -774,7 +770,7 @@ impl ProcessManager {
             pcb.sched_info().wait_until_not_running();
             let target_cpu =
                 select_task_rq(pcb, prev_cpu, WakeupFlags::WF_TTWU, &pi_guard.cpus_allowed);
-            enqueue_task_on_cpu(pcb, target_cpu, WakeupFlags::empty(), false);
+            enqueue_task_on_cpu(pcb, target_cpu, WakeupFlags::empty(), &pi_guard);
         }
 
         Ok(())

@@ -32,6 +32,63 @@ void record_first_error(std::atomic<int>* first_error, int error) {
 
 }  // namespace
 
+TEST(EpollCtlWaitConcurrency, ConcurrentModKeepsMaskAndDataTogether) {
+    // Both directions stay ready. Each delivered mask identifies one cookie.
+    const int fd = eventfd(1, EFD_NONBLOCK | EFD_CLOEXEC);
+    ASSERT_GE(fd, 0);
+    const int epfd = epoll_create1(EPOLL_CLOEXEC);
+    ASSERT_GE(epfd, 0);
+    constexpr uint64_t read_cookie = 0x123456789abcdef0ULL;
+    constexpr uint64_t write_cookie = 0xfedcba9876543210ULL;
+    epoll_event interest = {};
+    interest.events = EPOLLIN;
+    interest.data.u64 = read_cookie;
+    ASSERT_EQ(0, epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &interest));
+
+    // Verify both directions even if the scheduler serializes the race below.
+    auto select_direction = [&](bool read) {
+        interest.events = read ? EPOLLIN : EPOLLOUT;
+        interest.data.u64 = read ? read_cookie : write_cookie;
+        return epoll_ctl(epfd, EPOLL_CTL_MOD, fd, &interest);
+    };
+    for (bool read : {false, true}) {
+        ASSERT_EQ(0, select_direction(read));
+        epoll_event result = {};
+        ASSERT_EQ(1, epoll_wait(epfd, &result, 1, kWaitTimeoutMs));
+        EXPECT_EQ(interest.events, result.events);
+        EXPECT_EQ(interest.data.u64, result.data.u64);
+    }
+
+    std::atomic<bool> start{false};
+    int ctl_error = 0;
+    std::thread modifier([&] {
+        while (!start.load()) {
+            std::this_thread::yield();
+        }
+        for (int i = 0; i < kEventRounds; ++i) {
+            if (select_direction(i % 2 != 0) != 0) {
+                ctl_error = errno;
+                break;
+            }
+        }
+    });
+    start.store(true);
+    for (int i = 0; i < kEventRounds; ++i) {
+        epoll_event result = {};
+        const int count = epoll_wait(epfd, &result, 1, kWaitTimeoutMs);
+        if (count != 1) {
+            ADD_FAILURE() << "epoll_wait returned " << count;
+            break;
+        }
+        EXPECT_TRUE((result.events == EPOLLIN && result.data.u64 == read_cookie) ||
+                    (result.events == EPOLLOUT && result.data.u64 == write_cookie));
+    }
+    modifier.join();
+    EXPECT_EQ(0, ctl_error);
+    EXPECT_EQ(0, close(epfd));
+    EXPECT_EQ(0, close(fd));
+}
+
 TEST(EpollCtlWaitConcurrency, StableSourceSurvivesConcurrentCtlUpdates) {
     int stable_pipe[2] = {-1, -1};
     int ctl_pipe[2] = {-1, -1};

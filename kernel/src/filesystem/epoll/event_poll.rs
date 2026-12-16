@@ -13,7 +13,10 @@ use crate::{
     process::ProcessManager,
     time::PosixTimeSpec,
 };
-use core::fmt::Debug;
+use core::{
+    fmt::Debug,
+    sync::atomic::{fence, Ordering},
+};
 
 use alloc::{
     collections::BTreeSet,
@@ -393,9 +396,7 @@ impl EventPoll {
 
                     // Linux rejects MOD of an existing exclusive registration,
                     // even when the new request omits EPOLLEXCLUSIVE.
-                    if (ep_item.event.lock_irqsave().events & EPollEventType::EPOLLEXCLUSIVE.bits())
-                        != 0
-                    {
+                    if ep_item.interest().contains(EPollEventType::EPOLLEXCLUSIVE) {
                         return Err(SystemError::EINVAL);
                     }
 
@@ -728,17 +729,17 @@ impl EventPoll {
                 drop(node.into_value());
                 continue;
             };
-            let revents = epitem.ep_item_poll();
+            let registered = epitem.interest();
+            let revents = epitem.ep_item_poll(registered);
             if revents.is_empty() {
                 ep_guard.recycle_scanned(&epitem, node);
                 continue;
             }
-            let registered = EPollEventType::from_bits_truncate(epitem.event.lock_irqsave().events);
             let is_oneshot = registered.contains(EPollEventType::EPOLLONESHOT);
             let is_edge = registered.contains(EPollEventType::EPOLLET);
             let event = EPollEvent {
                 events: revents.bits,
-                data: epitem.event.lock_irqsave().data,
+                data: epitem.user_data(),
             };
             if let Err(err) = output(res, &event) {
                 // Fault must not consume ET/ONESHOT or rotate this entry.
@@ -748,9 +749,7 @@ impl EventPoll {
             }
             res += 1;
             if is_oneshot {
-                let mut event_guard = epitem.event.lock_irqsave();
-                let new_event = event_guard.events & EPollEventType::EP_PRIVATE_BITS.bits;
-                event_guard.set_events(new_event);
+                epitem.disable_oneshot(registered);
             }
             if is_oneshot || is_edge {
                 ep_guard.recycle_scanned(&epitem, node);
@@ -795,7 +794,8 @@ impl EventPoll {
         }
 
         // EPOLLWAKEUP 用于电源管理，暂时不支持
-        if epitem.event.lock_irqsave().events & EPollEventType::EPOLLWAKEUP.bits() != 0 {
+        let interest = epitem.interest();
+        if interest.contains(EPollEventType::EPOLLWAKEUP) {
             return Err(SystemError::ENOSYS);
         }
 
@@ -810,7 +810,7 @@ impl EventPoll {
         }
 
         // 现在检查文件是否已经有事件发生。
-        let event = epitem.ep_item_poll();
+        let event = epitem.ep_item_poll(interest);
         let mut notify_nested = false;
         if !event.is_empty() {
             let mut rs = epoll_guard.ready_state.lock_irqsave();
@@ -895,15 +895,8 @@ impl EventPoll {
         epitem: Arc<EPollItem>,
         event: &EPollEvent,
     ) -> Result<bool, SystemError> {
-        let mut epi_event_guard = epitem.event.lock_irqsave();
-
-        // 修改epitem
-        epi_event_guard.events = event.events;
-        epi_event_guard.data = event.data;
-
-        drop(epi_event_guard);
-        // 修改后检查文件是否已经有感兴趣事件发生
-        let event = epitem.ep_item_poll();
+        epitem.modify(event);
+        let event = epitem.ep_item_poll(EPollEventType::from_bits_truncate(event.events));
         let mut notify_nested = false;
         if !event.is_empty() {
             let mut rs = epoll_guard.ready_state.lock_irqsave();
@@ -1008,6 +1001,12 @@ impl EventPoll {
     ) -> Result<(), SystemError> {
         // Release the source lock before any callback or nested notification.
         let through = epitems.last_id();
+        if through == 0 {
+            return Ok(());
+        }
+        // Order the source update before any mask read, paired with MOD's
+        // publication before it polls the source. No source lock spans a callback.
+        fence(Ordering::SeqCst);
         // Linux places ordinary callbacks before exclusive callbacks. The
         // classification is immutable: exclusive may only be added, never MOD.
         for exclusive in [false, true] {
@@ -1021,8 +1020,7 @@ impl EventPoll {
                 };
                 // Classify and dispatch from one event snapshot. MOD rechecks
                 // readiness after publishing its mask and cannot change exclusivity.
-                let ep_events =
-                    EPollEventType::from_bits_truncate(epitem.event().lock_irqsave().events());
+                let ep_events = epitem.interest();
                 let is_exclusive = ep_events.contains(EPollEventType::EPOLLEXCLUSIVE);
                 if is_exclusive != exclusive {
                     continue;
@@ -1043,11 +1041,6 @@ impl EventPoll {
         pollflags: EPollEventType,
         sync: bool,
     ) -> bool {
-        // 通过 EPollItem 的 ready_state Weak 直接访问 ReadyState — 不需要 Mutex
-        let Some(rs_arc) = epitem.ready_state().upgrade() else {
-            return false;
-        };
-
         // 对齐 Linux 6.6 `ep_poll_callback()`：
         // 1) 若该 epitem 不包含任何 poll(2) 事件（仅剩 EP_PRIVATE_BITS），视为"被禁用"
         // 2) 若驱动/文件系统传入了具体的 pollflags（非空），则必须与已注册的事件掩码匹配才入队
@@ -1063,11 +1056,15 @@ impl EventPoll {
             return false;
         }
 
+        let Some(rs_arc) = epitem.ready_state.upgrade() else {
+            return false;
+        };
+
         // Nested observers may wake additional tasks. Sample their list
         // outside the ready lock. Always forward notifications below.
         let sync = sync
             && epitem
-                .poll_epitems()
+                .poll_epitems
                 .upgrade()
                 .is_some_and(|items| items.last_id() == 0);
 
@@ -1097,7 +1094,7 @@ impl EventPoll {
             }
         };
 
-        if let Some(poll_epitems) = epitem.poll_epitems().upgrade() {
+        if let Some(poll_epitems) = epitem.poll_epitems.upgrade() {
             let _ = Self::wakeup_epoll(
                 poll_epitems.as_ref(),
                 EPollEventType::EPOLLIN | EPollEventType::EPOLLRDNORM,

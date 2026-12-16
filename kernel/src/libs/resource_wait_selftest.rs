@@ -256,7 +256,8 @@ pub(crate) fn split_queue_protocol() -> Result<bool, SystemError> {
         fixture_register(&queue, &a, 0);
         {
             let q = queue.lock_irqsave();
-            passed &= q.oom.len == 1
+            passed &= q.active_classes() == QueueClass::Oom as u8
+                && q.oom.len == 1
                 && q.resource.len == 0
                 && a.resource_wait_link.lock().class == Some(QueueClass::Oom);
         }
@@ -268,7 +269,8 @@ pub(crate) fn split_queue_protocol() -> Result<bool, SystemError> {
         drop(old);
         {
             let q = queue.lock_irqsave();
-            passed &= q.oom.len == 0
+            passed &= q.active_classes() == QueueClass::Resource as u8
+                && q.oom.len == 0
                 && q.resource.len == 1
                 && a.resource_wait_link.lock().class == Some(QueueClass::Resource);
         }
@@ -312,6 +314,13 @@ pub(crate) fn split_queue_protocol() -> Result<bool, SystemError> {
         drop(two);
         passed &= empty(&a) && queue.lock_irqsave().resource.len == 0;
         fixture_clear(&queue, &a, &b);
+
+        fixture_register(&queue, &a, 0);
+        fixture_register(&queue, &b, 1);
+        passed &= queue.lock_irqsave().active_classes()
+            == (QueueClass::Oom as u8 | QueueClass::Resource as u8);
+        fixture_clear(&queue, &a, &b);
+        passed &= queue.lock_irqsave().active_classes() == 0;
 
         // OOM progress remains independent and FIFO for unpinned entries.
         fixture_register(&queue, &a, 0);

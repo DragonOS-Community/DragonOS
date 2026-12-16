@@ -5,7 +5,7 @@
 //! outside the queue lock.
 
 use alloc::sync::Arc;
-use core::sync::atomic::{fence, AtomicUsize, Ordering};
+use core::sync::atomic::{fence, AtomicU8, AtomicUsize, Ordering};
 use system_error::SystemError;
 
 use crate::{
@@ -28,12 +28,17 @@ pub(crate) struct ResourceWaitLink {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 enum QueueClass {
-    Oom,
-    Resource,
+    Oom = 1,
+    Resource = 2,
 }
 
 impl QueueClass {
+    fn has_waiters(self) -> bool {
+        ACTIVE_CLASSES.load(Ordering::Acquire) & self as u8 != 0
+    }
+
     fn for_key(key: usize) -> Self {
         if key == 0 {
             Self::Oom
@@ -119,7 +124,7 @@ struct Queue {
 }
 
 static QUEUE: SpinLock<Queue> = SpinLock::new(Queue::new());
-static REGISTERED: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_CLASSES: AtomicU8 = AtomicU8::new(0);
 
 impl Queue {
     const fn new() -> Self {
@@ -138,12 +143,25 @@ impl Queue {
         }
     }
 
-    fn publish_len(&self) {
+    fn active_classes(&self) -> u8 {
+        let mut classes = 0;
+        if self.oom.len != 0 {
+            classes |= QueueClass::Oom as u8;
+        }
+        if self.resource.len != 0 {
+            classes |= QueueClass::Resource as u8;
+        }
+        classes
+    }
+
+    fn publish_classes(&self) {
         #[cfg(feature = "mm_selftest")]
         if self.isolated {
             return;
         }
-        REGISTERED.store(self.oom.len + self.resource.len, Ordering::Release);
+        // Publish both chains together after any migration. Even when the
+        // mask is unchanged the store participates in the waiter handshake.
+        ACTIVE_CLASSES.store(self.active_classes(), Ordering::Release);
     }
 
     /// Return displaced chain owners; caller must retire them after dropping QUEUE.
@@ -174,8 +192,7 @@ impl Queue {
         link.class = Some(class);
         drop(link);
         self.chain_mut(class).append(task);
-        // No transient lower count/false zero is published during migration.
-        self.publish_len();
+        self.publish_classes();
         retired
     }
 
@@ -190,7 +207,7 @@ impl Queue {
         drop(link);
         let retired = self.chain_mut(class).detach(task);
         debug_assert!(retired.0.is_some());
-        self.publish_len();
+        self.publish_classes();
         retired
     }
 
@@ -497,7 +514,7 @@ fn wait_outcome<R>(
 /// snapshot cannot miss nodes due to concurrent broadcasters rotating them.
 pub(crate) fn notify_resource_all(key: usize) {
     fence(Ordering::SeqCst);
-    if has_waiters() {
+    if QueueClass::Resource.has_waiters() {
         let pending = QUEUE.lock_irqsave().notifications(key, true);
         dispatch_notifications(pending);
     }
@@ -703,8 +720,8 @@ impl<T> core::ops::DerefMut for NonPreemptibleResourceGuard<'_, T> {
     }
 }
 
-pub(crate) fn has_waiters() -> bool {
-    REGISTERED.load(Ordering::Acquire) != 0
+pub(crate) fn has_oom_waiters() -> bool {
+    QueueClass::Oom.has_waiters()
 }
 
 /// FIFO ordering makes the initial population a finite broadcast bound. New

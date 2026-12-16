@@ -6,7 +6,7 @@ use super::{
     ipv6_defrag::{fragment_offset as ipv6_fragment_offset, DefragDomain as Ipv6DefragDomain},
     nftables::{NftDeviceNames, NftIpv4Hook, RulesetSnapshot},
     route::{OutputRouteGuard, RTN_ANYCAST, RTN_BROADCAST, RTN_LOCAL, RTN_UNICAST},
-    socket::inet::raw::{RawIngressBatch, RawIngressWork},
+    socket::inet::raw::RawIngressPoll,
 };
 use crate::driver::net::{
     inject_owned_local_ip_packet_if_epoch, types::InterfaceFlags, veth::VethInterface, Iface,
@@ -79,8 +79,7 @@ pub(crate) struct NetIngressFilter<'a> {
     routes: Option<&'a OutputRouteGuard<'a>>,
     fib_routes: Option<&'a OutputRouteGuard<'a>>,
     work: &'a mut Vec<RoutedIngressWork>,
-    raw_batch: Option<&'a mut RawIngressBatch>,
-    raw_retirement: &'a mut Vec<RawIngressWork>,
+    raw: &'a mut RawIngressPoll,
     icmp_error_items: usize,
     icmp_error_bytes: usize,
 }
@@ -102,8 +101,7 @@ pub(crate) struct NetIngressFilterInit<'a> {
     pub(crate) routes: Option<&'a OutputRouteGuard<'a>>,
     pub(crate) fib_routes: Option<&'a OutputRouteGuard<'a>>,
     pub(crate) work: &'a mut Vec<RoutedIngressWork>,
-    pub(crate) raw_batch: Option<&'a mut RawIngressBatch>,
-    pub(crate) raw_retirement: &'a mut Vec<RawIngressWork>,
+    pub(crate) raw: &'a mut RawIngressPoll,
 }
 
 /// A route decision and owned datagram are transferred out of the receive
@@ -312,8 +310,7 @@ impl<'a> NetIngressFilter<'a> {
             routes,
             fib_routes,
             work,
-            raw_batch,
-            raw_retirement,
+            raw,
         } = init;
         Self {
             ruleset,
@@ -332,8 +329,7 @@ impl<'a> NetIngressFilter<'a> {
             routes,
             fib_routes,
             work,
-            raw_batch,
-            raw_retirement,
+            raw,
             icmp_error_items: 0,
             icmp_error_bytes: 0,
         }
@@ -1390,60 +1386,16 @@ impl IpIngressFilter for NetIngressFilter<'_> {
             }
         };
 
-        // Allocate retirement work before upgrading any socket reference.
-        // A poll-start listener snapshot can miss sockets registered before
-        // this actual packet arrived, even when the packet was sent by one.
-        if self.raw_retirement.try_reserve(1).is_err() {
-            return LocalInputVerdict::Drop;
-        }
-        let Ok(mut sockets) = super::socket::inet::raw::snapshot_raw_ingress_sockets(self.netns)
-        else {
-            return LocalInputVerdict::Drop;
-        };
-        // Partition in place: only admission-time matches receive bytes, but
-        // unmatched strong pins also survive until lock-free retirement.
-        let mut matched = 0;
-        for index in 0..sockets.len() {
-            if sockets[index].matches_ingress(
-                version,
-                protocol,
-                source,
-                destination,
-                ingress_ifindex,
-            ) {
-                sockets.swap(index, matched);
-                matched += 1;
-            }
-        }
-        if !sockets.is_empty() {
-            let work = RawIngressWork {
-                sockets,
-                matched,
-                packet: PacketBuffer::new(),
-                source,
-                destination,
-                protocol,
-                ingress_ifindex,
-                _netns: self.netns.clone(),
-            };
-            // Nonmatching candidates and all resource-pressure paths retain
-            // their pins locally until the interface and poll guards are gone.
-            let retirement = if matched != 0 {
-                match self.raw_batch.as_mut() {
-                    Some(batch) => batch.record(work, packet, &self.netns.raw_ingress).err(),
-                    None => Some(work),
-                }
-            } else {
-                Some(work)
-            };
-            if let Some(work) = retirement {
-                self.raw_retirement.push(work);
-            }
-        }
-        // Linux considers a raw protocol matched even when allocation or the
-        // receive queue fails; an unknown protocol must not emit ICMP then.
-        LocalInputVerdict::ExternalRaw {
-            matched: matched != 0,
+        match self.raw.receive(
+            self.netns,
+            packet,
+            source,
+            destination,
+            protocol,
+            ingress_ifindex,
+        ) {
+            Ok(matched) => LocalInputVerdict::ExternalRaw { matched },
+            Err(_) => LocalInputVerdict::Drop,
         }
     }
 

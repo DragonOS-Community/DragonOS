@@ -18,7 +18,7 @@ use crate::{
     misc::reboot::do_machine_power_off,
     mm::{MemoryManagementArch, PhysAddr},
     process::ProcessManager,
-    sched::{request_task_migration, schedule, SchedMode},
+    sched::{schedule, SchedMode},
     smp::{
         core::smp_get_processor_id,
         cpu::{smp_cpu_manager, CpuHpState, ProcessorId},
@@ -157,18 +157,15 @@ pub(crate) fn migrate_to_reboot_cpu() {
     };
 
     let current = ProcessManager::current_pcb();
-    current
-        .sched_info()
-        .set_cpus_allowed(CpuMask::from_cpu(dest_cpu));
-
+    // Keep affinity publication and migration under the same task lock.
+    if let Err(e) = ProcessManager::set_cpus_allowed(&current, CpuMask::from_cpu(dest_cpu)) {
+        log::warn!(
+            "migrate_to_reboot_cpu: failed to migrate to CPU {}: {e:?}",
+            dest_cpu.data()
+        );
+        return;
+    }
     if smp_get_processor_id() != dest_cpu {
-        if let Err(e) = request_task_migration(&current, dest_cpu) {
-            log::warn!(
-                "migrate_to_reboot_cpu: failed to migrate to CPU {}: {e:?}",
-                dest_cpu.data()
-            );
-            return;
-        }
         schedule(SchedMode::SM_NONE);
     }
 }

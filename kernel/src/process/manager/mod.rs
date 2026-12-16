@@ -628,13 +628,16 @@ impl ProcessManager {
             let still_owns_migration = prev_pcb.sched_info().state().is_runnable()
                 && prev_pcb.sched_info().on_rq() == OnRq::Migrating;
             if still_owns_migration {
-                let allowed = pi_guard.cpus_allowed.clone();
-                let dest_cpu =
-                    select_task_rq(&prev_pcb, dest_cpu, WakeupFlags::WF_MIGRATED, &allowed);
+                let dest_cpu = select_task_rq(
+                    &prev_pcb,
+                    dest_cpu,
+                    WakeupFlags::WF_MIGRATED,
+                    &pi_guard.cpus_allowed,
+                );
                 // Keep Migrating through activate_task() so the destination
                 // class receives ENQUEUE_MIGRATED and publishes Queued only
                 // after its accounting is committed.
-                enqueue_task_on_cpu(&prev_pcb, dest_cpu, WakeupFlags::WF_MIGRATED, false);
+                enqueue_task_on_cpu(&prev_pcb, dest_cpu, WakeupFlags::WF_MIGRATED, &pi_guard);
             } else if prev_pcb.sched_info().on_rq() == OnRq::Migrating {
                 // An asynchronous stop can win after a Fair task detached
                 // from the source rq. Restore Linux's sleeping-task PELT
@@ -645,7 +648,7 @@ impl ProcessManager {
                         .on_cpu()
                         .expect("a cancelled current migration must retain its source CPU");
                     let src_rq = cpu_rq(src_cpu.data() as usize);
-                    let (src_rq, _src_rq_guard) = src_rq.self_lock();
+                    let (src_rq, _src_rq_guard) = src_rq.lock_under_pi(&pi_guard);
                     src_rq.update_rq_clock();
                     crate::sched::fair::CompletelyFairScheduler::cancel_task_rq_migration(
                         src_rq, &prev_pcb,

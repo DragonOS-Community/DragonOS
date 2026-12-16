@@ -44,8 +44,8 @@ use crate::{
     },
     mm::percpu::{PerCpu, PerCpuVar},
     process::{
-        account_context_switch, preempt::PreemptGuard, ProcessControlBlock, ProcessFlags,
-        ProcessManager, ProcessState,
+        account_context_switch, preempt::PreemptGuard, PiProtected, ProcessControlBlock,
+        ProcessFlags, ProcessManager, ProcessState,
     },
     sched::idle::IdleScheduler,
     smp::{
@@ -606,10 +606,20 @@ impl CpuRunQueue {
     #[allow(clippy::mut_from_ref)]
     fn lock_irq_disabled(&self) -> (&mut Self, SpinLockGuard<'_, ()>) {
         debug_assert!(!CurrentIrqArch::is_irq_enabled());
-        // SAFETY: Tick, switch and idle preparation all release this guard
-        // before returning to the code that restores local IRQs.
+        // SAFETY: Scheduler transactions release the rq before restoring IRQs.
         let guard = unsafe { self.lock.lock_irq_disabled() };
         (self.force_mut_locked(), guard)
+    }
+
+    /// Task placement holds pi_lock_irqsave through the rq transaction.
+    /// Tie the nested guard to both borrows so it cannot outlive that mask.
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) fn lock_under_pi<'a>(
+        &'a self,
+        _pi: &'a SpinLockGuard<'_, PiProtected>,
+    ) -> (&'a mut Self, SpinLockGuard<'a, ()>) {
+        self.lock_irq_disabled()
     }
 
     /// Advisory placement snapshot, equivalent to Linux's lockless rq load
@@ -1591,11 +1601,11 @@ fn __set_task_cpu(pcb: &Arc<ProcessControlBlock>, cpu: ProcessorId) {
 
 /// 对标 Linux ttwu_queue + ttwu_do_activate
 /// The caller keeps local IRQs disabled through enqueue and notification.
-pub fn enqueue_task_on_cpu(
+pub(crate) fn enqueue_task_on_cpu(
     pcb: &Arc<ProcessControlBlock>,
     target_cpu: ProcessorId,
     wake_flags: WakeupFlags,
-    contributed_to_load: bool,
+    pi: &SpinLockGuard<'_, PiProtected>,
 ) {
     assert!(
         !pcb.sched_info().is_running(),
@@ -1605,7 +1615,7 @@ pub fn enqueue_task_on_cpu(
     pcb.sched_info().set_on_cpu(Some(target_cpu));
 
     let rq = cpu_rq(target_cpu.data() as usize);
-    let (rq, guard) = rq.self_lock();
+    let (rq, guard) = rq.lock_under_pi(pi);
     let remote = target_cpu != smp_get_processor_id();
     if remote {
         rq.resched_ipi
@@ -1613,10 +1623,6 @@ pub fn enqueue_task_on_cpu(
     }
 
     rq.update_rq_clock();
-
-    if contributed_to_load {
-        rq.dec_nr_uninterruptible();
-    }
 
     let was_idle = rq_is_idle_cpu(rq);
 
@@ -1645,9 +1651,10 @@ pub fn enqueue_task_on_cpu(
     }
 }
 
-pub fn request_task_migration(
+pub(crate) fn request_task_migration(
     pcb: &Arc<ProcessControlBlock>,
     dest_cpu: ProcessorId,
+    pi: &SpinLockGuard<'_, PiProtected>,
 ) -> Result<(), SystemError> {
     let Some(src_cpu) = pcb.sched_info().on_cpu() else {
         // A new task consumes its placement hint in wake_up_new_task(). An
@@ -1661,7 +1668,7 @@ pub fn request_task_migration(
     }
 
     let rq = cpu_rq(src_cpu.data() as usize);
-    let (rq, _guard) = rq.self_lock();
+    let (rq, _guard) = rq.lock_under_pi(pi);
 
     rq.update_rq_clock();
 
@@ -1686,7 +1693,7 @@ pub fn request_task_migration(
         drop(_guard);
 
         pcb.sched_info().wait_until_not_running();
-        enqueue_task_on_cpu(pcb, dest_cpu, WakeupFlags::WF_MIGRATED, false);
+        enqueue_task_on_cpu(pcb, dest_cpu, WakeupFlags::WF_MIGRATED, pi);
         return Ok(());
     }
 

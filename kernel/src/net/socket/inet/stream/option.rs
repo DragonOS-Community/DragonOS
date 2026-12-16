@@ -622,12 +622,10 @@ impl super::TcpSocket {
             Options::QuickAck => {
                 Self::set_bool_option(self.tcp_quickack_enabled(), val, |_| Ok(()))
             }
-            Options::Cork => Self::set_bool_option(&self.options.tcp_cork, val, |on| {
-                if !on {
-                    let _ = self.flush_cork_buffer();
-                }
+            Options::Cork => {
+                self.set_cork(byte_parser::read_bool_flag(val)?);
                 Ok(())
-            }),
+            }
             Options::Congestion => {
                 let s = byte_parser::read_string(val)?;
                 let cc = match s {
@@ -834,7 +832,7 @@ impl super::TcpSocket {
             }
             Options::INQ => Self::write_bool_opt_u32(value, self.tcp_inq_enabled()),
             Options::QuickAck => Self::write_bool_opt_u32(value, self.tcp_quickack_enabled()),
-            Options::Cork => Self::write_bool_opt_i32(value, &self.options.tcp_cork),
+            Options::Cork => Self::write_i32_opt(value, i32::from(self.cork_enabled())),
             Options::Congestion => {
                 let cc_name = *self.options.congestion_control.lock_irqsave();
 

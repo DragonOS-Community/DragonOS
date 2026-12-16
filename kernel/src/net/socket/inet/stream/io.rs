@@ -1,4 +1,5 @@
 use alloc::boxed::Box;
+use core::sync::atomic::Ordering;
 
 use system_error::SystemError;
 
@@ -16,6 +17,16 @@ use alloc::sync::{Arc, Weak};
 use super::constants;
 use super::inner;
 use super::TcpSocket;
+
+/// Writers serialize mode transitions and payload changes with cork_buf.
+/// Both Off and Draining report a disabled TCP_CORK to the application.
+#[atomic_enum]
+#[derive(PartialEq, Eq)]
+pub(super) enum CorkMode {
+    Off,
+    Enabled,
+    Draining,
+}
 
 /// Accepted cork bytes waiting for space in the transport send queue.
 #[derive(Debug, Default)]
@@ -182,12 +193,47 @@ impl TcpSocket {
         self.recv_wait_ready()
     }
 
-    fn maybe_schedule_cork_timeout(&self) {
-        if !self
-            .options
+    pub(super) fn cork_enabled(&self) -> bool {
+        self.options.tcp_cork.load(Ordering::Acquire) == CorkMode::Enabled
+    }
+
+    pub(super) fn set_cork(&self, enabled: bool) {
+        let cork = self.cork_buf.lock();
+        if enabled {
+            self.options
+                .tcp_cork
+                .store(CorkMode::Enabled, Ordering::Release);
+            return;
+        }
+        self.options
             .tcp_cork
-            .load(core::sync::atomic::Ordering::Relaxed)
-        {
+            .store(CorkMode::Draining, Ordering::Release);
+        // Explicit uncork pushes accepted bytes without consuming SO_ERROR.
+        let _ = self.push_cork(cork);
+    }
+
+    fn needs_cork_flush(&self) -> bool {
+        match self.options.tcp_cork.load(Ordering::Acquire) {
+            CorkMode::Off => false,
+            CorkMode::Enabled => self.is_send_shutdown(),
+            CorkMode::Draining => true,
+        }
+    }
+
+    pub(super) fn retry_cork_flush(&self) {
+        if !self.needs_cork_flush() {
+            return;
+        }
+        let cork = self.cork_buf.lock();
+        // A concurrent re-enable may have started a new batch.
+        if !self.needs_cork_flush() || cork.is_empty() {
+            return;
+        }
+        let _ = self.push_cork(cork);
+    }
+
+    fn maybe_schedule_cork_timeout(&self) {
+        if !self.cork_enabled() {
             return;
         }
 
@@ -966,11 +1012,8 @@ impl TcpSocket {
         // Cork enqueue uses the same cork -> inner -> SocketSet order as
         // shutdown. Checking the transport and accepting bytes are atomic with
         // respect to ingress, including a reset whose SO_ERROR was consumed.
-        let cork_enabled = self
-            .options
-            .tcp_cork
-            .load(core::sync::atomic::Ordering::Relaxed);
         let mut cork_buf = self.cork_buf.lock();
+        let cork_enabled = self.cork_enabled();
         if self.is_send_shutdown() {
             return Err(SystemError::EPIPE);
         }
@@ -1018,18 +1061,18 @@ impl TcpSocket {
                     >= self
                         .tcp_max_seg()
                         .load(core::sync::atomic::Ordering::Relaxed);
-            drop(cork_buf);
-            if flush {
-                if let Err(error) = self.flush_cork_buffer() {
-                    if error == SystemError::EAGAIN_OR_EWOULDBLOCK {
-                        self.maybe_schedule_cork_timeout();
-                    }
-                    // Bytes were accepted before the flush. Preserve a later
-                    // error and report this successful short write.
-                }
+            // Keep the push in the enqueue transaction. An intervening
+            // re-enable must not let this push consume a later batch.
+            let needs_timer = if flush {
+                self.push_cork(cork_buf) == Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
             } else {
+                drop(cork_buf);
+                true
+            };
+            if needs_timer {
                 self.maybe_schedule_cork_timeout();
             }
+            // Already accepted bytes take precedence over a later error.
             return Ok(accepted);
         }
         let (accepted, stack) = self.enqueue_direct(buf, urgent.then_some(buf.len()))?;
@@ -1083,7 +1126,15 @@ impl TcpSocket {
     }
 
     pub(crate) fn flush_cork_buffer(&self) -> Result<(), SystemError> {
-        let (result, progress) = self.flush_cork_locked(&mut self.cork_buf.lock());
+        self.push_cork(self.cork_buf.lock())
+    }
+
+    fn push_cork(
+        &self,
+        mut cork: crate::libs::mutex::MutexGuard<'_, CorkBuffer>,
+    ) -> Result<(), SystemError> {
+        let (result, progress) = self.flush_cork_locked(&mut cork);
+        drop(cork);
         if let Some(stack) = progress {
             stack.request_poll();
         }
@@ -1099,6 +1150,11 @@ impl TcpSocket {
         let mut progress = None;
         let result = loop {
             if cork.is_empty() {
+                if self.options.tcp_cork.load(Ordering::Relaxed) == CorkMode::Draining {
+                    self.options
+                        .tcp_cork
+                        .store(CorkMode::Off, Ordering::Release);
+                }
                 progress = self.maybe_complete_shutdown_wr_fin().or(progress);
                 break Ok(());
             }

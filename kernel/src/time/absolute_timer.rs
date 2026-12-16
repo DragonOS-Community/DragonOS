@@ -151,12 +151,100 @@ pub(super) fn init_deadline_driver() -> Result<(), SystemError> {
     Ok(())
 }
 
-/// An idle snapshot may already hold the owner queue. A publisher holding
-/// BASE can be waiting for that queue, so this check must never block.
+/// Only the driver covered by a successful refresh can replace periodic
+/// service. Due timers need a softirq, including on periodic backends.
+enum DriverUpdate {
+    Ready,
+    Periodic,
+    Due,
+}
+
+// Keep the IRQ and idle paths out of the BASE -> clockevent lock order.
+// Readers never use this hint to remove a timer or suppress a driver refresh.
+#[cfg(target_arch = "x86_64")]
+mod notification {
+    use super::{DriverUpdate, TimerHeads};
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    const UNAVAILABLE: u64 = u64::MAX;
+    const EMPTY: u64 = u64::MAX - 1;
+    const CHECK_BASE: u64 = u64::MAX - 2;
+    static HEAD: AtomicU64 = AtomicU64::new(UNAVAILABLE);
+
+    fn encode(heads: &TimerHeads, update: &DriverUpdate) -> u64 {
+        if !matches!(update, DriverUpdate::Ready) {
+            return UNAVAILABLE;
+        }
+        // Absolute realtime and boottime can move relative to monotonic.
+        // Resolve those and all reserved values in their original domains.
+        if heads.realtime.is_some() || heads.boottime.is_some() {
+            return CHECK_BASE;
+        }
+        heads.monotonic.map_or(EMPTY, |head| head.min(CHECK_BASE))
+    }
+
+    pub(super) fn publish(heads: &TimerHeads, update: &DriverUpdate) {
+        HEAD.store(encode(heads, update), Ordering::Release);
+    }
+
+    pub(super) fn ready() -> bool {
+        HEAD.load(Ordering::Acquire) != UNAVAILABLE
+    }
+
+    fn due(head: u64, now: impl FnOnce() -> u64) -> Option<bool> {
+        match head {
+            UNAVAILABLE | CHECK_BASE => None,
+            EMPTY => Some(false),
+            deadline => Some(deadline <= now()),
+        }
+    }
+
+    pub(super) fn due_hint() -> Option<bool> {
+        due(
+            HEAD.load(Ordering::Acquire),
+            super::timekeeping::monotonic_ns,
+        )
+    }
+
+    #[cfg(feature = "mm_selftest")]
+    pub(super) fn selftest() -> bool {
+        let mut heads = TimerHeads::default();
+        let ready = |heads: &TimerHeads| encode(heads, &DriverUpdate::Ready);
+        if encode(&heads, &DriverUpdate::Periodic) != UNAVAILABLE
+            || encode(&heads, &DriverUpdate::Due) != UNAVAILABLE
+            || due(ready(&heads), || unreachable!()) != Some(false)
+        {
+            return false;
+        }
+        for deadline in [0, 7, CHECK_BASE - 1, CHECK_BASE, EMPTY, UNAVAILABLE] {
+            heads.monotonic = Some(deadline);
+            let head = ready(&heads);
+            if deadline >= CHECK_BASE {
+                if head != CHECK_BASE || due(head, || unreachable!()).is_some() {
+                    return false;
+                }
+            } else if due(head, || deadline) != Some(true)
+                || (deadline != 0 && due(head, || deadline - 1) != Some(false))
+            {
+                return false;
+            }
+        }
+        heads.monotonic = Some(7);
+        heads.realtime = Some(0);
+        if ready(&heads) != CHECK_BASE {
+            return false;
+        }
+        heads.realtime = None;
+        heads.boottime = Some(8);
+        ready(&heads) == CHECK_BASE
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 pub(super) fn idle_deadline_ready() -> bool {
-    BASE.try_lock_irqsave()
-        .is_ok_and(|base| base.driver.is_some())
+    // The busy check is conservative. A later change must either pass
+    // through the owner queue held by idle or supply its own notification.
+    !BASE.is_locked() && notification::ready()
 }
 
 /// Callers must release timekeeper/owner queue locks before acquiring BASE.
@@ -169,16 +257,27 @@ pub(crate) fn refresh_deadline_driver() {
     }
 }
 
+fn refresh_locked(base: &AbsoluteBase) -> bool {
+    let heads = base.heads();
+    let update = update_driver(base, &heads);
+    // Activation and cancellation refresh every changed head under BASE.
+    // Removal during dispatch can only leave an earlier hint until the
+    // unconditional end-of-pass refresh. Never carry a tree reference out.
+    #[cfg(target_arch = "x86_64")]
+    notification::publish(&heads, &update);
+    matches!(update, DriverUpdate::Due)
+}
+
 // TK read is released before event.arm/cancel: owner queue programming itself
 // reads TK. Never carry a TK guard into the deadline owner queue.
-fn refresh_locked(base: &AbsoluteBase) -> bool {
+fn update_driver(base: &AbsoluteBase, heads: &TimerHeads) -> DriverUpdate {
     let driver = &base.driver;
-    let heads = base.heads();
     if heads.is_empty() {
         if let Some(event) = driver.as_ref() {
             event.cancel();
+            return DriverUpdate::Ready;
         }
-        return false;
+        return DriverUpdate::Periodic;
     }
 
     let now = timekeeping::timer_clock_snapshot();
@@ -189,15 +288,15 @@ fn refresh_locked(base: &AbsoluteBase) -> bool {
         if let Some(event) = driver.as_ref() {
             event.cancel();
         }
-        return true;
+        return DriverUpdate::Due;
     }
 
     let Some(event) = driver.as_ref() else {
-        return false;
+        return DriverUpdate::Periodic;
     };
     if !deadline::global_timer_capable() {
         event.cancel();
-        return false;
+        return DriverUpdate::Periodic;
     }
     let boot_projected = heads
         .boottime
@@ -215,8 +314,9 @@ fn refresh_locked(base: &AbsoluteBase) -> bool {
     // original queue published and periodically serviced if arming fails.
     if event.arm(next).is_err() {
         event.cancel();
+        return DriverUpdate::Periodic;
     }
-    false
+    DriverUpdate::Ready
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -445,6 +545,15 @@ pub(super) fn run_one_due(domains: &[AbsoluteClock]) -> (usize, bool) {
 /// Periodic backends retry a bounded number of times before the next tick.
 pub(super) fn may_have_due_timer() -> bool {
     #[cfg(target_arch = "x86_64")]
+    {
+        if BASE.is_locked() {
+            return true;
+        }
+        if let Some(due) = notification::due_hint() {
+            return due;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
     let heads = match BASE.try_lock_irqsave() {
         Ok(base) => base.heads(),
         Err(_) => return true,
@@ -474,6 +583,10 @@ pub(super) fn clock_was_set() {
 /// timer, raise a softirq, or rely on the machine's rate of progress.
 #[cfg(feature = "mm_selftest")]
 pub(super) fn queue_selftest() -> Result<bool, SystemError> {
+    #[cfg(target_arch = "x86_64")]
+    if !notification::selftest() {
+        return Ok(false);
+    }
     let now = timekeeping::TimerClockSnapshot {
         monotonic: 7,
         boottime: 11,

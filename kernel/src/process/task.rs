@@ -1249,12 +1249,12 @@ impl ProcessControlBlock {
     }
 
     #[inline(always)]
-    pub fn pagefault_disable(&self) {
+    pub(super) fn pagefault_disable(&self) {
         self.pagefault_disabled.fetch_add(1, Ordering::SeqCst);
     }
 
     #[inline(always)]
-    pub fn pagefault_enable(&self) {
+    pub(super) fn pagefault_enable(&self) {
         self.pagefault_disabled.fetch_sub(1, Ordering::SeqCst);
     }
 

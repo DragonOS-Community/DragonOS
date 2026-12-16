@@ -184,8 +184,7 @@ impl TaskGroup {
             let binding = cpu_rq(cpu);
             let (rq, _guard) = binding.self_lock();
             rq.update_rq_clock();
-            let mut se = self.entities[cpu].clone();
-            FairSchedEntity::for_each_in_group(&mut se, |se| {
+            FairSchedEntity::for_each_in_group(&self.entities[cpu], |se| {
                 se.cfs_rq().force_mut().refresh_group_entity(se);
                 true
             });
@@ -320,7 +319,7 @@ pub(crate) fn attach_cpu_group(task: &Arc<ProcessControlBlock>, group: Option<Ar
             if queued {
                 CompletelyFairScheduler::dequeue(
                     rq,
-                    task.clone(),
+                    task,
                     DequeueFlag::DEQUEUE_SAVE | DequeueFlag::DEQUEUE_MOVE,
                 );
             }
@@ -340,7 +339,7 @@ pub(crate) fn attach_cpu_group(task: &Arc<ProcessControlBlock>, group: Option<Ar
         if fair {
             CompletelyFairScheduler::switched_to_fair(rq, task);
             if queued {
-                CompletelyFairScheduler::enqueue(rq, task.clone(), EnqueueFlag::ENQUEUE_WAKEUP);
+                CompletelyFairScheduler::enqueue(rq, task, EnqueueFlag::ENQUEUE_WAKEUP);
             }
             if current {
                 CompletelyFairScheduler::set_next_task(rq, task);

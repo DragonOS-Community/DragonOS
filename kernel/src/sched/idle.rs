@@ -15,7 +15,7 @@ pub struct IdleScheduler;
 impl Scheduler for IdleScheduler {
     fn enqueue(
         _rq: &mut super::CpuRunQueue,
-        _pcb: alloc::sync::Arc<crate::process::ProcessControlBlock>,
+        _pcb: &alloc::sync::Arc<crate::process::ProcessControlBlock>,
         _flags: super::EnqueueFlag,
     ) {
         // idle已经被设置，无需入队
@@ -23,7 +23,7 @@ impl Scheduler for IdleScheduler {
 
     fn dequeue(
         _rq: &mut super::CpuRunQueue,
-        _pcb: alloc::sync::Arc<crate::process::ProcessControlBlock>,
+        _pcb: &alloc::sync::Arc<crate::process::ProcessControlBlock>,
         _flags: super::DequeueFlag,
     ) {
     }

@@ -16,6 +16,7 @@ use super::{
     clocksource::HZ,
     tick_common::{run_global_maintenance, tick_handle_periodic},
     timekeeping,
+    timer::run_local_timer,
 };
 use crate::{
     arch::{interrupt::TrapFrame, CurrentIrqArch},
@@ -549,6 +550,7 @@ pub(crate) fn exit_idle(clockevent_ipi: bool) {
     account_idle(cpu, idle, skipped);
     if cpu == 0 {
         run_global_maintenance();
+        run_local_timer();
     }
     if !clockevent_ipi {
         reprogram_pinned(owner);
@@ -658,6 +660,8 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, context: &mut IrqContext) {
     }
     if maintenance {
         run_global_maintenance();
+        #[cfg(not(target_arch = "x86_64"))]
+        run_local_timer();
     }
     let tick = fallback || elapsed != 0;
     if tick {
@@ -680,13 +684,20 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, context: &mut IrqContext) {
             if remaining == 0 || event.is_none_or(|deadline| deadline > now) {
                 queue.servicing = was_servicing;
                 program_next(cpu, queue, queue.effective_deadline(event), || now);
-                return;
+                break;
             }
             let node = queue.pending.pop_first().unwrap();
             (restore_spare(&mut guard, node), now)
         };
         remaining -= 1;
         pending.dispatch(now);
+    }
+    // A precise callback may already have delivered the wake. Check coarse
+    // timers and the absolute fallback after dropping the owner queue lock,
+    // including when the callback budget ran out or the device fell back.
+    #[cfg(target_arch = "x86_64")]
+    if maintenance {
+        run_local_timer();
     }
 }
 

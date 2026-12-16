@@ -1380,7 +1380,7 @@ impl Interface {
                     continue;
                 }
                 let (wake, maintenance) = match crate::socket::tcp::Socket::downcast(&item.socket)
-                    .and_then(|socket| socket.idle_schedule(&mut self.inner, path.is_some()))
+                    .and_then(|socket| socket.idle_schedule(path.is_some()))
                 {
                     Some((at, ms)) => {
                         let at = match at {

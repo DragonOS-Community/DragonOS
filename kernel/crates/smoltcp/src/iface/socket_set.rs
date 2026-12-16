@@ -42,6 +42,31 @@ pub enum TcpIngressResult {
     Consumed,
 }
 
+/// An owned, checksum-verified TCP segment with no payload. Keep the parsed
+/// header and its pseudo-header together across deferred delivery.
+#[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+#[derive(Debug)]
+pub struct TcpControlSegment {
+    pub(super) meta: PacketMeta,
+    pub(super) ip: IpRepr,
+    pub(super) tcp: crate::wire::TcpRepr<'static>,
+}
+
+#[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+impl TcpControlSegment {
+    pub fn meta(&self) -> PacketMeta {
+        self.meta
+    }
+
+    pub fn ip(&self) -> &IpRepr {
+        &self.ip
+    }
+
+    pub fn tcp(&self) -> &crate::wire::TcpRepr<'static> {
+        &self.tcp
+    }
+}
+
 /// Optional TCP consumer, called after IP reassembly and TCP validation.
 ///
 /// The segment includes the TCP header. The IP representation describes this
@@ -55,6 +80,11 @@ pub trait TcpIngressHandler: fmt::Debug + Send + Sync {
         ip_repr: &IpRepr,
         segment: &[u8],
     ) -> TcpIngressResult;
+
+    /// Retain the parsed header for deferred processing, or use the wire bytes.
+    fn handle_tcp_control(&self, control: TcpControlSegment, segment: &[u8]) -> TcpIngressResult {
+        self.handle_tcp_ingress(control.meta, &control.ip, segment)
+    }
 }
 
 /// Result of offering a validated UDP datagram to an external ingress handler.
@@ -348,17 +378,8 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
     }
 
     #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
-    pub(crate) fn handle_tcp_ingress(
-        &self,
-        meta: PacketMeta,
-        ip_repr: &IpRepr,
-        segment: &[u8],
-    ) -> TcpIngressResult {
-        self.tcp_ingress_handler
-            .as_ref()
-            .map_or(TcpIngressResult::NotHandled, |handler| {
-                handler.handle_tcp_ingress(meta, ip_repr, segment)
-            })
+    pub(crate) fn tcp_ingress_handler(&self) -> Option<&dyn TcpIngressHandler> {
+        self.tcp_ingress_handler.as_deref()
     }
 
     /// Install or remove the external TCP listener registry, returning the previous one.

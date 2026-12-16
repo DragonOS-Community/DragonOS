@@ -1,5 +1,5 @@
 use super::*;
-use crate::iface::{TcpIngressHandler, TcpIngressResult};
+use crate::iface::{TcpControlSegment, TcpIngressHandler, TcpIngressResult};
 use crate::socket::tcp;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -64,6 +64,10 @@ impl Device for TransportDevice {
 }
 
 fn segment(ip: &mut IpRepr) -> Vec<u8> {
+    segment_with(ip, &[], None)
+}
+
+fn segment_with(ip: &mut IpRepr, payload: &[u8], mss: Option<u16>) -> Vec<u8> {
     let repr = TcpRepr {
         src_port: 40000,
         dst_port: 80,
@@ -73,11 +77,11 @@ fn segment(ip: &mut IpRepr) -> Vec<u8> {
         urgent_at: None,
         window_len: 256,
         window_scale: None,
-        max_seg_size: None,
+        max_seg_size: mss,
         sack_permitted: false,
         sack_ranges: [None; 3],
         timestamp: None,
-        payload: &[],
+        payload,
     };
     ip.set_payload_len(repr.buffer_len());
     let mut bytes = vec![0; repr.buffer_len()];
@@ -109,6 +113,106 @@ fn addresses() -> Vec<IpRepr> {
             hop_limit: 64,
         }),
     ]
+}
+
+#[derive(Debug, Default)]
+struct ControlHandler {
+    control: std::sync::OnceLock<TcpControlSegment>,
+    ordinary: AtomicUsize,
+}
+
+impl TcpIngressHandler for ControlHandler {
+    fn handle_tcp_ingress(&self, _: PacketMeta, _: &IpRepr, _: &[u8]) -> TcpIngressResult {
+        self.ordinary.fetch_add(1, Ordering::Relaxed);
+        TcpIngressResult::Consumed
+    }
+
+    fn handle_tcp_control(&self, control: TcpControlSegment, segment: &[u8]) -> TcpIngressResult {
+        assert_eq!(control.ip().payload_len(), segment.len());
+        assert!(self.control.set(control).is_ok());
+        TcpIngressResult::Consumed
+    }
+}
+
+#[test]
+fn tcp_control_requires_verified_checksum_and_empty_payload() {
+    for mut ip in addresses() {
+        let (mut iface, mut sockets, _) = setup(Medium::Ip);
+        let handler = Arc::new(ControlHandler::default());
+        sockets.set_tcp_ingress_handler(Some(handler.clone()));
+        let data = segment_with(&mut ip, b"x", None);
+        let meta = PacketMeta::default();
+        assert!(iface
+            .inner
+            .process_tcp(&mut sockets, meta, ip.clone(), &data)
+            .is_none());
+        assert_eq!(handler.ordinary.load(Ordering::Relaxed), 1);
+
+        let mut bad = segment(&mut ip);
+        bad[16] ^= 1;
+        assert!(iface
+            .inner
+            .process_tcp(&mut sockets, meta, ip.clone(), &bad)
+            .is_none());
+        assert_eq!(handler.ordinary.load(Ordering::Relaxed), 1);
+        iface.inner.caps.checksum.tcp = crate::phy::Checksum::Tx;
+        assert!(iface
+            .inner
+            .process_tcp(&mut sockets, meta, ip, &bad)
+            .is_none());
+        assert_eq!(handler.ordinary.load(Ordering::Relaxed), 2);
+        assert!(handler.control.get().is_none());
+    }
+}
+
+#[test]
+fn tcp_control_preserves_syn_options_and_retries_without_reoffering() {
+    for mut ip in addresses() {
+        let (mut iface, mut sockets, _) = setup(Medium::Ip);
+        let handler = Arc::new(ControlHandler::default());
+        sockets.set_tcp_ingress_handler(Some(handler.clone()));
+        let meta = PacketMeta {
+            #[cfg(feature = "packetmeta-id")]
+            id: 7,
+            ..PacketMeta::default()
+        };
+        let bytes = segment_with(&mut ip, &[], Some(1200));
+        assert!(iface
+            .inner
+            .process_tcp(&mut sockets, meta, ip.clone(), &bytes)
+            .is_none());
+        drop(bytes);
+        let control = handler.control.get().unwrap();
+        assert_eq!(control.ip(), &ip);
+        assert_eq!(control.meta(), meta);
+        assert_eq!(control.tcp().max_seg_size, Some(1200));
+        assert_eq!(control.tcp().seq_number, TcpSeqNumber(100));
+
+        let mut listener = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 64]),
+            tcp::SocketBuffer::new(vec![0; 64]),
+        );
+        listener.listen(80).unwrap();
+        let handle = sockets.add(listener);
+        let mut device = TransportDevice {
+            inner: crate::tests::TestingDevice::new(Medium::Ip),
+            available: false,
+            current: true,
+        };
+        let now = Instant::from_millis(123);
+        assert!(!iface.process_tcp_control(now, &mut device, &mut sockets, control));
+        assert_eq!(
+            sockets.get::<tcp::Socket>(handle).state(),
+            tcp::State::Listen
+        );
+        device.available = true;
+        assert!(iface.process_tcp_control(now, &mut device, &mut sockets, control));
+        assert_eq!(
+            sockets.get::<tcp::Socket>(handle).state(),
+            tcp::State::SynReceived
+        );
+        assert_eq!(handler.ordinary.load(Ordering::Relaxed), 0);
+    }
 }
 
 #[test]

@@ -1258,7 +1258,7 @@ impl<'a> Socket<'a> {
     /// idle transport. A caller must have checked route and policy validity.
     #[cfg(feature = "alloc")]
     pub(crate) fn maintain_idle(&mut self, cx: &mut Context) -> bool {
-        let Some((wake, maintenance)) = self.idle_schedule(cx, true) else {
+        let Some((wake, maintenance)) = self.idle_schedule(true) else {
             return false;
         };
         if maintenance > cx.now().total_millis() || wake <= PollAt::Time(cx.now()) {
@@ -1275,16 +1275,13 @@ impl<'a> Socket<'a> {
     /// which congestion control needs another pre-transmit call. The
     /// latter is only checked on an existing poll and never wakes the CPU.
     #[cfg(feature = "alloc")]
-    pub(crate) fn idle_schedule(
-        &self,
-        cx: &mut Context,
-        stable_path: bool,
-    ) -> Option<(PollAt, i64)> {
+    pub(crate) fn idle_schedule(&self, stable_path: bool) -> Option<(PollAt, i64)> {
         if self.is_listening() && self.tuple.is_none() && self.output_ip_mtu.is_none() {
             return Some((PollAt::Ingress, i64::MAX));
         }
         if !stable_path
             || self.state != State::Established
+            || self.time_wait.is_some()
             || self.output_ip_mtu.is_none()
             || self.tuple.is_none()
             || self.remote_last_ts.is_none()
@@ -1307,7 +1304,9 @@ impl<'a> Socket<'a> {
             congestion::AnyController::Reno(_) => i64::MAX,
             congestion::AnyController::None(_) => i64::MAX,
         };
-        Some((self.poll_at(cx), maintenance))
+        // An established stream with no queued or outstanding data cannot
+        // send sequence space. ACKs, window updates and retries were excluded.
+        Some((self.timer_poll_at(), maintenance))
     }
 
     pub fn output_ip_mtu(&self) -> Option<usize> {
@@ -4242,6 +4241,14 @@ impl<'a> Socket<'a> {
         Ok(TcpDispatchOutcome::Done)
     }
 
+    fn timer_poll_at(&self) -> PollAt {
+        let timer = self.timer.poll_at();
+        match (self.remote_last_ts, self.timeout) {
+            (Some(last), Some(timeout)) => timer.min(PollAt::Time(last + timeout)),
+            _ => timer,
+        }
+    }
+
     #[allow(clippy::if_same_then_else)]
     pub fn poll_at(&self, cx: &mut Context) -> PollAt {
         if let Some(tw) = &self.time_wait {
@@ -4260,24 +4267,12 @@ impl<'a> Socket<'a> {
             // Socket was aborted, we have an RST packet to transmit.
             PollAt::Now
         } else if let Some(at) = self.mtu_retry_at {
-            let timeout = match (self.remote_last_ts, self.timeout) {
-                (Some(last), Some(timeout)) => PollAt::Time(last + timeout),
-                _ => PollAt::Ingress,
-            };
-            *[PollAt::Time(at), self.timer.poll_at(), timeout]
-                .iter()
-                .min()
-                .unwrap()
-        } else if self.seq_to_transmit(cx)
-            && self.policy_retry_at.is_none()
-            && self.mtu_retry_at.is_none()
-        {
-            // We have a data or flag packet to transmit.
-            PollAt::Now
-        } else if self.window_to_update() {
-            // The receive window has been raised significantly.
-            PollAt::Now
+            self.timer_poll_at().min(PollAt::Time(at))
         } else {
+            let can_send = self.seq_to_transmit(cx);
+            if (can_send && self.policy_retry_at.is_none()) || self.window_to_update() {
+                return PollAt::Now;
+            }
             let want_ack = self.ack_to_transmit();
 
             let delayed_ack_poll_at = match (want_ack, self.ack_delay_timer) {
@@ -4287,33 +4282,11 @@ impl<'a> Socket<'a> {
                 (true, AckDelayTimer::Immediate) => PollAt::Now,
             };
 
-            let timeout_poll_at = match (self.remote_last_ts, self.timeout) {
-                // If we're transmitting or retransmitting data, we need to poll at the moment
-                // when the timeout would expire.
-                (Some(remote_last_ts), Some(timeout)) => PollAt::Time(remote_last_ts + timeout),
-                // Otherwise we have no timeout.
-                (_, _) => PollAt::Ingress,
-            };
-
-            // We wait for the earliest of our timers to fire.
-            let policy_poll_at = self.policy_retry_at.map_or(PollAt::Ingress, |at| {
-                if self.seq_to_transmit(cx) {
-                    PollAt::Time(at)
-                } else {
-                    PollAt::Ingress
-                }
-            });
-            let mtu_poll_at = self.mtu_retry_at.map_or(PollAt::Ingress, PollAt::Time);
-            *[
-                self.timer.poll_at(),
-                timeout_poll_at,
-                delayed_ack_poll_at,
-                policy_poll_at,
-                mtu_poll_at,
-            ]
-            .iter()
-            .min()
-            .unwrap_or(&PollAt::Ingress)
+            let wake = self.timer_poll_at().min(delayed_ack_poll_at);
+            match self.policy_retry_at {
+                Some(at) if can_send => wake.min(PollAt::Time(at)),
+                _ => wake,
+            }
         }
     }
 }
@@ -4637,6 +4610,31 @@ mod test {
 
     fn socket_established() -> TestSocket {
         socket_established_with_buffer_sizes(64, 64)
+    }
+
+    #[cfg(all(feature = "alloc", feature = "medium-ip"))]
+    #[test]
+    fn idle_schedule_preserves_transport_deadlines() {
+        let mut s = socket_established();
+        s.set_congestion_control(CongestionControl::None);
+        s.output_ip_mtu = Some(1500);
+        s.remote_last_ts = Some(Instant::from_millis(10));
+        for (keep_alive_at, timeout, expected) in [
+            (None, None, PollAt::Ingress),
+            (Some(30), Some(40), PollAt::Time(Instant::from_millis(30))),
+            (Some(60), Some(40), PollAt::Time(Instant::from_millis(50))),
+        ] {
+            s.timer = Timer::Idle {
+                keep_alive_at: keep_alive_at.map(Instant::from_millis),
+            };
+            s.timeout = timeout.map(Duration::from_millis);
+            let schedule = s.socket.idle_schedule(true);
+            assert_eq!(schedule, Some((expected, i64::MAX)));
+            assert_eq!(s.socket.poll_at(&mut s.cx), expected);
+        }
+        s.remote_last_ack = Some(REMOTE_SEQ);
+        assert!(s.socket.idle_schedule(true).is_none());
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Now);
     }
 
     #[cfg(all(feature = "alloc", feature = "medium-ip"))]

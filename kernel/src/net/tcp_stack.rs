@@ -7,9 +7,11 @@ use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use smoltcp::iface::{Interface, SocketSet, TcpIngressHandler, TcpIngressResult};
+use smoltcp::iface::{
+    Interface, SocketSet, TcpControlSegment, TcpIngressHandler, TcpIngressResult,
+};
 use smoltcp::phy::PacketMeta;
-use smoltcp::wire::IpRepr;
+use smoltcp::wire::{IpEndpoint, IpRepr, TcpControl, TcpPacket};
 
 use crate::driver::net::tcp_output::{new_transport_interface, TcpOutputDevice, TcpOutputQueue};
 use crate::driver::net::PacketBuffer;
@@ -45,10 +47,35 @@ fn snapshot_required_device_names(
 }
 
 #[derive(Debug)]
-struct InputPacket {
-    meta: PacketMeta,
-    ip: IpRepr,
-    segment: PacketBuffer,
+enum InputPacket {
+    Segment {
+        meta: PacketMeta,
+        ip: IpRepr,
+        segment: PacketBuffer,
+    },
+    Control(TcpControlSegment),
+}
+
+impl InputPacket {
+    fn initial_syn(&self) -> Option<(IpEndpoint, u32)> {
+        let (meta, ip, port) = match self {
+            Self::Control(control) => {
+                let tcp = control.tcp();
+                if tcp.control != TcpControl::Syn || tcp.ack_number.is_some() {
+                    return None;
+                }
+                (control.meta(), control.ip(), tcp.dst_port)
+            }
+            Self::Segment { meta, ip, segment } => {
+                let tcp = TcpPacket::new_checked(&segment[..]).ok()?;
+                if !tcp.syn() || tcp.ack() || tcp.rst() {
+                    return None;
+                }
+                (*meta, ip, tcp.dst_port())
+            }
+        };
+        (!meta.ipv6_anycast).then(|| (IpEndpoint::new(ip.dst_addr(), port), meta.id))
+    }
 }
 
 #[derive(Debug, Default)]
@@ -67,14 +94,15 @@ enum InputEvent {
 impl InputEvent {
     fn bytes(&self) -> usize {
         match self {
-            Self::Packet(packet) => packet.segment.capacity(),
+            Self::Packet(InputPacket::Segment { segment, .. }) => segment.capacity(),
+            Self::Packet(InputPacket::Control(control)) => control.ip().payload_len(),
             Self::Feedback(feedback) => feedback.quote.capacity(),
         }
     }
 }
 
-// Prepared event metadata must never require a multi-page CPU allocation.
-const _: () = assert!(core::mem::size_of::<Node<InputEvent>>() <= 4096);
+// Keep prepared events within the same small allocation class.
+const _: () = assert!(core::mem::size_of::<Node<InputEvent>>() <= 176);
 
 impl InputQueue {
     fn try_push(&mut self, event: Box<Node<InputEvent>>) -> Result<(), Box<Node<InputEvent>>> {
@@ -529,18 +557,14 @@ impl TcpStack {
             // IP admission and TCP validation already happened on the device.
             // Reserve listener capacity outside protocol/router locks, using
             // the same inner -> SocketSet order as listen/accept/shutdown.
-            if let Ok(tcp) = smoltcp::wire::TcpPacket::new_checked(&packet.segment[..]) {
-                if !packet.meta.ipv6_anycast && tcp.syn() && !tcp.ack() && !tcp.rst() {
-                    let local =
-                        smoltcp::wire::IpEndpoint::new(packet.ip.dst_addr(), tcp.dst_port());
-                    // Keep admission and dispatch serialized: another poller
-                    // must not consume the last Listen slot after preparation
-                    // but before this SYN is matched. Refill is task-context
-                    // TryOnly and takes no reclaim/OOM path; all preparation
-                    // and retirement remain outside inner/SocketSet/FIB locks.
-                    self.bounds
-                        .for_each(|socket| socket.prepare_tcp_syn(local, packet.meta.id));
-                }
+            if let Some((local, device)) = packet.initial_syn() {
+                // Keep admission and dispatch serialized: another poller
+                // must not consume the last Listen slot after preparation
+                // but before this SYN is matched. Refill is task-context
+                // TryOnly and takes no reclaim/OOM path; all preparation
+                // and retirement remain outside inner/SocketSet/FIB locks.
+                self.bounds
+                    .for_each(|socket| socket.prepare_tcp_syn(local, device));
             }
             let router = namespace.router();
             let mut routes = crate::net::route::lock_output_routes(router, namespace.device_list());
@@ -556,14 +580,20 @@ impl TcpStack {
             let mut context = self.context.lock();
             let now: smoltcp::time::Instant = crate::time::Instant::now().into();
             let mut device = poll_guard.device(&namespace, &routes, &ruleset, device_names);
-            if !context.process_tcp_ingress(
-                now,
-                &mut device,
-                &mut sockets,
-                packet.meta,
-                packet.ip.clone(),
-                &packet.segment,
-            ) {
+            let accepted = match packet {
+                InputPacket::Control(control) => {
+                    context.process_tcp_control(now, &mut device, &mut sockets, control)
+                }
+                InputPacket::Segment { meta, ip, segment } => context.process_tcp_ingress(
+                    now,
+                    &mut device,
+                    &mut sockets,
+                    *meta,
+                    ip.clone(),
+                    segment,
+                ),
+            };
+            if !accepted {
                 let mut input = self.input.lock();
                 input.requeue(event);
                 input_blocked = true;
@@ -661,6 +691,11 @@ impl TcpStack {
 }
 
 impl TcpIngressHandler for TcpStack {
+    fn handle_tcp_control(&self, control: TcpControlSegment, _segment: &[u8]) -> TcpIngressResult {
+        self.queue_input(InputEvent::Packet(InputPacket::Control(control)));
+        TcpIngressResult::Consumed
+    }
+
     fn handle_tcp_ingress(
         &self,
         meta: PacketMeta,
@@ -673,7 +708,7 @@ impl TcpIngressHandler for TcpStack {
         let Ok(owned) = PacketBuffer::try_from_slice(segment) else {
             return TcpIngressResult::Consumed;
         };
-        self.queue_input(InputEvent::Packet(InputPacket {
+        self.queue_input(InputEvent::Packet(InputPacket::Segment {
             meta,
             ip: ip.clone(),
             segment: owned,
@@ -688,7 +723,7 @@ mod input_queue_tests {
     use smoltcp::wire::{IpProtocol, Ipv4Address, Ipv4Repr};
 
     fn packet(bytes: usize) -> Box<Node<InputEvent>> {
-        Node::try_new(InputEvent::Packet(InputPacket {
+        Node::try_new(InputEvent::Packet(InputPacket::Segment {
             meta: PacketMeta::default(),
             ip: IpRepr::Ipv4(Ipv4Repr {
                 src_addr: Ipv4Address::new(192, 0, 2, 1),

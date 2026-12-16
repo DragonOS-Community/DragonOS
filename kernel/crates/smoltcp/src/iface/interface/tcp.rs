@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(feature = "alloc")]
+use crate::iface::{TcpControlSegment, TcpIngressResult};
 
 use crate::socket::tcp::Socket;
 
@@ -20,7 +22,7 @@ impl InterfaceInner {
         ));
 
         #[cfg(feature = "alloc")]
-        {
+        if let Some(handler) = sockets.tcp_ingress_handler() {
             // IPv6 extension headers and IP fragments have already been removed.
             // Describe precisely the validated transport segment handed off.
             let mut transport_ip = ip_repr.clone();
@@ -31,15 +33,41 @@ impl InterfaceInner {
                 IpRepr::Ipv6(ip) => ip.next_header = IpProtocol::Tcp,
             }
             transport_ip.set_payload_len(ip_payload.len());
-            if sockets.handle_tcp_ingress(meta, &transport_ip, ip_payload)
-                == crate::iface::TcpIngressResult::Consumed
-            {
+            // A deferred consumer may require software verification even
+            // when the ingress device advertises checksum offload.
+            let result =
+                if tcp_repr.payload.is_empty() && self.caps.checksum.tcp.rx() && !cfg!(fuzzing) {
+                    handler.handle_tcp_control(
+                        TcpControlSegment {
+                            meta,
+                            ip: transport_ip,
+                            tcp: TcpRepr {
+                                payload: &[],
+                                ..tcp_repr
+                            },
+                        },
+                        ip_payload,
+                    )
+                } else {
+                    handler.handle_tcp_ingress(meta, &transport_ip, ip_payload)
+                };
+            if result == TcpIngressResult::Consumed {
                 return None;
             }
         }
 
+        self.process_tcp_repr(sockets, meta, &ip_repr, &tcp_repr)
+    }
+
+    fn process_tcp_repr(
+        &mut self,
+        sockets: &mut SocketSet,
+        meta: PacketMeta,
+        ip_repr: &IpRepr,
+        tcp_repr: &TcpRepr<'_>,
+    ) -> Option<Packet<'static>> {
         #[cfg(feature = "alloc")]
-        if let Some(result) = sockets.process_tcp_sockets(self, meta, &ip_repr, &tcp_repr) {
+        if let Some(result) = sockets.process_tcp_sockets(self, meta, ip_repr, tcp_repr) {
             return result
                 .map(|(tx, ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)).with_tx_meta(tx));
         }
@@ -56,12 +84,12 @@ impl InterfaceInner {
                 return None;
             }
             if let Some(handle) =
-                sockets.find_tcp_socket(self, meta, &ip_repr, &tcp_repr, listening, |_| true)
+                sockets.find_tcp_socket(self, meta, ip_repr, tcp_repr, listening, |_| true)
             {
                 let socket = sockets.get_mut::<Socket>(handle);
                 let tx_meta = socket.egress_meta();
                 return socket
-                    .process_with_meta(self, meta, &ip_repr, &tcp_repr)
+                    .process_with_meta(self, meta, ip_repr, tcp_repr)
                     .map(|(ip, tcp)| Packet::new(ip, IpPayload::Tcp(tcp)).with_tx_meta(tx_meta));
             }
         }
@@ -69,7 +97,8 @@ impl InterfaceInner {
         #[cfg(feature = "alloc")]
         if tcp_repr.control == TcpControl::Syn
             && tcp_repr.ack_number.is_none()
-            && sockets.tcp_is_listening(IpEndpoint::new(dst_addr, tcp_repr.dst_port), meta)
+            && sockets
+                .tcp_is_listening(IpEndpoint::new(ip_repr.dst_addr(), tcp_repr.dst_port), meta)
         {
             // A logical listener still exists, but all of its socket slots are
             // occupied. Let the peer retransmit instead of reporting a closed port.
@@ -85,7 +114,7 @@ impl InterfaceInner {
             None
         } else {
             // The packet wasn't handled by a socket, send a TCP RST packet.
-            let (ip, tcp) = tcp::Socket::rst_reply(&ip_repr, &tcp_repr);
+            let (ip, tcp) = tcp::Socket::rst_reply(ip_repr, tcp_repr);
             Some(Packet::new(ip, IpPayload::Tcp(tcp)))
         }
     }
@@ -116,13 +145,40 @@ impl Interface {
         if ip_repr.next_header() != IpProtocol::Tcp || ip_repr.payload_len() != segment.len() {
             return true;
         }
+        self.dispatch_tcp_ingress(timestamp, device, sockets, |inner, sockets| {
+            inner.process_tcp(sockets, meta, ip_repr, segment)
+        })
+    }
+
+    /// Deliver a verified header to the final socket set without invoking
+    /// another ingress handler. Retain it for retry if no TX token is available.
+    #[cfg(feature = "alloc")]
+    pub fn process_tcp_control(
+        &mut self,
+        timestamp: Instant,
+        device: &mut (impl Device + ?Sized),
+        sockets: &mut SocketSet<'_, '_>,
+        control: &TcpControlSegment,
+    ) -> bool {
+        self.dispatch_tcp_ingress(timestamp, device, sockets, |inner, sockets| {
+            inner.process_tcp_repr(sockets, control.meta, &control.ip, &control.tcp)
+        })
+    }
+
+    fn dispatch_tcp_ingress<'frame>(
+        &mut self,
+        timestamp: Instant,
+        device: &mut (impl Device + ?Sized),
+        sockets: &mut SocketSet<'_, '_>,
+        process: impl FnOnce(&mut InterfaceInner, &mut SocketSet<'_, '_>) -> Option<Packet<'frame>>,
+    ) -> bool {
         let Some(token) = device.transmit(timestamp) else {
             return false;
         };
         self.inner.now = timestamp;
         #[cfg(feature = "alloc")]
         sockets.expire_tcp_time_wait(timestamp);
-        if let Some(response) = self.inner.process_tcp(sockets, meta, ip_repr, segment) {
+        if let Some(response) = process(&mut self.inner, sockets) {
             let tx_meta = response.tx_meta();
             // Dispatch failure is a network drop, just as in ordinary ingress.
             let _ = self

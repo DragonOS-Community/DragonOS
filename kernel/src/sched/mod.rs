@@ -93,7 +93,7 @@ fn task_is_idle(pcb: &Arc<ProcessControlBlock>) -> bool {
 
 #[inline]
 pub(crate) fn rq_is_idle_cpu(rq: &CpuRunQueue) -> bool {
-    task_is_idle(&rq.current()) && rq.nr_running() == 0
+    task_is_idle(rq.current()) && rq.nr_running() == 0
 }
 
 #[inline]
@@ -547,7 +547,7 @@ pub struct CpuRunQueue {
     stats: stats::RunQueueStats,
 
     /// 当前在运行队列上执行的进程
-    current: Weak<ProcessControlBlock>,
+    current: Option<Arc<ProcessControlBlock>>,
 
     idle: Weak<ProcessControlBlock>,
 }
@@ -583,7 +583,7 @@ impl CpuRunQueue {
             lost_idle_time: 0,
             clock_idle: 0,
             stats: stats::RunQueueStats::default(),
-            current: Weak::new(),
+            current: None,
             idle: Weak::new(),
         }
     }
@@ -629,9 +629,9 @@ impl CpuRunQueue {
     /// runqueue lock, so diagnostic code must never spin waiting for it.
     pub(crate) fn try_current_task(&self) -> Option<Arc<ProcessControlBlock>> {
         let guard = self.lock.try_lock_irqsave().ok()?;
-        let current = self.current();
+        let current = self.current.clone();
         drop(guard);
-        Some(current)
+        current
     }
 
     #[allow(clippy::mut_from_ref)]
@@ -754,7 +754,7 @@ impl CpuRunQueue {
             return;
         }
 
-        if !Arc::ptr_eq(&self.current(), pcb) {
+        if !self.is_current(pcb) {
             self.check_preempt_current(pcb, WakeupFlags::empty());
             return;
         }
@@ -834,7 +834,7 @@ impl CpuRunQueue {
             self.resched_current();
         }
 
-        self.note_reschedule(&current);
+        self.note_reschedule();
     }
 
     /// 远端策略调整场景下的保守抢占检查。
@@ -876,11 +876,12 @@ impl CpuRunQueue {
             }
         }
 
-        self.note_reschedule(&current);
+        self.note_reschedule();
     }
 
     // The rq lock keeps the current task stable through the class check.
-    fn note_reschedule(&mut self, current: &ProcessControlBlock) {
+    fn note_reschedule(&mut self) {
+        let current = self.current();
         if current.sched_info().on_rq() == OnRq::Queued
             && current.flags().contains(ProcessFlags::NEED_SCHEDULE)
         {
@@ -1009,13 +1010,20 @@ impl CpuRunQueue {
     }
 
     #[inline]
-    pub fn current(&self) -> Arc<ProcessControlBlock> {
-        self.current.upgrade().unwrap()
+    fn current(&self) -> &Arc<ProcessControlBlock> {
+        // Borrow only under the rq lock. A diagnostic snapshot that
+        // outlives the lock must take its own reference.
+        self.current.as_ref().expect("runqueue has no current task")
     }
 
     #[inline]
-    pub fn set_current(&mut self, pcb: Weak<ProcessControlBlock>) {
-        self.current = pcb;
+    pub(crate) fn is_current(&self, pcb: &Arc<ProcessControlBlock>) -> bool {
+        Arc::ptr_eq(self.current(), pcb)
+    }
+
+    #[inline]
+    pub(crate) fn set_current(&mut self, pcb: &Arc<ProcessControlBlock>) {
+        self.current = Some(pcb.clone());
     }
 
     #[inline]
@@ -1220,7 +1228,7 @@ pub(crate) fn scheduler_tick(
     let (rq, guard) = rq.lock_irq_disabled();
 
     // Task switches publish rq.current with local interrupts masked.
-    debug_assert_eq!(rq.current.as_ptr(), Arc::as_ptr(current));
+    debug_assert!(rq.is_current(current));
 
     // 更新请求队列时钟
     rq.update_rq_clock();
@@ -1458,7 +1466,10 @@ fn schedule_switch(sched_mod: SchedMode, prev: Arc<ProcessControlBlock>) {
         if !next_idle {
             next.sched_info().sched_stat.arrive(&mut rq.stats, rq.clock);
         }
-        rq.set_current(Arc::downgrade(&next));
+        // The switch handoff owns prev until the old stack is inactive,
+        // so replacing the slot cannot release the last reference here.
+        debug_assert!(rq.is_current(&prev));
+        rq.set_current(&next);
         compiler_fence(Ordering::SeqCst);
         account_context_switch();
         drop(guard);
@@ -1659,7 +1670,7 @@ pub(crate) fn request_task_migration(
 
     rq.update_rq_clock();
 
-    if Arc::ptr_eq(&rq.current(), pcb) {
+    if rq.is_current(pcb) {
         pcb.sched_info().set_migrate_to(Some(dest_cpu));
         pcb.flags()
             .insert(ProcessFlags::NEED_MIGRATE | ProcessFlags::NEED_SCHEDULE);

@@ -347,7 +347,7 @@ fn task_is_current(pcb: &Arc<ProcessControlBlock>) -> bool {
     };
     let rq = crate::sched::cpu_rq(cpu.data() as usize);
     let (rq, _guard) = rq.self_lock();
-    Arc::ptr_eq(&rq.current(), pcb)
+    rq.is_current(pcb)
 }
 
 fn remote_runner_closure(state: Arc<RemoteTransitionState>) -> KernelThreadClosure {

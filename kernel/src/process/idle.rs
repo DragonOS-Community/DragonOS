@@ -67,7 +67,7 @@ impl ProcessManager {
                 "idle task must acquire its initial CPU ownership exactly once"
             );
 
-            rq.set_current(Arc::downgrade(&idle_pcb));
+            rq.set_current(&idle_pcb);
             rq.set_idle(Arc::downgrade(&idle_pcb));
             IDLE_CPUS.set(ProcessorId::new(i));
 

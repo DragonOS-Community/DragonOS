@@ -489,9 +489,12 @@ impl Scheduler for RealtimeScheduler {
     }
 
     fn yield_task(rq: &mut CpuRunQueue) {
-        let curr = rq.current();
+        let curr = rq
+            .current
+            .as_ref()
+            .expect("RT yield without a current task");
         debug_assert_eq!(curr.sched_info().sched_class(), SchedClass::Realtime);
-        if rq.rt.requeue_to_tail(&curr) {
+        if rq.rt.requeue_to_tail(curr) {
             rq.resched_current();
         }
     }
@@ -505,7 +508,7 @@ impl Scheduler for RealtimeScheduler {
         debug_assert_eq!(curr.sched_info().sched_class(), SchedClass::Realtime);
 
         let new_prio = Self::rt_prio(pcb);
-        let curr_prio = Self::rt_prio(&curr);
+        let curr_prio = Self::rt_prio(curr);
         if PrioUtil::rt_prio(new_prio) && PrioUtil::rt_prio(curr_prio) && new_prio < curr_prio {
             rq.resched_current();
         }

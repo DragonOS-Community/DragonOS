@@ -22,11 +22,25 @@ mod boot_params;
 
 pub use self::boot_params::ArchBootParams;
 
+// Read by the native memory routines. ERMS changes the cost of byte
+// repeats, not their semantics, so the boot CPU can select the policy.
+#[cfg(not(feature = "pvm"))]
+#[no_mangle]
+static X86_ERMS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// 在内存管理初始化之前的架构相关的早期初始化
 #[inline(never)]
 pub fn early_setup_arch() -> Result<(), SystemError> {
     // 初始化 XSAVE 支持（必须在任何 FPU 状态保存/恢复之前）
     FpState::init_xsave_support();
+
+    #[cfg(not(feature = "pvm"))]
+    X86_ERMS.store(
+        raw_cpuid::CpuId::new()
+            .get_extended_feature_info()
+            .is_some_and(|features| features.has_rep_movsb_stosb()),
+        core::sync::atomic::Ordering::Relaxed,
+    );
 
     let stack_start = native_bsp::bsp_stack_top();
     debug!("head_stack_start={:#x}\n", stack_start);

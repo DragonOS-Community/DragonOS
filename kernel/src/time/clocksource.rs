@@ -38,8 +38,6 @@ lazy_static! {
     pub static ref WATCHDOG_LIST: SpinLock<LinkedList<Arc<dyn Clocksource>>> =
         SpinLock::new(LinkedList::new());
 
-    pub static ref CLOCKSOURCE_WATCHDOG:SpinLock<ClocksourceWatchdog>  = SpinLock::new(ClocksourceWatchdog::new());
-
     pub static ref OVERRIDE_NAME: SpinLock<String> = SpinLock::new(String::from(""));
 
 
@@ -208,41 +206,58 @@ impl ClocksourceFlags {
     }
 }
 
+// Only the watchdog lock holder writes the deadline. Zero means stopped:
+// every arm adds a positive interval with saturation, so MAX remains valid.
 #[derive(Debug)]
-pub struct ClocksourceWatchdog {
-    /// 监视器
-    watchdog: Option<Arc<dyn Clocksource>>,
-    /// 检查器是否在工作的标志
-    is_running: bool,
-    /// 定时监视器的过期时间
-    timer_expires: u64,
-}
-impl ClocksourceWatchdog {
-    pub fn new() -> Self {
-        Self {
-            watchdog: None,
-            is_running: false,
-            timer_expires: 0,
-        }
+struct WatchdogExpiry(AtomicU64);
+
+impl WatchdogExpiry {
+    const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    fn read(&self) -> Option<u64> {
+        let expiry = self.0.load(Ordering::Acquire);
+        (expiry != 0).then_some(expiry)
     }
 
     fn is_due(&self, now: u64) -> bool {
-        self.is_running && self.watchdog.is_some() && now >= self.timer_expires
+        self.read().is_some_and(|expiry| now >= expiry)
+    }
+}
+
+static WATCHDOG_EXPIRY: WatchdogExpiry = WatchdogExpiry::new();
+static CLOCKSOURCE_WATCHDOG: SpinLock<ClocksourceWatchdog<'static>> =
+    SpinLock::new(ClocksourceWatchdog::new(&WATCHDOG_EXPIRY));
+
+#[derive(Debug)]
+struct ClocksourceWatchdog<'a> {
+    watchdog: Option<Arc<dyn Clocksource>>,
+    expiry: &'a WatchdogExpiry,
+}
+
+impl<'a> ClocksourceWatchdog<'a> {
+    const fn new(expiry: &'a WatchdogExpiry) -> Self {
+        Self {
+            watchdog: None,
+            expiry,
+        }
     }
 
-    /// 启用检查器
-    pub fn clocksource_start_watchdog(&mut self, has_sources: bool) {
-        // 如果watchdog未被设置或者已经启用了就退出
-        if self.is_running || self.watchdog.is_none() || !has_sources {
+    fn arm(&mut self, now: u64) {
+        self.expiry
+            .0
+            .store(watchdog_next_expiry(now), Ordering::Release);
+    }
+
+    fn clocksource_start_watchdog(&mut self, has_sources: bool) {
+        if self.expiry.read().is_some() || !has_sources {
             return;
         }
-        // A restart must use an absolute jiffies deadline based
-        // on the current clock, not on a stale deadline left by the previous
-        // watchdog generation.
-        self.timer_expires = watchdog_next_expiry(clock());
-        let Some(watchdog) = self.watchdog.as_ref().cloned() else {
+        let Some(watchdog) = self.watchdog.as_ref() else {
             return;
         };
+        let now = clock();
         let watchdog_last = watchdog.read();
         if let Err(error) =
             watchdog.update_clocksource_data(ClocksourceUpdate::SetWatchdogLast(watchdog_last))
@@ -250,15 +265,14 @@ impl ClocksourceWatchdog {
             warn!("clocksource watchdog could not initialize reference state: {error:?}");
             return;
         }
-        self.is_running = true;
+        self.arm(now);
     }
 
     /// 停止检查器
-    pub fn clocksource_stop_watchdog(&mut self, has_sources: bool) {
-        if !self.is_running || (self.watchdog.is_some() && has_sources) {
-            return;
+    fn clocksource_stop_watchdog(&mut self, has_sources: bool) {
+        if self.watchdog.is_none() || !has_sources {
+            self.expiry.0.store(0, Ordering::Release);
         }
-        self.is_running = false;
     }
 }
 
@@ -1017,25 +1031,35 @@ pub fn clocksource_suspend() {
 
 #[cfg(target_arch = "x86_64")]
 pub(super) fn watchdog_deadline() -> Result<Option<u64>, SystemError> {
+    // Rearming an active watchdog can only postpone the next sample.
+    // A stopped snapshot may overlap startup. Keep the conservative busy
+    // result until the reference and its first deadline are published.
+    if let Some(expiry) = WATCHDOG_EXPIRY.read() {
+        return Ok(Some(expiry));
+    }
     let state = CLOCKSOURCE_WATCHDOG
         .try_lock_irqsave()
         .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?;
-    Ok((state.is_running && state.watchdog.is_some()).then_some(state.timer_expires))
+    Ok(state.expiry.read())
 }
 
 /// Cheap bounded check used by the existing timer IRQ/softirq path. A busy
 /// watchdog transaction leaves the deadline armed for a later tick.
 pub(super) fn watchdog_due(now: u64) -> bool {
-    CLOCKSOURCE_WATCHDOG
-        .try_lock_irqsave()
-        .is_ok_and(|state| state.is_due(now))
+    WATCHDOG_EXPIRY.is_due(now)
+        && CLOCKSOURCE_WATCHDOG
+            .try_lock_irqsave()
+            .is_ok_and(|state| state.expiry.is_due(now))
 }
 
 pub(super) fn run_due_watchdog() {
+    if !WATCHDOG_EXPIRY.is_due(clock()) {
+        return;
+    }
     let Ok(mut state) = CLOCKSOURCE_WATCHDOG.try_lock_irqsave() else {
         return;
     };
-    if state.is_due(clock()) {
+    if state.expiry.is_due(clock()) {
         if let Err(error) = run_watchdog(&mut state, &WATCHDOG_LIST.lock_irqsave()) {
             Logger.try_log_fmt(
                 LogLevel::WARN,
@@ -1046,10 +1070,10 @@ pub(super) fn run_due_watchdog() {
 }
 
 fn run_watchdog(
-    state: &mut ClocksourceWatchdog,
+    state: &mut ClocksourceWatchdog<'_>,
     list: &LinkedList<Arc<dyn Clocksource>>,
 ) -> Result<(), SystemError> {
-    if !state.is_running {
+    if state.expiry.read().is_none() {
         return Ok(());
     }
     let Some(watchdog) = &state.watchdog else {
@@ -1058,7 +1082,7 @@ fn run_watchdog(
     let result = sample_watchdog(watchdog, list);
     // Errors must not silently stop a periodic service. Serialize rearm with
     // start/stop/reference replacement in the original watchdog transaction.
-    state.timer_expires = watchdog_next_expiry(clock());
+    state.arm(clock());
     result
 }
 

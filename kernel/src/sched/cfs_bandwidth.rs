@@ -270,8 +270,7 @@ impl CfsBandwidth {
                 continue;
             }
             let leaf = group.cfs_rq(ProcessorId::new(cpu as u32));
-            let leaf = leaf.force_mut();
-            if leaf.throttled && self.assign(&mut leaf.runtime_remaining, 1) {
+            if leaf.throttled && self.assign(&mut leaf.force_mut().runtime_remaining, 1) {
                 leaf.unthrottle_bandwidth(rq);
                 rq.resched_current();
             }
@@ -315,9 +314,9 @@ impl CfsBandwidth {
                 let (rq, _guard) = binding.self_lock();
                 rq.update_rq_clock();
                 let leaf = group.cfs_rq(ProcessorId::new(cpu as u32));
-                let leaf = leaf.force_mut();
-                leaf.runtime_enabled = quota_us.is_some();
-                leaf.runtime_remaining = 0;
+                let queue = leaf.force_mut();
+                queue.runtime_enabled = quota_us.is_some();
+                queue.runtime_remaining = 0;
                 if leaf.throttled {
                     leaf.unthrottle_bandwidth(rq);
                 }

@@ -36,6 +36,47 @@ impl Report {
 }
 
 // Bind only unpublished CPU-zero queues to the synthetic runqueue.
+fn bandwidth_walk() -> Result<bool, SystemError> {
+    let cpu = ProcessorId::new(0);
+    let rq = Arc::try_new(CpuRunQueue::new(cpu)).map_err(|_| SystemError::ENOMEM)?;
+    let top = TaskGroup::try_new(None)?;
+    let first = TaskGroup::try_new(Some(top.clone()))?;
+    let second = TaskGroup::try_new(Some(top.clone()))?;
+    let nested = TaskGroup::try_new(Some(second.clone()))?;
+    let mut children = alloc::vec::Vec::new();
+    children
+        .try_reserve_exact(3)
+        .map_err(|_| SystemError::ENOMEM)?;
+    children.extend([Arc::downgrade(&first), Weak::new(), Arc::downgrade(&second)]);
+    let mut branch = alloc::vec::Vec::new();
+    branch
+        .try_reserve_exact(1)
+        .map_err(|_| SystemError::ENOMEM)?;
+    branch.push(Arc::downgrade(&nested));
+    *top.children[0].lock_irqsave() = children;
+    *second.children[0].lock_irqsave() = branch;
+
+    let order = [&top, &second, &nested, &first];
+    for group in order {
+        group.cfs[0].force_mut().set_rq(Arc::downgrade(&rq));
+    }
+    let (locked, _guard) = rq.self_lock();
+    let mut ok = true;
+    for _ in 0..2 {
+        let mut expected = order.iter();
+        top.walk_throttle_tree(locked, |group, queue| {
+            ok &= expected
+                .next()
+                .is_some_and(|g| core::ptr::eq(Arc::as_ptr(g), group))
+                && core::ptr::eq(Arc::as_ptr(&group.cfs[0]), queue)
+                && queue.throttle_next.is_none();
+        });
+        ok &= expected.next().is_none() && order.iter().all(|g| g.cfs[0].throttle_next.is_none());
+    }
+    Ok(ok)
+}
+
+// Bind only unpublished CPU-zero queues to the synthetic runqueue.
 fn blocked_branch() -> Result<bool, SystemError> {
     const PERIOD: u64 = 1 << 20;
     let cpu = ProcessorId::new(0);
@@ -230,7 +271,7 @@ pub(crate) fn run() -> Result<Report, SystemError> {
     let dead_queues = [Arc::downgrade(&root), Arc::downgrade(&child)];
     let dead_rq = Arc::downgrade(&rq);
     let mut report = Report {
-        blocked_branch: blocked_branch()?,
+        blocked_branch: bandwidth_walk()? && blocked_branch()?,
         current_accounting: current_accounting(&one)?,
         ..Report::default()
     };
@@ -359,7 +400,7 @@ pub(crate) fn run() -> Result<Report, SystemError> {
         let token = group.vlag;
         let sibling = CompletelyFairScheduler::pick_next_task(locked);
         if let Some(next) = sibling.filter(|_| report.leaf_switch) {
-            CompletelyFairScheduler::switch_task(&second, &next);
+            CompletelyFairScheduler::switch_task(locked, &second, &next);
             report.migration_sibling = sole_group
                 && hidden
                 && Arc::ptr_eq(&next, &first)

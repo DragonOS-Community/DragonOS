@@ -95,6 +95,7 @@ pub(super) fn run() -> Result<bool, SystemError> {
         && passed
         && requeue()?
         && deferred_selection()?
+        && inline_notification()?
         && requeue_selected_transfer()?
         && location_return()?
         && denial::is_current_denied() == originally_denied)
@@ -240,6 +241,32 @@ fn requeue_existing(
     let result = Futex::requeue_existing(map, key1, key2, nr_wake, nr_requeue, &mut pending);
     Futex::notify_selected(&mut pending);
     result
+}
+
+fn inline_notification() -> Result<bool, SystemError> {
+    let task = CurrentTask::capture();
+    let source = key(0x70);
+    let object = Arc::try_new(FutexObj::with_notification(
+        Notification::Inline(Waker::new_for(task.pcb())),
+        Some(source),
+        u32::MAX,
+        None,
+    ))
+    .map_err(|_| SystemError::ENOMEM)?;
+    let waker = object.notification.waker();
+    // A notification before the wait must be consumed without blocking.
+    if !waker.wake() || waker.wait_interruptible_for(&task).is_err() {
+        return Ok(false);
+    }
+    let mut bucket = FutexHashBucket::new();
+    bucket.enqueue_node(WaitNode::try_new(object.clone())?);
+    let mut pending = WaitQueueNodes::new();
+    let _scope = denial::Scope::enter(true);
+    let selected = bucket.select_wake(source, None, 1, &mut pending)?;
+    // The waiter exits before the selecting CPU dispatches its notification.
+    waker.close();
+    Futex::notify_selected(&mut pending);
+    Ok(selected == 1 && pending.is_empty() && waker.is_closed() && !waker.wake())
 }
 
 fn deferred_selection() -> Result<bool, SystemError> {

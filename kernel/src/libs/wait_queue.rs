@@ -1136,8 +1136,7 @@ impl Waiter {
     }
 
     pub(crate) fn wait_interruptible_for(&self, task: &CurrentTask) -> Result<(), SystemError> {
-        debug_assert_eq!(self.waker.data().target.as_ptr(), Arc::as_ptr(task.pcb()));
-        block_current_waker(&self.waker, WaitMode::Normal(true), Some(task))
+        self.waker.wait_interruptible_for(task)
     }
 
     pub fn wait(&self, interruptible: bool) -> Result<(), SystemError> {
@@ -1176,14 +1175,26 @@ impl Waker {
 
     /// Bind prepared storage to an unpublished task without retaining it.
     pub(crate) fn try_new_for(task: &Arc<ProcessControlBlock>) -> Result<Arc<Self>, SystemError> {
-        Arc::try_new(Self {
+        Arc::try_new(Self::new_for(task)).map_err(|_| SystemError::ENOMEM)
+    }
+
+    /// The embedding owner must close the notification when the wait ends,
+    /// even if another task still holds a reference for deferred delivery.
+    pub(crate) fn new_for(task: &Arc<ProcessControlBlock>) -> Self {
+        Self {
             body: WakerStorage::Bootstrap(WakerData {
                 state: AtomicU8::new(Self::STATE_IDLE),
                 tag: DEFAULT_WAIT_TAG,
                 target: Arc::downgrade(task),
             }),
-        })
-        .map_err(|_| SystemError::ENOMEM)
+        }
+    }
+
+    pub(crate) fn wait_interruptible_for(&self, task: &CurrentTask) -> Result<(), SystemError> {
+        if self.data().target.as_ptr() != Arc::as_ptr(task.pcb()) {
+            return Err(SystemError::EINVAL);
+        }
+        block_current_waker(self, WaitMode::Normal(true), Some(task))
     }
 
     /// Reusable task-bound waiting without moving the !Send Waiter into a PCB.

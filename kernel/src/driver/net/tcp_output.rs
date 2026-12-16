@@ -6,7 +6,7 @@ use super::*;
 #[derive(Debug)]
 pub(crate) struct TcpOutputQueue {
     queue: LocalInputQueue,
-    retry_backoff_us: AtomicU64,
+    retry_backoff_us: u64,
 }
 
 pub(crate) struct TcpOutputDrainResult {
@@ -21,7 +21,7 @@ impl TcpOutputQueue {
     pub(crate) fn new() -> Self {
         Self {
             queue: LocalInputQueue::new(),
-            retry_backoff_us: AtomicU64::new(Self::RETRY_BACKOFF_MIN_US),
+            retry_backoff_us: Self::RETRY_BACKOFF_MIN_US,
         }
     }
 
@@ -67,22 +67,27 @@ impl TcpOutputQueue {
         }
     }
 
-    pub(crate) fn drain(&self, netns: &Arc<NetNamespace>, budget: usize) -> TcpOutputDrainResult {
-        let Some(guard) = self.queue.try_begin_output_drain() else {
-            return self.poll_state();
-        };
+    // TcpStack holds its poll lock from protocol input through deadline
+    // publication. No device drain arbitration or namespace move is needed.
+    pub(crate) fn drain(
+        &mut self,
+        netns: &Arc<NetNamespace>,
+        budget: usize,
+    ) -> TcpOutputDrainResult {
         for _ in 0..budget {
             let (packet, reservation) = match self.queue.pop_ready_output(false) {
                 LocalOutputPop::Ready(packet, reservation, _) => (packet, reservation),
                 LocalOutputPop::Empty => {
-                    self.queue.finish_output_drain(guard);
-                    return self.poll_state();
+                    return TcpOutputDrainResult {
+                        immediate: false,
+                        retry_at: None,
+                    }
                 }
-                // Local fragment allocation may be deferred. The namespace
-                // deadline poller will revisit the queue when it is due.
-                LocalOutputPop::DeferredUntil(_) => {
-                    drop(guard);
-                    return self.poll_state();
+                LocalOutputPop::DeferredUntil(at) => {
+                    return TcpOutputDrainResult {
+                        immediate: at <= crate::time::Instant::now().into(),
+                        retry_at: Some(at),
+                    }
                 }
             };
             match packet.disposition {
@@ -124,18 +129,14 @@ impl TcpOutputQueue {
                         transmit_local_stack_output(netns, None, &mut TransportOnlyDevice, packet);
                     match result {
                         LocalOutputTransmitResult::Continue(packet) => {
-                            self.retry_backoff_us
-                                .store(Self::RETRY_BACKOFF_MIN_US, Ordering::Release);
+                            self.retry_backoff_us = Self::RETRY_BACKOFF_MIN_US;
                             reservation.requeue_ready(packet);
                             continue;
                         }
                         LocalOutputTransmitResult::RetrySoon(packet) => {
-                            let delay_us = self
-                                .retry_backoff_us
-                                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
-                                    Some(current.saturating_mul(2).min(Self::RETRY_BACKOFF_MAX_US))
-                                })
-                                .unwrap_or(Self::RETRY_BACKOFF_MAX_US);
+                            let delay_us = self.retry_backoff_us;
+                            self.retry_backoff_us =
+                                delay_us.saturating_mul(2).min(Self::RETRY_BACKOFF_MAX_US);
                             let retry_at: smoltcp::time::Instant =
                                 crate::time::Instant::now().into();
                             let retry_at =
@@ -144,14 +145,12 @@ impl TcpOutputQueue {
                             continue;
                         }
                         LocalOutputTransmitResult::Sent(packet) => {
-                            self.retry_backoff_us
-                                .store(Self::RETRY_BACKOFF_MIN_US, Ordering::Release);
+                            self.retry_backoff_us = Self::RETRY_BACKOFF_MIN_US;
                             self.queue.recycle_output(packet.frame);
                         }
                         LocalOutputTransmitResult::Drop(packet, error) => {
                             log::debug!("dropping namespace TCP local output: {:?}", error);
-                            self.retry_backoff_us
-                                .store(Self::RETRY_BACKOFF_MIN_US, Ordering::Release);
+                            self.retry_backoff_us = Self::RETRY_BACKOFF_MIN_US;
                             self.queue.recycle_output(packet.frame);
                         }
                         LocalOutputTransmitResult::RetryAt { .. } => {
@@ -166,7 +165,6 @@ impl TcpOutputQueue {
             }
             drop(reservation);
         }
-        self.queue.finish_output_drain(guard);
         self.poll_state()
     }
 }

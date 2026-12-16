@@ -570,6 +570,7 @@ mod context_tests {
 
 #[derive(Debug, Default)]
 pub(super) struct LocalOutputQueueState {
+    draining: bool,
     pub(super) packets: OutputQueue,
     pub(super) backpressured: OutputQueue,
     pub(super) deferred_routes: DeferredRouteQueue,
@@ -582,6 +583,12 @@ pub(super) struct LocalOutputQueueState {
 }
 
 impl LocalOutputQueueState {
+    fn has_output(&self) -> bool {
+        !self.packets.is_empty()
+            || !self.backpressured.is_empty()
+            || !self.deferred_routes.is_empty()
+    }
+
     fn release_reservation(&mut self, bytes: usize) {
         self.reserved_frames -= 1;
         self.reserved_bytes -= bytes;
@@ -605,15 +612,19 @@ pub(super) struct LocalInputQueue {
     pub(super) state: SpinLock<LocalInputQueueState>,
     pub(super) response_scratch: SpinLock<LocalOutputScratchPool>,
     pub(super) output: SpinLock<LocalOutputQueueState>,
-    pub(super) output_draining: AtomicBool,
     /// A netns move retires queued work before the device can be polled in
     /// its new namespace. Admission stays closed throughout that transition.
     accepting: AtomicBool,
 }
 
+pub(super) enum OutputDrainStart<'a> {
+    Empty,
+    Busy,
+    Acquired(LocalOutputDrainGuard<'a>),
+}
+
 pub(super) struct LocalOutputDrainGuard<'a> {
-    pub(super) draining: &'a AtomicBool,
-    pub(super) active: bool,
+    output: Option<&'a SpinLock<LocalOutputQueueState>>,
 }
 
 enum OutputQueueRef<'a> {
@@ -675,26 +686,19 @@ pub(super) enum AdmittedRoutedOutput {
 
 impl Drop for LocalOutputDrainGuard<'_> {
     fn drop(&mut self) {
-        if self.active {
-            self.draining.store(false, Ordering::Release);
+        if let Some(output) = self.output.take() {
+            output.lock().draining = false;
         }
     }
 }
 
 impl LocalOutputDrainGuard<'_> {
-    /// Release drain ownership while serializing the final empty observation
-    /// with output producers. A producer is therefore either observed here or
-    /// acquires drain ownership after this handoff.
-    pub(super) fn finish_and_has_output(
-        mut self,
-        output: &SpinLock<LocalOutputQueueState>,
-    ) -> bool {
-        let output = output.lock();
-        self.draining.store(false, Ordering::Release);
-        self.active = false;
-        !output.packets.is_empty()
-            || !output.backpressured.is_empty()
-            || !output.deferred_routes.is_empty()
+    /// A producer either publishes before this final check or can start a
+    /// new drain after it. Never release ownership between these operations.
+    pub(super) fn finish(mut self) -> bool {
+        let mut output = self.output.take().unwrap().lock();
+        output.draining = false;
+        output.has_output()
     }
 }
 
@@ -1028,7 +1032,6 @@ impl LocalInputQueue {
             }),
             response_scratch: SpinLock::new(LocalOutputScratchPool::default()),
             output: SpinLock::new(LocalOutputQueueState::default()),
-            output_draining: AtomicBool::new(false),
             accepting: AtomicBool::new(true),
         }
     }
@@ -1105,10 +1108,13 @@ impl LocalInputQueue {
         // Serialize with readers that passed the admission check before the
         // store; neither input nor output can enter after these locks pass.
         drop(self.state.lock());
-        drop(self.output.lock());
-        while self.output.lock().reserved_frames != 0
-            || self.output_draining.load(Ordering::Acquire)
-        {
+        loop {
+            {
+                let output = self.output.lock();
+                if output.reserved_frames == 0 && !output.draining {
+                    break;
+                }
+            }
             crate::sched::sched_yield();
         }
         let input = {
@@ -1251,10 +1257,7 @@ impl LocalInputQueue {
     }
 
     pub(super) fn has_output(&self) -> bool {
-        let output = self.output.lock();
-        !output.packets.is_empty()
-            || !output.backpressured.is_empty()
-            || !output.deferred_routes.is_empty()
+        self.output.lock().has_output()
     }
 
     /// Whether an output packet can be claimed in the current poll round.
@@ -1351,9 +1354,7 @@ impl LocalInputQueue {
         let input = self.state.lock();
         let output = self.output.lock();
         if input.packets.is_empty()
-            && output.packets.is_empty()
-            && output.backpressured.is_empty()
-            && output.deferred_routes.is_empty()
+            && !output.has_output()
             && output.reserved_frames == 0
             && bound_socket_count.load(Ordering::Acquire) == 0
             && !routed_fragments_pending
@@ -1362,25 +1363,20 @@ impl LocalInputQueue {
         }
     }
 
-    pub(super) fn try_begin_output_drain(&self) -> Option<LocalOutputDrainGuard<'_>> {
-        if !self.accepting.load(Ordering::Acquire) {
-            return None;
+    pub(super) fn try_begin_output_drain(&self) -> OutputDrainStart<'_> {
+        // Serialize admission with packet publication and namespace retirement.
+        // An empty observation takes no ownership, even with a reservation in flight.
+        let mut output = self.output.lock();
+        if !output.has_output() {
+            return OutputDrainStart::Empty;
         }
-        self.output_draining
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .ok()?;
-        if !self.accepting.load(Ordering::Acquire) {
-            self.output_draining.store(false, Ordering::Release);
-            return None;
+        if output.draining || !self.accepting.load(Ordering::Acquire) {
+            return OutputDrainStart::Busy;
         }
-        Some(LocalOutputDrainGuard {
-            draining: &self.output_draining,
-            active: true,
+        output.draining = true;
+        OutputDrainStart::Acquired(LocalOutputDrainGuard {
+            output: Some(&self.output),
         })
-    }
-
-    pub(super) fn finish_output_drain(&self, guard: LocalOutputDrainGuard<'_>) -> bool {
-        guard.finish_and_has_output(&self.output)
     }
 
     pub(super) fn recycle_output(&self, frame: PacketBuffer) {
@@ -1595,6 +1591,10 @@ mod output_ct_context_tests {
             LocalOutputPop::Empty
         ));
         let mut reservation = queue.reserve_output().unwrap();
+        assert!(matches!(
+            queue.try_begin_output_drain(),
+            OutputDrainStart::Empty
+        ));
         let mut frame = PacketBuffer::new();
         frame.try_reserve_exact(20).unwrap();
         frame.resize(20, 0).unwrap();
@@ -1616,6 +1616,17 @@ mod output_ct_context_tests {
             _charge: None,
         });
 
+        let OutputDrainStart::Acquired(first) = queue.try_begin_output_drain() else {
+            panic!()
+        };
+        assert!(matches!(
+            queue.try_begin_output_drain(),
+            OutputDrainStart::Busy
+        ));
+        drop(first);
+        let OutputDrainStart::Acquired(owner) = queue.try_begin_output_drain() else {
+            panic!()
+        };
         let now = smoltcp::time::Instant::from_millis(0);
         let LocalOutputPop::Ready(packet, reservation, _) =
             queue.pop_ready_output_with(false, || panic!("ready FIFO read the clock"))
@@ -1629,6 +1640,10 @@ mod output_ct_context_tests {
         assert_eq!(packet.mark, 0x1234_5678);
         let retry_at = now + smoltcp::time::Duration::from_millis(1);
         reservation.requeue_backpressured(packet, retry_at);
+        assert!(owner.finish());
+        let OutputDrainStart::Acquired(retry) = queue.try_begin_output_drain() else {
+            panic!()
+        };
         assert!(matches!(
             queue.pop_ready_output_with(false, || now),
             LocalOutputPop::DeferredUntil(_)
@@ -1647,6 +1662,11 @@ mod output_ct_context_tests {
         ));
         assert_eq!(packet.mark, 0x1234_5678);
         drop(reservation);
+        assert!(!retry.finish());
+        assert!(matches!(
+            queue.try_begin_output_drain(),
+            OutputDrainStart::Empty
+        ));
     }
 
     #[test]

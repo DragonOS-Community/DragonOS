@@ -29,9 +29,87 @@ const MAX_TIMEOUT: i64 = i64::MAX;
 const TIMER_RUN_CYCLE_THRESHOLD: usize = 20;
 static TIMER_JIFFIES: AtomicU64 = AtomicU64::new(0);
 
-lazy_static! {
-    pub static ref TIMER_LIST: SpinLock<RBTree<(u64, usize), Arc<Timer>>> =
-        SpinLock::new(RBTree::new());
+type TimerTree = RBTree<(u64, usize), Arc<Timer>>;
+
+struct TimerQueue {
+    tree: SpinLock<TimerTree>,
+    head: AtomicU64,
+}
+
+static TIMER_LIST: TimerQueue = TimerQueue::new();
+
+impl TimerQueue {
+    const EMPTY: u64 = u64::MAX;
+    // Both upper endpoints are legal. Resolve them from the tree.
+    const CHECK_TREE: u64 = u64::MAX - 1;
+
+    const fn new() -> Self {
+        Self {
+            tree: SpinLock::new(RBTree::new()),
+            head: AtomicU64::new(Self::EMPTY),
+        }
+    }
+
+    fn publish(&self, tree: &TimerTree) {
+        let head = tree
+            .get_first()
+            .map_or(Self::EMPTY, |(key, _)| key.0.min(Self::CHECK_TREE));
+        self.head.store(head, Ordering::Release);
+    }
+
+    fn insert(&self, mut node: PreparedNode<(u64, usize), Arc<Timer>>) -> bool {
+        let mut tree = self.tree.lock_irqsave();
+        let key = *node.key_mut();
+        if tree.get(&key).is_some() {
+            return false;
+        }
+        tree.insert_prepared(node);
+        self.publish(&tree);
+        true
+    }
+
+    fn remove(&self, timer: &Timer) -> Option<Arc<Timer>> {
+        let mut tree = self.tree.lock_irqsave();
+        let removed = tree.remove(&timer.queue_key())?;
+        self.publish(&tree);
+        Some(removed)
+    }
+
+    // CPU0 samples under the deadline owner lock before stopping its tick.
+    // An insertion missed by that snapshot checks idle_wake under the same
+    // owner lock after releasing the tree lock.
+    #[cfg(any(target_arch = "x86_64", feature = "mm_selftest"))]
+    fn first_expire(&self) -> Result<Option<u64>, SystemError> {
+        match self.head.load(Ordering::Acquire) {
+            Self::EMPTY => Ok(None),
+            Self::CHECK_TREE => self.try_head(),
+            expiry => Ok(Some(expiry)),
+        }
+    }
+
+    fn try_head(&self) -> Result<Option<u64>, SystemError> {
+        let tree = self
+            .tree
+            .try_lock_irqsave()
+            .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?;
+        Ok(tree.get_first().map(|(key, _)| key.0))
+    }
+
+    fn pop_due(&self, now: impl Fn() -> u64) -> Option<Arc<Timer>> {
+        let head = self.head.load(Ordering::Acquire);
+        if head == Self::EMPTY || head > now() {
+            return None;
+        }
+        // A concurrent cancellation can expose a later timer.
+        let mut tree = self.tree.try_lock_irqsave().ok()?;
+        let (key, _) = tree.get_first()?;
+        if key.0 > now() {
+            return None;
+        }
+        let (_, timer) = tree.pop_first()?;
+        self.publish(&tree);
+        Some(timer)
+    }
 }
 
 /// 定时器要执行的函数的特征
@@ -123,17 +201,7 @@ impl PreparedTimer {
     }
 
     pub(crate) fn activate(self) {
-        #[cfg(target_arch = "x86_64")]
-        let expire = self.timer.expire_jiffies();
-        {
-            let mut timers = TIMER_LIST.lock_irqsave();
-            // This token exclusively owns the unpublished activation.
-            debug_assert!(timers.get(&self.timer.queue_key()).is_none());
-            timers.insert_prepared(self.node);
-        }
-        // Publishing a timer can shorten an idle CPU0's clockevent target.
-        #[cfg(target_arch = "x86_64")]
-        crate::time::deadline::kick_timer_owner(expire);
+        self.timer.publish(self.node);
     }
 }
 
@@ -189,14 +257,13 @@ impl Timer {
     pub fn activate(self: &Arc<Self>) {
         let node = PreparedNode::try_new(self.queue_key(), self.clone())
             .expect("timer queue allocation failed");
-        {
-            let mut timers = TIMER_LIST.lock_irqsave();
-            if timers.get(&self.queue_key()).is_some() {
-                drop(timers);
-                warn!("Timer already in list");
-                return;
-            }
-            timers.insert_prepared(node);
+        self.publish(node);
+    }
+
+    fn publish(&self, node: PreparedNode<(u64, usize), Arc<Timer>>) {
+        if !TIMER_LIST.insert(node) {
+            warn!("Timer already in list");
+            return;
         }
         // Publishing a timer can shorten an idle CPU0's clockevent target.
         #[cfg(target_arch = "x86_64")]
@@ -225,7 +292,7 @@ impl Timer {
 
     /// ## 取消定时器任务
     pub fn cancel(&self) -> bool {
-        let removed = TIMER_LIST.lock_irqsave().remove(&self.queue_key());
+        let removed = TIMER_LIST.remove(self);
         drop(removed);
         true
     }
@@ -396,7 +463,7 @@ pub(super) fn idle_wake_jiffies() -> Result<Option<u64>, SystemError> {
         return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
     }
     Ok([
-        first_expire_in(&TIMER_LIST)?,
+        TIMER_LIST.first_expire()?,
         super::clocksource::watchdog_deadline()?,
         crate::mm::page::reclaim_wait::next_deadline(),
         crate::mm::compaction::background::next_deadline(),
@@ -408,11 +475,7 @@ pub(super) fn idle_wake_jiffies() -> Result<Option<u64>, SystemError> {
 }
 
 fn run_one_jiffies_timer() -> bool {
-    let Ok(mut queue) = TIMER_LIST.try_lock_irqsave() else {
-        return false;
-    };
-    let timer = pop_expired(&mut queue, clock());
-    drop(queue);
+    let timer = TIMER_LIST.pop_due(clock);
     let Some(timer) = timer else {
         return false;
     };
@@ -420,29 +483,12 @@ fn run_one_jiffies_timer() -> bool {
     true
 }
 
-fn first_expire_in(
-    timers: &SpinLock<RBTree<(u64, usize), Arc<Timer>>>,
-) -> Result<Option<u64>, SystemError> {
-    for _ in 0..10 {
-        if let Ok(timer_list) = timers.try_lock_irqsave() {
-            return Ok(timer_list.get_first().map(|(key, _)| key.0));
-        }
-    }
-    Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
-}
-
-/// Select and retire one due timer while the caller holds the queue lock.
-fn pop_expired(timers: &mut RBTree<(u64, usize), Arc<Timer>>, now: u64) -> Option<Arc<Timer>> {
-    if timers.get_first().is_none_or(|(key, _)| key.0 > now) {
-        return None;
-    }
-    timers.pop_first().map(|(_, timer)| timer)
-}
-
 // A contended queue alone must not cause an unbounded softirq restart.
 fn coarse_timer_due() -> bool {
     super::clocksource::watchdog_due(clock())
-        || first_expire_in(&TIMER_LIST).is_ok_and(|head| head.is_some_and(|end| end <= clock()))
+        || TIMER_LIST
+            .try_head()
+            .is_ok_and(|head| head.is_some_and(|end| end <= clock()))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -459,7 +505,7 @@ pub fn run_local_timer() {
         // contain an earlier deadline than any visible one. Keep the bounded
         // softirq budget recheck separate so contention cannot feed itself.
         if due_or_busy(super::clocksource::watchdog_deadline())
-            || due_or_busy(first_expire_in(&TIMER_LIST))
+            || due_or_busy(TIMER_LIST.first_expire())
             || absolute_timer::may_have_due_timer()
         {
             softirq_vectors().raise_softirq(SoftirqNumber::TIMER);
@@ -522,9 +568,17 @@ pub(crate) fn heap_denied_activation_selftest() -> Result<bool, SystemError> {
     let _deny = denial::Scope::enter(true);
     let before = denial::probe_denied();
     token.activate();
-    let registered = TIMER_LIST.lock_irqsave().get(&timer.queue_key()).is_some();
+    let registered = TIMER_LIST
+        .tree
+        .lock_irqsave()
+        .get(&timer.queue_key())
+        .is_some();
     timer.cancel();
-    let removed = TIMER_LIST.lock_irqsave().get(&timer.queue_key()).is_none();
+    let removed = TIMER_LIST
+        .tree
+        .lock_irqsave()
+        .get(&timer.queue_key())
+        .is_none();
     Ok(before && rejected && registered && removed && denial::probe_denied())
 }
 
@@ -563,53 +617,55 @@ pub(crate) fn queue_frontier_selftest() -> Result<bool, SystemError> {
         return Ok(false);
     }
 
-    let timers = SpinLock::new(RBTree::new());
-    if first_expire_in(&timers) != Ok(None) {
+    let timers = TimerQueue::new();
+    if timers.first_expire() != Ok(None) {
         return Ok(false);
     }
     let mut owners = alloc::vec::Vec::new();
     owners
-        .try_reserve_exact(5)
+        .try_reserve_exact(6)
         .map_err(|_| SystemError::ENOMEM)?;
-    for deadline in [20, 10, 10, 0, u64::MAX] {
+    for deadline in [20, 10, 10, 0, u64::MAX, u64::MAX - 1] {
         let callback = Box::try_new(Noop).map_err(|_| SystemError::ENOMEM)?;
         let timer = Timer::try_new(callback, deadline)?;
         let node = PreparedNode::try_new(timer.queue_key(), timer.clone())
             .map_err(|_| SystemError::ENOMEM)?;
-        timers.lock_irqsave().insert_prepared(node);
+        if !timers.insert(node) {
+            return Ok(false);
+        }
         owners.push(timer);
     }
-    if first_expire_in(&timers) != Ok(Some(0)) {
-        return Ok(false);
-    }
     {
-        let mut queue = timers.lock_irqsave();
-        if first_expire_in(&timers) != Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
-            || !pop_expired(&mut queue, 0).is_some_and(|timer| Arc::ptr_eq(&timer, &owners[3]))
-            || pop_expired(&mut queue, 9).is_some()
-        {
-            return Ok(false);
-        }
-        // Cancellation exposes the other timer at the same deadline.
-        queue.remove(&owners[1].queue_key());
-    }
-    if first_expire_in(&timers) != Ok(Some(10)) {
-        return Ok(false);
-    }
-    {
-        let mut queue = timers.lock_irqsave();
-        if !pop_expired(&mut queue, 10).is_some_and(|timer| Arc::ptr_eq(&timer, &owners[2]))
-            || pop_expired(&mut queue, 19).is_some()
-            || !pop_expired(&mut queue, 20).is_some_and(|timer| Arc::ptr_eq(&timer, &owners[0]))
-            || pop_expired(&mut queue, u64::MAX - 1).is_some()
-        {
+        let _locked = timers.tree.lock_irqsave();
+        if timers.first_expire() != Ok(Some(0)) || timers.pop_due(|| 0).is_some() {
             return Ok(false);
         }
     }
-    if first_expire_in(&timers) != Ok(Some(u64::MAX)) {
+    let take = |now, index: usize| {
+        timers
+            .pop_due(|| now)
+            .is_some_and(|timer| Arc::ptr_eq(&timer, &owners[index]))
+    };
+    if !take(0, 3)
+        || timers.pop_due(|| 9).is_some()
+        || timers.remove(&owners[1]).is_none()
+        || timers.first_expire() != Ok(Some(10))
+        || !take(10, 2)
+        || timers.pop_due(|| 19).is_some()
+        || !take(20, 0)
+        || timers.first_expire() != Ok(Some(u64::MAX - 1))
+    {
         return Ok(false);
     }
-    let last = pop_expired(&mut timers.lock_irqsave(), u64::MAX);
-    Ok(last.is_some_and(|timer| Arc::ptr_eq(&timer, &owners[4]))
-        && first_expire_in(&timers) == Ok(None))
+    {
+        let _locked = timers.tree.lock_irqsave();
+        if timers.first_expire() != Err(SystemError::EAGAIN_OR_EWOULDBLOCK) {
+            return Ok(false);
+        }
+    }
+    Ok(take(u64::MAX - 1, 5)
+        && timers.first_expire() == Ok(Some(u64::MAX))
+        && timers.pop_due(|| u64::MAX - 1).is_none()
+        && take(u64::MAX, 4)
+        && timers.first_expire() == Ok(None))
 }

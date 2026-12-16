@@ -1,7 +1,6 @@
 #![allow(dead_code)]
 use core::cell::UnsafeCell;
 use core::hint::spin_loop;
-use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
 
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -47,24 +46,6 @@ pub struct SpinLockBhGuard<'a, T: 'a> {
     bh: LocalBhDisableGuard,
 }
 
-impl<'a, T: 'a> SpinLockGuard<'a, T> {
-    /// 泄露自旋锁的守卫，返回一个可变的引用
-    ///
-    ///  ## Safety
-    ///
-    /// 由于这样做可能导致守卫在另一个线程中被释放，从而导致pcb的preempt count不正确，
-    /// 因此必须小心的手动维护好preempt count。
-    ///
-    /// 并且，leak还可能导致锁的状态不正确。因此请仔细考虑是否真的需要使用这个函数。
-    #[inline]
-    pub unsafe fn leak(this: Self) -> &'a mut T {
-        // Use ManuallyDrop to avoid stacked-borrow invalidation
-        let this = ManuallyDrop::new(this);
-        // We know statically that only we are referencing data
-        unsafe { &mut *this.lock.data.get() }
-    }
-}
-
 /// 向编译器保证，SpinLock在线程之间是安全的.
 /// 其中要求类型T实现了Send这个Trait
 unsafe impl<T> Sync for SpinLock<T> where T: Send {}
@@ -98,15 +79,25 @@ impl<T> SpinLock<T> {
         })
     }
 
+    /// Acquire a context lock for a stack switch without creating a
+    /// task-local guard. The incoming stack releases it in the switch tail.
+    ///
+    /// # Safety
+    /// Both tasks must be owned by the switch. Keep IRQs masked, do not
+    /// schedule, and stop using the pointer before exactly one force_unlock.
+    #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
+    #[inline]
+    pub(crate) unsafe fn lock_for_switch(&self) -> *mut T {
+        self.lock_with(Self::try_acquire);
+        self.data.get()
+    }
+
     #[inline(always)]
-    fn lock_with<'a>(
-        &'a self,
-        attempt: impl Fn(&'a Self) -> Result<SpinLockGuard<'a, T>, SystemError>,
-    ) -> SpinLockGuard<'a, T> {
+    fn lock_with<'a, R>(&'a self, attempt: impl Fn(&'a Self) -> Result<R, SystemError>) -> R {
         let mut spins: u32 = 0;
         loop {
-            if let Ok(guard) = attempt(self) {
-                return guard;
+            if let Ok(result) = attempt(self) {
+                return result;
             }
             spins = spins.wrapping_add(1);
             if spins & 0x3ff == 0 {
@@ -137,23 +128,27 @@ impl<T> SpinLock<T> {
     }
 
     #[inline]
+    fn try_acquire(&self) -> Result<(), SystemError> {
+        self.lock
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map(|_| ())
+            .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)
+    }
+
+    #[inline]
     fn try_lock_pinned(
         &self,
         irq_flag: Option<IrqFlagsGuard>,
     ) -> Result<SpinLockGuard<'_, T>, SystemError> {
-        if self
-            .lock
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
-            return Ok(SpinLockGuard {
-                lock: self,
-                irq_flag,
-            });
+        if let Err(error) = self.try_acquire() {
+            ProcessManager::preempt_enable();
+            drop(irq_flag);
+            return Err(error);
         }
-        ProcessManager::preempt_enable();
-        drop(irq_flag);
-        Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
+        Ok(SpinLockGuard {
+            lock: self,
+            irq_flag,
+        })
     }
 
     /// 强制解锁，并且不更改preempt count

@@ -111,8 +111,8 @@ impl Queue {
     }
 }
 
-/// The callback runs on the event owner with IRQs disabled, without queue or
-/// event-state locks. It must not sleep. Returning a deadline rearms the same
+/// The callback runs on the event owner with IRQs disabled, without the
+/// owner queue lock. It must not sleep. Returning a deadline rearms the same
 /// generation, unless an explicit arm/cancel happened during the callback.
 pub trait DeadlineCallback: Debug + Send + Sync {
     fn expire(&self, now_ns: u64) -> Option<u64>;
@@ -133,14 +133,86 @@ impl State {
     }
 }
 
+// Only this module can pair an owner ID with a queue guard or access
+// the interior of an event's queue-protected state.
+mod owner {
+    use super::{ProcessorId, Queue, State, QUEUES};
+    use crate::libs::spinlock::SpinLockGuard;
+    use core::cell::UnsafeCell;
+
+    #[derive(Debug)]
+    pub(super) struct EventState {
+        owner: ProcessorId,
+        value: UnsafeCell<State>,
+    }
+
+    // SAFETY: The owner is immutable. Access to the cell requires exclusive
+    // access to its owner's guard, including in diagnostics and selftests.
+    unsafe impl Sync for EventState {}
+    const _: () = {
+        fn require_send<T: Send>() {}
+        let _ = require_send::<State>;
+    };
+
+    impl EventState {
+        pub(super) fn new(owner: ProcessorId, state: State) -> Self {
+            Self {
+                owner,
+                value: UnsafeCell::new(state),
+            }
+        }
+
+        pub(super) fn owner(&self) -> ProcessorId {
+            self.owner
+        }
+    }
+
+    pub(super) struct OwnerGuard {
+        owner: ProcessorId,
+        guard: SpinLockGuard<'static, Queue>,
+    }
+
+    impl OwnerGuard {
+        pub(super) fn lock(owner: ProcessorId) -> Self {
+            let guard = QUEUES[owner.data() as usize].lock_irqsave();
+            Self { owner, guard }
+        }
+
+        /// Called during IRQ-off clockevent processing or idle transitions.
+        pub(super) fn local_irq_disabled(cpu: ProcessorId) -> Self {
+            use crate::{arch::CurrentIrqArch, exception::InterruptArch};
+            debug_assert!(!CurrentIrqArch::is_irq_enabled());
+            // SAFETY: All callers drop this guard before running callbacks,
+            // halting the CPU or restoring local IRQs.
+            let guard = unsafe { QUEUES[cpu.data() as usize].lock_irq_disabled() };
+            Self { owner: cpu, guard }
+        }
+
+        pub(super) fn queue(&mut self) -> &mut Queue {
+            &mut self.guard
+        }
+
+        pub(super) fn parts<'a>(
+            &'a mut self,
+            state: &'a EventState,
+        ) -> (&'a mut Queue, &'a mut State) {
+            assert_eq!(self.owner, state.owner);
+            // SAFETY: Both constructors lock the unique static queue for
+            // this owner. Neither borrow can outlive the guard or event,
+            // and the mutable guard borrow excludes a second projection.
+            (&mut self.guard, unsafe { &mut *state.value.get() })
+        }
+    }
+}
+
+use owner::{EventState, OwnerGuard};
+
 #[derive(Debug)]
 pub struct DeadlineEvent {
-    owner: ProcessorId,
     callback: Arc<dyn DeadlineCallback>,
-    // Writers hold the owner queue and state locks. Only callback
-    // admission needs to observe invalidation outside those locks.
+    // Only callback admission reads the generation outside the owner lock.
     generation: AtomicU64,
-    state: SpinLock<State>,
+    state: EventState,
 }
 
 impl DeadlineEvent {
@@ -154,10 +226,9 @@ impl DeadlineEvent {
     ) -> Result<Arc<Self>, AllocError> {
         let spare = Node::try_new()?;
         Arc::try_new(Self {
-            owner,
             callback,
             generation: AtomicU64::new(0),
-            state: SpinLock::new(State::Spare(spare)),
+            state: EventState::new(owner, State::Spare(spare)),
         })
     }
 
@@ -169,29 +240,30 @@ impl DeadlineEvent {
     }
 
     pub fn arm(self: &Arc<Self>, deadline_ns: u64) -> Result<(), SystemError> {
+        let owner = self.state.owner();
         // Existing users must be able to restart after clocksource downgrade.
         // Admission requiring sub-tick precision checks supported() separately;
         // already admitted work still receives periodic-tick fallback service.
         if !cfg!(any(target_arch = "x86_64", target_arch = "riscv64"))
-            || self.owner.data() as usize >= QUEUES.len()
+            || owner.data() as usize >= QUEUES.len()
         {
             return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
         }
-        let mut queue = QUEUES[self.owner.data() as usize].lock_irqsave();
+        let mut guard = OwnerGuard::lock(owner);
+        let (queue, state) = guard.parts(&self.state);
         // Admission and device selection must observe the same pinned CPU.
         let cpu = smp_get_processor_id();
-        if !queue.ready || (self.owner != cpu && !remote_supported()) {
+        if !queue.ready || (owner != cpu && !remote_supported()) {
             return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
         }
         let key = (deadline_ns, Arc::as_ptr(self) as usize);
-        let mut state = self.state.lock_irqsave();
         self.invalidate_pending();
         if state.queued() == Some(key) {
             // The node carries no generation until it leaves the queue.
             return Ok(());
         }
         let previous_deadline = queue.next_deadline();
-        let mut node = match core::mem::replace(&mut *state, State::Queued(key)) {
+        let mut node = match core::mem::replace(state, State::Queued(key)) {
             State::Spare(mut node) => {
                 node.event = Some(self.clone());
                 node
@@ -203,9 +275,8 @@ impl DeadlineEvent {
         };
         node.key = key;
         queue.pending.insert(node);
-        let notify = queue.commit_change(previous_deadline, self.owner, cpu);
-        drop(state);
-        drop(queue);
+        let notify = queue.commit_change(previous_deadline, owner, cpu);
+        drop(guard);
         if let Some(owner) = notify {
             notify_owner(owner);
         }
@@ -215,12 +286,13 @@ impl DeadlineEvent {
     /// Cancel queued work and automatic rearm. A callback that has passed
     /// its generation check may still run to completion.
     pub fn cancel(&self) {
-        let Some(owner_queue) = QUEUES.get(self.owner.data() as usize) else {
+        let owner = self.state.owner();
+        if owner.data() as usize >= QUEUES.len() {
             // Such an event can never arm; cancellation remains a safe no-op.
             return;
-        };
-        let mut queue = owner_queue.lock_irqsave();
-        let mut state = self.state.lock_irqsave();
+        }
+        let mut guard = OwnerGuard::lock(owner);
+        let (queue, state) = guard.parts(&self.state);
         self.invalidate_pending();
         let Some(key) = state.queued() else {
             return;
@@ -233,9 +305,8 @@ impl DeadlineEvent {
             .expect("queued deadline node missing");
         let retired = node.event.take();
         *state = State::Spare(node);
-        let notify = queue.commit_change(previous_deadline, self.owner, cpu);
-        drop(state);
-        drop(queue);
+        let notify = queue.commit_change(previous_deadline, owner, cpu);
+        drop(guard);
         drop(retired);
         if let Some(owner) = notify {
             notify_owner(owner);
@@ -345,9 +416,7 @@ pub fn reprogram_local() {
 }
 
 fn reprogram_pinned(cpu: ProcessorId) {
-    debug_assert!(!CurrentIrqArch::is_irq_enabled());
-    let queue = QUEUES[cpu.data() as usize].lock_irqsave();
-    program_locked(cpu, &queue);
+    program_locked(cpu, OwnerGuard::local_irq_disabled(cpu).queue());
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -368,7 +437,8 @@ pub(crate) fn enter_idle() {
     }
     let cpu = owner.data();
     let replenish = crate::sched::idle::prepare_idle(cpu as usize);
-    let mut queue = QUEUES[cpu as usize].lock_irqsave();
+    let mut guard = OwnerGuard::local_irq_disabled(owner);
+    let queue = guard.queue();
     if !queue.ready {
         return;
     }
@@ -412,7 +482,7 @@ pub(crate) fn enter_idle() {
         cap
     };
     queue.idle_wake = Some(wake);
-    program_locked(owner, &queue);
+    program_locked(owner, queue);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -455,7 +525,8 @@ pub(crate) fn exit_idle(clockevent_ipi: bool) {
         return;
     };
     let skipped = {
-        let mut queue = QUEUES[cpu as usize].lock_irqsave();
+        let mut guard = OwnerGuard::local_irq_disabled(owner);
+        let queue = guard.queue();
         queue.idle_wake = None;
         queue.consume_ticks(now_ns())
     };
@@ -536,7 +607,8 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, context: &mut IrqContext) {
     let mut elapsed = 0;
     let mut maintenance = false;
     {
-        let mut queue = QUEUES[cpu.data() as usize].lock_irqsave();
+        let mut guard = OwnerGuard::local_irq_disabled(cpu);
+        let queue = guard.queue();
         if owner {
             // Queue before timekeeper, as in deadline programming. Publish
             // the global count before any AP can observe our idle bit clear.
@@ -570,18 +642,20 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, context: &mut IrqContext) {
         tick_handle_periodic(cpu, frame, context.current());
     }
     if fallback {
-        QUEUES[cpu.data() as usize].lock_irqsave().next_tick = now_ns().saturating_add(TICK_NS);
+        OwnerGuard::local_irq_disabled(cpu).queue().next_tick = now_ns().saturating_add(TICK_NS);
     }
     for _ in 0..MAX_CALLBACKS {
         let now = now_ns();
         let pending = {
-            let mut queue = QUEUES[cpu.data() as usize].lock_irqsave();
+            let mut guard = OwnerGuard::local_irq_disabled(cpu);
+            let queue = guard.queue();
             if queue.pending.first_key().is_none_or(|key| key.0 > now) {
                 // Commit the next clockevent while the observed head is stable.
-                program_locked(cpu, &queue);
+                program_locked(cpu, queue);
                 return;
             }
-            restore_spare(queue.pending.pop_first().unwrap())
+            let node = queue.pending.pop_first().unwrap();
+            restore_spare(&mut guard, node)
         };
         pending.dispatch(now);
     }
@@ -591,10 +665,10 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, context: &mut IrqContext) {
 
 /// Caller holds the owner queue. Restore the single spare before releasing it,
 /// so a remote arm can immediately reuse the node even while dispatch is pending.
-fn restore_spare(mut node: Box<Node>) -> Pending {
+fn restore_spare(guard: &mut OwnerGuard, mut node: Box<Node>) -> Pending {
     let event = node.event.take().expect("queued deadline event missing");
     let generation = {
-        let mut state = event.state.lock_irqsave();
+        let (_, state) = guard.parts(&event.state);
         assert_eq!(state.queued(), Some(node.key));
         *state = State::Spare(node);
         event.generation.load(Ordering::Relaxed)
@@ -606,28 +680,27 @@ impl Pending {
     fn dispatch(self, now: u64) {
         let Self { event, generation } = self;
         // Admission pairs with explicit arm/cancel. Once admitted, the
-        // callback runs without either lock and can change its own event.
+        // callback runs without the owner lock and can change its own event.
         if event.generation.load(Ordering::Acquire) != generation {
             return;
         }
         let Some(deadline) = event.callback.expire(now) else {
             return;
         };
-        let mut queue = QUEUES[event.owner.data() as usize].lock_irqsave();
-        let mut state = event.state.lock_irqsave();
+        let mut guard = OwnerGuard::lock(event.state.owner());
+        let (_, state) = guard.parts(&event.state);
         if event.generation.load(Ordering::Relaxed) != generation {
             return;
         }
         let key = (deadline, Arc::as_ptr(&event) as usize);
-        let State::Spare(mut node) = core::mem::replace(&mut *state, State::Queued(key)) else {
+        let State::Spare(mut node) = core::mem::replace(state, State::Queued(key)) else {
             unreachable!("a queued event must have a newer generation");
         };
         // The queue lock still excludes every mutation. Transfer the
         // dispatch reference back to the node without cloning it.
-        drop(state);
         node.key = key;
         node.event = Some(event);
-        queue.pending.insert(node);
+        guard.queue().pending.insert(node);
     }
 }
 
@@ -676,8 +749,9 @@ pub fn run_selftests() {
         let deadline = now.saturating_add(TICK_NS);
         let key = (deadline, Arc::as_ptr(&event) as usize);
         let pop = || {
-            let mut queue = QUEUES[event.owner.data() as usize].lock_irqsave();
-            restore_spare(queue.pending.remove(&key).unwrap())
+            let mut guard = OwnerGuard::lock(event.state.owner());
+            let node = guard.queue().pending.remove(&key).unwrap();
+            restore_spare(&mut guard, node)
         };
         event
             .arm(deadline)
@@ -704,10 +778,7 @@ pub fn run_selftests() {
         assert_eq!(probe.calls.load(Ordering::Relaxed), 0);
         latest.dispatch(deadline);
         assert_eq!(probe.calls.load(Ordering::Relaxed), 1);
-        assert!(
-            event.state.lock_irqsave().queued().is_some(),
-            "callback deadline must rearm"
-        );
+        assert!(queued_key(&event).is_some(), "callback deadline must rearm");
         event.cancel();
 
         // Pop atomically returns the spare. A new explicit arm can reuse it
@@ -725,7 +796,7 @@ pub fn run_selftests() {
         popped.dispatch(deadline);
         assert_eq!(probe.calls.load(Ordering::Relaxed), 2);
         assert_eq!(
-            event.state.lock_irqsave().queued().unwrap().0,
+            queued_key(&event).unwrap().0,
             deadline.saturating_add(2 * TICK_NS),
             "explicit callback arm must defeat automatic old rearm"
         );
@@ -738,10 +809,10 @@ pub fn run_selftests() {
         popped.dispatch(deadline);
         assert_eq!(probe.calls.load(Ordering::Relaxed), 3);
         assert!(
-            event.state.lock_irqsave().queued().is_none(),
+            queued_key(&event).is_none(),
             "callback cancel must prevent old rearm"
         );
-        assert!(!QUEUES[event.owner.data() as usize]
+        assert!(!QUEUES[event.state.owner().data() as usize]
             .lock_irqsave()
             .pending
             .contains_key(&key));
@@ -790,7 +861,7 @@ pub(crate) fn run_remote_owner_selftest() -> Option<bool> {
 
     fn exercise(event: &Arc<DeadlineEvent>, result: &ResultState, producer: ProcessorId) -> bool {
         if smp_get_processor_id() != producer
-            || producer == event.owner
+            || producer == event.state.owner()
             || result.abort.load(Ordering::Acquire)
             || KernelThreadMechanism::should_stop(&ProcessManager::current_pcb())
         {
@@ -803,8 +874,7 @@ pub(crate) fn run_remote_owner_selftest() -> Option<bool> {
                 return false;
             }
             event.cancel();
-            let state = event.state.lock_irqsave();
-            if state.queued().is_some()
+            if queued_key(event).is_some()
                 || event.generation.load(Ordering::Relaxed) != generation.wrapping_add(3)
                 || result.calls.load(Ordering::Acquire) != 0
             {
@@ -832,7 +902,7 @@ pub(crate) fn run_remote_owner_selftest() -> Option<bool> {
             if !matches!(result.callback_done.wait_for_completion_timeout(HZ as i64), Ok(left) if left > 0)
                 || result.abort.load(Ordering::Acquire)
                 || result.calls.load(Ordering::Acquire) != expected
-                || result.cpu.load(Ordering::Relaxed) != event.owner.data() as usize
+                || result.cpu.load(Ordering::Relaxed) != event.state.owner().data() as usize
                 || result.when.load(Ordering::Relaxed) < deadline
             {
                 return false;
@@ -949,7 +1019,7 @@ fn deadline_queue_selftest() {
 fn nonhead_reprogram_selftest(event: &Arc<DeadlineEvent>) {
     assert!(!CurrentIrqArch::is_irq_enabled());
     let cpu = smp_get_processor_id();
-    assert_eq!(event.owner, cpu);
+    assert_eq!(event.state.owner(), cpu);
     let next_tick = QUEUES[cpu.data() as usize].lock_irqsave().next_tick;
     assert!(next_tick < u64::MAX - 2);
     let attempts = &PROGRAM_ATTEMPTS[cpu.data() as usize];
@@ -967,8 +1037,16 @@ fn nonhead_reprogram_selftest(event: &Arc<DeadlineEvent>) {
     assert_eq!(attempts.load(Ordering::Relaxed) - before, 1);
 }
 
+fn queued_key(event: &DeadlineEvent) -> Option<Key> {
+    OwnerGuard::lock(event.state.owner())
+        .parts(&event.state)
+        .1
+        .queued()
+}
+
 fn state_spare_identity(event: &DeadlineEvent) -> usize {
-    match &*event.state.lock_irqsave() {
+    let mut guard = OwnerGuard::lock(event.state.owner());
+    match guard.parts(&event.state).1 {
         State::Spare(node) => &**node as *const Node as usize,
         State::Queued(_) => 0,
     }

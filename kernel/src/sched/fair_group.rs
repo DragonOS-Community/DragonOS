@@ -231,7 +231,7 @@ impl TaskGroup {
             if leaf.throttled {
                 leaf.unthrottle_bandwidth();
             }
-            leaf.retire_group(&self.entities[cpu]);
+            self.cfs[cpu].retire_group(rq, &self.entities[cpu]);
         }
     }
 

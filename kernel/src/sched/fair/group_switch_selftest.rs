@@ -6,6 +6,7 @@ use system_error::SystemError;
 #[derive(Default)]
 pub(crate) struct Report {
     pub(crate) setup: bool,
+    pub(crate) blocked_branch: bool,
     pub(crate) leaf_switch: bool,
     pub(crate) migration_sibling: bool,
     pub(crate) current_accounting: bool,
@@ -22,6 +23,7 @@ pub(crate) struct Report {
 impl Report {
     pub(crate) fn ok(&self) -> bool {
         self.setup
+            && self.blocked_branch
             && self.current_accounting
             && self.leaf_switch
             && self.migration_sibling
@@ -31,6 +33,98 @@ impl Report {
             && self.winner_b
             && self.cleanup
     }
+}
+
+// Bind only unpublished CPU-zero queues to the synthetic runqueue.
+fn blocked_branch() -> Result<bool, SystemError> {
+    const PERIOD: u64 = 1 << 20;
+    let cpu = ProcessorId::new(0);
+    let rq = Arc::try_new(CpuRunQueue::new(cpu)).map_err(|_| SystemError::ENOMEM)?;
+    let top = TaskGroup::try_new(None)?;
+    let bottom = TaskGroup::try_new(Some(top.clone()))?;
+    let root = rq.cfs_rq();
+    let parent = top.cfs_rq(cpu);
+    let child = bottom.cfs_rq(cpu);
+    let entity = bottom.entity(cpu);
+    let task = FairSchedEntity::try_new().map_err(|_| SystemError::ENOMEM)?;
+    task.force_mut().bind_task(&child, Some(&entity));
+    let ancestor = top.entity(cpu);
+    ancestor.force_mut().set_cfs(Arc::downgrade(&root));
+    for queue in [&root, &parent, &child] {
+        queue.force_mut().set_rq(Arc::downgrade(&rq));
+    }
+    let queues = [&child, &parent, &root];
+    let (locked, guard) = rq.self_lock();
+    locked.register_cfs_pelt_queue(child.clone());
+    // Attach blocked history, with no live task on the private queues.
+    locked.clock_pelt = PERIOD;
+    for queue in queues {
+        queue.force_mut().update_self_load_avg(PERIOD);
+    }
+    root.force_mut().attach_entity_load_avg(&ancestor);
+    parent.force_mut().attach_entity_load_avg(&entity);
+    task.force_mut().avg.load_avg = 128;
+    task.force_mut().avg.util_avg = 128;
+    task.force_mut().avg.runnable_avg = 128;
+    child.force_mut().attach_entity_load_avg(&task);
+    child.force_mut().update_task_group_load_avg();
+    for queue in [&parent, &child] {
+        queue.force_mut().throttled_count = 1;
+        queue.force_mut().throttled_clock_pelt = PERIOD;
+    }
+    locked.clock_pelt = 9 * PERIOD;
+    let frozen = CompletelyFairScheduler::update_blocked_averages(locked);
+    let mut ok = frozen.is_none()
+        && queues.iter().all(|q| q.on_pelt_list)
+        && child.avg.last_update_time == PERIOD
+        && bottom.load_avg.load(Ordering::Relaxed) == 128;
+    for queue in [&parent, &child] {
+        queue.force_mut().throttled_count = 0;
+        queue.force_mut().throttled_clock_pelt_time = 8 * PERIOD;
+    }
+    locked.clock_pelt += 32 * PERIOD;
+    let resumed = CompletelyFairScheduler::update_blocked_averages(locked);
+    let contribution = child.tg_load_avg_contrib;
+    ok &= resumed.is_none()
+        && queues.iter().all(|q| q.on_pelt_list)
+        && child.avg.last_update_time == 33 * PERIOD
+        && child.propagate == 0
+        && parent.propagate == 0
+        && entity.avg.last_update_time == 33 * PERIOD
+        && ancestor.avg.last_update_time == 41 * PERIOD
+        && [&entity, &ancestor]
+            .iter()
+            .all(|se| se.avg.load_avg > 0 && se.avg.runnable_avg > 0 && se.avg.util_avg > 0)
+        && (1..128).contains(&contribution)
+        && bottom.load_avg.load(Ordering::Relaxed) == contribution;
+
+    // Retirement can precede the last dequeue. Only the first eligible
+    // retirement may subtract the outstanding blocked contribution.
+    child.force_mut().h_nr_running = 1;
+    child.retire_group(locked, &entity);
+    ok &= child.on_pelt_list && bottom.load_avg.load(Ordering::Relaxed) == contribution;
+    task.force_mut()
+        .update_load_avg(child.force_mut(), 33 * PERIOD);
+    child.force_mut().detach_entity_load_avg(&task);
+    child.force_mut().h_nr_running = 0;
+    bottom.retired.store(true, Ordering::Release);
+    top.retired.store(true, Ordering::Release);
+    CompletelyFairScheduler::retire_ancestors(locked, Some(bottom.clone()));
+    ok &= !child.on_pelt_list && bottom.load_avg.load(Ordering::Relaxed) == 0;
+    CompletelyFairScheduler::retire_ancestors(locked, Some(bottom.clone()));
+    ok &= bottom.load_avg.load(Ordering::Relaxed) == 0 && child.tg_load_avg_contrib == 0;
+    ok &= entity.avg.last_update_time == 0 && parent.avg.util_avg == 0;
+    ok &= ancestor.avg.last_update_time == 0 && root.avg.util_avg == 0;
+    // Queue and entity sums round independently during decay. Allow any
+    // residual history to expire before checking that the list is empty.
+    locked.clock_pelt += 2048 * PERIOD;
+    let drained = CompletelyFairScheduler::update_blocked_averages(locked);
+    ok &= drained.is_none()
+        && queues
+            .iter()
+            .all(|q| !q.on_pelt_list && q.pelt_node.is_some());
+    drop(guard);
+    Ok(ok)
 }
 
 // Use an unpublished queue so the synthetic clock never reaches a live rq.
@@ -65,7 +159,7 @@ fn current_accounting(other: &FairSchedEntity) -> Result<bool, SystemError> {
     ok &= queue.update_self_load_avg(PERIOD) != 0
         && queue.avg.runnable_sum > 0
         && queue.avg.util_sum == 0;
-    ok &= queue.update_self_load_avg(PERIOD / 2) == 0 && queue.last_update_time_copy == PERIOD / 2;
+    ok &= queue.update_self_load_avg(PERIOD / 2) == 0 && queue.avg.last_update_time == PERIOD / 2;
     Ok(ok)
 }
 
@@ -96,6 +190,7 @@ pub(crate) fn run() -> Result<Report, SystemError> {
     let dead_queues = [Arc::downgrade(&root), Arc::downgrade(&child)];
     let dead_rq = Arc::downgrade(&rq);
     let mut report = Report {
+        blocked_branch: blocked_branch()?,
         current_accounting: current_accounting(&one)?,
         ..Report::default()
     };

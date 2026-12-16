@@ -79,25 +79,33 @@ impl<T> SpinLock<T> {
 
     #[inline(always)]
     pub fn lock(&self) -> SpinLockGuard<'_, T> {
-        let mut spins: u32 = 0;
-        loop {
-            let res = self.try_lock();
-            if let Ok(res) = res {
-                return res;
-            }
-            spins = spins.wrapping_add(1);
-            if spins & 0x3ff == 0 {
-                // 争用期间让本 CPU 仍能应答 TLB shootdown（见 spinlock_hook）。
-                crate::libs::spinlock_hook::run(self as *const _ as usize);
-            }
-            spin_loop();
-        }
+        self.lock_with(Self::try_lock)
     }
 
     pub fn lock_irqsave(&self) -> SpinLockGuard<'_, T> {
+        self.lock_with(Self::try_lock_irqsave)
+    }
+
+    /// # Safety
+    /// The caller must keep local IRQs masked through all retries and unlock.
+    #[inline]
+    pub(crate) unsafe fn lock_irq_disabled(&self) -> SpinLockGuard<'_, T> {
+        self.lock_with(|lock| {
+            // SAFETY: The caller masks IRQs. Each attempt executes a CAS
+            // and rolls back preemption before retrying on failure.
+            unsafe { ProcessManager::irq_lock_enter_disabled() };
+            lock.try_lock_pinned(None)
+        })
+    }
+
+    #[inline(always)]
+    fn lock_with<'a>(
+        &'a self,
+        attempt: impl Fn(&'a Self) -> Result<SpinLockGuard<'a, T>, SystemError>,
+    ) -> SpinLockGuard<'a, T> {
         let mut spins: u32 = 0;
         loop {
-            if let Ok(guard) = self.try_lock_irqsave() {
+            if let Ok(guard) = attempt(self) {
                 return guard;
             }
             spins = spins.wrapping_add(1);
@@ -118,42 +126,34 @@ impl<T> SpinLock<T> {
     }
 
     pub fn try_lock(&self) -> Result<SpinLockGuard<'_, T>, SystemError> {
-        // 先增加自旋锁持有计数
         ProcessManager::preempt_disable();
-
-        if self.inner_try_lock() {
-            return Ok(SpinLockGuard {
-                lock: self,
-                irq_flag: None,
-            });
-        }
-
-        // 如果加锁失败恢复自旋锁持有计数
-        ProcessManager::preempt_enable();
-
-        return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
-    }
-
-    fn inner_try_lock(&self) -> bool {
-        let res = self
-            .lock
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok();
-        return res;
+        self.try_lock_pinned(None)
     }
 
     pub fn try_lock_irqsave(&self) -> Result<SpinLockGuard<'_, T>, SystemError> {
         // SAFETY: Acquisition executes a CAS. Failure rolls back before IRQ restore.
-        let irq_guard = unsafe { ProcessManager::irq_lock_enter() };
-        if self.inner_try_lock() {
+        let irq = unsafe { ProcessManager::irq_lock_enter() };
+        self.try_lock_pinned(Some(irq))
+    }
+
+    #[inline]
+    fn try_lock_pinned(
+        &self,
+        irq_flag: Option<IrqFlagsGuard>,
+    ) -> Result<SpinLockGuard<'_, T>, SystemError> {
+        if self
+            .lock
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
             return Ok(SpinLockGuard {
                 lock: self,
-                irq_flag: Some(irq_guard),
+                irq_flag,
             });
         }
         ProcessManager::preempt_enable();
-        drop(irq_guard);
-        return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
+        drop(irq_flag);
+        Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
     }
 
     /// 强制解锁，并且不更改preempt count

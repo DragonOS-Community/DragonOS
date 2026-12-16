@@ -5,7 +5,7 @@ use super::Scheduler;
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn prepare_idle(cpu: usize) -> Option<u64> {
     let queue = super::cpu_rq(cpu);
-    let (rq, _guard) = queue.self_lock();
+    let (rq, _guard) = queue.lock_irq_disabled();
     super::loadavg::fold_active(rq);
     rq.rt.replenishment_deadline()
 }

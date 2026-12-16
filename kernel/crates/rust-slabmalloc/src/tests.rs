@@ -67,6 +67,32 @@ impl<'a> PageProvider<'a> for Pager {
 }
 
 #[test]
+fn size_classes_match_layout_boundaries() {
+    // Include alignments larger than the slot and larger than a page.
+    // These layouts still use the original power-of-two class and search
+    // for an aligned address within it.
+    let strides = [
+        8usize, 16, 32, 64, 128, 176, 208, 256, 320, 512, 1024, 1280, 2048,
+    ];
+    for shift in 0..usize::BITS {
+        let align = 1usize << shift;
+        for size in (0..=2049).chain([isize::MAX as usize]) {
+            let Ok(layout) = Layout::from_size_align(size, align) else {
+                continue;
+            };
+            let expected = strides.iter().position(|&stride| {
+                stride >= size && (stride.is_power_of_two() || stride.is_multiple_of(align))
+            });
+            assert_eq!(ZoneAllocator::class_index(layout), expected, "{layout:?}");
+            assert_eq!(
+                ZoneAllocator::allocation_size(layout),
+                expected.map(|i| strides[i])
+            );
+        }
+    }
+}
+
+#[test]
 fn check_size() {
     assert_eq!(
         OBJECT_PAGE_SIZE as usize,

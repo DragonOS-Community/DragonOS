@@ -36,6 +36,8 @@ pub use self::route::{Route, RouteTableFull, Routes};
 pub use self::socket_set::SocketSetStorage;
 pub use self::socket_set::{SocketHandle, SocketSet, SocketStorage};
 #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
-pub use self::socket_set::{TcpIngressHandler, TcpIngressResult, TcpListenRegistry};
+pub use self::socket_set::{
+    TcpControlSegment, TcpIngressHandler, TcpIngressResult, TcpListenRegistry,
+};
 #[cfg(all(feature = "alloc", feature = "socket-udp"))]
 pub use self::socket_set::{UdpIngressHandler, UdpIngressResult};

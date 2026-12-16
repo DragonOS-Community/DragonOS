@@ -81,13 +81,13 @@ pub(crate) fn task_sched_runtime(task: &ProcessControlBlock) -> u64 {
         if task.sched_info().on_cpu() != Some(cpu) {
             continue;
         }
-        if core::ptr::eq(Arc::as_ptr(&rq.current()), task)
+        if core::ptr::eq(Arc::as_ptr(rq.current()), task)
             && task.sched_info().on_rq() == super::OnRq::Queued
         {
             rq.update_rq_clock();
             match task.sched_info().sched_class() {
                 SchedClass::Fair => {
-                    super::fair::CompletelyFairScheduler::update_current_chain(&rq.current())
+                    super::fair::CompletelyFairScheduler::update_current_chain(rq.current())
                 }
                 SchedClass::Realtime => {
                     super::realtime::RealtimeScheduler::update_bandwidth(rq, SchedClass::Realtime)

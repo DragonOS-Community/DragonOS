@@ -294,7 +294,10 @@ pub(crate) fn run() -> Result<Report, SystemError> {
             .set_state(crate::process::ProcessState::Runnable);
         first.sched_info().set_on_rq(OnRq::Queued);
         second.sched_info().set_on_rq(OnRq::Queued);
-        locked.set_current(Arc::downgrade(&first));
+        let owners = Arc::strong_count(&first);
+        locked.set_current(&first);
+        assert!(locked.is_current(&first));
+        assert_eq!(Arc::strong_count(&first), owners + 1);
         // Private count only: add_nr_running() would alter global loadavg.
         locked.nr_running.store(2, Ordering::Relaxed);
         let base = 1_000_000_000;
@@ -377,7 +380,10 @@ pub(crate) fn run() -> Result<Report, SystemError> {
         root.force_mut().inner_dequeue_entity(&competitor);
         root.force_mut().account_entity_dequeue(&competitor);
         competitor.force_mut().on_rq = OnRq::None;
-        locked.set_current(Arc::downgrade(&second));
+        let owners = Arc::strong_count(&first);
+        locked.set_current(&second);
+        assert_eq!(Arc::strong_count(&first), owners - 1);
+        assert!(locked.is_current(&second));
         second.sched_info().set_on_rq(OnRq::Migrating);
         child
             .force_mut()
@@ -428,7 +434,9 @@ pub(crate) fn run() -> Result<Report, SystemError> {
                 .upgrade()
                 .map_or(PeltDisposition::Retire, PeltDisposition::Recycle)
         });
-        locked.set_current(Weak::new());
+        let owners = Arc::strong_count(&second);
+        locked.current = None;
+        assert_eq!(Arc::strong_count(&second), owners - 1);
         locked.nr_running.store(0, Ordering::Relaxed);
         root.force_mut().h_nr_running = 0;
         child.force_mut().h_nr_running = 0;

@@ -685,7 +685,7 @@ impl ProcessManager {
             let should_kick = if cpu_id != current_cpu_id {
                 let rq = cpu_rq(cpu_id.data() as usize);
                 let (rq, _guard) = rq.self_lock();
-                Arc::ptr_eq(&rq.current(), pcb)
+                rq.is_current(pcb)
             } else {
                 false
             };

@@ -106,7 +106,7 @@ impl ProcessManager {
                 // target rq lock; if schedule() won the race and dequeued it,
                 // fall through to the full enqueue path below.
                 if pcb.sched_info().on_rq() == OnRq::Queued {
-                    if !Arc::ptr_eq(&rq.current(), pcb) {
+                    if !rq.is_current(pcb) {
                         rq.update_rq_clock();
                         rq.check_preempt_current(pcb, WakeupFlags::WF_TTWU);
                     }
@@ -418,7 +418,7 @@ impl ProcessManager {
             }
 
             let queued = pcb.sched_info().on_rq() == OnRq::Queued;
-            let running = Arc::ptr_eq(&rq.current(), pcb);
+            let running = rq.is_current(pcb);
             // The final switch-out removes a dead Fair entity's PELT
             // contribution. Linux still permits scheduler parameter updates
             // for dead tasks, but such an off-rq task must not be attached
@@ -584,7 +584,7 @@ impl ProcessManager {
         };
 
         let queued = pcb.sched_info().on_rq() == OnRq::Queued;
-        let running = Arc::ptr_eq(&rq.current(), pcb);
+        let running = rq.is_current(pcb);
         // Mirrors the `account_class_change` reasoning in `update_scheduler`:
         // a dead task that has left the runqueue already had its PELT
         // contribution removed by the final switch-out, so reweighting it
@@ -746,7 +746,7 @@ impl ProcessManager {
             let (rq, _rq_guard) = rq.lock_under_pi(&pi_guard);
             if pcb.sched_info().on_rq() == OnRq::Queued {
                 let local = prev_cpu == smp_get_processor_id();
-                if !Arc::ptr_eq(&rq.current(), pcb) {
+                if !rq.is_current(pcb) {
                     if local {
                         rq.update_rq_clock();
                         rq.check_preempt_current(pcb, WakeupFlags::WF_TTWU);

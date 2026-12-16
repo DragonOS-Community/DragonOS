@@ -298,7 +298,7 @@ pub(crate) fn attach_cpu_group(task: &Arc<ProcessControlBlock>, group: Option<Ar
         let class = task.sched_info().sched_class();
         let fair = class == SchedClass::Fair;
         let queued = task.sched_info().on_rq() == OnRq::Queued;
-        let current = Arc::ptr_eq(&rq.current(), task);
+        let current = rq.is_current(task);
         if current {
             match class {
                 SchedClass::Stop => rq.account_stop_runtime(task),

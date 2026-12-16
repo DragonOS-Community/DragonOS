@@ -84,12 +84,20 @@ impl Queue {
         periods
     }
 
-    /// The periodic tick shares the clockevent with queued deadlines.
+    fn event_deadline(&self) -> Option<u64> {
+        self.pending.first_key().map(|key| key.0)
+    }
+
     fn next_deadline(&self) -> u64 {
+        self.effective_deadline(self.event_deadline())
+    }
+
+    /// The periodic tick shares the clockevent with queued deadlines.
+    fn effective_deadline(&self, event: Option<u64>) -> u64 {
         let tick = self.next_tick;
         #[cfg(target_arch = "x86_64")]
         let tick = self.idle_wake.unwrap_or(tick);
-        self.pending.first_key().map_or(tick, |key| key.0.min(tick))
+        event.map_or(tick, |deadline| deadline.min(tick))
     }
 
     /// Decide under the owner lock. The producer can migrate as soon as the
@@ -100,13 +108,14 @@ impl Queue {
         owner: ProcessorId,
         cpu: ProcessorId,
     ) -> Option<ProcessorId> {
-        if previous == self.next_deadline() {
+        let next = self.next_deadline();
+        if previous == next {
             return None;
         }
         if cpu != owner {
             return Some(owner);
         }
-        program_locked(cpu, self);
+        program_next(cpu, self, next, now_ns);
         None
     }
 }
@@ -554,6 +563,11 @@ pub(crate) fn kick_timer_owner(expire_jiffies: u64) {
 }
 
 fn program_locked(cpu: ProcessorId, queue: &Queue) {
+    program_next(cpu, queue, queue.next_deadline(), now_ns);
+}
+
+// The owner lock keeps the selected deadline stable through device programming.
+fn program_next(cpu: ProcessorId, queue: &Queue, next: u64, sample: impl FnOnce() -> u64) {
     if !queue.ready {
         return;
     }
@@ -566,8 +580,7 @@ fn program_locked(cpu: ProcessorId, queue: &Queue) {
         crate::driver::clocksource::timer_riscv::program_deadline_delta(TICK_NS);
         return;
     }
-    let next = queue.next_deadline();
-    let delta = next.saturating_sub(now_ns()).max(1);
+    let delta = next.saturating_sub(sample()).max(1);
     #[cfg(target_arch = "x86_64")]
     crate::arch::driver::apic::apic_timer::program_deadline_delta(delta);
     #[cfg(target_arch = "riscv64")]
@@ -645,17 +658,19 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, context: &mut IrqContext) {
         OwnerGuard::local_irq_disabled(cpu).queue().next_tick = now_ns().saturating_add(TICK_NS);
     }
     for _ in 0..MAX_CALLBACKS {
-        let now = now_ns();
-        let pending = {
+        let (pending, now) = {
             let mut guard = OwnerGuard::local_irq_disabled(cpu);
             let queue = guard.queue();
-            if queue.pending.first_key().is_none_or(|key| key.0 > now) {
-                // Commit the next clockevent while the observed head is stable.
-                program_locked(cpu, queue);
+            // Sample after acquiring the queue. A remote publisher may have
+            // replaced the head while we waited for the lock.
+            let event = queue.event_deadline();
+            let now = now_ns();
+            if event.is_none_or(|deadline| deadline > now) {
+                program_next(cpu, queue, queue.effective_deadline(event), || now);
                 return;
             }
             let node = queue.pending.pop_first().unwrap();
-            restore_spare(&mut guard, node)
+            (restore_spare(&mut guard, node), now)
         };
         pending.dispatch(now);
     }

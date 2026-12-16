@@ -73,9 +73,6 @@ pub struct FairSchedEntity {
 
     pub depth: u32,
 
-    /// 指向自身
-    self_ref: Weak<FairSchedEntity>,
-
     /// 所在的CFS运行队列
     cfs_rq: Weak<CfsRunQueue>,
 
@@ -105,9 +102,8 @@ impl FairSchedEntity {
     /// to a runqueue. Failure drops any already prepared node normally.
     pub fn try_new() -> Result<Arc<Self>, core::alloc::AllocError> {
         let timeline_node = FairTreeNode::try_new()?;
-        let ret = Arc::try_new(Self {
+        Arc::try_new(Self {
             parent: Weak::new(),
-            self_ref: Weak::new(),
             pcb: Weak::new(),
             cfs_rq: Weak::new(),
             my_cfs_rq: None,
@@ -128,17 +124,7 @@ impl FairSchedEntity {
             depth: Default::default(),
             runnable_weight: Default::default(),
             timeline_node: Some(timeline_node),
-        })?;
-
-        ret.force_mut().self_ref = Arc::downgrade(&ret);
-
-        Ok(ret)
-    }
-}
-
-impl FairSchedEntity {
-    pub fn self_arc(&self) -> Arc<FairSchedEntity> {
-        self.self_ref.upgrade().unwrap()
+        })
     }
 
     #[inline]
@@ -215,29 +201,9 @@ impl FairSchedEntity {
         self.my_cfs_rq.as_ref().is_some_and(|rq| rq.is_idle())
     }
 
-    pub fn clear_buddies(&self) {
-        let mut se = self.self_arc();
-
-        Self::for_each_in_group(&mut se, |se| {
-            let binding = se.cfs_rq();
-            let cfs_rq = binding.force_mut();
-
-            if let Some(next) = cfs_rq.next.upgrade() {
-                if !Arc::ptr_eq(&next, se) {
-                    return false;
-                }
-            }
-            cfs_rq.next = Weak::new();
-            true
-        });
-    }
-
-    pub fn calculate_delta_fair(&self, delta: u64) -> u64 {
+    pub fn calculate_delta_fair(&mut self, delta: u64) -> u64 {
         if unlikely(self.load.weight != LoadWeight::NICE_0_LOAD) {
-            return self
-                .force_mut()
-                .load
-                .calculate_delta(delta, LoadWeight::NICE_0_LOAD);
+            return self.load.calculate_delta(delta, LoadWeight::NICE_0_LOAD);
         };
 
         delta
@@ -322,12 +288,6 @@ pub struct CfsRunQueue {
 
     /// 当前运行的调度实体
     current: Weak<FairSchedEntity>,
-    /// 下一个调度的实体
-    next: Weak<FairSchedEntity>,
-    /// 最后的调度实体
-    last: Weak<FairSchedEntity>,
-    /// 跳过运行的调度实体
-    skip: Weak<FairSchedEntity>,
 
     avg_load: i64,
     avg_vruntime: i64,
@@ -372,9 +332,6 @@ impl CfsRunQueue {
             idle_nr_running: 0,
             idle_h_nr_running: 0,
             current: Weak::new(),
-            next: Weak::new(),
-            last: Weak::new(),
-            skip: Weak::new(),
             avg_load: 0,
             avg_vruntime: 0,
             avg: SchedulerAvg::default(),
@@ -606,11 +563,6 @@ impl CfsRunQueue {
         self.current = curr
     }
 
-    #[inline]
-    pub fn next(&self) -> Option<Arc<FairSchedEntity>> {
-        self.next.upgrade()
-    }
-
     pub fn task_group(&self) -> Arc<TaskGroup> {
         self.task_group.upgrade().unwrap()
     }
@@ -809,7 +761,7 @@ impl CfsRunQueue {
     #[allow(dead_code)]
     pub fn sched_vslice(&self, entity: Arc<FairSchedEntity>) -> u64 {
         let slice = self.sched_slice(entity.clone());
-        return entity.calculate_delta_fair(slice);
+        return entity.force_mut().calculate_delta_fair(slice);
     }
 
     /// ## 计算调度任务的实际运行时间片大小
@@ -848,8 +800,6 @@ impl CfsRunQueue {
         slice
     }
 
-    /// ## 在时间片到期时检查当前任务是否需要被抢占，
-    /// 如果需要，则抢占当前任务，并确保不会由于与其他任务的“好友偏爱（buddy favours）”而重新选举为下一个运行的任务。
     pub fn check_preempt_tick(&mut self, curr: &Arc<FairSchedEntity>) {
         let delta_exec = curr
             .sum_exec_runtime
@@ -880,15 +830,6 @@ impl CfsRunQueue {
 
         if !Arc::ptr_eq(&next, curr) {
             self.rq().resched_current();
-            self.clear_buddies(curr);
-        }
-    }
-
-    pub fn clear_buddies(&mut self, se: &Arc<FairSchedEntity>) {
-        if let Some(next) = self.next.upgrade() {
-            if Arc::ptr_eq(&next, se) {
-                se.clear_buddies();
-            }
         }
     }
 
@@ -912,40 +853,25 @@ impl CfsRunQueue {
 
     /// 更新当前调度实体的运行时间统计信息
     pub fn update_current(&mut self) {
-        let curr = self.current();
-        if unlikely(curr.is_none()) {
-            return;
-        }
-
+        let Some(curr) = self.current() else { return };
         let now = self.rq().clock_task();
-        let curr = curr.unwrap();
-
         if unlikely(now <= curr.exec_start) {
-            // warn!(
-            //     "update_current return now <= curr.exec_start now {now} execstart {}",
-            //     curr.exec_start
-            // );
             return;
         }
 
         let delta_exec = now - curr.exec_start;
-
-        let curr = curr.force_mut();
-
-        curr.exec_start = now;
-
-        curr.sum_exec_runtime += delta_exec;
-        if curr.is_task() {
-            let task = curr.pcb();
+        let entity = curr.force_mut();
+        entity.exec_start = now;
+        entity.sum_exec_runtime += delta_exec;
+        if entity.is_task() {
+            let task = entity.pcb();
             task.add_sum_exec_runtime(delta_exec);
             task.account_cgroup_runtime(delta_exec);
         }
 
-        // 根据实际运行时长加权增加虚拟运行时长
-        curr.vruntime += curr.calculate_delta_fair(delta_exec);
-        self.update_deadline(&curr.self_arc());
-        self.update_min_vruntime();
-
+        entity.vruntime += entity.calculate_delta_fair(delta_exec);
+        self.update_deadline(&curr);
+        self.update_min_vruntime_with_current(Some(&curr));
         self.account_cfs_rq_runtime(delta_exec);
     }
 
@@ -997,40 +923,26 @@ impl CfsRunQueue {
             return;
         }
 
-        se.force_mut().slice = SYSCTL_SHCED_BASE_SLICE.load(Ordering::SeqCst);
-
-        se.force_mut().deadline = se.vruntime + se.calculate_delta_fair(se.slice);
+        let se = se.force_mut();
+        se.slice = SYSCTL_SHCED_BASE_SLICE.load(Ordering::SeqCst);
+        se.deadline = se.vruntime + se.calculate_delta_fair(se.slice);
 
         if self.nr_running > 1 {
             self.rq().resched_current();
-            self.clear_buddies(se);
         }
     }
 
     /// ## 更新最小虚拟运行时间
     pub fn update_min_vruntime(&mut self) {
-        let curr = self.current();
+        self.update_min_vruntime_with_current(self.current().as_deref());
+    }
 
-        let mut vruntime = self.min_vruntime;
-        let mut curr_on_rq = false;
-
-        if let Some(curr) = curr.as_ref() {
-            if curr.on_rq() {
-                vruntime = curr.vruntime;
-                curr_on_rq = true;
-            }
+    fn update_min_vruntime_with_current(&mut self, curr: Option<&FairSchedEntity>) {
+        let running = curr.filter(|se| se.on_rq()).map(|se| se.vruntime);
+        let queued = self.entities.leftmost().map(|se| se.vruntime);
+        if let Some(vruntime) = running.into_iter().chain(queued).min() {
+            self.min_vruntime = self.__update_min_vruntime(vruntime);
         }
-
-        // 找到最小虚拟运行时间的调度实体
-        if let Some(se) = self.entities.leftmost() {
-            if !curr_on_rq {
-                vruntime = se.vruntime;
-            } else {
-                vruntime = vruntime.min(se.vruntime);
-            }
-        }
-
-        self.min_vruntime = self.__update_min_vruntime(vruntime);
     }
 
     fn __update_min_vruntime(&mut self, vruntime: u64) -> u64 {
@@ -1358,8 +1270,6 @@ impl CfsRunQueue {
 
         se.force_mut().update_runnable();
 
-        self.clear_buddies(se);
-
         self.update_entity_lag(se);
 
         if let Some(curr) = self.current() {
@@ -1408,8 +1318,6 @@ impl CfsRunQueue {
 
     /// 将下一个运行的task设置为current
     pub fn set_next_entity(&mut self, se: &Arc<FairSchedEntity>) {
-        self.clear_buddies(se);
-
         if se.on_rq() {
             self.inner_dequeue_entity(se);
             self.update_load_avg(se, UpdateAvgFlags::UPDATE_TG);
@@ -1438,9 +1346,10 @@ impl CfsRunQueue {
     fn update_entity_lag(&mut self, se: &Arc<FairSchedEntity>) {
         let lag = self.avg_vruntime() as i64 - se.vruntime as i64;
 
+        let se = se.force_mut();
         let limit = se.calculate_delta_fair((TICK_NESC as u64).max(2 * se.slice)) as i64;
 
-        se.force_mut().vlag = if lag < -limit {
+        se.vlag = if lag < -limit {
             -limit
         } else if lag > limit {
             limit
@@ -1656,19 +1565,9 @@ impl CfsRunQueue {
         &self,
         curr: Option<&Arc<FairSchedEntity>>,
     ) -> Option<Arc<FairSchedEntity>> {
-        if SCHED_FEATURES.contains(SchedFeature::NEXT_BUDDY) {
-            if let Some(next) = self.next() {
-                if self.entity_eligible(&next) {
-                    return Some(next);
-                }
-            }
-        }
-
-        let picked = self
-            .pick_eevdf_entity(curr)
+        self.pick_eevdf_entity(curr)
             .or_else(|| self.entities.leftmost())
-            .or_else(|| curr.cloned().filter(|se| se.on_rq()));
-        picked
+            .or_else(|| curr.filter(|se| se.on_rq()).cloned())
     }
 
     /// pick下一个运行的task
@@ -2005,7 +1904,6 @@ impl Scheduler for CompletelyFairScheduler {
     ) {
         let se = pcb.sched_info().sched_entity();
         let mut idle_h_nr_running = se.is_idle();
-        let task_sleep = flags.contains(DequeueFlag::DEQUEUE_SLEEP);
         let was_sched_idle = rq.sched_idle_rq();
 
         let mut cursor = Some(se);
@@ -2021,13 +1919,6 @@ impl Scheduler for CompletelyFairScheduler {
             }
             cursor = entity.parent();
             if cfs.load.weight > 0 {
-                if task_sleep {
-                    if let Some(parent) = &cursor {
-                        if cfs.throttled_count == 0 {
-                            parent.cfs_rq().force_mut().next = Arc::downgrade(parent);
-                        }
-                    }
-                }
                 break;
             }
             flags |= DequeueFlag::DEQUEUE_SLEEP;
@@ -2061,8 +1952,6 @@ impl Scheduler for CompletelyFairScheduler {
             return;
         }
 
-        cfs_rq.clear_buddies(&se);
-
         rq.update_rq_clock();
 
         cfs_rq.update_current();
@@ -2080,7 +1969,7 @@ impl Scheduler for CompletelyFairScheduler {
     fn check_preempt_current(
         rq: &mut CpuRunQueue,
         pcb: &Arc<crate::process::ProcessControlBlock>,
-        wake_flags: WakeupFlags,
+        _wake_flags: WakeupFlags,
     ) {
         if Self::task_throttled(pcb) {
             return;
@@ -2092,29 +1981,6 @@ impl Scheduler for CompletelyFairScheduler {
         if unlikely(Arc::ptr_eq(&se, &pse)) {
             return;
         }
-
-        // TODO:https://code.dragonos.org.cn/xref/linux-6.6.21/kernel/sched/fair.c#8160
-
-        let _next_buddy_mark = if SCHED_FEATURES.contains(SchedFeature::NEXT_BUDDY)
-            && !wake_flags.contains(WakeupFlags::WF_FORK)
-        {
-            FairSchedEntity::for_each_in_group(&mut pse, |se| {
-                if !se.on_rq() {
-                    return false;
-                }
-
-                if se.is_idle() {
-                    return false;
-                }
-
-                se.cfs_rq().force_mut().next = Arc::downgrade(se);
-
-                true
-            });
-            true
-        } else {
-            false
-        };
 
         if curr.flags().contains(ProcessFlags::NEED_SCHEDULE) {
             return;

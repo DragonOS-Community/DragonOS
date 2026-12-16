@@ -249,24 +249,20 @@ pub fn select_task_rq(
     fallback_cpu
 }
 
-lazy_static! {
-    pub static ref SCHED_FEATURES: SchedFeature = SchedFeature::GENTLE_FAIR_SLEEPERS
-        | SchedFeature::START_DEBIT
-        | SchedFeature::LAST_BUDDY
-        | SchedFeature::CACHE_HOT_BUDDY
-        | SchedFeature::WAKEUP_PREEMPTION
-        | SchedFeature::NONTASK_CAPACITY
-        | SchedFeature::TTWU_QUEUE
-        | SchedFeature::SIS_UTIL
-        | SchedFeature::RT_PUSH_IPI
-        | SchedFeature::PLACE_LAG
-        | SchedFeature::PLACE_DEADLINE_INITIAL
-        | SchedFeature::RUN_TO_PARITY
-        | SchedFeature::ALT_PERIOD
-        | SchedFeature::BASE_SLICE
-        | SchedFeature::UTIL_EST
-        | SchedFeature::UTIL_EST_FASTUP;
-}
+pub const SCHED_FEATURES: SchedFeature = SchedFeature::GENTLE_FAIR_SLEEPERS
+    .union(SchedFeature::START_DEBIT)
+    .union(SchedFeature::WAKEUP_PREEMPTION)
+    .union(SchedFeature::NONTASK_CAPACITY)
+    .union(SchedFeature::TTWU_QUEUE)
+    .union(SchedFeature::SIS_UTIL)
+    .union(SchedFeature::RT_PUSH_IPI)
+    .union(SchedFeature::PLACE_LAG)
+    .union(SchedFeature::PLACE_DEADLINE_INITIAL)
+    .union(SchedFeature::RUN_TO_PARITY)
+    .union(SchedFeature::ALT_PERIOD)
+    .union(SchedFeature::BASE_SLICE)
+    .union(SchedFeature::UTIL_EST)
+    .union(SchedFeature::UTIL_EST_FASTUP);
 
 pub trait Scheduler {
     /// ## 加入当任务进入可运行状态时调用。它将调度实体（任务）放到红黑树中，增加nr_running变量的值。
@@ -1117,12 +1113,6 @@ bitflags! {
         const GENTLE_FAIR_SLEEPERS = 1 << 0;
         /// 将新任务排在前面，以避免已经运行的任务被饿死
         const START_DEBIT = 1 << 1;
-        /// 在调度时优先选择上次唤醒的任务，因为它可能会访问之前唤醒的任务所使用的数据，从而提高缓存局部性。
-        const NEXT_BUDDY = 1 << 2;
-        /// 在调度时优先选择上次运行的任务，因为它可能会访问与之前运行的任务相同的数据，从而提高缓存局部性。
-        const LAST_BUDDY = 1 << 3;
-        /// 认为任务的伙伴（buddy）在缓存中是热点，减少缓存伙伴被迁移的可能性，从而提高缓存局部性。
-        const CACHE_HOT_BUDDY = 1 << 4;
         /// 允许唤醒时抢占当前任务。
         const WAKEUP_PREEMPTION = 1 << 5;
         /// 基于任务未运行时间来减少 CPU 的容量。

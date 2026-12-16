@@ -773,8 +773,7 @@ impl ProcessManager {
                 .set_cpus_allowed(current_pcb.sched_info().cpus_allowed());
         }
         if let Some(cpus_allowed) = clone_args.cpus_allowed.as_ref() {
-            pcb.sched_info()
-                .set_cpus_allowed(cpus_allowed.try_clone().map_err(|_| SystemError::ENOMEM)?);
+            pcb.sched_info().set_cpus_allowed(cpus_allowed.clone());
         }
         clone_args.validate_requested_target_cpu(&pcb.sched_info().cpus_allowed())?;
 

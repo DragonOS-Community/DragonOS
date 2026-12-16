@@ -133,19 +133,16 @@ impl PiProtected {
 }
 
 impl ProcessSchedulerInfo {
-    fn default_cpus_allowed() -> Result<CpuMask, SystemError> {
+    fn default_cpus_allowed() -> CpuMask {
         if crate::smp::cpu::smp_cpu_manager_initialized() {
-            return crate::smp::cpu::smp_cpu_manager()
-                .possible_cpus()
-                .try_clone()
-                .map_err(|_| SystemError::ENOMEM);
+            return crate::smp::cpu::smp_cpu_manager().possible_cpus().clone();
         }
 
         // Process management initialization happens before SMP topology
         // initialization. Fall back to “runnable on the current boot CPU” here,
         // and converge to a more precise mask later during explicit
         // initialization (e.g. idle/per-cpu kthread).
-        CpuMask::try_from_cpu(current_cpu_id()).map_err(|_| SystemError::ENOMEM)
+        CpuMask::from_cpu(current_cpu_id())
     }
 
     #[inline(never)]
@@ -158,7 +155,7 @@ impl ProcessSchedulerInfo {
         initial_class: SchedClass,
     ) -> Result<Self, SystemError> {
         let cpu_id = on_cpu.unwrap_or(ProcessorId::INVALID);
-        let cpus_allowed = Self::default_cpus_allowed()?;
+        let cpus_allowed = Self::default_cpus_allowed();
         let sched_entity = FairSchedEntity::try_new().map_err(|_| SystemError::ENOMEM)?;
         let rt_node =
             crate::sched::realtime::RtQueueNode::try_new().map_err(|_| SystemError::ENOMEM)?;

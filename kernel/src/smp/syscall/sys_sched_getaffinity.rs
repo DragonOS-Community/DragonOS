@@ -1,6 +1,5 @@
 use alloc::string::ToString;
 use alloc::vec::Vec;
-use bitmap::traits::BitMapOps;
 use system_error::SystemError;
 
 use crate::arch::interrupt::TrapFrame;
@@ -40,7 +39,7 @@ impl Syscall for SysSchedGetaffinity {
         };
 
         let mask = &target_pcb.sched_info().cpus_allowed() & &smp_cpu_manager().online_cpus();
-        let src = unsafe { mask.inner().as_bytes() };
+        let src = mask.as_bytes();
         let copy_len = core::cmp::min(size as usize, src.len());
 
         unsafe { copy_to_user_protected(crate::mm::VirtAddr::new(set_vaddr), &src[..copy_len])? };

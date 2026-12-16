@@ -6,17 +6,15 @@
 //! ordinary recovery waiters are broadcast from its resource-lock-free loop.
 
 use alloc::{string::ToString, sync::Arc};
-use core::sync::atomic::{fence, AtomicBool, Ordering};
+use core::sync::atomic::{fence, AtomicU8, Ordering};
+use spin::Once;
 use system_error::SystemError;
 use unified_init::macros::unified_init;
 
 use crate::{
     exception::softirq::{softirq_vectors, SoftirqNumber, SoftirqVec, StaticAction},
     init::initcall::INITCALL_CORE,
-    libs::{
-        spinlock::SpinLock,
-        wait_queue::{Waiter, Waker},
-    },
+    libs::wait_queue::{Waiter, Waker},
     process::{
         kthread::{KernelThreadClosure, KernelThreadMechanism},
         ProcessControlBlock, ProcessManager,
@@ -30,22 +28,33 @@ pub(crate) mod weak_registry;
 
 pub(crate) static RECOVERY_WAITERS: OomWaitQueue = OomWaitQueue::new();
 
-static READY: AtomicBool = AtomicBool::new(false);
-static WORK_PENDING: AtomicBool = AtomicBool::new(false);
-static BALLOON_PENDING: AtomicBool = AtomicBool::new(false);
-static RECLAIM_PENDING: AtomicBool = AtomicBool::new(false);
+const PROGRESS: u8 = 1;
+const BALLOON: u8 = 1 << 1;
+const RECLAIM: u8 = 1 << 2;
 #[cfg(target_arch = "x86_64")]
-static COMPACTION_PENDING: AtomicBool = AtomicBool::new(false);
-static HIGH_PENDING: AtomicBool = AtomicBool::new(false);
-static FILE_EVENTS_PENDING: AtomicBool = AtomicBool::new(false);
+const COMPACTION: u8 = 1 << 3;
+const HIGH: u8 = 1 << 4;
+const FILE_EVENTS: u8 = 1 << 5;
+
+static PENDING: AtomicU8 = AtomicU8::new(0);
 static STARTED: Completion = Completion::new();
-// These two pins are never removed after successful bootstrap. In particular,
-// a softirq's temporary upgrade/clone cannot be the last PCB/Waker reference.
-static WORKER: SpinLock<Option<Arc<ProcessControlBlock>>> = SpinLock::new(None);
-static WORKER_WAKER: SpinLock<Option<Arc<Waker>>> = SpinLock::new(None);
+// Both pins outlive every softirq. Publishing the waker also marks the
+// worker ready, so an interrupt can borrow it without a slot lock or clone.
+static WORKER: Once<Arc<ProcessControlBlock>> = Once::new();
+static WORKER_WAKER: Once<Arc<Waker>> = Once::new();
 
 pub(crate) fn is_ready() -> bool {
-    READY.load(Ordering::Acquire)
+    WORKER_WAKER.get().is_some()
+}
+
+fn request(reason: u8) {
+    // The first worker swap either collects early work or publishes the
+    // initialized waker to this RMW before we check readiness. Keep raising
+    // locally even when another CPU has already posted the same reason.
+    PENDING.fetch_or(reason, Ordering::AcqRel);
+    if is_ready() {
+        softirq_vectors().raise_softirq(SoftirqNumber::MemoryNotify);
+    }
 }
 
 /// Call after publishing actual admission/MM progress. No allocation, task
@@ -64,17 +73,13 @@ pub(crate) fn request_oom_progress() {
     {
         return;
     }
-    WORK_PENDING.store(true, Ordering::Release);
-    softirq_vectors().raise_softirq(SoftirqNumber::MemoryNotify);
+    request(PROGRESS);
 }
 
 /// Deferred MM/CPU-buffer retirement is work without OOM/event waiters. Keep pending
 /// before bootstrap readiness so the first worker round drains early owners.
 pub(crate) fn request_deferred_drop() {
-    WORK_PENDING.store(true, Ordering::Release);
-    if is_ready() {
-        softirq_vectors().raise_softirq(SoftirqNumber::MemoryNotify);
-    }
+    request(PROGRESS);
 }
 
 /// Deadline IRQ callbacks only wake the pinned infrastructure worker. User
@@ -83,38 +88,24 @@ pub(crate) fn request_high_deadline() {
     if !is_ready() {
         return;
     }
-    HIGH_PENDING.store(true, Ordering::Release);
-    WORK_PENDING.store(true, Ordering::Release);
-    softirq_vectors().raise_softirq(SoftirqNumber::MemoryNotify);
+    request(HIGH);
 }
 
 /// The one permanent reclaimer uses a reusable waiter and a tick deadline.
 /// Retain an early deadline until bootstrap, just like lazy-MM retirement.
 pub(crate) fn request_reclaim_deadline() {
-    RECLAIM_PENDING.store(true, Ordering::Release);
-    WORK_PENDING.store(true, Ordering::Release);
-    if is_ready() {
-        softirq_vectors().raise_softirq(SoftirqNumber::MemoryNotify);
-    }
+    request(RECLAIM);
 }
 
 /// Preserve early work before readiness, as with reclaim deadlines.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn request_compaction() {
-    COMPACTION_PENDING.store(true, Ordering::Release);
-    WORK_PENDING.store(true, Ordering::Release);
-    if is_ready() {
-        softirq_vectors().raise_softirq(SoftirqNumber::MemoryNotify);
-    }
+    request(COMPACTION);
 }
 
 /// Balloon timer/IRQ callbacks defer all scheduler work to this task.
 pub(crate) fn request_balloon_deadline() {
-    BALLOON_PENDING.store(true, Ordering::Release);
-    WORK_PENDING.store(true, Ordering::Release);
-    if is_ready() {
-        softirq_vectors().raise_softirq(SoftirqNumber::MemoryNotify);
-    }
+    request(BALLOON);
 }
 
 /// Real file-source changes only. Ordinary page release must not scan inode
@@ -129,9 +120,7 @@ pub(crate) fn request_file_events() {
     {
         return;
     }
-    FILE_EVENTS_PENDING.store(true, Ordering::Release);
-    WORK_PENDING.store(true, Ordering::Release);
-    softirq_vectors().raise_softirq(SoftirqNumber::MemoryNotify);
+    request(FILE_EVENTS);
 }
 
 #[derive(Debug)]
@@ -139,16 +128,11 @@ struct MemoryNotifySoftirq;
 
 impl SoftirqVec for MemoryNotifySoftirq {
     fn run(&self) {
-        if !is_ready() || !WORK_PENDING.load(Ordering::Acquire) {
-            return;
+        if PENDING.load(Ordering::Acquire) != 0 {
+            if let Some(waker) = WORKER_WAKER.get() {
+                waker.wake();
+            }
         }
-        let waker = WORKER_WAKER
-            .lock_irqsave()
-            .as_ref()
-            .expect("ready memory notifier has no waker")
-            .clone();
-        // The temporary slot guard is gone before entering the scheduler.
-        waker.wake();
     }
 }
 
@@ -173,7 +157,7 @@ fn start_memory_notifier() -> Result<(), SystemError> {
         crate::smp::core::smp_get_processor_id(),
     )
     .ok_or(SystemError::ENOMEM)?;
-    *WORKER.lock_irqsave() = Some(worker.clone());
+    WORKER.call_once(|| worker.clone());
     softirq_vectors().register_static(SoftirqNumber::MemoryNotify, &ACTION)?;
     ProcessManager::wakeup(&worker)?;
     STARTED.wait_for_completion()?;
@@ -187,45 +171,45 @@ fn start_memory_notifier() -> Result<(), SystemError> {
 fn notification_loop() -> i32 {
     let (waiter, waker) =
         Waiter::try_new_pair().expect("memory notifier bootstrap waiter allocation failed");
-    *WORKER_WAKER.lock_irqsave() = Some(waker);
-    READY.store(true, Ordering::Release);
+    WORKER_WAKER.call_once(|| waker);
     STARTED.complete();
     loop {
-        if WORK_PENDING.swap(false, Ordering::AcqRel) {
-            if BALLOON_PENDING.swap(false, Ordering::AcqRel) {
+        let pending = PENDING.swap(0, Ordering::AcqRel);
+        if pending != 0 {
+            if pending & BALLOON != 0 {
                 crate::driver::virtio::virtio_balloon::notify_deadline();
             }
-            if RECLAIM_PENDING.swap(false, Ordering::AcqRel) {
+            if pending & RECLAIM != 0 {
                 crate::mm::page::reclaim_wait::notify_deadline();
             }
-            if HIGH_PENDING.swap(false, Ordering::AcqRel) {
+            if pending & HIGH != 0 {
                 crate::cgroup::memory::high::notify_deadlines();
             }
             #[cfg(target_arch = "x86_64")]
-            if COMPACTION_PENDING.swap(false, Ordering::AcqRel) {
+            if pending & COMPACTION != 0 {
                 crate::mm::compaction::background::notify();
             }
             RECOVERY_WAITERS.wake_all();
             crate::libs::resource_wait::wake_all();
             crate::filesystem::cgroup2::events::notify();
-            if FILE_EVENTS_PENDING.swap(false, Ordering::AcqRel) {
+            if pending & FILE_EVENTS != 0 {
                 crate::filesystem::cgroup2::event_notify::notify();
             }
             // Retire mapped owners only after progress/event waiters have had
             // their wakeups. Finite batches cannot starve recovery delivery.
             crate::mm::lazy_mm_drop::drain();
             if crate::mm::cpu_buffer::drain_retired() {
-                WORK_PENDING.store(true, Ordering::Release);
+                PENDING.fetch_or(PROGRESS, Ordering::Release);
             }
             #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
             if crate::mm::vmalloc::drain_retired() {
-                WORK_PENDING.store(true, Ordering::Release);
+                PENDING.fetch_or(PROGRESS, Ordering::Release);
             }
         }
         // Producers store pending before notifying this permanent waiter.
         // The existing consume/prepare/block/recheck handshake closes both
         // the check-to-sleep race and notifications received while processing.
-        if !WORK_PENDING.load(Ordering::Acquire) {
+        if PENDING.load(Ordering::Acquire) == 0 {
             waiter
                 .wait_idle()
                 .expect("permanent memory notifier wait failed");

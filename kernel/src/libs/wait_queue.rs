@@ -125,16 +125,7 @@ impl WaitQueue {
     pub fn remove_waker(&self, target: &Arc<Waker>) {
         let mut guard = self.inner.lock_irqsave();
         let tag = target.data().tag;
-        let removed = match &mut *guard {
-            InnerWaitQueue::Inline(slot) => {
-                usize::from(slot.take_if(|w| Arc::ptr_eq(w, target)).is_some())
-            }
-            InnerWaitQueue::Fifo(queue) => remove_all(queue, target),
-            InnerWaitQueue::Tagged { buckets, .. } => buckets
-                .get_mut(&tag)
-                .map_or(0, |queue| remove_all(queue, target)),
-            _ => 0,
-        };
+        let removed = guard.remove(target);
         if removed != 0 {
             self.queue_state.fetch_sub(removed, Ordering::AcqRel);
             let evicted = guard.cache_empty_bucket(tag);
@@ -837,38 +828,7 @@ impl WaitQueue {
             self.queue_state.swap(0, Ordering::AcqRel);
             drained
         };
-        let mut woken = 0;
-        let mut notify = |waker: Arc<Waker>, single: bool| {
-            let hint = sync
-                && single
-                && waker.data().target.upgrade().is_some_and(|pcb| {
-                    !pcb.flags().contains(crate::process::ProcessFlags::KTHREAD)
-                });
-            woken += usize::from(waker.wake_with_hint(hint));
-            if close {
-                waker.close();
-            }
-        };
-        match drained {
-            InnerWaitQueue::Inline(Some(waker)) => notify(waker, true),
-            InnerWaitQueue::Fifo(queue) => {
-                let single = queue.len() == 1;
-                for waker in queue {
-                    notify(waker, single);
-                }
-            }
-            InnerWaitQueue::Tagged { buckets, .. } => {
-                let single = buckets.len() == 1;
-                for queue in buckets.into_values() {
-                    let single = single && queue.len() == 1;
-                    for waker in queue {
-                        notify(waker, single);
-                    }
-                }
-            }
-            _ => {}
-        }
-        woken
+        drained.notify(close, sync)
     }
 
     pub fn len(&self) -> usize {
@@ -938,7 +898,92 @@ fn remove_all(queue: &mut WaitList, target: &Arc<Waker>) -> usize {
     before - queue.len()
 }
 
+/// Untagged waiters protected by the same lock as their condition.
+/// Registration and the final condition check must share a critical section.
+pub(crate) struct LockedWaiters(InnerWaitQueue);
+
+impl LockedWaiters {
+    pub(crate) const fn new() -> Self {
+        Self(InnerWaitQueue::Empty)
+    }
+
+    pub(crate) fn register_waker(&mut self, waker: Arc<Waker>) {
+        assert_eq!(waker.data().tag, DEFAULT_WAIT_TAG);
+        // Only WaitQueue can transition its storage to Dead.
+        if self.0.push(waker).is_err() {
+            unreachable!();
+        }
+    }
+
+    pub(crate) fn remove_waker(&mut self, target: &Arc<Waker>) {
+        self.0.remove(target);
+    }
+
+    pub(crate) fn wake_one(&mut self) -> bool {
+        while let Some(waker) = self.0.pop(None) {
+            if waker.wake() {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn wake_all(&mut self, sync: bool) {
+        if !matches!(self.0, InnerWaitQueue::Empty) {
+            mem::replace(&mut self.0, InnerWaitQueue::Empty).notify(false, sync);
+        }
+    }
+}
+
 impl InnerWaitQueue {
+    fn remove(&mut self, target: &Arc<Waker>) -> usize {
+        match self {
+            InnerWaitQueue::Inline(slot) => {
+                usize::from(slot.take_if(|w| Arc::ptr_eq(w, target)).is_some())
+            }
+            InnerWaitQueue::Fifo(queue) => remove_all(queue, target),
+            InnerWaitQueue::Tagged { buckets, .. } => buckets
+                .get_mut(&target.data().tag)
+                .map_or(0, |queue| remove_all(queue, target)),
+            _ => 0,
+        }
+    }
+
+    fn notify(self, close: bool, sync: bool) -> usize {
+        let mut woken = 0;
+        let mut notify = |waker: Arc<Waker>, single: bool| {
+            let hint = sync
+                && single
+                && waker.data().target.upgrade().is_some_and(|pcb| {
+                    !pcb.flags().contains(crate::process::ProcessFlags::KTHREAD)
+                });
+            woken += usize::from(waker.wake_with_hint(hint));
+            if close {
+                waker.close();
+            }
+        };
+        match self {
+            InnerWaitQueue::Inline(Some(waker)) => notify(waker, true),
+            InnerWaitQueue::Fifo(queue) => {
+                let single = queue.len() == 1;
+                for waker in queue {
+                    notify(waker, single);
+                }
+            }
+            InnerWaitQueue::Tagged { buckets, .. } => {
+                let single = buckets.len() == 1;
+                for queue in buckets.into_values() {
+                    let single = single && queue.len() == 1;
+                    for waker in queue {
+                        notify(waker, single);
+                    }
+                }
+            }
+            _ => {}
+        }
+        woken
+    }
+
     fn push(&mut self, waker: Arc<Waker>) -> Result<(), Arc<Waker>> {
         let tag = waker.data().tag;
         match self {

@@ -3,18 +3,39 @@ use crate::net::socket::inet::InetSocket;
 use crate::net::tcp_close_defer::{
     DeferredTcpCloseKind, DeferredTcpCloseReason, DeferredTcpCloseRequest,
 };
+use crate::net::tcp_stack::TcpStack;
 use alloc::sync::Arc;
 use system_error::SystemError;
 
 use super::inner;
 use super::TcpSocket;
 
-const TCP_ESTABLISHED_POST_POLL_ROUNDS: usize = 8;
-const TCP_ESTABLISHED_CLOSE_POST_POLL_ROUNDS: usize = 1;
-const TCP_CONNECTING_ABORT_POST_POLL_ROUNDS: usize = 128;
-const TCP_LISTEN_POST_POLL_MIN_ROUNDS: usize = 128;
-const TCP_LISTEN_POST_POLL_MAX_ROUNDS: usize = 8192;
-const TCP_LISTEN_POST_POLL_ROUNDS_PER_SOCKET: usize = 8;
+/// Run after dropping the socket and cork guards. A poll can notify this
+/// socket again, and every pass already publishes retries and deadlines.
+enum PostPoll {
+    Shutdown(Arc<TcpStack>),
+    Close(Arc<TcpStack>),
+    Abort(Arc<TcpStack>),
+    Listener(Arc<TcpStack>),
+}
+
+impl PostPoll {
+    fn run(self) {
+        use super::poll_util::{poll_stack_batch, poll_stack_up_to};
+
+        match self {
+            Self::Shutdown(stack) => poll_stack_up_to(&stack, 8),
+            Self::Close(stack) => poll_stack_up_to(&stack, 1),
+            Self::Abort(stack) => poll_stack_batch(&stack),
+            Self::Listener(stack) => {
+                poll_stack_batch(&stack);
+                // A shared endpoint has stopped listening. Refresh accept
+                // and connect waiters even if no further packet arrives.
+                stack.notify_all_bound_sockets();
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CloseAction {
@@ -107,36 +128,6 @@ impl TcpSocket {
             }
         }
         Ok(endpoint)
-    }
-
-    fn kick_stack_after_tcp_state_change(
-        iface: &Arc<crate::net::tcp_stack::TcpStack>,
-        poll_rounds: usize,
-        notify_bound_sockets: bool,
-    ) {
-        if let Some(netns) = iface.net_namespace() {
-            netns.wakeup_tcp_poll();
-        }
-
-        for _ in 0..poll_rounds {
-            let _ = iface.poll();
-        }
-
-        if notify_bound_sockets {
-            // Listener shutdown/close changes a shared endpoint. Refresh all bound sockets so
-            // blocked accept/connect users observe the final state without requiring a new packet.
-            iface.notify_all_bound_sockets();
-        }
-    }
-
-    #[inline]
-    fn listen_post_poll_rounds(socket_count: usize) -> usize {
-        socket_count
-            .saturating_mul(TCP_LISTEN_POST_POLL_ROUNDS_PER_SOCKET)
-            .clamp(
-                TCP_LISTEN_POST_POLL_MIN_ROUNDS,
-                TCP_LISTEN_POST_POLL_MAX_ROUNDS,
-            )
     }
 
     fn decide_established_close(&self, socket: &smoltcp::socket::tcp::Socket) -> CloseAction {
@@ -804,9 +795,7 @@ impl TcpSocket {
             }
         }
 
-        let mut post_poll_iface: Option<Arc<crate::net::tcp_stack::TcpStack>> = None;
-        let mut post_poll_rounds = 0usize;
-        let mut post_notify_bound_sockets = false;
+        let mut post_poll = None;
 
         // Linux/gVisor 语义：TIME_WAIT/Closed 的 stream socket 上 shutdown 应返回 ENOTCONN。
         // 但 Listening 和 Connecting 状态下的 shutdown 是允许的。
@@ -836,9 +825,7 @@ impl TcpSocket {
                         // ACKs here would unnecessarily delay shutdown.
                         established.with_mut(|socket| socket.close());
                     }
-                    post_poll_rounds =
-                        core::cmp::max(post_poll_rounds, TCP_ESTABLISHED_POST_POLL_ROUNDS);
-                    post_poll_iface = Some(established.stack().clone());
+                    post_poll = Some(PostPoll::Shutdown(established.stack().clone()));
                 }
 
                 // For Established stream sockets, shutdown affects both send/recv behavior.
@@ -846,7 +833,6 @@ impl TcpSocket {
             }
             inner::Inner::Listening(mut listening) => {
                 if how.contains(ShutdownBit::SHUT_RD) {
-                    let original_listen_sockets = listening.inners.len();
                     let local = listening.get_name();
                     let reservation_id = listening.reservation.as_ref().unwrap().id;
 
@@ -874,12 +860,7 @@ impl TcpSocket {
                         bound.release();
                     }
 
-                    post_poll_rounds = core::cmp::max(
-                        post_poll_rounds,
-                        Self::listen_post_poll_rounds(original_listen_sockets),
-                    );
-                    post_notify_bound_sockets = true;
-                    post_poll_iface = Some(keep.stack().clone());
+                    post_poll = Some(PostPoll::Listener(keep.stack().clone()));
 
                     // Linux: shutdown(SHUT_RD) on a listening socket stops listening.
                     // Do not record SHUT_RD bit here because recv() on an unconnected
@@ -910,18 +891,14 @@ impl TcpSocket {
                         if cork_buf.is_empty() {
                             established.with_mut(|socket| socket.close());
                         }
-                        post_poll_rounds =
-                            core::cmp::max(post_poll_rounds, TCP_ESTABLISHED_POST_POLL_ROUNDS);
-                        post_poll_iface = Some(established.stack().clone());
+                        post_poll = Some(PostPoll::Shutdown(established.stack().clone()));
                     }
 
                     (inner::Inner::Established(established), how)
                 } else {
                     connecting.set_shutdown_reset();
                     connecting.with_mut(|socket| socket.abort());
-                    post_poll_rounds =
-                        core::cmp::max(post_poll_rounds, TCP_CONNECTING_ABORT_POST_POLL_ROUNDS);
-                    post_poll_iface = Some(connecting.stack().clone());
+                    post_poll = Some(PostPoll::Abort(connecting.stack().clone()));
 
                     // For still-connecting sockets, only SHUT_WR is meaningful for
                     // user-visible send() behavior (EPIPE). Recording SHUT_RD would
@@ -954,12 +931,8 @@ impl TcpSocket {
         drop(cork_buf);
 
         // 唤醒等待者（含 poll/epoll），让状态变化可见。
-        if let Some(iface) = post_poll_iface {
-            Self::kick_stack_after_tcp_state_change(
-                &iface,
-                post_poll_rounds,
-                post_notify_bound_sockets,
-            );
+        if let Some(poll) = post_poll {
+            poll.run();
         }
         self.notify();
         Ok(())
@@ -1005,9 +978,7 @@ impl TcpSocket {
             return Ok(());
         };
 
-        let mut post_poll_iface: Option<Arc<crate::net::tcp_stack::TcpStack>> = None;
-        let mut post_poll_rounds = 0usize;
-        let mut post_notify_bound_sockets = false;
+        let mut post_poll = None;
 
         // close(fd) must not break in-flight syscalls that already hold a
         // reference to this socket object (gVisor ClosedWriteBlockingSocket).
@@ -1044,9 +1015,7 @@ impl TcpSocket {
                         abort_on_post_close_data: false,
                         pending_cork: None,
                     });
-                    post_poll_rounds =
-                        core::cmp::max(post_poll_rounds, TCP_CONNECTING_ABORT_POST_POLL_ROUNDS);
-                    post_poll_iface = Some(iface);
+                    post_poll = Some(PostPoll::Abort(iface));
                     writer.replace(inner::Inner::Established(conn));
                 }
             },
@@ -1087,14 +1056,11 @@ impl TcpSocket {
                     abort_on_post_close_data: close_action.abort_on_post_close_data,
                     pending_cork,
                 });
-                post_poll_rounds =
-                    core::cmp::max(post_poll_rounds, TCP_ESTABLISHED_CLOSE_POST_POLL_ROUNDS);
-                post_poll_iface = Some(iface);
+                post_poll = Some(PostPoll::Close(iface));
                 writer.replace(inner::Inner::Established(es));
             }
             inner::Inner::Listening(mut ls) => {
                 // close(listen_fd) should stop listening on the port.
-                let original_listen_sockets = ls.inners.len();
                 let reservation_id = ls.reservation.as_ref().unwrap().id;
                 let post_close_iface = ls.inners.first().map(|b| b.stack().clone());
                 let stack = self.netns().tcp_stack().clone();
@@ -1115,12 +1081,7 @@ impl TcpSocket {
                     _ => smoltcp::wire::IpVersion::Ipv4,
                 };
                 writer.replace(inner::Inner::Closed(inner::Closed::new(ver)));
-                post_poll_rounds = core::cmp::max(
-                    post_poll_rounds,
-                    Self::listen_post_poll_rounds(original_listen_sockets),
-                );
-                post_notify_bound_sockets = true;
-                post_poll_iface = post_close_iface;
+                post_poll = post_close_iface.map(PostPoll::Listener);
             }
             inner::Inner::Init(init) => {
                 writer.replace(inner::Inner::Closed(init.close()));
@@ -1132,12 +1093,8 @@ impl TcpSocket {
         };
         drop(writer);
         drop(cork);
-        if let Some(iface) = post_poll_iface {
-            Self::kick_stack_after_tcp_state_change(
-                &iface,
-                post_poll_rounds,
-                post_notify_bound_sockets,
-            );
+        if let Some(poll) = post_poll {
+            poll.run();
         }
         self.notify();
         Ok(())

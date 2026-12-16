@@ -23,7 +23,13 @@ pub(super) const STACK_POLL_BATCH_ROUNDS: usize = 128;
 /// Help the transport for a finite batch, then leave remaining work to its worker.
 #[inline]
 pub(super) fn poll_stack_batch(stack: &crate::net::tcp_stack::TcpStack) {
-    for _ in 0..STACK_POLL_BATCH_ROUNDS {
+    poll_stack_up_to(stack, STACK_POLL_BATCH_ROUNDS);
+}
+
+/// Finish early when only future timers or new input can make progress.
+#[inline]
+pub(super) fn poll_stack_up_to(stack: &crate::net::tcp_stack::TcpStack, budget: usize) {
+    for _ in 0..budget {
         if !stack.poll() {
             return;
         }

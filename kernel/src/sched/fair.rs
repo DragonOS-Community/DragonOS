@@ -243,26 +243,6 @@ impl FairSchedEntity {
         delta
     }
 
-    /// 更新组内的权重信息
-    pub fn update_cfs_group(&self) {
-        if self.my_cfs_rq.is_none() {
-            return;
-        }
-
-        let group_cfs = self.my_cfs_rq.clone().unwrap();
-
-        if group_cfs.throttled_count > 0 {
-            return;
-        }
-        let shares = group_cfs.group_shares();
-
-        if unlikely(self.load.weight != shares) {
-            self.cfs_rq()
-                .force_mut()
-                .reweight_entity(self.self_arc(), shares);
-        }
-    }
-
     /// Visit each level under the runqueue lock. Stop at the first
     /// rejected entity or the root, leaving the cursor there for callers
     /// that continue comparing scheduling groups.
@@ -514,10 +494,23 @@ impl CfsRunQueue {
         local.clamp(2, shares)
     }
 
+    // The caller already has exclusive access to the parent queue. Only
+    // borrow the child to compute shares before changing the parent timeline.
+    fn update_cfs_group(&mut self, se: &Arc<FairSchedEntity>) {
+        let Some(child) = &se.my_cfs_rq else { return };
+        if child.throttled_count > 0 {
+            return;
+        }
+        let shares = child.group_shares();
+        if unlikely(se.load.weight != shares) {
+            self.reweight_entity(se, shares);
+        }
+    }
+
     pub(crate) fn refresh_group_entity(&mut self, se: &Arc<FairSchedEntity>) {
         self.update_load_avg(se, UpdateAvgFlags::UPDATE_TG);
         se.force_mut().update_runnable();
-        se.update_cfs_group();
+        self.update_cfs_group(se);
     }
 
     pub(crate) fn set_group_idle(&mut self, entity: &Arc<FairSchedEntity>, idle: bool) {
@@ -907,7 +900,7 @@ impl CfsRunQueue {
         self.update_load_avg(curr, UpdateAvgFlags::UPDATE_TG);
 
         // 更新组调度相关
-        curr.update_cfs_group();
+        self.update_cfs_group(curr);
 
         if queued {
             self.rq().resched_current();
@@ -1058,10 +1051,9 @@ impl CfsRunQueue {
         core::ptr::eq(self.current.as_ptr(), se)
     }
 
-    // 修改后
-    pub fn reweight_entity(&mut self, se: Arc<FairSchedEntity>, weight: u64) {
+    pub fn reweight_entity(&mut self, se: &Arc<FairSchedEntity>, weight: u64) {
         // 判断是否为当前任务
-        let is_curr = self.is_curr(&se);
+        let is_curr = self.is_curr(se);
         let mut avruntime = 0;
 
         // 如果se在队列中
@@ -1071,19 +1063,19 @@ impl CfsRunQueue {
             avruntime = self.avg_vruntime();
             if !is_curr {
                 // 否则，出队
-                self.inner_dequeue_entity(&se);
+                self.inner_dequeue_entity(se);
             }
 
             // 减去该权重
             self.load.update_load_sub(se.load.weight);
         }
 
-        self.dequeue_load_avg(&se);
+        self.dequeue_load_avg(se);
 
         if !se.on_rq() {
             se.force_mut().vlag = se.vlag * se.load.weight as i64 / weight as i64;
         } else {
-            self.reweight_eevdf(&se, avruntime, weight);
+            self.reweight_eevdf(se, avruntime, weight);
         }
         se.force_mut().load.update_load_set(weight);
 
@@ -1093,12 +1085,12 @@ impl CfsRunQueue {
             * se.avg.load_sum as usize
             / divider;
 
-        self.enqueue_load_avg(se.clone());
+        self.enqueue_load_avg(se);
 
         if se.on_rq() {
             self.load.update_load_add(se.load.weight);
             if !is_curr {
-                self.inner_enqueue_entity(&se);
+                self.inner_enqueue_entity(se);
             }
 
             self.update_min_vruntime();
@@ -1256,7 +1248,7 @@ impl CfsRunQueue {
             1
         };
 
-        self.enqueue_load_avg(se.clone());
+        self.enqueue_load_avg(se);
         self.avg.util_avg += se.avg.util_avg;
         self.avg.util_sum += se.avg.util_sum;
         self.avg.runnable_avg += se.avg.runnable_avg;
@@ -1329,7 +1321,7 @@ impl CfsRunQueue {
 
         se.force_mut().update_runnable();
 
-        se.update_cfs_group();
+        self.update_cfs_group(se);
 
         if !is_curr {
             self.place_entity(se.clone(), flags);
@@ -1384,7 +1376,7 @@ impl CfsRunQueue {
 
         // return_cfs_rq_runtime
 
-        se.update_cfs_group();
+        self.update_cfs_group(se);
 
         if flags & (DequeueFlag::DEQUEUE_SAVE | DequeueFlag::DEQUEUE_MOVE)
             != DequeueFlag::DEQUEUE_SAVE
@@ -1513,7 +1505,7 @@ impl CfsRunQueue {
         self.avg_vruntime_sub(se);
     }
 
-    pub fn enqueue_load_avg(&mut self, se: Arc<FairSchedEntity>) {
+    fn enqueue_load_avg(&mut self, se: &FairSchedEntity) {
         self.avg.load_avg += se.avg.load_avg;
         self.avg.load_sum += LoadWeight::scale_load_down(se.load.weight) * se.avg.load_sum;
     }

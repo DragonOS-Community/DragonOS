@@ -624,7 +624,7 @@ impl ProcessManager {
             );
             // Safe because the caller holds this runqueue's lock, which is the
             // serialization point for the entity's weight.
-            se.cfs_rq().force_mut().reweight_entity(se.clone(), weight);
+            se.cfs_rq().force_mut().reweight_entity(&se, weight);
         }
 
         if queued {

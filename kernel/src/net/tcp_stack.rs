@@ -27,6 +27,12 @@ const MAX_INPUT_PACKETS: usize = 256;
 const MAX_INPUT_BYTES: usize = 1024 * 1024;
 const NO_DEADLINE: u64 = u64::MAX;
 
+#[derive(Clone, Copy)]
+enum PollOrigin {
+    External,
+    Worker { handoff: bool },
+}
+
 fn snapshot_required_device_names(
     namespace: &NetNamespace,
     ruleset: &RulesetSnapshot,
@@ -459,10 +465,15 @@ impl TcpStack {
     /// for an idle stack: the next poll pass must run after that owner exits.
     /// No upper-layer notification runs under TCP locks.
     pub fn poll(&self) -> bool {
-        self.poll_batch(false)
+        self.poll_batch(PollOrigin::External)
     }
 
-    pub(crate) fn poll_batch(&self, worker_handoff: bool) -> bool {
+    /// Only the namespace poller resamples the deadline before its next wait.
+    pub(crate) fn poll_from_worker(&self, handoff: bool) {
+        self.poll_batch(PollOrigin::Worker { handoff });
+    }
+
+    fn poll_batch(&self, origin: PollOrigin) -> bool {
         let poll_guard = self.poll_lock.lock();
         let Some(namespace) = self.namespace.upgrade() else {
             return false;
@@ -622,14 +633,22 @@ impl TcpStack {
             poll_at = Some(poll_at.map_or(retry_at, |at| at.min(retry_at)));
         }
         let deadline = poll_at.map_or(NO_DEADLINE, |at| at.total_micros().max(0) as u64);
-        let previous_deadline = self.deadline.swap(deadline, Ordering::AcqRel);
+        // The poll lock serializes writers. Only an external pass needs to
+        // invalidate a sleeping worker's deadline snapshot.
+        let notify = match origin {
+            PollOrigin::External => self.deadline.swap(deadline, Ordering::AcqRel) != deadline,
+            PollOrigin::Worker { .. } => {
+                self.deadline.store(deadline, Ordering::Release);
+                false
+            }
+        };
         // Notification may flush a socket's TCP cork and call poll() again.
         // The protocol pass is complete, so release serialization first.
         drop(poll_guard);
         // The worker may sleep after draining a single packet. This is
         // only a placement hint. All pending work is still checked below.
         self.notify_bound_sockets(
-            worker_handoff
+            matches!(origin, PollOrigin::Worker { handoff: true })
                 && packets == 1
                 && feedback_count == 0
                 && !input_blocked
@@ -638,8 +657,9 @@ impl TcpStack {
                 && !self.pending.load(Ordering::Acquire),
         );
         if immediate {
-            self.request_poll();
-        } else if previous_deadline != deadline {
+            self.pending.store(true, Ordering::Release);
+        }
+        if notify || (immediate && matches!(origin, PollOrigin::External)) {
             namespace.notify_tcp_deadline_changed();
         }
         immediate || self.pending.load(Ordering::Acquire)

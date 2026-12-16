@@ -125,6 +125,7 @@ X86_KERNEL_ELF := $(abspath ../../bin/kernel/kernel.elf)
 X86_KERNEL_ARCHIVE := ../target/x86_64-unknown-none/release/libdragonos_kernel.a
 X86_KERNEL_LDS := arch/x86_64/link.lds
 X86_KERNEL_LDFLAGS := -b elf64-x86-64 -z muldefs $(LDFLAGS_X86_64) $(LDFLAGS_UNWIND) --no-relax
+X86_KERNEL_LDFLAGS += --wrap=memcpy --wrap=memset
 PVM_KERNEL_ELF := $(abspath ../../bin/kernel/pvm/kernel.elf)
 PVM_BUILD_LOCK := $(abspath ../../bin/kernel/pvm/.build.lock)
 PVM_KERNEL_ARCHIVE := $(CARGO_TARGET_DIR)/x86_64-unknown-none/release/libdragonos_kernel.a

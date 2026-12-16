@@ -31,6 +31,23 @@ pub(crate) use sched::SchedChangeRequest;
 #[derive(Debug)]
 pub struct ProcessManager;
 
+/// The calling task for one operation. It follows the task across a
+/// blocking switch and migration, without pinning a particular CPU.
+pub(crate) struct CurrentTask(Arc<ProcessControlBlock>);
+
+impl !Send for CurrentTask {}
+impl !Sync for CurrentTask {}
+
+impl CurrentTask {
+    pub(crate) fn capture() -> Self {
+        Self(ProcessManager::current_pcb())
+    }
+
+    pub(crate) fn pcb(&self) -> &Arc<ProcessControlBlock> {
+        &self.0
+    }
+}
+
 static ALL_PROCESS: SpinLock<Option<HashMap<RawPid, Arc<ProcessControlBlock>>>> =
     SpinLock::new(None);
 pub(super) static PTRACE_RELATION_LOCK: SpinLock<()> = SpinLock::new(());

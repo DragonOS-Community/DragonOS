@@ -1,7 +1,7 @@
 use alloc::sync::Arc;
-use core::intrinsics::likely;
 #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
 use core::sync::atomic::{compiler_fence, Ordering};
+use core::{intrinsics::likely, ops::Deref};
 
 use crate::process::{ProcessControlBlock, ProcessManager, __PROCESS_MANAGEMENT_INIT_DONE};
 
@@ -17,9 +17,11 @@ pub struct PreemptGuard;
 /// Pair a nofault access with its entry task, including nested fixups.
 /// Early boot has no task to charge and must not decrement one on exit.
 #[must_use]
-pub struct PageFaultDisabledGuard(Option<Arc<ProcessControlBlock>>);
+pub struct PageFaultDisabledGuard<T: Deref<Target = ProcessControlBlock> = Arc<ProcessControlBlock>>(
+    Option<T>,
+);
 
-impl !Send for PageFaultDisabledGuard {}
+impl<T: Deref<Target = ProcessControlBlock>> !Send for PageFaultDisabledGuard<T> {}
 
 impl PreemptGuard {
     pub fn new() -> Self {
@@ -30,7 +32,18 @@ impl PreemptGuard {
 
 impl PageFaultDisabledGuard {
     pub fn new() -> Self {
-        let task = ProcessManager::initialized().then(ProcessManager::current_pcb);
+        Self::enter(ProcessManager::initialized().then(ProcessManager::current_pcb))
+    }
+
+    pub(crate) fn for_current(
+        current: &super::CurrentTask,
+    ) -> PageFaultDisabledGuard<&ProcessControlBlock> {
+        PageFaultDisabledGuard::enter(Some(current.pcb().as_ref()))
+    }
+}
+
+impl<T: Deref<Target = ProcessControlBlock>> PageFaultDisabledGuard<T> {
+    fn enter(task: Option<T>) -> Self {
         if let Some(task) = &task {
             task.pagefault_disable();
         }
@@ -44,7 +57,7 @@ impl Drop for PreemptGuard {
     }
 }
 
-impl Drop for PageFaultDisabledGuard {
+impl<T: Deref<Target = ProcessControlBlock>> Drop for PageFaultDisabledGuard<T> {
     fn drop(&mut self) {
         if let Some(task) = &self.0 {
             task.pagefault_enable();

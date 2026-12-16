@@ -41,8 +41,8 @@ use crate::{
     },
     mm::percpu::{PerCpu, PerCpuVar},
     process::{
-        account_context_switch, preempt::PreemptGuard, PiProtected, ProcessControlBlock,
-        ProcessFlags, ProcessManager, ProcessState,
+        account_context_switch, preempt::PreemptGuard, CurrentTask, PiProtected,
+        ProcessControlBlock, ProcessFlags, ProcessManager, ProcessState,
     },
     sched::idle::IdleScheduler,
     smp::{
@@ -1270,14 +1270,26 @@ pub(crate) struct PreparedSleep {
 }
 
 impl PreparedSleep {
-    fn publish(irq: IrqFlagsGuard, state: ProcessState) -> (Self, Result<(), SystemError>) {
-        let current = ProcessManager::current_pcb();
+    fn publish(
+        irq: IrqFlagsGuard,
+        state: ProcessState,
+        task: Option<&CurrentTask>,
+    ) -> (Self, Result<(), SystemError>) {
+        let current = task.map_or_else(ProcessManager::current_pcb, |task| task.pcb().clone());
         let result = ProcessManager::mark_sleep_state(&current, state, false);
         (Self { current, irq }, result)
     }
 
     pub(crate) fn new(irq: IrqFlagsGuard, state: ProcessState) -> Result<Self, SystemError> {
-        let (sleep, result) = Self::publish(irq, state);
+        Self::new_for(irq, state, None)
+    }
+
+    pub(crate) fn new_for(
+        irq: IrqFlagsGuard,
+        state: ProcessState,
+        task: Option<&CurrentTask>,
+    ) -> Result<Self, SystemError> {
+        let (sleep, result) = Self::publish(irq, state, task);
         result?;
         Ok(sleep)
     }
@@ -1285,7 +1297,7 @@ impl PreparedSleep {
     /// schedule_timeout must still schedule an exiting task. Publication
     /// leaves its terminal state intact, so the scheduler can retire it.
     pub(crate) fn for_timeout(irq: IrqFlagsGuard) -> Self {
-        let (sleep, _) = Self::publish(irq, ProcessState::Blocked(true));
+        let (sleep, _) = Self::publish(irq, ProcessState::Blocked(true), None);
         sleep
     }
 

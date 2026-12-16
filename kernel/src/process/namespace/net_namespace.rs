@@ -797,6 +797,19 @@ mod poller_tests {
     }
 
     #[test]
+    fn tcp_continuation_requires_pending_work_and_a_valid_snapshot() {
+        let poller = NetnsPoller::new(Weak::new());
+        let ready = |tcp, other| poller.can_continue_tcp(tcp, 0, other, 10);
+        assert!(ready(Some(0), None));
+        assert!(ready(Some(0), Some(11)));
+        assert!(!ready(None, None));
+        assert!(!ready(Some(11), None));
+        assert!(!ready(Some(0), Some(10)));
+        poller.notify_deadline_changed();
+        assert!(!ready(Some(0), None));
+    }
+
+    #[test]
     fn only_tcp_can_reuse_a_future_deadline() {
         let poller = NetnsPoller::new(Weak::new());
         let generation = poller.other_generation.load(Ordering::Acquire);
@@ -1193,7 +1206,19 @@ impl NetnsPoller {
             && self.can_reuse(generation, due, now)
     }
 
+    fn can_continue_tcp(
+        &self,
+        tcp: Option<u64>,
+        generation: u64,
+        other: Option<u64>,
+        now: u64,
+    ) -> bool {
+        tcp == Some(0) && self.can_handoff(generation, other, now)
+    }
+
     fn polling(&self) {
+        // Carry the budget across full scans as well as TCP-only passes.
+        let mut continued_tcp = false;
         let mut cleanup_retry_delay = TOPOLOGY_CLEANUP_RETRY_MIN;
         let mut cleanup_retry_at = None;
         let mut ipv6_route_deadline = None;
@@ -1310,7 +1335,7 @@ impl NetnsPoller {
             // interface from scanning the same TCP socket collection.
             if netns.tcp_stack.poll_due(deadline_now_us) {
                 netns.tcp_stack.refill_listeners(&mut refill);
-                netns.tcp_stack.poll();
+                netns.tcp_stack.poll_from_worker(false);
                 // Still service physical work during sustained TCP input.
                 // Resnapshot after the batch before calculating our timeout.
                 observed_generation = self.deadline_generation.load(Ordering::Acquire);
@@ -1419,7 +1444,8 @@ impl NetnsPoller {
             let network_pending = loop {
                 let netns = current;
                 let nsid = netns.ns_common.nsid.data();
-                let next_us = match (other_due, netns.tcp_stack.deadline_us()) {
+                let tcp_due = netns.tcp_stack.deadline_us();
+                let next_us = match (other_due, tcp_due) {
                     (Some(other), Some(tcp)) => Some(other.min(tcp)),
                     (other, tcp) => other.or(tcp),
                 };
@@ -1443,13 +1469,20 @@ impl NetnsPoller {
                 // 等待事件唤醒（IRQ/lo Tx 等）或 timeout（smoltcp timer deadline）。
                 // Keep cleanup and network wake reasons separate: only the latter
                 // should schedule interface NAPI below.
-                match self.wait_queue.wait_event_uninterruptible_timeout(
-                    || self.should_wake(observed_generation),
-                    timeout,
-                ) {
-                    Ok(()) | Err(SystemError::EAGAIN_OR_EWOULDBLOCK) => {}
-                    Err(e) => {
-                        log::warn!("netns scheduler sleep error: {:?}", e);
+                // Pending TCP work already has a consumer. Avoid arming a
+                // one-microsecond timer for it, at most once between waits.
+                continued_tcp = !continued_tcp
+                    && reusable
+                    && self.can_continue_tcp(tcp_due, other_generation, other_due, sleep_now_us);
+                if !continued_tcp {
+                    match self.wait_queue.wait_event_uninterruptible_timeout(
+                        || self.should_wake(observed_generation),
+                        timeout,
+                    ) {
+                        Ok(()) | Err(SystemError::EAGAIN_OR_EWOULDBLOCK) => {}
+                        Err(e) => {
+                            log::warn!("netns scheduler sleep error: {:?}", e);
+                        }
                     }
                 }
 
@@ -1478,7 +1511,7 @@ impl NetnsPoller {
                         other_due,
                         Instant::now().total_micros() as u64,
                     );
-                    active.tcp_stack.poll_batch(handoff);
+                    active.tcp_stack.poll_from_worker(handoff);
                 }
                 // Sample the wake sequence first. A concurrent publication
                 // either invalidates the snapshot or aborts the next wait.

@@ -27,7 +27,7 @@ use system_error::SystemError;
 
 use super::{fs::EPollInode, EPollCtlOption, EPollEvent, EPollEventType, EPollItem};
 
-use super::epitem::{ReadyNode, ReadyQueue, Registration};
+use super::epitem::{ReadyNode, ReadyQueue, SourceRegistration};
 
 /// Linux ep->lock boundary. Ready/overflow nodes are charged and prepared
 /// at registration birth; callbacks neither allocate nor acquire ep->mtx.
@@ -999,63 +999,57 @@ impl EventPoll {
         broadcast: bool,
         sync: bool,
     ) -> Result<(), SystemError> {
-        // Release the source lock before any callback or nested notification.
-        let through = epitems.last_id();
-        if through == 0 {
+        let items = epitems.items.lock_irqsave();
+        let Some((&through, last)) = items.get_last() else {
+            return Ok(());
+        };
+        // Pair with MOD's publication before it polls the source.
+        fence(Ordering::SeqCst);
+        if items.len() == 1 {
+            let selected = last.select(pollflags, None);
+            drop(items);
+            if let Some((item, events)) = selected {
+                let handoff = sync && !events.contains(EPollEventType::EPOLLEXCLUSIVE);
+                Self::notify_epitem(&item, events, pollflags, handoff);
+            }
             return Ok(());
         }
-        // Order the source update before any mask read, paired with MOD's
-        // publication before it polls the source. No source lock spans a callback.
-        fence(Ordering::SeqCst);
-        // Linux places ordinary callbacks before exclusive callbacks. The
-        // classification is immutable: exclusive may only be added, never MOD.
+        drop(items);
+
+        // Visit ordinary registrations before exclusive ones. Bound each
+        // IRQ-off section to one lookup, even when nothing matches.
         for exclusive in [false, true] {
             let mut after = 0;
-            while let Some((id, item)) = epitems.next(after, through) {
-                // Only predict a handoff for a single visible registration.
+            while after < through {
+                let items = epitems.items.lock_irqsave();
+                let Some((&id, registration)) = items.upper_bound(&after) else {
+                    break;
+                };
+                if id > through {
+                    break;
+                }
+                let selected = registration.select(pollflags, Some(exclusive));
+                drop(items);
                 let handoff = sync && !exclusive && after == 0 && id == through;
                 after = id;
-                let Some(epitem) = item.upgrade() else {
-                    continue;
-                };
-                // Classify and dispatch from one event snapshot. MOD rechecks
-                // readiness after publishing its mask and cannot change exclusivity.
-                let ep_events = epitem.interest();
-                let is_exclusive = ep_events.contains(EPollEventType::EPOLLEXCLUSIVE);
-                if is_exclusive != exclusive {
-                    continue;
-                }
-                if Self::notify_epitem(&epitem, ep_events, pollflags, handoff) && !broadcast {
-                    break;
+                if let Some((item, events)) = selected {
+                    if Self::notify_epitem(&item, events, pollflags, handoff) && !broadcast {
+                        break;
+                    }
                 }
             }
         }
         Ok(())
     }
 
-    /// Publish a single registration and report a consumed source wake quota.
-    /// Ordinary callbacks and POLLFREE never stop source traversal.
+    /// Publish a selected registration outside the source lock. Only an
+    /// exclusive callback that wakes a waiter can consume a wake quota.
     fn notify_epitem(
         epitem: &Arc<EPollItem>,
         ep_events: EPollEventType,
         pollflags: EPollEventType,
         sync: bool,
     ) -> bool {
-        // 对齐 Linux 6.6 `ep_poll_callback()`：
-        // 1) 若该 epitem 不包含任何 poll(2) 事件（仅剩 EP_PRIVATE_BITS），视为"被禁用"
-        // 2) 若驱动/文件系统传入了具体的 pollflags（非空），则必须与已注册的事件掩码匹配才入队
-        let enabled_mask = ep_events.difference(EPollEventType::EP_PRIVATE_BITS);
-        if enabled_mask.is_empty() && !pollflags.contains(EPollEventType::POLLFREE) {
-            return false;
-        }
-
-        if !pollflags.is_empty()
-            && !pollflags.contains(EPollEventType::POLLFREE)
-            && pollflags.intersection(ep_events).is_empty()
-        {
-            return false;
-        }
-
         let Some(rs_arc) = epitem.ready_state.upgrade() else {
             return false;
         };
@@ -1066,7 +1060,7 @@ impl EventPoll {
             && epitem
                 .poll_epitems
                 .upgrade()
-                .is_some_and(|items| items.last_id() == 0);
+                .is_some_and(|items| items.is_empty());
 
         let consumed = {
             // 仅获取 SpinLock（irqsave）— hardirq-safe
@@ -1110,7 +1104,32 @@ impl EventPoll {
 pub struct EPollItemList {
     // Published nodes own the item until explicit source removal, matching
     // Linux waitqueue registration lifetime across File/epoll close races.
-    items: SpinLock<RBTree<u64, Registration>>,
+    items: SpinLock<RBTree<u64, SourceRegistration>>,
+}
+
+impl SourceRegistration {
+    /// Borrow the published pin under the source lock. Only matching
+    /// callbacks need a reference that survives removal from the source.
+    fn select(
+        &self,
+        pollflags: EPollEventType,
+        exclusive: Option<bool>,
+    ) -> Option<(Arc<EPollItem>, EPollEventType)> {
+        let item = self.item.as_ref().expect("unpublished epoll source node");
+        let events = item.interest();
+        if exclusive.is_some_and(|pass| pass != events.contains(EPollEventType::EPOLLEXCLUSIVE)) {
+            return None;
+        }
+        if !pollflags.contains(EPollEventType::POLLFREE)
+            && (events
+                .difference(EPollEventType::EP_PRIVATE_BITS)
+                .is_empty()
+                || (!pollflags.is_empty() && !pollflags.intersects(events)))
+        {
+            return None;
+        }
+        Some((item.clone(), events))
+    }
 }
 
 impl EPollItemList {
@@ -1118,6 +1137,10 @@ impl EPollItemList {
         Self {
             items: SpinLock::new(RBTree::new()),
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.lock_irqsave().is_empty()
     }
 
     pub fn add(&self, epitem: Arc<EPollItem>) {
@@ -1141,24 +1164,6 @@ impl EPollItemList {
         }
     }
 
-    fn last_id(&self) -> u64 {
-        self.items
-            .lock_irqsave()
-            .get_last()
-            .map_or(0, |(id, _)| *id)
-    }
-
-    fn next(&self, after: u64, through: u64) -> Option<(u64, Weak<EPollItem>)> {
-        // No registration can lie in (after, through], even if the source
-        // changes between callbacks.
-        if after >= through {
-            return None;
-        }
-        let items = self.items.lock_irqsave();
-        let (id, registration) = items.upper_bound(&after)?;
-        (*id <= through).then(|| (*id, registration.item.clone()))
-    }
-
     pub fn take_all(&self) -> EPollItemDrain {
         EPollItemDrain {
             items: core::mem::take(&mut *self.items.lock_irqsave()),
@@ -1179,7 +1184,7 @@ impl Drop for EPollItemList {
 
 /// Detached source storage: free node memory before its charge receipt.
 pub struct EPollItemDrain {
-    items: RBTree<u64, Registration>,
+    items: RBTree<u64, SourceRegistration>,
 }
 impl Iterator for EPollItemDrain {
     type Item = Arc<EPollItem>;
@@ -1187,7 +1192,7 @@ impl Iterator for EPollItemDrain {
         loop {
             let id = *self.items.get_first()?.0;
             let (_, mut registration) = self.items.extract(&id).unwrap().into_pair();
-            if let Some(item) = registration.published_pin.take() {
+            if let Some(item) = registration.item.take() {
                 return Some(item);
             }
         }

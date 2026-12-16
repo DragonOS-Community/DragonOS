@@ -31,24 +31,25 @@ static NEXT_REGISTRATION_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Receipt follows each physical node, including detached retirement queues.
 #[derive(Debug)]
-pub(crate) struct Registration {
-    pub(crate) item: Weak<EPollItem>,
-    // Only published source nodes hold a strong owner. File's final-close
-    // drain must remain able to unregister even if epoll closes concurrently.
-    // Unpublished/returned nodes (owned by the item itself) never hold this pin.
-    pub(crate) published_pin: Option<Arc<EPollItem>>,
+pub(crate) struct Registration<T> {
+    pub(crate) item: T,
     _charge: ObjectCharge,
 }
-pub(crate) type SourceNode = PreparedNode<u64, Registration>;
-pub(crate) type ReadyNode = Box<Node<Registration>>;
-pub(crate) type ReadyQueue = Queue<Registration>;
+
+// Published sources pin the item through final file close. A spare belongs
+// to the item itself and must not pin it. Ready nodes never need a strong pin.
+pub(crate) type SourceRegistration = Registration<Option<Arc<EPollItem>>>;
+type ReadyRegistration = Registration<Weak<EPollItem>>;
+pub(crate) type SourceNode = PreparedNode<u64, SourceRegistration>;
+pub(crate) type ReadyNode = Box<Node<ReadyRegistration>>;
+pub(crate) type ReadyQueue = Queue<ReadyRegistration>;
 
 // These receipts move out of their nodes before destruction. Keep the nodes
 // within the default heap's synchronous direct policy; large owners use the
 // explicit receipt-transfer helpers instead.
 const _: () = {
     let source = SourceNode::allocation_layout();
-    let ready = Node::<Registration>::allocation_layout();
+    let ready = Node::<ReadyRegistration>::allocation_layout();
     assert!(!crate::mm::allocator::heap::HeapPlan::prefers_virtual_layout(source));
     assert!(!crate::mm::allocator::heap::HeapPlan::prefers_virtual_layout(ready));
 };
@@ -79,8 +80,7 @@ impl RegistrationLinks {
                 SourceNode::try_new(
                     id,
                     Registration {
-                        item: Weak::new(),
-                        published_pin: None,
+                        item: None,
                         _charge: charge,
                     },
                 )
@@ -90,11 +90,10 @@ impl RegistrationLinks {
         for _ in 0..2 {
             let charge = creator.try_charge_allocation(
                 KernelByteKind::SlabUnreclaimable,
-                Node::<Registration>::allocation_layout(),
+                Node::<ReadyRegistration>::allocation_layout(),
             )?;
             links.spare.push_node(Node::try_new(Registration {
                 item: Weak::new(),
-                published_pin: None,
                 _charge: charge,
             })?);
         }
@@ -190,15 +189,14 @@ impl EPollItem {
             .iter_mut()
             .find_map(Option::take)
             .expect("registration source count exceeds prepared pipe+File bound");
-        node.value_mut().item = Arc::downgrade(self);
-        node.value_mut().published_pin = Some(self.clone());
+        node.value_mut().item = Some(self.clone());
         node
     }
 
     pub(crate) fn return_source_node(&self, mut node: SourceNode) {
         // Retire the published strong pin only after releasing links. A spare
         // node must never hold a strong reference back to its own item.
-        let published_pin = node.value_mut().published_pin.take();
+        let published_pin = node.value_mut().item.take();
         let mut links = self.links.lock_irqsave();
         *links
             .sources

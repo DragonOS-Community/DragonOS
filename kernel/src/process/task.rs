@@ -667,12 +667,12 @@ impl ProcessManager {
         debug_assert!(Self::is_current(prev));
         debug_assert!(!Arc::ptr_eq(prev, next));
 
-        let next_arch = SpinLockGuard::leak(next.arch_info_irqsave()) as *mut ArchPCBInfo;
-        let prev_arch = SpinLockGuard::leak(prev.arch_info_irqsave()) as *mut ArchPCBInfo;
-        // Both guards pinned the outgoing task. The incoming stack only
-        // unlocks the contexts and must not inherit either preemption pin.
-        let depth = prev.preempt_count.fetch_sub(2, Ordering::SeqCst);
-        debug_assert!(depth >= 2);
+        // SAFETY: The switch owns both tasks and already excludes IRQs.
+        // Neither stack should inherit preemption pins from this handoff.
+        let next_arch = unsafe { next.arch_info.lock_for_switch() };
+        let prev_arch = unsafe { prev.arch_info.lock_for_switch() };
+        // Keep both acquisitions ordered before saving the outgoing context.
+        fence(Ordering::SeqCst);
         (prev_arch, next_arch)
     }
 

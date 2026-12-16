@@ -294,7 +294,11 @@ impl ArchPCBInfo {
         self.fp_state.as_mut().unwrap().clear();
     }
     pub unsafe fn save_fsbase(&mut self) {
-        if task_fsgsbase_enabled() {
+        self.save_fsbase_with_mode(task_fsgsbase_enabled());
+    }
+
+    unsafe fn save_fsbase_with_mode(&mut self, fsgsbase: bool) {
+        if fsgsbase {
             self.fsbase = x86::current::segmentation::rdfsbase() as usize;
         } else if self.fs.bits() != 0 {
             // Without FSGSBASE a non-null selector supplies the hidden base
@@ -418,8 +422,10 @@ impl ArchPCBInfo {
         selector
     }
 
-    pub unsafe fn save_gsbase(&mut self) {
-        if task_fsgsbase_enabled() {
+    #[cfg(not(feature = "pvm"))]
+    #[inline(always)]
+    unsafe fn save_gsbase(&mut self, fsgsbase: bool) {
+        if fsgsbase {
             self.gsbase = x86::current::segmentation::rdgsbase() as usize;
         } else if self.gs.bits() != 0 {
             self.gsbase = 0;
@@ -445,7 +451,11 @@ impl ArchPCBInfo {
     }
 
     pub unsafe fn restore_fsbase(&mut self) {
-        if task_fsgsbase_enabled() {
+        self.restore_fsbase_with_mode(task_fsgsbase_enabled());
+    }
+
+    unsafe fn restore_fsbase_with_mode(&mut self, fsgsbase: bool) {
+        if fsgsbase {
             x86::current::segmentation::wrfsbase(self.fsbase as u64);
         } else {
             x86::msr::wrmsr(x86::msr::IA32_FS_BASE, self.fsbase as u64);
@@ -471,8 +481,10 @@ impl ArchPCBInfo {
         super::pvm::load_gs_selector(0);
     }
 
-    pub unsafe fn restore_gsbase(&mut self) {
-        if task_fsgsbase_enabled() {
+    #[cfg(not(feature = "pvm"))]
+    #[inline(always)]
+    unsafe fn restore_gsbase(&mut self, fsgsbase: bool) {
+        if fsgsbase {
             x86::current::segmentation::wrgsbase(self.gsbase as u64);
         } else {
             x86::msr::wrmsr(x86::msr::IA32_GS_BASE, self.gsbase as u64);
@@ -814,37 +826,38 @@ impl ProcessManager {
 
         // Loading a selector can replace its hidden base. Install the
         // selector before restoring the next task's explicit base.
+        let fsgsbase = task_fsgsbase_enabled();
         prev.save_fs_selector();
-        prev.save_fsbase();
+        prev.save_fsbase_with_mode(fsgsbase);
         let selector = next.fs_selector();
         if prev.fs_selector() != 0 || selector != 0 {
             next.restore_fs_selector();
         }
-        if task_fsgsbase_enabled() || selector <= 3 {
-            next.restore_fsbase();
+        if fsgsbase || selector <= 3 {
+            next.restore_fsbase_with_mode(fsgsbase);
         }
 
-        Self::switch_gsbase(prev, next);
+        Self::switch_gsbase(prev, next, fsgsbase);
     }
 
     #[cfg(not(feature = "pvm"))]
-    unsafe fn switch_gsbase(prev: &mut ArchPCBInfo, next: &mut ArchPCBInfo) {
+    unsafe fn switch_gsbase(prev: &mut ArchPCBInfo, next: &mut ArchPCBInfo, fsgsbase: bool) {
         asm!("swapgs", options(nostack, preserves_flags));
         prev.save_gs_selector();
-        prev.save_gsbase();
+        prev.save_gsbase(fsgsbase);
         let selector = next.gs_selector();
         if prev.gs_selector() != 0 || selector != 0 {
             next.restore_gs_selector();
         }
-        if task_fsgsbase_enabled() || selector <= 3 {
-            next.restore_gsbase();
+        if fsgsbase || selector <= 3 {
+            next.restore_gsbase(fsgsbase);
         }
         next.store_kernel_gsbase();
         asm!("swapgs", options(nostack, preserves_flags));
     }
 
     #[cfg(feature = "pvm")]
-    unsafe fn switch_gsbase(prev: &mut ArchPCBInfo, next: &mut ArchPCBInfo) {
+    unsafe fn switch_gsbase(prev: &mut ArchPCBInfo, next: &mut ArchPCBInfo, _fsgsbase: bool) {
         prev.save_gs_selector();
         let selector = next.gs_selector();
         if prev.gs_selector() != selector {

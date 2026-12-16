@@ -22,7 +22,7 @@ use alloc::{
     boxed::Box,
     sync::{Arc, Weak},
 };
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 use system_error::SystemError;
 
 /// Source registrations are bounded by pipe read + write and File close tracking.
@@ -140,12 +140,10 @@ pub struct EPollItemData {
     pub(super) ready_state: Weak<SpinLock<ReadyState>>,
     /// 直接引用 EventPoll 的 poll_epitems，使嵌套 epoll 的向上传播无需获取外层 Mutex。
     pub(super) poll_epitems: Weak<EPollItemList>,
-    /// 用户注册的事件
-    /// 使用 irqsave SpinLock 而非 RwSem，因为 wakeup_epoll 回调路径可能在
-    /// hardirq 上下文中执行（例如 timer IRQ → signal → signalfd → epoll），
-    /// RwSem 是可睡眠锁，在 hardirq 中使用会导致死锁。
-    /// 对标 Linux 中 epitem.event 由 ep->lock (spin_lock_irqsave) 保护的设计。
-    pub(super) event: SpinLock<EPollEvent>,
+    // IRQ callbacks only inspect the mask. The owning EventPoll mutex
+    // serializes MOD and delivery, including access to the user cookie.
+    interest: AtomicU32,
+    user_data: AtomicU64,
     /// 对应的文件
     pub(super) file: Weak<File>,
     pub(super) key: EPollKey,
@@ -177,7 +175,8 @@ impl EPollItem {
             ready_state,
             poll_epitems,
             key,
-            event: SpinLock::new(events),
+            interest: AtomicU32::new(events.events),
+            user_data: AtomicU64::new(events.data),
             file,
             active: AtomicBool::new(true),
         });
@@ -214,18 +213,6 @@ impl EPollItem {
         self.epoll.clone()
     }
 
-    /// 获取 ready_state 的 Weak 引用，用于回调路径直接访问就绪状态。
-    #[allow(dead_code)]
-    pub(crate) fn ready_state(&self) -> Weak<SpinLock<ReadyState>> {
-        self.ready_state.clone()
-    }
-
-    /// 获取 poll_epitems 的 Weak 引用，用于嵌套 epoll 的向上传播。
-    #[allow(dead_code)]
-    pub(crate) fn poll_epitems(&self) -> Weak<EPollItemList> {
-        self.poll_epitems.clone()
-    }
-
     pub(crate) fn is_active(&self) -> bool {
         self.active.load(Ordering::Relaxed)
     }
@@ -234,8 +221,32 @@ impl EPollItem {
         self.active.store(false, Ordering::Relaxed);
     }
 
-    pub fn event(&self) -> &SpinLock<EPollEvent> {
-        &self.event
+    pub(super) fn interest(&self) -> EPollEventType {
+        EPollEventType::from_bits_truncate(self.interest.load(Ordering::Acquire))
+    }
+
+    /// Caller holds the owning EventPoll mutex throughout delivery.
+    pub(super) fn user_data(&self) -> u64 {
+        self.user_data.load(Ordering::Relaxed)
+    }
+
+    /// Called under the owning EventPoll mutex, before polling the source.
+    pub(super) fn modify(&self, event: &EPollEvent) {
+        self.user_data.store(event.data, Ordering::Relaxed);
+        self.interest.store(event.events, Ordering::Release);
+        // Pair with dispatch_notifications. Either this poll must see the
+        // source change or its callback must see the new interest mask.
+        fence(Ordering::SeqCst);
+    }
+
+    /// Only successful delivery under the EventPoll mutex consumes ONESHOT.
+    pub(super) fn disable_oneshot(&self, registered: EPollEventType) {
+        self.interest.store(
+            registered
+                .intersection(EPollEventType::EP_PRIVATE_BITS)
+                .bits(),
+            Ordering::Release,
+        );
     }
 
     pub fn file(&self) -> Weak<File> {
@@ -249,27 +260,20 @@ impl EPollItem {
     /// ## 通过epoll_item来执行绑定文件的poll方法，并获取到感兴趣的事件
     ///
     /// 返回与用户注册的事件掩码相交的就绪事件
-    pub(super) fn ep_item_poll(&self) -> EPollEventType {
+    pub(super) fn ep_item_poll(&self, interest: EPollEventType) -> EPollEventType {
         let Some(file) = self.file.upgrade() else {
             return EPollEventType::empty();
         };
 
-        // 对于不支持poll的普通文件/目录，返回默认掩码（总是就绪）
-        // 需要与用户注册的事件掩码相交，保持与普通文件路径的一致性
-        if file.is_always_ready() {
-            let interested = self.event.lock_irqsave().events;
-            return EPollEventType::from_bits_truncate(
-                Self::default_poll_mask().bits() & interested,
-            );
-        }
-
-        match file.poll() {
-            Ok(events) => {
-                let interested = self.event.lock_irqsave().events;
-                EPollEventType::from_bits_truncate(events as u32 & interested)
+        let ready = if file.is_always_ready() {
+            Self::default_poll_mask()
+        } else {
+            match file.poll() {
+                Ok(events) => EPollEventType::from_bits_truncate(events as u32),
+                Err(_) => return EPollEventType::empty(),
             }
-            Err(_) => EPollEventType::empty(),
-        }
+        };
+        ready.intersection(interest)
     }
 
     /// 返回默认的poll掩码，用于不支持poll的普通文件

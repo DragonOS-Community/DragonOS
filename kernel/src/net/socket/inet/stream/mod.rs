@@ -101,13 +101,7 @@ impl TcpSocket {
                     if total_read > 0 && !waitall {
                         break Ok(total_read);
                     }
-                    // Poll in a loop until no more events. This is critical for loopback:
-                    // - Poll 1: TX sends data to loopback queue, RX processes existing packets
-                    // - Poll 2: RX processes the data we just transmitted (loopback roundtrip)
-                    // Without this loop, we'd wait for the poll thread to complete the roundtrip.
-                    if let Some(iface) = self.stack_poll_snapshot() {
-                        poll_util::poll_stack_batch(iface.as_ref());
-                    }
+                    self.poll_recv_progress();
                     let wait_ret = timeout
                         .wait_io(&self.wait_queue, || self.recv_target_ready(flags, &cursor));
                     cursor.waited();

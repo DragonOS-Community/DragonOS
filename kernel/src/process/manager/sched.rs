@@ -6,8 +6,10 @@ use system_error::SystemError;
 use crate::{
     arch::{cpu::current_cpu_id, CurrentIrqArch},
     exception::InterruptArch,
-    libs::cpumask::CpuMask,
-    process::{ProcessControlBlock, ProcessFlags, ProcessManager, ProcessState},
+    libs::{cpumask::CpuMask, spinlock::SpinLockGuard},
+    process::{
+        sched_info::PiProtected, ProcessControlBlock, ProcessFlags, ProcessManager, ProcessState,
+    },
     sched::{
         cpu_rq, enqueue_task_on_cpu,
         prio::{PrioUtil, MAX_NICE, MIN_NICE},
@@ -811,11 +813,7 @@ impl ProcessManager {
         request_reschedule: bool,
     ) -> Result<(), SystemError> {
         assert!(sleep_state.is_blocked());
-        assert!(
-            !CurrentIrqArch::is_irq_enabled(),
-            "interrupt must be disabled before enter ProcessManager::mark_sleep()"
-        );
-        let _pi_guard = pcb.sched_info().pi_lock_irqsave();
+        let _pi_guard = Self::state_change_lock(pcb);
         let state = pcb.sched_info().state();
         if state.is_exited() {
             return Err(SystemError::EINTR);
@@ -830,17 +828,26 @@ impl ProcessManager {
         Ok(())
     }
 
+    // State transitions under an outer IRQ guard never unmask interrupts
+    // or schedule before dropping this lock.
+    #[inline]
+    fn state_change_lock(pcb: &ProcessControlBlock) -> SpinLockGuard<'_, PiProtected> {
+        assert!(!CurrentIrqArch::is_irq_enabled());
+        // SAFETY: All callers keep IRQs masked through the state update.
+        unsafe { pcb.sched_info().pi_lock_irq_disabled() }
+    }
+
     pub fn undo_mark_sleep() {
-        Self::cancel_sleep(&Self::current_pcb());
+        let pcb = Self::current_pcb();
+        Self::cancel_sleep_locked(&pcb, pcb.sched_info().pi_lock_irqsave());
     }
 
     pub(crate) fn cancel_sleep(pcb: &ProcessControlBlock) {
-        let _pi_guard = pcb.sched_info().pi_lock_irqsave();
+        Self::cancel_sleep_locked(pcb, Self::state_change_lock(pcb));
+    }
+
+    fn cancel_sleep_locked(pcb: &ProcessControlBlock, _pi_guard: SpinLockGuard<'_, PiProtected>) {
         let state = pcb.sched_info().state();
-        if state.is_stopped() {
-            // Preserve Stopped and the NEED_SCHEDULE written by the stop.
-            return;
-        }
         if state.is_blocked() {
             // Only promote the Blocked written by this mark_sleep back to Runnable.
             pcb.sched_info().set_state(ProcessState::Runnable);
@@ -857,16 +864,9 @@ impl ProcessManager {
     ///   function.
     /// - Interrupts must be disabled before entering this function.
     pub fn mark_stop() -> Result<(), SystemError> {
-        assert!(
-            !CurrentIrqArch::is_irq_enabled(),
-            "interrupt must be disabled before enter ProcessManager::mark_stop()"
-        );
-
         let pcb = ProcessManager::current_pcb();
+        let _pi_guard = Self::state_change_lock(&pcb);
         if !pcb.sched_info().state().is_exited() {
-            // pi_lock protects the STOPPED write, serializing with concurrent
-            // wakeup()/wakeup_stop().
-            let _pi_guard = pcb.sched_info().pi_lock_irqsave();
             pcb.sched_info().set_state(ProcessState::Stopped);
             pcb.flags().insert(ProcessFlags::NEED_SCHEDULE);
             return Ok(());

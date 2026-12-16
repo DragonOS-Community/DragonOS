@@ -887,7 +887,8 @@ fn selftest_prepared_sleep_irq() -> bool {
         // Cancellation must not consume a concurrent reschedule request.
         current.flags().insert(ProcessFlags::NEED_SCHEDULE);
         cancelled.cancel();
-        if CurrentIrqArch::is_irq_enabled()
+        if current.preempt_count() != 0
+            || CurrentIrqArch::is_irq_enabled()
             || !current.flags().contains(ProcessFlags::NEED_SCHEDULE)
             || !current.sched_info().state().is_runnable()
         {

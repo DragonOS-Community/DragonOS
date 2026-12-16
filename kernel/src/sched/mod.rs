@@ -602,11 +602,20 @@ impl CpuRunQueue {
         }
     }
 
-    /// 此函数只能在关中断的情况下使用！！！
-    /// 获取到 rq 的可变引用，并显式持有 rq 锁。
+    /// Save local IRQ state while holding the runqueue lock.
     #[allow(clippy::mut_from_ref)]
     pub fn self_lock(&self) -> (&mut Self, SpinLockGuard<'_, ()>) {
         let guard = self.lock.lock_irqsave();
+        (self.force_mut_locked(), guard)
+    }
+
+    /// The scheduler keeps IRQs masked across the entire rq transaction.
+    #[allow(clippy::mut_from_ref)]
+    fn lock_irq_disabled(&self) -> (&mut Self, SpinLockGuard<'_, ()>) {
+        debug_assert!(!CurrentIrqArch::is_irq_enabled());
+        // SAFETY: Tick, switch and idle preparation all release this guard
+        // before returning to the code that restores local IRQs.
+        let guard = unsafe { self.lock.lock_irq_disabled() };
         (self.force_mut_locked(), guard)
     }
 
@@ -1218,7 +1227,7 @@ pub(crate) fn scheduler_tick(
     // 获取当前CPU的请求队列
     let rq = cpu_rq(cpu_idx);
 
-    let (rq, guard) = rq.self_lock();
+    let (rq, guard) = rq.lock_irq_disabled();
 
     // Task switches publish rq.current with local interrupts masked.
     debug_assert_eq!(rq.current.as_ptr(), Arc::as_ptr(current));
@@ -1329,7 +1338,7 @@ fn schedule_switch(sched_mod: SchedMode, prev: Arc<ProcessControlBlock>) {
 
     // TODO: hrtick_clear(rq);
 
-    let (rq, guard) = rq.self_lock();
+    let (rq, guard) = rq.lock_irq_disabled();
     // 对标 Linux __schedule() rq_lock 后的 smp_mb__after_spinlock()：
     // x86_64 (TSO) 上 spinlock 已含 full barrier，此处为冗余；RISC-V 上必要。
     fence(Ordering::SeqCst);

@@ -58,8 +58,17 @@ impl ProcessManager {
     pub(crate) unsafe fn irq_lock_enter() -> crate::exception::IrqFlagsGuard {
         use crate::exception::InterruptArch;
         let irq = unsafe { crate::arch::CurrentIrqArch::save_and_disable_irq() };
-        Self::disable_preemption::<true>();
+        // SAFETY: IRQs are masked and the caller supplies the lock operation.
+        unsafe { Self::irq_lock_enter_disabled() };
         irq
+    }
+
+    /// # Safety
+    /// Local IRQs must already be masked. The ordering and rollback
+    /// requirements of irq_lock_enter apply here as well.
+    #[inline(always)]
+    pub(crate) unsafe fn irq_lock_enter_disabled() {
+        Self::disable_preemption::<true>();
     }
 
     #[inline(always)]

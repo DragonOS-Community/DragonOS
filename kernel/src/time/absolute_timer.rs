@@ -127,8 +127,47 @@ lazy_static! {
 #[derive(Debug)]
 struct TimerNotification;
 
+// An IRQ can deliver the same task notification as a sleep deadline. Leave
+// function callbacks and cross-domain ordering to the TIMER round robin.
+#[cfg(target_arch = "x86_64")]
+fn take_irq_wake(base: &mut AbsoluteBase, now: impl FnOnce() -> u64) -> Option<TimerNode> {
+    if !base.realtime.is_empty() || !base.boottime.is_empty() {
+        return None;
+    }
+    base.monotonic.extract_first_if(|timer, callback| {
+        matches!(callback, Callback::Wake(_)) && mark_due(timer, now)
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+fn deliver_irq_wake() -> bool {
+    // The owner queue is unlocked during dispatch. Never wait for a remote
+    // BASE holder or use the detached driver's deadline to select a waiter.
+    let Ok(mut base) = BASE.try_lock_irqsave() else {
+        return false;
+    };
+    let Some(node) = take_irq_wake(&mut base, timekeeping::monotonic_ns) else {
+        return false;
+    };
+    let more_due = refresh_locked(&base);
+    drop(base);
+    let (_timer, Callback::Wake(waker)) = node.into_pair() else {
+        unreachable!("only task wakes are selected in clockevent context")
+    };
+    waker.wake();
+    // A precise interrupt need not coincide with a periodic tick.
+    if more_due {
+        softirq_vectors().raise_softirq(SoftirqNumber::TIMER);
+    }
+    true
+}
+
 impl DeadlineCallback for TimerNotification {
     fn expire(&self, _now_ns: u64) -> Option<u64> {
+        #[cfg(target_arch = "x86_64")]
+        if deadline::global_timer_capable() && deliver_irq_wake() {
+            return None;
+        }
         softirq_vectors().raise_softirq(SoftirqNumber::TIMER);
         None
     }
@@ -506,14 +545,16 @@ fn try_base() -> Result<SpinLockGuard<'static, AbsoluteBase>, SystemError> {
 
 // Sample only after selecting the current head under BASE. A clock step or
 // queue replacement before locking must not supply a stale expiry decision.
+fn mark_due(timer: &AbsoluteTimer, sample_clock: impl FnOnce() -> u64) -> bool {
+    if timer.0.deadline_ns > sample_clock() {
+        return false;
+    }
+    timer.0.state.store(FIRED, Ordering::Release);
+    true
+}
+
 fn take_sampled_due(tree: &mut TimerTree, sample_clock: impl FnOnce() -> u64) -> Option<TimerNode> {
-    tree.extract_first_if(|timer, _| {
-        if timer.0.deadline_ns > sample_clock() {
-            return false;
-        }
-        timer.0.state.store(FIRED, Ordering::Release);
-        true
-    })
+    tree.extract_first_if(|timer, _| mark_due(timer, sample_clock))
 }
 
 pub(super) const DOMAINS: [AbsoluteClock; 3] = [
@@ -692,6 +733,44 @@ pub(super) fn queue_selftest() -> Result<bool, SystemError> {
     activate_in(&queue, cancelled);
     if pin_head(&queue)?.is_some() {
         return Ok(false);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut base = AbsoluteBase::new();
+        let (_waiter, waker) = crate::libs::wait_queue::Waiter::try_new_pair()?;
+        let mut insert = |clock, callback| -> Result<AbsoluteTimer, SystemError> {
+            let prepared = AbsoluteTimer::prepare(clock, 70, callback)?;
+            let timer = prepared.timer;
+            assert!(publish(base.tree_mut(clock), &timer, prepared.node).is_none());
+            Ok(timer)
+        };
+        let first = insert(AbsoluteClock::Monotonic, Callback::Wake(waker.clone()))?;
+        let second = insert(AbsoluteClock::Monotonic, Callback::Wake(waker.clone()))?;
+        let other = insert(AbsoluteClock::Boottime, Callback::Wake(waker))?;
+        if take_irq_wake(&mut base, || 70).is_some()
+            || !super::absolute_timer::cancel_in(&mut base.boottime, &other).0
+            || take_irq_wake(&mut base, || 69).is_some()
+        {
+            return Ok(false);
+        }
+        let node = take_irq_wake(&mut base, || 70).ok_or(SystemError::EINVAL)?;
+        if first.fired() == second.fired()
+            || base.monotonic.len() != 1
+            || !node.into_pair().0.fired()
+        {
+            return Ok(false);
+        }
+        let mut base = AbsoluteBase::new();
+        let callback = Box::try_new(Count(counter.clone())).map_err(|_| SystemError::ENOMEM)?;
+        let prepared =
+            AbsoluteTimer::prepare(AbsoluteClock::Monotonic, 70, Callback::Function(callback))?;
+        if publish(&mut base.monotonic, &prepared.timer, prepared.node).is_some()
+            || take_irq_wake(&mut base, || 70).is_some()
+            || prepared.timer.fired()
+        {
+            return Ok(false);
+        }
     }
 
     // Equal deadlines are independent. Cancel one, then race cancellation

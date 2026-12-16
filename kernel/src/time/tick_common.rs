@@ -1,6 +1,5 @@
 use crate::{
-    arch::interrupt::TrapFrame, process::ProcessControlBlock, sched::loadavg,
-    smp::cpu::ProcessorId, time::timer::run_local_timer,
+    arch::interrupt::TrapFrame, process::ProcessControlBlock, sched::loadavg, smp::cpu::ProcessorId,
 };
 use alloc::sync::Arc;
 
@@ -9,7 +8,6 @@ use super::timer::{clock, timer_tick_maintenance};
 pub(crate) fn run_global_maintenance() {
     timer_tick_maintenance();
     loadavg::calc_global_load(clock());
-    run_local_timer();
 }
 
 pub(crate) fn tick_handle_periodic(

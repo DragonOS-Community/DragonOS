@@ -259,7 +259,8 @@ pub(crate) fn heap_denied_watchdog() -> Result<bool, SystemError> {
     let reference_trait: Arc<dyn Clocksource> = reference.clone();
     let list: LinkedList<Arc<dyn Clocksource>> =
         LinkedList::from([reference_trait.clone(), stable.clone(), skewed.clone()]);
-    let mut state = ClocksourceWatchdog::new();
+    let expiry = WatchdogExpiry::new();
+    let mut state = ClocksourceWatchdog::new(&expiry);
     state.watchdog = Some(reference_trait);
     let name = stable.clocksource_data().name;
     let passed = {
@@ -267,10 +268,13 @@ pub(crate) fn heap_denied_watchdog() -> Result<bool, SystemError> {
         let mut ok = denial::probe_denied();
         let started_before = clock();
         state.clocksource_start_watchdog(true);
-        ok &= state.is_running
-            && state.timer_expires >= watchdog_next_expiry(started_before)
-            && !state.is_due(started_before);
-        ok &= !state.is_due(state.timer_expires - 1) && state.is_due(state.timer_expires);
+        ok &= expiry
+            .read()
+            .is_some_and(|end| end >= watchdog_next_expiry(started_before))
+            && !expiry.is_due(started_before);
+        ok &= expiry
+            .read()
+            .is_some_and(|end| !expiry.is_due(end - 1) && expiry.is_due(end));
         run_watchdog(&mut state, &list)?;
         reference.cycle.store(1_000_000, Ordering::Relaxed);
         stable.cycle.store(1_000_000, Ordering::Relaxed);
@@ -307,18 +311,22 @@ pub(crate) fn heap_denied_watchdog() -> Result<bool, SystemError> {
             .flags
             .contains(ClocksourceFlags::CLOCK_SOURCE_UNSTABLE);
         stable.reject_updates.store(true, Ordering::Relaxed);
-        state.timer_expires = 0;
+        state.arm(u64::MAX);
+        ok &= expiry.read() == Some(u64::MAX);
         let error_before = clock();
         ok &= run_watchdog(&mut state, &list) == Err(SystemError::EIO)
-            && state.timer_expires >= watchdog_next_expiry(error_before);
+            && expiry
+                .read()
+                .is_some_and(|end| end >= watchdog_next_expiry(error_before) && end != u64::MAX);
         stable.reject_updates.store(false, Ordering::Relaxed);
         state.clocksource_stop_watchdog(false);
-        ok &= !state.is_due(u64::MAX);
+        ok &= !expiry.is_due(u64::MAX);
         let started_before = clock();
         state.clocksource_start_watchdog(true);
-        ok &= state.is_running
-            && state.timer_expires >= watchdog_next_expiry(started_before)
-            && !state.is_due(started_before);
+        ok &= expiry
+            .read()
+            .is_some_and(|end| end >= watchdog_next_expiry(started_before))
+            && !expiry.is_due(started_before);
         ok && denial::probe_denied()
     };
     Ok(passed)

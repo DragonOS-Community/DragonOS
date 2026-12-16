@@ -56,7 +56,7 @@ TEST(TimekeepingSelftest, KernelPureAndTransactionalChecksPass) {
     EXPECT_NE(std::string::npos, report.find("kvm_allocator.staged_success=ok\n")) << report;
     for (const char* name : {"sched_clock", "rq_wait", "rq_bounded", "rq_reset", "usage_balance",
                              "usage_reset_with_balance", "zero_limit_observes_reset",
-                             "irq_balance", "idle_usage", "independent_consumers"}) {
+                             "irq_balance", "nested_tick", "idle_usage", "independent_consumers"}) {
         EXPECT_NE(std::string::npos,
                   report.find(std::string("virtual_time.") + name + "=ok\n"))
             << report;

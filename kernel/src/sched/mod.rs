@@ -25,7 +25,6 @@ use core::{
 };
 
 use alloc::{
-    boxed::Box,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -58,7 +57,7 @@ use crate::{
 
 use self::{
     clock::{ClockUpdataFlag, SchedClock},
-    cputime::{irq_time_read, IrqTime},
+    cputime::irq_time_read,
     fair::{CfsRunQueue, CompletelyFairScheduler, FairSchedEntity},
     prio::{PrioUtil, DEFAULT_PRIO, MAX_PRIO, MAX_RT_PRIO, NICE_WIDTH},
     realtime::RealtimeScheduler,
@@ -66,7 +65,6 @@ use self::{
 
 pub use policy::{LinuxSchedPolicy, SchedClass};
 
-static mut CPU_IRQ_TIME: Option<Vec<&'static IrqTime>> = None;
 pub static IDLE_CPUS: AtomicCpuMask = AtomicCpuMask::new();
 
 // 这里虽然rq是percpu的，但是在负载均衡的时候需要修改对端cpu的rq，所以仍需加锁
@@ -79,11 +77,6 @@ pub const SCHED_FIXEDPOINT_SCALE: u64 = 1 << SCHED_FIXEDPOINT_SHIFT;
 pub const SCHED_CAPACITY_SHIFT: u64 = SCHED_FIXEDPOINT_SHIFT;
 #[allow(dead_code)]
 pub const SCHED_CAPACITY_SCALE: u64 = 1 << SCHED_CAPACITY_SHIFT;
-
-#[inline]
-pub(crate) fn cpu_irq_time(cpu: ProcessorId) -> &'static IrqTime {
-    unsafe { CPU_IRQ_TIME.as_ref().unwrap()[cpu.data() as usize] }
-}
 
 #[inline]
 pub fn cpu_rq(cpu: usize) -> Arc<CpuRunQueue> {
@@ -1768,26 +1761,14 @@ pub fn take_current_migration_target(current: &Arc<ProcessControlBlock>) -> Opti
 
 #[inline(never)]
 pub fn sched_init() {
-    // 初始化percpu变量
-    unsafe {
-        let mut irq_times = Vec::with_capacity(PerCpu::MAX_CPU_NUM as usize);
-        for cpu in 0..PerCpu::MAX_CPU_NUM {
-            irq_times.push(Box::leak(Box::new(IrqTime::new(ProcessorId::new(cpu)))) as &'static _);
-        }
-        CPU_IRQ_TIME = Some(irq_times);
+    let mut cpu_runqueue = Vec::with_capacity(PerCpu::MAX_CPU_NUM as usize);
+    for cpu in 0..PerCpu::MAX_CPU_NUM as usize {
+        let rq = Arc::new(CpuRunQueue::new(ProcessorId::new(cpu as u32)));
+        rq.cfs.force_mut().set_rq(Arc::downgrade(&rq));
+        cpu_runqueue.push(rq);
+    }
 
-        let mut cpu_runqueue = Vec::with_capacity(PerCpu::MAX_CPU_NUM as usize);
-        for cpu in 0..PerCpu::MAX_CPU_NUM as usize {
-            let rq = Arc::new(CpuRunQueue::new(ProcessorId::new(cpu as u32)));
-            rq.cfs.force_mut().set_rq(Arc::downgrade(&rq));
-            cpu_runqueue.push(rq);
-        }
-
-        CPU_RUNQUEUE.init(PerCpuVar::new(cpu_runqueue).unwrap());
-    };
-
-    // 初始化 per-CPU CPU 时间统计
-    cputime::init_kernel_cpu_stat();
+    CPU_RUNQUEUE.init(PerCpuVar::new(cpu_runqueue).unwrap());
 }
 
 #[inline]

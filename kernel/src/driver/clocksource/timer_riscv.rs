@@ -20,7 +20,7 @@ use crate::{
     libs::spinlock::SpinLock,
     mm::percpu::PerCpu,
     smp::core::smp_get_processor_id,
-    time::{clocksource::HZ, timer::try_raise_timer_softirq, TimeArch},
+    time::{clocksource::HZ, TimeArch},
 };
 
 pub struct RiscVSbiTimer;

@@ -5,11 +5,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 
 use system_error::SystemError;
 
-use super::{
-    timekeeping,
-    timer::{clock, relative_timer_jiffies, TimerFunction},
-    PosixTimeSpec,
-};
+use super::{timekeeping, timer::TimerFunction, PosixTimeSpec};
 use crate::{
     exception::softirq::{softirq_vectors, SoftirqNumber},
     libs::{
@@ -61,7 +57,37 @@ struct AbsoluteBase {
     driver: Option<Arc<DeadlineEvent>>,
 }
 
+/// Notification hints only. Dispatch rechecks each selected timer under BASE.
+#[derive(Default)]
+struct TimerHeads {
+    monotonic: Option<u64>,
+    boottime: Option<u64>,
+    realtime: Option<u64>,
+}
+
+impl TimerHeads {
+    fn is_empty(&self) -> bool {
+        self.monotonic.is_none() && self.boottime.is_none() && self.realtime.is_none()
+    }
+
+    fn due(&self, now: &timekeeping::TimerClockSnapshot) -> bool {
+        self.monotonic.is_some_and(|head| head <= now.monotonic)
+            || self.boottime.is_some_and(|head| head <= now.boottime)
+            || self
+                .realtime
+                .is_some_and(|head| i128::from(head) <= now.realtime)
+    }
+}
+
 impl AbsoluteBase {
+    fn heads(&self) -> TimerHeads {
+        TimerHeads {
+            monotonic: self.head_deadline(AbsoluteClock::Monotonic),
+            boottime: self.head_deadline(AbsoluteClock::Boottime),
+            realtime: self.head_deadline(AbsoluteClock::Realtime),
+        }
+    }
+
     fn new() -> Self {
         Self {
             monotonic: RBTree::new(),
@@ -147,10 +173,8 @@ pub(crate) fn refresh_deadline_driver() {
 // reads TK. Never carry a TK guard into the deadline owner queue.
 fn refresh_locked(base: &AbsoluteBase) -> bool {
     let driver = &base.driver;
-    let mono_head = base.head_deadline(AbsoluteClock::Monotonic);
-    let boot_head = base.head_deadline(AbsoluteClock::Boottime);
-    let real_head = base.head_deadline(AbsoluteClock::Realtime);
-    if mono_head.is_none() && boot_head.is_none() && real_head.is_none() {
+    let heads = base.heads();
+    if heads.is_empty() {
         if let Some(event) = driver.as_ref() {
             event.cancel();
         }
@@ -158,10 +182,7 @@ fn refresh_locked(base: &AbsoluteBase) -> bool {
     }
 
     let now = timekeeping::timer_clock_snapshot();
-    let due = mono_head.is_some_and(|head| head <= now.monotonic)
-        || boot_head.is_some_and(|head| head <= now.boottime)
-        || real_head.is_some_and(|head| i128::from(head) <= now.realtime);
-    if due {
+    if heads.due(&now) {
         // Never turn an expired frontier into a stream of 1ns hardware IRQs.
         // The softirq's running owner rechecks this frontier after releasing
         // its gate, including when another CPU consumed a pending notification.
@@ -178,12 +199,14 @@ fn refresh_locked(base: &AbsoluteBase) -> bool {
         event.cancel();
         return false;
     }
-    let boot_projected = boot_head.map(|head| now.monotonic.saturating_add(head - now.boottime));
-    let real_projected = real_head.map(|head| {
+    let boot_projected = heads
+        .boottime
+        .map(|head| now.monotonic.saturating_add(head - now.boottime));
+    let real_projected = heads.realtime.map(|head| {
         let remaining = (i128::from(head) - now.realtime).min(i128::from(u64::MAX)) as u64;
         now.monotonic.saturating_add(remaining)
     });
-    let next = [mono_head, boot_projected, real_projected]
+    let next = [heads.monotonic, boot_projected, real_projected]
         .into_iter()
         .flatten()
         .min()
@@ -418,28 +441,20 @@ pub(super) fn run_one_due(domains: &[AbsoluteClock]) -> (usize, bool) {
     (domains.len(), false)
 }
 
-/// A contended base may hide a due timer. Let the softirq recheck it.
-#[cfg(target_arch = "x86_64")]
+/// A busy base warrants a conservative notification on the tickless path.
+/// Periodic backends retry a bounded number of times before the next tick.
 pub(super) fn may_have_due_timer() -> bool {
-    let heads = {
-        let Ok(base) = BASE.try_lock_irqsave() else {
-            return true;
-        };
-        DOMAINS.map(|domain| base.head_deadline(domain))
+    #[cfg(target_arch = "x86_64")]
+    let heads = match BASE.try_lock_irqsave() {
+        Ok(base) => base.heads(),
+        Err(_) => return true,
     };
-    DOMAINS
-        .into_iter()
-        .zip(heads)
-        .any(|(domain, head)| head.is_some_and(|deadline| deadline <= domain.now_ns()))
-}
-
-pub(super) fn first_expire(domain: AbsoluteClock) -> Result<Option<u64>, SystemError> {
-    let head = try_base()?.head_deadline(domain);
-    let Some(deadline) = head else {
-        return Ok(None);
+    #[cfg(not(target_arch = "x86_64"))]
+    let heads = match try_base() {
+        Ok(base) => base.heads(),
+        Err(_) => return false,
     };
-    let remaining = deadline.saturating_sub(domain.now_ns());
-    Ok(Some(relative_timer_jiffies(clock(), remaining as u128)))
+    !heads.is_empty() && heads.due(&timekeeping::timer_clock_snapshot())
 }
 
 /// Called without the timekeeper write lock. No callback takes a PI registry
@@ -451,11 +466,7 @@ pub(super) fn clock_was_set() {
             break;
         }
     }
-    if first_expire(AbsoluteClock::Realtime)
-        .is_ok_and(|deadline| deadline.is_some_and(|deadline| deadline <= clock()))
-    {
-        softirq_vectors().raise_softirq(SoftirqNumber::TIMER);
-    }
+    // The refresh also notifies any remaining due work, even without a driver.
     refresh_deadline_driver();
 }
 
@@ -463,6 +474,37 @@ pub(super) fn clock_was_set() {
 /// timer, raise a softirq, or rely on the machine's rate of progress.
 #[cfg(feature = "mm_selftest")]
 pub(super) fn queue_selftest() -> Result<bool, SystemError> {
+    let now = timekeeping::TimerClockSnapshot {
+        monotonic: 7,
+        boottime: 11,
+        realtime: -1,
+    };
+    let mut heads = TimerHeads::default();
+    if !heads.is_empty() || heads.due(&now) {
+        return Ok(false);
+    }
+    heads.monotonic = Some(8);
+    heads.boottime = Some(12);
+    heads.realtime = Some(0);
+    if heads.is_empty() || heads.due(&now) {
+        return Ok(false);
+    }
+    for sample in [
+        timekeeping::TimerClockSnapshot {
+            monotonic: 8,
+            ..now
+        },
+        timekeeping::TimerClockSnapshot {
+            boottime: 12,
+            ..now
+        },
+        timekeeping::TimerClockSnapshot { realtime: 0, ..now },
+    ] {
+        if !heads.due(&sample) {
+            return Ok(false);
+        }
+    }
+
     use core::sync::atomic::AtomicU32;
 
     #[derive(Debug)]

@@ -47,24 +47,16 @@ OLDSS	=	0xb8
     .popsection
 .endm
 
-// Only native IDT setup references this section. Keep the PVM entry separate.
-.pushsection .text.native_irq,"ax",@progbits
-.balign 64
-ENTRY(native_irq_entries)
-    .set .Lvector, 32
-    .rept 256 - 32
-        // PUSH imm8 sign extends. Recover the unsigned vector below.
-        .byte 0x6a, .Lvector
-        jmp .Lnative_irq_common
-        .balign 8, 0xcc
-        .set .Lvector, .Lvector + 1
-    .endr
-ENTRY(native_irq_entries_end)
+// Reserve FUNC before saving RAX. The handler can then be installed
+// with an ordinary store into this frame, even on a nested entry.
+.macro SAVE_RAX_AND_FUNC handler
+    pushq %rax
+    pushq %rax
+    leaq \handler(%rip), %rax
+.endm
 
-.Lnative_irq_common:
-    cld
-    pushq %rax
-    pushq %rax
+// RAX, FUNC and ERRCODE are already on the stack in TrapFrame order.
+.macro SAVE_FRAME_REGS
     movq %es, %rax
     pushq %rax
     movq %ds, %rax
@@ -83,23 +75,9 @@ ENTRY(native_irq_entries_end)
     pushq %r13
     pushq %r14
     pushq %r15
-    movl $0x10, %edx
-    movw %dx, %ds
-    movw %dx, %es
+.endm
 
-    // The slot holds the vector only until the interrupted frame is complete.
-    movzbl ERRCODE(%rsp), %esi
-    movq $-1, ERRCODE(%rsp)
-    movq %rsp, %rdi
-    call x86_64_do_irq
-    cli
-    testb $3, CS(%rsp)
-    jz Restore_all
-    jmp ret_from_intr
-.popsection
-
-Restore_all:
-    // === 恢复调用现场 ===
+.macro RESTORE_FRAME
     popq %r15
     popq %r14
     popq %r13
@@ -119,8 +97,45 @@ Restore_all:
     RESTORE_DATA_SEGMENT es
 
     popq %rax
-    addq $0x10, %rsp // 弹出变量FUNC和errcode
-    
+    addq $0x10, %rsp // FUNC and ERRCODE
+.endm
+
+// Only native IDT setup references this section. Keep the PVM entry separate.
+.pushsection .text.native_irq,"ax",@progbits
+.balign 64
+ENTRY(native_irq_entries)
+    .set .Lvector, 32
+    .rept 256 - 32
+        // PUSH imm8 sign extends. Recover the unsigned vector below.
+        .byte 0x6a, .Lvector
+        jmp .Lnative_irq_common
+        .balign 8, 0xcc
+        .set .Lvector, .Lvector + 1
+    .endr
+ENTRY(native_irq_entries_end)
+
+.Lnative_irq_common:
+    cld
+    pushq %rax
+    pushq %rax
+    SAVE_FRAME_REGS
+    movl $0x10, %edx
+    movw %dx, %ds
+    movw %dx, %es
+
+    // The slot holds the vector only until the interrupted frame is complete.
+    movzbl ERRCODE(%rsp), %esi
+    movq $-1, ERRCODE(%rsp)
+    movq %rsp, %rdi
+    call x86_64_do_irq
+    cli
+    testb $3, CS(%rsp)
+    jz Restore_all
+    jmp ret_from_intr
+.popsection
+
+Restore_all:
+    RESTORE_FRAME
 .Lnative_user_iret:
     iretq
 
@@ -156,34 +171,10 @@ __entry_ret_from_intr_after_gs_check_2:
 
     
 Err_Code:
-
-    // ===== 有错误码的情况下，保存寄存器并跳转服务程序
-    pushq	%rax
-	movq	%es,	%rax
-	pushq	%rax
-	movq	%ds,	%rax
-	pushq	%rax
-	xorq	%rax,	%rax
-
-	pushq	%rbp
-	pushq	%rdi
-	pushq	%rsi
-	pushq	%rdx
-	pushq	%rcx
-	pushq	%rbx
-	pushq	%r8
-	pushq	%r9
-	pushq	%r10
-	pushq	%r11
-	pushq	%r12
-	pushq	%r13
-	pushq	%r14
-	pushq	%r15
-
+    movq %rax, 8(%rsp)
+    SAVE_FRAME_REGS
     cld
-    
-    movq FUNC(%rsp), %rdx
-    
+
     movq $0x10, %rdi    // 加载内核段的地址
     movq %rdi, %ds
     movq %rdi, %es
@@ -255,76 +246,26 @@ __entry_err_code_to_ret_from_exception:
     jmp ret_from_exception
 
 
-// 0 #DE 除法错误
-ENTRY(trap_divide_error)
-    
-    pushq $-1    // #DE has no error code; push -1 as the orig_rax sentinel (matching Linux: not a syscall)
-    pushq %rax  // 先将rax入栈
-    leaq do_divide_error(%rip), %rax    // 获取中断服务程序的地址
-    
-    xchgq %rax, (%rsp)  // 把FUNC的地址换入栈中
+// With no synthetic code the processor has supplied the error slot.
+.macro EXCEPTION_ENTRY name, handler, code
+    .globl \name
+\name:
+    .ifnb \code
+        pushq $\code
+    .endif
+    SAVE_RAX_AND_FUNC \handler
     jmp Err_Code
+.endm
 
-// 1 #DB 调试异常
-ENTRY(trap_debug)
-    pushq $-1
-    pushq %rax  
-    leaq do_debug(%rip), %rax    // 获取中断服务程序的地址
-    xchgq %rax, (%rsp)  // 把FUNC的地址换入栈中
-    jmp Err_Code
+EXCEPTION_ENTRY trap_divide_error, do_divide_error, -1
+EXCEPTION_ENTRY trap_debug, do_debug, -1
+EXCEPTION_ENTRY trap_nmi, do_nmi, 0
+EXCEPTION_ENTRY trap_int3, do_int3, -1
+EXCEPTION_ENTRY trap_overflow, do_overflow, -1
+EXCEPTION_ENTRY trap_bounds, do_bounds, -1
+EXCEPTION_ENTRY trap_undefined_opcode, do_undefined_opcode, -1
+EXCEPTION_ENTRY trap_dev_not_avaliable, do_dev_not_avaliable, -1
 
-// 2 不可屏蔽中断
-ENTRY(trap_nmi)
-    // 不可屏蔽中断不是异常，而是一个外部中断，不会产生错误码
-    // 应执行中断处理流程
-    pushq $0  //占位err_code
-
-    pushq %rax
-    leaq do_nmi(%rip), %rax
-    xchgq %rax, (%rsp)
-    jmp Err_Code
-
-// 3 #BP 断点异常
-ENTRY(trap_int3)
-    pushq $-1
-    pushq %rax
-    leaq do_int3(%rip), %rax    // 获取中断服务程序的地址
-    xchgq %rax, (%rsp)  // 把FUNC的地址换入栈中
-    jmp Err_Code
-
-// 4 #OF 溢出异常
-ENTRY(trap_overflow)
-    pushq $-1    // #OF has no error code; orig_rax sentinel
-    pushq %rax
-    leaq do_overflow(%rip), %rax    // 获取中断服务程序的地址
-    xchgq %rax, (%rsp)  // 把FUNC的地址换入栈中
-    jmp Err_Code
-
-// 5 #BR 越界异常
-ENTRY(trap_bounds)
-    pushq $-1    // #BR has no error code; orig_rax sentinel
-    pushq %rax
-    leaq do_bounds(%rip), %rax    // 获取中断服务程序的地址
-    xchgq %rax, (%rsp)  // 把FUNC的地址换入栈中
-    jmp Err_Code
-
-// 6 #UD 无效/未定义的机器码
-ENTRY(trap_undefined_opcode)
-    pushq $-1    // #UD has no error code; orig_rax sentinel
-    pushq %rax
-    leaq do_undefined_opcode(%rip), %rax    // 获取中断服务程序的地址
-    xchgq %rax, (%rsp)  // 把FUNC的地址换入栈中
-    jmp Err_Code
-
-// 7 #NM 设备异常（FPU不存在）
-ENTRY(trap_dev_not_avaliable)
-    pushq $-1    // #NM has no error code; orig_rax sentinel
-    pushq %rax
-    leaq do_dev_not_avaliable(%rip), %rax    // 获取中断服务程序的地址
-    xchgq %rax, (%rsp)  // 把FUNC的地址换入栈中
-    jmp Err_Code
-
-// 8 #DF 双重错误
 ENTRY(trap_double_fault)
     // IST supplies a complete hardware frame even when the interrupted stack
     // is unusable. Never enter ordinary error_entry, bad-IRET fixup, RCU or
@@ -335,112 +276,19 @@ ENTRY(trap_double_fault)
     callq do_double_fault
     ud2
 
-// 9 协处理器越界（保留）
-ENTRY(trap_coprocessor_segment_overrun)
-    pushq $-1    // no error code; orig_rax sentinel
-    pushq %rax
-    leaq do_coprocessor_segment_overrun(%rip), %rax    // 获取中断服务程序的地址
-    xchgq %rax, (%rsp)  // 把FUNC的地址换入栈中
-    jmp Err_Code
-
-// 10 #TS 无效的TSS段
-ENTRY(trap_invalid_TSS)
-    // === 不正确的任务状态段 #TS ==
-    // 有错误码,处理器已经自动在异常处理程序栈中压入错误码
-    pushq %rax
-    leaq do_invalid_TSS(%rip), %rax
-    xchgq %rax, (%rsp)
-    jmp Err_Code
-
-// 11 #NP 段不存在
-ENTRY(trap_segment_not_exists)
-    pushq %rax
-    leaq do_segment_not_exists(%rip), %rax    // 获取中断服务程序的地址
-    xchgq %rax, (%rsp)  // 把FUNC的地址换入栈中
-    jmp Err_Code
-
-// 12 #SS 段错误
-ENTRY(trap_stack_segment_fault)
-    pushq %rax
-    leaq do_stack_segment_fault(%rip), %rax    // 获取中断服务程序的地址
-    xchgq %rax, (%rsp)  // 把FUNC的地址换入栈中
-    jmp Err_Code
-
-// 13 #GP 通用保护性异常
-ENTRY(trap_general_protection)
-    pushq %rax
-    leaq do_general_protection(%rip), %rax    // 获取中断服务程序的地址
-    xchgq %rax, (%rsp)  // 把FUNC的地址换入栈中
-    jmp Err_Code
-
-// 14 #PF 页错误
-ENTRY(trap_page_fault)
-    // === 页故障 #PF ==
-    // 有错误码
-    pushq %rax
-    leaq do_page_fault(%rip), %rax
-    xchgq %rax, (%rsp)
-    jmp Err_Code
-
-// 15 Intel保留，请勿使用
-
-// 16 #MF X87 FPU错误（计算错误）
-ENTRY(trap_x87_FPU_error)
-    pushq $-1    // #MF has no error code; orig_rax sentinel
-    pushq %rax
-    leaq do_x87_FPU_error(%rip), %rax    // 获取中断服务程序的地址
-    xchgq %rax, (%rsp)  // 把FUNC的地址换入栈中
-    jmp Err_Code
-
-// 17 #AC 对齐检测
-ENTRY(trap_alignment_check)
-    pushq %rax
-    leaq do_alignment_check(%rip), %rax    // 获取中断服务程序的地址
-    xchgq %rax, (%rsp)  // 把FUNC的地址换入栈中
-    jmp Err_Code
-
-// 18 #MC 机器检测
-ENTRY(trap_machine_check)
-    pushq $-1    // #MC has no error code; orig_rax sentinel
-    pushq %rax
-    leaq do_machine_check(%rip), %rax    // 获取中断服务程序的地址
-    xchgq %rax, (%rsp)  // 把FUNC的地址换入栈中
-    jmp Err_Code
-
-// 19 #XM SIMD浮点异常
-ENTRY(trap_SIMD_exception)
-    pushq $-1    // #XM has no error code; orig_rax sentinel
-    pushq %rax
-    leaq do_SIMD_exception(%rip), %rax    // 获取中断服务程序的地址
-    xchgq %rax, (%rsp)  // 把FUNC的地址换入栈中
-    jmp Err_Code
-
-// 20 #VE 虚拟化异常
-ENTRY(trap_virtualization_exception)
-    pushq $-1    // #VE has no error code; orig_rax sentinel
-    pushq %rax
-    leaq do_virtualization_exception(%rip), %rax    // 获取中断服务程序的地址
-    xchgq %rax, (%rsp)  // 把FUNC的地址换入栈中
-    jmp Err_Code
-
-
-
-// 系统调用入口
-// 0x80 系统调用门
-ENTRY(syscall_int)
-    pushq $0
-    pushq %rax
-    leaq syscall_handler(%rip), %rax    // 获取系统调用服务程序的地址
-    xchgq %rax, (%rsp)  // 把FUNC的地址换入栈中
-    jmp Err_Code
-
-// irq模块初始化后的ignore_int入点
-ENTRY(ignore_int)
-    pushq $0
-    pushq %rax
-    leaq ignore_int_handler(%rip), %rax    // 获取ignore处理程序的地址
-    xchgq %rax, (%rsp)  // 把FUNC的地址换入栈中
-    jmp Err_Code
+EXCEPTION_ENTRY trap_coprocessor_segment_overrun, do_coprocessor_segment_overrun, -1
+EXCEPTION_ENTRY trap_invalid_TSS, do_invalid_TSS
+EXCEPTION_ENTRY trap_segment_not_exists, do_segment_not_exists
+EXCEPTION_ENTRY trap_stack_segment_fault, do_stack_segment_fault
+EXCEPTION_ENTRY trap_general_protection, do_general_protection
+EXCEPTION_ENTRY trap_page_fault, do_page_fault
+EXCEPTION_ENTRY trap_x87_FPU_error, do_x87_FPU_error, -1
+EXCEPTION_ENTRY trap_alignment_check, do_alignment_check
+EXCEPTION_ENTRY trap_machine_check, do_machine_check, -1
+EXCEPTION_ENTRY trap_SIMD_exception, do_SIMD_exception, -1
+EXCEPTION_ENTRY trap_virtualization_exception, do_virtualization_exception, -1
+EXCEPTION_ENTRY syscall_int, syscall_handler, 0
+EXCEPTION_ENTRY ignore_int, ignore_int_handler, 0
 
 ENTRY(syscall_64)
     // 切换用户栈和内核栈
@@ -456,45 +304,16 @@ ENTRY(syscall_64)
     pushq %rcx      // RIP
     pushq $0        // error code占位
 
-    pushq %rax
-    leaq syscall_handler(%rip), %rax // FUNC
-    xchgq %rax, (%rsp)
-
-    pushq %rax      // rax
-    
-    movq %es, %rax
-    pushq %rax      // es
-    movq %ds, %rax
-    pushq %rax      // ds
-    xorq %rax, %rax
-
-    pushq	%rbp
-	pushq	%rdi
-	pushq	%rsi
-	pushq	%rdx
-	pushq	%rcx
-	pushq	%rbx
-	pushq	%r8
-	pushq	%r9
-	pushq	%r10
-	pushq	%r11
-	pushq	%r12
-	pushq	%r13
-	pushq	%r14
-	pushq	%r15
-
+    SAVE_RAX_AND_FUNC syscall_handler
+    movq %rax, 8(%rsp)
+    SAVE_FRAME_REGS
     cld
 
-    xorq %rsi, %rsi
-    movq FUNC(%rsp), %rdx
-
-    movq %rsp, %rdi // 把栈指针装入rdi，作为函数的第一个的参数
-
+    movq %rsp, %rdi
     callq irqentry_enter
     movq %rsp, %rdi
-    movq FUNC(%rsp), %rdx
     sti
-    callq *%rdx //调用服务程序
+    callq syscall_handler
 
     // 将原本要返回的栈帧的栈指针传入 irqentry_exit 的第一个参数
     movq %rsp, %rdi
@@ -502,27 +321,7 @@ ENTRY(syscall_64)
     cli
     callq irqentry_exit
     
-    // === 恢复调用现场 ===
-    popq %r15
-    popq %r14
-    popq %r13
-    popq %r12
-    popq %r11
-    popq %r10
-    popq %r9
-    popq %r8
-    popq %rbx
-    popq %rcx
-    popq %rdx
-    popq %rsi
-    popq %rdi
-    popq %rbp
-
-    RESTORE_DATA_SEGMENT ds
-    RESTORE_DATA_SEGMENT es
-
-    popq %rax
-    addq $0x10, %rsp    // 弹出变量FUNC和errcode
+    RESTORE_FRAME
 
     cmpq (%rsp), %rcx
     jne .L_syscall_must_use_iret

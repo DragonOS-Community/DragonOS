@@ -111,12 +111,11 @@ pub struct TcpStack {
     sockets: Mutex<SocketSet<'static, 'static>>,
     context: Mutex<Interface>,
     input: SpinLock<InputQueue>,
-    output: TcpOutputQueue,
     bounds: Arc<crate::net::tcp_bounds::BoundRegistry>,
     close_defer: TcpCloseDefer,
     listeners: Arc<TcpListenerRegistry>,
     pending: AtomicBool,
-    poll_lock: Mutex<()>,
+    poll_lock: Mutex<TcpOutputQueue>,
     deadline: AtomicU64,
     refill_requests: crate::net::tcp_bounds::RefillRequests,
 }
@@ -233,12 +232,11 @@ impl TcpStack {
             sockets: Mutex::new(sockets),
             context: Mutex::new(new_transport_interface()),
             input: SpinLock::new(InputQueue::default()),
-            output: TcpOutputQueue::new(),
             bounds,
             close_defer: TcpCloseDefer::new(),
             listeners,
             pending: AtomicBool::new(false),
-            poll_lock: Mutex::new(()),
+            poll_lock: Mutex::new(TcpOutputQueue::new()),
             deadline: AtomicU64::new(NO_DEADLINE),
             refill_requests: crate::net::tcp_bounds::RefillRequests::new(),
         }
@@ -474,7 +472,7 @@ impl TcpStack {
     }
 
     fn poll_batch(&self, origin: PollOrigin) -> bool {
-        let poll_guard = self.poll_lock.lock();
+        let mut poll_guard = self.poll_lock.lock();
         let Some(namespace) = self.namespace.upgrade() else {
             return false;
         };
@@ -557,9 +555,7 @@ impl TcpStack {
             let mut sockets = self.sockets.lock();
             let mut context = self.context.lock();
             let now: smoltcp::time::Instant = crate::time::Instant::now().into();
-            let mut device = self
-                .output
-                .device(&namespace, &routes, &ruleset, device_names);
+            let mut device = poll_guard.device(&namespace, &routes, &ruleset, device_names);
             if !context.process_tcp_ingress(
                 now,
                 &mut device,
@@ -597,9 +593,7 @@ impl TcpStack {
                 } else {
                     let mut sockets = self.sockets.lock();
                     let mut context = self.context.lock();
-                    let mut device =
-                        self.output
-                            .device(&namespace, &routes, &ruleset, device_names);
+                    let mut device = poll_guard.device(&namespace, &routes, &ruleset, device_names);
                     self.finish_protocol(&mut context, &mut device, &mut sockets)
                 }
             }
@@ -627,7 +621,7 @@ impl TcpStack {
                     let input = self.input.lock();
                     !input.events.is_empty()
                 });
-        let output = self.output.drain(&namespace, POLL_BUDGET);
+        let output = poll_guard.drain(&namespace, POLL_BUDGET);
         immediate |= output.immediate;
         if let Some(retry_at) = output.retry_at {
             poll_at = Some(poll_at.map_or(retry_at, |at| at.min(retry_at)));

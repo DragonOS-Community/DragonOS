@@ -13,7 +13,6 @@ pub(super) enum LocalOutputDrainState {
     Quiescent,
     BudgetExhausted,
     Backpressured,
-    Contended,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]

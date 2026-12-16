@@ -918,6 +918,9 @@ impl IfaceCommon {
     }
 
     pub(super) fn clear_namespace_routing_if_idle(&self) {
+        if !self.namespace_routed_stack.load(Ordering::Acquire) {
+            return;
+        }
         // Reacquire the protocol lock after output draining so the fragment
         // observation and latch clear cannot race another poller's interval
         // between consuming local ingress and publishing routed output.
@@ -1732,12 +1735,14 @@ impl IfaceCommon {
         let Some(netns) = self.net_namespace() else {
             return LocalOutputDrainResult::new(0, LocalOutputDrainState::Quiescent);
         };
-        let Some(drain_guard) = self.local_input_queue.try_begin_output_drain() else {
-            return if self.local_input_queue.has_output() {
-                LocalOutputDrainResult::new(0, LocalOutputDrainState::BudgetExhausted)
-            } else {
-                LocalOutputDrainResult::new(0, LocalOutputDrainState::Contended)
-            };
+        let drain_guard = match self.local_input_queue.try_begin_output_drain() {
+            OutputDrainStart::Acquired(guard) => guard,
+            OutputDrainStart::Empty => {
+                return LocalOutputDrainResult::new(0, LocalOutputDrainState::Quiescent)
+            }
+            OutputDrainStart::Busy => {
+                return LocalOutputDrainResult::new(0, LocalOutputDrainState::BudgetExhausted)
+            }
         };
         let mut prefer_deferred = true;
         let mut work_done = 0;
@@ -1764,7 +1769,7 @@ impl IfaceCommon {
                     );
                 }
                 LocalOutputPop::Empty => {
-                    return if self.local_input_queue.finish_output_drain(drain_guard) {
+                    return if drain_guard.finish() {
                         LocalOutputDrainResult::new(
                             work_done,
                             LocalOutputDrainState::BudgetExhausted,
@@ -1992,7 +1997,7 @@ impl IfaceCommon {
                 }
             }
         }
-        if self.local_input_queue.finish_output_drain(drain_guard) {
+        if drain_guard.finish() {
             LocalOutputDrainResult::new(work_done, LocalOutputDrainState::BudgetExhausted)
         } else {
             LocalOutputDrainResult::new(work_done, LocalOutputDrainState::Quiescent)

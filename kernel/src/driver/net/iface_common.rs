@@ -1,7 +1,7 @@
 use super::*;
 use crate::mm::percpu::PerCpu;
 use crate::net::ingress::{NetIngressFilter, NetIngressFilterInit, RoutedIngressWork};
-use crate::net::socket::inet::raw::{RawIngressBatch, RawIngressQueue};
+use crate::net::socket::inet::raw::RawIngressPoll;
 use crate::smp::{
     core::smp_get_processor_id,
     cpu::{smp_cpu_manager, smp_cpu_manager_initialized},
@@ -1055,8 +1055,6 @@ impl IfaceCommon {
                 IfacePollScope::LocalOnly | IfacePollScope::Full => {}
             }
 
-            let mut raw_batch = Box::try_new(RawIngressBatch::default()).ok();
-            let mut raw_retirement = Vec::new();
             let netns = self.net_namespace();
             let Some(PollPolicy {
                 nft_ruleset,
@@ -1141,13 +1139,7 @@ impl IfaceCommon {
             let mark = Cell::new(0);
             let forward_fragment = Cell::new(None);
             let packet_context = core::cell::RefCell::new(None);
-            // Account only after every poll-mode recheck succeeds. Packet and
-            // pin allocations are charged as matching raw datagrams arrive.
-            let raw_reserved = raw_batch.as_mut().is_some_and(|batch| {
-                netns
-                    .as_ref()
-                    .is_some_and(|netns| batch.reserve_header(&netns.raw_ingress))
-            });
+            let mut raw = RawIngressPoll::default();
             let mut ingress_work: Vec<RoutedIngressWork> = Vec::new();
             let mut nft_filter = netns.as_ref().map(|netns| {
                 NetIngressFilter::new(NetIngressFilterInit {
@@ -1167,8 +1159,7 @@ impl IfaceCommon {
                         .flatten(),
                     fib_routes: route_policy.as_ref(),
                     work: &mut ingress_work,
-                    raw_batch: raw_batch.as_deref_mut().filter(|_| raw_reserved),
-                    raw_retirement: &mut raw_retirement,
+                    raw: &mut raw,
                 })
             });
 
@@ -1262,19 +1253,7 @@ impl IfaceCommon {
             // Lock order is smoltcp -> configured-neighbor read. Release in the
             // reverse order before output draining may acquire another smoltcp
             // lock; RTNL delete deliberately uses smoltcp -> table write.
-            let raw_owner = if raw_batch
-                .as_ref()
-                .is_some_and(|batch| !batch.work.is_empty())
-            {
-                netns
-                    .as_ref()
-                    .unwrap()
-                    .raw_ingress
-                    .lock_irqsave()
-                    .publish(raw_batch.take().unwrap())
-            } else {
-                false
-            };
+            let raw_owner = netns.as_ref().is_some_and(|ns| raw.publish(ns));
             drop(configured_neighbors);
             drop(interface);
             drop(sockets);
@@ -1289,17 +1268,9 @@ impl IfaceCommon {
             // A last notification pin must not reenter namespace/device
             // retirement while this poll contributes to close_and_wait.
             drop(_poll_guard);
-            if raw_owner {
-                RawIngressQueue::drain(&netns.as_ref().unwrap().raw_ingress);
+            if let Some(ns) = &netns {
+                raw.finish(ns, raw_owner);
             }
-            // Pressure/OOM fallback pins retire outside both interface locks
-            // and poll admission, without suppressing ordinary protocol input.
-            if let Some(batch) = raw_batch {
-                if let Some(netns) = &netns {
-                    batch.retire(&netns.raw_ingress);
-                }
-            }
-            drop(raw_retirement);
 
             // 注意：不要在持有 bounds 读锁(且 irqsave)期间调用 socket.notify()。
             // 否则会形成典型锁顺序反转死锁：
@@ -1390,8 +1361,6 @@ impl IfaceCommon {
                 IfacePollScope::LocalOnly | IfacePollScope::Full => {}
             }
 
-            let mut raw_batch = Box::try_new(RawIngressBatch::default()).ok();
-            let mut raw_retirement = Vec::new();
             let netns = self.net_namespace();
             let Some(PollPolicy {
                 nft_ruleset,
@@ -1469,13 +1438,7 @@ impl IfaceCommon {
                         authoritative_output,
                     });
 
-            // Account only after every poll-mode recheck succeeds. Packet and
-            // pin allocations are charged as matching raw datagrams arrive.
-            let raw_reserved = raw_batch.as_mut().is_some_and(|batch| {
-                netns
-                    .as_ref()
-                    .is_some_and(|netns| batch.reserve_header(&netns.raw_ingress))
-            });
+            let mut raw = RawIngressPoll::default();
             let mut ingress_work: Vec<RoutedIngressWork> = Vec::new();
             let (processed, had_packet, ingress_budget, poll_again, deadline_rearm) = {
                 let ingress_stage = Cell::new(IngressStage::Pending);
@@ -1504,8 +1467,7 @@ impl IfaceCommon {
                             .flatten(),
                         fib_routes: route_policy.as_ref(),
                         work: &mut ingress_work,
-                        raw_batch: raw_batch.as_deref_mut().filter(|_| raw_reserved),
-                        raw_retirement: &mut raw_retirement,
+                        raw: &mut raw,
                     })
                 });
 
@@ -1701,19 +1663,7 @@ impl IfaceCommon {
             // 解锁后唤醒/通知 socket（沿用原 poll() 的 Linux-like 语义）。
             // Preserve the same smoltcp -> neighbor lock order as the direct poll
             // path before draining may enter a target interface.
-            let raw_owner = if raw_batch
-                .as_ref()
-                .is_some_and(|batch| !batch.work.is_empty())
-            {
-                netns
-                    .as_ref()
-                    .unwrap()
-                    .raw_ingress
-                    .lock_irqsave()
-                    .publish(raw_batch.take().unwrap())
-            } else {
-                false
-            };
+            let raw_owner = netns.as_ref().is_some_and(|ns| raw.publish(ns));
             drop(configured_neighbors);
             drop(interface);
             drop(sockets);
@@ -1725,17 +1675,9 @@ impl IfaceCommon {
             self.clear_namespace_routing_if_idle();
             self.notify_deadline_rearm(deadline_rearm);
             drop(_poll_guard);
-            if raw_owner {
-                RawIngressQueue::drain(&netns.as_ref().unwrap().raw_ingress);
+            if let Some(ns) = &netns {
+                raw.finish(ns, raw_owner);
             }
-            // Pressure/OOM fallback pins retire outside both interface locks
-            // and poll admission, without suppressing ordinary protocol input.
-            if let Some(batch) = raw_batch {
-                if let Some(netns) = &netns {
-                    batch.retire(&netns.raw_ingress);
-                }
-            }
-            drop(raw_retirement);
             self.notify_all_bound_sockets();
 
             // NAPI 语义：只要“还有立即可推进的工作”，就应继续留在 poll_list。

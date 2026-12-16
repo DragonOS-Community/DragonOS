@@ -185,7 +185,11 @@ impl RawSocket {
             }
         }
 
-        register_raw_socket(&sock);
+        if let Err(error) = register_raw_socket(&sock) {
+            // Wildcard binding may already own an interface notification pin.
+            sock.close();
+            return Err(error);
+        }
 
         Ok(sock)
     }

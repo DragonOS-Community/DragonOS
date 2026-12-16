@@ -1,13 +1,15 @@
-use alloc::collections::{BTreeMap, VecDeque};
+use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use smoltcp::wire::{IpAddress, IpProtocol, IpVersion};
 
 use crate::libs::rwsem::RwSem;
+use crate::libs::spinlock::SpinLock;
 use crate::process::namespace::net_namespace::NetNamespace;
-use crate::process::namespace::NamespaceOps;
 use crate::process::ProcessState;
+use system_error::SystemError;
 
 use super::packet::ipv6_udp_checksum;
 use super::{InetSocket, RawSocket};
@@ -33,31 +35,41 @@ pub(super) struct RawRxPacket {
     pub(super) ingress_ifindex: u32,
 }
 
-lazy_static! {
-    /// 同一 netns 下的 raw socket 列表（用于 loopback 快速路径广播投递）。
-    static ref RAW_SOCKET_REGISTRY: RwSem<BTreeMap<usize, Vec<Weak<RawSocket>>>> =
-        RwSem::new(BTreeMap::new());
+/// Installed on first registration. The delivery queue must outlive the
+/// last unregistration because a drainer may still own a detached batch.
+#[derive(Debug)]
+pub(crate) struct RawIngress {
+    sockets: RwSem<Vec<Weak<RawSocket>>>,
+    queue: SpinLock<RawIngressQueue>,
 }
 
-pub(super) fn register_raw_socket(sock: &Arc<RawSocket>) {
-    let netns_id = sock.netns.ns_common().nsid.data();
-    let mut reg = RAW_SOCKET_REGISTRY.write();
-    let entry = reg.entry(netns_id).or_default();
-    entry.push(Arc::downgrade(sock));
-    // 轻量清理：避免条目无限增长。
-    entry.retain(|w| w.strong_count() != 0);
+pub(super) fn register_raw_socket(sock: &Arc<RawSocket>) -> Result<(), SystemError> {
+    let slot = &sock.netns.raw_ingress;
+    let ingress = if let Some(ingress) = slot.get() {
+        ingress
+    } else {
+        let new = Box::try_new(RawIngress {
+            sockets: RwSem::new(Vec::new()),
+            queue: SpinLock::new(RawIngressQueue::default()),
+        })
+        .map_err(|_| SystemError::ENOMEM)?;
+        slot.call_once(|| new)
+    };
+    let mut sockets = ingress.sockets.write();
+    sockets.retain(|w| w.strong_count() != 0);
+    sockets.try_reserve(1).map_err(|_| SystemError::ENOMEM)?;
+    sockets.push(Arc::downgrade(sock));
+    Ok(())
 }
 
 pub(super) fn unregister_raw_socket(sock: &Arc<RawSocket>) {
-    let netns_id = sock.netns.ns_common().nsid.data();
-    let mut reg = RAW_SOCKET_REGISTRY.write();
-    let Some(entry) = reg.get_mut(&netns_id) else {
+    let Some(ingress) = sock.netns.raw_ingress.get() else {
         return;
     };
-    let socket = Arc::downgrade(sock);
-    entry.retain(|w| w.strong_count() != 0 && !Weak::ptr_eq(w, &socket));
-    if entry.is_empty() {
-        reg.remove(&netns_id);
+    let mut sockets = ingress.sockets.write();
+    sockets.retain(|w| w.strong_count() != 0 && !core::ptr::eq(w.as_ptr(), Arc::as_ptr(sock)));
+    if sockets.is_empty() {
+        *sockets = Vec::new();
     }
 }
 
@@ -83,33 +95,34 @@ impl RawSocket {
     }
 }
 
-/// Snapshot candidates only when a packet actually arrives. The caller keeps
-/// every upgraded reference until after the device/protocol locks drop.
-pub(crate) fn snapshot_raw_ingress_sockets(
-    netns: &Arc<NetNamespace>,
-) -> Result<Vec<Arc<RawSocket>>, system_error::SystemError> {
-    let netns_id = netns.ns_common().nsid.data();
-
-    // Polling is a read-mostly hot path. Dead weak references are removed by
-    // registration/unregistration rather than upgrading a global write lock
-    // on every interface poll.
-    let reg = RAW_SOCKET_REGISTRY.read();
-    let entry = match reg.get(&netns_id) {
-        Some(v) => v,
-        None => return Ok(Vec::new()),
-    };
-
-    let mut result = Vec::new();
-    result
-        .try_reserve_exact(entry.len())
-        .map_err(|_| system_error::SystemError::ENOMEM)?;
-    for w in entry {
-        if let Some(s) = w.upgrade() {
-            result.push(s);
+impl RawIngress {
+    fn snapshot(
+        &self,
+        before_pin: impl FnOnce() -> Result<(), SystemError>,
+    ) -> Result<Vec<Arc<RawSocket>>, SystemError> {
+        let sockets = self.sockets.read();
+        let mut pins = Vec::new();
+        if !sockets.is_empty() {
+            before_pin()?;
+            pins.try_reserve_exact(sockets.len())
+                .map_err(|_| SystemError::ENOMEM)?;
+            for socket in sockets.iter() {
+                if let Some(socket) = socket.upgrade() {
+                    pins.push(socket);
+                }
+            }
         }
+        Ok(pins)
     }
+}
 
-    Ok(result)
+pub(super) fn snapshot_raw_ingress_sockets(
+    netns: &NetNamespace,
+) -> Result<Vec<Arc<RawSocket>>, SystemError> {
+    let Some(ingress) = netns.raw_ingress.get() else {
+        return Ok(Vec::new());
+    };
+    ingress.snapshot(|| Ok(()))
 }
 
 /// Loopback 投递上下文
@@ -260,21 +273,21 @@ fn deliver_raw_to_sockets(
 
 /// Delivery work leaves the receive callback with owned bytes and matching
 /// socket references. It is executed after smoltcp and routing locks drop.
-pub(crate) struct RawIngressWork {
-    pub(crate) sockets: Vec<Arc<RawSocket>>,
+struct RawIngressWork {
+    sockets: Vec<Arc<RawSocket>>,
     /// Admission-time matches occupy the prefix; the suffix is retirement only.
-    pub(crate) matched: usize,
-    pub(crate) packet: crate::driver::net::PacketBuffer,
-    pub(crate) source: IpAddress,
-    pub(crate) destination: IpAddress,
-    pub(crate) protocol: IpProtocol,
-    pub(crate) ingress_ifindex: u32,
+    matched: usize,
+    packet: crate::driver::net::PacketBuffer,
+    source: IpAddress,
+    destination: IpAddress,
+    protocol: IpProtocol,
+    ingress_ifindex: u32,
     // Keep the ingress namespace pinned through deferred packet delivery.
-    pub(crate) _netns: Arc<NetNamespace>,
+    _netns: Arc<NetNamespace>,
 }
 
 impl RawIngressWork {
-    pub(crate) fn execute(self) {
+    fn execute(self) {
         // Empty bytes are retirement-only work after a failed packet copy.
         if self.packet.is_empty() {
             return;
@@ -289,12 +302,110 @@ impl RawIngressWork {
     }
 }
 
-/// A batch is allocated before entering interface serialization. Linking it
-/// cannot fail after socket pins have been acquired by the receive callback.
+/// Shared admission and retirement for direct and NAPI polls. The first
+/// matching datagram prepares the batch. A header allocation or accounting failure
+/// keeps subsequent matches on the retirement path for this poll.
 #[derive(Default)]
-pub(crate) struct RawIngressBatch {
-    pub(crate) work: Vec<RawIngressWork>,
-    next: Option<alloc::boxed::Box<RawIngressBatch>>,
+pub(crate) struct RawIngressPoll {
+    batch: Option<Box<RawIngressBatch>>,
+    unavailable: bool,
+    retirement: Vec<RawIngressWork>,
+}
+
+impl RawIngressPoll {
+    pub(crate) fn receive(
+        &mut self,
+        netns: &Arc<NetNamespace>,
+        packet: &[u8],
+        source: IpAddress,
+        destination: IpAddress,
+        protocol: IpProtocol,
+        ingress_ifindex: u32,
+    ) -> Result<bool, SystemError> {
+        // A socket can register after polling starts but before this packet.
+        let Some(ingress) = netns.raw_ingress.get() else {
+            return Ok(false);
+        };
+        // Reserve space for deferred retirement before upgrading any weak reference.
+        let mut sockets = ingress.snapshot(|| {
+            self.retirement
+                .try_reserve(1)
+                .map_err(|_| SystemError::ENOMEM)
+        })?;
+        if sockets.is_empty() {
+            return Ok(false);
+        }
+        let mut matched = 0;
+        for index in 0..sockets.len() {
+            if sockets[index].matches_ingress(
+                source.version(),
+                protocol,
+                source,
+                destination,
+                ingress_ifindex,
+            ) {
+                sockets.swap(index, matched);
+                matched += 1;
+            }
+        }
+        let work = RawIngressWork {
+            sockets,
+            matched,
+            packet: crate::driver::net::PacketBuffer::new(),
+            source,
+            destination,
+            protocol,
+            ingress_ifindex,
+            _netns: netns.clone(),
+        };
+        if matched != 0 && !self.unavailable {
+            if self.batch.is_none() {
+                self.batch = Box::try_new(RawIngressBatch::default())
+                    .ok()
+                    .and_then(|mut batch| batch.reserve_header(&ingress.queue).then_some(batch));
+                self.unavailable = self.batch.is_none();
+            }
+            if let Some(batch) = self.batch.as_mut() {
+                if let Err(work) = batch.record(work, packet, &ingress.queue) {
+                    self.retirement.push(work);
+                }
+                return Ok(true);
+            }
+        }
+        self.retirement.push(work);
+        // A raw protocol match suppresses ICMP even if delivery failed.
+        Ok(matched != 0)
+    }
+
+    /// Called under interface serialization, before another poll can publish.
+    pub(crate) fn publish(&mut self, netns: &NetNamespace) -> bool {
+        let Some(batch) = self.batch.take_if(|b| !b.work.is_empty()) else {
+            return false;
+        };
+        netns
+            .raw_ingress
+            .get()
+            .unwrap()
+            .queue
+            .lock_irqsave()
+            .publish(batch)
+    }
+
+    /// Called after dropping both interface locks and poll admission.
+    pub(crate) fn finish(self, netns: &NetNamespace, owner: bool) {
+        if owner {
+            RawIngressQueue::drain(&netns.raw_ingress.get().unwrap().queue);
+        }
+        if let Some(batch) = self.batch {
+            batch.retire(&netns.raw_ingress.get().unwrap().queue);
+        }
+    }
+}
+
+#[derive(Default)]
+struct RawIngressBatch {
+    work: Vec<RawIngressWork>,
+    next: Option<Box<RawIngressBatch>>,
     charged: usize,
 }
 
@@ -303,8 +414,8 @@ pub(crate) struct RawIngressBatch {
 /// after leaving poll admission, so final socket/namespace retirement cannot
 /// wait for the drainer's own poll guard during device teardown.
 #[derive(Default)]
-pub(crate) struct RawIngressQueue {
-    pending: Option<alloc::boxed::Box<RawIngressBatch>>,
+struct RawIngressQueue {
+    pending: Option<Box<RawIngressBatch>>,
     draining: bool,
     charged: usize,
 }
@@ -337,7 +448,7 @@ impl RawIngressQueue {
         self.charged -= bytes;
     }
 
-    pub(crate) fn drain(queue: &crate::libs::spinlock::SpinLock<Self>) {
+    fn drain(queue: &SpinLock<Self>) {
         loop {
             let pending = queue.lock_irqsave().take_pending();
             if pending.is_none() {
@@ -347,7 +458,7 @@ impl RawIngressQueue {
         }
     }
 
-    pub(crate) fn publish(&mut self, mut batch: alloc::boxed::Box<RawIngressBatch>) -> bool {
+    fn publish(&mut self, mut batch: Box<RawIngressBatch>) -> bool {
         debug_assert!(!batch.work.is_empty());
         batch.next = self.pending.take();
         self.pending = Some(batch);
@@ -358,7 +469,7 @@ impl RawIngressQueue {
 
     /// Taking an empty queue and relinquishing ownership are one transaction:
     /// a producer either joins this drain or becomes the next owner itself.
-    pub(crate) fn take_pending(&mut self) -> Option<alloc::boxed::Box<RawIngressBatch>> {
+    fn take_pending(&mut self) -> Option<Box<RawIngressBatch>> {
         let pending = self.pending.take();
         if pending.is_none() {
             self.draining = false;
@@ -368,10 +479,7 @@ impl RawIngressQueue {
 }
 
 impl RawIngressBatch {
-    pub(crate) fn reserve_header(
-        &mut self,
-        queue: &crate::libs::spinlock::SpinLock<RawIngressQueue>,
-    ) -> bool {
+    fn reserve_header(&mut self, queue: &SpinLock<RawIngressQueue>) -> bool {
         let bytes = core::mem::size_of::<Self>();
         if !queue.lock_irqsave().charge(bytes) {
             return false;
@@ -383,11 +491,11 @@ impl RawIngressBatch {
     /// All errors return the socket pins to the caller for local retirement.
     /// Charge owned allocations, not poll count: small independent polls must
     /// not exhaust admission while almost all of the byte budget remains free.
-    pub(crate) fn record(
+    fn record(
         &mut self,
         mut work: RawIngressWork,
         packet: &[u8],
-        queue: &crate::libs::spinlock::SpinLock<RawIngressQueue>,
+        queue: &SpinLock<RawIngressQueue>,
     ) -> Result<(), RawIngressWork> {
         if self.work.len() == self.work.capacity() {
             let metadata = core::mem::size_of::<RawIngressWork>();
@@ -426,10 +534,7 @@ impl RawIngressBatch {
         Ok(())
     }
 
-    pub(crate) fn retire(
-        self: alloc::boxed::Box<Self>,
-        queue: &crate::libs::spinlock::SpinLock<RawIngressQueue>,
-    ) {
+    fn retire(self: Box<Self>, queue: &SpinLock<RawIngressQueue>) {
         let charged = self.charged;
         drop(self);
         // Building, detached, executing and empty batches retain their charge
@@ -441,10 +546,7 @@ impl RawIngressBatch {
 
     /// Publication uses a stack to avoid allocation and unsafe tail pointers.
     /// Reverse detached batches outside the queue lock to restore FIFO order.
-    fn execute_fifo(
-        mut pending: Option<alloc::boxed::Box<Self>>,
-        queue: &crate::libs::spinlock::SpinLock<RawIngressQueue>,
-    ) {
+    fn execute_fifo(mut pending: Option<Box<Self>>, queue: &SpinLock<RawIngressQueue>) {
         let mut ordered = None;
         while let Some(mut batch) = pending {
             pending = batch.next.take();
@@ -479,4 +581,44 @@ pub(super) fn loopback_rx_mem_cost(pkt_len: usize) -> usize {
     // 由于 DragonOS 不复用 Linux 的 skb，这里用常见的合计开销近似（约 576B）。
     let aligned = (pkt_len + (SKB_DATA_ALIGN - 1)) & !(SKB_DATA_ALIGN - 1);
     aligned.saturating_add(SKB_OVERHEAD)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_registry_skips_retirement_and_pin_failure_precedes_upgrades() {
+        let ingress = RawIngress {
+            sockets: RwSem::new(Vec::new()),
+            queue: SpinLock::new(RawIngressQueue::default()),
+        };
+        let empty = ingress
+            .snapshot(|| panic!("reserved for an empty registry"))
+            .unwrap();
+        assert_eq!(empty.capacity(), 0);
+        ingress.sockets.write().push(Weak::new());
+        assert!(matches!(
+            ingress.snapshot(|| Err(SystemError::ENOMEM)),
+            Err(SystemError::ENOMEM)
+        ));
+        assert!(ingress.snapshot(|| Ok(())).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unused_header_returns_its_charge_after_retirement() {
+        let queue = SpinLock::new(RawIngressQueue::default());
+        let mut batch = Box::new(RawIngressBatch::default());
+        assert!(batch.reserve_header(&queue));
+        assert_eq!(
+            queue.lock_irqsave().charged,
+            core::mem::size_of::<RawIngressBatch>()
+        );
+        batch.retire(&queue);
+        assert_eq!(queue.lock_irqsave().charged, 0);
+        queue.lock_irqsave().charged = RawIngressQueue::MAX_BYTES;
+        let mut rejected = RawIngressBatch::default();
+        assert!(!rejected.reserve_header(&queue));
+        assert_eq!(rejected.charged, 0);
+    }
 }

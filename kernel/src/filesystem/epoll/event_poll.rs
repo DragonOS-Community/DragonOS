@@ -8,7 +8,7 @@ use crate::{
         prepared_queue::Queue,
         rbtree::RBTree,
         spinlock::SpinLock,
-        wait_queue::{WaitDeadline, WaitQueue, WaitTimeout, Waiter},
+        wait_queue::{LockedWaiters, WaitDeadline, WaitTimeout, Waiter},
     },
     process::ProcessManager,
     time::PosixTimeSpec,
@@ -34,7 +34,7 @@ use super::epitem::{ReadyNode, ReadyQueue, SourceRegistration};
 pub(crate) struct ReadyState {
     ready_list: ReadyQueue,
     ovflist: Option<ReadyQueue>,
-    epoll_wq: WaitQueue,
+    epoll_wq: LockedWaiters,
 }
 
 impl ReadyState {
@@ -136,7 +136,7 @@ impl EventPoll {
             ready_state: Arc::new(SpinLock::new(ReadyState {
                 ready_list: Queue::new(),
                 ovflist: None,
-                epoll_wq: WaitQueue::default(),
+                epoll_wq: LockedWaiters::new(),
             })),
             poll_epitems: Arc::new(EPollItemList::default()),
             self_ref: None,
@@ -616,12 +616,12 @@ impl EventPoll {
                 }
                 {
                     // 注册前再次检查，避免错过事件（仅需 SpinLock）
-                    let rs = rs_arc.lock_irqsave();
+                    let mut rs = rs_arc.lock_irqsave();
                     if Self::ready_state_has_events(&rs) {
                         available = true;
                         // 不注册，直接继续
                     } else {
-                        rs.epoll_wq.register_waker(waker.clone())?;
+                        rs.epoll_wq.register_waker(waker.clone());
                     }
                 }
 
@@ -636,7 +636,7 @@ impl EventPoll {
 
                 {
                     // 清理 waker（仅需 SpinLock）
-                    let rs = rs_arc.lock_irqsave();
+                    let mut rs = rs_arc.lock_irqsave();
                     rs.epoll_wq.remove_waker(waker);
                     available = Self::ready_state_has_events(&rs);
                 }
@@ -698,7 +698,7 @@ impl EventPoll {
             remaining.append(&mut rs.ready_list);
             rs.ready_list = remaining;
             if !rs.ready_list.is_empty() {
-                rs.epoll_wq.wakeup_all(None);
+                rs.epoll_wq.wake_all(false);
             }
         }
         retire_ready_queue(retired);
@@ -817,7 +817,7 @@ impl EventPoll {
             let was_empty = rs.ready_list.is_empty();
             if rs.enqueue(&epitem) {
                 notify_nested = was_empty;
-                rs.epoll_wq.wakeup(None);
+                rs.epoll_wq.wake_one();
             }
         }
 
@@ -903,7 +903,7 @@ impl EventPoll {
             let was_empty = rs.ready_list.is_empty();
             if rs.enqueue(&epitem) {
                 notify_nested = was_empty;
-                rs.epoll_wq.wakeup(None);
+                rs.epoll_wq.wake_one();
             }
         }
         // TODO:处理EPOLLWAKEUP，目前不支持
@@ -1083,7 +1083,7 @@ impl EventPoll {
                         || direction == EPollEventType::EPOLLIN && ep_events.contains(direction)
                         || direction == EPollEventType::EPOLLOUT && ep_events.contains(direction))
             } else {
-                rs.epoll_wq.wake_all_with_hint(sync);
+                rs.epoll_wq.wake_all(sync);
                 false
             }
         };

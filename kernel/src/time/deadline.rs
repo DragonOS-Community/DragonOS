@@ -56,6 +56,8 @@ struct Pending {
 }
 struct Queue {
     ready: bool,
+    // The clockevent handler will program the final head before returning.
+    servicing: bool,
     next_tick: u64,
     #[cfg(target_arch = "x86_64")]
     idle_wake: Option<u64>,
@@ -65,6 +67,7 @@ impl Queue {
     const fn new() -> Self {
         Self {
             ready: false,
+            servicing: false,
             next_tick: 0,
             #[cfg(target_arch = "x86_64")]
             idle_wake: None,
@@ -108,6 +111,10 @@ impl Queue {
         owner: ProcessorId,
         cpu: ProcessorId,
     ) -> Option<ProcessorId> {
+        // Publishers on either CPU serialize with the final device write.
+        if self.servicing {
+            return None;
+        }
         let next = self.next_deadline();
         if previous == next {
             return None;
@@ -619,9 +626,11 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, context: &mut IrqContext) {
     let fallback = !supported_on(cpu);
     let mut elapsed = 0;
     let mut maintenance = false;
+    let was_servicing;
     {
         let mut guard = OwnerGuard::local_irq_disabled(cpu);
         let queue = guard.queue();
+        was_servicing = core::mem::replace(&mut queue.servicing, true);
         if owner {
             // Queue before timekeeper, as in deadline programming. Publish
             // the global count before any AP can observe our idle bit clear.
@@ -657,7 +666,8 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, context: &mut IrqContext) {
     if fallback {
         OwnerGuard::local_irq_disabled(cpu).queue().next_tick = now_ns().saturating_add(TICK_NS);
     }
-    for _ in 0..MAX_CALLBACKS {
+    let mut remaining = MAX_CALLBACKS;
+    loop {
         let (pending, now) = {
             let mut guard = OwnerGuard::local_irq_disabled(cpu);
             let queue = guard.queue();
@@ -665,17 +675,19 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, context: &mut IrqContext) {
             // replaced the head while we waited for the lock.
             let event = queue.event_deadline();
             let now = now_ns();
-            if event.is_none_or(|deadline| deadline > now) {
+            // Even after the last callback, commit the latest head under
+            // the lock before handing programming back to publishers.
+            if remaining == 0 || event.is_none_or(|deadline| deadline > now) {
+                queue.servicing = was_servicing;
                 program_next(cpu, queue, queue.effective_deadline(event), || now);
                 return;
             }
             let node = queue.pending.pop_first().unwrap();
             (restore_spare(&mut guard, node), now)
         };
+        remaining -= 1;
         pending.dispatch(now);
     }
-    // The last callback may have changed the head after exhausting the budget.
-    reprogram_pinned(cpu);
 }
 
 /// Caller holds the owner queue. Restore the single spare before releasing it,
@@ -1018,6 +1030,15 @@ fn deadline_queue_selftest() {
     let producer = ProcessorId::new(1);
     assert_eq!(queue.commit_change(100, owner, producer), None);
     assert_eq!(queue.commit_change(101, owner, producer), Some(owner));
+
+    // Changes during dispatch are consumed by the final locked commit.
+    queue.servicing = true;
+    insert(&mut queue, 40, 5);
+    assert_eq!(queue.commit_change(100, owner, producer), None);
+    queue.pending.remove(&(40, 5)).unwrap();
+    assert_eq!(queue.commit_change(40, owner, producer), None);
+    queue.servicing = false;
+    assert_eq!(queue.commit_change(40, owner, producer), Some(owner));
 
     assert_eq!(queue.consume_ticks(99), 0);
     assert_eq!(queue.consume_ticks(100), 1);

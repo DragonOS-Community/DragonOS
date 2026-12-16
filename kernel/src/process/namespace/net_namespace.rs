@@ -7,7 +7,7 @@ use crate::libs::mutex::Mutex;
 use crate::libs::paged_vec::PagedVec;
 use crate::libs::rwsem::{RwSem, RwSemReadGuard, RwSemWriteGuard};
 use crate::libs::spinlock::SpinLock;
-use crate::libs::wait_queue::WaitQueue;
+use crate::libs::wait_queue::{WaitBudget, WaitDeadline, WaitQueue};
 use crate::net::address::ipv6_autoconf::{AddressSettings, PrefixSettings};
 use crate::net::conntrack::{
     CtCandidate, CtConfirm, CtError, CtPacketContext, CtState, ParsedCtPacket,
@@ -781,6 +781,22 @@ mod poller_tests {
     use super::*;
 
     #[test]
+    fn future_poll_keeps_its_deadline_but_immediate_work_is_throttled() {
+        for due in [0, 99, 100] {
+            assert!(matches!(
+                NetnsPoller::sleep_budget(due, 100),
+                WaitBudget::Relative(delay) if delay.total_micros() == 1
+            ));
+        }
+        for due in [101, 130, u64::MAX] {
+            assert!(matches!(
+                NetnsPoller::sleep_budget(due, 100),
+                WaitBudget::Absolute(at) if at == WaitDeadline::from_monotonic_micros(due)
+            ));
+        }
+    }
+
+    #[test]
     fn handoff_requires_no_other_pending_work() {
         let poller = NetnsPoller::new(Weak::new());
         let generation = poller.other_generation.load(Ordering::Acquire);
@@ -1215,6 +1231,15 @@ impl NetnsPoller {
         tcp == Some(0) && self.can_handoff(generation, other, now)
     }
 
+    fn sleep_budget(due_us: u64, now_us: u64) -> WaitBudget {
+        if due_us <= now_us {
+            // Throttle repeated immediate work even if registering takes time.
+            WaitBudget::Relative(Duration::from_micros(1))
+        } else {
+            WaitBudget::Absolute(WaitDeadline::from_monotonic_micros(due_us))
+        }
+    }
+
     fn polling(&self) {
         // Carry the budget across full scans as well as TCP-only passes.
         let mut continued_tcp = false;
@@ -1448,18 +1473,13 @@ impl NetnsPoller {
                     (Some(other), Some(tcp)) => Some(other.min(tcp)),
                     (other, tcp) => other.or(tcp),
                 };
-                // Scheduling due interfaces can contend on device-side locks and
-                // a namespace may contain many interfaces. Re-sample immediately
-                // before sleeping so scan time is not added to the next deadline.
+                // Preserve the selected deadline across dropping the namespace
+                // reference and any preemption before wait registration.
                 let sleep_now_us = Instant::now().total_micros() as u64;
-                let timeout = next_us.map(|us| {
-                    let delta = us.saturating_sub(sleep_now_us);
-                    Duration::from_micros(core::cmp::max(1, delta))
-                });
                 log::trace!(
-                    "netns scheduler sleep: nsid={} timeout_us={:?}",
+                    "netns scheduler sleep: nsid={} deadline_us={:?}",
                     nsid,
-                    timeout.map(|d| d.total_micros())
+                    next_us
                 );
 
                 // 释放 netns 引用再进入等待，避免 poll 线程长期持有 netns 阻止 Drop。
@@ -1474,9 +1494,9 @@ impl NetnsPoller {
                     && reusable
                     && self.can_continue_tcp(tcp_due, other_generation, other_due, sleep_now_us);
                 if !continued_tcp {
-                    match self.wait_queue.wait_event_uninterruptible_timeout(
+                    match self.wait_queue.wait_event_uninterruptible_with_budget(
                         || self.should_wake(observed_generation),
-                        timeout,
+                        next_us.map(|due| Self::sleep_budget(due, sleep_now_us)),
                     ) {
                         Ok(()) | Err(SystemError::EAGAIN_OR_EWOULDBLOCK) => {}
                         Err(e) => {

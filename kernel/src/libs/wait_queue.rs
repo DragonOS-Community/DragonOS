@@ -368,7 +368,7 @@ impl WaitQueue {
         self.wait_until_impl_tagged(
             cond,
             mode,
-            timeout,
+            timeout.map(WaitBudget::Relative),
             timeout_ticks,
             before_sleep,
             (is_io, DEFAULT_WAIT_TAG),
@@ -379,7 +379,7 @@ impl WaitQueue {
         &self,
         mut cond: F,
         mode: WaitSignalMode,
-        timeout: Option<Duration>,
+        timeout: Option<WaitBudget>,
         timeout_ticks: Option<u64>,
         mut before_sleep: Option<B>,
         wait_class: (bool, usize),
@@ -398,7 +398,7 @@ impl WaitQueue {
         // prevents timer re-registration or preemption from extending the budget.
         let deadline_ticks = timeout_ticks.map(|ticks| clock().saturating_add(ticks));
         let deadline = if timeout_ticks.is_none() {
-            timeout.map(WaitTimeout::deadline_after)
+            timeout.map(WaitBudget::deadline)
         } else {
             None
         };
@@ -477,7 +477,7 @@ impl WaitQueue {
                 hook();
             }
 
-            // A Duration timeout uses one timer for the entire operation.
+            // A high-resolution wait uses one timer for the entire operation.
             // Allocation stays after before_sleep, as in the original path.
             if highres_timer.is_none() {
                 if let Some(deadline) = deadline {
@@ -703,19 +703,30 @@ impl WaitQueue {
     /// - `timeout == Some(d)`：超时返回 `EAGAIN_OR_EWOULDBLOCK`。
     pub fn wait_event_uninterruptible_timeout<F>(
         &self,
-        mut cond: F,
+        cond: F,
         timeout: Option<Duration>,
     ) -> Result<(), SystemError>
     where
         F: FnMut() -> bool,
     {
-        self.wait_until_impl(
+        self.wait_event_uninterruptible_with_budget(cond, timeout.map(WaitBudget::Relative))
+    }
+
+    pub(crate) fn wait_event_uninterruptible_with_budget<F>(
+        &self,
+        mut cond: F,
+        timeout: Option<WaitBudget>,
+    ) -> Result<(), SystemError>
+    where
+        F: FnMut() -> bool,
+    {
+        self.wait_until_impl_tagged(
             || if cond() { Some(()) } else { None },
             WaitSignalMode::Uninterruptible,
             timeout,
             None,
             None::<fn()>,
-            false,
+            (false, DEFAULT_WAIT_TAG),
         )
     }
 
@@ -1598,12 +1609,32 @@ impl EventWaitQueue {
     }
 }
 
+/// Relative waits start after the first condition check. A caller that
+/// already selected a monotonic deadline must not restart that interval.
+pub(crate) enum WaitBudget {
+    Relative(Duration),
+    Absolute(WaitDeadline),
+}
+
+impl WaitBudget {
+    fn deadline(self) -> WaitDeadline {
+        match self {
+            Self::Relative(duration) => WaitTimeout::deadline_after(duration),
+            Self::Absolute(deadline) => deadline,
+        }
+    }
+}
+
 /// Absolute CLOCK_MONOTONIC time in nanoseconds, capped at KTIME_MAX.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WaitDeadline(u64);
 
 impl WaitDeadline {
     pub(crate) const POLL: Self = Self(0);
+
+    pub(crate) fn from_monotonic_micros(us: u64) -> Self {
+        Self(us.saturating_mul(1_000).min(i64::MAX as u64))
+    }
 
     pub(crate) fn from_absolute(time: PosixTimeSpec) -> Self {
         Self(time.to_ktime_ns())
@@ -1620,6 +1651,15 @@ impl WaitDeadline {
 
     pub(crate) fn reached(self) -> bool {
         AbsoluteClock::Monotonic.now_ns() >= self.0
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn absolute_wait_budget_keeps_monotonic_units_and_saturates() {
+    for (us, ns) in [(101, 101_000), (u64::MAX, i64::MAX as u64)] {
+        let budget = WaitBudget::Absolute(WaitDeadline::from_monotonic_micros(us));
+        assert_eq!(budget.deadline().0, ns);
     }
 }
 

@@ -166,7 +166,20 @@ impl<Ops: DirOps + 'static> IndexNode for ProcDir<Ops> {
         self.inner.populate_children(self);
         {
             let cached_children = self.cached_children.read();
-            keys.extend(cached_children.keys().cloned());
+            // 与 Linux proc_pid_readdir() 保持一致：
+            // 非数字条目（静态条目）在前，数字条目（PID/fd 等）按数值升序排列。
+            let mut static_names: Vec<String> = Vec::new();
+            let mut numeric_names: Vec<(u32, String)> = Vec::new();
+            for name in cached_children.keys() {
+                if let Ok(pid) = name.parse::<u32>() {
+                    numeric_names.push((pid, name.clone()));
+                } else {
+                    static_names.push(name.clone());
+                }
+            }
+            numeric_names.sort_by_key(|(pid, _)| *pid);
+            keys.extend(static_names);
+            keys.extend(numeric_names.into_iter().map(|(_, name)| name));
         }
 
         return Ok(keys);

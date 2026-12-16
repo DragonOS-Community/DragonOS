@@ -444,11 +444,11 @@ fn all_other_online_cpus_idle(idle: u64) -> bool {
         .all(|cpu| cpu.data() == 0 || !manager.is_online_cpu(cpu) || idle & (1 << cpu.data()) != 0)
 }
 
-/// Prepare the local clockevent before the IRQ-off final idle check.
+/// Prepare the local clockevent after draining pending local softirqs.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn enter_idle() {
     let owner = smp_get_processor_id();
-    if !supported_on(owner) || crate::exception::softirq::softirq_vectors().local_pending() {
+    if !supported_on(owner) {
         return;
     }
     let cpu = owner.data();

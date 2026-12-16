@@ -46,6 +46,11 @@ impl CurrentTask {
     pub(crate) fn pcb(&self) -> &Arc<ProcessControlBlock> {
         &self.0
     }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn into_pcb(self) -> Arc<ProcessControlBlock> {
+        self.0
+    }
 }
 
 static ALL_PROCESS: SpinLock<Option<HashMap<RawPid, Arc<ProcessControlBlock>>>> =

@@ -388,6 +388,13 @@ impl ProcessSchedulerInfo {
         self.pi_lock.lock_irqsave()
     }
 
+    /// # Safety
+    /// Keep local interrupts masked across all retries and until unlock.
+    #[inline]
+    pub(super) unsafe fn pi_lock_irq_disabled(&self) -> SpinLockGuard<'_, PiProtected> {
+        unsafe { self.pi_lock.lock_irq_disabled() }
+    }
+
     /// Conditionally restore the runnable state: only when the state is actually `Blocked`
     /// (interruptible/uninterruptible sleep) promote it to `Runnable` inside the pi_lock critical section;
     #[inline]

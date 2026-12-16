@@ -141,24 +141,17 @@ pub(super) fn run() -> Result<bool, SystemError> {
 /// as WAIT. A first-Waker rejection alone cannot prove the later boundaries.
 fn prepared_stages() -> Result<bool, SystemError> {
     let (_waiter, waker) = Waiter::try_new_pair()?;
-    let object = Arc::try_new(FutexObj {
-        waker: waker.clone(),
-        key: SpinLock::new(None),
-        bitset: u32::MAX,
-        source_priority: core::sync::atomic::AtomicI32::new(100),
-        requeue_pi: None,
-    })
-    .map_err(|_| SystemError::ENOMEM)?;
+    let object = Arc::try_new(FutexObj::new(waker.clone(), None, u32::MAX, None))
+        .map_err(|_| SystemError::ENOMEM)?;
     let stages = {
         let _deny = denial::Scope::enter(true);
         denial::probe_denied()
-            && Arc::try_new(FutexObj {
-                waker: object.waker.clone(),
-                key: SpinLock::new(*object.key.lock()),
-                bitset: u32::MAX,
-                source_priority: core::sync::atomic::AtomicI32::new(100),
-                requeue_pi: None,
-            })
+            && Arc::try_new(FutexObj::new(
+                object.waker.clone(),
+                *object.key.lock(),
+                u32::MAX,
+                None,
+            ))
             .is_err()
             && WaitNode::try_new(object).is_err()
             && matches!(

@@ -22,7 +22,7 @@ use crate::{
     },
     sched::completion::Completion,
     time::{
-        deadline::{DeadlineCallback, DeadlineEvent},
+        deadline::{DeadlineCallback, DeadlineEvent, Expiration},
         timekeeping::monotonic_now,
     },
 };
@@ -80,7 +80,7 @@ impl fmt::Debug for ReaperDeadline {
 }
 
 impl DeadlineCallback for ReaperDeadline {
-    fn expire(&self, _: u64) -> Option<u64> {
+    fn expire(&self, _: Expiration<'_>) -> Option<u64> {
         self.0.wake();
         None
     }

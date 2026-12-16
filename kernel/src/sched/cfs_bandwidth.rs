@@ -9,7 +9,7 @@ use crate::{
     libs::spinlock::SpinLock,
     mm::percpu::PerCpu,
     smp::{core::smp_get_processor_id, cpu::ProcessorId},
-    time::deadline::{self, DeadlineCallback, DeadlineEvent},
+    time::deadline::{self, DeadlineCallback, DeadlineEvent, Expiration},
 };
 
 const SLICE_NS: i64 = 5_000_000;
@@ -76,9 +76,9 @@ struct Refill {
     slack: bool,
 }
 impl DeadlineCallback for Refill {
-    fn expire(&self, now: u64) -> Option<u64> {
+    fn expire(&self, expiry: Expiration<'_>) -> Option<u64> {
         let group = self.group.upgrade()?;
-        group.bandwidth.refill(now, self.slack)
+        group.bandwidth.refill(expiry.now_ns, self.slack)
     }
 }
 

@@ -140,33 +140,50 @@ fn take_irq_wake(base: &mut AbsoluteBase, now: impl FnOnce() -> u64) -> Option<T
 }
 
 #[cfg(target_arch = "x86_64")]
-fn deliver_irq_wake() -> bool {
+fn irq_successor(head: Option<u64>, now: u64) -> (DriverUpdate, Option<u64>) {
+    if head.is_some_and(|deadline| deadline <= now) {
+        (DriverUpdate::Due, None)
+    } else {
+        (DriverUpdate::Ready, head)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn deliver_irq_wake(expiry: &deadline::Expiration<'_>) -> Result<Option<u64>, ()> {
     // The owner queue is unlocked during dispatch. Never wait for a remote
     // BASE holder or use the detached driver's deadline to select a waiter.
-    let Ok(mut base) = BASE.try_lock_irqsave() else {
-        return false;
-    };
-    let Some(node) = take_irq_wake(&mut base, timekeeping::monotonic_ns) else {
-        return false;
-    };
-    let more_due = refresh_locked(&base);
+    let mut base = BASE.try_lock_irqsave().map_err(|_| ())?;
+    // This driver is installed once. All explicit updates take BASE, so
+    // the detached event is still ours unless its generation changed.
+    if !expiry.is_current() {
+        return Err(());
+    }
+    let now = timekeeping::monotonic_ns();
+    let node = take_irq_wake(&mut base, || now).ok_or(())?;
+    // Only monotonic timers remain. The owner commits the successor before
+    // leaving the IRQ, unless a newer explicit update takes precedence.
+    let heads = base.heads();
+    let (update, next) = irq_successor(heads.monotonic, now);
+    notification::publish(&heads, &update);
     drop(base);
     let (_timer, Callback::Wake(waker)) = node.into_pair() else {
         unreachable!("only task wakes are selected in clockevent context")
     };
     waker.wake();
     // A precise interrupt need not coincide with a periodic tick.
-    if more_due {
+    if matches!(update, DriverUpdate::Due) {
         softirq_vectors().raise_softirq(SoftirqNumber::TIMER);
     }
-    true
+    Ok(next)
 }
 
 impl DeadlineCallback for TimerNotification {
-    fn expire(&self, _now_ns: u64) -> Option<u64> {
+    fn expire(&self, _expiry: deadline::Expiration<'_>) -> Option<u64> {
         #[cfg(target_arch = "x86_64")]
-        if deadline::global_timer_capable() && deliver_irq_wake() {
-            return None;
+        if deadline::global_timer_capable() {
+            if let Ok(next) = deliver_irq_wake(&_expiry) {
+                return next;
+            }
         }
         softirq_vectors().raise_softirq(SoftirqNumber::TIMER);
         None
@@ -755,7 +772,11 @@ pub(super) fn queue_selftest() -> Result<bool, SystemError> {
             return Ok(false);
         }
         let node = take_irq_wake(&mut base, || 70).ok_or(SystemError::EINVAL)?;
-        if first.fired() == second.fired()
+        let head = base.head_deadline(AbsoluteClock::Monotonic);
+        if !matches!(irq_successor(head, 70), (DriverUpdate::Due, None))
+            || !matches!(irq_successor(head, 69), (DriverUpdate::Ready, Some(70)))
+            || !matches!(irq_successor(None, 70), (DriverUpdate::Ready, None))
+            || first.fired() == second.fired()
             || base.monotonic.len() != 1
             || !node.into_pair().0.fired()
         {

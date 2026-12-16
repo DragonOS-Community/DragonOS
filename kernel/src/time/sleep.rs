@@ -12,7 +12,7 @@ use crate::{
 };
 
 use super::{
-    deadline::{self, DeadlineCallback, DeadlineEvent},
+    deadline::{self, DeadlineCallback, DeadlineEvent, Expiration},
     timekeeping::monotonic_now,
     timer::{next_n_us_timer_jiffies, Timer, TimerFunction},
     PosixTimeSpec, TimeArch,
@@ -22,7 +22,7 @@ use super::{
 struct SleepWake(Arc<Waker>);
 
 impl DeadlineCallback for Waker {
-    fn expire(&self, _now_ns: u64) -> Option<u64> {
+    fn expire(&self, _: Expiration<'_>) -> Option<u64> {
         self.wake();
         None
     }

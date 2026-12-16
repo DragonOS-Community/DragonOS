@@ -115,6 +115,8 @@ pub struct FutexHashBucket {
     pub(super) pi_waiters: WaitQueueNodes<Arc<super::pi_futex::PiWaiter>>,
 }
 
+type FutexNode = Box<WaitNode<Arc<FutexObj>>>;
+
 impl FutexHashBucket {
     pub fn new() -> Self {
         Self {
@@ -133,7 +135,7 @@ impl FutexHashBucket {
             && self.pi_refs == 0
     }
 
-    pub(super) fn enqueue_node(&mut self, node: Box<WaitNode<Arc<FutexObj>>>) {
+    pub(super) fn enqueue_node(&mut self, node: FutexNode) {
         let priority = node.value().source_priority.load(Ordering::Relaxed);
         if self
             .chain
@@ -259,16 +261,23 @@ impl FutexHashBucket {
         }
     }
 
-    /// 将FutexObj从bucket中删除
-    pub fn remove_by_waker(&mut self, waker: &Arc<Waker>) -> bool {
-        let before = self.chain.len();
-        for _ in 0..before {
-            let node = self.chain.pop_node().unwrap();
-            if !Arc::ptr_eq(&node.value().waker, waker) {
-                self.chain.push_node(node);
-            }
+    /// Each published wait owns exactly one node. Leave the unvisited
+    /// suffix intact and return the detached node to the waiting task.
+    fn take_waiter(&mut self, waiter: &Arc<FutexObj>) -> Option<FutexNode> {
+        let mut prefix = WaitQueueNodes::new();
+        while self
+            .chain
+            .front()
+            .is_some_and(|entry| !Arc::ptr_eq(entry, waiter))
+        {
+            prefix.push_node(self.chain.pop_node().unwrap());
         }
-        before != self.chain.len()
+        let node = self.chain.pop_node();
+        if !prefix.is_empty() {
+            prefix.append(&mut self.chain);
+            self.chain = prefix;
+        }
+        node
     }
 }
 
@@ -525,11 +534,8 @@ impl Futex {
             requeue_pi: None,
         })
         .map_err(|_| SystemError::ENOMEM)?;
+        let mut node = WaitNode::try_new(futex_q.clone())?;
         loop {
-            // A spurious wake may require another node, but never another timer or
-            // Waker. Preparation remains outside the registry lock.
-            let node = WaitNode::try_new(futex_q.clone())?;
-
             // Serialize the final comparison and queue publication with WAKE.
             let (key, mut futex_map_guard) =
                 Self::check_wait_value(uaddr, val, private_key, FutexData::futex_map)?;
@@ -573,15 +579,18 @@ impl Futex {
                 return Ok(0);
             }
             let mut futex_map_guard = FutexData::futex_map();
-            let (in_queue, retired) = Self::unqueue_waiter(&mut futex_map_guard, &futex_q)?;
+            let (detached, retired) = Self::unqueue_waiter(&mut futex_map_guard, &futex_q)?;
             drop(futex_map_guard);
             drop(retired);
 
             // Linux gives successful unqueue by WAKE priority over a racing timer
             // or signal. Only a waiter still queued can report either interruption.
-            if !in_queue {
+            let Some(detached) = detached else {
                 return Ok(0);
-            }
+            };
+            // Self-removal transfers the original allocation back to us.
+            // A spurious notification retries with a fresh key and priority.
+            node = detached;
 
             // 处理等待结果
             if timer.as_ref().is_some_and(|t| t.fired()) || expired() {
@@ -656,20 +665,21 @@ impl Futex {
     pub(super) fn unqueue_waiter(
         map: &mut HashMap<FutexKey, FutexHashBucket>,
         waiter: &Arc<FutexObj>,
-    ) -> Result<(bool, Option<FutexHashBucket>), SystemError> {
+    ) -> Result<(Option<FutexNode>, Option<FutexHashBucket>), SystemError> {
         let Some(key) = *waiter.key.lock() else {
-            return Ok((false, None));
+            return Ok((None, None));
         };
         // A published location must still have its node under the registry lock.
         let Entry::Occupied(mut entry) = map.entry(key) else {
             return Err(SystemError::EINVAL);
         };
-        if !entry.get_mut().remove_by_waker(&waiter.waker) {
-            return Err(SystemError::EINVAL);
-        }
+        let node = entry
+            .get_mut()
+            .take_waiter(waiter)
+            .ok_or(SystemError::EINVAL)?;
         *waiter.key.lock() = None;
         let retired = entry.get().is_empty().then(|| entry.remove());
-        Ok((true, retired))
+        Ok((Some(node), retired))
     }
 
     /// Keep the occupied entry through selection to retire it without rehashing.

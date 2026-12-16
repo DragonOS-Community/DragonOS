@@ -145,13 +145,28 @@ fn requeue() -> Result<bool, SystemError> {
             .iter()
             .all(|node| node.key.lock().as_ref() == Some(&final_key));
         let retired = (second.1.is_some(), third.1.is_some());
+        // A spurious wake after a requeue can reuse the middle node.
+        // Equal-priority retries must join behind both surviving waiters.
+        let (retry, empty) = Futex::unqueue_waiter(&mut map, &nodes[1])?;
+        let retry = retry.ok_or(SystemError::EINVAL)?;
+        let detached = empty.is_none()
+            && nodes[1].key.lock().is_none()
+            && Arc::ptr_eq(retry.value(), &nodes[1]);
         let bucket = map.get_mut(&final_key).unwrap();
-        let removed = pairs.iter().zip(&nodes).all(|((_, waker), node)| {
-            let removed = bucket.remove_by_waker(waker);
-            if removed {
-                *node.key.lock() = None;
-            }
-            removed
+        *nodes[1].key.lock() = Some(final_key);
+        bucket.enqueue_node(retry);
+        let retry_order = bucket.chain.len() == 3
+            && bucket
+                .chain
+                .iter()
+                .zip([0, 2, 1])
+                .all(|(actual, i)| Arc::ptr_eq(actual, &nodes[i]));
+        let removed = [1, 0, 2].into_iter().all(|i| {
+            let Some(removed) = bucket.take_waiter(&nodes[i]) else {
+                return false;
+            };
+            *nodes[i].key.lock() = None;
+            Arc::ptr_eq(removed.value(), &nodes[i])
         });
         // A PI owner, even without either waiter chain, keeps its bucket live.
         bucket.pi_refs = 1;
@@ -168,6 +183,8 @@ fn requeue() -> Result<bool, SystemError> {
             && retired == (true, true)
             && order
             && changed
+            && detached
+            && retry_order
             && removed
             && pi_retained
             && last.is_some()
@@ -370,7 +387,7 @@ fn location_return() -> Result<bool, SystemError> {
     let cancelled = Futex::unqueue_waiter(&mut map, &nodes[0])?;
     let self_cancel = observed_some
         && moved.0 == 1
-        && cancelled.0
+        && cancelled.0.is_some()
         && nodes[0].key.lock().is_none()
         && !map.contains_key(&target);
     drop(cancelled);
@@ -385,7 +402,7 @@ fn location_return() -> Result<bool, SystemError> {
         && pending.len() == 1
         && nodes[1].key.lock().is_none();
     let rechecked = Futex::unqueue_waiter(&mut map, &nodes[1])?;
-    let wake_won = !rechecked.0;
+    let wake_won = rechecked.0.is_none();
     drop(rechecked);
     // Competing notification can precede pending dispatch; selected count stays.
     let raced = pairs[1].1.wake();

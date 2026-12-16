@@ -141,7 +141,7 @@ impl Futex {
                 let expired = prepared.timer.as_ref().is_some_and(|timer| timer.fired());
                 let interrupted =
                     waited.is_err() || Signal::signal_pending_state(true, false, &task);
-                let (_, retired) = Self::unqueue_waiter(&mut registry, &object)?;
+                let retired = Self::unqueue_waiter(&mut registry, &object)?;
                 drop(registry);
                 drop(retired);
                 Err(if expired {

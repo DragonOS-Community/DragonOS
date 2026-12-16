@@ -1,20 +1,16 @@
-use core::{
-    cell::UnsafeCell,
-    sync::atomic::{AtomicU64, Ordering},
-};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
     arch::CurrentIrqArch,
     exception::InterruptArch,
-    libs::lazy_init::Lazy,
-    mm::percpu::PerCpuVar,
+    mm::percpu::PerCpu,
     process::ProcessControlBlock,
     smp::{core::smp_get_processor_id, cpu::ProcessorId},
     time::jiffies::TICK_NESC,
 };
 use alloc::sync::Arc;
 
-use super::{clock::SchedClock, cpu_irq_time, cpu_rq, prio::PrioUtil, SchedClass};
+use super::{clock::SchedClock, cpu_rq, prio::PrioUtil, SchedClass};
 
 /// Linux cputime_adjust: retain tick classification while scaling to actual
 /// scheduler runtime. The owner serializes calls with its previous-value lock.
@@ -120,31 +116,39 @@ const _: () = {
     assert!(ns_to_clock_t(u64::MAX) == u64::MAX / 10_000_000);
 };
 
-/// per-CPU 的内核 CPU 统计（对齐 Linux kernel_cpustat）
+/// Each CPU updates its own counters with IRQs masked. Remote runqueues
+/// and statistics readers can sample individual counters concurrently.
+#[repr(align(64))]
 #[derive(Debug)]
 pub struct KernelCpuStat {
     /// 各类 CPU 时间累计（单位：纳秒）
-    pub cpustat: [AtomicU64; NR_CPU_STATS],
+    cpustat: [AtomicU64; NR_CPU_STATS],
     // These two cursors are written only by this CPU with IRQs disabled.
     // Keep observation separate from consumption: tick accounting may retain
     // an unconsumed balance, including when the current limit is zero.
     observed_steal_time: AtomicU64,
     consumed_steal_time: AtomicU64,
+    irq_total: AtomicU64,
+    pending_hardirq: AtomicU64,
+    pending_softirq: AtomicU64,
 }
 
 impl KernelCpuStat {
-    pub const fn new() -> Self {
+    const fn new() -> Self {
         Self {
             cpustat: [const { AtomicU64::new(0) }; NR_CPU_STATS],
             observed_steal_time: AtomicU64::new(0),
             consumed_steal_time: AtomicU64::new(0),
+            irq_total: AtomicU64::new(0),
+            pending_hardirq: AtomicU64::new(0),
+            pending_softirq: AtomicU64::new(0),
         }
     }
 
     /// 累加指定类型的 CPU 时间（单位：ns）
     #[inline]
-    pub fn account(&self, stat_type: CpuUsageStat, delta_ns: u64) {
-        self.cpustat[stat_type as usize].fetch_add(delta_ns, Ordering::Relaxed);
+    fn account(&self, stat_type: CpuUsageStat, delta_ns: u64) {
+        add_local(&self.cpustat[stat_type as usize], delta_ns);
     }
 
     /// 读取指定类型的累计时间（单位：ns）
@@ -207,101 +211,38 @@ pub(super) fn rq_steal_time(total: u64, previous: &mut u64, delta: u64) -> u64 {
     steal
 }
 
-static KERNEL_CPU_STAT: Lazy<PerCpuVar<KernelCpuStat>> = PerCpuVar::define_lazy();
+static KERNEL_CPU_STAT: [KernelCpuStat; PerCpu::MAX_CPU_NUM as usize] =
+    [const { KernelCpuStat::new() }; PerCpu::MAX_CPU_NUM as usize];
 
-/// 获取指定 CPU 的统计结构
 #[inline]
 pub fn kcpustat_cpu(cpu: ProcessorId) -> &'static KernelCpuStat {
-    KERNEL_CPU_STAT.ensure();
-    unsafe { KERNEL_CPU_STAT.get().force_get(cpu) }
+    &KERNEL_CPU_STAT[cpu.data() as usize]
 }
 
-/// 初始化 per-CPU 统计（应在调度器初始化时调用）
-pub fn init_kernel_cpu_stat() {
-    use crate::mm::percpu::PerCpu;
-
-    let mut cpu_stats = alloc::vec::Vec::with_capacity(PerCpu::MAX_CPU_NUM as usize);
-    for _ in 0..PerCpu::MAX_CPU_NUM as usize {
-        cpu_stats.push(KernelCpuStat::new());
-    }
-
-    KERNEL_CPU_STAT.init(PerCpuVar::new(cpu_stats).unwrap());
+pub(super) fn irq_time_read(cpu: ProcessorId) -> u64 {
+    kcpustat_cpu(cpu).irq_total.load(Ordering::Relaxed)
 }
 
-pub fn irq_time_read(cpu: ProcessorId) -> u64 {
-    cpu_irq_time(cpu).total.load(Ordering::Relaxed)
+// Only the owning CPU writes these counters. Keep the read and publication
+// together inside the IRQ-off section, with no intervening callbacks.
+#[inline]
+fn add_local(counter: &AtomicU64, delta: u64) {
+    let old = counter.load(Ordering::Relaxed);
+    counter.store(old.wrapping_add(delta), Ordering::Relaxed);
 }
 
-#[derive(Debug, Default)]
-struct IrqTimeLocal {
-    hardirq_delta: u64,
-    softirq_delta: u64,
-}
-
-impl IrqTimeLocal {
-    fn consume(&mut self, max: u64) -> (u64, u64) {
-        let hard = self.hardirq_delta.min(max);
-        let soft = self.softirq_delta.min(max - hard);
-        self.hardirq_delta -= hard;
-        self.softirq_delta -= soft;
-        (hard, soft)
-    }
-}
-
-#[derive(Debug)]
-pub(crate) struct IrqTime {
-    owner: ProcessorId,
-    total: AtomicU64,
-    local: UnsafeCell<IrqTimeLocal>,
-}
-
-// `total` is the only cross-CPU field and is atomic. `local` is accessed only
-// by `owner` with local IRQs disabled, as enforced by `with_local()`.
-unsafe impl Sync for IrqTime {}
-
-impl IrqTime {
-    pub(crate) fn new(owner: ProcessorId) -> Self {
-        Self {
-            owner,
-            total: AtomicU64::new(0),
-            local: UnsafeCell::new(IrqTimeLocal::default()),
-        }
-    }
-
-    #[inline]
-    fn with_local<R>(&self, f: impl FnOnce(&mut IrqTimeLocal) -> R) -> R {
-        debug_assert_eq!(self.owner, smp_get_processor_id());
-        debug_assert!(!CurrentIrqArch::is_irq_enabled());
-
-        // SAFETY: each instance has one owner CPU. All callers run on that CPU
-        // with IRQs disabled, so local fields cannot be accessed concurrently.
-        f(unsafe { &mut *self.local.get() })
-    }
-
-    fn account_delta(&self, delta: u64, is_hardirq: bool) {
-        self.total.fetch_add(delta, Ordering::Relaxed);
-        self.with_local(|local| {
-            // 根据中断类型分别记录
-            if is_hardirq {
-                local.hardirq_delta += delta;
-            } else {
-                local.softirq_delta += delta;
-            }
-        });
-    }
-
-    /// Keep the start sample on the stack while handlers temporarily enable IRQs.
-    ///
-    /// # Safety
-    /// Enter on `cpu` with IRQs disabled. The callback must stay on this CPU
-    /// and return with IRQs disabled for exclusive access to local counters.
-    #[inline]
-    pub(crate) unsafe fn account_softirq(cpu: ProcessorId, run: impl FnOnce()) {
-        let start = SchedClock::local_clock_irq_disabled(cpu);
-        run();
-        let elapsed = SchedClock::local_clock_irq_disabled(cpu) - start;
-        cpu_irq_time(cpu).account_delta(elapsed, false);
-    }
+/// # Safety
+/// Enter on `cpu` with IRQs disabled. The callback must stay on this CPU
+/// and return with IRQs disabled.
+#[inline]
+pub(crate) unsafe fn account_softirq(cpu: ProcessorId, run: impl FnOnce()) {
+    let start = SchedClock::local_clock_irq_disabled(cpu);
+    run();
+    let elapsed = SchedClock::local_clock_irq_disabled(cpu) - start;
+    debug_assert!(!CurrentIrqArch::is_irq_enabled());
+    debug_assert_eq!(cpu, smp_get_processor_id());
+    // A nested tick may have consumed an earlier balance during run().
+    kcpustat_cpu(cpu).charge_softirq(elapsed);
 }
 
 pub(crate) enum Tick<'a> {
@@ -314,14 +255,25 @@ pub(crate) enum Tick<'a> {
 }
 
 impl KernelCpuStat {
-    fn remaining_tick_time(&self, budget: u64, steal: u64, irq: &mut IrqTimeLocal) -> u64 {
-        let (hard, soft) = irq.consume(u64::MAX - steal);
-        if hard != 0 {
-            self.account(CpuUsageStat::Irq, hard);
+    fn charge_softirq(&self, elapsed: u64) {
+        add_local(&self.irq_total, elapsed);
+        add_local(&self.pending_softirq, elapsed);
+    }
+
+    fn consume_irq(&self, pending: &AtomicU64, class: CpuUsageStat, limit: u64) -> u64 {
+        let balance = pending.load(Ordering::Relaxed);
+        let used = balance.min(limit);
+        if used != 0 {
+            pending.store(balance - used, Ordering::Relaxed);
+            self.account(class, used);
         }
-        if soft != 0 {
-            self.account(CpuUsageStat::Softirq, soft);
-        }
+        used
+    }
+
+    fn remaining_tick_time(&self, budget: u64, steal: u64) -> u64 {
+        let limit = u64::MAX - steal;
+        let hard = self.consume_irq(&self.pending_hardirq, CpuUsageStat::Irq, limit);
+        let soft = self.consume_irq(&self.pending_softirq, CpuUsageStat::Softirq, limit - hard);
         // Rounding can make the other time exceed the entire tick budget.
         budget.saturating_sub(steal + hard + soft)
     }
@@ -380,8 +332,7 @@ pub(crate) fn account_tick(tick: Tick<'_>) {
         Tick::Current { .. } => 1,
     };
     let steal = steal_clock(cpu).map_or(0, |total| stat.account_steal(total, u64::MAX));
-    let delta = cpu_irq_time(cpu)
-        .with_local(|local| stat.remaining_tick_time(TICK_NESC as u64 * ticks, steal, local));
+    let delta = stat.remaining_tick_time(TICK_NESC as u64 * ticks, steal);
     if delta == 0 {
         return;
     }

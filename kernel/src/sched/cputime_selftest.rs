@@ -50,18 +50,32 @@ fn zero_limit_observes_reset() -> bool {
 }
 
 fn irq_balance() -> bool {
-    let mut irq = IrqTimeLocal {
-        hardirq_delta: 7,
-        softirq_delta: 9,
-    };
     let stat = KernelCpuStat::new();
-    irq.consume(0) == (0, 0)
-        && irq.consume(4) == (4, 0)
-        && irq.consume(5) == (3, 2)
-        && stat.remaining_tick_time(10, 6, &mut irq) == 0
-        && stat.get(CpuUsageStat::Softirq) == 7
-        && stat.remaining_tick_time(10, 1, &mut irq) == 9
-        && irq.consume(u64::MAX) == (0, 0)
+    stat.pending_hardirq.store(7, Ordering::Relaxed);
+    stat.charge_softirq(9);
+    stat.remaining_tick_time(10, u64::MAX) == 0
+        && stat.remaining_tick_time(10, u64::MAX - 4) == 0
+        && stat.get(CpuUsageStat::Irq) == 4
+        && stat.remaining_tick_time(10, u64::MAX - 5) == 0
+        && stat.get(CpuUsageStat::Irq) == 7
+        && stat.get(CpuUsageStat::Softirq) == 2
+        && stat.remaining_tick_time(10, 6) == 0
+        && stat.get(CpuUsageStat::Softirq) == 9
+        && stat.remaining_tick_time(10, 1) == 9
+}
+
+fn nested_tick() -> bool {
+    let stat = KernelCpuStat::new();
+    stat.charge_softirq(5);
+    let remaining = stat.remaining_tick_time(9, 1);
+    // The outer handler publishes only after the nested tick has returned.
+    stat.charge_softirq(7);
+    remaining == 3
+        && stat.irq_total.load(Ordering::Relaxed) == 12
+        && stat.remaining_tick_time(10, 0) == 3
+        && stat.snapshot()[CpuUsageStat::Softirq as usize] == 12
+        && stat.remaining_tick_time(10, 0) == 10
+        && stat.irq_total.load(Ordering::Relaxed) == 12
 }
 
 fn idle_usage() -> bool {
@@ -94,6 +108,7 @@ pub(crate) fn run_virtual_time_selftests() -> (usize, usize, String) {
         ("rq_bounded", rq_bounded()),
         ("rq_reset", rq_reset()),
         ("irq_balance", irq_balance()),
+        ("nested_tick", nested_tick()),
         ("idle_usage", idle_usage()),
         ("usage_balance", usage_balance()),
         ("usage_reset_with_balance", usage_reset_with_balance()),

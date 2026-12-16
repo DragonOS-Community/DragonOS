@@ -21,7 +21,7 @@ use crate::{
     libs::rwlock::RwLock,
     mm::percpu::PerCpu,
     process::{preempt::PreemptGuard, ProcessControlBlock, ProcessFlags, ProcessManager},
-    sched::cputime::IrqTime,
+    sched::cputime,
     smp::{core::smp_get_processor_id, cpu::ProcessorId},
     time::{clocksource::HZ, timer::clock},
 };
@@ -376,7 +376,7 @@ pub(super) unsafe fn do_softirq(cpu: ProcessorId, task: &mut Option<Arc<ProcessC
     } else {
         // SAFETY: IRQs are disabled on entry. run_pending disables preemption
         // before enabling IRQs and masks them again before restoring preemption.
-        unsafe { IrqTime::account_softirq(cpu, run) };
+        unsafe { cputime::account_softirq(cpu, run) };
     }
     fence(Ordering::SeqCst);
 }

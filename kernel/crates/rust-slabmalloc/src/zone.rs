@@ -21,6 +21,32 @@ macro_rules! define_classes {
 
 define_classes!(8, 16, 32, 64, 128, 176, 208, 256, 320, 512, 1024, 1280, 2048);
 
+// Each bucket selects the smallest fitting stride and its power-of-two
+// fallback. Dense classes can share a fallback, e.g. both 176 and 208
+// use 256 when their stride cannot satisfy the requested alignment.
+const GRANULE: usize = 8;
+const BUCKETS: usize = SIZE_CLASSES[SIZE_CLASSES.len() - 1] / GRANULE;
+const CLASS_INDEX: [(u8, u8); BUCKETS] = {
+    let mut table = [(0, 0); BUCKETS];
+    let mut bucket = 0;
+    let mut i = 0;
+    assert!(SIZE_CLASSES.len() <= u8::MAX as usize + 1);
+    while i < SIZE_CLASSES.len() {
+        let size = SIZE_CLASSES[i];
+        assert!(size.is_multiple_of(GRANULE) && size / GRANULE > bucket);
+        let mut fallback = i;
+        while !SIZE_CLASSES[fallback].is_power_of_two() {
+            fallback += 1;
+        }
+        while bucket < size / GRANULE {
+            table[bucket] = (i as u8, fallback as u8);
+            bucket += 1;
+        }
+        i += 1;
+    }
+    table
+};
+
 /// A zone allocator for arbitrary sized allocations.
 ///
 /// Has a bunch of `SCAllocator` and through that can serve allocation
@@ -114,26 +140,18 @@ impl<'a> ZoneAllocator<'a> {
         }
     }
 
+    #[inline]
     fn get_slab(size: usize, align: usize) -> Slab {
-        match size {
-            0..=8 => Slab::Base(0),
-            9..=16 => Slab::Base(1),
-            17..=32 => Slab::Base(2),
-            33..=64 => Slab::Base(3),
-            65..=128 => Slab::Base(4),
-            // Twenty-two slots fit at the compact frame metadata stride.
-            129..=176 if align <= 16 => Slab::Base(5),
-            // Nineteen slots fit per page at a 16-byte aligned stride.
-            177..=208 if align <= 16 => Slab::Base(6),
-            129..=256 => Slab::Base(7),
-            // Every slot must satisfy the requested alignment at a 320-byte stride.
-            257..=320 if align <= 64 => Slab::Base(8),
-            257..=512 => Slab::Base(9),
-            513..=1024 => Slab::Base(10),
-            // Three 1280-byte slots fit in one page and preserve 256-byte alignment.
-            1025..=1280 if align <= 256 => Slab::Base(11),
-            1025..=2048 => Slab::Base(12),
-            _ => Slab::Unsupported,
+        let bucket = size.saturating_sub(1) / GRANULE;
+        let Some(&(index, fallback)) = CLASS_INDEX.get(bucket) else {
+            return Slab::Unsupported;
+        };
+        // Layout alignment is a nonzero power of two. An over-aligned
+        // power-of-two class keeps its index and searches for a suitable slot.
+        if SIZE_CLASSES[index as usize] & (align - 1) == 0 {
+            Slab::Base(index as usize)
+        } else {
+            Slab::Base(fallback as usize)
         }
     }
 

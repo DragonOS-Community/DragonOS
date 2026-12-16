@@ -35,10 +35,9 @@ fn slots(layout: Layout) -> Option<(&'static Slots, Layout)> {
     }
     let index = ZoneAllocator::class_index(layout)?;
     let class = ZoneAllocator::class_layout(index)?;
-    class
-        .size()
-        .is_multiple_of(layout.align())
-        .then_some((SPARES.get(index)?, class))
+    // A spare can be handed out without inspecting its address only
+    // when every slot in the class has the requested alignment.
+    (class.size() & (layout.align() - 1) == 0).then_some((SPARES.get(index)?, class))
 }
 
 #[inline]
@@ -121,7 +120,7 @@ impl SlabAllocator {
                 for ptr in group.iter().filter_map(take) {
                     // Returning the last slot can retire the only page with
                     // an aligned address. Transfer it before reclaiming.
-                    if ptr.as_ptr().addr().is_multiple_of(layout.align()) {
+                    if ptr.as_ptr().addr() & (layout.align() - 1) == 0 {
                         return Ok(unsafe { ZoneAllocator::relayout_slot(ptr, class, layout) });
                     }
                     unsafe { self.deallocate(ptr.as_ptr(), class).unwrap() };

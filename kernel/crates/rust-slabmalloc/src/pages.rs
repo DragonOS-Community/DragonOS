@@ -55,6 +55,7 @@ impl Bitfield for [AtomicU64] {
         layout: Layout,
         page_size: usize,
     ) -> Option<(usize, usize)> {
+        let align_mask = layout.align() - 1;
         for (base_idx, b) in self.iter().enumerate() {
             let mut free = !b.load(Ordering::Relaxed);
             while free != 0 {
@@ -65,7 +66,7 @@ impl Bitfield for [AtomicU64] {
                 }
 
                 let addr = base_addr + offset;
-                if addr.is_multiple_of(layout.align()) {
+                if addr & align_mask == 0 {
                     return Some((idx, addr));
                 }
 
@@ -73,7 +74,7 @@ impl Bitfield for [AtomicU64] {
                 // alignment / gcd(alignment, stride). A period of at least
                 // one word leaves only bit zero as a possible candidate,
                 // and the first free bit already failed the alignment check.
-                if base_addr.is_multiple_of(layout.align()) {
+                if base_addr & align_mask == 0 {
                     let shift = layout.align().trailing_zeros() - layout.size().trailing_zeros();
                     free &= match shift {
                         1 => 0x5555_5555_5555_5555,

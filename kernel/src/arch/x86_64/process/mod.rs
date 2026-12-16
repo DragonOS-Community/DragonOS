@@ -735,65 +735,7 @@ impl ProcessManager {
             cpu_dr7().store(0, Ordering::Relaxed);
         }
 
-        // 切换地址空间（无锁快速路径）
-        let next_addr_space = next.basic().user_vm();
-        let prev_user_vm = prev.basic().user_vm();
-        let prev_active_mm = prev_user_vm
-            .clone()
-            .or_else(crate::mm::tlb::tlb_state_loaded_mm);
-        let cpu = crate::smp::core::smp_get_processor_id();
-        compiler_fence(Ordering::SeqCst);
-
-        // INV-1: before loading a different user mm, mark this CPU active in the
-        // next mm so concurrent remote shootdowns cannot miss the CPU after CR3
-        // changes. Keep the previous bit until after the hardware switch; the
-        // temporary double membership is safe and may only cause an extra IPI.
-        // Order: set(next) → set CR3 → clear(prev) → update per-CPU TlbState.
-        //
-        // If next has no user mm, keep the current loaded mm in lazy-TLB mode.
-        let same_mm = match (prev_active_mm.as_ref(), next_addr_space.as_ref()) {
-            (Some(p), Some(n)) => Arc::ptr_eq(p, n),
-            _ => false,
-        };
-
-        let retire_lazy_mm = prev_user_vm.is_none() && next_addr_space.is_some() && !same_mm;
-
-        if let Some(next_mm) = next_addr_space {
-            if !same_mm {
-                next_mm.active_cpus_set(cpu);
-            }
-
-            // Lazy borrowers remain active shootdown targets: matching loaded
-            // roots can be reused, including returns from NULL-mm workers.
-            // Do not refresh generation without a real hardware invalidation.
-            let reuse_loaded_mm =
-                same_mm && crate::mm::tlb::tlb_state_force(cpu).loaded_is(&next_mm);
-            if !reuse_loaded_mm {
-                next_mm.make_current();
-            }
-            compiler_fence(Ordering::SeqCst);
-
-            if !same_mm {
-                if let Some(prev_mm) = prev_active_mm.as_ref() {
-                    prev_mm.active_cpus_clear(cpu);
-                }
-            }
-            // Without a hardware reload, preserve the recorded generation;
-            // concurrent shootdowns still perform their flush before ack.
-            if !reuse_loaded_mm {
-                crate::mm::tlb::tlb_state_set_loaded_mm(next_mm.clone());
-            }
-        }
-        // Hardware/per-CPU ownership is established. A terminal switch cannot
-        // leave temporary mm owners awaiting destruction on the abandoned stack.
-        drop(prev_user_vm);
-        if retire_lazy_mm {
-            if let Some(mm) = prev_active_mm {
-                crate::mm::lazy_mm_drop::enqueue(mm);
-            }
-        } else {
-            drop(prev_active_mm);
-        }
+        Self::switch_address_space(&prev, &next);
         compiler_fence(Ordering::SeqCst);
         // 切换内核栈
 
@@ -817,6 +759,53 @@ impl ProcessManager {
         compiler_fence(Ordering::SeqCst);
         // 正式切换上下文
         switch_to_inner(prev, next, target, prev_arch, next_arch);
+    }
+
+    /// Called on the outgoing stack with local interrupts disabled. The
+    /// per-CPU TLB state pins the installed root even across kernel tasks.
+    unsafe fn switch_address_space(prev: &ProcessControlBlock, next: &ProcessControlBlock) {
+        use crate::mm::tlb;
+
+        let (cpu, target) = {
+            let basic = next.basic();
+            let Some(mm) = basic.user_vm_ref() else {
+                // Keep the borrowed root active for remote shootdowns.
+                return;
+            };
+            let cpu = crate::smp::core::smp_get_processor_id();
+            if tlb::tlb_state_force(cpu).loaded_is(mm) {
+                // No hardware invalidation, so preserve the recorded generation.
+                return;
+            }
+            (cpu, mm.clone())
+        };
+
+        // Pin the actual displaced root through replacement. The outgoing
+        // task may have no user address space or may already have detached it.
+        let old = tlb::tlb_state_loaded_mm();
+        compiler_fence(Ordering::SeqCst);
+        // Publish the target before installing it. Keep both CPU masks
+        // populated across the hardware switch so neither flush can miss us.
+        target.active_cpus_set(cpu);
+        target.make_current();
+        compiler_fence(Ordering::SeqCst);
+        if let Some(mm) = &old {
+            mm.active_cpus_clear(cpu);
+        }
+        tlb::tlb_state_set_loaded_mm(target);
+
+        if let Some(mm) = old {
+            // Only the running task can detach its own address space. If it
+            // does not pin this root, defer a potentially final release to
+            // the memory worker before abandoning the outgoing stack.
+            let owned = prev
+                .basic()
+                .user_vm_ref()
+                .is_some_and(|vm| Arc::ptr_eq(vm, &mm));
+            if !owned {
+                crate::mm::lazy_mm_drop::enqueue(mm);
+            }
+        }
     }
 
     unsafe fn switch_registers(prev: &mut ArchPCBInfo, next: &mut ArchPCBInfo) {

@@ -215,6 +215,12 @@ impl ProcessBasicInfo {
         return self.user_vm.clone();
     }
 
+    /// Compare the identity under the basic-info guard without taking ownership.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn user_vm_ref(&self) -> Option<&Arc<AddressSpace>> {
+        self.user_vm.as_ref()
+    }
+
     pub unsafe fn set_user_vm(&mut self, user_vm: Option<Arc<AddressSpace>>) {
         self.user_vm = user_vm;
     }

@@ -147,7 +147,11 @@ impl TaskGroup {
     }
 
     pub(crate) fn entity(&self, cpu: ProcessorId) -> Arc<FairSchedEntity> {
-        self.entities[cpu.data() as usize].clone()
+        self.entity_ref(cpu).clone()
+    }
+
+    pub(super) fn entity_ref(&self, cpu: ProcessorId) -> &Arc<FairSchedEntity> {
+        &self.entities[cpu.data() as usize]
     }
 
     pub(crate) fn parent(&self) -> Option<Arc<TaskGroup>> {

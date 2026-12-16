@@ -414,9 +414,12 @@ impl CfsRunQueue {
     }
 
     fn update_task_group_load_avg(&mut self) {
-        let Some(group) = self.task_group.upgrade() else {
-            return;
-        };
+        if let Some(group) = self.task_group_optional() {
+            self.publish_group_load(&group);
+        }
+    }
+
+    fn publish_group_load(&mut self, group: &TaskGroup) {
         let load = self.avg.load_avg as u64;
         let old = self.tg_load_avg_contrib;
         if load.abs_diff(old) <= old / 64 {
@@ -1608,42 +1611,43 @@ impl CompletelyFairScheduler {
         assert!(rq.lock.is_locked());
         let rq_now = rq.rq_clock_pelt();
         let cpu = rq.cpu();
-        let mut previous: Option<Arc<CfsRunQueue>> = None;
-        // These calls use UPDATE_TG only, never DO_ATTACH/DO_DETACH; the load
-        // visitor therefore cannot reenter PELT registration/list mutation.
+        // The locked postorder list cannot gain nodes during the sweep.
+        // Compare identities only, without pinning a possibly retired parent.
+        let mut previous_parent = None;
         rq.cfs_pelt_queues.sweep(|entry| {
             let Some(binding) = entry.upgrade() else {
                 return PeltDisposition::Retire;
             };
-            let leaf = binding.force_mut();
-            if leaf.throttled_count == 0 {
+            let group = binding.task_group_optional();
+            let entity = group.as_ref().map(|group| group.entity_ref(cpu));
+            if binding.throttled_count == 0 {
+                let leaf = binding.force_mut();
                 leaf.update_self_load_avg(leaf.pelt_clock_with(|| rq_now));
-                leaf.update_task_group_load_avg();
+                if let Some(group) = &group {
+                    leaf.publish_group_load(group);
+                }
                 if leaf.nr_running == 0 {
                     leaf.update_idle_clock_pelt();
                 }
-                if let Some(group) = leaf.task_group_optional() {
-                    let entity = group.entity(cpu);
+                // Updating the parent may propagate back into this child.
+                // End the leaf borrow before touching the parent.
+                if let Some(entity) = entity {
                     let parent = entity.cfs_rq();
                     let now = parent.pelt_clock_with(|| rq_now);
                     parent
                         .force_mut()
-                        .update_load_avg_at(&entity, UpdateAvgFlags::UPDATE_TG, now);
+                        .update_load_avg_at(entity, UpdateAvgFlags::UPDATE_TG, now);
                 }
             }
-            // In branch postorder, a still-listed direct child immediately
-            // precedes its parent. Retain the parent for pending propagation.
-            let child_is_listed = previous.as_ref().is_some_and(|child| {
-                child
-                    .task_group_optional()
-                    .is_some_and(|group| Arc::ptr_eq(&group.entity(cpu).cfs_rq(), &binding))
-            });
-            // Propagation through the parent may have mutated the child.
-            // Inspect it again without retaining the earlier mutable borrow.
-            if binding.throttled_count == 0 && binding.pelt_is_decayed() && !child_is_listed {
+            // A retained direct child immediately precedes its parent.
+            // Retired and recycled nodes do not replace that predecessor.
+            if binding.throttled_count == 0
+                && binding.pelt_is_decayed()
+                && previous_parent != Some(entry.as_ptr())
+            {
                 return PeltDisposition::Recycle(binding);
             }
-            previous = Some(binding);
+            previous_parent = entity.map(|se| se.cfs_rq.as_ptr());
             PeltDisposition::Keep
         })
     }

@@ -189,6 +189,12 @@ fn blocked_branch() -> Result<bool, SystemError> {
     locked.register_cfs_pelt_queue(&root);
     locked.register_cfs_pelt_queue(&child);
     ok &= in_order(locked);
+    // A frozen child must retain both empty ancestors. No propagation
+    // takes place, so only the postorder links prevent premature recycling.
+    child.force_mut().throttled_count = 1;
+    let retained = CompletelyFairScheduler::update_blocked_averages(locked);
+    ok &= retained.is_none() && in_order(locked);
+    child.force_mut().throttled_count = 0;
     let recycled = CompletelyFairScheduler::update_blocked_averages(locked);
     ok &= recycled.is_none() && queues.iter().all(|q| q.pelt_node.is_some());
     drop(guard);

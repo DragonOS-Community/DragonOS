@@ -147,7 +147,7 @@ fn prepared_stages() -> Result<bool, SystemError> {
         let _deny = denial::Scope::enter(true);
         denial::probe_denied()
             && Arc::try_new(FutexObj::new(
-                object.waker.clone(),
+                waker.clone(),
                 *object.key.lock(),
                 u32::MAX,
                 None,

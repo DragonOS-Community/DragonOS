@@ -21,7 +21,7 @@ use crate::{
     libs::{
         resource_wait::{NonPreemptibleResourceGuard, ResourceMutex},
         spinlock::SpinLock,
-        wait_queue::{Waiter, Waker},
+        wait_queue::Waker,
     },
     mm::{
         access_ok,
@@ -42,6 +42,9 @@ use crate::{
 use super::constant::*;
 
 use crate::libs::prepared_queue::{Node as WaitNode, Queue as WaitQueueNodes};
+
+#[cfg(feature = "mm_selftest")]
+use crate::libs::wait_queue::Waiter;
 
 #[cfg(feature = "mm_selftest")]
 #[path = "wake_selftest.rs"]
@@ -284,9 +287,26 @@ impl FutexHashBucket {
     }
 }
 
+/// An untimed wait only needs the queue and waiter to share the FutexObj.
+/// Timers and PI proxies also hold independent notification references.
+#[derive(Debug)]
+enum Notification {
+    Inline(Waker),
+    Shared(Arc<Waker>),
+}
+
+impl Notification {
+    fn waker(&self) -> &Waker {
+        match self {
+            Self::Inline(waker) => waker,
+            Self::Shared(waker) => waker,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct FutexObj {
-    pub(super) waker: Arc<Waker>,
+    notification: Notification,
     // Registry -> location lock. A prepared private key is not visible
     // until enqueue. Once published, the registry serializes every move.
     pub(super) key: SpinLock<Option<FutexKey>>,
@@ -307,8 +327,17 @@ impl FutexObj {
         bitset: u32,
         requeue_pi: Option<Arc<super::pi_futex::RequeuePiWaiter>>,
     ) -> Self {
+        Self::with_notification(Notification::Shared(waker), key, bitset, requeue_pi)
+    }
+
+    fn with_notification(
+        notification: Notification,
+        key: Option<FutexKey>,
+        bitset: u32,
+        requeue_pi: Option<Arc<super::pi_futex::RequeuePiWaiter>>,
+    ) -> Self {
         Self {
-            waker,
+            notification,
             key: SpinLock::new(key),
             selected: AtomicBool::new(false),
             bitset,
@@ -540,25 +569,31 @@ impl Futex {
                 return Err(SystemError::ETIMEDOUT);
             }
         }
-        let (waiter, waker) = Waiter::try_new_pair_for_task(&task)?;
-        let mut prepared_timer = if let Some(deadline) = abs_time {
-            Some(AbsoluteTimer::try_prepare_wake(
-                clock,
-                deadline,
-                waker.clone(),
-            )?)
+        let (notification, mut prepared_timer) = if let Some(deadline) = abs_time {
+            let waker = Waker::try_new_for(task.pcb())?;
+            let prepared = AbsoluteTimer::try_prepare_wake(clock, deadline, waker.clone())?;
+            (Notification::Shared(waker), Some(prepared))
         } else {
-            None
+            (Notification::Inline(Waker::new_for(task.pcb())), None)
         };
+        let mut prepared_key = private_key;
+        let futex_q = Arc::try_new(FutexObj::with_notification(
+            notification,
+            prepared_key,
+            bitset,
+            None,
+        ))
+        .map_err(|_| SystemError::ENOMEM)?;
+        let waker = futex_q.notification.waker();
         let timer = prepared_timer.as_ref().map(|prepared| prepared.timer());
+        // Selection can outlive this syscall. Close at waiter exit, not
+        // when the selecting CPU finally drops its queued reference.
         defer::defer!({
             if let Some(timer) = &timer {
                 timer.cancel();
             }
+            waker.close();
         });
-        let mut prepared_key = private_key;
-        let futex_q = Arc::try_new(FutexObj::new(waker, prepared_key, bitset, None))
-            .map_err(|_| SystemError::ENOMEM)?;
         let mut node = WaitNode::try_new(futex_q.clone())?;
         loop {
             // Serialize the final comparison and queue publication with WAKE.
@@ -589,7 +624,7 @@ impl Futex {
             let wait_res = if timer.as_ref().is_some_and(|t| t.fired()) {
                 Ok(())
             } else {
-                waiter.wait_interruptible_for(&task)
+                waker.wait_interruptible_for(&task)
             };
 
             // ========== 被唤醒后的检查 ==========
@@ -687,7 +722,7 @@ impl Futex {
     /// notification. A closed/already notified Waker still consumed its slot.
     fn notify_selected(pending: &mut WaitQueueNodes<Arc<FutexObj>>) {
         while let Some(node) = pending.pop_node() {
-            node.value().waker.wake();
+            node.value().notification.waker().wake();
         }
     }
 

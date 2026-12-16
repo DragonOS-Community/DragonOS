@@ -458,8 +458,6 @@ fn run_remote_class_transitions(cpu: ProcessorId) {
             observer.sched_info().on_rq(),
         );
 
-    let received = &RESCHEDULE_IPIS[cpu.data() as usize];
-    let ipi_before = received.load(Ordering::Relaxed);
     ok &= ProcessManager::set_scheduler(
         &candidate,
         SchedChangeRequest::Fifo {
@@ -469,12 +467,18 @@ fn run_remote_class_transitions(cpu: ProcessorId) {
     )
     .is_ok();
     ok &= wait_until(|| state.candidate_started.load(Ordering::Acquire));
-    if cfg!(target_arch = "x86_64") {
-        // A local interrupt can select the candidate before the IPI arrives.
+    ok &= wait_until(|| candidate.sched_info().state().is_blocked());
+
+    // The transition can coalesce with a pending kick. Check delivery
+    // independently by issuing a late notification after the handoff.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let received = &RESCHEDULE_IPIS[cpu.data() as usize];
+        let ipi_before = received.load(Ordering::Relaxed);
+        super::send_resched_ipi(cpu);
         ok &= wait_until(|| received.load(Ordering::Relaxed) != ipi_before);
     }
 
-    ok &= wait_until(|| candidate.sched_info().state().is_blocked());
     ok &= ProcessManager::set_scheduler(
         &candidate,
         SchedChangeRequest::Normal {

@@ -300,6 +300,8 @@ pub struct CfsRunQueue {
     tg_load_avg_contrib: u64,
     /// Empty while this queue's unique prepared node is owned by its rq list.
     pelt_node: Option<Box<PeltNode>>,
+    /// Next pending group during an owner-locked bandwidth walk.
+    throttle_next: Option<Arc<TaskGroup>>,
 
     pub throttled_clock: u64,
     pub throttled_clock_pelt: u64,
@@ -338,6 +340,7 @@ impl CfsRunQueue {
             task_group: Weak::new(),
             tg_load_avg_contrib: 0,
             pelt_node: Some(pelt_node),
+            throttle_next: None,
             throttled_clock: 0,
             throttled_clock_pelt: 0,
             throttled_clock_pelt_time: 0,
@@ -559,41 +562,21 @@ impl CfsRunQueue {
         self.task_group.upgrade()
     }
 
-    /// Remove this group's representation while retaining its internal tasks.
-    /// Caller owns rq and has settled current execution; budget lock is free.
-    pub(crate) fn throttle_bandwidth(&mut self) -> bool {
-        if self.throttled {
-            return true;
-        }
-        let Some(group) = self.task_group_optional() else {
-            return false;
-        };
-        let binding = self.rq();
-        let rq = binding.force_mut_locked();
+    /// A failed last-credit check removes the group from its parent.
+    /// Keep only the queue handle across propagation back into this child.
+    fn throttle_bandwidth(self: &Arc<Self>, rq: &mut CpuRunQueue, group: &Arc<TaskGroup>) -> bool {
+        debug_assert!(core::ptr::eq(self.rq.as_ptr(), rq));
         let cpu = rq.cpu();
         let now = crate::time::deadline::now_ns();
         if !group
             .bandwidth
-            .try_throttle(cpu, &mut self.runtime_remaining, now)
+            .try_throttle(cpu, &mut self.force_mut().runtime_remaining, now)
         {
             return false;
         }
-        self.throttled = true;
+        self.force_mut().throttled = true;
         rq.resched_current();
-        if self.throttled_count == 0 {
-            self.throttled_clock_pelt = rq.rq_clock_pelt();
-            if self.nr_running != 0 {
-                group.bandwidth.freeze_local(cpu, now);
-            }
-        }
-        self.throttled_count += 1;
-        let own_queue = self as *const Self;
-        group.for_each_descendant(cpu, &mut |descendant| {
-            let leaf = descendant.cfs_rq(cpu);
-            if Arc::as_ptr(&leaf) == own_queue {
-                return;
-            }
-            let leaf = leaf.force_mut();
+        group.walk_throttle_tree(rq, |descendant, leaf| {
             if leaf.throttled_count == 0 {
                 leaf.throttled_clock_pelt = rq.rq_clock_pelt();
                 if leaf.nr_running != 0 {
@@ -642,7 +625,7 @@ impl CfsRunQueue {
     }
 
     /// Restore a refilled group's representation, stopping at throttled parents.
-    pub(crate) fn unthrottle_bandwidth(&mut self, rq: &mut CpuRunQueue) {
+    pub(crate) fn unthrottle_bandwidth(self: &Arc<Self>, rq: &mut CpuRunQueue) {
         if !self.throttled {
             return;
         }
@@ -652,25 +635,9 @@ impl CfsRunQueue {
         debug_assert!(core::ptr::eq(self.rq.as_ptr(), rq));
         let cpu = rq.cpu();
         let now = crate::time::deadline::now_ns();
-        self.throttled = false;
+        self.force_mut().throttled = false;
         group.bandwidth.mark_unthrottled(cpu, now);
-        assert!(
-            self.throttled_count != 0,
-            "CFS inherited throttle underflow"
-        );
-        self.throttled_count -= 1;
-        if self.throttled_count == 0 {
-            self.throttled_clock_pelt_time +=
-                rq.rq_clock_pelt().saturating_sub(self.throttled_clock_pelt);
-            group.bandwidth.thaw_local(cpu, now);
-        }
-        let own_queue = self as *const Self;
-        group.for_each_descendant(cpu, &mut |descendant| {
-            let leaf = descendant.cfs_rq(cpu);
-            if Arc::as_ptr(&leaf) == own_queue {
-                return;
-            }
-            let leaf = leaf.force_mut();
+        group.walk_throttle_tree(rq, |descendant, leaf| {
             assert!(
                 leaf.throttled_count != 0,
                 "CFS inherited throttle underflow"
@@ -884,7 +851,7 @@ impl CfsRunQueue {
         }
     }
 
-    pub(crate) fn check_runtime(&mut self) -> bool {
+    fn check_runtime(self: &Arc<Self>, rq: &mut CpuRunQueue) -> bool {
         if !self.runtime_enabled {
             return true;
         }
@@ -894,14 +861,14 @@ impl CfsRunQueue {
         if self.runtime_remaining > 0 {
             return true;
         }
-        if self
-            .task_group()
+        let group = self.task_group();
+        if group
             .bandwidth
-            .assign_slice(&mut self.runtime_remaining)
+            .assign_slice(&mut self.force_mut().runtime_remaining)
         {
             return true;
         }
-        !self.throttle_bandwidth()
+        !self.throttle_bandwidth(rq, &group)
     }
 
     /// 计算deadline，如果vruntime到期会重调度
@@ -1287,21 +1254,20 @@ impl CfsRunQueue {
         }
     }
 
-    /// 将前一个调度的task放回队列
-    pub fn put_prev_entity(&mut self, prev: &Arc<FairSchedEntity>) {
+    fn put_prev_entity(self: &Arc<Self>, rq: &mut CpuRunQueue, prev: &Arc<FairSchedEntity>) {
         if prev.on_rq() {
-            self.update_current();
+            self.force_mut().update_current();
         }
 
-        // Like Linux put_prev_entity(): register exhaustion even when the
-        // next task belongs to RT and no Fair pick follows this settlement.
-        self.check_runtime();
+        // Account for exhaustion even when the next task belongs to RT.
+        // Throttling can revisit this queue through its parent.
+        self.check_runtime(rq);
 
+        let queue = self.force_mut();
         if prev.on_rq() {
-            self.inner_enqueue_entity(prev);
+            queue.inner_enqueue_entity(prev);
         }
-
-        self.set_current(Weak::default());
+        queue.set_current(Weak::default());
     }
 
     /// 将下一个运行的task设置为current
@@ -1582,6 +1548,38 @@ impl CfsRunQueue {
     }
 }
 
+impl TaskGroup {
+    /// Visit this group and its descendants in reverse sibling order. The
+    /// owner rq lock serializes walks on this CPU. The visitor must not
+    /// reenter the walk or change the topology.
+    fn walk_throttle_tree(
+        self: &Arc<Self>,
+        rq: &CpuRunQueue,
+        mut visit: impl FnMut(&TaskGroup, &mut CfsRunQueue),
+    ) {
+        debug_assert!(rq.lock.is_locked());
+        let index = rq.cpu().data() as usize;
+        let mut pending = Some(self.clone());
+        while let Some(group) = pending.take() {
+            let queue = group.cfs[index].force_mut();
+            pending = queue.throttle_next.take();
+            visit(&group, queue);
+
+            // Pin children without allocating under the registry lock. Each
+            // pending child links to a sibling or an ancestor's sibling.
+            // Drop the guard before releasing the group or visiting a child.
+            let children = group.children[index].lock_irqsave();
+            for child in children.iter().filter_map(Weak::upgrade) {
+                let queue = child.cfs[index].force_mut();
+                debug_assert!(queue.throttle_next.is_none());
+                queue.throttle_next = pending.take();
+                pending = Some(child);
+            }
+            drop(children);
+        }
+    }
+}
+
 impl Default for CfsRunQueue {
     fn default() -> Self {
         Self::new()
@@ -1763,14 +1761,18 @@ impl CompletelyFairScheduler {
     /// The owner rq is locked with IRQs disabled. Fair-to-Fair switches only
     /// replace the diverging entity chains: a shared ancestor stays current,
     /// preserving its request's RUN_TO_PARITY token and PELT/tree position.
-    pub(super) fn switch_task(prev: &Arc<ProcessControlBlock>, next: &Arc<ProcessControlBlock>) {
+    pub(super) fn switch_task(
+        rq: &mut CpuRunQueue,
+        prev: &Arc<ProcessControlBlock>,
+        next: &Arc<ProcessControlBlock>,
+    ) {
         let mut previous = prev.sched_info().sched_entity();
         let mut selected = next.sched_info().sched_entity();
         loop {
             let previous_rq = previous.cfs_rq();
             let selected_rq = selected.cfs_rq();
             if Arc::ptr_eq(&previous_rq, &selected_rq) {
-                previous_rq.force_mut().put_prev_entity(&previous);
+                previous_rq.put_prev_entity(rq, &previous);
                 previous_rq.force_mut().set_next_entity(&selected);
                 return;
             }
@@ -1781,7 +1783,7 @@ impl CompletelyFairScheduler {
             let selected_depth = selected.depth;
             if previous_depth >= selected_depth {
                 let parent = previous.parent().expect("disjoint Fair entity roots");
-                previous_rq.force_mut().put_prev_entity(&previous);
+                previous_rq.put_prev_entity(rq, &previous);
                 previous = parent;
             }
             if selected_depth >= previous_depth {
@@ -2054,17 +2056,16 @@ impl Scheduler for CompletelyFairScheduler {
                 return None;
             }
             loop {
-                let cfs = cfs_rq.force_mut();
-                let curr = cfs.current().filter(|se| se.on_rq());
+                let curr = cfs_rq.current().filter(|se| se.on_rq());
                 if curr.is_some() {
-                    cfs.update_current();
+                    cfs_rq.force_mut().update_current();
                 }
                 // Throttling changes the parent timeline. Restart at root,
                 // rather than skipping all of the group's runnable siblings.
-                if !cfs.check_runtime() {
+                if !cfs_rq.check_runtime(rq) {
                     continue 'retry;
                 }
-                let winner = cfs.pick_next_entity_with_curr(curr.as_ref())?;
+                let winner = cfs_rq.pick_next_entity_with_curr(curr.as_ref())?;
                 if winner.is_task() {
                     return Some(winner.pcb());
                 }
@@ -2073,12 +2074,12 @@ impl Scheduler for CompletelyFairScheduler {
         }
     }
 
-    fn put_prev_task(_rq: &mut CpuRunQueue, prev: &Arc<ProcessControlBlock>) {
+    fn put_prev_task(rq: &mut CpuRunQueue, prev: &Arc<ProcessControlBlock>) {
         let mut se = prev.sched_info().sched_entity();
 
         FairSchedEntity::for_each_in_group(&mut se, |se| {
             let cfs = se.cfs_rq();
-            cfs.force_mut().put_prev_entity(se);
+            cfs.put_prev_entity(rq, se);
 
             true
         });

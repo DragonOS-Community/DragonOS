@@ -1091,7 +1091,7 @@ impl CpuRunQueue {
                 next.sched_info().sched_class(),
             ) {
                 (SchedClass::Fair, SchedClass::Fair) => {
-                    CompletelyFairScheduler::switch_task(prev, &next);
+                    CompletelyFairScheduler::switch_task(self, prev, &next);
                 }
                 (previous_class, selected_class) => {
                     self.put_prev_task_for_class(previous_class, prev);

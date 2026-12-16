@@ -229,27 +229,9 @@ impl TaskGroup {
             leaf.runtime_enabled = false;
             leaf.runtime_remaining = 0;
             if leaf.throttled {
-                leaf.unthrottle_bandwidth(rq);
+                self.cfs[cpu].unthrottle_bandwidth(rq);
             }
             self.cfs[cpu].retire_group(rq, &self.entities[cpu]);
-        }
-    }
-
-    /// Rq lock protects every queue touched; release registry lock before f.
-    pub(crate) fn for_each_descendant(
-        self: &Arc<Self>,
-        cpu: ProcessorId,
-        f: &mut impl FnMut(&Arc<TaskGroup>),
-    ) {
-        let mut stack = alloc::vec![self.clone()];
-        while let Some(group) = stack.pop() {
-            f(&group);
-            stack.extend(
-                group.children[cpu.data() as usize]
-                    .lock_irqsave()
-                    .iter()
-                    .filter_map(|child| child.upgrade()),
-            );
         }
     }
 }

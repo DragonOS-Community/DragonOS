@@ -36,8 +36,8 @@ pub enum TcpPoll {
     /// No new event for direct waiters or epoll subscribers.
     Idle,
     WaitersOnly,
-    /// Deliver only the new input events to interested epoll registrations.
-    Input(crate::filesystem::epoll::EPollEventType),
+    /// Deliver only the events raised by this transport update.
+    Events(crate::filesystem::epoll::EPollEventType),
     ConnectFailed,
     Notify,
 }

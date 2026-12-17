@@ -2,7 +2,7 @@ use crate::mm::allocator::heap::{self, AllocationCharge};
 use crate::net::socket::inet::common::SocketDeviceBinding;
 use alloc::sync::Arc;
 use core::num::NonZeroU32;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use smoltcp::phy::{RouteCookie, EMPTY_ROUTE_COOKIE};
 
 use crate::filesystem::epoll::EPollEventType;
@@ -1401,6 +1401,8 @@ pub struct Established {
     // Serialized by the transport lock or an exclusive inner guard.
     // A readiness query may arm a write wakeup but must not consume it.
     write_pending: AtomicBool,
+    // Only a broadcast may claim peer shutdown and subsequent full hangup.
+    reported_close: AtomicU8,
 }
 
 impl Established {
@@ -1436,6 +1438,7 @@ impl Established {
             reservation,
             connecting_registration: None,
             write_pending: AtomicBool::new(false),
+            reported_close: AtomicU8::new(0),
         }
     }
 
@@ -1582,6 +1585,17 @@ impl Established {
             })
     }
 
+    // The transport lock serializes broadcasts. A local SHUT_RD alone
+    // must not consume the later peer FIN.
+    fn claim_close(&self, full: bool) -> bool {
+        let stage = if full { 2 } else { 1 };
+        if self.reported_close.load(Ordering::Relaxed) >= stage {
+            return false;
+        }
+        self.reported_close.store(stage, Ordering::Relaxed);
+        true
+    }
+
     pub(super) fn update_io_events(
         &self,
         owner: &super::TcpSocket,
@@ -1635,29 +1649,30 @@ impl Established {
                 // Claim the input edge under the transport lock even when
                 // write recovery or an error also requires notification.
                 let new_input = broadcast && readable && socket.take_read_notification();
-                let mut action = super::TcpPoll::Notify;
-                // Like SOCK_NOSPACE, remember a writer that could not make
-                // progress. Unrelated traffic is not a new write-space event.
-                let writable = EPollEventType::EPOLLOUT | EPollEventType::EPOLLWRNORM;
-                if !events.contains(EPollEventType::EPOLLOUT) {
+                let writable = events.contains(EPollEventType::EPOLLOUT);
+                if !writable {
                     self.arm_write_wakeup();
-                } else if broadcast && state == tcp::State::Established && shutdown.bits() == 0 {
-                    if self.write_pending.load(Ordering::Relaxed) {
+                }
+                let mut action = super::TcpPoll::Notify;
+                if broadcast
+                    && (fin_received
+                        || (writable && state == tcp::State::Established && shutdown.bits() == 0))
+                {
+                    let new_close = fin_received && self.claim_close(write_closed);
+                    let write_ready = writable && self.write_pending.load(Ordering::Relaxed);
+                    if write_ready {
                         self.write_pending.store(false, Ordering::Relaxed);
-                    } else {
-                        // Outstanding bytes alone do not signal new write space.
-                        // The readiness mask is a level snapshot. Only the new
-                        // input is a wake key for this transport transition.
-                        let input = EPollEventType::EPOLLIN | EPollEventType::EPOLLRDNORM;
-                        if events == writable
-                            || (events == (writable | input) && socket.urgent_state().is_none())
-                        {
-                            action = if new_input {
-                                super::TcpPoll::Readable
-                            } else {
-                                super::TcpPoll::WaitersOnly
-                            };
-                        }
+                    }
+                    if !new_close
+                        && !write_ready
+                        && !events.intersects(EPollEventType::EPOLLERR | EPollEventType::EPOLLPRI)
+                        && ((!readable && !fin_received) || socket.urgent_state().is_none())
+                    {
+                        action = if new_input {
+                            super::TcpPoll::Readable
+                        } else {
+                            super::TcpPoll::WaitersOnly
+                        };
                     }
                 }
                 super::events::Refresh::transport(owner.publish_events(events, action), socket)

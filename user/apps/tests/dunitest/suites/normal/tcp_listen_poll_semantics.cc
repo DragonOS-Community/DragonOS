@@ -454,7 +454,41 @@ TEST(TcpListenPollSemantics, OutstandingSendDoesNotReplayUnreadInput) {
     CheckUnreadInput(true);
 }
 
-enum class WriteRecovery { Drain, Expand, MixedWaiters };
+TEST(TcpListenPollSemantics, UnrelatedRefusalDoesNotReplayPeerFin) {
+    FdGuard listener(NewTcpSocket());
+    ASSERT_GE(listener.Get(), 0);
+    const uint16_t port = BindLoopback(listener.Get());
+    ASSERT_EQ(listen(listener.Get(), 1), 0);
+    FdGuard client = ConnectTo(port);
+    FdGuard server(accept(listener.Get(), nullptr, nullptr));
+    ASSERT_GE(server.Get(), 0);
+    FdGuard reserved(NewTcpSocket());
+    ASSERT_GE(reserved.Get(), 0);
+    sockaddr_in addr = LoopbackAddr(BindLoopback(reserved.Get()));
+    FdGuard epfd(epoll_create1(EPOLL_CLOEXEC));
+    ASSERT_GE(epfd.Get(), 0);
+    epoll_event event {};
+    event.events = EPOLLRDHUP | EPOLLET;
+    ASSERT_EQ(epoll_ctl(epfd.Get(), EPOLL_CTL_ADD, client.Get(), &event), 0);
+    ASSERT_EQ(shutdown(server.Get(), SHUT_WR), 0);
+    ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
+    ASSERT_NE(event.events & EPOLLRDHUP, 0u);
+    ASSERT_EQ(event.events & EPOLLHUP, 0u);
+    ASSERT_NE(PollFd(client.Get(), POLLIN, 0).revents & POLLIN, 0);
+
+    FdGuard other(NewTcpSocket());
+    ASSERT_GE(other.Get(), 0);
+    ASSERT_EQ(connect(other.Get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), -1);
+    ASSERT_EQ(errno, ECONNREFUSED);
+    EXPECT_EQ(epoll_wait(epfd.Get(), &event, 1, 20), 0);
+
+    // Closing the remaining direction must still report a full hangup.
+    ASSERT_EQ(shutdown(client.Get(), SHUT_WR), 0);
+    ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
+    EXPECT_NE(event.events & EPOLLHUP, 0u);
+}
+
+enum class WriteRecovery { Drain, Expand, MixedWaiters, PeerFin };
 
 static void CheckWriteRecovery(WriteRecovery mode) {
     FdGuard listener(NewTcpSocket());
@@ -479,6 +513,7 @@ static void CheckWriteRecovery(WriteRecovery mode) {
     char data[size] {};
     size_t pending = 0;
     bool blocked = false;
+    bool fin_pending = mode == WriteRecovery::PeerFin;
     for (int i = 0; i < 1024; ++i) {
         ssize_t n = send(writer.Get(), data, sizeof(data), MSG_DONTWAIT);
         if (n > 0) {
@@ -490,6 +525,18 @@ static void CheckWriteRecovery(WriteRecovery mode) {
         auto state = PollFd(writer.Get(), POLLOUT, 50);
         ASSERT_GE(state.ret, 0);
         if (state.ret == 0 && epoll_wait(epfd.Get(), &event, 1, 0) == 0) {
+            if (fin_pending) {
+                event.events = EPOLLRDHUP | EPOLLET;
+                ASSERT_EQ(epoll_ctl(epfd.Get(), EPOLL_CTL_MOD, writer.Get(), &event), 0);
+                ASSERT_EQ(shutdown(reader.Get(), SHUT_WR), 0);
+                ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
+                ASSERT_NE(event.events & EPOLLRDHUP, 0u);
+                event.events = EPOLLOUT | EPOLLET;
+                ASSERT_EQ(epoll_ctl(epfd.Get(), EPOLL_CTL_MOD, writer.Get(), &event), 0);
+                // The FIN may acknowledge data. Recheck backpressure before draining.
+                fin_pending = false;
+                continue;
+            }
             blocked = true;
             break;
         }
@@ -562,12 +609,20 @@ static void CheckWriteRecovery(WriteRecovery mode) {
     ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
     EXPECT_NE(event.events & EPOLLOUT, 0u);
 
+    if (mode == WriteRecovery::PeerFin) {
+        return;
+    }
+
     // A pending write notification can coexist with the later FIN.
     event.events = EPOLLRDHUP | EPOLLET;
     ASSERT_EQ(epoll_ctl(epfd.Get(), EPOLL_CTL_MOD, writer.Get(), &event), 0);
     ASSERT_EQ(shutdown(reader.Get(), SHUT_WR), 0);
     ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
     EXPECT_NE(event.events & EPOLLRDHUP, 0u);
+}
+
+TEST(TcpListenPollSemantics, WriteSpaceRecoveryAfterPeerFin) {
+    CheckWriteRecovery(WriteRecovery::PeerFin);
 }
 
 TEST(TcpListenPollSemantics, PollDoesNotConsumeWriteEdgeAfterBackpressure) {

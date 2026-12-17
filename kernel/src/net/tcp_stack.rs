@@ -22,7 +22,6 @@ use crate::net::socket::inet::{common::port::TcpBindDomain, InetSocket, TcpPoll}
 use crate::net::tcp_close_defer::{DeferredTcpCloseRequest, TcpCloseDefer};
 use crate::net::tcp_listener::TcpListenerRegistry;
 use crate::process::namespace::net_namespace::NetNamespace;
-use crate::process::ProcessState;
 
 const POLL_BUDGET: usize = 64;
 const MAX_INPUT_PACKETS: usize = 256;
@@ -387,11 +386,13 @@ impl TcpStack {
 
     fn notify_bound_sockets(&self, mut handoff: bool) {
         self.bounds.for_each(|socket| {
+            // Each delivery drains the direct queue once. New waiters
+            // recheck readiness after registration, even after an empty wake.
             match socket.on_tcp_poll() {
                 TcpPoll::Idle => return,
                 TcpPoll::WaitersOnly => {
                     // Idle established sockets often have no waiters.
-                    // Preserve eligibility only if both wakes find none.
+                    // Preserve eligibility if nobody was woken.
                     let woken = socket.wait_queue().wake_all();
                     handoff &= woken == 0;
                 }
@@ -409,10 +410,6 @@ impl TcpStack {
                     socket.notify_waiters_with_hint(core::mem::take(&mut handoff));
                 }
             }
-            let woken = socket
-                .wait_queue()
-                .wakeup(Some(ProcessState::Blocked(true)));
-            handoff &= !woken;
         });
     }
 

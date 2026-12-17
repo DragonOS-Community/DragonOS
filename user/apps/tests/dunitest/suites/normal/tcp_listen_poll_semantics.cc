@@ -15,6 +15,7 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <linux/tcp.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/epoll.h>
@@ -23,6 +24,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <string>
 #include <thread>
@@ -371,15 +373,29 @@ TEST(TcpListenPollSemantics, UnrelatedRefusalDoesNotRepeatEstablishedWriteEdge) 
     EXPECT_NE(event.events & EPOLLIN, 0u);
 }
 
-TEST(TcpListenPollSemantics, UnrelatedRefusalDoesNotReplayUnreadInput) {
+static void CheckUnreadInput(bool backlog) {
     FdGuard listener(NewTcpSocket());
     ASSERT_GE(listener.Get(), 0);
     const uint16_t port = BindLoopback(listener.Get());
     ASSERT_NE(port, 0);
+    if (backlog) {
+        const int window = 4096;
+        ASSERT_EQ(setsockopt(listener.Get(), SOL_SOCKET, SO_RCVBUF, &window, sizeof(window)), 0);
+    }
     ASSERT_EQ(listen(listener.Get(), 1), 0);
     FdGuard reader = ConnectTo(port);
     FdGuard writer(accept(listener.Get(), nullptr, nullptr));
     ASSERT_GE(writer.Get(), 0);
+    if (backlog) {
+        // Leave more data outstanding than the peer can accept, without
+        // filling the local send buffer or arming a write-space wakeup.
+        const int capacity = 512 * 1024;
+        ASSERT_EQ(setsockopt(reader.Get(), SOL_SOCKET, SO_SNDBUF, &capacity, sizeof(capacity)), 0);
+        const std::string data(96 * 1024, 'x');
+        ASSERT_EQ(send(reader.Get(), data.data(), data.size(), MSG_DONTWAIT),
+                  static_cast<ssize_t>(data.size()));
+        ASSERT_NE(PollFd(reader.Get(), POLLOUT, 0).revents & POLLOUT, 0);
+    }
     FdGuard reserved(NewTcpSocket());
     ASSERT_GE(reserved.Get(), 0);
     sockaddr_in addr = LoopbackAddr(BindLoopback(reserved.Get()));
@@ -397,6 +413,13 @@ TEST(TcpListenPollSemantics, UnrelatedRefusalDoesNotReplayUnreadInput) {
     ASSERT_EQ(byte, 'a');
     ASSERT_EQ(PollFd(reader.Get(), POLLIN, 0).ret, 1);
 
+    if (backlog) {
+        tcp_info info {};
+        socklen_t length = sizeof(info);
+        ASSERT_EQ(getsockopt(reader.Get(), IPPROTO_TCP, TCP_INFO, &info, &length), 0);
+        ASSERT_GE(length, offsetof(tcp_info, tcpi_notsent_bytes) + sizeof(info.tcpi_notsent_bytes));
+        ASSERT_GT(info.tcpi_notsent_bytes, 0u);
+    }
     FdGuard other(NewTcpSocket());
     ASSERT_GE(other.Get(), 0);
     ASSERT_EQ(connect(other.Get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), -1);
@@ -414,6 +437,14 @@ TEST(TcpListenPollSemantics, UnrelatedRefusalDoesNotReplayUnreadInput) {
     ASSERT_EQ(shutdown(writer.Get(), SHUT_WR), 0);
     ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
     EXPECT_NE(event.events & EPOLLRDHUP, 0u);
+}
+
+TEST(TcpListenPollSemantics, UnrelatedRefusalDoesNotReplayUnreadInput) {
+    CheckUnreadInput(false);
+}
+
+TEST(TcpListenPollSemantics, OutstandingSendDoesNotReplayUnreadInput) {
+    CheckUnreadInput(true);
 }
 
 enum class WriteRecovery { Drain, Expand, MixedWaiters };

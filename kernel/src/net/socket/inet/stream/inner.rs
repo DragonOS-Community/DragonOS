@@ -870,9 +870,10 @@ impl Connecting {
                 }
                 _ => TcpPoll::Notify,
             };
+            owner.publish_events(events);
             (
                 matches!(*result, ConnectResult::Connected),
-                super::events::Refresh::transport(owner.publish_events(events, action), socket),
+                super::events::Refresh::transport(action, socket),
             )
         })
     }
@@ -1706,7 +1707,8 @@ impl Established {
                         };
                     }
                 }
-                super::events::Refresh::transport(owner.publish_events(events, action), socket)
+                owner.publish_events(events);
+                super::events::Refresh::transport(action, socket)
             })
     }
 }

@@ -1,7 +1,7 @@
 //! One-shot absolute timers. Queue keys remain in their original clock domain.
 //! Publication, cancellation and expiry consume only previously prepared storage.
 use alloc::{boxed::Box, sync::Arc};
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use system_error::SystemError;
 
@@ -29,14 +29,22 @@ type TimerNode = PreparedNode<AbsoluteTimer, Callback>;
 // The detached node uniquely owns delivery. Waiters need no boxed adapter.
 #[derive(Debug)]
 enum Callback {
-    Wake(Arc<Waker>),
+    // The first timer pins the notification through its key. Only a
+    // standalone key needs a separate notification reference here.
+    Wake(Option<Arc<Waker>>),
     Function(Box<dyn TimerFunction>),
 }
 
 impl Callback {
-    fn run(self) {
+    fn run(self, timer: &AbsoluteTimer) {
         match self {
-            Self::Wake(waker) => {
+            Self::Wake(None) => {
+                let Identity::Wake(waker, _) = &timer.0 else {
+                    unreachable!("inline wake owns its notification through the key")
+                };
+                waker.wake();
+            }
+            Self::Wake(Some(waker)) => {
                 waker.wake();
             }
             Self::Function(mut callback) => {
@@ -108,7 +116,7 @@ impl AbsoluteBase {
     fn head_deadline(&self, domain: AbsoluteClock) -> Option<u64> {
         self.tree(domain)
             .get_first()
-            .map(|(timer, _)| timer.0.deadline_ns)
+            .map(|(timer, _)| timer.deadline_ns())
     }
 
     fn tree_mut(&mut self, domain: AbsoluteClock) -> &mut TimerTree {
@@ -166,10 +174,8 @@ fn deliver_irq_wake(expiry: &deadline::Expiration<'_>) -> Result<Option<u64>, ()
     let (update, next) = irq_successor(heads.monotonic, now);
     notification::publish(&heads, &update);
     drop(base);
-    let (_timer, Callback::Wake(waker)) = node.into_pair() else {
-        unreachable!("only task wakes are selected in clockevent context")
-    };
-    waker.wake();
+    let (timer, callback) = node.into_pair();
+    callback.run(&timer);
     // A precise interrupt need not coincide with a periodic tick.
     if matches!(update, DriverUpdate::Due) {
         softirq_vectors().raise_softirq(SoftirqNumber::TIMER);
@@ -394,30 +400,75 @@ impl AbsoluteClock {
 }
 
 #[derive(Debug)]
-struct TimerState {
-    clock: AbsoluteClock,
-    deadline_ns: u64,
+pub(crate) struct TimerState {
+    deadline_ns: AtomicU64,
     state: AtomicU8,
 }
 
-/// The handle is also the tree key. Only immutable fields participate in
-/// ordering, and the queued reference keeps the tie-breaker address live.
+impl TimerState {
+    fn new(deadline_ns: u64) -> Self {
+        Self {
+            deadline_ns: AtomicU64::new(deadline_ns),
+            state: AtomicU8::new(PREPARED),
+        }
+    }
+
+    pub(crate) fn unused() -> Self {
+        Self::new(u64::MAX)
+    }
+
+    // Deadlines are capped at KTIME_MAX. Only the winner constructs a key
+    // for this slot. BASE publishes the node; the claim transfers no data.
+    // Never recycle the slot, even if node preparation subsequently fails.
+    fn claim(&self, deadline_ns: u64) -> bool {
+        self.deadline_ns
+            .compare_exchange(u64::MAX, deadline_ns, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    }
+}
+
 #[derive(Clone, Debug)]
-pub(crate) struct AbsoluteTimer(Arc<TimerState>);
+enum Identity {
+    Wake(Arc<Waker>, AbsoluteClock),
+    Standalone(Arc<TimerState>, AbsoluteClock),
+}
+
+/// The queue key pins its state. Neither its deadline nor its address changes
+/// while any handle exists, including after selection for delivery.
+#[derive(Clone, Debug)]
+pub(crate) struct AbsoluteTimer(Identity);
+
+impl AbsoluteTimer {
+    fn slot(&self) -> &TimerState {
+        match &self.0 {
+            Identity::Wake(waker, _) => waker.timer_slot().unwrap(),
+            Identity::Standalone(state, _) => state,
+        }
+    }
+
+    fn clock(&self) -> AbsoluteClock {
+        match &self.0 {
+            Identity::Wake(_, clock) | Identity::Standalone(_, clock) => *clock,
+        }
+    }
+
+    fn deadline_ns(&self) -> u64 {
+        self.slot().deadline_ns.load(Ordering::Relaxed)
+    }
+}
 
 impl PartialEq for AbsoluteTimer {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        core::ptr::eq(self.slot(), other.slot())
     }
 }
 impl Eq for AbsoluteTimer {}
 
 impl Ord for AbsoluteTimer {
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        self.0
-            .deadline_ns
-            .cmp(&other.0.deadline_ns)
-            .then_with(|| Arc::as_ptr(&self.0).cmp(&Arc::as_ptr(&other.0)))
+        self.deadline_ns()
+            .cmp(&other.deadline_ns())
+            .then_with(|| core::ptr::from_ref(self.slot()).cmp(&core::ptr::from_ref(other.slot())))
     }
 }
 
@@ -442,9 +493,9 @@ impl PreparedAbsoluteTimer {
     pub(crate) fn activate(self) -> AbsoluteTimer {
         let timer = self.timer;
         let mut base = BASE.lock_irqsave();
-        let before = base.head_deadline(timer.0.clock);
-        let rejected = publish(base.tree_mut(timer.0.clock), &timer, self.node);
-        let raise = before != base.head_deadline(timer.0.clock) && refresh_locked(&base);
+        let before = base.head_deadline(timer.clock());
+        let rejected = publish(base.tree_mut(timer.clock()), &timer, self.node);
+        let raise = before != base.head_deadline(timer.clock()) && refresh_locked(&base);
         drop(base);
         drop(rejected);
         if raise {
@@ -484,7 +535,7 @@ impl AbsoluteTimer {
         deadline_ns: u64,
         waker: Arc<Waker>,
     ) -> Result<PreparedAbsoluteTimer, SystemError> {
-        Self::prepare(clock, deadline_ns, Callback::Wake(waker))
+        Self::prepare(clock, deadline_ns, Callback::Wake(Some(waker)))
     }
 
     fn prepare(
@@ -492,14 +543,22 @@ impl AbsoluteTimer {
         deadline_ns: u64,
         callback: Callback,
     ) -> Result<PreparedAbsoluteTimer, SystemError> {
-        let timer = Self(
-            Arc::try_new(TimerState {
-                clock,
-                deadline_ns: deadline_ns.min(i64::MAX as u64),
-                state: AtomicU8::new(PREPARED),
-            })
-            .map_err(|_| SystemError::ENOMEM)?,
-        );
+        let deadline_ns = deadline_ns.min(i64::MAX as u64);
+        let (identity, callback) = match callback {
+            Callback::Wake(Some(waker))
+                if waker.timer_slot().is_some_and(|s| s.claim(deadline_ns)) =>
+            {
+                (Identity::Wake(waker, clock), Callback::Wake(None))
+            }
+            // Multiple timers may target the same notification. Each must
+            // keep independent ordering, cancellation and sticky expiry.
+            callback => {
+                let state =
+                    Arc::try_new(TimerState::new(deadline_ns)).map_err(|_| SystemError::ENOMEM)?;
+                (Identity::Standalone(state, clock), callback)
+            }
+        };
+        let timer = Self(identity);
         let node =
             PreparedNode::try_new(timer.clone(), callback).map_err(|_| SystemError::ENOMEM)?;
         Ok(PreparedAbsoluteTimer { timer, node })
@@ -507,21 +566,21 @@ impl AbsoluteTimer {
 
     /// Expiry is sticky, including after cancellation or a later backward step.
     pub(crate) fn fired(&self) -> bool {
-        self.0.state.load(Ordering::Acquire) == FIRED
+        self.slot().state.load(Ordering::Acquire) == FIRED
     }
 
     /// A callback already selected for expiry may still run after cancellation.
     pub(crate) fn cancel(&self) -> bool {
         // Terminal states cannot be republished. A selected callback may
         // still be running, just as when cancellation loses under BASE.
-        if matches!(self.0.state.load(Ordering::Acquire), FIRED | CANCELLED) {
+        if matches!(self.slot().state.load(Ordering::Acquire), FIRED | CANCELLED) {
             return false;
         }
         let mut base = BASE.lock_irqsave();
-        let before = base.head_deadline(self.0.clock);
-        let (cancelled, retired) = cancel_in(base.tree_mut(self.0.clock), self);
+        let before = base.head_deadline(self.clock());
+        let (cancelled, retired) = cancel_in(base.tree_mut(self.clock()), self);
         let raise =
-            cancelled && before != base.head_deadline(self.0.clock) && refresh_locked(&base);
+            cancelled && before != base.head_deadline(self.clock()) && refresh_locked(&base);
         drop(base);
         drop(retired);
         if raise {
@@ -533,8 +592,8 @@ impl AbsoluteTimer {
 
 // Caller retires returned storage outside the base lock.
 fn publish(tree: &mut TimerTree, timer: &AbsoluteTimer, node: TimerNode) -> Option<TimerNode> {
-    if timer.0.state.load(Ordering::Relaxed) == PREPARED {
-        timer.0.state.store(QUEUED, Ordering::Release);
+    if timer.slot().state.load(Ordering::Relaxed) == PREPARED {
+        timer.slot().state.store(QUEUED, Ordering::Release);
         tree.insert_prepared(node);
         None
     } else {
@@ -543,11 +602,11 @@ fn publish(tree: &mut TimerTree, timer: &AbsoluteTimer, node: TimerNode) -> Opti
 }
 
 fn cancel_in(tree: &mut TimerTree, timer: &AbsoluteTimer) -> (bool, Option<TimerNode>) {
-    let state = timer.0.state.load(Ordering::Relaxed);
+    let state = timer.slot().state.load(Ordering::Relaxed);
     if state == FIRED || state == CANCELLED {
         return (false, None);
     }
-    timer.0.state.store(CANCELLED, Ordering::Release);
+    timer.slot().state.store(CANCELLED, Ordering::Release);
     (true, tree.extract(timer))
 }
 
@@ -563,10 +622,10 @@ fn try_base() -> Result<SpinLockGuard<'static, AbsoluteBase>, SystemError> {
 // Sample only after selecting the current head under BASE. A clock step or
 // queue replacement before locking must not supply a stale expiry decision.
 fn mark_due(timer: &AbsoluteTimer, sample_clock: impl FnOnce() -> u64) -> bool {
-    if timer.0.deadline_ns > sample_clock() {
+    if timer.deadline_ns() > sample_clock() {
         return false;
     }
-    timer.0.state.store(FIRED, Ordering::Release);
+    timer.slot().state.store(FIRED, Ordering::Release);
     true
 }
 
@@ -591,8 +650,8 @@ pub(super) fn run_one_due(domains: &[AbsoluteClock]) -> (usize, bool) {
     for (index, &domain) in domains.iter().enumerate() {
         if let Some(node) = take_sampled_due(base.tree_mut(domain), || domain.now_ns()) {
             drop(base);
-            let (_timer, callback) = node.into_pair();
-            callback.run();
+            let (timer, callback) = node.into_pair();
+            callback.run(&timer);
             return (index + 1, true);
         }
     }
@@ -738,7 +797,7 @@ pub(super) fn queue_selftest() -> Result<bool, SystemError> {
         return Ok(false);
     }
     // Firing is irreversible even if the wall clock subsequently steps back.
-    callback.run();
+    callback.run(&due);
     if !due.fired() || counter.load(Ordering::Relaxed) != 1 {
         return Ok(false);
     }
@@ -762,10 +821,19 @@ pub(super) fn queue_selftest() -> Result<bool, SystemError> {
             assert!(publish(base.tree_mut(clock), &timer, prepared.node).is_none());
             Ok(timer)
         };
-        let first = insert(AbsoluteClock::Monotonic, Callback::Wake(waker.clone()))?;
-        let second = insert(AbsoluteClock::Monotonic, Callback::Wake(waker.clone()))?;
-        let other = insert(AbsoluteClock::Boottime, Callback::Wake(waker))?;
-        if take_irq_wake(&mut base, || 70).is_some()
+        let first = insert(
+            AbsoluteClock::Monotonic,
+            Callback::Wake(Some(waker.clone())),
+        )?;
+        let second = insert(
+            AbsoluteClock::Monotonic,
+            Callback::Wake(Some(waker.clone())),
+        )?;
+        let other = insert(AbsoluteClock::Boottime, Callback::Wake(Some(waker)))?;
+        if !matches!(first.0, Identity::Wake(..))
+            || !matches!(second.0, Identity::Standalone(..))
+            || first == second
+            || take_irq_wake(&mut base, || 70).is_some()
             || !super::absolute_timer::cancel_in(&mut base.boottime, &other).0
             || take_irq_wake(&mut base, || 69).is_some()
         {
@@ -794,6 +862,31 @@ pub(super) fn queue_selftest() -> Result<bool, SystemError> {
         }
     }
 
+    // A maximum deadline cannot alias the unclaimed sentinel. Failure to
+    // allocate the first node leaves the same notification usable for retry.
+    {
+        let (_waiter, waker) = crate::libs::wait_queue::Waiter::try_new_pair()?;
+        let prepare_wake =
+            |ns| AbsoluteTimer::try_prepare_wake_ns(AbsoluteClock::Monotonic, ns, waker.clone());
+        {
+            let _deny = crate::mm::oom::denial::Scope::enter(true);
+            if !matches!(prepare_wake(u64::MAX), Err(SystemError::ENOMEM)) {
+                return Ok(false);
+            }
+        }
+        let retry = prepare_wake(80)?;
+        if !matches!(retry.timer.0, Identity::Standalone(..)) || retry.timer.deadline_ns() != 80 {
+            return Ok(false);
+        }
+        let handle = retry.timer();
+        if !cancel_in(&queue, &handle)
+            || activate_in(&queue, retry).fired()
+            || pin_head(&queue)?.is_some()
+        {
+            return Ok(false);
+        }
+    }
+
     // Equal deadlines are independent. Cancel one, then race cancellation
     // against selection of the other. Only the selected node owns a wake.
     let (waiter, waker) = crate::libs::wait_queue::Waiter::try_new_pair()?;
@@ -810,7 +903,7 @@ pub(super) fn queue_selftest() -> Result<bool, SystemError> {
         if selected != timer || !timer.fired() || timer.cancel() || pin_head(&queue)?.is_some() {
             return Ok(false);
         }
-        callback.run();
+        callback.run(&selected);
         if waker.wake() {
             return Ok(false);
         }
@@ -831,7 +924,7 @@ pub(super) fn queue_selftest() -> Result<bool, SystemError> {
         return Ok(false);
     }
     let (due, callback) = take_sampled_due(&queue, || 100).ok_or(SystemError::EINVAL)?;
-    callback.run();
+    callback.run(&due);
     Ok(due == fired
         && due.fired()
         && counter.load(Ordering::Relaxed) == 2

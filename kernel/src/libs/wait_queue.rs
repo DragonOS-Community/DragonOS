@@ -29,7 +29,7 @@ use crate::{
     process::{CurrentTask, ProcessControlBlock, ProcessManager, ProcessState},
     sched::PreparedSleep,
     time::{
-        absolute_timer::{AbsoluteClock, AbsoluteTimer},
+        absolute_timer::{AbsoluteClock, AbsoluteTimer, TimerState},
         timer::{clock, Timer},
         Duration, PosixTimeSpec,
     },
@@ -87,7 +87,7 @@ pub struct Waker {
 enum WakerStorage {
     // Keep ordinary waiters' original single-Arc allocation. The accounted
     // identity shell has enum padding, not another copy of these fields.
-    Bootstrap(WakerData),
+    Bootstrap(WakerData, TimerState),
     Accounted(crate::cgroup::memory::owned::OwnedBox<WakerData>),
 }
 #[derive(Debug)]
@@ -956,11 +956,14 @@ fn locked_waiters_skip_stale_entries_and_notify_one_successor() {
     let mut waiters = LockedWaiters::new();
     let tickets = core::array::from_fn::<_, 4, _>(|_| {
         let waker = Arc::new(Waker {
-            body: WakerStorage::Bootstrap(WakerData {
-                state: AtomicU8::new(Waker::STATE_IDLE),
-                tag: DEFAULT_WAIT_TAG,
-                target: Weak::new(),
-            }),
+            body: WakerStorage::Bootstrap(
+                WakerData {
+                    state: AtomicU8::new(Waker::STATE_IDLE),
+                    tag: DEFAULT_WAIT_TAG,
+                    target: Weak::new(),
+                },
+                TimerState::unused(),
+            ),
         });
         waiters.register_waker(waker.clone());
         waker
@@ -1144,11 +1147,14 @@ impl Waiter {
 
     fn pair_for(task: &CurrentTask, tag: usize) -> (Self, Arc<Waker>) {
         let waker = Arc::new(Waker {
-            body: WakerStorage::Bootstrap(WakerData {
-                state: AtomicU8::new(Waker::STATE_IDLE),
-                tag,
-                target: Arc::downgrade(task.pcb()),
-            }),
+            body: WakerStorage::Bootstrap(
+                WakerData {
+                    state: AtomicU8::new(Waker::STATE_IDLE),
+                    tag,
+                    target: Arc::downgrade(task.pcb()),
+                },
+                TimerState::unused(),
+            ),
         });
         let waiter = Waiter {
             waker: waker.clone(),
@@ -1187,10 +1193,20 @@ impl Drop for Waiter {
     }
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<Waker>() + 2 * core::mem::size_of::<usize>() <= 64);
+
 impl Waker {
+    pub(crate) fn timer_slot(&self) -> Option<&TimerState> {
+        match &self.body {
+            WakerStorage::Bootstrap(_, slot) => Some(slot),
+            WakerStorage::Accounted(_) => None,
+        }
+    }
+
     fn data(&self) -> &WakerData {
         match &self.body {
-            WakerStorage::Bootstrap(data) => data,
+            WakerStorage::Bootstrap(data, _) => data,
             WakerStorage::Accounted(data) => data,
         }
     }
@@ -1204,11 +1220,14 @@ impl Waker {
     /// even if another task still holds a reference for deferred delivery.
     pub(crate) fn new_for(task: &Arc<ProcessControlBlock>) -> Self {
         Self {
-            body: WakerStorage::Bootstrap(WakerData {
-                state: AtomicU8::new(Self::STATE_IDLE),
-                tag: DEFAULT_WAIT_TAG,
-                target: Arc::downgrade(task),
-            }),
+            body: WakerStorage::Bootstrap(
+                WakerData {
+                    state: AtomicU8::new(Self::STATE_IDLE),
+                    tag: DEFAULT_WAIT_TAG,
+                    target: Arc::downgrade(task),
+                },
+                TimerState::unused(),
+            ),
         }
     }
 

@@ -93,7 +93,8 @@ pub(super) struct PreparedListenerStart {
 }
 
 pub(super) struct ListenerRefillSnapshot {
-    pub parent_id: u64,
+    pub generation: u64,
+    pub listener_id: u64,
     pub owner: TcpPortOwner,
     pub port: u16,
     pub device: usize,
@@ -588,6 +589,8 @@ impl Init {
             memory,
             refill_requested: false,
             refill_retry_at: 0,
+            refill_generation: 0,
+            listener_id: prepared.observer.identity(),
             target_slots: backlog,
             listen_addr,
             local,
@@ -948,6 +951,10 @@ pub struct Listening {
     memory: SocketMemory,
     refill_requested: bool,
     refill_retry_at: u64,
+    refill_generation: u64,
+    // A relisten reuses the parent binding but creates a new first child.
+    // Keep its identity even after that child has been accepted.
+    pub(super) listener_id: u64,
     // Pending connections may temporarily keep the vector above this target.
     target_slots: usize,
     listen_addr: smoltcp::wire::IpListenEndpoint,
@@ -994,8 +1001,12 @@ impl Listening {
         }
     }
 
-    pub(super) fn defer_refill_retry(&mut self) {
-        self.refill_requested = false;
+    pub(super) fn defer_refill_retry(&mut self, generation: u64) {
+        // A competing refill may have succeeded and its slot may already
+        // have accepted another SYN. Never delay that next request.
+        if generation != self.refill_generation || self.refill_requested || !self.needs_refill() {
+            return;
+        }
         self.refill_retry_at =
             (crate::time::Instant::now().total_micros() as u64).saturating_add(1_000);
     }
@@ -1011,6 +1022,10 @@ impl Listening {
         if !self.needs_refill() {
             return None;
         }
+        self.snapshot_for_empty_slot()
+    }
+
+    fn snapshot_for_empty_slot(&self) -> Option<ListenerRefillSnapshot> {
         let reservation = self.reservation.as_ref()?;
         let array_capacity = if self.inners.len() == self.inners.capacity() {
             self.inners
@@ -1021,7 +1036,8 @@ impl Listening {
             0
         };
         Some(ListenerRefillSnapshot {
-            parent_id: reservation.id,
+            generation: self.refill_generation,
+            listener_id: self.listener_id,
             owner: reservation.owner(),
             port: self.local.port,
             device: self.device_binding.ifindex(),
@@ -1039,7 +1055,7 @@ impl Listening {
     /// their last storage/observer references retire after the caller's guard.
     pub(super) fn commit_refill(&mut self, prepared: &mut PreparedListenerRefill) -> bool {
         if !self.needs_refill()
-            || self.reservation.as_ref().map(|r| r.id) != Some(prepared.snapshot.parent_id)
+            || self.listener_id != prepared.snapshot.listener_id
             || !Arc::ptr_eq(&self.stack, &prepared.snapshot.stack)
             || self.device_binding.ifindex() != prepared.snapshot.device
         {
@@ -1090,6 +1106,7 @@ impl Listening {
         }
         assert!(self.inners.len() < self.inners.capacity());
         self.inners.push(bound);
+        self.refill_generation = self.refill_generation.wrapping_add(1);
         self.refill_retry_at = 0;
         true
     }
@@ -1168,21 +1185,26 @@ impl Listening {
         backlog.saturating_add(1)
     }
 
-    pub(super) fn prepare_syn(&mut self, local: smoltcp::wire::IpEndpoint, device: u32) -> bool {
+    pub(super) fn prepare_syn(
+        &mut self,
+        local: smoltcp::wire::IpEndpoint,
+        device: u32,
+    ) -> Option<ListenerRefillSnapshot> {
         if local.port != self.local.port
             || !self.domain.matches(local.addr)
             || (self.device_binding.ifindex() != 0
                 && self.device_binding.ifindex() != device as usize)
         {
-            return false;
+            return None;
         }
         let slots = self.refresh_slots(false);
-        if !self.can_refill() || slots.listening {
-            return false;
+        if !self.can_refill() || slots.listening || !self.refill_due() {
+            return None;
         }
-        // A previously queued refill can also serve this SYN synchronously.
-        self.request_refill();
-        self.refill_requested
+        // Claim the work under the listener writer. Publishing a request
+        // here would let the worker steal it before this SYN is dispatched.
+        self.refill_requested = false;
+        self.snapshot_for_empty_slot()
     }
 
     fn trim_excess(&mut self) {
@@ -1243,6 +1265,8 @@ impl Listening {
                             .listen(self.listen_addr)
                             .expect("valid listener endpoint");
                         bound.pmtu_policies = self.pmtu_policies;
+                        self.refill_generation = self.refill_generation.wrapping_add(1);
+                        self.refill_retry_at = 0;
                         state.listening = true;
                     }
                     tcp::State::Listen => state.listening = true,
@@ -1264,10 +1288,13 @@ impl Listening {
             })
     }
 
+    fn refill_due(&self) -> bool {
+        self.refill_retry_at == 0
+            || crate::time::Instant::now().total_micros() as u64 >= self.refill_retry_at
+    }
+
     fn request_refill(&mut self) {
-        if !self.refill_requested
-            && crate::time::Instant::now().total_micros() as u64 >= self.refill_retry_at
-        {
+        if !self.refill_requested && self.refill_due() {
             self.refill_requested = true;
             self.stack.request_listener_refill();
         }

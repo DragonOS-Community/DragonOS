@@ -66,9 +66,14 @@ impl TcpSocket {
 
     // Keep the prepared protocol and its buffers off the ordinary shutdown path.
     #[inline(never)]
-    fn refill_listener(&self, snapshot: inner::ListenerRefillSnapshot, consumed_request: bool) {
+    pub(super) fn refill_listener(
+        &self,
+        snapshot: inner::ListenerRefillSnapshot,
+        consumed_request: bool,
+    ) {
         use core::sync::atomic::Ordering;
-        let parent_id = snapshot.parent_id;
+        let listener_id = snapshot.listener_id;
+        let generation = snapshot.generation;
         let rx = self.options.recv_buf_size.load(Ordering::Relaxed);
         let tx = self.options.send_buf_size.load(Ordering::Relaxed);
         // TryOnly: insufficient listener stock applies TCP backpressure, never
@@ -79,7 +84,7 @@ impl TcpSocket {
             let Some(inner::Inner::Listening(listener)) = writer.as_mut() else {
                 return;
             };
-            if listener.reservation.as_ref().map(|r| r.id) != Some(parent_id) {
+            if listener.listener_id != listener_id {
                 return;
             }
             let installed = prepared.as_mut().is_some_and(|slot| {
@@ -95,7 +100,7 @@ impl TcpSocket {
                 listener.commit_refill(slot)
             });
             if !installed && consumed_request {
-                listener.defer_refill_retry();
+                listener.defer_refill_retry(generation);
             }
         }
         // Original or losing protocol storage and replaced handle-array

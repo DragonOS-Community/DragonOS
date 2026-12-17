@@ -669,18 +669,18 @@ impl InetSocket for TcpSocket {
         self.refill_listener_once();
     }
     fn prepare_tcp_syn(&self, local: smoltcp::wire::IpEndpoint, device: u32) {
-        let needs_refill = {
+        let snapshot = {
             let mut inner = self.inner.write();
             match inner.as_mut() {
                 Some(inner::Inner::Listening(listener)) => listener.prepare_syn(local, device),
-                _ => false,
+                _ => None,
             }
         };
-        if needs_refill {
+        if let Some(snapshot) = snapshot {
             // Prepare outside inner/SocketSet guards, then revalidate and
             // commit before the current SYN is dispatched. TcpStack retains
             // poll serialization so competing ingress cannot steal this slot.
-            self.refill_listener_once();
+            self.refill_listener(snapshot, true);
         }
     }
 

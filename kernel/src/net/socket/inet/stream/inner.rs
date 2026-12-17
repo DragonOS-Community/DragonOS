@@ -1703,10 +1703,24 @@ impl Established {
                         if changed.contains(Notifications::PRIORITY) {
                             raised |= events & EPollEventType::EPOLLPRI;
                         }
-                        action = if raised.is_empty() {
-                            super::TcpPoll::WaitersOnly
-                        } else {
+                        action = if !raised.is_empty() {
                             super::TcpPoll::Events(raised)
+                        } else if changed.is_empty()
+                            && state == tcp::State::Established
+                            && self.connect_confirmed()
+                            && shutdown.is_empty()
+                            && writable
+                            && socket.recv_queue() == 0
+                            && socket.urgent_state().is_none()
+                            && !events.contains(EPollEventType::EPOLLERR)
+                            && owner.error_queue.get().is_none()
+                        {
+                            // An unrelated connection made progress. Writers arm
+                            // write_pending before sleeping, and a competing read
+                            // wakes peekers directly when it advances the head.
+                            super::TcpPoll::Idle
+                        } else {
+                            super::TcpPoll::WaitersOnly
                         };
                     }
                 }

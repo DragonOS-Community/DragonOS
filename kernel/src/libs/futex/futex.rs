@@ -320,6 +320,9 @@ pub struct FutexObj {
     pub(super) requeue_pi: Option<Arc<super::pi_futex::RequeuePiWaiter>>,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<FutexObj>() + 2 * core::mem::size_of::<usize>() <= 128);
+
 impl FutexObj {
     pub(super) fn new(
         waker: Arc<Waker>,

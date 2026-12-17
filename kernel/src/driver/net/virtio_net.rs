@@ -1526,75 +1526,60 @@ impl Iface for VirtioInterface {
     }
 
     fn napi_complete(&self, napi: Arc<NapiStruct>) {
-        let interrupt_state = {
-            let mut driver = self.device_inner.inner.lock_irqsave();
-            if driver.poisoned {
-                drop(driver);
-                napi_disable(&napi);
-                return;
-            }
-            // The DOWN transition first takes this driver lock to mask IRQs.
-            // After it publishes DOWN, LocalOnly NAPI may run, but it must not
-            // re-enable physical callbacks. Checking under the same lock also
-            // orders this decision against begin_admin_down().
-            if !self.flags().contains(InterfaceFlags::UP) {
-                driver.inner.disable_interrupts();
-                drop(driver);
-                crate::driver::net::napi::napi_complete(napi);
-                return;
-            }
-            driver.inner.enable_interrupts_prepare()
-        };
+        let mut driver = self.device_inner.inner.lock_irqsave();
+        if driver.poisoned {
+            drop(driver);
+            napi_disable(&napi);
+            return;
+        }
+        // DOWN closes TX admission before masking callbacks under this lock.
+        // UP stays set until the poll owner drains, so checking UP alone can
+        // undo that mask between begin_admin_down and the NAPI pause.
+        if !self.flags().contains(InterfaceFlags::UP) || !self.common().tx_admission_open() {
+            driver.inner.disable_interrupts();
+            drop(driver);
+            crate::driver::net::napi::napi_complete(napi);
+            return;
+        }
 
+        // Serialize the entire rearm handshake with the administrative mask.
+        // Only the atomic ownership transitions run under the device lock.
+        let interrupt_state = driver.inner.enable_interrupts_prepare();
         match napi_complete_state(&napi) {
             CompleteState::Disabled | CompleteState::Paused => {
-                // Administrative DOWN may race an in-flight poll after its
-                // completion path tentatively re-enabled callbacks.
-                self.device_inner
-                    .inner
-                    .lock_irqsave()
-                    .inner
-                    .disable_interrupts();
+                driver.inner.disable_interrupts();
+                return;
             }
             CompleteState::Missed => {
-                self.device_inner
-                    .inner
-                    .lock_irqsave()
-                    .inner
-                    .disable_interrupts();
+                driver.inner.disable_interrupts();
+                drop(driver);
                 __napi_schedule(napi);
+                return;
             }
-            CompleteState::Completed => {
-                let mut acquired = false;
-                let tx_available;
-                {
-                    let mut driver = self.device_inner.inner.lock_irqsave();
-                    let tx_completed = driver.reap_tx_completions().unwrap_or_else(|err| {
-                        error!("virtio-net TX completion failed during NAPI complete: {err:?}");
-                        0
-                    });
-                    tx_available = tx_completed != 0;
-                    let has_rx = driver.has_rx_completion().unwrap_or_else(|err| {
-                        error!(
-                            "virtio-net RX completion check failed during NAPI complete: {err:?}"
-                        );
-                        false
-                    });
-                    let has_work = driver.inner.interrupt_pending(interrupt_state)
-                        || tx_completed != 0
-                        || has_rx;
-                    if has_work && napi_schedule_prep(&napi) == ScheduleState::Acquired {
-                        driver.inner.disable_interrupts();
-                        acquired = true;
-                    }
-                }
-                if tx_available {
-                    self.common().notify_tx_available();
-                }
-                if acquired {
-                    __napi_schedule(napi);
-                }
-            }
+            CompleteState::Completed => {}
+        }
+
+        let tx_completed = driver.reap_tx_completions().unwrap_or_else(|err| {
+            error!("virtio-net TX completion failed during NAPI complete: {err:?}");
+            0
+        });
+        let tx_available = tx_completed != 0;
+        let has_rx = driver.has_rx_completion().unwrap_or_else(|err| {
+            error!("virtio-net RX completion check failed during NAPI complete: {err:?}");
+            false
+        });
+        let has_work =
+            driver.inner.interrupt_pending(interrupt_state) || tx_completed != 0 || has_rx;
+        let acquired = has_work && napi_schedule_prep(&napi) == ScheduleState::Acquired;
+        if acquired {
+            driver.inner.disable_interrupts();
+        }
+        drop(driver);
+        if tx_available {
+            self.common().notify_tx_available();
+        }
+        if acquired {
+            __napi_schedule(napi);
         }
     }
 

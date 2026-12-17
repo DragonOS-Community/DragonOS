@@ -2319,6 +2319,10 @@ impl IfaceCommon {
         self.tx_admission.try_enter()
     }
 
+    pub(super) fn tx_admission_open(&self) -> bool {
+        self.tx_admission.is_open()
+    }
+
     pub(crate) fn close_tx_and_wait(&self) {
         self.tx_admission.close_and_wait();
     }

@@ -23,6 +23,10 @@ impl TxAdmission {
         }
     }
 
+    pub(super) fn is_open(&self) -> bool {
+        self.state.load(Ordering::Acquire) & CLOSED == 0
+    }
+
     pub(super) fn try_enter(&self) -> Option<TxAdmissionGuard<'_>> {
         let mut state = self.state.load(Ordering::Acquire);
         loop {

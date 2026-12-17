@@ -1627,7 +1627,8 @@ impl Established {
                 } else if broadcast && state == tcp::State::Established && shutdown.bits() == 0 {
                     if self.write_pending.load(Ordering::Relaxed) {
                         self.write_pending.store(false, Ordering::Relaxed);
-                    } else if socket.send_queue() == 0 {
+                    } else {
+                        // Outstanding bytes alone do not signal new write space.
                         // The readiness mask is a level snapshot. Only the new
                         // input is a wake key for this transport transition.
                         let input = EPollEventType::EPOLLIN | EPollEventType::EPOLLRDNORM;

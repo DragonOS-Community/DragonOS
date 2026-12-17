@@ -452,21 +452,21 @@ impl CfsRunQueue {
 
     // The caller already has exclusive access to the parent queue. Only
     // borrow the child to compute shares before changing the parent timeline.
-    fn update_cfs_group(&mut self, se: &Arc<FairSchedEntity>) {
+    fn update_cfs_group(&mut self, rq: &CpuRunQueue, se: &Arc<FairSchedEntity>) {
         let Some(child) = &se.my_cfs_rq else { return };
         if child.throttled_count > 0 {
             return;
         }
         let shares = child.group_shares();
         if unlikely(se.load.weight != shares) {
-            self.reweight_entity(se, shares);
+            self.reweight_entity(rq, se, shares);
         }
     }
 
-    pub(crate) fn refresh_group_entity(&mut self, se: &Arc<FairSchedEntity>) {
-        self.update_load_avg(se, UpdateAvgFlags::UPDATE_TG);
+    pub(crate) fn refresh_group_entity(&mut self, rq: &CpuRunQueue, se: &Arc<FairSchedEntity>) {
+        self.update_load_avg(rq, se, UpdateAvgFlags::UPDATE_TG);
         se.force_mut().update_runnable();
-        self.update_cfs_group(se);
+        self.update_cfs_group(rq, se);
     }
 
     pub(crate) fn set_group_idle(&mut self, entity: &Arc<FairSchedEntity>, idle: bool) {
@@ -508,12 +508,12 @@ impl CfsRunQueue {
         if entity.avg.last_update_time != 0 {
             let parent = entity.cfs_rq();
             let parent = parent.force_mut();
-            parent.update_load_avg(entity, UpdateAvgFlags::empty());
+            parent.update_load_avg(rq, entity, UpdateAvgFlags::empty());
             parent.detach_entity_load_avg(entity);
             entity.force_mut().avg.last_update_time = 0;
             let mut next = entity.parent();
             while let Some(se) = next {
-                se.cfs_rq().force_mut().refresh_group_entity(&se);
+                se.cfs_rq().force_mut().refresh_group_entity(rq, &se);
                 next = se.parent();
             }
         }
@@ -602,7 +602,7 @@ impl CfsRunQueue {
             }
             let parent = entity.cfs_rq();
             let parent = parent.force_mut();
-            parent.dequeue_entity(&entity, DequeueFlag::DEQUEUE_SLEEP);
+            parent.dequeue_entity(rq, &entity, DequeueFlag::DEQUEUE_SLEEP);
             if entity.my_cfs_rq.as_ref().is_some_and(|leaf| leaf.is_idle()) {
                 idle_tasks = tasks;
             }
@@ -619,7 +619,7 @@ impl CfsRunQueue {
             }
             let parent = entity.cfs_rq();
             let parent = parent.force_mut();
-            parent.refresh_group_entity(&entity);
+            parent.refresh_group_entity(rq, &entity);
             if entity.my_cfs_rq.as_ref().is_some_and(|leaf| leaf.is_idle()) {
                 idle_tasks = tasks;
             }
@@ -669,7 +669,7 @@ impl CfsRunQueue {
             let parent = entity.cfs_rq();
             rq.register_cfs_pelt_queue(&parent);
             let parent = parent.force_mut();
-            parent.enqueue_entity(entity, EnqueueFlag::ENQUEUE_WAKEUP);
+            parent.enqueue_entity(rq, entity, EnqueueFlag::ENQUEUE_WAKEUP);
             if entity.my_cfs_rq.as_ref().is_some_and(|leaf| leaf.is_idle()) {
                 idle_tasks = tasks;
             }
@@ -683,7 +683,7 @@ impl CfsRunQueue {
         while let Some(entity) = cursor {
             let parent = entity.cfs_rq();
             let parent = parent.force_mut();
-            parent.refresh_group_entity(&entity);
+            parent.refresh_group_entity(rq, &entity);
             if entity.my_cfs_rq.as_ref().is_some_and(|leaf| leaf.is_idle()) {
                 idle_tasks = tasks;
             }
@@ -762,7 +762,7 @@ impl CfsRunQueue {
         slice
     }
 
-    pub fn check_preempt_tick(&mut self, curr: &Arc<FairSchedEntity>) {
+    pub fn check_preempt_tick(&mut self, rq: &CpuRunQueue, curr: &Arc<FairSchedEntity>) {
         let delta_exec = curr
             .sum_exec_runtime
             .saturating_sub(curr.prev_sum_exec_runtime);
@@ -777,10 +777,10 @@ impl CfsRunQueue {
             // group may be runnable even when this leaf has no competition.
             if curr.is_task() {
                 let task = curr.pcb();
-                if self.rq().nr_running() == 1 {
+                if rq.nr_running() == 1 {
                     crate::process::rseq::Rseq::on_preempt(&task);
                 } else if task.rseq_state().is_registered() {
-                    self.rq().resched_current();
+                    rq.resched_current();
                 }
             }
             return;
@@ -791,32 +791,32 @@ impl CfsRunQueue {
         };
 
         if !Arc::ptr_eq(&next, curr) {
-            self.rq().resched_current();
+            rq.resched_current();
         }
     }
 
     /// 处理调度实体的时间片到期事件
-    pub fn entity_tick(&mut self, curr: &Arc<FairSchedEntity>, queued: bool) {
+    pub fn entity_tick(&mut self, rq: &CpuRunQueue, curr: &Arc<FairSchedEntity>, queued: bool) {
         // 更新当前调度实体的运行时间统计信息
-        self.update_current();
+        self.update_current(rq);
 
-        self.update_load_avg(curr, UpdateAvgFlags::UPDATE_TG);
+        self.update_load_avg(rq, curr, UpdateAvgFlags::UPDATE_TG);
 
         // 更新组调度相关
-        self.update_cfs_group(curr);
+        self.update_cfs_group(rq, curr);
 
         if queued {
-            self.rq().resched_current();
+            rq.resched_current();
             return;
         }
 
-        self.check_preempt_tick(curr);
+        self.check_preempt_tick(rq, curr);
     }
 
     /// 更新当前调度实体的运行时间统计信息
-    pub fn update_current(&mut self) {
+    pub fn update_current(&mut self, rq: &CpuRunQueue) {
         let Some(curr) = self.current() else { return };
-        let now = self.rq().clock_task();
+        let now = rq.clock_task();
         if unlikely(now <= curr.exec_start) {
             return;
         }
@@ -832,13 +832,13 @@ impl CfsRunQueue {
         }
 
         entity.vruntime += entity.calculate_delta_fair(delta_exec);
-        self.update_deadline(&curr);
+        self.update_deadline(rq, &curr);
         self.update_min_vruntime_with_current(Some(&curr));
-        self.account_cfs_rq_runtime(delta_exec);
+        self.account_cfs_rq_runtime(rq, delta_exec);
     }
 
     /// 计算当前cfs队列的运行时间是否到期
-    fn account_cfs_rq_runtime(&mut self, delta_exec: u64) {
+    fn account_cfs_rq_runtime(&mut self, rq: &CpuRunQueue, delta_exec: u64) {
         if !self.runtime_enabled {
             return;
         }
@@ -854,7 +854,7 @@ impl CfsRunQueue {
             .assign_slice(&mut self.runtime_remaining)
             && self.current().is_some()
         {
-            self.rq().resched_current();
+            rq.resched_current();
         }
     }
 
@@ -879,7 +879,7 @@ impl CfsRunQueue {
     }
 
     /// 计算deadline，如果vruntime到期会重调度
-    pub fn update_deadline(&mut self, se: &Arc<FairSchedEntity>) {
+    pub fn update_deadline(&mut self, rq: &CpuRunQueue, se: &Arc<FairSchedEntity>) {
         // error!("vruntime {} deadline {}", se.vruntime, se.deadline);
         if se.vruntime < se.deadline {
             return;
@@ -890,7 +890,7 @@ impl CfsRunQueue {
         se.deadline = se.vruntime + se.calculate_delta_fair(se.slice);
 
         if self.nr_running > 1 {
-            self.rq().resched_current();
+            rq.resched_current();
         }
     }
 
@@ -925,7 +925,7 @@ impl CfsRunQueue {
         core::ptr::eq(self.current.as_ptr(), se)
     }
 
-    pub fn reweight_entity(&mut self, se: &Arc<FairSchedEntity>, weight: u64) {
+    pub fn reweight_entity(&mut self, rq: &CpuRunQueue, se: &Arc<FairSchedEntity>, weight: u64) {
         // 判断是否为当前任务
         let is_curr = self.is_curr(se);
         let mut avruntime = 0;
@@ -933,7 +933,7 @@ impl CfsRunQueue {
         // 如果se在队列中
         if se.on_rq() {
             // 如果是当前任务
-            self.update_current();
+            self.update_current(rq);
             avruntime = self.avg_vruntime();
             if !is_curr {
                 // 否则，出队
@@ -1080,8 +1080,21 @@ impl CfsRunQueue {
     }
 
     /// 更新负载均值
-    fn update_load_avg(&mut self, se: &Arc<FairSchedEntity>, flags: UpdateAvgFlags) {
-        self.update_load_avg_at(se, flags, self.cfs_rq_clock_pelt());
+    fn update_load_avg(
+        &mut self,
+        rq: &CpuRunQueue,
+        se: &Arc<FairSchedEntity>,
+        flags: UpdateAvgFlags,
+    ) {
+        debug_assert!(core::ptr::eq(self.rq.as_ptr(), rq));
+        self.update_load_avg_at(
+            se,
+            flags,
+            self.pelt_clock_with(|| {
+                assert!(rq.lock.is_locked());
+                rq.rq_clock_pelt()
+            }),
+        );
     }
 
     fn update_load_avg_at(&mut self, se: &Arc<FairSchedEntity>, flags: UpdateAvgFlags, now: u64) {
@@ -1174,7 +1187,7 @@ impl CfsRunQueue {
     }
 
     /// 将实体加入队列
-    fn enqueue_entity(&mut self, se: &Arc<FairSchedEntity>, flags: EnqueueFlag) {
+    fn enqueue_entity(&mut self, rq: &CpuRunQueue, se: &Arc<FairSchedEntity>, flags: EnqueueFlag) {
         #[cfg(any(debug_assertions, feature = "fifo_demo"))]
         if flags.contains(EnqueueFlag::ENQUEUE_MIGRATED) {
             assert_eq!(
@@ -1189,19 +1202,23 @@ impl CfsRunQueue {
             self.place_entity(se.clone(), flags);
         }
 
-        self.update_current();
+        self.update_current(rq);
 
-        self.update_load_avg(se, UpdateAvgFlags::UPDATE_TG | UpdateAvgFlags::DO_ATTACH);
+        self.update_load_avg(
+            rq,
+            se,
+            UpdateAvgFlags::UPDATE_TG | UpdateAvgFlags::DO_ATTACH,
+        );
 
         se.force_mut().update_runnable();
 
-        self.update_cfs_group(se);
+        self.update_cfs_group(rq, se);
 
         if !is_curr {
             self.place_entity(se.clone(), flags);
         }
 
-        self.account_entity_enqueue(se);
+        self.account_entity_enqueue(rq, se);
 
         if flags.contains(EnqueueFlag::ENQUEUE_MIGRATED) {
             se.force_mut().exec_start = 0;
@@ -1219,16 +1236,21 @@ impl CfsRunQueue {
         }
     }
 
-    pub fn dequeue_entity(&mut self, se: &Arc<FairSchedEntity>, flags: DequeueFlag) {
+    pub fn dequeue_entity(
+        &mut self,
+        rq: &CpuRunQueue,
+        se: &Arc<FairSchedEntity>,
+        flags: DequeueFlag,
+    ) {
         let mut action = UpdateAvgFlags::UPDATE_TG;
 
         if se.is_task() && se.pcb().sched_info().on_rq() == OnRq::Migrating {
             action |= UpdateAvgFlags::DO_DETACH;
         }
 
-        self.update_current();
+        self.update_current(rq);
 
-        self.update_load_avg(se, action);
+        self.update_load_avg(rq, se, action);
 
         se.force_mut().update_runnable();
 
@@ -1244,11 +1266,11 @@ impl CfsRunQueue {
 
         se.force_mut().on_rq = OnRq::None;
 
-        self.account_entity_dequeue(se);
+        self.account_entity_dequeue(rq, se);
 
         // return_cfs_rq_runtime
 
-        self.update_cfs_group(se);
+        self.update_cfs_group(rq, se);
 
         if flags & (DequeueFlag::DEQUEUE_SAVE | DequeueFlag::DEQUEUE_MOVE)
             != DequeueFlag::DEQUEUE_SAVE
@@ -1263,7 +1285,7 @@ impl CfsRunQueue {
 
     fn put_prev_entity(self: &Arc<Self>, rq: &mut CpuRunQueue, prev: &Arc<FairSchedEntity>) {
         if prev.on_rq() {
-            self.force_mut().update_current();
+            self.force_mut().update_current(rq);
         }
 
         // Account for exhaustion even when the next task belongs to RT.
@@ -1278,17 +1300,17 @@ impl CfsRunQueue {
     }
 
     /// 将下一个运行的task设置为current
-    pub fn set_next_entity(&mut self, se: &Arc<FairSchedEntity>) {
+    pub fn set_next_entity(&mut self, rq: &CpuRunQueue, se: &Arc<FairSchedEntity>) {
         if se.on_rq() {
             self.inner_dequeue_entity(se);
-            self.update_load_avg(se, UpdateAvgFlags::UPDATE_TG);
+            self.update_load_avg(rq, se, UpdateAvgFlags::UPDATE_TG);
             // Match Linux EEVDF: stash the picked deadline in vlag so
             // RUN_TO_PARITY can keep the selected entity running until it
             // becomes ineligible or receives a new slice.
             se.force_mut().vlag = se.deadline as i64;
         }
 
-        se.force_mut().exec_start = self.rq().clock_task();
+        se.force_mut().exec_start = rq.clock_task();
         self.set_current(Arc::downgrade(se));
 
         se.force_mut().prev_sum_exec_runtime = se.sum_exec_runtime;
@@ -1319,7 +1341,7 @@ impl CfsRunQueue {
         }
     }
 
-    fn account_entity_enqueue(&mut self, se: &Arc<FairSchedEntity>) {
+    fn account_entity_enqueue(&mut self, rq: &CpuRunQueue, se: &Arc<FairSchedEntity>) {
         debug_assert!(self.pelt_node.is_none());
         self.load.update_load_add(se.load.weight);
 
@@ -1330,7 +1352,7 @@ impl CfsRunQueue {
             if let Some(group) = self.task_group_optional() {
                 group
                     .bandwidth
-                    .freeze_local(self.rq().cpu(), crate::time::deadline::now_ns());
+                    .freeze_local(rq.cpu(), crate::time::deadline::now_ns());
             }
         }
         if se.is_idle() {
@@ -1338,7 +1360,7 @@ impl CfsRunQueue {
         }
     }
 
-    fn account_entity_dequeue(&mut self, se: &Arc<FairSchedEntity>) {
+    fn account_entity_dequeue(&mut self, rq: &CpuRunQueue, se: &Arc<FairSchedEntity>) {
         self.load.update_load_sub(se.load.weight);
 
         self.nr_running -= 1;
@@ -1351,7 +1373,7 @@ impl CfsRunQueue {
             if let Some(group) = self.task_group_optional() {
                 group
                     .bandwidth
-                    .thaw_local(self.rq().cpu(), crate::time::deadline::now_ns());
+                    .thaw_local(rq.cpu(), crate::time::deadline::now_ns());
             }
         }
         debug_assert!(
@@ -1652,9 +1674,9 @@ impl CompletelyFairScheduler {
         })
     }
 
-    pub(crate) fn update_current_chain(task: &Arc<ProcessControlBlock>) {
+    pub(crate) fn update_current_chain(rq: &CpuRunQueue, task: &Arc<ProcessControlBlock>) {
         FairSchedEntity::for_each_in_group(&task.sched_info().sched_entity, |entity| {
-            entity.cfs_rq().force_mut().update_current();
+            entity.cfs_rq().force_mut().update_current(rq);
             true
         });
     }
@@ -1664,20 +1686,23 @@ impl CompletelyFairScheduler {
     }
     fn detach_task_load_avg(rq: &mut CpuRunQueue, pcb: &Arc<ProcessControlBlock>) {
         let se = pcb.sched_info().sched_entity();
-        debug_assert_eq!(se.cfs_rq().rq().cpu(), rq.cpu());
+        debug_assert!(core::ptr::eq(se.cfs_rq().rq.as_ptr(), rq));
         if se.avg.last_update_time == 0 {
             return;
         }
 
         let cfs = se.cfs_rq();
         let cfs = cfs.force_mut();
-        cfs.update_load_avg(&se, UpdateAvgFlags::empty());
+        cfs.update_load_avg(rq, &se, UpdateAvgFlags::empty());
         cfs.detach_entity_load_avg(&se);
         cfs.update_task_group_load_avg();
         se.force_mut().avg.last_update_time = 0;
         let mut parent = se.parent();
         while let Some(entity) = parent {
-            entity.cfs_rq().force_mut().refresh_group_entity(&entity);
+            entity
+                .cfs_rq()
+                .force_mut()
+                .refresh_group_entity(rq, &entity);
             parent = entity.parent();
         }
     }
@@ -1689,18 +1714,21 @@ impl CompletelyFairScheduler {
 
     fn attach_task_load_avg(rq: &mut CpuRunQueue, pcb: &Arc<ProcessControlBlock>) {
         let se = pcb.sched_info().sched_entity();
-        debug_assert_eq!(se.cfs_rq().rq().cpu(), rq.cpu());
+        debug_assert!(core::ptr::eq(se.cfs_rq().rq.as_ptr(), rq));
         let cfs = se.cfs_rq();
         rq.register_cfs_pelt_queue(&cfs);
         let cfs = cfs.force_mut();
         // Linux enables ATTACH_AGE_LOAD by default: age a detached entity to
         // the destination rq clock before restoring its contribution.
-        cfs.update_load_avg(&se, UpdateAvgFlags::empty());
+        cfs.update_load_avg(rq, &se, UpdateAvgFlags::empty());
         cfs.attach_entity_load_avg(&se);
         cfs.update_task_group_load_avg();
         let mut parent = se.parent();
         while let Some(entity) = parent {
-            entity.cfs_rq().force_mut().refresh_group_entity(&entity);
+            entity
+                .cfs_rq()
+                .force_mut()
+                .refresh_group_entity(rq, &entity);
             parent = entity.parent();
         }
     }
@@ -1756,10 +1784,10 @@ impl CompletelyFairScheduler {
         }
     }
 
-    pub fn set_next_task(_rq: &mut CpuRunQueue, next: &Arc<ProcessControlBlock>) {
+    pub fn set_next_task(rq: &mut CpuRunQueue, next: &Arc<ProcessControlBlock>) {
         FairSchedEntity::for_each_in_group(&next.sched_info().sched_entity, |se| {
             let cfs = se.cfs_rq();
-            cfs.force_mut().set_next_entity(se);
+            cfs.force_mut().set_next_entity(rq, se);
             true
         });
     }
@@ -1779,7 +1807,7 @@ impl CompletelyFairScheduler {
             let selected_rq = selected.cfs_rq();
             if Arc::ptr_eq(&previous_rq, &selected_rq) {
                 previous_rq.put_prev_entity(rq, &previous);
-                previous_rq.force_mut().set_next_entity(&selected);
+                previous_rq.force_mut().set_next_entity(rq, &selected);
                 return;
             }
 
@@ -1793,7 +1821,7 @@ impl CompletelyFairScheduler {
                 previous = parent;
             }
             if selected_depth >= previous_depth {
-                selected_rq.force_mut().set_next_entity(&selected);
+                selected_rq.force_mut().set_next_entity(rq, &selected);
                 selected = selected.parent().expect("disjoint Fair entity roots");
             }
         }
@@ -1828,7 +1856,7 @@ impl Scheduler for CompletelyFairScheduler {
         mut flags: EnqueueFlag,
     ) {
         let se = pcb.sched_info().sched_entity();
-        debug_assert_eq!(se.cfs_rq().rq().cpu(), rq.cpu());
+        debug_assert!(core::ptr::eq(se.cfs_rq().rq.as_ptr(), rq));
         let mut idle_h_nr_running = se.is_idle();
         let mut cursor = Some(se);
         // First attach only missing representative entities.
@@ -1839,7 +1867,7 @@ impl Scheduler for CompletelyFairScheduler {
             let binding = entity.cfs_rq();
             rq.register_cfs_pelt_queue(&binding);
             let cfs = binding.force_mut();
-            cfs.enqueue_entity(entity, flags);
+            cfs.enqueue_entity(rq, entity, flags);
             cfs.h_nr_running += 1;
             cfs.idle_h_nr_running += idle_h_nr_running as u64;
             idle_h_nr_running |= cfs.is_idle();
@@ -1853,7 +1881,7 @@ impl Scheduler for CompletelyFairScheduler {
         while let Some(entity) = cursor {
             let binding = entity.cfs_rq();
             let cfs = binding.force_mut();
-            cfs.refresh_group_entity(&entity);
+            cfs.refresh_group_entity(rq, &entity);
             cfs.h_nr_running += 1;
             cfs.idle_h_nr_running += idle_h_nr_running as u64;
             idle_h_nr_running |= cfs.is_idle();
@@ -1878,7 +1906,7 @@ impl Scheduler for CompletelyFairScheduler {
         while let Some(entity) = cursor {
             let binding = entity.cfs_rq();
             let cfs = binding.force_mut();
-            cfs.dequeue_entity(&entity, flags);
+            cfs.dequeue_entity(rq, &entity, flags);
             cfs.h_nr_running -= 1;
             cfs.idle_h_nr_running -= idle_h_nr_running as u64;
             idle_h_nr_running |= cfs.is_idle();
@@ -1894,7 +1922,7 @@ impl Scheduler for CompletelyFairScheduler {
         while let Some(entity) = cursor {
             let binding = entity.cfs_rq();
             let cfs = binding.force_mut();
-            cfs.refresh_group_entity(&entity);
+            cfs.refresh_group_entity(rq, &entity);
             cfs.h_nr_running -= 1;
             cfs.idle_h_nr_running -= idle_h_nr_running as u64;
             idle_h_nr_running |= cfs.is_idle();
@@ -1922,7 +1950,7 @@ impl Scheduler for CompletelyFairScheduler {
 
         rq.update_rq_clock();
 
-        cfs_rq.update_current();
+        cfs_rq.update_current(rq);
 
         rq.clock_updata_flags |= ClockUpdataFlag::RQCF_REQ_SKIP;
 
@@ -1974,7 +2002,7 @@ impl Scheduler for CompletelyFairScheduler {
 
         let cfs_rq = se.cfs_rq();
         let cfs_rq = cfs_rq.force_mut();
-        cfs_rq.update_current();
+        cfs_rq.update_current(rq);
 
         if let Some(pick_se) = cfs_rq.pick_eevdf_entity(Some(&se)) {
             if Arc::ptr_eq(&pick_se, &pse) {
@@ -2000,7 +2028,7 @@ impl Scheduler for CompletelyFairScheduler {
             let curr = cfs.current();
             let curr = if let Some(curr) = curr {
                 if curr.on_rq() {
-                    cfs.update_current();
+                    cfs.update_current(rq);
                     Some(curr)
                 } else {
                     None
@@ -2025,12 +2053,12 @@ impl Scheduler for CompletelyFairScheduler {
         se.map(|se| se.pcb())
     }
 
-    fn tick(_rq: &mut CpuRunQueue, pcb: &Arc<crate::process::ProcessControlBlock>, queued: bool) {
+    fn tick(rq: &mut CpuRunQueue, pcb: &Arc<crate::process::ProcessControlBlock>, queued: bool) {
         FairSchedEntity::for_each_in_group(&pcb.sched_info().sched_entity, |se| {
             let binding = se.cfs_rq();
             let cfs_rq = binding.force_mut();
 
-            cfs_rq.entity_tick(se, queued);
+            cfs_rq.entity_tick(rq, se, queued);
             true
         });
     }
@@ -2047,7 +2075,7 @@ impl Scheduler for CompletelyFairScheduler {
         let cfs_rq = cfs_rq.force_mut();
 
         if cfs_rq.current().is_some() {
-            cfs_rq.update_current();
+            cfs_rq.update_current(rq);
         }
 
         cfs_rq.place_entity(se.clone(), EnqueueFlag::ENQUEUE_INITIAL);
@@ -2062,7 +2090,7 @@ impl Scheduler for CompletelyFairScheduler {
             loop {
                 let curr = cfs_rq.current().filter(|se| se.on_rq());
                 if curr.is_some() {
-                    cfs_rq.force_mut().update_current();
+                    cfs_rq.force_mut().update_current(rq);
                 }
                 // Throttling changes the parent timeline. Restart at root,
                 // rather than skipping all of the group's runnable siblings.

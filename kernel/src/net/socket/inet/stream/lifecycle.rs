@@ -620,124 +620,127 @@ impl TcpSocket {
                 )?;
             }
         }
-        let mut inner = writer.take().expect("Tcp inner::Inner is None");
-        let active = !matches!(inner, inner::Inner::Init(_));
-        let policy = match remote_endpoint.addr.version() {
+        if !matches!(writer.as_ref(), Some(inner::Inner::Init(_))) {
+            return self.complete_connect(writer, true);
+        }
+        let (slot, socket) = prepared_registration.expect("prepared connect slot");
+        // Publish before exposing the SYN to another poller. ICMP feedback
+        // cannot be replayed by a later readiness refresh.
+        let published = slot.publish(socket).ok_or(SystemError::EALREADY)?;
+        self.begin_open(
+            &mut writer,
+            remote_endpoint,
+            super::registration::ConnectingRegistration(published),
+        )?;
+        let nonblock = self.is_nonblock();
+        drop(writer);
+        self.netns.tcp_stack().poll();
+        if nonblock {
+            Err(SystemError::EINPROGRESS)
+        } else {
+            Ok(())
+        }
+    }
+
+    // Keep the unbound transport and rollback storage off the stack during
+    // synchronous polling, which may recursively flush another socket.
+    #[inline(never)]
+    fn begin_open(
+        &self,
+        state: &mut Option<inner::Inner>,
+        remote: smoltcp::wire::IpEndpoint,
+        registration: super::registration::ConnectingRegistration,
+    ) -> Result<(), SystemError> {
+        let policy = match remote.addr.version() {
             smoltcp::wire::IpVersion::Ipv4 => &self.options.ip_mtu_discover,
             smoltcp::wire::IpVersion::Ipv6 => &self.options.ipv6_mtu_discover,
         }
         .load(core::sync::atomic::Ordering::Relaxed) as u8;
-        if matches!(inner, inner::Inner::Init(_)) {
-            inner.for_each_socket_mut(|socket| {
+        state
+            .as_mut()
+            .expect("initial TCP state")
+            .for_each_socket_mut(|socket| {
                 socket
                     .set_pmtu_discover(policy)
                     .expect("validated PMTU policy");
             });
-        }
-        let (init, result) = match inner {
-            inner::Inner::Init(init) => {
-                // Publish before exposing the SYN to another poller. ICMP
-                // feedback cannot be replayed by a later readiness refresh.
-                let (slot, socket) = prepared_registration.take().expect("prepared connect slot");
-                let Some(published) = slot.publish(socket) else {
-                    writer.replace(inner::Inner::Init(init));
-                    return Err(SystemError::EALREADY);
-                };
-                let registration = super::registration::ConnectingRegistration(published);
-                match init.connect(remote_endpoint, self, registration) {
-                    Ok(connecting) => (
-                        inner::Inner::Connecting(connecting),
-                        if self.is_nonblock() {
-                            Err(SystemError::EINPROGRESS)
-                        } else {
-                            Ok(())
-                        },
-                    ),
-                    Err((init, err)) => (inner::Inner::Init(init), Err(err)),
-                }
-            }
-            inner::Inner::Connecting(connecting) => {
-                // Check if the connection has already failed.
-                if let Some(err) = connecting.failure_reason() {
-                    let (new_inner, _) = connecting.into_result();
-                    (new_inner, Err(err))
-                } else if connecting.is_refused_consumed() {
-                    let (new_inner, _) = connecting.into_result();
-                    (new_inner, Err(SystemError::ECONNABORTED))
-                } else if connecting.is_connected() {
-                    let (new_inner, _) = connecting.into_result();
-                    (new_inner, Ok(()))
-                } else if self.is_nonblock() {
-                    (
-                        inner::Inner::Connecting(connecting),
-                        Err(SystemError::EALREADY),
-                    )
-                } else {
-                    (inner::Inner::Connecting(connecting), Ok(()))
-                }
-            }
-            inner::Inner::Listening(inner) => {
-                (inner::Inner::Listening(inner), Err(SystemError::EISCONN))
-            }
-            inner::Inner::Established(established) if !established.connect_confirmed() => {
-                (inner::Inner::Established(established), Ok(()))
-            }
-            inner::Inner::Established(inner) => {
-                (inner::Inner::Established(inner), Err(SystemError::EISCONN))
-            }
-            inner::Inner::Closed(_) => (inner, Err(SystemError::ENOTCONN)),
+        let Some(inner::Inner::Init(init)) = state.take() else {
+            unreachable!()
         };
-
-        let connecting = matches!(init, inner::Inner::Connecting(_));
-        let result = self.commit_connect(writer, active, init, result);
-        if connecting && matches!(result, Ok(()) | Err(SystemError::EINPROGRESS)) {
-            self.netns.tcp_stack().poll();
+        match init.connect(remote, self, registration) {
+            Ok(connecting) => {
+                *state = Some(inner::Inner::Connecting(connecting));
+                Ok(())
+            }
+            Err((init, error)) => {
+                *state = Some(inner::Inner::Init(init));
+                Err(error)
+            }
         }
-        result
     }
 
     pub fn check_connect(&self) -> Result<(), SystemError> {
-        // This is also the register-before-check wait predicate. Polling here
-        // broadcasts socket notifications and would wake our own waiter even
-        // when the handshake has not progressed. start_connect sends the first
-        // SYN; ingress and protocol deadlines are serviced by the netns worker.
         self.update_events();
-        let mut write_state = self.inner.write();
-        let inner = write_state.take().expect("Tcp inner::Inner is None");
-        let (replace, result) = match inner {
-            inner::Inner::Connecting(conn) => conn.into_result(),
-            inner::Inner::Established(es) => (inner::Inner::Established(es), Ok(())),
-            other => {
-                write_state.replace(other);
-                return Err(SystemError::EINVAL);
-            }
-        };
-        self.commit_connect(write_state, true, replace, result)
+        self.complete_connect(self.inner.write(), false)
     }
 
-    fn commit_connect(
+    fn complete_connect(
         &self,
         mut writer: crate::libs::rwsem::RwSemWriteGuard<'_, Option<inner::Inner>>,
-        active: bool,
-        next: inner::Inner,
-        result: Result<(), SystemError>,
+        retry: bool,
     ) -> Result<(), SystemError> {
-        let (next, result) = match next {
-            inner::Inner::Established(established) if result.is_ok() => {
-                established.finish_connect(self.ip_version)
+        use inner::Inner;
+        match writer.as_ref().expect("TCP state is present") {
+            Inner::Connecting(conn) => match conn.completion() {
+                None => {
+                    // The register-before-check predicate must never poll
+                    // the stack and wake itself while the SYN is pending.
+                    if !retry {
+                        return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
+                    }
+                    if self.is_nonblock() {
+                        return Err(SystemError::EALREADY);
+                    }
+                    drop(writer);
+                    self.netns.tcp_stack().poll();
+                    return Ok(());
+                }
+                Some(Ok(())) => Inner::promote_connected(&mut writer),
+                Some(Err(error)) => return self.rollback_connect(writer, error),
+            },
+            Inner::Established(es) if retry && es.connect_confirmed() => {
+                return Err(SystemError::EISCONN)
             }
-            other => (other, result),
-        };
-        let disconnected = active && matches!(next, inner::Inner::Init(_));
-        writer.replace(next);
-        drop(writer);
-
-        // A concurrent connect can consume the failure and retire the slot
-        // before the poller takes its snapshot. Wake existing waiters here.
-        if disconnected {
-            self.notify_waiters();
+            Inner::Established(_) => {}
+            Inner::Listening(_) if retry => return Err(SystemError::EISCONN),
+            Inner::Closed(_) if retry => return Err(SystemError::ENOTCONN),
+            _ => return Err(SystemError::EINVAL),
         }
-        result
+        let Some(Inner::Established(es)) = writer.as_mut() else {
+            unreachable!()
+        };
+        match es.finish_connect() {
+            Ok(()) => Ok(()),
+            Err(error) => self.rollback_connect(writer, error),
+        }
+    }
+
+    fn rollback_connect(
+        &self,
+        mut writer: crate::libs::rwsem::RwSemWriteGuard<'_, Option<inner::Inner>>,
+        error: SystemError,
+    ) -> Result<(), SystemError> {
+        use inner::Inner;
+        let init = match writer.take() {
+            Some(Inner::Connecting(conn)) => conn.into_failed_init(),
+            Some(Inner::Established(es)) => es.into_failed_init(self.ip_version),
+            _ => unreachable!(),
+        };
+        *writer = Some(Inner::Init(init));
+        drop(writer);
+        // The failed slot can disappear before the poller's snapshot.
+        self.notify_waiters();
+        Err(error)
     }
 
     pub fn do_shutdown(&self, _how: ShutdownBit) -> Result<(), SystemError> {

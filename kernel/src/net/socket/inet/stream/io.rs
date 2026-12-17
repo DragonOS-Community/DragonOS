@@ -1208,30 +1208,12 @@ impl TcpSocket {
         urgent_end: Option<usize>,
     ) -> Result<(usize, Arc<TcpStack>), SystemError> {
         let mut writer = self.inner.write();
-        if matches!(writer.as_ref(), Some(inner::Inner::Connecting(_))) {
-            let Some(inner::Inner::Connecting(conn)) = writer.take() else {
-                unreachable!();
-            };
-            // A background cork flush must leave a failed connect result
-            // available to the user-facing error boundary.
-            if !conn.is_connected() {
-                let error = if conn.failure_reason().is_some() || conn.is_refused_consumed() {
-                    SystemError::EPIPE
-                } else {
-                    SystemError::EAGAIN_OR_EWOULDBLOCK
-                };
-                writer.replace(inner::Inner::Connecting(conn));
-                return Err(error);
-            }
-            let (connected, result) = conn.into_result();
-            let established = matches!(connected, inner::Inner::Established(_));
-            writer.replace(connected);
-            if !established {
-                return Err(if result.is_ok() {
-                    SystemError::EAGAIN_OR_EWOULDBLOCK
-                } else {
-                    SystemError::EPIPE
-                });
+        if let Some(inner::Inner::Connecting(conn)) = writer.as_ref() {
+            // Background cork flushes must leave failures for the user.
+            match conn.completion() {
+                None => return Err(SystemError::EAGAIN_OR_EWOULDBLOCK),
+                Some(Err(_)) => return Err(SystemError::EPIPE),
+                Some(Ok(())) => inner::Inner::promote_connected(&mut writer),
             }
         }
 

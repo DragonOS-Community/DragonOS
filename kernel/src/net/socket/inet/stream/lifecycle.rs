@@ -46,7 +46,6 @@ struct CloseAction {
 
 impl TcpSocket {
     pub(super) fn refill_listener_once(&self) {
-        use core::sync::atomic::Ordering;
         let snapshot = {
             let mut writer = self.inner.write();
             match writer.as_mut() {
@@ -57,40 +56,41 @@ impl TcpSocket {
         let Some(snapshot) = snapshot else {
             return;
         };
+        self.refill_listener(snapshot, true);
+    }
+
+    // Keep the prepared protocol and its buffers off the ordinary shutdown path.
+    #[inline(never)]
+    fn refill_listener(&self, snapshot: inner::ListenerRefillSnapshot, consumed_request: bool) {
+        use core::sync::atomic::Ordering;
         let parent_id = snapshot.parent_id;
         let rx = self.options.recv_buf_size.load(Ordering::Relaxed);
         let tx = self.options.send_buf_size.load(Ordering::Relaxed);
         // TryOnly: insufficient listener stock applies TCP backpressure, never
         // kills an unrelated namespace worker or the accepting task.
-        let prepared = inner::PreparedListenerRefill::prepare(snapshot, rx, tx);
-        let mut prepared = match prepared {
-            Ok(prepared) => prepared,
-            Err(_) => {
-                let mut writer = self.inner.write();
-                if let Some(inner::Inner::Listening(listener)) = writer.as_mut() {
-                    if listener.reservation.as_ref().map(|r| r.id) == Some(parent_id) {
-                        listener.defer_refill_retry();
-                    }
-                }
-                return;
-            }
-        };
+        let mut prepared = inner::PreparedListenerRefill::prepare(snapshot, rx, tx).ok();
         {
             let mut writer = self.inner.write();
-            if let Some(inner::Inner::Listening(listener)) = writer.as_mut() {
-                let socket = prepared.socket.as_mut().expect("prepared refill protocol");
+            let Some(inner::Inner::Listening(listener)) = writer.as_mut() else {
+                return;
+            };
+            if listener.reservation.as_ref().map(|r| r.id) != Some(parent_id) {
+                return;
+            }
+            let installed = prepared.as_mut().is_some_and(|slot| {
+                let socket = slot.socket.as_mut().expect("prepared refill protocol");
                 let rx = self.options.recv_buf_size.load(Ordering::Relaxed);
                 let tx = self.options.send_buf_size.load(Ordering::Relaxed);
-                if socket.set_receive_buffer_limit(rx) && socket.set_send_buffer_limit(tx) {
-                    socket.set_nagle_enabled(self.options.nagle_enabled.load(Ordering::Relaxed));
-                    socket.set_urgent_inline(self.options.so_oobinline.load(Ordering::Relaxed));
-                    socket.set_congestion_control(*self.options.congestion_control.lock_irqsave());
-                    if !listener.commit_refill(&mut prepared) {
-                        listener.defer_refill_retry();
-                    }
-                } else {
-                    listener.defer_refill_retry();
+                if !socket.set_receive_buffer_limit(rx) || !socket.set_send_buffer_limit(tx) {
+                    return false;
                 }
+                socket.set_nagle_enabled(self.options.nagle_enabled.load(Ordering::Relaxed));
+                socket.set_urgent_inline(self.options.so_oobinline.load(Ordering::Relaxed));
+                socket.set_congestion_control(*self.options.congestion_control.lock_irqsave());
+                listener.commit_refill(slot)
+            });
+            if !installed && consumed_request {
+                listener.defer_refill_retry();
             }
         }
         // Original or losing protocol storage and replaced handle-array
@@ -804,8 +804,25 @@ impl TcpSocket {
         // 但 Listening 和 Connecting 状态下的 shutdown 是允许的。
         // Serialize pending cork data, FIN and the shutdown bit with send's
         // enqueue path. Keep the same cork -> inner order as close.
-        let cork_buf = self.cork_buf.lock();
+        let mut cork_buf = self.cork_buf.lock();
         let mut writer = self.inner.write();
+        let snapshot = match writer.as_ref() {
+            Some(inner::Inner::Listening(listener))
+                if how.contains(ShutdownBit::SHUT_RD) && listener.inners.is_empty() =>
+            {
+                listener.refill_snapshot()
+            }
+            _ => None,
+        };
+        if let Some(snapshot) = snapshot {
+            // Accept handed off the last slot. Take a snapshot without consuming the
+            // worker request before preparing a replacement for Bound.
+            drop(writer);
+            drop(cork_buf);
+            self.refill_listener(snapshot, false);
+            cork_buf = self.cork_buf.lock();
+            writer = self.inner.write();
+        }
         let inner = writer.take().expect("Tcp inner::Inner is None");
 
         let (replace, record_bits) = match inner {
@@ -836,6 +853,12 @@ impl TcpSocket {
             }
             inner::Inner::Listening(mut listening) => {
                 if how.contains(ShutdownBit::SHUT_RD) {
+                    // Another accept can win the new slot before we reacquire
+                    // the guards. Leave the listener registered for a retry.
+                    let Some(mut keep) = listening.inners.pop() else {
+                        writer.replace(inner::Inner::Listening(listening));
+                        return Err(SystemError::ENOBUFS);
+                    };
                     let local = listening.get_name();
                     let reservation_id = listening.reservation.as_ref().unwrap().id;
 
@@ -843,10 +866,6 @@ impl TcpSocket {
                     stack.unregister_tcp_listener(reservation_id);
                     stack.unbind_socket(self.self_ref.upgrade().unwrap());
 
-                    let mut keep = listening
-                        .inners
-                        .pop()
-                        .expect("Listening socket must have at least one inner");
                     keep.bind_registered = false;
                     keep.with_mut::<smoltcp::socket::tcp::Socket, _, _>(|socket| {
                         socket.abort();

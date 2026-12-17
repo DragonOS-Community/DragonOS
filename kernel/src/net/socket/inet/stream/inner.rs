@@ -1003,6 +1003,10 @@ impl Listening {
             return None;
         }
         self.refill_requested = false;
+        self.refill_snapshot()
+    }
+
+    pub(super) fn refill_snapshot(&self) -> Option<ListenerRefillSnapshot> {
         if !self.needs_refill() {
             return None;
         }

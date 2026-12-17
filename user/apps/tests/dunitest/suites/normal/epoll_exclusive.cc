@@ -268,7 +268,64 @@ void CheckSharedSource(bool idle_exclusive, size_t ordinary_count, bool edge,
     }
 }
 
+void CheckSharedInstance(uint32_t flags, int expected) {
+    Pipe source;
+    ASSERT_TRUE(source.valid());
+    Waiter instance(source.reader(), flags);
+    ASSERT_TRUE(instance.valid());
+
+    constexpr int kReaders = 4;
+    std::atomic<pid_t> tids[kReaders] = {};
+    std::atomic<int> delivered{0};
+    std::atomic<int> failures{0};
+    std::thread readers[kReaders];
+    for (int i = 0; i < kReaders; ++i) {
+        readers[i] = std::thread([&, i]() {
+            tids[i].store(static_cast<pid_t>(syscall(SYS_gettid)));
+            epoll_event event = {};
+            const int count = epoll_wait(instance.fd(), &event, 1, 1500);
+            if (count == 1 && event.data.u64 == kSource) {
+                ++delivered;
+            } else if (count != 0) {
+                ++failures;
+            }
+        });
+    }
+    const auto deadline = Clock::now() + std::chrono::seconds(1);
+    bool sleeping;
+    do {
+        sleeping = true;
+        for (auto& tid : tids) {
+            sleeping &= ThreadState(tid.load()) == 'S';
+        }
+        if (!sleeping) {
+            std::this_thread::yield();
+        }
+    } while (!sleeping && Clock::now() < deadline);
+    EXPECT_TRUE(sleeping);
+    // Leave the byte unread. Only LT should pass it down the waiter queue.
+    EXPECT_TRUE(source.notify());
+    const auto prompt = Clock::now() + std::chrono::milliseconds(300);
+    while (delivered.load() < expected && Clock::now() < prompt) {
+        std::this_thread::yield();
+    }
+    EXPECT_EQ(expected, delivered.load());
+    for (auto& reader : readers) {
+        reader.join();
+    }
+    EXPECT_EQ(0, failures.load());
+    EXPECT_EQ(expected, delivered.load());
+}
+
 }  // namespace
+
+TEST(EpollExclusive, SharedInstanceDeliversOneEdge) {
+    CheckSharedInstance(EPOLLIN | EPOLLET, 1);
+}
+
+TEST(EpollExclusive, SharedInstanceHandsOffLevelReadiness) {
+    CheckSharedInstance(EPOLLIN, 4);
+}
 
 TEST(EpollExclusive, EventFdWriteWakesOneExclusiveReader) {
     const int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);

@@ -811,22 +811,18 @@ impl WaitQueue {
     }
 
     pub fn wake_all(&self) -> usize {
-        self.wake_all_with_hint(false)
-    }
-
-    pub(crate) fn wake_all_with_hint(&self, sync: bool) -> usize {
         if self.publish_if_unused() {
             return 0;
         }
-        self.drain(false, sync)
+        self.drain(false)
     }
 
     /// Mark the queue dead, wake existing waiters and reject new ones.
     pub fn mark_dead(&self) {
-        self.drain(true, false);
+        self.drain(true);
     }
 
-    fn drain(&self, close: bool, sync: bool) -> usize {
+    fn drain(&self, close: bool) -> usize {
         let drained = {
             let mut guard = self.inner.lock_irqsave();
             if matches!(*guard, InnerWaitQueue::Dead) {
@@ -841,7 +837,7 @@ impl WaitQueue {
             self.queue_state.swap(0, Ordering::AcqRel);
             drained
         };
-        drained.notify(close, sync)
+        drained.notify(close)
     }
 
     pub fn len(&self) -> usize {
@@ -932,20 +928,51 @@ impl LockedWaiters {
         self.0.remove(target);
     }
 
-    pub(crate) fn wake_one(&mut self) -> bool {
+    /// The caller owns the condition lock. A waiter already notified by
+    /// its timer cannot consume the wake intended for the next sleeper.
+    pub(crate) fn wake_one(&mut self, sync: bool) -> bool {
+        let single = sync
+            && match &self.0 {
+                InnerWaitQueue::Inline(Some(_)) => true,
+                InnerWaitQueue::Fifo(queue) => queue.len() == 1,
+                _ => false,
+            };
         while let Some(waker) = self.0.pop(None) {
-            if waker.wake() {
+            let hint = single
+                && waker.data().target.upgrade().is_some_and(|pcb| {
+                    !pcb.flags().contains(crate::process::ProcessFlags::KTHREAD)
+                });
+            if waker.wake_with_hint(hint) {
                 return true;
             }
         }
         false
     }
+}
 
-    pub(crate) fn wake_all(&mut self, sync: bool) {
-        if !matches!(self.0, InnerWaitQueue::Empty) {
-            mem::replace(&mut self.0, InnerWaitQueue::Empty).notify(false, sync);
-        }
-    }
+#[cfg(test)]
+#[test]
+fn locked_waiters_skip_stale_entries_and_notify_one_successor() {
+    let mut waiters = LockedWaiters::new();
+    let tickets = core::array::from_fn::<_, 4, _>(|_| {
+        let waker = Arc::new(Waker {
+            body: WakerStorage::Bootstrap(WakerData {
+                state: AtomicU8::new(Waker::STATE_IDLE),
+                tag: DEFAULT_WAIT_TAG,
+                target: Weak::new(),
+            }),
+        });
+        waiters.register_waker(waker.clone());
+        waker
+    });
+    tickets[0].close();
+    assert!(tickets[1].wake());
+    assert!(waiters.wake_one(true));
+    assert!(tickets[2].consume_notification());
+    assert!(!tickets[3].consume_notification());
+    assert!(waiters.wake_one(false));
+    assert!(tickets[3].consume_notification());
+    assert!(!waiters.wake_one(false));
 }
 
 impl InnerWaitQueue {
@@ -962,35 +989,19 @@ impl InnerWaitQueue {
         }
     }
 
-    fn notify(self, close: bool, sync: bool) -> usize {
+    fn notify(self, close: bool) -> usize {
         let mut woken = 0;
-        let mut notify = |waker: Arc<Waker>, single: bool| {
-            let hint = sync
-                && single
-                && waker.data().target.upgrade().is_some_and(|pcb| {
-                    !pcb.flags().contains(crate::process::ProcessFlags::KTHREAD)
-                });
-            woken += usize::from(waker.wake_with_hint(hint));
+        let mut notify = |waker: Arc<Waker>| {
+            woken += usize::from(waker.wake());
             if close {
                 waker.close();
             }
         };
         match self {
-            InnerWaitQueue::Inline(Some(waker)) => notify(waker, true),
-            InnerWaitQueue::Fifo(queue) => {
-                let single = queue.len() == 1;
-                for waker in queue {
-                    notify(waker, single);
-                }
-            }
+            InnerWaitQueue::Inline(Some(waker)) => notify(waker),
+            InnerWaitQueue::Fifo(queue) => queue.into_iter().for_each(notify),
             InnerWaitQueue::Tagged { buckets, .. } => {
-                let single = buckets.len() == 1;
-                for queue in buckets.into_values() {
-                    let single = single && queue.len() == 1;
-                    for waker in queue {
-                        notify(waker, single);
-                    }
-                }
+                buckets.into_values().flatten().for_each(notify);
             }
             _ => {}
         }

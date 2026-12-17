@@ -1,4 +1,5 @@
 use crate::{
+    arch::ipc::signal::Signal,
     filesystem::vfs::{
         file::{File, FileFlags},
         FilePrivateData,
@@ -552,24 +553,32 @@ impl EventPoll {
             // the same Waker and timer even when a notified item is no longer ready.
             let mut wait_pair = None;
             let mut timer: Option<WaitTimeout> = None;
+            let mut wait_result = Ok(());
 
             loop {
                 if available {
-                    // 如果有就绪的事件，则直接返回就绪事件
+                    // A terminating waiter must leave the edge for a sibling.
+                    // An in-flight scan hands off its own remaining events.
+                    if current_pcb.has_pending_signal_fast()
+                        && Signal::oom_fatal_signal_pending(current_pcb)
+                    {
+                        let mut rs = rs_arc.lock_irqsave();
+                        if !rs.ready_list.is_empty() {
+                            rs.epoll_wq.wake_one(false);
+                        }
+                        return Err(SystemError::EINTR);
+                    }
                     let sent = Self::ep_send_events(epoll.clone(), output, max_events)?;
-
-                    // Linux 语义：阻塞等待时，被唤醒但没有可返回事件应继续等待。
-                    // 这会发生在并发读/状态变化导致 ready_list 中项目在 poll 时已不再就绪。
                     if sent != 0 {
                         return Ok(sent);
                     }
-                    if timeout {
-                        return Ok(0);
-                    }
-                    available = false;
-                    continue;
                 }
 
+                // A concurrent event wins over interruption. Preserve the
+                // signal result if a competing scanner consumed the event.
+                if let Err(error) = wait_result {
+                    return Err(error);
+                }
                 // 如果超时
                 if timeout {
                     return Ok(0);
@@ -637,7 +646,7 @@ impl EventPoll {
                     continue;
                 }
 
-                let wait_res = match waiter.wait_interruptible_for(task) {
+                wait_result = match waiter.wait_interruptible_for(task) {
                     Err(SystemError::ERESTARTSYS) => Err(SystemError::EINTR),
                     other => other,
                 };
@@ -650,8 +659,6 @@ impl EventPoll {
                 }
 
                 timeout = timer.as_ref().is_some_and(WaitTimeout::fired);
-
-                wait_res?;
             }
         } else {
             panic!("An epoll file does not have the corresponding private information");
@@ -706,7 +713,8 @@ impl EventPoll {
             remaining.append(&mut rs.ready_list);
             rs.ready_list = remaining;
             if !rs.ready_list.is_empty() {
-                rs.epoll_wq.wake_all(false);
+                // Pass remaining level-triggered or unscanned events on.
+                rs.epoll_wq.wake_one(false);
             }
         }
         retire_ready_queue(retired);
@@ -825,7 +833,7 @@ impl EventPoll {
             let was_empty = rs.ready_list.is_empty();
             if rs.enqueue(&epitem) {
                 notify_nested = was_empty;
-                rs.epoll_wq.wake_one();
+                rs.epoll_wq.wake_one(false);
             }
         }
 
@@ -911,7 +919,7 @@ impl EventPoll {
             let was_empty = rs.ready_list.is_empty();
             if rs.enqueue(&epitem) {
                 notify_nested = was_empty;
-                rs.epoll_wq.wake_one();
+                rs.epoll_wq.wake_one(false);
             }
         }
         // TODO:处理EPOLLWAKEUP，目前不支持
@@ -1079,10 +1087,12 @@ impl EventPoll {
 
             rs.enqueue(epitem);
 
+            // Waiters on one epoll instance are exclusive regardless of
+            // how this instance registered on the source wait queue.
+            let woken = rs.epoll_wq.wake_one(sync);
             if ep_events.contains(EPollEventType::EPOLLEXCLUSIVE)
                 && !pollflags.contains(EPollEventType::POLLFREE)
             {
-                let woken = rs.epoll_wq.wake_one();
                 // ep_poll_callback's ewake: combined IN|OUT does not stop
                 // source traversal, and an absent/cancelled waiter costs no quota.
                 let direction = pollflags.intersection(EPollEventType::EPOLLINOUT_BITS);
@@ -1091,7 +1101,6 @@ impl EventPoll {
                         || direction == EPollEventType::EPOLLIN && ep_events.contains(direction)
                         || direction == EPollEventType::EPOLLOUT && ep_events.contains(direction))
             } else {
-                rs.epoll_wq.wake_all(sync);
                 false
             }
         };

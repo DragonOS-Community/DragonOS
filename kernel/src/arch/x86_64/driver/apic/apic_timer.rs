@@ -1,5 +1,6 @@
 use core::cell::RefCell;
 use core::hint::spin_loop;
+use core::num::NonZeroU64;
 use core::sync::atomic::{fence, Ordering};
 
 use crate::arch::asm::msr::write as wrmsr;
@@ -343,7 +344,7 @@ impl LocalApicTimer {
         self.set_initial_cnt(count);
     }
 
-    fn program_tsc_deadline(&mut self, delta_ns: u64) -> bool {
+    fn program_tsc_deadline(&mut self, delta_ns: u64, anchor: Option<NonZeroU64>) -> bool {
         if !self.tsc_deadline_supported {
             return false;
         }
@@ -358,15 +359,20 @@ impl LocalApicTimer {
         // Linux weak_wrmsr_fence: order prior stores and the LVTT MMIO write
         // before a nonserializing deadline WRMSR, and order the TSC sample.
         // No `nomem`: the compiler must also preserve this ordering.
-        let now = unsafe {
-            core::arch::asm!("mfence", "lfence", options(nostack, preserves_flags));
-            x86::time::rdtsc()
-        };
-        let Some(deadline) = tsc_deadline_value(delta_ns, TSCManager::tsc_khz(), now) else {
+        unsafe { core::arch::asm!("mfence", "lfence", options(nostack, preserves_flags)) };
+        let Some(deadline) =
+            anchored_deadline(delta_ns, TSCManager::tsc_khz(), anchor, || unsafe {
+                x86::time::rdtsc()
+            })
+        else {
             // Caller switches the actual hardware back to bus oneshot.
             return false;
         };
         unsafe { wrmsr(IA32_TSC_DEADLINE, deadline) };
+        #[cfg(feature = "mm_selftest")]
+        if anchor.is_some() {
+            USED_PAIRED_SAMPLE.store(true, Ordering::Relaxed);
+        }
         true
     }
 
@@ -432,9 +438,9 @@ impl LocalApicTimer {
 
 /// Caller holds the local deadline queue with local IRQs disabled. Never keep
 /// this RefCell borrow alive while dispatching a deadline callback.
-pub(crate) fn program_deadline_delta(delta_ns: u64) {
+pub(crate) fn program_deadline_delta(delta_ns: u64, anchor: Option<NonZeroU64>) {
     let mut timer = local_apic_timer_instance_mut(smp_get_processor_id());
-    if timer.program_tsc_deadline(delta_ns) {
+    if timer.program_tsc_deadline(delta_ns, anchor) {
         return;
     }
     let count = ((delta_ns as u128 * timer.periodic_count as u128)
@@ -451,8 +457,19 @@ pub(crate) fn program_deadline_delta(delta_ns: u64) {
     }
 }
 
-/// Relative nanoseconds become a fresh absolute deadline in this CPU's TSC
-/// domain. Zero is reserved for disarm; no wrapping deadline is ever written.
+/// Preserve the time of the monotonic sample across a vCPU deschedule.
+/// A past nonzero deadline requests immediate delivery. The queue always
+/// checks actual time before dispatching a callback.
+#[inline]
+fn anchored_deadline(
+    delta_ns: u64,
+    khz: u64,
+    anchor: Option<NonZeroU64>,
+    read: impl FnOnce() -> u64,
+) -> Option<u64> {
+    tsc_deadline_value(delta_ns, khz, anchor.map_or_else(read, NonZeroU64::get))
+}
+
 fn tsc_deadline_value(delta_ns: u64, tsc_khz: u64, now: u64) -> Option<u64> {
     if tsc_khz == 0 {
         return None;
@@ -480,9 +497,13 @@ pub(crate) fn tsc_deadline_conversion_selftest() -> bool {
         && tsc_deadline_value(u64::MAX, u64::MAX, 0).is_none()
         && tsc_deadline_value(1, 1_000_000, u64::MAX).is_none()
         && tsc_deadline_value(1, 1_000_000, u64::MAX - 1) == Some(u64::MAX)
-        && tsc_deadline_value(10, 1_000_000, 900) == Some(910)
-        && tsc_deadline_value(10, 1_000_000, 1900) == Some(1910)
+        && anchored_deadline(10, 1_000_000, NonZeroU64::new(900), || 1900) == Some(910)
+        && anchored_deadline(10, 1_000_000, None, || 1900) == Some(1910)
 }
+
+#[cfg(feature = "mm_selftest")]
+pub(crate) static USED_PAIRED_SAMPLE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
 /// Test only the ordinary stop path, then restore the live generic target.
 /// None means this invocation did not observe a future nonzero deadline.

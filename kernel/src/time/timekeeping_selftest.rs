@@ -300,6 +300,19 @@ fn jiffies_unstable_handoff() -> bool {
         && jiffy_advance(next, tk.monotonic_ns(), true, false) == Ok((1, 1002 * JIFFY_NS))
 }
 
+#[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+impl ClockSnapshot {
+    fn read(&self, sample: impl FnOnce() -> Option<u64>) -> Option<ClockReading> {
+        self.read_sample(|| {
+            Some(crate::arch::pvclock::PvclockSample {
+                ns: sample()?,
+                tsc: None,
+            })
+        })
+        .map(|(reading, _)| reading)
+    }
+}
+
 pub(crate) fn run_timekeeping_selftests() -> (usize, usize, String) {
     let mut report = Report::new();
     #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
@@ -342,12 +355,28 @@ pub(crate) fn run_timekeeping_selftests() -> (usize, usize, String) {
                         .is_some_and(|r| r.monotonic == expected)
                 }),
         );
-        let stale = snapshot.read(|| {
+        let anchor = core::num::NonZeroU64::new(900);
+        report.case(
+            "snapshot_deadline_anchor",
+            [(98, None), (100, anchor), (120, anchor), (121, None)]
+                .into_iter()
+                .all(|(ns, expected)| {
+                    snapshot
+                        .read_sample(|| {
+                            Some(crate::arch::pvclock::PvclockSample { ns, tsc: anchor })
+                        })
+                        .is_some_and(|(_, tsc)| tsc == expected)
+                }),
+        );
+        let stale = snapshot.read_sample(|| {
             let version = snapshot.begin();
             data.realtime_offset_ns = (1i128 << 64) - 1;
             data.clock_was_set_seq += 1;
             snapshot.publish(version, &data);
-            Some(103)
+            Some(crate::arch::pvclock::PvclockSample {
+                ns: 103,
+                tsc: anchor,
+            })
         });
         report.case(
             "snapshot_wall_change",

@@ -138,7 +138,7 @@ impl Queue {
         if cpu != owner {
             return Some(owner);
         }
-        program_next(cpu, self, next, now_ns);
+        program_next(cpu, self, next, timekeeping::clockevent_sample);
         None
     }
 }
@@ -587,11 +587,21 @@ pub(crate) fn kick_timer_owner(expire_jiffies: u64) {
 }
 
 fn program_locked(cpu: ProcessorId, queue: &Queue) {
-    program_next(cpu, queue, queue.next_deadline(), now_ns);
+    program_next(
+        cpu,
+        queue,
+        queue.next_deadline(),
+        timekeeping::clockevent_sample,
+    );
 }
 
 // The owner lock keeps the selected deadline stable through device programming.
-fn program_next(cpu: ProcessorId, queue: &Queue, next: u64, sample: impl FnOnce() -> u64) {
+fn program_next(
+    cpu: ProcessorId,
+    queue: &Queue,
+    next: u64,
+    sample: impl FnOnce() -> timekeeping::ClockeventSample,
+) {
     if !queue.ready {
         return;
     }
@@ -604,9 +614,10 @@ fn program_next(cpu: ProcessorId, queue: &Queue, next: u64, sample: impl FnOnce(
         crate::driver::clocksource::timer_riscv::program_deadline_delta(TICK_NS);
         return;
     }
-    let delta = next.saturating_sub(sample()).max(1);
+    let sample = sample();
+    let delta = next.saturating_sub(sample.monotonic).max(1);
     #[cfg(target_arch = "x86_64")]
-    crate::arch::driver::apic::apic_timer::program_deadline_delta(delta);
+    crate::arch::driver::apic::apic_timer::program_deadline_delta(delta, sample.tsc);
     #[cfg(target_arch = "riscv64")]
     crate::driver::clocksource::timer_riscv::program_deadline_delta(delta);
 }
@@ -704,12 +715,13 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, context: &mut IrqContext) {
             // Sample after acquiring the queue. A remote publisher may have
             // replaced the head while we waited for the lock.
             let event = queue.event_deadline();
-            let now = now_ns();
+            let sample = timekeeping::clockevent_sample();
+            let now = sample.monotonic;
             // Even after the last callback, commit the latest head under
             // the lock before handing programming back to publishers.
             if remaining == 0 || event.is_none_or(|deadline| deadline > now) {
                 queue.servicing = was_servicing;
-                program_next(cpu, queue, queue.effective_deadline(event), || now);
+                program_next(cpu, queue, queue.effective_deadline(event), || sample);
                 break;
             }
             let node = queue.pending.pop_first().unwrap();

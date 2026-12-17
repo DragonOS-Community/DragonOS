@@ -742,6 +742,12 @@ pub(crate) fn run_debug_selftests() -> Result<String, SystemError> {
             None => "unsupported",
         };
         report.push_str(&alloc::format!("deadline_apic_mode={name}\n"));
+        #[cfg(feature = "mm_selftest")]
+        report.push_str(&alloc::format!(
+            "deadline_paired_sample={}\n",
+            crate::arch::driver::apic::apic_timer::USED_PAIRED_SAMPLE
+                .load(core::sync::atomic::Ordering::Relaxed)
+        ));
     }
     #[cfg(all(feature = "mm_selftest", target_arch = "x86_64"))]
     match crate::arch::driver::apic::apic_timer::stop_clear_selftest() {

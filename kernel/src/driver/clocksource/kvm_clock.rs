@@ -328,18 +328,18 @@ fn clear_system_time_msr() {
 }
 
 #[inline]
-fn read_cpu_clock(cpu: ProcessorId, mode: u8) -> Option<u64> {
+fn read_cpu_clock(cpu: ProcessorId, mode: u8) -> Option<pvclock::PvclockSample> {
     with_pvti(cpu, |page| {
         pvclock::pvclock_clocksource_read_nowd(page, mode == REGISTERED_LFENCE)
     })
 }
 
 fn kvm_clock_read() -> Option<u64> {
-    local_clock_read::<false>()
+    local_clock_read::<false>().map(|sample| sample.ns)
 }
 
 #[cfg(not(feature = "pvm"))]
-pub(crate) fn snapshot_read() -> Option<u64> {
+pub(crate) fn snapshot_read() -> Option<pvclock::PvclockSample> {
     if !KVM_CLOCK_READY.load(Ordering::Acquire) || REQUIRE_TIMEKEEPER_LOCK.load(Ordering::Acquire) {
         return None;
     }
@@ -347,7 +347,7 @@ pub(crate) fn snapshot_read() -> Option<u64> {
     (!REQUIRE_TIMEKEEPER_LOCK.load(Ordering::Acquire)).then_some(now)
 }
 
-fn local_clock_read<const SNAPSHOT: bool>() -> Option<u64> {
+fn local_clock_read<const SNAPSHOT: bool>() -> Option<pvclock::PvclockSample> {
     use crate::{arch::CurrentIrqArch, exception::InterruptArch};
 
     // With local IRQs off, the CPU lookup and pvclock retry loop cannot
@@ -385,7 +385,10 @@ pub(crate) fn sched_clock_read(local_cpu: ProcessorId) -> Option<u64> {
         return None;
     }
     let now = read_cpu_clock(local_cpu, mode);
-    Some(now.expect("registered kvm-clock CPU lost its pvclock page"))
+    Some(
+        now.expect("registered kvm-clock CPU lost its pvclock page")
+            .ns,
+    )
 }
 
 /// Stop host writes before this CPU terminates or old kernel RAM is reused.

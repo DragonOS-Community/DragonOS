@@ -1,5 +1,7 @@
 use crate::{
-    arch::interrupt::TrapFrame, process::ProcessControlBlock, sched::loadavg, smp::cpu::ProcessorId,
+    process::ProcessControlBlock,
+    sched::{cputime::Tick, loadavg},
+    smp::cpu::ProcessorId,
 };
 use alloc::sync::Arc;
 
@@ -12,10 +14,10 @@ pub(crate) fn run_global_maintenance() {
 
 pub(crate) fn tick_handle_periodic(
     cpu_id: ProcessorId,
-    trap_frame: &TrapFrame,
+    charge: Tick<'_>,
     current: &Arc<ProcessControlBlock>,
 ) {
     crate::sched::clock::SchedClock::tick(cpu_id);
     crate::rcu::scheduler_tick(cpu_id, current);
-    crate::sched::scheduler_tick(cpu_id, trap_frame.is_from_user(), current);
+    crate::sched::scheduler_tick(cpu_id, charge, current);
 }

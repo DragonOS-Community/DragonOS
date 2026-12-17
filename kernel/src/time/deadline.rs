@@ -24,6 +24,7 @@ use crate::{
     exception::InterruptArch,
     libs::spinlock::SpinLock,
     mm::percpu::PerCpu,
+    sched::cputime::Tick,
     smp::{core::smp_get_processor_id, cpu::ProcessorId},
 };
 
@@ -532,13 +533,7 @@ fn take_idle(cpu: u32, time_published: bool) -> Option<u64> {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn account_idle(cpu: u32, idle: u64, skipped_ticks: u64) {
-    if skipped_ticks != 0 {
-        // Only the idle loop publishes this CPU's bit. A regular tick, if
-        // due, still runs all maintenance after these skipped boundaries.
-        crate::sched::cputime::account_tick(crate::sched::cputime::Tick::Idle(skipped_ticks));
-    }
-
+fn notify_idle_exit(cpu: u32, idle: u64) {
     if cpu != 0 && idle & 1 != 0 {
         // The IPI is asynchronous. Refresh the coarse time base locally
         // before an IRQ handler or a new task can arm a relative timer.
@@ -562,7 +557,10 @@ pub(crate) fn exit_idle(clockevent_ipi: bool) {
         queue.idle_wake = None;
         queue.consume_ticks(now_ns())
     };
-    account_idle(cpu, idle, skipped);
+    if skipped != 0 {
+        crate::sched::cputime::account_tick(Tick::Idle(skipped));
+    }
+    notify_idle_exit(cpu, idle);
     if cpu == 0 {
         run_global_maintenance();
         run_local_timer();
@@ -682,7 +680,7 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, context: &mut IrqContext) {
     }
     #[cfg(target_arch = "x86_64")]
     if let Some(mask) = idle {
-        account_idle(cpu.data(), mask, elapsed.saturating_sub(1));
+        notify_idle_exit(cpu.data(), mask);
     }
     if maintenance {
         run_global_maintenance();
@@ -691,7 +689,14 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, context: &mut IrqContext) {
     }
     let tick = fallback || elapsed != 0;
     if tick {
-        tick_handle_periodic(cpu, frame, context.current());
+        let current = context.current();
+        let charge = Tick::Current {
+            pcb: current,
+            user_tick: frame.is_from_user(),
+        };
+        #[cfg(target_arch = "x86_64")]
+        let charge = charge.after_idle(idle.is_some(), elapsed);
+        tick_handle_periodic(cpu, charge, current);
     }
     if fallback {
         OwnerGuard::local_irq_disabled(cpu).queue().next_tick = now_ns().saturating_add(TICK_NS);

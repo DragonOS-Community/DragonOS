@@ -343,51 +343,7 @@ impl Socket for TcpSocket {
             // log::debug!("TcpSocket::connect: invalid endpoint");
             return Err(SystemError::EINVAL);
         };
-        self.start_connect_scoped(endpoint)?; // Only Nonblock or error will return error.
-
-        return loop {
-            match self.check_connect() {
-                Err(SystemError::EAGAIN_OR_EWOULDBLOCK) => {
-                    // log::debug!("TcpSocket::connect: wait for Established");
-                    let mut completed = None;
-                    wq_wait_event_interruptible!(
-                        self.wait_queue(),
-                        {
-                            // 关键：不要等待 `self.inner` 变成 Established。
-                            // `self.inner` 的状态转换是由 check_connect() 完成的；
-                            // 协议栈可能已经完成握手并发出通知，但外层 inner 尚未转换。
-                            // 只等待 “inner 已 Established” 会错过这次状态变化。
-                            // 这里把 check_connect() 本身作为条件的一部分：
-                            // - 入队 waker 后再次读取协议状态并完成外层状态转换
-                            // - 即使错过了一次 wake，也不会永远睡下去
-                            if completed.is_some() {
-                                true
-                            } else {
-                                let result = self.check_connect();
-                                if matches!(result, Err(SystemError::EAGAIN_OR_EWOULDBLOCK)) {
-                                    false
-                                } else {
-                                    completed = Some(result);
-                                    true
-                                }
-                            }
-                        },
-                        {}
-                    )?;
-                    // The wait predicate performs the state transition from
-                    // Connecting. Return that exact one-shot result instead
-                    // of calling check_connect() again after it has replaced
-                    // the state with Init or Established.
-                    if let Some(result) = completed {
-                        break result;
-                    }
-                }
-                result => {
-                    // log::debug!("TcpSocket::connect: done -> {:?}", result);
-                    break result;
-                }
-            }
-        };
+        self.start_connect_scoped(endpoint)
     }
 
     fn listen(&self, backlog: usize) -> Result<(), SystemError> {

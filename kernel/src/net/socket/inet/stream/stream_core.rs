@@ -422,14 +422,14 @@ impl TcpSocket {
     /// vacancy before commit. Retry only a full-table conflict that returned
     /// the original Unbound protocol, before any connection was initiated.
     /// The attempt must release all transaction guards before returning.
-    pub(super) fn with_new_handle_capacity(
+    pub(super) fn with_new_handle_capacity<T>(
         &self,
-        mut attempt: impl FnMut() -> Result<(), SystemError>,
-    ) -> Result<(), SystemError> {
+        mut attempt: impl FnMut() -> Result<T, SystemError>,
+    ) -> Result<T, SystemError> {
         loop {
             self.prepare_new_handle_capacity()?;
             let result = attempt();
-            if result != Err(SystemError::ENOBUFS)
+            if !matches!(result, Err(SystemError::ENOBUFS))
                 || !matches!(
                     self.inner.read().as_ref(),
                     Some(inner::Inner::Init(inner::Init::Unbound(_)))

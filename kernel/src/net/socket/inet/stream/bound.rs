@@ -13,6 +13,7 @@ pub(crate) struct TcpBound {
     poll_on_drop: bool,
     /// The bind path owns a notification slot independently of connect.
     pub(super) bind_registered: bool,
+    pub(super) accept_notified: bool,
     netns: Arc<NetNamespace>,
     /// Passive-open option snapshot, transferred with the accepted handle.
     pub(super) pmtu_policies: [u8; 2],
@@ -51,6 +52,7 @@ impl TcpBound {
             handle,
             poll_on_drop: true,
             bind_registered: false,
+            accept_notified: false,
             netns,
             pmtu_policies: [1; 2],
         })

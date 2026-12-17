@@ -478,8 +478,11 @@ impl TcpSocket {
     }
 
     pub fn try_accept(&self) -> Result<(Arc<TcpSocket>, smoltcp::wire::IpEndpoint), SystemError> {
-        // Poll outside `inner`: protocol notification may acquire it again.
-        self.netns().tcp_stack().poll();
+        // peek_accept reads the live queue. Only drive pending protocol work.
+        let stack = self.netns.tcp_stack();
+        if stack.poll_due(crate::time::Instant::now().total_micros() as u64) {
+            stack.poll();
+        }
         let mut recovery = crate::mm::allocation::AllocationRecoveryState::new();
         loop {
             let (handle, identity) = {

@@ -90,14 +90,7 @@ impl TcpSocket {
             drop(inner_guard);
             let mut writer = self.inner.write();
             if let Some(inner::Inner::Listening(listening)) = writer.as_mut() {
-                listening.update_io_events(&self.pollee);
-                // Decide under the listener write lock. A later handshake
-                // publishes its own readiness through the next notification.
-                return Refresh::plain(if self.do_poll() == 0 {
-                    TcpPoll::IdleListener
-                } else {
-                    TcpPoll::Notify
-                });
+                return Refresh::plain(listening.update_io_events(&self.pollee, broadcast));
             }
             drop(writer);
             // Concurrent close changed the state; use a fresh read rather
@@ -145,7 +138,8 @@ impl TcpSocket {
 
     #[inline]
     pub fn incoming(&self) -> bool {
-        let events = EP::from_bits_truncate(self.do_poll() as u32);
+        // An earlier accept may have consumed the last child without a poll.
+        let events = self.check_io_event();
         events.contains(EP::EPOLLIN)
             || events.contains(EP::EPOLLHUP)
             || events.contains(EP::EPOLLERR)

@@ -537,6 +537,15 @@ pub struct ReceiveSpan {
     pub boundary: bool,
 }
 
+bitflags::bitflags! {
+    /// Changes awaiting delivery, independent of the current readiness level.
+    pub struct Notifications: u8 {
+        const READ = 1;
+        const PRIORITY = 2;
+        const ERROR = 4;
+    }
+}
+
 /// A Transmission Control Protocol socket.
 ///
 /// A TCP socket may passively listen for connections or actively connect to another endpoint.
@@ -567,7 +576,7 @@ pub struct Socket<'a> {
     // Consuming a notification through a shared view must not dirty the
     // socket's egress schedule. Ingress itself has exclusive access.
     #[cfg(target_has_atomic = "8")]
-    read_notification: core::sync::atomic::AtomicBool,
+    notifications: core::sync::atomic::AtomicU8,
     tx_urgent_end: Option<TcpSeqNumber>,
     tx_buffer: SocketBuffer<'a>,
     // Optional integration admission limit, independent of retained physical
@@ -815,7 +824,7 @@ impl<'a> Socket<'a> {
             urgent_inline: false,
             urgent_notification: false,
             #[cfg(target_has_atomic = "8")]
-            read_notification: core::sync::atomic::AtomicBool::new(false),
+            notifications: core::sync::atomic::AtomicU8::new(0),
             tx_urgent_end: None,
             timeout: None,
             keep_alive: None,
@@ -1681,10 +1690,9 @@ impl<'a> Socket<'a> {
 
     /// Consume the pending remote reset event, returning the pre-reset state.
     pub fn take_reset(&mut self) -> Option<State> {
-        self.reset_state().map(|state| {
-            self.pending_error = None;
-            state
-        })
+        let state = self.reset_state()?;
+        self.take_error();
+        Some(state)
     }
 
     pub fn pending_error(&self) -> Option<PendingError> {
@@ -1696,6 +1704,10 @@ impl<'a> Socket<'a> {
     }
 
     pub fn take_error(&mut self) -> Option<PendingError> {
+        #[cfg(target_has_atomic = "8")]
+        {
+            *self.notifications.get_mut() &= !Notifications::ERROR.bits();
+        }
         self.pending_error.take()
     }
 
@@ -1734,7 +1746,7 @@ impl<'a> Socket<'a> {
                 self.remote_last_ack = None;
                 self.admitted_seq_end = None;
                 self.soft_error = None;
-                self.pending_error = None;
+                self.take_error();
                 self.set_state(State::Listen);
                 self.notify_lifecycle();
             }
@@ -1745,6 +1757,7 @@ impl<'a> Socket<'a> {
                 reason: ErrorReason::Network(reason),
                 state,
             });
+            self.mark_notification(Notifications::ERROR);
             self.tx_buffer.clear();
             self.tuple = None;
             self.time_wait = None;
@@ -1755,6 +1768,7 @@ impl<'a> Socket<'a> {
                 reason: ErrorReason::Network(reason),
                 state,
             });
+            self.mark_notification(Notifications::ERROR);
         } else {
             self.soft_error = Some(reason);
         }
@@ -1792,7 +1806,7 @@ impl<'a> Socket<'a> {
         self.urgent_notification = false;
         #[cfg(target_has_atomic = "8")]
         {
-            *self.read_notification.get_mut() = false;
+            *self.notifications.get_mut() = 0;
         }
         self.tx_urgent_end = None;
         self.time_wait = None;
@@ -2402,18 +2416,36 @@ impl<'a> Socket<'a> {
         self.receive_span(0, usize::MAX).len != 0
     }
 
-    /// Claim a notification for newly contiguous payload. Only a notifier
-    /// may consume it. Readiness queries must use ordinary_can_recv instead.
-    pub fn take_read_notification(&self) -> bool {
+    fn mark_notification(&mut self, events: Notifications) {
+        #[cfg(target_has_atomic = "8")]
+        {
+            *self.notifications.get_mut() |= events.bits();
+        }
+        #[cfg(not(target_has_atomic = "8"))]
+        let _ = events;
+    }
+
+    /// Claim only the requested edges. Readiness queries must leave these
+    /// pending. The caller serializes transport changes with socket access.
+    pub fn take_notifications(&self, events: Notifications) -> Notifications {
         #[cfg(target_has_atomic = "8")]
         {
             use core::sync::atomic::Ordering::Relaxed;
-            self.read_notification.load(Relaxed) && self.read_notification.swap(false, Relaxed)
+            let mask = events.bits();
+            if self.notifications.load(Relaxed) & mask == 0 {
+                return Notifications::empty();
+            }
+            Notifications::from_bits_truncate(self.notifications.fetch_and(!mask, Relaxed) & mask)
         }
         #[cfg(not(target_has_atomic = "8"))]
         {
-            true
+            events
         }
+    }
+
+    /// Claim a notification for newly contiguous payload.
+    pub fn take_read_notification(&self) -> bool {
+        !self.take_notifications(Notifications::READ).is_empty()
     }
 
     /// Whether FIN has been accepted, independently of queued payload.
@@ -2491,6 +2523,8 @@ impl<'a> Socket<'a> {
             let start = repr.seq_number + usize::from(repr.control == TcpControl::Syn);
             if *mark >= start && *mark < start + repr.payload.len() {
                 *state = UrgentState::Valid(repr.payload[*mark - start]);
+                // The urgent pointer can precede the byte that makes OOB readable.
+                self.mark_notification(Notifications::PRIORITY);
             }
         }
     }
@@ -3199,6 +3233,7 @@ impl<'a> Socket<'a> {
                     reason: ErrorReason::Reset,
                     state: self.state,
                 });
+                self.mark_notification(Notifications::ERROR);
                 self.set_state(State::Closed);
                 self.tuple = None;
                 return None;
@@ -3552,10 +3587,7 @@ impl<'a> Socket<'a> {
                 self.rx_buffer.len() + contig_len
             );
             self.rx_buffer.enqueue_unallocated(contig_len);
-            #[cfg(target_has_atomic = "8")]
-            {
-                *self.read_notification.get_mut() = true;
-            }
+            self.mark_notification(Notifications::READ);
 
             // There's new data in rx_buffer, notify waiting task if any.
             #[cfg(feature = "async")]
@@ -3851,6 +3883,7 @@ impl<'a> Socket<'a> {
                     .map_or(ErrorReason::TimedOut, ErrorReason::Network),
                 state: self.state,
             });
+            self.mark_notification(Notifications::ERROR);
             self.set_state(State::Closed);
         } else if let Some(retransmit_delta) = self.timer.should_retransmit(now) {
             // If a retransmit timer expired, we should resend data starting at the last ACK.
@@ -12157,6 +12190,24 @@ mod test {
     }
 
     #[test]
+    fn reported_errors_have_independent_notifications() {
+        let mut s = socket_established();
+        for _ in 0..2 {
+            s.report_network_error(NetworkError::HostUnreachable, true, false);
+            assert!(s.pending_error().is_some());
+            assert_eq!(
+                s.take_notifications(Notifications::all()),
+                Notifications::ERROR
+            );
+            assert!(s.take_notifications(Notifications::all()).is_empty());
+        }
+        s.report_network_error(NetworkError::HostUnreachable, true, false);
+        assert!(s.take_error().is_some());
+        s.set_reported_network_error(NetworkError::HostUnreachable);
+        assert!(s.take_notifications(Notifications::all()).is_empty());
+    }
+
+    #[test]
     fn control_error_passive_request_policy_recycles_without_error() {
         let mut s = socket_syn_received();
         s.listen_endpoint = LOCAL_END.into();
@@ -12262,10 +12313,17 @@ mod test {
         urgent_input(&mut s, head, &[], Some(4));
         assert_eq!(s.urgent_state(), Some(UrgentState::Pending));
         assert!(s.take_urgent_notification());
+        assert!(s.take_notifications(Notifications::all()).is_empty());
         urgent_input(&mut s, head, &[], Some(4));
         assert!(!s.take_urgent_notification());
         urgent_input(&mut s, head, b"abcd", None);
         assert_eq!(s.urgent_state(), Some(UrgentState::Valid(b'd')));
+        assert!(s.take_read_notification());
+        assert_eq!(
+            s.take_notifications(Notifications::all()),
+            Notifications::PRIORITY
+        );
+        assert!(s.take_notifications(Notifications::all()).is_empty());
         assert_eq!(s.recv_head_seq(), head);
     }
 

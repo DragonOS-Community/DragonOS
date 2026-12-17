@@ -380,7 +380,7 @@ TEST(TcpListenPollSemantics, UnrelatedRefusalDoesNotRepeatEstablishedWriteEdge) 
     EXPECT_NE(event.events & EPOLLIN, 0u);
 }
 
-static void CheckUnreadInput(bool backlog) {
+static void CheckUnreadInput(bool backlog, bool full = false) {
     FdGuard listener(NewTcpSocket());
     ASSERT_GE(listener.Get(), 0);
     const uint16_t port = BindLoopback(listener.Get());
@@ -394,14 +394,16 @@ static void CheckUnreadInput(bool backlog) {
     FdGuard writer(accept(listener.Get(), nullptr, nullptr));
     ASSERT_GE(writer.Get(), 0);
     if (backlog) {
-        // Leave more data outstanding than the peer can accept, without
-        // filling the local send buffer or arming a write-space wakeup.
-        const int capacity = 512 * 1024;
+        const int capacity = full ? 8192 : 512 * 1024;
         ASSERT_EQ(setsockopt(reader.Get(), SOL_SOCKET, SO_SNDBUF, &capacity, sizeof(capacity)), 0);
         const std::string data(96 * 1024, 'x');
-        ASSERT_EQ(send(reader.Get(), data.data(), data.size(), MSG_DONTWAIT),
-                  static_cast<ssize_t>(data.size()));
-        ASSERT_NE(PollFd(reader.Get(), POLLOUT, 0).revents & POLLOUT, 0);
+        if (full) {
+            ASSERT_GT(send(reader.Get(), data.data(), data.size(), MSG_DONTWAIT), 0);
+        } else {
+            ASSERT_EQ(send(reader.Get(), data.data(), data.size(), MSG_DONTWAIT),
+                      static_cast<ssize_t>(data.size()));
+            ASSERT_NE(PollFd(reader.Get(), POLLOUT, 0).revents & POLLOUT, 0);
+        }
     }
     FdGuard reserved(NewTcpSocket());
     ASSERT_GE(reserved.Get(), 0);
@@ -426,6 +428,20 @@ static void CheckUnreadInput(bool backlog) {
         ASSERT_EQ(getsockopt(reader.Get(), IPPROTO_TCP, TCP_INFO, &info, &length), 0);
         ASSERT_GE(length, offsetof(tcp_info, tcpi_notsent_bytes) + sizeof(info.tcpi_notsent_bytes));
         ASSERT_GT(info.tcpi_notsent_bytes, 0u);
+        if (full) {
+            // The first inbound payload may acknowledge some of the send queue.
+            const std::string data(64 * 1024, 'x');
+            for (int i = 0; i < 64; ++i) {
+                if (send(reader.Get(), data.data(), data.size(), MSG_DONTWAIT) < 0) {
+                    ASSERT_EQ(errno, EAGAIN);
+                    break;
+                }
+            }
+            ASSERT_EQ(PollFd(reader.Get(), POLLOUT, 0).revents & POLLOUT, 0);
+            // Discard any wake from refilling the send buffer before the refusal.
+            ASSERT_GE(epoll_wait(epfd.Get(), &event, 1, 0), 0);
+            ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 0), 0);
+        }
     }
     FdGuard other(NewTcpSocket());
     ASSERT_GE(other.Get(), 0);
@@ -452,6 +468,67 @@ TEST(TcpListenPollSemantics, UnrelatedRefusalDoesNotReplayUnreadInput) {
 
 TEST(TcpListenPollSemantics, OutstandingSendDoesNotReplayUnreadInput) {
     CheckUnreadInput(true);
+}
+
+TEST(TcpListenPollSemantics, BlockedSendDoesNotReplayUnreadInput) {
+    CheckUnreadInput(true, true);
+}
+
+static void CheckPendingEdge(bool urgent) {
+    FdGuard listener(NewTcpSocket());
+    ASSERT_GE(listener.Get(), 0);
+    const uint16_t port = BindLoopback(listener.Get());
+    ASSERT_NE(port, 0);
+    ASSERT_EQ(listen(listener.Get(), 1), 0);
+    FdGuard client = ConnectTo(port);
+    FdGuard server(accept(listener.Get(), nullptr, nullptr));
+    ASSERT_GE(server.Get(), 0);
+    FdGuard reserved(NewTcpSocket());
+    ASSERT_GE(reserved.Get(), 0);
+    sockaddr_in addr = LoopbackAddr(BindLoopback(reserved.Get()));
+    ASSERT_NE(addr.sin_port, 0);
+    FdGuard epfd(epoll_create1(EPOLL_CLOEXEC));
+    ASSERT_GE(epfd.Get(), 0);
+    epoll_event event {};
+    const uint32_t mask = urgent ? EPOLLPRI : EPOLLERR;
+    event.events = mask | EPOLLET;
+    ASSERT_EQ(epoll_ctl(epfd.Get(), EPOLL_CTL_ADD, client.Get(), &event), 0);
+    if (urgent) {
+        ASSERT_EQ(send(server.Get(), "a", 1, MSG_OOB), 1);
+    } else {
+        linger reset {1, 0};
+        ASSERT_EQ(setsockopt(server.Get(), SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)), 0);
+        server.Reset();
+    }
+    ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
+    ASSERT_NE(event.events & mask, 0u);
+    ASSERT_NE(PollFd(client.Get(), POLLPRI, 0).revents & mask, 0u);
+    FdGuard other(NewTcpSocket());
+    ASSERT_GE(other.Get(), 0);
+    ASSERT_EQ(connect(other.Get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), -1);
+    ASSERT_EQ(errno, ECONNREFUSED);
+    EXPECT_EQ(epoll_wait(epfd.Get(), &event, 1, 20), 0);
+    if (urgent) {
+        ASSERT_EQ(send(server.Get(), "b", 1, MSG_OOB), 1);
+        ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
+        EXPECT_NE(event.events & EPOLLPRI, 0u);
+        char byte;
+        ASSERT_EQ(recv(client.Get(), &byte, 1, MSG_OOB | MSG_DONTWAIT), 1);
+        EXPECT_EQ(byte, 'b');
+    } else {
+        int error = 0;
+        socklen_t len = sizeof(error);
+        ASSERT_EQ(getsockopt(client.Get(), SOL_SOCKET, SO_ERROR, &error, &len), 0);
+        EXPECT_EQ(error, ECONNRESET);
+    }
+}
+
+TEST(TcpListenPollSemantics, UnrelatedRefusalDoesNotReplayUrgentData) {
+    CheckPendingEdge(true);
+}
+
+TEST(TcpListenPollSemantics, UnrelatedRefusalDoesNotReplayReset) {
+    CheckPendingEdge(false);
 }
 
 TEST(TcpListenPollSemantics, UnrelatedRefusalDoesNotReplayPeerFin) {

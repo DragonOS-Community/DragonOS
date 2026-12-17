@@ -1674,36 +1674,34 @@ impl Established {
                 if socket.pending_error().is_some() {
                     events |= EPollEventType::EPOLLERR;
                 }
-                // Claim the input edge under the transport lock even when
-                // write recovery or an error also requires notification.
-                let new_input = broadcast && readable && socket.take_read_notification();
                 let writable = events.contains(EPollEventType::EPOLLOUT);
                 if !writable {
                     self.arm_write_wakeup();
                 }
                 let mut action = super::TcpPoll::Notify;
-                // Local shutdown publishes its own notification. Later polls
-                // must still deliver peer FIN, new data and write recovery.
-                if broadcast
-                    && (fin_received
-                        || !shutdown.is_empty()
-                        || (writable && state == tcp::State::Established))
-                {
+                if broadcast {
+                    use tcp::Notifications;
+                    // Claim under the transport lock, even when a concurrent
+                    // close or write recovery requires a full notification.
+                    let changed = socket.take_notifications(Notifications::all());
                     let new_close = fin_received && self.claim_close(write_closed);
                     let write_ready =
                         !write_closed && writable && self.write_pending.load(Ordering::Relaxed);
                     if write_ready {
                         self.write_pending.store(false, Ordering::Relaxed);
                     }
-                    if !new_close
-                        && !write_ready
-                        && !events.intersects(EPollEventType::EPOLLERR | EPollEventType::EPOLLPRI)
-                        && ((!readable && !fin_received) || socket.urgent_state().is_none())
-                    {
-                        action = if new_input {
-                            super::TcpPoll::Readable
-                        } else {
+                    if !new_close && !write_ready && !changed.contains(Notifications::ERROR) {
+                        let mut input = EPollEventType::empty();
+                        if readable && changed.contains(Notifications::READ) {
+                            input |= EPollEventType::EPOLLIN | EPollEventType::EPOLLRDNORM;
+                        }
+                        if changed.contains(Notifications::PRIORITY) {
+                            input |= events & EPollEventType::EPOLLPRI;
+                        }
+                        action = if input.is_empty() {
                             super::TcpPoll::WaitersOnly
+                        } else {
+                            super::TcpPoll::Input(input)
                         };
                     }
                 }

@@ -509,6 +509,52 @@ static void CheckUnreadInput(bool backlog, bool full = false) {
     EXPECT_NE(event.events & EPOLLRDHUP, 0u);
 }
 
+TEST(TcpListenPollSemantics, SuccessfulSendDoesNotReplayUnreadInput) {
+    FdGuard listener(NewTcpSocket());
+    ASSERT_GE(listener.Get(), 0);
+    const uint16_t port = BindLoopback(listener.Get());
+    ASSERT_EQ(listen(listener.Get(), 1), 0);
+    FdGuard client = ConnectTo(port);
+    FdGuard peer(accept(listener.Get(), nullptr, nullptr));
+    ASSERT_GE(peer.Get(), 0);
+    FdGuard epfd(epoll_create1(EPOLL_CLOEXEC));
+    ASSERT_GE(epfd.Get(), 0);
+    epoll_event event {};
+    event.events = EPOLLIN | EPOLLET;
+    ASSERT_EQ(epoll_ctl(epfd.Get(), EPOLL_CTL_ADD, client.Get(), &event), 0);
+    ASSERT_EQ(send(peer.Get(), "a", 1, 0), 1);
+    ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
+    ASSERT_NE(event.events & EPOLLIN, 0u);
+
+    auto check_reply = [&](int flags, bool uncork) {
+        ASSERT_EQ(send(client.Get(), "x", 1, flags), 1);
+        if (uncork) {
+            const int off = 0;
+            ASSERT_EQ(setsockopt(client.Get(), IPPROTO_TCP, TCP_CORK, &off, sizeof(off)), 0);
+        }
+        ASSERT_EQ(PollFd(peer.Get(), POLLIN, 2000).ret, 1);
+        char byte;
+        ASSERT_EQ(recv(peer.Get(), &byte, 1, MSG_DONTWAIT), 1);
+        ASSERT_EQ(byte, 'x');
+        EXPECT_EQ(epoll_wait(epfd.Get(), &event, 1, 0), 0);
+    };
+    ASSERT_NO_FATAL_FAILURE(check_reply(0, false));
+    ASSERT_NO_FATAL_FAILURE(check_reply(MSG_DONTWAIT, false));
+    const int on = 1;
+    ASSERT_EQ(setsockopt(client.Get(), IPPROTO_TCP, TCP_CORK, &on, sizeof(on)), 0);
+    // Let the timer flush one reply, then push the next one explicitly.
+    ASSERT_NO_FATAL_FAILURE(check_reply(0, false));
+    ASSERT_NO_FATAL_FAILURE(check_reply(MSG_DONTWAIT, true));
+
+    ASSERT_EQ(send(peer.Get(), "b", 1, 0), 1);
+    ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
+    ASSERT_NE(event.events & EPOLLIN, 0u);
+    char bytes[2];
+    ASSERT_EQ(recv(client.Get(), bytes, sizeof(bytes), MSG_DONTWAIT), 2);
+    EXPECT_EQ(bytes[0], 'a');
+    EXPECT_EQ(bytes[1], 'b');
+}
+
 TEST(TcpListenPollSemantics, UnrelatedRefusalDoesNotReplayUnreadInput) {
     CheckUnreadInput(false);
 }

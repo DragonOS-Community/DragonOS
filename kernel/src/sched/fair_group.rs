@@ -16,6 +16,14 @@ use super::{
     cpu_is_online, cpu_rq, DequeueFlag, EnqueueFlag, LoadWeight, OnRq, SchedClass, TaskGroup,
 };
 
+/// The only group state needed for PELT publication and reweighting.
+/// Each leaf holds a reference, with no edge back to the group or its queues.
+#[derive(Debug)]
+pub(super) struct GroupLoad {
+    pub(super) shares: AtomicU64,
+    pub(super) load_avg: AtomicU64,
+}
+
 impl TaskGroup {
     /// Allocate an unpublished non-root group. Parent None denotes root.
     pub(crate) fn try_new(parent: Option<Arc<TaskGroup>>) -> Result<Arc<Self>, SystemError> {
@@ -49,8 +57,11 @@ impl TaskGroup {
             entities,
             cfs,
             parent,
-            shares: AtomicU64::new(LoadWeight::NICE_0_LOAD),
-            load_avg: AtomicU64::new(0),
+            load: Arc::try_new(GroupLoad {
+                shares: AtomicU64::new(LoadWeight::NICE_0_LOAD),
+                load_avg: AtomicU64::new(0),
+            })
+            .map_err(|_| SystemError::ENOMEM)?,
             idle: AtomicBool::new(false),
             children: core::array::from_fn(|_| crate::libs::spinlock::SpinLock::new(Vec::new())),
             bandwidth: crate::libs::lazy_init::Lazy::new(),
@@ -62,7 +73,7 @@ impl TaskGroup {
             .map_err(|_| SystemError::ENOMEM)?;
         group.bandwidth.init(bandwidth);
         for leaf in &group.cfs {
-            leaf.force_mut().set_task_group(weak.clone());
+            leaf.force_mut().set_task_group(&group);
         }
         // Parent registries are deliberately untouched until the entire
         // controller transaction has prepared all groups and reserved capacity.
@@ -158,8 +169,9 @@ impl TaskGroup {
         self.parent.clone()
     }
 
+    #[cfg(feature = "sched_selftest")]
     pub(crate) fn shares(&self) -> u64 {
-        self.shares.load(Ordering::Relaxed)
+        self.load.shares.load(Ordering::Relaxed)
     }
 
     pub(crate) fn is_idle(&self) -> bool {
@@ -177,7 +189,7 @@ impl TaskGroup {
 
     fn apply_shares(&self, shares: u64) {
         // Linux MIN_SHARES/MAX_SHARES, in internal scaled units.
-        self.shares.store(
+        self.load.shares.store(
             shares.clamp(LoadWeight::scale_load(2), LoadWeight::scale_load(262144)),
             Ordering::Relaxed,
         );

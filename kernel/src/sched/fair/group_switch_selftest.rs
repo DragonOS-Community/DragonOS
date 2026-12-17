@@ -76,6 +76,28 @@ fn bandwidth_walk() -> Result<bool, SystemError> {
     Ok(ok)
 }
 
+// The queues are private and have never been linked into a live rq.
+fn shared_group_load() -> Result<bool, SystemError> {
+    let group = TaskGroup::try_new(None)?;
+    let first = &group.cfs[0];
+    let second = &group.cfs[1];
+    let shares = group.shares();
+    for queue in [first, second] {
+        queue.force_mut().avg.load_avg = 128;
+        queue.force_mut().update_task_group_load_avg();
+    }
+    let mut ok = first.group_shares() == shares / 2 && second.group_shares() == shares / 2;
+    first.force_mut().avg.load_avg = 129;
+    first.force_mut().update_task_group_load_avg();
+    ok &= group.load.load_avg.load(Ordering::Relaxed) == 256;
+    let mut rq = CpuRunQueue::new(ProcessorId::new(0));
+    for _ in 0..2 {
+        first.retire_group(&mut rq, &group.entities[0]);
+        ok &= group.load.load_avg.load(Ordering::Relaxed) == 128 && second.group_shares() == shares;
+    }
+    Ok(ok)
+}
+
 // Bind only unpublished CPU-zero queues to the synthetic runqueue.
 fn blocked_branch() -> Result<bool, SystemError> {
     const PERIOD: u64 = 1 << 20;
@@ -142,7 +164,7 @@ fn blocked_branch() -> Result<bool, SystemError> {
     ok &= frozen.is_none()
         && queues.iter().all(|q| q.pelt_node.is_none())
         && child.avg.last_update_time == PERIOD
-        && bottom.load_avg.load(Ordering::Relaxed) == 128;
+        && bottom.load.load_avg.load(Ordering::Relaxed) == 128;
     for queue in [&parent, &child] {
         queue.force_mut().throttled_count = 0;
         queue.force_mut().throttled_clock_pelt_time = 8 * PERIOD;
@@ -161,13 +183,13 @@ fn blocked_branch() -> Result<bool, SystemError> {
             .iter()
             .all(|se| se.avg.load_avg > 0 && se.avg.runnable_avg > 0 && se.avg.util_avg > 0)
         && (1..128).contains(&contribution)
-        && bottom.load_avg.load(Ordering::Relaxed) == contribution;
+        && bottom.load.load_avg.load(Ordering::Relaxed) == contribution;
 
     // Retirement can precede the last dequeue. Only the first eligible
     // retirement may subtract the outstanding blocked contribution.
     child.force_mut().h_nr_running = 1;
     child.retire_group(locked, &entity);
-    ok &= child.pelt_node.is_none() && bottom.load_avg.load(Ordering::Relaxed) == contribution;
+    ok &= child.pelt_node.is_none() && bottom.load.load_avg.load(Ordering::Relaxed) == contribution;
     task.force_mut()
         .update_load_avg(child.force_mut(), 33 * PERIOD);
     child.force_mut().detach_entity_load_avg(&task);
@@ -175,9 +197,9 @@ fn blocked_branch() -> Result<bool, SystemError> {
     bottom.retired.store(true, Ordering::Release);
     top.retired.store(true, Ordering::Release);
     CompletelyFairScheduler::retire_ancestors(locked, Some(bottom.clone()));
-    ok &= child.pelt_node.is_some() && bottom.load_avg.load(Ordering::Relaxed) == 0;
+    ok &= child.pelt_node.is_some() && bottom.load.load_avg.load(Ordering::Relaxed) == 0;
     CompletelyFairScheduler::retire_ancestors(locked, Some(bottom.clone()));
-    ok &= bottom.load_avg.load(Ordering::Relaxed) == 0 && child.tg_load_avg_contrib == 0;
+    ok &= bottom.load.load_avg.load(Ordering::Relaxed) == 0 && child.tg_load_avg_contrib == 0;
     ok &= entity.avg.last_update_time == 0 && parent.avg.util_avg == 0;
     ok &= ancestor.avg.last_update_time == 0 && root.avg.util_avg == 0;
     // Queue and entity sums round independently during decay. Allow any
@@ -340,7 +362,7 @@ pub(crate) fn run() -> Result<Report, SystemError> {
     let dead_queues = [Arc::downgrade(&root), Arc::downgrade(&child)];
     let dead_rq = Arc::downgrade(&rq);
     let mut report = Report {
-        blocked_branch: bandwidth_walk()? && blocked_branch()?,
+        blocked_branch: bandwidth_walk()? && shared_group_load()? && blocked_branch()?,
         current_accounting: current_accounting(&one)? && virtual_time_wrap(&rq)?,
         ..Report::default()
     };

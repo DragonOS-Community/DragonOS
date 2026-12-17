@@ -302,6 +302,7 @@ pub struct CfsRunQueue {
     rq: Weak<CpuRunQueue>,
     /// 拥有此队列的taskgroup
     task_group: Weak<TaskGroup>,
+    group_load: Option<Arc<super::fair_group::GroupLoad>>,
     tg_load_avg_contrib: u64,
     /// Empty while this queue's unique prepared node is owned by its rq list.
     pelt_node: Option<Box<PeltNode>>,
@@ -365,6 +366,7 @@ impl CfsRunQueue {
             avg: SchedulerAvg::default(),
             rq: Weak::new(),
             task_group: Weak::new(),
+            group_load: None,
             tg_load_avg_contrib: 0,
             pelt_node: Some(pelt_node),
             throttle_next: None,
@@ -420,8 +422,9 @@ impl CfsRunQueue {
         self.rq = rq;
     }
 
-    pub(crate) fn set_task_group(&mut self, group: Weak<TaskGroup>) {
-        self.task_group = group;
+    pub(crate) fn set_task_group(&mut self, group: &Arc<TaskGroup>) {
+        self.task_group = Arc::downgrade(group);
+        self.group_load = Some(group.load.clone());
     }
 
     fn pelt_is_decayed(&self) -> bool {
@@ -436,12 +439,9 @@ impl CfsRunQueue {
     }
 
     fn update_task_group_load_avg(&mut self) {
-        if let Some(group) = self.task_group_optional() {
-            self.publish_group_load(&group);
-        }
-    }
-
-    fn publish_group_load(&mut self, group: &TaskGroup) {
+        let Some(group) = &self.group_load else {
+            return;
+        };
         let load = self.avg.load_avg as u64;
         let old = self.tg_load_avg_contrib;
         if load.abs_diff(old) <= old / 64 {
@@ -456,8 +456,8 @@ impl CfsRunQueue {
     }
 
     fn group_shares(&self) -> u64 {
-        let group = self.task_group();
-        let shares = group.shares();
+        let group = self.group_load.as_ref().expect("group entity has no load");
+        let shares = group.shares.load(Ordering::Relaxed);
         let load = LoadWeight::scale_load_down(self.load.weight).max(self.avg.load_avg as u64);
         let total = group
             .load_avg
@@ -542,7 +542,7 @@ impl CfsRunQueue {
         // Updating the parent can propagate back into this child. Borrow
         // it exclusively only after the entire ancestor walk has finished.
         let leaf = self.force_mut();
-        if let Some(group) = leaf.task_group.upgrade() {
+        if let Some(group) = &leaf.group_load {
             group
                 .load_avg
                 .fetch_sub(leaf.tg_load_avg_contrib, Ordering::Relaxed);
@@ -1655,8 +1655,8 @@ impl CompletelyFairScheduler {
             if binding.throttled_count == 0 {
                 let leaf = binding.force_mut();
                 leaf.update_self_load_avg(leaf.pelt_clock_with(|| rq_now));
-                if let Some(group) = &group {
-                    leaf.publish_group_load(group);
+                if group.is_some() {
+                    leaf.update_task_group_load_avg();
                 }
                 if leaf.nr_running == 0 {
                     leaf.update_idle_clock_pelt();

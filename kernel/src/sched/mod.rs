@@ -303,8 +303,7 @@ pub struct TaskGroup {
     /// 父节点
     pub(crate) parent: Option<Arc<TaskGroup>>,
 
-    pub(crate) shares: core::sync::atomic::AtomicU64,
-    pub(crate) load_avg: core::sync::atomic::AtomicU64,
+    load: Arc<fair_group::GroupLoad>,
     pub(crate) idle: core::sync::atomic::AtomicBool,
     pub(crate) children: [SpinLock<Vec<Weak<TaskGroup>>>; PerCpu::MAX_CPU_NUM as usize],
     /// Initialized exactly once before this group is registered or published.

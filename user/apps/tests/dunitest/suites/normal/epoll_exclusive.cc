@@ -365,6 +365,95 @@ TEST(EpollExclusive, HangupBroadcastsToAllExclusiveWaiters) {
     CheckSharedSource(false, 2, false, SourceChange::Hangup);
 }
 
+TEST(EpollExclusive, NestedDepthIncludesBothSidesOfNewEdge) {
+    const int orders[][5] = {{0, 1, 2, 3, 4}, {4, 3, 2, 1, 0}, {0, 1, 4, 3, 2}};
+    for (const auto& order : orders) {
+        int fd[6];
+        for (int& entry : fd) {
+            entry = epoll_create1(EPOLL_CLOEXEC);
+            ASSERT_GE(entry, 0);
+        }
+        epoll_event ev = {};
+        ev.events = EPOLLIN;
+        for (int i = 0; i < 5; ++i) {
+            const int edge = order[i];
+            const int rc = epoll_ctl(fd[edge], EPOLL_CTL_ADD, fd[edge + 1], &ev);
+            if (i == 4) {
+                EXPECT_EQ(-1, rc);
+                EXPECT_EQ(ELOOP, errno);
+            } else {
+                EXPECT_EQ(0, rc);
+            }
+        }
+        for (int entry : fd) {
+            close(entry);
+        }
+    }
+}
+
+TEST(EpollExclusive, NestedDepthUsesLongestSharedPath) {
+    int fd[6];
+    for (int& entry : fd) {
+        entry = epoll_create1(EPOLL_CLOEXEC);
+        ASSERT_GE(entry, 0);
+    }
+    epoll_event ev = {};
+    ev.events = EPOLLIN;
+    // The shortcut to the shared vertex must not hide the four-edge chain.
+    for (int i = 1; i < 5; ++i) {
+        EXPECT_EQ(0, epoll_ctl(fd[i], EPOLL_CTL_ADD, fd[i + 1], &ev));
+    }
+    EXPECT_EQ(0, epoll_ctl(fd[1], EPOLL_CTL_ADD, fd[4], &ev));
+    EXPECT_EQ(-1, epoll_ctl(fd[0], EPOLL_CTL_ADD, fd[1], &ev));
+    EXPECT_EQ(ELOOP, errno);
+    EXPECT_EQ(0, epoll_ctl(fd[2], EPOLL_CTL_DEL, fd[3], nullptr));
+    EXPECT_EQ(0, epoll_ctl(fd[0], EPOLL_CTL_ADD, fd[1], &ev));
+    for (int entry : fd) {
+        close(entry);
+    }
+}
+
+TEST(EpollExclusive, ConcurrentNestedAddsPublishOnlyOneDirection) {
+    for (int round = 0; round < 32; ++round) {
+        Pipe source;
+        Pipe other;
+        ASSERT_TRUE(source.valid() && other.valid());
+        Waiter a(source.reader(), EPOLLIN);
+        Waiter b(other.reader(), EPOLLIN);
+        ASSERT_TRUE(a.valid() && b.valid());
+        std::atomic<int> arrived{0};
+        int result[2] = {};
+        const int fd[] = {a.fd(), b.fd()};
+        auto add = [&](int i) {
+            epoll_event ev = {};
+            ev.events = EPOLLIN;
+            ev.data.u64 = 3;
+            ++arrived;
+            while (arrived.load() != 2) {
+                std::this_thread::yield();
+            }
+            if (epoll_ctl(fd[i], EPOLL_CTL_ADD, fd[1 - i], &ev) != 0) {
+                result[i] = errno;
+            }
+        };
+        std::thread worker(add, 0);
+        add(1);
+        worker.join();
+        const int outer = result[0] == 0 ? 0 : 1;
+        ASSERT_EQ(0, result[outer]);
+        ASSERT_EQ(ELOOP, result[1 - outer]);
+        ASSERT_EQ(0, epoll_ctl(fd[outer], EPOLL_CTL_DEL, fd[1 - outer], nullptr));
+        ASSERT_TRUE(outer == 0 ? other.notify() : source.notify());
+        epoll_event ev = {};
+        ASSERT_EQ(0, epoll_wait(fd[outer], &ev, 1, 0));
+        ev.events = EPOLLIN;
+        ev.data.u64 = 3;
+        ASSERT_EQ(0, epoll_ctl(fd[outer], EPOLL_CTL_ADD, fd[1 - outer], &ev));
+        ASSERT_EQ(1, epoll_wait(fd[outer], &ev, 1, 0));
+        EXPECT_EQ(3u, ev.data.u64);
+    }
+}
+
 TEST(EpollExclusive, OrdinaryNestedEpollPropagatesReadiness) {
     Pipe source;
     ASSERT_TRUE(source.valid());

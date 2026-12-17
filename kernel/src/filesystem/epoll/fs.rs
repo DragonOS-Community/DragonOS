@@ -130,8 +130,7 @@ impl PollableInode for EPollInode {
         epitem: Arc<super::EPollItem>,
         _private_data: &FilePrivateData,
     ) -> Result<(), SystemError> {
-        let poll_epitems = { self.epoll.0.lock().poll_epitems.clone() };
-        poll_epitems.add(epitem);
+        self.epoll.0.lock().add_observer(epitem);
         Ok(())
     }
 
@@ -140,7 +139,6 @@ impl PollableInode for EPollInode {
         epitem: &Arc<super::EPollItem>,
         _private_data: &FilePrivateData,
     ) -> Result<(), SystemError> {
-        let poll_epitems = { self.epoll.0.lock().poll_epitems.clone() };
-        poll_epitems.remove(epitem)
+        self.epoll.0.lock().remove_observer(epitem)
     }
 }

@@ -19,7 +19,7 @@ use smoltcp;
 use smoltcp::socket::tcp;
 use system_error::SystemError;
 
-use super::registration::ConnectingRegistration;
+use super::registration::{ActiveOpen, OpenState};
 
 // pub const DEFAULT_METADATA_BUF_SIZE: usize = 1024;
 pub const DEFAULT_RX_BUF_SIZE: usize = 128 * 1024;
@@ -333,7 +333,7 @@ impl Init {
         self,
         remote_endpoint: smoltcp::wire::IpEndpoint,
         owner: &super::TcpSocket,
-        registration: ConnectingRegistration,
+        registration: ActiveOpen,
     ) -> Result<Connecting, (Self, SystemError)> {
         let netns = &owner.netns;
         let device_binding = &owner.device_binding;
@@ -655,7 +655,7 @@ pub struct Connecting {
     inner: super::bound::TcpBound,
     reservation: TcpPortReservation,
     ver: smoltcp::wire::IpVersion,
-    registration: ConnectingRegistration,
+    registration: ActiveOpen,
     result: RwSem<ConnectResult>,
     local: smoltcp::wire::IpEndpoint,
     remote: smoltcp::wire::IpEndpoint,
@@ -663,11 +663,11 @@ pub struct Connecting {
 
 impl Connecting {
     pub(super) fn active_open_id(&self) -> u64 {
-        self.registration.0.id()
+        self.registration.id()
     }
     fn new(
         inner: super::bound::TcpBound,
-        registration: ConnectingRegistration,
+        registration: ActiveOpen,
         local: smoltcp::wire::IpEndpoint,
         remote: smoltcp::wire::IpEndpoint,
         reservation: TcpPortReservation,
@@ -723,12 +723,28 @@ impl Connecting {
         matches!(*self.result.read(), ConnectResult::Connected)
     }
 
-    pub fn is_transport_established(&self) -> bool {
-        self.with(|socket| {
-            matches!(
-                socket.state(),
-                tcp::State::Established | tcp::State::CloseWait
-            )
+    /// The socket writer excludes error consumers. Test and abort under
+    /// one transport lock so a reset cannot be overwritten in between.
+    pub(super) fn prepare_shutdown(&mut self, abort_pending: bool) -> tcp::State {
+        let result = self.result.get_mut();
+        let open = &mut self.registration;
+        self.inner.with_mut(|socket: &mut tcp::Socket| {
+            let state = socket.state();
+            Self::refresh_result(socket, result);
+            match state {
+                tcp::State::Closed if open.state == OpenState::Pending => {
+                    open.state = OpenState::Disconnecting;
+                }
+                tcp::State::SynSent | tcp::State::SynReceived
+                    if abort_pending && matches!(result, ConnectResult::Connecting) =>
+                {
+                    open.state = OpenState::Aborted;
+                    *result = ConnectResult::failed(SystemError::ECONNRESET);
+                    socket.abort();
+                }
+                _ => {}
+            }
+            state
         })
     }
 
@@ -922,10 +938,6 @@ impl Connecting {
             *self.result.read(),
             ConnectResult::Failed { error: None, .. }
         )
-    }
-
-    pub fn set_shutdown_reset(&self) {
-        *self.result.write() = ConnectResult::failed(SystemError::ECONNRESET);
     }
 }
 
@@ -1385,10 +1397,7 @@ pub struct Established {
     local: smoltcp::wire::IpEndpoint,
     peer: smoltcp::wire::IpEndpoint,
     reservation: Option<TcpPortReservation>,
-    connecting_registration: Option<ConnectingRegistration>,
-    /// Linux socket::state confirmation is independent of TCP transport state.
-    /// Protected by TcpSocket::inner; I/O and readiness do not acknowledge it.
-    connect_confirmed: bool,
+    connecting_registration: Option<ActiveOpen>,
     // Serialized by the transport lock or an exclusive inner guard.
     // A readiness query may arm a write wakeup but must not consume it.
     write_pending: AtomicBool,
@@ -1426,7 +1435,6 @@ impl Established {
             peer,
             reservation,
             connecting_registration: None,
-            connect_confirmed: true,
             write_pending: AtomicBool::new(false),
         }
     }
@@ -1434,27 +1442,40 @@ impl Established {
     fn new_with_connecting_registration(
         inner: super::bound::TcpBound,
         reservation: Option<TcpPortReservation>,
-        registration: ConnectingRegistration,
+        registration: ActiveOpen,
         local: smoltcp::wire::IpEndpoint,
         peer: smoltcp::wire::IpEndpoint,
     ) -> Self {
         let mut established = Self::with_endpoints(inner, reservation, local, peer);
         established.connecting_registration = Some(registration);
-        established.connect_confirmed = false;
         established.arm_write_wakeup();
         established
     }
 
     pub fn connect_confirmed(&self) -> bool {
-        self.connect_confirmed
+        self.connecting_registration
+            .as_ref()
+            .is_none_or(|open| open.state == OpenState::Confirmed)
     }
 
     pub fn confirm_connect(&mut self) {
-        self.connect_confirmed = true;
+        if let Some(open) = &mut self.connecting_registration {
+            open.state = OpenState::Confirmed;
+        }
+    }
+
+    pub(super) fn mark_closed_open(&mut self) -> bool {
+        if let Some(open) = &mut self.connecting_registration {
+            if open.state != OpenState::Confirmed {
+                open.state = OpenState::Disconnecting;
+                return true;
+            }
+        }
+        false
     }
 
     pub(super) fn finish_connect(&mut self) -> Result<(), SystemError> {
-        if !self.connect_confirmed {
+        if !self.connect_confirmed() {
             if let Some(error) = self.inner.update_if(
                 |socket| socket.state() == tcp::State::Closed,
                 |socket| {
@@ -1658,13 +1679,21 @@ pub enum Inner {
 }
 
 impl Inner {
-    /// Active opens retain their unique registration through confirmation.
-    pub(super) fn active_open_id(&self) -> Option<u64> {
+    fn active_open(&self) -> Option<&ActiveOpen> {
         match self {
-            Self::Connecting(conn) => Some(conn.active_open_id()),
-            Self::Established(es) => es.connecting_registration.as_ref().map(|reg| reg.0.id()),
+            Self::Connecting(conn) => Some(&conn.registration),
+            Self::Established(es) => es.connecting_registration.as_ref(),
             _ => None,
         }
+    }
+
+    pub(super) fn active_open_id(&self) -> Option<u64> {
+        self.active_open().map(ActiveOpen::id)
+    }
+
+    pub(super) fn disconnecting(&self) -> bool {
+        self.active_open()
+            .is_some_and(|open| open.state == OpenState::Disconnecting)
     }
 
     /// The caller observed a successful handshake under this same writer.

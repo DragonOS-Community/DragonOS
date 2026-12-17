@@ -655,7 +655,7 @@ impl TcpSocket {
         self.begin_open(
             &mut writer,
             remote_endpoint,
-            super::registration::ConnectingRegistration(published),
+            super::registration::ActiveOpen::new(published),
         )?;
         let nonblock = self.is_nonblock();
         drop(writer);
@@ -674,7 +674,7 @@ impl TcpSocket {
         &self,
         state: &mut Option<inner::Inner>,
         remote: smoltcp::wire::IpEndpoint,
-        registration: super::registration::ConnectingRegistration,
+        registration: super::registration::ActiveOpen,
     ) -> Result<(), SystemError> {
         let policy = match remote.addr.version() {
             smoltcp::wire::IpVersion::Ipv4 => &self.options.ip_mtu_discover,
@@ -710,7 +710,11 @@ impl TcpSocket {
         retry: bool,
     ) -> Result<ConnectProgress, SystemError> {
         use inner::Inner;
-        match writer.as_ref().expect("TCP state is present") {
+        let current = writer.as_ref().expect("TCP state is present");
+        if retry && current.disconnecting() {
+            return Err(SystemError::EINVAL);
+        }
+        match current {
             Inner::Connecting(conn) => match conn.completion() {
                 None => {
                     let id = conn.active_open_id();
@@ -767,13 +771,15 @@ impl TcpSocket {
             return Err(SystemError::EINVAL);
         }
 
-        if how.contains(ShutdownBit::SHUT_WR) {
-            if let Err(e) = self.flush_cork_buffer() {
-                if e != SystemError::EAGAIN_OR_EWOULDBLOCK {
-                    return Err(e);
-                }
-            }
-        }
+        // A deferred send may see EPIPE after an unconfirmed open was
+        // reset. Resolve the closed descriptor before returning that error.
+        let flush_error = if how.contains(ShutdownBit::SHUT_WR) {
+            self.flush_cork_buffer()
+                .err()
+                .filter(|e| *e != SystemError::EAGAIN_OR_EWOULDBLOCK)
+        } else {
+            None
+        };
 
         let mut post_poll = None;
 
@@ -800,18 +806,40 @@ impl TcpSocket {
             cork_buf = self.cork_buf.lock();
             writer = self.inner.write();
         }
+        use smoltcp::socket::tcp::State;
+        let closed_open = match writer.as_mut() {
+            Some(inner::Inner::Established(es)) => match es.with(|socket| socket.state()) {
+                State::Closed if es.mark_closed_open() => true,
+                State::Closed | State::TimeWait => {
+                    return Err(flush_error.unwrap_or(SystemError::ENOTCONN))
+                }
+                _ => false,
+            },
+            Some(inner::Inner::Connecting(conn)) => {
+                match conn.prepare_shutdown(flush_error.is_none()) {
+                    State::Closed => true,
+                    State::Established | State::CloseWait => {
+                        inner::Inner::promote_connected(&mut writer);
+                        false
+                    }
+                    State::SynSent | State::SynReceived => false,
+                    _ => return Err(flush_error.unwrap_or(SystemError::ENOTCONN)),
+                }
+            }
+            _ => false,
+        };
+        if closed_open {
+            drop(writer);
+            drop(cork_buf);
+            self.notify();
+            return Err(SystemError::ENOTCONN);
+        }
+        if let Some(error) = flush_error {
+            return Err(error);
+        }
         let inner = writer.take().expect("Tcp inner::Inner is None");
-
         let (replace, record_bits) = match inner {
             inner::Inner::Established(mut established) => {
-                let state = established.with(|socket| socket.state());
-                if matches!(
-                    state,
-                    smoltcp::socket::tcp::State::TimeWait | smoltcp::socket::tcp::State::Closed
-                ) {
-                    writer.replace(inner::Inner::Established(established));
-                    return Err(SystemError::ENOTCONN);
-                }
                 established.confirm_connect();
 
                 if how.contains(ShutdownBit::SHUT_WR) && !self.is_send_shutdown() {
@@ -879,37 +907,11 @@ impl TcpSocket {
                 }
             }
             inner::Inner::Connecting(connecting) => {
-                if connecting.is_transport_established() {
-                    let mut established = unsafe { connecting.into_established() };
-                    established.confirm_connect();
-
-                    if how.contains(ShutdownBit::SHUT_WR) {
-                        self.send_fin_deferred
-                            .store(!cork_buf.is_empty(), core::sync::atomic::Ordering::Relaxed);
-                        if cork_buf.is_empty() {
-                            established.with_mut(|socket| socket.close());
-                        }
-                        post_poll = Some(PostPoll::Shutdown(established.stack().clone()));
-                    }
-
-                    (inner::Inner::Established(established), how)
-                } else {
-                    connecting.set_shutdown_reset();
-                    connecting.with_mut(|socket| socket.abort());
-                    post_poll = Some(PostPoll::Abort(connecting.stack().clone()));
-
-                    // For still-connecting sockets, only SHUT_WR is meaningful for
-                    // user-visible send() behavior (EPIPE). Recording SHUT_RD would
-                    // incorrectly make recv() return EOF on an unconnected stream socket.
-                    (
-                        inner::Inner::Connecting(connecting),
-                        if how.contains(ShutdownBit::SHUT_WR) {
-                            ShutdownBit::SHUT_WR
-                        } else {
-                            ShutdownBit::from_bits_truncate(0)
-                        },
-                    )
-                }
+                post_poll = Some(PostPoll::Abort(connecting.stack().clone()));
+                (
+                    inner::Inner::Connecting(connecting),
+                    ShutdownBit::from_flags(false, how.is_send_shutdown()),
+                )
             }
             other => {
                 writer.replace(other);

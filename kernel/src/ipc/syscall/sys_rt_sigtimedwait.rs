@@ -133,9 +133,8 @@ fn wait_for_signal(
             return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
         }
 
-        // A sibling may have consumed a shared signal. Retry against the
-        // original deadline unless there is still work for this task.
-        pcb.recalc_sigpending();
+        // Dequeue already recomputed pending state under both queue locks.
+        // Retry against the original deadline after a sibling consumes a signal.
         if Signal::pending_stop_or_freeze(&pcb)
             || (pcb.has_pending_signal_fast() && has_other_unblocked_signal(awaited))
         {

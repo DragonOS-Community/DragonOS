@@ -14,7 +14,7 @@ use system_error::SystemError;
 use crate::{
     arch::ipc::signal::{SigSet, Signal},
     cgroup::memory::{accounting::KernelByteKind, object::ObjectAccount, owned::OwnedBox},
-    ipc::signal_types::{SigCode, SigInfo, SigPending, SignalFlags},
+    ipc::signal_types::{SigCode, SigPending, SignalFlags},
     libs::rwlock::{RwLock, RwLockReadGuard, RwLockWriteGuard},
     libs::spinlock::{SpinLock, SpinLockGuard},
     libs::wait_queue::WaitQueue,

@@ -54,10 +54,6 @@ impl ProcessSignalState {
         false
     }
 
-    pub fn shared_pending_dequeue(&self, mask: &SigSet) -> (Signal, Option<SigInfo>) {
-        self.body.pending.lock_irqsave().dequeue_signal(mask)
-    }
-
     pub fn shared_pending_signal_insert(&self, sig: Signal) {
         self.body
             .pending

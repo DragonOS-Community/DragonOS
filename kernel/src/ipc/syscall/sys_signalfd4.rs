@@ -1,6 +1,7 @@
 use crate::arch::interrupt::TrapFrame;
 use crate::arch::syscall::nr::SYS_SIGNALFD4;
 use crate::filesystem::vfs::file::{File, FileFlags};
+use crate::filesystem::vfs::FilePrivateData;
 use crate::ipc::signalfd::{read_user_sigset, SignalFdFlags, SignalFdInode};
 use crate::process::ProcessManager;
 use crate::syscall::table::{FormattedSyscallParam, Syscall};
@@ -43,21 +44,22 @@ impl Syscall for SysSignalFd4Handle {
         let mask_size = Self::mask_size(args);
         let flags = Self::flags(args);
 
-        let flags = SignalFdFlags::from_bits(flags).ok_or(SystemError::EINVAL)?;
         let mask = read_user_sigset(mask_ptr, mask_size)?;
+        let flags = SignalFdFlags::from_bits(flags).ok_or(SystemError::EINVAL)?;
 
         if fd == -1 {
             let storage = crate::filesystem::vfs::file::PreparedFile::new_recovering()?;
-            let inode = Arc::new(SignalFdInode::new(mask, flags));
+            let inode = Arc::new(SignalFdInode::new(mask));
             let mut file_flags = FileFlags::O_RDWR;
             if flags.contains(SignalFdFlags::SFD_NONBLOCK) {
                 file_flags |= FileFlags::O_NONBLOCK;
             }
-            if flags.contains(SignalFdFlags::SFD_CLOEXEC) {
-                file_flags |= FileFlags::O_CLOEXEC;
-            }
-
-            let file = File::new_prepared_recovering(inode, file_flags, storage)?;
+            let file = File::new_with_private_data_prepared_recovering(
+                inode,
+                file_flags,
+                FilePrivateData::SignalFd(file_flags),
+                storage,
+            )?;
             let cloexec = flags.contains(SignalFdFlags::SFD_CLOEXEC);
             let current = ProcessManager::current_pcb();
             let binding = current.fd_table();
@@ -87,21 +89,9 @@ impl Syscall for SysSignalFd4Handle {
             .downcast_ref::<SignalFdInode>()
             .ok_or(SystemError::EINVAL)?;
 
-        sfd.set_mask_and_flags(mask, flags);
-
-        // 同步 NONBLOCK/CLOEXEC 到 file flags
-        let mut new_flags = file.flags();
-        if flags.contains(SignalFdFlags::SFD_NONBLOCK) {
-            new_flags |= FileFlags::O_NONBLOCK;
-        } else {
-            new_flags.remove(FileFlags::O_NONBLOCK);
-        }
-        let _ = file.set_flags(new_flags);
-
-        // close_on_exec 是 per-fd 属性，需要通过 fd 表设置
-        pcb.fd_table()
-            .set_cloexec(fd, flags.contains(SignalFdFlags::SFD_CLOEXEC))?;
-
+        // Creation flags are validated but do not modify an existing file
+        // description or a descriptor number that may have been reused.
+        sfd.replace_mask(mask, &pcb);
         Ok(fd as usize)
     }
 

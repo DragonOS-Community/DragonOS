@@ -430,6 +430,8 @@ pub enum FilePrivateData {
     Kernfs(Option<KernFilePrivateData>),
     /// timerfd open-file-description flags (notably O_NONBLOCK).
     TimerFd(FileFlags),
+    /// Status flags shared by aliases of an open signal descriptor.
+    SignalFd(FileFlags),
     /// Shared /proc/kmsg stream flags, captured after its open-time capability check.
     Kmsg(FileFlags),
     /// random-device open-file-description flags, shared by dup/fork aliases.
@@ -545,6 +547,7 @@ impl FilePrivateData {
                 pdata.set_flags(flags)?;
             }
             FilePrivateData::TimerFd(current)
+            | FilePrivateData::SignalFd(current)
             | FilePrivateData::Kmsg(current)
             | FilePrivateData::Random(current) => *current = flags,
             _ => {}

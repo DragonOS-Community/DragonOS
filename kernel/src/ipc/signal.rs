@@ -490,7 +490,7 @@ impl Signal {
         }
 
         // 若目标进程存在 signalfd 监听该信号，需要唤醒其等待者/epoll。
-        crate::ipc::signalfd::notify_signalfd_for_pcb(&pcb, *self);
+        crate::ipc::signalfd::notify_signalfd_for_pcb(&pcb);
 
         let Some(target_pcb) = target_pcb else {
             if is_thread_target {
@@ -933,22 +933,39 @@ impl ProcessControlBlock {
     /// 按“线程 pending -> 进程 shared pending”的顺序取出一个可见信号。
     /// Release the private queue before entering the process pending queue.
     pub fn dequeue_pending_signal(&self, sig_mask: &SigSet) -> (Signal, Option<SigInfo>) {
-        let mut res = {
+        self.dequeue_pending_signal_with(|| *sig_mask)
+    }
+
+    // Sample a mutable signalfd mask under each queue lock so a later
+    // arrival cannot be consumed using a mask captured before it was queued.
+    // The callback must not block or acquire locks.
+    pub(super) fn dequeue_pending_signal_with(
+        &self,
+        blocked: impl Fn() -> SigSet,
+    ) -> (Signal, Option<SigInfo>) {
+        let mut res = loop {
             let mut siginfo = self.sig_info_mut();
-            let res = siginfo.sig_pending_mut().dequeue_signal(sig_mask);
+            let mask = blocked();
+            let res = siginfo.sig_pending_mut().dequeue_signal(&mask);
             if res.0 != Signal::INVALID {
-                res
-            } else {
-                drop(siginfo);
-                // Timer -> signal lock order, also used by expiry submission.
-                // Keep dequeue and restart atomic against a newer expiry.
-                let mut itimers = self.itimers_irqsave();
-                let res = self.process_signal().shared_pending_dequeue(sig_mask);
-                if res.0 == Signal::SIGALRM {
-                    itimers.restart_real(self);
-                }
-                res
+                break res;
             }
+            drop(siginfo);
+            // Timer -> signal lock order, also used by expiry submission.
+            let mut itimers = self.itimers_irqsave();
+            let group = self.process_signal();
+            let mut pending = group.lock_irqsave();
+            // A changed mask may now select a private signal. Restart before
+            // consuming a shared one or reporting an empty queue.
+            if mask != blocked() {
+                continue;
+            }
+            let res = pending.dequeue_signal(&mask);
+            drop(pending);
+            if res.0 == Signal::SIGALRM {
+                itimers.restart_real(self);
+            }
+            break res;
         };
         // Pending locks are released before timer rearm. Expiry takes the
         // timer lock before the pending lock; reversing it would deadlock.

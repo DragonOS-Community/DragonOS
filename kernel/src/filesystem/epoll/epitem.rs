@@ -1,6 +1,6 @@
 //! Accounted epoll registration entity; event ABI and readiness stay in their modules.
 use super::{
-    event_poll::{EPollItemList, EPollKey, EventPoll, ReadyState},
+    event_poll::{EPollKey, EventPoll, ReadyState},
     EPollEvent, EPollEventType,
 };
 use crate::{
@@ -128,6 +128,12 @@ impl core::ops::Deref for EPollItem {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RegistrationOrigin {
+    User,
+    PollAdapter,
+}
+
 #[derive(Debug)]
 pub struct EPollItemData {
     pub(crate) registration_id: u64,
@@ -137,8 +143,6 @@ pub struct EPollItemData {
     /// 直接引用 EventPoll 的 ready_state，使回调路径绕过外层 Mutex。
     /// 对标 Linux 中 ep_poll_callback 仅获取 ep->lock 而不获取 ep->mtx 的设计。
     pub(super) ready_state: Weak<SpinLock<ReadyState>>,
-    /// 直接引用 EventPoll 的 poll_epitems，使嵌套 epoll 的向上传播无需获取外层 Mutex。
-    pub(super) poll_epitems: Weak<EPollItemList>,
     // IRQ callbacks only inspect the mask. The owning EventPoll mutex
     // serializes MOD and delivery, including access to the user cookie.
     interest: AtomicU32,
@@ -148,6 +152,7 @@ pub struct EPollItemData {
     pub(super) key: EPollKey,
     /// Whether callbacks may still publish this registration to the ready list.
     pub(super) active: AtomicBool,
+    pub(super) origin: RegistrationOrigin,
 }
 
 impl EPollItem {
@@ -155,10 +160,10 @@ impl EPollItem {
         creator: &Arc<ObjectAccount>,
         epoll: Weak<Mutex<EventPoll>>,
         ready_state: Weak<SpinLock<ReadyState>>,
-        poll_epitems: Weak<EPollItemList>,
         key: EPollKey,
         events: EPollEvent,
         file: Weak<File>,
+        origin: RegistrationOrigin,
     ) -> Result<Arc<Self>, MemoryAllocationError> {
         let registration_id = NEXT_REGISTRATION_ID
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
@@ -172,12 +177,12 @@ impl EPollItem {
             links: SpinLock::new(links),
             epoll,
             ready_state,
-            poll_epitems,
             key,
             interest: AtomicU32::new(events.events),
             user_data: AtomicU64::new(events.data),
             file,
             active: AtomicBool::new(true),
+            origin,
         });
         Arc::try_new(Self { data }).map_err(|_| SystemError::ENOMEM.into())
     }

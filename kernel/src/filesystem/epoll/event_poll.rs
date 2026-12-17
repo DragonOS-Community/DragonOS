@@ -20,7 +20,7 @@ use core::{
 };
 
 use alloc::{
-    collections::BTreeSet,
+    collections::BTreeMap,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -28,7 +28,10 @@ use system_error::SystemError;
 
 use super::{fs::EPollInode, EPollCtlOption, EPollEvent, EPollEventType, EPollItem};
 
-use super::epitem::{ReadyNode, ReadyQueue, SourceRegistration};
+use super::epitem::{ReadyNode, ReadyQueue, RegistrationOrigin, SourceRegistration};
+
+// Only nested insertions can create a cycle. Serialize their check and commit.
+static NESTED_ADD: Mutex<()> = Mutex::new(());
 
 /// Linux ep->lock boundary. Ready/overflow nodes are charged and prepared
 /// at registration birth; callbacks neither allocate nor acquire ep->mtx.
@@ -36,6 +39,8 @@ pub(crate) struct ReadyState {
     ready_list: ReadyQueue,
     ovflist: Option<ReadyQueue>,
     epoll_wq: LockedWaiters,
+    // Published only while this epoll is watched by another instance.
+    observers: Option<Weak<EPollItemList>>,
 }
 
 impl ReadyState {
@@ -122,7 +127,7 @@ pub struct EventPoll {
     /// 就绪状态（由内层 irqsave SpinLock 保护）
     ready_state: Arc<SpinLock<ReadyState>>,
     /// 监听本 epollfd 的 epitems（用于支持 epoll 嵌套：epollfd 被加入另一个 epoll）
-    pub(super) poll_epitems: Arc<EPollItemList>,
+    poll_epitems: Arc<EPollItemList>,
     self_ref: Option<Weak<Mutex<EventPoll>>>,
 }
 
@@ -138,10 +143,29 @@ impl EventPoll {
                 ready_list: Queue::new(),
                 ovflist: None,
                 epoll_wq: LockedWaiters::new(),
+                observers: None,
             })),
             poll_epitems: Arc::new(EPollItemList::default()),
             self_ref: None,
         }
+    }
+
+    // The instance mutex serializes first publication and last removal.
+    // An event queued before publication is observed by ADD's initial poll.
+    pub(super) fn add_observer(&mut self, item: Arc<EPollItem>) {
+        let first = self.poll_epitems.is_empty();
+        self.poll_epitems.add(item);
+        if first {
+            self.ready_state.lock_irqsave().observers = Some(Arc::downgrade(&self.poll_epitems));
+        }
+    }
+
+    pub(super) fn remove_observer(&mut self, item: &Arc<EPollItem>) -> Result<(), SystemError> {
+        self.poll_epitems.remove(item)?;
+        if self.poll_epitems.is_empty() {
+            self.ready_state.lock_irqsave().observers = None;
+        }
+        Ok(())
     }
 
     /// 关闭epoll时，执行的逻辑
@@ -235,6 +259,7 @@ impl EventPoll {
         dst_file: Arc<File>,
         mut epds: EPollEvent,
         nonblock: bool,
+        origin: RegistrationOrigin,
     ) -> Result<usize, SystemError> {
         // 检查是否允许 EPOLLWAKEUP
         if op != EPollCtlOption::Del {
@@ -280,17 +305,33 @@ impl EventPoll {
             }
         };
 
-        // 支持 epoll 嵌套，但必须进行循环/深度检查（Linux: ELOOP）。
-        // 该检查不应在持有 src epoll 自旋锁时进行。
-        if op == EPollCtlOption::Add && Self::is_epoll_file(&dst_file) {
-            let dst_epoll = match &*dst_file.private_data.lock() {
-                FilePrivateData::EPoll(d) => d.epoll.clone(),
-                _ => return Err(SystemError::EINVAL),
+        // Keep allocation recovery outside graph serialization. Drop the file
+        // data guard before walking the graph or waiting on another instance.
+        let nested = if op == EPollCtlOption::Add && origin == RegistrationOrigin::User {
+            match &*dst_file.private_data.lock() {
+                FilePrivateData::EPoll(d) => Some(d.epoll.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let validate = || -> Result<_, SystemError> {
+            let Some(dst) = nested.as_ref() else {
+                return Ok(None);
             };
-            let src_epoll = epoll_data.epoll.clone();
-            Self::ep_loop_check(&src_epoll, &dst_epoll)?;
-        }
-
+            let guard = if nonblock {
+                NESTED_ADD
+                    .try_lock()
+                    .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?
+            } else {
+                NESTED_ADD.lock()
+            };
+            Self::ep_loop_check(&epoll_data.epoll, dst, nonblock)?;
+            Ok(Some(guard))
+        };
+        // Invalid graphs must fail before charging the registration. Recheck
+        // at commit because another ADD can run during allocation recovery.
+        drop(validate()?);
         let key = EPollKey::new(&dst_file, dstfd);
         let candidate = if op == EPollCtlOption::Add {
             // Linux validates the target's poll operation before epitem
@@ -303,7 +344,7 @@ impl EventPoll {
             }
             let mut recovery = crate::mm::allocation::AllocationRecoveryState::new();
             loop {
-                let (ready_state, poll_epitems) = {
+                let ready_state = {
                     let guard = if nonblock {
                         epoll_data
                             .epoll
@@ -317,10 +358,7 @@ impl EventPoll {
                     if guard.ep_items.get(&key).is_some() {
                         return Err(SystemError::EEXIST);
                     }
-                    (
-                        Arc::downgrade(&guard.ready_state),
-                        Arc::downgrade(&guard.poll_epitems),
-                    )
+                    Arc::downgrade(&guard.ready_state)
                 };
                 let creator =
                     crate::cgroup::memory::object_for_task(&ProcessManager::current_pcb());
@@ -328,10 +366,10 @@ impl EventPoll {
                     &creator,
                     Arc::downgrade(&epoll_data.epoll.0),
                     ready_state,
-                    poll_epitems,
                     key,
                     epds,
                     Arc::downgrade(&dst_file),
+                    origin,
                 ) {
                     Ok(item) => break Some(item),
                     // The failed entity and all its receipts already dropped;
@@ -342,6 +380,7 @@ impl EventPoll {
         } else {
             None
         };
+        let graph = validate()?;
         // Pins outlive the commit guard on every error/rollback path. In
         // particular DEL must not free an accounted body under the mutex.
         let mut retired = None;
@@ -411,6 +450,7 @@ impl EventPoll {
                 None
             }
         };
+        drop(graph);
         drop(retired);
         drop(candidate);
 
@@ -445,15 +485,22 @@ impl EventPoll {
 
         drop(fd_table_guard);
 
-        Self::do_epoll_ctl(ep_file, op, dstfd, dst_file, epds, nonblock)
+        Self::do_epoll_ctl(
+            ep_file,
+            op,
+            dstfd,
+            dst_file,
+            epds,
+            nonblock,
+            RegistrationOrigin::User,
+        )
     }
 
-    pub fn epoll_ctl_with_epfile(
+    // A private poll/select observer has no user-visible incoming edges.
+    pub(in crate::filesystem) fn register_poll_adapter(
         ep_file: Arc<File>,
-        op: EPollCtlOption,
         dstfd: i32,
         epds: EPollEvent,
-        nonblock: bool,
     ) -> Result<usize, SystemError> {
         let current_pcb = ProcessManager::current_pcb();
         let fd_table = current_pcb.fd_table();
@@ -464,7 +511,15 @@ impl EventPoll {
 
         drop(fd_table_guard);
 
-        Self::do_epoll_ctl(ep_file, op, dstfd, dst_file, epds, nonblock)
+        Self::do_epoll_ctl(
+            ep_file,
+            EPollCtlOption::Add,
+            dstfd,
+            dst_file,
+            epds,
+            false,
+            RegistrationOrigin::PollAdapter,
+        )
     }
 
     pub(crate) fn epoll_wait(
@@ -832,7 +887,7 @@ impl EventPoll {
             let mut rs = epoll_guard.ready_state.lock_irqsave();
             let was_empty = rs.ready_list.is_empty();
             if rs.enqueue(&epitem) {
-                notify_nested = was_empty;
+                notify_nested = was_empty && rs.observers.is_some();
                 rs.epoll_wq.wake_one(false);
             }
         }
@@ -918,7 +973,7 @@ impl EventPoll {
             let mut rs = epoll_guard.ready_state.lock_irqsave();
             let was_empty = rs.ready_list.is_empty();
             if rs.enqueue(&epitem) {
-                notify_nested = was_empty;
+                notify_nested = was_empty && rs.observers.is_some();
                 rs.epoll_wq.wake_one(false);
             }
         }
@@ -936,47 +991,93 @@ impl EventPoll {
     /// Linux 语义：epoll 嵌套需要进行 loop/depth 检查（失败返回 ELOOP）。
     ///
     /// 对齐 Linux 6.6：EP_MAX_NESTS = 4。
-    fn ep_loop_check(src: &LockedEventPoll, to: &LockedEventPoll) -> Result<(), SystemError> {
-        const EP_MAX_NESTS: usize = 4;
+    fn ep_loop_check(
+        src: &LockedEventPoll,
+        to: &LockedEventPoll,
+        nonblock: bool,
+    ) -> Result<(), SystemError> {
+        let upstream = Self::nesting_depth(src, 0, None, nonblock)?;
+        Self::nesting_depth(to, upstream + 1, Some(src), nonblock)?;
+        Ok(())
+    }
 
-        let mut visited: BTreeSet<usize> = BTreeSet::new();
-        let mut stack: Vec<(LockedEventPoll, usize)> = Vec::new();
-        stack.push((to.clone(), 0));
+    // With NESTED_ADD held, removals can only shorten paths. Walk parents
+    // from the source, then descendants from the target, rejecting a return
+    // to the source even when the resulting cycle would be short.
+    fn nesting_depth(
+        root: &LockedEventPoll,
+        initial: usize,
+        forbidden: Option<&LockedEventPoll>,
+        nonblock: bool,
+    ) -> Result<usize, SystemError> {
+        const EP_MAX_NESTS: usize = 4;
+        let mut longest = initial;
+        let mut visited = BTreeMap::new();
+        let mut stack = Vec::new();
+        stack.push((root.clone(), initial));
 
         while let Some((cur, depth)) = stack.pop() {
-            if depth > EP_MAX_NESTS {
+            if depth > EP_MAX_NESTS || forbidden.is_some_and(|src| Arc::ptr_eq(&cur.0, &src.0)) {
                 return Err(SystemError::ELOOP);
             }
-            if Arc::ptr_eq(&cur.0, &src.0) {
-                return Err(SystemError::ELOOP);
-            }
-
+            // Keep addresses stable across close. A shared vertex reached by
+            // a longer path must propagate the larger depth to its children.
             let key = Arc::as_ptr(&cur.0) as usize;
-            if !visited.insert(key) {
+            let (_, seen) = visited
+                .entry(key)
+                .or_insert_with(|| (Arc::downgrade(&cur.0), None));
+            if seen.is_some_and(|previous| previous >= depth) {
                 continue;
             }
+            *seen = Some(depth);
+            longest = longest.max(depth);
 
-            let child_items: Vec<Arc<EPollItem>> = {
-                let guard = cur.0.lock();
-                guard.ep_items.values().cloned().collect()
+            let guard = if nonblock {
+                cur.0
+                    .try_lock()
+                    .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?
+            } else {
+                cur.0.lock()
             };
-
-            for item in child_items {
-                let Some(f) = item.file().upgrade() else {
-                    continue;
-                };
-                if !Self::is_epoll_file(&f) {
-                    continue;
+            if forbidden.is_none() {
+                let parents = guard.poll_epitems.clone();
+                drop(guard);
+                let mut after = 0;
+                loop {
+                    // Only copy a weak handle with interrupts masked.
+                    let parent = {
+                        let items = parents.items.lock_irqsave();
+                        let Some((&id, registration)) = items.upper_bound(&after) else {
+                            break;
+                        };
+                        after = id;
+                        let item = registration.item.as_ref().expect("published observer");
+                        if item.origin == RegistrationOrigin::PollAdapter {
+                            continue;
+                        }
+                        item.epoll()
+                    };
+                    if let Some(parent) = parent.upgrade() {
+                        stack.push((LockedEventPoll(parent), depth + 1));
+                    }
                 }
-                let child = match &*f.private_data.lock() {
-                    FilePrivateData::EPoll(d) => d.epoll.clone(),
-                    _ => continue,
-                };
-                stack.push((child, depth + 1));
+            } else {
+                let children: Vec<_> = guard.ep_items.values().cloned().collect();
+                drop(guard);
+                for item in children {
+                    let Some(file) = item.file().upgrade() else {
+                        continue;
+                    };
+                    let data = file.private_data.lock();
+                    if let FilePrivateData::EPoll(child) = &*data {
+                        let child = child.epoll.clone();
+                        drop(data);
+                        stack.push((child, depth + 1));
+                    }
+                }
             }
         }
-
-        Ok(())
+        Ok(longest)
     }
 
     /// Processes notifications from files that support epoll.
@@ -1070,15 +1171,7 @@ impl EventPoll {
             return false;
         };
 
-        // Nested observers may wake additional tasks. Sample their list
-        // outside the ready lock. Always forward notifications below.
-        let sync = sync
-            && epitem
-                .poll_epitems
-                .upgrade()
-                .is_some_and(|items| items.is_empty());
-
-        let consumed = {
+        let (consumed, observers) = {
             // 仅获取 SpinLock（irqsave）— hardirq-safe
             let mut rs = rs_arc.lock_irqsave();
             if !epitem.is_active() {
@@ -1089,8 +1182,9 @@ impl EventPoll {
 
             // Waiters on one epoll instance are exclusive regardless of
             // how this instance registered on the source wait queue.
-            let woken = rs.epoll_wq.wake_one(sync);
-            if ep_events.contains(EPollEventType::EPOLLEXCLUSIVE)
+            let observers = rs.observers.as_ref().and_then(Weak::upgrade);
+            let woken = rs.epoll_wq.wake_one(sync && observers.is_none());
+            let consumed = if ep_events.contains(EPollEventType::EPOLLEXCLUSIVE)
                 && !pollflags.contains(EPollEventType::POLLFREE)
             {
                 // ep_poll_callback's ewake: combined IN|OUT does not stop
@@ -1102,10 +1196,11 @@ impl EventPoll {
                         || direction == EPollEventType::EPOLLOUT && ep_events.contains(direction))
             } else {
                 false
-            }
+            };
+            (consumed, observers)
         };
 
-        if let Some(poll_epitems) = epitem.poll_epitems.upgrade() {
+        if let Some(poll_epitems) = observers {
             let _ = Self::wakeup_epoll(
                 poll_epitems.as_ref(),
                 EPollEventType::EPOLLIN | EPollEventType::EPOLLRDNORM,

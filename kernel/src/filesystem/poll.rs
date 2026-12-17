@@ -1,7 +1,7 @@
 use core::ffi::c_int;
 
 use crate::{
-    filesystem::epoll::{event_poll::EventPoll, EPollCtlOption, EPollEvent, EPollEventType},
+    filesystem::epoll::{event_poll::EventPoll, EPollEvent, EPollEventType},
     ipc::signal::{restore_saved_sigmask_unless, RestartBlock, RestartBlockData, RestartFn},
     libs::wait_queue::{WaitDeadline, WaitTimeout, Waiter},
     process::ProcessManager,
@@ -174,13 +174,7 @@ impl<'a> PollAdapter<'a> {
             epoll_event.set_events(ep_events.bits());
             epoll_event.set_data(fd as u64);
 
-            let result = EventPoll::epoll_ctl_with_epfile(
-                self.ep_file.clone(),
-                EPollCtlOption::Add,
-                fd,
-                epoll_event,
-                false,
-            );
+            let result = EventPoll::register_poll_adapter(self.ep_file.clone(), fd, epoll_event);
 
             if let Err(error) = result {
                 // Registration storage/admission failure is not an invalid

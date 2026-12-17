@@ -1,6 +1,6 @@
 use crate::arch::interrupt::TrapFrame;
 use crate::arch::syscall::nr::SYS_SIGNALFD4;
-use crate::filesystem::vfs::file::{File, FileFlags};
+use crate::filesystem::vfs::file::{File, FileFlags, FileMode};
 use crate::filesystem::vfs::FilePrivateData;
 use crate::ipc::signalfd::{read_user_sigset, SignalFdFlags, SignalFdInode};
 use crate::process::ProcessManager;
@@ -80,7 +80,7 @@ impl Syscall for SysSignalFd4Handle {
         let fd_table = pcb.fd_table();
         let file = fd_table
             .read()
-            .get_file_by_fd(fd)
+            .get_file_by_fd_not_raw(fd, FileMode::FMODE_PATH)
             .ok_or(SystemError::EBADF)?;
 
         let inode = file.inode();

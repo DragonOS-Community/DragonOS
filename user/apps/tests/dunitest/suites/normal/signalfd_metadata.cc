@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cerrno>
+#include <cstdio>
 #include <fcntl.h>
 #include <sys/epoll.h>
 #include <cstdint>
@@ -75,6 +76,38 @@ class SignalFdMetadata : public testing::Test {
     int timer_ = -1;
     pid_t child_ = -1;
 };
+
+TEST_F(SignalFdMetadata, ProcPathCannotReplaceMask) {
+    char path[64];
+    std::snprintf(path, sizeof(path), "/proc/self/fd/%d", fd_);
+    const int path_fd = open(path, O_PATH);
+    ASSERT_GE(path_fd, 0);
+    sigset_t empty;
+    sigemptyset(&empty);
+    EXPECT_EQ(-1, signalfd(path_fd, &empty, 0));
+    EXPECT_EQ(EBADF, errno);
+    close(path_fd);
+}
+
+TEST_F(SignalFdMetadata, ProcReopenRejectsMissingSignalFdState) {
+    char path[64];
+    std::snprintf(path, sizeof(path), "/proc/self/fd/%d", fd_);
+    const int reopened = open(path, O_RDONLY | O_NONBLOCK);
+    const int error = errno;
+    if (reopened >= 0)
+        close(reopened);
+    ASSERT_EQ(-1, reopened);
+    // Unprivileged callers may fail the permission check before inode open.
+    if (geteuid() == 0) {
+        EXPECT_EQ(ENXIO, error);
+    } else {
+        EXPECT_TRUE(error == EACCES || error == ENXIO);
+    }
+
+    signalfd_siginfo info{};
+    ASSERT_EQ(-1, read(fd_, &info, sizeof(info)));
+    EXPECT_EQ(EAGAIN, errno);
+}
 
 TEST_F(SignalFdMetadata, UserSignalRetainsSender) {
     ASSERT_EQ(0, kill(getpid(), SIGUSR1));

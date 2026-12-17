@@ -298,11 +298,14 @@ impl IndexNode for SignalFdInode {
 
     fn open(
         &self,
-        _data: MutexGuard<FilePrivateData>,
+        data: MutexGuard<FilePrivateData>,
         _flags: &FileFlags,
     ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
-        let result: core::result::Result<_, system_error::SystemError> = Ok(());
-        result.map_err(Into::into)
+        // A procfs reopen has no signalfd state on its new open file description.
+        if !matches!(&*data, FilePrivateData::SignalFd(_)) {
+            return Err(SystemError::ENXIO.into());
+        }
+        Ok(())
     }
 
     fn close(&self, _data: MutexGuard<FilePrivateData>) -> Result<(), SystemError> {

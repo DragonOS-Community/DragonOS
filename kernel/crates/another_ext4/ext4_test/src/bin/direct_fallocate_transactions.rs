@@ -507,6 +507,51 @@ fn operation(fs: &Ext4, file: u32, kind: &str) -> Result<(), another_ext4::Ext4E
             assert_eq!(n, data.len());
             Ok(())
         }
+        "mapped-tail" => {
+            let mut data = [0; BLOCK_SIZE];
+            data[..17].fill(0x51);
+            data[17..132].fill(0x62);
+            assert_eq!(
+                fs.write_nojournal_inline_blocks(
+                    file,
+                    &mut [],
+                    17,
+                    Some(&data),
+                    BLOCK_SIZE as u64 + 1,
+                    Default::default()
+                )
+                .unwrap_err()
+                .code(),
+                another_ext4::ErrCode::EINVAL
+            );
+            fs.write_nojournal_inline_blocks(
+                file,
+                &mut [],
+                17,
+                Some(&data),
+                132,
+                Default::default(),
+            )
+        }
+        "mapped-prefix" => {
+            let mut data = [0x62; BLOCK_SIZE];
+            data[..17].fill(0x51);
+            let mut next = fs.reserve_nojournal_append_block(file, 1)?;
+            let mut last = [0; BLOCK_SIZE];
+            last[..13].fill(0x63);
+            let result = fs.write_nojournal_inline_blocks(
+                file,
+                &mut [(&last, &mut next)],
+                17,
+                Some(&data),
+                BLOCK_SIZE as u64 + 13,
+                Default::default(),
+            );
+            if result.is_err() {
+                fs.cancel_nojournal_inline_block(&mut next)?;
+            }
+            result
+        }
         "leaf-append" => {
             let old = (16 * BLOCK_SIZE) as u64;
             let mut head = fs.reserve_nojournal_append_block(file, 16)?;
@@ -620,17 +665,19 @@ fn fault_matrix(base: &str, working: &str, kind: &str) {
         fs.setattr(
             file,
             SetAttr {
-                size: Some(if kind == "tailgrow" {
-                    17
-                } else {
-                    (16 * BLOCK_SIZE) as u64
-                }),
+                size: Some(
+                    if matches!(kind, "tailgrow" | "mapped-tail" | "mapped-prefix") {
+                        17
+                    } else {
+                        (16 * BLOCK_SIZE) as u64
+                    },
+                ),
                 ..Default::default()
             },
         )
         .unwrap();
     }
-    if kind == "tailgrow" {
+    if matches!(kind, "tailgrow" | "mapped-tail" | "mapped-prefix") {
         fs.write(file, 0, &[0x51; 17]).unwrap();
     } else if !matches!(
         kind,
@@ -666,6 +713,11 @@ fn fault_matrix(base: &str, working: &str, kind: &str) {
     device.reset_operation_log();
     operation(&fs, file, kind).unwrap();
     let persistence = device.operations();
+    if kind == "mapped-tail" {
+        assert_eq!(persistence.len(), 4);
+        assert_eq!(persistence[1], CrashDeviceOperation::Flush);
+        assert_eq!(persistence[3], CrashDeviceOperation::Flush);
+    }
     if matches!(kind, "allocate" | "allocate-range") {
         // The private node image and its ownership share a flush before the
         // separate inode root publication and old node retirement.
@@ -805,18 +857,33 @@ fn fault_matrix(base: &str, working: &str, kind: &str) {
             fsck(working, false);
             continue;
         }
-        if kind == "tailgrow" {
+        if matches!(kind, "tailgrow" | "mapped-tail" | "mapped-prefix") {
             let size = mounted.getattr(file).unwrap().size as usize;
+            let expected = if kind == "mapped-prefix" {
+                BLOCK_SIZE + 13
+            } else {
+                132
+            };
             assert!(
-                size == 17 || size == 132,
+                size == 17 || size == expected,
                 "incorrect tail EOF {size} at {point}"
             );
+            if kind == "mapped-tail" && point <= 1 {
+                assert_eq!(size, 17);
+            }
             let mut bytes = vec![0xff; size];
             assert_eq!(mounted.read(file, 0, &mut bytes).unwrap(), size);
             assert!(bytes[..17].iter().all(|byte| *byte == 0x51));
             if size > 17 {
-                assert!(bytes[17..123].iter().all(|byte| *byte == 0));
-                assert_eq!(&bytes[123..], b"converted");
+                if kind == "mapped-prefix" {
+                    assert!(bytes[17..BLOCK_SIZE].iter().all(|byte| *byte == 0x62));
+                    assert!(bytes[BLOCK_SIZE..].iter().all(|byte| *byte == 0x63));
+                } else if kind == "mapped-tail" {
+                    assert!(bytes[17..].iter().all(|byte| *byte == 0x62));
+                } else {
+                    assert!(bytes[17..123].iter().all(|byte| *byte == 0));
+                    assert_eq!(&bytes[123..], b"converted");
+                }
             }
             drop(mounted);
             fsck(working, false);
@@ -954,6 +1021,8 @@ fn main() {
             "convert",
             "extend",
             "tailgrow",
+            "mapped-tail",
+            "mapped-prefix",
             "truncate",
             "batch",
             "batch-in-eof",

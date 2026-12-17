@@ -621,6 +621,8 @@ enum ProductionDelallocEntryState {
 enum ProductionDelallocReservation {
     Append(another_ext4::DelallocAppendBlockReservation),
     Inline(another_ext4::NojournalInlineReservation),
+    /// The partial EOF block is already initialized and owns no allocation lease.
+    MappedTail,
 }
 
 impl ProductionDelallocReservation {
@@ -640,6 +642,7 @@ impl ProductionDelallocReservation {
                 )
             }
             Self::Inline(reservation) => fs.fs.cancel_nojournal_inline_block(reservation),
+            Self::MappedTail => Ok(()),
         }
     }
 
@@ -657,6 +660,7 @@ impl ProductionDelallocReservation {
                     )?;
             }
             Self::Inline(reservation) => fs.fs.cancel_nojournal_inline_block(reservation)?,
+            Self::MappedTail => {}
         }
         Ok(())
     }
@@ -680,8 +684,11 @@ impl ProductionDelallocPending {
     fn accepts_ready_certificate(&self, certificate: PageCacheDirtyCertificate) -> bool {
         self.certificate.is_some_and(|previous| {
             certificate == previous
-                || (matches!(self.reservation, ProductionDelallocReservation::Inline(_))
-                    && certificate.succeeds(previous))
+                || (matches!(
+                    self.reservation,
+                    ProductionDelallocReservation::Inline(_)
+                        | ProductionDelallocReservation::MappedTail
+                ) && certificate.succeeds(previous))
         })
     }
 }
@@ -1759,6 +1766,7 @@ impl Ext4DelayedSubmission {
                     return Err(SystemError::EIO);
                 }
             }
+            let mut old_tail = None;
             let certificates = descriptor.dirty_certificates();
             for (index, entry) in self.entries.iter_mut().enumerate() {
                 let payload = data
@@ -1776,15 +1784,21 @@ impl Ext4DelayedSubmission {
                 {
                     return Err(SystemError::EIO);
                 }
-                let ProductionDelallocReservation::Inline(reservation) = &mut pending.reservation
-                else {
-                    return Err(SystemError::EIO);
-                };
                 let block = match payload.try_into() {
                     Ok(block) => block,
                     Err(_) => tail.as_deref().ok_or(SystemError::EIO)?,
                 };
-                pages.push((block, reservation));
+                match &mut pending.reservation {
+                    ProductionDelallocReservation::Inline(reservation) => {
+                        pages.push((block, reservation))
+                    }
+                    ProductionDelallocReservation::MappedTail
+                        if index == 0 && pending.inline_growth_from == Some(old_eof) =>
+                    {
+                        old_tail = Some(block)
+                    }
+                    _ => return Err(SystemError::EIO),
+                }
             }
 
             let (snapshot, times) = {
@@ -1794,9 +1808,9 @@ impl Ext4DelayedSubmission {
                 (snapshot, times)
             };
             self.fs.retry_metadata_contention(|| {
-                self.fs
-                    .fs
-                    .write_nojournal_inline_blocks(inode_num, &mut pages, old_eof, None, eof, times)
+                self.fs.fs.write_nojournal_inline_blocks(
+                    inode_num, &mut pages, old_eof, old_tail, eof, times,
+                )
             })?;
             snapshot.confirm_times(&mut self.inode.inner.lock(), times);
             Ok::<_, SystemError>(times)
@@ -2078,7 +2092,7 @@ impl PageCacheWritebackSubmission for Ext4DelayedSubmission {
         }
         if matches!(
             self.entries[0].pending.reservation,
-            ProductionDelallocReservation::Inline(_)
+            ProductionDelallocReservation::Inline(_) | ProductionDelallocReservation::MappedTail
         ) {
             return match self.submit_inline(descriptor, data) {
                 Ok(result) => Ok(result),
@@ -6335,6 +6349,7 @@ impl LockedExt4Inode {
             let inline_inode = if matches!(
                 pending.reservation,
                 ProductionDelallocReservation::Inline(_)
+                    | ProductionDelallocReservation::MappedTail
             ) {
                 Some(guard.self_ref.upgrade().ok_or(SystemError::ESTALE)?)
             } else {
@@ -6646,12 +6661,33 @@ impl LockedExt4Inode {
             } else {
                 let logical = u32::try_from(page_start / MMArch::PAGE_SIZE)
                     .map_err(|_| SystemError::EFBIG)?;
-                let reservation = if new_eof > old_size {
-                    fs.fs.reserve_nojournal_append_block(inode_num, logical)
+                // Keep a clean mapped tail at the head of the delayed prefix.
+                // Eager growth here would set SIZE_DIRTY and force every later
+                // hole through synchronous allocation until metadata writeback.
+                let mapped = if was_empty && page_offset != 0 && offset as u64 == old_size {
+                    fs.fs
+                        .can_buffer_initialized_overwrite(inode_num, offset - 1, 1)
                 } else {
-                    fs.fs.reserve_nojournal_inline_block(inode_num, logical)
+                    Ok(false)
                 };
-                reservation.map(ProductionDelallocReservation::Inline)
+                match mapped {
+                    Ok(true) => {
+                        let index = page_start / MMArch::PAGE_SIZE;
+                        if page_cache.has_dirty_or_writeback_pages_in_range(index, index) {
+                            return Ok(None);
+                        }
+                        Ok(ProductionDelallocReservation::MappedTail)
+                    }
+                    Ok(false) => {
+                        let reservation = if new_eof > old_size {
+                            fs.fs.reserve_nojournal_append_block(inode_num, logical)
+                        } else {
+                            fs.fs.reserve_nojournal_inline_block(inode_num, logical)
+                        };
+                        reservation.map(ProductionDelallocReservation::Inline)
+                    }
+                    Err(error) => Err(error),
+                }
             };
             let reservation = match reservation_result {
                 Ok(reservation) => reservation,

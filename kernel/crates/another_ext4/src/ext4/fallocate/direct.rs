@@ -368,9 +368,10 @@ impl Ext4 {
             return Err(Ext4Error::new(ErrCode::EAGAIN));
         }
         let external = inode.inode.extent_root().header().depth() == 1;
-        let may_promote = !external && pages.len() > inline_free_entries(&inode)?;
-        let may_edit_leaf = external || may_promote;
-        if may_edit_leaf && (old_tail.is_some() || pages.len() > DATA_BATCH) {
+        let may_promote =
+            !pages.is_empty() && !external && pages.len() > inline_free_entries(&inode)?;
+        let may_edit_leaf = !pages.is_empty() && (external || may_promote);
+        if may_edit_leaf && pages.len() > DATA_BATCH {
             return Err(Ext4Error::new(ErrCode::ENOTSUP));
         }
         if durable_end.div_ceil(BLOCK_SIZE as u64) > u64::from(MAX_BLOCKS) {
@@ -378,7 +379,7 @@ impl Ext4 {
         }
         let owner = (inode_id, inode.inode.generation());
         let mount = self.delalloc_mount_generation();
-        if pages.is_empty()
+        if (pages.is_empty() && old_tail.is_none())
             || durable_end < old_end
             || pages
                 .windows(2)
@@ -392,22 +393,17 @@ impl Ext4 {
         {
             return Err(Ext4Error::new(ErrCode::EINVAL));
         }
-        if may_edit_leaf {
-            if durable_end > old_end {
-                // Each reservation owns a previously unmapped page. Require
-                // complete snapshots for every page exposing new bytes,
-                // including the old EOF page when it is partial.
-                let growth = old_end / BLOCK_SIZE as u64..durable_end.div_ceil(BLOCK_SIZE as u64);
-                let submitted = pages.iter().map(|(_, r)| u64::from(r.logical));
-                if !submitted
-                    .skip_while(|&block| block < growth.start)
-                    .eq(growth.clone())
-                {
-                    return Err(Ext4Error::new(ErrCode::EINVAL));
-                }
-            } else if may_promote {
-                return Err(Ext4Error::new(ErrCode::ENOTSUP));
+        if durable_end > old_end && (may_edit_leaf || old_tail.is_some()) {
+            // A mapped partial EOF is supplied separately. Every other page
+            // exposing new bytes must have its own snapshot and reservation.
+            let first = old_end / BLOCK_SIZE as u64 + u64::from(old_tail.is_some());
+            let growth = first..durable_end.div_ceil(BLOCK_SIZE as u64);
+            let submitted = pages.iter().map(|(_, r)| u64::from(r.logical));
+            if !submitted.skip_while(|&block| block < first).eq(growth) {
+                return Err(Ext4Error::new(ErrCode::EINVAL));
             }
+        } else if may_promote {
+            return Err(Ext4Error::new(ErrCode::ENOTSUP));
         }
         let tail_home = if old_tail.is_some() {
             if old_end.is_multiple_of(BLOCK_SIZE as u64) || durable_end <= old_end {
@@ -419,6 +415,7 @@ impl Ext4 {
                 .allocated_extent_at_or_after(&inode, logical, None)?
                 .filter(|extent| extent.start_lblock() <= logical && !extent.is_unwritten())
                 .ok_or_else(|| Ext4Error::new(ErrCode::EINVAL))?;
+            self.validate_data_blocks(extent.start_pblock(), u64::from(extent.block_count()))?;
             Some(extent.start_pblock() + u64::from(logical - extent.start_lblock()))
         } else {
             None
@@ -498,6 +495,11 @@ impl Ext4 {
             }
             if let (Some(home), Some(data)) = (tail_home, old_tail) {
                 self.block_device.write_blocks(home, &data[..])?;
+                if pages.is_empty() {
+                    // An empty ownership phase issues no barrier. Persist the
+                    // existing block before the inode exposes the new EOF.
+                    self.block_device.flush()?;
+                }
             }
             let data_images = claims
                 .iter()

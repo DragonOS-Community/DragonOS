@@ -6,17 +6,18 @@
 use crate::arch::interrupt::TrapFrame;
 use crate::arch::ipc::signal::{SigSet, Signal};
 use crate::arch::syscall::nr::SYS_RT_SIGTIMEDWAIT;
+use crate::arch::CurrentIrqArch;
+use crate::exception::InterruptArch;
 use crate::ipc::signal::{restore_saved_sigmask, set_user_sigmask};
 use crate::ipc::signal_types::{PosixSigInfo, SigInfo};
-use crate::process::preempt::PreemptGuard;
 use crate::process::ProcessManager;
+use crate::process::ProcessState;
+use crate::sched::PreparedSleep;
 use crate::syscall::{
     table::{FormattedSyscallParam, Syscall},
     user_access::{UserBufferReader, UserBufferWriter},
 };
-use crate::time::{
-    jiffies::NSEC_PER_JIFFY, timekeeping::monotonic_now, timer::schedule_timeout, PosixTimeSpec,
-};
+use crate::time::{sleep::sleep_until_monotonic, timekeeping::monotonic_now, PosixTimeSpec};
 use alloc::vec::Vec;
 use core::mem::size_of;
 use syscall_table_macros::declare_syscall;
@@ -108,74 +109,53 @@ pub fn do_kernel_rt_sigtimedwait(
     // 必须重新计算 pending，因为 blocked 变了，可能某些 pending 信号现在变得可见了
     pcb.recalc_sigpending();
 
-    // 等待循环（prepare-to-wait 语义）
-    let mut _loop_count = 0;
+    // Restoring the mask may retarget shared pending signals. Claim an
+    // awaited signal first, and never copy to userspace under the temporary mask.
+    let result = wait_for_signal(&awaited, deadline);
+    restore_sigtimedwait_mask();
+    let (sig, info) = result.or_else(|err| try_dequeue_signal(&awaited).ok_or(err))?;
+    if !uinfo.is_null() {
+        copy_posix_siginfo_to_user(uinfo, &info, from_user)?;
+    }
+    Ok(sig as usize)
+}
+
+fn wait_for_signal(
+    awaited: &SigSet,
+    deadline: Option<PosixTimeSpec>,
+) -> Result<(Signal, SigInfo), SystemError> {
+    let pcb = ProcessManager::current_pcb();
     loop {
-        _loop_count += 1;
-
-        // 第一步：准备进入可中断阻塞，先将当前线程标记为可中断阻塞，关闭中断，避免错过唤醒窗口
-        let preempt_guard = PreemptGuard::new();
-        // 第二步：在“已是可中断阻塞状态”下，重检是否已有目标信号，若有则不睡眠，恢复为 runnable 并返回
-        if let Some((sig, info)) = try_dequeue_signal(&awaited) {
-            drop(preempt_guard);
-            restore_sigtimedwait_mask();
-            if !uinfo.is_null() {
-                copy_posix_siginfo_to_user(uinfo, &info, from_user)?;
-            }
-            return Ok(sig as usize);
+        if let Some(signal) = try_dequeue_signal(awaited) {
+            return Ok(signal);
+        }
+        if deadline.is_some_and(is_timeout_expired) {
+            return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
         }
 
-        // 第三步：检查是否已超时；若已超时则不睡眠，恢复为 runnable 并返回超时
-        if let Some(deadline) = deadline {
-            if is_timeout_expired(deadline) {
-                drop(preempt_guard);
-                restore_sigtimedwait_mask();
-                return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
-            }
-        }
-
-        // 第四步：检查是否有其他未屏蔽的待处理信号打断，若被其他信号唤醒了，必须返回 EINTR 让内核去处理那个信号
+        // A sibling may have consumed a shared signal. Retry against the
+        // original deadline unless there is still work for this task.
         pcb.recalc_sigpending();
-        if pcb.has_pending_signal_fast() {
-            // An awaited signal can arrive after the first dequeue. Linux
-            // gives it priority over unrelated interruptions, including when
-            // the shared queue's earlier snapshot was consumed by a sibling.
-            if let Some((sig, info)) = try_dequeue_signal(&awaited) {
-                drop(preempt_guard);
-                restore_sigtimedwait_mask();
-                if !uinfo.is_null() {
-                    copy_posix_siginfo_to_user(uinfo, &info, from_user)?;
-                }
-                return Ok(sig as usize);
-            }
-            if has_other_unblocked_signal(&awaited) {
-                drop(preempt_guard);
-                restore_sigtimedwait_mask();
-                return Err(SystemError::EINTR);
+        if Signal::pending_stop_or_freeze(&pcb)
+            || (pcb.has_pending_signal_fast() && has_other_unblocked_signal(awaited))
+        {
+            return Err(SystemError::EINTR);
+        }
+
+        if let Some(end) = deadline {
+            match sleep_until_monotonic(end) {
+                Ok(()) | Err(SystemError::ERESTARTSYS) => continue,
+                Err(err) => return Err(err),
             }
         }
 
-        // 第五步：释放中断，然后真正进入调度睡眠（窗口期内，线程保持可中断阻塞，发送侧会唤醒）
-        // 计算剩余等待时间
-        let remaining_time = if let Some(deadline) = deadline {
-            let now = monotonic_now();
-            let remaining = deadline.to_ktime_ns().saturating_sub(now.to_ktime_ns());
-            if remaining == 0 {
-                drop(preempt_guard);
-                restore_sigtimedwait_mask();
-                return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
-            }
-            (remaining / NSEC_PER_JIFFY as u64).min(i64::MAX as u64) as i64
+        let irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
+        let sleep = PreparedSleep::new(irq, ProcessState::Blocked(true))?;
+        if Signal::signal_pending_state(true, false, sleep.current()) {
+            sleep.cancel();
         } else {
-            i64::MAX
-        };
-
-        drop(preempt_guard);
-        if let Err(e) = schedule_timeout(remaining_time) {
-            restore_sigtimedwait_mask();
-            return Err(e);
+            sleep.schedule(false);
         }
-        // 被唤醒后回到循环起点，继续重检条件
     }
 }
 

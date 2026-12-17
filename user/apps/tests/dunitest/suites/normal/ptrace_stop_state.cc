@@ -1336,6 +1336,44 @@ TEST(PtraceStopState, InterruptCannotLoseRunnableToPipeSleepTransition) {
     close(release[1]);
 }
 
+TEST(PtraceStopState, InterruptSignalWaitWithoutQueuedSignal) {
+    for (bool timed : {false, true}) {
+        SCOPED_TRACE(timed);
+        const pid_t child = fork();
+        ASSERT_GE(child, 0);
+        if (child == 0) {
+            sigset_t awaited;
+            sigemptyset(&awaited);
+            sigaddset(&awaited, SIGUSR1);
+            if (sigprocmask(SIG_BLOCK, &awaited, nullptr)) _exit(1);
+            const timespec timeout = {10, 0};
+            if (syscall(SYS_rt_sigtimedwait, &awaited, nullptr,
+                        timed ? &timeout : nullptr, sizeof(uint64_t)) != -1 ||
+                errno != EINTR) _exit(2);
+            sigset_t current;
+            if (sigprocmask(SIG_SETMASK, nullptr, &current) ||
+                sigismember(&current, SIGUSR1) != 1) _exit(3);
+            const timespec brief = {0, 100000};
+            if (sigtimedwait(&awaited, nullptr, &brief) != -1 || errno != EAGAIN) _exit(4);
+            if (raise(SIGUSR1) || sigtimedwait(&awaited, nullptr, &timeout) != SIGUSR1) _exit(5);
+            _exit(0);
+        }
+        ChildGuard guard(child);
+        ASSERT_TRUE(WaitForTaskState(child, "S"));
+        ASSERT_EQ(0, ptrace_call(PTRACE_SEIZE, child, 0, 0));
+        ASSERT_EQ(0, ptrace_call(PTRACE_INTERRUPT, child, 0, 0));
+        int status = 0;
+        ASSERT_TRUE(WaitPidUntil(child, &status, 0));
+        ASSERT_TRUE(WIFSTOPPED(status));
+        ASSERT_EQ(SIGTRAP | (kPtraceEventStop << 8), status >> 8);
+        ASSERT_EQ(0, ptrace_call(PTRACE_DETACH, child, 0, 0));
+        ASSERT_TRUE(WaitPidUntil(child, &status, 0));
+        ASSERT_TRUE(WIFEXITED(status));
+        ASSERT_EQ(0, WEXITSTATUS(status));
+        guard.Release();
+    }
+}
+
 TEST(PtraceStopState, InterruptAndResumeSignalSuspend) {
     int ready[2];
     ASSERT_EQ(0, pipe(ready));

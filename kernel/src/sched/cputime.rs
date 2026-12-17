@@ -71,10 +71,10 @@ pub(crate) fn task_sched_runtime(task: &ProcessControlBlock) -> u64 {
     loop {
         let _pi = task.sched_info().pi_lock_irqsave();
         let Some(cpu) = task.sched_info().on_cpu() else {
-            return task.cputime().sum_exec_runtime.load(Ordering::Relaxed);
+            return task.cputime().sched_runtime();
         };
         if task.sched_info().on_rq() != super::OnRq::Queued {
-            return task.cputime().sum_exec_runtime.load(Ordering::Relaxed);
+            return task.cputime().sched_runtime();
         }
         let binding = cpu_rq(cpu.data() as usize);
         let (rq, _guard) = binding.self_lock();
@@ -96,7 +96,7 @@ pub(crate) fn task_sched_runtime(task: &ProcessControlBlock) -> u64 {
                 SchedClass::Idle => {}
             }
         }
-        return task.cputime().sum_exec_runtime.load(Ordering::Relaxed);
+        return task.cputime().sched_runtime();
     }
 }
 

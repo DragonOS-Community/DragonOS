@@ -133,18 +133,40 @@ impl CpuEventDomain {
         tasklet_schedule(&tasklet);
     }
 
-    pub(crate) fn account(&self, kind: CpuClockKind, delta: u64) {
-        if delta == 0 {
-            return;
-        }
-        let i = index(kind);
-        let now = self.body.counters[i]
-            .fetch_add(delta, Ordering::Release)
-            .wrapping_add(delta);
+    /// Publish one accounting delta to both clock domains. Every counter
+    /// update precedes the fence and every deadline check follows it, pairing
+    /// with the queue publication and counter recheck in arm().
+    pub(crate) fn account_pair<const N: usize>(
+        &self,
+        group: &Self,
+        kinds: [CpuClockKind; N],
+        delta: u64,
+    ) {
+        let indices = kinds.map(index);
+        let advance = |domain: &Self| {
+            indices.map(|i| {
+                domain.body.counters[i]
+                    .fetch_add(delta, Ordering::Release)
+                    .wrapping_add(delta)
+            })
+        };
+        let thread_now = advance(self);
+        let group_now = advance(group);
         fence(Ordering::SeqCst);
-        if now >= self.body.earliest[i].load(Ordering::Acquire) {
-            self.schedule();
-        }
+
+        // A domain's tasklet checks all three clocks. Never let a due
+        // thread timer suppress the independent group notification.
+        let notify = |domain: &Self, now: [u64; N]| {
+            if indices
+                .into_iter()
+                .zip(now)
+                .any(|(i, value)| value >= domain.body.earliest[i].load(Ordering::Acquire))
+            {
+                domain.schedule();
+            }
+        };
+        notify(self, thread_now);
+        notify(group, group_now);
     }
 
     fn refresh(&self, queues: &Queues, i: usize) {

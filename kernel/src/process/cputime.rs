@@ -2,6 +2,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use alloc::sync::Arc;
 
+use crate::time::cpu_clock::CpuClockKind;
 use crate::{libs::spinlock::SpinLock, sched::cputime::AdjustedCpuTime};
 use log::warn;
 
@@ -9,21 +10,26 @@ use super::{ProcessControlBlock, ProcessManager};
 
 #[derive(Debug)]
 pub struct ProcessCpuTime {
-    pub utime: AtomicU64,
+    // System ticks cannot be derived from two independently sampled clocks.
     pub stime: AtomicU64,
-    pub sum_exec_runtime: AtomicU64,
     adjusted: SpinLock<AdjustedCpuTime>,
     events: Arc<crate::time::cpu_events::CpuEventDomain>,
 }
 
 impl ProcessCpuTime {
+    pub(crate) fn sched_runtime(&self) -> u64 {
+        self.events.sample(CpuClockKind::Sched)
+    }
+
+    pub(super) fn user_time(&self) -> u64 {
+        self.events.sample(CpuClockKind::Virt)
+    }
+
     pub(crate) fn try_new_for(
         creator: &Arc<crate::cgroup::memory::object::ObjectAccount>,
     ) -> Result<Self, crate::mm::allocation::MemoryAllocationError> {
         Ok(Self {
-            utime: AtomicU64::new(0),
             stime: AtomicU64::new(0),
-            sum_exec_runtime: AtomicU64::new(0),
             adjusted: SpinLock::new(AdjustedCpuTime::default()),
             events: crate::time::cpu_events::CpuEventDomain::try_new_for(creator)?,
         })
@@ -65,7 +71,7 @@ impl ProcessControlBlock {
         let mut previous = self.cpu_time.adjusted.lock_irqsave();
         previous.adjust(
             runtime,
-            self.cpu_time.utime.load(Ordering::Relaxed),
+            self.cpu_time.user_time(),
             self.cpu_time.stime.load(Ordering::Relaxed),
         )
     }
@@ -82,7 +88,7 @@ impl ProcessControlBlock {
 
     pub(super) fn settled_cputime(&self) -> CpuTimeSnapshot {
         CpuTimeSnapshot {
-            user: self.cpu_time.utime.load(Ordering::Relaxed),
+            user: self.cpu_time.user_time(),
             system: self.cpu_time.stime.load(Ordering::Relaxed),
         }
     }
@@ -179,14 +185,11 @@ impl ProcessControlBlock {
         if ns == 0 {
             return;
         }
-        self.cpu_time.utime.fetch_add(ns, Ordering::Relaxed);
-        self.cpu_time
-            .events
-            .account(crate::time::cpu_clock::CpuClockKind::Virt, ns);
-        self.cpu_time
-            .events
-            .account(crate::time::cpu_clock::CpuClockKind::Prof, ns);
-        self.process_signal().account_cpu_user(ns);
+        self.process_signal().account_cpu_time(
+            &self.cpu_time.events,
+            [CpuClockKind::Virt, CpuClockKind::Prof],
+            ns,
+        );
     }
 
     #[inline(always)]
@@ -195,10 +198,8 @@ impl ProcessControlBlock {
             return;
         }
         self.cpu_time.stime.fetch_add(ns, Ordering::Relaxed);
-        self.cpu_time
-            .events
-            .account(crate::time::cpu_clock::CpuClockKind::Prof, ns);
-        self.process_signal().account_cpu_system(ns);
+        self.process_signal()
+            .account_cpu_time(&self.cpu_time.events, [CpuClockKind::Prof], ns);
     }
 
     #[inline(always)]
@@ -206,12 +207,7 @@ impl ProcessControlBlock {
         if ns == 0 {
             return;
         }
-        self.cpu_time
-            .sum_exec_runtime
-            .fetch_add(ns, Ordering::Relaxed);
-        self.process_signal().account_cpu_runtime(ns);
-        self.cpu_time
-            .events
-            .account(crate::time::cpu_clock::CpuClockKind::Sched, ns);
+        self.process_signal()
+            .account_cpu_time(&self.cpu_time.events, [CpuClockKind::Sched], ns);
     }
 }

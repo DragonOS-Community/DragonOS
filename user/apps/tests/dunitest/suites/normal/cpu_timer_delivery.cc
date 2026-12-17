@@ -188,6 +188,32 @@ TEST(CpuTimerDelivery, IgnoredPeriodicTimerBecomesDeliverable) {
   });
 }
 
+TEST(CpuTimerDelivery, ThreadAndGroupClocksDeliverAllPendingKinds) {
+  Isolated([] {
+    const auto signals = Block();
+    // In a single-threaded child each tick contributes to both domains.
+    Timer timers[6];
+    for (int i = 0; i < 6; ++i) {
+      ASSERT_EQ(0, timers[i].Create(CpuClock(0, i >= 3, i % 3), SIGRTMIN, i));
+      ASSERT_EQ(0, timers[i].Arm(10000000));
+    }
+    ASSERT_TRUE(Burn(CpuClock(0, true, 1), 40000000));
+    bool seen[6] = {};
+    siginfo_t info{};
+    for (int i = 0; i < 6; ++i) {
+      ASSERT_EQ(SIGRTMIN, Take(signals, &info));
+      ASSERT_EQ(SI_TIMER, info.si_code);
+      const int id = info.si_value.sival_int;
+      ASSERT_GE(id, 0);
+      ASSERT_LT(id, 6);
+      ASSERT_FALSE(seen[id]);
+      seen[id] = true;
+    }
+    EXPECT_EQ(-1, Take(signals, &info, false));
+    EXPECT_EQ(EAGAIN, errno);
+  });
+}
+
 TEST(CpuTimerDelivery, DistinctTimersSharingSignoKeepTheirOwnSigvals) {
   Isolated([] {
     const auto signals = Block();

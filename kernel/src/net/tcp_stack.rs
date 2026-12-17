@@ -396,11 +396,10 @@ impl TcpStack {
                     let woken = socket.wait_queue().wake_all();
                     handoff &= woken == 0;
                 }
-                TcpPoll::Readable => {
-                    use crate::filesystem::epoll::EPollEventType as EP;
+                TcpPoll::Input(events) => {
                     handoff = false;
                     socket.wait_queue().wake_all();
-                    socket.notify_epoll(EP::EPOLLIN | EP::EPOLLRDNORM, false);
+                    socket.notify_epoll(events, false);
                 }
                 TcpPoll::Notify => {
                     handoff = false;

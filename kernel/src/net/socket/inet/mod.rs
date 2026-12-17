@@ -36,8 +36,8 @@ pub enum TcpPoll {
     /// No new event for direct waiters or epoll subscribers.
     Idle,
     WaitersOnly,
-    /// Ordinary input without a concurrent write-space transition.
-    Readable,
+    /// Deliver only the new input events to interested epoll registrations.
+    Input(crate::filesystem::epoll::EPollEventType),
     ConnectFailed,
     Notify,
 }

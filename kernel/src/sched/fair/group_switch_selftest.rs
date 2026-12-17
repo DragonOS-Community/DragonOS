@@ -202,6 +202,37 @@ fn blocked_branch() -> Result<bool, SystemError> {
 }
 
 // Use an unpublished queue so the synthetic clock never reaches a live rq.
+fn virtual_time_wrap(rq: &CpuRunQueue) -> Result<bool, SystemError> {
+    let mut queue = CfsRunQueue::try_new().map_err(|_| SystemError::ENOMEM)?;
+    let running = FairSchedEntity::try_new().map_err(|_| SystemError::ENOMEM)?;
+    let queued = FairSchedEntity::try_new().map_err(|_| SystemError::ENOMEM)?;
+    for entity in [&running, &queued] {
+        entity.force_mut().load.weight = LoadWeight::NICE_0_LOAD;
+        entity.force_mut().on_rq = OnRq::Queued;
+    }
+    // Relative to zero the floor is -11 and equal-weight tasks are at -4 and 6.
+    queue.min_vruntime = u64::MAX - 10;
+    running.force_mut().vruntime = u64::MAX - 3;
+    running.force_mut().deadline = 5;
+    queued.force_mut().vruntime = 6;
+    queue.set_current(Arc::downgrade(&running));
+    queue.inner_enqueue_entity(&queued);
+    queue.update_deadline(rq, &running);
+    queue.update_min_vruntime();
+    let mut ok = running.deadline == 5
+        && queue.min_vruntime == running.vruntime
+        && queue.avg_vruntime() == 1
+        && queue.entity_eligible(&running)
+        && !queue.entity_eligible(&queued);
+    queue.inner_dequeue_entity(&queued);
+
+    running.force_mut().vruntime = 6;
+    running.force_mut().deadline = u64::MAX - 1;
+    queue.update_deadline(rq, &running);
+    ok &= running.deadline == 6 + running.slice;
+    Ok(ok)
+}
+
 fn current_accounting(other: &FairSchedEntity) -> Result<bool, SystemError> {
     let mut queue = CfsRunQueue::try_new().map_err(|_| SystemError::ENOMEM)?;
     let entity = FairSchedEntity::try_new().map_err(|_| SystemError::ENOMEM)?;
@@ -310,7 +341,7 @@ pub(crate) fn run() -> Result<Report, SystemError> {
     let dead_rq = Arc::downgrade(&rq);
     let mut report = Report {
         blocked_branch: bandwidth_walk()? && blocked_branch()?,
-        current_accounting: current_accounting(&one)?,
+        current_accounting: current_accounting(&one)? && virtual_time_wrap(&rq)?,
         ..Report::default()
     };
     let retired;

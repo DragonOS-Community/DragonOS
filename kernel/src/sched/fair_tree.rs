@@ -6,6 +6,12 @@ use core::{
 
 use crate::sched::fair::FairSchedEntity;
 
+// Virtual timestamps are ordered within half of the wrapping clock range.
+#[inline]
+pub(super) fn virtual_delta(a: u64, b: u64) -> i64 {
+    a.wrapping_sub(b) as i64
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 struct EntityKey {
     vruntime: u64,
@@ -22,7 +28,7 @@ impl EntityKey {
 
     #[inline]
     fn vruntime_before(left: u64, right: u64) -> bool {
-        (left.wrapping_sub(right) as i64) < 0
+        virtual_delta(left, right) < 0
     }
 }
 
@@ -90,7 +96,7 @@ impl FairTreeNode {
 
     #[inline]
     fn deadline_gt(left: u64, right: u64) -> bool {
-        (left.wrapping_sub(right) as i64) > 0
+        virtual_delta(left, right) > 0
     }
 
     fn refresh(&mut self) {
@@ -158,11 +164,19 @@ impl FairTimeline {
     }
 
     pub fn leftmost(&self) -> Option<Arc<FairSchedEntity>> {
+        self.first_entity().cloned()
+    }
+
+    pub(super) fn first_vruntime(&self) -> Option<u64> {
+        self.first_entity().map(|se| se.vruntime)
+    }
+
+    fn first_entity(&self) -> Option<&Arc<FairSchedEntity>> {
         let mut node = self.root.as_ref()?;
         while let Some(left) = node.left.as_ref() {
             node = left;
         }
-        Some(node.entity().clone())
+        Some(node.entity())
     }
 
     pub fn pick_eevdf(

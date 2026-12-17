@@ -6,11 +6,14 @@
 #include <poll.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <thread>
 
@@ -191,6 +194,18 @@ TEST_P(TcpDisconnectedPoll, BlockingRefusalAlsoNotifiesEpoll) {
     EXPECT_NE(event.events & (EPOLLERR | EPOLLHUP | EPOLLOUT), 0u);
 }
 
+bool SleepingInConnect(pid_t tid) {
+    if (tid <= 0) return false;
+    char path[64];
+    std::snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
+    FILE* file = std::fopen(path, "r");
+    if (!file) return false;
+    char line[512];
+    const char* end = std::fgets(line, sizeof(line), file) ? std::strrchr(line, ')') : nullptr;
+    std::fclose(file);
+    return end && end[1] == ' ' && end[2] == 'S';
+}
+
 TEST_P(TcpDisconnectedPoll, SharedHandshakeFailureRetiresOtherWaiter) {
     // Bound the wait even if a regression strands a registered caller.
     pid_t child = fork();
@@ -220,17 +235,23 @@ TEST_P(TcpDisconnectedPoll, SharedHandshakeFailureRetiresOtherWaiter) {
         ASSERT_EQ(errno, EINPROGRESS);
         ASSERT_EQ(fcntl(client.get(), F_SETFL, 0), 0);
 
-        std::atomic<int> entered{0};
+        std::atomic<pid_t> tids[2]{{0}, {0}};
         int errors[2]{};
         auto join_open = [&](int slot) {
-            ++entered;
+            tids[slot] = static_cast<pid_t>(syscall(SYS_gettid));
             errors[slot] = connect(client.get(), peer, size) == 0 ? 0 : errno;
         };
         std::thread first(join_open, 0);
         std::thread second(join_open, 1);
-        while (entered.load() != 2) std::this_thread::yield();
+        // After publishing its TID each worker blocks only in connect.
+        // A runnable worker may still be preempted before the syscall.
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!SleepingInConnect(tids[0]) || !SleepingInConnect(tids[1])) {
+            if (std::chrono::steady_clock::now() >= deadline) _exit(2);
+            usleep(1000);
+        }
         pollfd event{client.get(), POLLOUT, 0};
-        EXPECT_EQ(poll(&event, 1, 80), 0);
+        EXPECT_EQ(poll(&event, 1, 0), 0);
         // A retransmission now receives a reset. Only one waiter owns the error.
         EXPECT_EQ(close(listener.get()), 0);
         listener.Set(-1);

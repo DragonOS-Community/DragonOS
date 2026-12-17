@@ -810,13 +810,29 @@ impl CpuRunQueue {
         pcb.sched_info().set_on_rq(OnRq::Queued);
     }
 
+    // A Fair task can be queued below a throttled ancestor without
+    // reaching the root. Keep an existing idle kick intact, including
+    // the retry from a remote policy change.
+    #[inline]
+    fn suppress_wakeup(&self, current: SchedClass, waking: SchedClass) -> bool {
+        match waking {
+            SchedClass::Realtime => self.rt.is_throttled(),
+            SchedClass::Fair => {
+                current == SchedClass::Idle
+                    && self.nr_running() == 0
+                    && !self.current().flags().contains(ProcessFlags::NEED_SCHEDULE)
+            }
+            _ => false,
+        }
+    }
+
     /// 检查对应的task是否可以抢占当前运行的task
     pub fn check_preempt_current(&mut self, pcb: &Arc<ProcessControlBlock>, flags: WakeupFlags) {
         let current = self.current();
         let current_class = current.sched_info().sched_class();
         let waking_class = pcb.sched_info().sched_class();
 
-        if waking_class == SchedClass::Realtime && self.rt.is_throttled() {
+        if self.suppress_wakeup(current_class, waking_class) {
             return;
         }
 
@@ -854,7 +870,7 @@ impl CpuRunQueue {
         let current_class = current.sched_info().sched_class();
         let next_class = pcb.sched_info().sched_class();
 
-        if next_class == SchedClass::Realtime && self.rt.is_throttled() {
+        if self.suppress_wakeup(current_class, next_class) {
             return;
         }
 
@@ -977,14 +993,24 @@ impl CpuRunQueue {
         loadavg::calc_global_load_tick(self);
     }
 
-    pub fn add_nr_running(&mut self, nr_running: usize) {
+    // Only tasks visible at the root can take an idle CPU. This includes
+    // bandwidth replenishment, which does not go through task activation.
+    #[inline]
+    fn publish_runnable(&mut self, count: usize, idle: &AtomicCpuMask) {
         let prev = self.nr_running();
-        let next = prev + nr_running;
+        let next = prev + count;
         self.nr_running.store(next, Ordering::Relaxed);
-        loadavg::inc_nr_running(nr_running);
+        if prev == 0 && next != 0 && self.current.as_ref().is_some_and(task_is_idle) {
+            idle.clear(self.cpu);
+        }
         if prev < 2 && next >= 2 && !self.overload {
             self.overload = true;
         }
+    }
+
+    pub fn add_nr_running(&mut self, nr_running: usize) {
+        self.publish_runnable(nr_running, &IDLE_CPUS);
+        loadavg::inc_nr_running(nr_running);
     }
 
     pub fn sub_nr_running(&mut self, count: usize) {
@@ -1454,8 +1480,6 @@ fn schedule_switch(sched_mod: SchedMode, prev: Arc<ProcessControlBlock>) {
     let prev_idle = task_is_idle(&prev);
     if next_idle {
         IDLE_CPUS.set(rq.cpu);
-    } else if prev_idle {
-        IDLE_CPUS.clear(rq.cpu);
     }
 
     prev.flags().remove(ProcessFlags::NEED_SCHEDULE);
@@ -1631,16 +1655,10 @@ pub(crate) fn enqueue_task_on_cpu(
 
     rq.update_rq_clock();
 
-    let was_idle = rq_is_idle_cpu(rq);
-
     rq.activate_task(
         pcb,
         EnqueueFlag::ENQUEUE_WAKEUP | EnqueueFlag::ENQUEUE_NOCLOCK,
     );
-
-    if was_idle && !rq_is_idle_cpu(rq) {
-        IDLE_CPUS.clear(target_cpu);
-    }
 
     rq.check_preempt_current(pcb, wake_flags);
     let notify = if remote {

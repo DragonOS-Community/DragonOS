@@ -814,6 +814,10 @@ unsafe fn do_signal(
 
     loop {
         if !first_iter {
+            // A stop may have resumed inside the previous selection. In
+            // particular, resuming a tracee from PTRACE_LISTEN must report its
+            // new event stop before dequeuing signals queued while stopped.
+            handle_user_stops(&pcb);
             let g = pcb.sig_info_irqsave();
             sig_block = *g.sig_blocked();
             if !pcb.flags().contains(ProcessFlags::RESTORE_SIG_MASK) {

@@ -48,7 +48,10 @@ fn add_signed(value: u64, delta: isize) -> u64 {
 pub struct FairSchedEntity {
     /// 负载相关
     pub load: LoadWeight,
-    pub deadline: u64,
+    // The rq lock serializes placement and timeline changes. Shared entity
+    // handles need interior mutability even under that lock. Relaxed accesses
+    // do not provide a consistent multi-field snapshot outside the lock.
+    deadline: AtomicU64,
     pub min_deadline: u64,
 
     /// 是否在运行队列中
@@ -58,11 +61,11 @@ pub struct FairSchedEntity {
     /// 总运行时长
     pub sum_exec_runtime: u64,
     /// 虚拟运行时间
-    pub vruntime: u64,
+    vruntime: AtomicU64,
     /// 进程的调度延迟 它等于进程的权重（weight）乘以（V - v_i），其中V是系统当前的时间，v_i是进程的运行时间
     pub vlag: i64,
     // 运行时间片
-    pub slice: u64,
+    slice: AtomicU64,
     /// 上一个调度实体运行总时间
     pub prev_sum_exec_runtime: u64,
 
@@ -108,7 +111,7 @@ impl FairSchedEntity {
             cfs_rq: Weak::new(),
             my_cfs_rq: None,
             on_rq: OnRq::None,
-            slice: SYSCTL_SHCED_BASE_SLICE.load(Ordering::SeqCst),
+            slice: AtomicU64::new(SYSCTL_SHCED_BASE_SLICE.load(Ordering::SeqCst)),
             load: LoadWeight {
                 weight: LoadWeight::NICE_0_LOAD,
                 inv_weight: 0,
@@ -201,9 +204,28 @@ impl FairSchedEntity {
         self.my_cfs_rq.as_ref().is_some_and(|rq| rq.is_idle())
     }
 
+    #[inline]
+    pub(crate) fn vruntime(&self) -> u64 {
+        self.vruntime.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(super) fn deadline(&self) -> u64 {
+        self.deadline.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn set_position(&self, start: u64, deadline: u64) {
+        self.vruntime.store(start, Ordering::Relaxed);
+        self.deadline.store(deadline, Ordering::Relaxed);
+    }
+
     pub fn calculate_delta_fair(&mut self, delta: u64) -> u64 {
-        if unlikely(self.load.weight != LoadWeight::NICE_0_LOAD) {
-            return self.load.calculate_delta(delta, LoadWeight::NICE_0_LOAD);
+        Self::scale_delta(&mut self.load, delta)
+    }
+
+    fn scale_delta(load: &mut LoadWeight, delta: u64) -> u64 {
+        if unlikely(load.weight != LoadWeight::NICE_0_LOAD) {
+            return load.calculate_delta(delta, LoadWeight::NICE_0_LOAD);
         };
 
         delta
@@ -339,7 +361,7 @@ impl VruntimeSnapshot {
     }
 
     fn eligible(&self, se: &FairSchedEntity) -> bool {
-        self.weighted >= virtual_delta(se.vruntime, self.base) * self.load
+        self.weighted >= virtual_delta(se.vruntime(), self.base) * self.load
     }
 }
 
@@ -853,9 +875,10 @@ impl CfsRunQueue {
             task.account_cgroup_runtime(delta_exec);
         }
 
-        entity.vruntime = entity
-            .vruntime
+        let next = entity
+            .vruntime()
             .wrapping_add(entity.calculate_delta_fair(delta_exec));
+        entity.vruntime.store(next, Ordering::Relaxed);
         self.update_deadline(rq, &curr);
         self.update_min_vruntime_with_current(Some(&curr));
         self.account_cfs_rq_runtime(rq, delta_exec);
@@ -904,13 +927,15 @@ impl CfsRunQueue {
 
     /// 计算deadline，如果vruntime到期会重调度
     pub fn update_deadline(&mut self, rq: &CpuRunQueue, se: &Arc<FairSchedEntity>) {
-        if virtual_delta(se.vruntime, se.deadline) < 0 {
+        if virtual_delta(se.vruntime(), se.deadline()) < 0 {
             return;
         }
 
         let se = se.force_mut();
-        se.slice = SYSCTL_SHCED_BASE_SLICE.load(Ordering::SeqCst);
-        se.deadline = se.vruntime.wrapping_add(se.calculate_delta_fair(se.slice));
+        let slice = SYSCTL_SHCED_BASE_SLICE.load(Ordering::SeqCst);
+        let deadline = se.vruntime().wrapping_add(se.calculate_delta_fair(slice));
+        se.slice.store(slice, Ordering::Relaxed);
+        se.deadline.store(deadline, Ordering::Relaxed);
 
         if self.nr_running > 1 {
             rq.resched_current();
@@ -923,7 +948,7 @@ impl CfsRunQueue {
     }
 
     fn update_min_vruntime_with_current(&mut self, curr: Option<&FairSchedEntity>) {
-        let running = curr.filter(|se| se.on_rq()).map(|se| se.vruntime);
+        let running = curr.filter(|se| se.on_rq()).map(|se| se.vruntime());
         let queued = self.entities.first_vruntime();
         if let Some(vruntime) =
             running
@@ -1003,15 +1028,17 @@ impl CfsRunQueue {
     fn reweight_eevdf(&mut self, se: &Arc<FairSchedEntity>, avg_vruntime: u64, weight: u64) {
         let old_weight = se.load.weight;
         let mut vlag;
-        if avg_vruntime != se.vruntime {
-            vlag = virtual_delta(avg_vruntime, se.vruntime);
+        if avg_vruntime != se.vruntime() {
+            vlag = virtual_delta(avg_vruntime, se.vruntime());
             vlag = vlag * old_weight as i64 / weight as i64;
-            se.force_mut().vruntime = avg_vruntime.wrapping_sub(vlag as u64);
+            se.vruntime
+                .store(avg_vruntime.wrapping_sub(vlag as u64), Ordering::Relaxed);
         }
 
-        let mut vslice = virtual_delta(se.deadline, avg_vruntime);
+        let mut vslice = virtual_delta(se.deadline(), avg_vruntime);
         vslice = vslice * old_weight as i64 / weight as i64;
-        se.force_mut().deadline = avg_vruntime.wrapping_add(vslice as u64);
+        se.deadline
+            .store(avg_vruntime.wrapping_add(vslice as u64), Ordering::Relaxed);
     }
 
     fn vruntime_snapshot(&self) -> VruntimeSnapshot {
@@ -1040,7 +1067,7 @@ impl CfsRunQueue {
 
     #[inline]
     pub fn entity_key(&self, se: &Arc<FairSchedEntity>) -> i64 {
-        return virtual_delta(se.vruntime, self.min_vruntime);
+        return virtual_delta(se.vruntime(), self.min_vruntime);
     }
 
     pub fn avg_vruntime_add(&mut self, se: &Arc<FairSchedEntity>) {
@@ -1066,15 +1093,19 @@ impl CfsRunQueue {
     }
 
     /// 为调度实体计算初始vruntime等信息
-    fn place_entity(&mut self, se: &FairSchedEntity, flags: EnqueueFlag) {
+    fn place_entity(&self, se: &FairSchedEntity, flags: EnqueueFlag) {
         let snapshot = self.vruntime_snapshot();
         let vruntime = snapshot.average();
         let mut lag = 0;
 
-        let se = se.force_mut();
-        se.slice = SYSCTL_SHCED_BASE_SLICE.load(Ordering::SeqCst);
-
-        let mut vslice = se.calculate_delta_fair(se.slice);
+        let slice = SYSCTL_SHCED_BASE_SLICE.load(Ordering::SeqCst);
+        // Scaling can populate the reciprocal cache. Keep that scratch write
+        // local while placing an entity through a shared handle.
+        let mut load_weight = LoadWeight {
+            weight: se.load.weight,
+            inv_weight: se.load.inv_weight,
+        };
+        let mut vslice = FairSchedEntity::scale_delta(&mut load_weight, slice);
 
         if SCHED_FEATURES.contains(SchedFeature::PLACE_LAG) && self.nr_running > 0 {
             lag = se.vlag;
@@ -1090,7 +1121,7 @@ impl CfsRunQueue {
             lag /= load;
         }
 
-        se.vruntime = vruntime.wrapping_sub(lag as u64);
+        let start = vruntime.wrapping_sub(lag as u64);
 
         if SCHED_FEATURES.contains(SchedFeature::PLACE_DEADLINE_INITIAL)
             && flags.contains(EnqueueFlag::ENQUEUE_INITIAL)
@@ -1098,7 +1129,8 @@ impl CfsRunQueue {
             vslice /= 2;
         }
 
-        se.deadline = se.vruntime.wrapping_add(vslice);
+        se.slice.store(slice, Ordering::Relaxed);
+        se.set_position(start, start.wrapping_add(vslice));
     }
 
     /// 更新负载均值
@@ -1329,7 +1361,7 @@ impl CfsRunQueue {
             // Match Linux EEVDF: stash the picked deadline in vlag so
             // RUN_TO_PARITY can keep the selected entity running until it
             // becomes ineligible or receives a new slice.
-            se.force_mut().vlag = se.deadline as i64;
+            se.force_mut().vlag = se.deadline() as i64;
         }
 
         se.force_mut().exec_start = rq.clock_task();
@@ -1349,10 +1381,12 @@ impl CfsRunQueue {
     }
 
     fn update_entity_lag(&mut self, se: &Arc<FairSchedEntity>) {
-        let lag = virtual_delta(self.avg_vruntime(), se.vruntime);
+        let lag = virtual_delta(self.avg_vruntime(), se.vruntime());
 
         let se = se.force_mut();
-        let limit = se.calculate_delta_fair((TICK_NESC as u64).max(2 * se.slice)) as i64;
+        let limit = se
+            .calculate_delta_fair((TICK_NESC as u64).max(2 * se.slice.load(Ordering::Relaxed)))
+            as i64;
 
         se.vlag = if lag < -limit {
             -limit
@@ -1557,7 +1591,7 @@ impl CfsRunQueue {
         let snapshot = self.vruntime_snapshot();
         if SCHED_FEATURES.contains(SchedFeature::RUN_TO_PARITY) {
             if let Some(curr) = curr.filter(|se| se.on_rq() && snapshot.eligible(se)) {
-                if curr.vlag == curr.deadline as i64 {
+                if curr.vlag == curr.deadline() as i64 {
                     return Some(curr.clone());
                 }
             }
@@ -1966,10 +2000,9 @@ impl Scheduler for CompletelyFairScheduler {
 
         if cfs_rq.entity_eligible(&se) {
             let se_mut = se.force_mut();
-            se_mut.vruntime = se_mut.deadline;
-            se_mut.deadline = se_mut
-                .deadline
-                .wrapping_add(se_mut.calculate_delta_fair(se_mut.slice));
+            let start = se_mut.deadline();
+            let delta = se_mut.calculate_delta_fair(se_mut.slice.load(Ordering::Relaxed));
+            se_mut.set_position(start, start.wrapping_add(delta));
             cfs_rq.update_min_vruntime();
         }
     }

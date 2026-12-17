@@ -329,7 +329,7 @@ fn map_vsock_error(error: VirtioError) -> SystemError {
 
 /// virtqueue 中断回调：事件到达时立即唤醒事件轮询线程。
 ///
-/// 成功注册中断时轮询只负责兜底。初始化失败的后端继续使用短轮询周期。
+/// MSI-X 回调安装成功后，空闲线程只等待通知。其他路径保留短周期轮询。
 ///
 /// MSI-X 为边沿消息中断，无需读写 ISR 状态寄存器（与 virtio-blk 的
 /// msix 分支一致，不在此 ack）。
@@ -372,6 +372,7 @@ pub fn virtio_vsock(
             None
         }
     };
+    let msix = irq_setup.is_some() && transport.irq_is_msix();
     let socket = match VirtIOSocket::<HalImpl, VirtIOTransport>::new(transport) {
         Ok(socket) => socket,
         Err(err) => {
@@ -409,7 +410,6 @@ pub fn virtio_vsock(
     }
     if let Some(setup) = irq_setup {
         let deferred = setup.into_deferred();
-        let pci_irq = deferred.is_none();
         let installed = match deferred {
             Some(deferred) => match deferred.install(dev_id.clone()) {
                 Ok(_) => true,
@@ -428,9 +428,9 @@ pub fn virtio_vsock(
             match super::irq::virtio_irq_manager()
                 .register_callback(dev_id.clone(), Arc::new(VsockIrqCallback))
             {
-                // The PCI interrupt is MSI-X. MMIO keeps the short
-                // polling interval until it has a level-IRQ ack path.
-                Ok(_) => transport.irq_ready.store(pci_irq, Ordering::Release),
+                // Only MSI-X has verified per-queue routing and needs no
+                // device ISR acknowledgement. Keep polling on other paths.
+                Ok(_) => transport.irq_ready.store(msix, Ordering::Release),
                 Err(err) => log::warn!(
                     "virtio-vsock irq callback registration failed for {:?}: {:?}",
                     dev_id.id(),

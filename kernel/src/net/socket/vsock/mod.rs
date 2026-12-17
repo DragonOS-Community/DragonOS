@@ -18,11 +18,15 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, Ordering};
 use system_error::SystemError;
 
+use crate::arch::CurrentIrqArch;
+use crate::exception::InterruptArch;
+use crate::libs::spinlock::SpinLock;
 use crate::libs::wait_queue::WaitQueue;
 use crate::net::socket::{Socket, PSOCK};
 use crate::process::kthread::{KernelThreadClosure, KernelThreadMechanism};
 use crate::process::namespace::net_namespace::INIT_NET_NAMESPACE;
-use crate::process::ProcessManager;
+use crate::process::{ProcessControlBlock, ProcessManager, ProcessState};
+use crate::sched::PreparedSleep;
 use crate::time::Duration;
 
 pub use stream::VsockStreamSocket;
@@ -40,77 +44,81 @@ pub use transport::{
 };
 
 const VSOCK_EVENT_WORKER_POLL: Duration = Duration::from_millis(10);
-const VSOCK_EVENT_WORKER_IRQ_FALLBACK: Duration = Duration::from_millis(100);
 
 static VSOCK_EVENT_WORKER_STARTED: AtomicBool = AtomicBool::new(false);
-static VSOCK_EVENT_WORKER_SLEEP_QUEUE: WaitQueue = WaitQueue::default();
+static POLL_WAIT: WaitQueue = WaitQueue::default();
+static PENDING: AtomicBool = AtomicBool::new(false);
+static IRQ_SLEEPER: SpinLock<Option<Arc<ProcessControlBlock>>> = SpinLock::new(None);
 
-/// 唤醒标志：中断回调置位后，worker 的条件等待立即返回。
-///
-/// 不能只 `wakeup()` 队列而不给条件：`wait_event_*_timeout` 被唤醒后会重新
-/// 评估条件，条件仍为假就会继续睡到超时——唤醒会被静默丢弃。
-static VSOCK_EVENT_WORKER_WAKE: AtomicBool = AtomicBool::new(false);
+fn wait_for_event(irq_ready: bool) {
+    if !irq_ready {
+        let _ = POLL_WAIT.wait_event_uninterruptible_timeout(
+            || PENDING.swap(false, Ordering::AcqRel),
+            Some(VSOCK_EVENT_WORKER_POLL),
+        );
+        return;
+    }
 
-/// 让 vsock 事件线程按给定超时时间休眠：条件满足立即返回，否则最多睡满超时。
-fn vsock_event_worker_sleep(timeout: Duration) {
-    let _ = VSOCK_EVENT_WORKER_SLEEP_QUEUE.wait_event_uninterruptible_timeout(
-        || VSOCK_EVENT_WORKER_WAKE.swap(false, core::sync::atomic::Ordering::AcqRel),
-        Some(timeout),
-    );
+    // Publish sleep before testing both stop and device notifications.
+    // A direct kthread stop can wake the task without a queue notification.
+    let irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
+    let Ok(sleep) = PreparedSleep::new(irq, ProcessState::Blocked(false)) else {
+        return;
+    };
+    if KernelThreadMechanism::should_stop(sleep.current()) {
+        sleep.cancel();
+        return;
+    }
+    {
+        let mut slot = IRQ_SLEEPER.lock();
+        if PENDING.swap(false, Ordering::AcqRel) {
+            drop(slot);
+            sleep.cancel();
+            return;
+        }
+        *slot = Some(sleep.current().clone());
+    }
+    sleep.schedule(false);
+    let mut slot = IRQ_SLEEPER.lock_irqsave();
+    *slot = None;
+    // The next operation is a full drain, covering all arrivals so far.
+    PENDING.swap(false, Ordering::Acquire);
 }
 
-/// 由 virtqueue 中断上下文调用：立即唤醒事件轮询线程。
 pub(crate) fn wake_vsock_event_worker() {
-    VSOCK_EVENT_WORKER_WAKE.store(true, core::sync::atomic::Ordering::Release);
-    VSOCK_EVENT_WORKER_SLEEP_QUEUE.wakeup(None);
+    PENDING.store(true, Ordering::Release);
+    let slot = IRQ_SLEEPER.lock_irqsave();
+    if let Some(task) = slot.as_ref() {
+        let _ = ProcessManager::wakeup(task);
+    } else {
+        drop(slot);
+        POLL_WAIT.wakeup(None);
+    }
 }
 
-/// vsock transport 事件轮询线程主循环。
-///
-/// # 返回
-/// - 线程退出码（固定为 `0`）
-///
-/// # 行为
-/// - 持续轮询 `transport_poll_events`
-/// - 空闲或错误时退避睡眠，避免 busy loop
-/// - 有事件时交给 `stream::dispatch_transport_events`
 fn vsock_event_worker() -> i32 {
+    let mut stopped = false;
     loop {
         if KernelThreadMechanism::should_stop(&ProcessManager::current_pcb()) {
+            stopped = true;
             break;
         }
 
-        match transport::transport_poll_events() {
-            Ok((events, irq_ready)) => {
-                if events.is_empty() {
-                    let delay = if irq_ready {
-                        VSOCK_EVENT_WORKER_IRQ_FALLBACK
-                    } else {
-                        VSOCK_EVENT_WORKER_POLL
-                    };
-                    vsock_event_worker_sleep(delay);
-                    continue;
-                }
-                stream::dispatch_transport_events(events);
-            }
-            Err(SystemError::ENODEV) => {
-                if mark_transport_failed(SystemError::ENODEV) {
-                    stream::handle_transport_fatal_error(SystemError::ENODEV);
-                }
-                log::warn!("vsock event worker exiting: transport unavailable");
-                break;
-            }
+        match transport::poll_and_dispatch() {
+            Ok(Some(irq_ready)) => wait_for_event(irq_ready),
+            Ok(None) => continue,
             Err(error) => {
-                log::warn!("vsock event worker poll failed: {:?}", error);
-                if mark_transport_failed(error.clone()) {
-                    stream::handle_transport_fatal_error(error.clone());
-                }
+                log::warn!("vsock event worker exiting: {:?}", error);
                 break;
             }
         }
     }
 
     VSOCK_EVENT_WORKER_STARTED.store(false, Ordering::Release);
+    // A replacement may have raced with our last poll and seen STARTED.
+    if !stopped && transport_ready() {
+        ensure_transport_event_worker_started();
+    }
     0
 }
 

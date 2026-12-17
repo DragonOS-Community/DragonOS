@@ -1611,23 +1611,11 @@ impl UdpSocket {
             policy.allows_fragmentation(),
             policy,
         );
-        let local_target = result.map_err(|error| {
-            if error.error == SystemError::EMSGSIZE {
-                if let Some(mtu) = error.mtu {
-                    self.enqueue_local_mtu_error(
-                        mtu,
-                        IpEndpoint::new(Ipv4(snapshot.destination), snapshot.destination_port),
-                    );
-                }
-            }
-            error.error
-        })?;
-        if let Some(target) = local_target {
-            // OUTPUT may reroute the packet. First advance the source owner's
-            // admitted output, then the actual local delivery interface.
-            // Neither the socket-placement nor FIB/ruleset locks are held.
-            super::common::poll_local_output(&self.netns, &snapshot.owner, &target);
-        }
+        self.finish_send(
+            result,
+            &snapshot.owner,
+            IpEndpoint::new(Ipv4(snapshot.destination), snapshot.destination_port),
+        )?;
         Ok(payload.len())
     }
 
@@ -1816,18 +1804,34 @@ impl UdpSocket {
             (ceiling != 0).then_some(ceiling),
             self.ipv6_multicast_loop.load(Ordering::Acquire),
         );
-        result.map_err(|error| {
+        self.finish_send(
+            result,
+            &snapshot.owner,
+            IpEndpoint::new(Ipv6(snapshot.destination), snapshot.destination_port),
+        )?;
+        Ok(payload.len())
+    }
+
+    fn finish_send(
+        &self,
+        result: Result<Option<Arc<dyn Iface>>, crate::net::output::PmtuOutputError>,
+        owner: &Arc<dyn Iface>,
+        destination: IpEndpoint,
+    ) -> Result<(), SystemError> {
+        let local_target = result.map_err(|error| {
             if error.error == SystemError::EMSGSIZE {
                 if let Some(mtu) = error.mtu {
-                    self.enqueue_local_mtu_error(
-                        mtu,
-                        IpEndpoint::new(Ipv6(snapshot.destination), snapshot.destination_port),
-                    );
+                    self.enqueue_local_mtu_error(mtu, destination);
                 }
             }
             error.error
         })?;
-        Ok(payload.len())
+        if let Some(target) = local_target {
+            // OUTPUT may reroute the packet. Advance the source and the final
+            // local target after releasing socket placement and routing locks.
+            super::common::poll_local_output(&self.netns, owner, &target);
+        }
+        Ok(())
     }
 
     pub fn netns(&self) -> Arc<NetNamespace> {

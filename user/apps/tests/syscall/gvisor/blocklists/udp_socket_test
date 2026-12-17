@@ -22,10 +22,6 @@ AllInetTests/UdpSocketTest.SetSocketDetachFilter/1
 AllInetTests/UdpSocketTest.SetSocketDetachFilterNoInstalledFilter/0
 AllInetTests/UdpSocketTest.SetSocketDetachFilterNoInstalledFilter/1
 
-# MSG_ERRQUEUE
-AllInetTests/UdpSocketTest.RecvErrorConnRefused/1
-AllInetTests/UdpSocketTest.RecvErrorConnRefusedOtherAFSockOpt/0
-
 # IP_TOS / IP_TTL / IP_PKTINFO 控制消息
 AllInetTests/UdpSocketControlMessagesTest.SetAndReceiveTOSOrTClass/0
 AllInetTests/UdpSocketControlMessagesTest.SetAndReceiveTOSOrTClass/1

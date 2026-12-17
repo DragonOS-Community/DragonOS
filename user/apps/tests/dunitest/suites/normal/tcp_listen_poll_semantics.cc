@@ -699,6 +699,18 @@ static void CheckWriteRecovery(WriteRecovery mode) {
     ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
     ASSERT_NE(event.events & EPOLLOUT, 0u);
 
+    // Establish the read condition before filling the sender. Reverse
+    // traffic can acknowledge data and reopen a previously full buffer.
+    const short read_interest = mode == WriteRecovery::ReadShutdown ? POLLRDHUP : POLLIN;
+    if (check_input) {
+        if (mode == WriteRecovery::ReadShutdown) {
+            ASSERT_EQ(shutdown(writer.Get(), SHUT_RD), 0);
+        } else {
+            ASSERT_EQ(send(reader.Get(), "x", 1, MSG_NOSIGNAL), 1);
+        }
+        ASSERT_NE(PollFd(writer.Get(), read_interest, 2000).revents & read_interest, 0);
+    }
+
     // An ACK can reopen space before the receiver window fills. Continue
     // until both observers agree that the sender is blocked.
     char data[size] {};
@@ -728,6 +740,14 @@ static void CheckWriteRecovery(WriteRecovery mode) {
                 fin_pending = false;
                 continue;
             }
+            if (check_input) {
+                // A late ACK during the second observation also requires a refill.
+                auto settled = PollFd(writer.Get(), POLLOUT, 50);
+                ASSERT_GE(settled.ret, 0);
+                if (settled.ret != 0) {
+                    continue;
+                }
+            }
             blocked = true;
             break;
         }
@@ -740,14 +760,9 @@ static void CheckWriteRecovery(WriteRecovery mode) {
         const uint32_t interest = mode == WriteRecovery::ReadShutdown ? EPOLLRDHUP : EPOLLIN;
         event.events = interest | EPOLLET;
         ASSERT_EQ(epoll_ctl(input.Get(), EPOLL_CTL_ADD, writer.Get(), &event), 0);
-        if (mode == WriteRecovery::ReadShutdown) {
-            ASSERT_EQ(shutdown(writer.Get(), SHUT_RD), 0);
-        } else {
-            ASSERT_EQ(send(reader.Get(), "x", 1, MSG_NOSIGNAL), 1);
-        }
         ASSERT_EQ(epoll_wait(input.Get(), &event, 1, 2000), 1);
         ASSERT_NE(event.events & interest, 0u);
-        ASSERT_EQ(PollFd(writer.Get(), POLLOUT, 50).ret, 0);
+        ASSERT_EQ(PollFd(writer.Get(), POLLOUT, 0).ret, 0);
         ASSERT_EQ(epoll_wait(input.Get(), &event, 1, 0), 0);
         ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 0), 0);
     }
@@ -818,6 +833,7 @@ static void CheckWriteRecovery(WriteRecovery mode) {
     EXPECT_NE(event.events & EPOLLOUT, 0u);
 
     if (check_input) {
+        EXPECT_NE(PollFd(writer.Get(), read_interest, 0).revents & read_interest, 0);
         EXPECT_EQ(epoll_wait(input.Get(), &event, 1, 0), 0);
         return;
     }

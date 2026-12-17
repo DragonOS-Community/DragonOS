@@ -163,6 +163,10 @@ impl TcpSocket {
             return Ok(0);
         }
 
+        // Enqueueing data does not create a local readiness edge. The
+        // transport arms write recovery under its lock and publishes new
+        // events on poll. Replaying the current mask here wakes readers
+        // again for unread bytes on every successful send.
         if self.is_nonblock() || flags.contains(PMSG::DONTWAIT) {
             let mut ret = self.try_send(buffer, flags, report_error);
             // Drain pending ACKs before reporting a full loopback send buffer,
@@ -171,11 +175,6 @@ impl TcpSocket {
                 if let Some(stack) = self.stack_poll_snapshot() {
                     poll_util::poll_stack_batch(stack.as_ref());
                     ret = self.try_send(buffer, flags, report_error);
-                }
-            }
-            if let Ok(n) = ret {
-                if n > 0 {
-                    self.notify();
                 }
             }
             return ret;
@@ -201,7 +200,6 @@ impl TcpSocket {
                         return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
                     }
                     total_sent += n;
-                    self.notify();
                     continue;
                 }
                 Err(SystemError::EAGAIN_OR_EWOULDBLOCK) => {

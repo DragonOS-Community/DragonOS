@@ -244,8 +244,6 @@ impl TcpSocket {
         local_endpoint: smoltcp::wire::IpEndpoint,
         scope: u32,
     ) -> Result<(), SystemError> {
-        let reserved = self.prepare_bound_slot()?;
-        let socket = self.self_ref.upgrade().unwrap();
         let mut writer = self.inner.write();
         if !matches!(
             writer.as_ref(),
@@ -279,7 +277,7 @@ impl TcpSocket {
                 )?;
             }
         }
-        let result = match writer.take().expect("Tcp inner::Inner is None") {
+        match writer.take().expect("Tcp inner::Inner is None") {
             inner::Inner::Init(inner) => match inner.bind(
                 local_endpoint,
                 self.netns(),
@@ -309,13 +307,7 @@ impl TcpSocket {
                 log::error!("TcpSocket::do_bind: not Init");
                 Err(SystemError::EINVAL)
             }
-        };
-        // Serialize publication with a competing listen followed by shutdown.
-        if result.is_ok() {
-            let _ = reserved.publish(socket.clone());
         }
-        drop(writer);
-        result
     }
 
     pub fn do_listen(&self, backlog: usize) -> Result<(), SystemError> {
@@ -388,28 +380,23 @@ impl TcpSocket {
             } else {
                 None
             };
-            // Receive shutdown returns a listener to Bound and removes its
-            // notification slot. Prepare a replacement outside the state lock.
-            let mut reserved = None;
-            let mut writer = loop {
-                let writer = self.inner.write();
-                if matches!(
+            // Both initial listen and relisten start with an unpublished
+            // binding. Reserve capacity before taking the state writer.
+            let mut reserved = if prepared.is_some() {
+                Some((self.prepare_bound_slot()?, self.self_ref.upgrade().unwrap()))
+            } else {
+                None
+            };
+            let mut writer = self.inner.write();
+            if prepared.is_none()
+                && matches!(
                     writer.as_ref(),
                     Some(inner::Inner::Init(inner::Init::Bound(_)))
-                ) {
-                    if prepared.is_none() {
-                        continue 'prepare;
-                    }
-                    if reserved.is_none() && !stack.is_bound_socket(self) {
-                        drop(writer);
-                        reserved =
-                            Some((self.prepare_bound_slot()?, self.self_ref.upgrade().unwrap()));
-                        continue;
-                    }
-                }
-                break writer;
-            };
-            let mut restored = None;
+                )
+            {
+                continue 'prepare;
+            }
+            let mut published = false;
             let inner = writer.take().expect("Tcp inner::Inner is None");
             let (listening, err) = match inner {
                 inner::Inner::Init(init @ inner::Init::Bound(_)) => {
@@ -442,11 +429,8 @@ impl TcpSocket {
                                 port,
                                 self.device_binding.ifindex() as u32,
                             );
-                            if let Some((slot, socket)) = reserved.take() {
-                                if slot.publish(socket.clone()).is_some() {
-                                    restored = Some(socket);
-                                }
-                            }
+                            let (slot, socket) = reserved.take().expect("prepared listener slot");
+                            published = slot.publish(socket).is_some();
                             (inner::Inner::Listening(listening), None)
                         }
                         Err((init, err)) => (inner::Inner::Init(init), Some(err)),
@@ -461,7 +445,7 @@ impl TcpSocket {
             writer.replace(listening);
             drop(writer);
             drop(prepared);
-            if restored.is_some() {
+            if published {
                 // A handshake can precede publication and miss the previous
                 // notification snapshot. Arrange a fresh pass after unlock.
                 stack.request_poll();
@@ -578,11 +562,8 @@ impl TcpSocket {
             if matches!(self.inner.read().as_ref(), Some(inner::Inner::Init(_)))
                 && prepared_registration.is_none()
             {
-                let reserved = self.prepare_bound_slot()?;
-                prepared_registration = Some(super::registration::ConnectingRegistration::try_new(
-                    reserved,
-                    self.self_ref.clone(),
-                )?);
+                prepared_registration =
+                    Some((self.prepare_bound_slot()?, self.self_ref.upgrade().unwrap()));
             }
             let writer = self.inner.write();
             if matches!(writer.as_ref(), Some(inner::Inner::Init(_)))
@@ -639,9 +620,8 @@ impl TcpSocket {
                 )?;
             }
         }
-        let inner = writer.take().expect("Tcp inner::Inner is None");
-        let old_iface = inner.stack().cloned();
-        let mut inner = inner;
+        let mut inner = writer.take().expect("Tcp inner::Inner is None");
+        let active = !matches!(inner, inner::Inner::Init(_));
         let policy = match remote_endpoint.addr.version() {
             smoltcp::wire::IpVersion::Ipv4 => &self.options.ip_mtu_discover,
             smoltcp::wire::IpVersion::Ipv6 => &self.options.ipv6_mtu_discover,
@@ -656,7 +636,15 @@ impl TcpSocket {
         }
         let (init, result) = match inner {
             inner::Inner::Init(init) => {
-                match init.connect(remote_endpoint, self, &mut prepared_registration) {
+                // Publish before exposing the SYN to another poller. ICMP
+                // feedback cannot be replayed by a later readiness refresh.
+                let (slot, socket) = prepared_registration.take().expect("prepared connect slot");
+                let Some(published) = slot.publish(socket) else {
+                    writer.replace(inner::Inner::Init(init));
+                    return Err(SystemError::EALREADY);
+                };
+                let registration = super::registration::ConnectingRegistration(published);
+                match init.connect(remote_endpoint, self, registration) {
                     Ok(connecting) => (
                         inner::Inner::Connecting(connecting),
                         if self.is_nonblock() {
@@ -700,50 +688,11 @@ impl TcpSocket {
             inner::Inner::Closed(_) => (inner, Err(SystemError::ENOTCONN)),
         };
 
-        let (init, result) = match init {
-            inner::Inner::Established(established) if result.is_ok() => {
-                established.finish_connect(self.ip_version)
-            }
-            other => (other, result),
-        };
-
-        // Publish the state before releasing inner. Connection registration
-        // retains its own cancellation-aware handoff; polling runs only after
-        // dropping inner.
-        let need_poll_progress = matches!(init, inner::Inner::Connecting(_));
-        let registration_publisher = match &init {
-            inner::Inner::Connecting(connecting) => Some(connecting.registration_publisher()),
-            _ => None,
-        };
-        let maybe_iface = init.stack().cloned();
-        writer.replace(init);
-
-        // Current iface notifications release the bounds snapshot lock before
-        // calling into a socket. Keep cleanup serialized with a subsequent
-        // connect, which could otherwise publish a new registration here.
-        if let Some(old_iface) = old_iface {
-            if !maybe_iface
-                .as_ref()
-                .is_some_and(|iface| Arc::ptr_eq(iface, &old_iface))
-            {
-                old_iface.unbind_socket(self.self_ref.upgrade().unwrap());
-            }
+        let connecting = matches!(init, inner::Inner::Connecting(_));
+        let result = self.commit_connect(writer, active, init, result);
+        if connecting && matches!(result, Ok(()) | Err(SystemError::EINPROGRESS)) {
+            self.netns.tcp_stack().poll();
         }
-        drop(writer);
-
-        // 关键语义：connect(2) 进入 Connecting 状态后，socket 必须能被网络轮询推进。
-        if need_poll_progress && matches!(result, Ok(()) | Err(SystemError::EINPROGRESS)) {
-            if let Some(iface) = maybe_iface {
-                registration_publisher
-                    .expect("Connecting state must own a registration publisher")
-                    .publish();
-
-                // Run the first pass synchronously. The stack schedules
-                // retries and protocol deadlines before returning.
-                iface.poll();
-            }
-        }
-
         result
     }
 
@@ -755,31 +704,38 @@ impl TcpSocket {
         self.update_events();
         let mut write_state = self.inner.write();
         let inner = write_state.take().expect("Tcp inner::Inner is None");
-        let inherited = inner.connect_inherited_binding();
         let (replace, result) = match inner {
             inner::Inner::Connecting(conn) => conn.into_result(),
             inner::Inner::Established(es) => (inner::Inner::Established(es), Ok(())),
-            _ => {
-                log::warn!("TODO: connecting socket error options");
-                (inner, Err(SystemError::EINVAL))
-            } // TODO socket error options
+            other => {
+                write_state.replace(other);
+                return Err(SystemError::EINVAL);
+            }
         };
-        let (replace, result) = match replace {
+        self.commit_connect(write_state, true, replace, result)
+    }
+
+    fn commit_connect(
+        &self,
+        mut writer: crate::libs::rwsem::RwSemWriteGuard<'_, Option<inner::Inner>>,
+        active: bool,
+        next: inner::Inner,
+        result: Result<(), SystemError>,
+    ) -> Result<(), SystemError> {
+        let (next, result) = match next {
             inner::Inner::Established(established) if result.is_ok() => {
                 established.finish_connect(self.ip_version)
             }
             other => (other, result),
         };
-        let lost_binding =
-            inherited && matches!(replace, inner::Inner::Init(inner::Init::Unbound(_)));
-        write_state.replace(replace);
-        if lost_binding {
-            // An explicit ephemeral bind publishes before connect, so cancelling
-            // the attempt alone cannot retire that registration. Serialize the
-            // removal with retries that may publish the same socket again.
-            self.netns
-                .tcp_stack()
-                .unbind_socket(self.self_ref.upgrade().unwrap());
+        let disconnected = active && matches!(next, inner::Inner::Init(_));
+        writer.replace(next);
+        drop(writer);
+
+        // A concurrent connect can consume the failure and retire the slot
+        // before the poller takes its snapshot. Wake existing waiters here.
+        if disconnected {
+            self.notify_waiters();
         }
         result
     }
@@ -855,7 +811,7 @@ impl TcpSocket {
                 if how.contains(ShutdownBit::SHUT_RD) {
                     // Another accept can win the new slot before we reacquire
                     // the guards. Leave the listener registered for a retry.
-                    let Some(mut keep) = listening.inners.pop() else {
+                    let Some(keep) = listening.inners.pop() else {
                         writer.replace(inner::Inner::Listening(listening));
                         return Err(SystemError::ENOBUFS);
                     };
@@ -866,7 +822,6 @@ impl TcpSocket {
                     stack.unregister_tcp_listener(reservation_id);
                     stack.unbind_socket(self.self_ref.upgrade().unwrap());
 
-                    keep.bind_registered = false;
                     keep.with_mut::<smoltcp::socket::tcp::Socket, _, _>(|socket| {
                         socket.abort();
                         // The retained slot may have belonged to a completed
@@ -1005,17 +960,9 @@ impl TcpSocket {
         // close(fd) must not break in-flight syscalls that already hold a
         // reference to this socket object (gVisor ClosedWriteBlockingSocket).
         // So we do NOT leave self.inner as None; we always reinsert it below.
-        //
-        // Listener unregistration also removes its logical receive domain.
-        // TCP protocol progress no longer depends on interface publication.
-        if !matches!(inner, inner::Inner::Listening(_)) {
-            if let Some(iface) = inner.stack() {
-                iface.unbind_socket(self.self_ref.upgrade().unwrap());
-            }
-        }
 
         match inner {
-            inner::Inner::Connecting(conn) => match conn.close_after_unbind(self) {
+            inner::Inner::Connecting(conn) => match conn.close(self) {
                 inner::ConnectingClose::Closed(closed) => {
                     writer.replace(inner::Inner::Closed(closed));
                 }
@@ -1042,10 +989,7 @@ impl TcpSocket {
                 }
             },
             inner::Inner::Established(mut es) => {
-                // A successful connect can still have a publisher racing from
-                // start_connect(). Cancel its transferable lease before this
-                // closed socket can be reinserted into iface bounds.
-                es.cancel_connecting_registration();
+                es.unregister(self);
                 let handle = es.handle();
                 let local_port = es.get_name().port;
                 let iface = es.stack().clone();

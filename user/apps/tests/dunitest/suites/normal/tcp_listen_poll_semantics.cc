@@ -7,9 +7,7 @@
 //   return !reqsk_queue_empty(&inet_csk(sk)->icsk_accept_queue) ? (EPOLLIN | EPOLLRDNORM) : 0;
 // 也就是说 LISTEN 套接字的就绪掩码每次调用都重算，且永远不会出现 POLLHUP/POLLERR。
 //
-// DragonOS 的 pollee 是累积式的，bind() 时套接字（仍处于 Init 状态）就已注册进 iface 的
-// 通知链，iface 每轮 poll 会无差别通知所有已绑定套接字。若 LISTEN 分支不清理残留的
-// POLLHUP，则 poll(listen_fd, POLLIN, 0) 会在整个 listen 生命周期内恒返回 1。
+// Check both level readiness and edge delivery across listener transitions.
 
 #include <gtest/gtest.h>
 
@@ -143,14 +141,21 @@ TEST(TcpListenPollSemantics, ListenerPollAroundAccept) {
     ExpectNoHangup(after);
 }
 
-// 确定性复现本次 CI 根因：同 iface 上关闭另一个 listener 会触发
-// IfaceCommon::notify_all_bound_sockets()，此时仍处于 Init::Bound 的套接字会拿到
-// EPOLLHUP。listen() 之后该 HUP 必须被重算清掉（Linux: LISTEN 不报 HUP）。
+// A bound socket reports an initial hangup. Closing another listener must
+// neither replay that edge nor leave stale readiness after listen.
 TEST(TcpListenPollSemantics, StaleHangupClearedAfterListen) {
     FdGuard target(NewTcpSocket());
     ASSERT_GE(target.Get(), 0) << "socket(target) failed: " << ErrnoString(errno);
     uint16_t port = BindLoopback(target.Get());
     ASSERT_NE(port, 0);
+
+    FdGuard epfd(epoll_create1(EPOLL_CLOEXEC));
+    ASSERT_GE(epfd.Get(), 0);
+    epoll_event event {};
+    event.events = EPOLLIN | EPOLLET;
+    ASSERT_EQ(epoll_ctl(epfd.Get(), EPOLL_CTL_ADD, target.Get(), &event), 0);
+    ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 0), 1);
+    ASSERT_NE(event.events & EPOLLHUP, 0u);
 
     {
         FdGuard other(NewTcpSocket());
@@ -158,9 +163,8 @@ TEST(TcpListenPollSemantics, StaleHangupClearedAfterListen) {
         ASSERT_NE(BindLoopback(other.Get()), 0);
         ASSERT_EQ(listen(other.Get(), SOMAXCONN), 0)
                 << "listen(other) failed: " << ErrnoString(errno);
-        // other 在这里析构关闭：closing a listening socket 会让 iface 无差别通知
-        // 所有已绑定套接字，其中就包括还停留在 Init::Bound 的 target。
     }
+    EXPECT_EQ(epoll_wait(epfd.Get(), &event, 1, 0), 0);
 
     ASSERT_EQ(listen(target.Get(), SOMAXCONN), 0) << "listen(target) failed: "
                                                  << ErrnoString(errno);
@@ -170,6 +174,9 @@ TEST(TcpListenPollSemantics, StaleHangupClearedAfterListen) {
     ExpectNoHangup(outcome);
 
     FdGuard connector = ConnectTo(port);
+    ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
+    EXPECT_NE(event.events & EPOLLIN, 0u);
+    EXPECT_EQ(event.events & EPOLLHUP, 0u);
     PollOutcome pending = PollFd(target.Get(), POLLIN, 2000);
     EXPECT_EQ(pending.ret, 1) << "修复后 accept 就绪路径必须仍然可用";
     EXPECT_NE(pending.revents & POLLIN, 0) << "revents=" << pending.revents;

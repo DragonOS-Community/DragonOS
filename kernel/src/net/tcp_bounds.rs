@@ -286,10 +286,6 @@ impl BoundRegistry {
         }
     }
 
-    pub(crate) fn contains(&self, socket: &dyn InetSocket) -> bool {
-        self.storage.read().contains(socket)
-    }
-
     pub(crate) fn publish(&self, index: usize, id: u64, socket: Arc<dyn InetSocket>) -> bool {
         let mut storage = self.storage.write();
         assert!(matches!(storage.slots.get(index), Some(Slot::Reserved(actual)) if *actual == id));
@@ -470,7 +466,7 @@ pub(crate) struct PublishedBoundSlot {
     id: u64,
 }
 impl PublishedBoundSlot {
-    pub(crate) fn cancel(self) {
+    pub(crate) fn cancel(&self) {
         self.registry.unpublish(self.index, self.id);
     }
 }

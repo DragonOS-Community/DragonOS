@@ -551,6 +551,7 @@ impl Init {
             (socket.recv_error_policies(), socket.keep_alive())
         });
         let mut inner = inner;
+        inner.accept_notified = false;
         inner.pmtu_policies = pmtu_policies;
         let mut inners = prepared
             .slots
@@ -964,6 +965,7 @@ pub struct Listening {
 struct ListenerState {
     listening: bool,
     acceptable: bool,
+    new_accept: bool,
 }
 
 impl Listening {
@@ -1169,7 +1171,7 @@ impl Listening {
         {
             return false;
         }
-        let slots = self.refresh_slots();
+        let slots = self.refresh_slots(false);
         if !self.can_refill() || slots.listening {
             return false;
         }
@@ -1198,7 +1200,7 @@ impl Listening {
 
     /// The listener writer pins all handles. Bound each table critical section
     /// even when a large backlog holds many completed handshakes.
-    fn refresh_slots(&mut self) -> ListenerState {
+    fn refresh_slots(&mut self, broadcast: bool) -> ListenerState {
         if self.inners.len() > self.target_slots {
             self.trim_excess();
         }
@@ -1209,6 +1211,17 @@ impl Listening {
             for bound in batch {
                 let handle = bound.handle();
                 let socket = sockets.get::<tcp::Socket>(handle);
+                // Readiness queries must not consume a handshake notification.
+                // Track each child separately even while the queue stays readable.
+                if Self::accept_endpoints(socket).is_some() {
+                    state.acceptable = true;
+                    if broadcast && !bound.accept_notified {
+                        bound.accept_notified = true;
+                        state.new_accept = true;
+                    }
+                    continue;
+                }
+                bound.accept_notified = false;
                 match socket.state() {
                     tcp::State::Closed => {
                         // Only a reset slot needs a mutable borrow. Merely
@@ -1228,7 +1241,7 @@ impl Listening {
                         state.listening = true;
                     }
                     tcp::State::Listen => state.listening = true,
-                    _ => state.acceptable |= Self::accept_endpoints(socket).is_some(),
+                    _ => {}
                 }
             }
         }
@@ -1257,7 +1270,7 @@ impl Listening {
 
     pub(super) fn set_backlog(&mut self, backlog: usize) -> Result<(), SystemError> {
         self.target_slots = Self::slot_capacity(backlog);
-        self.refresh_slots();
+        self.refresh_slots(false);
         Ok(())
     }
 
@@ -1328,8 +1341,12 @@ impl Listening {
         ))
     }
 
-    pub fn update_io_events(&mut self, pollee: &AtomicUsize) {
-        let slots = self.refresh_slots();
+    pub(super) fn update_io_events(
+        &mut self,
+        pollee: &AtomicUsize,
+        broadcast: bool,
+    ) -> super::TcpPoll {
+        let slots = self.refresh_slots(broadcast);
         if self.can_refill() && !slots.listening {
             self.request_refill();
         }
@@ -1340,6 +1357,13 @@ impl Listening {
             EPollEventType::empty()
         };
         pollee.store(events.bits() as usize, Ordering::Release);
+        if !slots.acceptable {
+            super::TcpPoll::IdleListener
+        } else if broadcast && !slots.new_accept {
+            super::TcpPoll::WaitersOnly
+        } else {
+            super::TcpPoll::Notify
+        }
     }
 
     pub fn get_name(&self) -> smoltcp::wire::IpEndpoint {

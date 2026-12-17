@@ -263,6 +263,44 @@ TEST(TcpListenPollSemantics, UnrelatedListenerCloseDoesNotMakeEpollReadable) {
     EXPECT_EQ(epoll_wait(epfd.Get(), &event, 1, 0), 0);
 }
 
+TEST(TcpListenPollSemantics, ListenerEdgeTracksEachNewChild) {
+    FdGuard listener(NewTcpSocket());
+    ASSERT_GE(listener.Get(), 0);
+    const uint16_t port = BindLoopback(listener.Get());
+    ASSERT_EQ(listen(listener.Get(), 4), 0);
+    FdGuard reserved(NewTcpSocket());
+    ASSERT_GE(reserved.Get(), 0);
+    sockaddr_in addr = LoopbackAddr(BindLoopback(reserved.Get()));
+
+    FdGuard epfd(epoll_create1(EPOLL_CLOEXEC));
+    ASSERT_GE(epfd.Get(), 0);
+    epoll_event event {};
+    event.events = EPOLLIN | EPOLLET;
+    ASSERT_EQ(epoll_ctl(epfd.Get(), EPOLL_CTL_ADD, listener.Get(), &event), 0);
+    FdGuard first = ConnectTo(port);
+    ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
+    ASSERT_NE(event.events & EPOLLIN, 0u);
+    ASSERT_EQ(PollFd(listener.Get(), POLLIN, 0).ret, 1);
+
+    FdGuard other(NewTcpSocket());
+    ASSERT_GE(other.Get(), 0);
+    ASSERT_EQ(connect(other.Get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), -1);
+    ASSERT_EQ(errno, ECONNREFUSED);
+    EXPECT_EQ(epoll_wait(epfd.Get(), &event, 1, 20), 0);
+
+    // A second handshake creates a new edge without an intervening empty queue.
+    FdGuard second = ConnectTo(port);
+    ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
+    ASSERT_NE(event.events & EPOLLIN, 0u);
+    FdGuard a(accept(listener.Get(), nullptr, nullptr));
+    ASSERT_GE(a.Get(), 0);
+    ASSERT_EQ(PollFd(listener.Get(), POLLIN, 0).ret, 1);
+    EXPECT_EQ(epoll_wait(epfd.Get(), &event, 1, 20), 0);
+    FdGuard b(accept(listener.Get(), nullptr, nullptr));
+    ASSERT_GE(b.Get(), 0);
+    EXPECT_EQ(PollFd(listener.Get(), POLLIN, 0).ret, 0);
+}
+
 TEST(TcpListenPollSemantics, UnrelatedRefusalDoesNotRepeatEstablishedWriteEdge) {
     FdGuard listener(NewTcpSocket());
     ASSERT_GE(listener.Get(), 0);

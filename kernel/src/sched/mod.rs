@@ -1293,16 +1293,6 @@ pub(crate) struct PreparedSleep {
 }
 
 impl PreparedSleep {
-    fn publish(
-        irq: IrqFlagsGuard,
-        state: ProcessState,
-        task: Option<&CurrentTask>,
-    ) -> (Self, Result<(), SystemError>) {
-        let current = task.map_or_else(ProcessManager::current_pcb, |task| task.pcb().clone());
-        let result = ProcessManager::mark_sleep_state(&current, state, false);
-        (Self { current, irq }, result)
-    }
-
     pub(crate) fn new(irq: IrqFlagsGuard, state: ProcessState) -> Result<Self, SystemError> {
         Self::new_for(irq, state, None)
     }
@@ -1312,16 +1302,9 @@ impl PreparedSleep {
         state: ProcessState,
         task: Option<&CurrentTask>,
     ) -> Result<Self, SystemError> {
-        let (sleep, result) = Self::publish(irq, state, task);
-        result?;
-        Ok(sleep)
-    }
-
-    /// schedule_timeout must still schedule an exiting task. Publication
-    /// leaves its terminal state intact, so the scheduler can retire it.
-    pub(crate) fn for_timeout(irq: IrqFlagsGuard) -> Self {
-        let (sleep, _) = Self::publish(irq, ProcessState::Blocked(true), None);
-        sleep
+        let current = task.map_or_else(ProcessManager::current_pcb, |task| task.pcb().clone());
+        ProcessManager::mark_sleep_state(&current, state, false)?;
+        Ok(Self { current, irq })
     }
 
     pub(crate) fn current(&self) -> &Arc<ProcessControlBlock> {

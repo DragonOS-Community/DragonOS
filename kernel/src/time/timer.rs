@@ -19,13 +19,10 @@ use crate::{
         rbtree::{PreparedNode, RBTree},
         spinlock::{SpinLock, SpinLockGuard},
     },
-    process::{ProcessControlBlock, ProcessManager},
-    sched::PreparedSleep,
 };
 
 use super::{absolute_timer, jiffies::NSEC_PER_JIFFY};
 
-const MAX_TIMEOUT: i64 = i64::MAX;
 const TIMER_RUN_CYCLE_THRESHOLD: usize = 20;
 static TIMER_JIFFIES: AtomicU64 = AtomicU64::new(0);
 
@@ -159,25 +156,6 @@ impl From<Duration> for Jiffies {
         let jiffies = ms.as_millis() as u64 * 1_000_000 / NSEC_PER_JIFFY as u64;
         let result = Jiffies::new(jiffies);
         result
-    }
-}
-
-#[derive(Debug)]
-/// WakeUpHelper函数对应的结构体
-pub struct WakeUpHelper {
-    pcb: Arc<ProcessControlBlock>,
-}
-
-impl WakeUpHelper {
-    pub fn new(pcb: Arc<ProcessControlBlock>) -> Box<WakeUpHelper> {
-        return Box::new(WakeUpHelper { pcb });
-    }
-}
-
-impl TimerFunction for WakeUpHelper {
-    fn run(&mut self) -> Result<(), SystemError> {
-        ProcessManager::wakeup(&self.pcb).ok();
-        return Ok(());
     }
 }
 
@@ -418,51 +396,6 @@ pub(super) fn relative_timer_jiffies(now: u64, duration_ns: u128) -> u64 {
     // `now` identifies a tick already in progress. Include that partial tick
     // so a positive real duration cannot expire before its requested deadline.
     now.saturating_add(ticks.saturating_add(1))
-}
-
-/// @brief 让pcb休眠timeout个jiffies
-///
-/// @param timeout 需要休眠的时间(单位：jiffies)
-///
-/// @return Ok(i64) 剩余需要休眠的时间(单位：jiffies)
-///
-/// @return Err(SystemError) 错误码
-pub fn schedule_timeout(mut timeout: i64) -> Result<i64, SystemError> {
-    // debug!("schedule_timeout");
-    if timeout == MAX_TIMEOUT {
-        let irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
-        PreparedSleep::for_timeout(irq_guard).schedule(false);
-        return Ok(MAX_TIMEOUT);
-    } else if timeout < 0 {
-        error!("timeout can't less than 0");
-        return Err(SystemError::EINVAL);
-    } else {
-        // 禁用中断，防止在这段期间发生调度，造成死锁
-        let irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
-
-        timeout += TIMER_JIFFIES.load(Ordering::SeqCst) as i64;
-        let timer = Timer::new(
-            WakeUpHelper::new(ProcessManager::current_pcb()),
-            timeout as u64,
-        );
-        let sleep = PreparedSleep::for_timeout(irq_guard);
-        timer.activate();
-
-        sleep.schedule(false);
-
-        // 如果定时器没有超时（被信号中断或其他原因唤醒），则取消定时器
-        if !timer.timeout() {
-            timer.cancel();
-        }
-
-        let time_remaining: i64 = timeout - TIMER_JIFFIES.load(Ordering::SeqCst) as i64;
-        if time_remaining >= 0 {
-            // 被提前唤醒，返回剩余时间
-            return Ok(time_remaining);
-        } else {
-            return Ok(0);
-        }
-    }
 }
 
 /// Earliest CPU0 coarse expiry, including maintenance outside TIMER_LIST.

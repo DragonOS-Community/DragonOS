@@ -354,7 +354,6 @@ impl TcpSocket {
     }
 
     fn recv_established(
-        &self,
         socket: &mut smoltcp::socket::tcp::Socket,
         current_buf: &mut [u8],
         limit: usize,
@@ -370,14 +369,14 @@ impl TcpSocket {
         };
         let span = progress.ordinary_span(socket, peek_offset, limit, flags.contains(PMSG::PEEK));
         if flags.contains(PMSG::PEEK) && span.len == 0 && limit != 0 && socket.can_recv() {
-            return if self.peek_terminal(socket) {
+            return if progress.owner.peek_terminal(socket) {
                 Ok(0)
             } else {
                 Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
             };
         }
         let copy_len = current_buf.len().min(span.len);
-        let result = self.recv_established_payload(
+        let result = progress.owner.recv_established_payload(
             socket,
             &mut current_buf[..copy_len],
             span.len,
@@ -546,7 +545,6 @@ impl TcpSocket {
     }
 
     fn recv_established_to_user(
-        &self,
         established: &inner::Established,
         user_buffer: &mut UserBuffer<'_>,
         offset: usize,
@@ -571,7 +569,7 @@ impl TcpSocket {
                 if socket.pending_error().is_some() {
                     return Self::recv_reset_result(socket, report_error).map(|_| false);
                 }
-                return if self.is_recv_shutdown() {
+                return if progress.owner.is_recv_shutdown() {
                     Ok(false)
                 } else {
                     Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
@@ -680,7 +678,7 @@ impl TcpSocket {
                         if socket.pending_error().is_some() {
                             return Self::recv_reset_result(socket, report_error);
                         }
-                        return if self.is_recv_shutdown() {
+                        return if progress.owner.is_recv_shutdown() {
                             Ok(0)
                         } else {
                             Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
@@ -762,7 +760,7 @@ impl TcpSocket {
                             staging.bytes_mut(required)
                         }
                     };
-                    self.recv_established(
+                    Self::recv_established(
                         socket,
                         bytes,
                         remaining,
@@ -865,7 +863,7 @@ impl TcpSocket {
                 .as_ref()
                 .expect("Tcp inner::Inner is None")
             {
-                inner::Inner::Established(established) => self.recv_established_to_user(
+                inner::Inner::Established(established) => Self::recv_established_to_user(
                     established,
                     user_buffer,
                     total_read,

@@ -236,6 +236,9 @@ impl Debug for InnerVirtIONetDevice {
 }
 
 impl VirtIONetDevice {
+    // Bus registration can synchronously probe the device. Keep the queue
+    // construction temporaries off that nested registration stack.
+    #[inline(never)]
     pub(crate) fn new(
         transport: VirtIOTransport,
         dev_id: Arc<DeviceId>,
@@ -877,6 +880,9 @@ struct InnerVirtIOInterface {
 }
 
 impl VirtioInterface {
+    // Release the interface construction frame before probe enters nested
+    // device registration. Its temporary protocol state spans several pages.
+    #[inline(never)]
     pub fn new(mut device_inner: VirtIONicDeviceInner) -> Result<Arc<Self>, SystemError> {
         // Each probe attempt owns its interface binding. Only the hardware
         // ring is shared with the device that may be probed again.

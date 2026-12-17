@@ -374,7 +374,12 @@ impl UdpSocket {
                 }
             }
             // Cancel the old vacancies after releasing placement and inner.
-            drop(retired);
+            if retired.is_some() {
+                drop(retired);
+                // A packet may have arrived just before the old interface
+                // lost its notification registration.
+                self.notify_iface_poll();
+            }
             return Ok(());
         }
     }
@@ -866,6 +871,7 @@ impl UdpSocket {
 
     fn disconnect_udp(&self) -> Result<(), SystemError> {
         let retired_binding;
+        let mut readable = false;
         {
             let mut device_clear = self.device_binding.prepare_clear();
             let _placement = self.iface_placement.write();
@@ -896,7 +902,9 @@ impl UdpSocket {
                         .inner()
                         .retire_notification(self.self_ref.upgrade().unwrap()),
                 );
-                inner_guard.replace(UdpInner::Unbound(bound.into_unbound_after_disconnect()));
+                let mut unbound = bound.into_unbound_after_disconnect();
+                readable = unbound.with_mut_socket(|socket| socket.take_recv_notification());
+                inner_guard.replace(UdpInner::Unbound(unbound));
                 self.receive_queue.invalidate_binding();
             } else {
                 retired_binding = None;
@@ -904,6 +912,9 @@ impl UdpSocket {
             device_clear.commit();
         }
         drop(retired_binding);
+        if readable {
+            self.notify_datagram();
+        }
         Ok(())
     }
 
@@ -1860,20 +1871,24 @@ impl UdpSocket {
         if ifindex <= 0 || !self.device_binding.allows(ifindex as usize) {
             return false;
         }
-        let Some(became_readable) =
-            self.receive_queue
-                .enqueue(generation, source, destination, ifindex, meta, payload)
-        else {
+        if !self
+            .receive_queue
+            .enqueue(generation, source, destination, ifindex, meta, payload)
+        {
             return false;
-        };
-        if became_readable {
-            self.wait_queue.wakeup_all(None);
-            let readable = EP::EPOLLIN | EP::EPOLLRDNORM;
-            let _ = EventPoll::wakeup_epoll(self.epoll_items().as_ref(), readable);
-            self.fasync_items
-                .send_sigio(crate::filesystem::vfs::fasync::FASYNC_POLL_IN);
         }
+        self.notify_datagram();
         true
+    }
+
+    // Ingress may hold the interface socket set. Publish only the known
+    // read mask without calling back into the transport for a level query.
+    fn notify_datagram(&self) {
+        self.wait_queue.wakeup_all(None);
+        let readable = EP::EPOLLIN | EP::EPOLLRDNORM;
+        let _ = EventPoll::wakeup_epoll(self.epoll_items().as_ref(), readable);
+        self.fasync_items
+            .send_sigio(crate::filesystem::vfs::fasync::FASYNC_POLL_IN);
     }
 
     pub fn has_ipv4_multicast_membership(&self, multiaddr: u32, ifindex: i32) -> bool {

@@ -693,7 +693,9 @@ pub(crate) struct NonPreemptibleResourceGuard<'a, T> {
 impl<'a, T> NonPreemptibleResourceGuard<'a, T> {
     pub(crate) fn lock(lock: &'a ResourceMutex<T>) -> Self {
         let acquire = || {
-            let preempt = crate::process::preempt::PreemptGuard::new();
+            // SAFETY: try_lock immediately performs the mutex fetch_or.
+            // On failure map drops the captured guard before we can wait.
+            let preempt = unsafe { crate::process::preempt::PreemptGuard::for_lock() };
             ResourceMutexGuard::try_lock(lock).map(|inner| Self {
                 inner,
                 _preempt: preempt,

@@ -364,6 +364,27 @@ pub(crate) fn run_rwlock_selftests() -> (usize, usize, String) {
     reader_limit.lock.store(0, Ordering::Relaxed);
     report.case("upgrader_reader_limit", upgrader_at_limit_rejected);
 
+    let bh_balance = {
+        use crate::exception::bottom_half::is_local_bh_disabled;
+
+        let _irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
+        let task = ProcessManager::current_pcb();
+        let initial = task.preempt_count();
+        let outer = local_bh_disable();
+        let lock = RwLock::new(());
+        let inner = lock.read_bh();
+        let nested = is_local_bh_disabled() && task.preempt_count() == initial + 3;
+        drop(inner);
+        let pinned = is_local_bh_disabled() && task.preempt_count() == initial + 1;
+        drop(outer);
+        nested
+            && pinned
+            && !is_local_bh_disabled()
+            && !CurrentIrqArch::is_irq_enabled()
+            && task.preempt_count() == initial
+    };
+    report.case("bh_preempt_balance", bh_balance);
+
     let outside_interrupt = !in_hardirq() && !in_interrupt();
     ProcessManager::preempt_disable();
     let hardirq_outer = enter_hardirq();

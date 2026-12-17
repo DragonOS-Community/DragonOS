@@ -1,4 +1,4 @@
-use crate::net::socket::recv_timeout::ReceiveTimeout;
+use crate::net::socket::timeout::SocketTimeout;
 use smoltcp::wire::{IpAddress, IpProtocol, IpVersion};
 use system_error::SystemError;
 
@@ -211,7 +211,7 @@ impl RawSocket {
         flags: PMSG,
     ) -> Result<RawReceived, SystemError> {
         let nonblock = self.is_nonblock() || flags.contains(PMSG::DONTWAIT);
-        let mut timeout = ReceiveTimeout::new(self.recv_timeout());
+        let mut timeout = SocketTimeout::new(self.recv_timeout());
         loop {
             match self.try_recv_packet(
                 &mut RawReceiveTarget::Staged(buffer),
@@ -557,7 +557,7 @@ impl RawSocket {
         flags: crate::net::socket::PMSG,
     ) -> Result<usize, SystemError> {
         let nonblock = self.is_nonblock() || flags.contains(crate::net::socket::PMSG::DONTWAIT);
-        let mut timeout = ReceiveTimeout::new(self.recv_timeout());
+        let mut timeout = SocketTimeout::new(self.recv_timeout());
         if nonblock {
             self.try_recv_user(buffer).map(|(len, _)| len)
         } else {
@@ -580,7 +580,7 @@ impl RawSocket {
     ) -> Result<(usize, crate::net::socket::endpoint::Endpoint), SystemError> {
         // Linux 语义：raw socket 的 recvfrom(2) 返回的 sockaddr_{in,in6}.port 为 0。
         let nonblock = self.is_nonblock() || flags.contains(crate::net::socket::PMSG::DONTWAIT);
-        let mut timeout = ReceiveTimeout::new(self.recv_timeout());
+        let mut timeout = SocketTimeout::new(self.recv_timeout());
         if nonblock {
             self.try_recv_user(buffer)
                 .map(|(len, addr)| (len, crate::net::socket::endpoint::Endpoint::ip(addr)))

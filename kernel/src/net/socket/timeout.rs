@@ -1,4 +1,4 @@
-//! Per-receive remaining wait budget, shared across protocol retries.
+//! Per-operation remaining wait budget, shared across protocol retries.
 
 use system_error::SystemError;
 
@@ -15,15 +15,15 @@ pub(crate) fn map_wait_error(error: SystemError, finite: bool) -> SystemError {
     }
 }
 
-/// Snapshot SO_RCVTIMEO once per operation. Only time spent in the wait
+/// Snapshot the socket timeout once per operation. Only time spent in the wait
 /// primitive is charged, matching Linux's remaining schedule_timeout budget.
-/// Protocol owners retain responsibility for trying receive before waiting and
-/// for returning any bytes already received before a wait fails.
-pub(crate) struct ReceiveTimeout {
+/// Protocol owners retain responsibility for trying I/O before waiting and
+/// for returning any bytes already transferred before a wait fails.
+pub(crate) struct SocketTimeout {
     remaining: Option<Duration>,
 }
 
-impl ReceiveTimeout {
+impl SocketTimeout {
     pub(crate) fn new(timeout: Option<Duration>) -> Self {
         Self { remaining: timeout }
     }
@@ -49,7 +49,7 @@ impl ReceiveTimeout {
         let Some(remaining) = self.remaining else {
             return wait(None);
         };
-        // The owner has already attempted real receive. An expired budget must
+        // The owner has already attempted real I/O. An expired budget must
         // not be extended by a stale poll-readiness hint in the wait predicate.
         if remaining == Duration::ZERO {
             return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);

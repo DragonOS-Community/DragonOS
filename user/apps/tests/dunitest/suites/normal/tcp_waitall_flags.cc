@@ -589,48 +589,82 @@ INSTANTIATE_TEST_SUITE_P(Queued, TcpQueuedPeek,
 volatile sig_atomic_t signal_count = 0;
 void ReceiveSignal(int) { ++signal_count; }
 
+template <typename Operation>
+void InterruptWithRestart(Operation operation, ssize_t& result, int& error) {
+    struct sigaction action{};
+    struct sigaction previous{};
+    action.sa_handler = ReceiveSignal;
+    action.sa_flags = SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    ASSERT_EQ(0, sigaction(SIGUSR1, &action, &previous));
+    signal_count = 0;
+    const pid_t parent = getpid();
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        // Repeat a bounded number of signals so the check does not rely on
+        // one signal arriving after the parent enters the blocking syscall.
+        for (int i = 0; i < 5; ++i) {
+            usleep(20000);
+            if (kill(parent, SIGUSR1) != 0) _exit(1);
+        }
+        _exit(0);
+    }
+    result = operation();
+    error = errno;
+    int status = 0;
+    pid_t reaped;
+    do {
+        reaped = waitpid(child, &status, 0);
+    } while (reaped == -1 && errno == EINTR);
+    EXPECT_EQ(child, reaped);
+    EXPECT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(0, WEXITSTATUS(status));
+    EXPECT_EQ(0, sigaction(SIGUSR1, &previous, nullptr));
+    EXPECT_GT(signal_count, 0);
+}
+
+class TcpSendSignal : public TcpWaitallFlags {};
+
+TEST_F(TcpSendSignal, FiniteTimeoutInterruptsBlockedSend) {
+    timeval timeout{0, 500000};
+    const int fd = writer_.Get();
+    ASSERT_EQ(0, setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)));
+    const int size = 16384;
+    ASSERT_EQ(0, setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)));
+    ASSERT_EQ(0, setsockopt(reader_.Get(), SOL_SOCKET, SO_RCVBUF, &size, sizeof(size)));
+
+    // Leave the peer unread. A multi-page send must preserve its prefix on
+    // timeout, while the next send has no progress to return on interruption.
+    std::vector<char> data(4 * 1024 * 1024);
+    const ssize_t sent = send(fd, data.data(), data.size(), MSG_NOSIGNAL);
+    ASSERT_GT(sent, 0);
+    ASSERT_LT(static_cast<size_t>(sent), data.size());
+    ASSERT_EQ(-1, send(fd, data.data(), 1, MSG_NOSIGNAL | MSG_DONTWAIT));
+    ASSERT_EQ(EAGAIN, errno);
+
+    ssize_t result = 0;
+    int error = 0;
+    ASSERT_NO_FATAL_FAILURE(InterruptWithRestart(
+        [&] { return send(fd, data.data(), 1, MSG_NOSIGNAL); }, result, error));
+    EXPECT_EQ(-1, result);
+    EXPECT_EQ(EINTR, error);
+}
+
 class TcpWaitallSignal : public TcpWaitallFlags {
  protected:
     void CheckFiniteSignal(bool prefix) {
         timeval timeout{0, 500000};
         ASSERT_EQ(0, setsockopt(reader_.Get(), SOL_SOCKET, SO_RCVTIMEO,
                                &timeout, sizeof(timeout)));
-        struct sigaction action{};
-        struct sigaction previous{};
-        action.sa_handler = ReceiveSignal;
-        action.sa_flags = SA_RESTART;
-        sigemptyset(&action.sa_mask);
-        ASSERT_EQ(0, sigaction(SIGUSR1, &action, &previous));
-        signal_count = 0;
         if (prefix) {
             ASSERT_NO_FATAL_FAILURE(Queue("ab", 2));
         }
-        const pid_t receiver = getpid();
-        const pid_t child = fork();
-        ASSERT_GE(child, 0);
-        if (child == 0) {
-            // Repeat a bounded number of signals so the check does not rely on
-            // one signal arriving after the parent enters the receive syscall.
-            for (int i = 0; i < 5; ++i) {
-                usleep(20000);
-                if (kill(receiver, SIGUSR1) != 0) _exit(1);
-            }
-            _exit(0);
-        }
         char bytes[4] = {'!', '!', '!', '!'};
-        errno = 0;
-        const ssize_t result = recv(reader_.Get(), bytes, 4, GetParam());
-        const int receive_error = errno;
-        int status = 0;
-        pid_t reaped;
-        do {
-            reaped = waitpid(child, &status, 0);
-        } while (reaped == -1 && errno == EINTR);
-        EXPECT_EQ(child, reaped);
-        EXPECT_TRUE(WIFEXITED(status));
-        EXPECT_EQ(0, WEXITSTATUS(status));
-        EXPECT_EQ(0, sigaction(SIGUSR1, &previous, nullptr));
-        EXPECT_GT(signal_count, 0);
+        ssize_t result = 0;
+        int receive_error = 0;
+        ASSERT_NO_FATAL_FAILURE(InterruptWithRestart(
+            [&] { return recv(reader_.Get(), bytes, 4, GetParam()); }, result, receive_error));
         if (prefix) {
             EXPECT_EQ(2, result) << receive_error;
             ASSERT_NO_FATAL_FAILURE(CheckPayload(bytes, 2));

@@ -1291,7 +1291,13 @@ impl<'a> Socket<'a> {
     /// latter is only checked on an existing poll and never wakes the CPU.
     #[cfg(feature = "alloc")]
     pub(crate) fn idle_schedule(&self, stable_path: bool) -> Option<(PollAt, i64)> {
-        if self.is_listening() && self.tuple.is_none() && self.output_ip_mtu.is_none() {
+        // A closed socket can still owe a final reset. Only park it once
+        // dispatch has no peer, retained path state or TIME-WAIT work.
+        if matches!(self.state, State::Listen | State::Closed)
+            && self.tuple.is_none()
+            && self.output_ip_mtu.is_none()
+            && self.time_wait.is_none()
+        {
             return Some((PollAt::Ingress, i64::MAX));
         }
         if !stable_path
@@ -4689,6 +4695,23 @@ mod test {
 
     fn socket_established() -> TestSocket {
         socket_established_with_buffer_sizes(64, 64)
+    }
+
+    #[cfg(all(feature = "alloc", feature = "medium-ip"))]
+    #[test]
+    fn idle_schedule_keeps_the_final_reset_and_path_cleanup() {
+        let mut s = socket_established();
+        s.abort();
+        assert!(s.socket.idle_schedule(false).is_none());
+        s.output_ip_mtu = Some(1500);
+        s.tuple = None;
+        assert!(s.socket.idle_schedule(false).is_none());
+        s.output_ip_mtu = None;
+        assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Ingress);
+        assert_eq!(
+            s.socket.idle_schedule(false),
+            Some((PollAt::Ingress, i64::MAX))
+        );
     }
 
     #[cfg(all(feature = "alloc", feature = "medium-ip"))]

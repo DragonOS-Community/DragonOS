@@ -924,7 +924,7 @@ impl CfsRunQueue {
 
     fn update_min_vruntime_with_current(&mut self, curr: Option<&FairSchedEntity>) {
         let running = curr.filter(|se| se.on_rq()).map(|se| se.vruntime);
-        let queued = self.entities.leftmost().map(|se| se.vruntime);
+        let queued = self.entities.first_vruntime();
         if let Some(vruntime) =
             running
                 .into_iter()
@@ -1572,7 +1572,7 @@ impl CfsRunQueue {
         curr: Option<&Arc<FairSchedEntity>>,
     ) -> Option<Arc<FairSchedEntity>> {
         self.pick_eevdf_entity(curr)
-            .or_else(|| self.entities.leftmost().cloned())
+            .or_else(|| self.entities.leftmost())
             .or_else(|| curr.filter(|se| se.on_rq()).cloned())
     }
 

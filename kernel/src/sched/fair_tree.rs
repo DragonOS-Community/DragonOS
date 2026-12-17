@@ -163,7 +163,15 @@ impl FairTimeline {
         Some(owner)
     }
 
-    pub fn leftmost(&self) -> Option<&Arc<FairSchedEntity>> {
+    pub fn leftmost(&self) -> Option<Arc<FairSchedEntity>> {
+        self.first_entity().cloned()
+    }
+
+    pub(super) fn first_vruntime(&self) -> Option<u64> {
+        self.first_entity().map(|se| se.vruntime)
+    }
+
+    fn first_entity(&self) -> Option<&Arc<FairSchedEntity>> {
         let mut node = self.root.as_ref()?;
         while let Some(left) = node.left.as_ref() {
             node = left;
@@ -433,7 +441,7 @@ mod tests {
             entity.force_mut().deadline = step + 19;
             timeline.insert(entity.clone());
             assert!(entity.timeline_node.is_none());
-            assert!(Arc::ptr_eq(timeline.leftmost().unwrap(), &entity));
+            assert!(Arc::ptr_eq(&timeline.leftmost().unwrap(), &entity));
             assert!(Arc::ptr_eq(&timeline.remove(&entity).unwrap(), &entity));
             assert_eq!(identity(&entity), original);
             assert_eq!(timeline.len, 0);
@@ -502,7 +510,7 @@ mod tests {
         for entity in &entities {
             timeline.insert(entity.clone());
         }
-        assert!(Arc::ptr_eq(timeline.leftmost().unwrap(), &entities[0]));
+        assert!(Arc::ptr_eq(&timeline.leftmost().unwrap(), &entities[0]));
         assert!(Arc::ptr_eq(
             &timeline.pick_eevdf(None, |_| true).unwrap(),
             &entities[0]
@@ -513,7 +521,7 @@ mod tests {
         } else {
             2
         };
-        assert!(Arc::ptr_eq(timeline.leftmost().unwrap(), &entities[first]));
+        assert!(Arc::ptr_eq(&timeline.leftmost().unwrap(), &entities[first]));
         for entity in &entities[1..] {
             timeline.remove(entity).unwrap();
         }

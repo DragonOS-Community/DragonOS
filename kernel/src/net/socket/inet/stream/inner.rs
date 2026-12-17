@@ -1627,14 +1627,18 @@ impl Established {
                 } else if broadcast && state == tcp::State::Established && shutdown.bits() == 0 {
                     if self.write_pending.load(Ordering::Relaxed) {
                         self.write_pending.store(false, Ordering::Relaxed);
-                    } else if !new_input && socket.send_queue() == 0 {
-                        // An unrelated flow's poll must not replay unread
-                        // bytes. Preserve urgent, error and shutdown events.
+                    } else if socket.send_queue() == 0 {
+                        // The readiness mask is a level snapshot. Only the new
+                        // input is a wake key for this transport transition.
                         let input = EPollEventType::EPOLLIN | EPollEventType::EPOLLRDNORM;
                         if events == writable
                             || (events == (writable | input) && socket.urgent_state().is_none())
                         {
-                            action = super::TcpPoll::WaitersOnly;
+                            action = if new_input {
+                                super::TcpPoll::Readable
+                            } else {
+                                super::TcpPoll::WaitersOnly
+                            };
                         }
                     }
                 }

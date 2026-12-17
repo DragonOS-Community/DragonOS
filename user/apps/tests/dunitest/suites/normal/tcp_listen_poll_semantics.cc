@@ -544,6 +544,52 @@ TEST(TcpListenPollSemantics, SendBufferGrowthWakesWritersWithReadersWaiting) {
     CheckWriteRecovery(WriteRecovery::MixedWaiters);
 }
 
+static void CheckInputWakeKey(uint32_t read_interest, uint32_t flags) {
+    FdGuard listener(socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP));
+    ASSERT_GE(listener.Get(), 0);
+    const uint16_t port = BindLoopback(listener.Get());
+    ASSERT_NE(port, 0);
+    ASSERT_EQ(listen(listener.Get(), 1), 0);
+    FdGuard sender = ConnectTo(port);
+    ASSERT_EQ(PollFd(listener.Get(), POLLIN, 2000).ret, 1);
+    FdGuard receiver(accept(listener.Get(), nullptr, nullptr));
+    ASSERT_GE(receiver.Get(), 0);
+    FdGuard input(epoll_create1(EPOLL_CLOEXEC));
+    FdGuard output(epoll_create1(EPOLL_CLOEXEC));
+    ASSERT_GE(input.Get(), 0);
+    ASSERT_GE(output.Get(), 0);
+    epoll_event event {};
+    event.events = read_interest | EPOLLET | flags;
+    ASSERT_EQ(epoll_ctl(input.Get(), EPOLL_CTL_ADD, receiver.Get(), &event), 0);
+    event.events = EPOLLOUT | EPOLLET | flags;
+    ASSERT_EQ(epoll_ctl(output.Get(), EPOLL_CTL_ADD, receiver.Get(), &event), 0);
+    ASSERT_EQ(epoll_wait(output.Get(), &event, 1, 2000), 1);
+    ASSERT_NE(event.events & EPOLLOUT, 0u);
+
+    // Read and write interests belong to different epoll instances. The
+    // receiver stays writable and never queues bytes for transmission.
+    ASSERT_EQ(send(sender.Get(), "x", 1, 0), 1);
+    ASSERT_EQ(epoll_wait(input.Get(), &event, 1, 2000), 1);
+    ASSERT_NE(event.events & read_interest, 0u);
+    EXPECT_EQ(epoll_wait(output.Get(), &event, 1, 20), 0);
+    const auto level = PollFd(receiver.Get(), POLLOUT, 0);
+    ASSERT_EQ(level.ret, 1);
+    EXPECT_NE(level.revents & POLLOUT, 0);
+    ExpectNoHangup(level);
+}
+
+TEST(TcpListenPollSemantics, IncomingDataDoesNotRepeatWriteEdge) {
+    CheckInputWakeKey(EPOLLIN, 0);
+}
+
+TEST(TcpListenPollSemantics, IncomingDataWakesNormalReadInterest) {
+    CheckInputWakeKey(EPOLLRDNORM, 0);
+}
+
+TEST(TcpListenPollSemantics, IncomingDataSelectsExclusiveReadInterest) {
+    CheckInputWakeKey(EPOLLIN, EPOLLEXCLUSIVE);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

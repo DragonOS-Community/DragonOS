@@ -15,14 +15,14 @@
 //! - 若同一把锁也会在 hardirq 中获取，仍必须使用 `*_irqsave`（`lock_bh` 不关硬中断）。
 //! - `local_bh_disable()` 同 Linux 一样同时禁止抢占，确保 per-CPU BH 状态不会迁移。
 
-use core::{marker::PhantomData, sync::atomic::Ordering};
+use core::sync::atomic::Ordering;
 
 use system_error::SystemError;
 
 use crate::{
     arch::CurrentIrqArch,
     exception::{in_hardirq, softirq, tasklet, InterruptArch},
-    process::ProcessManager,
+    process::preempt::PreemptGuard,
     smp::core::smp_get_processor_id,
 };
 
@@ -54,8 +54,10 @@ pub fn irq_bottom_half_init() -> Result<(), SystemError> {
 ///
 /// ## 注意
 /// 与 Linux 一致，该 guard 同时禁止抢占，确保计数的 CPU 归属在整个作用域内稳定。
+#[must_use]
 pub struct LocalBhDisableGuard {
-    _not_send: PhantomData<*mut ()>,
+    // Dropped after the softirq handoff and local IRQ restoration.
+    _preempt: PreemptGuard,
 }
 
 /// 禁用本 CPU bottom half，返回 RAII 守卫。
@@ -63,11 +65,9 @@ pub struct LocalBhDisableGuard {
 /// 注意：该接口不关闭硬中断，但会禁止抢占以固定 per-CPU 状态的 CPU 归属。
 #[inline(always)]
 pub fn local_bh_disable() -> LocalBhDisableGuard {
-    ProcessManager::preempt_disable();
+    let preempt = PreemptGuard::new();
     softirq::bh_depth(smp_get_processor_id()).fetch_add(1, Ordering::SeqCst);
-    LocalBhDisableGuard {
-        _not_send: PhantomData,
-    }
+    LocalBhDisableGuard { _preempt: preempt }
 }
 
 impl Drop for LocalBhDisableGuard {
@@ -96,6 +96,5 @@ impl Drop for LocalBhDisableGuard {
         }
 
         drop(irq_guard);
-        ProcessManager::preempt_enable();
     }
 }

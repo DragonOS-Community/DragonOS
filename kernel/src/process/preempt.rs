@@ -12,7 +12,12 @@ pub(super) use slots::Count;
 #[cfg(not(all(target_arch = "x86_64", not(feature = "pvm"))))]
 pub(super) type Count = core::sync::atomic::AtomicUsize;
 
-pub struct PreemptGuard;
+/// One preemption disable, released by the task that acquired it.
+#[must_use]
+pub struct PreemptGuard(());
+
+impl !Send for PreemptGuard {}
+impl !Sync for PreemptGuard {}
 
 /// Pair a nofault access with its entry task, including nested fixups.
 /// Early boot has no task to charge and must not decrement one on exit.
@@ -26,7 +31,17 @@ impl<T: Deref<Target = ProcessControlBlock>> !Send for PageFaultDisabledGuard<T>
 impl PreemptGuard {
     pub fn new() -> Self {
         ProcessManager::preempt_disable();
-        Self
+        Self(())
+    }
+
+    /// # Safety
+    /// Follow the lock admission contract of ProcessManager::lock_enter:
+    /// no callbacks before the atomic lock operation, and drop the guard
+    /// on failure before returning or waiting.
+    #[inline(always)]
+    pub(crate) unsafe fn for_lock() -> Self {
+        unsafe { ProcessManager::lock_enter() };
+        Self(())
     }
 }
 

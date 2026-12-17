@@ -266,8 +266,11 @@ impl<H: Hal, T: Transport, const QUEUE_SIZE: usize> VirtIONetRaw<H, T, QUEUE_SIZ
     /// This method includes the full memory barrier required between publishing
     /// the notification request and rereading the device-owned used indices.
     pub fn interrupt_pending(&self, state: InterruptState) -> bool {
-        self.recv_queue.dev_notify_pending(state.receive_used_idx)
-            || self.send_queue.dev_notify_pending(state.transmit_used_idx)
+        self.recv_queue.dev_notify_pending_pair(
+            state.receive_used_idx,
+            &self.send_queue,
+            state.transmit_used_idx,
+        )
     }
 
     /// Get MAC address.

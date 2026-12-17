@@ -442,6 +442,22 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
     /// device-owned used-index read, matching the virtqueue enable/poll protocol.
     pub fn dev_notify_pending(&self, prepared_used_idx: u16) -> bool {
         fence(Ordering::SeqCst);
+        self.used_index_changed(prepared_used_idx)
+    }
+
+    /// Both queues must have published their notification requests before
+    /// this check. One barrier orders both stores before either index load.
+    pub(crate) fn dev_notify_pending_pair(
+        &self,
+        prepared_used_idx: u16,
+        other: &Self,
+        other_used_idx: u16,
+    ) -> bool {
+        fence(Ordering::SeqCst);
+        self.used_index_changed(prepared_used_idx) || other.used_index_changed(other_used_idx)
+    }
+
+    fn used_index_changed(&self, prepared_used_idx: u16) -> bool {
         prepared_used_idx != unsafe { (*self.used.as_ptr()).idx.load(Ordering::Acquire) }
     }
 
@@ -451,9 +467,10 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
     /// this queue if the check returns true. With EVENT_IDX, the check
     /// consumes the published interval even if notification is suppressed.
     pub fn should_notify(&mut self) -> bool {
+        // Publish avail.idx before sampling either suppression field. An
+        // acquire load alone cannot order the preceding store against it.
+        fence(Ordering::SeqCst);
         if self.event_idx {
-            // Publish avail.idx before sampling the device's notification request.
-            fence(Ordering::SeqCst);
             let new = self.avail_idx;
             let old = core::mem::replace(&mut self.last_kick_avail_idx, new);
             // Safe because the used ring is valid and initialized, and the device
@@ -1532,6 +1549,43 @@ mod tests {
             (*queue.used.as_ptr()).idx.store(1, Ordering::Release);
         }
         assert!(queue.dev_notify_pending(prepared));
+    }
+
+    #[test]
+    fn paired_notification_recheck() {
+        for event_idx in [false, true] {
+            let mut config_space = ();
+            let mut transport = FakeTransport {
+                device_type: DeviceType::Network,
+                max_queue_size: 4,
+                device_features: 0,
+                config_space: NonNull::from(&mut config_space),
+                state: Arc::new(Mutex::new(State {
+                    queues: vec![QueueStatus::default(), QueueStatus::default()],
+                    ..Default::default()
+                })),
+            };
+            let mut rx = VirtQueue::<FakeHal, 4>::new(&mut transport, 0, false, event_idx).unwrap();
+            let mut tx = VirtQueue::<FakeHal, 4>::new(&mut transport, 1, false, event_idx).unwrap();
+            rx.last_used_idx = u16::MAX;
+            tx.last_used_idx = 7;
+            for (rx_done, tx_done) in [(false, false), (true, false), (false, true), (true, true)] {
+                rx.set_dev_notify(false);
+                tx.set_dev_notify(false);
+                let r = rx.enable_dev_notify_prepare();
+                let t = tx.enable_dev_notify_prepare();
+                // Emulate device completion between rearming and the final check.
+                unsafe {
+                    (*rx.used.as_ptr())
+                        .idx
+                        .store(r.wrapping_add(rx_done as u16), Ordering::Release);
+                    (*tx.used.as_ptr())
+                        .idx
+                        .store(t.wrapping_add(tx_done as u16), Ordering::Release);
+                }
+                assert_eq!(rx.dev_notify_pending_pair(r, &tx, t), rx_done || tx_done);
+            }
+        }
     }
 
     /// Consuming completions while NAPI-style notification suppression is

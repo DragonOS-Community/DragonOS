@@ -41,21 +41,20 @@ impl TcpSocket {
 
     /// Publish while both the transport (if any) and the error queue are
     /// stable. A delayed OR after dequeue could resurrect a consumed error.
-    pub(super) fn publish_events(&self, mut events: EP, action: TcpPoll) -> TcpPoll {
+    pub(super) fn publish_events(&self, mut events: EP) {
         // Ingress needs the same transport lock. For disconnected sockets
         // the inner read guard excludes a new connection and its first error.
         let queue = self.error_queue.get().map(|queue| queue.lock());
-        let action = if queue.as_ref().is_some_and(|queue| !queue.is_empty()) {
+        // A queued handshake error keeps EPOLLERR visible until dequeue.
+        // Its edge belongs to the failed connect, even when a local poll
+        // observes the queue before the transport broadcast.
+        if queue.as_ref().is_some_and(|queue| !queue.is_empty()) {
             events |= EP::EPOLLERR;
-            TcpPoll::Notify
-        } else {
-            action
-        };
+        }
         self.pollee.store(
             events.bits() as usize,
             core::sync::atomic::Ordering::Release,
         );
-        action
     }
 
     fn refresh_events(&self, broadcast: bool) -> Refresh {
@@ -104,13 +103,15 @@ impl TcpSocket {
                 }
                 // A poll snapshot can outlive a failed attempt. The initial
                 // HUP is a level, not a new event on unrelated traffic.
-                Refresh::plain(self.publish_events(events, TcpPoll::WaitersOnly))
+                self.publish_events(events);
+                Refresh::plain(TcpPoll::WaitersOnly)
             }
             Some(inner::Inner::Closed(_)) => {
                 // No transport remains. Only the queue can still report an error.
                 let mut events = EP::from_bits_truncate(self.do_poll() as u32);
                 events.remove(EP::EPOLLERR);
-                Refresh::plain(self.publish_events(events | EP::EPOLLHUP, TcpPoll::Notify))
+                self.publish_events(events | EP::EPOLLHUP);
+                Refresh::plain(TcpPoll::Notify)
             }
             // Promotion or listener maintenance dropped the original read
             // guard. A new attempt must publish its own result.

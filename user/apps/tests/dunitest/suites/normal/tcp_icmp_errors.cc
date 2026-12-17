@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -233,7 +234,18 @@ void CheckSynErrorQueue(int family, bool enabled, int scalar_mode) {
     ASSERT_EQ(getsockname(client.get(), reinterpret_cast<sockaddr*>(&source), &length), 0);
     const auto quote = CaptureTcp(capture.get(), family, Port(source), Port(address), true);
     ASSERT_FALSE(quote.empty()) << "real outstanding SYN";
+    Fd ep(scalar_mode == 0 ? epoll_create1(EPOLL_CLOEXEC) : -1);
+    epoll_event edge{};
+    if (scalar_mode == 0) {
+        ASSERT_GE(ep.get(), 0);
+        edge.events = EPOLLERR | EPOLLET;
+        ASSERT_EQ(epoll_ctl(ep.get(), EPOLL_CTL_ADD, client.get(), &edge), 0);
+    }
     InjectError(family, quote, family == AF_INET ? 3 : 1, family == AF_INET ? 3 : 4);
+    if (scalar_mode == 0) {
+        ASSERT_EQ(epoll_wait(ep.get(), &edge, 1, 1000), 1);
+        EXPECT_NE(edge.events & EPOLLERR, 0u);
+    }
     progress = {client.get(), POLLOUT, 0};
     ASSERT_EQ(poll(&progress, 1, 1000), 1);
     EXPECT_NE(progress.revents & POLLERR, 0);
@@ -264,6 +276,24 @@ void CheckSynErrorQueue(int family, bool enabled, int scalar_mode) {
     socklen_t error_destination_length = sizeof(error_destination);
     ssize_t got;
     if (scalar_mode == 0) {
+        // Leave the quote queued while a different handshake advances TCP.
+        check_error(queued);
+        Fd other_listener(socket(family, SOCK_STREAM, 0));
+        Fd other_client(socket(family, SOCK_STREAM, 0));
+        ASSERT_GE(other_listener.get(), 0);
+        ASSERT_GE(other_client.get(), 0);
+        auto other_address = Loopback(family);
+        auto* addr = reinterpret_cast<sockaddr*>(&other_address);
+        socklen_t addrlen = AddressLength(family);
+        ASSERT_EQ(bind(other_listener.get(), addr, addrlen), 0);
+        ASSERT_EQ(getsockname(other_listener.get(), addr, &addrlen), 0);
+        ASSERT_EQ(listen(other_listener.get(), 1), 0);
+        ASSERT_EQ(connect(other_client.get(), addr, addrlen), 0);
+        Fd accepted(accept(other_listener.get(), nullptr, nullptr));
+        ASSERT_GE(accepted.get(), 0);
+        EXPECT_EQ(epoll_wait(ep.get(), &edge, 1, 0), 0);
+        check_error(queued);
+
         std::atomic<bool> started{false}, drained{false};
         std::thread other([&] {
             // Poll calls on one file can serialize. Reading SO_ERROR also

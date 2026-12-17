@@ -19,7 +19,6 @@ use alloc::{
     rc::Rc,
     string::{String, ToString},
     sync::Arc,
-    vec::Vec,
 };
 use core::{
     fmt::Write,
@@ -535,7 +534,7 @@ struct GracePeriodPumpHooks<W, C, P, CC, PC, NS, NC> {
 }
 
 impl RcuStateInner {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             gp: GracePeriodState::new(),
             progress: None,
@@ -644,8 +643,8 @@ struct RcuState {
     worker_should_stop: AtomicBool,
     gp_active: AtomicBool,
     next_progress_at: AtomicU64,
-    contexts: Box<[RcuContextTracker]>,
-    cpu_callbacks: Box<[RcuCpuCallbacks]>,
+    contexts: [RcuContextTracker; PerCpu::MAX_CPU_NUM as usize],
+    cpu_callbacks: [RcuCpuCallbacks; PerCpu::MAX_CPU_NUM as usize],
     inner: SpinLock<RcuStateInner>,
     callback_ownership: SpinLock<()>,
     executor_claimed: AtomicBool,
@@ -662,15 +661,7 @@ struct RcuState {
 }
 
 impl RcuState {
-    fn new() -> Self {
-        // Construct both per-CPU arrays directly in heap storage. Embedding
-        // contexts in RcuState makes lazy initialization reserve a large stack
-        // frame even on the already-initialized fast path.
-        let mut contexts = Vec::with_capacity(PerCpu::MAX_CPU_NUM as usize);
-        contexts.resize_with(PerCpu::MAX_CPU_NUM as usize, RcuContextTracker::new);
-        let mut cpu_callbacks = Vec::with_capacity(PerCpu::MAX_CPU_NUM as usize);
-        cpu_callbacks.resize_with(PerCpu::MAX_CPU_NUM as usize, RcuCpuCallbacks::new);
-
+    const fn new() -> Self {
         Self {
             initialized: AtomicBool::new(false),
             worker_starting: AtomicBool::new(false),
@@ -678,8 +669,8 @@ impl RcuState {
             worker_should_stop: AtomicBool::new(false),
             gp_active: AtomicBool::new(false),
             next_progress_at: AtomicU64::new(0),
-            contexts: contexts.into_boxed_slice(),
-            cpu_callbacks: cpu_callbacks.into_boxed_slice(),
+            contexts: [const { RcuContextTracker::new() }; PerCpu::MAX_CPU_NUM as usize],
+            cpu_callbacks: [const { RcuCpuCallbacks::new() }; PerCpu::MAX_CPU_NUM as usize],
             inner: SpinLock::new(RcuStateInner::new()),
             callback_ownership: SpinLock::new(()),
             executor_claimed: AtomicBool::new(false),
@@ -1312,9 +1303,10 @@ impl Drop for RcuExecutorGuard<'_> {
     }
 }
 
-lazy_static! {
-    static ref RCU_STATE: RcuState = RcuState::new();
-}
+// Context tracking can run before the boot CPU joins RCU. Construct the
+// fixed per-CPU tables in place so entry paths never allocate or wait for
+// initialization. init() still publishes participation via initialized.
+static RCU_STATE: RcuState = RcuState::new();
 
 #[inline]
 fn rcu_enabled() -> bool {

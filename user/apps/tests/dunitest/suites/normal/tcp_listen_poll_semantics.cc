@@ -488,6 +488,69 @@ TEST(TcpListenPollSemantics, UnrelatedRefusalDoesNotReplayPeerFin) {
     EXPECT_NE(event.events & EPOLLHUP, 0u);
 }
 
+TEST(TcpListenPollSemantics, UnrelatedRefusalDoesNotReplayLocalShutdown) {
+    for (int how : {SHUT_RD, SHUT_WR, SHUT_RDWR}) {
+        SCOPED_TRACE(how);
+        FdGuard listener(NewTcpSocket());
+        ASSERT_GE(listener.Get(), 0);
+        const uint16_t port = BindLoopback(listener.Get());
+        ASSERT_EQ(listen(listener.Get(), 1), 0);
+        FdGuard client = ConnectTo(port);
+        FdGuard server(accept(listener.Get(), nullptr, nullptr));
+        ASSERT_GE(server.Get(), 0);
+        FdGuard reserved(NewTcpSocket());
+        ASSERT_GE(reserved.Get(), 0);
+        sockaddr_in addr = LoopbackAddr(BindLoopback(reserved.Get()));
+
+        ASSERT_EQ(shutdown(client.Get(), how), 0);
+        if (how != SHUT_RD) {
+            // The FIN acknowledgement can itself wake writers. Register
+            // only after the local send side has finished that transition.
+            constexpr int kFinWait2 = 5;
+            const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            for (;;) {
+                tcp_info info {};
+                socklen_t length = sizeof(info);
+                ASSERT_EQ(getsockopt(client.Get(), IPPROTO_TCP, TCP_INFO, &info, &length), 0);
+                if (info.tcpi_state == kFinWait2) break;
+                ASSERT_LT(std::chrono::steady_clock::now(), end);
+                std::this_thread::yield();
+            }
+        }
+        FdGuard epfd(epoll_create1(EPOLL_CLOEXEC));
+        ASSERT_GE(epfd.Get(), 0);
+        epoll_event event {};
+        const uint32_t level = how == SHUT_WR ? EPOLLOUT : EPOLLRDHUP;
+        event.events = EPOLLET | level;
+        ASSERT_EQ(epoll_ctl(epfd.Get(), EPOLL_CTL_ADD, client.Get(), &event), 0);
+        ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
+        ASSERT_NE(event.events & level, 0u);
+
+        FdGuard other(NewTcpSocket());
+        ASSERT_GE(other.Get(), 0);
+        ASSERT_EQ(connect(other.Get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), -1);
+        ASSERT_EQ(errno, ECONNREFUSED);
+        EXPECT_EQ(epoll_wait(epfd.Get(), &event, 1, 20), 0);
+        EXPECT_NE(PollFd(client.Get(), static_cast<short>(level), 0).revents & level, 0u);
+
+        if (how == SHUT_WR) {
+            event.events = EPOLLET | EPOLLIN | EPOLLRDHUP;
+            ASSERT_EQ(epoll_ctl(epfd.Get(), EPOLL_CTL_MOD, client.Get(), &event), 0);
+            ASSERT_EQ(send(server.Get(), "x", 1, MSG_NOSIGNAL), 1);
+            ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
+            EXPECT_NE(event.events & EPOLLIN, 0u);
+            char byte;
+            ASSERT_EQ(recv(client.Get(), &byte, 1, MSG_DONTWAIT), 1);
+            ASSERT_EQ(shutdown(server.Get(), SHUT_WR), 0);
+            ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
+            EXPECT_NE(event.events & EPOLLRDHUP, 0u);
+        } else if (how == SHUT_RD) {
+            ASSERT_EQ(send(client.Get(), "x", 1, MSG_NOSIGNAL), 1);
+            ASSERT_NE(PollFd(server.Get(), POLLIN, 2000).revents & POLLIN, 0);
+        }
+    }
+}
+
 enum class WriteRecovery { Drain, Expand, MixedWaiters, PeerFin };
 
 static void CheckWriteRecovery(WriteRecovery mode) {

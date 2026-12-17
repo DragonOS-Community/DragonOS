@@ -1681,12 +1681,16 @@ impl Established {
                     self.arm_write_wakeup();
                 }
                 let mut action = super::TcpPoll::Notify;
+                // Local shutdown publishes its own notification. Later polls
+                // must still deliver peer FIN, new data and write recovery.
                 if broadcast
                     && (fin_received
-                        || (writable && state == tcp::State::Established && shutdown.bits() == 0))
+                        || !shutdown.is_empty()
+                        || (writable && state == tcp::State::Established))
                 {
                     let new_close = fin_received && self.claim_close(write_closed);
-                    let write_ready = writable && self.write_pending.load(Ordering::Relaxed);
+                    let write_ready =
+                        !write_closed && writable && self.write_pending.load(Ordering::Relaxed);
                     if write_ready {
                         self.write_pending.store(false, Ordering::Relaxed);
                     }

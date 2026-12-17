@@ -371,11 +371,19 @@ TEST(TcpListenPollSemantics, QuietReaderWakesForItsOwnDataAndFin) {
         ASSERT_EQ(reply, 'z');
         ASSERT_EQ(shutdown(peer.Get(), SHUT_WR), 0);
     });
+    // The receive timeout rechecks readiness and can hide a missed wake.
+    // Require both reads to finish before that fallback can run.
+    using Clock = std::chrono::steady_clock;
+    const auto limit = std::chrono::milliseconds(1500);
     char byte = 0;
+    const auto data_start = Clock::now();
     EXPECT_EQ(recv(reader.Get(), &byte, 1, 0), 1);
+    EXPECT_LT(Clock::now() - data_start, limit);
     EXPECT_EQ(byte, 'y');
     EXPECT_EQ(send(reader.Get(), "z", 1, MSG_NOSIGNAL), 1);
+    const auto fin_start = Clock::now();
     EXPECT_EQ(recv(reader.Get(), &byte, 1, 0), 0);
+    EXPECT_LT(Clock::now() - fin_start, limit);
     traffic.join();
 }
 

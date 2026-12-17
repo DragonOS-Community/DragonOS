@@ -2,7 +2,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::libs::rwlock::RwLock;
+use crate::libs::{mutex::Mutex, rwlock::RwLock};
 use system_error::SystemError;
 
 use super::addr::{ConnectionToken, VsockEndpoint};
@@ -79,7 +79,8 @@ pub trait VsockTransport: Send + Sync {
         true
     }
 
-    /// Whether receive notifications can wake the event worker directly.
+    /// True only if every RX completion can wake the worker without polling.
+    /// A change to unavailable must also notify the sleeping worker.
     fn event_interrupts_ready(&self) -> bool {
         false
     }
@@ -168,6 +169,10 @@ lazy_static! {
     static ref GLOBAL_VSOCK_TRANSPORT: RwLock<GlobalVsockTransport> =
         RwLock::new(GlobalVsockTransport::Unavailable);
 }
+// Do not publish a replacement while failed connections are being drained.
+// Socket callbacks can look up the backend, so never hold the registry
+// write lock over that drain.
+static REGISTRATION: Mutex<()> = Mutex::new(());
 static LOCAL_CID_FALLBACK_LOGGED: AtomicBool = AtomicBool::new(false);
 
 fn ready_backend() -> Result<Arc<dyn VsockTransport>, SystemError> {
@@ -188,12 +193,15 @@ fn ready_backend() -> Result<Arc<dyn VsockTransport>, SystemError> {
 /// - `Ok(())`: 注册成功
 /// - `Err(EEXIST)`: 已存在已注册后端，拒绝重复注册
 pub fn register_transport(transport: Arc<dyn VsockTransport>) -> Result<(), SystemError> {
+    let _registration = REGISTRATION.lock();
     let mut guard = GLOBAL_VSOCK_TRANSPORT.write();
     if matches!(&*guard, GlobalVsockTransport::Ready { .. }) {
         return Err(SystemError::EEXIST);
     }
     *guard = GlobalVsockTransport::Ready { backend: transport };
     LOCAL_CID_FALLBACK_LOGGED.store(false, Ordering::Release);
+    drop(guard);
+    super::wake_vsock_event_worker();
     Ok(())
 }
 
@@ -203,6 +211,11 @@ pub fn register_transport(transport: Arc<dyn VsockTransport>) -> Result<(), Syst
 /// - `true`: 状态首次进入 `Failed`
 /// - `false`: 已处于 `Failed`
 pub fn mark_transport_failed(error: SystemError) -> bool {
+    let _registration = REGISTRATION.lock();
+    fail_locked(error)
+}
+
+fn fail_locked(error: SystemError) -> bool {
     let mut guard = GLOBAL_VSOCK_TRANSPORT.write();
     if matches!(&*guard, GlobalVsockTransport::Failed { .. }) {
         return false;
@@ -214,17 +227,26 @@ pub fn mark_transport_failed(error: SystemError) -> bool {
         GlobalVsockTransport::Failed { backend, .. } => backend.clone(),
     };
 
-    *guard = GlobalVsockTransport::Failed { backend, error };
+    *guard = GlobalVsockTransport::Failed {
+        backend,
+        error: error.clone(),
+    };
     LOCAL_CID_FALLBACK_LOGGED.store(false, Ordering::Release);
+    drop(guard);
+    super::stream::handle_transport_fatal_error(error);
+    super::wake_vsock_event_worker();
     true
 }
 
 /// 将 transport 状态迁移为 `Unavailable` 并清理后端。
 #[allow(dead_code)]
 pub fn mark_transport_unavailable() {
+    let _registration = REGISTRATION.lock();
     let mut guard = GLOBAL_VSOCK_TRANSPORT.write();
     *guard = GlobalVsockTransport::Unavailable;
     LOCAL_CID_FALLBACK_LOGGED.store(false, Ordering::Release);
+    drop(guard);
+    super::wake_vsock_event_worker();
 }
 
 /// 获取当前 transport 状态。
@@ -349,12 +371,24 @@ pub fn transport_reset(token: ConnectionToken) -> Result<(), SystemError> {
     ready_backend()?.reset(token)
 }
 
-#[allow(dead_code)]
-/// 拉取 transport 事件。
-///
-/// # 行为
-/// - transport 非 `Ready` 时返回 `ENODEV`
-pub(super) fn transport_poll_events() -> Result<(Vec<VsockTransportEvent>, bool), SystemError> {
-    let backend = ready_backend()?;
-    Ok((backend.poll_events()?, backend.event_interrupts_ready()))
+/// Keep one batch and its callbacks on the same transport generation.
+/// Return the wait mode only after the queue has been drained.
+pub(super) fn poll_and_dispatch() -> Result<Option<bool>, SystemError> {
+    let _registration = REGISTRATION.lock();
+    let result = ready_backend().and_then(|backend| {
+        // A newly installed callback cannot cover earlier completions.
+        let irq_ready = backend.event_interrupts_ready();
+        backend.poll_events().map(|events| (events, irq_ready))
+    });
+    match result {
+        Ok((events, irq_ready)) if events.is_empty() => Ok(Some(irq_ready)),
+        Ok((events, _)) => {
+            super::stream::dispatch_transport_events(events);
+            Ok(None)
+        }
+        Err(error) => {
+            fail_locked(error.clone());
+            Err(error)
+        }
+    }
 }

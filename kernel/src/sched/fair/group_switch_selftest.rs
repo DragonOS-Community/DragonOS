@@ -499,10 +499,10 @@ pub(crate) fn run() -> Result<Report, SystemError> {
         report.edf_b = root
             .entities
             .pick_eevdf(Some(&group), |e| root.entity_eligible(e))
-            .is_some_and(|e| Arc::ptr_eq(&e, &competitor));
+            .is_some_and(|e| Arc::ptr_eq(e, &competitor));
         report.winner_b = root
             .pick_eevdf_entity(Some(&group))
-            .is_some_and(|e| Arc::ptr_eq(&e, &competitor));
+            .is_some_and(|e| Arc::ptr_eq(e, &competitor));
 
         // Leave just the running group at the root and migrate its current
         // leaf. Use the private CFS dequeue to avoid changing global load.

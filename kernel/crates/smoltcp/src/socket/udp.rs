@@ -138,6 +138,7 @@ pub struct Socket<'a> {
     endpoint: IpListenEndpoint,
     receive_filter: ReceiveFilter,
     rx_buffer: PacketBuffer<'a>,
+    rx_notification: bool,
     tx_buffer: PacketBuffer<'a>,
     rx_admission_limit: Option<usize>,
     tx_admission_limit: Option<usize>,
@@ -156,6 +157,7 @@ impl<'a> Socket<'a> {
             endpoint: IpListenEndpoint::default(),
             receive_filter: ReceiveFilter::default(),
             rx_buffer,
+            rx_notification: false,
             tx_buffer,
             rx_admission_limit: None,
             tx_admission_limit: None,
@@ -300,6 +302,13 @@ impl<'a> Socket<'a> {
         self.unbind();
         self.tx_buffer.reset();
         self.rx_buffer.reset();
+        self.rx_notification = false;
+    }
+
+    /// Consume one batch of successful ingress, independently of level queries.
+    /// An unbind retains queued packets and their pending notification.
+    pub fn take_recv_notification(&mut self) -> bool {
+        core::mem::take(&mut self.rx_notification) && self.can_recv()
     }
 
     /// Replace admission constraints without changing previously queued packets.
@@ -655,7 +664,10 @@ impl<'a> Socket<'a> {
         };
 
         match self.rx_buffer.enqueue(size, metadata) {
-            Ok(buf) => buf.copy_from_slice(payload),
+            Ok(buf) => {
+                buf.copy_from_slice(payload);
+                self.rx_notification = true;
+            }
             Err(_) => net_trace!(
                 "udp:{}:{}: buffer full, dropped incoming packet",
                 self.endpoint,
@@ -963,6 +975,36 @@ mod test {
     #[cfg(feature = "medium-ethernet")]
     #[case::ieee802154(Medium::Ieee802154)]
     #[cfg(feature = "medium-ieee802154")]
+    fn test_pending_input_on_detach(#[case] medium: Medium) {
+        let (mut iface, _, _) = setup(medium);
+        let cx = iface.context();
+        for close in [false, true] {
+            let mut socket = socket(buffer(1), buffer(0));
+            socket.bind(LOCAL_PORT).unwrap();
+            socket.process(
+                cx,
+                PacketMeta::default(),
+                &REMOTE_IP_REPR,
+                &REMOTE_UDP_REPR,
+                PAYLOAD,
+            );
+            if close {
+                socket.close();
+            } else {
+                socket.unbind();
+            }
+            assert_eq!(socket.take_recv_notification(), !close);
+            assert!(!socket.take_recv_notification());
+        }
+    }
+
+    #[rstest]
+    #[case::ip(Medium::Ip)]
+    #[cfg(feature = "medium-ip")]
+    #[case::ethernet(Medium::Ethernet)]
+    #[cfg(feature = "medium-ethernet")]
+    #[case::ieee802154(Medium::Ieee802154)]
+    #[cfg(feature = "medium-ieee802154")]
     fn test_recv_process(#[case] medium: Medium) {
         let (mut iface, _, _) = setup(medium);
         let cx = iface.context();
@@ -983,6 +1025,8 @@ mod test {
             PAYLOAD,
         );
         assert!(socket.can_recv());
+        assert!(socket.take_recv_notification());
+        assert!(!socket.take_recv_notification());
 
         assert!(socket.accepts(cx, &REMOTE_IP_REPR, &REMOTE_UDP_REPR));
         socket.process(
@@ -993,6 +1037,8 @@ mod test {
             PAYLOAD,
         );
 
+        // The full queue rejected the second packet.
+        assert!(!socket.take_recv_notification());
         assert_eq!(
             socket.recv(),
             Ok((&b"abcdef"[..], remote_metadata_with_local()))

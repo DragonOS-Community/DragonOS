@@ -117,8 +117,7 @@ impl UdpReceiveQueue {
         Some(state.connected.is_some())
     }
 
-    /// Enqueues one validated datagram. Returns whether the queue changed from
-    /// empty to non-empty; callers use that edge for lock-safe readiness wakeups.
+    /// Return true only for a committed datagram, including an empty payload.
     pub fn enqueue(
         &self,
         generation: u64,
@@ -127,7 +126,7 @@ impl UdpReceiveQueue {
         ifindex: i32,
         meta: PacketMeta,
         payload: &[u8],
-    ) -> Option<bool> {
+    ) -> bool {
         let accounted_bytes = payload
             .len()
             .saturating_add(core::mem::size_of::<UdpRxDatagram>());
@@ -138,7 +137,7 @@ impl UdpReceiveQueue {
                 || !peer_accepts(state.connected, source, destination.addr)
                 || accounted_bytes > state.capacity.saturating_sub(state.bytes)
             {
-                return None;
+                return false;
             }
         }
         // Perform the payload allocation before taking the queue lock. The
@@ -146,26 +145,25 @@ impl UdpReceiveQueue {
         // below must stay short and must revalidate all mutable admission state.
         let mut owned = Vec::new();
         if owned.try_reserve_exact(payload.len()).is_err() {
-            return None;
+            return false;
         }
         owned.extend_from_slice(payload);
 
         let mut state = self.state.lock();
         if !state.accepting || !peer_accepts(state.connected, source, destination.addr) {
-            return None;
+            return false;
         }
         if state.binding_generation != generation {
-            return None;
+            return false;
         }
         // Linux charges receive-queue metadata as well as payload. Accounting
         // a fixed per-datagram cost also bounds a flood of zero-length UDP.
         if accounted_bytes > state.capacity.saturating_sub(state.bytes) {
-            return None;
+            return false;
         }
         if state.packets.try_reserve(1).is_err() {
-            return None;
+            return false;
         }
-        let was_empty = state.packets.is_empty();
         state.bytes += accounted_bytes;
         state.packets.push_back(UdpRxDatagram {
             source,
@@ -175,7 +173,7 @@ impl UdpReceiveQueue {
             payload: owned,
             accounted_bytes,
         });
-        Some(was_empty)
+        true
     }
 
     pub fn is_empty(&self) -> bool {

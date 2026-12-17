@@ -1275,16 +1275,8 @@ impl IfaceCommon {
                 raw.finish(ns, raw_owner);
             }
 
-            // 注意：不要在持有 bounds 读锁(且 irqsave)期间调用 socket.notify()。
-            // 否则会形成典型锁顺序反转死锁：
-            // - poll 路径：bounds.read_irqsave() -> socket.notify() -> socket.inner(RwLock)
-            // - connect/bind/close 路径：socket.inner(RwLock) -> bounds.write()
-            // 因此这里先快照一份 bound sockets，再逐个 notify。
-            //
-            // IMPORTANT: 对于 loopback 场景（如 gVisor BlockingLargeWrite 测试），始终需要唤醒所有
-            // 等待的 socket。原因：smoltcp 在处理 ACK 后可能不返回 SocketStateChanged，但发送端的
-            // can_send() 已经变为 true。如果只在 has_events 时唤醒，发送端会永远等待。
-            // 唤醒后 socket 会重新检查条件，如果条件不满足会继续等待，所以不会造成忙等待。
+            // Protocol callbacks can acquire socket state. Snapshot the
+            // registry first to avoid inverting the bind and close lock order.
             self.notify_all_bound_sockets();
 
             if nft_ruleset_changed() {
@@ -2021,19 +2013,15 @@ impl IfaceCommon {
             .store(Self::LOCAL_OUTPUT_TX_BACKOFF_MIN_US, Ordering::Release);
     }
 
-    /// Notify all bound sockets unconditionally.
-    /// This is used after listener shutdown to ensure all client sockets
-    /// are woken up even if the interface poll didn't detect any events.
+    /// Visit bound sockets even when the poll reported no state change.
+    /// Each protocol decides which notifications the poll still owes.
     pub fn notify_all_bound_sockets(&self) {
         let registry = self.bounds.read_irqsave().clone();
         let end = registry.end();
         for start in (0..end).step_by(crate::net::tcp_bounds::BOUND_BATCH) {
             let pins = registry.snapshot(start, end);
             for socket in pins.iter().flatten() {
-                socket.notify();
-                socket
-                    .wait_queue()
-                    .wakeup(Some(ProcessState::Blocked(true)));
+                socket.notify_iface_poll();
             }
         }
     }

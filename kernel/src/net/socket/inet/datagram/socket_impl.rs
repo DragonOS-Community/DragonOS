@@ -823,12 +823,17 @@ impl Socket for UdpSocket {
 }
 
 impl InetSocket for UdpSocket {
-    fn on_iface_events(&self) {
-        // Wake up any threads waiting on this socket
-        self.wait_queue.wakeup_all(None);
-
-        // Notify epoll/poll watchers about socket state changes
-        let pollflag = self.check_io_event();
-        let _ = EventPoll::wakeup_epoll(self.epoll_items().as_ref(), pollflag);
+    fn notify_iface_poll(&self) {
+        // Namespace delivery, errors and output completions notify directly.
+        // Only smoltcp fallback input still needs the interface callback.
+        let pending = match self.inner.read().as_ref() {
+            Some(UdpInner::Bound(bound)) => {
+                bound.with_mut_socket(|socket| socket.take_recv_notification())
+            }
+            _ => false,
+        };
+        if pending {
+            self.notify_datagram();
+        }
     }
 }

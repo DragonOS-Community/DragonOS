@@ -48,9 +48,13 @@ pub trait InetSocket: Socket {
     /// Only the existing namespace task poller calls this outside poll locks.
     fn refill_tcp_listener(&self) {}
 
-    /// `on_iface_events`
-    /// 通知socket发生的事件
-    fn on_iface_events(&self);
+    /// Refresh protocol state before an explicit notification.
+    fn on_iface_events(&self) {}
+
+    /// Called after an interface poll, outside protocol and registry locks.
+    fn notify_iface_poll(&self) {
+        self.notify();
+    }
 
     /// Refresh state before a namespace TCP broadcast. A socket may suppress
     /// this broadcast only when it can prove there is no event to deliver.

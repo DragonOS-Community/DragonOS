@@ -14,13 +14,10 @@ use crate::driver::net::napi::NapiStruct;
 use crate::driver::net::types::{InterfaceFlags, InterfaceType};
 use crate::libs::rwsem::RwSemReadGuard;
 use crate::libs::spinlock::SpinLock;
+use crate::libs::{mutex::Mutex, rwlock::RwLock};
 use crate::net::ingress::IngressStage;
 use crate::net::routing::RouterEnableDeviceCommon;
 use crate::process::namespace::net_namespace::NetNamespace;
-use crate::{
-    libs::{mutex::Mutex, rwlock::RwLock},
-    process::ProcessState,
-};
 use smoltcp::phy::{
     Device as SmolDevice, DeviceCapabilities, PacketMeta, RxToken, TxToken as SmolTxToken,
 };

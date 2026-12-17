@@ -6,6 +6,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <poll.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -142,6 +143,43 @@ class UdpDisconnectSemantics : public testing::TestWithParam<int> {
         EXPECT_EQ(errno, EAGAIN);
     }
 };
+
+TEST_P(UdpDisconnectSemantics, ReadEdgeFollowsDatagramsAcrossDisconnect) {
+    Fd receiver(socket(GetParam(), SOCK_DGRAM, 0));
+    Fd sender(socket(GetParam(), SOCK_DGRAM, 0));
+    Fd other(socket(GetParam(), SOCK_DGRAM, 0));
+    ASSERT_GE(receiver.get(), 0);
+    ASSERT_GE(sender.get(), 0);
+    ASSERT_GE(other.get(), 0);
+    ASSERT_EQ(bind_at(sender.get(), loopback()), 0);
+    ASSERT_EQ(bind_at(other.get(), loopback()), 0);
+    const auto source = local(sender.get());
+    ASSERT_EQ(connect_to(receiver.get(), source), 0);
+    const auto destination = local(receiver.get());
+    Fd epfd(epoll_create1(EPOLL_CLOEXEC));
+    ASSERT_GE(epfd.get(), 0);
+    epoll_event event {};
+    event.events = EPOLLIN | EPOLLET;
+    ASSERT_EQ(epoll_ctl(epfd.get(), EPOLL_CTL_ADD, receiver.get(), &event), 0);
+
+    ASSERT_NO_FATAL_FAILURE(send_packet(sender.get(), destination, "first"));
+    ASSERT_EQ(epoll_wait(epfd.get(), &event, 1, 2000), 1);
+    ASSERT_NE(event.events & EPOLLIN, 0u);
+    ASSERT_NO_FATAL_FAILURE(expect_packet(receiver.get(), "first", source, true));
+
+    // Unrelated interface input must not replay the unread first datagram.
+    ASSERT_NO_FATAL_FAILURE(send_packet(sender.get(), local(other.get()), "other"));
+    ASSERT_NO_FATAL_FAILURE(expect_packet(other.get(), "other", source));
+    EXPECT_EQ(epoll_wait(epfd.get(), &event, 1, 20), 0);
+
+    ASSERT_NO_FATAL_FAILURE(send_packet(sender.get(), destination, ""));
+    ASSERT_EQ(epoll_wait(epfd.get(), &event, 1, 2000), 1);
+    ASSERT_NE(event.events & EPOLLIN, 0u);
+    ASSERT_NO_FATAL_FAILURE(disconnect(receiver.get()));
+    ASSERT_NO_FATAL_FAILURE(expect_packet(receiver.get(), "first", source));
+    ASSERT_NO_FATAL_FAILURE(expect_packet(receiver.get(), "", source));
+    EXPECT_EQ(epoll_wait(epfd.get(), &event, 1, 0), 0);
+}
 
 TEST_P(UdpDisconnectSemantics, ImplicitDisconnectPreservesQueuedDatagrams) {
     Fd receiver(socket(GetParam(), SOCK_DGRAM, 0));

@@ -564,6 +564,10 @@ pub struct Socket<'a> {
     rx_urgent: Option<(TcpSeqNumber, UrgentState)>,
     urgent_inline: bool,
     urgent_notification: bool,
+    // Consuming a notification through a shared view must not dirty the
+    // socket's egress schedule. Ingress itself has exclusive access.
+    #[cfg(target_has_atomic = "8")]
+    read_notification: core::sync::atomic::AtomicBool,
     tx_urgent_end: Option<TcpSeqNumber>,
     tx_buffer: SocketBuffer<'a>,
     // Optional integration admission limit, independent of retained physical
@@ -810,6 +814,8 @@ impl<'a> Socket<'a> {
             rx_urgent: None,
             urgent_inline: false,
             urgent_notification: false,
+            #[cfg(target_has_atomic = "8")]
+            read_notification: core::sync::atomic::AtomicBool::new(false),
             tx_urgent_end: None,
             timeout: None,
             keep_alive: None,
@@ -1784,6 +1790,10 @@ impl<'a> Socket<'a> {
         self.rx_shutdown = false;
         self.rx_urgent = None;
         self.urgent_notification = false;
+        #[cfg(target_has_atomic = "8")]
+        {
+            *self.read_notification.get_mut() = false;
+        }
         self.tx_urgent_end = None;
         self.time_wait = None;
         self.ts_recent = None;
@@ -2390,6 +2400,20 @@ impl<'a> Socket<'a> {
 
     pub fn ordinary_can_recv(&self) -> bool {
         self.receive_span(0, usize::MAX).len != 0
+    }
+
+    /// Claim a notification for newly contiguous payload. Only a notifier
+    /// may consume it. Readiness queries must use ordinary_can_recv instead.
+    pub fn take_read_notification(&self) -> bool {
+        #[cfg(target_has_atomic = "8")]
+        {
+            use core::sync::atomic::Ordering::Relaxed;
+            self.read_notification.load(Relaxed) && self.read_notification.swap(false, Relaxed)
+        }
+        #[cfg(not(target_has_atomic = "8"))]
+        {
+            true
+        }
     }
 
     /// Whether FIN has been accepted, independently of queued payload.
@@ -3528,6 +3552,10 @@ impl<'a> Socket<'a> {
                 self.rx_buffer.len() + contig_len
             );
             self.rx_buffer.enqueue_unallocated(contig_len);
+            #[cfg(target_has_atomic = "8")]
+            {
+                *self.read_notification.get_mut() = true;
+            }
 
             // There's new data in rx_buffer, notify waiting task if any.
             #[cfg(feature = "async")]
@@ -10728,6 +10756,8 @@ mod test {
                 ..RECV_TEMPL
             })
         );
+        #[cfg(target_has_atomic = "8")]
+        assert!(!s.take_read_notification());
         s.recv(|buffer| {
             assert_eq!(buffer, b"");
             (buffer.len(), ())
@@ -10750,6 +10780,10 @@ mod test {
                 ..RECV_TEMPL
             })
         );
+        assert!(s.ordinary_can_recv());
+        assert!(s.take_read_notification());
+        #[cfg(target_has_atomic = "8")]
+        assert!(!s.take_read_notification());
         s.recv(|buffer| {
             assert_eq!(buffer, b"abcdef");
             (buffer.len(), ())
@@ -10790,6 +10824,11 @@ mod test {
         let mut data = [0; 6];
         assert_eq!(s.recv_slice(&mut data[..]), Ok(6));
         assert_eq!(data, &b"defghi"[..]);
+        #[cfg(target_has_atomic = "8")]
+        {
+            s.reset();
+            assert!(!s.take_read_notification());
+        }
     }
 
     #[test]

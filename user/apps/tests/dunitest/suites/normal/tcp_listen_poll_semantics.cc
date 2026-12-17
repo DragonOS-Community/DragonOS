@@ -303,6 +303,51 @@ TEST(TcpListenPollSemantics, UnrelatedRefusalDoesNotRepeatEstablishedWriteEdge) 
     EXPECT_NE(event.events & EPOLLIN, 0u);
 }
 
+TEST(TcpListenPollSemantics, UnrelatedRefusalDoesNotReplayUnreadInput) {
+    FdGuard listener(NewTcpSocket());
+    ASSERT_GE(listener.Get(), 0);
+    const uint16_t port = BindLoopback(listener.Get());
+    ASSERT_NE(port, 0);
+    ASSERT_EQ(listen(listener.Get(), 1), 0);
+    FdGuard reader = ConnectTo(port);
+    FdGuard writer(accept(listener.Get(), nullptr, nullptr));
+    ASSERT_GE(writer.Get(), 0);
+    FdGuard reserved(NewTcpSocket());
+    ASSERT_GE(reserved.Get(), 0);
+    sockaddr_in addr = LoopbackAddr(BindLoopback(reserved.Get()));
+    FdGuard epfd(epoll_create1(EPOLL_CLOEXEC));
+    ASSERT_GE(epfd.Get(), 0);
+    epoll_event event {};
+    event.events = EPOLLIN | EPOLLET | EPOLLRDHUP;
+    ASSERT_EQ(epoll_ctl(epfd.Get(), EPOLL_CTL_ADD, reader.Get(), &event), 0);
+
+    ASSERT_EQ(send(writer.Get(), "ab", 2, 0), 2);
+    ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
+    ASSERT_NE(event.events & EPOLLIN, 0u);
+    char byte;
+    ASSERT_EQ(recv(reader.Get(), &byte, 1, MSG_DONTWAIT), 1);
+    ASSERT_EQ(byte, 'a');
+    ASSERT_EQ(PollFd(reader.Get(), POLLIN, 0).ret, 1);
+
+    FdGuard other(NewTcpSocket());
+    ASSERT_GE(other.Get(), 0);
+    ASSERT_EQ(connect(other.Get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), -1);
+    ASSERT_EQ(errno, ECONNREFUSED);
+    EXPECT_EQ(epoll_wait(epfd.Get(), &event, 1, 20), 0);
+
+    // Input remains readable throughout. A second arrival still needs an edge.
+    ASSERT_EQ(send(writer.Get(), "c", 1, 0), 1);
+    ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
+    EXPECT_NE(event.events & EPOLLIN, 0u);
+    char tail[2];
+    ASSERT_EQ(recv(reader.Get(), tail, sizeof(tail), MSG_DONTWAIT), 2);
+    EXPECT_EQ(tail[0], 'b');
+    EXPECT_EQ(tail[1], 'c');
+    ASSERT_EQ(shutdown(writer.Get(), SHUT_WR), 0);
+    ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
+    EXPECT_NE(event.events & EPOLLRDHUP, 0u);
+}
+
 enum class WriteRecovery { Drain, Expand, MixedWaiters };
 
 static void CheckWriteRecovery(WriteRecovery mode) {

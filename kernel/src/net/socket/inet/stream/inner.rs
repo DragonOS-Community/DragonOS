@@ -1569,7 +1569,8 @@ impl Established {
                 if socket.can_send() || write_closed {
                     events |= EPollEventType::EPOLLOUT | EPollEventType::EPOLLWRNORM;
                 }
-                if socket.ordinary_can_recv() || read_closed {
+                let readable = socket.ordinary_can_recv();
+                if readable || read_closed {
                     events |= EPollEventType::EPOLLIN | EPollEventType::EPOLLRDNORM;
                 }
                 if read_closed {
@@ -1586,6 +1587,9 @@ impl Established {
                 if socket.pending_error().is_some() {
                     events |= EPollEventType::EPOLLERR;
                 }
+                // Claim the input edge under the transport lock even when
+                // write recovery or an error also requires notification.
+                let new_input = broadcast && readable && socket.take_read_notification();
                 let mut action = super::TcpPoll::Notify;
                 // Like SOCK_NOSPACE, remember a writer that could not make
                 // progress. Unrelated traffic is not a new write-space event.
@@ -1595,8 +1599,15 @@ impl Established {
                 } else if broadcast && state == tcp::State::Established && shutdown.bits() == 0 {
                     if self.write_pending.load(Ordering::Relaxed) {
                         self.write_pending.store(false, Ordering::Relaxed);
-                    } else if events == writable && socket.send_queue() == 0 {
-                        action = super::TcpPoll::WaitersOnly;
+                    } else if !new_input && socket.send_queue() == 0 {
+                        // An unrelated flow's poll must not replay unread
+                        // bytes. Preserve urgent, error and shutdown events.
+                        let input = EPollEventType::EPOLLIN | EPollEventType::EPOLLRDNORM;
+                        if events == writable
+                            || (events == (writable | input) && socket.urgent_state().is_none())
+                        {
+                            action = super::TcpPoll::WaitersOnly;
+                        }
                     }
                 }
                 super::events::Refresh::transport(owner.publish_events(events, action), socket)

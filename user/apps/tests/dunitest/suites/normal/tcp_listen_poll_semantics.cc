@@ -628,7 +628,7 @@ TEST(TcpListenPollSemantics, UnrelatedRefusalDoesNotReplayLocalShutdown) {
     }
 }
 
-enum class WriteRecovery { Drain, Expand, MixedWaiters, PeerFin };
+enum class WriteRecovery { Drain, Expand, MixedWaiters, PeerFin, ReadShutdown, Unread };
 
 static void CheckWriteRecovery(WriteRecovery mode) {
     FdGuard listener(NewTcpSocket());
@@ -643,7 +643,11 @@ static void CheckWriteRecovery(WriteRecovery mode) {
     FdGuard epfd(epoll_create1(EPOLL_CLOEXEC));
     ASSERT_GE(epfd.Get(), 0);
     epoll_event event {};
-    event.events = EPOLLOUT | EPOLLET | EPOLLRDHUP;
+    const bool check_input = mode == WriteRecovery::ReadShutdown || mode == WriteRecovery::Unread;
+    event.events = EPOLLOUT | EPOLLET;
+    if (!check_input) {
+        event.events |= EPOLLRDHUP;
+    }
     ASSERT_EQ(epoll_ctl(epfd.Get(), EPOLL_CTL_ADD, writer.Get(), &event), 0);
     ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
     ASSERT_NE(event.events & EPOLLOUT, 0u);
@@ -683,6 +687,23 @@ static void CheckWriteRecovery(WriteRecovery mode) {
     }
     ASSERT_TRUE(blocked);
     ASSERT_GT(pending, 0u);
+    FdGuard input(check_input ? epoll_create1(EPOLL_CLOEXEC) : -1);
+    if (check_input) {
+        ASSERT_GE(input.Get(), 0);
+        const uint32_t interest = mode == WriteRecovery::ReadShutdown ? EPOLLRDHUP : EPOLLIN;
+        event.events = interest | EPOLLET;
+        ASSERT_EQ(epoll_ctl(input.Get(), EPOLL_CTL_ADD, writer.Get(), &event), 0);
+        if (mode == WriteRecovery::ReadShutdown) {
+            ASSERT_EQ(shutdown(writer.Get(), SHUT_RD), 0);
+        } else {
+            ASSERT_EQ(send(reader.Get(), "x", 1, MSG_NOSIGNAL), 1);
+        }
+        ASSERT_EQ(epoll_wait(input.Get(), &event, 1, 2000), 1);
+        ASSERT_NE(event.events & interest, 0u);
+        ASSERT_EQ(PollFd(writer.Get(), POLLOUT, 50).ret, 0);
+        ASSERT_EQ(epoll_wait(input.Get(), &event, 1, 0), 0);
+        ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 0), 0);
+    }
     if (mode == WriteRecovery::MixedWaiters) {
         // All six callers use the same endpoint. No peer reads or writes
         // should be needed to release both writers after the resize.
@@ -749,6 +770,10 @@ static void CheckWriteRecovery(WriteRecovery mode) {
     ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
     EXPECT_NE(event.events & EPOLLOUT, 0u);
 
+    if (check_input) {
+        EXPECT_EQ(epoll_wait(input.Get(), &event, 1, 0), 0);
+        return;
+    }
     if (mode == WriteRecovery::PeerFin) {
         return;
     }
@@ -759,6 +784,14 @@ static void CheckWriteRecovery(WriteRecovery mode) {
     ASSERT_EQ(shutdown(reader.Get(), SHUT_WR), 0);
     ASSERT_EQ(epoll_wait(epfd.Get(), &event, 1, 2000), 1);
     EXPECT_NE(event.events & EPOLLRDHUP, 0u);
+}
+
+TEST(TcpListenPollSemantics, WriteSpaceRecoveryDoesNotReplayReadShutdown) {
+    CheckWriteRecovery(WriteRecovery::ReadShutdown);
+}
+
+TEST(TcpListenPollSemantics, WriteSpaceRecoveryDoesNotReplayUnreadData) {
+    CheckWriteRecovery(WriteRecovery::Unread);
 }
 
 TEST(TcpListenPollSemantics, WriteSpaceRecoveryAfterPeerFin) {

@@ -1682,7 +1682,7 @@ impl Established {
                 if broadcast {
                     use tcp::Notifications;
                     // Claim under the transport lock, even when a concurrent
-                    // close or write recovery requires a full notification.
+                    // close or error requires a full notification.
                     let changed = socket.take_notifications(Notifications::all());
                     let new_close = fin_received && self.claim_close(write_closed);
                     let write_ready =
@@ -1690,18 +1690,23 @@ impl Established {
                     if write_ready {
                         self.write_pending.store(false, Ordering::Relaxed);
                     }
-                    if !new_close && !write_ready && !changed.contains(Notifications::ERROR) {
-                        let mut input = EPollEventType::empty();
+                    if !new_close && !changed.contains(Notifications::ERROR) {
+                        // Write space and input can arrive together. Only add
+                        // the directions that produced an edge in this pass.
+                        let mut raised = EPollEventType::empty();
+                        if write_ready {
+                            raised |= EPollEventType::EPOLLOUT | EPollEventType::EPOLLWRNORM;
+                        }
                         if readable && changed.contains(Notifications::READ) {
-                            input |= EPollEventType::EPOLLIN | EPollEventType::EPOLLRDNORM;
+                            raised |= EPollEventType::EPOLLIN | EPollEventType::EPOLLRDNORM;
                         }
                         if changed.contains(Notifications::PRIORITY) {
-                            input |= events & EPollEventType::EPOLLPRI;
+                            raised |= events & EPollEventType::EPOLLPRI;
                         }
-                        action = if input.is_empty() {
+                        action = if raised.is_empty() {
                             super::TcpPoll::WaitersOnly
                         } else {
-                            super::TcpPoll::Input(input)
+                            super::TcpPoll::Events(raised)
                         };
                     }
                 }

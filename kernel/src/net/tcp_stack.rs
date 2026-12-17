@@ -396,7 +396,7 @@ impl TcpStack {
                     let woken = socket.wait_queue().wake_all();
                     handoff &= woken == 0;
                 }
-                TcpPoll::Input(events) => {
+                TcpPoll::Events(events) => {
                     handoff = false;
                     socket.wait_queue().wake_all();
                     socket.notify_epoll(events, false);

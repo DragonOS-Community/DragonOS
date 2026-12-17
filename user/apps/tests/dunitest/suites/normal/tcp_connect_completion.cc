@@ -2,6 +2,7 @@
 // peer data/EOF becomes visible to poll and recv.
 #include <gtest/gtest.h>
 #include <arpa/inet.h>
+#include <netinet/tcp.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/epoll.h>
@@ -169,6 +170,37 @@ TEST_P(TcpDisconnectedPoll, UnrelatedTrafficDoesNotReplayRefusal) {
     }
 }
 
+TEST_P(TcpDisconnectedPoll, ShutdownPreservesRefusalAcrossRetries) {
+    ASSERT_NO_FATAL_FAILURE(ReserveRefusedPort());
+    for (bool consume : {false, true}) {
+        SCOPED_TRACE(consume);
+        Fd client;
+        client.Set(socket(GetParam(), SOCK_STREAM | SOCK_NONBLOCK, 0));
+        ASSERT_GE(client.get(), 0);
+        ASSERT_EQ(connect(client.get(), peer, size), -1);
+        ASSERT_EQ(errno, EINPROGRESS);
+        pollfd event{client.get(), 0, 0};
+        ASSERT_EQ(poll(&event, 1, 3000), 1);
+        ASSERT_NE(event.revents & POLLERR, 0);
+        int error = 0;
+        socklen_t length = sizeof(error);
+        if (consume) {
+            ASSERT_EQ(getsockopt(client.get(), SOL_SOCKET, SO_ERROR, &error, &length), 0);
+            ASSERT_EQ(error, ECONNREFUSED);
+        }
+        int expected = consume ? 0 : ECONNREFUSED;
+        for (int how : {SHUT_WR, SHUT_RD, SHUT_RDWR}) {
+            EXPECT_EQ(shutdown(client.get(), how), -1);
+            EXPECT_EQ(errno, ENOTCONN);
+            EXPECT_EQ(connect(client.get(), peer, size), -1);
+            EXPECT_EQ(errno, EINVAL);
+            ASSERT_EQ(getsockopt(client.get(), SOL_SOCKET, SO_ERROR, &error, &length), 0);
+            EXPECT_EQ(error, expected);
+            expected = 0;
+        }
+    }
+}
+
 TEST_P(TcpDisconnectedPoll, NestedEpollReportsEveryRefusedConnectOnce) {
     Fd inner, outer;
     ASSERT_NO_FATAL_FAILURE(ReserveRefusedPort());
@@ -308,6 +340,7 @@ INSTANTIATE_TEST_SUITE_P(IpFamilies, TcpDisconnectedPoll, testing::Values(AF_INE
 
 class TcpConnectCompletion : public testing::TestWithParam<int> {
  protected:
+    void ExpectResetAfterShutdown();
     Fd listener_, client_, accepted_;
 
     void Wait(int fd, short requested, short* returned = nullptr) {
@@ -377,6 +410,39 @@ TEST_P(TcpConnectCompletion, FirstPeerFinIsReadableWithoutClientSend) {
     // EOF is level-triggered, including after the application consumes it.
     ASSERT_NO_FATAL_FAILURE(Wait(client_.get(), POLLIN));
     ASSERT_EQ(recv(client_.get(), &byte, 1, 0), 0);
+}
+
+void TcpConnectCompletion::ExpectResetAfterShutdown() {
+    linger reset{1, 0};
+    ASSERT_EQ(setsockopt(accepted_.get(), SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)), 0);
+    ASSERT_EQ(close(accepted_.get()), 0);
+    accepted_.Set(-1);
+    ASSERT_NO_FATAL_FAILURE(Wait(client_.get(), POLLERR));
+    ASSERT_EQ(shutdown(client_.get(), SHUT_RDWR), -1);
+    EXPECT_EQ(errno, ENOTCONN);
+    sockaddr_storage addr{};
+    auto* endpoint = reinterpret_cast<sockaddr*>(&addr);
+    socklen_t length = sizeof(addr);
+    ASSERT_EQ(getsockname(listener_.get(), endpoint, &length), 0);
+    EXPECT_EQ(connect(client_.get(), endpoint, length), -1);
+    EXPECT_EQ(errno, EINVAL);
+    for (int expected : {ECONNRESET, 0}) {
+        int error = -1;
+        socklen_t size = sizeof(error);
+        ASSERT_EQ(getsockopt(client_.get(), SOL_SOCKET, SO_ERROR, &error, &size), 0);
+        EXPECT_EQ(error, expected);
+    }
+}
+
+TEST_P(TcpConnectCompletion, ShutdownPreservesPeerReset) {
+    ExpectResetAfterShutdown();
+}
+
+TEST_P(TcpConnectCompletion, ShutdownPreservesCorkedReset) {
+    int on = 1;
+    ASSERT_EQ(setsockopt(client_.get(), IPPROTO_TCP, TCP_CORK, &on, sizeof(on)), 0);
+    ASSERT_EQ(send(client_.get(), "x", 1, MSG_NOSIGNAL), 1);
+    ExpectResetAfterShutdown();
 }
 
 INSTANTIATE_TEST_SUITE_P(IpFamilies, TcpConnectCompletion,

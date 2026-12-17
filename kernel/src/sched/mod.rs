@@ -1212,13 +1212,10 @@ pub enum OnRq {
 /// and scheduler maintenance, even if IRQ time consumes the entire tick.
 pub(crate) fn scheduler_tick(
     cpu: ProcessorId,
-    user_tick: bool,
+    charge: cputime::Tick<'_>,
     current: &Arc<ProcessControlBlock>,
 ) {
-    cputime::account_tick(cputime::Tick::Current {
-        pcb: current,
-        user_tick,
-    });
+    cputime::account_tick(charge);
     fence(Ordering::SeqCst);
     let cpu_idx = cpu.data() as usize;
 

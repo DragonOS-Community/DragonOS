@@ -254,6 +254,20 @@ pub(crate) enum Tick<'a> {
     },
 }
 
+#[cfg(target_arch = "x86_64")]
+impl Tick<'_> {
+    /// The last boundary still drives scheduler maintenance, but belongs to
+    /// the same idle budget. Splitting it can charge a full extra idle tick
+    /// after the earlier part has already consumed all pending steal and IRQ time.
+    pub(crate) fn after_idle(self, stopped: bool, elapsed: u64) -> Self {
+        if stopped && elapsed != 0 {
+            Self::Idle(elapsed)
+        } else {
+            self
+        }
+    }
+}
+
 impl KernelCpuStat {
     fn charge_softirq(&self, elapsed: u64) {
         add_local(&self.irq_total, elapsed);

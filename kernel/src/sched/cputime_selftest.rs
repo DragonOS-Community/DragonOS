@@ -78,6 +78,29 @@ fn nested_tick() -> bool {
         && stat.irq_total.load(Ordering::Relaxed) == 12
 }
 
+#[cfg(target_arch = "x86_64")]
+fn idle_interval() -> bool {
+    let pcb = crate::process::ProcessManager::current_pcb();
+    let tick = || Tick::Current {
+        pcb: &pcb,
+        user_tick: false,
+    };
+    let Tick::Idle(count) = tick().after_idle(true, 2) else {
+        return false;
+    };
+    let stat = KernelCpuStat::new();
+    let period = TICK_NESC as u64;
+    stat.charge_softirq(period / 2);
+    let remaining = stat.remaining_tick_time(count * period, period);
+    stat.account_idle(1, remaining);
+    matches!(tick().after_idle(false, 2), Tick::Current { .. })
+        && matches!(tick().after_idle(true, 0), Tick::Current { .. })
+        && matches!(tick().after_idle(true, 1), Tick::Idle(1))
+        && stat.get(CpuUsageStat::IoWait) == period - period / 2
+        && stat.get(CpuUsageStat::Softirq) == period / 2
+        && stat.remaining_tick_time(period, 0) == period
+}
+
 fn idle_usage() -> bool {
     let stat = KernelCpuStat::new();
     stat.account_idle(0, 40);
@@ -109,6 +132,8 @@ pub(crate) fn run_virtual_time_selftests() -> (usize, usize, String) {
         ("rq_reset", rq_reset()),
         ("irq_balance", irq_balance()),
         ("nested_tick", nested_tick()),
+        #[cfg(target_arch = "x86_64")]
+        ("idle_interval", idle_interval()),
         ("idle_usage", idle_usage()),
         ("usage_balance", usage_balance()),
         ("usage_reset_with_balance", usage_reset_with_balance()),

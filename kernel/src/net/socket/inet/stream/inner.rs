@@ -634,7 +634,20 @@ enum ConnectResult {
     Connected,
     #[default]
     Connecting,
-    Failed(Option<SystemError>),
+    Failed {
+        error: Option<SystemError>,
+        // Reading SO_ERROR does not discharge the wakeup owed to other waiters.
+        broadcast_pending: bool,
+    },
+}
+
+impl ConnectResult {
+    fn failed(error: SystemError) -> Self {
+        Self::Failed {
+            error: Some(error),
+            broadcast_pending: true,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -695,7 +708,7 @@ impl Connecting {
             match &*result {
                 ConnectResult::Connecting => None,
                 ConnectResult::Connected => Some(Ok(())),
-                ConnectResult::Failed(error) => {
+                ConnectResult::Failed { error, .. } => {
                     Some(Err(error.clone().unwrap_or(SystemError::ECONNABORTED)))
                 }
             }
@@ -738,8 +751,8 @@ impl Connecting {
 
     /// Called under the socket writer. No retry is possible after close.
     pub(super) fn close(mut self, owner: &super::TcpSocket) -> ConnectingClose {
-        let _ = self.update_io_events(owner);
-        if !matches!(self.result.get_mut(), ConnectResult::Failed(_)) {
+        let _ = self.update_io_events(owner, false);
+        if !matches!(self.result.get_mut(), ConnectResult::Failed { .. }) {
             drop(self.registration);
             return ConnectingClose::Abort(Established::new(self.inner, Some(self.reservation)));
         }
@@ -782,10 +795,10 @@ impl Connecting {
         } else if let Some(error) = socket.take_error() {
             // Transfer a failed handshake's error into its result. It must not
             // remain independently consumable from the transport socket.
-            *result = ConnectResult::Failed(Some(transport_error(error)));
+            *result = ConnectResult::failed(transport_error(error));
         } else if !socket.is_open() {
             // Preserve the pre-existing non-RST connection failure behavior.
-            *result = ConnectResult::Failed(Some(SystemError::ECONNREFUSED));
+            *result = ConnectResult::failed(SystemError::ECONNREFUSED);
         }
     }
 
@@ -794,6 +807,7 @@ impl Connecting {
     pub(super) fn update_io_events(
         &self,
         owner: &super::TcpSocket,
+        broadcast: bool,
     ) -> (bool, super::events::Refresh) {
         self.inner.with_mut(|socket: &mut tcp::Socket| {
             let mut result = self.result.write();
@@ -806,7 +820,7 @@ impl Connecting {
                     // readiness; Established then publishes the transport state.
                     events = EPollEventType::EPOLLOUT | EPollEventType::EPOLLWRNORM;
                 }
-                ConnectResult::Failed(error) => {
+                ConnectResult::Failed { error, .. } => {
                     events = EPollEventType::EPOLLIN
                         | EPollEventType::EPOLLRDNORM
                         | EPollEventType::EPOLLOUT
@@ -819,10 +833,23 @@ impl Connecting {
                 }
                 ConnectResult::Connecting => {}
             }
-            let action = if pending && matches!(*result, ConnectResult::Failed(Some(_))) {
-                super::TcpPoll::ConnectFailed
-            } else {
-                super::TcpPoll::Notify
+            // A local readiness query may discover the failure before the
+            // poller. Only a broadcast claims the terminal notification.
+            use super::TcpPoll;
+            let action = match &mut *result {
+                ConnectResult::Connecting => TcpPoll::Idle,
+                ConnectResult::Failed {
+                    broadcast_pending, ..
+                } if broadcast => {
+                    if !core::mem::take(broadcast_pending) {
+                        TcpPoll::Idle
+                    } else if pending {
+                        TcpPoll::ConnectFailed
+                    } else {
+                        TcpPoll::Notify
+                    }
+                }
+                _ => TcpPoll::Notify,
             };
             (
                 matches!(*result, ConnectResult::Connected),
@@ -853,13 +880,13 @@ impl Connecting {
             let mut result = self.result.write();
             Self::refresh_result(socket, &mut result);
             let previous = match &*result {
-                ConnectResult::Failed(error) => error.clone(),
+                ConnectResult::Failed { error, .. } => error.clone(),
                 _ => socket.pending_error().map(transport_error),
             };
             let (next, value) = consume(previous)?;
             socket.take_error();
             match &mut *result {
-                ConnectResult::Failed(error) => *error = next,
+                ConnectResult::Failed { error, .. } => *error = next,
                 _ => {
                     if let Some(error) = next {
                         socket.set_reported_network_error(super::icmp_error::network_reason(error));
@@ -881,7 +908,7 @@ impl Connecting {
             let mut result = self.result.write();
             Self::refresh_result(socket, &mut result);
             match &mut *result {
-                ConnectResult::Failed(error) => error.take(),
+                ConnectResult::Failed { error, .. } => error.take(),
                 ConnectResult::Connected if include_connected => {
                     socket.take_error().map(transport_error)
                 }
@@ -891,11 +918,14 @@ impl Connecting {
     }
 
     pub fn is_refused_consumed(&self) -> bool {
-        matches!(*self.result.read(), ConnectResult::Failed(None))
+        matches!(
+            *self.result.read(),
+            ConnectResult::Failed { error: None, .. }
+        )
     }
 
     pub fn set_shutdown_reset(&self) {
-        *self.result.write() = ConnectResult::Failed(Some(SystemError::ECONNRESET));
+        *self.result.write() = ConnectResult::failed(SystemError::ECONNRESET);
     }
 }
 
@@ -1321,7 +1351,7 @@ impl Listening {
         };
         pollee.store(events.bits() as usize, Ordering::Release);
         if !slots.acceptable {
-            super::TcpPoll::IdleListener
+            super::TcpPoll::Idle
         } else if broadcast && !slots.new_accept {
             super::TcpPoll::WaitersOnly
         } else {

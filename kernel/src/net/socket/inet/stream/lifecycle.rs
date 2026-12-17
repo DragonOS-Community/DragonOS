@@ -44,6 +44,11 @@ struct CloseAction {
     abort_on_post_close_data: bool,
 }
 
+enum ConnectProgress {
+    Pending(u64),
+    Complete,
+}
+
 impl TcpSocket {
     pub(super) fn refill_listener_once(&self) {
         let snapshot = {
@@ -542,21 +547,40 @@ impl TcpSocket {
     ) -> Result<(), SystemError> {
         let remote_endpoint = address.wire();
         self.normalize_endpoint(remote_endpoint, true)?;
-        self.with_new_handle_capacity(|| self.start_connect_once(remote_endpoint, address.scope_id))
+        let progress = self
+            .with_new_handle_capacity(|| self.start_connect_once(remote_endpoint, address.scope_id))
             .map_err(|error| {
                 if matches!(remote_endpoint.addr, smoltcp::wire::IpAddress::Ipv6(_)) {
                     super::super::common::ipv6_connect_error(error)
                 } else {
                     error
                 }
-            })
+            })?;
+        let ConnectProgress::Pending(id) = progress else {
+            return Ok(());
+        };
+        // Return the one-shot result from the predicate that consumed it.
+        self.wait_queue.wait_until_interruptible(|| {
+            self.update_events();
+            let writer = self.inner.write();
+            // Another caller may have consumed the failure and started a
+            // new handshake before this waiter reacquired the socket.
+            if writer.as_ref().and_then(inner::Inner::active_open_id) != Some(id) {
+                return Some(Err(SystemError::EPIPE));
+            }
+            match self.complete_connect(writer, false) {
+                Ok(ConnectProgress::Pending(_)) => None,
+                Ok(ConnectProgress::Complete) => Some(Ok(())),
+                Err(error) => Some(Err(error)),
+            }
+        })?
     }
 
     fn start_connect_once(
         &self,
         remote_endpoint: smoltcp::wire::IpEndpoint,
         scope: u32,
-    ) -> Result<(), SystemError> {
+    ) -> Result<ConnectProgress, SystemError> {
         let mut prepared_registration = None;
         let mut writer = loop {
             if matches!(self.inner.read().as_ref(), Some(inner::Inner::Init(_)))
@@ -627,6 +651,7 @@ impl TcpSocket {
         // Publish before exposing the SYN to another poller. ICMP feedback
         // cannot be replayed by a later readiness refresh.
         let published = slot.publish(socket).ok_or(SystemError::EALREADY)?;
+        let id = published.id();
         self.begin_open(
             &mut writer,
             remote_endpoint,
@@ -638,7 +663,7 @@ impl TcpSocket {
         if nonblock {
             Err(SystemError::EINPROGRESS)
         } else {
-            Ok(())
+            Ok(ConnectProgress::Pending(id))
         }
     }
 
@@ -679,31 +704,24 @@ impl TcpSocket {
         }
     }
 
-    pub fn check_connect(&self) -> Result<(), SystemError> {
-        self.update_events();
-        self.complete_connect(self.inner.write(), false)
-    }
-
     fn complete_connect(
         &self,
         mut writer: crate::libs::rwsem::RwSemWriteGuard<'_, Option<inner::Inner>>,
         retry: bool,
-    ) -> Result<(), SystemError> {
+    ) -> Result<ConnectProgress, SystemError> {
         use inner::Inner;
         match writer.as_ref().expect("TCP state is present") {
             Inner::Connecting(conn) => match conn.completion() {
                 None => {
-                    // The register-before-check predicate must never poll
-                    // the stack and wake itself while the SYN is pending.
-                    if !retry {
-                        return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
+                    let id = conn.active_open_id();
+                    if retry {
+                        if self.is_nonblock() {
+                            return Err(SystemError::EALREADY);
+                        }
+                        drop(writer);
+                        self.netns.tcp_stack().poll();
                     }
-                    if self.is_nonblock() {
-                        return Err(SystemError::EALREADY);
-                    }
-                    drop(writer);
-                    self.netns.tcp_stack().poll();
-                    return Ok(());
+                    return Ok(ConnectProgress::Pending(id));
                 }
                 Some(Ok(())) => Inner::promote_connected(&mut writer),
                 Some(Err(error)) => return self.rollback_connect(writer, error),
@@ -720,7 +738,7 @@ impl TcpSocket {
             unreachable!()
         };
         match es.finish_connect() {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(ConnectProgress::Complete),
             Err(error) => self.rollback_connect(writer, error),
         }
     }
@@ -729,7 +747,7 @@ impl TcpSocket {
         &self,
         mut writer: crate::libs::rwsem::RwSemWriteGuard<'_, Option<inner::Inner>>,
         error: SystemError,
-    ) -> Result<(), SystemError> {
+    ) -> Result<ConnectProgress, SystemError> {
         use inner::Inner;
         let init = match writer.take() {
             Some(Inner::Connecting(conn)) => conn.into_failed_init(),

@@ -649,6 +649,9 @@ pub struct Connecting {
 }
 
 impl Connecting {
+    pub(super) fn active_open_id(&self) -> u64 {
+        self.registration.0.id()
+    }
     fn new(
         inner: super::bound::TcpBound,
         registration: ConnectingRegistration,
@@ -1625,6 +1628,15 @@ pub enum Inner {
 }
 
 impl Inner {
+    /// Active opens retain their unique registration through confirmation.
+    pub(super) fn active_open_id(&self) -> Option<u64> {
+        match self {
+            Self::Connecting(conn) => Some(conn.active_open_id()),
+            Self::Established(es) => es.connecting_registration.as_ref().map(|reg| reg.0.id()),
+            _ => None,
+        }
+    }
+
     /// The caller observed a successful handshake under this same writer.
     pub(super) fn promote_connected(state: &mut Option<Self>) {
         let Some(Self::Connecting(conn)) = state.take() else {

@@ -466,6 +466,10 @@ pub(crate) struct PublishedBoundSlot {
     id: u64,
 }
 impl PublishedBoundSlot {
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     pub(crate) fn cancel(&self) {
         self.registry.unpublish(self.index, self.id);
     }

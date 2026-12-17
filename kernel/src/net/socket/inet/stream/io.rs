@@ -4,7 +4,6 @@ use core::sync::atomic::Ordering;
 use system_error::SystemError;
 
 use crate::exception::workqueue::{schedule_work, Work};
-use crate::net::socket::inet::InetSocket;
 use crate::net::socket::recv_buffer::{ReceiveAttempt, RecvBuffer};
 use crate::net::socket::timeout::SocketTimeout;
 use crate::net::socket::PMSG;
@@ -160,6 +159,48 @@ impl TcpPeekCursor {
     }
 }
 
+// Declare before recv_lock so even a failed copy or a staging retry
+// publishes any receive-head change after releasing all socket guards.
+struct ReceiveProgress<'a> {
+    owner: &'a TcpSocket,
+    consumed: bool,
+}
+
+impl ReceiveProgress<'_> {
+    fn ordinary_span(
+        &mut self,
+        socket: &mut smoltcp::socket::tcp::Socket,
+        offset: usize,
+        limit: usize,
+        peek: bool,
+    ) -> smoltcp::socket::tcp::ReceiveSpan {
+        let span = socket.receive_span(offset, limit);
+        if !peek && limit != 0 && span.offset != offset {
+            // This is a protocol hole, not user payload. Passing it clears the
+            // mark independently of an earlier OOB read of the saved byte.
+            let skip = span.offset - offset;
+            let _ = socket.recv(|bytes| {
+                let n = skip.min(bytes.len());
+                self.consumed |= n != 0;
+                (n, ())
+            });
+            return socket.receive_span(0, limit);
+        }
+        span
+    }
+}
+
+impl Drop for ReceiveProgress<'_> {
+    fn drop(&mut self) {
+        if self.consumed {
+            // A competing PEEK must recheck its cursor. Consumption itself
+            // is not a fresh readable edge. ACK processing notifies writers.
+            self.owner.wait_queue.wake_all();
+            self.owner.poll_recv_progress();
+        }
+    }
+}
+
 impl TcpSocket {
     fn peek_terminal(&self, socket: &smoltcp::socket::tcp::Socket) -> bool {
         use smoltcp::socket::tcp::State;
@@ -312,26 +353,6 @@ impl TcpSocket {
             .map_or(Ok(0), Err)
     }
 
-    fn ordinary_span(
-        socket: &mut smoltcp::socket::tcp::Socket,
-        offset: usize,
-        limit: usize,
-        peek: bool,
-    ) -> smoltcp::socket::tcp::ReceiveSpan {
-        let span = socket.receive_span(offset, limit);
-        if !peek && limit != 0 && span.offset != offset {
-            // This is a protocol hole, not user payload. Passing it clears the
-            // mark independently of an earlier OOB read of the saved byte.
-            let skip = span.offset - offset;
-            let _ = socket.recv(|bytes| {
-                let n = skip.min(bytes.len());
-                (n, ())
-            });
-            return socket.receive_span(0, limit);
-        }
-        span
-    }
-
     fn recv_established(
         &self,
         socket: &mut smoltcp::socket::tcp::Socket,
@@ -339,6 +360,7 @@ impl TcpSocket {
         limit: usize,
         flags: PMSG,
         report_error: bool,
+        progress: &mut ReceiveProgress<'_>,
         cursor: &mut TcpPeekCursor,
     ) -> Result<usize, SystemError> {
         let peek_offset = if flags.contains(PMSG::PEEK) {
@@ -346,7 +368,7 @@ impl TcpSocket {
         } else {
             0
         };
-        let span = Self::ordinary_span(socket, peek_offset, limit, flags.contains(PMSG::PEEK));
+        let span = progress.ordinary_span(socket, peek_offset, limit, flags.contains(PMSG::PEEK));
         if flags.contains(PMSG::PEEK) && span.len == 0 && limit != 0 && socket.can_recv() {
             return if self.peek_terminal(socket) {
                 Ok(0)
@@ -365,6 +387,7 @@ impl TcpSocket {
         );
         if let Ok(count) = result {
             if count != 0 {
+                progress.consumed |= !flags.contains(PMSG::PEEK);
                 if flags.contains(PMSG::PEEK) {
                     cursor.skipped += span.offset.saturating_sub(peek_offset);
                     cursor.sequence = Some(socket.recv_head_seq() + span.offset);
@@ -529,6 +552,7 @@ impl TcpSocket {
         offset: usize,
         report_error: bool,
         staging: &mut RecvBuffer,
+        progress: &mut ReceiveProgress<'_>,
         boundary: &mut bool,
     ) -> Result<ReceiveAttempt<usize>, SystemError> {
         if offset > user_buffer.len() {
@@ -539,7 +563,7 @@ impl TcpSocket {
 
         // Avoid allocating the staging buffer for the common nonblocking EAGAIN path.
         let readable = established.with_mut(|socket| {
-            Self::ordinary_span(socket, 0, user_remaining, false);
+            progress.ordinary_span(socket, 0, user_remaining, false);
             if socket.can_recv() {
                 return Ok(true);
             }
@@ -578,7 +602,7 @@ impl TcpSocket {
             let want = user_remaining - total;
             let mut span_boundary = false;
             let staged = established.with_mut(|socket| {
-                let span = Self::ordinary_span(socket, 0, want, false);
+                let span = progress.ordinary_span(socket, 0, want, false);
                 if !socket.can_recv() {
                     return ReceiveAttempt::Ready(0);
                 }
@@ -633,6 +657,7 @@ impl TcpSocket {
                     .unwrap_or_default()
             });
 
+            progress.consumed |= committed;
             total += staged;
             if span_boundary {
                 *boundary = true;
@@ -673,22 +698,24 @@ impl TcpSocket {
         Ok(ReceiveAttempt::Ready(total))
     }
 
-    /// Run a bounded protocol batch on the receiving thread. Polling
-    /// serializes with the namespace worker and publishes changed deadlines
-    /// and residual work itself. Waking the worker first makes it compete
-    /// for the same poll lock even when the batch finishes synchronously.
+    /// A read can open a receive window before the stack has published
+    /// a new deadline. Otherwise only assist already due protocol work.
+    /// An unconditional pass would broadcast unchanged readiness to epoll.
     pub(super) fn poll_recv_progress(&self) {
-        if let Some(stack) = self.stack_poll_snapshot() {
-            super::poll_util::poll_stack_batch(&stack);
-        }
-    }
-
-    fn finish_recv_progress(&self, consumed: bool) {
-        if consumed {
-            self.notify();
-        }
-        // A freed receive window may require a full loopback ACK round trip.
-        self.poll_recv_progress();
+        let stack = {
+            let inner = self.inner.read();
+            let Some(state) = inner.as_ref() else { return };
+            let Some(stack) = state.stack() else { return };
+            if let inner::Inner::Established(established) = state {
+                if !stack.poll_due(crate::time::Instant::now().total_micros() as u64)
+                    && !established.with(|socket| socket.window_to_update())
+                {
+                    return;
+                }
+            }
+            stack.clone()
+        };
+        super::poll_util::poll_stack_batch(&stack);
     }
 
     pub(super) fn try_recv_target(
@@ -698,7 +725,11 @@ impl TcpSocket {
         flags: PMSG,
         cursor: &mut TcpPeekCursor,
     ) -> Result<ReceiveAttempt<usize>, SystemError> {
-        let recv_guard = self.recv_lock.lock();
+        let mut progress = ReceiveProgress {
+            owner: self,
+            consumed: false,
+        };
+        let _recv_guard = self.recv_lock.lock();
         let mut total_read = 0;
 
         loop {
@@ -737,6 +768,7 @@ impl TcpSocket {
                         remaining,
                         flags,
                         offset + total_read == 0,
+                        &mut progress,
                         cursor,
                     )
                     .map(ReceiveAttempt::Ready)
@@ -806,11 +838,6 @@ impl TcpSocket {
             }
         }
 
-        // For self-connect, consuming bytes frees space for senders waiting on EPOLLOUT.
-        // Wake waiters and refresh pollee after we actually consumed data.
-        drop(recv_guard);
-        self.finish_recv_progress(total_read > 0 && !flags.contains(PMSG::PEEK));
-
         Ok(ReceiveAttempt::Ready(total_read))
     }
 
@@ -821,7 +848,11 @@ impl TcpSocket {
         staging: &mut RecvBuffer,
         boundary: &mut bool,
     ) -> Result<ReceiveAttempt<usize>, SystemError> {
-        let recv_guard = self.recv_lock.lock();
+        let mut progress = ReceiveProgress {
+            owner: self,
+            consumed: false,
+        };
+        let _recv_guard = self.recv_lock.lock();
         let mut total_read = offset;
 
         loop {
@@ -840,6 +871,7 @@ impl TcpSocket {
                     total_read,
                     total_read == 0,
                     staging,
+                    &mut progress,
                     boundary,
                 ),
                 inner::Inner::Connecting(connecting) => {
@@ -881,8 +913,6 @@ impl TcpSocket {
             }
         }
 
-        drop(recv_guard);
-        self.finish_recv_progress(total_read > offset);
         Ok(ReceiveAttempt::Ready(total_read - offset))
     }
 

@@ -56,7 +56,7 @@ impl TcpSocket {
         let mut cursor = TcpPeekCursor::default();
         let mut total_read = 0usize;
 
-        let ret = loop {
+        loop {
             match self.try_recv_target(target, total_read, flags, &mut cursor) {
                 Ok(ReceiveAttempt::NeedBuffer(required)) => {
                     // No protocol bytes have been consumed; all receive and
@@ -119,14 +119,7 @@ impl TcpSocket {
                     break Err(e);
                 }
             }
-        };
-
-        if let Ok(n) = ret {
-            if n > 0 {
-                self.notify();
-            }
         }
-        ret
     }
 
     /// Shared scalar/vectored receive-source admission and protected payload

@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -622,6 +623,42 @@ void InterruptWithRestart(Operation operation, ssize_t& result, int& error) {
     EXPECT_EQ(0, WEXITSTATUS(status));
     EXPECT_EQ(0, sigaction(SIGUSR1, &previous, nullptr));
     EXPECT_GT(signal_count, 0);
+}
+
+class TcpReceiveEdge : public TcpWaitallFlags {};
+
+TEST_F(TcpReceiveEdge, ReadingQueuedBytesDoesNotGenerateNewInputEdges) {
+    ASSERT_NO_FATAL_FAILURE(Queue("abcd", 4));
+    Fd epoll;
+    epoll.Reset(epoll_create1(EPOLL_CLOEXEC));
+    ASSERT_GE(epoll.Get(), 0);
+    epoll_event event{};
+    event.events = EPOLLIN | EPOLLET;
+    ASSERT_EQ(0, epoll_ctl(epoll.Get(), EPOLL_CTL_ADD, reader_.Get(), &event));
+    ASSERT_EQ(1, epoll_wait(epoll.Get(), &event, 1, 3000));
+    ASSERT_NE(0u, event.events & EPOLLIN);
+
+    // Drain any notifications from the initial exchange before testing
+    // local reads. No peer data is sent until the queue has been drained.
+    for (int i = 0; i < 8; ++i) {
+        int ready = epoll_wait(epoll.Get(), &event, 1, 100);
+        ASSERT_GE(ready, 0);
+        if (!ready) break;
+        ASSERT_LT(i, 7);
+    }
+    char byte{};
+    for (int flags : std::array<int, 4>{MSG_PEEK, MSG_PEEK | MSG_TRUNC, MSG_TRUNC, 0}) {
+        ASSERT_EQ(1, recv(reader_.Get(), &byte, 1, flags | MSG_DONTWAIT));
+        EXPECT_EQ(0, epoll_wait(epoll.Get(), &event, 1, 0)) << flags;
+    }
+    char tail[2]{};
+    ASSERT_EQ(2, read(reader_.Get(), tail, sizeof(tail)));
+    EXPECT_EQ(0, memcmp(tail, "cd", 2));
+    ASSERT_NO_FATAL_FAILURE(Queue("z", 1));
+    ASSERT_EQ(1, epoll_wait(epoll.Get(), &event, 1, 3000));
+    EXPECT_NE(0u, event.events & EPOLLIN);
+    ASSERT_EQ(1, read(reader_.Get(), &byte, 1));
+    EXPECT_EQ('z', byte);
 }
 
 class TcpSendSignal : public TcpWaitallFlags {};

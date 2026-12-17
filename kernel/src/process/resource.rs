@@ -229,7 +229,7 @@ impl ProcessControlBlock {
     fn task_raw_rusage(&self) -> RUsage {
         let ct = self.cputime();
         RUsage {
-            ru_utime: RUsageTimeval::from_ns(ct.utime.load(Ordering::Relaxed)),
+            ru_utime: RUsageTimeval::from_ns(ct.user_time()),
             ru_stime: RUsageTimeval::from_ns(ct.stime.load(Ordering::Relaxed)),
             ru_minflt: self.min_flt.load(Ordering::Relaxed) as usize,
             ru_majflt: self.maj_flt.load(Ordering::Relaxed) as usize,

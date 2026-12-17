@@ -6,7 +6,7 @@ use system_error::SystemError;
 use crate::exception::workqueue::{schedule_work, Work};
 use crate::net::socket::inet::InetSocket;
 use crate::net::socket::recv_buffer::{ReceiveAttempt, RecvBuffer};
-use crate::net::socket::recv_timeout::ReceiveTimeout;
+use crate::net::socket::timeout::SocketTimeout;
 use crate::net::socket::PMSG;
 use crate::net::tcp_stack::TcpStack;
 use crate::syscall::user_buffer::UserBuffer;
@@ -892,7 +892,7 @@ impl TcpSocket {
         nonblock: bool,
         waitall: bool,
     ) -> Result<usize, SystemError> {
-        let mut timeout = ReceiveTimeout::new(self.recv_timeout());
+        let mut timeout = SocketTimeout::new(self.recv_timeout());
         let mut total_read = 0usize;
         let mut staging = RecvBuffer::default();
         let mut boundary = false;

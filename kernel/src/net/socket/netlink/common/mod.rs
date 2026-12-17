@@ -315,7 +315,7 @@ where
                                 .wait_event_io_interruptible_timeout(|| self.can_recv(), None)
                         };
                         wait.map_err(|error| {
-                            crate::net::socket::recv_timeout::map_wait_error(error, finite)
+                            crate::net::socket::timeout::map_wait_error(error, finite)
                         })?;
                     }
                     result => break result,

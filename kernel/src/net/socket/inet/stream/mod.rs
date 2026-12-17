@@ -35,7 +35,7 @@ type EP = crate::filesystem::epoll::EPollEventType;
 mod events;
 mod io;
 use crate::net::socket::recv_buffer::{ReceiveAttempt, RecvBuffer};
-use crate::net::socket::recv_timeout::ReceiveTimeout;
+use crate::net::socket::timeout::SocketTimeout;
 pub(crate) use io::CorkBuffer;
 use io::{TcpPeekCursor, TcpReceiveTarget};
 mod lifecycle;
@@ -51,7 +51,7 @@ impl TcpSocket {
         flags: PMSG,
     ) -> Result<usize, SystemError> {
         let nonblock = self.is_nonblock() || flags.contains(PMSG::DONTWAIT);
-        let mut timeout = ReceiveTimeout::new(self.recv_timeout());
+        let mut timeout = SocketTimeout::new(self.recv_timeout());
         let waitall = flags.contains(PMSG::WAITALL);
         let mut cursor = TcpPeekCursor::default();
         let mut total_read = 0usize;
@@ -163,6 +163,7 @@ impl TcpSocket {
         buffer: &[u8],
         flags: PMSG,
         report_error: bool,
+        timeout: &mut SocketTimeout,
     ) -> Result<usize, SystemError> {
         if buffer.is_empty() {
             // Linux 语义：write(fd, "", 0) / send(fd, ..., 0) 直接返回 0。
@@ -216,19 +217,10 @@ impl TcpSocket {
                         poll_util::poll_stack_batch(iface.as_ref());
                     }
 
-                    // 与 recv/connect 同理，不能只看缓存事件位；等待前需要主动刷新。
-                    let events = self.check_io_event();
-                    if events.intersects(EP::EPOLLOUT | EP::EPOLLHUP | EP::EPOLLERR) {
-                        continue;
-                    }
-
-                    let wait_ret = self.wait_queue.wait_event_io_interruptible_timeout(
-                        || {
-                            self.check_io_event()
-                                .intersects(EP::EPOLLOUT | EP::EPOLLHUP | EP::EPOLLERR)
-                        },
-                        self.send_timeout(),
-                    );
+                    let wait_ret = timeout.wait_io(&self.wait_queue, || {
+                        self.check_io_event()
+                            .intersects(EP::EPOLLOUT | EP::EPOLLHUP | EP::EPOLLERR)
+                    });
                     if let Err(e) = wait_ret {
                         if total_sent > 0 {
                             break;
@@ -455,7 +447,8 @@ impl Socket for TcpSocket {
     }
 
     fn send(&self, buffer: &[u8], flags: PMSG) -> Result<usize, SystemError> {
-        self.send_with_progress(buffer, flags, true)
+        let mut timeout = SocketTimeout::new(self.send_timeout());
+        self.send_with_progress(buffer, flags, true, &mut timeout)
     }
 
     fn send_buffer_size(&self) -> usize {
@@ -646,8 +639,9 @@ impl Socket for TcpSocket {
     ) -> Result<usize, SystemError> {
         const STREAM_SEND_CHUNK: usize = crate::arch::MMArch::PAGE_SIZE;
         if len == 0 {
-            return self.send_with_progress(&[], flags, true);
+            return Ok(0);
         }
+        let mut timeout = SocketTimeout::new(self.send_timeout());
         // Retain bounded user-memory staging while carrying progress across
         // chunks: an error following an earlier chunk must remain pending.
         let scratch_len = core::cmp::min(STREAM_SEND_CHUNK, len);
@@ -662,7 +656,7 @@ impl Socket for TcpSocket {
             if let Err(error) = reader.copy_from_user(&mut scratch[..want], total) {
                 return if total == 0 { Err(error) } else { Ok(total) };
             }
-            match self.send_with_progress(&scratch[..want], flags, total == 0) {
+            match self.send_with_progress(&scratch[..want], flags, total == 0, &mut timeout) {
                 Ok(sent) => {
                     total += sent;
                     if sent < want {

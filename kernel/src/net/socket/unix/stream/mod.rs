@@ -1,5 +1,5 @@
 use crate::net::socket::recv_buffer::{ReceiveAttempt, RecvBuffer};
-use crate::net::socket::recv_timeout::ReceiveTimeout;
+use crate::net::socket::timeout::SocketTimeout;
 use crate::{
     filesystem::epoll::{event_poll::EventPoll, EPollEventType},
     filesystem::vfs::{
@@ -989,7 +989,7 @@ impl Socket for UnixStreamSocket {
 
     fn recv(&self, buffer: &mut [u8], _flags: socket::PMSG) -> Result<usize, SystemError> {
         let nonblock = self.is_nonblocking() || _flags.contains(socket::PMSG::DONTWAIT);
-        let mut timeout = ReceiveTimeout::new(self.recv_timeout());
+        let mut timeout = SocketTimeout::new(self.recv_timeout());
         let waitall = !self.is_seqpacket
             && _flags.contains(socket::PMSG::WAITALL)
             && !_flags.contains(socket::PMSG::PEEK)
@@ -1138,7 +1138,7 @@ impl Socket for UnixStreamSocket {
         }
 
         let nonblock = self.is_nonblocking();
-        let mut timeout = ReceiveTimeout::new(self.recv_timeout());
+        let mut timeout = SocketTimeout::new(self.recv_timeout());
         loop {
             self.admit_seqpacket_receive()?;
             let mut queue_consumed = false;
@@ -1187,7 +1187,7 @@ impl Socket for UnixStreamSocket {
 
         // Read payload first.
         let nonblock = self.is_nonblocking() || _flags.contains(socket::PMSG::DONTWAIT);
-        let mut timeout = ReceiveTimeout::new(self.recv_timeout());
+        let mut timeout = SocketTimeout::new(self.recv_timeout());
         let peek = _flags.contains(socket::PMSG::PEEK);
         let want_creds = self.passcred.load(core::sync::atomic::Ordering::Relaxed);
 

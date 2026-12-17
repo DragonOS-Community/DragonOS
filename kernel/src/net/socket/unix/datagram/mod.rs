@@ -1,4 +1,4 @@
-use crate::net::socket::recv_timeout::ReceiveTimeout;
+use crate::net::socket::timeout::SocketTimeout;
 use crate::{
     filesystem::epoll::{event_poll::EventPoll, EPollEventType},
     filesystem::vfs::iov::IoVecs,
@@ -819,7 +819,7 @@ impl Socket for UnixDatagramSocket {
     fn recv(&self, buffer: &mut [u8], flags: socket::PMSG) -> Result<usize, SystemError> {
         let peek = flags.contains(PMSG::PEEK);
         let nonblock = self.is_nonblocking() || flags.contains(PMSG::DONTWAIT);
-        let mut timeout = ReceiveTimeout::new(self.recv_timeout());
+        let mut timeout = SocketTimeout::new(self.recv_timeout());
 
         if nonblock {
             return self
@@ -850,7 +850,7 @@ impl Socket for UnixDatagramSocket {
     ) -> Result<(usize, Endpoint), SystemError> {
         let peek = flags.contains(PMSG::PEEK);
         let nonblock = self.is_nonblocking() || flags.contains(PMSG::DONTWAIT);
-        let mut timeout = ReceiveTimeout::new(self.recv_timeout());
+        let mut timeout = SocketTimeout::new(self.recv_timeout());
 
         let do_recv = |buffer: &mut [u8]| -> Result<(usize, Endpoint), SystemError> {
             let (copy_len, addr, orig_len) = self.try_recv_from(buffer, peek)?;
@@ -902,7 +902,7 @@ impl Socket for UnixDatagramSocket {
         let mut buf = RecvBuffer::default();
         let capacity = iovs.total_len();
         let nonblock = self.is_nonblocking() || flags.contains(PMSG::DONTWAIT);
-        let mut timeout = ReceiveTimeout::new(self.recv_timeout());
+        let mut timeout = SocketTimeout::new(self.recv_timeout());
         let peek = flags.contains(PMSG::PEEK);
         let DatagramRecvMeta {
             copy_len: payload_copy_len,

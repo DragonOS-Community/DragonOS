@@ -1,5 +1,5 @@
 use super::*;
-use crate::net::socket::recv_timeout::ReceiveTimeout;
+use crate::net::socket::timeout::SocketTimeout;
 use crate::net::socket::SocketInodeMetadata;
 use smoltcp::phy::EMPTY_ROUTE_COOKIE;
 
@@ -346,7 +346,7 @@ impl Socket for UdpSocket {
 
     fn recv(&self, buffer: &mut [u8], flags: PMSG) -> Result<usize, SystemError> {
         let nonblock = self.is_nonblock() || flags.contains(PMSG::DONTWAIT);
-        let mut timeout = ReceiveTimeout::new(self.recv_timeout());
+        let mut timeout = SocketTimeout::new(self.recv_timeout());
         // Check if read is shutdown
         // Linux allows reading buffered data even after SHUT_RD, only returns EOF when buffer is empty
         let shutdown_bits = self.shutdown.load(Ordering::Acquire);
@@ -404,7 +404,7 @@ impl Socket for UdpSocket {
         _address: Option<Endpoint>,
     ) -> Result<(usize, Endpoint), SystemError> {
         let nonblock = self.is_nonblock() || flags.contains(PMSG::DONTWAIT);
-        let mut timeout = ReceiveTimeout::new(self.recv_timeout());
+        let mut timeout = SocketTimeout::new(self.recv_timeout());
         // Linux allows reading buffered data even after SHUT_RD
         // For blocking mode, check shutdown state in the loop
 
@@ -617,7 +617,7 @@ impl Socket for UdpSocket {
         iovs: &crate::syscall::iov::IoVecs,
     ) -> Result<usize, SystemError> {
         let nonblock = self.is_nonblock() || flags.contains(PMSG::DONTWAIT);
-        let mut timeout = ReceiveTimeout::new(self.recv_timeout());
+        let mut timeout = SocketTimeout::new(self.recv_timeout());
         // log::debug!(
         //     "recv_msg: msg_name={:?}, msg_namelen={}, flags={:?}",
         //     msg.msg_name,

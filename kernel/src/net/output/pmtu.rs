@@ -151,7 +151,7 @@ pub(crate) fn submit_prepared_ipv6_with_pmtu(
     discovery: crate::net::socket::inet::common::pmtu::PmtuPolicy,
     ceiling: Option<usize>,
     multicast_loop: bool,
-) -> Result<(), PmtuOutputError> {
+) -> Result<Option<Arc<dyn Iface>>, PmtuOutputError> {
     submit_ipv6(
         netns,
         reservation,
@@ -165,7 +165,6 @@ pub(crate) fn submit_prepared_ipv6_with_pmtu(
         },
         || {},
     )
-    .map(|_| ())
 }
 
 pub(crate) fn submit_prepared_ipv4_with_pmtu(

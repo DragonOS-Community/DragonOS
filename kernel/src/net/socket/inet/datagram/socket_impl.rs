@@ -506,7 +506,7 @@ impl Socket for UdpSocket {
             }
             PSOL::IPV6 => {
                 if self.ip_version != IpVersion::Ipv6 {
-                    return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
+                    return Err(SystemError::ENOPROTOOPT);
                 }
                 let opt = PIPV6::try_from(name as u32).map_err(|_| SystemError::ENOPROTOOPT)?;
                 self.set_ipv6_option(opt, val)

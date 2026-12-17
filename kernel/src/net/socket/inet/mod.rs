@@ -33,7 +33,8 @@ pub const UNSPECIFIED_LOCAL_ENDPOINT_V6: IpEndpoint =
     IpEndpoint::new(IpAddress::Ipv6(Ipv6Address::UNSPECIFIED), 0);
 
 pub enum TcpPoll {
-    IdleListener,
+    /// No new event for direct waiters or epoll subscribers.
+    Idle,
     WaitersOnly,
     /// Ordinary input without a concurrent write-space transition.
     Readable,

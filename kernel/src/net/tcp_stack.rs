@@ -388,7 +388,7 @@ impl TcpStack {
     fn notify_bound_sockets(&self, mut handoff: bool) {
         self.bounds.for_each(|socket| {
             match socket.on_tcp_poll() {
-                TcpPoll::IdleListener => return,
+                TcpPoll::Idle => return,
                 TcpPoll::WaitersOnly => {
                     // Idle established sockets often have no waiters.
                     // Preserve eligibility only if both wakes find none.

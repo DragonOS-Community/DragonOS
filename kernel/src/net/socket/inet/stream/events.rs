@@ -63,7 +63,7 @@ impl TcpSocket {
 
         let mut inner_guard = self.inner.read();
         if let Some(inner::Inner::Connecting(connecting)) = inner_guard.as_ref() {
-            let (connected, action) = connecting.update_io_events(self);
+            let (connected, action) = connecting.update_io_events(self, broadcast);
             if !connected {
                 return action;
             }
@@ -114,7 +114,9 @@ impl TcpSocket {
             }
             // Promotion or listener maintenance dropped the original read
             // guard. A new attempt must publish its own result.
-            Some(inner::Inner::Connecting(connecting)) => connecting.update_io_events(self).1,
+            Some(inner::Inner::Connecting(connecting)) => {
+                connecting.update_io_events(self, broadcast).1
+            }
             Some(inner::Inner::Established(established)) => {
                 established.update_io_events(self, self.shutdown_bits(), broadcast)
             }

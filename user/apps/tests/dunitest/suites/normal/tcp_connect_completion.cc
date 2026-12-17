@@ -130,6 +130,45 @@ TEST_P(TcpDisconnectedPoll, RetryDiscardsRefusedHandshakeEvents) {
     }
 }
 
+TEST_P(TcpDisconnectedPoll, UnrelatedTrafficDoesNotReplayRefusal) {
+    ASSERT_NO_FATAL_FAILURE(ReserveRefusedPort());
+    for (bool consume : {false, true}) {
+        SCOPED_TRACE(consume);
+        Fd fd, ep;
+        fd.Set(socket(GetParam(), SOCK_STREAM | SOCK_NONBLOCK, 0));
+        ep.Set(epoll_create1(0));
+        ASSERT_GE(fd.get(), 0);
+        ASSERT_GE(ep.get(), 0);
+        epoll_event edge{};
+        edge.events = EPOLLET | EPOLLIN | EPOLLOUT;
+        ASSERT_EQ(epoll_ctl(ep.get(), EPOLL_CTL_ADD, fd.get(), &edge), 0);
+        ASSERT_EQ(epoll_wait(ep.get(), &edge, 1, 0), 1);
+        ASSERT_EQ(connect(fd.get(), peer, size), -1);
+        ASSERT_EQ(errno, EINPROGRESS);
+        ASSERT_EQ(epoll_wait(ep.get(), &edge, 1, 3000), 1);
+        ASSERT_NE(edge.events & EPOLLERR, 0u);
+        int error = 0;
+        socklen_t len = sizeof(error);
+        if (consume) {
+            ASSERT_EQ(getsockopt(fd.get(), SOL_SOCKET, SO_ERROR, &error, &len), 0);
+            ASSERT_EQ(error, ECONNREFUSED);
+        }
+        ASSERT_EQ(epoll_wait(ep.get(), &edge, 1, 0), 0);
+        Fd other;
+        other.Set(socket(GetParam(), SOCK_STREAM, 0));
+        ASSERT_GE(other.get(), 0);
+        ASSERT_EQ(connect(other.get(), peer, size), -1);
+        ASSERT_EQ(errno, ECONNREFUSED);
+        EXPECT_EQ(epoll_wait(ep.get(), &edge, 1, 0), 0);
+        pollfd level{fd.get(), POLLOUT, 0};
+        ASSERT_EQ(poll(&level, 1, 0), 1);
+        EXPECT_NE(level.revents & POLLHUP, 0);
+        EXPECT_EQ((level.revents & POLLERR) != 0, !consume);
+        ASSERT_EQ(getsockopt(fd.get(), SOL_SOCKET, SO_ERROR, &error, &len), 0);
+        EXPECT_EQ(error, consume ? 0 : ECONNREFUSED);
+    }
+}
+
 TEST_P(TcpDisconnectedPoll, NestedEpollReportsEveryRefusedConnectOnce) {
     Fd inner, outer;
     ASSERT_NO_FATAL_FAILURE(ReserveRefusedPort());

@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::process::ProcessControlBlock;
 use crate::process::ProcessFlags;
 use crate::sched::clock::ClockUpdataFlag;
-use crate::sched::fair_tree::{virtual_delta, FairTimeline, FairTreeNode};
+use crate::sched::fair_tree::{virtual_delta, FairTimeline, SpareNode};
 use crate::sched::{SchedFeature, SCHED_FEATURES};
 use crate::time::jiffies::TICK_NESC;
 use crate::time::timer::clock;
@@ -52,7 +52,6 @@ pub struct FairSchedEntity {
     // handles need interior mutability even under that lock. Relaxed accesses
     // do not provide a consistent multi-field snapshot outside the lock.
     deadline: AtomicU64,
-    pub min_deadline: u64,
 
     /// 是否在运行队列中
     pub on_rq: OnRq,
@@ -89,7 +88,7 @@ pub struct FairSchedEntity {
     /// Unique preallocated timeline node. Current and sleeping entities own
     /// the empty node here; a queued timeline owns it instead. The spare never
     /// holds an Arc back to this entity.
-    pub(crate) timeline_node: Option<Box<FairTreeNode>>,
+    pub(super) timeline_node: SpareNode,
 }
 
 impl FairSchedEntity {
@@ -104,7 +103,7 @@ impl FairSchedEntity {
     /// Prepare both allocations before publishing the entity or attaching it
     /// to a runqueue. Failure drops any already prepared node normally.
     pub fn try_new() -> Result<Arc<Self>, core::alloc::AllocError> {
-        let timeline_node = FairTreeNode::try_new()?;
+        let timeline_node = SpareNode::try_new()?;
         Arc::try_new(Self {
             parent: Weak::new(),
             pcb: Weak::new(),
@@ -117,7 +116,6 @@ impl FairSchedEntity {
                 inv_weight: 0,
             },
             deadline: Default::default(),
-            min_deadline: Default::default(),
             exec_start: Default::default(),
             sum_exec_runtime: Default::default(),
             vruntime: Default::default(),
@@ -126,7 +124,7 @@ impl FairSchedEntity {
             avg: Default::default(),
             depth: Default::default(),
             runnable_weight: Default::default(),
-            timeline_node: Some(timeline_node),
+            timeline_node,
         })
     }
 
@@ -834,7 +832,7 @@ impl CfsRunQueue {
             return;
         };
 
-        if !Arc::ptr_eq(&next, curr) {
+        if !Arc::ptr_eq(next, curr) {
             rq.resched_current();
         }
     }
@@ -1584,15 +1582,15 @@ impl CfsRunQueue {
             .max((self.avg.load_avg * PELT_MIN_DIVIDER) as u64);
     }
 
-    fn pick_eevdf_entity(
-        &self,
-        curr: Option<&Arc<FairSchedEntity>>,
-    ) -> Option<Arc<FairSchedEntity>> {
+    fn pick_eevdf_entity<'a>(
+        &'a self,
+        curr: Option<&'a Arc<FairSchedEntity>>,
+    ) -> Option<&'a Arc<FairSchedEntity>> {
         let snapshot = self.vruntime_snapshot();
         if SCHED_FEATURES.contains(SchedFeature::RUN_TO_PARITY) {
             if let Some(curr) = curr.filter(|se| se.on_rq() && snapshot.eligible(se)) {
                 if curr.vlag == curr.deadline() as i64 {
-                    return Some(curr.clone());
+                    return Some(curr);
                 }
             }
         }
@@ -1601,19 +1599,30 @@ impl CfsRunQueue {
             .pick_eevdf(curr.filter(|se| se.on_rq()), |se| snapshot.eligible(se))
     }
 
-    pub fn pick_next_entity_with_curr(
-        &self,
-        curr: Option<&Arc<FairSchedEntity>>,
-    ) -> Option<Arc<FairSchedEntity>> {
+    fn pick_next_entity_with_curr<'a>(
+        &'a self,
+        curr: Option<&'a Arc<FairSchedEntity>>,
+    ) -> Option<&'a Arc<FairSchedEntity>> {
+        // Only selection has a leftmost fallback. Preemption still requires
+        // eligibility even when the timeline has a single candidate.
+        let curr = curr.filter(|se| se.on_rq());
+        if self.entities.is_empty() {
+            return curr;
+        }
+        if curr.is_none() {
+            if let Some(only) = self.entities.single_entity() {
+                return Some(only);
+            }
+        }
         self.pick_eevdf_entity(curr)
-            .or_else(|| self.entities.leftmost())
-            .or_else(|| curr.filter(|se| se.on_rq()).cloned())
+            .or_else(|| self.entities.first_entity())
+            .or(curr)
     }
 
     /// pick下一个运行的task
     pub fn pick_next_entity(&self) -> Option<Arc<FairSchedEntity>> {
         let curr = self.current();
-        self.pick_next_entity_with_curr(curr.as_ref().filter(|se| se.on_rq()))
+        self.pick_next_entity_with_curr(curr.as_ref()).cloned()
     }
 
     pub fn entity_eligible(&self, se: &Arc<FairSchedEntity>) -> bool {
@@ -2050,7 +2059,7 @@ impl Scheduler for CompletelyFairScheduler {
         cfs_rq.update_current(rq);
 
         if let Some(pick_se) = cfs_rq.pick_eevdf_entity(Some(&se)) {
-            if Arc::ptr_eq(&pick_se, &pse) {
+            if Arc::ptr_eq(pick_se, &pse) {
                 rq.resched_current();
                 return;
             }
@@ -2063,7 +2072,6 @@ impl Scheduler for CompletelyFairScheduler {
             return None;
         }
 
-        let mut se;
         loop {
             let cfs = cfs_rq.unwrap();
             let cfs = cfs.force_mut();
@@ -2082,20 +2090,12 @@ impl Scheduler for CompletelyFairScheduler {
                 None
             };
 
-            se = cfs.pick_next_entity_with_curr(curr.as_ref());
-            match se.clone() {
-                Some(val) => cfs_rq = val.my_cfs_rq.clone(),
-                None => {
-                    break;
-                }
-            }
-
-            if cfs_rq.is_none() {
-                break;
+            let winner = cfs.pick_next_entity_with_curr(curr.as_ref())?;
+            match &winner.my_cfs_rq {
+                Some(child) => cfs_rq = Some(child.clone()),
+                None => return Some(winner.pcb()),
             }
         }
-
-        se.map(|se| se.pcb())
     }
 
     fn tick(rq: &mut CpuRunQueue, pcb: &Arc<crate::process::ProcessControlBlock>, queued: bool) {

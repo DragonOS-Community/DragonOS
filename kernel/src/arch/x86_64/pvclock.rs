@@ -181,10 +181,16 @@ fn rdtsc_ordered(use_lfence: bool) -> u64 {
     unsafe { rdtsc() }
 }
 
+/// Only an unadjusted, stable reading can anchor a local TSC deadline.
+pub(crate) struct PvclockSample {
+    pub ns: u64,
+    pub tsc: Option<core::num::NonZeroU64>,
+}
+
 pub(crate) fn pvclock_clocksource_read_nowd(
     src: &PvclockVsyscallTimeInfo,
     use_lfence: bool,
-) -> u64 {
+) -> PvclockSample {
     let (tsc, stamp, system, mul, shift, flags) = loop {
         let sample = src.try_read(|p| {
             let tsc = rdtsc_ordered(use_lfence);
@@ -209,19 +215,26 @@ pub(crate) fn pvclock_clocksource_read_nowd(
 
     let valid = VALID_FLAGS.load(Ordering::Relaxed);
     if (valid & PVCLOCK_TSC_STABLE_BIT) != 0 && (flags & PVCLOCK_TSC_STABLE_BIT) != 0 {
-        return ret;
+        let anchor = use_lfence && tsc >= stamp && mul != 0 && flags & PVCLOCK_GUEST_STOPPED == 0;
+        return PvclockSample {
+            ns: ret,
+            tsc: core::num::NonZeroU64::new(if anchor { tsc } else { 0 }),
+        };
     }
 
     loop {
         let last = LAST_VALUE.load(Ordering::Relaxed);
         if ret <= last {
-            return last;
+            return PvclockSample {
+                ns: last,
+                tsc: None,
+            };
         }
         if LAST_VALUE
             .compare_exchange(last, ret, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
-            return ret;
+            return PvclockSample { ns: ret, tsc: None };
         }
     }
 }

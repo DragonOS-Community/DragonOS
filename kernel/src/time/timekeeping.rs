@@ -92,7 +92,11 @@ impl ClockSnapshot {
         self.seq.store(version, Ordering::Release);
     }
 
-    fn read(&self, sample: impl FnOnce() -> Option<u64>) -> Option<ClockReading> {
+    #[inline]
+    fn read_sample(
+        &self,
+        sample: impl FnOnce() -> Option<crate::arch::pvclock::PvclockSample>,
+    ) -> Option<(ClockReading, Option<core::num::NonZeroU64>)> {
         let version = self.seq.load(Ordering::Acquire);
         if version & 1 != 0 {
             return None;
@@ -113,13 +117,20 @@ impl ClockSnapshot {
         if self.seq.load(Ordering::Relaxed) != version {
             return None;
         }
-        let elapsed = clocksource_delta(now, last, u64::MAX, limit).ok()?;
-        Some(ClockReading {
-            monotonic: add_elapsed(base, elapsed).ok()?,
-            boottime_offset_ns: boot,
-            realtime_offset_ns: ((hi as i128) << 64) | lo as i128,
-            clock_was_set_seq: epoch,
-        })
+        let elapsed = clocksource_delta(now.ns, last, u64::MAX, limit).ok()?;
+        // A clamped or backwards cycle delta no longer corresponds to the TSC.
+        let anchor = now
+            .tsc
+            .filter(|_| now.ns.checked_sub(last) == Some(elapsed));
+        Some((
+            ClockReading {
+                monotonic: add_elapsed(base, elapsed).ok()?,
+                boottime_offset_ns: boot,
+                realtime_offset_ns: ((hi as i128) << 64) | lo as i128,
+                clock_was_set_seq: epoch,
+            },
+            anchor,
+        ))
     }
 }
 
@@ -347,14 +358,19 @@ impl Timekeeper {
     }
 
     fn read(&self) -> ClockReading {
+        self.read_with_anchor().0
+    }
+
+    #[inline]
+    fn read_with_anchor(&self) -> (ClockReading, Option<core::num::NonZeroU64>) {
         #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
-        if let Some(reading) = self
+        if let Some(sample) = self
             .snapshot
-            .read(crate::driver::clocksource::kvm_clock::snapshot_read)
+            .read_sample(crate::driver::clocksource::kvm_clock::snapshot_read)
         {
-            return reading;
+            return sample;
         }
-        self.inner.read_irqsave().reading()
+        (self.inner.read_irqsave().reading(), None)
     }
 
     pub fn timekeeper_setup_internals(
@@ -683,6 +699,23 @@ pub fn realtime_now_with_clock_set_seq() -> (PosixTimeSpec, u64) {
 
 pub(super) fn monotonic_ns() -> u64 {
     timekeeper().read().monotonic
+}
+
+/// Used only within one IRQ-off selection and rearm on the same CPU.
+pub(super) struct ClockeventSample {
+    pub monotonic: u64,
+    #[cfg(target_arch = "x86_64")]
+    pub tsc: Option<core::num::NonZeroU64>,
+}
+
+pub(super) fn clockevent_sample() -> ClockeventSample {
+    debug_assert!(!CurrentIrqArch::is_irq_enabled());
+    let (reading, _tsc) = timekeeper().read_with_anchor();
+    ClockeventSample {
+        monotonic: reading.monotonic,
+        #[cfg(target_arch = "x86_64")]
+        tsc: _tsc,
+    }
 }
 
 pub fn monotonic_now() -> PosixTimeSpec {

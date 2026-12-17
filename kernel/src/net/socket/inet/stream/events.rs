@@ -106,7 +106,9 @@ impl TcpSocket {
                 if self.is_recv_shutdown() {
                     events |= EP::EPOLLIN | EP::EPOLLRDNORM | EP::EPOLLRDHUP;
                 }
-                Refresh::plain(self.publish_events(events, TcpPoll::Notify))
+                // A poll snapshot can outlive a failed attempt. The initial
+                // HUP is a level, not a new event on unrelated traffic.
+                Refresh::plain(self.publish_events(events, TcpPoll::WaitersOnly))
             }
             Some(inner::Inner::Closed(_)) => {
                 // No transport remains. Only the queue can still report an error.

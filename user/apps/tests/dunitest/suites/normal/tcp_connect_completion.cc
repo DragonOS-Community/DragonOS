@@ -103,8 +103,19 @@ TEST_P(TcpDisconnectedPoll, RetryDiscardsRefusedHandshakeEvents) {
                 ASSERT_EQ(getsockopt(fd.get(), SOL_SOCKET, SO_ERROR, &error, &len), 0);
                 ASSERT_EQ(error, ECONNREFUSED);
             }
+            // Observe the failed handshake separately from the transition
+            // back to a disconnected socket when connect consumes it.
+            Fd ep;
+            ep.Set(epoll_create1(0));
+            ASSERT_GE(ep.get(), 0);
+            epoll_event edge{};
+            edge.events = EPOLLIN | EPOLLOUT | EPOLLET;
+            ASSERT_EQ(epoll_ctl(ep.get(), EPOLL_CTL_ADD, fd.get(), &edge), 0);
+            ASSERT_EQ(epoll_wait(ep.get(), &edge, 1, 0), 1);
             ASSERT_EQ(connect(fd.get(), peer, size), -1);
             EXPECT_EQ(errno, consume ? ECONNABORTED : ECONNREFUSED);
+            ASSERT_EQ(epoll_wait(ep.get(), &edge, 1, 0), 1);
+            EXPECT_EQ(edge.events, static_cast<uint32_t>(EPOLLHUP | EPOLLOUT));
             ExpectEvents(fd.get(), kDisconnected);
             ASSERT_EQ(getsockopt(fd.get(), SOL_SOCKET, SO_ERROR, &error, &len), 0);
             EXPECT_EQ(error, 0);

@@ -19,9 +19,7 @@ use smoltcp;
 use smoltcp::socket::tcp;
 use system_error::SystemError;
 
-use super::registration::{
-    ConnectingRegistration, ConnectingRegistrationLease, ConnectingRegistrationPublisher,
-};
+use super::registration::ConnectingRegistration;
 
 // pub const DEFAULT_METADATA_BUF_SIZE: usize = 1024;
 pub const DEFAULT_RX_BUF_SIZE: usize = 128 * 1024;
@@ -335,7 +333,7 @@ impl Init {
         self,
         remote_endpoint: smoltcp::wire::IpEndpoint,
         owner: &super::TcpSocket,
-        registration: &mut Option<ConnectingRegistration>,
+        registration: ConnectingRegistration,
     ) -> Result<Connecting, (Self, SystemError)> {
         let netns = &owner.netns;
         let device_binding = &owner.device_binding;
@@ -399,9 +397,7 @@ impl Init {
                     }
                     return Ok(Connecting::new(
                         inner,
-                        registration
-                            .take()
-                            .expect("task prepared connection registration"),
+                        registration,
                         local,
                         remote_endpoint,
                         reservation,
@@ -449,10 +445,8 @@ impl Init {
             local.addr = target.local_addr;
             route_cookie = target.route_cookie;
         }
-        // Publish before taking the SocketSet lock and making the first SYN
-        // visible to poll. The RAII reservation survives until Connecting is
-        // replaced, while normal `bounds` registration covers the rest of the
-        // socket lifetime.
+        // The notification slot is already published. Keep the port
+        // observer and the first visible SYN in the same transaction.
         {
             let mut sockets = inner.stack().sockets().lock();
             let socket = sockets.get_mut::<tcp::Socket>(inner.handle());
@@ -689,11 +683,7 @@ impl Connecting {
         self.inner.stack()
     }
 
-    pub(super) fn registration_publisher(&self) -> ConnectingRegistrationPublisher {
-        self.registration.publisher()
-    }
-
-    pub fn into_result(mut self) -> (Inner, Result<(), SystemError>) {
+    pub fn into_result(self) -> (Inner, Result<(), SystemError>) {
         let result = self.with_mut(|socket| {
             let mut result = self.result.write();
             Self::refresh_result(socket, &mut result);
@@ -704,19 +694,16 @@ impl Connecting {
                 Inner::Connecting(self),
                 Err(SystemError::EAGAIN_OR_EWOULDBLOCK),
             ),
-            ConnectResult::Connected => {
-                let registration = self.registration.retain();
-                (
-                    Inner::Established(Established::new_with_connecting_registration(
-                        self.inner,
-                        Some(self.reservation),
-                        registration,
-                        self.local,
-                        self.remote,
-                    )),
-                    Ok(()),
-                )
-            }
+            ConnectResult::Connected => (
+                Inner::Established(Established::new_with_connecting_registration(
+                    self.inner,
+                    Some(self.reservation),
+                    self.registration,
+                    self.local,
+                    self.remote,
+                )),
+                Ok(()),
+            ),
             ConnectResult::Failed(error) => {
                 let err = error.unwrap_or(SystemError::ECONNABORTED);
                 (
@@ -751,31 +738,26 @@ impl Connecting {
     /// This function is unsafe because it forces a state transition without verifying
     /// that the underlying socket is actually in the ESTABLISHED state.
     /// The caller must ensure that the socket handshake has completed successfully.
-    pub unsafe fn into_established(mut self) -> Established {
-        // Every live Connecting -> Established transition transfers the
-        // existing iface notification registration. Callers that are closing
-        // the socket have already unregistered it before reaching here.
-        let registration = self.registration.retain();
+    pub unsafe fn into_established(self) -> Established {
         Established::new_with_connecting_registration(
             self.inner,
             Some(self.reservation),
-            registration,
+            self.registration,
             self.local,
             self.remote,
         )
     }
 
-    /// The owner has removed its notification slot and holds the socket
-    /// writer. A failed handshake cannot be retried after this close.
-    pub(super) fn close_after_unbind(mut self, owner: &super::TcpSocket) -> ConnectingClose {
+    /// Called under the socket writer. No retry is possible after close.
+    pub(super) fn close(mut self, owner: &super::TcpSocket) -> ConnectingClose {
         let _ = self.update_io_events(owner);
         if !matches!(self.result.get_mut(), ConnectResult::Failed(_)) {
-            self.registration.cancel();
+            drop(self.registration);
             return ConnectingClose::Abort(Established::new(self.inner, Some(self.reservation)));
         }
 
         let closed = if let Some(domain) = self.reservation.locked_bind_domain {
-            // Restore the original binding before retiring a racing publisher.
+            // Restore the original binding before retiring the notification slot.
             self.reservation.update_domain(domain);
             drop(self.registration);
             Init::close_bound(self.inner, domain.addr, self.reservation)
@@ -1396,7 +1378,7 @@ pub struct Established {
     local: smoltcp::wire::IpEndpoint,
     peer: smoltcp::wire::IpEndpoint,
     reservation: Option<TcpPortReservation>,
-    connecting_registration: Option<ConnectingRegistrationLease>,
+    connecting_registration: Option<ConnectingRegistration>,
     /// Linux socket::state confirmation is independent of TCP transport state.
     /// Protected by TcpSocket::inner; I/O and readiness do not acknowledge it.
     connect_confirmed: bool,
@@ -1445,7 +1427,7 @@ impl Established {
     fn new_with_connecting_registration(
         inner: super::bound::TcpBound,
         reservation: Option<TcpPortReservation>,
-        registration: ConnectingRegistrationLease,
+        registration: ConnectingRegistration,
         local: smoltcp::wire::IpEndpoint,
         peer: smoltcp::wire::IpEndpoint,
     ) -> Self {
@@ -1472,7 +1454,7 @@ impl Established {
             let error = self
                 .with_mut(|socket| socket.take_error().map(transport_error))
                 .unwrap_or(SystemError::ECONNABORTED);
-            self.cancel_connecting_registration();
+            drop(self.connecting_registration.take());
             let reservation = self
                 .reservation
                 .take()
@@ -1486,9 +1468,11 @@ impl Established {
         (Inner::Established(self), Ok(()))
     }
 
-    pub(super) fn cancel_connecting_registration(&self) {
-        if let Some(registration) = &self.connecting_registration {
-            registration.cancel();
+    /// Accepted sockets use the passive publication path instead.
+    pub(super) fn unregister(&mut self, owner: &super::TcpSocket) {
+        if self.connecting_registration.take().is_none() {
+            self.stack()
+                .unbind_socket(owner.self_ref.upgrade().unwrap());
         }
     }
 
@@ -1725,14 +1709,6 @@ impl Inner {
                 tcp::Socket::take_urgent_notification,
             )
             .unwrap_or(false)
-    }
-
-    pub(super) fn connect_inherited_binding(&self) -> bool {
-        match self {
-            Inner::Connecting(conn) => conn.inner.bind_registered,
-            Inner::Established(est) => est.inner.bind_registered,
-            _ => false,
-        }
     }
 
     pub fn stack(&self) -> Option<&alloc::sync::Arc<crate::net::tcp_stack::TcpStack>> {

@@ -5,12 +5,13 @@
 //! outside the queue lock.
 
 use alloc::sync::Arc;
+use core::cell::UnsafeCell;
 use core::sync::atomic::{fence, AtomicU8, AtomicUsize, Ordering};
 use system_error::SystemError;
 
 use crate::{
     arch::ipc::signal::Signal,
-    libs::spinlock::SpinLock,
+    libs::{mutex::MutexState, spinlock::SpinLock},
     process::{ProcessControlBlock, ProcessFlags, ProcessManager},
     sched::{schedule, SchedMode},
 };
@@ -515,9 +516,16 @@ fn wait_outcome<R>(
 pub(crate) fn notify_resource_all(key: usize) {
     fence(Ordering::SeqCst);
     if QueueClass::Resource.has_waiters() {
-        let pending = QUEUE.lock_irqsave().notifications(key, true);
-        dispatch_notifications(pending);
+        notify_registered(key, true);
     }
+}
+
+// Callers have paired the release with waiter registration. Never run
+// the scheduler wakeup while holding the shared queue lock.
+#[inline(never)]
+fn notify_registered(key: usize, all: bool) {
+    let pending = QUEUE.lock_irqsave().notifications(key, all);
+    dispatch_notifications(pending);
 }
 
 /// A resource-local notification endpoint over the PCB-embedded wait queue.
@@ -569,8 +577,7 @@ impl ResourceWaitQueue {
         // Pair state release -> count with registration -> barrier -> predicate.
         fence(Ordering::SeqCst);
         if self.waiters.load(Ordering::Acquire) != 0 {
-            let pending = QUEUE.lock_irqsave().notifications(self.key(), all);
-            dispatch_notifications(pending);
+            notify_registered(self.key(), all);
         }
     }
 
@@ -586,16 +593,31 @@ impl ResourceWaitQueue {
 /// owner ensures every acquisition uses the resource notification protocol.
 #[derive(Debug)]
 pub struct ResourceMutex<T> {
-    inner: crate::libs::mutex::Mutex<T>,
-    wait_queue: ResourceWaitQueue,
+    state: MutexState,
+    data: UnsafeCell<T>,
 }
+
+// SAFETY: only the owner of the lock bit can access the protected data.
+unsafe impl<T: Send> Sync for ResourceMutex<T> {}
 
 impl<T> ResourceMutex<T> {
     pub const fn new(value: T) -> Self {
         Self {
-            inner: crate::libs::mutex::Mutex::new(value),
-            wait_queue: ResourceWaitQueue::new(),
+            state: MutexState::new(),
+            data: UnsafeCell::new(value),
         }
+    }
+
+    fn key(&self) -> usize {
+        &self.state as *const MutexState as usize
+    }
+
+    fn wait<R>(
+        &self,
+        mode: WaitMode,
+        acquire: impl FnMut() -> Option<R>,
+    ) -> Result<R, SystemError> {
+        self.state.with_waiter(|| wait(self.key(), mode, acquire))
     }
 }
 
@@ -618,35 +640,25 @@ impl Drop for ResourceWaitCount<'_> {
 #[must_use]
 #[derive(Debug)]
 pub struct ResourceMutexGuard<'a, T> {
-    inner: Option<crate::libs::mutex::MutexGuard<'a, T>>,
     owner: &'a ResourceMutex<T>,
 }
+
+impl<T> !Send for ResourceMutexGuard<'_, T> {}
+// SAFETY: sharing the guard grants shared access to T through Deref.
+unsafe impl<T: Send + Sync> Sync for ResourceMutexGuard<'_, T> {}
 
 impl<'a, T> ResourceMutexGuard<'a, T> {
     #[cfg(feature = "mm_selftest")]
     pub(crate) fn resource_key_for_test(&self) -> usize {
-        self.owner.wait_queue.key()
-    }
-
-    fn wrap(lock: &'a ResourceMutex<T>, inner: crate::libs::mutex::MutexGuard<'a, T>) -> Self {
-        Self {
-            inner: Some(inner),
-            owner: lock,
-        }
+        self.owner.key()
     }
 
     pub(crate) fn try_lock(lock: &'a ResourceMutex<T>) -> Option<Self> {
-        lock.inner
-            .try_lock()
-            .ok()
-            .map(|inner| Self::wrap(lock, inner))
+        lock.state.try_acquire().then(|| Self { owner: lock })
     }
 
     fn acquire_slow(lock: &'a ResourceMutex<T>, mode: WaitMode) -> Result<Self, SystemError> {
-        // `wait` retires registration and transfers cancelled notifications
-        // before returning, so the count covers every waiter that can sleep.
-        let inner = lock.wait_queue.wait(mode, || lock.inner.try_lock().ok())?;
-        Ok(Self::wrap(lock, inner))
+        lock.wait(mode, || Self::try_lock(lock))
     }
 
     pub(crate) fn lock(lock: &'a ResourceMutex<T>) -> Self {
@@ -666,20 +678,23 @@ impl<'a, T> ResourceMutexGuard<'a, T> {
 impl<T> core::ops::Deref for ResourceMutexGuard<'_, T> {
     type Target = T;
     fn deref(&self) -> &T {
-        self.inner.as_ref().unwrap()
+        // SAFETY: the guard keeps the lock bit set for this borrow.
+        unsafe { &*self.owner.data.get() }
     }
 }
 
 impl<T> core::ops::DerefMut for ResourceMutexGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
-        self.inner.as_mut().unwrap()
+        // SAFETY: both the lock and the guard borrow are exclusive.
+        unsafe { &mut *self.owner.data.get() }
     }
 }
 
 impl<T> Drop for ResourceMutexGuard<'_, T> {
     fn drop(&mut self) {
-        drop(self.inner.take());
-        self.owner.wait_queue.notify_one();
+        if self.owner.state.release() {
+            notify_registered(self.owner.key(), false);
+        }
     }
 }
 
@@ -702,8 +717,7 @@ impl<'a, T> NonPreemptibleResourceGuard<'a, T> {
         if let Some(guard) = acquire() {
             return guard;
         }
-        lock.wait_queue
-            .wait(WaitMode::Uninterruptible, acquire)
+        lock.wait(WaitMode::Uninterruptible, acquire)
             .expect("exited task cannot wait for registry")
     }
 }

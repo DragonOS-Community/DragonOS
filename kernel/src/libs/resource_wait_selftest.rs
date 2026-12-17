@@ -9,6 +9,13 @@ use crate::{
 use alloc::{boxed::Box, string::ToString, vec::Vec};
 use core::sync::atomic::AtomicBool;
 
+const _: () = {
+    use core::mem::size_of;
+
+    assert!(size_of::<ResourceMutex<()>>() == size_of::<u32>());
+    assert!(size_of::<ResourceMutexGuard<'_, ()>>() == size_of::<usize>());
+};
+
 fn bounded_poll(mut ready: impl FnMut() -> bool) -> bool {
     let began = clock();
     for _ in 0..20_000_000 {
@@ -86,13 +93,13 @@ pub(crate) fn mutex_protocol() -> Result<bool, SystemError> {
         // protocol as a blocking acquisition. Both contenders really register.
         let held = ResourceMutexGuard::try_lock(&lock).ok_or(SystemError::EBUSY)?;
         let key = held.resource_key_for_test();
-        let mut registered = ResourceMutexGuard::try_lock(&lock).is_none()
-            && lock.wait_queue.waiters.load(Ordering::Acquire) == 0;
+        let mut registered =
+            ResourceMutexGuard::try_lock(&lock).is_none() && lock.state.waiters() == 0;
         for worker in &workers {
             registered &= ProcessManager::wakeup(worker).is_ok()
                 && bounded_poll(|| is_waiting_for_resource_for_test(worker, key));
         }
-        registered &= lock.wait_queue.waiters.load(Ordering::Acquire) == 2;
+        registered &= lock.state.waiters() == 2;
         drop(held);
         let completed = registered && bounded_poll(|| done.load(Ordering::Acquire) == 2);
         if !completed {
@@ -115,7 +122,7 @@ pub(crate) fn mutex_protocol() -> Result<bool, SystemError> {
         if !completed
             || !joined
             || !passed.load(Ordering::Acquire)
-            || lock.wait_queue.waiters.load(Ordering::Acquire) != 0
+            || lock.state.waiters() != 0
             || *ResourceMutexGuard::lock(&lock) != (round + 1) * 2
         {
             return Ok(false);
@@ -126,7 +133,7 @@ pub(crate) fn mutex_protocol() -> Result<bool, SystemError> {
     let mut held = ResourceMutexGuard::lock_killable(&lock)?;
     *held += 1;
     drop(held);
-    Ok(lock.wait_queue.waiters.load(Ordering::Acquire) == 0
+    Ok(lock.state.waiters() == 0
         && ResourceMutexGuard::try_lock(&lock).is_some_and(|held| *held == 7))
 }
 

@@ -26,14 +26,14 @@ fn wake_order() -> Result<bool, SystemError> {
 
     let mut owner = mutex.lock();
     *owner = 1;
-    if mutex.try_lock().is_ok() || mutex.state.load(Ordering::Relaxed) != LOCKED {
+    if mutex.try_lock().is_ok() || mutex.state.0.load(Ordering::Relaxed) != LOCKED {
         return Ok(false);
     }
 
     // Model two registered slow calls without depending on CPU placement.
     let (_first, first) = Waiter::new_pair();
     let (_second, second) = Waiter::new_pair();
-    mutex.state.fetch_add(2 * WAITER, Ordering::Relaxed);
+    mutex.state.0.fetch_add(2 * WAITER, Ordering::Relaxed);
     mutex.wait_queue.register_waker(first.clone())?;
     mutex.wait_queue.register_waker(second.clone())?;
     drop(owner);
@@ -46,13 +46,13 @@ fn wake_order() -> Result<bool, SystemError> {
     if !mutex.wait_queue.is_empty() || second.wake() {
         return Ok(false);
     }
-    let balanced = mutex.state.fetch_sub(2 * WAITER, Ordering::Relaxed) == 2 * WAITER;
+    let balanced = mutex.state.0.fetch_sub(2 * WAITER, Ordering::Relaxed) == 2 * WAITER;
 
     // Also cover the unlock between a failed fast attempt and the retry.
     let retry = mutex.lock_slow();
-    let ok = *retry == 2 && mutex.state.load(Ordering::Relaxed) == LOCKED;
+    let ok = *retry == 2 && mutex.state.0.load(Ordering::Relaxed) == LOCKED;
     drop(retry);
-    Ok(balanced && ok && mutex.state.load(Ordering::Relaxed) == 0)
+    Ok(balanced && ok && mutex.state.0.load(Ordering::Relaxed) == 0)
 }
 
 fn bounded_poll(mut ready: impl FnMut() -> bool) -> bool {
@@ -112,7 +112,7 @@ pub(crate) fn mutex_wake_selftest() -> Result<bool, SystemError> {
     }
     let queued = bounded_poll(|| {
         lock.wait_queue.len() == 2 && workers.iter().all(|w| w.sched_info().state().is_blocked())
-    }) && lock.state.load(Ordering::Relaxed) == LOCKED + 2 * WAITER;
+    }) && lock.state.0.load(Ordering::Relaxed) == LOCKED + 2 * WAITER;
     drop(held);
     let completed = bounded_poll(|| done.load(Ordering::Acquire) == 2);
     if !completed {
@@ -134,7 +134,7 @@ pub(crate) fn mutex_wake_selftest() -> Result<bool, SystemError> {
     Ok(queued
         && completed
         && joined
-        && lock.state.load(Ordering::Relaxed) == 0
+        && lock.state.0.load(Ordering::Relaxed) == 0
         && lock.wait_queue.is_empty()
         && *lock.try_lock()? == 2 * ROUNDS)
 }

@@ -796,7 +796,9 @@ impl Interface {
             DispatchError::NoRoute | DispatchError::MtuRetry(_) | DispatchError::PolicyDrop => {
                 IpPacketDispatchError::NoRoute
             }
-            DispatchError::Exhausted => IpPacketDispatchError::Exhausted,
+            DispatchError::Exhausted | DispatchError::DeferredExhausted => {
+                IpPacketDispatchError::Exhausted
+            }
             DispatchError::NeighborPending => IpPacketDispatchError::NeighborPending {
                 retry_at: self
                     .inner
@@ -1424,6 +1426,7 @@ impl Interface {
         enum EgressError {
             MtuRetry(usize),
             Exhausted,
+            DeferredExhausted,
             Dispatch,
         }
 
@@ -1468,6 +1471,9 @@ impl Interface {
                 Ok(()) => {}
                 Err(DispatchError::PolicyDrop) => policy_dropped.set(true),
                 Err(DispatchError::Exhausted) => return Err(EgressError::Exhausted),
+                Err(DispatchError::DeferredExhausted) => {
+                    return Err(EgressError::DeferredExhausted)
+                }
                 Err(DispatchError::MtuRetry(mtu)) => return Err(EgressError::MtuRetry(mtu)),
                 Err(DispatchError::NoRoute | DispatchError::NeighborPending) => {
                     return Err(EgressError::Dispatch);
@@ -1517,28 +1523,33 @@ impl Interface {
             Socket::Tcp(socket) => {
                 let meta = socket.egress_meta();
                 let mtu = tcp_mtu.unwrap_or_else(|| self.inner.ip_mtu());
-                socket
-                    .dispatch_with_mtu_policy_generation(
-                        &mut self.inner,
-                        mtu,
-                        tcp_mtu_generation,
-                        |inner, (ip, tcp)| {
-                            match respond(inner, meta, Packet::new(ip, IpPayload::Tcp(tcp))) {
-                                Err(EgressError::MtuRetry(mtu)) => {
-                                    return Ok(crate::socket::tcp::TcpPacketAdmission::MtuRetry(
-                                        mtu,
-                                    ))
-                                }
-                                result => result?,
+                let result = socket.dispatch_with_mtu_policy_generation(
+                    &mut self.inner,
+                    mtu,
+                    tcp_mtu_generation,
+                    |inner, (ip, tcp)| {
+                        match respond(inner, meta, Packet::new(ip, IpPayload::Tcp(tcp))) {
+                            Err(EgressError::MtuRetry(mtu)) => {
+                                return Ok(crate::socket::tcp::TcpPacketAdmission::MtuRetry(mtu))
                             }
-                            Ok(if policy_dropped.replace(false) {
-                                crate::socket::tcp::TcpPacketAdmission::PolicyDropped
-                            } else {
-                                crate::socket::tcp::TcpPacketAdmission::Admitted
-                            })
-                        },
-                    )
-                    .map(|_| ())
+                            result => result?,
+                        }
+                        Ok(if policy_dropped.replace(false) {
+                            crate::socket::tcp::TcpPacketAdmission::PolicyDropped
+                        } else {
+                            crate::socket::tcp::TcpPacketAdmission::Admitted
+                        })
+                    },
+                );
+                match result {
+                    // The device granted a token, but the complete packet did
+                    // not fit. Later sockets may still admit smaller packets.
+                    Err(EgressError::DeferredExhausted) => {
+                        socket.defer_output_retry(self.inner.now);
+                        Ok(())
+                    }
+                    other => other.map(|_| ()),
+                }
             }
             #[cfg(feature = "socket-dhcpv4")]
             Socket::Dhcpv4(socket) => socket.dispatch(&mut self.inner, |inner, (ip, udp, dhcp)| {
@@ -1559,7 +1570,9 @@ impl Interface {
         };
 
         match result {
-            Err(EgressError::Exhausted) => return ControlFlow::Break(()),
+            Err(EgressError::Exhausted | EgressError::DeferredExhausted) => {
+                return ControlFlow::Break(())
+            }
             Err(EgressError::Dispatch) => {
                 // `NeighborCache` already takes care of rate limiting the neighbor discovery
                 // requests from the socket. However, without an additional rate limiting
@@ -2089,7 +2102,7 @@ impl InterfaceInner {
                     packet.emit_payload(&ip_repr, &mut buffer[ip_repr.header_len()..], &self.caps);
                 })
                 .map_err(|error| match error {
-                    IpOutputError::Exhausted => DispatchError::Exhausted,
+                    IpOutputError::Exhausted => DispatchError::DeferredExhausted,
                     IpOutputError::PolicyDrop => DispatchError::PolicyDrop,
                     IpOutputError::MtuRetry(mtu) => DispatchError::MtuRetry(mtu),
                     IpOutputError::Unsupported
@@ -2359,6 +2372,8 @@ enum DispatchError {
     /// The selected transmit backend has no capacity. The socket should retain
     /// the packet and retry after the device is polled again.
     Exhausted,
+    /// A reserved token could not admit this complete IP packet.
+    DeferredExhausted,
     /// The integration's LOCAL_OUT policy denied the packet.
     PolicyDrop,
     /// No route to dispatch this packet. Retrying won't help unless

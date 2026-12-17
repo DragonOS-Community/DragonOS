@@ -1,7 +1,7 @@
 use core::{
     fmt::Debug,
     intrinsics::unlikely,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, AtomicU8, Ordering},
     time::Duration,
 };
 
@@ -309,27 +309,42 @@ pub struct InnerTimer {
 
 #[derive(Debug)]
 pub struct DoTimerSoftirq {
-    running: AtomicBool,
+    state: AtomicU8,
 }
 
 impl DoTimerSoftirq {
+    const IDLE: u8 = 0;
+    const RUNNING: u8 = 1;
+    const RECHECK: u8 = 2;
+
     pub const fn new() -> Self {
-        return DoTimerSoftirq {
-            running: AtomicBool::new(false),
-        };
+        Self {
+            state: AtomicU8::new(Self::IDLE),
+        }
     }
 
     fn set_run(&self) -> bool {
-        let x = self
-            .running
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed);
-        return x.is_ok();
+        // The caller already consumed its local TIMER bit. Publish that
+        // observation even if another contender has requested a recheck.
+        self.state
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                Some(if old == Self::IDLE {
+                    Self::RUNNING
+                } else {
+                    Self::RECHECK
+                })
+            })
+            == Ok(Self::IDLE)
     }
 
-    fn clear_run(&self) {
-        self.running.store(false, Ordering::Release);
+    fn finish_pass(&self, completed: usize) -> bool {
+        // A racing CPU either hands off its notification here or starts
+        // the next pass itself. Release ownership even at the budget limit.
+        let state = self.state.swap(Self::IDLE, Ordering::AcqRel);
+        state == Self::RECHECK || completed == TIMER_RUN_CYCLE_THRESHOLD
     }
 }
+
 impl SoftirqVec for DoTimerSoftirq {
     fn run(&self) {
         if !self.set_run() {
@@ -359,14 +374,11 @@ impl SoftirqVec for DoTimerSoftirq {
                 idle += visited;
             }
         }
-        self.clear_run();
-        // Another CPU may have consumed a notification while running was set.
-        // Recheck after releasing it, even when this pass did not exhaust its
-        // budget. Publication after this check supplies its own notification.
+        let recheck_coarse = self.finish_pass(completed);
+        // Refresh all absolute domains after releasing the gate. A competing
+        // tick may also have advanced past our last coarse queue scan.
         absolute_timer::refresh_deadline_driver();
-        // The refresh above already notifies due absolute timers in all
-        // domains. Only the coarse sources need another budget check.
-        if completed == TIMER_RUN_CYCLE_THRESHOLD && coarse_timer_due() {
+        if recheck_coarse && coarse_timer_due() {
             softirq_vectors().raise_softirq(SoftirqNumber::TIMER);
         }
     }
@@ -646,9 +658,26 @@ pub(crate) fn queue_frontier_selftest() -> Result<bool, SystemError> {
             .pop_due(|| now)
             .is_some_and(|timer| Arc::ptr_eq(&timer, &owners[index]))
     };
+    // An absolute timer started a pass before the coarse deadline. The
+    // tick CPU consumes its own softirq bit after that pass's last scan.
+    let gate = DoTimerSoftirq::new();
     if !take(0, 3)
+        || !gate.set_run()
         || timers.pop_due(|| 9).is_some()
-        || timers.remove(&owners[1]).is_none()
+        || gate.set_run()
+        || gate.set_run()
+        || !gate.finish_pass(1)
+        || timers.try_head() != Ok(Some(10))
+        || !gate.set_run()
+        || gate.finish_pass(0)
+        || !gate.set_run()
+        || !gate.finish_pass(TIMER_RUN_CYCLE_THRESHOLD)
+        || !gate.set_run()
+        || gate.finish_pass(0)
+    {
+        return Ok(false);
+    }
+    if timers.remove(&owners[1]).is_none()
         || timers.first_expire() != Ok(Some(10))
         || !take(10, 2)
         || timers.pop_due(|| 19).is_some()

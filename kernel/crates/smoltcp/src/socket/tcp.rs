@@ -1312,7 +1312,7 @@ impl<'a> Socket<'a> {
         };
         // An established stream with no queued or outstanding data cannot
         // send sequence space. ACKs, window updates and retries were excluded.
-        Some((self.timer_poll_at(), maintenance))
+        Some((self.with_timeout(self.timer.poll_at()), maintenance))
     }
 
     pub fn output_ip_mtu(&self) -> Option<usize> {
@@ -3834,6 +3834,41 @@ impl<'a> Socket<'a> {
         result
     }
 
+    fn process_timers(&mut self, now: Instant) {
+        if self.timed_out(now) {
+            // If a timeout expires, we should abort the connection.
+            net_debug!("timeout exceeded");
+            self.pending_error = Some(PendingError {
+                reason: self
+                    .soft_error
+                    .take()
+                    .map_or(ErrorReason::TimedOut, ErrorReason::Network),
+                state: self.state,
+            });
+            self.set_state(State::Closed);
+        } else if let Some(retransmit_delta) = self.timer.should_retransmit(now) {
+            // If a retransmit timer expired, we should resend data starting at the last ACK.
+            net_debug!("retransmitting at t+{}", retransmit_delta);
+
+            // Rewind "last sequence number sent", as if we never
+            // had sent them. This will cause all data in the queue
+            // to be sent again.
+            self.remote_last_seq = self.local_seq_no;
+
+            // Clear the `should_retransmit` state. If we can't retransmit right
+            // now for whatever reason (like zero window), this avoids an
+            // infinite polling loop where `poll_at` returns `Now` but `dispatch`
+            // can't actually do anything.
+            self.timer.set_for_idle(now, self.keep_alive);
+
+            // Inform RTTE, so that it can avoid bogus measurements.
+            self.rtte.on_retransmit();
+
+            // Inform the congestion controller that we're retransmitting.
+            self.congestion_controller.inner_mut().on_retransmit(now);
+        }
+    }
+
     fn dispatch_inner<F, E>(
         &mut self,
         cx: &mut Context,
@@ -3889,40 +3924,10 @@ impl<'a> Socket<'a> {
             .inner_mut()
             .pre_transmit(cx.now());
 
-        // Check if any state needs to be changed because of a timer.
-        if self.timed_out(cx.now()) {
-            // If a timeout expires, we should abort the connection.
-            net_debug!("timeout exceeded");
-            self.pending_error = Some(PendingError {
-                reason: self
-                    .soft_error
-                    .take()
-                    .map_or(ErrorReason::TimedOut, ErrorReason::Network),
-                state: self.state,
-            });
-            self.set_state(State::Closed);
-        } else if let Some(retransmit_delta) = self.timer.should_retransmit(cx.now()) {
-            // If a retransmit timer expired, we should resend data starting at the last ACK.
-            net_debug!("retransmitting at t+{}", retransmit_delta);
-
-            // Rewind "last sequence number sent", as if we never
-            // had sent them. This will cause all data in the queue
-            // to be sent again.
-            self.remote_last_seq = self.local_seq_no;
-
-            // Clear the `should_retransmit` state. If we can't retransmit right
-            // now for whatever reason (like zero window), this avoids an
-            // infinite polling loop where `poll_at` returns `Now` but `dispatch`
-            // can't actually do anything.
-            self.timer.set_for_idle(cx.now(), self.keep_alive);
-
-            // Inform RTTE, so that it can avoid bogus measurements.
-            self.rtte.on_retransmit();
-
-            // Inform the congestion controller that we're retransmitting.
-            self.congestion_controller
-                .inner_mut()
-                .on_retransmit(cx.now());
+        // A closed socket may retain its tuple to retry the final reset.
+        // Do not recreate a consumed timeout error or rewind its send cursor.
+        if self.state != State::Closed {
+            self.process_timers(cx.now());
         }
 
         let defer_unsent_data = self
@@ -4269,8 +4274,7 @@ impl<'a> Socket<'a> {
         Ok(TcpDispatchOutcome::Done)
     }
 
-    fn timer_poll_at(&self) -> PollAt {
-        let timer = self.timer.poll_at();
+    fn with_timeout(&self, timer: PollAt) -> PollAt {
         match (self.remote_last_ts, self.timeout) {
             (Some(last), Some(timeout)) => timer.min(PollAt::Time(last + timeout)),
             _ => timer,
@@ -4291,11 +4295,17 @@ impl<'a> Socket<'a> {
         } else if self.remote_last_ts.is_none() {
             // Socket stopped being quiet recently, we need to acquire a timestamp.
             PollAt::Now
-        } else if self.state == State::Closed && self.mtu_retry_at.is_none() {
-            // Socket was aborted, we have an RST packet to transmit.
-            PollAt::Now
+        } else if self.state == State::Closed {
+            // Only the final reset remains.
+            self.mtu_retry_at.map_or(PollAt::Now, PollAt::Time)
         } else if let Some(at) = self.mtu_retry_at {
-            self.timer_poll_at().min(PollAt::Time(at))
+            // Keep-alive requires output. Other timers can still change
+            // protocol state before dispatch reaches the MTU retry gate.
+            let next = match self.timer {
+                Timer::Idle { .. } => PollAt::Time(at),
+                _ => self.timer.poll_at().min(PollAt::Time(at)),
+            };
+            self.with_timeout(next)
         } else {
             let can_send = self.seq_to_transmit(cx);
             if (can_send && self.policy_retry_at.is_none()) || self.window_to_update() {
@@ -4310,7 +4320,9 @@ impl<'a> Socket<'a> {
                 (true, AckDelayTimer::Immediate) => PollAt::Now,
             };
 
-            let wake = self.timer_poll_at().min(delayed_ack_poll_at);
+            let wake = self
+                .with_timeout(self.timer.poll_at())
+                .min(delayed_ack_poll_at);
             match self.policy_retry_at {
                 Some(at) if can_send => wake.min(PollAt::Time(at)),
                 _ => wake,
@@ -5163,6 +5175,104 @@ mod test {
         cx.set_now(cx.now() + Duration::from_millis(1));
         pmtu_dispatch(&mut s, 1280, 0, TcpPacketAdmission::Admitted);
         assert_eq!(s.remote_last_seq, end.unwrap());
+    }
+
+    #[test]
+    fn pmtu_backoff_defers_due_keep_alive_until_output_can_run() {
+        let mut s = socket_established();
+        s.set_keep_alive(Some(Duration::from_secs(10)));
+        assert_eq!(
+            pmtu_dispatch(&mut s, 1500, 0, TcpPacketAdmission::MtuRetry(0)),
+            TcpDispatchOutcome::MtuRetry
+        );
+        let TestSocket { socket, cx } = &mut s;
+        let retry = cx.now() + Duration::from_millis(1);
+        assert_eq!(socket.poll_at(cx), PollAt::Time(retry));
+        cx.set_now(retry);
+        socket
+            .dispatch_with_mtu_policy(cx, 1500, |_, (_, repr)| {
+                assert_eq!(repr.payload, &[0]);
+                Ok::<_, ()>(TcpPacketAdmission::Admitted)
+            })
+            .unwrap();
+        assert_eq!(
+            socket.poll_at(cx),
+            PollAt::Time(retry + Duration::from_secs(10))
+        );
+    }
+
+    #[test]
+    fn pmtu_backoff_consumes_connection_timeout_once() {
+        let mut s = socket_established();
+        s.send_slice(b"data").unwrap();
+        s.set_timeout(Some(Duration::from_micros(500)));
+        pmtu_dispatch(&mut s, 1500, 0, TcpPacketAdmission::MtuRetry(0));
+        let TestSocket { socket, cx } = &mut s;
+        let retry = cx.now() + Duration::from_millis(1);
+        let timeout = cx.now() + Duration::from_micros(500);
+        assert_eq!(socket.poll_at(cx), PollAt::Time(timeout));
+        cx.set_now(timeout);
+        socket
+            .dispatch_with_mtu_policy(cx, 1500, |_, _| -> Result<TcpPacketAdmission, ()> {
+                panic!("reset before retry deadline")
+            })
+            .unwrap();
+        assert_eq!(socket.take_error().unwrap().reason, ErrorReason::TimedOut);
+        let next = socket.poll_at(cx);
+        cx.set_now(retry);
+        socket
+            .dispatch_with_mtu_policy(cx, 1500, |_, (_, repr)| {
+                assert_eq!(repr.control, TcpControl::Rst);
+                Ok::<_, ()>(TcpPacketAdmission::Admitted)
+            })
+            .unwrap();
+        assert_eq!(socket.take_error(), None);
+        assert_eq!(next, PollAt::Time(retry));
+        assert_eq!(socket.poll_at(cx), PollAt::Ingress);
+    }
+
+    #[test]
+    fn pmtu_backoff_preserves_earlier_protocol_timers() {
+        let mut s = socket_established();
+        let TestSocket { socket, cx } = &mut s;
+        let due = cx.now() + Duration::from_millis(1);
+        socket.remote_last_ts = Some(cx.now());
+        socket.mtu_retry_at = Some(due + Duration::from_millis(1));
+        socket.timer = Timer::Retransmit {
+            expires_at: due,
+            delay: Duration::from_millis(1),
+        };
+        assert_eq!(socket.poll_at(cx), PollAt::Time(due));
+        socket.timer = Timer::FastRetransmit;
+        assert_eq!(socket.poll_at(cx), PollAt::Now);
+        for _ in 0..2 {
+            socket
+                .dispatch_with_mtu_policy(cx, 1500, |_, _| -> Result<TcpPacketAdmission, ()> {
+                    panic!("transmit before retry deadline")
+                })
+                .unwrap();
+            assert_eq!(socket.retransmits(), 1);
+        }
+    }
+
+    #[test]
+    fn pmtu_backoff_does_not_delay_time_wait_retirement() {
+        let mut s = socket_time_wait(true);
+        let TestSocket { socket, cx } = &mut s;
+        socket.set_time_wait_duration(Duration::from_millis(1));
+        socket.ensure_time_wait(cx.now());
+        let due = cx.now() + Duration::from_millis(1);
+        socket.mtu_retry_at = Some(due + Duration::from_millis(1));
+        assert_eq!(socket.poll_at(cx), PollAt::Time(due));
+        cx.set_now(due);
+        socket
+            .dispatch_with_mtu_policy(cx, 1500, |_, _| -> Result<TcpPacketAdmission, ()> {
+                panic!("transmit on retirement")
+            })
+            .unwrap();
+        assert_eq!(socket.state(), State::Closed);
+        assert!(socket.time_wait.is_none());
+        assert_eq!(socket.poll_at(cx), PollAt::Ingress);
     }
 
     #[test]

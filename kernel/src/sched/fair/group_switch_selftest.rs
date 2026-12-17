@@ -280,7 +280,7 @@ fn virtual_time_wrap(rq: &CpuRunQueue) -> Result<bool, SystemError> {
     queue.update_min_vruntime();
     let mut ok = running.deadline() == 5
         && queue.min_vruntime == running.vruntime()
-        && queue.avg_vruntime() == 1
+        && queue.vruntime_snapshot().average() == 1
         && queue.entity_eligible(&running)
         && !queue.entity_eligible(&queued);
     queue.inner_dequeue_entity(&queued);
@@ -523,7 +523,12 @@ pub(crate) fn run() -> Result<Report, SystemError> {
 
         // With no queued root entity, clearing current before selection
         // would hide the sibling even though it is runnable.
-        let sole_group = root.is_curr(&group)
+        // Dequeue must exclude the migrated current from the floor while
+        // retaining the queued sibling and the group at the root.
+        let sole_group = child.is_curr(&two)
+            && !two.on_rq()
+            && child.vruntime_snapshot().load == child.avg_load
+            && root.is_curr(&group)
             && root.entities.leftmost().is_none()
             && child
                 .entities

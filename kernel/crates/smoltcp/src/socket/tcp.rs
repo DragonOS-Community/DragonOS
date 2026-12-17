@@ -561,7 +561,9 @@ pub struct Socket<'a> {
     rtte: RttEstimator,
     assembler: Assembler,
     rx_buffer: SocketBuffer<'a>,
-    rx_admission_limit: Option<usize>,
+    // A byte slice cannot reach usize::MAX. Use it for unrestricted
+    // admission in both directions, leaving zero as a valid limit.
+    rx_admission_limit: usize,
     rx_fin_received: bool,
     rx_fin_consumed: bool,
     /// The local receive half has been shut down by the user.
@@ -581,7 +583,7 @@ pub struct Socket<'a> {
     tx_buffer: SocketBuffer<'a>,
     // Optional integration admission limit, independent of retained physical
     // storage. Shrinking it never discards already queued transmit bytes.
-    tx_admission_limit: Option<usize>,
+    tx_admission_limit: usize,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
     /// Interval at which keep-alive packets will be sent.
@@ -814,9 +816,9 @@ impl<'a> Socket<'a> {
             rtte: RttEstimator::default(),
             assembler: Assembler::new(),
             tx_buffer,
-            tx_admission_limit: None,
+            tx_admission_limit: usize::MAX,
             rx_buffer,
-            rx_admission_limit: None,
+            rx_admission_limit: usize::MAX,
             rx_fin_received: false,
             rx_fin_consumed: false,
             rx_shutdown: false,
@@ -979,24 +981,28 @@ impl<'a> Socket<'a> {
         if limit > self.tx_buffer.capacity() {
             return false;
         }
-        self.tx_admission_limit = Some(limit);
+        self.tx_admission_limit = limit;
         true
     }
 
     pub fn send_buffer_limit(&self) -> usize {
-        self.tx_admission_limit.unwrap_or(self.tx_buffer.capacity())
+        match self.tx_admission_limit {
+            usize::MAX => self.tx_buffer.capacity(),
+            limit => limit,
+        }
     }
 
     pub fn receive_buffer_limit(&self) -> usize {
-        self.rx_admission_limit.unwrap_or(self.rx_buffer.capacity())
+        match self.rx_admission_limit {
+            usize::MAX => self.rx_buffer.capacity(),
+            limit => limit,
+        }
     }
 
     fn send_window(&self) -> usize {
         self.tx_buffer
             .window()
-            .min(self.tx_admission_limit.map_or(usize::MAX, |limit| {
-                limit.saturating_sub(self.tx_buffer.len())
-            }))
+            .min(self.tx_admission_limit.saturating_sub(self.tx_buffer.len()))
     }
 
     /// Enable logical receive admission before the first open, then update
@@ -1004,17 +1010,17 @@ impl<'a> Socket<'a> {
     /// remains valid. First enabling on an existing connection is rejected.
     pub fn set_receive_buffer_limit(&mut self, limit: usize) -> bool {
         if limit > self.rx_buffer.capacity()
-            || (self.rx_admission_limit.is_none()
+            || (self.rx_admission_limit == usize::MAX
                 && (self.state != State::Closed || self.remote_last_ack.is_some()))
         {
             return false;
         }
-        self.rx_admission_limit = Some(limit);
+        self.rx_admission_limit = limit;
         true
     }
 
     fn receive_slack(&self) -> usize {
-        if self.rx_admission_limit.is_some() {
+        if self.rx_admission_limit != usize::MAX {
             (1usize << self.remote_win_shift) - 1
         } else {
             0
@@ -1023,8 +1029,8 @@ impl<'a> Socket<'a> {
 
     fn desired_receive_window(&self) -> usize {
         match self.rx_admission_limit {
-            None => self.rx_buffer.window(),
-            Some(limit) => limit
+            usize::MAX => self.rx_buffer.window(),
+            limit => limit
                 .saturating_sub(self.rx_buffer.len())
                 .min(self.rx_buffer.window().saturating_sub(self.receive_slack())),
         }
@@ -1070,6 +1076,7 @@ impl<'a> Socket<'a> {
 
     /// Mutate integration metadata under the caller's exclusive socket guard,
     /// e.g. committing pending -> accepted ownership without moving data.
+    /// Both backing slices must retain their lengths.
     #[cfg(feature = "alloc")]
     pub fn owned_buffer_storage_mut(
         &mut self,
@@ -1480,7 +1487,7 @@ impl<'a> Socket<'a> {
     #[inline]
     fn scaled_window(&self) -> u16 {
         let mut window = self.desired_receive_window();
-        if self.rx_admission_limit.is_some() {
+        if self.rx_admission_limit != usize::MAX {
             let scale = 1usize << self.remote_win_shift;
             window = window.max(self.promised_receive_window().div_ceil(scale) * scale);
             // Pre-open slack and prepared storage validation preserve this

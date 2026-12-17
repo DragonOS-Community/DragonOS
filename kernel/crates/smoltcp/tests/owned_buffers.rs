@@ -521,3 +521,68 @@ fn full_set_add_and_too_small_replacement_return_the_real_candidates() {
     assert_eq!(storage_drops.load(Ordering::SeqCst), 1);
     assert_eq!(drops.load(Ordering::SeqCst), 6);
 }
+
+#[test]
+fn window_queries_stay_in_the_ring_and_replacement_copies_wrapped_bytes_once() {
+    #[derive(Debug)]
+    struct Counted {
+        bytes: [u8; 8],
+        accesses: Arc<AtomicUsize>,
+    }
+    impl AsRef<[u8]> for Counted {
+        fn as_ref(&self) -> &[u8] {
+            self.accesses.fetch_add(1, Ordering::Relaxed);
+            &self.bytes
+        }
+    }
+    impl AsMut<[u8]> for Counted {
+        fn as_mut(&mut self) -> &mut [u8] {
+            self.accesses.fetch_add(1, Ordering::Relaxed);
+            &mut self.bytes
+        }
+    }
+    let accesses = Arc::new(AtomicUsize::new(0));
+    let make = || {
+        RingBuffer::from_owned(Box::new(Counted {
+            bytes: [0; 8],
+            accesses: accesses.clone(),
+        }))
+    };
+    let mut tx = make();
+    assert_eq!(tx.enqueue_slice(b"abcdef"), 6);
+    assert_eq!(tx.dequeue_many(5), b"abcde");
+    assert_eq!(tx.enqueue_slice(b"ghijk"), 5);
+    let mut socket = tcp::Socket::new(make(), tx);
+    let replacement = make();
+    accesses.store(0, Ordering::Relaxed);
+    assert_eq!(socket.send_buffer_limit(), 8);
+    assert_eq!(socket.receive_buffer_limit(), 8);
+    assert!(socket.set_send_buffer_limit(0));
+    assert_eq!(socket.send_buffer_limit(), 0);
+    assert!(!socket.set_send_buffer_limit(usize::MAX));
+    assert_eq!(accesses.load(Ordering::Relaxed), 0);
+    socket.replace_prepared_send_buffer(replacement).unwrap();
+    assert_eq!(accesses.load(Ordering::Relaxed), 2);
+    let mut retired = socket.replace_prepared_send_buffer(make()).unwrap();
+    let mut data = [0; 6];
+    assert_eq!(retired.dequeue_slice(&mut data), 6);
+    assert_eq!(&data, b"fghijk");
+    let replacement = make();
+    accesses.store(0, Ordering::Relaxed);
+    socket.replace_prepared_receive_buffer(replacement).unwrap();
+    assert_eq!(accesses.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn capacity_tracks_only_committed_vector_resizes() {
+    let mut bytes = [0u8; 4];
+    let mut borrowed = RingBuffer::new(&mut bytes[..]);
+    borrowed.resize(8, 0).unwrap();
+    assert_eq!(borrowed.capacity(), 4);
+    let mut owned = RingBuffer::new(vec![0; 4]);
+    assert_eq!(owned.enqueue_slice(b"abc"), 3);
+    owned.resize(2, 0).unwrap();
+    assert_eq!(owned.capacity(), 4);
+    owned.resize(8, 0).unwrap();
+    assert_eq!(owned.window(), 5);
+}

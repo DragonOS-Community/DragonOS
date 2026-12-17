@@ -15,6 +15,8 @@ use super::{Empty, Full};
 /// Integration-owned allocation whose destruction releases its storage.
 /// Keeping this owner inside the ring ties any allocation receipt to the
 /// physical backing, rather than to a socket handle or lifecycle observer.
+/// The shared and mutable slices must retain the same length while installed.
+/// Replace the entire ring to change its backing capacity.
 #[cfg(feature = "alloc")]
 pub trait OwnedBuffer<T>: AsRef<[T]> + AsMut<[T]> + core::fmt::Debug + Send + Sync {
     /// Standard access to integration metadata in the actual storage owner.
@@ -82,6 +84,10 @@ impl<T> DerefMut for BufferStorage<'_, T> {
 #[derive(Debug)]
 pub struct RingBuffer<'a, T: 'a> {
     storage: BufferStorage<'a, T>,
+    // Window and index queries need only the size, not a virtual call into
+    // the buffer owner. Only a managed vector can be resized in place.
+    #[cfg(feature = "alloc")]
+    capacity: usize,
     read_at: usize,
     length: usize,
 }
@@ -94,8 +100,11 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     where
         S: Into<ManagedSlice<'a, T>>,
     {
+        let storage = BufferStorage::Managed(storage.into());
         RingBuffer {
-            storage: BufferStorage::Managed(storage.into()),
+            #[cfg(feature = "alloc")]
+            capacity: storage.len(),
+            storage,
             read_at: 0,
             length: 0,
         }
@@ -105,6 +114,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     #[cfg(feature = "alloc")]
     pub fn from_owned(storage: Box<dyn OwnedBuffer<T> + 'a>) -> Self {
         Self {
+            capacity: storage.as_ref().as_ref().len(),
             storage: BufferStorage::Owned(storage),
             read_at: 0,
             length: 0,
@@ -155,8 +165,14 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         // Empty rings may have a nonzero cursor after a previous dequeue.
         // Copying to index zero requires publishing that same logical origin.
         replacement.read_at = 0;
-        for offset in 0..preserve {
-            replacement.storage[offset] = self.storage[self.get_idx(offset)];
+        if preserve != 0 {
+            // Include out-of-order bytes beyond the logical queue. Avoid
+            // exposing a pristine destination when there is nothing to copy.
+            let (head, tail) = self.storage.split_at(self.read_at);
+            let (first, rest) =
+                replacement.storage[..preserve].split_at_mut(tail.len().min(preserve));
+            first.copy_from_slice(&tail[..first.len()]);
+            rest.copy_from_slice(&head[..rest.len()]);
         }
         replacement.length = self.length;
         core::mem::swap(self, replacement);
@@ -196,6 +212,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             }
 
             *vec = new_vec;
+            self.capacity = new_capacity;
             self.read_at = 0;
         }
         Ok(())
@@ -203,7 +220,14 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
 
     /// Return the maximum number of elements in the ring buffer.
     pub fn capacity(&self) -> usize {
-        self.storage.len()
+        #[cfg(feature = "alloc")]
+        {
+            self.capacity
+        }
+        #[cfg(not(feature = "alloc"))]
+        {
+            self.storage.len()
+        }
     }
 
     /// Clear the ring buffer, and reset every element.

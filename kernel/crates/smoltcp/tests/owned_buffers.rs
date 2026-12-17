@@ -549,9 +549,9 @@ fn window_queries_stay_in_the_ring_and_replacement_copies_wrapped_bytes_once() {
         }))
     };
     let mut tx = make();
-    tx.enqueue_slice(b"abcdef");
-    tx.dequeue_many(5);
-    tx.enqueue_slice(b"ghijk");
+    assert_eq!(tx.enqueue_slice(b"abcdef"), 6);
+    assert_eq!(tx.dequeue_many(5), b"abcde");
+    assert_eq!(tx.enqueue_slice(b"ghijk"), 5);
     let mut socket = tcp::Socket::new(make(), tx);
     let replacement = make();
     accesses.store(0, Ordering::Relaxed);
@@ -580,7 +580,7 @@ fn capacity_tracks_only_committed_vector_resizes() {
     borrowed.resize(8, 0).unwrap();
     assert_eq!(borrowed.capacity(), 4);
     let mut owned = RingBuffer::new(vec![0; 4]);
-    owned.enqueue_slice(b"abc");
+    assert_eq!(owned.enqueue_slice(b"abc"), 3);
     owned.resize(2, 0).unwrap();
     assert_eq!(owned.capacity(), 4);
     owned.resize(8, 0).unwrap();

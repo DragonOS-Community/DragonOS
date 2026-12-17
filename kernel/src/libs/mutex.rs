@@ -14,13 +14,51 @@ const LOCKED: u32 = 1;
 const WAITER: u32 = 2;
 const _: () = assert!(crate::process::pid::PID_MAX_LIMIT < (u32::MAX / WAITER) as usize);
 
+/// The ownership bit and slow acquisitions share a modification order.
+/// Queue policy stays with the mutex that owns the protected data.
+#[derive(Debug)]
+pub(super) struct MutexState(AtomicU32);
+
+impl MutexState {
+    pub(super) const fn new() -> Self {
+        Self(AtomicU32::new(0))
+    }
+
+    #[inline]
+    pub(super) fn try_acquire(&self) -> bool {
+        self.0.fetch_or(LOCKED, Ordering::Acquire) & LOCKED == 0
+    }
+
+    pub(super) fn with_waiter<R>(&self, wait: impl FnOnce() -> R) -> R {
+        // Retry after registration to cover an earlier unlock. Stay counted
+        // across retries so a barging owner also notifies on release.
+        self.0.fetch_add(WAITER, Ordering::Relaxed);
+        defer::defer!({
+            self.0.fetch_sub(WAITER, Ordering::Relaxed);
+        });
+        wait()
+    }
+
+    /// Only the owner releases. Return whether a slow acquisition may
+    /// need a notification, including one still registering on its queue.
+    #[inline]
+    pub(super) fn release(&self) -> bool {
+        self.0.fetch_sub(LOCKED, Ordering::Release) != LOCKED
+    }
+
+    #[cfg(feature = "mm_selftest")]
+    pub(super) fn waiters(&self) -> u32 {
+        self.0.load(Ordering::Acquire) / WAITER
+    }
+}
+
 /// @brief Mutex互斥量结构体
 /// 请注意！由于Mutex属于休眠锁，因此，如果您的代码可能在中断上下文内执行，请勿采用Mutex！
 #[derive(Debug)]
 pub struct Mutex<T> {
     /// 该Mutex保护的数据
     data: UnsafeCell<T>,
-    state: AtomicU32,
+    state: MutexState,
     /// 等待队列（Waiter/Waker 机制避免唤醒丢失）
     wait_queue: WaitQueue,
 }
@@ -41,7 +79,7 @@ impl<T> Mutex<T> {
     pub const fn new(value: T) -> Self {
         return Self {
             data: UnsafeCell::new(value),
-            state: AtomicU32::new(0),
+            state: MutexState::new(),
             wait_queue: WaitQueue::default(),
         };
     }
@@ -57,14 +95,8 @@ impl<T> Mutex<T> {
     #[cold]
     #[inline(never)]
     fn lock_slow(&self) -> MutexGuard<'_, T> {
-        // Register before retrying. An earlier unlock is covered by the
-        // retry, and a later unlock observes this count in the same word.
-        // Stay counted across wakeups so barging owners also wake a waiter.
-        self.state.fetch_add(WAITER, Ordering::Relaxed);
-        defer::defer!({
-            self.state.fetch_sub(WAITER, Ordering::Relaxed);
-        });
-        self.wait_queue.wait_until(|| self.try_lock().ok())
+        self.state
+            .with_waiter(|| self.wait_queue.wait_until(|| self.try_lock().ok()))
     }
 
     /// @brief 尝试对Mutex加锁。如果加锁失败，不会将当前进程加入等待队列。
@@ -73,7 +105,7 @@ impl<T> Mutex<T> {
     #[inline(always)]
     #[allow(dead_code)]
     pub fn try_lock(&self) -> Result<MutexGuard<'_, T>, SystemError> {
-        if self.state.fetch_or(LOCKED, Ordering::Acquire) & LOCKED == 0 {
+        if self.state.try_acquire() {
             return Ok(MutexGuard { lock: self });
         }
         Err(SystemError::EBUSY)
@@ -83,9 +115,7 @@ impl<T> Mutex<T> {
     ///
     /// 本函数只能是私有的，且只能被守卫的drop方法调用，否则将无法保证并发安全。
     fn unlock(&self) {
-        // Only the owner unlocks, so subtracting one clears exactly the
-        // low bit. All intervening RMWs preserve the release sequence.
-        if self.state.fetch_sub(LOCKED, Ordering::Release) != LOCKED {
+        if self.state.release() {
             self.wait_queue.wake_one();
         }
     }

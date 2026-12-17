@@ -80,7 +80,7 @@ impl StatusFileOps {
                 crate::sched::LinuxSchedPolicy::Rr => "RR",
             },
         };
-        let vrtime = pcb.sched_info().sched_entity.vruntime;
+        let vrtime = pcb.sched_info().sched_entity.vruntime();
         let time = pcb.sched_info().sched_entity.sum_exec_runtime;
         let start_time = pcb.sched_info().sched_entity.exec_start;
         let tty = { pcb.sig_info_irqsave().tty() };

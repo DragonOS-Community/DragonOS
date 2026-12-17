@@ -224,6 +224,43 @@ fn blocked_branch() -> Result<bool, SystemError> {
 }
 
 // Use an unpublished queue so the synthetic clock never reaches a live rq.
+fn placement() -> Result<bool, SystemError> {
+    let mut queue = CfsRunQueue::try_new().map_err(|_| SystemError::ENOMEM)?;
+    let resident = FairSchedEntity::try_new().map_err(|_| SystemError::ENOMEM)?;
+    let mut arriving = FairSchedEntity::try_new().map_err(|_| SystemError::ENOMEM)?;
+    let slice = SYSCTL_SHCED_BASE_SLICE.load(Ordering::SeqCst);
+    let base = 8_000_000_000;
+    queue.min_vruntime = base;
+    arriving.slice.store(0, Ordering::Relaxed);
+    queue.place_entity(&arriving, EnqueueFlag::ENQUEUE_INITIAL);
+    let mut ok = arriving.slice.load(Ordering::Relaxed) == slice
+        && arriving.vruntime() == base
+        && arriving.deadline() == base + slice / 2;
+    resident.set_position(base, base + slice);
+    queue.inner_enqueue_entity(&resident);
+    queue.nr_running = 1;
+    for lag in [-100, 100] {
+        Arc::get_mut(&mut arriving).unwrap().vlag = lag;
+        arriving.slice.store(0, Ordering::Relaxed);
+        queue.place_entity(&arriving, EnqueueFlag::ENQUEUE_WAKEUP);
+        let expected = base.wrapping_add_signed(-2 * lag);
+        ok &= arriving.slice.load(Ordering::Relaxed) == slice
+            && arriving.vruntime() == expected
+            && arriving.deadline() == expected + slice;
+    }
+    queue.inner_dequeue_entity(&resident);
+    queue.nr_running = 0;
+    queue.min_vruntime = u64::MAX - 5;
+    let entity = Arc::get_mut(&mut arriving).unwrap();
+    entity.load.update_load_set(2 * LoadWeight::NICE_0_LOAD);
+    let delta = entity.calculate_delta_fair(slice);
+    entity.load.inv_weight = 0;
+    queue.place_entity(&arriving, EnqueueFlag::ENQUEUE_WAKEUP);
+    ok &= arriving.vruntime() == queue.min_vruntime
+        && arriving.deadline() == queue.min_vruntime.wrapping_add(delta);
+    Ok(ok)
+}
+
 fn virtual_time_wrap(rq: &CpuRunQueue) -> Result<bool, SystemError> {
     let mut queue = CfsRunQueue::try_new().map_err(|_| SystemError::ENOMEM)?;
     let running = FairSchedEntity::try_new().map_err(|_| SystemError::ENOMEM)?;
@@ -234,24 +271,24 @@ fn virtual_time_wrap(rq: &CpuRunQueue) -> Result<bool, SystemError> {
     }
     // Relative to zero the floor is -11 and equal-weight tasks are at -4 and 6.
     queue.min_vruntime = u64::MAX - 10;
-    running.force_mut().vruntime = u64::MAX - 3;
-    running.force_mut().deadline = 5;
-    queued.force_mut().vruntime = 6;
+    running.vruntime.store(u64::MAX - 3, Ordering::Relaxed);
+    running.deadline.store(5, Ordering::Relaxed);
+    queued.vruntime.store(6, Ordering::Relaxed);
     queue.set_current(Arc::downgrade(&running));
     queue.inner_enqueue_entity(&queued);
     queue.update_deadline(rq, &running);
     queue.update_min_vruntime();
-    let mut ok = running.deadline == 5
-        && queue.min_vruntime == running.vruntime
+    let mut ok = running.deadline() == 5
+        && queue.min_vruntime == running.vruntime()
         && queue.avg_vruntime() == 1
         && queue.entity_eligible(&running)
         && !queue.entity_eligible(&queued);
     queue.inner_dequeue_entity(&queued);
 
-    running.force_mut().vruntime = 6;
-    running.force_mut().deadline = u64::MAX - 1;
+    running.vruntime.store(6, Ordering::Relaxed);
+    running.deadline.store(u64::MAX - 1, Ordering::Relaxed);
     queue.update_deadline(rq, &running);
-    ok &= running.deadline == 6 + running.slice;
+    ok &= running.deadline() == 6 + running.slice.load(Ordering::Relaxed);
     Ok(ok)
 }
 
@@ -281,12 +318,12 @@ fn current_accounting(other: &FairSchedEntity) -> Result<bool, SystemError> {
 
     // The current entity advances the floor only while runnable.
     let floor = queue.min_vruntime + PERIOD;
-    entity.force_mut().vruntime = floor;
+    entity.vruntime.store(floor, Ordering::Relaxed);
     entity.force_mut().on_rq = OnRq::Queued;
     queue.update_min_vruntime_with_current(Some(&entity));
     ok &= queue.min_vruntime == floor;
     entity.force_mut().on_rq = OnRq::None;
-    entity.force_mut().vruntime = floor + PERIOD;
+    entity.vruntime.store(floor + PERIOD, Ordering::Relaxed);
     queue.update_min_vruntime();
     ok &= queue.min_vruntime == floor && queue.pick_next_entity().is_none();
 
@@ -363,7 +400,7 @@ pub(crate) fn run() -> Result<Report, SystemError> {
     let dead_rq = Arc::downgrade(&rq);
     let mut report = Report {
         blocked_branch: bandwidth_walk()? && shared_group_load()? && blocked_branch()?,
-        current_accounting: current_accounting(&one)? && virtual_time_wrap(&rq)?,
+        current_accounting: current_accounting(&one)? && placement()? && virtual_time_wrap(&rq)?,
         ..Report::default()
     };
     let retired;
@@ -398,8 +435,8 @@ pub(crate) fn run() -> Result<Report, SystemError> {
         child.force_mut().min_vruntime = base;
         for entity in [&group, &one, &two, &competitor] {
             let entity = entity.force_mut();
-            entity.vruntime = base;
-            entity.deadline = base;
+            entity.vruntime.store(base, Ordering::Relaxed);
+            entity.deadline.store(base, Ordering::Relaxed);
             entity.exec_start = locked.clock_task();
             entity.on_rq = OnRq::Queued;
         }
@@ -413,23 +450,23 @@ pub(crate) fn run() -> Result<Report, SystemError> {
         root.force_mut().set_current(Arc::downgrade(&group));
         root.force_mut().h_nr_running = 2;
         root.force_mut().update_deadline(locked, &group);
-        one.force_mut().deadline = base + slice;
+        one.deadline.store(base + slice, Ordering::Relaxed);
         one.force_mut().vlag = (base - 1) as i64;
-        two.force_mut().deadline = base + slice / 2;
+        two.deadline.store(base + slice / 2, Ordering::Relaxed);
         child.force_mut().account_entity_enqueue(locked, &one);
         child.force_mut().account_entity_enqueue(locked, &two);
         child.force_mut().h_nr_running = 2;
         child.force_mut().set_current(Arc::downgrade(&one));
         child.force_mut().inner_enqueue_entity(&two);
         report.old_token = group.vlag;
-        report.deadline = group.deadline;
+        report.deadline = group.deadline();
         report.setup = SCHED_FEATURES.contains(SchedFeature::RUN_TO_PARITY)
             && child.is_curr(&one)
             && !child.is_curr(&two)
             && root.is_curr(&group)
             && slice > 1
-            && group.deadline > base
-            && group.vlag != group.deadline as i64
+            && group.deadline() > base
+            && group.vlag != group.deadline() as i64
             && root.nr_running == 1
             && child.nr_running == 2
             && root.entities.leftmost().is_none()
@@ -447,8 +484,8 @@ pub(crate) fn run() -> Result<Report, SystemError> {
             && root.current().is_some_and(|e| Arc::ptr_eq(&e, &group));
         report.observed_token = group.vlag;
         report.token_preserved = group.vlag == report.old_token
-            && group.deadline == report.deadline
-            && group.vruntime == base;
+            && group.deadline() == report.deadline
+            && group.vruntime() == base;
 
         // Always observe B even when old code has already refreshed the token.
         competitor.force_mut().load.weight = 2 * LoadWeight::NICE_0_LOAD;
@@ -458,7 +495,7 @@ pub(crate) fn run() -> Result<Report, SystemError> {
         root.force_mut().inner_enqueue_entity(&competitor);
         report.b_eligible = root.entity_eligible(&group)
             && root.entity_eligible(&competitor)
-            && competitor.deadline < group.deadline;
+            && competitor.deadline() < group.deadline();
         report.edf_b = root
             .entities
             .pick_eevdf(Some(&group), |e| root.entity_eligible(e))

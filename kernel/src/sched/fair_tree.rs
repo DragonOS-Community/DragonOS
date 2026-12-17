@@ -21,7 +21,7 @@ struct EntityKey {
 impl EntityKey {
     fn new(entity: &Arc<FairSchedEntity>) -> Self {
         Self {
-            vruntime: entity.vruntime,
+            vruntime: entity.vruntime(),
             id: Arc::as_ptr(entity) as usize,
         }
     }
@@ -75,7 +75,7 @@ impl FairTreeNode {
     fn attach(&mut self, entity: Arc<FairSchedEntity>) {
         assert!(self.entity.is_none() && self.left.is_none() && self.right.is_none());
         let key = EntityKey::new(&entity);
-        let min_deadline = entity.deadline;
+        let min_deadline = entity.deadline();
         entity.force_mut().min_deadline = min_deadline;
         self.key = key;
         self.entity = Some(entity);
@@ -102,7 +102,7 @@ impl FairTreeNode {
     fn refresh(&mut self) {
         self.height = 1 + max(Self::height(&self.left), Self::height(&self.right));
 
-        let mut min_deadline = self.entity().deadline;
+        let mut min_deadline = self.entity().deadline();
         if let Some(left) = self.left.as_ref() {
             if Self::deadline_gt(min_deadline, left.min_deadline) {
                 min_deadline = left.min_deadline;
@@ -168,7 +168,7 @@ impl FairTimeline {
     }
 
     pub(super) fn first_vruntime(&self) -> Option<u64> {
-        self.first_entity().map(|se| se.vruntime)
+        self.first_entity().map(|se| se.vruntime())
     }
 
     fn first_entity(&self) -> Option<&Arc<FairSchedEntity>> {
@@ -196,7 +196,7 @@ impl FairTimeline {
 
             if best
                 .as_ref()
-                .is_none_or(|best| Self::deadline_gt(best.deadline, se_node.entity().deadline))
+                .is_none_or(|best| Self::deadline_gt(best.deadline(), se_node.entity().deadline()))
             {
                 best = Some(se_node.entity().clone());
             }
@@ -213,7 +213,7 @@ impl FairTimeline {
                 }
             }
 
-            if se_node.entity().deadline == se_node.min_deadline {
+            if se_node.entity().deadline() == se_node.min_deadline {
                 break;
             }
 
@@ -221,7 +221,7 @@ impl FairTimeline {
         }
 
         match (best, best_left) {
-            (Some(best), Some(left)) if Self::deadline_gt(best.deadline, left.min_deadline) => {
+            (Some(best), Some(left)) if Self::deadline_gt(best.deadline(), left.min_deadline) => {
                 Self::pick_min_deadline(left)
             }
             (None, Some(left)) => Self::pick_min_deadline(left),
@@ -235,7 +235,7 @@ impl FairTimeline {
     }
 
     fn pick_min_deadline(node: &FairTreeNode) -> Option<Arc<FairSchedEntity>> {
-        if node.entity().deadline == node.min_deadline {
+        if node.entity().deadline() == node.min_deadline {
             return Some(node.entity().clone());
         }
 
@@ -379,8 +379,7 @@ mod tests {
 
     fn entity(vruntime: u64, deadline: u64) -> Arc<FairSchedEntity> {
         let entity = FairSchedEntity::try_new().unwrap();
-        entity.force_mut().vruntime = vruntime;
-        entity.force_mut().deadline = deadline;
+        entity.set_position(vruntime, deadline);
         entity
     }
 
@@ -419,7 +418,7 @@ mod tests {
         if let Some(right) = &node.right {
             assert!(right.key > node.key);
         }
-        let mut minimum = node.entity().deadline;
+        let mut minimum = node.entity().deadline();
         for candidate in [left_min, right_min].into_iter().flatten() {
             if FairTimeline::deadline_gt(minimum, candidate) {
                 minimum = candidate;
@@ -437,8 +436,7 @@ mod tests {
         let original = identity(&entity);
         let mut timeline = FairTimeline::default();
         for step in 0..128 {
-            entity.force_mut().vruntime = step;
-            entity.force_mut().deadline = step + 19;
+            entity.set_position(step, step + 19);
             timeline.insert(entity.clone());
             assert!(entity.timeline_node.is_none());
             assert!(Arc::ptr_eq(&timeline.leftmost().unwrap(), &entity));
@@ -539,13 +537,13 @@ mod tests {
         }
         assert!(Arc::ptr_eq(
             &timeline
-                .pick_eevdf(None, |entity| entity.vruntime <= 2)
+                .pick_eevdf(None, |entity| entity.vruntime() <= 2)
                 .unwrap(),
             &b
         ));
         assert!(Arc::ptr_eq(
             &timeline
-                .pick_eevdf(Some(&current), |entity| entity.vruntime <= 2)
+                .pick_eevdf(Some(&current), |entity| entity.vruntime() <= 2)
                 .unwrap(),
             &current
         ));

@@ -633,7 +633,7 @@ pub struct Socket<'a> {
     output_ip_mtu: Option<usize>,
     pmtu_discover: u8,
     mtu_retry_hint: Option<(u64, usize)>,
-    mtu_retry_at: Option<Instant>,
+    output_retry_at: Option<Instant>,
     mtu_retry_failures: u8,
     pmtu_retransmitting: bool,
     /// An unsent data/FIN segment denied by output policy. Unlike a SYN,
@@ -846,7 +846,7 @@ impl<'a> Socket<'a> {
             output_ip_mtu: None,
             pmtu_discover: 1,
             mtu_retry_hint: None,
-            mtu_retry_at: None,
+            output_retry_at: None,
             mtu_retry_failures: 0,
             pmtu_retransmitting: false,
             policy_retry_at: None,
@@ -1294,7 +1294,7 @@ impl<'a> Socket<'a> {
             || self.send_queue() != 0
             || self.remote_last_seq != self.local_seq_no
             || self.mtu_retry_hint.is_some()
-            || self.mtu_retry_at.is_some()
+            || self.output_retry_at.is_some()
             || self.policy_retry_at.is_some()
             || self.pmtu_retransmitting
             || !matches!(self.timer, Timer::Idle { .. })
@@ -1429,7 +1429,7 @@ impl<'a> Socket<'a> {
         }
         self.policy_retry_at = None;
         self.policy_retry_failures = 0;
-        self.mtu_retry_at = None;
+        self.output_retry_at = None;
         self.mtu_retry_failures = 0;
         true
     }
@@ -1817,7 +1817,7 @@ impl<'a> Socket<'a> {
         self.remote_mss = DEFAULT_MSS;
         self.output_ip_mtu = None;
         self.mtu_retry_hint = None;
-        self.mtu_retry_at = None;
+        self.output_retry_at = None;
         self.mtu_retry_failures = 0;
         self.pmtu_retransmitting = false;
         self.policy_retry_at = None;
@@ -3834,6 +3834,12 @@ impl<'a> Socket<'a> {
         result
     }
 
+    pub(crate) fn defer_output_retry(&mut self, now: Instant) {
+        // A failed PMTU retransmission may already have a longer backoff.
+        self.output_retry_at
+            .get_or_insert(now + Duration::from_millis(1));
+    }
+
     fn process_timers(&mut self, now: Instant) {
         if self.timed_out(now) {
             // If a timeout expires, we should abort the connection.
@@ -3898,15 +3904,15 @@ impl<'a> Socket<'a> {
             .is_some_and(|(old_generation, _)| old_generation != generation)
         {
             self.mtu_retry_hint = None;
-            self.mtu_retry_at = None;
+            self.output_retry_at = None;
             self.mtu_retry_failures = 0;
         }
         let ip_mtu = self
             .mtu_retry_hint
             .map_or(ip_mtu, |(_, hint)| hint.min(ip_mtu));
         self.output_ip_mtu = Some(ip_mtu);
-        if self.mtu_retry_at.is_some_and(|at| cx.now() >= at) {
-            self.mtu_retry_at = None;
+        if self.output_retry_at.is_some_and(|at| cx.now() >= at) {
+            self.output_retry_at = None;
         }
 
         if self.remote_last_ts.is_none() {
@@ -3934,10 +3940,10 @@ impl<'a> Socket<'a> {
             .policy_retry_at
             .is_some_and(|deadline| cx.now() < deadline)
             || self
-                .mtu_retry_at
+                .output_retry_at
                 .is_some_and(|deadline| cx.now() < deadline);
 
-        if self.mtu_retry_at.is_some_and(|at| cx.now() < at) {
+        if self.output_retry_at.is_some_and(|at| cx.now() < at) {
             return Ok(TcpDispatchOutcome::Done);
         }
 
@@ -4169,7 +4175,7 @@ impl<'a> Socket<'a> {
             Err(error) => {
                 if self.pmtu_retransmitting || self.mtu_retry_hint.is_some() {
                     let delay_ms = (1u64 << self.mtu_retry_failures.min(10)).min(1000);
-                    self.mtu_retry_at = Some(cx.now() + Duration::from_millis(delay_ms));
+                    self.output_retry_at = Some(cx.now() + Duration::from_millis(delay_ms));
                     self.mtu_retry_failures = self.mtu_retry_failures.saturating_add(1);
                 }
                 return Err(error);
@@ -4179,13 +4185,13 @@ impl<'a> Socket<'a> {
             if mtu > packet_header_len && mtu < ip_mtu {
                 self.mtu_retry_hint = Some((generation, mtu));
                 self.output_ip_mtu = Some(mtu);
-                self.mtu_retry_at = None;
+                self.output_retry_at = None;
                 self.mtu_retry_failures = 0;
             } else {
                 // A repeated or unusable hint cannot produce progress now.
                 // Back off independently of congestion/RTO and policy denial.
                 let delay_ms = (1u64 << self.mtu_retry_failures.min(10)).min(1000);
-                self.mtu_retry_at = Some(cx.now() + Duration::from_millis(delay_ms));
+                self.output_retry_at = Some(cx.now() + Duration::from_millis(delay_ms));
                 self.mtu_retry_failures = self.mtu_retry_failures.saturating_add(1);
             }
             return Ok(TcpDispatchOutcome::MtuRetry);
@@ -4234,7 +4240,7 @@ impl<'a> Socket<'a> {
             {
                 self.admitted_seq_end = Some(self.remote_last_seq);
             }
-            self.mtu_retry_at = None;
+            self.output_retry_at = None;
             self.mtu_retry_failures = 0;
             if self
                 .admitted_seq_end
@@ -4297,10 +4303,10 @@ impl<'a> Socket<'a> {
             PollAt::Now
         } else if self.state == State::Closed {
             // Only the final reset remains.
-            self.mtu_retry_at.map_or(PollAt::Now, PollAt::Time)
-        } else if let Some(at) = self.mtu_retry_at {
+            self.output_retry_at.map_or(PollAt::Now, PollAt::Time)
+        } else if let Some(at) = self.output_retry_at {
             // Keep-alive requires output. Other timers can still change
-            // protocol state before dispatch reaches the MTU retry gate.
+            // protocol state before dispatch reaches the output retry gate.
             let next = match self.timer {
                 Timer::Idle { .. } => PollAt::Time(at),
                 _ => self.timer.poll_at().min(PollAt::Time(at)),
@@ -5237,7 +5243,9 @@ mod test {
         let TestSocket { socket, cx } = &mut s;
         let due = cx.now() + Duration::from_millis(1);
         socket.remote_last_ts = Some(cx.now());
-        socket.mtu_retry_at = Some(due + Duration::from_millis(1));
+        socket.output_retry_at = Some(due + Duration::from_millis(1));
+        socket.defer_output_retry(cx.now());
+        assert_eq!(socket.output_retry_at, Some(due + Duration::from_millis(1)));
         socket.timer = Timer::Retransmit {
             expires_at: due,
             delay: Duration::from_millis(1),
@@ -5262,7 +5270,7 @@ mod test {
         socket.set_time_wait_duration(Duration::from_millis(1));
         socket.ensure_time_wait(cx.now());
         let due = cx.now() + Duration::from_millis(1);
-        socket.mtu_retry_at = Some(due + Duration::from_millis(1));
+        socket.output_retry_at = Some(due + Duration::from_millis(1));
         assert_eq!(socket.poll_at(cx), PollAt::Time(due));
         cx.set_now(due);
         socket

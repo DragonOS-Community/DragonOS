@@ -408,7 +408,11 @@ impl Interface {
                 self.inner.multicast.retry_at = None;
                 true
             }
-            Err(DispatchError::Exhausted | DispatchError::NeighborPending) => {
+            Err(
+                DispatchError::Exhausted
+                | DispatchError::DeferredExhausted
+                | DispatchError::NeighborPending,
+            ) => {
                 self.inner.multicast.retry_at = Some(self.inner.now + MULTICAST_RETRY_DELAY);
                 false
             }

@@ -60,11 +60,11 @@ pub(super) struct GracePeriodState {
 }
 
 impl GracePeriodState {
-    pub(super) fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self::with_completed(RcuSequence::ZERO)
     }
 
-    fn with_completed(completed: RcuSequence) -> Self {
+    const fn with_completed(completed: RcuSequence) -> Self {
         Self {
             completed,
             active: None,

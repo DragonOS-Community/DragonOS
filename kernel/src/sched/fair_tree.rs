@@ -6,6 +6,12 @@ use core::{
 
 use crate::sched::fair::FairSchedEntity;
 
+// Virtual timestamps are ordered within half of the wrapping clock range.
+#[inline]
+pub(super) fn virtual_delta(a: u64, b: u64) -> i64 {
+    a.wrapping_sub(b) as i64
+}
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 struct EntityKey {
     vruntime: u64,
@@ -22,7 +28,7 @@ impl EntityKey {
 
     #[inline]
     fn vruntime_before(left: u64, right: u64) -> bool {
-        (left.wrapping_sub(right) as i64) < 0
+        virtual_delta(left, right) < 0
     }
 }
 
@@ -90,7 +96,7 @@ impl FairTreeNode {
 
     #[inline]
     fn deadline_gt(left: u64, right: u64) -> bool {
-        (left.wrapping_sub(right) as i64) > 0
+        virtual_delta(left, right) > 0
     }
 
     fn refresh(&mut self) {
@@ -157,12 +163,12 @@ impl FairTimeline {
         Some(owner)
     }
 
-    pub fn leftmost(&self) -> Option<Arc<FairSchedEntity>> {
+    pub fn leftmost(&self) -> Option<&Arc<FairSchedEntity>> {
         let mut node = self.root.as_ref()?;
         while let Some(left) = node.left.as_ref() {
             node = left;
         }
-        Some(node.entity().clone())
+        Some(node.entity())
     }
 
     pub fn pick_eevdf(
@@ -427,7 +433,7 @@ mod tests {
             entity.force_mut().deadline = step + 19;
             timeline.insert(entity.clone());
             assert!(entity.timeline_node.is_none());
-            assert!(Arc::ptr_eq(&timeline.leftmost().unwrap(), &entity));
+            assert!(Arc::ptr_eq(timeline.leftmost().unwrap(), &entity));
             assert!(Arc::ptr_eq(&timeline.remove(&entity).unwrap(), &entity));
             assert_eq!(identity(&entity), original);
             assert_eq!(timeline.len, 0);
@@ -496,7 +502,7 @@ mod tests {
         for entity in &entities {
             timeline.insert(entity.clone());
         }
-        assert!(Arc::ptr_eq(&timeline.leftmost().unwrap(), &entities[0]));
+        assert!(Arc::ptr_eq(timeline.leftmost().unwrap(), &entities[0]));
         assert!(Arc::ptr_eq(
             &timeline.pick_eevdf(None, |_| true).unwrap(),
             &entities[0]
@@ -507,7 +513,7 @@ mod tests {
         } else {
             2
         };
-        assert!(Arc::ptr_eq(&timeline.leftmost().unwrap(), &entities[first]));
+        assert!(Arc::ptr_eq(timeline.leftmost().unwrap(), &entities[first]));
         for entity in &entities[1..] {
             timeline.remove(entity).unwrap();
         }

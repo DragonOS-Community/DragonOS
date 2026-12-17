@@ -4,7 +4,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::process::ProcessControlBlock;
 use crate::process::ProcessFlags;
 use crate::sched::clock::ClockUpdataFlag;
-use crate::sched::fair_tree::{FairTimeline, FairTreeNode};
+use crate::sched::fair_tree::{virtual_delta, FairTimeline, FairTreeNode};
 use crate::sched::{SchedFeature, SCHED_FEATURES};
 use crate::time::jiffies::TICK_NESC;
 use crate::time::timer::clock;
@@ -318,6 +318,28 @@ pub struct CfsRunQueue {
 
     pub propagate: isize,
     pub prop_runnable_sum: isize,
+}
+
+/// One runqueue decision includes the runnable current entity exactly once.
+struct VruntimeSnapshot {
+    base: u64,
+    weighted: i64,
+    load: i64,
+}
+
+impl VruntimeSnapshot {
+    fn average(&self) -> u64 {
+        let offset = if self.load > 0 {
+            self.weighted.div_euclid(self.load)
+        } else {
+            self.weighted
+        };
+        self.base.wrapping_add(offset as u64)
+    }
+
+    fn eligible(&self, se: &FairSchedEntity) -> bool {
+        self.weighted >= virtual_delta(se.vruntime, self.base) * self.load
+    }
 }
 
 impl CfsRunQueue {
@@ -831,7 +853,9 @@ impl CfsRunQueue {
             task.account_cgroup_runtime(delta_exec);
         }
 
-        entity.vruntime += entity.calculate_delta_fair(delta_exec);
+        entity.vruntime = entity
+            .vruntime
+            .wrapping_add(entity.calculate_delta_fair(delta_exec));
         self.update_deadline(rq, &curr);
         self.update_min_vruntime_with_current(Some(&curr));
         self.account_cfs_rq_runtime(rq, delta_exec);
@@ -880,14 +904,13 @@ impl CfsRunQueue {
 
     /// 计算deadline，如果vruntime到期会重调度
     pub fn update_deadline(&mut self, rq: &CpuRunQueue, se: &Arc<FairSchedEntity>) {
-        // error!("vruntime {} deadline {}", se.vruntime, se.deadline);
-        if se.vruntime < se.deadline {
+        if virtual_delta(se.vruntime, se.deadline) < 0 {
             return;
         }
 
         let se = se.force_mut();
         se.slice = SYSCTL_SHCED_BASE_SLICE.load(Ordering::SeqCst);
-        se.deadline = se.vruntime + se.calculate_delta_fair(se.slice);
+        se.deadline = se.vruntime.wrapping_add(se.calculate_delta_fair(se.slice));
 
         if self.nr_running > 1 {
             rq.resched_current();
@@ -902,7 +925,12 @@ impl CfsRunQueue {
     fn update_min_vruntime_with_current(&mut self, curr: Option<&FairSchedEntity>) {
         let running = curr.filter(|se| se.on_rq()).map(|se| se.vruntime);
         let queued = self.entities.leftmost().map(|se| se.vruntime);
-        if let Some(vruntime) = running.into_iter().chain(queued).min() {
+        if let Some(vruntime) =
+            running
+                .into_iter()
+                .chain(queued)
+                .reduce(|a, b| if virtual_delta(a, b) < 0 { a } else { b })
+        {
             self.min_vruntime = self.__update_min_vruntime(vruntime);
         }
     }
@@ -910,7 +938,7 @@ impl CfsRunQueue {
     fn __update_min_vruntime(&mut self, vruntime: u64) -> u64 {
         let mut min_vruntime = self.min_vruntime;
 
-        let delta = vruntime as i64 - min_vruntime as i64;
+        let delta = virtual_delta(vruntime, min_vruntime);
         if delta > 0 {
             self.avg_vruntime -= self.avg_load * delta;
             min_vruntime = vruntime;
@@ -976,17 +1004,17 @@ impl CfsRunQueue {
         let old_weight = se.load.weight;
         let mut vlag;
         if avg_vruntime != se.vruntime {
-            vlag = avg_vruntime as i64 - se.vruntime as i64;
+            vlag = virtual_delta(avg_vruntime, se.vruntime);
             vlag = vlag * old_weight as i64 / weight as i64;
-            se.force_mut().vruntime = (avg_vruntime as i64 - vlag) as u64;
+            se.force_mut().vruntime = avg_vruntime.wrapping_sub(vlag as u64);
         }
 
-        let mut vslice = se.deadline as i64 - avg_vruntime as i64;
+        let mut vslice = virtual_delta(se.deadline, avg_vruntime);
         vslice = vslice * old_weight as i64 / weight as i64;
         se.force_mut().deadline = avg_vruntime.wrapping_add(vslice as u64);
     }
 
-    fn avg_vruntime(&self) -> u64 {
+    fn vruntime_snapshot(&self) -> VruntimeSnapshot {
         let curr = self.current();
         let mut avg = self.avg_vruntime;
         let mut load = self.avg_load;
@@ -999,20 +1027,20 @@ impl CfsRunQueue {
             }
         }
 
-        if load > 0 {
-            if avg < 0 {
-                avg -= load - 1;
-            }
-
-            avg /= load;
+        VruntimeSnapshot {
+            base: self.min_vruntime,
+            weighted: avg,
+            load,
         }
+    }
 
-        return self.min_vruntime.wrapping_add(avg as u64);
+    fn avg_vruntime(&self) -> u64 {
+        self.vruntime_snapshot().average()
     }
 
     #[inline]
     pub fn entity_key(&self, se: &Arc<FairSchedEntity>) -> i64 {
-        return se.vruntime as i64 - self.min_vruntime as i64;
+        return virtual_delta(se.vruntime, self.min_vruntime);
     }
 
     pub fn avg_vruntime_add(&mut self, se: &Arc<FairSchedEntity>) {
@@ -1038,9 +1066,9 @@ impl CfsRunQueue {
     }
 
     /// 为调度实体计算初始vruntime等信息
-    fn place_entity(&mut self, se: Arc<FairSchedEntity>, flags: EnqueueFlag) {
-        let current_entity = self.current();
-        let vruntime = self.avg_vruntime();
+    fn place_entity(&mut self, se: &FairSchedEntity, flags: EnqueueFlag) {
+        let snapshot = self.vruntime_snapshot();
+        let vruntime = snapshot.average();
         let mut lag = 0;
 
         let se = se.force_mut();
@@ -1051,13 +1079,7 @@ impl CfsRunQueue {
         if SCHED_FEATURES.contains(SchedFeature::PLACE_LAG) && self.nr_running > 0 {
             lag = se.vlag;
 
-            let mut load = self.avg_load;
-
-            if let Some(curr) = current_entity {
-                if curr.on_rq() {
-                    load += LoadWeight::scale_load_down(curr.load.weight) as i64;
-                }
-            }
+            let mut load = snapshot.load;
 
             lag *= load + LoadWeight::scale_load_down(se.load.weight) as i64;
 
@@ -1199,7 +1221,7 @@ impl CfsRunQueue {
         let is_curr = self.is_curr(se);
 
         if is_curr {
-            self.place_entity(se.clone(), flags);
+            self.place_entity(se, flags);
         }
 
         self.update_current(rq);
@@ -1215,7 +1237,7 @@ impl CfsRunQueue {
         self.update_cfs_group(rq, se);
 
         if !is_curr {
-            self.place_entity(se.clone(), flags);
+            self.place_entity(se, flags);
         }
 
         self.account_entity_enqueue(rq, se);
@@ -1327,7 +1349,7 @@ impl CfsRunQueue {
     }
 
     fn update_entity_lag(&mut self, se: &Arc<FairSchedEntity>) {
-        let lag = self.avg_vruntime() as i64 - se.vruntime as i64;
+        let lag = virtual_delta(self.avg_vruntime(), se.vruntime);
 
         let se = se.force_mut();
         let limit = se.calculate_delta_fair((TICK_NESC as u64).max(2 * se.slice)) as i64;
@@ -1532,8 +1554,9 @@ impl CfsRunQueue {
         &self,
         curr: Option<&Arc<FairSchedEntity>>,
     ) -> Option<Arc<FairSchedEntity>> {
+        let snapshot = self.vruntime_snapshot();
         if SCHED_FEATURES.contains(SchedFeature::RUN_TO_PARITY) {
-            if let Some(curr) = curr.filter(|se| se.on_rq() && self.entity_eligible(se)) {
+            if let Some(curr) = curr.filter(|se| se.on_rq() && snapshot.eligible(se)) {
                 if curr.vlag == curr.deadline as i64 {
                     return Some(curr.clone());
                 }
@@ -1541,7 +1564,7 @@ impl CfsRunQueue {
         }
 
         self.entities
-            .pick_eevdf(curr.filter(|se| se.on_rq()), |se| self.entity_eligible(se))
+            .pick_eevdf(curr.filter(|se| se.on_rq()), |se| snapshot.eligible(se))
     }
 
     pub fn pick_next_entity_with_curr(
@@ -1549,7 +1572,7 @@ impl CfsRunQueue {
         curr: Option<&Arc<FairSchedEntity>>,
     ) -> Option<Arc<FairSchedEntity>> {
         self.pick_eevdf_entity(curr)
-            .or_else(|| self.entities.leftmost())
+            .or_else(|| self.entities.leftmost().cloned())
             .or_else(|| curr.filter(|se| se.on_rq()).cloned())
     }
 
@@ -1560,20 +1583,7 @@ impl CfsRunQueue {
     }
 
     pub fn entity_eligible(&self, se: &Arc<FairSchedEntity>) -> bool {
-        let curr = self.current();
-        let mut avg = self.avg_vruntime;
-        let mut load = self.avg_load;
-
-        if let Some(curr) = curr {
-            if curr.on_rq() {
-                let weight = LoadWeight::scale_load_down(curr.load.weight);
-
-                avg += self.entity_key(&curr) * weight as i64;
-                load += weight as i64;
-            }
-        }
-
-        return avg >= self.entity_key(se) * load;
+        self.vruntime_snapshot().eligible(se)
     }
 }
 
@@ -1957,7 +1967,9 @@ impl Scheduler for CompletelyFairScheduler {
         if cfs_rq.entity_eligible(&se) {
             let se_mut = se.force_mut();
             se_mut.vruntime = se_mut.deadline;
-            se_mut.deadline += se_mut.calculate_delta_fair(se_mut.slice);
+            se_mut.deadline = se_mut
+                .deadline
+                .wrapping_add(se_mut.calculate_delta_fair(se_mut.slice));
             cfs_rq.update_min_vruntime();
         }
     }
@@ -2078,7 +2090,7 @@ impl Scheduler for CompletelyFairScheduler {
             cfs_rq.update_current(rq);
         }
 
-        cfs_rq.place_entity(se.clone(), EnqueueFlag::ENQUEUE_INITIAL);
+        cfs_rq.place_entity(&se, EnqueueFlag::ENQUEUE_INITIAL);
     }
 
     fn pick_next_task(rq: &mut CpuRunQueue) -> Option<Arc<ProcessControlBlock>> {

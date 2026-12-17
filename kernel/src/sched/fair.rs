@@ -268,8 +268,8 @@ impl FairSchedEntity {
 
     /// 更新runnable_weight
     pub fn update_runnable(&mut self) {
-        if !self.is_task() {
-            self.runnable_weight = self.my_cfs_rq.clone().unwrap().h_nr_running;
+        if let Some(child) = &self.my_cfs_rq {
+            self.runnable_weight = child.h_nr_running;
         }
     }
 
@@ -857,7 +857,13 @@ impl CfsRunQueue {
 
     /// 更新当前调度实体的运行时间统计信息
     pub fn update_current(&mut self, rq: &CpuRunQueue) {
-        let Some(curr) = self.current() else { return };
+        self.account_current(rq, self.current().as_ref());
+    }
+
+    // Keep the owner local to one operation under the rq lock. The identity
+    // stays fixed, but the entity's weight, position and on-rq state can change.
+    fn account_current(&mut self, rq: &CpuRunQueue, curr: Option<&Arc<FairSchedEntity>>) {
+        let Some(curr) = curr else { return };
         let now = rq.clock_task();
         if unlikely(now <= curr.exec_start) {
             return;
@@ -877,8 +883,8 @@ impl CfsRunQueue {
             .vruntime()
             .wrapping_add(entity.calculate_delta_fair(delta_exec));
         entity.vruntime.store(next, Ordering::Relaxed);
-        self.update_deadline(rq, &curr);
-        self.update_min_vruntime_with_current(Some(&curr));
+        self.update_deadline(rq, curr);
+        self.update_min_vruntime_with_current(Some(curr));
         self.account_cfs_rq_runtime(rq, delta_exec);
     }
 
@@ -979,13 +985,14 @@ impl CfsRunQueue {
     pub fn reweight_entity(&mut self, rq: &CpuRunQueue, se: &Arc<FairSchedEntity>, weight: u64) {
         // 判断是否为当前任务
         let is_curr = self.is_curr(se);
+        let curr = self.current();
         let mut avruntime = 0;
 
         // 如果se在队列中
         if se.on_rq() {
             // 如果是当前任务
-            self.update_current(rq);
-            avruntime = self.avg_vruntime();
+            self.account_current(rq, curr.as_ref());
+            avruntime = self.snapshot_with_current(curr.as_ref()).average();
             if !is_curr {
                 // 否则，出队
                 self.inner_dequeue_entity(se);
@@ -1018,7 +1025,7 @@ impl CfsRunQueue {
                 self.inner_enqueue_entity(se);
             }
 
-            self.update_min_vruntime();
+            self.update_min_vruntime_with_current(curr.as_deref());
         }
     }
 
@@ -1040,14 +1047,17 @@ impl CfsRunQueue {
     }
 
     fn vruntime_snapshot(&self) -> VruntimeSnapshot {
-        let curr = self.current();
+        self.snapshot_with_current(self.current().as_ref())
+    }
+
+    fn snapshot_with_current(&self, curr: Option<&Arc<FairSchedEntity>>) -> VruntimeSnapshot {
         let mut avg = self.avg_vruntime;
         let mut load = self.avg_load;
 
         if let Some(curr) = curr {
             if curr.on_rq() {
                 let weight = LoadWeight::scale_load_down(curr.load.weight);
-                avg += self.entity_key(&curr) * weight as i64;
+                avg += self.entity_key(curr) * weight as i64;
                 load += weight as i64;
             }
         }
@@ -1057,10 +1067,6 @@ impl CfsRunQueue {
             weighted: avg,
             load,
         }
-    }
-
-    fn avg_vruntime(&self) -> u64 {
-        self.vruntime_snapshot().average()
     }
 
     #[inline]
@@ -1092,7 +1098,16 @@ impl CfsRunQueue {
 
     /// 为调度实体计算初始vruntime等信息
     fn place_entity(&self, se: &FairSchedEntity, flags: EnqueueFlag) {
-        let snapshot = self.vruntime_snapshot();
+        self.place_with_current(se, flags, self.current().as_ref());
+    }
+
+    fn place_with_current(
+        &self,
+        se: &FairSchedEntity,
+        flags: EnqueueFlag,
+        curr: Option<&Arc<FairSchedEntity>>,
+    ) {
+        let snapshot = self.snapshot_with_current(curr);
         let vruntime = snapshot.average();
         let mut lag = 0;
 
@@ -1250,11 +1265,12 @@ impl CfsRunQueue {
 
         let is_curr = self.is_curr(se);
 
+        let curr = self.current();
         if is_curr {
-            self.place_entity(se, flags);
+            self.place_with_current(se, flags, curr.as_ref());
         }
 
-        self.update_current(rq);
+        self.account_current(rq, curr.as_ref());
 
         self.update_load_avg(
             rq,
@@ -1267,7 +1283,7 @@ impl CfsRunQueue {
         self.update_cfs_group(rq, se);
 
         if !is_curr {
-            self.place_entity(se, flags);
+            self.place_with_current(se, flags, curr.as_ref());
         }
 
         self.account_entity_enqueue(rq, se);
@@ -1300,19 +1316,15 @@ impl CfsRunQueue {
             action |= UpdateAvgFlags::DO_DETACH;
         }
 
-        self.update_current(rq);
-
+        let is_curr = self.is_curr(se);
+        let other = if is_curr { None } else { self.current() };
+        let curr = if is_curr { Some(se) } else { other.as_ref() };
+        self.account_current(rq, curr);
         self.update_load_avg(rq, se, action);
-
         se.force_mut().update_runnable();
 
-        self.update_entity_lag(se);
-
-        if let Some(curr) = self.current() {
-            if !Arc::ptr_eq(&curr, se) {
-                self.inner_dequeue_entity(se);
-            }
-        } else {
+        self.update_entity_lag(se, curr);
+        if !is_curr {
             self.inner_dequeue_entity(se);
         }
 
@@ -1327,7 +1339,8 @@ impl CfsRunQueue {
         if flags & (DequeueFlag::DEQUEUE_SAVE | DequeueFlag::DEQUEUE_MOVE)
             != DequeueFlag::DEQUEUE_SAVE
         {
-            self.update_min_vruntime();
+            // The removed current no longer contributes to the floor.
+            self.update_min_vruntime_with_current(other.as_deref());
         }
 
         if self.nr_running == 0 {
@@ -1378,8 +1391,12 @@ impl CfsRunQueue {
         self.throttled_pelt_idle = throttled;
     }
 
-    fn update_entity_lag(&mut self, se: &Arc<FairSchedEntity>) {
-        let lag = virtual_delta(self.avg_vruntime(), se.vruntime());
+    fn update_entity_lag(
+        &mut self,
+        se: &Arc<FairSchedEntity>,
+        curr: Option<&Arc<FairSchedEntity>>,
+    ) {
+        let lag = virtual_delta(self.snapshot_with_current(curr).average(), se.vruntime());
 
         let se = se.force_mut();
         let limit = se
@@ -2081,7 +2098,7 @@ impl Scheduler for CompletelyFairScheduler {
             let curr = cfs.current();
             let curr = if let Some(curr) = curr {
                 if curr.on_rq() {
-                    cfs.update_current(rq);
+                    cfs.account_current(rq, Some(&curr));
                     Some(curr)
                 } else {
                     None
@@ -2134,8 +2151,8 @@ impl Scheduler for CompletelyFairScheduler {
             }
             loop {
                 let curr = cfs_rq.current().filter(|se| se.on_rq());
-                if curr.is_some() {
-                    cfs_rq.force_mut().update_current(rq);
+                if let Some(running) = curr.as_ref() {
+                    cfs_rq.force_mut().account_current(rq, Some(running));
                 }
                 // Throttling changes the parent timeline. Restart at root,
                 // rather than skipping all of the group's runnable siblings.

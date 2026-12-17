@@ -250,6 +250,38 @@ fn current_accounting(other: &FairSchedEntity) -> Result<bool, SystemError> {
     Ok(ok)
 }
 
+// Exercise the idle decision with private flags and a private CPU mask.
+// Never send an IPI or change the live idle task's reschedule request.
+fn idle_wakeup(rq: &mut CpuRunQueue, task: &Arc<ProcessControlBlock>) -> bool {
+    use crate::{
+        libs::cpumask::AtomicCpuMask,
+        process::{ProcessFlags, ProcessManager},
+        sched::SchedClass::{Fair, Idle, Realtime, Stop},
+    };
+
+    let mask = AtomicCpuMask::new();
+    mask.set(rq.cpu());
+    rq.set_current(task);
+    task.flags().remove(ProcessFlags::NEED_SCHEDULE);
+    let mut ok = rq.suppress_wakeup(Idle, Fair)
+        && !rq.suppress_wakeup(Fair, Fair)
+        && !rq.suppress_wakeup(Idle, Stop)
+        && !rq.suppress_wakeup(Idle, Realtime);
+    task.flags().insert(ProcessFlags::NEED_SCHEDULE);
+    ok &= !rq.suppress_wakeup(Idle, Fair);
+    task.flags().remove(ProcessFlags::NEED_SCHEDULE);
+
+    rq.set_current(&ProcessManager::idle_pcb()[0]);
+    rq.publish_runnable(0, &mask);
+    ok &= mask.get(rq.cpu());
+    rq.publish_runnable(2, &mask);
+    ok &= !mask.get(rq.cpu()) && !rq.suppress_wakeup(Idle, Fair);
+    rq.nr_running.store(0, Ordering::Relaxed);
+    rq.overload = false;
+    rq.current = None;
+    ok
+}
+
 pub(crate) fn run() -> Result<Report, SystemError> {
     if !CurrentIrqArch::is_irq_enabled() {
         return Err(SystemError::EINVAL);
@@ -300,6 +332,7 @@ pub(crate) fn run() -> Result<Report, SystemError> {
             .set_state(crate::process::ProcessState::Runnable);
         first.sched_info().set_on_rq(OnRq::Queued);
         second.sched_info().set_on_rq(OnRq::Queued);
+        report.blocked_branch &= idle_wakeup(locked, &first);
         let owners = Arc::strong_count(&first);
         locked.set_current(&first);
         assert!(locked.is_current(&first));

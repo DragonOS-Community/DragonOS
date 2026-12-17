@@ -329,7 +329,7 @@ fn map_vsock_error(error: VirtioError) -> SystemError {
 
 /// virtqueue 中断回调：事件到达时立即唤醒事件轮询线程。
 ///
-/// 成功注册中断时轮询只负责兜底。初始化失败的后端继续使用短轮询周期。
+/// MSI-X 回调安装成功后，空闲线程只等待通知。其他路径保留短周期轮询。
 ///
 /// MSI-X 为边沿消息中断，无需读写 ISR 状态寄存器（与 virtio-blk 的
 /// msix 分支一致，不在此 ack）。

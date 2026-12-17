@@ -75,11 +75,7 @@ impl TcpSocket {
                 let mut writer = self.inner.write();
                 if matches!(writer.as_ref(), Some(inner::Inner::Connecting(conn)) if conn.is_connected())
                 {
-                    let Some(inner::Inner::Connecting(conn)) = writer.take() else {
-                        unreachable!();
-                    };
-                    let (established, _) = conn.into_result();
-                    writer.replace(established);
+                    inner::Inner::promote_connected(&mut writer);
                 }
             }
             inner_guard = self.inner.read();

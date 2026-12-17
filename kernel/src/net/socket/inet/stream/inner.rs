@@ -683,39 +683,24 @@ impl Connecting {
         self.inner.stack()
     }
 
-    pub fn into_result(self) -> (Inner, Result<(), SystemError>) {
-        let result = self.with_mut(|socket| {
+    /// Observe completion once under the transport lock. Only a connect
+    /// caller may consume failure by replacing this state with Init.
+    pub(super) fn completion(&self) -> Option<Result<(), SystemError>> {
+        self.with_mut(|socket| {
             let mut result = self.result.write();
             Self::refresh_result(socket, &mut result);
-            result.clone()
-        });
-        match result {
-            ConnectResult::Connecting => (
-                Inner::Connecting(self),
-                Err(SystemError::EAGAIN_OR_EWOULDBLOCK),
-            ),
-            ConnectResult::Connected => (
-                Inner::Established(Established::new_with_connecting_registration(
-                    self.inner,
-                    Some(self.reservation),
-                    self.registration,
-                    self.local,
-                    self.remote,
-                )),
-                Ok(()),
-            ),
-            ConnectResult::Failed(error) => {
-                let err = error.unwrap_or(SystemError::ECONNABORTED);
-                (
-                    Inner::Init(Init::after_failed_connect(
-                        self.inner,
-                        self.reservation,
-                        self.ver,
-                    )),
-                    Err(err),
-                )
+            match &*result {
+                ConnectResult::Connecting => None,
+                ConnectResult::Connected => Some(Ok(())),
+                ConnectResult::Failed(error) => {
+                    Some(Err(error.clone().unwrap_or(SystemError::ECONNABORTED)))
+                }
             }
-        }
+        })
+    }
+
+    pub(super) fn into_failed_init(self) -> Init {
+        Init::after_failed_connect(self.inner, self.reservation, self.ver)
     }
 
     pub fn is_connected(&self) -> bool {
@@ -849,17 +834,6 @@ impl Connecting {
 
     pub fn get_peer_name(&self) -> smoltcp::wire::IpEndpoint {
         self.remote
-    }
-
-    pub fn failure_reason(&self) -> Option<SystemError> {
-        self.with_mut(|socket| {
-            let mut result = self.result.write();
-            Self::refresh_result(socket, &mut result);
-            match &*result {
-                ConnectResult::Failed(error) => error.clone(),
-                _ => None,
-            }
-        })
     }
 
     pub fn take_error(&self) -> Option<SystemError> {
@@ -1446,26 +1420,31 @@ impl Established {
         self.connect_confirmed = true;
     }
 
-    pub fn finish_connect(
-        mut self,
-        ver: smoltcp::wire::IpVersion,
-    ) -> (Inner, Result<(), SystemError>) {
-        if !self.connect_confirmed && self.with(|socket| socket.state() == tcp::State::Closed) {
-            let error = self
-                .with_mut(|socket| socket.take_error().map(transport_error))
-                .unwrap_or(SystemError::ECONNABORTED);
-            drop(self.connecting_registration.take());
-            let reservation = self
-                .reservation
-                .take()
-                .expect("live connecting FD owns binding");
-            return (
-                Inner::Init(Init::after_failed_connect(self.inner, reservation, ver)),
-                Err(error),
-            );
+    pub(super) fn finish_connect(&mut self) -> Result<(), SystemError> {
+        if !self.connect_confirmed {
+            if let Some(error) = self.inner.update_if(
+                |socket| socket.state() == tcp::State::Closed,
+                |socket| {
+                    socket
+                        .take_error()
+                        .map(transport_error)
+                        .unwrap_or(SystemError::ECONNABORTED)
+                },
+            ) {
+                return Err(error);
+            }
+            self.confirm_connect();
         }
-        self.confirm_connect();
-        (Inner::Established(self), Ok(()))
+        Ok(())
+    }
+
+    pub(super) fn into_failed_init(mut self, ver: smoltcp::wire::IpVersion) -> Init {
+        drop(self.connecting_registration.take());
+        let reservation = self
+            .reservation
+            .take()
+            .expect("live connecting FD owns binding");
+        Init::after_failed_connect(self.inner, reservation, ver)
     }
 
     /// Accepted sockets use the passive publication path instead.
@@ -1646,6 +1625,15 @@ pub enum Inner {
 }
 
 impl Inner {
+    /// The caller observed a successful handshake under this same writer.
+    pub(super) fn promote_connected(state: &mut Option<Self>) {
+        let Some(Self::Connecting(conn)) = state.take() else {
+            unreachable!();
+        };
+        // SAFETY: the committed handshake result is stable under the writer.
+        *state = Some(Self::Established(unsafe { conn.into_established() }));
+    }
+
     /// A listener's accepted children have independent storage and limits.
     /// Changes to listener options apply to future slots, not existing children.
     pub(super) fn with_data_socket_mut<R>(

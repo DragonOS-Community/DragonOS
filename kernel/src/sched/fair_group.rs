@@ -189,7 +189,7 @@ impl TaskGroup {
             let (rq, _guard) = binding.self_lock();
             rq.update_rq_clock();
             FairSchedEntity::for_each_in_group(&self.entities[cpu], |se| {
-                se.cfs_rq().force_mut().refresh_group_entity(se);
+                se.cfs_rq().force_mut().refresh_group_entity(rq, se);
                 true
             });
             rq.resched_current();
@@ -313,7 +313,7 @@ pub(crate) fn attach_cpu_group(task: &Arc<ProcessControlBlock>, group: Option<Ar
         }
         if unchanged {
             if current && fair {
-                CompletelyFairScheduler::update_current_chain(task);
+                CompletelyFairScheduler::update_current_chain(rq, task);
             }
             task.replace_cpu_accounting_locked(accounting);
             return;

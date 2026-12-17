@@ -101,10 +101,10 @@ fn blocked_branch() -> Result<bool, SystemError> {
     let shares = bottom.shares();
     entity.force_mut().load.update_load_set(2 * shares);
     child.force_mut().throttled_count = 1;
-    parent.force_mut().update_cfs_group(&entity);
+    parent.force_mut().update_cfs_group(locked, &entity);
     let mut ok = entity.load.weight == 2 * shares;
     child.force_mut().throttled_count = 0;
-    parent.force_mut().update_cfs_group(&entity);
+    parent.force_mut().update_cfs_group(locked, &entity);
     ok &= entity.load.weight == shares && parent.load.weight == 0;
 
     let in_order = |rq: &mut CpuRunQueue| {
@@ -356,15 +356,15 @@ pub(crate) fn run() -> Result<Report, SystemError> {
         // These synthetic queues have no TaskGroup linking them.
         locked.register_cfs_pelt_queue(&root);
         locked.register_cfs_pelt_queue(&child);
-        root.force_mut().account_entity_enqueue(&group);
+        root.force_mut().account_entity_enqueue(locked, &group);
         root.force_mut().set_current(Arc::downgrade(&group));
         root.force_mut().h_nr_running = 2;
-        root.force_mut().update_deadline(&group);
+        root.force_mut().update_deadline(locked, &group);
         one.force_mut().deadline = base + slice;
         one.force_mut().vlag = (base - 1) as i64;
         two.force_mut().deadline = base + slice / 2;
-        child.force_mut().account_entity_enqueue(&one);
-        child.force_mut().account_entity_enqueue(&two);
+        child.force_mut().account_entity_enqueue(locked, &one);
+        child.force_mut().account_entity_enqueue(locked, &two);
         child.force_mut().h_nr_running = 2;
         child.force_mut().set_current(Arc::downgrade(&one));
         child.force_mut().inner_enqueue_entity(&two);
@@ -400,8 +400,8 @@ pub(crate) fn run() -> Result<Report, SystemError> {
         // Always observe B even when old code has already refreshed the token.
         competitor.force_mut().load.weight = 2 * LoadWeight::NICE_0_LOAD;
         competitor.force_mut().load.inv_weight = 0;
-        root.force_mut().update_deadline(&competitor);
-        root.force_mut().account_entity_enqueue(&competitor);
+        root.force_mut().update_deadline(locked, &competitor);
+        root.force_mut().account_entity_enqueue(locked, &competitor);
         root.force_mut().inner_enqueue_entity(&competitor);
         report.b_eligible = root.entity_eligible(&group)
             && root.entity_eligible(&competitor)
@@ -417,7 +417,7 @@ pub(crate) fn run() -> Result<Report, SystemError> {
         // Leave just the running group at the root and migrate its current
         // leaf. Use the private CFS dequeue to avoid changing global load.
         root.force_mut().inner_dequeue_entity(&competitor);
-        root.force_mut().account_entity_dequeue(&competitor);
+        root.force_mut().account_entity_dequeue(locked, &competitor);
         competitor.force_mut().on_rq = OnRq::None;
         let owners = Arc::strong_count(&first);
         locked.set_current(&second);
@@ -426,7 +426,7 @@ pub(crate) fn run() -> Result<Report, SystemError> {
         second.sched_info().set_on_rq(OnRq::Migrating);
         child
             .force_mut()
-            .dequeue_entity(&two, DequeueFlag::DEQUEUE_MOVE);
+            .dequeue_entity(locked, &two, DequeueFlag::DEQUEUE_MOVE);
         child.force_mut().h_nr_running = 1;
         root.force_mut().h_nr_running = 1;
         locked.nr_running.store(1, Ordering::Relaxed);
@@ -465,7 +465,7 @@ pub(crate) fn run() -> Result<Report, SystemError> {
             }
         }
         for (queue, entity) in [(&root, &group), (&child, &one)] {
-            queue.force_mut().account_entity_dequeue(entity);
+            queue.force_mut().account_entity_dequeue(locked, entity);
             entity.force_mut().on_rq = OnRq::None;
         }
         retired = locked.cfs_pelt_queues.sweep(|entry| {

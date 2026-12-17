@@ -6,6 +6,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use core::mem::size_of;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use bitflags::bitflags;
 
@@ -20,7 +21,7 @@ use crate::filesystem::vfs::{
 use crate::ipc::sighand::SigHand;
 use crate::ipc::signal_types::{SigFaultReason, SigInfo, SigType};
 use crate::libs::mutex::MutexGuard;
-use crate::libs::spinlock::{SpinLock, SpinLockGuard};
+use crate::libs::spinlock::SpinLock;
 use crate::process::ProcessManager;
 use crate::syscall::user_access::UserBufferReader;
 use crate::syscall::user_buffer::UserBuffer;
@@ -130,15 +131,9 @@ impl SignalFdSigInfo {
 }
 
 #[derive(Debug)]
-struct SignalFdState {
-    mask: SigSet,
-    flags: SignalFdFlags,
-    metadata: Metadata,
-}
-
-#[derive(Debug)]
 pub struct SignalFdInode {
-    state: SpinLock<SignalFdState>,
+    mask: AtomicU64,
+    metadata: Metadata,
     epitems: SpinLock<LinkedList<SignalFdEPollRegistration>>,
 }
 
@@ -149,16 +144,27 @@ struct SignalFdEPollRegistration {
 }
 
 impl SignalFdInode {
-    pub fn new(mask: SigSet, flags: SignalFdFlags) -> Self {
-        let metadata = anon_inode_metadata(InodeMode::S_IRUSR | InodeMode::S_IWUSR);
+    pub fn new(mask: SigSet) -> Self {
         Self {
-            state: SpinLock::new(SignalFdState {
-                mask,
-                flags,
-                metadata,
-            }),
+            mask: AtomicU64::new(mask.bits()),
+            metadata: anon_inode_metadata(InodeMode::S_IRUSR | InodeMode::S_IWUSR),
             epitems: SpinLock::new(LinkedList::new()),
         }
+    }
+
+    fn mask(&self) -> SigSet {
+        SigSet::from_bits_truncate(self.mask.load(Ordering::Acquire))
+    }
+
+    pub(super) fn replace_mask(
+        &self,
+        mask: SigSet,
+        pcb: &Arc<crate::process::ProcessControlBlock>,
+    ) {
+        self.mask.store(mask.bits(), Ordering::Release);
+        // The new mask can expose a signal that was pending before poll or
+        // read registered. Recheck the same waiters as signal delivery.
+        notify_signalfd_for_pcb(pcb);
     }
 
     fn has_pending_for_mask(&self, mask: &SigSet) -> bool {
@@ -171,34 +177,33 @@ impl SignalFdInode {
     }
 
     fn readable(&self) -> bool {
-        let mask = self.state.lock_irqsave().mask;
+        let mask = self.mask();
         self.has_pending_for_mask(&mask)
     }
 
     fn dequeue_one(&self) -> Option<SigInfo> {
         let pcb = ProcessManager::current_pcb();
-        let mask = self.state.lock_irqsave().mask;
-        let ignore_mask = mask.complement();
-        let (sig, info) = pcb.dequeue_pending_signal(&ignore_mask);
-        if sig == Signal::INVALID {
-            None
-        } else {
-            info
-        }
+        pcb.dequeue_pending_signal_with(|| !self.mask()).1
     }
 
     fn read_records(
         &self,
         len: usize,
+        data: MutexGuard<FilePrivateData>,
         mut copy: impl FnMut(usize, &[u8]) -> Result<(), SystemError>,
     ) -> Result<usize, SystemError> {
+        let nonblock = matches!(
+            &*data,
+            FilePrivateData::SignalFd(flags) if flags.contains(FileFlags::O_NONBLOCK)
+        );
+        drop(data);
         let records = len / size_of::<SignalFdSigInfo>();
         if records == 0 {
             return Err(SystemError::EINVAL);
         }
         let mut total = 0;
         for _ in 0..records {
-            let info = match self.wait_for_signal(total != 0) {
+            let info = match self.wait_for_signal(nonblock || total != 0) {
                 Ok(info) => SignalFdSigInfo::from_siginfo(&info),
                 Err(_) if total != 0 => break,
                 Err(error) => return Err(error),
@@ -217,32 +222,20 @@ impl SignalFdInode {
             if let Some(info) = self.dequeue_one() {
                 return Ok(info);
             }
-            let state = self.state.lock_irqsave();
-            if nonblock || self.nonblock(&state) {
+            if nonblock {
                 return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
             }
-            drop(state);
             let sighand = ProcessManager::current_pcb().sighand();
             if wq_wait_event_interruptible!(sighand.signalfd_wqh(), self.readable(), {}).is_err() {
                 return Err(SystemError::ERESTARTSYS);
             }
         }
     }
-
-    fn nonblock(&self, state_guard: &SpinLockGuard<'_, SignalFdState>) -> bool {
-        state_guard.flags.contains(SignalFdFlags::SFD_NONBLOCK)
-    }
-
-    pub(super) fn set_mask_and_flags(&self, mask: SigSet, flags: SignalFdFlags) {
-        let mut guard = self.state.lock_irqsave();
-        guard.mask = mask;
-        guard.flags = flags;
-    }
 }
 
 impl PollableInode for SignalFdInode {
     fn poll(&self, _private_data: &FilePrivateData) -> Result<usize, SystemError> {
-        let mask = self.state.lock_irqsave().mask;
+        let mask = self.mask();
         if self.has_pending_for_mask(&mask) {
             Ok((EPollEventType::EPOLLIN | EPollEventType::EPOLLRDNORM).bits() as usize)
         } else {
@@ -305,11 +298,14 @@ impl IndexNode for SignalFdInode {
 
     fn open(
         &self,
-        _data: MutexGuard<FilePrivateData>,
+        data: MutexGuard<FilePrivateData>,
         _flags: &FileFlags,
     ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
-        let result: core::result::Result<_, system_error::SystemError> = Ok(());
-        result.map_err(Into::into)
+        // A procfs reopen has no signalfd state on its new open file description.
+        if !matches!(&*data, FilePrivateData::SignalFd(_)) {
+            return Err(SystemError::ENXIO.into());
+        }
+        Ok(())
     }
 
     fn close(&self, _data: MutexGuard<FilePrivateData>) -> Result<(), SystemError> {
@@ -323,11 +319,10 @@ impl IndexNode for SignalFdInode {
         buf: &mut [u8],
         data_guard: MutexGuard<FilePrivateData>,
     ) -> Result<usize, crate::mm::allocation::MemoryAllocationError> {
-        drop(data_guard);
         if buf.len() < len {
             return Err(SystemError::EINVAL.into());
         }
-        self.read_records(len, |offset, record| {
+        self.read_records(len, data_guard, |offset, record| {
             buf[offset..offset + record.len()].copy_from_slice(record);
             Ok(())
         })
@@ -345,8 +340,7 @@ impl IndexNode for SignalFdInode {
         writer: &mut UserBuffer<'_>,
         data: MutexGuard<FilePrivateData>,
     ) -> Result<Option<usize>, SystemError> {
-        drop(data);
-        self.read_records(len, |offset, record| {
+        self.read_records(len, data, |offset, record| {
             writer.write_to_user(offset, record).map(|_| ())
         })
         .map(Some)
@@ -376,7 +370,7 @@ impl IndexNode for SignalFdInode {
     }
 
     fn metadata(&self) -> Result<Metadata, SystemError> {
-        Ok(self.state.lock_irqsave().metadata.clone())
+        Ok(self.metadata.clone())
     }
 
     fn stat_mode(&self, metadata: &Metadata) -> InodeMode {
@@ -393,15 +387,14 @@ impl IndexNode for SignalFdInode {
 }
 
 pub(super) fn read_user_sigset(mask_ptr: usize, mask_size: usize) -> Result<SigSet, SystemError> {
-    // Linux 内核 ABI 中，rt_sig* / signalfd* 的 sigsetsize 通常为 8（64-bit）。
-    // 但用户态 libc 可能传入更大的 sigset_t（例如 1024-bit / 128 bytes）。
-    // 我们当前只支持 64 个信号，因此只读取前 8 字节。
-    if mask_size < size_of::<u64>() {
+    if mask_size != size_of::<u64>() {
         return Err(SystemError::EINVAL);
     }
     let reader = UserBufferReader::new(mask_ptr as *const u64, size_of::<u64>(), true)?;
     let bits = reader.read_one_from_user::<u64>(0)?;
-    Ok(SigSet::from_bits_truncate(bits))
+    let mut mask = SigSet::from_bits_truncate(bits);
+    mask.remove(Signal::SIGKILL.into_sigset() | Signal::SIGSTOP.into_sigset());
+    Ok(mask)
 }
 
 /// 在向 pcb 投递信号后，唤醒该 pcb 中所有 signalfd 等待者。
@@ -417,7 +410,7 @@ pub(super) fn read_user_sigset(mask_ptr: usize, mask_size: usize) -> Result<SigS
 ///    无需遍历 fd_table。`signalfd_epitems` 使用 irqsave SpinLock，hardirq 安全。
 ///    signalfd 的 `add_epitem` 在将 epitem 注册到自身 epitems 的同时，
 ///    也会注册到 sighand 的 signalfd_epitems 中。
-pub fn notify_signalfd_for_pcb(pcb: &Arc<crate::process::ProcessControlBlock>, _sig: Signal) {
+pub fn notify_signalfd_for_pcb(pcb: &Arc<crate::process::ProcessControlBlock>) {
     let sighand = pcb.sighand();
 
     // 唤醒 signalfd read() 阻塞线程：hardirq-safe

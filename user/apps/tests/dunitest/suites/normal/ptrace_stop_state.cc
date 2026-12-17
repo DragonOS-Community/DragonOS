@@ -1205,6 +1205,47 @@ TEST(PtraceStopState, MutableSiginfoAndStopGenerationFollowLinux) {
     guard.Release();
 }
 
+void CheckListeningGroupStop(int signal) {
+    pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        for (;;) pause();
+    }
+    ChildGuard guard(child);
+    ASSERT_EQ(0, ptrace_call(PTRACE_SEIZE, child, 0, 0));
+    ASSERT_EQ(0, kill(child, SIGSTOP));
+    int status = 0;
+    ASSERT_TRUE(WaitPidUntil(child, &status, 0));
+    ASSERT_TRUE(WIFSTOPPED(status));
+    ASSERT_EQ(SIGSTOP, WSTOPSIG(status));
+    ASSERT_EQ(0, ptrace_call(PTRACE_CONT, child, 0, SIGSTOP));
+    ASSERT_TRUE(WaitPidUntil(child, &status, 0));
+    ExpectEventStop(status, SIGSTOP);
+    ASSERT_EQ(0, ptrace_call(PTRACE_LISTEN, child, 0, 0));
+
+    ASSERT_EQ(0, kill(child, signal));
+    if (signal != SIGKILL) {
+        ASSERT_EQ(0, waitpid(child, &status, WNOHANG));
+        ASSERT_EQ(0, kill(child, SIGCONT));
+        ASSERT_TRUE(WaitPidUntil(child, &status, 0));
+        ExpectEventStop(status, SIGTRAP);
+        ASSERT_EQ(0, ptrace_call(PTRACE_DETACH, child, 0, 0));
+    }
+    ASSERT_TRUE(WaitPidUntil(child, &status, 0));
+    ASSERT_TRUE(WIFSIGNALED(status) || WIFEXITED(status));
+    guard.Release();
+    ASSERT_TRUE(WIFSIGNALED(status));
+    EXPECT_EQ(signal, WTERMSIG(status));
+}
+
+TEST(PtraceStopState, ListenRetrapPrecedesQueuedSignal) {
+    CheckListeningGroupStop(SIGTERM);
+}
+
+TEST(PtraceStopState, ListenAllowsKillWithoutContinue) {
+    CheckListeningGroupStop(SIGKILL);
+}
+
 TEST(PtraceStopState, AttachToGroupStopUsesTraceeWaiter) {
     pid_t child = fork();
     ASSERT_GE(child, 0);

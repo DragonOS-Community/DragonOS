@@ -705,15 +705,11 @@ impl Connecting {
     /// Observe completion once under the transport lock. Only a connect
     /// caller may consume failure by replacing this state with Init.
     pub(super) fn completion(&self) -> Option<Result<(), SystemError>> {
-        self.with_mut(|socket| {
-            let mut result = self.result.write();
-            Self::refresh_result(socket, &mut result);
-            match &*result {
-                ConnectResult::Connecting => None,
-                ConnectResult::Connected => Some(Ok(())),
-                ConnectResult::Failed { error, .. } => {
-                    Some(Err(error.clone().unwrap_or(SystemError::ECONNABORTED)))
-                }
+        self.with_observed_result(|_, result, _| match result {
+            ConnectResult::Connecting => None,
+            ConnectResult::Connected => Some(Ok(())),
+            ConnectResult::Failed { error, .. } => {
+                Some(Err(error.clone().unwrap_or(SystemError::ECONNABORTED)))
             }
         })
     }
@@ -794,8 +790,18 @@ impl Connecting {
     /// Resolve the handshake before an error consumer can remove the reset.
     /// Both the transport and result are locked by the caller, in that order.
     fn refresh_result(socket: &mut tcp::Socket, result: &mut ConnectResult) {
+        if Self::observe_result(socket, result) {
+            socket.take_error();
+        }
+    }
+
+    /// Return true only when the caller must clear a transferred error
+    /// before releasing either lock. A reset after establishment belongs
+    /// to the stream and must stay on the transport.
+    #[must_use]
+    fn observe_result(socket: &tcp::Socket, result: &mut ConnectResult) -> bool {
         if !matches!(result, ConnectResult::Connecting) {
-            return;
+            return false;
         }
         let state = socket.state();
         let reset_state = socket.pending_error().map(|error| error.state);
@@ -811,14 +817,35 @@ impl Connecting {
         );
         if completed {
             *result = ConnectResult::Connected;
-        } else if let Some(error) = socket.take_error() {
-            // Transfer a failed handshake's error into its result. It must not
-            // remain independently consumable from the transport socket.
+        } else if let Some(error) = socket.pending_error() {
             *result = ConnectResult::failed(transport_error(error));
+            return true;
         } else if !socket.is_open() {
             // Preserve the pre-existing non-RST connection failure behavior.
             *result = ConnectResult::failed(SystemError::ECONNREFUSED);
         }
+        false
+    }
+
+    /// SocketSet::get_mut invalidates the transport deadline. Keep a
+    /// readiness probe read-only unless it transfers a handshake error.
+    fn with_observed_result<R>(
+        &self,
+        f: impl FnOnce(&tcp::Socket, &mut ConnectResult, bool) -> R,
+    ) -> R {
+        let mut sockets = self.stack().sockets().lock();
+        let handle = self.inner.handle();
+        let socket = sockets.get::<tcp::Socket>(handle);
+        let mut result = self.result.write();
+        let pending = matches!(*result, ConnectResult::Connecting);
+        let socket = if Self::observe_result(socket, &mut result) {
+            let socket = sockets.get_mut::<tcp::Socket>(handle);
+            socket.take_error();
+            &*socket
+        } else {
+            socket
+        };
+        f(socket, &mut result, pending)
     }
 
     /// Decide promotion and notification from the same handshake result.
@@ -828,10 +855,7 @@ impl Connecting {
         owner: &super::TcpSocket,
         broadcast: bool,
     ) -> (bool, super::events::Refresh) {
-        self.inner.with_mut(|socket: &mut tcp::Socket| {
-            let mut result = self.result.write();
-            let pending = matches!(*result, ConnectResult::Connecting);
-            Self::refresh_result(socket, &mut result);
+        self.with_observed_result(|socket, result, pending| {
             let mut events = EPollEventType::empty();
             match &*result {
                 ConnectResult::Connected => {

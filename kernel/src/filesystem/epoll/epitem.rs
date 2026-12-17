@@ -128,6 +128,12 @@ impl core::ops::Deref for EPollItem {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RegistrationOrigin {
+    User,
+    PollAdapter,
+}
+
 #[derive(Debug)]
 pub struct EPollItemData {
     pub(crate) registration_id: u64,
@@ -146,6 +152,7 @@ pub struct EPollItemData {
     pub(super) key: EPollKey,
     /// Whether callbacks may still publish this registration to the ready list.
     pub(super) active: AtomicBool,
+    pub(super) origin: RegistrationOrigin,
 }
 
 impl EPollItem {
@@ -156,6 +163,7 @@ impl EPollItem {
         key: EPollKey,
         events: EPollEvent,
         file: Weak<File>,
+        origin: RegistrationOrigin,
     ) -> Result<Arc<Self>, MemoryAllocationError> {
         let registration_id = NEXT_REGISTRATION_ID
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
@@ -174,6 +182,7 @@ impl EPollItem {
             user_data: AtomicU64::new(events.data),
             file,
             active: AtomicBool::new(true),
+            origin,
         });
         Arc::try_new(Self { data }).map_err(|_| SystemError::ENOMEM.into())
     }

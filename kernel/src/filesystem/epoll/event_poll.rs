@@ -28,7 +28,7 @@ use system_error::SystemError;
 
 use super::{fs::EPollInode, EPollCtlOption, EPollEvent, EPollEventType, EPollItem};
 
-use super::epitem::{ReadyNode, ReadyQueue, SourceRegistration};
+use super::epitem::{ReadyNode, ReadyQueue, RegistrationOrigin, SourceRegistration};
 
 // Only nested insertions can create a cycle. Serialize their check and commit.
 static NESTED_ADD: Mutex<()> = Mutex::new(());
@@ -259,6 +259,7 @@ impl EventPoll {
         dst_file: Arc<File>,
         mut epds: EPollEvent,
         nonblock: bool,
+        origin: RegistrationOrigin,
     ) -> Result<usize, SystemError> {
         // 检查是否允许 EPOLLWAKEUP
         if op != EPollCtlOption::Del {
@@ -304,6 +305,33 @@ impl EventPoll {
             }
         };
 
+        // Keep allocation recovery outside graph serialization. Drop the file
+        // data guard before walking the graph or waiting on another instance.
+        let nested = if op == EPollCtlOption::Add && origin == RegistrationOrigin::User {
+            match &*dst_file.private_data.lock() {
+                FilePrivateData::EPoll(d) => Some(d.epoll.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let validate = || -> Result<_, SystemError> {
+            let Some(dst) = nested.as_ref() else {
+                return Ok(None);
+            };
+            let guard = if nonblock {
+                NESTED_ADD
+                    .try_lock()
+                    .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?
+            } else {
+                NESTED_ADD.lock()
+            };
+            Self::ep_loop_check(&epoll_data.epoll, dst, nonblock)?;
+            Ok(Some(guard))
+        };
+        // Invalid graphs must fail before charging the registration. Recheck
+        // at commit because another ADD can run during allocation recovery.
+        drop(validate()?);
         let key = EPollKey::new(&dst_file, dstfd);
         let candidate = if op == EPollCtlOption::Add {
             // Linux validates the target's poll operation before epitem
@@ -341,6 +369,7 @@ impl EventPoll {
                     key,
                     epds,
                     Arc::downgrade(&dst_file),
+                    origin,
                 ) {
                     Ok(item) => break Some(item),
                     // The failed entity and all its receipts already dropped;
@@ -351,29 +380,7 @@ impl EventPoll {
         } else {
             None
         };
-        // Keep allocation recovery outside graph serialization. Drop the file
-        // data guard before walking the graph or waiting on another instance.
-        let nested = if op == EPollCtlOption::Add {
-            match &*dst_file.private_data.lock() {
-                FilePrivateData::EPoll(d) => Some(d.epoll.clone()),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        let graph = if let Some(dst) = nested {
-            let guard = if nonblock {
-                NESTED_ADD
-                    .try_lock()
-                    .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?
-            } else {
-                NESTED_ADD.lock()
-            };
-            Self::ep_loop_check(&epoll_data.epoll, &dst, nonblock)?;
-            Some(guard)
-        } else {
-            None
-        };
+        let graph = validate()?;
         // Pins outlive the commit guard on every error/rollback path. In
         // particular DEL must not free an accounted body under the mutex.
         let mut retired = None;
@@ -478,15 +485,22 @@ impl EventPoll {
 
         drop(fd_table_guard);
 
-        Self::do_epoll_ctl(ep_file, op, dstfd, dst_file, epds, nonblock)
+        Self::do_epoll_ctl(
+            ep_file,
+            op,
+            dstfd,
+            dst_file,
+            epds,
+            nonblock,
+            RegistrationOrigin::User,
+        )
     }
 
-    pub fn epoll_ctl_with_epfile(
+    // A private poll/select observer has no user-visible incoming edges.
+    pub(in crate::filesystem) fn register_poll_adapter(
         ep_file: Arc<File>,
-        op: EPollCtlOption,
         dstfd: i32,
         epds: EPollEvent,
-        nonblock: bool,
     ) -> Result<usize, SystemError> {
         let current_pcb = ProcessManager::current_pcb();
         let fd_table = current_pcb.fd_table();
@@ -497,7 +511,15 @@ impl EventPoll {
 
         drop(fd_table_guard);
 
-        Self::do_epoll_ctl(ep_file, op, dstfd, dst_file, epds, nonblock)
+        Self::do_epoll_ctl(
+            ep_file,
+            EPollCtlOption::Add,
+            dstfd,
+            dst_file,
+            epds,
+            false,
+            RegistrationOrigin::PollAdapter,
+        )
     }
 
     pub(crate) fn epoll_wait(
@@ -1029,11 +1051,11 @@ impl EventPoll {
                             break;
                         };
                         after = id;
-                        registration
-                            .item
-                            .as_ref()
-                            .expect("published observer")
-                            .epoll()
+                        let item = registration.item.as_ref().expect("published observer");
+                        if item.origin == RegistrationOrigin::PollAdapter {
+                            continue;
+                        }
+                        item.epoll()
                     };
                     if let Some(parent) = parent.upgrade() {
                         stack.push((LockedEventPoll(parent), depth + 1));

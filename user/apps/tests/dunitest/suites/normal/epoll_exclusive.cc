@@ -2,10 +2,12 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/select.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -363,6 +365,75 @@ TEST(EpollExclusive, WritableExclusiveWakeAfterFullPipeDrain) {
 
 TEST(EpollExclusive, HangupBroadcastsToAllExclusiveWaiters) {
     CheckSharedSource(false, 2, false, SourceChange::Hangup);
+}
+
+TEST(EpollExclusive, NestedAddWhilePollIsBlocked) {
+    Pipe source;
+    ASSERT_TRUE(source.valid());
+    int fd[5];
+    epoll_event ev = {};
+    ev.events = EPOLLIN;
+    for (int& entry : fd) {
+        entry = epoll_create1(EPOLL_CLOEXEC);
+        ASSERT_GE(entry, 0);
+    }
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_EQ(0, epoll_ctl(fd[i], EPOLL_CTL_ADD, fd[i + 1], &ev));
+    }
+    ASSERT_EQ(0, epoll_ctl(fd[4], EPOLL_CTL_ADD, source.reader(), &ev));
+    std::atomic<pid_t> tid{0};
+    pollfd pfd{fd[0], POLLIN, 0};
+    int result = 0;
+    std::thread worker([&]() {
+        tid.store(static_cast<pid_t>(syscall(SYS_gettid)));
+        result = poll(&pfd, 1, 3000);
+    });
+    const auto deadline = Clock::now() + std::chrono::seconds(2);
+    while (ThreadState(tid.load()) != 'S' && Clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    EXPECT_EQ('S', ThreadState(tid.load()));
+    EXPECT_EQ(0, epoll_ctl(fd[3], EPOLL_CTL_ADD, fd[4], &ev));
+    EXPECT_TRUE(source.notify());
+    worker.join();
+    EXPECT_EQ(1, result);
+    EXPECT_EQ(POLLIN, pfd.revents);
+    for (int entry : fd) {
+        close(entry);
+    }
+}
+
+TEST(EpollExclusive, NestedLimitAllowsPollAndSelect) {
+    Pipe source;
+    ASSERT_TRUE(source.valid());
+    int fd[5];
+    epoll_event ev = {};
+    ev.events = EPOLLIN;
+    int target = source.reader();
+    for (int& entry : fd) {
+        entry = epoll_create1(EPOLL_CLOEXEC);
+        ASSERT_GE(entry, 0);
+        ASSERT_EQ(0, epoll_ctl(entry, EPOLL_CTL_ADD, target, &ev));
+        target = entry;
+    }
+    ASSERT_LT(target, FD_SETSIZE);
+    for (int ready = 0; ready <= 1; ++ready) {
+        if (ready) {
+            ASSERT_TRUE(source.notify());
+        }
+        pollfd pfd{target, POLLIN, 0};
+        EXPECT_EQ(ready, poll(&pfd, 1, 0));
+        EXPECT_EQ(ready ? POLLIN : 0, pfd.revents);
+        fd_set set;
+        FD_ZERO(&set);
+        FD_SET(target, &set);
+        timeval timeout{};
+        EXPECT_EQ(ready, select(target + 1, &set, nullptr, nullptr, &timeout));
+        EXPECT_EQ(ready != 0, FD_ISSET(target, &set) != 0);
+    }
+    for (int entry : fd) {
+        close(entry);
+    }
 }
 
 TEST(EpollExclusive, NestedDepthIncludesBothSidesOfNewEdge) {

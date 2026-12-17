@@ -196,6 +196,36 @@ TEST(TcpListenPollSemantics, BackgroundPollDoesNotPoisonListener) {
     EXPECT_NE(pending.revents & POLLIN, 0) << "revents=" << pending.revents;
 }
 
+TEST(TcpListenPollSemantics, RelistenAfterAcceptingOnlyChild) {
+    FdGuard listener(socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP));
+    ASSERT_GE(listener.Get(), 0);
+    // Keep the accepted stream alive while allowing reuse of its local port.
+    int reuse = 1;
+    ASSERT_EQ(setsockopt(listener.Get(), SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)), 0);
+    const uint16_t port = BindLoopback(listener.Get());
+    ASSERT_EQ(listen(listener.Get(), 0), 0);
+    FdGuard first = ConnectTo(port);
+    ASSERT_EQ(PollFd(listener.Get(), POLLIN, 2000).ret, 1);
+    FdGuard child(accept(listener.Get(), nullptr, nullptr));
+    ASSERT_GE(child.Get(), 0);
+    ASSERT_EQ(shutdown(listener.Get(), SHUT_RD), 0);
+    ASSERT_EQ(listen(listener.Get(), 0), 0);
+
+    sockaddr_in addr {};
+    socklen_t len = sizeof(addr);
+    ASSERT_EQ(getsockname(listener.Get(), reinterpret_cast<sockaddr*>(&addr), &len), 0);
+    FdGuard second = ConnectTo(ntohs(addr.sin_port));
+    ASSERT_EQ(PollFd(listener.Get(), POLLIN, 2000).ret, 1);
+    FdGuard next(accept(listener.Get(), nullptr, nullptr));
+    ASSERT_GE(next.Get(), 0);
+
+    ASSERT_EQ(send(first.Get(), "x", 1, 0), 1);
+    ASSERT_EQ(PollFd(child.Get(), POLLIN, 2000).ret, 1);
+    char byte;
+    ASSERT_EQ(recv(child.Get(), &byte, 1, MSG_DONTWAIT), 1);
+    EXPECT_EQ(byte, 'x');
+}
+
 TEST(TcpListenPollSemantics, RelistenRestoresEpollNotifications) {
     FdGuard listener(socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP));
     ASSERT_GE(listener.Get(), 0);

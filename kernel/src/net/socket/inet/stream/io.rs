@@ -675,6 +675,47 @@ impl TcpSocket {
         super::poll_util::poll_stack_batch(&stack);
     }
 
+    fn recv_attempt(
+        &self,
+        receive: impl FnOnce(&inner::Established) -> Result<ReceiveAttempt<usize>, SystemError>,
+    ) -> Result<ReceiveAttempt<usize>, SystemError> {
+        let result = loop {
+            self.poll_recv_progress();
+
+            // Established reads use transport state directly. Other states
+            // may need handshake promotion, and flushing cork can reenter
+            // the socket, so perform those transitions outside the guard.
+            let mut guard = self.inner.read();
+            if !matches!(guard.as_ref(), Some(inner::Inner::Established(_)))
+                || self.needs_cork_flush()
+            {
+                drop(guard);
+                self.update_events();
+                guard = self.inner.read();
+            }
+            break match guard.as_ref().expect("Tcp inner::Inner is None") {
+                inner::Inner::Established(established) => receive(established),
+                inner::Inner::Connecting(connecting) => {
+                    if let Some(err) = connecting.take_connect_error() {
+                        Err(err)
+                    } else if connecting.is_connected() {
+                        continue;
+                    } else if connecting.is_refused_consumed() {
+                        Ok(ReceiveAttempt::Ready(0))
+                    } else {
+                        Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
+                    }
+                }
+                inner::Inner::Init(_) | inner::Inner::Closed(_) => Err(SystemError::ENOTCONN),
+                _ => Err(SystemError::EINVAL),
+            };
+        };
+
+        // Publish after releasing both guards, including on error consumption.
+        self.update_events();
+        result
+    }
+
     pub(super) fn try_recv_target(
         &self,
         target: &mut TcpReceiveTarget<'_, '_>,
@@ -690,16 +731,8 @@ impl TcpSocket {
         let mut total_read = 0;
 
         loop {
-            self.poll_recv_progress();
-
-            self.update_events();
-            let iter_result = match self
-                .inner
-                .read()
-                .as_ref()
-                .expect("Tcp inner::Inner is None")
-            {
-                inner::Inner::Established(established) => established.with_mut(|socket| {
+            let iter_result = self.recv_attempt(|established| {
+                established.with_mut(|socket| {
                     let remaining = target.len() - offset - total_read;
                     let peek_offset = if flags.contains(PMSG::PEEK) {
                         cursor.sync(socket.recv_head_seq(), offset + total_read)
@@ -729,25 +762,8 @@ impl TcpSocket {
                         cursor,
                     )
                     .map(ReceiveAttempt::Ready)
-                }),
-                inner::Inner::Connecting(connecting) => {
-                    if let Some(err) = connecting.take_connect_error() {
-                        Err(err)
-                    } else if connecting.is_connected() {
-                        continue;
-                    } else if connecting.is_refused_consumed() {
-                        Ok(ReceiveAttempt::Ready(0))
-                    } else {
-                        Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
-                    }
-                }
-                inner::Inner::Init(_) | inner::Inner::Closed(_) => Err(SystemError::ENOTCONN),
-                _ => Err(SystemError::EINVAL),
-            };
-
-            // The inner and SocketSet guards are gone before refreshing the
-            // cached readiness after a possible error consumption.
-            self.update_events();
+                })
+            });
             match iter_result {
                 Ok(ReceiveAttempt::NeedBuffer(required)) => {
                     return Ok(ReceiveAttempt::NeedBuffer(required));
@@ -813,16 +829,8 @@ impl TcpSocket {
         let mut total_read = offset;
 
         loop {
-            self.poll_recv_progress();
-
-            self.update_events();
-            let iter_result = match self
-                .inner
-                .read()
-                .as_ref()
-                .expect("Tcp inner::Inner is None")
-            {
-                inner::Inner::Established(established) => Self::recv_established_to_user(
+            let iter_result = self.recv_attempt(|established| {
+                Self::recv_established_to_user(
                     established,
                     user_buffer,
                     total_read,
@@ -830,23 +838,8 @@ impl TcpSocket {
                     staging,
                     &mut progress,
                     boundary,
-                ),
-                inner::Inner::Connecting(connecting) => {
-                    if let Some(err) = connecting.take_connect_error() {
-                        Err(err)
-                    } else if connecting.is_connected() {
-                        continue;
-                    } else if connecting.is_refused_consumed() {
-                        Ok(ReceiveAttempt::Ready(0))
-                    } else {
-                        Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
-                    }
-                }
-                inner::Inner::Init(_) | inner::Inner::Closed(_) => Err(SystemError::ENOTCONN),
-                _ => Err(SystemError::EINVAL),
-            };
-
-            self.update_events();
+                )
+            });
             match iter_result {
                 Ok(ReceiveAttempt::NeedBuffer(required)) => {
                     if total_read > offset {

@@ -307,14 +307,8 @@ impl EPollItem {
         self.key
     }
 
-    /// ## 通过epoll_item来执行绑定文件的poll方法，并获取到感兴趣的事件
-    ///
-    /// 返回与用户注册的事件掩码相交的就绪事件
-    pub(super) fn ep_item_poll(&self, interest: EPollEventType) -> EPollEventType {
-        let Some(file) = self.file.upgrade() else {
-            return EPollEventType::empty();
-        };
-
+    /// Poll a file pinned by the caller across the instance lock.
+    pub(super) fn ep_item_poll(file: &File, interest: EPollEventType) -> EPollEventType {
         let ready = if file.is_always_ready() {
             Self::default_poll_mask()
         } else {

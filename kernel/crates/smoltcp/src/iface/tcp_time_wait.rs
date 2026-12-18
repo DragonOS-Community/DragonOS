@@ -151,8 +151,7 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
         let device = socket.active_open_device();
         let mut matching = self.tcp_sockets().filter_map(|(h, s)| {
             (h != handle
-                && s.local_endpoint() == Some(local)
-                && s.remote_endpoint() == Some(remote)
+                && s.matches_tuple(local, remote)
                 && (device == 0 || s.lifecycle_device() == 0 || s.lifecycle_device() == device))
                 .then_some(h)
         });

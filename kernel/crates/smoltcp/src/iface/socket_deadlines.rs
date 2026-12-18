@@ -111,14 +111,16 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
 
     pub(in crate::iface) fn recheck_slot(&mut self, handle: SocketHandle) {
         if self.indexed {
-            Self::update_deadline(&mut self.sockets, handle.0, Schedule::DIRTY);
+            Self::mark_dirty(&mut self.sockets, handle);
         }
     }
 
-    pub(super) fn clear_slot(&mut self, handle: SocketHandle) {
-        if self.indexed {
-            Self::update_deadline(&mut self.sockets, handle.0, Schedule::EMPTY);
-        }
+    pub(super) fn mark_dirty(slots: &mut [SocketStorage<'_>], handle: SocketHandle) {
+        Self::update_deadline(slots, handle.0, Schedule::DIRTY);
+    }
+
+    pub(super) fn clear_slot(slots: &mut [SocketStorage<'_>], handle: SocketHandle) {
+        Self::update_deadline(slots, handle.0, Schedule::EMPTY);
     }
 
     pub(in crate::iface) fn has_deadlines(&self) -> bool {
@@ -315,6 +317,31 @@ mod tests {
             assert_eq!(set.earliest_deadline(), Err(()));
             let root = calls.swap(0, Relaxed);
             assert_eq!([rebuild, update, query, root], [1; 4]);
+
+            set.record_deadline(handle, None);
+            calls.store(0, Relaxed);
+            let _ = set.get_mut::<tcp::Socket>(handle);
+            let edit = calls.swap(0, Relaxed);
+            assert_eq!(set.earliest_deadline(), Err(()));
+            calls.store(0, Relaxed);
+            let socket = set.remove(handle);
+            let remove = calls.swap(0, Relaxed);
+            assert_eq!(set.earliest_deadline(), Ok(None));
+            calls.store(0, Relaxed);
+            assert_eq!(set.reserve_slot_no_grow(), Some(handle));
+            let reserve = calls.swap(0, Relaxed);
+            set.add_reserved_socket(handle, socket);
+            let commit = calls.swap(0, Relaxed);
+            assert_eq!(set.earliest_deadline(), Err(()));
+            drop(set.remove(handle));
+            calls.store(0, Relaxed);
+            assert_eq!(set.try_add_no_grow(tcp_socket()).unwrap(), handle);
+            let insert = calls.swap(0, Relaxed);
+            drop(set.remove(handle));
+            calls.store(0, Relaxed);
+            assert_eq!(set.add(tcp_socket()), handle);
+            let add = calls.swap(0, Relaxed);
+            assert_eq!([edit, remove, reserve, commit, insert, add], [1; 6]);
         }
     }
 

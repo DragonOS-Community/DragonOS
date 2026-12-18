@@ -76,6 +76,7 @@ normal/timekeeping_semantics
 normal/timekeeping_selftest
 normal/errseq_writeback_reporting
 normal/test_tlb_shootdown
+normal/tlb_shootdown_lock_contention
 normal/pid_namespace_fork
 normal/clone3_set_tid
 normal/uts_namespace

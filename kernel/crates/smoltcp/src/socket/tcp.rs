@@ -2931,6 +2931,18 @@ impl<'a> Socket<'a> {
         if self.state != State::Listen && time_wait::paws_reject(self.ts_recent, repr, cx.now()) {
             return self.challenge_ack_reply(cx, ip_repr, repr);
         }
+        // Before synchronization a reset is valid only if it acknowledges
+        // our SYN. There is no receive window to validate yet.
+        if self.state == State::SynSent && repr.control == TcpControl::Rst {
+            debug_assert!(self.accepts(cx, ip_repr, repr));
+            if repr.ack_number == Some(self.local_seq_no + 1) {
+                self.receive_reset();
+            } else {
+                net_debug!("unacceptable RST in response to initial SYN");
+            }
+            self.notify_lifecycle();
+            return None;
+        }
         let passive_device = self.passive_open_device(ip_repr, meta);
         if self.state == State::Listen
             && repr.control == TcpControl::Syn
@@ -2971,6 +2983,16 @@ impl<'a> Socket<'a> {
         }
     }
 
+    fn receive_reset(&mut self) {
+        self.pending_error = Some(PendingError {
+            reason: ErrorReason::Reset,
+            state: self.state,
+        });
+        self.mark_notification(Notifications::ERROR);
+        self.set_state(State::Closed);
+        self.tuple = None;
+    }
+
     fn process_inner(
         &mut self,
         cx: &mut Context,
@@ -2986,18 +3008,6 @@ impl<'a> Socket<'a> {
 
         // Reject unacceptable acknowledgements.
         match (self.state, repr.control, repr.ack_number) {
-            // An RST received in response to initial SYN is acceptable if it acknowledges
-            // the initial SYN.
-            (State::SynSent, TcpControl::Rst, None) => {
-                net_debug!("unacceptable RST (expecting RST|ACK) in response to initial SYN");
-                return None;
-            }
-            (State::SynSent, TcpControl::Rst, Some(ack_number)) => {
-                if ack_number != self.local_seq_no + 1 {
-                    net_debug!("unacceptable RST|ACK in response to initial SYN");
-                    return None;
-                }
-            }
             // Any other RST need only have a valid sequence number.
             (_, TcpControl::Rst, _) => (),
             // The initial SYN cannot contain an acknowledgement.
@@ -3251,13 +3261,7 @@ impl<'a> Socket<'a> {
             // RSTs in any other state close the socket.
             (_, TcpControl::Rst) => {
                 tcp_trace!("received RST");
-                self.pending_error = Some(PendingError {
-                    reason: ErrorReason::Reset,
-                    state: self.state,
-                });
-                self.mark_notification(Notifications::ERROR);
-                self.set_state(State::Closed);
-                self.tuple = None;
+                self.receive_reset();
                 return None;
             }
 
@@ -6991,6 +6995,27 @@ mod test {
         );
         assert_eq!(s.state, State::Closed);
         assert_eq!(s.take_reset(), Some(State::SynSent));
+    }
+
+    #[test]
+    fn test_syn_sent_rst_wrapping_ack() {
+        let mut s = socket_syn_sent();
+        s.local_seq_no = TcpSeqNumber(-1);
+        let mut rst = TcpRepr {
+            control: TcpControl::Rst,
+            seq_number: REMOTE_SEQ,
+            ack_number: Some(TcpSeqNumber(-1)),
+            ..SEND_TEMPL
+        };
+        send!(s, rst);
+        assert_eq!(s.state, State::SynSent);
+        assert_eq!(s.take_reset(), None);
+        rst.ack_number = Some(TcpSeqNumber(0));
+        send!(s, rst);
+        assert_eq!(s.state, State::Closed);
+        assert_eq!(s.tuple, None);
+        assert_eq!(s.take_reset(), Some(State::SynSent));
+        assert_eq!(s.take_reset(), None);
     }
 
     #[test]

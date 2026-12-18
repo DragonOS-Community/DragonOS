@@ -10,6 +10,7 @@ use crate::{
         smp::SMP_BOOT_DATA,
     },
     exception::{
+        interrupt_context::IrqContext,
         ipi::{FlushTLBIpiHandler, IpiKind, IpiTarget, KickCpuIpiHandler},
         irqdata::{IrqData, IrqLineStatus},
         irqdesc::{irq_desc_manager, IrqFlow, IrqHandler},
@@ -272,7 +273,8 @@ fn do_init_irq_handler(irq: IrqNumber) {
     desc.set_handler(IrqFlow::Ipi);
 }
 
-pub(crate) fn dispatch_ipi(irq: IrqNumber) {
+pub(crate) fn dispatch_ipi(irq: IrqNumber, context: &IrqContext) {
+    let rearmed = context.outermost() && crate::time::deadline::exit_idle(context.cpu());
     match irq {
         IPI_NUM_RESCHEDULE => {
             // The target may have scheduled before delivery. IRQ exit checks
@@ -297,7 +299,9 @@ pub(crate) fn dispatch_ipi(irq: IrqNumber) {
             CurrentApic.send_eoi();
         }
         IPI_NUM_CLOCKEVENT => {
-            crate::time::deadline::reprogram_local();
+            if !rearmed {
+                crate::time::deadline::reprogram_local();
+            }
             CurrentApic.send_eoi();
         }
         _ => {

@@ -52,7 +52,7 @@ impl ProcessManager {
                 }
             }
             crate::rcu::idle_exit_for(rcu_idle, &idle);
-            deadline::exit_idle(false);
+            deadline::exit_idle(crate::smp::core::smp_get_processor_id());
             #[cfg(not(feature = "pvm"))]
             unsafe {
                 crate::mm::tlb::finish_idle_shootdown(reschedule());

@@ -47,8 +47,17 @@ static CAPABLE: [AtomicBool; PerCpu::MAX_CPU_NUM as usize] =
 // APs. An AP atomically clears its bit and observes the previous CPU0 bit.
 #[cfg(target_arch = "x86_64")]
 static IDLE_CPUS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static QUEUES: [SpinLock<Queue>; PerCpu::MAX_CPU_NUM as usize] =
-    [const { SpinLock::new(Queue::new()) }; PerCpu::MAX_CPU_NUM as usize];
+// Align the whole slot, including the lock written on every local rearm.
+#[cfg_attr(target_arch = "x86_64", repr(align(64)))]
+struct OwnerQueue {
+    lock: SpinLock<Queue>,
+}
+
+static QUEUES: [OwnerQueue; PerCpu::MAX_CPU_NUM as usize] = [const {
+    OwnerQueue {
+        lock: SpinLock::new(Queue::new()),
+    }
+}; PerCpu::MAX_CPU_NUM as usize];
 
 type Key = (u64, usize);
 #[derive(Debug)]
@@ -207,7 +216,7 @@ mod owner {
 
     impl OwnerGuard {
         pub(super) fn lock(owner: ProcessorId) -> Self {
-            let guard = QUEUES[owner.data() as usize].lock_irqsave();
+            let guard = QUEUES[owner.data() as usize].lock.lock_irqsave();
             Self { owner, guard }
         }
 
@@ -217,7 +226,7 @@ mod owner {
             debug_assert!(!CurrentIrqArch::is_irq_enabled());
             // SAFETY: All callers drop this guard before running callbacks,
             // halting the CPU or restoring local IRQs.
-            let guard = unsafe { QUEUES[cpu.data() as usize].lock_irq_disabled() };
+            let guard = unsafe { QUEUES[cpu.data() as usize].lock.lock_irq_disabled() };
             Self { owner: cpu, guard }
         }
 
@@ -408,7 +417,7 @@ pub(crate) fn clocksource_changed(continuous: bool) {
     let _pin = crate::process::preempt::PreemptGuard::new();
     CONTINUOUS.store(continuous, Ordering::Release);
     for (index, slot) in QUEUES.iter().enumerate() {
-        let ready = slot.lock_irqsave().ready;
+        let ready = slot.lock.lock_irqsave().ready;
         if ready {
             kick_owner(ProcessorId::new(index as u32));
         }
@@ -427,7 +436,7 @@ pub fn init_local() {
     let capable = false;
     CAPABLE[cpu.data() as usize].store(capable, Ordering::Release);
     timekeeping::init_jiffies_tick();
-    let mut queue = QUEUES[cpu.data() as usize].lock_irqsave();
+    let mut queue = QUEUES[cpu.data() as usize].lock.lock_irqsave();
     queue.next_tick = now_ns().saturating_add(TICK_NS);
     queue.ready = true;
     program_locked(cpu, &queue);
@@ -438,7 +447,7 @@ pub fn init_local() {
 #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
 pub(crate) fn cancel_local_cpu_start() {
     let cpu = smp_get_processor_id().data() as usize;
-    QUEUES[cpu].lock_irqsave().ready = false;
+    QUEUES[cpu].lock.lock_irqsave().ready = false;
     CAPABLE[cpu].store(false, Ordering::Release);
 }
 
@@ -542,20 +551,26 @@ fn notify_idle_exit(cpu: u32, idle: u64) {
     }
 }
 
-/// Leave idle on a non-timer wake or an aborted halt. No scheduler tick
-/// will follow, so charge every elapsed boundary to the idle task here.
+/// Leave idle on a non-timer wake or an aborted halt with IRQs masked.
+/// Return whether this CPU already handled the clockevent reprogram.
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn exit_idle(clockevent_ipi: bool) {
-    let owner = smp_get_processor_id();
+pub(crate) fn exit_idle(owner: ProcessorId) -> bool {
+    debug_assert_eq!(owner, smp_get_processor_id());
     let cpu = owner.data();
     let Some(idle) = take_idle(cpu, false) else {
-        return;
+        return false;
     };
-    let skipped = {
+    let (skipped, rearmed) = {
         let mut guard = OwnerGuard::local_irq_disabled(owner);
         let queue = guard.queue();
         queue.idle_wake = None;
-        queue.consume_ticks(now_ns())
+        // Resume the tick from the same sample that charges idle time.
+        // Publish before unlock so a later head change will rearm locally
+        // or notify this CPU by IPI, including during maintenance below.
+        let sample = timekeeping::clockevent_sample();
+        let skipped = queue.consume_ticks(sample.monotonic);
+        program_next(owner, queue, queue.next_deadline(), || sample);
+        (skipped, queue.ready)
     };
     if skipped != 0 {
         crate::sched::cputime::account_tick(Tick::Idle(skipped));
@@ -565,16 +580,14 @@ pub(crate) fn exit_idle(clockevent_ipi: bool) {
         run_global_maintenance();
         run_local_timer();
     }
-    if !clockevent_ipi {
-        reprogram_pinned(owner);
-    }
+    rearmed
 }
 
 /// Timer publication releases the timer-list lock before checking the owner
 /// queue. It either precedes the idle snapshot or sees the armed idle wakeup.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn kick_timer_owner(expire_jiffies: u64) {
-    let queue = QUEUES[0].lock_irqsave();
+    let queue = QUEUES[0].lock.lock_irqsave();
     if queue
         .idle_wake
         .is_some_and(|wake| timekeeping::jiffies_deadline_ns(expire_jiffies) < wake)
@@ -906,6 +919,7 @@ pub fn run_selftests() {
             "callback cancel must prevent old rearm"
         );
         assert!(!QUEUES[event.state.owner().data() as usize]
+            .lock
             .lock_irqsave()
             .pending
             .contains_key(&key));
@@ -1123,7 +1137,7 @@ fn nonhead_reprogram_selftest(event: &Arc<DeadlineEvent>) {
     assert!(!CurrentIrqArch::is_irq_enabled());
     let cpu = smp_get_processor_id();
     assert_eq!(event.state.owner(), cpu);
-    let next_tick = QUEUES[cpu.data() as usize].lock_irqsave().next_tick;
+    let next_tick = QUEUES[cpu.data() as usize].lock.lock_irqsave().next_tick;
     assert!(next_tick < u64::MAX - 2);
     let attempts = &PROGRAM_ATTEMPTS[cpu.data() as usize];
     let before = attempts.load(Ordering::Relaxed);

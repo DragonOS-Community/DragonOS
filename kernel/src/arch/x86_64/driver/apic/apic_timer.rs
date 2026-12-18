@@ -40,22 +40,26 @@ pub const APIC_TIMER_IRQ_NUM: IrqNumber = IrqNumber::new(151);
 const APIC_CALIBRATE_MS: u64 = 10;
 const IA32_TSC_DEADLINE: u32 = 0x6e0;
 
-static mut LOCAL_APIC_TIMERS: [RefCell<LocalApicTimer>; PerCpu::MAX_CPU_NUM as usize] =
-    [const { RefCell::new(LocalApicTimer::new()) }; PerCpu::MAX_CPU_NUM as usize];
+// The borrow flag is written even when only the deadline MSR changes.
+#[repr(align(64))]
+struct TimerSlot(RefCell<LocalApicTimer>);
+
+static mut LOCAL_APIC_TIMERS: [TimerSlot; PerCpu::MAX_CPU_NUM as usize] =
+    [const { TimerSlot(RefCell::new(LocalApicTimer::new())) }; PerCpu::MAX_CPU_NUM as usize];
 
 #[allow(dead_code)]
 #[inline(always)]
 pub(super) fn local_apic_timer_instance(
     cpu_id: ProcessorId,
 ) -> core::cell::Ref<'static, LocalApicTimer> {
-    unsafe { LOCAL_APIC_TIMERS[cpu_id.data() as usize].borrow() }
+    unsafe { LOCAL_APIC_TIMERS[cpu_id.data() as usize].0.borrow() }
 }
 
 #[inline(always)]
 pub(super) fn local_apic_timer_instance_mut(
     cpu_id: ProcessorId,
 ) -> core::cell::RefMut<'static, LocalApicTimer> {
-    unsafe { LOCAL_APIC_TIMERS[cpu_id.data() as usize].borrow_mut() }
+    unsafe { LOCAL_APIC_TIMERS[cpu_id.data() as usize].0.borrow_mut() }
 }
 
 #[derive(Debug)]

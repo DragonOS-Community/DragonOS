@@ -87,13 +87,8 @@ impl ObjectCharge {
         state.kinds[kind as usize] += bytes;
         self.kind = kind;
         self.bytes = bytes;
-        let excess = state.budget.pages() - pages(state.bytes);
-        drop(
-            state
-                .budget
-                .split_off(excess)
-                .expect("object budget covers live bytes"),
-        );
+        let target = pages(state.bytes);
+        state.budget.shrink_to(target);
     }
 }
 
@@ -247,17 +242,7 @@ impl ObjectAccount {
                 request_kind: MemoryKind::KernelObject,
                 requested_pages: pages(bytes),
             })?;
-        let extra = pages(total) - state.budget.pages();
-        let reservation = state
-            .budget
-            .account()
-            .try_charge(MemoryKind::KernelObject, extra)?;
-        // Same owner/kind is established under this unique state lock. If this
-        // invariant ever changes, the returned reservation safely rolls back.
-        state
-            .budget
-            .merge(reservation)
-            .expect("object budget owner changed under lock");
+        state.budget.grow_object_to(pages(total))?;
         state
             .budget
             .account()
@@ -364,13 +349,8 @@ impl Drop for ObjectCharge {
             .adjust_kernel_bytes(self.kind, self.bytes, false);
         state.bytes -= self.bytes;
         state.kinds[self.kind as usize] -= self.bytes;
-        let excess = state.budget.pages() - pages(state.bytes);
-        drop(
-            state
-                .budget
-                .split_off(excess)
-                .expect("object budget covers live bytes"),
-        );
+        let target = pages(state.bytes);
+        state.budget.shrink_to(target);
     }
 }
 

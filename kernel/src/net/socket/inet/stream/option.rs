@@ -546,7 +546,7 @@ impl super::TcpSocket {
                 self.so_oobinline_enabled()
                     .store(enabled, core::sync::atomic::Ordering::Relaxed);
                 if let Some(inner) = inner.as_mut() {
-                    inner.for_each_socket_mut(|socket| socket.set_urgent_inline(enabled));
+                    inner.apply_inherited_option(|socket| socket.set_urgent_inline(enabled));
                 }
                 drop(inner);
                 self.notify();

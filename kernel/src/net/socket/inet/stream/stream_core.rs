@@ -95,6 +95,15 @@ pub struct TcpSocketOptions {
 }
 
 impl TcpSocketOptions {
+    /// Initialize a new or recycled passive slot under the listener writer.
+    /// Rebuild the congestion controller even when the algorithm is unchanged.
+    pub(super) fn apply_child_defaults(&self, socket: &mut smoltcp::socket::tcp::Socket<'_>) {
+        use core::sync::atomic::Ordering::Relaxed;
+        socket.set_nagle_enabled(self.nagle_enabled.load(Relaxed));
+        socket.set_urgent_inline(self.so_oobinline.load(Relaxed));
+        socket.set_congestion_control(*self.congestion_control.lock_irqsave());
+    }
+
     fn new(protocol: Option<&smoltcp::socket::tcp::Socket<'_>>) -> Self {
         let (nagle, congestion, inline) = protocol.map_or(
             (true, smoltcp::socket::tcp::CongestionControl::Reno, false),
@@ -805,7 +814,7 @@ impl TcpSocket {
         let mut writer = self.inner.write();
         *self.options.congestion_control.lock_irqsave() = cc;
         if let Some(inner) = writer.as_mut() {
-            inner.for_each_socket_mut(|s| s.set_congestion_control(cc));
+            inner.apply_inherited_option(|s| s.set_congestion_control(cc));
         }
     }
 

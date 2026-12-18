@@ -2,7 +2,7 @@ use crate::mm::allocator::heap::{self, AllocationCharge};
 use crate::net::socket::inet::common::SocketDeviceBinding;
 use alloc::sync::Arc;
 use core::num::NonZeroU32;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use smoltcp::phy::{RouteCookie, EMPTY_ROUTE_COOKIE};
 
 use crate::filesystem::epoll::EPollEventType;
@@ -20,6 +20,7 @@ use smoltcp::socket::tcp;
 use system_error::SystemError;
 
 use super::registration::{ActiveOpen, OpenState};
+use super::stream_core::TcpSocketOptions;
 
 // pub const DEFAULT_METADATA_BUF_SIZE: usize = 1024;
 pub const DEFAULT_RX_BUF_SIZE: usize = 128 * 1024;
@@ -1218,6 +1219,7 @@ impl Listening {
 
     pub(super) fn prepare_syn(
         &mut self,
+        options: &TcpSocketOptions,
         local: smoltcp::wire::IpEndpoint,
         device: u32,
     ) -> Option<ListenerRefillSnapshot> {
@@ -1228,7 +1230,7 @@ impl Listening {
         {
             return None;
         }
-        let slots = self.refresh_slots(false);
+        let slots = self.refresh_slots(options, false);
         if !self.can_refill() || slots.listening || !self.refill_due() {
             return None;
         }
@@ -1258,7 +1260,7 @@ impl Listening {
 
     /// The listener writer pins all handles. Bound each table critical section
     /// even when a large backlog holds many completed handshakes.
-    fn refresh_slots(&mut self, broadcast: bool) -> ListenerState {
+    fn refresh_slots(&mut self, options: &TcpSocketOptions, broadcast: bool) -> ListenerState {
         if self.inners.len() > self.target_slots {
             self.trim_excess();
         }
@@ -1289,6 +1291,7 @@ impl Listening {
                         // Only a reset slot needs a mutable borrow. Merely
                         // observing a child must preserve its cached deadline.
                         let socket = sockets.get_mut::<tcp::Socket>(handle);
+                        options.apply_child_defaults(socket);
                         socket.set_listen_keep_alive(self.keepalive);
                         socket
                             .set_listen_pmtu_policies(self.pmtu_policies)
@@ -1335,10 +1338,14 @@ impl Listening {
         }
     }
 
-    pub(super) fn set_backlog(&mut self, backlog: usize) -> Result<(), SystemError> {
+    pub(super) fn set_backlog(
+        &mut self,
+        options: &TcpSocketOptions,
+        backlog: usize,
+    ) -> Result<(), SystemError> {
         self.empty_at = u64::MAX;
         self.target_slots = Self::slot_capacity(backlog);
-        self.refresh_slots(false);
+        self.refresh_slots(options, false);
         Ok(())
     }
 
@@ -1423,7 +1430,7 @@ impl Listening {
 
     pub(super) fn update_io_events(
         &mut self,
-        pollee: &AtomicUsize,
+        owner: &super::TcpSocket,
         broadcast: bool,
     ) -> super::TcpPoll {
         // Sample before the first batch. A SYN racing any later batch
@@ -1432,7 +1439,7 @@ impl Listening {
             .reservation
             .as_ref()
             .map_or(u64::MAX, TcpPortReservation::passive_opens);
-        let slots = self.refresh_slots(broadcast);
+        let slots = self.refresh_slots(&owner.options, broadcast);
         self.empty_at = if slots.all_listening {
             before
         } else {
@@ -1447,7 +1454,9 @@ impl Listening {
         } else {
             EPollEventType::empty()
         };
-        pollee.store(events.bits() as usize, Ordering::Release);
+        owner
+            .pollee
+            .store(events.bits() as usize, Ordering::Release);
         if !slots.acceptable {
             super::TcpPoll::Idle
         } else if broadcast && !slots.new_accept {
@@ -1882,6 +1891,29 @@ impl Inner {
             Inner::Listening(listen) => listen.inners.first().map(|bound| bound.with(f)),
             Inner::Established(est) => Some(est.with(f)),
             Inner::Closed(_) => None,
+        }
+    }
+
+    /// A completed passive open has its own options even before accept.
+    /// Check and update under the same transport lock as handshake completion.
+    pub(super) fn apply_inherited_option(
+        &mut self,
+        mut update: impl FnMut(&mut tcp::Socket<'static>),
+    ) {
+        if let Inner::Listening(listener) = self {
+            for bound in &listener.inners {
+                bound.update_if(
+                    |socket| {
+                        matches!(
+                            socket.state(),
+                            tcp::State::Closed | tcp::State::Listen | tcp::State::SynReceived
+                        )
+                    },
+                    &mut update,
+                );
+            }
+        } else {
+            self.for_each_socket_mut(update);
         }
     }
 

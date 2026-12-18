@@ -89,7 +89,7 @@ impl TcpSocket {
             drop(inner_guard);
             let mut writer = self.inner.write();
             if let Some(inner::Inner::Listening(listening)) = writer.as_mut() {
-                return Refresh::plain(listening.update_io_events(&self.pollee, broadcast));
+                return Refresh::plain(listening.update_io_events(self, broadcast));
             }
             drop(writer);
             // Concurrent close changed the state; use a fresh read rather

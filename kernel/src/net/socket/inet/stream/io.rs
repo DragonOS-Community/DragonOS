@@ -1069,7 +1069,7 @@ impl TcpSocket {
             .store(!enabled, core::sync::atomic::Ordering::Relaxed);
         let Some(inner) = guard.as_mut() else { return };
         if matches!(inner, inner::Inner::Listening(_)) {
-            inner.for_each_socket_mut(|socket| socket.set_nagle_enabled(!enabled));
+            inner.apply_inherited_option(|socket| socket.set_nagle_enabled(!enabled));
             return;
         }
         let pending = inner.with_data_socket_mut(|socket| {

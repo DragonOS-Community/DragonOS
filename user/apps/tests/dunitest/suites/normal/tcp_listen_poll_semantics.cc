@@ -302,6 +302,76 @@ TEST(TcpListenPollSemantics, UnrelatedListenerCloseDoesNotMakeEpollReadable) {
     EXPECT_EQ(epoll_wait(epfd.Get(), &event, 1, 0), 0);
 }
 
+namespace {
+
+void SetChildOptions(int fd, int enabled) {
+    const char* algorithm = enabled ? "reno" : "cubic";
+    ASSERT_EQ(setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled)), 0);
+    ASSERT_EQ(setsockopt(fd, SOL_SOCKET, SO_OOBINLINE, &enabled, sizeof(enabled)), 0);
+    ASSERT_EQ(setsockopt(fd, IPPROTO_TCP, TCP_CONGESTION, algorithm, std::strlen(algorithm)), 0);
+}
+
+void CheckChildOptions(int fd, int expected) {
+    int value = -1;
+    socklen_t len = sizeof(value);
+    ASSERT_EQ(getsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &value, &len), 0);
+    EXPECT_EQ(value, expected);
+    len = sizeof(value);
+    ASSERT_EQ(getsockopt(fd, SOL_SOCKET, SO_OOBINLINE, &value, &len), 0);
+    EXPECT_EQ(value, expected);
+    char algorithm[32] {};
+    len = sizeof(algorithm);
+    ASSERT_EQ(getsockopt(fd, IPPROTO_TCP, TCP_CONGESTION, algorithm, &len), 0);
+    EXPECT_STREQ(algorithm, expected ? "reno" : "cubic");
+}
+
+}  // namespace
+
+TEST(TcpListenPollSemantics, QueuedChildrenKeepHandshakeOptions) {
+    for (int initial : {0, 1}) {
+        FdGuard listener(socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP));
+        ASSERT_GE(listener.Get(), 0);
+        const uint16_t port = BindLoopback(listener.Get());
+        ASSERT_EQ(listen(listener.Get(), 4), 0);
+        ASSERT_NO_FATAL_FAILURE(SetChildOptions(listener.Get(), initial));
+        FdGuard first = ConnectTo(port);
+        ASSERT_EQ(PollFd(listener.Get(), POLLIN, 2000).ret, 1);
+        if (initial) {
+            ASSERT_EQ(shutdown(first.Get(), SHUT_WR), 0);
+        }
+        ASSERT_NO_FATAL_FAILURE(SetChildOptions(listener.Get(), !initial));
+        FdGuard second = ConnectTo(port);
+        FdGuard a(accept(listener.Get(), nullptr, nullptr));
+        ASSERT_GE(a.Get(), 0);
+        CheckChildOptions(a.Get(), initial);
+        ASSERT_EQ(PollFd(listener.Get(), POLLIN, 2000).ret, 1);
+        FdGuard b(accept(listener.Get(), nullptr, nullptr));
+        ASSERT_GE(b.Get(), 0);
+        CheckChildOptions(b.Get(), !initial);
+    }
+}
+
+TEST(TcpListenPollSemantics, RelistenRestoresCurrentChildOptions) {
+    FdGuard listener(NewTcpSocket());
+    ASSERT_GE(listener.Get(), 0);
+    const uint16_t port = BindLoopback(listener.Get());
+    ASSERT_EQ(listen(listener.Get(), 0), 0);
+    ASSERT_NO_FATAL_FAILURE(SetChildOptions(listener.Get(), 0));
+    FdGuard first = ConnectTo(port);
+    ASSERT_EQ(PollFd(listener.Get(), POLLIN, 2000).ret, 1);
+    ASSERT_NO_FATAL_FAILURE(SetChildOptions(listener.Get(), 1));
+    ASSERT_EQ(shutdown(listener.Get(), SHUT_RD), 0);
+    ASSERT_EQ(listen(listener.Get(), 0), 0);
+    sockaddr_in bound {};
+    socklen_t len = sizeof(bound);
+    ASSERT_EQ(getsockname(listener.Get(), reinterpret_cast<sockaddr*>(&bound), &len), 0);
+    FdGuard next = ConnectTo(ntohs(bound.sin_port));
+    ASSERT_EQ(PollFd(listener.Get(), POLLIN, 2000).ret, 1);
+    FdGuard child(accept(listener.Get(), nullptr, nullptr));
+    ASSERT_GE(child.Get(), 0);
+    CheckChildOptions(child.Get(), 1);
+}
+
 TEST(TcpListenPollSemantics, ListenerEdgeTracksEachNewChild) {
     FdGuard listener(NewTcpSocket());
     ASSERT_GE(listener.Get(), 0);

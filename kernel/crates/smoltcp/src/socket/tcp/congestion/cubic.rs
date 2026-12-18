@@ -7,6 +7,16 @@ use super::Controller;
 const BETA_CUBIC: f64 = 0.7;
 const C: f64 = 0.4;
 
+const INITIAL_WINDOW: usize = 2048;
+
+// Evaluated with the same tolerance as recovery_offset. Avoid repeating
+// the Newton iterations on every update before the first loss.
+const INITIAL_OFFSET: f64 = 13.857114666370379;
+
+fn recovery_offset(w_max: usize) -> Option<f64> {
+    cube_root((w_max as f64) * (1.0 - BETA_CUBIC) / C)
+}
+
 #[derive(Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Cubic {
@@ -27,9 +37,9 @@ impl Cubic {
 
     pub fn new() -> Cubic {
         Cubic {
-            cwnd: 1024 * 2,
-            min_cwnd: 1024 * 2,
-            w_max: 1024 * 2,
+            cwnd: INITIAL_WINDOW,
+            min_cwnd: INITIAL_WINDOW,
+            w_max: INITIAL_WINDOW,
             recovery_start: None,
             rwnd: 64 * 1024,
             last_update: Instant::from_millis(0),
@@ -100,8 +110,9 @@ impl Controller for Cubic {
         }
 
         // K = (w_max * (1 - beta) / C)^(1/3)
-        let k3 = ((self.w_max as f64) * (1.0 - BETA_CUBIC)) / C;
-        let k = if let Some(k) = cube_root(k3) {
+        let k = if self.w_max == INITIAL_WINDOW {
+            INITIAL_OFFSET
+        } else if let Some(k) = recovery_offset(self.w_max) {
             k
         } else {
             return;
@@ -173,6 +184,14 @@ mod test {
     use crate::{socket::tcp::RttEstimator, time::Instant};
 
     use super::*;
+
+    #[test]
+    fn initial_offset_matches_iterative_calculation() {
+        assert_eq!(
+            INITIAL_OFFSET.to_bits(),
+            recovery_offset(INITIAL_WINDOW).unwrap().to_bits()
+        );
+    }
 
     #[test]
     fn test_cubic() {

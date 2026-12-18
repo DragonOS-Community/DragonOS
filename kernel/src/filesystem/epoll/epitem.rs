@@ -9,7 +9,10 @@ use crate::{
         object::{ObjectAccount, ObjectCharge},
         owned::OwnedBox,
     },
-    filesystem::{poll::PollFlags, vfs::file::File},
+    filesystem::{
+        poll::PollFlags,
+        vfs::{file::File, FileType},
+    },
     libs::{
         mutex::Mutex,
         prepared_queue::{Node, Queue},
@@ -34,7 +37,7 @@ static NEXT_REGISTRATION_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug)]
 pub(crate) struct Registration<T> {
     pub(crate) item: T,
-    _charge: ObjectCharge,
+    charge: ObjectCharge,
 }
 
 // Published sources pin the item through final file close. A spare belongs
@@ -61,24 +64,22 @@ struct SourceLinks {
 }
 
 impl SourceLinks {
-    fn prepare(creator: &Arc<ObjectAccount>, id: u64) -> Result<Self, MemoryAllocationError> {
+    fn prepare<const N: usize>(
+        creator: &Arc<ObjectAccount>,
+        id: u64,
+    ) -> Result<Self, MemoryAllocationError> {
+        const { assert!(N <= SOURCE_LINKS) }
         let mut links = Self {
             sources: core::array::from_fn(|_| None),
         };
-        let charges = creator.try_charge_allocations::<SOURCE_LINKS>(
+        let charges = creator.try_charge_allocations::<N>(
             KernelByteKind::SlabUnreclaimable,
             SourceNode::allocation_layout(),
         )?;
         for (slot, charge) in links.sources.iter_mut().zip(charges) {
             *slot = Some(
-                SourceNode::try_new(
-                    id,
-                    Registration {
-                        item: None,
-                        _charge: charge,
-                    },
-                )
-                .map_err(|_| SystemError::ENOMEM)?,
+                SourceNode::try_new(id, Registration { item: None, charge })
+                    .map_err(|_| SystemError::ENOMEM)?,
             );
         }
         Ok(links)
@@ -87,11 +88,12 @@ impl SourceLinks {
 
 impl Drop for SourceLinks {
     fn drop(&mut self) {
-        for slot in &mut self.sources {
-            if let Some(node) = slot.take() {
-                drop(node.into_pair());
-            }
-        }
+        ObjectCharge::release_batch(
+            self.sources
+                .iter_mut()
+                .filter_map(Option::take)
+                .map(|node| node.into_pair().1.charge),
+        );
     }
 }
 
@@ -104,9 +106,9 @@ pub(super) struct ReadyLinks {
 
 impl Drop for ReadyLinks {
     fn drop(&mut self) {
-        while let Some(node) = self.spare.pop_node() {
-            drop(node.into_value());
-        }
+        ObjectCharge::release_batch(
+            core::iter::from_fn(|| self.spare.pop_node()).map(|node| node.into_value().charge),
+        );
     }
 }
 
@@ -136,7 +138,7 @@ impl ReadyMembership {
         )? {
             links.spare.push_node(Node::try_new(Registration {
                 item: Weak::new(),
-                _charge: charge,
+                charge,
             })?);
         }
         Ok(Self {
@@ -194,13 +196,19 @@ impl EPollItem {
         ready_state: Weak<SpinLock<ReadyState>>,
         key: EPollKey,
         events: EPollEvent,
-        file: Weak<File>,
+        file: &Arc<File>,
         origin: RegistrationOrigin,
     ) -> Result<Arc<Self>, MemoryAllocationError> {
         let registration_id = NEXT_REGISTRATION_ID
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| SystemError::EOVERFLOW)?;
-        let sources = SourceLinks::prepare(creator, registration_id)?;
+        // File close tracking always needs one node. Only a pipe can
+        // register both read and write sources on the same description.
+        let sources = if file.file_type() == FileType::Pipe {
+            SourceLinks::prepare::<SOURCE_LINKS>(creator, registration_id)?
+        } else {
+            SourceLinks::prepare::<2>(creator, registration_id)?
+        };
         let membership = ReadyMembership::prepare(creator, ready_state)?;
         let body = OwnedBox::<EPollItemData>::prepare(creator, KernelByteKind::SlabUnreclaimable)?
             .try_allocate()
@@ -213,7 +221,7 @@ impl EPollItem {
             key,
             interest: AtomicU32::new(events.events),
             user_data: AtomicU64::new(events.data),
-            file,
+            file: Arc::downgrade(file),
             active: AtomicBool::new(true),
             origin,
         });

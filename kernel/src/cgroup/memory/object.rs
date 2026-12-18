@@ -43,6 +43,20 @@ pub(crate) struct ObjectCharge {
 }
 
 impl ObjectCharge {
+    /// Retire receipts after freeing their storage. Keep the aggregate
+    /// charged until the end, without holding the account lock while the
+    /// iterator releases nodes. Detached nodes keep independent receipts.
+    pub(crate) fn release_batch(charges: impl Iterator<Item = Self>) {
+        drop(charges.reduce(|mut sum, mut next| {
+            if sum.kind == next.kind && Arc::ptr_eq(&sum.owner, &next.owner) {
+                // Both receipts are included in the same live byte total.
+                sum.bytes += next.bytes;
+                next.bytes = 0;
+            }
+            sum
+        }));
+    }
+
     /// Borrow the stable owner without creating a separate objcg budget.
     pub(crate) fn owner(&self) -> &Arc<ObjectAccount> {
         &self.owner
@@ -340,6 +354,9 @@ pub(crate) fn offline_memory_account(account: &Arc<MemoryAccount>) -> Result<(),
 
 impl Drop for ObjectCharge {
     fn drop(&mut self) {
+        if self.bytes == 0 {
+            return;
+        }
         let mut state = self.owner.state.lock_irqsave();
         state
             .budget
@@ -608,6 +625,28 @@ mod tests {
         drop(slots);
         assert_eq!(root.snapshot().kernel_bytes[kind as usize], 1024);
         drop(first);
+        assert_empty(&root);
+    }
+
+    #[test]
+    fn batched_retirement_preserves_detached_and_unrelated_charges() {
+        let registry = ObjectRegistry::new();
+        let root = MemoryAccount::new(1, None).unwrap();
+        let leaf = MemoryAccount::new(2, Some(root.clone())).unwrap();
+        let owner = ObjectAccount::new_in(&leaf, &registry).unwrap();
+        let peer = ObjectAccount::new_in(&root, &registry).unwrap();
+        let kind = KernelByteKind::SlabUnreclaimable;
+        let layout = core::alloc::Layout::new::<[u8; 2048]>();
+        let [a, b, c, detached] = owner.try_charge_allocations(kind, layout).unwrap();
+        let other_kind = owner.try_charge(KernelByteKind::Stack, 42).unwrap();
+        let other_owner = peer.try_charge(kind, 128).unwrap();
+        registry.offline(&leaf).unwrap();
+        assert_empty(&leaf);
+        ObjectCharge::release_batch([a, other_kind, b, other_owner, c].into_iter());
+        assert_eq!(root.snapshot().current, 1);
+        assert_eq!(root.snapshot().kernel_bytes[kind as usize], 2048);
+        ObjectCharge::release_batch(core::iter::once(detached));
+        ObjectCharge::release_batch(core::iter::empty());
         assert_empty(&root);
     }
 

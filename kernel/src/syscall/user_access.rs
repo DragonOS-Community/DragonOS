@@ -604,33 +604,45 @@ fn do_check_and_clone_cstr(
         return Err(SystemError::EFAULT);
     }
 
-    // Read from user space until null character '\0' or maximum length is reached
-    let mut buffer = Vec::new();
-    for i in 0.. {
-        if max_length.is_some() && max_length.as_ref().unwrap() <= &i {
+    // Stage short names locally so the allocation includes exactly one
+    // trailing NUL. Never fetch a byte beyond the first terminator.
+    let mut prefix = [NonZero::<u8>::MIN; 64];
+    let mut bytes = Vec::new();
+    let limit = max_length.unwrap_or(usize::MAX);
+    let mut len = 0;
+    while len < limit {
+        let addr = VirtAddr::new(
+            (user as usize)
+                .checked_add(len)
+                .ok_or(SystemError::EFAULT)?,
+        );
+        check_user_access_range(addr, 1, false)?;
+        prefault_user_range(addr, 1, false)?;
+        // SAFETY: The range above covers exactly the protected load.
+        let byte = unsafe { MMArch::read_byte_with_exception_table(addr.data() as *const u8) }
+            .ok_or(SystemError::EFAULT)?;
+        let Some(byte) = NonZero::new(byte) else {
             break;
+        };
+        if len < prefix.len() {
+            prefix[len] = byte;
+        } else {
+            if len == prefix.len() {
+                bytes.reserve(prefix.len() * 2);
+                bytes.extend_from_slice(&prefix);
+            }
+            bytes.push(byte);
         }
-
-        let addr = unsafe { user.add(i) };
-        let mut c = [0u8; 1];
-
-        // 使用受异常表保护的版本，如果用户地址无效会安全返回错误
-        unsafe {
-            copy_from_user_protected(&mut c, VirtAddr::new(addr as usize))?;
-        }
-
-        if c[0] == 0 {
-            break;
-        }
-        buffer.push(NonZero::new(c[0]).ok_or(SystemError::EINVAL)?);
+        len += 1;
     }
-    if return_name_too_long && buffer.len() >= max_length.unwrap_or(usize::MAX) {
+    if return_name_too_long && len == limit {
         return Err(SystemError::ENAMETOOLONG);
     }
-
-    let cstr = CString::from(buffer);
-
-    return Ok(cstr);
+    if len <= prefix.len() {
+        bytes.reserve_exact(len + 1);
+        bytes.extend_from_slice(&prefix[..len]);
+    }
+    Ok(CString::from(bytes))
 }
 
 pub fn vfs_check_and_clone_cstr(

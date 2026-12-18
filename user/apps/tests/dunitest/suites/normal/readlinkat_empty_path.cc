@@ -93,6 +93,35 @@ TEST(ReadlinkatEmptyPath, EmptyPathErrorsAndPriority) {
     EXPECT_EQ(0, close(directory));
 }
 
+TEST(ReadlinkatEmptyPath, PathEndsAtPageBoundary) {
+    const long page_size = sysconf(_SC_PAGESIZE);
+    ASSERT_GT(page_size, 256);
+    void* pages = mmap(nullptr, 2 * page_size, PROT_READ | PROT_WRITE,
+                       MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    ASSERT_NE(MAP_FAILED, pages);
+    char* end = static_cast<char*>(pages) + page_size;
+    ASSERT_EQ(0, mprotect(end, page_size, PROT_NONE));
+
+    const std::string suffix = "/proc/self";
+    const auto expected = std::to_string(getpid());
+    for (size_t length : {63u, 64u, 65u, 127u, 128u, 129u}) {
+        const std::string path = std::string(length - suffix.size(), '/') + suffix;
+        char* start = end - length - 1;
+        std::memcpy(start, path.c_str(), length + 1);
+        std::array<char, 64> output {};
+        ASSERT_EQ(static_cast<ssize_t>(expected.size()),
+                  readlinkat(AT_FDCWD, start, output.data(), output.size()));
+        EXPECT_EQ(expected, std::string(output.data(), expected.size()));
+
+        // Removing the terminator makes the next byte inaccessible.
+        end[-1] = 'x';
+        errno = 0;
+        EXPECT_EQ(-1, readlinkat(AT_FDCWD, start, output.data(), output.size()));
+        EXPECT_EQ(EFAULT, errno);
+    }
+    ASSERT_EQ(0, munmap(pages, 2 * page_size));
+}
+
 TEST(ReadlinkatEmptyPath, BadUserBufferReturnsEfault) {
     const int fd = open("/proc/thread-self", O_PATH | O_NOFOLLOW | O_CLOEXEC);
     ASSERT_GE(fd, 0) << std::strerror(errno);

@@ -70,19 +70,25 @@ def demangle(names):
 
 
 def match(sample, target):
-    names = [name for group in target.values() for name, _ in group]
+    # A target build can fold separate functions into one input section.
+    # Any alias may name that section, so order the whole group together.
+    entries = [(name, addr) for addr, group in target.items() for name, _ in group]
+    keys = demangle([name for name, _ in entries])
     by_name = defaultdict(list)
-    for raw, key in zip(names, demangle(names), strict=True):
-        by_name[key].append(raw)
-    # Preserve target address order for ambiguous names and emit each once.
-    return list(dict.fromkeys(raw for key in demangle(sample) for raw in by_name[key]))
+    for (_, addr), key in zip(entries, keys, strict=True):
+        by_name[key].append(addr)
+    ordered = dict.fromkeys(addr for key in demangle(sample) for addr in by_name[key])
+    return list(dict.fromkeys(name for addr in ordered for name, _ in target[addr]))
 
 
 def render(script, order):
     anchor = "*(.text.*)"
     if not order or script.count(anchor) != 1:
         raise ValueError("expected matching symbols and one text wildcard")
-    sections = "".join(f"*(.text.{name})\n\t\t" for name in order)
+    sections = "".join(
+        f"*(.text.{name} .text.unlikely.{name} .text.hot.{name})\n\t\t"
+        for name in order
+    )
     return script.replace(anchor, sections + anchor)
 
 

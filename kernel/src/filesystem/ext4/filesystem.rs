@@ -1092,7 +1092,7 @@ impl Ext4FileSystem {
         {
             return Err(SystemError::ESTALE);
         }
-        inode.lifecycle().begin_operation().map(drop)
+        inode.lifecycle().validate(false)
     }
 
     /// Cache-only counterpart: no lock may wait behind a cold lookup or
@@ -1119,7 +1119,7 @@ impl Ext4FileSystem {
         {
             return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
         }
-        inode.lifecycle().try_begin_operation().map(drop)
+        inode.lifecycle().validate(true)
     }
 
     pub(super) fn begin_freeing(

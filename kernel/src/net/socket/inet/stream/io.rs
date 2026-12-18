@@ -397,6 +397,38 @@ impl TcpSocket {
         result
     }
 
+    fn recv_empty(
+        &self,
+        socket: &mut smoltcp::socket::tcp::Socket,
+        peek: bool,
+        report_error: bool,
+    ) -> Result<usize, SystemError> {
+        if socket.may_recv() && socket.pending_error().is_some() {
+            return Self::recv_reset_result(socket, report_error);
+        }
+        if !socket.may_recv() {
+            let result = if peek {
+                socket.peek(0).map(|_| ())
+            } else {
+                socket.recv(|_data| (0usize, ()))
+            };
+            return match result {
+                Ok(()) => Ok(0),
+                Err(smoltcp::socket::tcp::RecvError::Finished) => Ok(0),
+                Err(smoltcp::socket::tcp::RecvError::InvalidState) => {
+                    Self::recv_reset_result(socket, report_error)
+                }
+            };
+        }
+        // Linux drains queued bytes before observing local SHUT_RD. It
+        // does not freeze the readable length when shutdown is requested.
+        if self.is_recv_shutdown() {
+            Ok(0)
+        } else {
+            Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
+        }
+    }
+
     fn recv_established_payload(
         &self,
         socket: &mut smoltcp::socket::tcp::Socket,
@@ -420,30 +452,7 @@ impl TcpSocket {
             };
         }
         if !socket.can_recv() {
-            if socket.may_recv() && socket.pending_error().is_some() {
-                return Self::recv_reset_result(socket, report_error);
-            }
-            if !socket.may_recv() {
-                let result = if flags.contains(PMSG::PEEK) {
-                    socket.peek(0).map(|_| ())
-                } else {
-                    socket.recv(|_data| (0usize, ()))
-                };
-                return match result {
-                    Ok(()) => Ok(0),
-                    Err(smoltcp::socket::tcp::RecvError::Finished) => Ok(0),
-                    Err(smoltcp::socket::tcp::RecvError::InvalidState) => {
-                        Self::recv_reset_result(socket, report_error)
-                    }
-                };
-            }
-            // Linux drains queued bytes before observing local SHUT_RD. It
-            // does not freeze the readable length when shutdown is requested.
-            return if self.is_recv_shutdown() {
-                Ok(0)
-            } else {
-                Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
-            };
+            return self.recv_empty(socket, flags.contains(PMSG::PEEK), report_error);
         }
 
         // A zero-capacity request still observes empty-queue/error/EOF state.
@@ -559,65 +568,42 @@ impl TcpSocket {
 
         let user_remaining = user_buffer.len() - offset;
 
-        // Avoid allocating the staging buffer for the common nonblocking EAGAIN path.
-        let readable = established.with_mut(|socket| {
-            progress.ordinary_span(socket, 0, user_remaining, false);
-            if socket.can_recv() {
-                return Ok(true);
-            }
-            if socket.may_recv() {
-                if socket.pending_error().is_some() {
-                    return Self::recv_reset_result(socket, report_error).map(|_| false);
-                }
-                return if progress.owner.is_recv_shutdown() {
-                    Ok(false)
-                } else {
-                    Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
-                };
-            }
-            match socket.recv(|_data| (0usize, ())) {
-                Ok(()) | Err(smoltcp::socket::tcp::RecvError::Finished) => Ok(false),
-                Err(smoltcp::socket::tcp::RecvError::InvalidState) => {
-                    Self::recv_reset_result(socket, report_error).map(|_| false)
-                }
-            }
-        })?;
-        if !readable {
-            return Ok(ReceiveAttempt::Ready(0));
-        }
-
-        // recv/recvmsg with zero capacity still observe readiness or EOF.
-        // read(2)'s zero-length shortcut belongs to the read entry point.
-        if user_remaining == 0 {
-            return Ok(ReceiveAttempt::Ready(0));
-        }
-
-        // User pages may fault and sleep. The call-local storage is admitted
-        // outside every socket lock, sized from queued data rather than the
-        // user's declared capacity. Keep the existing copy/consume transaction.
+        // Stage and check readiness together. Even a zero-length recv must
+        // observe EOF or a pending error before returning.
         let mut total = 0usize;
-        while total < user_remaining {
+        loop {
             let want = user_remaining - total;
             let mut span_boundary = false;
-            let staged = established.with_mut(|socket| {
+            let staged = established.with_recv(progress.owner, |socket| {
                 let span = progress.ordinary_span(socket, 0, want, false);
                 if !socket.can_recv() {
-                    return ReceiveAttempt::Ready(0);
+                    if total != 0 {
+                        return Ok(ReceiveAttempt::Ready(0));
+                    }
+                    return progress
+                        .owner
+                        .recv_empty(socket, false, report_error)
+                        .map(ReceiveAttempt::Ready);
                 }
                 let required = span.len.min(USER_RECV_STAGING_SIZE);
                 if staging.capacity() < required {
-                    return ReceiveAttempt::NeedBuffer(required);
+                    return Ok(ReceiveAttempt::NeedBuffer(required));
                 }
-                match socket.peek(required) {
-                    Ok(data) => {
-                        let size = data.len();
-                        span_boundary = span.boundary && size == span.len;
-                        staging.bytes_mut(size).copy_from_slice(data);
-                        ReceiveAttempt::Ready(size)
-                    }
-                    Err(_) => ReceiveAttempt::Ready(0),
+                if required == 0 {
+                    return Ok(ReceiveAttempt::Ready(0));
                 }
+                let data = socket
+                    .peek(required)
+                    .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?;
+                let size = data.len();
+                span_boundary = span.boundary && size == span.len;
+                staging.bytes_mut(size).copy_from_slice(data);
+                Ok(ReceiveAttempt::Ready(size))
             });
+            let staged = match staged {
+                Err(SystemError::EAGAIN_OR_EWOULDBLOCK) if total != 0 => break,
+                other => other?,
+            };
             let staged = match staged {
                 ReceiveAttempt::NeedBuffer(required) if total == 0 => {
                     return Ok(ReceiveAttempt::NeedBuffer(required));
@@ -661,38 +647,11 @@ impl TcpSocket {
                 *boundary = true;
                 break;
             }
-            if !committed {
+            if !committed || total == user_remaining {
                 break;
             }
         }
 
-        if total == 0 {
-            // The stack may have processed FIN/RST after the allocation-time readiness probe.
-            // Re-evaluate the terminal state instead of turning EOF into a spurious EAGAIN.
-            return established
-                .with_mut(|socket| {
-                    if socket.can_recv() {
-                        return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
-                    }
-                    if socket.may_recv() {
-                        if socket.pending_error().is_some() {
-                            return Self::recv_reset_result(socket, report_error);
-                        }
-                        return if progress.owner.is_recv_shutdown() {
-                            Ok(0)
-                        } else {
-                            Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
-                        };
-                    }
-                    match socket.recv(|_data| (0usize, ())) {
-                        Ok(()) | Err(smoltcp::socket::tcp::RecvError::Finished) => Ok(0),
-                        Err(smoltcp::socket::tcp::RecvError::InvalidState) => {
-                            Self::recv_reset_result(socket, report_error)
-                        }
-                    }
-                })
-                .map(ReceiveAttempt::Ready);
-        }
         Ok(ReceiveAttempt::Ready(total))
     }
 

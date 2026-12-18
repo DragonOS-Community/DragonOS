@@ -1564,6 +1564,27 @@ impl Established {
         }
     }
 
+    /// An empty read on a live stream cannot affect the transport deadline.
+    /// Check the raw queue under the same lock as the receive operation:
+    /// even a lone urgent byte can advance the receive head.
+    pub(super) fn with_recv<R>(
+        &self,
+        owner: &super::TcpSocket,
+        receive: impl FnOnce(&mut tcp::Socket<'static>) -> Result<R, SystemError>,
+    ) -> Result<R, SystemError> {
+        self.inner
+            .update_if(
+                |socket| {
+                    socket.recv_queue() != 0
+                        || !socket.may_recv()
+                        || socket.pending_error().is_some()
+                        || owner.is_recv_shutdown()
+                },
+                receive,
+            )
+            .unwrap_or(Err(SystemError::EAGAIN_OR_EWOULDBLOCK))
+    }
+
     pub fn with_mut<R, F: FnMut(&mut smoltcp::socket::tcp::Socket<'static>) -> R>(
         &self,
         f: F,

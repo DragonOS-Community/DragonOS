@@ -304,6 +304,21 @@ mod tests {
 
             set.record_deadline(handle, None);
             calls.store(0, Relaxed);
+            assert!(set.select_mut::<tcp::Socket>(|_| None).is_none());
+            assert_eq!(calls.swap(0, Relaxed), 1);
+            assert_eq!(set.earliest_deadline(), Ok(None));
+            calls.store(0, Relaxed);
+            let (selected, _) = set
+                .select_mut::<tcp::Socket>(|slots| {
+                    SocketSet::tcp_sockets(slots).next().map(|(h, _)| h)
+                })
+                .unwrap();
+            assert_eq!(selected, handle);
+            assert_eq!(calls.swap(0, Relaxed), 1);
+            assert_eq!(set.earliest_deadline(), Err(()));
+
+            set.record_deadline(handle, None);
+            calls.store(0, Relaxed);
             let _ = set.get_mut::<tcp::Socket>(handle);
             let edit = calls.swap(0, Relaxed);
             assert_eq!(set.earliest_deadline(), Err(()));

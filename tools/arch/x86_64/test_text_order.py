@@ -22,6 +22,36 @@ class TextOrderTests(unittest.TestCase):
 """
         self.assertEqual(text_order.symbols(elf), {16: [("_Ra.llvm.123", 4)]})
 
+    @patch.object(text_order.subprocess, "check_output")
+    def test_target_kind(self, nm):
+        elf = Mock()
+        elf.open = mock_open(
+            read_data=b"\x7fELF\x02\x01" + bytes(10) + b"\x02\x00\x3e\x00"
+        )
+        native = "0 R _default_kernel_load_base\n"
+        entry = "0 T pvm_pvh_entry\n"
+        pvm = entry + "0 a pvm_link_bias\n"
+        for markers in (native, entry, pvm, native + pvm):
+            nm.return_value = markers + "10 4 t _Ra"
+            for mode in (True, False):
+                if markers == (pvm if mode else native):
+                    self.assertIn(16, text_order.symbols(elf, pvm=mode))
+                else:
+                    with self.assertRaises(ValueError):
+                        text_order.symbols(elf, pvm=mode)
+
+    def test_pvm_layout(self):
+        script = (text_order.SCRIPT.parent / "pvm/link.lds").read_text()
+        output = text_order.render(script, ["_Ra"], pvm=True)
+        selector = "*(.text._Ra .text.unlikely._Ra .text.hot._Ra .ltext._Ra .ltext.unlikely._Ra .ltext.hot._Ra)"
+        self.assertLess(output.index("__text_no_patch_end"), output.index(selector))
+        self.assertLess(
+            output.index(selector), output.index("*(.text .text.* .ltext .ltext.*)")
+        )
+        self.assertEqual(output.replace(selector + "\n\t\t", ""), script)
+        with self.assertRaises(ValueError):
+            text_order.render(script, ["_Ra"])
+
     def test_first_use_with_aliases_and_gaps(self):
         table = {16: [("_Ra", 4), ("_Rb", 2)], 32: [("_Rc", 1)]}
         self.assertEqual(text_order.sampled_names(table, ["f", "14", "1f", "21"]), [])

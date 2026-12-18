@@ -281,6 +281,7 @@ impl Iterator for PortScan {
 pub struct PortManager {
     bindings: Mutex<Bindings>,
     next_id: AtomicU64,
+    passive_opens: AtomicU64,
 }
 
 impl Default for PortManager {
@@ -288,6 +289,7 @@ impl Default for PortManager {
         Self {
             bindings: Mutex::new(Bindings::default()),
             next_id: AtomicU64::new(1),
+            passive_opens: AtomicU64::new(0),
         }
     }
 }
@@ -433,6 +435,10 @@ impl Drop for TcpPortReservation {
 }
 
 impl TcpPortReservation {
+    pub(crate) fn passive_opens(&self) -> u64 {
+        self.identity.manager.passive_opens.load(Ordering::Acquire)
+    }
+
     /// A successful implicit source selection narrows a wildcard reservation
     /// without allocating a new port or repeating bind-time conflict checks.
     pub(crate) fn update_domain(&mut self, domain: TcpBindDomain) {
@@ -614,6 +620,13 @@ impl LifecycleObserver for PortObserver {
             State::SynSent
         });
         if mine.parent.is_some() {
+            // Invalidate empty listener snapshots before the transport can
+            // leave LISTEN. The bindings lock serializes all writers.
+            let opens = &self.identity.manager.passive_opens;
+            opens.store(
+                opens.load(Ordering::Relaxed).saturating_add(1),
+                Ordering::Release,
+            );
             mine.domain = Some(TcpBindDomain::new(local.addr, true));
         }
         mine.time_wait_reuse = None;

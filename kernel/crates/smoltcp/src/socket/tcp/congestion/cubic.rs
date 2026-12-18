@@ -41,7 +41,12 @@ pub struct Cubic {
 
 impl Cubic {
     pub(super) fn pause(&mut self, now: Instant) {
-        if let Epoch::Running(start) | Epoch::Recovery(start) = self.epoch {
+        // An ACK can drain the queue after a retransmission but before
+        // the next dispatch has applied the loss response.
+        if let Epoch::Recovery(start) = self.epoch {
+            self.pre_transmit(now.max(start));
+        }
+        if let Epoch::Running(start) = self.epoch {
             let elapsed = now.total_micros().saturating_sub(start.total_micros());
             self.epoch = Epoch::Paused(elapsed.max(0));
         }
@@ -362,6 +367,27 @@ mod test {
         c.on_duplicate_ack(now);
         c.pre_transmit(now);
         assert!(matches!(c.epoch, Epoch::Running(start) if start == now));
+    }
+
+    #[test]
+    fn final_ack_settles_pending_recovery_before_pause() {
+        let loss = Instant::from_millis(1000);
+        let ack = Instant::from_millis(1010);
+        let recovering = || {
+            let mut c = Cubic::new();
+            c.on_ack(loss, 1682, &RttEstimator::default());
+            c.on_retransmit(loss);
+            c
+        };
+        let mut reference = recovering();
+        reference.pre_transmit(ack);
+        let mut c = recovering();
+        assert!(reference.window() < c.window());
+        c.pause(ack);
+        assert_eq!(c.window(), reference.window());
+        c.post_transmit(Instant::from_millis(120000), 8);
+        assert_eq!(c.window(), reference.window());
+        assert_eq!(c.last_update_ms, 10);
     }
 
     #[test]

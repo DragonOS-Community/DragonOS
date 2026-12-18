@@ -79,6 +79,7 @@ impl InputPacket {
 
 #[derive(Debug, Default)]
 struct InputQueue {
+    head: Option<InputEvent>,
     events: Queue<InputEvent>,
     in_flight: usize,
     bytes: usize,
@@ -103,28 +104,88 @@ impl InputEvent {
 // Keep prepared events within the same small allocation class.
 const _: () = assert!(core::mem::size_of::<Node<InputEvent>>() <= 176);
 
+// A blocked input must return ahead of concurrent arrivals without allocation.
+enum PendingInput {
+    Head(InputEvent),
+    Queued(Box<Node<InputEvent>>),
+}
+
+impl PendingInput {
+    fn value(&self) -> &InputEvent {
+        match self {
+            Self::Head(event) => event,
+            Self::Queued(node) => node.value(),
+        }
+    }
+}
+
 impl InputQueue {
-    fn try_push(&mut self, event: Box<Node<InputEvent>>) -> Result<(), Box<Node<InputEvent>>> {
-        let bytes = event.value().bytes();
-        if self.events.len() + self.in_flight >= MAX_INPUT_PACKETS
+    fn front(&self) -> Option<&InputEvent> {
+        self.head.as_ref().or_else(|| self.events.front())
+    }
+
+    fn is_empty(&self) -> bool {
+        self.head.is_none() && self.events.is_empty()
+    }
+
+    fn admit(&mut self, event: &InputEvent) -> bool {
+        let bytes = event.bytes();
+        if self.events.len() + usize::from(self.head.is_some()) + self.in_flight
+            >= MAX_INPUT_PACKETS
             || bytes > MAX_INPUT_BYTES.saturating_sub(self.bytes)
         {
-            return Err(event);
+            return false;
         }
         self.bytes += bytes;
+        true
+    }
+
+    fn publish(queue: &SpinLock<Self>, event: InputEvent) -> bool {
+        {
+            let mut input = queue.lock();
+            // The poll lock allows one consumer. Keep the head reserved
+            // until completion so a retry can always restore its position.
+            if input.in_flight == 0 && input.is_empty() {
+                if !input.admit(&event) {
+                    return false;
+                }
+                input.head = Some(event);
+                return true;
+            }
+        }
+        // Prepare overflow storage outside the input lock. Publication
+        // order and capacity are decided under the lock after preparation.
+        let Ok(node) = Node::try_new(event) else {
+            return false;
+        };
+        let result = queue.lock().try_push(node);
+        result.is_ok()
+    }
+
+    fn try_push(&mut self, event: Box<Node<InputEvent>>) -> Result<(), Box<Node<InputEvent>>> {
+        if !self.admit(event.value()) {
+            return Err(event);
+        }
         self.events.push_node(event);
         Ok(())
     }
 
-    fn pop(&mut self) -> Option<Box<Node<InputEvent>>> {
-        let event = self.events.pop_node()?;
+    fn pop(&mut self) -> Option<PendingInput> {
+        let event = match self.head.take() {
+            Some(event) => PendingInput::Head(event),
+            None => PendingInput::Queued(self.events.pop_node()?),
+        };
         self.in_flight += 1;
         Some(event)
     }
 
-    fn requeue(&mut self, event: Box<Node<InputEvent>>) {
+    fn requeue(&mut self, event: PendingInput) {
         self.in_flight -= 1;
-        self.events.push_front_node(event);
+        debug_assert!(self.head.is_none());
+        match event {
+            PendingInput::Head(value) => self.head = Some(value),
+            PendingInput::Queued(node) => self.events.push_front_node(node),
+        }
     }
 
     fn complete(&mut self, event: &InputEvent) {
@@ -162,14 +223,7 @@ impl TcpStack {
     }
 
     fn queue_input(&self, event: InputEvent) {
-        let Ok(event) = Node::try_new(event) else {
-            return;
-        };
-        // In-flight events retain both admission and their original node, so
-        // blocked packets return before later feedback/data without allocation.
-        // Keep rejected ownership outside the guard for unlocked retirement.
-        let result = self.input.lock().try_push(event);
-        if result.is_ok() {
+        if InputQueue::publish(&self.input, event) {
             self.request_poll();
         }
     }
@@ -530,7 +584,7 @@ impl TcpStack {
                 // Keep the bounded control budget without allowing later data
                 // to overtake a feedback event left at the front.
                 if feedback_count == POLL_BUDGET / 2
-                    && matches!(input.events.front(), Some(InputEvent::Feedback(_)))
+                    && matches!(input.front(), Some(InputEvent::Feedback(_)))
                 {
                     break;
                 }
@@ -600,7 +654,7 @@ impl TcpStack {
             let drained = {
                 let mut input = self.input.lock();
                 input.complete(event.value());
-                input.events.is_empty()
+                input.is_empty()
             };
             // Keep the current route and protocol view through egress. Events
             // queued after this check publish their own poll request.
@@ -647,7 +701,7 @@ impl TcpStack {
                 && !snapshot_failed
                 && (poll_at.is_some_and(|at| at <= now) || {
                     let input = self.input.lock();
-                    !input.events.is_empty()
+                    !input.is_empty()
                 });
         let output = poll_guard.drain(&namespace, POLL_BUDGET);
         immediate |= output.immediate;
@@ -736,20 +790,45 @@ mod input_queue_tests {
     }
 
     #[test]
+    fn inline_retry_precedes_arrivals_and_head_is_reused_only_after_drain() {
+        let queue = SpinLock::new(InputQueue::default());
+        let publish = |bytes| InputQueue::publish(&queue, packet(bytes).into_value());
+        assert!(publish(1));
+        let first = queue.lock().pop().unwrap();
+        assert!(matches!(first, PendingInput::Head(_)));
+        assert!(publish(2));
+        queue.lock().requeue(first);
+        let first = queue.lock().pop().unwrap();
+        assert_eq!(first.value().bytes(), 1);
+        queue.lock().complete(first.value());
+        assert!(publish(3));
+        for bytes in [2, 3] {
+            let event = queue.lock().pop().unwrap();
+            assert!(matches!(event, PendingInput::Queued(_)));
+            assert_eq!(event.value().bytes(), bytes);
+            queue.lock().complete(event.value());
+        }
+        assert_eq!(queue.lock().bytes, 0);
+        assert!(publish(4));
+        assert!(matches!(queue.lock().front(), Some(InputEvent::Packet(_))));
+        assert!(queue.lock().events.is_empty());
+    }
+
+    #[test]
     fn in_flight_event_retains_count_and_bytes_until_complete() {
         let mut input = InputQueue::default();
         for _ in 0..MAX_INPUT_PACKETS {
             input.try_push(packet(64)).unwrap();
         }
         let event = input.pop().unwrap();
-        let address = event.as_ref() as *const Node<InputEvent>;
+        let address = event.value() as *const InputEvent;
         assert_eq!(input.in_flight, 1);
         assert_eq!(input.bytes, MAX_INPUT_PACKETS * 64);
         assert!(input.try_push(packet(64)).is_err());
         input.requeue(event);
         assert_eq!(input.in_flight, 0);
         let event = input.pop().unwrap();
-        assert_eq!(event.as_ref() as *const Node<InputEvent>, address);
+        assert_eq!(event.value() as *const InputEvent, address);
         input.complete(event.value());
         drop(event);
         assert_eq!(input.bytes, (MAX_INPUT_PACKETS - 1) * 64);
@@ -759,7 +838,7 @@ mod input_queue_tests {
         }
         assert_eq!(input.in_flight, 0);
         assert_eq!(input.bytes, 0);
-        assert!(input.events.is_empty());
+        assert!(input.is_empty());
     }
 
     #[test]
@@ -801,7 +880,7 @@ mod input_queue_tests {
         }
         assert_eq!(input.bytes, 0);
         assert_eq!(input.in_flight, 0);
-        assert!(input.events.is_empty());
+        assert!(input.is_empty());
     }
 
     #[test]

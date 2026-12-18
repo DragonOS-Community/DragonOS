@@ -267,21 +267,15 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         self.window() == 0
     }
 
-    /// Shorthand for `(self.read + idx) % self.capacity()` with an
-    /// additional check to ensure that the capacity is not zero.
+    /// A validated offset spans at most one lap, including the end of the window.
     fn get_idx(&self, idx: usize) -> usize {
-        let len = self.capacity();
-        if len > 0 {
-            (self.read_at + idx) % len
+        debug_assert!(idx <= self.capacity());
+        let until_end = self.capacity() - self.read_at;
+        if idx < until_end {
+            self.read_at + idx
         } else {
-            0
+            idx - until_end
         }
-    }
-
-    /// Shorthand for `(self.read + idx) % self.capacity()` with no
-    /// additional checks to ensure the capacity is not zero.
-    fn get_idx_unchecked(&self, idx: usize) -> usize {
-        (self.read_at + idx) % self.capacity()
     }
 }
 
@@ -298,7 +292,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             return Err(Full);
         }
 
-        let index = self.get_idx_unchecked(self.length);
+        let index = self.get_idx(self.length);
         let res = f(&mut self.storage[index]);
         if res.is_ok() {
             self.length += 1;
@@ -324,7 +318,7 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             return Err(Empty);
         }
 
-        let next_at = self.get_idx_unchecked(1);
+        let next_at = self.get_idx(1);
         let res = f(&mut self.storage[self.read_at]);
 
         if res.is_ok() {
@@ -396,6 +390,9 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             buf[..size].copy_from_slice(&data[..size]);
             (size, &data[size..])
         });
+        if data.is_empty() {
+            return size_1;
+        }
         let (size_2, ()) = self.enqueue_many_with(|buf| {
             let size = cmp::min(buf.len(), data.len());
             buf[..size].copy_from_slice(&data[..size]);
@@ -418,11 +415,10 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
         let max_size = cmp::min(self.len(), capacity - self.read_at);
         let (size, result) = f(&mut self.storage[self.read_at..self.read_at + max_size]);
         assert!(size <= max_size);
-        self.read_at = if capacity > 0 {
-            (self.read_at + size) % capacity
-        } else {
-            0
-        };
+        self.read_at += size;
+        if self.read_at == capacity {
+            self.read_at = 0;
+        }
         self.length -= size;
         (size, result)
     }
@@ -453,6 +449,9 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             data[..size].copy_from_slice(&buf[..size]);
             (size, &mut data[size..])
         });
+        if data.is_empty() {
+            return size_1;
+        }
         let (size_2, ()) = self.dequeue_many_with(|buf| {
             let size = cmp::min(buf.len(), data.len());
             data[..size].copy_from_slice(&buf[..size]);
@@ -469,11 +468,11 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     /// at the given offset past the last allocated element, and up to the given size.
     #[must_use]
     pub fn get_unallocated(&mut self, offset: usize, mut size: usize) -> &mut [T] {
-        let start_at = self.get_idx(self.length + offset);
         // We can't access past the end of unallocated data.
         if offset > self.window() {
             return &mut [];
         }
+        let start_at = self.get_idx(self.length + offset);
         // We can't enqueue more than there is free space.
         let clamped_window = self.window() - offset;
         if size > clamped_window {
@@ -502,6 +501,9 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             slice.copy_from_slice(&data[..slice_len]);
             (slice_len, offset + slice_len, &data[slice_len..])
         };
+        if data.is_empty() {
+            return size_1;
+        }
         let size_2 = {
             let slice = self.get_unallocated(offset, data.len());
             let slice_len = slice.len();
@@ -524,11 +526,11 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
     /// at the given offset past the first allocated element, and up to the given size.
     #[must_use]
     pub fn get_allocated(&self, offset: usize, mut size: usize) -> &[T] {
-        let start_at = self.get_idx(offset);
         // We can't read past the end of the allocated data.
         if offset > self.length {
             return &mut [];
         }
+        let start_at = self.get_idx(offset);
         // We can't read more than we have allocated.
         let clamped_length = self.length - offset;
         if size > clamped_length {
@@ -556,6 +558,9 @@ impl<'a, T: 'a> RingBuffer<'a, T> {
             data[..slice.len()].copy_from_slice(slice);
             (slice.len(), offset + slice.len(), &mut data[slice.len()..])
         };
+        if data.is_empty() {
+            return size_1;
+        }
         let size_2 = {
             let slice = self.get_allocated(offset, data.len());
             data[..slice.len()].copy_from_slice(slice);
@@ -584,6 +589,24 @@ impl<'a, T: 'a> From<ManagedSlice<'a, T>> for RingBuffer<'a, T> {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn bounded_offsets_wrap_once() {
+        for capacity in 0..=9 {
+            let mut storage = [0u8; 9];
+            let mut ring = RingBuffer::new(&mut storage[..capacity]);
+            for head in 0..capacity.max(1) {
+                ring.read_at = head;
+                for offset in 0..=capacity {
+                    let expected = (head + offset) % capacity.max(1);
+                    assert_eq!(ring.get_idx(offset), expected);
+                }
+            }
+            assert_eq!(ring.enqueue_slice(b"x"), capacity.min(1));
+            assert!(ring.get_unallocated(usize::MAX, 1).is_empty());
+            assert!(ring.get_allocated(usize::MAX, 1).is_empty());
+        }
+    }
 
     #[test]
     fn test_buffer_length_changes() {

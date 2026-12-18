@@ -432,6 +432,14 @@ impl Timer {
         }
     }
 
+    // A peer FIN closes only the receive side. Keep both timeout and
+    // fast retransmission until all transmitted sequence space is ACKed.
+    fn refresh_idle(&mut self, now: Instant, keep_alive: Option<Duration>, ack_all: bool) {
+        if ack_all || !self.is_retransmit() {
+            self.set_for_idle(now, keep_alive);
+        }
+    }
+
     fn set_keep_alive(&mut self, enabled: bool) {
         if let Timer::Idle { keep_alive_at } = self {
             if !enabled {
@@ -3337,12 +3345,8 @@ impl<'a> Socket<'a> {
                 self.timer.set_for_idle(cx.now(), self.keep_alive);
             }
 
-            // ACK packets in ESTABLISHED state reset the retransmit timer,
-            // except for duplicate ACK packets which preserve it.
-            (State::Established, TcpControl::None) => {
-                if !self.timer.is_retransmit() || ack_all {
-                    self.timer.set_for_idle(cx.now(), self.keep_alive);
-                }
+            (State::Established | State::CloseWait, TcpControl::None) => {
+                self.timer.refresh_idle(cx.now(), self.keep_alive, ack_all);
             }
 
             // FIN packets in ESTABLISHED state indicate the remote side has closed.
@@ -3350,7 +3354,7 @@ impl<'a> Socket<'a> {
                 self.remote_seq_no += 1;
                 self.rx_fin_received = true;
                 self.set_state(State::CloseWait);
-                self.timer.set_for_idle(cx.now(), self.keep_alive);
+                self.timer.refresh_idle(cx.now(), self.keep_alive, ack_all);
             }
 
             // ACK packets in FIN-WAIT-1 state change it to FIN-WAIT-2, if we've already
@@ -3374,7 +3378,7 @@ impl<'a> Socket<'a> {
                     self.timer.set_for_close(cx.now());
                 } else {
                     self.set_state(State::Closing);
-                    self.timer.set_for_idle(cx.now(), self.keep_alive);
+                    self.timer.refresh_idle(cx.now(), self.keep_alive, ack_all);
                 }
             }
 
@@ -3397,13 +3401,8 @@ impl<'a> Socket<'a> {
                     self.set_state(State::TimeWait);
                     self.timer.set_for_close(cx.now());
                 } else {
-                    self.timer.set_for_idle(cx.now(), self.keep_alive);
+                    self.timer.refresh_idle(cx.now(), self.keep_alive, ack_all);
                 }
-            }
-
-            // ACK packets in CLOSE-WAIT state reset the retransmit timer.
-            (State::CloseWait, TcpControl::None) => {
-                self.timer.set_for_idle(cx.now(), self.keep_alive);
             }
 
             // ACK packets in LAST-ACK state change it to CLOSED.
@@ -3413,7 +3412,7 @@ impl<'a> Socket<'a> {
                     self.set_state(State::Closed);
                     self.tuple = None;
                 } else {
-                    self.timer.set_for_idle(cx.now(), self.keep_alive);
+                    self.timer.refresh_idle(cx.now(), self.keep_alive, ack_all);
                 }
             }
 
@@ -3467,11 +3466,11 @@ impl<'a> Socket<'a> {
             // 2. If exactly 3 duplicate ACKs received, set for fast retransmit
             // 3. Update the last received ACK (self.local_rx_last_ack)
             match self.local_rx_last_ack {
-                // Duplicate ACK if payload empty and ACK doesn't move send window ->
+                // Duplicate ACK if segment empty and ACK doesn't move send window ->
                 // Increment duplicate ACK count and set for retransmit if we just received
                 // the third duplicate ACK
                 Some(last_rx_ack)
-                    if repr.payload.is_empty()
+                    if repr.is_empty()
                         && last_rx_ack == ack_number
                         && ack_number < self.send_sequence_end()
                         && !is_window_update =>
@@ -8372,6 +8371,9 @@ mod test {
                 ..RECV_TEMPL
             }]
         );
+        let mut expected = socket_closing();
+        assert!(s.timer.is_retransmit());
+        expected.timer = s.timer;
         send!(
             s,
             TcpRepr {
@@ -8383,7 +8385,7 @@ mod test {
             }
         );
         assert_eq!(s.state, State::Closing);
-        sanity!(s, socket_closing());
+        sanity!(s, expected);
     }
 
     #[test]
@@ -9579,6 +9581,147 @@ mod test {
             payload:    &b"ABCDEF"[..],
             ..RECV_TEMPL
         }));
+    }
+
+    #[cfg(feature = "socket-tcp-cubic")]
+    #[test]
+    fn cubic_waits_for_fast_retransmission_before_leaving_slow_start() {
+        for fin in [false, true] {
+            let mut s = socket_established();
+            s.set_congestion_control(CongestionControl::Cubic);
+            let threshold = s.ssthresh();
+            let ack = TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            };
+            send!(s, time 0, ack);
+            s.send_slice(b"data").unwrap();
+            let data = TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: b"data",
+                ..RECV_TEMPL
+            };
+            recv!(s, time 1, Ok(data));
+            for at in [10, 20] {
+                send!(s, time at, ack);
+                assert_eq!(s.ssthresh(), threshold);
+                recv_nothing!(s, time at);
+            }
+            if fin {
+                let pending = s.timer;
+                send!(s, time 30, TcpRepr {
+                    control: TcpControl::Fin,
+                    ..ack
+                });
+                assert_eq!(s.state, State::CloseWait);
+                assert_eq!(s.timer, pending);
+            } else {
+                send!(s, time 30, ack);
+                recv!(s, time 31, Ok(data));
+                assert!(s.ssthresh() < threshold);
+            }
+        }
+    }
+
+    #[test]
+    fn peer_fin_preserves_retransmission_until_data_is_acked() {
+        for fast in [false, true] {
+            let mut s = socket_established();
+            s.send_slice(b"data").unwrap();
+            recv!(s, time 1, Ok(TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1),
+                payload: b"data",
+                ..RECV_TEMPL
+            }));
+            if fast {
+                s.timer.set_for_fast_retransmit();
+            }
+            let pending = s.timer;
+            assert!(pending.is_retransmit());
+            send!(s, time 2, TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 3),
+                ..SEND_TEMPL
+            });
+            assert_eq!(s.state, State::CloseWait);
+            assert_eq!(s.timer, pending);
+            let ack = TcpRepr {
+                seq_number: REMOTE_SEQ + 2,
+                ack_number: Some(LOCAL_SEQ + 3),
+                ..SEND_TEMPL
+            };
+            send!(s, time 3, ack);
+            assert_eq!(s.timer, pending);
+            send!(s, time 4, TcpRepr {
+                ack_number: Some(LOCAL_SEQ + 5),
+                ..ack
+            });
+            assert!(!s.timer.is_retransmit());
+        }
+    }
+
+    #[test]
+    fn data_ack_still_allows_an_unsent_fin() {
+        let mut s = socket_established();
+        s.send_slice(b"x").unwrap();
+        recv!(s, time 1, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: b"x",
+            ..RECV_TEMPL
+        }));
+        s.close();
+        send!(s, time 2, TcpRepr {
+            control: TcpControl::Fin,
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 2),
+            ..SEND_TEMPL
+        });
+        assert!(!s.timer.is_retransmit());
+        recv!(s, time 3, Ok(TcpRepr {
+            control: TcpControl::Fin,
+            seq_number: LOCAL_SEQ + 2,
+            ack_number: Some(REMOTE_SEQ + 2),
+            ..RECV_TEMPL
+        }));
+        assert!(s.timer.is_retransmit());
+    }
+
+    #[test]
+    fn duplicate_ack_preserves_outstanding_fin_timer() {
+        for mut s in [socket_fin_wait_1(), socket_last_ack()] {
+            let first = s.state == State::FinWait1;
+            let seq = s.remote_seq_no;
+            recv!(s, time 1, Ok(TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(seq),
+                ..RECV_TEMPL
+            }));
+            let pending = s.timer;
+            assert!(pending.is_retransmit());
+            if first {
+                send!(s, time 2, TcpRepr {
+                    control: TcpControl::Fin,
+                    seq_number: seq,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    ..SEND_TEMPL
+                });
+                assert_eq!(s.state, State::Closing);
+                assert_eq!(s.timer, pending);
+            }
+            let seq = s.remote_seq_no;
+            send!(s, time 3, TcpRepr {
+                seq_number: seq,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            });
+            assert_eq!(s.timer, pending);
+        }
     }
 
     #[test]

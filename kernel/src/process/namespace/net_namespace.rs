@@ -35,7 +35,7 @@ use crate::process::kthread::{KernelThreadClosure, KernelThreadMechanism};
 use crate::process::namespace::{nsproxy::NsProxy, NamespaceOps, NamespaceType};
 use crate::process::ProcessControlBlock;
 use crate::process::ProcessManager;
-use crate::rcu::{RcuArcSlot, RcuOptionArcSlot};
+use crate::rcu::RcuOptionArcSlot;
 use crate::time::{Duration, Instant};
 use crate::{
     driver::net::napi::{napi_is_disabled, napi_schedule, NapiScheduleResult},
@@ -280,7 +280,7 @@ pub struct NetNamespace {
     tcp_stack: Arc<crate::net::tcp_stack::TcpStack>,
     pub(crate) raw_ingress: spin::Once<Box<crate::net::socket::inet::raw::RawIngress>>,
     /// Lock-free read-side snapshot for AF_PACKET delivery from NAPI context.
-    packet_sockets: RcuArcSlot<PacketSocketRegistrySnapshot>,
+    packet_sockets: RcuOptionArcSlot<PacketSocketRegistrySnapshot>,
     /// Serializes all plain/fanout topology updates and owns group IDs.
     packet_sockets_writer: Mutex<PacketSocketRegistryWriter>,
     packet_sockets_need_cleanup: AtomicBool,
@@ -326,11 +326,47 @@ pub struct NetNamespace {
     default_iface: RcuOptionArcSlot<DefaultIfaceRef>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct PacketSocketRegistrySnapshot {
     sockets: Vec<Weak<PacketSocket>>,
     groups: Vec<Arc<FanoutGroup>>,
-    live_receiver_count: usize,
+}
+
+/// Pins one topology across frame preparation without holding an RCU guard.
+pub(crate) struct PacketTap<'a> {
+    namespace: &'a NetNamespace,
+    snapshot: Arc<PacketSocketRegistrySnapshot>,
+}
+
+impl PacketTap<'_> {
+    /// Deliver an ingress frame without taking a sleeping lock or allocating a
+    /// temporary registry copy in the NAPI read-side path.
+    ///
+    /// The single snapshot contains both plain sockets and immutable fanout
+    /// groups, so a join/close transition cannot expose a socket in both (or
+    /// neither) topology to one reader.
+    pub(crate) fn deliver(self, ingress: PacketIngressMetadata, frame: &[u8]) {
+        let snapshot = self.snapshot;
+        let mut stale = false;
+        for socket in snapshot.sockets.iter() {
+            match socket.upgrade() {
+                Some(socket) if socket.is_packet_registry_active() => {
+                    socket.deliver(ingress, frame);
+                }
+                Some(_) | None => stale = true,
+            }
+        }
+        let mut protocol_cache = None;
+        let mut flow_hash_cache = None;
+        for group in snapshot.groups.iter() {
+            if group.deliver(ingress, frame, &mut protocol_cache, &mut flow_hash_cache) {
+                stale = true;
+            }
+        }
+        if stale {
+            self.namespace.request_packet_socket_cleanup();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1627,7 +1663,7 @@ impl NetNamespace {
                 self_ref.clone(),
                 bounds,
             )),
-            packet_sockets: RcuArcSlot::new(Arc::new(PacketSocketRegistrySnapshot::default())),
+            packet_sockets: RcuOptionArcSlot::new_none(),
             packet_sockets_writer: Mutex::new(PacketSocketRegistryWriter::new()),
             packet_sockets_need_cleanup: AtomicBool::new(false),
             bridge_mtu_needs_recovery: AtomicBool::new(false),
@@ -1694,7 +1730,7 @@ impl NetNamespace {
                 self_ref.clone(),
                 bounds,
             )),
-            packet_sockets: RcuArcSlot::new(Arc::new(PacketSocketRegistrySnapshot::default())),
+            packet_sockets: RcuOptionArcSlot::new_none(),
             packet_sockets_writer: Mutex::new(PacketSocketRegistryWriter::new()),
             packet_sockets_need_cleanup: AtomicBool::new(false),
             bridge_mtu_needs_recovery: AtomicBool::new(false),
@@ -1836,17 +1872,20 @@ impl NetNamespace {
     pub fn register_packet_socket(&self, socket: Weak<PacketSocket>) -> Result<(), SystemError> {
         let writer = self.packet_sockets_writer.lock();
         let current = self.packet_sockets.load();
+        let entries = current
+            .as_ref()
+            .map_or(&[][..], |snapshot| snapshot.sockets.as_slice());
         let mut sockets = Vec::new();
         sockets
-            .try_reserve_exact(current.sockets.len().saturating_add(1))
+            .try_reserve_exact(entries.len().saturating_add(1))
             .map_err(|_| SystemError::ENOMEM)?;
-        sockets.extend(current.sockets.iter().cloned());
+        sockets.extend(entries.iter().cloned());
         sockets.retain(|entry| entry.upgrade().is_some());
         if !sockets.iter().any(|entry| Weak::ptr_eq(entry, &socket)) {
             sockets.push(socket);
         }
         let snapshot = self.prepare_packet_topology_update(&writer, sockets, None)?;
-        self.commit_packet_topology(snapshot);
+        self.packet_sockets.store_deferred(snapshot);
         Ok(())
     }
 
@@ -1921,7 +1960,13 @@ impl NetNamespace {
             .as_ref()
             .and_then(|socket| socket.fanout_group_id());
         let mut writer = self.packet_sockets_writer.lock();
-        let current = self.packet_sockets.load();
+        let Some(current) = self.packet_sockets.load() else {
+            // Cleanup may already have retired the last inactive member.
+            if let Some(socket) = socket_arc {
+                socket.clear_fanout_membership();
+            }
+            return Ok(());
+        };
         let mut sockets = Vec::new();
         sockets
             .try_reserve_exact(current.sockets.len())
@@ -1934,7 +1979,7 @@ impl NetNamespace {
             None => None,
         };
         let snapshot = self.prepare_packet_topology_update(&writer, sockets, update.as_ref())?;
-        self.commit_packet_topology(snapshot);
+        self.packet_sockets.store_deferred(snapshot);
         if let Some((id, replacement)) = update {
             if replacement.member_count() == 0 {
                 writer.by_id.remove(&id);
@@ -1957,7 +2002,9 @@ impl NetNamespace {
             return PacketSocketCleanupResult::Complete;
         }
         let mut writer = self.packet_sockets_writer.lock();
-        let current = self.packet_sockets.load();
+        let Some(current) = self.packet_sockets.load() else {
+            return PacketSocketCleanupResult::Complete;
+        };
         let mut sockets = Vec::new();
         if sockets.try_reserve_exact(current.sockets.len()).is_err() {
             self.packet_sockets_need_cleanup
@@ -2001,7 +2048,7 @@ impl NetNamespace {
                 .store(true, Ordering::Release);
             return PacketSocketCleanupResult::AllocationFailed;
         };
-        self.commit_packet_topology(snapshot);
+        self.packet_sockets.store_deferred(snapshot);
         for (id, replacement) in updates {
             if replacement.member_count() == 0 {
                 writer.by_id.remove(&id);
@@ -2017,37 +2064,15 @@ impl NetNamespace {
         }
     }
 
-    /// Deliver an ingress frame without taking a sleeping lock or allocating a
-    /// temporary registry copy in the NAPI read-side path.
-    ///
-    /// The single snapshot contains both plain sockets and immutable fanout
-    /// groups, so a join/close transition cannot expose a socket in both (or
-    /// neither) topology to one reader.
-    pub(crate) fn deliver_to_packet_sockets(&self, ingress: PacketIngressMetadata, frame: &[u8]) {
-        let snapshot = self.packet_sockets.load();
-        let mut stale = false;
-        for socket in snapshot.sockets.iter() {
-            match socket.upgrade() {
-                Some(socket) if socket.is_packet_registry_active() => {
-                    socket.deliver(ingress, frame);
-                }
-                Some(_) | None => stale = true,
-            }
-        }
-        let mut protocol_cache = None;
-        let mut flow_hash_cache = None;
-        for group in snapshot.groups.iter() {
-            if group.deliver(ingress, frame, &mut protocol_cache, &mut flow_hash_cache) {
-                stale = true;
-            }
-        }
-        if stale {
-            self.request_packet_socket_cleanup();
-        }
+    pub(crate) fn packet_tap(&self) -> Option<PacketTap<'_>> {
+        self.packet_sockets.load().map(|snapshot| PacketTap {
+            namespace: self,
+            snapshot,
+        })
     }
 
     pub fn has_packet_sockets(&self) -> bool {
-        self.packet_sockets.load().live_receiver_count != 0
+        self.packet_sockets.load().is_some()
     }
 
     /// Join (creating if necessary) a fanout group.
@@ -2065,7 +2090,7 @@ impl NetNamespace {
             return Err(SystemError::EALREADY);
         }
         let socket_ref = socket.self_ref();
-        let current = self.packet_sockets.load();
+        let current = self.packet_sockets.load().ok_or(SystemError::EINVAL)?;
         if !current
             .sockets
             .iter()
@@ -2146,7 +2171,7 @@ impl NetNamespace {
                 return Err(err);
             }
         };
-        self.commit_packet_topology(prepared);
+        self.packet_sockets.store_deferred(prepared);
         writer.by_id.insert(group.id, group.clone());
         socket.set_fanout_membership(membership_value(&group));
         Ok(())
@@ -2158,7 +2183,7 @@ impl NetNamespace {
         current: &PacketSocketRegistrySnapshot,
         socket: &Weak<PacketSocket>,
         replacement: Arc<FanoutGroup>,
-    ) -> Result<Arc<PacketSocketRegistrySnapshot>, SystemError> {
+    ) -> Result<Option<Arc<PacketSocketRegistrySnapshot>>, SystemError> {
         let mut sockets = Vec::new();
         sockets
             .try_reserve_exact(current.sockets.len())
@@ -2188,17 +2213,7 @@ impl NetNamespace {
         if !replaced {
             groups.push(replacement);
         }
-        let live_receiver_count = sockets.len()
-            + groups
-                .iter()
-                .map(|group| group.member_count())
-                .sum::<usize>();
-        Arc::try_new(PacketSocketRegistrySnapshot {
-            sockets,
-            groups,
-            live_receiver_count,
-        })
-        .map_err(|_| SystemError::ENOMEM)
+        Self::try_packet_topology(sockets, groups)
     }
 
     fn prepare_packet_topology_update(
@@ -2206,7 +2221,7 @@ impl NetNamespace {
         writer: &PacketSocketRegistryWriter,
         sockets: Vec<Weak<PacketSocket>>,
         update: Option<&(u16, Arc<FanoutGroup>)>,
-    ) -> Result<Arc<PacketSocketRegistrySnapshot>, SystemError> {
+    ) -> Result<Option<Arc<PacketSocketRegistrySnapshot>>, SystemError> {
         let mut groups = Vec::new();
         groups
             .try_reserve_exact(writer.by_id.len())
@@ -2227,22 +2242,15 @@ impl NetNamespace {
     fn try_packet_topology(
         sockets: Vec<Weak<PacketSocket>>,
         groups: Vec<Arc<FanoutGroup>>,
-    ) -> Result<Arc<PacketSocketRegistrySnapshot>, SystemError> {
-        let live_receiver_count = sockets.len()
-            + groups
-                .iter()
-                .map(|group| group.member_count())
-                .sum::<usize>();
-        Arc::try_new(PacketSocketRegistrySnapshot {
-            sockets,
-            groups,
-            live_receiver_count,
-        })
-        .map_err(|_| SystemError::ENOMEM)
-    }
-
-    fn commit_packet_topology(&self, snapshot: Arc<PacketSocketRegistrySnapshot>) {
-        self.packet_sockets.store_deferred(snapshot);
+    ) -> Result<Option<Arc<PacketSocketRegistrySnapshot>>, SystemError> {
+        // Keep stale entries visible until the cleanup worker retires them.
+        // Only a physically empty topology can bypass RCU on both RX and TX.
+        if sockets.is_empty() && groups.is_empty() {
+            return Ok(None);
+        }
+        Arc::try_new(PacketSocketRegistrySnapshot { sockets, groups })
+            .map(Some)
+            .map_err(|_| SystemError::ENOMEM)
     }
 
     #[inline]

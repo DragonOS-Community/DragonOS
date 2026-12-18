@@ -257,7 +257,9 @@ pub fn classify_packet(frame: &[u8], iface: &Arc<dyn Iface>) -> PacketType {
 /// Common AF_PACKET tap for Ethernet netdevices.
 pub fn deliver_to_packet_sockets(iface: &Arc<dyn Iface>, frame: &[u8], pkt_type: PacketType) {
     if let Some(netns) = iface.net_namespace() {
-        netns.deliver_to_packet_sockets(PacketIngressMetadata::from_iface(iface, pkt_type), frame);
+        if let Some(tap) = netns.packet_tap() {
+            tap.deliver(PacketIngressMetadata::from_iface(iface, pkt_type), frame);
+        }
     }
 }
 
@@ -270,6 +272,12 @@ pub fn packet_sockets_active(iface: &Arc<dyn Iface>) -> bool {
 /// DragonOS loopback uses smoltcp's IP medium. Linux AF_PACKET exposes a
 /// link-layer view, so synthesize the minimal loopback Ethernet header here.
 pub fn deliver_ip_to_packet_sockets(iface: &Arc<dyn Iface>, packet: &[u8], pkt_type: PacketType) {
+    let Some(netns) = iface.net_namespace() else {
+        return;
+    };
+    let Some(tap) = netns.packet_tap() else {
+        return;
+    };
     let protocol = match packet.first().map(|byte| byte >> 4) {
         Some(4) => eth_protocol::ETH_P_IP,
         Some(6) => eth_protocol::ETH_P_IPV6,
@@ -282,7 +290,7 @@ pub fn deliver_ip_to_packet_sockets(iface: &Arc<dyn Iface>, packet: &[u8], pkt_t
     frame.resize(12, 0);
     frame.extend_from_slice(&protocol.to_be_bytes());
     frame.extend_from_slice(packet);
-    deliver_to_packet_sockets(iface, &frame, pkt_type);
+    tap.deliver(PacketIngressMetadata::from_iface(iface, pkt_type), &frame);
 }
 
 impl Socket for PacketSocket {

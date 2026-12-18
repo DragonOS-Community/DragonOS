@@ -487,16 +487,28 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
     /// This function may panic if the handle does not belong to this socket set
     /// or the socket has the wrong type.
     pub fn get_mut<T: AnySocket<'a>>(&mut self, handle: SocketHandle) -> &mut T {
+        self.select_mut(|_| Some(handle)).unwrap().1
+    }
+
+    // Keep lookup and deadline invalidation on the same storage borrow.
+    fn select_mut<T: AnySocket<'a>>(
+        &mut self,
+        select: impl FnOnce(&[SocketStorage<'a>]) -> Option<SocketHandle>,
+    ) -> Option<(SocketHandle, &mut T)> {
         let slots = &mut self.sockets[..];
+        let handle = select(slots)?;
+        assert!(
+            slots[handle.0].inner.is_some(),
+            "handle does not refer to a valid socket"
+        );
         #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
-        if self.indexed && slots[handle.0].inner.is_some() {
+        if self.indexed {
             Self::mark_dirty(slots, handle);
         }
-        match slots[handle.0].inner.as_mut() {
-            Some(item) => T::downcast_mut(&mut item.socket)
-                .expect("handle refers to a socket of a wrong type"),
-            None => panic!("handle does not refer to a valid socket"),
-        }
+        let item = slots[handle.0].inner.as_mut().unwrap();
+        let socket =
+            T::downcast_mut(&mut item.socket).expect("handle refers to a socket of a wrong type");
+        Some((handle, socket))
     }
 
     /// Remove a socket from the set, without changing its state.
@@ -519,29 +531,33 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
     // A dispatch handle must select the slot just inspected. Item metadata
     // is mutable, and filtering vacant slots before numbering would shift it.
     #[cfg(feature = "socket-tcp")]
-    fn tcp_sockets(&self) -> impl Iterator<Item = (SocketHandle, &crate::socket::tcp::Socket<'a>)> {
-        self.sockets.iter().enumerate().filter_map(|(index, slot)| {
+    fn tcp_sockets<'s>(
+        slots: &'s [SocketStorage<'a>],
+    ) -> impl Iterator<Item = (SocketHandle, &'s crate::socket::tcp::Socket<'a>)> {
+        slots.iter().enumerate().filter_map(|(index, slot)| {
             let socket = crate::socket::tcp::Socket::downcast(&slot.inner.as_ref()?.socket)?;
             Some((SocketHandle(index), socket))
         })
     }
 
     #[cfg(feature = "socket-tcp")]
-    pub(super) fn find_tcp_socket(
-        &self,
+    pub(super) fn find_tcp_socket_mut(
+        &mut self,
         cx: &mut crate::iface::Context,
         meta: crate::phy::PacketMeta,
         ip: &crate::wire::IpRepr,
         tcp: &crate::wire::TcpRepr<'_>,
         listening: bool,
         eligible: impl Fn(&crate::socket::tcp::Socket<'a>) -> bool,
-    ) -> Option<SocketHandle> {
-        self.tcp_sockets().find_map(|(handle, socket)| {
-            (socket.is_listening() == listening
-                && socket.accepts_ingress(meta)
-                && socket.accepts(cx, ip, tcp)
-                && eligible(socket))
-            .then_some(handle)
+    ) -> Option<(SocketHandle, &mut crate::socket::tcp::Socket<'a>)> {
+        self.select_mut(|slots| {
+            Self::tcp_sockets(slots).find_map(|(handle, socket)| {
+                (socket.is_listening() == listening
+                    && socket.accepts_ingress(meta)
+                    && socket.accepts(cx, ip, tcp)
+                    && eligible(socket))
+                .then_some(handle)
+            })
         })
     }
 

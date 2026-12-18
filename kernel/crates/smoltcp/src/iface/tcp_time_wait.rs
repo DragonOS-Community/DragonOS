@@ -149,7 +149,7 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
             return Err(tcp::ConnectError::Unaddressable);
         }
         let device = socket.active_open_device();
-        let mut matching = self.tcp_sockets().filter_map(|(h, s)| {
+        let mut matching = Self::tcp_sockets(&self.sockets).filter_map(|(h, s)| {
             (h != handle
                 && s.matches_tuple(local, remote)
                 && (device == 0 || s.lifecycle_device() == 0 || s.lifecycle_device() == device))
@@ -238,17 +238,26 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
         ip: &IpRepr,
         tcp: &TcpRepr<'_>,
     ) -> Option<Option<(PacketMeta, IpRepr, TcpRepr<'static>)>> {
-        let full = self.find_tcp_socket(cx, meta, ip, tcp, false, |_| true);
-        if let Some(h) = full {
-            if self.get::<tcp::Socket>(h).state() != State::TimeWait {
-                let s = self.get_mut::<tcp::Socket>(h);
+        let attached = self.find_tcp_socket_mut(cx, meta, ip, tcp, false, |_| true);
+        let (full, old) = if let Some((handle, s)) = attached {
+            if s.state() != State::TimeWait {
                 let tx = s.egress_meta();
                 return Some(
                     s.process_with_meta(cx, meta, ip, tcp)
                         .map(|(ip, tcp)| (tx, ip, tcp)),
                 );
             }
-        }
+            s.ensure_time_wait(cx.now());
+            (
+                Some(handle),
+                Some((
+                    s.time_wait.as_ref().unwrap().clone(),
+                    s.lifecycle_identity(),
+                )),
+            )
+        } else {
+            (None, None)
+        };
         #[cfg(feature = "packetmeta-id")]
         let device = meta.id;
         #[cfg(not(feature = "packetmeta-id"))]
@@ -258,19 +267,12 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
             IpEndpoint::new(ip.src_addr(), tcp.src_port),
             device,
         );
-        let old = if let Some(h) = full {
-            let s = self.get_mut::<tcp::Socket>(h);
-            s.ensure_time_wait(cx.now());
-            Some((
-                s.time_wait.as_ref().unwrap().clone(),
-                s.lifecycle_identity(),
-            ))
-        } else {
+        let old = old.or_else(|| {
             key.map(|k| {
                 let e = self.time_wait.entries.get(&k).unwrap();
                 (e.state.clone(), e.observer.as_ref().map(|o| o.identity()))
             })
-        };
+        });
         if let Some((mut state, identity)) = old {
             let action = state.process(cx.now(), tcp);
             #[cfg(feature = "proto-ipv6")]
@@ -278,17 +280,11 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
             #[cfg(not(feature = "proto-ipv6"))]
             let can_listen = true;
             if can_listen && action == TimeWaitAction::Reopen && tcp.max_seg_size != Some(0) {
-                let listener =
-                    self.find_tcp_socket(cx, meta, ip, tcp, true, |s| state.can_reopen_on(tcp, s));
-                if let Some(h) = listener {
-                    self.get_mut::<tcp::Socket>(h).process_with_reuse(
-                        cx,
-                        meta,
-                        ip,
-                        tcp,
-                        Some((&state, identity)),
-                    );
-                    if self.get::<tcp::Socket>(h).state() == State::SynReceived {
+                let listener = self
+                    .find_tcp_socket_mut(cx, meta, ip, tcp, true, |s| state.can_reopen_on(tcp, s));
+                if let Some((_, listener)) = listener {
+                    listener.process_with_reuse(cx, meta, ip, tcp, Some((&state, identity)));
+                    if listener.state() == State::SynReceived {
                         if let Some(h) = full {
                             self.get_mut::<tcp::Socket>(h).retire_time_wait();
                         }

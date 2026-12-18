@@ -2,8 +2,6 @@ use super::*;
 #[cfg(feature = "alloc")]
 use crate::iface::{TcpControlSegment, TcpIngressResult};
 
-use crate::socket::tcp::Socket;
-
 impl InterfaceInner {
     pub fn process_tcp<'frame>(
         &mut self,
@@ -83,10 +81,9 @@ impl InterfaceInner {
             if listening && meta.ipv6_anycast {
                 return None;
             }
-            if let Some(handle) =
-                sockets.find_tcp_socket(self, meta, ip_repr, tcp_repr, listening, |_| true)
+            if let Some((_, socket)) =
+                sockets.find_tcp_socket_mut(self, meta, ip_repr, tcp_repr, listening, |_| true)
             {
-                let socket = sockets.get_mut::<Socket>(handle);
                 let tx_meta = socket.egress_meta();
                 return socket
                     .process_with_meta(self, meta, ip_repr, tcp_repr)
@@ -114,7 +111,7 @@ impl InterfaceInner {
             None
         } else {
             // The packet wasn't handled by a socket, send a TCP RST packet.
-            let (ip, tcp) = tcp::Socket::rst_reply(ip_repr, tcp_repr);
+            let (ip, tcp) = crate::socket::tcp::Socket::rst_reply(ip_repr, tcp_repr);
             Some(Packet::new(ip, IpPayload::Tcp(tcp)))
         }
     }

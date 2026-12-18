@@ -809,6 +809,17 @@ pub trait MemoryManagementArch: Clone + Copy + Debug {
     /// 禁用 内核态的 Write Protect
     fn disable_kernel_wp();
 
+    /// Read one byte, reporting a recoverable access fault as None.
+    ///
+    /// # Safety
+    /// The caller must validate the user address and prefault it where required,
+    /// just as for a single-byte copy with the exception table.
+    #[inline]
+    unsafe fn read_byte_with_exception_table(src: *const u8) -> Option<u8> {
+        let mut byte = 0;
+        (Self::copy_with_exception_table(&mut byte, src, 1) == 0).then_some(byte)
+    }
+
     /// 带异常表保护的内存拷贝
     ///
     /// 这个函数使用内联汇编实现，并在可能出错的指令处添加异常表条目。

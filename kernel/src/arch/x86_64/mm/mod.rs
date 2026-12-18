@@ -499,6 +499,28 @@ impl MemoryManagementArch for X86_64MMArch {
         }
     }
 
+    #[inline]
+    unsafe fn read_byte_with_exception_table(src: *const u8) -> Option<u8> {
+        let value: u32;
+        // Only the load can fault. The fixup returns a value outside the
+        // zero-extended byte range, leaving every byte including 0xff valid.
+        core::arch::asm!(
+            "2: movzx {value:e}, byte ptr [{src}]",
+            "jmp 3f",
+            "4: mov {value:e}, 256",
+            "3:",
+            ".pushsection __ex_table, \"a\"",
+            ".balign 8",
+            ".quad 2b - .",
+            ".quad 4b - . + 8",
+            ".popsection",
+            src = in(reg) src,
+            value = lateout(reg) value,
+            options(nostack),
+        );
+        u8::try_from(value).ok()
+    }
+
     /// 带异常表保护的内存拷贝
     unsafe fn copy_with_exception_table(dst: *mut u8, src: *const u8, len: usize) -> usize {
         let mut result: usize;

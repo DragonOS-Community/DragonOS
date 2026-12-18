@@ -1,4 +1,5 @@
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::AtomicUsize;
 use system_error::SystemError;
 
@@ -588,12 +589,31 @@ impl Socket for TcpSocket {
             return Ok(0);
         }
         let mut timeout = SocketTimeout::new(self.send_timeout());
-        crate::net::socket::base::send_stream_chunks(
-            reader,
-            len,
-            STREAM_SEND_CHUNK,
-            |chunk, first| self.send_with_progress(chunk, flags, first, &mut timeout),
-        )
+        // Retain bounded user-memory staging while carrying progress across
+        // chunks: an error following an earlier chunk must remain pending.
+        let scratch_len = core::cmp::min(STREAM_SEND_CHUNK, len);
+        let mut scratch = Vec::new();
+        scratch
+            .try_reserve(scratch_len)
+            .map_err(|_| SystemError::ENOMEM)?;
+        scratch.resize(scratch_len, 0);
+        let mut total = 0;
+        while total < len {
+            let want = core::cmp::min(scratch.len(), len - total);
+            if let Err(error) = reader.copy_from_user(&mut scratch[..want], total) {
+                return if total == 0 { Err(error) } else { Ok(total) };
+            }
+            match self.send_with_progress(&scratch[..want], flags, total == 0, &mut timeout) {
+                Ok(sent) => {
+                    total += sent;
+                    if sent < want {
+                        break;
+                    }
+                }
+                Err(error) => return if total == 0 { Err(error) } else { Ok(total) },
+            }
+        }
+        Ok(total)
     }
 
     fn epoll_items(&self) -> &EPollItems {

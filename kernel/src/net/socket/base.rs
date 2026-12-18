@@ -456,11 +456,36 @@ pub(crate) fn send_user_buffer_via_kernel_buf<S: Socket + ?Sized>(
         };
     }
 
-    let scratch_len = core::cmp::min(kernel_buf_len.max(1), len);
-    let mut kbuf = Vec::new();
-    kbuf.try_reserve(scratch_len)
-        .map_err(|_| SystemError::ENOMEM)?;
-    kbuf.resize(scratch_len, 0);
+    send_stream_chunks(reader, len, kernel_buf_len, |chunk, _| {
+        if let Some(endpoint) = address.as_ref() {
+            socket.send_to(chunk, flags, endpoint.clone())
+        } else {
+            socket.send(chunk, flags)
+        }
+    })
+}
+
+/// Stage complete copy units before handing them to the transport. The first
+/// chunk flag lets TCP defer a pending error after a partially successful write.
+pub(super) fn send_stream_chunks(
+    reader: &UserBufferReader<'_>,
+    len: usize,
+    chunk_limit: usize,
+    mut send: impl FnMut(&[u8], bool) -> Result<usize, SystemError>,
+) -> Result<usize, SystemError> {
+    const INLINE: usize = 128;
+    let size = len.min(chunk_limit.max(1));
+    let mut inline;
+    let mut heap;
+    let kbuf = if size <= INLINE {
+        inline = [0u8; INLINE];
+        &mut inline[..size]
+    } else {
+        heap = Vec::new();
+        heap.try_reserve(size).map_err(|_| SystemError::ENOMEM)?;
+        heap.resize(size, 0);
+        &mut heap[..]
+    };
     let mut total_sent = 0usize;
 
     while total_sent < len {
@@ -473,13 +498,7 @@ pub(crate) fn send_user_buffer_via_kernel_buf<S: Socket + ?Sized>(
             };
         }
 
-        let result = if let Some(endpoint) = address.as_ref() {
-            socket.send_to(&kbuf[..want], flags, endpoint.clone())
-        } else {
-            socket.send(&kbuf[..want], flags)
-        };
-
-        match result {
+        match send(&kbuf[..want], total_sent == 0) {
             Ok(0) => return Ok(total_sent),
             Ok(n) => {
                 total_sent = total_sent.saturating_add(n);

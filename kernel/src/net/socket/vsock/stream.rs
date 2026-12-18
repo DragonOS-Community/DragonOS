@@ -40,6 +40,33 @@ use super::transport::{
 type EP = crate::filesystem::epoll::EPollEventType;
 
 const DEFAULT_RECV_BUF_SIZE: usize = 64 * 1024;
+
+enum Incoming<'a> {
+    Local(&'a [u8]),
+    Transport(Vec<u8>),
+}
+
+impl Incoming<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Local(data) => data,
+            Self::Transport(data) => data,
+        }
+    }
+
+    /// Adopt a complete transport frame without retaining oversized storage.
+    /// The caller releases the displaced allocation outside the socket lock.
+    fn append(&mut self, queue: &mut VecDeque<u8>, count: usize) -> Option<VecDeque<u8>> {
+        if let Self::Transport(data) = self {
+            if queue.is_empty() && data.len() == count && data.capacity() <= DEFAULT_RECV_BUF_SIZE {
+                return Some(core::mem::replace(queue, core::mem::take(data).into()));
+            }
+        }
+        queue.extend(self.bytes()[..count].iter().copied());
+        None
+    }
+}
+
 const DEFAULT_SEND_BUF_SIZE: usize = 64 * 1024;
 const DEFAULT_BACKLOG: usize = 128;
 const SOMAXCONN: usize = 4096;
@@ -449,12 +476,15 @@ impl VsockStreamSocket {
     /// # 返回
     /// - 成功返回写入字节数
     /// - 若接收方向关闭或 socket 已关闭，返回 `EPIPE`
-    fn enqueue_recv_data(&self, buffer: &[u8]) -> Result<usize, SystemError> {
-        if buffer.is_empty() {
+    fn enqueue_recv_data(&self, mut buffer: Incoming<'_>) -> Result<usize, SystemError> {
+        let mut inner = self.inner.lock();
+        // Transport DATA also carries credit, even if no bytes can be queued.
+        if matches!(buffer, Incoming::Transport(_)) {
+            inner.remote_writable = true;
+        }
+        if buffer.bytes().is_empty() {
             return Ok(0);
         }
-
-        let mut inner = self.inner.lock();
         if inner.recv_shutdown || inner.state == VsockStreamState::Closed {
             return Err(SystemError::EPIPE);
         }
@@ -464,9 +494,10 @@ impl VsockStreamSocket {
             return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
         }
 
-        let to_copy = min(buffer.len(), available);
-        inner.recv_buf.extend(buffer[..to_copy].iter().copied());
+        let to_copy = min(buffer.bytes().len(), available);
+        let retired = buffer.append(&mut inner.recv_buf, to_copy);
         drop(inner);
+        drop(retired);
         self.notify_io();
         Ok(to_copy)
     }
@@ -697,14 +728,14 @@ impl VsockStreamSocket {
     }
 
     /// 处理 transport DATA 事件。
-    fn on_transport_data(&self, local: VsockEndpoint, peer: VsockEndpoint, data: &[u8]) {
-        self.on_transport_credit_progress_quiet();
-        match self.enqueue_recv_data(data) {
+    fn on_transport_data(&self, local: VsockEndpoint, peer: VsockEndpoint, data: Vec<u8>) {
+        let len = data.len();
+        match self.enqueue_recv_data(Incoming::Transport(data)) {
             Ok(written) => {
-                if written != data.len() {
+                if written != len {
                     log::warn!(
                         "vsock: dropped {} bytes for {:?}->{:?} (recv buffer full)",
-                        data.len() - written,
+                        len - written,
                         peer,
                         local
                     );
@@ -713,7 +744,7 @@ impl VsockStreamSocket {
             Err(error) => {
                 log::warn!(
                     "vsock: dropped {} bytes for {:?}->{:?}: {:?}",
-                    data.len(),
+                    len,
                     peer,
                     local,
                     error
@@ -864,7 +895,7 @@ impl VsockStreamSocket {
         // 本地回环快路径：直接写对端 recv 缓冲区。
         if let Some(peer_socket) = peer_socket {
             if let Some(peer_socket) = peer_socket.upgrade() {
-                return match peer_socket.enqueue_recv_data(buffer) {
+                return match peer_socket.enqueue_recv_data(Incoming::Local(buffer)) {
                     Ok(written) => {
                         self.set_remote_writable_hint(written == buffer.len(), false);
                         Ok(written)
@@ -1691,7 +1722,7 @@ fn handle_transport_data_event(connection_id: ConnectionId, data: Vec<u8>) {
     let space = global_vsock_space();
     match space.find_connected(connection_id) {
         Some(socket) => {
-            socket.on_transport_data(local, peer, &data);
+            socket.on_transport_data(local, peer, data);
         }
         None => {
             log::warn!(
@@ -1848,5 +1879,26 @@ pub(super) fn handle_transport_fatal_error(error: SystemError) {
             }
         }
         socket.notify_io();
+    }
+}
+
+#[cfg(test)]
+mod receive_tests {
+    use super::*;
+
+    #[test]
+    fn transport_storage_and_stream_order() {
+        let data = vec![1, 2, 3];
+        let ptr = data.as_ptr();
+        let mut queue = VecDeque::new();
+        let mut frame = Incoming::Transport(data);
+        assert!(frame.append(&mut queue, 3).is_some());
+        assert_eq!(queue.as_slices().0.as_ptr(), ptr);
+        assert_eq!(queue.pop_front(), Some(1));
+        assert!(Incoming::Transport(vec![4, 5])
+            .append(&mut queue, 1)
+            .is_none());
+        assert!(Incoming::Local(&[6]).append(&mut queue, 1).is_none());
+        assert_eq!(queue, [2, 3, 4, 6]);
     }
 }

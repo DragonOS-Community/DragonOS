@@ -151,7 +151,7 @@ pub struct PosixTcpInfo {
     pub tcpi_last_data_recv: u32,
     pub tcpi_last_ack_recv: u32,
 
-    // Path and metrics (28 bytes)
+    // Path and metrics (32 bytes)
     pub tcpi_pmtu: u32,
     pub tcpi_rcv_ssthresh: u32,
     pub tcpi_rtt: u32,
@@ -159,13 +159,14 @@ pub struct PosixTcpInfo {
     pub tcpi_snd_ssthresh: u32,
     pub tcpi_snd_cwnd: u32,
     pub tcpi_advmss: u32,
+    pub tcpi_reordering: u32,
 
-    // Receive stats (8 bytes)
+    // Receive and retransmission stats (12 bytes)
     pub tcpi_rcv_rtt: u32,
     pub tcpi_rcv_space: u32,
     pub tcpi_total_retrans: u32,
 
-    // Extended fields (Linux 4.7+, 52 bytes)
+    // Extended fields
     pub tcpi_pacing_rate: u64,
     pub tcpi_max_pacing_rate: u64,
     pub tcpi_bytes_acked: u64,
@@ -178,15 +179,27 @@ pub struct PosixTcpInfo {
     pub tcpi_data_segs_out: u32,
     pub tcpi_delivery_rate: u64,
 
-    // Additional fields (16 bytes)
+    // Additional fields
     pub tcpi_busy_time: u64,
     pub tcpi_rwnd_limited: u64,
     pub tcpi_sndbuf_limited: u64,
     pub tcpi_delivered: u32,
     pub tcpi_delivered_ce: u32,
 
-    _pad: [u8; 8], // Padding for future expansion
+    pub tcpi_bytes_sent: u64,
 }
+
+// getsockopt copies the supported Linux UAPI prefix as bytes. Keep
+// the receive counters contiguous up to the first 64-bit field.
+const _: () = {
+    assert!(mem::offset_of!(PosixTcpInfo, tcpi_reordering) == 88);
+    assert!(mem::offset_of!(PosixTcpInfo, tcpi_rcv_rtt) == 92);
+    assert!(mem::offset_of!(PosixTcpInfo, tcpi_rcv_space) == 96);
+    assert!(mem::offset_of!(PosixTcpInfo, tcpi_total_retrans) == 100);
+    assert!(mem::offset_of!(PosixTcpInfo, tcpi_pacing_rate) == 104);
+    assert!(mem::offset_of!(PosixTcpInfo, tcpi_bytes_sent) == 200);
+    assert!(mem::size_of::<PosixTcpInfo>() == 208);
+};
 
 impl Default for PosixTcpInfo {
     fn default() -> Self {
@@ -226,6 +239,7 @@ impl PosixTcpInfo {
             tcpi_snd_ssthresh: 0,
             tcpi_snd_cwnd: 0,
             tcpi_advmss: 0,
+            tcpi_reordering: 0,
             tcpi_rcv_rtt: 0,
             tcpi_rcv_space: 0,
             tcpi_total_retrans: 0,
@@ -245,7 +259,7 @@ impl PosixTcpInfo {
             tcpi_sndbuf_limited: 0,
             tcpi_delivered: 0,
             tcpi_delivered_ce: 0,
-            _pad: [0; 8],
+            tcpi_bytes_sent: 0,
         }
     }
 
@@ -375,17 +389,6 @@ mod tests {
         assert_eq!(TcpState::SynSent as u8, 2);
         assert_eq!(TcpState::SynRecv as u8, 3);
         assert_eq!(TcpState::Listen as u8, 10);
-    }
-
-    #[test]
-    fn test_tcp_info_size() {
-        // The structure should have a specific size for compatibility
-        let size = mem::size_of::<PosixTcpInfo>();
-        // Linux 6.6 tcp_info is 144 bytes without padding, we add more
-        assert!(
-            size >= 144,
-            "PosixTcpInfo size should be at least 144 bytes"
-        );
     }
 
     #[test]

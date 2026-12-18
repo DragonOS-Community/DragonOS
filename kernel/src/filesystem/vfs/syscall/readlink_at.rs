@@ -9,7 +9,7 @@ use crate::{
     libs::mutex::Mutex,
     mm::VirtAddr,
     process::ProcessManager,
-    syscall::user_access::{check_and_clone_cstr, copy_to_user_protected},
+    syscall::user_access::{copy_to_user_protected, UserCString},
 };
 
 pub fn do_readlink_at(
@@ -22,9 +22,8 @@ pub fn do_readlink_at(
         return Err(SystemError::EINVAL);
     }
 
-    let path = check_and_clone_cstr(path, Some(MAX_PATHLEN))?
-        .into_string()
-        .map_err(|_| SystemError::EINVAL)?;
+    let snapshot = UserCString::read_truncated(path, MAX_PATHLEN)?;
+    let path = snapshot.to_str()?;
     let (inode, _file_guard) = if path.is_empty() {
         if dirfd == AtFlags::AT_FDCWD.bits() {
             return Err(SystemError::ENOENT);
@@ -39,10 +38,10 @@ pub fn do_readlink_at(
         // after the symlink contents have been read and copied to userspace.
         (file.path_inode(), Some(file))
     } else {
-        let start = user_path_start(&ProcessManager::current_pcb(), dirfd, &path)?;
+        let start = user_path_start(&ProcessManager::current_pcb(), dirfd, path)?;
         (
             crate::filesystem::vfs::file::File::recover_io(|| {
-                start.lookup_follow_symlink2(&path, VFS_MAX_FOLLOW_SYMLINK_TIMES, false)
+                start.lookup_follow_symlink2(path, VFS_MAX_FOLLOW_SYMLINK_TIMES, false)
             })?,
             None,
         )

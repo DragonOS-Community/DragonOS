@@ -591,6 +591,7 @@ impl Init {
             refill_retry_at: 0,
             refill_generation: 0,
             listener_id: prepared.observer.identity(),
+            empty_at: u64::MAX,
             target_slots: backlog,
             listen_addr,
             local,
@@ -982,6 +983,7 @@ pub struct Listening {
     // A relisten reuses the parent binding but creates a new first child.
     // Keep its identity even after that child has been accepted.
     pub(super) listener_id: u64,
+    empty_at: u64,
     // Pending connections may temporarily keep the vector above this target.
     target_slots: usize,
     listen_addr: smoltcp::wire::IpListenEndpoint,
@@ -998,6 +1000,7 @@ pub struct Listening {
 
 #[derive(Default)]
 struct ListenerState {
+    all_listening: bool,
     listening: bool,
     acceptable: bool,
     new_accept: bool,
@@ -1132,6 +1135,7 @@ impl Listening {
             prepared.slots = Some(retired);
         }
         assert!(self.inners.len() < self.inners.capacity());
+        self.empty_at = u64::MAX;
         self.inners.push(bound);
         self.refill_generation = self.refill_generation.wrapping_add(1);
         self.refill_retry_at = 0;
@@ -1258,13 +1262,17 @@ impl Listening {
         if self.inners.len() > self.target_slots {
             self.trim_excess();
         }
-        let mut state = ListenerState::default();
+        let mut state = ListenerState {
+            all_listening: !self.inners.is_empty(),
+            ..Default::default()
+        };
         const SLOTS_PER_BATCH: usize = 32;
         for batch in self.inners.chunks_mut(SLOTS_PER_BATCH) {
             let mut sockets = self.stack.sockets().lock();
             for bound in batch {
                 let handle = bound.handle();
                 let socket = sockets.get::<tcp::Socket>(handle);
+                state.all_listening &= socket.state() == tcp::State::Listen;
                 // Readiness queries must not consume a handshake notification.
                 // Track each child separately even while the queue stays readable.
                 if Self::accept_endpoints(socket).is_some() {
@@ -1328,6 +1336,7 @@ impl Listening {
     }
 
     pub(super) fn set_backlog(&mut self, backlog: usize) -> Result<(), SystemError> {
+        self.empty_at = u64::MAX;
         self.target_slots = Self::slot_capacity(backlog);
         self.refresh_slots(false);
         Ok(())
@@ -1389,6 +1398,7 @@ impl Listening {
                 })?;
             (reservation, local, remote, retired)
         };
+        self.empty_at = u64::MAX;
         let connected = self.inners.remove(index);
         if self.needs_refill() {
             self.request_refill();
@@ -1400,12 +1410,34 @@ impl Listening {
         ))
     }
 
+    /// Every passive slot has a port observer. Only a new passive open
+    /// can advance a listening slot while the listener is read locked.
+    /// A saturated counter permanently disables reuse.
+    pub(super) fn still_empty(&self) -> bool {
+        self.empty_at != u64::MAX
+            && self
+                .reservation
+                .as_ref()
+                .is_some_and(|r| r.passive_opens() == self.empty_at)
+    }
+
     pub(super) fn update_io_events(
         &mut self,
         pollee: &AtomicUsize,
         broadcast: bool,
     ) -> super::TcpPoll {
+        // Sample before the first batch. A SYN racing any later batch
+        // must invalidate the observation even if its slot was visited.
+        let before = self
+            .reservation
+            .as_ref()
+            .map_or(u64::MAX, TcpPortReservation::passive_opens);
         let slots = self.refresh_slots(broadcast);
+        self.empty_at = if slots.all_listening {
+            before
+        } else {
+            u64::MAX
+        };
         if self.can_refill() && !slots.listening {
             self.request_refill();
         }

@@ -80,7 +80,10 @@ impl TcpSocket {
             }
             inner_guard = self.inner.read();
         }
-        if matches!(inner_guard.as_ref(), Some(inner::Inner::Listening(_))) {
+        if let Some(inner::Inner::Listening(listener)) = inner_guard.as_ref() {
+            if broadcast && listener.still_empty() {
+                return Refresh::plain(TcpPoll::Idle);
+            }
             // Rearming an idle slot and requesting task-context refill mutate
             // listener state. Never upgrade while retaining the read guard.
             drop(inner_guard);

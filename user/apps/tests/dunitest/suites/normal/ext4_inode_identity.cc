@@ -454,6 +454,10 @@ TEST(Ext4InodeIdentity, KernelLifecycleSelftestPasses) {
     close(fd);
     ASSERT_GT(size, 0) << strerror(saved_errno);
     std::string text(report, static_cast<size_t>(size));
+    EXPECT_NE(std::string::npos, text.find("operation_admission=ok\n")) << text;
+    EXPECT_NE(std::string::npos, text.find("shared_operation_owners=ok\n")) << text;
+    EXPECT_NE(std::string::npos, text.find("operation_drain_notification=ok\n")) << text;
+    EXPECT_NE(std::string::npos, text.find("owner_depth_overflow=ok\n")) << text;
     EXPECT_NE(std::string::npos, text.find("status=ok\n")) << text;
     EXPECT_EQ(std::string::npos, text.find("=fail\n")) << text;
 }

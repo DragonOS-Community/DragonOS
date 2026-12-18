@@ -97,8 +97,104 @@ pub(super) enum Ext4InodeLifecycleState {
 #[derive(Debug)]
 struct Ext4InodeLifecycleInner {
     state: Ext4InodeLifecycleState,
-    active_operations: usize,
-    operation_owners: RBTree<RawPid, usize>,
+    owners: OperationOwners,
+}
+
+impl Ext4InodeLifecycleInner {
+    fn check_access(&self, owner: impl FnOnce() -> RawPid) -> Result<(), SystemError> {
+        match self.state.clone() {
+            Ext4InodeLifecycleState::Live => Ok(()),
+            Ext4InodeLifecycleState::Freeing if self.owners.contains(owner()) => Ok(()),
+            Ext4InodeLifecycleState::Freeing => Err(SystemError::EBUSY),
+            Ext4InodeLifecycleState::Retired => Err(SystemError::ESTALE),
+            Ext4InodeLifecycleState::Poisoned(error) => Err(error),
+        }
+    }
+
+    /// Only the task that entered Freeing waits for operations to drain.
+    /// Waiters for a state change are notified separately by set_state.
+    fn finish_operation(&mut self, owner: RawPid) -> bool {
+        self.owners.leave(owner);
+        self.owners.is_empty() && matches!(self.state, Ext4InodeLifecycleState::Freeing)
+    }
+}
+
+// Each operation guard pins the lifecycle and contributes one level to
+// its owner's depth. Quiescence only depends on the last owner leaving.
+#[derive(Debug)]
+enum OperationOwners {
+    Empty,
+    One(RawPid, usize),
+    Many(RBTree<RawPid, usize>),
+}
+
+impl OperationOwners {
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    fn contains(&self, owner: RawPid) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(pid, _) => *pid == owner,
+            Self::Many(tree) => tree.contains_key(&owner),
+        }
+    }
+
+    fn enter(&mut self, owner: RawPid) -> Result<(), SystemError> {
+        let prepare =
+            |pid, depth| PreparedNode::try_new(pid, depth).map_err(|_| SystemError::ENOMEM);
+        let depth = match self {
+            Self::Empty => {
+                *self = Self::One(owner, 1);
+                return Ok(());
+            }
+            Self::One(pid, depth) if *pid == owner => depth,
+            Self::One(pid, depth) => {
+                // Prepare both nodes before publishing the transition.
+                let first = prepare(*pid, *depth)?;
+                let second = prepare(owner, 1)?;
+                let mut tree = RBTree::new();
+                tree.insert_prepared(first);
+                tree.insert_prepared(second);
+                *self = Self::Many(tree);
+                return Ok(());
+            }
+            Self::Many(tree) => match tree.get_mut(&owner) {
+                Some(depth) => depth,
+                None => {
+                    tree.insert_prepared(prepare(owner, 1)?);
+                    return Ok(());
+                }
+            },
+        };
+        *depth = depth.checked_add(1).ok_or(SystemError::EOVERFLOW)?;
+        Ok(())
+    }
+
+    fn leave(&mut self, owner: RawPid) {
+        match self {
+            Self::Empty => unreachable!("missing ext4 operation owner"),
+            Self::One(pid, depth) => {
+                debug_assert_eq!(*pid, owner);
+                *depth -= 1;
+                if *depth == 0 {
+                    *self = Self::Empty;
+                }
+            }
+            Self::Many(tree) => {
+                let depth = tree.get_mut(&owner).expect("missing ext4 operation owner");
+                *depth -= 1;
+                if *depth == 0 {
+                    tree.remove(&owner);
+                    // Avoid repeated promotion when operations overlap.
+                    if tree.is_empty() {
+                        *self = Self::Empty;
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -113,8 +209,7 @@ impl Ext4InodeLifecycle {
         Arc::new(Self {
             inner: SpinLock::new(Ext4InodeLifecycleInner {
                 state: Ext4InodeLifecycleState::Live,
-                active_operations: 0,
-                operation_owners: RBTree::new(),
+                owners: OperationOwners::Empty,
             }),
             link_mutation: Mutex::new(()),
             wait_queue: WaitQueue::default(),
@@ -128,6 +223,19 @@ impl Ext4InodeLifecycle {
     /// Serializes link-count mutations for all aliases of this canonical inode.
     pub(super) fn lock_link_mutation(&self) -> MutexGuard<'_, ()> {
         self.link_mutation.lock()
+    }
+
+    /// Check a cache entry at this instant. Callers accessing inode data
+    /// must still hold an operation guard for the duration of that access.
+    pub(super) fn validate(&self, cache_only: bool) -> Result<(), SystemError> {
+        let inner = if cache_only {
+            self.inner
+                .try_lock()
+                .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?
+        } else {
+            self.inner.lock()
+        };
+        inner.check_access(|| ProcessManager::current_pcb().raw_pid())
     }
 
     pub(super) fn begin_operation(self: &Arc<Self>) -> Result<Ext4InodeOperation, SystemError> {
@@ -148,33 +256,8 @@ impl Ext4InodeLifecycle {
         inner: &mut Ext4InodeLifecycleInner,
     ) -> Result<Ext4InodeOperation, SystemError> {
         let owner = ProcessManager::current_pcb().raw_pid();
-        match inner.state.clone() {
-            Ext4InodeLifecycleState::Live => {}
-            Ext4InodeLifecycleState::Freeing if inner.operation_owners.contains_key(&owner) => {}
-            Ext4InodeLifecycleState::Freeing => return Err(SystemError::EBUSY),
-            Ext4InodeLifecycleState::Retired => return Err(SystemError::ESTALE),
-            Ext4InodeLifecycleState::Poisoned(error) => return Err(error),
-        }
-
-        let active_operations = inner
-            .active_operations
-            .checked_add(1)
-            .ok_or(SystemError::EOVERFLOW)?;
-        let owner_depth = inner
-            .operation_owners
-            .get(&owner)
-            .copied()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or(SystemError::EOVERFLOW)?;
-        if let Some(depth) = inner.operation_owners.get_mut(&owner) {
-            *depth = owner_depth;
-        } else {
-            let entry =
-                PreparedNode::try_new(owner, owner_depth).map_err(|_| SystemError::ENOMEM)?;
-            inner.operation_owners.insert_prepared(entry);
-        }
-        inner.active_operations = active_operations;
+        inner.check_access(|| owner)?;
+        inner.owners.enter(owner)?;
         Ok(Ext4InodeOperation {
             lifecycle: self.clone(),
             owner,
@@ -194,10 +277,12 @@ impl Ext4InodeLifecycle {
         }
     }
 
+    /// Called after begin_freeing succeeds and before publishing the tombstone.
     pub(super) fn wait_for_quiescent(&self) {
         self.wait_queue.wait_until(|| {
             let inner = self.inner.lock();
-            (inner.active_operations == 0).then_some(())
+            debug_assert!(matches!(inner.state, Ext4InodeLifecycleState::Freeing));
+            inner.owners.is_empty().then_some(())
         });
     }
 
@@ -467,24 +552,7 @@ impl Drop for ProductionDelallocAdmissionGuard<'_> {
 
 impl Drop for Ext4InodeOperation {
     fn drop(&mut self) {
-        let should_wake = {
-            let mut inner = self.lifecycle.inner.lock();
-            debug_assert!(inner.active_operations > 0);
-            inner.active_operations = inner.active_operations.saturating_sub(1);
-            let remove_owner =
-                if let Some(owner_depth) = inner.operation_owners.get_mut(&self.owner) {
-                    debug_assert!(*owner_depth > 0);
-                    *owner_depth = owner_depth.saturating_sub(1);
-                    *owner_depth == 0
-                } else {
-                    debug_assert!(false, "missing ext4 lifecycle operation owner");
-                    false
-                };
-            if remove_owner {
-                inner.operation_owners.remove(&self.owner);
-            }
-            inner.active_operations == 0
-        };
+        let should_wake = self.lifecycle.inner.lock().finish_operation(self.owner);
         if should_wake {
             self.lifecycle.wait_queue.wake_all();
         }
@@ -8627,6 +8695,33 @@ fn run_delalloc_progress_selftest() -> bool {
         )
 }
 
+fn shared_operation_owners_selftest() -> Result<bool, SystemError> {
+    let owner = ProcessManager::current_pcb().raw_pid();
+    let other = RawPid::new(owner.data() ^ 1);
+    let lifecycle = Ext4InodeLifecycle::new();
+    let outer = lifecycle.begin_operation()?;
+    let nested = lifecycle.begin_operation()?;
+    let peer = {
+        let mut inner = lifecycle.inner.lock();
+        inner.owners.enter(other)?;
+        Ext4InodeOperation {
+            lifecycle: lifecycle.clone(),
+            owner: other,
+        }
+    };
+    lifecycle.begin_freeing()?;
+    drop(outer);
+    let again = lifecycle.begin_operation();
+    let nested_ok = again.is_ok();
+    drop(again);
+    drop(nested);
+    let rejected = lifecycle.begin_operation().err() == Some(SystemError::EBUSY);
+    let peer_active = lifecycle.inner.lock().owners.contains(other);
+    drop(peer);
+    let drained = lifecycle.inner.lock().owners.is_empty();
+    Ok(nested_ok && rejected && peer_active && drained)
+}
+
 pub(crate) fn run_lifecycle_selftests() -> String {
     let mut failures = 0usize;
     let mut report = String::new();
@@ -8638,6 +8733,48 @@ pub(crate) fn run_lifecycle_selftests() -> String {
             report.push_str(&format!("{name}=fail\n"));
         }
     };
+
+    append(
+        "shared_operation_owners",
+        matches!(shared_operation_owners_selftest(), Ok(true)),
+    );
+    let admission = Ext4InodeLifecycle::new();
+    let accepts =
+        |expected| admission.validate(false) == expected && admission.validate(true) == expected;
+    let live = accepts(Ok(())) && admission.inner.lock().owners.is_empty();
+    let busy = {
+        let _held = admission.inner.lock();
+        admission.validate(true) == Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
+    };
+    let guard = admission.begin_operation().expect("live operation");
+    let nested = admission.begin_freeing().is_ok() && accepts(Ok(()));
+    drop(guard);
+    let freeing = accepts(Err(SystemError::EBUSY));
+    admission.set_state(Ext4InodeLifecycleState::Retired);
+    let retired = accepts(Err(SystemError::ESTALE));
+    admission.set_state(Ext4InodeLifecycleState::Poisoned(SystemError::EIO));
+    append(
+        "operation_admission",
+        live && busy && nested && freeing && retired && accepts(Err(SystemError::EIO)),
+    );
+    let owner = ProcessManager::current_pcb().raw_pid();
+    let mut inner = Ext4InodeLifecycleInner {
+        state: Ext4InodeLifecycleState::Live,
+        owners: OperationOwners::One(owner, 1),
+    };
+    let quiet = !inner.finish_operation(owner);
+    inner.state = Ext4InodeLifecycleState::Freeing;
+    inner.owners = OperationOwners::One(owner, 2);
+    append(
+        "operation_drain_notification",
+        quiet && !inner.finish_operation(owner) && inner.finish_operation(owner),
+    );
+    let mut full = OperationOwners::One(owner, usize::MAX);
+    append(
+        "owner_depth_overflow",
+        full.enter(owner) == Err(SystemError::EOVERFLOW)
+            && matches!(full, OperationOwners::One(_, usize::MAX)),
+    );
 
     let lifecycle = Ext4InodeLifecycle::new();
     let operation = lifecycle.begin_operation();
@@ -8659,10 +8796,8 @@ pub(crate) fn run_lifecycle_selftests() -> String {
     drop(nested);
     drop(outer);
     lifecycle.wait_for_quiescent();
-    append(
-        "reentrant_operations_drained",
-        lifecycle.inner.lock().active_operations == 0,
-    );
+    let drained = lifecycle.inner.lock().owners.is_empty();
+    append("reentrant_operations_drained", drained);
 
     let lifecycle = Ext4InodeLifecycle::new();
     append("abort_begin", lifecycle.begin_freeing().is_ok());

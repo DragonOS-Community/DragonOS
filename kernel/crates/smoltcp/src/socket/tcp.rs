@@ -1705,6 +1705,11 @@ impl<'a> Socket<'a> {
         self.pending_error.take()
     }
 
+    /// Inspect the deferred network error without consuming it.
+    pub fn soft_error(&self) -> Option<NetworkError> {
+        self.soft_error
+    }
+
     /// SO_ERROR may explicitly consume a soft error, unlike ordinary I/O.
     pub fn take_soft_error(&mut self) -> Option<NetworkError> {
         self.soft_error.take()

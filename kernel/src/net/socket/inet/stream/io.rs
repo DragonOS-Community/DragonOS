@@ -938,14 +938,8 @@ impl TcpSocket {
         self.recv_to_user_buffer_impl(user_buffer, self.is_nonblock(), false)
     }
 
-    pub(super) fn take_pending_error(&self) -> Option<SystemError> {
-        match self.inner.read().as_ref() {
-            Some(inner::Inner::Connecting(connecting)) => connecting.take_error(),
-            Some(inner::Inner::Established(established)) => {
-                established.with_mut(|socket| socket.take_error().map(inner::transport_error))
-            }
-            _ => None,
-        }
+    fn take_pending_error(&self) -> Option<SystemError> {
+        self.inner.read().as_ref()?.take_error(false)
     }
 
     pub(super) fn try_send(

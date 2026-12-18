@@ -162,6 +162,15 @@ TEST_P(TcpIcmpErrors, EstablishedErrorPolicyPreservesConnection) {
         ASSERT_EQ(getsockopt(client.get(), SOL_SOCKET, SO_ERROR, &unknown, &length), 0);
         EXPECT_EQ(unknown, 0);
     }
+    // Queue a soft error before enabling hard error reporting. SO_ERROR
+    // must return the subsequent hard error first and preserve the soft one.
+    if (enabled && family == AF_INET) {
+        SetErrorOption(client.get(), family, false);
+        InjectError(family, quote, 3, 1);
+        ignored.revents = 0;
+        ASSERT_EQ(poll(&ignored, 1, 100), 0);
+        SetErrorOption(client.get(), family, true);
+    }
     InjectError(family, quote, family == AF_INET ? 3 : 1, family == AF_INET ? 3 : 4);
     pollfd error{client.get(), POLLERR, 0};
     EXPECT_EQ(poll(&error, 1, 200), enabled ? 1 : 0);
@@ -178,6 +187,11 @@ TEST_P(TcpIcmpErrors, EstablishedErrorPolicyPreservesConnection) {
     EXPECT_EQ(pending, ECONNREFUSED);
     pending = -1; length = sizeof(pending);
     ASSERT_EQ(getsockopt(client.get(), SOL_SOCKET, SO_ERROR, &pending, &length), 0);
+    if (enabled && family == AF_INET) {
+        EXPECT_EQ(pending, EHOSTUNREACH);
+        pending = -1;
+        ASSERT_EQ(getsockopt(client.get(), SOL_SOCKET, SO_ERROR, &pending, &length), 0);
+    }
     EXPECT_EQ(pending, 0);
     char byte{}; iovec iov{&byte, 1}; msghdr message{};
     message.msg_iov = &iov; message.msg_iovlen = 1;

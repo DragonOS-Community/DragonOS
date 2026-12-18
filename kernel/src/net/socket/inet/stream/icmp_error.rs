@@ -64,30 +64,7 @@ fn abort_passive_request(feedback: &IcmpErrorFeedback) -> bool {
 
 impl TcpSocket {
     pub(super) fn take_socket_option_error(&self) -> Option<SystemError> {
-        let guard = self.inner.read();
-        let state = guard.as_ref()?;
-        let hard = match state {
-            inner::Inner::Connecting(owner) => owner.take_error(),
-            inner::Inner::Established(owner) => {
-                owner.with_mut(|socket| socket.take_error().map(inner::transport_error))
-            }
-            _ => None,
-        };
-        hard.or_else(|| {
-            let mut take = |socket: &mut tcp::Socket| {
-                socket.take_soft_error().map(|reason| {
-                    inner::transport_error(tcp::PendingError {
-                        reason: tcp::ErrorReason::Network(reason),
-                        state: socket.state(),
-                    })
-                })
-            };
-            match state {
-                inner::Inner::Connecting(owner) => owner.with_mut(&mut take),
-                inner::Inner::Established(owner) => owner.with_mut(&mut take),
-                _ => None,
-            }
-        })
+        self.inner.read().as_ref()?.take_error(true)
     }
 
     pub(super) fn set_recv_error_policy(&self, version: IpVersion, enabled: bool) {

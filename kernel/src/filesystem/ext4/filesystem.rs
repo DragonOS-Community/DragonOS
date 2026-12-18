@@ -1860,6 +1860,7 @@ impl Ext4FileSystem {
                 pending_reclaim: SpinLock::new(None),
                 pending_removal_token: SpinLock::new(None),
                 tmpfile_linkable: AtomicBool::new(false),
+                write_capability_absent: AtomicBool::new(false),
                 eviction_scheduled: SpinLock::new(false),
                 retention_callback_self: self_ref.clone(),
                 eviction_filesystem: SpinLock::new(Weak::new()),

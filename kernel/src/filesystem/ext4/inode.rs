@@ -1203,6 +1203,9 @@ pub struct LockedExt4Inode {
     /// Serializes a truncate's complete lower-size/PageCache cleanup window
     /// against writers which may extend cached EOF.
     pub(super) size_change_lock: RwSem<()>,
+    /// Only a definitive ENODATA under size_change_lock can set this.
+    /// Concurrent writers share the read side, xattr setters take it exclusively.
+    pub(super) write_capability_absent: AtomicBool,
     pub(super) namespace_lock: RwSem<u64>,
     pub(super) link_mutation_coordinator: LinkMutationCoordinator,
     pub(super) lifecycle: Arc<Ext4InodeLifecycle>,
@@ -4470,6 +4473,8 @@ impl IndexNode for LockedExt4Inode {
     ) -> Result<usize, crate::mm::allocation::MemoryAllocationError> {
         let _operation = self.begin_operation()?;
         let _size_change = self.size_change_lock.write();
+        // Invalidate before any lower mutation, including failed attempts.
+        self.write_capability_absent.store(false, Ordering::Relaxed);
         let is_acl = vfs::posix_acl::is_acl(name);
         // Namespace commits recheck the parent mode and access ACL under
         // io_lock. Publish ACL changes in the same order as chmod/chown.
@@ -5372,7 +5377,9 @@ impl LockedExt4Inode {
                         | SetMetadataMask::WRITE_SIDE_EFFECT;
                 }
             }
-            if self.needs_security_privilege_removal_locked() {
+            if !self.write_capability_absent.load(Ordering::Relaxed)
+                && self.needs_security_privilege_removal_locked()
+            {
                 mask.insert(SetMetadataMask::KILL_PRIV);
             }
             (requested, mask)
@@ -5699,10 +5706,16 @@ impl LockedExt4Inode {
         };
         // Linux cap_inode_need_killpriv treats only a positive raw xattr size
         // as a removal request, including malformed but nonempty values.
-        fs.retry_metadata_read_contention(|| {
+        match fs.retry_metadata_read_contention(|| {
             fs.fs.getxattr(inode_num, b"security.capability", &mut [])
-        })
-        .is_ok_and(|size| size > 0)
+        }) {
+            Ok(size) => size > 0,
+            Err(SystemError::ENODATA) => {
+                self.write_capability_absent.store(true, Ordering::Relaxed);
+                false
+            }
+            Err(_) => false,
+        }
     }
 
     /// Caller holds size_change_lock (read or write) and has completed any
@@ -7631,6 +7644,7 @@ impl LockedExt4Inode {
             metadata_commit_lock: Mutex::new(()),
             size_lock: RwSem::new(()),
             size_change_lock: RwSem::new(()),
+            write_capability_absent: AtomicBool::new(false),
             namespace_lock: RwSem::new(0),
             link_mutation_coordinator: LinkMutationCoordinator::new(),
             lifecycle,

@@ -112,6 +112,21 @@ TEST_F(MountFilecapsTest, DataWriteRemovesCapabilitiesEvenForPrivilegedWriter) {
     EXPECT_EQ(ENODATA, errno);
 }
 
+TEST_F(MountFilecapsTest, WriteRechecksCapabilitiesInstalledThroughHardLink) {
+    const std::string alias = path_ + ".alias";
+    ASSERT_EQ(0, link(path_.c_str(), alias.c_str())) << strerror(errno);
+    for (int i = 0; i < 2; ++i) {
+        ASSERT_EQ(1, pwrite(fd_, "a", 1, 0)) << strerror(errno);
+        const auto value = capability(kRev2);
+        ASSERT_EQ(0, setxattr(alias.c_str(), kName, value.data(), 20, 0)) << strerror(errno);
+        ASSERT_EQ(20, fgetxattr(fd_, kName, nullptr, 0));
+        ASSERT_EQ(1, pwrite(fd_, "b", 1, 0)) << strerror(errno);
+        EXPECT_EQ(-1, getxattr(alias.c_str(), kName, nullptr, 0));
+        EXPECT_EQ(ENODATA, errno);
+    }
+    EXPECT_EQ(0, unlink(alias.c_str()));
+}
+
 TEST_F(MountFilecapsTest, CapabilityOnlyRemovalDoesNotSynthesizeAttributeEvent) {
     set(capability(kRev2), 20);
     ASSERT_FALSE(HasFatalFailure());

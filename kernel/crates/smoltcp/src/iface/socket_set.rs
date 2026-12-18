@@ -253,25 +253,28 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
         Ok(candidate)
     }
 
+    fn install(slots: &mut [SocketStorage<'a>], handle: SocketHandle, socket: Socket<'a>) {
+        let mut meta = Meta::default();
+        meta.handle = handle;
+        slots[handle.0].inner = Some(Item { meta, socket });
+    }
+
     /// An integration with explicit allocation admission never permits an
     /// implicit Vec grow while holding its SocketSet lock.
     pub fn try_add_no_grow<T: AnySocket<'a>>(&mut self, socket: T) -> Result<SocketHandle, T> {
-        let Some(index) = self
-            .sockets
+        let slots = &mut self.sockets[..];
+        let Some(index) = slots
             .iter()
             .position(|slot| slot.inner.is_none() && !slot.reserved)
         else {
             return Err(socket);
         };
         let handle = SocketHandle(index);
-        let mut meta = Meta::default();
-        meta.handle = handle;
-        self.sockets[index].inner = Some(Item {
-            meta,
-            socket: socket.upcast(),
-        });
+        Self::install(slots, handle, socket.upcast());
         #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
-        self.recheck_slot(handle);
+        if self.indexed {
+            Self::mark_dirty(slots, handle);
+        }
         Ok(handle)
     }
 
@@ -279,11 +282,12 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
     /// handle, this handle belongs exclusively to this set. It must be consumed
     /// once with add_reserved or cancel_reserved; ordinary add skips it.
     pub fn reserve_slot_no_grow(&mut self) -> Option<SocketHandle> {
-        let index = self
+        let (index, slot) = self
             .sockets
-            .iter()
-            .position(|slot| slot.inner.is_none() && !slot.reserved)?;
-        self.sockets[index].reserved = true;
+            .iter_mut()
+            .enumerate()
+            .find(|(_, slot)| slot.inner.is_none() && !slot.reserved)?;
+        slot.reserved = true;
         Some(SocketHandle(index))
     }
 
@@ -327,17 +331,18 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
         handle: SocketHandle,
         socket: Socket<'a>,
     ) -> SocketHandle {
-        let slot = &mut self.sockets[handle.0];
+        let slots = &mut self.sockets[..];
+        let slot = &mut slots[handle.0];
         assert!(
             slot.reserved && slot.inner.is_none(),
             "handle is not a reserved vacancy"
         );
-        let mut meta = Meta::default();
-        meta.handle = handle;
-        slot.inner = Some(Item { meta, socket });
         slot.reserved = false;
+        Self::install(slots, handle, socket);
         #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
-        self.recheck_slot(handle);
+        if self.indexed {
+            Self::mark_dirty(slots, handle);
+        }
         handle
     }
 
@@ -432,25 +437,13 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
     /// # Panics
     /// This function panics if the storage is fixed-size (not a `Vec`) and is full.
     pub fn add<T: AnySocket<'a>>(&mut self, socket: T) -> SocketHandle {
-        fn put<'a>(index: usize, slot: &mut SocketStorage<'a>, socket: Socket<'a>) -> SocketHandle {
-            net_trace!("[{}]: adding", index);
-            let handle = SocketHandle(index);
-            let mut meta = Meta::default();
-            meta.handle = handle;
-            slot.inner = Some(Item { meta, socket });
-            handle
-        }
-
-        let socket = socket.upcast();
-
-        for (index, slot) in self.sockets.iter_mut().enumerate() {
-            if slot.inner.is_none() && !slot.reserved {
-                let handle = put(index, slot, socket);
-                #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
-                self.recheck_slot(handle);
+        let socket = match self.try_add_no_grow(socket) {
+            Ok(handle) => {
+                net_trace!("[{}]: adding", handle.0);
                 return handle;
             }
-        }
+            Err(socket) => socket.upcast(),
+        };
 
         match &mut self.sockets {
             BufferStorage::Managed(ManagedSlice::Borrowed(_)) => {
@@ -460,7 +453,9 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
             BufferStorage::Managed(ManagedSlice::Owned(sockets)) => {
                 sockets.push(SocketStorage::EMPTY);
                 let index = sockets.len() - 1;
-                let handle = put(index, &mut sockets[index], socket);
+                net_trace!("[{}]: adding", index);
+                let handle = SocketHandle(index);
+                Self::install(sockets, handle, socket);
                 #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
                 self.rebuild_deadlines(true);
                 handle
@@ -492,11 +487,12 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
     /// This function may panic if the handle does not belong to this socket set
     /// or the socket has the wrong type.
     pub fn get_mut<T: AnySocket<'a>>(&mut self, handle: SocketHandle) -> &mut T {
+        let slots = &mut self.sockets[..];
         #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
-        if self.sockets[handle.0].inner.is_some() {
-            self.recheck_slot(handle);
+        if self.indexed && slots[handle.0].inner.is_some() {
+            Self::mark_dirty(slots, handle);
         }
-        match self.sockets[handle.0].inner.as_mut() {
+        match slots[handle.0].inner.as_mut() {
             Some(item) => T::downcast_mut(&mut item.socket)
                 .expect("handle refers to a socket of a wrong type"),
             None => panic!("handle does not refer to a valid socket"),
@@ -509,9 +505,12 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
     /// This function may panic if the handle does not belong to this socket set.
     pub fn remove(&mut self, handle: SocketHandle) -> Socket<'a> {
         net_trace!("[{}]: removing", handle.0);
+        let slots = &mut self.sockets[..];
         #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
-        self.clear_slot(handle);
-        match self.sockets[handle.0].inner.take() {
+        if self.indexed {
+            Self::clear_slot(slots, handle);
+        }
+        match slots[handle.0].inner.take() {
             Some(item) => item.socket,
             None => panic!("handle does not refer to a valid socket"),
         }

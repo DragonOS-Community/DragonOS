@@ -522,7 +522,7 @@ impl Drop for MemoryAccount {
 }
 
 impl MemoryCharge {
-    /// Transfer admitted socket page stock during pending -> accepted birth.
+    /// Transfer admitted page stock between sockets or the buffer cache.
     /// Both socket stock locks must be held by the caller. Only the net page
     /// difference is reserved on common ancestors; no physical allocation or
     /// ordinary task migration is represented by this operation.
@@ -544,6 +544,14 @@ impl MemoryCharge {
                 request_kind: MemoryKind::Sock,
                 requested_pages: added,
             })?;
+        // Equal stock moving within one account changes only the two
+        // private budgets, even when an ancestor is already over its limit.
+        if released == added && Arc::ptr_eq(&source.account, &target.account) {
+            source.pages -= released;
+            target.pages = target_pages;
+            return Ok(());
+        }
+
         fn depth(account: &Arc<MemoryAccount>) -> usize {
             let mut depth = 0;
             let mut node = account;
@@ -565,7 +573,7 @@ impl MemoryCharge {
         }
         let common = loop {
             if Arc::ptr_eq(old, new) {
-                break Some(old.clone());
+                break Some(old);
             }
             match (old.parent.as_ref(), new.parent.as_ref()) {
                 (Some(a), Some(b)) => {
@@ -575,78 +583,32 @@ impl MemoryCharge {
                 _ => break None,
             }
         };
-        // Walk target -> root once. At/above LCA, only added-released is new
-        // stock; below it the target branch receives the complete added stock.
-        let mut node = &target.account;
-        let mut shared = false;
-        loop {
-            shared |= common
-                .as_ref()
-                .is_some_and(|common| Arc::ptr_eq(node, common));
-            let amount = if shared {
-                added.saturating_sub(released)
-            } else {
-                added
-            };
-            if amount != 0 {
-                if let Err(reason) = node.reserve_local_counter(amount, false) {
-                    let mut reserved = &target.account;
-                    let mut rollback_shared = false;
-                    while !Arc::ptr_eq(reserved, node) {
-                        rollback_shared |= common
-                            .as_ref()
-                            .is_some_and(|common| Arc::ptr_eq(reserved, common));
-                        let rollback = if rollback_shared {
-                            added.saturating_sub(released)
-                        } else {
-                            added
-                        };
-                        if rollback != 0 {
-                            reserved.release_counter(rollback);
-                        }
-                        reserved = reserved.parent.as_ref().expect("immutable target path");
-                    }
-                    return Err(ChargeFailure {
-                        account: node.clone(),
-                        reason,
-                        #[cfg(test)]
-                        request_kind: MemoryKind::Sock,
-                        requested_pages: amount,
-                    });
+        let increases = || Self::socket_deltas(&target.account, common, added, released);
+        for (node, amount) in increases() {
+            if let Err(reason) = node.reserve_local_counter(amount, false) {
+                // Parent links are immutable. Replay exactly the admitted prefix.
+                for (reserved, pages) in increases().take_while(|(n, _)| !Arc::ptr_eq(n, node)) {
+                    reserved.release_counter(pages);
                 }
-            }
-            match node.parent.as_ref() {
-                Some(parent) => node = parent,
-                None => break,
-            }
-        }
-        let mut node = &source.account;
-        let mut shared = false;
-        loop {
-            shared |= common
-                .as_ref()
-                .is_some_and(|common| Arc::ptr_eq(node, common));
-            let amount = if shared {
-                released.saturating_sub(added)
-            } else {
-                released
-            };
-            if amount != 0 {
-                node.release_counter(amount);
-            }
-            match node.parent.as_ref() {
-                Some(parent) => node = parent,
-                None => break,
+                return Err(ChargeFailure {
+                    account: node.clone(),
+                    reason,
+                    #[cfg(test)]
+                    request_kind: MemoryKind::Sock,
+                    requested_pages: amount,
+                });
             }
         }
-        // Statistics may be observed approximately during transfer, but the
-        // page admission counters above never duplicate the common budget.
-        source
-            .account
-            .for_each(|node| node.adjust_kind(MemoryKind::Sock, released, false));
-        target
-            .account
-            .for_each(|node| node.adjust_kind(MemoryKind::Sock, added, true));
+
+        for (node, amount) in Self::socket_deltas(&source.account, common, released, added) {
+            node.release_counter(amount);
+            node.adjust_kind(MemoryKind::Sock, amount, false);
+        }
+        for (node, amount) in increases() {
+            node.adjust_kind(MemoryKind::Sock, amount, true);
+        }
+        // Local counters follow the endpoint, even on an ancestor whose
+        // hierarchical total did not change.
         subtract(&source.account.local_current, released);
         target
             .account
@@ -656,11 +618,27 @@ impl MemoryCharge {
         target.pages = target_pages;
         super::high::record_charge_debt(Self::socket_transfer_high_debt(
             &target.account,
-            common.as_ref(),
+            common,
             released,
             added,
         ));
         Ok(())
+    }
+
+    /// A branch changes by its full amount up to the common ancestor.
+    /// From there to the root only the positive difference applies.
+    fn socket_deltas<'a>(
+        start: &'a Arc<MemoryAccount>,
+        common: Option<&'a Arc<MemoryAccount>>,
+        mut amount: u64,
+        opposite: u64,
+    ) -> impl Iterator<Item = (&'a Arc<MemoryAccount>, u64)> {
+        core::iter::successors(Some(start), |node| node.parent.as_ref()).map_while(move |node| {
+            if common.is_some_and(|ancestor| Arc::ptr_eq(node, ancestor)) {
+                amount = amount.saturating_sub(opposite);
+            }
+            (amount != 0).then_some((node, amount))
+        })
     }
 
     fn socket_transfer_high_debt(
@@ -669,16 +647,8 @@ impl MemoryCharge {
         released: u64,
         added: u64,
     ) -> u64 {
-        let mut node = target;
-        let mut shared = false;
-        while let Some(parent) = node.parent.as_ref() {
-            shared |= common.is_some_and(|common| Arc::ptr_eq(node, common));
-            let delta = if shared {
-                added.saturating_sub(released)
-            } else {
-                added
-            };
-            if delta != 0
+        for (node, delta) in Self::socket_deltas(target, common, added, released) {
+            if node.parent.is_some()
                 && node
                     .policy()
                     .high
@@ -686,7 +656,6 @@ impl MemoryCharge {
             {
                 return delta;
             }
-            node = parent;
         }
         0
     }

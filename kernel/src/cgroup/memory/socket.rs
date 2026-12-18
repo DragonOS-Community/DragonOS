@@ -248,6 +248,55 @@ mod tests {
     }
 
     #[test]
+    fn transfer_to_ancestor_moves_local_stock_without_releasing_shared_pages() {
+        let (root, leaf, socket) = child();
+        let cache = new_socket(&root);
+        let mut receipt = socket.try_charge(PAGE_BYTES).unwrap();
+        let epoch = root.release_epoch();
+        for (target, cached) in [(&cache, 1), (&socket, 0)] {
+            SockAccount::transfer_birth_receipts(&mut [&mut receipt], target).unwrap();
+            assert_eq!(root.snapshot().sock, 1);
+            assert_eq!(root.snapshot().local_current, cached);
+            assert_eq!(leaf.snapshot().sock, 1 - cached);
+            assert_eq!(leaf.snapshot().local_current, 1 - cached);
+            assert_eq!(root.release_epoch(), epoch);
+        }
+        drop(receipt);
+        assert_eq!(root.snapshot().sock, 0);
+    }
+
+    #[test]
+    fn transfer_rolls_back_full_and_net_reservations_at_different_depths() {
+        let root = MemoryAccount::new(1, None).unwrap();
+        let limit = MemoryAccount::new(2, Some(root.clone())).unwrap();
+        let common = MemoryAccount::new(3, Some(limit.clone())).unwrap();
+        let leaf = MemoryAccount::new(4, Some(common.clone())).unwrap();
+        let old = new_socket(&common);
+        let new = new_socket(&leaf);
+        let mut part = old.try_charge(PAGE_BYTES + 1).unwrap();
+        let tail = old.try_charge(1).unwrap();
+        limit.set_policy(MemoryPolicy {
+            max: Some(2),
+            ..Default::default()
+        });
+        // The destination needs two pages, but the shared branch needs only one.
+        let error = SockAccount::transfer_birth_receipts(&mut [&mut part], &new).unwrap_err();
+        assert!(Arc::ptr_eq(&error.account, &limit));
+        assert_eq!(error.requested_pages, 1);
+        assert_eq!(leaf.snapshot().current, 0);
+        assert_eq!(leaf.snapshot().sock, 0);
+        assert_eq!(common.snapshot().current, 2);
+        assert_eq!(common.snapshot().sock, 2);
+        assert_eq!(root.snapshot().sock, 2);
+        drop(tail);
+        SockAccount::transfer_birth_receipts(&mut [&mut part], &new).unwrap();
+        assert_eq!(leaf.snapshot().sock, 2);
+        assert_eq!(common.snapshot().local_current, 0);
+        drop(part);
+        assert_eq!(root.snapshot().current, 0);
+    }
+
+    #[test]
     fn transfer_same_account_observes_only_real_page_tail_difference() {
         let (_, leaf, old) = child();
         let new = new_socket(&leaf);

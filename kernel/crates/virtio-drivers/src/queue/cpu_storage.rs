@@ -66,7 +66,6 @@ pub(super) struct PagedArray<T: Copy> {
     directory: Option<Block<NonNull<T>>>,
     initialized: usize,
     len: usize,
-    per_block: usize,
 }
 
 impl<T: Copy> PagedArray<T> {
@@ -77,7 +76,7 @@ impl<T: Copy> PagedArray<T> {
         }
         // Check the logical length independently of allocation chunking.
         Layout::array::<T>(len).map_err(|_| Error::InvalidParam)?;
-        let per_block = PAGE_SIZE / element_size;
+        let per_block = Self::per_block();
         let blocks = len.checked_add(per_block - 1).ok_or(Error::InvalidParam)? / per_block;
         let mut array = Self {
             directory: if blocks == 0 {
@@ -87,7 +86,6 @@ impl<T: Copy> PagedArray<T> {
             },
             initialized: 0,
             len,
-            per_block,
         };
         while array.initialized < blocks {
             let count = (len - array.initialized * per_block).min(per_block);
@@ -109,6 +107,12 @@ impl<T: Copy> PagedArray<T> {
         Ok(array)
     }
 
+    // Construction rejects zero-sized and oversized elements. Derive this
+    // from the element type so indexing and teardown share the same layout.
+    fn per_block() -> usize {
+        PAGE_SIZE / size_of::<T>()
+    }
+
     fn element(&self, index: usize) -> *mut T {
         assert!(index < self.len, "queue metadata index out of bounds");
         // SAFETY: construction initialized every directory entry and block;
@@ -119,10 +123,10 @@ impl<T: Copy> PagedArray<T> {
                 .unwrap()
                 .pointer
                 .as_ptr()
-                .add(index / self.per_block)
+                .add(index / Self::per_block())
                 .read()
                 .as_ptr()
-                .add(index % self.per_block)
+                .add(index % Self::per_block())
         }
     }
 
@@ -162,7 +166,7 @@ impl<T: Copy> Drop for PagedArray<T> {
             };
             drop(Block {
                 pointer,
-                len: (self.len - index * self.per_block).min(self.per_block),
+                len: (self.len - index * Self::per_block()).min(Self::per_block()),
             });
         }
         // The directory owner is freed after all its data blocks.
@@ -232,6 +236,20 @@ pub(super) mod tests {
             assert!(snapshot().3 <= PAGE_SIZE);
         }
         reset(0);
+    }
+
+    #[test]
+    fn partial_blocks_with_non_power_of_two_elements() {
+        reset(0);
+        let boundary = PAGE_SIZE / 3;
+        let mut array = PagedArray::try_filled(boundary + 1, [0u8; 3]).unwrap();
+        array[boundary - 1] = [1; 3];
+        array[boundary] = [2; 3];
+        assert_eq!(array[0], [0; 3]);
+        assert_eq!(array[boundary - 1], [1; 3]);
+        assert_eq!(array[boundary], [2; 3]);
+        drop(array);
+        assert_eq!(snapshot().2, 0);
     }
 
     #[test]

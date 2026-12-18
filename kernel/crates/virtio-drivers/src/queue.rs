@@ -222,19 +222,21 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
             return Err(Error::QueueFull);
         }
 
-        if InputOutputIter::new(inputs, outputs)
-            .any(|(buffer, _)| buffer.len() == 0 || buffer.len() > u32::MAX as usize)
-        {
-            return Err(Error::InvalidParam);
-        }
-        #[cfg(feature = "alloc")]
-        let head = if self.indirect && descriptors_needed > 1 {
-            self.add_indirect(inputs, outputs)?
+        let head = if descriptors_needed == 1 {
+            // One buffer always uses a direct descriptor. Its mapping validates
+            // the length, and there are no previous mappings to unwind.
+            let (buffer, direction) = InputOutputIter::new(inputs, outputs).next().unwrap();
+            let head = self.free_head;
+            let desc = &mut self.desc_shadow[usize::from(head)];
+            // SAFETY: add's caller keeps the buffer alive through completion.
+            unsafe { desc.try_set_buf::<H>(buffer, direction, DescFlags::empty())? };
+            self.free_head = desc.next;
+            self.write_desc(head);
+            self.num_used += 1;
+            head
         } else {
-            self.add_direct(inputs, outputs)?
+            self.add_chain(inputs, outputs)?
         };
-        #[cfg(not(feature = "alloc"))]
-        let head = self.add_direct(inputs, outputs)?;
 
         let avail_slot = self.avail_idx & (SIZE as u16 - 1);
         // Safe because self.avail is properly aligned, dereferenceable and initialised.
@@ -256,6 +258,24 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         }
 
         Ok(head)
+    }
+
+    fn add_chain<'a, 'b>(
+        &mut self,
+        inputs: &'a [&'b [u8]],
+        outputs: &'a mut [&'b mut [u8]],
+    ) -> Result<u16> {
+        // Validate the entire chain before sharing its first buffer.
+        if InputOutputIter::new(inputs, outputs)
+            .any(|(buffer, _)| buffer.len() == 0 || buffer.len() > u32::MAX as usize)
+        {
+            return Err(Error::InvalidParam);
+        }
+        #[cfg(feature = "alloc")]
+        if self.indirect {
+            return self.add_indirect(inputs, outputs);
+        }
+        self.add_direct(inputs, outputs)
     }
 
     fn add_direct<'a, 'b>(
@@ -1235,6 +1255,42 @@ mod tests {
             // No device has written a cancelled output; preserve the original contents.
             unsafe { Self::unshare(paddr, buffer, BufferDirection::DriverToDevice) }
         }
+    }
+
+    #[test]
+    fn single_buffer_failure_and_direction_change() {
+        let mut header = VirtIOHeader::make_fake_header(MODERN_VERSION, 1, 0, 0, 8);
+        let mut transport = unsafe { MmioTransport::new(NonNull::from(&mut header)) }.unwrap();
+        let mut queue =
+            VirtQueue::<FailingShareHal, 8>::new(&mut transport, 0, cfg!(feature = "alloc"), false)
+                .unwrap();
+        let mut output = [0xa5; 4];
+        SHARE_STATE.with(|state| state.set((0, 1, 0)));
+        // SAFETY: failed submissions never transfer ownership. The successful
+        // submissions below retain their buffers until the matching pop.
+        unsafe {
+            assert_eq!(queue.add(&[&[]], &mut []), Err(Error::InvalidParam));
+            assert_eq!(queue.add(&[], &mut [&mut output]), Err(Error::DmaError));
+            assert_eq!(queue.free_head, 0);
+            assert_eq!(queue.num_used, 0);
+            assert_eq!((*queue.avail.as_ptr()).idx.load(Ordering::Acquire), 0);
+            assert_eq!(output, [0xa5; 4]);
+
+            let rx = queue.add(&[], &mut [&mut output]).unwrap();
+            assert_eq!(queue.desc_shadow[usize::from(rx)].flags, DescFlags::WRITE);
+            (*queue.used.as_ptr()).ring[0].id = u32::from(rx);
+            (*queue.used.as_ptr()).idx.store(1, Ordering::Release);
+            queue.pop_used(rx, &[], &mut [&mut output]).unwrap();
+
+            let tx = queue.add(&[&output], &mut []).unwrap();
+            assert_eq!(tx, rx);
+            assert_eq!(queue.desc_shadow[usize::from(tx)].flags, DescFlags::empty());
+            (*queue.used.as_ptr()).ring[1].id = u32::from(tx);
+            (*queue.used.as_ptr()).idx.store(2, Ordering::Release);
+            queue.pop_used(tx, &[&output], &mut []).unwrap();
+        }
+        assert_eq!(queue.num_used, 0);
+        assert_eq!(SHARE_STATE.with(|state| state.get().2), 0);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use crate::{
         mutex::Mutex,
         prepared_queue::{Node, Queue},
         rbtree::PreparedNode,
-        spinlock::SpinLock,
+        spinlock::{SpinLock, SpinLockGuard},
     },
     mm::allocation::MemoryAllocationError,
 };
@@ -22,6 +22,7 @@ use alloc::{
     boxed::Box,
     sync::{Arc, Weak},
 };
+use core::cell::UnsafeCell;
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 use system_error::SystemError;
 
@@ -55,27 +56,20 @@ const _: () = {
 };
 
 #[derive(Debug)]
-pub(crate) struct RegistrationLinks {
+struct SourceLinks {
     sources: [Option<SourceNode>; SOURCE_LINKS],
-    pub(crate) spare: ReadyQueue,
-    // Access only with this item's owning ReadyState lock held.
-    pub(crate) ready: bool,
-    pub(crate) overflow: bool,
 }
 
-impl RegistrationLinks {
+impl SourceLinks {
     fn prepare(creator: &Arc<ObjectAccount>, id: u64) -> Result<Self, MemoryAllocationError> {
         let mut links = Self {
             sources: core::array::from_fn(|_| None),
-            spare: Queue::new(),
-            ready: false,
-            overflow: false,
         };
-        for slot in &mut links.sources {
-            let charge = creator.try_charge_allocation(
-                KernelByteKind::SlabUnreclaimable,
-                SourceNode::allocation_layout(),
-            )?;
+        let charges = creator.try_charge_allocations::<SOURCE_LINKS>(
+            KernelByteKind::SlabUnreclaimable,
+            SourceNode::allocation_layout(),
+        )?;
+        for (slot, charge) in links.sources.iter_mut().zip(charges) {
             *slot = Some(
                 SourceNode::try_new(
                     id,
@@ -87,30 +81,68 @@ impl RegistrationLinks {
                 .map_err(|_| SystemError::ENOMEM)?,
             );
         }
-        for _ in 0..2 {
-            let charge = creator.try_charge_allocation(
-                KernelByteKind::SlabUnreclaimable,
-                Node::<ReadyRegistration>::allocation_layout(),
-            )?;
-            links.spare.push_node(Node::try_new(Registration {
-                item: Weak::new(),
-                _charge: charge,
-            })?);
-        }
         Ok(links)
     }
 }
 
-impl Drop for RegistrationLinks {
+impl Drop for SourceLinks {
     fn drop(&mut self) {
         for slot in &mut self.sources {
             if let Some(node) = slot.take() {
                 drop(node.into_pair());
             }
         }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct ReadyLinks {
+    pub(super) spare: ReadyQueue,
+    pub(super) ready: bool,
+    pub(super) overflow: bool,
+}
+
+impl Drop for ReadyLinks {
+    fn drop(&mut self) {
         while let Some(node) = self.spare.pop_node() {
             drop(node.into_value());
         }
+    }
+}
+
+#[derive(Debug)]
+struct ReadyMembership {
+    owner: Weak<SpinLock<ReadyState>>,
+    links: UnsafeCell<ReadyLinks>,
+}
+
+// SAFETY: The only shared access to links requires the owning ready guard.
+// The weak reference keeps that lock's allocation identity stable.
+unsafe impl Sync for ReadyMembership {}
+
+impl ReadyMembership {
+    fn prepare(
+        creator: &Arc<ObjectAccount>,
+        owner: Weak<SpinLock<ReadyState>>,
+    ) -> Result<Self, MemoryAllocationError> {
+        let mut links = ReadyLinks {
+            spare: Queue::new(),
+            ready: false,
+            overflow: false,
+        };
+        for charge in creator.try_charge_allocations::<2>(
+            KernelByteKind::SlabUnreclaimable,
+            Node::<ReadyRegistration>::allocation_layout(),
+        )? {
+            links.spare.push_node(Node::try_new(Registration {
+                item: Weak::new(),
+                _charge: charge,
+            })?);
+        }
+        Ok(Self {
+            owner,
+            links: UnsafeCell::new(links),
+        })
     }
 }
 
@@ -137,12 +169,12 @@ pub(super) enum RegistrationOrigin {
 #[derive(Debug)]
 pub struct EPollItemData {
     pub(crate) registration_id: u64,
-    pub(crate) links: SpinLock<RegistrationLinks>,
+    sources: SpinLock<SourceLinks>,
     /// 对应的Epoll
     pub(super) epoll: Weak<Mutex<EventPoll>>,
     /// 直接引用 EventPoll 的 ready_state，使回调路径绕过外层 Mutex。
     /// 对标 Linux 中 ep_poll_callback 仅获取 ep->lock 而不获取 ep->mtx 的设计。
-    pub(super) ready_state: Weak<SpinLock<ReadyState>>,
+    membership: ReadyMembership,
     // IRQ callbacks only inspect the mask. The owning EventPoll mutex
     // serializes MOD and delivery, including access to the user cookie.
     interest: AtomicU32,
@@ -168,15 +200,16 @@ impl EPollItem {
         let registration_id = NEXT_REGISTRATION_ID
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .map_err(|_| SystemError::EOVERFLOW)?;
-        let links = RegistrationLinks::prepare(creator, registration_id)?;
+        let sources = SourceLinks::prepare(creator, registration_id)?;
+        let membership = ReadyMembership::prepare(creator, ready_state)?;
         let body = OwnedBox::<EPollItemData>::prepare(creator, KernelByteKind::SlabUnreclaimable)?
             .try_allocate()
             .map_err(|_| SystemError::ENOMEM)?;
         let data = body.init(EPollItemData {
             registration_id,
-            links: SpinLock::new(links),
+            sources: SpinLock::new(sources),
             epoll,
-            ready_state,
+            membership,
             key,
             interest: AtomicU32::new(events.events),
             user_data: AtomicU64::new(events.data),
@@ -187,8 +220,22 @@ impl EPollItem {
         Arc::try_new(Self { data }).map_err(|_| SystemError::ENOMEM.into())
     }
 
+    pub(super) fn ready_state(&self) -> Option<Arc<SpinLock<ReadyState>>> {
+        self.membership.owner.upgrade()
+    }
+
+    pub(super) fn ready_links<'a>(
+        &'a self,
+        guard: &'a mut SpinLockGuard<'_, ReadyState>,
+    ) -> &'a mut ReadyLinks {
+        assert!(guard.holds(self.membership.owner.as_ptr()));
+        // SAFETY: The owner check excludes every other lock. The exclusive
+        // guard borrow prevents a second access until this borrow ends.
+        unsafe { &mut *self.membership.links.get() }
+    }
+
     pub(crate) fn take_source_node(self: &Arc<Self>) -> SourceNode {
-        let mut links = self.links.lock_irqsave();
+        let mut links = self.sources.lock_irqsave();
         let mut node = links
             .sources
             .iter_mut()
@@ -202,7 +249,7 @@ impl EPollItem {
         // Retire the published strong pin only after releasing links. A spare
         // node must never hold a strong reference back to its own item.
         let published_pin = node.value_mut().item.take();
-        let mut links = self.links.lock_irqsave();
+        let mut links = self.sources.lock_irqsave();
         *links
             .sources
             .iter_mut()

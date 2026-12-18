@@ -5,7 +5,7 @@
 use crate::filesystem::{
     procfs::{
         pid::ProcPidTarget,
-        template::{Builder, DirOps, ProcDir, ProcDirBuilder, ProcSymBuilder, SymOps},
+        template::{Builder, DirOps, ProcDir, ProcDirBuilder, ProcSym, ProcSymBuilder, SymOps},
     },
     vfs::{permission::PermissionMask, IndexNode, InodeMode, Metadata, SpecialNodeData},
 };
@@ -71,42 +71,7 @@ impl DirOps for FdDirOps {
         dir: &ProcDir<Self>,
         name: &str,
     ) -> Result<Arc<dyn IndexNode>, SystemError> {
-        // 解析文件描述符编号
-        let fd = name.parse::<i32>().map_err(|_| SystemError::ENOENT)?;
-
-        // 获取进程引用
-        let process = self.get_process().ok_or(SystemError::ENOENT)?;
-
-        // 检查文件描述符是否存在，并立即释放fd_table锁
-        {
-            // A process can become a zombie after ProcPidTarget resolved it.
-            // exit_files() has already removed its descriptor table in that
-            // state, so /proc/<pid>/fd must report a disappearing entry rather
-            // than calling ProcessControlBlock::fd_table(), which unwraps.
-            let fd_table = process
-                .basic()
-                .try_fd_table()
-                .clone()
-                .ok_or(SystemError::ENOENT)?;
-            let fd_table_guard = fd_table.read();
-
-            if fd_table_guard.get_file_by_fd(fd).is_none() {
-                return Err(SystemError::ENOENT);
-            }
-        } // fd_table_guard在这里被释放
-
-        // 创建或获取缓存的符号链接
-        let mut cached_children = dir.cached_children().write();
-
-        if let Some(child) = cached_children.get(name) {
-            return Ok(child.clone());
-        }
-
-        // 创建新的符号链接（传递 PID 和 fd）
-        let inode = FdSymOps::new_inode(self.target.clone(), fd, dir.self_ref_weak().clone());
-        cached_children.insert(name.to_string(), inode.clone());
-
-        Ok(inode)
+        lookup_fd_child(&self.target, dir, name, FdSymOps::new_inode)
     }
 
     fn populate_children(&self, dir: &ProcDir<Self>) {
@@ -116,8 +81,50 @@ impl DirOps for FdDirOps {
     }
 
     fn validate_child(&self, child: &dyn IndexNode) -> bool {
-        child.special_node().is_some()
+        child
+            .downcast_ref::<ProcSym<FdSymOps>>()
+            .is_some_and(|link| {
+                let ops = link.ops();
+                fd_is_installed(&ops.target, ops.fd)
+            })
     }
+}
+
+// Match Linux name_to_int: a slot has exactly one decimal spelling.
+fn parse_fd(name: &str) -> Option<i32> {
+    if !name.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        || (name.len() > 1 && name.starts_with('0'))
+    {
+        return None;
+    }
+    name.parse().ok()
+}
+
+pub(super) fn fd_is_installed(target: &ProcPidTarget, fd: i32) -> bool {
+    // Resolve the named thread on every check. A private table may differ
+    // from the leader's and exit_files can detach it after task lookup.
+    target
+        .task()
+        .and_then(|task| task.basic().try_fd_table().clone())
+        .is_some_and(|table| table.read().has_file(fd))
+}
+
+pub(super) fn lookup_fd_child<Ops: DirOps + 'static>(
+    target: &ProcPidTarget,
+    dir: &ProcDir<Ops>,
+    name: &str,
+    create: impl FnOnce(ProcPidTarget, i32, Weak<dyn IndexNode>) -> Arc<dyn IndexNode>,
+) -> Result<Arc<dyn IndexNode>, SystemError> {
+    let fd = parse_fd(name)
+        .filter(|&fd| fd_is_installed(target, fd))
+        .ok_or(SystemError::ENOENT)?;
+    let mut children = dir.cached_children().write();
+    if let Some(child) = children.get(name) {
+        return Ok(child.clone());
+    }
+    let child = create(target.clone(), fd, dir.self_ref_weak().clone());
+    children.insert(name.to_string(), child.clone());
+    Ok(child)
 }
 
 /// Refresh fd/fdinfo names without discarding live slot inodes. Like Linux's
@@ -132,22 +139,17 @@ pub(super) fn refresh_fd_children<Ops: DirOps + 'static>(
     let fds: Vec<i32> = target
         .task()
         .and_then(|task| task.basic().try_fd_table().clone())
-        .map(|table| table.read().iter().map(|(fd, _)| fd).collect())
+        .map(|table| table.read().installed_fds().collect())
         .unwrap_or_default();
-    // FileDescriptorIterator visits installed slots in increasing order.
+    // installed_fds visits installed slots in increasing order.
     // Release the table lock before taking the cache lock or constructing nodes.
     let mut children = dir.cached_children().write();
-    children.retain(|name, _| {
-        // Lookup may have cached a parseable alias ("03", "+3"). Only
-        // canonical decimal names belong in the directory listing.
-        if !name.as_bytes().first().is_some_and(u8::is_ascii_digit)
-            || (name.len() > 1 && name.starts_with('0'))
-        {
-            return false;
-        }
-        name.parse::<i32>()
-            .is_ok_and(|fd| fds.binary_search(&fd).is_ok())
-    });
+    children.retain(|name, _| parse_fd(name).is_some_and(|fd| fds.binary_search(&fd).is_ok()));
+    // Retained names are a subset of the snapshot with one name per fd.
+    // Equal sizes prove coverage even after a same-size descriptor swap.
+    if children.len() == fds.len() {
+        return;
+    }
     for fd in fds {
         children
             .entry(fd.to_string())

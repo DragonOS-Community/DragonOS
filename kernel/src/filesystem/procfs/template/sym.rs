@@ -65,6 +65,10 @@ impl<S: SymOps + 'static> ProcSym<S> {
         })
     }
 
+    pub(in crate::filesystem::procfs) fn ops(&self) -> &S {
+        &self.inner
+    }
+
     /// 获取自引用（用于 special_node）
     fn self_arc(&self) -> Option<Arc<dyn IndexNode>> {
         self.self_ref.upgrade().map(|arc| arc as Arc<dyn IndexNode>)

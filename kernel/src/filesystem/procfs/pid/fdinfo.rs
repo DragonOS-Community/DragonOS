@@ -12,10 +12,7 @@ use crate::filesystem::{
     vfs::{FilePrivateData, IndexNode, InodeMode},
 };
 use crate::libs::mutex::MutexGuard;
-use alloc::{
-    string::ToString,
-    sync::{Arc, Weak},
-};
+use alloc::sync::{Arc, Weak};
 use system_error::SystemError;
 
 /// /proc/[pid]/fdinfo 目录的 DirOps 实现
@@ -32,12 +29,6 @@ impl FdInfoDirOps {
             .build()
             .unwrap()
     }
-
-    fn get_process(&self) -> Option<Arc<crate::process::ProcessControlBlock>> {
-        // `proc_readfd_common()`/`seq_show()` walk `get_proc_task(inode)`, so a
-        // hidden tid reports the descriptor table of the thread it names.
-        self.target.task()
-    }
 }
 
 impl DirOps for FdInfoDirOps {
@@ -46,41 +37,7 @@ impl DirOps for FdInfoDirOps {
         dir: &ProcDir<Self>,
         name: &str,
     ) -> Result<Arc<dyn IndexNode>, SystemError> {
-        // 解析文件描述符编号
-        let fd = name.parse::<i32>().map_err(|_| SystemError::ENOENT)?;
-
-        // 获取进程引用
-        let process = self.get_process().ok_or(SystemError::ENOENT)?;
-
-        // 检查文件描述符是否存在
-        {
-            // The process may have reached exit_files() after the proc target
-            // was resolved. A disappearing fd table is normal procfs churn,
-            // not an invariant which may be unwrapped.
-            let fd_table = process
-                .basic()
-                .try_fd_table()
-                .clone()
-                .ok_or(SystemError::ENOENT)?;
-            let fd_table_guard = fd_table.read();
-
-            if fd_table_guard.get_file_by_fd(fd).is_none() {
-                return Err(SystemError::ENOENT);
-            }
-        }
-
-        // 创建或获取缓存的文件
-        let mut cached_children = dir.cached_children().write();
-
-        if let Some(child) = cached_children.get(name) {
-            return Ok(child.clone());
-        }
-
-        // 创建新的 fdinfo 文件
-        let inode = FdInfoFileOps::new_inode(self.target.clone(), fd, dir.self_ref_weak().clone());
-        cached_children.insert(name.to_string(), inode.clone());
-
-        Ok(inode)
+        super::fd::lookup_fd_child(&self.target, dir, name, FdInfoFileOps::new_inode)
     }
 
     fn populate_children(&self, dir: &ProcDir<Self>) {
@@ -116,14 +73,7 @@ impl FdInfoFileOps {
     }
 
     fn is_current(&self) -> bool {
-        let Some(process) = self.target.task() else {
-            return false;
-        };
-        let Some(fd_table) = process.basic().try_fd_table().clone() else {
-            return false;
-        };
-        let fd_table_guard = fd_table.read();
-        fd_table_guard.get_file_by_fd(self.fd).is_some()
+        super::fd::fd_is_installed(&self.target, self.fd)
     }
 }
 

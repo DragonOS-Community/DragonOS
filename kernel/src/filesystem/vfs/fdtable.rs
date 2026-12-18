@@ -1077,14 +1077,22 @@ impl FdTableState {
         Ok((fd, old.map(|file| DroppedFd::new(file, self.lock_owner_id))))
     }
 
-    pub fn fd_open_count(&self) -> usize {
-        let mut count = 0;
+    /// Reservations occupy open bits but have no installed file.
+    pub(crate) fn installed_fds(&self) -> impl Iterator<Item = i32> + '_ {
         let mut cursor = 0;
-        while let Some(fd) = self.find_next_installed(cursor, self.logical_capacity) {
-            count += 1;
+        core::iter::from_fn(move || {
+            let fd = self.find_next_installed(cursor, self.logical_capacity)?;
             cursor = fd + 1;
-        }
-        count
+            Some(fd as i32)
+        })
+    }
+
+    pub fn fd_open_count(&self) -> usize {
+        self.installed_fds().count()
+    }
+
+    pub(crate) fn has_file(&self, fd: i32) -> bool {
+        fd >= 0 && self.file_ref(fd as usize).is_some()
     }
 
     pub fn get_file_by_fd(&self, fd: i32) -> Option<Arc<File>> {

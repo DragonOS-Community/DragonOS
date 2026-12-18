@@ -2827,6 +2827,18 @@ impl<'a> Socket<'a> {
         meta
     }
 
+    // Many sockets share a pair of host addresses. Reject different ports
+    // before comparing either address, including during active open.
+    #[inline]
+    pub(crate) fn matches_tuple(&self, local: IpEndpoint, remote: IpEndpoint) -> bool {
+        self.tuple.as_ref().is_some_and(|tuple| {
+            tuple.local.port == local.port
+                && tuple.remote.port == remote.port
+                && tuple.local.addr == local.addr
+                && tuple.remote.addr == remote.addr
+        })
+    }
+
     pub fn accepts(&self, _cx: &mut Context, ip_repr: &IpRepr, repr: &TcpRepr) -> bool {
         if self.state == State::Closed {
             return false;
@@ -2839,12 +2851,11 @@ impl<'a> Socket<'a> {
             return false;
         }
 
-        if let Some(tuple) = &self.tuple {
-            // Reject packets not matching the 4-tuple
-            ip_repr.dst_addr() == tuple.local.addr
-                && repr.dst_port == tuple.local.port
-                && ip_repr.src_addr() == tuple.remote.addr
-                && repr.src_port == tuple.remote.port
+        if self.tuple.is_some() {
+            self.matches_tuple(
+                IpEndpoint::new(ip_repr.dst_addr(), repr.dst_port),
+                IpEndpoint::new(ip_repr.src_addr(), repr.src_port),
+            )
         } else {
             // We're listening, reject packets not matching the listen endpoint.
             if self
@@ -12100,6 +12111,16 @@ mod test {
     // =========================================================================================//
     // Tests for packet filtering.
     // =========================================================================================//
+
+    #[test]
+    fn tuple_conflict_survives_close_until_the_tuple_is_released() {
+        let mut s = socket_established();
+        s.state = State::Closed;
+        assert!(s.matches_tuple(LOCAL_END, REMOTE_END));
+        assert!(!s.socket.accepts(&mut s.cx, &SEND_IP_TEMPL, &SEND_TEMPL));
+        s.tuple = None;
+        assert!(!s.matches_tuple(LOCAL_END, REMOTE_END));
+    }
 
     #[test]
     fn test_doesnt_accept_wrong_port() {

@@ -442,7 +442,8 @@ impl TcpStack {
         self.bounds.for_each(|socket| {
             // Each delivery drains the direct queue once. New waiters
             // recheck readiness after registration, even after an empty wake.
-            match socket.on_tcp_poll() {
+            let action = socket.on_tcp_poll();
+            match action {
                 TcpPoll::Idle => return,
                 TcpPoll::WaitersOnly => {
                     // Idle established sockets often have no waiters.
@@ -450,17 +451,15 @@ impl TcpStack {
                     let woken = socket.wait_queue().wake_all();
                     handoff &= woken == 0;
                 }
-                TcpPoll::Events(events) => {
+                TcpPoll::Events(events) | TcpPoll::ConnectFailed(events) => {
+                    let sync = handoff && matches!(action, TcpPoll::ConnectFailed(_));
                     handoff = false;
-                    socket.wait_queue().wake_all();
-                    socket.notify_epoll(events, false);
+                    let woken = socket.wait_queue().wake_all();
+                    socket.notify_epoll(events, sync && woken == 0);
                 }
                 TcpPoll::Notify => {
                     handoff = false;
                     socket.notify_waiters();
-                }
-                TcpPoll::ConnectFailed => {
-                    socket.notify_waiters_with_hint(core::mem::take(&mut handoff));
                 }
             }
         });

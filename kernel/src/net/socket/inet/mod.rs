@@ -38,7 +38,8 @@ pub enum TcpPoll {
     WaitersOnly,
     /// Deliver only the events raised by this transport update.
     Events(crate::filesystem::epoll::EPollEventType),
-    ConnectFailed,
+    /// Newly observed failure eligible for a synchronous handoff.
+    ConnectFailed(crate::filesystem::epoll::EPollEventType),
     Notify,
 }
 
@@ -72,15 +73,10 @@ pub trait InetSocket: Socket {
     }
 
     fn notify_waiters(&self) {
-        self.notify_waiters_with_hint(false);
-    }
-
-    fn notify_waiters_with_hint(&self, sync: bool) {
         // Wake threads blocked on this socket (send/recv/connect/accept).
         // Without this, only epoll waiters are woken and blocking syscalls can hang.
-        let woken = self.wait_queue().wake_all();
-
-        self.notify_epoll(self.check_io_event(), sync && woken == 0);
+        self.wait_queue().wake_all();
+        self.notify_epoll(self.check_io_event(), false);
     }
 
     fn notify_epoll(&self, events: crate::filesystem::epoll::EPollEventType, sync: bool) {

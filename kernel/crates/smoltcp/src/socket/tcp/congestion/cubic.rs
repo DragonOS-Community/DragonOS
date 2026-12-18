@@ -20,7 +20,7 @@ fn recovery_offset(w_max: usize) -> Option<f64> {
 #[derive(Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 enum Epoch {
-    New,
+    SlowStart,
     Recovery(Instant),
     Running(Instant),
     // Active time accumulated up to the ACK that drained the send queue.
@@ -57,7 +57,7 @@ impl Cubic {
             cwnd: INITIAL_WINDOW,
             min_cwnd: INITIAL_WINDOW,
             w_max: INITIAL_WINDOW,
-            epoch: Epoch::New,
+            epoch: Epoch::SlowStart,
             rwnd: 64 * 1024,
             last_update_ms: 0,
             ssthresh: usize::MAX,
@@ -78,15 +78,13 @@ impl Controller for Cubic {
         self.ssthresh
     }
 
+    // Both fast retransmit and timeout reach this hook. A duplicate
+    // ACK alone can be caused by reordering and is not a loss signal.
     fn on_retransmit(&mut self, now: Instant) {
         self.w_max = self.cwnd;
         self.ssthresh = self.cwnd >> 1;
         self.epoch = Epoch::Recovery(now);
         self.last_update_ms = 0;
-    }
-
-    fn on_duplicate_ack(&mut self, now: Instant) {
-        self.on_retransmit(now);
     }
 
     fn set_remote_window(&mut self, remote_window: usize) {
@@ -109,10 +107,11 @@ impl Controller for Cubic {
     fn post_transmit(&mut self, now: Instant, _len: usize) {
         // Like Linux CA_EVENT_TX_START, exclude application idle time.
         // Only an admitted data segment starts or resumes the clock.
-        let elapsed = match self.epoch {
-            Epoch::New => 0,
-            Epoch::Paused(elapsed) => elapsed,
-            _ => return,
+        // Before the first loss, ACKs alone grow the window. Starting
+        // the curve here would overwrite that growth with the initial
+        // window as soon as the first update interval expires.
+        let Epoch::Paused(elapsed) = self.epoch else {
+            return;
         };
         self.epoch = Epoch::Running(Instant::from_micros(
             now.total_micros().saturating_sub(elapsed),
@@ -126,7 +125,7 @@ impl Controller for Cubic {
 
     fn pre_transmit(&mut self, now: Instant) {
         let recovery_start = match self.epoch {
-            Epoch::New | Epoch::Paused(_) => return,
+            Epoch::SlowStart | Epoch::Paused(_) => return,
             Epoch::Running(start) | Epoch::Recovery(start) => start,
         };
 
@@ -239,11 +238,7 @@ mod test {
 
                 cubic.set_mss(1480);
 
-                if i & 1 == 0 {
-                    cubic.on_retransmit(now);
-                } else {
-                    cubic.on_duplicate_ack(now);
-                }
+                cubic.on_retransmit(now);
 
                 cubic.pre_transmit(now);
 
@@ -354,9 +349,29 @@ mod test {
     }
 
     #[test]
+    fn slow_start_keeps_ack_growth_across_active_and_idle_intervals() {
+        let mut c = Cubic::new();
+        let rtt = RttEstimator::default();
+        c.post_transmit(Instant::ZERO, 1024);
+        c.on_ack(Instant::from_millis(50), 512, &rtt);
+        let window = c.window();
+        c.pre_transmit(Instant::from_millis(100));
+        assert_eq!(c.window(), window);
+        c.on_ack(Instant::from_millis(150), 512, &rtt);
+        c.pause(Instant::from_millis(150));
+        let resume = Instant::from_millis(120000);
+        c.post_transmit(resume, 1024);
+        assert_eq!(c.window(), window + 512);
+        c.on_retransmit(resume);
+        c.pre_transmit(resume);
+        assert!(c.window() < window + 512);
+    }
+
+    #[test]
     fn cubic_pauses_once_and_preserves_active_time() {
         let mut c = Cubic::new();
-        c.post_transmit(Instant::ZERO, 8);
+        c.on_retransmit(Instant::ZERO);
+        c.pre_transmit(Instant::ZERO);
         c.pause(Instant::from_millis(15));
         c.pause(Instant::from_millis(2000));
         let now = Instant::from_millis(120000);
@@ -364,7 +379,7 @@ mod test {
         assert!(matches!(c.epoch, Epoch::Paused(15000)));
         c.post_transmit(now, 8);
         assert!(matches!(c.epoch, Epoch::Running(start) if start == Instant::from_millis(119985)));
-        c.on_duplicate_ack(now);
+        c.on_retransmit(now);
         c.pre_transmit(now);
         assert!(matches!(c.epoch, Epoch::Running(start) if start == now));
     }

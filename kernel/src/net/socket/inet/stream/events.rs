@@ -41,7 +41,7 @@ impl TcpSocket {
 
     /// Publish while both the transport (if any) and the error queue are
     /// stable. A delayed OR after dequeue could resurrect a consumed error.
-    pub(super) fn publish_events(&self, mut events: EP) {
+    pub(super) fn publish_events(&self, mut events: EP) -> EP {
         // Ingress needs the same transport lock. For disconnected sockets
         // the inner read guard excludes a new connection and its first error.
         let queue = self.error_queue.get().map(|queue| queue.lock());
@@ -55,6 +55,7 @@ impl TcpSocket {
             events.bits() as usize,
             core::sync::atomic::Ordering::Release,
         );
+        events
     }
 
     fn refresh_events(&self, broadcast: bool) -> Refresh {

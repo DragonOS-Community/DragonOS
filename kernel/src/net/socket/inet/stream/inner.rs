@@ -879,6 +879,9 @@ impl Connecting {
             // A local readiness query may discover the failure before the
             // poller. Only a broadcast claims the terminal notification.
             use super::TcpPoll;
+            // Capture the full wake key while the result and transport agree.
+            // Epoll checks current readiness again when delivering an event.
+            let published = owner.publish_events(events);
             let action = match &mut *result {
                 ConnectResult::Connecting => TcpPoll::Idle,
                 ConnectResult::Failed {
@@ -887,14 +890,13 @@ impl Connecting {
                     if !core::mem::take(broadcast_pending) {
                         TcpPoll::Idle
                     } else if pending {
-                        TcpPoll::ConnectFailed
+                        TcpPoll::ConnectFailed(published)
                     } else {
-                        TcpPoll::Notify
+                        TcpPoll::Events(published)
                     }
                 }
                 _ => TcpPoll::Notify,
             };
-            owner.publish_events(events);
             (
                 matches!(*result, ConnectResult::Connected),
                 super::events::Refresh::transport(action, socket),
@@ -1769,7 +1771,12 @@ impl Established {
                         };
                     }
                 }
-                owner.publish_events(events);
+                let published = owner.publish_events(events);
+                // A new close or transport error wakes every interested
+                // direction. Preserve narrower keys for ordinary progress.
+                if broadcast && matches!(action, super::TcpPoll::Notify) {
+                    action = super::TcpPoll::Events(published);
+                }
                 super::events::Refresh::transport(action, socket)
             })
     }

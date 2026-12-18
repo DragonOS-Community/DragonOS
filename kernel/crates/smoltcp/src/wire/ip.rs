@@ -672,8 +672,6 @@ impl Repr {
 }
 
 pub mod checksum {
-    use byteorder::{ByteOrder, NetworkEndian};
-
     use super::*;
 
     const fn propagate_carries(word: u32) -> u16 {
@@ -681,45 +679,43 @@ pub mod checksum {
         ((sum >> 16) as u16) + (sum as u16)
     }
 
+    // End-around carry preserves the one's-complement sum across word sizes.
+    fn add(sum: u64, word: u64) -> u64 {
+        let (sum, carry) = sum.overflowing_add(word);
+        sum + u64::from(carry)
+    }
+
+    fn fold(sum: u64) -> u16 {
+        let (low, carry) = (sum as u32).overflowing_add((sum >> 32) as u32);
+        propagate_carries(low + u32::from(carry))
+    }
+
     /// Compute an RFC 1071 compliant checksum (without the final complement).
     pub fn data(mut data: &[u8]) -> u16 {
-        let mut accum = 0;
-
-        // For each 32-byte chunk...
-        const CHUNK_SIZE: usize = 32;
-        while data.len() >= CHUNK_SIZE {
-            let mut d = &data[..CHUNK_SIZE];
-            // ... take by 2 bytes and sum them.
-            while d.len() >= 2 {
-                accum += NetworkEndian::read_u16(d) as u32;
-                d = &d[2..];
-            }
-
-            data = &data[CHUNK_SIZE..];
+        // All complete words have even length. Sum in native byte order and
+        // convert only once, including the right-padded final byte.
+        let mut sum = 0;
+        while let Some((word, rest)) = data.split_first_chunk::<8>() {
+            sum = add(sum, u64::from_ne_bytes(*word));
+            data = rest;
         }
-
-        // Sum the rest that does not fit the last 32-byte chunk,
-        // taking by 2 bytes.
-        while data.len() >= 2 {
-            accum += NetworkEndian::read_u16(data) as u32;
-            data = &data[2..];
+        if let Some((word, rest)) = data.split_first_chunk::<4>() {
+            sum = add(sum, u32::from_ne_bytes(*word) as u64);
+            data = rest;
         }
-
-        // Add the last remaining odd byte, if any.
-        if let Some(&value) = data.first() {
-            accum += (value as u32) << 8;
+        if let Some((word, rest)) = data.split_first_chunk::<2>() {
+            sum = add(sum, u16::from_ne_bytes(*word) as u64);
+            data = rest;
         }
-
-        propagate_carries(accum)
+        if let Some(&byte) = data.first() {
+            sum = add(sum, u16::from_ne_bytes([byte, 0]) as u64);
+        }
+        u16::from_be(fold(sum))
     }
 
     /// Combine several RFC 1071 compliant checksums.
     pub fn combine(checksums: &[u16]) -> u16 {
-        let mut accum: u32 = 0;
-        for &word in checksums {
-            accum += word as u32;
-        }
-        propagate_carries(accum)
+        fold(checksums.iter().fold(0, |sum, &word| add(sum, word as u64)))
     }
 
     #[cfg(feature = "proto-ipv4")]
@@ -729,15 +725,13 @@ pub mod checksum {
         next_header: Protocol,
         length: u32,
     ) -> u16 {
-        let mut proto_len = [0u8; 4];
-        proto_len[1] = next_header.into();
-        NetworkEndian::write_u16(&mut proto_len[2..4], length as u16);
-
-        combine(&[
-            data(&src_addr.octets()),
-            data(&dst_addr.octets()),
-            data(&proto_len[..]),
-        ])
+        let protocol: u8 = next_header.into();
+        fold(
+            u32::from_be_bytes(src_addr.octets()) as u64
+                + u32::from_be_bytes(dst_addr.octets()) as u64
+                + protocol as u64
+                + length as u16 as u64,
+        )
     }
 
     #[cfg(feature = "proto-ipv6")]
@@ -747,15 +741,13 @@ pub mod checksum {
         next_header: Protocol,
         length: u32,
     ) -> u16 {
-        let mut proto_len = [0u8; 4];
-        proto_len[1] = next_header.into();
-        NetworkEndian::write_u16(&mut proto_len[2..4], length as u16);
-
-        combine(&[
-            data(&src_addr.octets()),
-            data(&dst_addr.octets()),
-            data(&proto_len[..]),
-        ])
+        let protocol: u8 = next_header.into();
+        fold(
+            data(&src_addr.octets()) as u64
+                + data(&dst_addr.octets()) as u64
+                + protocol as u64
+                + length as u64,
+        )
     }
 
     pub fn pseudo_header(
@@ -873,6 +865,40 @@ pub mod test {
     use crate::wire::{IpAddress, IpCidr, IpProtocol};
     #[cfg(feature = "proto-ipv4")]
     use crate::wire::{Ipv4Address, Ipv4Repr};
+
+    #[test]
+    fn checksum_alignment_and_carries() {
+        fn reference(bytes: &[u8]) -> u16 {
+            let mut sum = 0u32;
+            for pair in bytes.chunks(2) {
+                sum += u16::from_be_bytes([pair[0], pair.get(1).copied().unwrap_or(0)]) as u32;
+                sum = (sum >> 16) + (sum & 0xffff);
+            }
+            sum as u16
+        }
+
+        let bytes: [u8; 1520] = core::array::from_fn(|i| (i * 73 + 13) as u8);
+        for offset in 0..8 {
+            for len in (0..=128).chain([1459, 1460, 1500]) {
+                let slice = &bytes[offset..offset + len];
+                assert_eq!(checksum::data(slice), reference(slice));
+            }
+        }
+        assert_eq!(checksum::data(&[0; 32]), 0);
+        assert_eq!(checksum::data(&[0xff; 31]), 0xff00);
+        assert_eq!(checksum::data(&[0xff; 131076]), 0xffff);
+        assert_eq!(checksum::combine(&[0xffff; 65538]), 0xffff);
+    }
+
+    #[test]
+    #[cfg(feature = "proto-ipv6")]
+    fn checksum_ipv6_full_length() {
+        let addr = Ipv6Address::UNSPECIFIED;
+        assert_eq!(
+            checksum::pseudo_header_v6(&addr, &addr, Protocol::Tcp, 0x10002),
+            9
+        );
+    }
 
     #[test]
     #[cfg(feature = "proto-ipv4")]

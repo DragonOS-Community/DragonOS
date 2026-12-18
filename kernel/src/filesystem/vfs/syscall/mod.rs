@@ -465,7 +465,12 @@ impl From<SuperBlock> for PosixStatfs {
             f_ffree: super_block.ffree,
             f_fsid: super_block.fsid,
             f_namelen: super_block.namelen,
-            f_frsize: super_block.frsize,
+            // Match Linux statfs_by_dentry(): fall back to f_bsize when f_frsize is unset.
+            f_frsize: if super_block.frsize == 0 {
+                super_block.bsize
+            } else {
+                super_block.frsize
+            },
             f_flags: StatFsFlags::from_vfs_flags(super_block.flags).bits(),
             f_spare: [0u64; 4],
         }

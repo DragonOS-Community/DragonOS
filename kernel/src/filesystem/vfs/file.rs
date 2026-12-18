@@ -2986,7 +2986,10 @@ impl File {
     ) -> Result<DelegatedWriteResult, crate::mm::allocation::MemoryAllocationError> {
         self.writeable()?;
 
-        let inode_flags = self.get_inode_flags()?;
+        // Use one admission snapshot for flags, type and append lock identity.
+        // Append still samples the current EOF inside the lock.
+        let md = self.inode.metadata()?;
+        let inode_flags = md.flags;
         let flags = self.flags();
         // 检查 S_IMMUTABLE
         if inode_flags.contains(InodeFlags::S_IMMUTABLE) {
@@ -3002,7 +3005,6 @@ impl File {
                 return Err(SystemError::ENOBUFS.into());
             }
         }
-        let md = self.inode.metadata()?;
         let file_type = md.file_type;
         let sync_intent = match self.post_write_sync {
             PostWriteSyncPolicy::Generic | PostWriteSyncPolicy::Delegated => self

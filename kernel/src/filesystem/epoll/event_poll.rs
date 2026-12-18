@@ -168,23 +168,6 @@ impl EventPoll {
         Ok(())
     }
 
-    /// 关闭epoll时，执行的逻辑
-    pub(super) fn close(&mut self) -> Result<(), SystemError> {
-        let keys: Vec<EPollKey> = self.ep_items.keys().copied().collect();
-        for key in keys {
-            let Some(epitem) = self.ep_items.get(&key).cloned() else {
-                continue;
-            };
-            if let Some(file) = epitem.file().upgrade() {
-                let _ = file.remove_epitem(&epitem);
-            }
-            Self::deactivate_and_remove_ready(self, &epitem);
-            self.ep_items.remove(&key);
-        }
-
-        Ok(())
-    }
-
     /// ## 创建epoll对象, 并将其加入到当前进程的fd_table中
     ///
     /// ### 参数
@@ -932,27 +915,19 @@ impl EventPoll {
     }
 
     fn deactivate_and_remove_ready(epoll: &EventPoll, epitem: &Arc<EPollItem>) {
-        let retired;
-        let overflow;
-        {
+        let retired = {
             let mut rs = epoll.ready_state.lock_irqsave();
             epitem.deactivate();
-            retired = rs
-                .ready_list
-                .extract_if(|registration| registration.item.ptr_eq(&Arc::downgrade(epitem)));
-            overflow = rs.ovflist.as_mut().map(|queue| {
-                queue.extract_if(|registration| registration.item.ptr_eq(&Arc::downgrade(epitem)))
-            });
-            let links = epitem.ready_links(&mut rs);
-            links.ready = false;
-            links.overflow = false;
-        }
-        // No scan can coexist with DEL/close while ep->mtx is held. Retiring
-        // the charged detached nodes is safe only after releasing ep->lock.
+            // DEL and final file release hold the instance mutex throughout.
+            // A scan must have merged its overflow queue before we get here.
+            debug_assert!(rs.ovflist.is_none());
+            if !core::mem::take(&mut epitem.ready_links(&mut rs).ready) {
+                return;
+            }
+            rs.ready_list
+                .extract_if(|registration| registration.item.as_ptr() == Arc::as_ptr(epitem))
+        };
         retire_ready_queue(retired);
-        if let Some(queue) = overflow {
-            retire_ready_queue(queue);
-        }
     }
 
     /// ## 修改已经注册的监听事件
@@ -1320,6 +1295,35 @@ impl Drop for EPollItemDrain {
 
 #[derive(Debug, Clone)]
 pub struct LockedEventPoll(pub(super) Arc<Mutex<EventPoll>>);
+
+impl LockedEventPoll {
+    pub(super) fn close(&self) {
+        let (items, ready) = {
+            let mut epoll = self.0.lock();
+            let items = core::mem::take(&mut epoll.ep_items);
+            for item in items.values() {
+                item.deactivate();
+            }
+
+            // The instance mutex excludes scans. Synchronize once with any
+            // callbacks that saw an active item before detaching the ready queue.
+            let mut rs = epoll.ready_state.lock_irqsave();
+            debug_assert!(rs.ovflist.is_none());
+            (items, core::mem::take(&mut rs.ready_list))
+        };
+
+        retire_ready_queue(ready);
+
+        // Dropping the last file reference may call release_file_epitem for
+        // another descriptor watching the same file. It must see an empty
+        // tree and be able to take the instance mutex.
+        for item in items.values() {
+            if let Some(file) = item.file().upgrade() {
+                let _ = file.remove_epitem(item);
+            }
+        }
+    }
+}
 
 /// ### Epoll文件的私有信息
 #[derive(Debug, Clone)]

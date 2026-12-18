@@ -89,11 +89,7 @@ impl IndexNode for EPollInode {
     }
 
     fn close(&self, _data: MutexGuard<FilePrivateData>) -> Result<(), SystemError> {
-        // 释放资源
-        let mut epoll = self.epoll.0.lock();
-
-        epoll.close()?;
-
+        self.epoll.close();
         Ok(())
     }
 

@@ -325,6 +325,43 @@ TEST(EpollCtlWaitConcurrency, PendingWakeHonorsMaskAndRegistrationChanges) {
     close(source[1]);
 }
 
+TEST(EpollCtlWaitConcurrency, CloseReadySetWhileLastDuplicateCloses) {
+    // A temporary file reference taken while unlinking one registration can
+    // become the last owner. Its release can then retire the other entries.
+    for (int round = 0; round < 32; ++round) {
+        int ep = epoll_create1(EPOLL_CLOEXEC);
+        ASSERT_GE(ep, 0);
+        int source = eventfd(1, EFD_CLOEXEC);
+        ASSERT_GE(source, 0);
+        int copies[32];
+        for (int& fd : copies) {
+            fd = dup(source);
+            ASSERT_GE(fd, 0);
+            epoll_event event{};
+            event.events = EPOLLIN;
+            event.data.fd = fd;
+            ASSERT_EQ(epoll_ctl(ep, EPOLL_CTL_ADD, fd, &event), 0);
+        }
+        for (int fd : copies) {
+            ASSERT_EQ(close(fd), 0);
+        }
+
+        std::atomic<bool> start{false};
+        int result = -1;
+        std::thread closer([&] {
+            while (!start.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            result = close(source);
+        });
+        start.store(true, std::memory_order_release);
+        int ep_result = close(ep);
+        closer.join();
+        ASSERT_EQ(ep_result, 0);
+        ASSERT_EQ(result, 0);
+    }
+}
+
 TEST(EpollCtlWaitConcurrency, DeletingOneDuplicatedSocketRegistrationKeepsTheOther) {
     int sockets[2] = {-1, -1};
     ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, sockets)) << strerror(errno);

@@ -104,12 +104,14 @@ impl<T> OwnerBucket<T> {
     }
 }
 
+type TupleIndex = HashMap<(IpEndpoint, IpEndpoint), OwnerBucket<Vec<u64>>>;
+
 #[derive(Debug, Default)]
 struct Bindings {
     next_ephemeral: u16,
     owners: HashMap<u64, Binding>,
     ports: HashMap<u16, OwnerBucket<HashSet<u64>>>,
-    tuples: HashMap<(IpEndpoint, IpEndpoint), OwnerBucket<Vec<u64>>>,
+    tuples: TupleIndex,
 }
 
 impl Bindings {
@@ -166,17 +168,24 @@ impl Bindings {
         self.owners.get_mut(&old).unwrap().tuple = None;
         self.owners.get_mut(&new).unwrap().tuple = Some(tuple);
     }
+}
 
+impl Binding {
     /// Maintain the lookup index under the same lock as the authoritative
     /// identity. A tuple bucket normally has one entry; distinct bound devices
     /// may legitimately own the same endpoints.
-    fn set_tuple(&mut self, id: u64, tuple: Option<(IpEndpoint, IpEndpoint)>) {
-        let old = self.owners[&id].tuple;
+    fn set_tuple(
+        &mut self,
+        index: &mut TupleIndex,
+        id: u64,
+        tuple: Option<(IpEndpoint, IpEndpoint)>,
+    ) {
+        let old = self.tuple;
         if old == tuple {
             return;
         }
         if let Some(old) = old {
-            let Entry::Occupied(mut entry) = self.tuples.entry(old) else {
+            let Entry::Occupied(mut entry) = index.entry(old) else {
                 unreachable!();
             };
             match entry.get_mut() {
@@ -194,7 +203,7 @@ impl Bindings {
             }
         }
         if let Some(tuple) = tuple {
-            match self.tuples.entry(tuple) {
+            match index.entry(tuple) {
                 Entry::Vacant(entry) => {
                     entry.insert(OwnerBucket::One(id));
                 }
@@ -207,7 +216,7 @@ impl Bindings {
                 },
             }
         }
-        self.owners.get_mut(&id).unwrap().tuple = tuple;
+        self.tuple = tuple;
     }
 }
 
@@ -334,8 +343,8 @@ impl Identity {
 impl Drop for Identity {
     fn drop(&mut self) {
         let mut table = self.manager.bindings.lock();
-        table.set_tuple(self.id, None);
-        if let Some(binding) = table.owners.remove(&self.id) {
+        if let Some(mut binding) = table.owners.remove(&self.id) {
+            binding.set_tuple(&mut table.tuples, self.id, None);
             table.remove_port(binding.port, self.id);
         }
     }
@@ -571,14 +580,14 @@ struct PortObserver {
 
 impl Drop for PortObserver {
     fn drop(&mut self) {
-        let mut table = self.identity.manager.bindings.lock();
+        let table = &mut *self.identity.manager.bindings.lock();
         if let Some(binding) = table.owners.get_mut(&self.identity.id) {
             if binding.observer_generation != self.generation {
                 return;
             }
             binding.protocol = None;
             binding.time_wait_reuse = None;
-            table.set_tuple(self.identity.id, None);
+            binding.set_tuple(&mut table.tuples, self.identity.id, None);
         }
     }
 }
@@ -595,7 +604,7 @@ impl LifecycleObserver for PortObserver {
         device: u32,
         replacing: Option<u64>,
     ) -> bool {
-        let mut table = self.identity.manager.bindings.lock();
+        let table = &mut *self.identity.manager.bindings.lock();
         if replacing == Some(self.identity.id) {
             return false;
         }
@@ -645,7 +654,7 @@ impl LifecycleObserver for PortObserver {
         if let Some(old) = replacing {
             table.replace_tuple_owner((local, remote), old, self.identity.id);
         } else {
-            table.set_tuple(self.identity.id, Some((local, remote)));
+            mine.set_tuple(&mut table.tuples, self.identity.id, Some((local, remote)));
         }
         true
     }
@@ -657,25 +666,20 @@ impl LifecycleObserver for PortObserver {
         remote: Option<IpEndpoint>,
         device: u32,
     ) {
-        let mut table = self.identity.manager.bindings.lock();
-        let old = &table.owners[&self.identity.id];
-        let previous = old.protocol;
-        let inherited = if previous == Some(State::SynReceived)
+        let table = &mut *self.identity.manager.bindings.lock();
+        let mut mine = table.owners.get_mut(&self.identity.id).unwrap();
+        let previous = mine.protocol;
+        if previous == Some(State::SynReceived)
             && matches!(state, State::Established | State::CloseWait)
         {
-            old.parent.and_then(|id| {
-                table
-                    .owners
-                    .get(&id)
-                    .map(|parent| (parent.reuse, parent.port_locked))
-            })
-        } else {
-            None
-        };
-        let mine = table.owners.get_mut(&self.identity.id).unwrap();
-        if let Some((reuse, port_locked)) = inherited {
-            mine.reuse = reuse;
-            mine.port_locked = port_locked;
+            if let Some(parent) = mine.parent {
+                let inherited = table.owners.get(&parent).map(|p| (p.reuse, p.port_locked));
+                mine = table.owners.get_mut(&self.identity.id).unwrap();
+                if let Some((reuse, port_locked)) = inherited {
+                    mine.reuse = reuse;
+                    mine.port_locked = port_locked;
+                }
+            }
         }
         mine.protocol = Some(state);
         mine.protocol_device = device;
@@ -693,13 +697,13 @@ impl LifecycleObserver for PortObserver {
         }
         if matches!(state, State::Closed | State::Listen) {
             mine.time_wait_reuse = None;
-            table.set_tuple(self.identity.id, None);
+            mine.set_tuple(&mut table.tuples, self.identity.id, None);
         } else {
             if state == State::TimeWait && mine.time_wait_reuse.is_none() {
                 mine.time_wait_reuse = Some(mine.reuse);
             }
             if let (Some(local), Some(remote)) = (local, remote) {
-                table.set_tuple(self.identity.id, Some((local, remote)));
+                mine.set_tuple(&mut table.tuples, self.identity.id, Some((local, remote)));
             }
         }
     }
@@ -1025,6 +1029,27 @@ mod tests {
     }
 
     #[test]
+    fn child_close_wait_keeps_tuple_after_listener_release() {
+        let manager = manager();
+        let parent = owner(&manager, false);
+        let listener = reserve(&parent).unwrap();
+        listener.promote_listener().unwrap().commit();
+        let child = listener
+            .prepare_child(Arc::new(SocketDeviceBinding::default()))
+            .unwrap();
+        let tuple = (local(40000), local(41000));
+        assert!(child.prepare_open(tuple.0, tuple.1, 2, None));
+        drop(listener);
+        drop(parent);
+        child.on_state_change(State::CloseWait, Some(tuple.0), Some(tuple.1), 2);
+        assert!(
+            matches!(manager.bindings.lock().tuples[&tuple], OwnerBucket::One(id) if id == child.identity())
+        );
+        drop(child);
+        assert!(manager.bindings.lock().tuples.is_empty());
+    }
+
+    #[test]
     fn prepared_accept_quota_rejection_keeps_binding_and_stock_unchanged() {
         use crate::cgroup::memory::socket::SockAccount;
         use crate::cgroup::memory::{MemoryAccount, MemoryPolicy};
@@ -1184,6 +1209,29 @@ mod tests {
         drop(b);
         drop(fd);
         assert!(reserve(&owner(&manager, false)).is_ok());
+    }
+
+    #[test]
+    fn late_observer_drop_preserves_successor_tuple() {
+        let manager = manager();
+        let fd = reserve(&owner(&manager, false)).unwrap();
+        let first = fd.lifecycle_observer();
+        let old = manager.bindings.lock().owners[&fd.id]
+            .observer
+            .upgrade()
+            .unwrap();
+        drop(first);
+        // Let the weak reference expire before the old destructor runs.
+        let delayed = Arc::try_unwrap(old).unwrap();
+        let next = fd.lifecycle_observer();
+        let tuple = (local(40000), local(41000));
+        assert!(next.prepare_open(tuple.0, tuple.1, 2, None));
+        drop(delayed);
+        assert!(
+            matches!(manager.bindings.lock().tuples[&tuple], OwnerBucket::One(id) if id == next.identity())
+        );
+        drop(next);
+        assert!(manager.bindings.lock().tuples.is_empty());
     }
 
     #[test]

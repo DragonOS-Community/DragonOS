@@ -3,7 +3,7 @@ use alloc::{
     vec::Vec,
 };
 use core::sync::atomic::{AtomicU64, Ordering};
-use hashbrown::{HashMap, HashSet};
+use hashbrown::{hash_map::Entry, HashMap, HashSet};
 use smoltcp::socket::tcp::{LifecycleObserver, State};
 use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpVersion};
 use system_error::SystemError;
@@ -72,15 +72,89 @@ struct Binding {
     time_wait_reuse: Option<bool>,
 }
 
+/// Keep the common exclusive owner in the index itself. Listeners may have
+/// many children, while a tuple can be shared across device domains.
+#[derive(Debug)]
+enum OwnerBucket<T> {
+    One(u64),
+    Many(T),
+}
+
+impl<T> OwnerBucket<T> {
+    fn any<'a>(&'a self, mut predicate: impl FnMut(&'a u64) -> bool) -> bool
+    where
+        &'a T: IntoIterator<Item = &'a u64>,
+    {
+        match self {
+            Self::One(id) => predicate(id),
+            Self::Many(ids) => ids.into_iter().any(predicate),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Bindings {
     next_ephemeral: u16,
     owners: HashMap<u64, Binding>,
-    ports: HashMap<u16, HashSet<u64>>,
-    tuples: HashMap<(IpEndpoint, IpEndpoint), Vec<u64>>,
+    ports: HashMap<u16, OwnerBucket<HashSet<u64>>>,
+    tuples: HashMap<(IpEndpoint, IpEndpoint), OwnerBucket<Vec<u64>>>,
 }
 
 impl Bindings {
+    fn add_port(&mut self, port: u16, id: u64) -> Result<(), SystemError> {
+        match self.ports.entry(port) {
+            Entry::Vacant(entry) => {
+                entry.insert(OwnerBucket::One(id));
+            }
+            Entry::Occupied(mut entry) => match entry.get_mut() {
+                OwnerBucket::One(old) => {
+                    if *old != id {
+                        let mut ids = HashSet::new();
+                        ids.try_reserve(2).map_err(|_| SystemError::ENOMEM)?;
+                        ids.insert(*old);
+                        ids.insert(id);
+                        entry.insert(OwnerBucket::Many(ids));
+                    }
+                }
+                OwnerBucket::Many(ids) => {
+                    ids.try_reserve(1).map_err(|_| SystemError::ENOMEM)?;
+                    ids.insert(id);
+                }
+            },
+        }
+        Ok(())
+    }
+
+    fn remove_port(&mut self, port: u16, id: u64) {
+        let Entry::Occupied(mut entry) = self.ports.entry(port) else {
+            return;
+        };
+        let empty = match entry.get_mut() {
+            OwnerBucket::One(old) => *old == id,
+            OwnerBucket::Many(ids) => {
+                // Keep the set while a listener cycles through children.
+                ids.remove(&id);
+                ids.is_empty()
+            }
+        };
+        if empty {
+            entry.remove();
+        }
+    }
+
+    /// A validated TIME_WAIT handoff changes one identity in place. Adding
+    /// the successor first would allocate a temporary shared bucket.
+    fn replace_tuple_owner(&mut self, tuple: (IpEndpoint, IpEndpoint), old: u64, new: u64) {
+        let slot = match self.tuples.get_mut(&tuple).unwrap() {
+            OwnerBucket::One(id) => id,
+            OwnerBucket::Many(ids) => ids.iter_mut().find(|id| **id == old).unwrap(),
+        };
+        debug_assert_eq!(*slot, old);
+        *slot = new;
+        self.owners.get_mut(&old).unwrap().tuple = None;
+        self.owners.get_mut(&new).unwrap().tuple = Some(tuple);
+    }
+
     /// Maintain the lookup index under the same lock as the authoritative
     /// identity. A tuple bucket normally has one entry; distinct bound devices
     /// may legitimately own the same endpoints.
@@ -90,14 +164,36 @@ impl Bindings {
             return;
         }
         if let Some(old) = old {
-            let bucket = self.tuples.get_mut(&old).unwrap();
-            bucket.retain(|owner| *owner != id);
-            if bucket.is_empty() {
-                self.tuples.remove(&old);
+            let Entry::Occupied(mut entry) = self.tuples.entry(old) else {
+                unreachable!();
+            };
+            match entry.get_mut() {
+                OwnerBucket::One(owner) => {
+                    debug_assert_eq!(*owner, id);
+                    entry.remove();
+                }
+                OwnerBucket::Many(ids) => {
+                    ids.retain(|owner| *owner != id);
+                    if let [last] = ids.as_slice() {
+                        let last = *last;
+                        entry.insert(OwnerBucket::One(last));
+                    }
+                }
             }
         }
         if let Some(tuple) = tuple {
-            self.tuples.entry(tuple).or_default().push(id);
+            match self.tuples.entry(tuple) {
+                Entry::Vacant(entry) => {
+                    entry.insert(OwnerBucket::One(id));
+                }
+                Entry::Occupied(mut entry) => match entry.get_mut() {
+                    OwnerBucket::One(old) => {
+                        let ids = alloc::vec![*old, id];
+                        entry.insert(OwnerBucket::Many(ids));
+                    }
+                    OwnerBucket::Many(ids) => ids.push(id),
+                },
+            }
         }
         self.owners.get_mut(&id).unwrap().tuple = tuple;
     }
@@ -226,12 +322,7 @@ impl Drop for Identity {
         let mut table = self.manager.bindings.lock();
         table.set_tuple(self.id, None);
         if let Some(binding) = table.owners.remove(&self.id) {
-            if let Some(bucket) = table.ports.get_mut(&binding.port) {
-                bucket.remove(&self.id);
-                if bucket.is_empty() {
-                    table.ports.remove(&binding.port);
-                }
-            }
+            table.remove_port(binding.port, self.id);
         }
     }
 }
@@ -263,16 +354,10 @@ impl TcpPortOwner {
         let owner = manager.new_owner(device);
         {
             let mut table = manager.bindings.lock();
-            table
-                .ports
-                .entry(port)
-                .or_default()
-                .try_reserve(1)
-                .map_err(|_| SystemError::ENOMEM)?;
+            table.add_port(port, owner.0.id)?;
             let binding = table.owners.get_mut(&owner.0.id).unwrap();
             binding.port = port;
             binding.parent = Some(self.0.id);
-            table.ports.get_mut(&port).unwrap().insert(owner.0.id);
         }
         Ok(owner.0.observer())
     }
@@ -376,7 +461,7 @@ impl TcpPortReservation {
         let mut table = self.identity.manager.bindings.lock();
         let mine = &table.owners[&self.id];
         if let Some(ids) = table.ports.get(&self.port) {
-            if ids.iter().any(|id| {
+            if ids.any(|id| {
                 *id != self.id
                     && bind_conflicts(
                         mine.domain.unwrap(),
@@ -508,7 +593,7 @@ impl LifecycleObserver for PortObserver {
             }
         }
         if table.tuples.get(&(local, remote)).is_some_and(|ids| {
-            ids.iter().any(|id| {
+            ids.any(|id| {
                 if *id == self.identity.id || Some(*id) == replacing {
                     return false;
                 }
@@ -532,9 +617,10 @@ impl LifecycleObserver for PortObserver {
             mine.domain = Some(TcpBindDomain::new(local.addr, true));
         }
         mine.time_wait_reuse = None;
-        table.set_tuple(self.identity.id, Some((local, remote)));
         if let Some(old) = replacing {
-            table.set_tuple(old, None);
+            table.replace_tuple_owner((local, remote), old, self.identity.id);
+        } else {
+            table.set_tuple(self.identity.id, Some((local, remote)));
         }
         true
     }
@@ -738,7 +824,7 @@ impl PortManager {
         scan.start(bindings.next_ephemeral, connect_remote.is_some());
         for candidate in scan.by_ref() {
             if !bindings.ports.get(&candidate).is_some_and(|ids| {
-                ids.iter().any(|id| {
+                ids.any(|id| {
                     if *id == owner.0.id {
                         return false;
                     }
@@ -763,17 +849,10 @@ impl PortManager {
                     }
                 })
             }) {
-                let bucket = bindings.ports.entry(candidate).or_default();
-                bucket.try_reserve(1).map_err(|_| SystemError::ENOMEM)?;
                 let id = owner.0.id;
-                bucket.insert(id);
+                bindings.add_port(candidate, id)?;
                 if old_port != 0 && old_port != candidate {
-                    if let Some(previous) = bindings.ports.get_mut(&old_port) {
-                        previous.remove(&id);
-                        if previous.is_empty() {
-                            bindings.ports.remove(&old_port);
-                        }
-                    }
+                    bindings.remove_port(old_port, id);
                 }
                 let binding = bindings.owners.get_mut(&id).unwrap();
                 binding.port = candidate;
@@ -804,6 +883,26 @@ impl PortManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn port_index_tracks_exclusive_and_shared_owners() {
+        let mut table = Bindings::default();
+        table.add_port(80, 1).unwrap();
+        table.add_port(80, 1).unwrap();
+        table.remove_port(80, 2);
+        assert!(matches!(table.ports[&80], OwnerBucket::One(1)));
+        for id in 2..=32 {
+            table.add_port(80, id).unwrap();
+        }
+        for id in 2..=32 {
+            table.remove_port(80, id);
+        }
+        assert!(
+            matches!(&table.ports[&80], OwnerBucket::Many(ids) if ids.len() == 1 && ids.contains(&1))
+        );
+        table.remove_port(80, 1);
+        assert!(table.ports.is_empty());
+    }
 
     #[test]
     fn ephemeral_scan_partitions_the_whole_range_once() {
@@ -1052,9 +1151,13 @@ mod tests {
         let tuple = (local(40000), local(41000));
         assert!(a.prepare_open(tuple.0, tuple.1, 2, None));
         assert!(b.prepare_open(tuple.0, tuple.1, 3, None));
-        assert_eq!(manager.bindings.lock().tuples[&tuple].len(), 2);
+        assert!(
+            matches!(&manager.bindings.lock().tuples[&tuple], OwnerBucket::Many(ids) if ids.len() == 2)
+        );
         a.on_state_change(State::Closed, None, None, 2);
-        assert_eq!(manager.bindings.lock().tuples[&tuple], [b.identity()]);
+        assert!(
+            matches!(manager.bindings.lock().tuples[&tuple], OwnerBucket::One(id) if id == b.identity())
+        );
         drop(b);
         assert!(!manager.bindings.lock().tuples.contains_key(&tuple));
         drop(a);
@@ -1063,6 +1166,30 @@ mod tests {
         let table = manager.bindings.lock();
         assert!(table.ports.is_empty());
         assert!(table.owners.is_empty());
+    }
+
+    #[test]
+    fn time_wait_handoff_preserves_other_devices() {
+        let manager = manager();
+        let peer = reserve(&owner(&manager, true)).unwrap();
+        let other = peer.lifecycle_observer();
+        let tuple = (local(40000), local(41000));
+        assert!(other.prepare_open(tuple.0, tuple.1, 3, None));
+        let first = reserve(&owner(&manager, true)).unwrap();
+        let mut current = first.lifecycle_observer();
+        assert!(current.prepare_open(tuple.0, tuple.1, 2, None));
+        for _ in 0..3 {
+            current.on_state_change(State::TimeWait, Some(tuple.0), Some(tuple.1), 2);
+            let next = reserve(&owner(&manager, true)).unwrap();
+            let successor = next.lifecycle_observer();
+            assert!(successor.prepare_open(tuple.0, tuple.1, 2, Some(current.identity())));
+            current.on_state_change(State::Closed, None, None, 2);
+            current = successor;
+            let table = manager.bindings.lock();
+            let bucket = &table.tuples[&tuple];
+            assert!(bucket.any(|id| *id == other.identity()));
+            assert!(bucket.any(|id| *id == current.identity()));
+        }
     }
 
     #[test]
@@ -1079,7 +1206,9 @@ mod tests {
         old.on_state_change(State::Closed, None, None, 0);
         drop(old);
         drop(first);
-        assert_eq!(manager.bindings.lock().tuples[&tuple], [new.identity()]);
+        assert!(
+            matches!(manager.bindings.lock().tuples[&tuple], OwnerBucket::One(id) if id == new.identity())
+        );
         drop(new);
         drop(second);
         let table = manager.bindings.lock();

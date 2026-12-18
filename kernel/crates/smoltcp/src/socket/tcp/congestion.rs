@@ -79,6 +79,20 @@ impl AnyController {
         AnyController::None(no_control::NoControl)
     }
 
+    pub(super) fn reset_connection(&mut self) {
+        #[cfg(feature = "socket-tcp-cubic")]
+        if let Self::Cubic(c) = self {
+            *c = cubic::Cubic::new();
+        }
+    }
+
+    pub(super) fn pause(&mut self, _now: Instant) {
+        #[cfg(feature = "socket-tcp-cubic")]
+        if let Self::Cubic(c) = self {
+            c.pause(_now);
+        }
+    }
+
     #[inline]
     pub fn cwnd(&self) -> usize {
         self.inner().cwnd()

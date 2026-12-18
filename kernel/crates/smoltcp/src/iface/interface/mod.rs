@@ -1358,21 +1358,9 @@ impl Interface {
             } {
                 linear = probes == 0;
                 probes = probes.saturating_sub(1);
-                let (item, next, maintenance_due) = sockets.due_item(handle, self.inner.now);
+                let (item, next) = sockets.due_item(handle);
                 start = next;
-                // A scheduled congestion update must still observe intervening
-                // policy and path changes, including shared MTU exceptions.
-                if maintenance_due && device.stable_tcp_path() != path {
-                    sockets.rebuild_deadlines(true);
-                    sockets.retry_path = true;
-                    return result;
-                }
-                let maintained = maintenance_due
-                    && device.policy_current()
-                    && item.meta.neighbor_active()
-                    && crate::socket::tcp::Socket::downcast_mut(&mut item.socket)
-                        .is_some_and(|socket| socket.maintain_idle(&mut self.inner));
-                if !maintained && self.socket_egress_one(device, item, &mut result).is_break() {
+                if self.socket_egress_one(device, item, &mut result).is_break() {
                     sockets.recheck_slot(handle);
                     complete = false;
                     break;
@@ -1381,20 +1369,20 @@ impl Interface {
                     sockets.recheck_slot(handle);
                     continue;
                 }
-                let (wake, maintenance) = match crate::socket::tcp::Socket::downcast(&item.socket)
+                let (wake, recheck) = match crate::socket::tcp::Socket::downcast(&item.socket)
                     .and_then(|socket| socket.idle_schedule(path.is_some()))
                 {
-                    Some((at, ms)) => {
+                    Some(at) => {
                         let at = match at {
                             PollAt::Ingress => None,
                             PollAt::Time(t) => Some(t),
                             PollAt::Now => Some(Instant::ZERO),
                         };
-                        (at, ms.saturating_mul(1000))
+                        (at, false)
                     }
-                    None => (self.socket_poll_at(item), i64::MIN),
+                    None => (self.socket_poll_at(item), true),
                 };
-                sockets.record_schedule(handle, wake, maintenance, linear);
+                sockets.record_schedule(handle, wake, recheck, linear);
             }
             if path.is_some() && device.stable_tcp_path() != path {
                 sockets.rebuild_deadlines(true);

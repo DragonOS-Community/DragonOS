@@ -1276,28 +1276,8 @@ impl<'a> Socket<'a> {
         Ok(())
     }
 
-    /// Run only the congestion update for a previously scheduled, still
-    /// idle transport. A caller must have checked route and policy validity.
     #[cfg(feature = "alloc")]
-    pub(crate) fn maintain_idle(&mut self, cx: &mut Context) -> bool {
-        let Some((wake, maintenance)) = self.idle_schedule(true) else {
-            return false;
-        };
-        if maintenance > cx.now().total_millis() || wake <= PollAt::Time(cx.now()) {
-            return false;
-        }
-        self.congestion_controller
-            .inner_mut()
-            .pre_transmit(cx.now());
-        self.notify_lifecycle();
-        true
-    }
-
-    /// Return the next protocol deadline and the first millisecond at
-    /// which congestion control needs another pre-transmit call. The
-    /// latter is only checked on an existing poll and never wakes the CPU.
-    #[cfg(feature = "alloc")]
-    pub(crate) fn idle_schedule(&self, stable_path: bool) -> Option<(PollAt, i64)> {
+    pub(crate) fn idle_schedule(&self, stable_path: bool) -> Option<PollAt> {
         // A closed socket can still owe a final reset. Only park it once
         // dispatch has no peer, retained path state or TIME-WAIT work.
         if matches!(self.state, State::Listen | State::Closed)
@@ -1305,7 +1285,7 @@ impl<'a> Socket<'a> {
             && self.output_ip_mtu.is_none()
             && self.time_wait.is_none()
         {
-            return Some((PollAt::Ingress, i64::MAX));
+            return Some(PollAt::Ingress);
         }
         if !stable_path
             || self.state != State::Established
@@ -1325,16 +1305,9 @@ impl<'a> Socket<'a> {
         {
             return None;
         }
-        let maintenance = match &self.congestion_controller {
-            #[cfg(feature = "socket-tcp-cubic")]
-            congestion::AnyController::Cubic(c) => c.next_update_ms()?,
-            #[cfg(feature = "socket-tcp-reno")]
-            congestion::AnyController::Reno(_) => i64::MAX,
-            congestion::AnyController::None(_) => i64::MAX,
-        };
         // An established stream with no queued or outstanding data cannot
         // send sequence space. ACKs, window updates and retries were excluded.
-        Some((self.with_timeout(self.timer.poll_at()), maintenance))
+        Some(self.with_timeout(self.timer.poll_at()))
     }
 
     pub fn output_ip_mtu(&self) -> Option<usize> {
@@ -1801,6 +1774,7 @@ impl<'a> Socket<'a> {
     }
 
     fn reset(&mut self) {
+        self.congestion_controller.reset_connection();
         let rx_cap_log2 =
             mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().leading_zeros() as usize;
 
@@ -2604,6 +2578,10 @@ impl<'a> Socket<'a> {
     }
 
     fn set_state(&mut self, state: State) {
+        // RST and control errors can recycle a passive slot without reset().
+        if self.state == State::SynReceived && state == State::Listen {
+            self.congestion_controller.reset_connection();
+        }
         if self.state != state {
             tcp_trace!("state={}=>{}", self.state, state);
         }
@@ -3478,6 +3456,9 @@ impl<'a> Socket<'a> {
         }
 
         if let Some(ack_number) = repr.ack_number {
+            if self.tx_buffer.is_empty() {
+                self.congestion_controller.pause(cx.now());
+            }
             // TODO: When flow control is implemented,
             // refractor the following block within that implementation
 
@@ -3972,9 +3953,11 @@ impl<'a> Socket<'a> {
             self.remote_last_ts = Some(cx.now());
         }
 
-        self.congestion_controller
-            .inner_mut()
-            .pre_transmit(cx.now());
+        if !self.tx_buffer.is_empty() {
+            self.congestion_controller
+                .inner_mut()
+                .pre_transmit(cx.now());
+        }
 
         // A closed socket may retain its tuple to retry the final reset.
         // Do not recreate a consumed timeout error or rewind its send cursor.
@@ -4301,9 +4284,11 @@ impl<'a> Socket<'a> {
         if repr.segment_len() > 0 {
             self.rtte
                 .on_send(cx.now(), repr.seq_number + repr.segment_len());
+        }
+        if !repr.payload.is_empty() {
             self.congestion_controller
                 .inner_mut()
-                .post_transmit(cx.now(), repr.segment_len());
+                .post_transmit(cx.now(), repr.payload.len());
         }
 
         if !self.seq_to_transmit(cx) && repr.segment_len() > 0 {
@@ -4715,10 +4700,7 @@ mod test {
         assert!(s.socket.idle_schedule(false).is_none());
         s.output_ip_mtu = None;
         assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Ingress);
-        assert_eq!(
-            s.socket.idle_schedule(false),
-            Some((PollAt::Ingress, i64::MAX))
-        );
+        assert_eq!(s.socket.idle_schedule(false), Some(PollAt::Ingress));
     }
 
     #[cfg(all(feature = "alloc", feature = "medium-ip"))]
@@ -4738,7 +4720,7 @@ mod test {
             };
             s.timeout = timeout.map(Duration::from_millis);
             let schedule = s.socket.idle_schedule(true);
-            assert_eq!(schedule, Some((expected, i64::MAX)));
+            assert_eq!(schedule, Some(expected));
             assert_eq!(s.socket.poll_at(&mut s.cx), expected);
         }
         s.remote_last_ack = Some(REMOTE_SEQ);
@@ -4836,7 +4818,7 @@ mod test {
 
     #[cfg(all(feature = "alloc", feature = "medium-ip", feature = "socket-tcp-cubic"))]
     #[test]
-    fn cubic_idle_maintenance_matches_full_dispatch() {
+    fn cubic_idle_matches_full_dispatch() {
         let run = |indexed| {
             let (mut iface, mut set, mut device) = crate::tests::setup(crate::phy::Medium::Ip);
             if indexed {
@@ -4862,13 +4844,9 @@ mod test {
                 let wake = iface.poll_at_after_egress(now, &mut set);
                 assert_eq!(wake, iface.poll_at(now, &set));
                 let socket = set.get::<Socket>(h);
-                let congestion::AnyController::Cubic(c) = &socket.congestion_controller else {
-                    panic!()
-                };
                 snapshots.push((
                     socket.state(),
                     socket.cwnd(),
-                    c.next_update_ms(),
                     wake,
                     socket.output_ip_mtu(),
                     device.tx_queue.len(),
@@ -4882,7 +4860,7 @@ mod test {
 
     #[cfg(all(feature = "alloc", feature = "medium-ip", feature = "socket-tcp-cubic"))]
     #[test]
-    fn cubic_maintenance_does_not_wake_idle_transport() {
+    fn cubic_idle_has_no_periodic_visits() {
         let (mut iface, mut set, mut device) = crate::tests::setup(crate::phy::Medium::Ip);
         set.enable_deadlines();
         let mut s = socket_established();
@@ -4890,24 +4868,19 @@ mod test {
         s.remote_last_ts = Some(Instant::ZERO);
         let h = set.add(s.socket);
         iface.poll_egress(Instant::ZERO, &mut device, &mut set);
-        assert_eq!(set.next_due(0, Instant::from_millis(102)), Some(h));
-        let now = Instant::from_millis(1);
-        iface.poll_egress(now, &mut device, &mut set);
-        assert_eq!(set.next_due(0, Instant::from_millis(100)), None);
-        assert_eq!(iface.poll_at(now, &set), None);
-        for (at, next) in [(100, 101), (101, 201)] {
-            iface.poll_egress(Instant::from_millis(at), &mut device, &mut set);
-            let congestion::AnyController::Cubic(c) = &set.get::<Socket>(h).congestion_controller
-            else {
-                panic!()
-            };
-            assert_eq!(c.next_update_ms(), Some(next));
+        let window = set.get::<Socket>(h).cwnd();
+        for at in [1, 100, 101, 120000] {
+            let now = Instant::from_millis(at);
+            assert_eq!(set.next_due(0, now), None);
+            iface.poll_egress(now, &mut device, &mut set);
+            assert_eq!(iface.poll_at(now, &set), None);
+            assert_eq!(set.get::<Socket>(h).cwnd(), window);
         }
         assert!(device.tx_queue.is_empty());
         set.get_mut::<Socket>(h).send_slice(b"hello").unwrap();
-        iface.poll_egress(Instant::from_millis(102), &mut device, &mut set);
+        iface.poll_egress(Instant::from_millis(120001), &mut device, &mut set);
         assert_eq!(device.tx_queue.len(), 1);
-        assert_eq!(set.next_due(0, Instant::from_millis(102)), Some(h));
+        assert_eq!(set.next_due(0, Instant::from_millis(120001)), Some(h));
     }
 
     fn pmtu_dispatch(
@@ -6453,6 +6426,36 @@ mod test {
         sanity!(s, s2);
     }
 
+    #[cfg(feature = "socket-tcp-cubic")]
+    #[test]
+    fn cubic_recycled_listener_drops_syn_loss_state() {
+        for abort in [false, true] {
+            let mut s = socket_syn_received();
+            s.listen_endpoint = LISTEN_END;
+            s.set_congestion_control(CongestionControl::Cubic);
+            let threshold = s.ssthresh();
+            s.congestion_controller
+                .inner_mut()
+                .on_retransmit(Instant::ZERO);
+            assert_ne!(s.ssthresh(), threshold);
+            if abort {
+                s.report_network_error(NetworkError::NetworkUnreachable, true, true);
+            } else {
+                send!(
+                    s,
+                    TcpRepr {
+                        control: TcpControl::Rst,
+                        seq_number: REMOTE_SEQ + 1,
+                        ack_number: Some(LOCAL_SEQ),
+                        ..SEND_TEMPL
+                    }
+                );
+            }
+            assert_eq!(s.state, State::Listen);
+            assert_eq!(s.ssthresh(), threshold);
+        }
+    }
+
     #[test]
     fn test_syn_received_rst() {
         let mut s = socket_syn_received();
@@ -7593,6 +7596,37 @@ mod test {
                 ..RECV_TEMPL
             }]
         );
+    }
+
+    #[cfg(feature = "socket-tcp-cubic")]
+    #[test]
+    fn cubic_idle_time_does_not_grow_the_window() {
+        let mut s = socket_established();
+        s.set_congestion_control(CongestionControl::Cubic);
+        s.send_slice(b"abcdef").unwrap();
+        recv!(s, time 1, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: b"abcdef",
+            ..RECV_TEMPL
+        }));
+        send!(s, time 11, TcpRepr {
+            seq_number: REMOTE_SEQ + 1,
+            ack_number: Some(LOCAL_SEQ + 7),
+            ..SEND_TEMPL
+        });
+        let window = s.cwnd();
+        recv_nothing!(s, time 120000);
+        assert_eq!(s.cwnd(), window);
+        s.send_slice(b"xyz").unwrap();
+        recv!(s, time 120001, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 7,
+            ack_number: Some(REMOTE_SEQ + 1),
+            payload: b"xyz",
+            ..RECV_TEMPL
+        }));
+        recv_nothing!(s, time 120002);
+        assert_eq!(s.cwnd(), window);
     }
 
     #[test]

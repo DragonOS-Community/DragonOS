@@ -22,13 +22,6 @@ impl Schedule {
         visit: RECHECK,
     };
 
-    fn maintenance_due(self, now: Instant) -> bool {
-        self.visit != RECHECK
-            && self.visit != NEVER
-            && self.visit <= now.total_micros()
-            && now.total_micros() < self.wake
-    }
-
     fn merge(self, other: Self) -> Self {
         Self {
             wake: self.wake.min(other.wake),
@@ -156,24 +149,15 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
             .map(|offset| SocketHandle(start + offset))
     }
 
-    pub(in crate::iface) fn due_item(
-        &mut self,
-        handle: SocketHandle,
-        now: Instant,
-    ) -> (&mut Item<'a>, usize, bool) {
-        let slot = &mut self.sockets[handle.0];
-        (
-            slot.inner.as_mut().unwrap(),
-            handle.0 + 1,
-            slot.deadlines.leaf.maintenance_due(now),
-        )
+    pub(in crate::iface) fn due_item(&mut self, handle: SocketHandle) -> (&mut Item<'a>, usize) {
+        (self.sockets[handle.0].inner.as_mut().unwrap(), handle.0 + 1)
     }
 
     pub(in crate::iface) fn record_schedule(
         &mut self,
         handle: SocketHandle,
         at: Option<Instant>,
-        maintenance: i64,
+        recheck: bool,
         linear: bool,
     ) {
         let slots = &mut self.sockets[..];
@@ -184,7 +168,7 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
         } else {
             Schedule {
                 wake,
-                visit: wake.min(maintenance),
+                visit: if recheck { RECHECK } else { wake },
             }
         };
         if linear {
@@ -196,7 +180,7 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
 
     #[cfg(test)]
     fn record_deadline(&mut self, handle: SocketHandle, at: Option<Instant>) {
-        self.record_schedule(handle, at, NEVER, false);
+        self.record_schedule(handle, at, false, false);
     }
 
     pub(in crate::iface) fn earliest_deadline(&self) -> Result<Option<Instant>, ()> {
@@ -346,7 +330,7 @@ mod tests {
     }
 
     #[test]
-    fn maintenance_dirty_and_due_slots_share_one_pass() {
+    fn active_dirty_and_due_slots_share_one_pass() {
         let mut set = SocketSet::new(slots(11));
         set.enable_deadlines();
         let now = Instant::from_micros_const(100);
@@ -354,7 +338,7 @@ mod tests {
         for id in 0..11 {
             let h = set.add(tcp_socket());
             let wake = if id == 10 { now } else { later };
-            set.record_schedule(h, Some(wake), 100, false);
+            set.record_schedule(h, Some(wake), true, false);
             if id == 9 {
                 set.get_mut::<tcp::Socket>(h);
             }
@@ -363,11 +347,11 @@ mod tests {
         for i in 0..11 {
             let h = set.next_due(i, now).unwrap();
             assert_eq!(h, SocketHandle(i));
-            assert_eq!(set.due_item(h, now).2, i < 9);
+            assert_eq!(set.due_item(h).1, i + 1);
             if i == 10 {
                 assert_eq!(set.earliest_deadline(), Ok(Some(now)));
             }
-            set.record_schedule(h, Some(later), 150, false);
+            set.record_schedule(h, Some(later), false, false);
         }
         assert_eq!(set.next_due(0, now), None);
         assert_eq!(set.earliest_deadline(), Ok(Some(later)));
@@ -425,14 +409,14 @@ mod tests {
     }
 
     #[test]
-    fn maintenance_does_not_arm_or_advance_protocol_timer() {
+    fn active_recheck_does_not_arm_or_advance_protocol_timer() {
         let mut set = SocketSet::new(slots(2));
         let a = set.add(tcp_socket());
         let b = set.add(tcp_socket());
         set.enable_deadlines();
         let now = Instant::from_micros_const(100);
-        set.record_schedule(a, None, 50, false);
-        set.record_schedule(b, Some(now), NEVER, false);
+        set.record_schedule(a, None, true, false);
+        set.record_schedule(b, Some(now), false, false);
         assert_eq!(set.earliest_deadline(), Ok(Some(now)));
         assert_eq!(set.next_due(0, Instant::from_micros_const(50)), Some(a));
         set.remove(b);

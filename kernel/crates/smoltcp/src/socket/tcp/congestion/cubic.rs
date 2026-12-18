@@ -19,20 +19,37 @@ fn recovery_offset(w_max: usize) -> Option<f64> {
 
 #[derive(Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+enum Epoch {
+    New,
+    Recovery(Instant),
+    Running(Instant),
+    // Active time accumulated up to the ACK that drained the send queue.
+    Paused(i64),
+}
+
+#[derive(Debug)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Cubic {
     cwnd: usize,     // Congestion window
     min_cwnd: usize, // The minimum size of congestion window
     w_max: usize,    // Window size just before congestion
-    recovery_start: Option<Instant>,
-    rwnd: usize, // Remote window
-    last_update: Instant,
+    epoch: Epoch,
+    rwnd: usize,         // Remote window
+    last_update_ms: i64, // Active time within this epoch
     ssthresh: usize,
 }
 
 impl Cubic {
-    pub(crate) fn next_update_ms(&self) -> Option<i64> {
-        let start = self.recovery_start?;
-        (self.last_update > start).then(|| self.last_update.total_millis().saturating_add(100))
+    pub(super) fn pause(&mut self, now: Instant) {
+        // An ACK can drain the queue after a retransmission but before
+        // the next dispatch has applied the loss response.
+        if let Epoch::Recovery(start) = self.epoch {
+            self.pre_transmit(now.max(start));
+        }
+        if let Epoch::Running(start) = self.epoch {
+            let elapsed = now.total_micros().saturating_sub(start.total_micros());
+            self.epoch = Epoch::Paused(elapsed.max(0));
+        }
     }
 
     pub fn new() -> Cubic {
@@ -40,9 +57,9 @@ impl Cubic {
             cwnd: INITIAL_WINDOW,
             min_cwnd: INITIAL_WINDOW,
             w_max: INITIAL_WINDOW,
-            recovery_start: None,
+            epoch: Epoch::New,
             rwnd: 64 * 1024,
-            last_update: Instant::from_millis(0),
+            last_update_ms: 0,
             ssthresh: usize::MAX,
         }
     }
@@ -64,13 +81,12 @@ impl Controller for Cubic {
     fn on_retransmit(&mut self, now: Instant) {
         self.w_max = self.cwnd;
         self.ssthresh = self.cwnd >> 1;
-        self.recovery_start = Some(now);
+        self.epoch = Epoch::Recovery(now);
+        self.last_update_ms = 0;
     }
 
     fn on_duplicate_ack(&mut self, now: Instant) {
-        self.w_max = self.cwnd;
-        self.ssthresh = self.cwnd >> 1;
-        self.recovery_start = Some(now);
+        self.on_retransmit(now);
     }
 
     fn set_remote_window(&mut self, remote_window: usize) {
@@ -90,22 +106,38 @@ impl Controller for Cubic {
         }
     }
 
+    fn post_transmit(&mut self, now: Instant, _len: usize) {
+        // Like Linux CA_EVENT_TX_START, exclude application idle time.
+        // Only an admitted data segment starts or resumes the clock.
+        let elapsed = match self.epoch {
+            Epoch::New => 0,
+            Epoch::Paused(elapsed) => elapsed,
+            _ => return,
+        };
+        self.epoch = Epoch::Running(Instant::from_micros(
+            now.total_micros().saturating_sub(elapsed),
+        ));
+        // Short bursts can each finish within one update interval.
+        // Credit their accumulated active time on the next admission.
+        if elapsed > 0 {
+            self.pre_transmit(now);
+        }
+    }
+
     fn pre_transmit(&mut self, now: Instant) {
-        let Some(recovery_start) = self.recovery_start else {
-            self.recovery_start = Some(now);
-            return;
+        let recovery_start = match self.epoch {
+            Epoch::New | Epoch::Paused(_) => return,
+            Epoch::Running(start) | Epoch::Recovery(start) => start,
         };
 
-        let now_millis = now.total_millis();
-
-        // If the last update was less than 100ms ago, don't update the congestion window.
-        if self.last_update > recovery_start && now_millis - self.last_update.total_millis() < 100 {
-            return;
-        }
-
         // Elapsed time since the start of the recovery phase.
-        let t = now_millis - recovery_start.total_millis();
-        if t < 0 {
+        let t = now
+            .total_micros()
+            .saturating_sub(recovery_start.total_micros())
+            / 1000;
+        if now < recovery_start
+            || (matches!(self.epoch, Epoch::Running(_)) && t - self.last_update_ms < 100)
+        {
             return;
         }
 
@@ -123,7 +155,8 @@ impl Controller for Cubic {
         let s = s * s * s;
         let cwnd = C * s + self.w_max as f64;
 
-        self.last_update = now;
+        self.epoch = Epoch::Running(recovery_start);
+        self.last_update_ms = t;
 
         self.cwnd = (cwnd as usize).max(self.min_cwnd).min(self.rwnd);
     }
@@ -318,6 +351,55 @@ mod test {
         let cwnd = cubic.window();
         cubic.on_retransmit(t3);
         assert_eq!(cwnd >> 1, cubic.ssthresh);
+    }
+
+    #[test]
+    fn cubic_pauses_once_and_preserves_active_time() {
+        let mut c = Cubic::new();
+        c.post_transmit(Instant::ZERO, 8);
+        c.pause(Instant::from_millis(15));
+        c.pause(Instant::from_millis(2000));
+        let now = Instant::from_millis(120000);
+        c.pre_transmit(now);
+        assert!(matches!(c.epoch, Epoch::Paused(15000)));
+        c.post_transmit(now, 8);
+        assert!(matches!(c.epoch, Epoch::Running(start) if start == Instant::from_millis(119985)));
+        c.on_duplicate_ack(now);
+        c.pre_transmit(now);
+        assert!(matches!(c.epoch, Epoch::Running(start) if start == now));
+    }
+
+    #[test]
+    fn final_ack_settles_pending_recovery_before_pause() {
+        let loss = Instant::from_millis(1000);
+        let ack = Instant::from_millis(1010);
+        let recovering = || {
+            let mut c = Cubic::new();
+            c.on_ack(loss, 1682, &RttEstimator::default());
+            c.on_retransmit(loss);
+            c
+        };
+        let mut reference = recovering();
+        reference.pre_transmit(ack);
+        let mut c = recovering();
+        assert!(reference.window() < c.window());
+        c.pause(ack);
+        assert_eq!(c.window(), reference.window());
+        c.post_transmit(Instant::from_millis(120000), 8);
+        assert_eq!(c.window(), reference.window());
+        assert_eq!(c.last_update_ms, 10);
+    }
+
+    #[test]
+    fn short_bursts_accumulate_active_time() {
+        let mut c = Cubic::new();
+        c.on_retransmit(Instant::ZERO);
+        c.pre_transmit(Instant::ZERO);
+        for i in 0..5 {
+            c.pause(Instant::from_millis(i * 1000 + 20));
+            c.post_transmit(Instant::from_millis((i + 1) * 1000), 1);
+            assert_eq!(c.last_update_ms, if i == 4 { 100 } else { 0 });
+        }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import mock_open, patch, Mock
 
 if __package__:
     from . import text_order
@@ -8,6 +8,20 @@ else:
 
 
 class TextOrderTests(unittest.TestCase):
+    @patch.object(text_order.subprocess, "check_output")
+    def test_llvm_suffix(self, nm):
+        elf = Mock()
+        elf.open = mock_open(
+            read_data=b"\x7fELF\x02\x01" + bytes(10) + b"\x02\x00\x3e\x00"
+        )
+        nm.return_value = """0 R _default_kernel_load_base
+10 4 t _Ra.llvm.123
+20 4 t _Ra.llvm.*
+30 4 t _Ra.llvm.1.llvm.2
+40 4 t _Ra.llvm.name
+"""
+        self.assertEqual(text_order.symbols(elf), {16: [("_Ra.llvm.123", 4)]})
+
     def test_first_use_with_aliases_and_gaps(self):
         table = {16: [("_Ra", 4), ("_Rb", 2)], 32: [("_Rc", 1)]}
         self.assertEqual(text_order.sampled_names(table, ["f", "14", "1f", "21"]), [])

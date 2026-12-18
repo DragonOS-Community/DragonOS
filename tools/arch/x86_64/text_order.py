@@ -39,7 +39,7 @@ def symbols(elf):
         if len(fields) != 4 or fields[2] not in ("t", "T", "w", "W"):
             continue
         address, size, _, name = fields
-        if int(size, 16) and re.fullmatch(r"_R[A-Za-z0-9_]+", name):
+        if int(size, 16) and re.fullmatch(r"_R[A-Za-z0-9_]+(?:\.llvm\.[0-9]+)?", name):
             result[int(address, 16)].append((name, int(size, 16)))
     if not native or not result:
         raise ValueError(f"{elf} lacks native kernel symbols")

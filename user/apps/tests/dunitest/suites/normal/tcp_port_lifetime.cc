@@ -29,6 +29,21 @@ class Fd {
     int fd_ = -1;
 };
 
+// An automatic connect can share a local port with an unrelated
+// TIME_WAIT tuple for a different peer. A subsequent bind checks
+// both owners, so probes of that source port need a fresh port space.
+void IsolateLoopback() {
+    ASSERT_EQ(unshare(CLONE_NEWNET), 0) << strerror(errno);
+    Fd control;
+    control.reset(socket(AF_INET, SOCK_STREAM, 0));
+    ASSERT_GE(control.get(), 0);
+    ifreq request{};
+    strcpy(request.ifr_name, "lo");
+    ASSERT_EQ(ioctl(control.get(), SIOCGIFFLAGS, &request), 0);
+    request.ifr_flags |= IFF_UP;
+    ASSERT_EQ(ioctl(control.get(), SIOCSIFFLAGS, &request), 0);
+}
+
 struct Address {
     sockaddr_storage storage{};
     socklen_t length = sizeof(storage);
@@ -120,6 +135,7 @@ class TcpPortLifetime : public testing::TestWithParam<int> {
         Probe(address, 1, old_reuse != 0);
     }
     void TimeWait(int old_reuse) {
+        ASSERT_NO_FATAL_FAILURE(IsolateLoopback());
         Fd listener, client, child;
         Address server, local;
         ASSERT_NO_FATAL_FAILURE(Listener(listener, 0, server));
@@ -197,6 +213,7 @@ TEST_P(TcpPortLifetime, TimeWaitWithReuseRequiresBothSides) { TimeWait(1); }
 TEST_P(TcpPortLifetime, ChildDoesNotGainParentLaterReuse) { Inheritance(0); }
 TEST_P(TcpPortLifetime, ChildDoesNotLoseParentEarlierReuse) { Inheritance(1); }
 TEST_P(TcpPortLifetime, PeerResetWithLiveFdReleasesAutomaticallySelectedPort) {
+    ASSERT_NO_FATAL_FAILURE(IsolateLoopback());
     ASSERT_NO_FATAL_FAILURE(PeerReset(0));
     ASSERT_NO_FATAL_FAILURE(PeerReset(1));
 }
@@ -265,6 +282,7 @@ TEST_P(TcpPortLifetime, DistinctRemoteAllowedButDuplicateTupleRejected) {
 }
 
 TEST_P(TcpPortLifetime, ZeroLingerResetReleasesPort) {
+    ASSERT_NO_FATAL_FAILURE(IsolateLoopback());
     Fd listener, client, child;
     Address server, local;
     ASSERT_NO_FATAL_FAILURE(Listener(listener, 0, server));
@@ -391,15 +409,10 @@ TEST_P(TcpPortLifetime, CloseUnconsumedNonblockingRefusalReleasesExplicitBind) {
 }
 
 void CheckAutomaticReuseWithoutOtherTraffic() {
-    ASSERT_EQ(unshare(CLONE_NEWNET), 0) << strerror(errno);
+    ASSERT_NO_FATAL_FAILURE(IsolateLoopback());
     Fd listener;
     listener.reset(socket(AF_INET, SOCK_STREAM, 0));
     ASSERT_GE(listener.get(), 0);
-    ifreq request{};
-    strcpy(request.ifr_name, "lo");
-    ASSERT_EQ(ioctl(listener.get(), SIOCGIFFLAGS, &request), 0);
-    request.ifr_flags |= IFF_UP;
-    ASSERT_EQ(ioctl(listener.get(), SIOCSIFFLAGS, &request), 0);
     sockaddr_in server{};
     server.sin_family = AF_INET;
     server.sin_addr.s_addr = htonl(INADDR_LOOPBACK);

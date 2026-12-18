@@ -714,65 +714,62 @@ impl<'a> TcpOption<'a> {
         }
     }
 
+    // Keep known options visible to the packet encoder so it can write
+    // their fields directly without constructing and dispatching an enum.
+    #[inline(always)]
     pub fn emit<'b>(&self, buffer: &'b mut [u8]) -> &'b mut [u8] {
-        let length;
         match *self {
             TcpOption::EndOfList => {
-                length = 1;
-                // There may be padding space which also should be initialized.
-                for p in buffer.iter_mut() {
-                    *p = field::OPT_END;
-                }
+                buffer.fill(field::OPT_END);
+                &mut buffer[1..]
             }
             TcpOption::NoOperation => {
-                length = 1;
                 buffer[0] = field::OPT_NOP;
+                &mut buffer[1..]
             }
-            _ => {
-                length = self.buffer_len();
-                buffer[1] = length as u8;
-                match self {
-                    &TcpOption::EndOfList | &TcpOption::NoOperation => unreachable!(),
-                    &TcpOption::MaxSegmentSize(value) => {
-                        buffer[0] = field::OPT_MSS;
-                        NetworkEndian::write_u16(&mut buffer[2..], value)
-                    }
-                    &TcpOption::WindowScale(value) => {
-                        buffer[0] = field::OPT_WS;
-                        buffer[2] = value;
-                    }
-                    &TcpOption::SackPermitted => {
-                        buffer[0] = field::OPT_SACKPERM;
-                    }
-                    &TcpOption::SackRange(slice) => {
-                        buffer[0] = field::OPT_SACKRNG;
-                        slice
-                            .iter()
-                            .filter(|s| s.is_some())
-                            .enumerate()
-                            .for_each(|(i, s)| {
-                                let (first, second) = *s.as_ref().unwrap();
-                                let pos = i * 8 + 2;
-                                NetworkEndian::write_u32(&mut buffer[pos..], first);
-                                NetworkEndian::write_u32(&mut buffer[pos + 4..], second);
-                            });
-                    }
-                    &TcpOption::TimeStamp { tsval, tsecr } => {
-                        buffer[0] = field::OPT_TSTAMP;
-                        NetworkEndian::write_u32(&mut buffer[2..], tsval);
-                        NetworkEndian::write_u32(&mut buffer[6..], tsecr);
-                    }
-                    &TcpOption::Unknown {
-                        kind,
-                        data: provided,
-                    } => {
-                        buffer[0] = kind;
-                        buffer[2..].copy_from_slice(provided)
-                    }
-                }
+            TcpOption::MaxSegmentSize(value) => {
+                let [hi, lo] = value.to_be_bytes();
+                buffer[..4].copy_from_slice(&[field::OPT_MSS, 4, hi, lo]);
+                &mut buffer[4..]
             }
+            TcpOption::WindowScale(value) => {
+                buffer[..3].copy_from_slice(&[field::OPT_WS, 3, value]);
+                &mut buffer[3..]
+            }
+            TcpOption::SackPermitted => {
+                buffer[..2].copy_from_slice(&[field::OPT_SACKPERM, 2]);
+                &mut buffer[2..]
+            }
+            TcpOption::TimeStamp { tsval, tsecr } => {
+                let (option, rest) = buffer.split_at_mut(10);
+                option[..2].copy_from_slice(&[field::OPT_TSTAMP, 10]);
+                NetworkEndian::write_u32(&mut option[2..], tsval);
+                NetworkEndian::write_u32(&mut option[6..], tsecr);
+                rest
+            }
+            TcpOption::SackRange(ref ranges) => Self::emit_ranges(buffer, ranges),
+            TcpOption::Unknown { kind, data } => Self::emit_unknown(buffer, kind, data),
         }
-        &mut buffer[length..]
+    }
+
+    fn emit_ranges<'b>(buffer: &'b mut [u8], ranges: &[Option<(u32, u32)>]) -> &'b mut [u8] {
+        let mut len = 2;
+        for &(first, second) in ranges.iter().flatten() {
+            let range = &mut buffer[len..len + 8];
+            NetworkEndian::write_u32(range, first);
+            NetworkEndian::write_u32(&mut range[4..], second);
+            len += 8;
+        }
+        buffer[..2].copy_from_slice(&[field::OPT_SACKRNG, len as u8]);
+        &mut buffer[len..]
+    }
+
+    fn emit_unknown<'b>(buffer: &'b mut [u8], kind: u8, data: &[u8]) -> &'b mut [u8] {
+        let len = u8::try_from(data.len() + 2).expect("TCP option length exceeds one byte");
+        let (option, rest) = buffer.split_at_mut(usize::from(len));
+        option[..2].copy_from_slice(&[kind, len]);
+        option[2..].copy_from_slice(data);
+        rest
     }
 }
 
@@ -1023,7 +1020,7 @@ impl<'a> Repr<'a> {
                 options = TcpOption::SackPermitted.emit(tmp);
             } else if self.ack_number.is_some() && self.sack_ranges.iter().any(|s| s.is_some()) {
                 let tmp = options;
-                options = TcpOption::SackRange(self.sack_ranges).emit(tmp);
+                options = TcpOption::emit_ranges(tmp, &self.sack_ranges);
             }
             if let Some(timestamp) = self.timestamp {
                 let tmp = options;
@@ -1342,6 +1339,81 @@ mod test {
             assert_eq!($opt.emit(buffer), &mut []);
             assert_eq!(&*buffer, $data);
         }};
+    }
+
+    #[test]
+    #[should_panic(expected = "TCP option length exceeds one byte")]
+    fn emit_unknown_rejects_unrepresentable_length() {
+        TcpOption::Unknown {
+            kind: 12,
+            data: &[7; 254],
+        }
+        .emit(&mut [0; 256]);
+    }
+
+    #[test]
+    fn emit_unknown_at_length_limit() {
+        let mut bytes = [0xa5; 256];
+        let rest = TcpOption::Unknown {
+            kind: 12,
+            data: &[7; 253],
+        }
+        .emit(&mut bytes);
+        assert_eq!(rest, &[0xa5]);
+        assert_eq!(&bytes[..2], &[12, 255]);
+        assert_eq!(&bytes[2..255], &[7; 253]);
+    }
+
+    #[test]
+    fn emit_chained_options_preserves_the_suffix() {
+        let mut bytes = [0xa5; 18];
+        let rest = TcpOption::Unknown {
+            kind: 12,
+            data: &[7, 8],
+        }
+        .emit(&mut bytes);
+        let rest = TcpOption::Unknown {
+            kind: 13,
+            data: &[],
+        }
+        .emit(rest);
+        let rest = TcpOption::SackRange([None, Some((1, 2)), None]).emit(rest);
+        assert_eq!(rest, &[0xa5; 2]);
+        assert_eq!(
+            &bytes[..16],
+            &[12, 4, 7, 8, 13, 2, 5, 10, 0, 0, 0, 1, 0, 0, 0, 2]
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "proto-ipv4")]
+    fn emit_syn_options_with_padding() {
+        let mut repr = packet_repr();
+        repr.max_seg_size = Some(1460);
+        repr.window_scale = Some(7);
+        repr.sack_permitted = true;
+        repr.timestamp = Some(TcpTimestampRepr::new(42, 0));
+        let mut bytes = vec![0xa5; repr.buffer_len()];
+        repr.emit(
+            &mut Packet::new_unchecked(&mut bytes[..]),
+            &SRC_ADDR.into(),
+            &DST_ADDR.into(),
+            &ChecksumCapabilities::default(),
+        );
+        let packet = Packet::new_checked(&bytes[..]).unwrap();
+        assert_eq!(
+            packet.options(),
+            &[2, 4, 5, 180, 3, 3, 7, 4, 2, 8, 10, 0, 0, 0, 42, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            Repr::parse(
+                &packet,
+                &SRC_ADDR.into(),
+                &DST_ADDR.into(),
+                &ChecksumCapabilities::default()
+            ),
+            Ok(repr)
+        );
     }
 
     #[test]

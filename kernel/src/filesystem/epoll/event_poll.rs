@@ -351,7 +351,7 @@ impl EventPoll {
                     ready_state,
                     key,
                     epds,
-                    Arc::downgrade(&dst_file),
+                    &dst_file,
                     origin,
                 ) {
                     Ok(item) => break Some(item),

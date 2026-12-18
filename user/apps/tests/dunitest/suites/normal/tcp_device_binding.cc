@@ -233,6 +233,17 @@ TEST_F(TcpDeviceBindingPorts, EstablishedSelfConnectHonorsDeviceChanges) {
     ASSERT_EQ(poll(&event, 1, 3000), 1);
     ASSERT_NE(event.revents & POLLIN, 0);
     ASSERT_NO_FATAL_FAILURE(SetDevice(client.get(), "veth1"));
+    {
+        Fd previous;
+        ASSERT_GE(previous.get(), 0);
+        ASSERT_NO_FATAL_FAILURE(SetDevice(previous.get(), "lo"));
+        EXPECT_EQ(bind(previous.get(), reinterpret_cast<sockaddr*>(&local), sizeof(local)), 0) << errno;
+        Fd current;
+        ASSERT_GE(current.get(), 0);
+        ASSERT_NO_FATAL_FAILURE(SetDevice(current.get(), "veth1"));
+        EXPECT_EQ(bind(current.get(), reinterpret_cast<sockaddr*>(&local), sizeof(local)), -1);
+        EXPECT_EQ(errno, EADDRINUSE);
+    }
     char received = 0;
     ASSERT_EQ(recv(client.get(), &received, 1, 0), 1);
     EXPECT_EQ(received, old_byte);

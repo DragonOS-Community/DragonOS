@@ -2760,9 +2760,12 @@ impl<'a> Socket<'a> {
     /// this device ID, or zero when unconstrained.
     #[cfg(feature = "packetmeta-id")]
     pub fn set_bound_device(&mut self, device: Option<NonZeroU32>) {
-        self.tx_route_cookie = EMPTY_ROUTE_COOKIE;
+        if self.time_wait.is_none() {
+            self.tx_route_cookie = EMPTY_ROUTE_COOKIE;
+        }
         self.listen_bound_device = device;
         self.connection_bound_device = device;
+        self.notify_lifecycle();
     }
 
     /// Publish the caller's routing state for the active connection.
@@ -2780,6 +2783,11 @@ impl<'a> Socket<'a> {
     /// Return the device constraint currently used for input and output.
     #[cfg(feature = "packetmeta-id")]
     pub fn bound_device(&self) -> Option<NonZeroU32> {
+        // A retired tuple retains its device even when the descriptor
+        // changes its binding. This includes a wildcard device.
+        if let Some(retired) = &self.time_wait {
+            return NonZeroU32::new(retired.device);
+        }
         if self.state == State::Listen {
             self.listen_bound_device
         } else {

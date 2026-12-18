@@ -842,6 +842,20 @@ pub trait MemoryManagementArch: Clone + Copy + Debug {
         ptr::write_bytes(dst, value, len);
         0
     }
+
+    /// 带异常表保护的用户态标量读取（get_user）
+    ///
+    /// 针对 1/2/4/8 字节基本类型执行单次用户态加载，失败时返回剩余未拷贝字节数。
+    unsafe fn copy_from_user_scalar(dst: *mut u8, src: *const u8, size: usize) -> usize {
+        Self::copy_with_exception_table(dst, src, size)
+    }
+
+    /// 带异常表保护的用户态标量写入（put_user）
+    ///
+    /// 针对 1/2/4/8 字节基本类型执行单次用户态存储，失败时返回剩余未拷贝字节数。
+    unsafe fn copy_to_user_scalar(dst: *mut u8, src: *const u8, size: usize) -> usize {
+        Self::copy_with_exception_table(dst, src, size)
+    }
 }
 
 /// @brief 虚拟地址范围

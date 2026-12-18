@@ -1532,6 +1532,49 @@ pub unsafe fn read_one_from_user_protected<T: Copy>(
     copy_from_user_protected(bytes, src).map(|_| ())
 }
 
+#[inline(always)]
+fn validate_scalar_size(size: usize) -> Result<(), SystemError> {
+    match size {
+        1 | 2 | 4 | 8 => Ok(()),
+        _ => Err(SystemError::EINVAL),
+    }
+}
+
+/// Read a basic scalar value from user space with exception-table protection.
+///
+/// This is a lightweight `get_user`-style API for fixed-size primitive values.
+/// It performs a single user access and returns `EFAULT` on invalid user addresses.
+pub unsafe fn get_user<T: Copy>(src: VirtAddr) -> Result<T, SystemError> {
+    let size = core::mem::size_of::<T>();
+    validate_scalar_size(size)?;
+    check_user_access_range(src, size, false)?;
+
+    let mut dst = MaybeUninit::<T>::uninit();
+    let remaining = MMArch::copy_from_user_scalar(dst.as_mut_ptr().cast::<u8>(), src.data() as *const u8, size);
+    if remaining == 0 {
+        Ok(dst.assume_init())
+    } else {
+        Err(SystemError::EFAULT)
+    }
+}
+
+/// Write a basic scalar value to user space with exception-table protection.
+///
+/// This is a lightweight `put_user`-style API for fixed-size primitive values.
+pub unsafe fn put_user<T: Copy>(dst: VirtAddr, value: &T) -> Result<(), SystemError> {
+    let size = core::mem::size_of::<T>();
+    validate_scalar_size(size)?;
+    check_user_access_range(dst, size, true)?;
+    prefault_user_range(dst, size, true)?;
+
+    let remaining = MMArch::copy_to_user_scalar(dst.data() as *mut u8, (value as *const T).cast::<u8>(), size);
+    if remaining == 0 {
+        Ok(())
+    } else {
+        Err(SystemError::EFAULT)
+    }
+}
+
 /// Compute the contiguous accessible length starting at `addr`.
 ///
 /// Returns the number of bytes that can be accessed before hitting an unmapped

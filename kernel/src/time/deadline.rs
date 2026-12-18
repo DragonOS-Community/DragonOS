@@ -113,6 +113,16 @@ impl Queue {
         periods
     }
 
+    /// Bound deferral from the last local tick boundary. An overdue tick
+    /// must not start a fresh maintenance interval after a long vCPU stall.
+    #[cfg(target_arch = "x86_64")]
+    fn idle_limit(&self, now: u64) -> u64 {
+        self.next_tick
+            .saturating_sub(TICK_NS)
+            .min(now)
+            .saturating_add(MAX_IDLE_NS)
+    }
+
     fn event_deadline(&self) -> Option<u64> {
         self.pending.first_key().map(|key| key.0)
     }
@@ -488,9 +498,9 @@ pub(crate) fn enter_idle() {
     // RT periods use the scheduler clock, not the clockevent epoch.
     // Sample the monotonic base first so a deschedule between the two
     // reads cannot postpone replenishment by the duration of the stall.
-    let now = now_ns();
-    let mut cap = now.saturating_add(MAX_IDLE_NS);
+    let mut wake = u64::MAX;
     if let Some(replenish) = replenish {
+        let now = now_ns();
         let remaining = replenish.saturating_sub(
             crate::sched::clock::SchedClock::local_clock_irq_disabled(owner),
         );
@@ -498,33 +508,38 @@ pub(crate) fn enter_idle() {
             // Keep the regular tick, which runs the bandwidth update.
             return;
         }
-        cap = cap.min(now.saturating_add(remaining));
+        wake = now.saturating_add(remaining);
     }
 
     const { assert!(PerCpu::MAX_CPU_NUM <= u64::BITS) };
     let bit = 1u64 << cpu;
     let idle = IDLE_CPUS.fetch_or(bit, Ordering::AcqRel);
-    let wake = if cpu == 0 {
+    if cpu == 0 {
         // Once the intent is visible, an AP leaving idle either invalidates
         // our snapshot or sends a clockevent IPI, including during these reads.
-        let wake = all_other_online_cpus_idle(idle)
+        let Some(expire) = all_other_online_cpus_idle(idle)
             .then(super::timer::idle_wake_jiffies)
             .and_then(Result::ok)
-            .map(|expire| {
-                expire.map_or(cap, |expire| {
-                    timekeeping::jiffies_deadline_ns(expire).min(cap)
-                })
-            });
-        let Some(wake) = wake.filter(|wake| *wake > now_ns()) else {
+        else {
             IDLE_CPUS.fetch_and(!bit, Ordering::Release);
             return;
         };
-        wake
-    } else {
-        cap
-    };
+        if let Some(expire) = expire {
+            wake = wake.min(timekeeping::jiffies_deadline_ns(expire));
+        }
+    }
+
+    // Sample after inspecting the queues. Use the same clock and TSC anchor
+    // for the admission check and the locked hardware commit.
+    let event = queue.event_deadline();
+    let sample = timekeeping::clockevent_sample();
+    wake = wake.min(queue.idle_limit(sample.monotonic));
+    if cpu == 0 && wake <= sample.monotonic {
+        IDLE_CPUS.fetch_and(!bit, Ordering::Release);
+        return;
+    }
     queue.idle_wake = Some(wake);
-    program_locked(owner, queue);
+    program_next(owner, queue, queue.effective_deadline(event), || sample);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1081,6 +1096,15 @@ fn deadline_queue_selftest() {
         queue.pending.insert(node);
     }
     let mut queue = Queue::new();
+    #[cfg(target_arch = "x86_64")]
+    {
+        queue.next_tick = TICK_NS + 100;
+        assert_eq!(queue.idle_limit(99), MAX_IDLE_NS + 99);
+        assert_eq!(queue.idle_limit(100), MAX_IDLE_NS + 100);
+        assert_eq!(queue.idle_limit(MAX_IDLE_NS + 101), MAX_IDLE_NS + 100);
+        queue.next_tick = u64::MAX;
+        assert_eq!(queue.idle_limit(u64::MAX), u64::MAX);
+    }
     queue.next_tick = 100;
     assert_eq!(queue.next_deadline(), 100);
     insert(&mut queue, 200, 1);

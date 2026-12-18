@@ -42,7 +42,7 @@ impl IrqFlow {
                 crate::arch::driver::apic::apic_timer::dispatch_timer(_frame, _context)
             }
             #[cfg(target_arch = "x86_64")]
-            Self::Ipi => crate::arch::interrupt::ipi::dispatch_ipi(irq),
+            Self::Ipi => crate::arch::interrupt::ipi::dispatch_ipi(irq, _context),
             #[cfg(target_arch = "riscv64")]
             Self::LocalTimer => {
                 crate::driver::clocksource::timer_riscv::RiscVSbiTimer::handle_irq(_frame, _context)

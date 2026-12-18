@@ -13,11 +13,9 @@ use super::TrapFrame;
 fn dispatch_vector(frame: &mut TrapFrame, irq: IrqNumber, context: &mut IrqContext) {
     let desc = irq_desc_manager().lookup_ref(irq);
     let route = desc.map(|desc| (desc, desc.flow()));
-    if context.outermost() && !matches!(route, Some((_, IrqFlow::LocalTimer))) {
-        // Only a live clockevent IPI route will program the device itself.
-        let clockevent_ipi =
-            irq == super::ipi::IPI_NUM_CLOCKEVENT && matches!(route, Some((_, IrqFlow::Ipi)));
-        crate::time::deadline::exit_idle(clockevent_ipi);
+    // Timer and IPI handlers combine idle exit with device programming.
+    if context.outermost() && !matches!(route, Some((_, IrqFlow::LocalTimer | IrqFlow::Ipi))) {
+        crate::time::deadline::exit_idle(context.cpu());
     }
     if let Some((desc, flow)) = route {
         flow.handle(desc, irq, frame, context);

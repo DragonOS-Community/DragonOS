@@ -6586,8 +6586,8 @@ impl IndexNode for MountFSInode {
         self.dentry.inode.add_seals(seals)
     }
 
-    fn proc_fd_link_target(&self) -> Option<Vec<u8>> {
-        self.dentry.inode.proc_fd_link_target()
+    fn proc_fd_link_target(&self, out: &mut super::utils::ProcFdLink<'_>) -> bool {
+        self.dentry.inode.proc_fd_link_target(out)
     }
 
     fn begin_remote_write(&self) -> bool {

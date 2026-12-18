@@ -11,7 +11,6 @@ use crate::filesystem::{
 };
 use crate::libs::casting::DowncastArc;
 use alloc::{
-    format,
     string::ToString,
     sync::{Arc, Weak},
     vec::Vec,
@@ -222,10 +221,9 @@ impl SymOps for FdSymOps {
         }; // fd_table 锁在这里被释放
 
         let inode = file.path_inode();
-        if let Some(target) = inode.proc_fd_link_target() {
-            let copy_len = target.len().min(buf.len());
-            buf[..copy_len].copy_from_slice(&target[..copy_len]);
-            return Ok(copy_len);
+        let mut out = crate::filesystem::vfs::utils::ProcFdLink::new(buf);
+        if inode.proc_fd_link_target(&mut out) {
+            return Ok(out.written());
         }
         // proc_fd_link resolves the target file, but d_path uses the reader's
         // fs root. Anonymous targets above do not require a pathname view.
@@ -246,15 +244,12 @@ impl SymOps for FdSymOps {
             path
         } else {
             let inode_id = inode.metadata()?.inode_id;
-            format!("anon_inode:[{}]", inode_id)
+            use core::fmt::Write;
+            write!(out, "anon_inode:[{}]", inode_id).expect("infallible link output");
+            return Ok(out.written());
         };
-
-        // 复制路径到缓冲区
-        let path_bytes = path.as_bytes();
-        let copy_len = path_bytes.len().min(buf.len());
-        buf[..copy_len].copy_from_slice(&path_bytes[..copy_len]);
-
-        Ok(copy_len)
+        out.push_bytes(path.as_bytes());
+        Ok(out.written())
     }
 
     fn special_node(&self) -> Option<SpecialNodeData> {

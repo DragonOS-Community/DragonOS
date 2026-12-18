@@ -228,8 +228,10 @@ impl<T: Socket + 'static> IndexNode for T {
         Ok(self)
     }
 
-    fn proc_fd_link_target(&self) -> Option<Vec<u8>> {
-        Some(alloc::format!("socket:[{}]", self.socket_inode_id()).into_bytes())
+    fn proc_fd_link_target(&self, out: &mut crate::filesystem::vfs::utils::ProcFdLink<'_>) -> bool {
+        use core::fmt::Write;
+        write!(out, "socket:[{}]", self.socket_inode_id()).expect("infallible link output");
+        true
     }
 
     fn metadata(&self) -> Result<Metadata, SystemError> {

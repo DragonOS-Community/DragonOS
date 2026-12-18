@@ -1831,14 +1831,14 @@ impl IndexNode for LockedTmpfsInode {
         LockedTmpfsInode::add_seals(self, seals)
     }
 
-    fn proc_fd_link_target(&self) -> Option<Vec<u8>> {
-        self.4.as_ref().map(|name| {
-            let mut target = Vec::with_capacity(7 + name.len() + 10);
-            target.extend_from_slice(b"/memfd:");
-            target.extend_from_slice(name);
-            target.extend_from_slice(b" (deleted)");
-            target
-        })
+    fn proc_fd_link_target(&self, out: &mut crate::filesystem::vfs::utils::ProcFdLink<'_>) -> bool {
+        let Some(name) = &self.4 else {
+            return false;
+        };
+        out.push_bytes(b"/memfd:");
+        out.push_bytes(name);
+        out.push_bytes(b" (deleted)");
+        true
     }
 
     fn begin_remote_write(&self) -> bool {

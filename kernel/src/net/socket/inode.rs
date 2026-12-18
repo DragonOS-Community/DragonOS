@@ -58,6 +58,10 @@ impl SocketInodeMetadata {
         metadata
     }
 
+    pub(super) fn uid(&self) -> usize {
+        self.metadata.lock().uid
+    }
+
     /// Current socket mode, including the `S_IFSOCK` type bits.
     pub fn mode(&self) -> InodeMode {
         self.metadata.lock().mode

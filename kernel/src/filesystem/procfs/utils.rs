@@ -108,7 +108,7 @@ impl ProcfsSeq {
 /// Only an incremental source is held to it: the sources that render one whole
 /// record ([`proc_snapshot_operation()`], i.e. Linux `single_open()`) put that record
 /// in the fd's buffer in one piece, which is what makes an fd a snapshot of it.
-const SEQ_SLICE_MAX: usize = MMArch::PAGE_SIZE;
+pub(super) const SEQ_SLICE_MAX: usize = MMArch::PAGE_SIZE;
 
 /// A provider supplies the same record source for reads and real seq seeks.
 /// `Seek` is a byte position; the provider cursor remains opaque.

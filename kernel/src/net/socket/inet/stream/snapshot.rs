@@ -66,7 +66,7 @@ impl TcpSocket {
             state: state as u8,
             tx,
             rx,
-            uid: self.inode_metadata.snapshot(self.inode_id).uid,
+            uid: self.inode_metadata.uid(),
             inode: self.inode_id,
         })
     }

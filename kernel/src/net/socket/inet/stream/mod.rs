@@ -670,7 +670,9 @@ impl InetSocket for TcpSocket {
         let snapshot = {
             let mut inner = self.inner.write();
             match inner.as_mut() {
-                Some(inner::Inner::Listening(listener)) => listener.prepare_syn(local, device),
+                Some(inner::Inner::Listening(listener)) => {
+                    listener.prepare_syn(&self.options, local, device)
+                }
                 _ => None,
             }
         };

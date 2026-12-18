@@ -94,9 +94,7 @@ impl TcpSocket {
                 if !socket.set_receive_buffer_limit(rx) || !socket.set_send_buffer_limit(tx) {
                     return false;
                 }
-                socket.set_nagle_enabled(self.options.nagle_enabled.load(Ordering::Relaxed));
-                socket.set_urgent_inline(self.options.so_oobinline.load(Ordering::Relaxed));
-                socket.set_congestion_control(*self.options.congestion_control.lock_irqsave());
+                self.options.apply_child_defaults(socket);
                 listener.commit_refill(slot)
             });
             if !installed && consumed_request {
@@ -447,7 +445,7 @@ impl TcpSocket {
                     }
                 }
                 inner::Inner::Listening(mut listening) => {
-                    let err = listening.set_backlog(backlog).err();
+                    let err = listening.set_backlog(&self.options, backlog).err();
                     (inner::Inner::Listening(listening), err)
                 }
                 _ => (inner, Some(SystemError::EINVAL)),
@@ -880,6 +878,7 @@ impl TcpSocket {
                         socket.abort();
                         // The retained slot may have belonged to a completed
                         // child with different options before shutdown.
+                        self.options.apply_child_defaults(socket);
                         socket.set_listen_keep_alive(listening.keepalive);
                     });
                     for bound in &listening.inners {

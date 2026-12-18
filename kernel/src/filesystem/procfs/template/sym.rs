@@ -65,6 +65,10 @@ impl<S: SymOps + 'static> ProcSym<S> {
         })
     }
 
+    pub(in crate::filesystem::procfs) fn ops(&self) -> &S {
+        &self.inner
+    }
+
     /// 获取自引用（用于 special_node）
     fn self_arc(&self) -> Option<Arc<dyn IndexNode>> {
         self.self_ref.upgrade().map(|arc| arc as Arc<dyn IndexNode>)
@@ -138,7 +142,9 @@ pub trait SymOps: Sync + Send + Sized + Debug {
 #[inherit_methods(from = "self.common")]
 impl<S: SymOps + 'static> IndexNode for ProcSym<S> {
     fn fs(&self) -> Arc<dyn FileSystem>;
-    fn as_any_ref(&self) -> &dyn core::any::Any;
+    fn as_any_ref(&self) -> &dyn core::any::Any {
+        self
+    }
     fn set_metadata(
         &self,
         metadata: &Metadata,

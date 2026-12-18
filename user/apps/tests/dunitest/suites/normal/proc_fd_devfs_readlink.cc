@@ -310,20 +310,18 @@ TEST(ProcFdCache, ClosedSlotDisappearsAndReusedSlotResolvesCurrentFile) {
     // A slot removed and then recreated is not required to keep its inode id.
 }
 
-TEST(ProcFdCache, EnumerationDoesNotExposeNoncanonicalLookupNames) {
+TEST(ProcFdCache, LookupAndEnumerationRejectNoncanonicalNames) {
     ProcCacheFd watched(open("/dev/null", O_RDONLY | O_CLOEXEC));
     ASSERT_GE(watched.get(), 0);
     const std::string name = std::to_string(watched.get());
     for (const char* directory : {"/proc/self/fd", "/proc/self/fdinfo"}) {
         for (const std::string& alias : {"0" + name, "+" + name}) {
             SCOPED_TRACE(std::string(directory) + "/" + alias);
-            // Linux rejects these lookups. Even a filesystem accepting one
-            // must not expose cached lookup aliases as extra directory entries.
             const std::string path = std::string(directory) + "/" + alias;
             ProcCacheFd lookup(open(path.c_str(), O_PATH | O_NOFOLLOW | O_CLOEXEC));
-            if (lookup.get() < 0) {
-                ASSERT_EQ(ENOENT, errno);
-            }
+            const int error = errno;
+            EXPECT_EQ(-1, lookup.get());
+            EXPECT_EQ(ENOENT, error);
             std::map<std::string, ino_t> entries;
             ASSERT_TRUE(ScanProcDirectory(directory, &entries));
             EXPECT_EQ(1u, entries.count(name));

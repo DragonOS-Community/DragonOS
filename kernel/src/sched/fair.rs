@@ -9,6 +9,7 @@ use crate::sched::{SchedFeature, SCHED_FEATURES};
 use crate::time::jiffies::TICK_NESC;
 use crate::time::timer::clock;
 use alloc::{
+    borrow::Cow,
     boxed::Box,
     sync::{Arc, Weak},
 };
@@ -1870,52 +1871,48 @@ impl CompletelyFairScheduler {
         prev: &Arc<ProcessControlBlock>,
         next: &Arc<ProcessControlBlock>,
     ) {
-        let mut previous = prev.sched_info().sched_entity();
-        let mut selected = next.sched_info().sched_entity();
-        loop {
-            let previous_rq = previous.cfs_rq();
-            let selected_rq = selected.cfs_rq();
-            if Arc::ptr_eq(&previous_rq, &selected_rq) {
-                previous_rq.put_prev_entity(rq, &previous);
-                previous_rq.force_mut().set_next_entity(rq, &selected);
-                return;
-            }
+        let (previous, selected) = Self::matching_entities(
+            &prev.sched_info().sched_entity,
+            &next.sched_info().sched_entity,
+            Some(rq),
+        );
+        let common = previous.cfs_rq();
+        common.put_prev_entity(rq, &previous);
+        common.force_mut().set_next_entity(rq, &selected);
+    }
 
-            // Both decisions use this round's original depths. Advancing one
-            // side must not alter whether the other side also advances.
+    /// Walk to sibling entities under the owner rq lock. A switch updates
+    /// the divergent queues on the way up. A wakeup only compares peers.
+    /// The PCBs pin the leaves, but each parent needs its own strong ref.
+    #[inline]
+    fn matching_entities<'a>(
+        previous: &'a Arc<FairSchedEntity>,
+        selected: &'a Arc<FairSchedEntity>,
+        mut switching: Option<&mut CpuRunQueue>,
+    ) -> (Cow<'a, Arc<FairSchedEntity>>, Cow<'a, Arc<FairSchedEntity>>) {
+        let mut previous = Cow::Borrowed(previous);
+        let mut selected = Cow::Borrowed(selected);
+        // Membership is stable under the rq lock. Upgrade only queues
+        // that we actually access, never just to compare their identity.
+        while !Weak::ptr_eq(&previous.cfs_rq, &selected.cfs_rq) {
+            // Both decisions must use the depths before either side moves.
             let previous_depth = previous.depth;
             let selected_depth = selected.depth;
             if previous_depth >= selected_depth {
                 let parent = previous.parent().expect("disjoint Fair entity roots");
-                previous_rq.put_prev_entity(rq, &previous);
-                previous = parent;
+                if let Some(rq) = switching.as_deref_mut() {
+                    previous.cfs_rq().put_prev_entity(rq, &previous);
+                }
+                previous = Cow::Owned(parent);
             }
             if selected_depth >= previous_depth {
-                selected_rq.force_mut().set_next_entity(rq, &selected);
-                selected = selected.parent().expect("disjoint Fair entity roots");
+                if let Some(rq) = switching.as_deref_mut() {
+                    selected.cfs_rq().force_mut().set_next_entity(rq, &selected);
+                }
+                selected = Cow::Owned(selected.parent().expect("disjoint Fair entity roots"));
             }
         }
-    }
-
-    /// 寻找到最近公共组长
-    fn find_matching_se(se: &mut Arc<FairSchedEntity>, pse: &mut Arc<FairSchedEntity>) {
-        let mut se_depth = se.depth;
-        let mut pse_depth = pse.depth;
-
-        while se_depth > pse_depth {
-            se_depth -= 1;
-            *se = se.parent().unwrap();
-        }
-
-        while pse_depth > se_depth {
-            pse_depth -= 1;
-            *pse = pse.parent().unwrap();
-        }
-
-        while !Arc::ptr_eq(&se.cfs_rq(), &pse.cfs_rq()) {
-            *se = se.parent().unwrap();
-            *pse = pse.parent().unwrap();
-        }
+        (previous, selected)
     }
 }
 
@@ -2042,10 +2039,10 @@ impl Scheduler for CompletelyFairScheduler {
             return;
         }
         let curr = rq.current();
-        let mut se = curr.sched_info().sched_entity();
-        let mut pse = pcb.sched_info().sched_entity();
+        let se = &curr.sched_info().sched_entity;
+        let pse = &pcb.sched_info().sched_entity;
 
-        if unlikely(Arc::ptr_eq(&se, &pse)) {
+        if unlikely(Arc::ptr_eq(se, pse)) {
             return;
         }
 
@@ -2057,7 +2054,7 @@ impl Scheduler for CompletelyFairScheduler {
             return;
         }
 
-        Self::find_matching_se(&mut se, &mut pse);
+        let (se, pse) = Self::matching_entities(se, pse, None);
 
         let cse_is_idle = se.is_idle();
         let pse_is_idle = pse.is_idle();

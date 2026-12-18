@@ -3,6 +3,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sched.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
@@ -159,8 +160,19 @@ TEST(ProcNetTcp, ListenerConnectionAndClose) {
     Fd client(socket(AF_INET, SOCK_STREAM, 0));
     ASSERT_GE(client.fd, 0);
     ASSERT_EQ(0, connect(client.fd, sa, sizeof(addr)));
+    pollfd ready{listener.fd, POLLIN, 0};
+    ASSERT_EQ(1, poll(&ready, 1, 3000));
+    ASSERT_TRUE(ready.revents & POLLIN);
+    Fd pending(open("/proc/net/tcp", O_RDONLY));
+    ASSERT_GE(pending.fd, 0);
+    unsigned queued = 0;
+    ASSERT_EQ(1, Count(pending.fd, inode, "0A", endpoint, 512, nullptr, &queued));
+    EXPECT_EQ(1u, queued);
     Fd accepted(accept(listener.fd, nullptr, nullptr));
     ASSERT_GE(accepted.fd, 0);
+    ASSERT_EQ(0, lseek(pending.fd, 0, SEEK_SET));
+    ASSERT_EQ(1, Count(pending.fd, inode, "0A", endpoint, 512, nullptr, &queued));
+    EXPECT_EQ(0u, queued);
     Fd table(open("/proc/net/tcp", O_RDONLY));
     ASSERT_GE(table.fd, 0);
     EXPECT_EQ(1, Count(table.fd, Inode(accepted.fd), "01", endpoint, 17));

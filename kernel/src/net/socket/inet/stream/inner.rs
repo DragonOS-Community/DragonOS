@@ -1170,6 +1170,9 @@ impl Listening {
     }
 
     pub(super) fn accept_queue_len(&self) -> usize {
+        if self.still_empty() {
+            return 0;
+        }
         let sockets = self.stack.sockets().lock();
         self.inners
             .iter()

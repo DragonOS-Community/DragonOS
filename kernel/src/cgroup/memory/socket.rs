@@ -48,13 +48,8 @@ impl SockCharge {
         let mut state = self.owner.state.lock_irqsave();
         state.bytes -= self.bytes - bytes;
         self.bytes = bytes;
-        let excess = state.budget.pages() - pages(state.bytes);
-        drop(
-            state
-                .budget
-                .split_off(excess)
-                .expect("socket stock covers live storage"),
-        );
+        let target = pages(state.bytes);
+        state.budget.shrink_to(target);
     }
 }
 
@@ -145,12 +140,7 @@ impl SockAccount {
                 request_kind: MemoryKind::Sock,
                 requested_pages: pages(bytes),
             })?;
-        let extra = pages(total) - state.budget.pages();
-        let reservation = state.budget.account().try_charge_pinned_socket(extra)?;
-        state
-            .budget
-            .merge(reservation)
-            .expect("socket stock account and kind are immutable");
+        state.budget.grow_pinned_socket_to(pages(total))?;
         state.bytes = total;
         Ok(SockCharge {
             owner: self.clone(),
@@ -163,13 +153,8 @@ impl Drop for SockCharge {
     fn drop(&mut self) {
         let mut state = self.owner.state.lock_irqsave();
         state.bytes -= self.bytes;
-        let excess = state.budget.pages() - pages(state.bytes);
-        drop(
-            state
-                .budget
-                .split_off(excess)
-                .expect("socket stock covers live storage"),
-        );
+        let target = pages(state.bytes);
+        state.budget.shrink_to(target);
     }
 }
 

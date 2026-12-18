@@ -271,7 +271,12 @@ impl MemoryAccount {
         kind: MemoryKind,
         pages: u64,
     ) -> Result<MemoryCharge, ChargeFailure> {
-        self.try_charge_path(kind, pages, true)
+        self.reserve_pages(kind, pages, true)?;
+        Ok(MemoryCharge {
+            account: self.clone(),
+            kind,
+            pages,
+        })
     }
 
     /// Socket birth must be admitted while this generation is online, even
@@ -295,27 +300,14 @@ impl MemoryAccount {
         })
     }
 
-    /// Only a previously admitted socket may grow its stock on an offline
-    /// account. Its historical limits and ancestor counters still apply.
-    pub(super) fn try_charge_pinned_socket(
-        self: &Arc<Self>,
-        pages: u64,
-    ) -> Result<MemoryCharge, ChargeFailure> {
-        self.try_charge_path(MemoryKind::Sock, pages, false)
-    }
-
-    fn try_charge_path(
+    fn reserve_pages(
         self: &Arc<Self>,
         kind: MemoryKind,
         pages: u64,
         require_online: bool,
-    ) -> Result<MemoryCharge, ChargeFailure> {
+    ) -> Result<(), ChargeFailure> {
         if pages == 0 {
-            return Ok(MemoryCharge {
-                account: self.clone(),
-                kind,
-                pages,
-            });
+            return Ok(());
         }
         let mut node = self;
         loop {
@@ -346,11 +338,7 @@ impl MemoryAccount {
         self.local_current.fetch_add(pages, Ordering::Relaxed);
         self.for_each(|node| node.adjust_kind(kind, pages, true));
         super::high::record_charge(self, pages);
-        Ok(MemoryCharge {
-            account: self.clone(),
-            kind,
-            pages,
-        })
+        Ok(())
     }
 
     fn reserve_local_counter(&self, pages: u64, leaf: bool) -> Result<(), ChargeFailureReason> {
@@ -703,19 +691,43 @@ impl MemoryCharge {
         0
     }
 
-    /// Merge an already reserved budget without allocation or a second charge.
-    /// An invalid reservation is returned intact for safe caller rollback.
-    pub(super) fn merge(&mut self, mut other: Self) -> Result<(), Self> {
-        if self.kind != other.kind || !Arc::ptr_eq(&self.account, &other.account) {
-            return Err(other);
+    pub(super) fn grow_object_to(&mut self, pages: u64) -> Result<(), ChargeFailure> {
+        assert_eq!(self.kind, MemoryKind::KernelObject);
+        self.grow_to(pages, true)
+    }
+
+    /// Only for stock admitted by try_new_socket_budget. Historical limits
+    /// still apply after the original socket account goes offline.
+    pub(super) fn grow_pinned_socket_to(&mut self, pages: u64) -> Result<(), ChargeFailure> {
+        assert_eq!(self.kind, MemoryKind::Sock);
+        self.grow_to(pages, false)
+    }
+
+    fn grow_to(&mut self, pages: u64, require_online: bool) -> Result<(), ChargeFailure> {
+        if pages == self.pages {
+            return Ok(());
         }
-        let Some(pages) = self.pages.checked_add(other.pages) else {
-            return Err(other);
-        };
+        assert!(pages > self.pages);
+        self.account
+            .reserve_pages(self.kind, pages - self.pages, require_online)?;
         self.pages = pages;
-        other.pages = 0;
         Ok(())
     }
+
+    pub(super) fn shrink_to(&mut self, pages: u64) {
+        if pages == self.pages {
+            return;
+        }
+        assert!(pages < self.pages);
+        let released = self.pages - pages;
+        self.pages = pages;
+        self.account.for_each(|node| {
+            node.adjust_kind(self.kind, released, false);
+            node.release_counter(released);
+        });
+        subtract(&self.account.local_current, released);
+    }
+
     pub fn account(&self) -> &Arc<MemoryAccount> {
         &self.account
     }
@@ -776,14 +788,7 @@ impl MemoryCharge {
 
 impl Drop for MemoryCharge {
     fn drop(&mut self) {
-        if self.pages == 0 {
-            return;
-        }
-        self.account.for_each(|node| {
-            node.adjust_kind(self.kind, self.pages, false);
-            node.release_counter(self.pages);
-        });
-        subtract(&self.account.local_current, self.pages);
+        self.shrink_to(0);
     }
 }
 
@@ -869,21 +874,32 @@ mod tests {
     }
 
     #[test]
-    fn budget_merge_preserves_or_rolls_back_unique_reservations() {
+    fn stock_resize_preserves_existing_pages_on_failure() {
         let root = MemoryAccount::new(1, None).unwrap();
-        let child = MemoryAccount::new(2, Some(root.clone())).unwrap();
+        let parent = MemoryAccount::new(2, Some(root.clone())).unwrap();
+        let child = MemoryAccount::new(3, Some(parent.clone())).unwrap();
+        parent.set_policy(MemoryPolicy {
+            max: Some(3),
+            ..Default::default()
+        });
         let mut budget = child.try_charge(MemoryKind::KernelObject, 1).unwrap();
-        let extra = child.try_charge(MemoryKind::KernelObject, 2).unwrap();
-        budget.merge(extra).unwrap();
+        budget.grow_object_to(3).unwrap();
+        assert!(budget.grow_object_to(4).is_err());
         assert_eq!(budget.pages(), 3);
-        let foreign = root.try_charge(MemoryKind::KernelObject, 4).unwrap();
-        drop(budget.merge(foreign).unwrap_err());
-        assert_eq!(budget.pages(), 3);
-        assert_eq!(root.snapshot().current, 3);
-        let other_kind = child.try_charge(MemoryKind::Anon, 1).unwrap();
-        drop(budget.merge(other_kind).unwrap_err());
-        assert_eq!(child.snapshot().anon, 0);
+        for node in [&child, &parent, &root] {
+            assert_eq!(node.snapshot().current, 3);
+        }
+        let epoch = child.release_epoch();
+        budget.grow_object_to(3).unwrap();
+        budget.shrink_to(3);
+        assert_eq!(child.release_epoch(), epoch);
+        budget.shrink_to(1);
+        assert_eq!(child.release_epoch(), epoch + 1);
+        child.offline();
+        assert!(budget.grow_object_to(2).is_err());
+        assert_eq!(budget.pages(), 1);
         drop(budget);
+        assert_eq!(child.release_epoch(), epoch + 2);
         assert_eq!(root.snapshot().current, 0);
     }
 

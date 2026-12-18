@@ -558,12 +558,19 @@ mod tests {
     #[test]
     fn device_change_publishes_without_waiting_for_traffic() {
         #[derive(Debug, Default)]
-        struct Device(AtomicUsize);
+        struct Device(AtomicUsize, AtomicUsize);
         impl LifecycleObserver for Device {
             fn identity(&self) -> u64 {
                 1
             }
-            fn prepare_open(&self, _: IpEndpoint, _: IpEndpoint, _: u32, _: Option<u64>) -> bool {
+            fn prepare_open(
+                &self,
+                _: IpEndpoint,
+                _: IpEndpoint,
+                device: u32,
+                _: Option<u64>,
+            ) -> bool {
+                self.1.store(device as usize, Ordering::Relaxed);
                 true
             }
             fn on_state_change(
@@ -587,6 +594,40 @@ mod tests {
         assert_eq!(observer.0.load(Ordering::Relaxed), 2);
         socket.set_bound_device(None);
         assert_eq!(observer.0.load(Ordering::Relaxed), 0);
+
+        let mut retired = old();
+        retired.set_lifecycle_observer(Some(observer.clone()));
+        retired.set_bound_device(NonZeroU32::new(4));
+        retired.connect(&mut context(), remote, local).unwrap();
+        assert_eq!(observer.1.load(Ordering::Relaxed), 4);
+    }
+
+    #[cfg(feature = "packetmeta-id")]
+    #[test]
+    fn reopening_retired_handle_checks_new_device() {
+        let mut sockets = SocketSet::new(vec![]);
+        let mut retired = old();
+        retired.time_wait = None;
+        retired.set_bound_device(NonZeroU32::new(2));
+        retired.ensure_time_wait(Instant::from_secs(1));
+        retired.set_bound_device(NonZeroU32::new(3));
+        let handle = sockets.add(retired);
+        let (local, remote) = endpoints();
+        let mut cx = context();
+        let mut other = empty();
+        other.set_bound_device(NonZeroU32::new(3));
+        other.connect(&mut cx, remote, local).unwrap();
+        let conflict = sockets.add(other);
+        assert_eq!(
+            sockets.connect_tcp(handle, &mut cx, remote, local, TimeWaitReuse::Explicit),
+            Err(ConnectError::AddressInUse)
+        );
+        assert_eq!(sockets.get::<Socket>(handle).lifecycle_device(), 2);
+        sockets.remove(conflict);
+        sockets
+            .connect_tcp(handle, &mut cx, remote, local, TimeWaitReuse::Explicit)
+            .unwrap();
+        assert_eq!(sockets.get::<Socket>(handle).lifecycle_device(), 3);
     }
 
     #[cfg(feature = "packetmeta-id")]

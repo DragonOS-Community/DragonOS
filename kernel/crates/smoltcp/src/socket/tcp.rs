@@ -754,13 +754,26 @@ impl<'a> Socket<'a> {
         }
     }
 
+    // A new active open resets TIME_WAIT before using the configured
+    // device. Check conflicts on that device even while the old tuple lives.
+    pub(crate) fn active_open_device(&self) -> u32 {
+        #[cfg(feature = "packetmeta-id")]
+        {
+            self.connection_bound_device.map_or(0, NonZeroU32::get)
+        }
+        #[cfg(not(feature = "packetmeta-id"))]
+        {
+            0
+        }
+    }
+
     pub(crate) fn prepare_open(
         &self,
         local: IpEndpoint,
         remote: IpEndpoint,
         replacing: Option<u64>,
     ) -> bool {
-        self.prepare_open_on_device(local, remote, self.lifecycle_device(), replacing)
+        self.prepare_open_on_device(local, remote, self.active_open_device(), replacing)
     }
 
     fn prepare_open_on_device(

@@ -914,10 +914,6 @@ impl Connecting {
         self.remote
     }
 
-    pub fn take_error(&self) -> Option<SystemError> {
-        self.take_error_inner(true)
-    }
-
     /// Serialize a Linux error-queue dequeue with transport ingress and the
     /// handshake's transferred error. No second error owner is introduced.
     pub(super) fn consume_error_queue<R>(
@@ -948,20 +944,9 @@ impl Connecting {
     /// A completed handshake must use the receive path, which drains data and
     /// honors a received FIN before considering a pending reset.
     pub fn take_connect_error(&self) -> Option<SystemError> {
-        self.take_error_inner(false)
-    }
-
-    fn take_error_inner(&self, include_connected: bool) -> Option<SystemError> {
-        self.with_mut(|socket| {
-            let mut result = self.result.write();
-            Self::refresh_result(socket, &mut result);
-            match &mut *result {
-                ConnectResult::Failed { error, .. } => error.take(),
-                ConnectResult::Connected if include_connected => {
-                    socket.take_error().map(transport_error)
-                }
-                _ => None,
-            }
+        self.with_observed_result(|_, result, _| match result {
+            ConnectResult::Failed { error, .. } => error.take(),
+            _ => None,
         })
     }
 
@@ -1837,6 +1822,49 @@ pub enum Inner {
 }
 
 impl Inner {
+    /// Consume a hard error first. Only SO_ERROR can consume a soft error.
+    /// Keep the transport locked across both checks. A mutable borrow marks
+    /// the slot due for output, so avoid it on an empty read.
+    pub(super) fn take_error(&self, include_soft: bool) -> Option<SystemError> {
+        let (bound, handshake) = match self {
+            Self::Connecting(conn) => (&conn.inner, Some(&conn.result)),
+            Self::Established(stream) => (&stream.inner, None),
+            _ => return None,
+        };
+        let mut sockets = bound.stack().sockets().lock();
+        let handle = bound.handle();
+        let mut result = handshake.map(|result| result.write());
+        let socket = sockets.get::<tcp::Socket>(handle);
+        if let Some(result) = result.as_deref_mut() {
+            let transferred = Connecting::observe_result(socket, result);
+            if let ConnectResult::Failed { error, .. } = result {
+                if error.is_some() {
+                    if transferred {
+                        sockets.get_mut::<tcp::Socket>(handle).take_error();
+                    }
+                    return error.take();
+                }
+            }
+        }
+        let stream = matches!(result.as_deref(), None | Some(ConnectResult::Connected));
+        if stream && socket.pending_error().is_some() {
+            return sockets
+                .get_mut::<tcp::Socket>(handle)
+                .take_error()
+                .map(transport_error);
+        }
+        if !include_soft || socket.soft_error().is_none() {
+            return None;
+        }
+        let socket = sockets.get_mut::<tcp::Socket>(handle);
+        socket.take_soft_error().map(|reason| {
+            transport_error(tcp::PendingError {
+                reason: tcp::ErrorReason::Network(reason),
+                state: socket.state(),
+            })
+        })
+    }
+
     fn active_open(&self) -> Option<&ActiveOpen> {
         match self {
             Self::Connecting(conn) => Some(&conn.registration),

@@ -172,6 +172,13 @@ impl<T> SpinLock<T> {
 }
 
 /// 实现Deref trait，支持通过获取SpinLockGuard来获取临界区数据的不可变引用
+impl<T> SpinLockGuard<'_, T> {
+    /// Check the protecting lock before accessing state stored outside it.
+    pub(crate) fn holds(&self, lock: *const SpinLock<T>) -> bool {
+        core::ptr::eq(self.lock, lock)
+    }
+}
+
 impl<T> Deref for SpinLockGuard<'_, T> {
     type Target = T;
 

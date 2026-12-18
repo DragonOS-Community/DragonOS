@@ -8,7 +8,7 @@ use crate::{
         mutex::{Mutex, MutexGuard},
         prepared_queue::Queue,
         rbtree::RBTree,
-        spinlock::SpinLock,
+        spinlock::{SpinLock, SpinLockGuard},
         wait_queue::{LockedWaiters, WaitDeadline, WaitTimeout, Waiter},
     },
     process::{CurrentTask, ProcessManager},
@@ -45,9 +45,9 @@ pub(crate) struct ReadyState {
 
 impl ReadyState {
     /// The owning ready lock also serializes membership and spare ownership.
-    fn enqueue(&mut self, item: &Arc<EPollItem>) -> bool {
-        let mut links = item.links.lock_irqsave();
-        let overflow = self.ovflist.is_some();
+    fn enqueue(rs: &mut SpinLockGuard<'_, Self>, item: &Arc<EPollItem>) -> bool {
+        let overflow = rs.ovflist.is_some();
+        let links = item.ready_links(rs);
         let queued = if overflow {
             &mut links.overflow
         } else {
@@ -62,9 +62,9 @@ impl ReadyState {
             .pop_node()
             .expect("at most one ready and one overflow node");
         node.value_mut().item = Arc::downgrade(item);
-        match self.ovflist.as_mut() {
+        match rs.ovflist.as_mut() {
             Some(queue) => queue.push_node(node),
-            None => self.ready_list.push_node(node),
+            None => rs.ready_list.push_node(node),
         }
         true
     }
@@ -752,7 +752,7 @@ impl EventPoll {
                     retired.push_node(node);
                     continue;
                 };
-                let mut links = item.links.lock_irqsave();
+                let links = item.ready_links(&mut rs);
                 links.overflow = false;
                 if links.ready {
                     links.spare.push_node(node);
@@ -776,8 +776,8 @@ impl EventPoll {
     }
 
     fn recycle_scanned(&self, item: &Arc<EPollItem>, node: ReadyNode) {
-        let _rs = self.ready_state.lock_irqsave();
-        let mut links = item.links.lock_irqsave();
+        let mut rs = self.ready_state.lock_irqsave();
+        let links = item.ready_links(&mut rs);
         links.ready = false;
         links.spare.push_node(node);
     }
@@ -886,7 +886,7 @@ impl EventPoll {
         if !event.is_empty() {
             let mut rs = epoll_guard.ready_state.lock_irqsave();
             let was_empty = rs.ready_list.is_empty();
-            if rs.enqueue(&epitem) {
+            if ReadyState::enqueue(&mut rs, &epitem) {
                 notify_nested = was_empty && rs.observers.is_some();
                 rs.epoll_wq.wake_one(false);
             }
@@ -943,7 +943,7 @@ impl EventPoll {
             overflow = rs.ovflist.as_mut().map(|queue| {
                 queue.extract_if(|registration| registration.item.ptr_eq(&Arc::downgrade(epitem)))
             });
-            let mut links = epitem.links.lock_irqsave();
+            let links = epitem.ready_links(&mut rs);
             links.ready = false;
             links.overflow = false;
         }
@@ -972,7 +972,7 @@ impl EventPoll {
         if !event.is_empty() {
             let mut rs = epoll_guard.ready_state.lock_irqsave();
             let was_empty = rs.ready_list.is_empty();
-            if rs.enqueue(&epitem) {
+            if ReadyState::enqueue(&mut rs, &epitem) {
                 notify_nested = was_empty && rs.observers.is_some();
                 rs.epoll_wq.wake_one(false);
             }
@@ -1167,7 +1167,7 @@ impl EventPoll {
         pollflags: EPollEventType,
         sync: bool,
     ) -> bool {
-        let Some(rs_arc) = epitem.ready_state.upgrade() else {
+        let Some(rs_arc) = epitem.ready_state() else {
             return false;
         };
 
@@ -1178,7 +1178,7 @@ impl EventPoll {
                 return false;
             }
 
-            rs.enqueue(epitem);
+            ReadyState::enqueue(&mut rs, epitem);
 
             // Waiters on one epoll instance are exclusive regardless of
             // how this instance registered on the source wait queue.

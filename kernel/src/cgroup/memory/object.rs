@@ -184,6 +184,37 @@ impl ObjectAccount {
         )
     }
 
+    /// Charge equal slots together, classifying each by its own layout.
+    /// Detached nodes retain independent receipts and may retire in any order.
+    pub(crate) fn try_charge_allocations<const N: usize>(
+        self: &Arc<Self>,
+        kind: KernelByteKind,
+        layout: core::alloc::Layout,
+    ) -> Result<[ObjectCharge; N], ChargeFailure> {
+        const { assert!(N > 0) }
+        let kind = kind.for_allocation(layout);
+        let bytes = crate::mm::allocator::kernel_allocator::allocation_footprint(layout);
+        let total = bytes.checked_mul(N as u64).ok_or_else(|| ChargeFailure {
+            account: self.state.lock_irqsave().budget.account().clone(),
+            reason: ChargeFailureReason::CounterOverflow,
+            #[cfg(test)]
+            request_kind: MemoryKind::KernelObject,
+            requested_pages: pages(u64::MAX),
+        })?;
+        let mut remaining = Some(self.try_charge(kind, total)?);
+        Ok(core::array::from_fn(|i| {
+            if i == N - 1 {
+                return remaining.take().unwrap();
+            }
+            remaining.as_mut().unwrap().bytes -= bytes;
+            ObjectCharge {
+                owner: self.clone(),
+                kind,
+                bytes,
+            }
+        }))
+    }
+
     /// Nonblocking admission only. Reclaim/OOM retry belongs outside this lock.
     pub(crate) fn try_charge(
         self: &Arc<Self>,
@@ -538,6 +569,45 @@ mod tests {
         );
         drop(old_charge);
         drop(fresh_charge);
+        assert_empty(&root);
+    }
+
+    #[test]
+    fn grouped_slots_retire_individually_across_reparent() {
+        let registry = ObjectRegistry::new();
+        let root = MemoryAccount::new(1, None).unwrap();
+        let leaf = MemoryAccount::new(2, Some(root.clone())).unwrap();
+        let object = ObjectAccount::new_in(&leaf, &registry).unwrap();
+        let kind = KernelByteKind::SlabUnreclaimable;
+        let layout = core::alloc::Layout::new::<[u8; 1024]>();
+        leaf.set_policy(MemoryPolicy {
+            max: Some(1),
+            ..Default::default()
+        });
+        assert!(object.try_charge_allocations::<5>(kind, layout).is_err());
+        assert_empty(&leaf);
+
+        let [a, b, c] = object.try_charge_allocations(kind, layout).unwrap();
+        assert_eq!(leaf.snapshot().kernel_bytes[kind as usize], 3072);
+        drop(b);
+        registry.offline(&leaf).unwrap();
+        assert_empty(&leaf);
+        assert_eq!(root.snapshot().kernel_bytes[kind as usize], 2048);
+        drop(c);
+        assert_eq!(root.snapshot().kernel_bytes[kind as usize], 1024);
+        drop(a);
+        assert_empty(&root);
+
+        // A failed second allocation drops its receipt and all unused slots.
+        let mut slots = object
+            .try_charge_allocations::<3>(kind, layout)
+            .unwrap()
+            .into_iter();
+        let first = slots.next().unwrap();
+        drop(slots.next());
+        drop(slots);
+        assert_eq!(root.snapshot().kernel_bytes[kind as usize], 1024);
+        drop(first);
         assert_empty(&root);
     }
 

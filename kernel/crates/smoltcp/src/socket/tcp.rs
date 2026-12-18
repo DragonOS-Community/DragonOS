@@ -1733,15 +1733,7 @@ impl<'a> Socket<'a> {
         let state = self.state;
         if state == State::SynReceived && self.listen_endpoint.port != 0 {
             if abort_request {
-                self.tuple = None;
-                self.ts_recent = None;
-                self.last_remote_tsval = 0;
-                self.tsval_generator = self.configured_tsval_generator;
-                self.remote_last_ack = None;
-                self.admitted_seq_end = None;
-                self.soft_error = None;
-                self.take_error();
-                self.set_state(State::Listen);
+                self.recycle_listener();
                 self.notify_lifecycle();
             }
             return;
@@ -1781,34 +1773,29 @@ impl<'a> Socket<'a> {
         self.remote_has_sack
     }
 
-    fn reset(&mut self) {
+    // A rejected passive open keeps the listener and its pending notifications,
+    // but the next peer must start with fresh negotiation and retry state.
+    fn recycle_listener(&mut self) {
+        self.take_error();
+        self.reset_peer();
+        self.set_state(State::Listen);
+    }
+
+    fn reset_peer(&mut self) {
         self.congestion_controller.reset_connection();
         let rx_cap_log2 =
             mem::size_of::<usize>() * 8 - self.rx_buffer.capacity().leading_zeros() as usize;
 
-        self.state = State::Closed;
-        self.pending_error = None;
         self.soft_error = None;
         self.timer = Timer::new();
         self.rtte = RttEstimator::default();
-        self.assembler = Assembler::new();
-        self.tx_buffer.clear();
-        self.rx_buffer.clear();
-        self.rx_fin_received = false;
-        self.rx_fin_consumed = false;
-        self.rx_shutdown = false;
-        self.rx_urgent = None;
-        self.urgent_notification = false;
-        #[cfg(target_has_atomic = "8")]
-        {
-            *self.notifications.get_mut() = 0;
-        }
-        self.tx_urgent_end = None;
-        self.time_wait = None;
+        self.local_rx_last_seq = None;
+        self.local_rx_last_ack = None;
+        self.local_rx_dup_acks = 0;
+        self.remote_has_sack = false;
         self.ts_recent = None;
         self.last_remote_tsval = 0;
         self.tsval_generator = self.configured_tsval_generator;
-        self.listen_endpoint = IpListenEndpoint::default();
         self.tuple = None;
         #[cfg(feature = "packetmeta-id")]
         {
@@ -1834,6 +1821,27 @@ impl<'a> Socket<'a> {
         self.remote_last_ts = None;
         self.ack_delay_timer = AckDelayTimer::Idle;
         self.challenge_ack_timer = Instant::from_secs(0);
+    }
+
+    fn reset(&mut self) {
+        self.reset_peer();
+        self.state = State::Closed;
+        self.pending_error = None;
+        self.listen_endpoint = IpListenEndpoint::default();
+        self.assembler = Assembler::new();
+        self.tx_buffer.clear();
+        self.rx_buffer.clear();
+        self.rx_fin_received = false;
+        self.rx_fin_consumed = false;
+        self.rx_shutdown = false;
+        self.rx_urgent = None;
+        self.urgent_notification = false;
+        #[cfg(target_has_atomic = "8")]
+        {
+            *self.notifications.get_mut() = 0;
+        }
+        self.tx_urgent_end = None;
+        self.time_wait = None;
 
         #[cfg(feature = "async")]
         {
@@ -2586,10 +2594,6 @@ impl<'a> Socket<'a> {
     }
 
     fn set_state(&mut self, state: State) {
-        // RST and control errors can recycle a passive slot without reset().
-        if self.state == State::SynReceived && state == State::Listen {
-            self.congestion_controller.reset_connection();
-        }
         if self.state != state {
             tcp_trace!("state={}=>{}", self.state, state);
         }
@@ -3214,14 +3218,7 @@ impl<'a> Socket<'a> {
             // reason is TCP simultaneous open).
             (State::SynReceived, TcpControl::Rst) if self.listen_endpoint.port != 0 => {
                 tcp_trace!("received RST");
-                self.tuple = None;
-                // A recycled listen slot has no peer clock or ACK sequence.
-                // These belong to the rejected connection, not the listener.
-                self.ts_recent = None;
-                self.last_remote_tsval = 0;
-                self.tsval_generator = self.configured_tsval_generator;
-                self.remote_last_ack = None;
-                self.set_state(State::Listen);
+                self.recycle_listener();
                 return None;
             }
 
@@ -6453,6 +6450,78 @@ mod test {
             assert_eq!(s.state, State::Listen);
             assert_eq!(s.ssthresh(), threshold);
         }
+    }
+
+    #[test]
+    fn recycled_listener_starts_a_fresh_handshake() {
+        for abort in [false, true] {
+            let mut s = socket_with_buffer_sizes(64, 131072);
+            s.listen(LISTEN_END).unwrap();
+            let shift = s.remote_win_shift();
+            assert_ne!(shift, 0);
+            let syn = TcpRepr {
+                control: TcpControl::Syn,
+                seq_number: REMOTE_SEQ,
+                ack_number: None,
+                window_scale: None,
+                max_seg_size: Some(900),
+                ..SEND_TEMPL
+            };
+            send!(s, syn);
+            assert_eq!(s.remote_win_shift(), 0);
+            s.defer_output_retry(Instant::ZERO);
+            if abort {
+                s.report_network_error(NetworkError::NetworkUnreachable, true, true);
+            } else {
+                send!(
+                    s,
+                    TcpRepr {
+                        control: TcpControl::Rst,
+                        seq_number: REMOTE_SEQ + 1,
+                        ack_number: Some(LOCAL_SEQ),
+                        ..SEND_TEMPL
+                    }
+                );
+            }
+            assert_eq!(s.state(), State::Listen);
+            assert_eq!(s.listen_endpoint(), LISTEN_END);
+            send!(
+                s,
+                TcpRepr {
+                    window_scale: Some(3),
+                    max_seg_size: None,
+                    ..syn
+                }
+            );
+            let mut sent = false;
+            let TestSocket { socket, cx } = &mut s;
+            socket
+                .dispatch(cx, |_, (_, reply)| {
+                    assert_eq!(reply.control, TcpControl::Syn);
+                    assert_eq!(reply.ack_number, Some(REMOTE_SEQ + 1));
+                    assert_eq!(reply.window_scale, Some(shift));
+                    sent = true;
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            assert!(sent);
+            assert_eq!(s.remote_mss(), DEFAULT_MSS);
+        }
+    }
+
+    #[cfg(feature = "socket-tcp-reno")]
+    #[test]
+    fn recycled_listener_resets_reno() {
+        let mut s = socket_syn_received();
+        s.listen_endpoint = LISTEN_END;
+        s.set_congestion_control(CongestionControl::Reno);
+        let initial = s.cwnd();
+        let controller = s.congestion_controller.inner_mut();
+        controller.set_mss(900);
+        controller.on_retransmit(Instant::ZERO);
+        assert_ne!(s.cwnd(), initial);
+        s.report_network_error(NetworkError::NetworkUnreachable, true, true);
+        assert_eq!(s.cwnd(), initial);
     }
 
     #[test]

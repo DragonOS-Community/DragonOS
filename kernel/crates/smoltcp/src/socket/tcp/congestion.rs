@@ -80,6 +80,10 @@ impl AnyController {
     }
 
     pub(super) fn reset_connection(&mut self) {
+        #[cfg(feature = "socket-tcp-reno")]
+        if let Self::Reno(c) = self {
+            *c = reno::Reno::new();
+        }
         #[cfg(feature = "socket-tcp-cubic")]
         if let Self::Cubic(c) = self {
             *c = cubic::Cubic::new();

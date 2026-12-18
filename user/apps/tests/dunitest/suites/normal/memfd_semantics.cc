@@ -77,6 +77,24 @@ TEST(Memfd, CreationAndRawName) {
               std::string(target, n));
 }
 
+TEST(Memfd, ReadlinkTruncatesRawBytesWithoutATerminator) {
+    std::string name(112, 'x');
+    name[1] = static_cast<char>(0xff);
+    Fd fd(Memfd(name.c_str(), 0));
+    ASSERT_GE(fd.get(), 0);
+    const auto link = "/proc/self/fd/" + std::to_string(fd.get());
+    const auto expected = "/memfd:" + name + " (deleted)";
+    ASSERT_EQ(129u, expected.size());
+    for (size_t limit : {1u, 7u, 9u, 119u, 127u, 128u, 129u, 130u, 4096u}) {
+        std::string bytes(limit + 1, '!');
+        const auto prefix = expected.substr(0, limit);
+        ASSERT_EQ(static_cast<ssize_t>(prefix.size()),
+                  readlink(link.c_str(), bytes.data(), limit));
+        EXPECT_EQ(prefix, bytes.substr(0, prefix.size()));
+        EXPECT_EQ('!', bytes[prefix.size()]);
+    }
+}
+
 TEST(Memfd, FlagsAndErrors) {
     Fd default_fd(Memfd("", 0));
     ASSERT_GE(default_fd.get(), 0);

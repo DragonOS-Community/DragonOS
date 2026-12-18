@@ -1133,9 +1133,9 @@ pub trait IndexNode: Any + Sync + Send + Debug + CastFromSync {
         Err(SystemError::EINVAL)
     }
 
-    /// The raw target of an anonymous file's /proc/*/fd symlink, if any.
-    fn proc_fd_link_target(&self) -> Option<Vec<u8>> {
-        None
+    /// Render an anonymous fd target. Return false without writing for named files.
+    fn proc_fd_link_target(&self, _out: &mut utils::ProcFdLink<'_>) -> bool {
+        false
     }
 
     /// Pin an in-flight remote write after the VMA has been found but before

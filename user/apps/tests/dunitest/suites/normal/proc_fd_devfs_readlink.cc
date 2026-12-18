@@ -141,7 +141,9 @@ TEST(ProcSocketReadlink, DuplicateAndReplacedDescriptor) {
     ASSERT_GE(tcp.get(), 0);
     const auto target = SocketTarget(tcp.get());
     EXPECT_EQ(target, ReadFdLink(tcp.get()));
-    EXPECT_EQ(target.substr(0, 5), ReadFdLink(tcp.get(), 5));
+    for (size_t limit = 1; limit <= target.size() + 1; ++limit) {
+        EXPECT_EQ(target.substr(0, limit), ReadFdLink(tcp.get(), limit));
+    }
 
     ProcCacheFd copy(dup(tcp.get()));
     ASSERT_GE(copy.get(), 0);

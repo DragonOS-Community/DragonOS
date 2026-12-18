@@ -208,6 +208,36 @@ pub fn rsplit_path(path: &str) -> (&str, Option<&str>) {
     return (comp, rest_opt);
 }
 
+/// Byte-oriented readlink output. A full buffer is a successful short read.
+pub struct ProcFdLink<'a> {
+    buf: &'a mut [u8],
+    written: usize,
+}
+
+impl<'a> ProcFdLink<'a> {
+    pub fn new(buf: &'a mut [u8]) -> Self {
+        Self { buf, written: 0 }
+    }
+
+    pub fn push_bytes(&mut self, bytes: &[u8]) {
+        let dst = &mut self.buf[self.written..];
+        let count = dst.len().min(bytes.len());
+        dst[..count].copy_from_slice(&bytes[..count]);
+        self.written += count;
+    }
+
+    pub fn written(&self) -> usize {
+        self.written
+    }
+}
+
+impl fmt::Write for ProcFdLink<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.push_bytes(s.as_bytes());
+        Ok(())
+    }
+}
+
 /// 根据dirfd和path，计算接下来开始lookup的inode和剩余的path
 ///
 /// ## 返回值
@@ -218,21 +248,28 @@ pub fn user_path_at(
     dirfd: i32,
     path: &str,
 ) -> Result<(Arc<dyn IndexNode>, String), SystemError> {
+    Ok((user_path_start(pcb, dirfd, path)?, String::from(path)))
+}
+
+/// Resolve only the starting inode when the caller already owns the pathname.
+pub(super) fn user_path_start(
+    pcb: &Arc<ProcessControlBlock>,
+    dirfd: i32,
+    path: &str,
+) -> Result<Arc<dyn IndexNode>, SystemError> {
     // Linux 语义：
     // - 绝对路径从进程的 fs root 开始解析（chroot 会改变它）
     // - 相对路径默认从进程的 cwd(pwd inode) 开始解析
     // - dirfd != AT_FDCWD 时，从对应目录 fd 开始解析
 
-    let ret_path = String::from(path);
-
     // 空路径：交由上层 syscall 自己决定（open/chroot 等对空串语义不同）
     if path.is_empty() {
-        return Ok((pcb.pwd_inode(), ret_path));
+        return Ok(pcb.pwd_inode());
     }
 
     // 绝对路径：从进程 root 开始
     if path.as_bytes()[0] == b'/' {
-        return Ok((pcb.fs_struct().root(), ret_path));
+        return Ok(pcb.fs_struct().root());
     }
 
     // 相对路径：dirfd 优先，否则用 cwd
@@ -250,10 +287,10 @@ pub fn user_path_at(
         if file.file_type() != FileType::Dir {
             return Err(SystemError::ENOTDIR);
         }
-        return Ok((file.inode(), ret_path));
+        return Ok(file.inode());
     }
 
-    Ok((pcb.pwd_inode(), ret_path))
+    Ok(pcb.pwd_inode())
 }
 
 /// Resolve the starting point while retaining its mount for the complete path walk.

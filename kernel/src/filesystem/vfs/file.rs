@@ -90,13 +90,16 @@ fn alloc_open_file_id() -> usize {
     NEXT_OPEN_FILE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-fn canonical_inode_for_file_lock(mut inode: Arc<dyn IndexNode>) -> Arc<dyn IndexNode> {
-    loop {
-        match inode.clone().downcast_arc::<MountFSInode>() {
-            Some(mnt_inode) => inode = mnt_inode.underlying_inode(),
-            None => return inode,
-        }
+fn as_mount(inode: &dyn IndexNode) -> Option<&MountFSInode> {
+    // IndexNode::as_any_ref transparently delegates to the wrapped inode.
+    (inode as &dyn core::any::Any).downcast_ref::<MountFSInode>()
+}
+
+fn canonical_inode_for_file_lock(mut inode: &Arc<dyn IndexNode>) -> &Arc<dyn IndexNode> {
+    while let Some(mounted) = as_mount(inode.as_ref()) {
+        inode = mounted.underlying_inode_ref();
     }
+    inode
 }
 
 /// Append-lock domain and the owner that keeps its allocation identity alive.
@@ -157,31 +160,21 @@ fn is_plain_special_inode(inode: &Arc<dyn IndexNode>) -> bool {
 }
 
 fn resolve_device_special_inode(
-    inode: Arc<dyn IndexNode>,
-    file_type: FileType,
-    path_metadata: Option<&Metadata>,
-) -> Result<Arc<dyn IndexNode>, SystemError> {
-    if !matches!(file_type, FileType::CharDevice | FileType::BlockDevice) {
-        return Ok(inode);
+    inode: &Arc<dyn IndexNode>,
+    metadata: &Metadata,
+) -> Result<Option<Arc<dyn IndexNode>>, SystemError> {
+    if !matches!(
+        metadata.file_type,
+        FileType::CharDevice | FileType::BlockDevice
+    ) || metadata.raw_dev == Default::default()
+        || !is_plain_special_inode(inode)
+    {
+        return Ok(None);
     }
 
-    let raw_dev = match path_metadata {
-        Some(metadata) => metadata.raw_dev,
-        None => inode.metadata()?.raw_dev,
-    };
-    if raw_dev == Default::default() {
-        return Ok(inode);
-    }
-
-    if is_plain_special_inode(&inode) {
-        if let Some(device_inode) = devfs_lookup_device_by_devnum(file_type, raw_dev) {
-            return Ok(device_inode);
-        }
-
-        return Err(SystemError::ENXIO);
-    }
-
-    Ok(inode)
+    devfs_lookup_device_by_devnum(metadata.file_type, metadata.raw_dev)
+        .map(Some)
+        .ok_or(SystemError::ENXIO)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1606,58 +1599,54 @@ impl File {
         };
         let mut inode = inode;
         let path_inode = inode.clone();
-        let mut file_type = match cached_path_metadata.as_ref() {
-            Some(metadata) => metadata.file_type,
-            None => inode.metadata()?.file_type,
+        let cache_only = cached_path_metadata.is_some();
+        let read_metadata = |node: &dyn IndexNode| {
+            if cache_only {
+                node.cached_metadata()
+            } else {
+                node.metadata()
+            }
+        };
+        let mut metadata = match cached_path_metadata {
+            Some(metadata) => metadata,
+            None => inode.metadata()?,
         };
         let is_path = flags.contains(FileFlags::O_PATH);
 
-        if !is_path {
-            // 检查是否为命名管道（FIFO）
-            let is_named_pipe = if file_type == FileType::Pipe {
-                if let Some(SpecialNodeData::Pipe(pipe_inode)) = inode.special_node() {
-                    inode = pipe_inode;
-                    file_type = if cached_path_metadata.is_some() {
-                        inode.cached_metadata()?.file_type
-                    } else {
-                        inode.metadata()?.file_type
-                    };
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            };
-
-            // 对于命名管道，自动添加 O_LARGEFILE 标志（符合 Linux 行为）
-            if is_named_pipe {
+        // Reuse this open's snapshot until a special file replaces the inode.
+        if !is_path && metadata.file_type == FileType::Pipe {
+            if let Some(SpecialNodeData::Pipe(pipe)) = inode.special_node() {
+                inode = pipe;
+                metadata = read_metadata(inode.as_ref())?;
                 flags.insert(FileFlags::O_LARGEFILE);
             }
-
-            inode = resolve_device_special_inode(inode, file_type, cached_path_metadata.as_ref())?;
         }
-
-        let metadata = match cached_path_metadata.as_ref() {
-            Some(metadata) if Arc::ptr_eq(&inode, &path_inode) => metadata.clone(),
-            _ if cached_path_metadata.is_some() => inode.cached_metadata()?,
-            _ => inode.metadata()?,
-        };
-        if !is_path && metadata.flags.contains(InodeFlags::S_APPEND) {
-            flags.insert(FileFlags::O_APPEND);
-        }
-
-        let canonical_inode = canonical_inode_for_file_lock(inode.clone());
-        let canonical_metadata = if Arc::ptr_eq(&canonical_inode, &inode) {
-            metadata.clone()
-        } else {
-            if cached_path_metadata.is_some() {
-                canonical_inode.cached_metadata()?
-            } else {
-                canonical_inode.metadata()?
+        let file_type = metadata.file_type;
+        if !is_path {
+            if let Some(device) = resolve_device_special_inode(&inode, &metadata)? {
+                inode = device;
+                metadata = read_metadata(inode.as_ref())?;
             }
+            if metadata.flags.contains(InodeFlags::S_APPEND) {
+                flags.insert(FileFlags::O_APPEND);
+            }
+        }
+
+        // Mounts can project a different device number. POSIX locks use the
+        // underlying identity even when the mapped identity differs.
+        let mapped_file_identity = (metadata.dev_id, metadata.inode_id);
+        let canonical_inode = canonical_inode_for_file_lock(&inode);
+        let posix_lock_key = if Arc::ptr_eq(canonical_inode, &inode) {
+            mapped_file_identity
+        } else if let Some(id) = (!cache_only)
+            .then(|| canonical_inode.cached_identity())
+            .flatten()
+        {
+            (id.dev_id, id.inode_id)
+        } else {
+            let raw = read_metadata(canonical_inode.as_ref())?;
+            (raw.dev_id, raw.inode_id)
         };
-        let posix_lock_key = (canonical_metadata.dev_id, canonical_metadata.inode_id);
         let append_lock_domain = if file_type == FileType::File && !is_path {
             canonical_inode.append_lock_fs().map(AppendLockDomain::new)
         } else {
@@ -1698,9 +1687,7 @@ impl File {
                 .as_ref()
                 .is_none_or(|opened| opened.writer.is_none())
         {
-            path_inode
-                .clone()
-                .downcast_arc::<MountFSInode>()
+            as_mount(path_inode.as_ref())
                 .map(|mounted| match mount_guard.as_ref() {
                     Some(pin) => mounted.mount_fs().want_write_from(pin),
                     None => mounted.mount_fs().want_write(),
@@ -1715,9 +1702,7 @@ impl File {
             && flags.contains(FileFlags::O_TRUNC)
             && mount_writer.is_none()
         {
-            path_inode
-                .clone()
-                .downcast_arc::<MountFSInode>()
+            as_mount(path_inode.as_ref())
                 .map(|mounted| match mount_guard.as_ref() {
                     Some(pin) => mounted.mount_fs().want_write_from(pin),
                     None => mounted.mount_fs().want_write(),
@@ -1762,15 +1747,13 @@ impl File {
             .page_cache()
             .map(|page_cache| page_cache.sample_writeback_error())
             .unwrap_or(0);
-        let sb_error_seq = inode
-            .clone()
-            .downcast_arc::<MountFSInode>()
-            .map(|mnt_inode| mnt_inode.mount_fs().sample_wb_error())
-            .unwrap_or(0);
-        let io_fs = inode
-            .clone()
-            .downcast_arc::<MountFSInode>()
-            .map(|mnt_inode| mnt_inode.mount_fs() as Arc<dyn FileSystem>);
+        let (sb_error_seq, io_fs) = match as_mount(inode.as_ref()) {
+            Some(mounted) => {
+                let fs = mounted.mount_fs();
+                (fs.sample_wb_error(), Some(fs as Arc<dyn FileSystem>))
+            }
+            None => (0, None),
+        };
 
         let f = storage.init(|epitems| FileData {
             open_file_id: alloc_open_file_id(),
@@ -1792,7 +1775,7 @@ impl File {
             cred: ProcessManager::current_cred(),
             owner: Mutex::new(FileOwner::new()),
             posix_lock_key,
-            mapped_file_identity: (metadata.dev_id, metadata.inode_id),
+            mapped_file_identity,
             append_lock_domain,
             ra_state: Mutex::new(FileReadaheadState::new()),
             wb_error_seq: Mutex::new(wb_error_seq),

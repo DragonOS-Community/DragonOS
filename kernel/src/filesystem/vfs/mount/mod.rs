@@ -5701,6 +5701,10 @@ impl MountFSInode {
         self.dentry.inode.clone()
     }
 
+    pub(super) fn underlying_inode_ref(&self) -> &Arc<dyn IndexNode> {
+        &self.dentry.inode
+    }
+
     /// Stable, metadata-I/O-free identity for fsnotify.
     pub(crate) fn fsnotify_target(&self) -> (usize, InodeId, u64, FileType, bool, bool) {
         let disconnected = self.dentry.state.lock().disconnected;

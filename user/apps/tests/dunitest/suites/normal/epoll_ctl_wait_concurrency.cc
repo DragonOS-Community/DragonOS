@@ -325,6 +325,48 @@ TEST(EpollCtlWaitConcurrency, PendingWakeHonorsMaskAndRegistrationChanges) {
     close(source[1]);
 }
 
+TEST(EpollCtlWaitConcurrency, LastDescriptorClosesDuringReadyScan) {
+    const int ep = epoll_create1(EPOLL_CLOEXEC);
+    ASSERT_GE(ep, 0);
+    constexpr int kCopies = 32;
+    epoll_event events[kCopies]{};
+    for (int round = 0; round < 64; ++round) {
+        const int source = eventfd(1, EFD_CLOEXEC);
+        ASSERT_GE(source, 0);
+        int copies[kCopies];
+        for (int& fd : copies) {
+            fd = dup(source);
+            ASSERT_GE(fd, 0);
+            epoll_event event{};
+            event.events = EPOLLIN;
+            event.data.fd = fd;
+            ASSERT_EQ(epoll_ctl(ep, EPOLL_CTL_ADD, fd, &event), 0);
+        }
+        for (int fd : copies) {
+            ASSERT_EQ(close(fd), 0);
+        }
+        ASSERT_EQ(epoll_wait(ep, events, kCopies, 0), kCopies);
+
+        // A scan can temporarily own the last file reference. Its release
+        // removes all duplicate registrations from this same instance.
+        std::atomic<bool> scanning{false};
+        int result = -1;
+        std::thread closer([&] {
+            while (!scanning.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            result = close(source);
+        });
+        scanning.store(true, std::memory_order_release);
+        int count = epoll_wait(ep, events, kCopies, 0);
+        closer.join();
+        ASSERT_EQ(result, 0);
+        ASSERT_GE(count, 0);
+        ASSERT_EQ(epoll_wait(ep, events, kCopies, 0), 0);
+    }
+    ASSERT_EQ(close(ep), 0);
+}
+
 TEST(EpollCtlWaitConcurrency, CloseReadySetWhileLastDuplicateCloses) {
     // A temporary file reference taken while unlinking one registration can
     // become the last owner. Its release can then retire the other entries.

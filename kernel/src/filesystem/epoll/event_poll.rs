@@ -381,49 +381,34 @@ impl EventPoll {
                 }
             };
 
-            let ep_item = epoll_guard.ep_items.get(&key).cloned();
             let notify_nested = match op {
                 EPollCtlOption::Add => {
-                    // 如果已经存在，则返回错误
-                    if ep_item.is_some() {
+                    if epoll_guard.ep_items.contains_key(&key) {
                         return Err(SystemError::EEXIST);
                     }
-
                     Self::ep_insert(
                         &mut epoll_guard,
-                        dst_file.clone(),
-                        candidate
-                            .as_ref()
-                            .expect("ADD has prepared candidate")
-                            .clone(),
+                        &dst_file,
+                        candidate.as_ref().expect("ADD has prepared candidate"),
                     )?
                 }
-                EPollCtlOption::Del => match ep_item {
-                    Some(ref ep_item) => {
-                        retired = Some(ep_item.clone());
-                        // 删除
-                        Self::ep_remove(&mut epoll_guard, key, Some(dst_file.clone()), ep_item)?;
-                        false
-                    }
-                    None => {
-                        // 不存在则返回错误
-                        return Err(SystemError::ENOENT);
-                    }
-                },
+                EPollCtlOption::Del => {
+                    let item = epoll_guard
+                        .ep_items
+                        .remove(&key)
+                        .ok_or(SystemError::ENOENT)?;
+                    Self::deactivate_and_remove_ready(&epoll_guard, &item);
+                    let _ = dst_file.remove_epitem(&item);
+                    retired = Some(item);
+                    false
+                }
                 EPollCtlOption::Mod => {
-                    // 不存在则返回错误
-                    if ep_item.is_none() {
-                        return Err(SystemError::ENOENT);
-                    }
-                    let ep_item = ep_item.unwrap().clone();
-
-                    // Linux rejects MOD of an existing exclusive registration,
-                    // even when the new request omits EPOLLEXCLUSIVE.
-                    if ep_item.interest().contains(EPollEventType::EPOLLEXCLUSIVE) {
+                    let item = epoll_guard.ep_items.get(&key).ok_or(SystemError::ENOENT)?;
+                    // Existing exclusive registrations cannot be modified.
+                    if item.interest().contains(EPollEventType::EPOLLEXCLUSIVE) {
                         return Err(SystemError::EINVAL);
                     }
-
-                    Self::ep_modify(&mut epoll_guard, ep_item, &epds)?
+                    Self::ep_modify(&epoll_guard, item, &dst_file, &epds)?
                 }
             };
 
@@ -770,6 +755,12 @@ impl EventPoll {
         output: &mut dyn FnMut(usize, &EPollEvent) -> Result<(), SystemError>,
         max_events: i32,
     ) -> Result<usize, SystemError> {
+        // File::drop may unlink another registration on this instance.
+        // Keep scan pins outside the guard's lifetime, including on faults.
+        let mut inline = [const { None }; 8];
+        let mut slots = inline.iter_mut();
+        let mut extra = Vec::new();
+        let mut failed_pin = None;
         let ep_guard = epoll.0.lock();
         let mut res = 0;
         let mut pending = ep_guard.ep_start_scan();
@@ -783,8 +774,26 @@ impl EventPoll {
                 drop(node.into_value());
                 continue;
             };
+            let Some(file) = epitem.file.upgrade() else {
+                ep_guard.recycle_scanned(&epitem, node);
+                continue;
+            };
+            // Reserve before polling. Even a stale readiness check can hold
+            // the last file reference. Only the detached list needs pins.
+            let file = if let Some(slot) = slots.next() {
+                slot.insert(file)
+            } else {
+                if extra.try_reserve(1).is_err() {
+                    failed_pin = Some(file);
+                    pending.push_front_node(node);
+                    error = Some(SystemError::ENOMEM);
+                    break;
+                }
+                extra.push(file);
+                extra.last().unwrap()
+            };
             let registered = epitem.interest();
-            let revents = epitem.ep_item_poll(registered);
+            let revents = EPollItem::ep_item_poll(file, registered);
             if revents.is_empty() {
                 ep_guard.recycle_scanned(&epitem, node);
                 continue;
@@ -812,6 +821,8 @@ impl EventPoll {
             }
         }
         ep_guard.ep_done_scan(pending, delivered_lt);
+        drop(ep_guard);
+        drop(failed_pin);
         if res == 0 {
             if let Some(err) = error {
                 return Err(err);
@@ -830,8 +841,8 @@ impl EventPoll {
 
     fn ep_insert(
         epoll_guard: &mut MutexGuard<EventPoll>,
-        dst_file: Arc<File>,
-        epitem: Arc<EPollItem>,
+        dst_file: &File,
+        epitem: &Arc<EPollItem>,
     ) -> Result<bool, SystemError> {
         // 检查文件是否为"总是就绪"类型（不支持poll的普通文件/目录）
         let is_always_ready = dst_file.is_always_ready();
@@ -864,33 +875,18 @@ impl EventPoll {
         }
 
         // 现在检查文件是否已经有事件发生。
-        let event = epitem.ep_item_poll(interest);
+        let event = EPollItem::ep_item_poll(dst_file, interest);
         let mut notify_nested = false;
         if !event.is_empty() {
             let mut rs = epoll_guard.ready_state.lock_irqsave();
             let was_empty = rs.ready_list.is_empty();
-            if ReadyState::enqueue(&mut rs, &epitem) {
+            if ReadyState::enqueue(&mut rs, epitem) {
                 notify_nested = was_empty && rs.observers.is_some();
                 rs.epoll_wq.wake_one(false);
             }
         }
 
         Ok(notify_nested)
-    }
-
-    fn ep_remove(
-        epoll: &mut MutexGuard<EventPoll>,
-        key: EPollKey,
-        dst_file: Option<Arc<File>>,
-        epitem: &Arc<EPollItem>,
-    ) -> Result<(), SystemError> {
-        let removed = epoll.ep_items.remove(&key).ok_or(SystemError::ENOENT)?;
-        Self::deactivate_and_remove_ready(epoll, &removed);
-        if let Some(dst_file) = dst_file {
-            let _ = dst_file.remove_epitem(epitem);
-        }
-
-        Ok(())
     }
 
     /// Remove an epoll item when the referenced file is being released.
@@ -937,17 +933,19 @@ impl EventPoll {
     /// - epitem: 需要修改的描述符对应的epitem
     /// - event: 新的事件
     fn ep_modify(
-        epoll_guard: &mut MutexGuard<EventPoll>,
-        epitem: Arc<EPollItem>,
+        epoll_guard: &EventPoll,
+        epitem: &Arc<EPollItem>,
+        dst_file: &File,
         event: &EPollEvent,
     ) -> Result<bool, SystemError> {
         epitem.modify(event);
-        let event = epitem.ep_item_poll(EPollEventType::from_bits_truncate(event.events));
+        let event =
+            EPollItem::ep_item_poll(dst_file, EPollEventType::from_bits_truncate(event.events));
         let mut notify_nested = false;
         if !event.is_empty() {
             let mut rs = epoll_guard.ready_state.lock_irqsave();
             let was_empty = rs.ready_list.is_empty();
-            if ReadyState::enqueue(&mut rs, &epitem) {
+            if ReadyState::enqueue(&mut rs, epitem) {
                 notify_nested = was_empty && rs.observers.is_some();
                 rs.epoll_wq.wake_one(false);
             }

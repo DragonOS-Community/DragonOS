@@ -3098,7 +3098,8 @@ impl dyn IndexNode {
 
         // 处理绝对路径
         // result: 上一个被找到的inode
-        // path_buffer owns the path while cursor advances over borrowed components.
+        // Borrow the caller's snapshot until a symlink rewrites the path.
+        let mut expanded: String;
         let (mut result, mut path_buffer) = if let Some(rest) = path.strip_prefix('/') {
             if options.is_some_and(|options| {
                 options
@@ -3115,7 +3116,7 @@ impl dyn IndexNode {
                         .derive()?,
                 );
             }
-            (process_root_inode.clone(), String::from(rest))
+            (process_root_inode.clone(), rest)
         } else {
             // 是相对路径
             let start = if let Some(owner) = ownership.as_ref() {
@@ -3125,7 +3126,7 @@ impl dyn IndexNode {
             } else {
                 self.find(".")?
             };
-            (start, String::from(path))
+            (start, path)
         };
 
         let mut cursor = 0;
@@ -3363,7 +3364,8 @@ impl dyn IndexNode {
                 // read bound. Read once into a PATH_MAX-sized buffer: some of
                 // those implementations intentionally ignore the offset and
                 // therefore cannot be consumed in chunks.
-                let link_path = if cache_only {
+                let suffix_len = rest_path.len() + usize::from(!rest_path.is_empty());
+                let mut new_path = if cache_only {
                     inode.cached_symlink_target()?
                 } else {
                     if symlink_buffer.is_none() {
@@ -3380,20 +3382,26 @@ impl dyn IndexNode {
                     if len >= MAX_PATHLEN {
                         return Err(SystemError::ENAMETOOLONG.into());
                     }
-                    String::from(
-                        ::core::str::from_utf8(&content[..len]).map_err(|_| SystemError::EINVAL)?,
-                    )
+                    let target =
+                        ::core::str::from_utf8(&content[..len]).map_err(|_| SystemError::EINVAL)?;
+                    let mut path = String::new();
+                    path.try_reserve_exact(len + suffix_len)
+                        .map_err(|_| SystemError::ENOMEM)?;
+                    path.push_str(target);
+                    path
                 };
-                if link_path.len() >= MAX_PATHLEN {
+                if new_path.len() >= MAX_PATHLEN {
                     return Err(SystemError::ENAMETOOLONG.into());
                 }
 
-                // 拼接路径：将 symlink 目标 + 剩余路径组合
-                let new_path = if rest_path.is_empty() {
-                    link_path
-                } else {
-                    link_path + "/" + rest_path
-                };
+                // The suffix may still borrow the previous expansion.
+                if !rest_path.is_empty() {
+                    new_path
+                        .try_reserve_exact(suffix_len)
+                        .map_err(|_| SystemError::ENOMEM)?;
+                    new_path.push('/');
+                    new_path.push_str(rest_path);
+                }
                 // A slash required by the unresolved suffix (for example the
                 // original `link/`) remains authoritative after expansion;
                 // the symlink target may add the same requirement as well.
@@ -3434,14 +3442,13 @@ impl dyn IndexNode {
                         );
                     }
                     cursor = 1;
-                    path_buffer = new_path;
                 } else {
                     ownership = parent_ownership;
                     cursor = 0;
-                    path_buffer = new_path;
                 }
 
-                // 继续迭代（不递归）
+                expanded = new_path;
+                path_buffer = &expanded;
                 continue;
             }
 

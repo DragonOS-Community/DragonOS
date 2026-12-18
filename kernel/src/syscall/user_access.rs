@@ -593,63 +593,105 @@ pub fn check_and_clone_cstr(
     user: *const u8,
     max_length: Option<usize>,
 ) -> Result<CString, SystemError> {
-    return do_check_and_clone_cstr(user, max_length, false);
+    UserCString::read_truncated(user, max_length.unwrap_or(usize::MAX))
+        .map(UserCString::into_cstring)
 }
-fn do_check_and_clone_cstr(
-    user: *const u8,
-    max_length: Option<usize>,
-    return_name_too_long: bool,
-) -> Result<CString, SystemError> {
-    if user.is_null() {
-        return Err(SystemError::EFAULT);
+const INLINE_NAME: usize = 64;
+
+/// A single kernel snapshot of a user string, excluding its terminating NUL.
+pub(crate) struct UserCString(Storage);
+
+enum Storage {
+    Inline([NonZero<u8>; INLINE_NAME], usize),
+    Heap(Vec<NonZero<u8>>),
+}
+
+impl UserCString {
+    pub(crate) fn read(user: *const u8, limit: usize) -> Result<Self, SystemError> {
+        Self::copy(user, limit, true)
     }
 
-    // Stage short names locally so the allocation includes exactly one
-    // trailing NUL. Never fetch a byte beyond the first terminator.
-    let mut prefix = [NonZero::<u8>::MIN; 64];
-    let mut bytes = Vec::new();
-    let limit = max_length.unwrap_or(usize::MAX);
-    let mut len = 0;
-    while len < limit {
-        let addr = VirtAddr::new(
-            (user as usize)
-                .checked_add(len)
-                .ok_or(SystemError::EFAULT)?,
-        );
-        check_user_access_range(addr, 1, false)?;
-        prefault_user_range(addr, 1, false)?;
-        // SAFETY: The range above covers exactly the protected load.
-        let byte = unsafe { MMArch::read_byte_with_exception_table(addr.data() as *const u8) }
-            .ok_or(SystemError::EFAULT)?;
-        let Some(byte) = NonZero::new(byte) else {
-            break;
+    pub(crate) fn read_truncated(user: *const u8, limit: usize) -> Result<Self, SystemError> {
+        Self::copy(user, limit, false)
+    }
+
+    pub(crate) fn to_str(&self) -> Result<&str, SystemError> {
+        let bytes = match &self.0 {
+            Storage::Inline(prefix, len) => &prefix[..*len],
+            Storage::Heap(bytes) => bytes.as_slice(),
         };
-        if len < prefix.len() {
-            prefix[len] = byte;
-        } else {
-            if len == prefix.len() {
-                bytes.reserve(prefix.len() * 2);
-                bytes.extend_from_slice(&prefix);
+        // SAFETY: NonZero<u8> has the layout of u8. This shared view of
+        // initialized kernel bytes cannot mutate them or outlive the owner.
+        let bytes = unsafe { from_raw_parts(bytes.as_ptr().cast::<u8>(), bytes.len()) };
+        core::str::from_utf8(bytes).map_err(|_| SystemError::EINVAL)
+    }
+
+    fn into_cstring(self) -> CString {
+        let bytes = match self.0 {
+            Storage::Heap(bytes) => bytes,
+            Storage::Inline(prefix, len) => {
+                let mut bytes = Vec::with_capacity(len + 1);
+                bytes.extend_from_slice(&prefix[..len]);
+                bytes
             }
-            bytes.push(byte);
+        };
+        CString::from(bytes)
+    }
+
+    fn copy(
+        user: *const u8,
+        limit: usize,
+        return_name_too_long: bool,
+    ) -> Result<Self, SystemError> {
+        if user.is_null() {
+            return Err(SystemError::EFAULT);
         }
-        len += 1;
+
+        // Never fetch a byte beyond the first terminator.
+        let mut prefix = [NonZero::<u8>::MIN; INLINE_NAME];
+        let mut bytes = Vec::new();
+        let mut len = 0;
+        while len < limit {
+            let addr = VirtAddr::new(
+                (user as usize)
+                    .checked_add(len)
+                    .ok_or(SystemError::EFAULT)?,
+            );
+            check_user_access_range(addr, 1, false)?;
+            prefault_user_range(addr, 1, false)?;
+            // SAFETY: The range above covers exactly the protected load.
+            let byte = unsafe { MMArch::read_byte_with_exception_table(addr.data() as *const u8) }
+                .ok_or(SystemError::EFAULT)?;
+            let Some(byte) = NonZero::new(byte) else {
+                break;
+            };
+            if len < prefix.len() {
+                prefix[len] = byte;
+            } else {
+                if len == prefix.len() {
+                    bytes.reserve(prefix.len() * 2);
+                    bytes.extend_from_slice(&prefix);
+                }
+                bytes.push(byte);
+            }
+            len += 1;
+        }
+        if return_name_too_long && len == limit {
+            return Err(SystemError::ENAMETOOLONG);
+        }
+        Ok(Self(if len <= prefix.len() {
+            Storage::Inline(prefix, len)
+        } else {
+            Storage::Heap(bytes)
+        }))
     }
-    if return_name_too_long && len == limit {
-        return Err(SystemError::ENAMETOOLONG);
-    }
-    if len <= prefix.len() {
-        bytes.reserve_exact(len + 1);
-        bytes.extend_from_slice(&prefix[..len]);
-    }
-    Ok(CString::from(bytes))
 }
 
 pub fn vfs_check_and_clone_cstr(
     user: *const u8,
     max_length: Option<usize>,
 ) -> Result<CString, SystemError> {
-    return do_check_and_clone_cstr(user, max_length, true);
+    UserCString::read(user, max_length.unwrap_or(usize::MAX)).map(UserCString::into_cstring)
 }
 
 #[derive(Debug)]

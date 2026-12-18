@@ -327,6 +327,35 @@ void CheckChildOptions(int fd, int expected) {
 
 }  // namespace
 
+TEST(TcpListenPollSemantics, AcceptedChildKeepsWindowOnCongestionReselection) {
+    for (const char* algorithm : {"reno", "cubic"}) {
+        SCOPED_TRACE(algorithm);
+        FdGuard listener(NewTcpSocket());
+        const uint16_t port = BindLoopback(listener.Get());
+        ASSERT_EQ(setsockopt(listener.Get(), IPPROTO_TCP, TCP_CONGESTION, algorithm, std::strlen(algorithm)), 0);
+        ASSERT_EQ(listen(listener.Get(), 4), 0);
+        FdGuard client = ConnectTo(port);
+        FdGuard child(accept(listener.Get(), nullptr, nullptr));
+        ASSERT_GE(child.Get(), 0);
+
+        // The reply acknowledges the data before we sample the sender's window.
+        char data[4096] {};
+        ASSERT_EQ(send(child.Get(), data, sizeof(data), 0), sizeof(data));
+        ASSERT_EQ(recv(client.Get(), data, sizeof(data), MSG_WAITALL), sizeof(data));
+        ASSERT_EQ(send(client.Get(), data, 1, 0), 1);
+        ASSERT_EQ(recv(child.Get(), data, 1, 0), 1);
+
+        tcp_info before {}, after {};
+        socklen_t len = sizeof(before);
+        ASSERT_EQ(getsockopt(child.Get(), IPPROTO_TCP, TCP_INFO, &before, &len), 0);
+        ASSERT_GT(before.tcpi_snd_cwnd, 0u);
+        ASSERT_EQ(setsockopt(child.Get(), IPPROTO_TCP, TCP_CONGESTION, algorithm, std::strlen(algorithm)), 0);
+        len = sizeof(after);
+        ASSERT_EQ(getsockopt(child.Get(), IPPROTO_TCP, TCP_INFO, &after, &len), 0);
+        EXPECT_EQ(after.tcpi_snd_cwnd, before.tcpi_snd_cwnd);
+    }
+}
+
 TEST(TcpListenPollSemantics, QueuedChildrenKeepHandshakeOptions) {
     for (int initial : {0, 1}) {
         FdGuard listener(socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP));

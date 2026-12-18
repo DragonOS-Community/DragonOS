@@ -812,7 +812,15 @@ impl TcpSocket {
     /// Applies congestion control setting to all applicable inner states.
     pub(crate) fn apply_congestion_control(&self, cc: smoltcp::socket::tcp::CongestionControl) {
         let mut writer = self.inner.write();
-        *self.options.congestion_control.lock_irqsave() = cc;
+        {
+            let mut current = self.options.congestion_control.lock_irqsave();
+            // Rebuilding the same controller would discard the live congestion
+            // window. A listener can also leave all of its pending slots alone.
+            if *current == cc {
+                return;
+            }
+            *current = cc;
+        }
         if let Some(inner) = writer.as_mut() {
             inner.apply_inherited_option(|s| s.set_congestion_control(cc));
         }

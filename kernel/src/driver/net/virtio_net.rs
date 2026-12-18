@@ -769,20 +769,8 @@ impl VirtIoNetImpl {
         Ok(completed)
     }
 
-    fn has_rx_completion(&mut self) -> Result<bool, SystemError> {
-        if self.rx_inflight {
-            return Ok(false);
-        }
-        if self.pending_rx.is_some() {
-            return Ok(true);
-        }
-        match self.inner.poll_receive_checked() {
-            Ok(token) => Ok(token.is_some()),
-            Err(_) => {
-                self.poison("RX completion token out of range");
-                Err(SystemError::EIO)
-            }
-        }
+    fn has_pending_rx(&self) -> bool {
+        !self.rx_inflight && self.pending_rx.is_some()
     }
 
     fn reserve_tx(&mut self) -> Option<TxDmaBuffer> {
@@ -1559,24 +1547,39 @@ impl Iface for VirtioInterface {
             CompleteState::Completed => {}
         }
 
+        // Recheck both used indices after publishing the callback requests.
+        // No descriptor was consumed since prepare. A partially consumed GSO
+        // buffer is software work and need not advance either index.
+        if !driver.inner.interrupt_pending(interrupt_state) && !driver.has_pending_rx() {
+            return;
+        }
+
         let tx_completed = driver.reap_tx_completions().unwrap_or_else(|err| {
             error!("virtio-net TX completion failed during NAPI complete: {err:?}");
             0
         });
-        let tx_available = tx_completed != 0;
-        let has_rx = driver.has_rx_completion().unwrap_or_else(|err| {
-            error!("virtio-net RX completion check failed during NAPI complete: {err:?}");
-            false
-        });
-        let has_work =
-            driver.inner.interrupt_pending(interrupt_state) || tx_completed != 0 || has_rx;
-        let acquired = has_work && napi_schedule_prep(&napi) == ScheduleState::Acquired;
+        // Keep early validation on the active path, even if the next poll
+        // exhausts its budget before reaching the receive ring.
+        if !driver.rx_inflight
+            && driver.pending_rx.is_none()
+            && driver.inner.poll_receive_checked().is_err()
+        {
+            driver.poison("RX completion token out of range");
+        }
+
+        let acquired = napi_schedule_prep(&napi) == ScheduleState::Acquired;
         if acquired {
             driver.inner.disable_interrupts();
         }
         drop(driver);
-        if tx_available {
-            self.common().notify_tx_available();
+        if tx_completed != 0 {
+            if acquired {
+                // Publish runnable output before queuing our new owner.
+                // Scheduling it again here would set MISSED on ourselves.
+                self.common().release_tx_backpressure();
+            } else {
+                self.common().notify_tx_available();
+            }
         }
         if acquired {
             __napi_schedule(napi);

@@ -306,6 +306,11 @@ impl Assembler {
         offset: usize,
         size: usize,
     ) -> Result<usize, TooManyHolesError> {
+        // In-order data leaves an empty assembler unchanged.
+        if offset == 0 && self.is_empty() {
+            return Ok(size);
+        }
+
         // This is the only case where a segment at offset=0 would cause the
         // total amount of contigs to rise (and therefore can potentially cause
         // a TooManyHolesError). Handle it in a way that is guaranteed to succeed.
@@ -644,6 +649,15 @@ mod test {
         assert_eq!(assr.add(0, 1), Ok(()));
         assert_eq!(assr.add(2, 1), Ok(()));
         assert_eq!(assr.add(1, 1), Ok(()));
+    }
+
+    #[test]
+    fn in_order_data_keeps_empty_assembler() {
+        let mut assembler = Assembler::new();
+        for size in [0, 1, 1448] {
+            assert_eq!(assembler.add_then_remove_front(0, size), Ok(size));
+            assert_eq!(assembler, Assembler::new());
+        }
     }
 
     #[test]

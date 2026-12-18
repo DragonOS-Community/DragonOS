@@ -142,7 +142,9 @@ pub trait SymOps: Sync + Send + Sized + Debug {
 #[inherit_methods(from = "self.common")]
 impl<S: SymOps + 'static> IndexNode for ProcSym<S> {
     fn fs(&self) -> Arc<dyn FileSystem>;
-    fn as_any_ref(&self) -> &dyn core::any::Any;
+    fn as_any_ref(&self) -> &dyn core::any::Any {
+        self
+    }
     fn set_metadata(
         &self,
         metadata: &Metadata,

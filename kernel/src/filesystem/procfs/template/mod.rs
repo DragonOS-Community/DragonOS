@@ -62,11 +62,6 @@ impl Common {
         self.fs.upgrade().unwrap()
     }
 
-    /// 获取 Any 引用（用于类型转换）
-    pub(super) fn as_any_ref(&self) -> &dyn core::any::Any {
-        self
-    }
-
     /// 获取元数据
     pub(super) fn metadata(&self) -> Result<Metadata, SystemError> {
         let metadata = self.metadata.read().clone();

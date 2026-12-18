@@ -556,6 +556,142 @@ mod tests {
 
     #[cfg(feature = "packetmeta-id")]
     #[test]
+    fn device_change_publishes_without_waiting_for_traffic() {
+        #[derive(Debug, Default)]
+        struct Device(AtomicUsize, AtomicUsize);
+        impl LifecycleObserver for Device {
+            fn identity(&self) -> u64 {
+                1
+            }
+            fn prepare_open(
+                &self,
+                _: IpEndpoint,
+                _: IpEndpoint,
+                device: u32,
+                _: Option<u64>,
+            ) -> bool {
+                self.1.store(device as usize, Ordering::Relaxed);
+                true
+            }
+            fn on_state_change(
+                &self,
+                _: State,
+                _: Option<IpEndpoint>,
+                _: Option<IpEndpoint>,
+                dev: u32,
+            ) {
+                self.0.store(dev as usize, Ordering::Relaxed);
+            }
+        }
+        let observer = Arc::new(Device::default());
+        let mut socket = empty();
+        socket.set_lifecycle_observer(Some(observer.clone()));
+        let (local, remote) = endpoints();
+        socket.connect(&mut context(), remote, local).unwrap();
+        socket.set_bound_device(NonZeroU32::new(2));
+        assert_eq!(observer.0.load(Ordering::Relaxed), 2);
+        socket.set_listen_bound_device(NonZeroU32::new(3));
+        assert_eq!(observer.0.load(Ordering::Relaxed), 2);
+        socket.set_bound_device(None);
+        assert_eq!(observer.0.load(Ordering::Relaxed), 0);
+
+        let mut retired = old();
+        retired.set_lifecycle_observer(Some(observer.clone()));
+        retired.set_bound_device(NonZeroU32::new(4));
+        retired.connect(&mut context(), remote, local).unwrap();
+        assert_eq!(observer.1.load(Ordering::Relaxed), 4);
+    }
+
+    #[cfg(feature = "packetmeta-id")]
+    #[test]
+    fn reopening_retired_handle_checks_new_device() {
+        let mut sockets = SocketSet::new(vec![]);
+        let mut retired = old();
+        retired.time_wait = None;
+        retired.set_bound_device(NonZeroU32::new(2));
+        retired.ensure_time_wait(Instant::from_secs(1));
+        retired.set_bound_device(NonZeroU32::new(3));
+        let handle = sockets.add(retired);
+        let (local, remote) = endpoints();
+        let mut cx = context();
+        let mut other = empty();
+        other.set_bound_device(NonZeroU32::new(3));
+        other.connect(&mut cx, remote, local).unwrap();
+        let conflict = sockets.add(other);
+        assert_eq!(
+            sockets.connect_tcp(handle, &mut cx, remote, local, TimeWaitReuse::Explicit),
+            Err(ConnectError::AddressInUse)
+        );
+        assert_eq!(sockets.get::<Socket>(handle).lifecycle_device(), 2);
+        sockets.remove(conflict);
+        sockets
+            .connect_tcp(handle, &mut cx, remote, local, TimeWaitReuse::Explicit)
+            .unwrap();
+        assert_eq!(sockets.get::<Socket>(handle).lifecycle_device(), 3);
+    }
+
+    #[cfg(feature = "packetmeta-id")]
+    #[test]
+    fn rebind_preserves_retired_device_before_and_after_detach() {
+        for (retired, next) in [(0, 7), (7, 0), (7, 8)] {
+            for compact in [false, true] {
+                let mut previous = old();
+                previous.time_wait = None;
+                previous.set_bound_device(NonZeroU32::new(retired));
+                previous.ensure_time_wait(Instant::from_secs(1));
+                previous.set_tx_route_cookie([2, 3]);
+                previous.set_bound_device(NonZeroU32::new(next));
+                assert_eq!(previous.tx_route_cookie(), [2, 3]);
+                assert_eq!(previous.lifecycle_device(), retired);
+                let mut sockets = SocketSet::new(vec![]);
+                let h = sockets.add(previous);
+                if compact {
+                    assert!(sockets.detach_tcp_time_wait(h));
+                }
+                let (local, remote) = endpoints();
+                let mut cx = context();
+                cx.set_now(Instant::from_secs(5));
+                let mut fin = syn(1999, 3000);
+                fin.control = TcpControl::Fin;
+                fin.ack_number = Some(TcpSeqNumber(1000));
+                if retired != 0 {
+                    assert!(sockets
+                        .process_tcp_sockets(&mut cx, PacketMeta::with_id(8), &ip(), &fin)
+                        .is_none());
+                }
+                let (meta, _, reply) = sockets
+                    .process_tcp_sockets(&mut cx, PacketMeta::with_id(7), &ip(), &fin)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(meta.id, retired);
+                assert_eq!(reply.ack_number, Some(TcpSeqNumber(2000)));
+                let mut candidate = empty();
+                candidate.set_bound_device(NonZeroU32::new(7));
+                let n = sockets.add(candidate);
+                assert_eq!(
+                    sockets.connect_tcp(
+                        n,
+                        &mut cx,
+                        remote,
+                        local,
+                        TimeWaitReuse::Automatic { loopback: false }
+                    ),
+                    Err(ConnectError::AddressInUse)
+                );
+                sockets
+                    .get_mut::<Socket>(n)
+                    .set_tsval_generator(Some(|| 5000));
+                sockets
+                    .connect_tcp(n, &mut cx, remote, local, TimeWaitReuse::Explicit)
+                    .unwrap();
+                assert_eq!(sockets.get::<Socket>(n).state(), State::SynSent);
+                assert!(!sockets.has_tcp_time_wait());
+            }
+        }
+    }
+
+    #[cfg(feature = "packetmeta-id")]
+    #[test]
     fn device_isolation_and_wildcard_overlap() {
         let mut sockets = SocketSet::new(vec![]);
         for device in [2, 3] {

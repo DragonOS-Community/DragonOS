@@ -422,10 +422,18 @@ impl super::TcpSocket {
                     .target_iface()
                     .and_then(|iface| core::num::NonZeroU32::new(iface.nic_id() as u32));
                 match inner.as_mut().expect("TCP state is present") {
-                    inner::Inner::Listening(listener) => listener.set_bound_device(device),
-                    state => state.for_each_socket_mut(|socket| socket.set_bound_device(device)),
+                    inner::Inner::Listening(listener) => {
+                        listener.set_bound_device(device);
+                        update.commit();
+                    }
+                    inner::Inner::Closed(_) => update.commit(),
+                    state => state.for_each_socket_mut(|socket| {
+                        socket.set_bound_device(device);
+                        // Commit before releasing the transport lock. A close
+                        // may then fall back to the descriptor binding.
+                        update.commit();
+                    }),
                 }
-                update.commit();
                 Ok(())
             }
             PSO::SNDTIMEO_OLD | PSO::SNDTIMEO_NEW => {

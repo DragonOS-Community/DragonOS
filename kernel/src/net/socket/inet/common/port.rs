@@ -72,6 +72,18 @@ struct Binding {
     time_wait_reuse: Option<bool>,
 }
 
+impl Binding {
+    // A live tuple publishes the descriptor and protocol device together
+    // under the bindings lock. TIME_WAIT has an independent device.
+    fn fd_device(&self) -> u32 {
+        if self.tuple.is_some() && self.protocol != Some(State::TimeWait) {
+            self.protocol_device
+        } else {
+            self.device.ifindex() as u32
+        }
+    }
+}
+
 /// Keep the common exclusive owner in the index itself. Listeners may have
 /// many children, while a tuple can be shared across device domains.
 #[derive(Debug)]
@@ -471,7 +483,7 @@ impl TcpPortReservation {
                 *id != self.id
                     && bind_conflicts(
                         mine.domain.unwrap(),
-                        mine.device.ifindex() as u32,
+                        mine.fd_device(),
                         mine.reuse,
                         &table.owners[id],
                     )
@@ -523,7 +535,7 @@ fn devices_overlap(a: u32, b: u32) -> bool {
 
 fn bind_conflicts(domain: TcpBindDomain, device: u32, reuse: bool, existing: &Binding) -> bool {
     if existing.fd_bound
-        && devices_overlap(device, existing.device.ifindex() as u32)
+        && devices_overlap(device, existing.fd_device())
         && domain.overlaps(existing.domain.unwrap())
         && !(reuse && existing.reuse && !existing.listening)
     {
@@ -832,7 +844,7 @@ impl PortManager {
             return Err(SystemError::EINVAL);
         }
         let reuse = mine.reuse;
-        let device = mine.device.ifindex() as u32;
+        let device = mine.fd_device();
         let old_port = mine.port;
         scan.start(bindings.next_ephemeral, connect_remote.is_some());
         for candidate in scan.by_ref() {
@@ -844,7 +856,7 @@ impl PortManager {
                     let other = &bindings.owners[id];
                     if let Some(remote) = connect_remote {
                         if other.fd_bound
-                            && devices_overlap(device, other.device.ifindex() as u32)
+                            && devices_overlap(device, other.fd_device())
                             && domain.overlaps(other.domain.unwrap())
                             && (other.listening || other.tuple.is_none())
                         {
@@ -1119,6 +1131,26 @@ mod tests {
             ),
             Err(SystemError::EADDRNOTAVAIL)
         ));
+    }
+
+    #[test]
+    fn live_tuple_rebind_precedes_descriptor_commit() {
+        let manager = manager();
+        let owner = manager.new_owner(Arc::new(SocketDeviceBinding::from_ifindex(2)));
+        let fd = reserve(&owner).unwrap();
+        let observer = fd.lifecycle_observer();
+        let local_ep = local(40000);
+        let remote = local(41000);
+        assert!(observer.prepare_open(local_ep, remote, 2, None));
+        observer.on_state_change(State::Established, Some(local_ep), Some(remote), 3);
+
+        // Stop between the protocol callback and descriptor commit.
+        let table = manager.bindings.lock();
+        let entry = &table.owners[&observer.identity()];
+        assert_eq!(entry.device.ifindex(), 2);
+        assert!(!bind_conflicts(domain(), 2, false, entry));
+        assert!(bind_conflicts(domain(), 3, false, entry));
+        assert!(bind_conflicts(domain(), 0, false, entry));
     }
 
     #[test]

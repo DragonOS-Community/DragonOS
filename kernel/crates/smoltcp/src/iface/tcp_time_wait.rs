@@ -148,7 +148,7 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
         {
             return Err(tcp::ConnectError::Unaddressable);
         }
-        let device = socket.lifecycle_device();
+        let device = socket.active_open_device();
         let mut matching = self.tcp_sockets().filter_map(|(h, s)| {
             (h != handle
                 && s.local_endpoint() == Some(local)

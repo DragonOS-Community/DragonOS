@@ -9,7 +9,7 @@ pub fn local_irq_save() -> usize {
     let x: usize;
     // x86_64::registers::rflags::
     unsafe {
-        asm!("pushfq; pop {}; cli", out(reg) x, options(nomem, preserves_flags));
+        asm!("pushfq; pop {}; cli", out(reg) x, options(preserves_flags));
     }
     x
 }
@@ -21,7 +21,7 @@ pub fn local_irq_restore(x: usize) {
     unsafe {
         // POPFQ restores arithmetic flags too. It must clobber condition codes
         // so the compiler cannot reuse a comparison made before this restore.
-        asm!("push {}; popfq", in(reg) x, options(nomem));
+        asm!("push {}; popfq", in(reg) x);
     }
 }
 

@@ -34,7 +34,7 @@ impl<S: Socket + ?Sized> SocketOutputAccount<S> {
     }
 
     pub(crate) fn is_writable(&self) -> bool {
-        self.charged.load(Ordering::Acquire) < self.limit.load(Ordering::Acquire) / 2
+        self.charged.load(Ordering::SeqCst) < self.limit.load(Ordering::SeqCst) / 2
     }
 
     pub(crate) fn available(&self) -> usize {
@@ -60,7 +60,7 @@ impl<S: Socket + ?Sized> SocketOutputAccount<S> {
     /// Epoll/fasync notification may allocate and must happen after its guards.
     pub(crate) fn set_limit_quiet(&self, limit: usize) -> bool {
         let was_writable = self.is_writable();
-        self.limit.store(limit, Ordering::Release);
+        self.limit.store(limit, Ordering::SeqCst);
         !was_writable && self.is_writable()
     }
 
@@ -119,10 +119,10 @@ impl<S: Socket + ?Sized> SocketOutputAccount<S> {
 
 impl<S: Socket + ?Sized> OutputCompletion for SocketOutputAccount<S> {
     fn output_complete(&self, charged_bytes: usize) {
-        let old = self.charged.fetch_sub(charged_bytes, Ordering::AcqRel);
+        let old = self.charged.fetch_sub(charged_bytes, Ordering::SeqCst);
         debug_assert!(old >= charged_bytes);
         let remaining = old - charged_bytes;
-        let threshold = self.limit.load(Ordering::Acquire) / 2;
+        let threshold = self.limit.load(Ordering::SeqCst) / 2;
         if old >= threshold && remaining < threshold {
             self.wake_writers();
         } else {

@@ -141,8 +141,8 @@ impl DaxHostInvalidationGate {
         if self.blockers.load(Ordering::Acquire) != 0 {
             return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
         }
-        self.active.fetch_add(1, Ordering::AcqRel);
-        if self.blockers.load(Ordering::Acquire) != 0 {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        if self.blockers.load(Ordering::SeqCst) != 0 {
             self.leave_active();
             return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
         }
@@ -151,12 +151,12 @@ impl DaxHostInvalidationGate {
 
     fn begin(self: &Arc<Self>) -> Result<DaxHostInvalidationBlocker, SystemError> {
         self.blockers
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
                 count.checked_add(1)
             })
             .map_err(|_| SystemError::EOVERFLOW)?;
         self.wait
-            .wait_until(|| (self.active.load(Ordering::Acquire) == 0).then_some(()));
+            .wait_until(|| (self.active.load(Ordering::SeqCst) == 0).then_some(()));
         Ok(DaxHostInvalidationBlocker { gate: self.clone() })
     }
 

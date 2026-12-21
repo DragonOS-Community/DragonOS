@@ -93,8 +93,8 @@ impl FuseOpenLifetime {
         if self.closing.load(Ordering::Acquire) {
             return None;
         }
-        self.inflight.fetch_add(1, Ordering::AcqRel);
-        if self.closing.load(Ordering::Acquire) {
+        self.inflight.fetch_add(1, Ordering::SeqCst);
+        if self.closing.load(Ordering::SeqCst) {
             self.unpin();
             return None;
         }
@@ -102,11 +102,11 @@ impl FuseOpenLifetime {
     }
 
     pub fn close_or_defer(&self, release: impl FnOnce() + Send + 'static) {
-        if self.closing.swap(true, Ordering::AcqRel) {
+        if self.closing.swap(true, Ordering::SeqCst) {
             return;
         }
         let mut deferred = self.deferred_release.lock();
-        if self.inflight.load(Ordering::Acquire) == 0 {
+        if self.inflight.load(Ordering::SeqCst) == 0 {
             drop(deferred);
             release();
         } else {
@@ -299,4 +299,26 @@ fn downcast_conn(conn_any: &Arc<dyn Any + Send + Sync>) -> Result<Arc<FuseConn>,
         .clone()
         .downcast::<FuseConn>()
         .map_err(|_| SystemError::EINVAL)
+}
+
+#[cfg(test)]
+mod open_lifetime_tests {
+    use super::*;
+
+    #[test]
+    fn close_releases_once_after_the_last_pin() {
+        let lifetime = Arc::new(FuseOpenLifetime::new());
+        let first = lifetime.try_pin().unwrap();
+        let last = lifetime.try_pin().unwrap();
+        let released = Arc::new(AtomicUsize::new(0));
+        let count = released.clone();
+        lifetime.close_or_defer(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(lifetime.try_pin().is_none());
+        drop(first);
+        assert_eq!(released.load(Ordering::Relaxed), 0);
+        drop(last);
+        assert_eq!(released.load(Ordering::Relaxed), 1);
+    }
 }

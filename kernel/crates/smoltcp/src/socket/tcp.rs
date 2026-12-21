@@ -1325,21 +1325,45 @@ impl<'a> Socket<'a> {
             || self.output_ip_mtu.is_none()
             || self.tuple.is_none()
             || self.remote_last_ts.is_none()
-            || self.send_queue() != 0
-            || self.remote_last_seq != self.local_seq_no
             || self.mtu_retry_hint.is_some()
             || self.output_retry_at.is_some()
             || self.policy_retry_at.is_some()
             || self.pmtu_retransmitting
-            || !matches!(self.timer, Timer::Idle { .. })
-            || self.ack_to_transmit()
             || self.window_to_update()
         {
             return None;
         }
-        // An established stream with no queued or outstanding data cannot
-        // send sequence space. ACKs, window updates and retries were excluded.
-        Some(self.with_timeout(self.timer.poll_at()))
+
+        // A flight that has been sent in full cannot advance until ingress,
+        // a local write or the retransmission timer. CUBIC also updates its
+        // window on output passes while the send queue is nonempty.
+        let queued = self.send_queue();
+        if self.remote_last_seq != self.local_seq_no + queued {
+            return None;
+        }
+        match self.timer {
+            Timer::Idle { .. } if queued == 0 => {}
+            Timer::Retransmit { .. } if queued != 0 => {
+                #[cfg(feature = "socket-tcp-cubic")]
+                if matches!(self.congestion_control(), CongestionControl::Cubic) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        let ack = self.ack_poll_at();
+        if ack == PollAt::Now {
+            return None;
+        }
+        Some(self.with_timeout(self.timer.poll_at()).min(ack))
+    }
+
+    fn ack_poll_at(&self) -> PollAt {
+        match (self.ack_to_transmit(), self.ack_delay_timer) {
+            (false, _) => PollAt::Ingress,
+            (true, AckDelayTimer::Waiting(t)) => PollAt::Time(t),
+            (true, _) => PollAt::Now,
+        }
     }
 
     pub fn output_ip_mtu(&self) -> Option<usize> {
@@ -4409,18 +4433,9 @@ impl<'a> Socket<'a> {
             if (can_send && self.policy_retry_at.is_none()) || self.window_to_update() {
                 return PollAt::Now;
             }
-            let want_ack = self.ack_to_transmit();
-
-            let delayed_ack_poll_at = match (want_ack, self.ack_delay_timer) {
-                (false, _) => PollAt::Ingress,
-                (true, AckDelayTimer::Idle) => PollAt::Now,
-                (true, AckDelayTimer::Waiting(t)) => PollAt::Time(t),
-                (true, AckDelayTimer::Immediate) => PollAt::Now,
-            };
-
             let wake = self
                 .with_timeout(self.timer.poll_at())
-                .min(delayed_ack_poll_at);
+                .min(self.ack_poll_at());
             match self.policy_retry_at {
                 Some(at) if can_send => wake.min(PollAt::Time(at)),
                 _ => wake,
@@ -4787,6 +4802,107 @@ mod test {
         s.remote_last_ack = Some(REMOTE_SEQ);
         assert!(s.socket.idle_schedule(true).is_none());
         assert_eq!(s.socket.poll_at(&mut s.cx), PollAt::Now);
+    }
+
+    #[cfg(all(feature = "alloc", feature = "medium-ip"))]
+    #[test]
+    fn pending_flight_respects_earlier_deadlines_and_recheck_paths() {
+        let mut s = socket_established();
+        s.set_congestion_control(CongestionControl::None);
+        s.send_slice(b"data").unwrap();
+        recv!(s, time 1000, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1),
+            urgent_at: None,
+            payload: &b"data"[..],
+            ..RECV_TEMPL
+        }));
+        assert!(s.socket.idle_schedule(false).is_none());
+        s.remote_last_ack = Some(REMOTE_SEQ);
+        s.ack_delay_timer = AckDelayTimer::Waiting(Instant::from_millis(1010));
+        assert_eq!(
+            s.socket.idle_schedule(true),
+            Some(PollAt::Time(Instant::from_millis(1010)))
+        );
+        s.timeout = Some(Duration::from_millis(5));
+        assert_eq!(
+            s.socket.idle_schedule(true),
+            Some(PollAt::Time(Instant::from_millis(1005)))
+        );
+        #[cfg(feature = "socket-tcp-cubic")]
+        {
+            s.set_congestion_control(CongestionControl::Cubic);
+            assert!(s.socket.idle_schedule(true).is_none());
+            s.set_congestion_control(CongestionControl::None);
+        }
+        s.timer = Timer::FastRetransmit;
+        assert!(s.socket.idle_schedule(true).is_none());
+    }
+
+    #[cfg(all(feature = "alloc", feature = "medium-ip"))]
+    #[test]
+    fn delayed_ack_waits_in_the_index_until_due_or_forced() {
+        for force in [false, true] {
+            let (mut iface, mut set, mut device) = crate::tests::setup(crate::phy::Medium::Ip);
+            set.enable_deadlines();
+            let mut s = socket_established();
+            s.set_ack_delay(Some(ACK_DELAY_DEFAULT));
+            send!(
+                s,
+                TcpRepr {
+                    seq_number: REMOTE_SEQ + 1,
+                    ack_number: Some(LOCAL_SEQ + 1),
+                    urgent_at: None,
+                    payload: &b"a"[..],
+                    ..SEND_TEMPL
+                }
+            );
+            let h = set.add(s.socket);
+            iface.poll_egress(Instant::ZERO, &mut device, &mut set);
+            let due = Instant::ZERO + ACK_DELAY_DEFAULT;
+            let early = Instant::from_millis(1);
+            assert_eq!(
+                iface.poll_at_after_egress(Instant::ZERO, &mut set),
+                Some(due)
+            );
+            assert_eq!(set.next_due(0, early), None);
+            if force {
+                assert!(set.get_mut::<Socket>(h).request_quick_ack());
+            }
+            let now = if force { early } else { due };
+            assert_eq!(set.next_due(0, now), Some(h));
+            assert!(device.tx_queue.is_empty());
+            iface.poll_egress(now, &mut device, &mut set);
+            assert_eq!(device.tx_queue.len(), 1);
+            assert!(!set.get::<Socket>(h).ack_to_transmit());
+        }
+    }
+
+    #[cfg(all(feature = "alloc", feature = "medium-ip"))]
+    #[test]
+    fn full_flight_rechecks_on_write_and_retransmits_at_expiry() {
+        for write in [false, true] {
+            let (mut iface, mut set, mut device) = crate::tests::setup(crate::phy::Medium::Ip);
+            set.enable_deadlines();
+            let mut s = socket_established();
+            s.set_congestion_control(CongestionControl::None);
+            s.set_nagle_enabled(false);
+            s.send_slice(b"first").unwrap();
+            let h = set.add(s.socket);
+            iface.poll_egress(Instant::ZERO, &mut device, &mut set);
+            let due = iface.poll_at_after_egress(Instant::ZERO, &mut set).unwrap();
+            let early = Instant::from_millis(1);
+            assert!(due > early);
+            assert_eq!(set.next_due(0, early), None);
+            if write {
+                set.get_mut::<Socket>(h).send_slice(b"second").unwrap();
+            }
+            let now = if write { early } else { due };
+            assert_eq!(set.next_due(0, now), Some(h));
+            assert_eq!(device.tx_queue.len(), 1);
+            iface.poll_egress(now, &mut device, &mut set);
+            assert_eq!(device.tx_queue.len(), 2);
+        }
     }
 
     #[cfg(all(feature = "alloc", feature = "medium-ip"))]

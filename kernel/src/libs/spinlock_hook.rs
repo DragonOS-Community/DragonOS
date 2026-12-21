@@ -7,22 +7,24 @@
 //! 这里允许 mm 层注册“服务 pending shootdown”的回调，由 `SpinLock` 在**争用**
 //! 循环中周期性调用，使等待者仍能应答。无争用时零开销（不在快路径调用）。
 
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicPtr, Ordering};
 
-static HOOK: AtomicUsize = AtomicUsize::new(0);
+// Keep the callback as a pointer so it retains its provenance.
+static HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
 /// 注册钩子；应在 mm 的 TLB 子系统初始化后调用。
 pub fn set_hook(hook: fn(usize)) {
-    HOOK.store(hook as usize, Ordering::Release);
+    HOOK.store(hook as *mut (), Ordering::Release);
 }
 
 /// 在自旋等待的争用循环中周期调用。
 #[inline]
 pub fn run(lock_addr: usize) {
     let hook = HOOK.load(Ordering::Acquire);
-    if hook != 0 {
-        // SAFETY: set_hook only stores a valid, process-lifetime fn(usize).
-        let f: fn(usize) = unsafe { core::mem::transmute(hook) };
+    if !hook.is_null() {
+        // SAFETY: set_hook only stores a valid, process-lifetime fn(usize), as a
+        // pointer; transmuting a pointer (not an integer) keeps its provenance.
+        let f: fn(usize) = unsafe { core::mem::transmute::<*mut (), fn(usize)>(hook) };
         f(lock_addr);
     }
 }

@@ -281,6 +281,7 @@ normal/position_read_semantics
 normal/proc_write_position
 normal/kernfs_write_policy
 normal/sysfs_write_policy
+normal/sysfs_serial8250
 normal/iov_snapshot_semantics
 
 normal/pipe_transfer_copy

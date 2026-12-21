@@ -8,6 +8,7 @@
 use alloc::{sync::Arc, vec::Vec};
 use core::mem::size_of;
 
+use smoltcp::wire::{IpCidr, Ipv4Address, Ipv4Cidr};
 use system_error::SystemError;
 
 use crate::{
@@ -27,6 +28,9 @@ use crate::{
 pub(super) const SIOCGIFCONF: u32 = 0x8912;
 pub(super) const SIOCGIFFLAGS: u32 = 0x8913;
 pub(super) const SIOCSIFFLAGS: u32 = 0x8914;
+pub(super) const SIOCGIFADDR: u32 = 0x8915;
+pub(super) const SIOCGIFBRDADDR: u32 = 0x8919;
+pub(super) const SIOCGIFNETMASK: u32 = 0x891b;
 pub(super) const SIOCGIFMTU: u32 = 0x8921;
 pub(super) const SIOCSIFMTU: u32 = 0x8922;
 pub(super) const SIOCGIFHWADDR: u32 = 0x8927;
@@ -53,15 +57,22 @@ impl Default for IfReq {
 }
 
 impl IfReq {
-    fn canonical_name_bytes(&mut self) -> &[u8] {
+    fn full_name_bytes(&mut self) -> &[u8] {
         self.ifr_name[IFNAMSIZ - 1] = 0;
         let nul = self
             .ifr_name
             .iter()
             .position(|byte| *byte == 0)
             .unwrap_or(IFNAMSIZ);
-        let name = &self.ifr_name[..nul];
-        let alias = name.iter().position(|byte| *byte == b':').unwrap_or(nul);
+        &self.ifr_name[..nul]
+    }
+
+    fn canonical_name_bytes(&mut self) -> &[u8] {
+        let name = self.full_name_bytes();
+        let alias = name
+            .iter()
+            .position(|byte| *byte == b':')
+            .unwrap_or(name.len());
         &name[..alias]
     }
 
@@ -142,12 +153,54 @@ fn find_iface(netns: &Arc<NetNamespace>, name: &str) -> Result<Arc<dyn Iface>, S
         .ok_or(SystemError::ENODEV)
 }
 
+fn ipv4_sockaddr_in(addr: Ipv4Address) -> SockAddrIn {
+    SockAddrIn {
+        sin_family: 2,
+        sin_port: 0,
+        sin_addr: u32::from_ne_bytes(addr.octets()),
+        sin_zero: [0; 8],
+    }
+}
+
+// Match devinet_ioctl: prefer an exact IPv4 address within the requested
+// label, then fall back to the first address carrying that label.
+fn lookup_ipv4_ifaddr(
+    iface: &Arc<dyn Iface>,
+    label: &[u8],
+    preferred: Option<Ipv4Address>,
+) -> Result<(Ipv4Cidr, Option<Ipv4Address>), SystemError> {
+    let default_label = iface.iface_name();
+    let smol = iface.smol_iface().lock();
+    let metadata = iface.common().address_metadata().lock();
+    let mut first = None;
+    for cidr in smol.ip_addrs() {
+        let IpCidr::Ipv4(v4) = cidr else { continue };
+        let entry = metadata.iter().find(|entry| entry.cidr == *cidr);
+        let name = entry
+            .and_then(|entry| entry.label.as_ref())
+            .map_or(default_label.as_bytes(), |name| name.as_bytes());
+        if name != label {
+            continue;
+        }
+        let address = (*v4, entry.and_then(|entry| entry.broadcast));
+        if preferred.is_none() || preferred == Some(v4.address()) {
+            return Ok(address);
+        }
+        first.get_or_insert(address);
+    }
+    first.ok_or(SystemError::EADDRNOTAVAIL)
+}
+
 pub(super) fn handle_netdev_query(
     netns: Arc<NetNamespace>,
     cmd: u32,
     data: usize,
 ) -> Result<usize, SystemError> {
     let mut ifreq = read_ifreq(data)?;
+    // Serialize address selection with renames and address changes. Keep
+    // user copies outside RTNL and leave other device queries unchanged.
+    let guard =
+        matches!(cmd, SIOCGIFADDR | SIOCGIFBRDADDR | SIOCGIFNETMASK).then(crate::net::rtnl::lock);
     let iface = find_iface(&netns, ifreq.lookup_name()?)?;
 
     match cmd {
@@ -156,9 +209,23 @@ pub(super) fn handle_netdev_query(
         SIOCGIFMTU => ifreq.set_i32(iface.mtu() as i32),
         SIOCGIFTXQLEN => ifreq.set_i32(iface.common().tx_queue_len() as i32),
         SIOCGIFHWADDR => ifreq.set_hwaddr(&iface),
+        SIOCGIFADDR | SIOCGIFBRDADDR | SIOCGIFNETMASK => {
+            let bytes = &ifreq.ifr_ifru;
+            let preferred = (u16::from_ne_bytes([bytes[0], bytes[1]]) == 2)
+                .then(|| Ipv4Address::new(bytes[4], bytes[5], bytes[6], bytes[7]));
+            let (cidr, broadcast) = lookup_ipv4_ifaddr(&iface, ifreq.full_name_bytes(), preferred)?;
+            let addr = match cmd {
+                SIOCGIFADDR => cidr.address(),
+                SIOCGIFBRDADDR => broadcast.unwrap_or(Ipv4Address::UNSPECIFIED),
+                SIOCGIFNETMASK => cidr.netmask(),
+                _ => unreachable!(),
+            };
+            ifreq.set_sockaddr_in(&ipv4_sockaddr_in(addr));
+        }
         _ => return Err(SystemError::ENOTTY),
     }
 
+    drop(guard);
     write_ifreq(data, &ifreq)?;
     Ok(0)
 }
@@ -236,12 +303,7 @@ fn snapshot_ifconf(netns: &Arc<NetNamespace>) -> Result<Vec<IfReq>, SystemError>
         };
         let mut ifreq = IfReq::default();
         ifreq.set_name(&iface.iface_name());
-        ifreq.set_sockaddr_in(&SockAddrIn {
-            sin_family: 2,
-            sin_port: 0,
-            sin_addr: u32::from_ne_bytes(ipv4.octets()),
-            sin_zero: [0; 8],
-        });
+        ifreq.set_sockaddr_in(&ipv4_sockaddr_in(ipv4));
         snapshot.push(ifreq);
     }
     Ok(snapshot)

@@ -252,6 +252,7 @@ fuse/stat_blocks
 
 normal/read_buffer_semantics
 normal/read_fault_semantics
+normal/user_access_fixup
 normal/fuse_read_fault
 normal/fuse_write_privileges
 normal/read_buffer_selftest

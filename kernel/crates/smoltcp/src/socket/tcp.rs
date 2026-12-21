@@ -3756,6 +3756,19 @@ impl<'a> Socket<'a> {
         can_send || can_fin
     }
 
+    /// Expedite one pending data ACK without changing the delay for later segments.
+    /// Returns true when the caller should schedule an output pass.
+    pub fn request_quick_ack(&mut self) -> bool {
+        if matches!(self.state, State::Established | State::CloseWait)
+            && self.ack_to_transmit()
+            && matches!(self.ack_delay_timer, AckDelayTimer::Waiting(_))
+        {
+            self.ack_delay_timer = AckDelayTimer::Immediate;
+            return true;
+        }
+        false
+    }
+
     fn delayed_ack_expired(&self, timestamp: Instant) -> bool {
         match self.ack_delay_timer {
             AckDelayTimer::Idle => true,
@@ -11803,6 +11816,38 @@ mod test {
     // =========================================================================================//
     // Tests for delayed ACK
     // =========================================================================================//
+
+    #[test]
+    fn quick_ack_only_expedites_pending_data() {
+        let mut s = socket_established();
+        s.set_ack_delay(Some(ACK_DELAY_DEFAULT));
+        assert!(!s.request_quick_ack());
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                urgent_at: None,
+                payload: &b"abc"[..],
+                ..SEND_TEMPL
+            }
+        );
+
+        // No ACK is immediately sent.
+        recv_nothing!(s);
+
+        assert!(s.request_quick_ack());
+        assert!(!s.request_quick_ack());
+        recv!(s, time 1, Ok(TcpRepr {
+            seq_number: LOCAL_SEQ + 1,
+            ack_number: Some(REMOTE_SEQ + 1 + 3),
+            urgent_at: None,
+            window_len: 61,
+            ..RECV_TEMPL
+        }));
+        assert_eq!(s.ack_delay(), Some(ACK_DELAY_DEFAULT));
+        assert!(!s.request_quick_ack());
+    }
 
     #[test]
     fn test_delayed_ack() {

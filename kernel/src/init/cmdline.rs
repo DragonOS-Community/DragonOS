@@ -1,4 +1,5 @@
 use core::{
+    cell::UnsafeCell,
     str,
     sync::atomic::{fence, Ordering},
 };
@@ -74,11 +75,11 @@ impl KernelCmdlineParamBuilder {
         if matches!(self.ty, KCmdlineParamType::EarlyKV) {
             Some(KernelCmdlineEarlyKV {
                 name: self.name,
-                value: [0; KernelCmdlineEarlyKV::VALUE_MAX_LEN],
-                index: 0,
-                initialized: false,
-                supplied: false,
                 default: self.default_str,
+                state: ParamCell::new(EarlyValue {
+                    bytes: [0; KernelCmdlineEarlyKV::VALUE_MAX_LEN],
+                    len: 0,
+                }),
             })
         } else {
             None
@@ -89,18 +90,14 @@ impl KernelCmdlineParamBuilder {
         match self.ty {
             KCmdlineParamType::Arg => Some(KernelCmdlineParameter::Arg(KernelCmdlineArg {
                 name: self.name,
-                value: self.default_bool,
-                initialized: false,
-                supplied: false,
                 inv: self.inv,
                 default: self.default_bool,
+                state: ParamCell::new(self.default_bool),
             })),
             KCmdlineParamType::KV => Some(KernelCmdlineParameter::KV(KernelCmdlineKV {
                 name: self.name,
-                value: None,
-                initialized: false,
-                supplied: false,
                 default: self.default_str,
+                state: ParamCell::new(None),
             })),
             _ => None,
         }
@@ -137,6 +134,8 @@ impl KernelCmdlineParameter {
         match self {
             KernelCmdlineParameter::Arg(_) => None,
             KernelCmdlineParameter::KV(v) => v
+                .state
+                .get()
                 .value
                 .as_ref()
                 .and_then(|v| str::from_utf8(v.as_bytes()).ok()),
@@ -159,60 +158,97 @@ impl KernelCmdlineParameter {
     pub fn was_supplied(&self) -> bool {
         match self {
             KernelCmdlineParameter::Arg(v) => v.was_supplied(),
-            KernelCmdlineParameter::KV(v) => v.supplied,
-            KernelCmdlineParameter::EarlyKV(v) => v.supplied,
+            KernelCmdlineParameter::KV(v) => v.state.get().supplied,
+            KernelCmdlineParameter::EarlyKV(v) => v.state.get().supplied,
         }
     }
+}
 
-    /// 强行获取可变引用
-    ///
+/// The part of a parameter that the parser writes during boot.
+///
+/// Parameters are registered as immutable statics. The compiler may assume
+/// that they keep their initial value, except inside an `UnsafeCell`.
+#[derive(Debug)]
+struct ParamCell<T>(UnsafeCell<ParamState<T>>);
+
+#[derive(Debug)]
+struct ParamState<T> {
+    value: T,
+    initialized: bool,
+    supplied: bool,
+}
+
+// SAFETY: the callers of `get_mut` exclude every other access. All other
+// access is read-only.
+unsafe impl<T: Sync> Sync for ParamCell<T> {}
+
+impl<T> ParamCell<T> {
+    const fn new(value: T) -> Self {
+        Self(UnsafeCell::new(ParamState {
+            value,
+            initialized: false,
+            supplied: false,
+        }))
+    }
+
+    fn get(&self) -> &ParamState<T> {
+        // SAFETY: the callers of `get_mut` exclude this access.
+        unsafe { &*self.0.get() }
+    }
+
     /// # Safety
     ///
     /// 只能在内核初始化阶段pid0使用！
+    /// No other reference to the state may be in use at the same time.
     #[allow(clippy::mut_from_ref)]
-    unsafe fn force_mut(&self) -> &mut Self {
-        let p = self as *const Self as *mut Self;
-        p.as_mut().unwrap()
+    unsafe fn get_mut(&self) -> &mut ParamState<T> {
+        &mut *self.0.get()
     }
 }
 
 #[derive(Debug)]
 pub struct KernelCmdlineArg {
     name: &'static str,
-    value: bool,
-    initialized: bool,
-    supplied: bool,
     /// 是否反转
     inv: bool,
     default: bool,
+    state: ParamCell<bool>,
 }
 
 impl KernelCmdlineArg {
     pub fn value(&self) -> bool {
-        volatile_read!(self.value)
+        self.state.get().value
     }
 
     pub fn was_supplied(&self) -> bool {
-        volatile_read!(self.supplied)
+        self.state.get().supplied
     }
 }
 
 pub struct KernelCmdlineKV {
     pub name: &'static str,
-    pub value: Option<CString>,
-    pub initialized: bool,
-    pub supplied: bool,
     pub default: &'static str,
+    state: ParamCell<Option<CString>>,
 }
 
 /// 在内存管理初始化之前的KV参数
 pub struct KernelCmdlineEarlyKV {
     pub name: &'static str,
-    pub value: [u8; Self::VALUE_MAX_LEN],
-    pub index: usize,
-    pub initialized: bool,
-    pub supplied: bool,
     pub default: &'static str,
+    state: ParamCell<EarlyValue>,
+}
+
+/// A value stored before the heap is available.
+struct EarlyValue {
+    bytes: [u8; KernelCmdlineEarlyKV::VALUE_MAX_LEN],
+    len: usize,
+}
+
+impl EarlyValue {
+    fn set(&mut self, value: &str) {
+        self.len = value.len().min(self.bytes.len());
+        self.bytes[..self.len].copy_from_slice(&value.as_bytes()[..self.len]);
+    }
 }
 
 #[allow(dead_code)]
@@ -220,22 +256,12 @@ impl KernelCmdlineEarlyKV {
     pub const VALUE_MAX_LEN: usize = 256;
 
     pub fn value(&self) -> &[u8] {
-        &self.value[..self.index]
+        let value = &self.state.get().value;
+        &value.bytes[..value.len]
     }
 
     pub fn value_str(&self) -> Option<&str> {
-        core::str::from_utf8(&self.value[..self.index]).ok()
-    }
-
-    /// 强行获取可变引用
-    ///
-    /// # Safety
-    ///
-    /// 只能在内核初始化阶段pid0使用！
-    #[allow(clippy::mut_from_ref)]
-    unsafe fn force_mut(&self) -> &mut Self {
-        let p = self as *const Self as *mut Self;
-        p.as_mut().unwrap()
+        core::str::from_utf8(self.value()).ok()
     }
 }
 
@@ -284,18 +310,14 @@ impl KernelCmdlineManager {
             };
             // 查找参数
             if let Some(param) = self.find_param(node, option, KCmdlineParamType::EarlyKV) {
-                let param = unsafe { param.force_mut() };
                 match param {
                     KernelCmdlineParameter::EarlyKV(p) => {
-                        let p = unsafe { p.force_mut() };
+                        let state = unsafe { p.state.get_mut() };
                         if let Some(value) = value {
-                            let value = value.as_bytes();
-                            let len = value.len().min(KernelCmdlineEarlyKV::VALUE_MAX_LEN);
-                            p.value[..len].copy_from_slice(&value[..len]);
-                            p.index = len;
+                            state.value.set(value);
                         }
-                        p.initialized = true;
-                        p.supplied = true;
+                        state.initialized = true;
+                        state.supplied = true;
                     }
                     _ => unreachable!(),
                 }
@@ -305,14 +327,11 @@ impl KernelCmdlineManager {
 
         // 初始化默认值
         KCMDLINE_PARAM_EARLY_KV.iter().for_each(|x| {
-            let x = unsafe { x.force_mut() };
             if let KernelCmdlineParameter::EarlyKV(v) = x {
-                if !v.initialized {
-                    let v = unsafe { v.force_mut() };
-                    let len = v.default.len().min(KernelCmdlineEarlyKV::VALUE_MAX_LEN);
-                    v.value[..len].copy_from_slice(v.default.as_bytes());
-                    v.index = len;
-                    v.initialized = true;
+                let state = unsafe { v.state.get_mut() };
+                if !state.initialized {
+                    state.value.set(v.default);
+                    state.initialized = true;
                 }
             }
         });
@@ -353,36 +372,36 @@ impl KernelCmdlineManager {
             //     value
             // );
             if let Some(param) = self.find_param(node, option, KCmdlineParamType::KV) {
-                let param = unsafe { param.force_mut() };
                 match param {
                     KernelCmdlineParameter::KV(p) => {
                         let Some(value) = value else {
                             log::warn!("cmdline: key-value parameter {} has no value", p.name);
                             continue;
                         };
-                        if p.value.is_some() {
+                        let state = unsafe { p.state.get_mut() };
+                        if state.value.is_some() {
                             log::warn!("cmdline: parameter {} is set twice", p.name);
                             continue;
                         }
 
-                        p.value = Some(CString::new(value).unwrap());
-                        p.initialized = true;
-                        p.supplied = true;
+                        state.value = Some(CString::new(value).unwrap());
+                        state.initialized = true;
+                        state.supplied = true;
                     }
                     _ => unreachable!(),
                 }
                 fence(Ordering::SeqCst);
             } else if let Some(param) = self.find_param(node, option, KCmdlineParamType::Arg) {
-                let param = unsafe { param.force_mut() };
                 match param {
                     KernelCmdlineParameter::Arg(p) => {
-                        if p.initialized {
+                        let state = unsafe { p.state.get_mut() };
+                        if state.initialized {
                             log::warn!("cmdline: parameter {} is set twice", p.name);
                             continue;
                         }
-                        p.value = !p.inv;
-                        p.initialized = true;
-                        p.supplied = true;
+                        state.value = !p.inv;
+                        state.initialized = true;
+                        state.supplied = true;
                     }
                     _ => unreachable!(),
                 }
@@ -436,22 +455,22 @@ impl KernelCmdlineManager {
 
     fn default_initialize(&self) {
         KCMDLINE_PARAM_ARG.iter().for_each(|x| {
-            let x = unsafe { x.force_mut() };
             if let KernelCmdlineParameter::Arg(v) = x {
-                if !v.initialized {
-                    v.value = v.default;
-                    v.initialized = true;
+                let state = unsafe { v.state.get_mut() };
+                if !state.initialized {
+                    state.value = v.default;
+                    state.initialized = true;
                 }
             }
             fence(Ordering::SeqCst);
         });
 
         KCMDLINE_PARAM_KV.iter().for_each(|x| {
-            let x = unsafe { x.force_mut() };
             if let KernelCmdlineParameter::KV(v) = x {
-                if !v.initialized {
-                    v.value = Some(CString::new(v.default).unwrap());
-                    v.initialized = true;
+                let state = unsafe { v.state.get_mut() };
+                if !state.initialized {
+                    state.value = Some(CString::new(v.default).unwrap());
+                    state.initialized = true;
                 }
             }
             fence(Ordering::SeqCst);

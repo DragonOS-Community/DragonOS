@@ -9,7 +9,7 @@
 
 use core::sync::atomic::{AtomicPtr, Ordering};
 
-// 存成指针而不是整数：由整数 transmute 得到的函数指针不带来源（provenance），经它调用是未定义行为。
+// Keep the callback as a pointer so it retains its provenance.
 static HOOK: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
 
 /// 注册钩子；应在 mm 的 TLB 子系统初始化后调用。

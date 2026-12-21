@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <linux/capability.h>
 #include <net/if.h>
@@ -19,6 +20,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -90,6 +92,29 @@ int DropAllCapabilities() {
     header.version = _LINUX_CAPABILITY_VERSION_3;
     header.pid = 0;
     return static_cast<int>(syscall(SYS_capset, &header, data.data()));
+}
+
+TEST(SocketIoctlNetdevQuery, LoopbackIpv4Addresses) {
+    ScopedFd fd(socket(AF_INET, SOCK_DGRAM, 0));
+    ASSERT_GE(fd.get(), 0);
+    struct ifreq ifr {};
+    for (const auto& [command, expected] : {
+             std::pair{SIOCGIFADDR, "127.0.0.1"},
+             std::pair{SIOCGIFNETMASK, "255.0.0.0"},
+             std::pair{SIOCGIFBRDADDR, "0.0.0.0"}}) {
+        InitIfreq(&ifr, "lo");
+        ASSERT_EQ(0, ioctl(fd.get(), command, &ifr)) << strerror(errno);
+        sockaddr_in address {};
+        std::memcpy(&address, &ifr.ifr_addr, sizeof(address));
+        EXPECT_EQ(AF_INET, address.sin_family);
+        EXPECT_EQ(0, address.sin_port);
+        EXPECT_EQ(inet_addr(expected), address.sin_addr.s_addr);
+        ExpectSentinelFrom(ifr, sizeof(address));
+    }
+
+    InitIfreq(&ifr, "lo:missing");
+    ASSERT_EQ(-1, ioctl(fd.get(), SIOCGIFADDR, &ifr));
+    EXPECT_EQ(EADDRNOTAVAIL, errno);
 }
 
 TEST(SocketIoctlNetdevQuery, LoopbackFieldsAndUnionWidths) {

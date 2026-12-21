@@ -148,6 +148,46 @@ Expected: is equal to 2
         self.assertEqual(result[1]['status'], 'passed')
         self.assertEqual(result[1]['duration_ms'], 4)
 
+    def test_dunitest_runner_output(self):
+        """测试 dunitest runner 混合在串口日志中的 gtest 输出"""
+        log = """[dunit] start running tests...
+[RUNNER] START: demo/gtest_demo
+[==========] Running 1 test from 1 test suite.
+[ RUN      ] Smoke.Pass
+[       OK ] Smoke.Pass (4 ms)
+[RUNNER] END: demo/gtest_demo status=PASSED duration_ms=4 log=/opt/tests/dunitest/results/demo_gtest_demo.log
+[RUNNER] START: fuse/directory_requests
+[ RUN      ] DirectoryRequests.ReadDirAfterUnlink
+test/suites/fuse/directory_requests.cc:214: Failure
+Expected equality of these values:
+  entries
+    Which is: 2
+  1
+[  FAILED  ] DirectoryRequests.ReadDirAfterUnlink (486 ms)
+[RUNNER] END: fuse/directory_requests status=FAILED duration_ms=486 log=/opt/tests/dunitest/results/fuse_directory_requests.log
+[ RUN      ] LoopLifecycleIo.LegacyStatus
+[  SKIPPED ] LoopLifecycleIo.LegacyStatus (0 ms)
+================ dunitest ================
+总测试数: 3
+通过: 1
+失败: 1
+跳过: 1"""
+        result = self.parser.parse(log)
+        self.assertEqual(len(result), 3)
+        by_name = {case['name']: case for case in result}
+        self.assertEqual(by_name['Smoke.Pass']['status'], 'passed')
+        self.assertEqual(by_name['Smoke.Pass']['duration_ms'], 4)
+        self.assertEqual(
+            by_name['DirectoryRequests.ReadDirAfterUnlink']['status'], 'failed'
+        )
+        self.assertIn(
+            'test/suites/fuse/directory_requests.cc:214',
+            by_name['DirectoryRequests.ReadDirAfterUnlink']['error_log'],
+        )
+        self.assertEqual(
+            by_name['LoopLifecycleIo.LegacyStatus']['status'], 'skipped'
+        )
+
 
 class TestGenericParser(unittest.TestCase):
     """通用解析器测试"""

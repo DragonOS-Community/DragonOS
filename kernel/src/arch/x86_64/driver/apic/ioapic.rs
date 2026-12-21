@@ -117,7 +117,15 @@ impl IoApic {
             // 屏蔽所有的RTE
             let res_mut = result.as_mut().unwrap();
             for i in 0..res_mut.supported_interrupts() {
-                res_mut.write_rte(i, 0x20 + i, RedirectionEntry::DISABLED, 0);
+                // A reset entry is already masked. Leave the unused route
+                // untouched until its first enable so a VMM need not replay it.
+                let reg = REG_TABLE + 2 * i;
+                if unsafe { res_mut.read(reg) } == RedirectionEntry::DISABLED.bits()
+                    && unsafe { res_mut.read(reg + 1) } == 0
+                {
+                    continue;
+                }
+                res_mut.write_rte(i, Self::VECTOR_BASE + i, RedirectionEntry::DISABLED, 0);
             }
             debug!("Ioapic init done");
         });
@@ -169,6 +177,11 @@ impl IoApic {
     /// 启用并路由到给定的 cpunum，即是是该 cpu 的 APIC ID（不是cpuid）
     pub fn enable(&mut self, rte_index: u8) {
         let mut val = unsafe { self.read(REG_TABLE + 2 * rte_index) };
+        // A never-programmed pin needs its default vector in the same
+        // write that unmasks it. Preserve explicitly installed routes.
+        if val == RedirectionEntry::DISABLED.bits() {
+            val |= u32::from(Self::VECTOR_BASE + rte_index);
+        }
         val &= !RedirectionEntry::DISABLED.bits();
         unsafe { self.write(REG_TABLE + 2 * rte_index, val) };
     }

@@ -60,6 +60,8 @@ impl<S: Socket + ?Sized> SocketOutputAccount<S> {
     /// Epoll/fasync notification may allocate and must happen after its guards.
     pub(crate) fn set_limit_quiet(&self, limit: usize) -> bool {
         let was_writable = self.is_writable();
+        // Order this update and recheck against output_complete so at least
+        // one side observes a transition that requires both changes.
         self.limit.store(limit, Ordering::SeqCst);
         !was_writable && self.is_writable()
     }
@@ -130,5 +132,22 @@ impl<S: Socket + ?Sized> OutputCompletion for SocketOutputAccount<S> {
             // becomes admissible when any pending datagram releases charge.
             self.wake_blocked_writers();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::socket::inet::RawSocket;
+
+    #[test]
+    fn raising_limit_after_completion_signals_writable_once() {
+        let account = Arc::new(SocketOutputAccount::<RawSocket>::new(Weak::new(), 100));
+        let _pending = account.charge(60).unwrap();
+        let sent = account.charge(20).unwrap();
+        drop(sent);
+        assert!(!account.is_writable());
+        assert!(account.set_limit_quiet(140));
+        assert!(!account.set_limit_quiet(140));
     }
 }

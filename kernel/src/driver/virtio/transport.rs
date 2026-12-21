@@ -221,6 +221,22 @@ impl VirtIOTransport {
         }
     }
 
+    /// The PCI transport routes all queues through its single installed vector.
+    pub(crate) fn set_msix_masked(&self, masked: bool) -> Result<(), PciError> {
+        let Self::Pci(transport) = self else {
+            return Err(PciError::PciIrqError(
+                crate::driver::pci::pci_irq::PciIrqError::PciDeviceNotSupportIrq,
+            ));
+        };
+        let device = transport.pci_device();
+        if masked {
+            device.msix_mask(0)?;
+        } else {
+            device.msix_unmask(0)?;
+        }
+        Ok(())
+    }
+
     pub fn shared_memory_region(&self, id: u8) -> Option<VirtioSharedMemoryRegion> {
         match self {
             VirtIOTransport::Pci(transport) => transport.shared_memory_region(id),

@@ -107,6 +107,7 @@ struct InnerVirtIOPmemDevice {
     kobject_common: KObjectCommonData,
     irq: Option<IrqNumber>,
     irq_is_msix: bool,
+    flush_irq_masked: bool,
 }
 
 #[cast_to([sync] VirtIODevice)]
@@ -177,6 +178,9 @@ impl VirtIOPmemDevice {
 
         let irq = irq_ready.then(|| transport.irq());
         let irq_is_msix = irq_ready && transport.irq_is_msix();
+        // Reads and writes use the mapping directly. Only a flush can produce
+        // a queue completion, so leave its vector masked until first use.
+        let flush_irq_masked = irq_is_msix && transport.set_msix_masked(true).is_ok();
         let device = Arc::new(Self {
             dev_id,
             inner: SpinLock::new(InnerVirtIOPmemDevice {
@@ -197,6 +201,7 @@ impl VirtIOPmemDevice {
                 kobject_common: KObjectCommonData::default(),
                 irq,
                 irq_is_msix,
+                flush_irq_masked,
             }),
             locked_kobj_state: LockedKObjectState::default(),
             flush_mutex: Mutex::new(()),
@@ -294,6 +299,17 @@ impl VirtIOPmemDevice {
                 return Err(SystemError::EBUSY);
             }
 
+            // Serialize activation with submission and teardown. Unmask before
+            // publishing any descriptor, including when notification is suppressed.
+            if inner.flush_irq_masked {
+                inner
+                    .transport
+                    .as_ref()
+                    .ok_or(SystemError::ENODEV)?
+                    .set_msix_masked(false)
+                    .map_err(|_| SystemError::EIO)?;
+                inner.flush_irq_masked = false;
+            }
             let queue = inner.flush_queue.as_mut().ok_or(SystemError::ENODEV)?;
             let token = unsafe {
                 queue.add(

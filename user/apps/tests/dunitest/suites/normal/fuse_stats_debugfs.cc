@@ -193,6 +193,7 @@ TEST(FuseStatsDebugFs, StatsFileExistsAndSupportsOffsetReads) {
     expect_field(whole, "virtiofs_compat_copy_count_total ");
     expect_field(whole, "virtiofs_compat_copy_bytes_total ");
 
+    expect_counter_increased(before_fuse, after_fuse, "init_epoch");
     expect_counter_increased(before_fuse, after_fuse, "requests_queued_total");
     EXPECT_EQ(0, parse_counter(after_fuse, "request_queue_current"));
     EXPECT_EQ(0, parse_counter(after_fuse, "dispatch_current"));

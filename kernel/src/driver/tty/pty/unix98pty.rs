@@ -82,14 +82,8 @@ struct PtyDevPtsLink {
     state: Mutex<PtyDevPtsState>,
     master_to_slave: SpinLock<PtyByteQueue>,
     slave_to_master: SpinLock<PtyByteQueue>,
-    master_to_slave_draining: AtomicBool,
-    slave_to_master_draining: AtomicBool,
-    master_to_slave_drain_requested: AtomicBool,
-    slave_to_master_drain_requested: AtomicBool,
     master_to_slave_drain_scheduled: AtomicBool,
     slave_to_master_drain_scheduled: AtomicBool,
-    master_to_slave_discarding: AtomicBool,
-    slave_to_master_discarding: AtomicBool,
     master_to_slave_flushing: AtomicBool,
     slave_to_master_flushing: AtomicBool,
 }
@@ -116,8 +110,56 @@ struct DrainResult {
     yielded: bool,
 }
 
+// The queue lock serializes ownership changes with incoming requests.
+// Never hold it across a line discipline callback.
+#[derive(Debug, PartialEq, Eq)]
+enum DrainState {
+    Idle,
+    Active,
+    Pending,
+}
+
+impl DrainState {
+    fn request(&mut self) -> bool {
+        if *self == Self::Idle {
+            *self = Self::Active;
+            true
+        } else {
+            *self = Self::Pending;
+            false
+        }
+    }
+
+    fn finish_or_retry(&mut self) -> bool {
+        if *self == Self::Pending {
+            *self = Self::Active;
+            true
+        } else {
+            *self = Self::Idle;
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::DrainState;
+
+    #[test]
+    fn request_across_idle_transition_has_one_owner() {
+        let mut state = DrainState::Idle;
+        assert!(state.request());
+        assert!(!state.request());
+        assert!(state.finish_or_retry());
+        assert!(!state.finish_or_retry());
+        assert!(state.request());
+        assert!(!state.finish_or_retry());
+    }
+}
+
 #[derive(Debug)]
 struct PtyByteQueue {
+    drain: DrainState,
     buf: Box<[u8; PTY_BUFFER_LIMIT]>,
     head: usize,
     len: usize,
@@ -127,6 +169,7 @@ struct PtyByteQueue {
 impl PtyByteQueue {
     fn new() -> Self {
         Self {
+            drain: DrainState::Idle,
             buf: vec![0; PTY_BUFFER_LIMIT]
                 .into_boxed_slice()
                 .try_into()
@@ -225,14 +268,8 @@ impl PtyDevPtsLink {
             state: Mutex::new(PtyDevPtsState::default()),
             master_to_slave: SpinLock::new(PtyByteQueue::new()),
             slave_to_master: SpinLock::new(PtyByteQueue::new()),
-            master_to_slave_draining: AtomicBool::new(false),
-            slave_to_master_draining: AtomicBool::new(false),
-            master_to_slave_drain_requested: AtomicBool::new(false),
-            slave_to_master_drain_requested: AtomicBool::new(false),
             master_to_slave_drain_scheduled: AtomicBool::new(false),
             slave_to_master_drain_scheduled: AtomicBool::new(false),
-            master_to_slave_discarding: AtomicBool::new(false),
-            slave_to_master_discarding: AtomicBool::new(false),
             master_to_slave_flushing: AtomicBool::new(false),
             slave_to_master_flushing: AtomicBool::new(false),
         }
@@ -254,23 +291,10 @@ impl PtyDevPtsLink {
         }
     }
 
-    fn state_flags_for_source(
-        &self,
-        subtype: TtyDriverSubType,
-    ) -> Option<(&AtomicBool, &AtomicBool, &AtomicBool, &AtomicBool)> {
+    fn flushing_for_source(&self, subtype: TtyDriverSubType) -> Option<&AtomicBool> {
         match subtype {
-            TtyDriverSubType::PtyMaster => Some((
-                &self.master_to_slave_draining,
-                &self.master_to_slave_drain_requested,
-                &self.master_to_slave_discarding,
-                &self.master_to_slave_flushing,
-            )),
-            TtyDriverSubType::PtySlave => Some((
-                &self.slave_to_master_draining,
-                &self.slave_to_master_drain_requested,
-                &self.slave_to_master_discarding,
-                &self.slave_to_master_flushing,
-            )),
+            TtyDriverSubType::PtyMaster => Some(&self.master_to_slave_flushing),
+            TtyDriverSubType::PtySlave => Some(&self.slave_to_master_flushing),
             _ => None,
         }
     }
@@ -288,44 +312,15 @@ impl PtyDevPtsLink {
     }
 
     fn clear_pending_from(&self, subtype: TtyDriverSubType) -> Result<(), SystemError> {
-        let Some(queue) = self.queue_for_source(subtype) else {
-            return Err(SystemError::ENODEV);
-        };
-        let Some((draining, drain_requested, discarding, flushing)) =
-            self.state_flags_for_source(subtype)
-        else {
-            return Err(SystemError::ENODEV);
-        };
-
-        while flushing
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            spin_loop();
-        }
-
-        while draining
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            spin_loop();
-        }
-
-        drain_requested.store(false, Ordering::Release);
-        discarding.store(false, Ordering::Release);
-        queue.lock_irqsave().clear();
-        draining.store(false, Ordering::Release);
-        flushing.store(false, Ordering::Release);
-        Ok(())
+        self.begin_flush_from(subtype)?;
+        self.finish_flush_from(subtype)
     }
 
     fn begin_flush_from(&self, subtype: TtyDriverSubType) -> Result<(), SystemError> {
         let Some(queue) = self.queue_for_source(subtype) else {
             return Err(SystemError::ENODEV);
         };
-        let Some((draining, drain_requested, discarding, flushing)) =
-            self.state_flags_for_source(subtype)
-        else {
+        let Some(flushing) = self.flushing_for_source(subtype) else {
             return Err(SystemError::ENODEV);
         };
 
@@ -336,28 +331,23 @@ impl PtyDevPtsLink {
             spin_loop();
         }
 
-        while draining
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        loop {
+            let mut q = queue.lock_irqsave();
+            if q.drain == DrainState::Idle {
+                q.clear();
+                break;
+            }
+            drop(q);
             spin_loop();
         }
-
-        drain_requested.store(false, Ordering::Release);
-        discarding.store(false, Ordering::Release);
-        queue.lock_irqsave().clear();
-        draining.store(false, Ordering::Release);
         Ok(())
     }
 
     fn finish_flush_from(&self, subtype: TtyDriverSubType) -> Result<(), SystemError> {
-        let Some((_, drain_requested, discarding, flushing)) = self.state_flags_for_source(subtype)
-        else {
+        let Some(flushing) = self.flushing_for_source(subtype) else {
             return Err(SystemError::ENODEV);
         };
 
-        drain_requested.store(false, Ordering::Release);
-        discarding.store(false, Ordering::Release);
         flushing.store(false, Ordering::Release);
         Ok(())
     }
@@ -366,34 +356,15 @@ impl PtyDevPtsLink {
         let Some(queue) = self.queue_for_source(subtype) else {
             return Err(SystemError::ENODEV);
         };
-        let Some((draining, drain_requested, discarding, flushing)) =
-            self.state_flags_for_source(subtype)
-        else {
-            return Err(SystemError::ENODEV);
-        };
-
-        while flushing.load(Ordering::Acquire) {
-            spin_loop();
-        }
-
-        if draining
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
-            drain_requested.store(false, Ordering::Release);
-            discarding.store(false, Ordering::Release);
-            queue.lock_irqsave().clear();
-            draining.store(false, Ordering::Release);
+        // This can run from the current drainer's receive callback.
+        let mut q = queue.lock_irqsave();
+        if q.drain == DrainState::Idle {
+            q.clear();
         } else {
-            queue.lock_irqsave().request_discard_prefix();
-            drain_requested.store(true, Ordering::Release);
+            q.request_discard_prefix();
+            q.drain = DrainState::Pending;
         }
-
         Ok(())
-    }
-
-    fn discard_requested_prefix(&self, queue: &SpinLock<PtyByteQueue>) -> usize {
-        queue.lock_irqsave().discard_requested_prefix()
     }
 
     fn write_to_peer(
@@ -407,17 +378,17 @@ impl PtyDevPtsLink {
         let Some(queue) = self.queue_for_source(subtype) else {
             return Err(SystemError::ENODEV);
         };
-        let Some((_, _, discarding, flushing)) = self.state_flags_for_source(subtype) else {
+        let Some(flushing) = self.flushing_for_source(subtype) else {
             return Err(SystemError::ENODEV);
         };
 
         let mut accepted = loop {
-            while flushing.load(Ordering::Acquire) || discarding.load(Ordering::Acquire) {
+            while flushing.load(Ordering::Acquire) {
                 spin_loop();
             }
 
             let mut queue_guard = queue.lock_irqsave();
-            if flushing.load(Ordering::Acquire) || discarding.load(Ordering::Acquire) {
+            if flushing.load(Ordering::Acquire) {
                 drop(queue_guard);
                 spin_loop();
                 continue;
@@ -440,12 +411,12 @@ impl PtyDevPtsLink {
                 Self::wake_source_writer(&to);
             }
             accepted = loop {
-                while flushing.load(Ordering::Acquire) || discarding.load(Ordering::Acquire) {
+                while flushing.load(Ordering::Acquire) {
                     spin_loop();
                 }
 
                 let mut queue_guard = queue.lock_irqsave();
-                if flushing.load(Ordering::Acquire) || discarding.load(Ordering::Acquire) {
+                if flushing.load(Ordering::Acquire) {
                     drop(queue_guard);
                     spin_loop();
                     continue;
@@ -539,82 +510,34 @@ impl PtyDevPtsLink {
         let Some(queue) = self.queue_for_source(subtype) else {
             return Err(SystemError::ENODEV);
         };
-        let Some((draining, drain_requested, discarding, flushing)) =
-            self.state_flags_for_source(subtype)
-        else {
+        let Some(flushing) = self.flushing_for_source(subtype) else {
             return Err(SystemError::ENODEV);
         };
 
         let mut result = DrainResult::default();
-        if flushing.load(Ordering::Acquire) || discarding.load(Ordering::Acquire) {
-            result.still_pending = !queue.lock_irqsave().is_empty();
-            return Ok(result);
-        }
-        if draining
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
         {
-            drain_requested.store(true, Ordering::Release);
-            result.still_pending = !queue.lock_irqsave().is_empty();
-            return Ok(result);
+            let mut q = queue.lock_irqsave();
+            if flushing.load(Ordering::Acquire) || !q.drain.request() {
+                result.still_pending = !q.is_empty();
+                return Ok(result);
+            }
         }
 
         let mut chunks = 0;
         loop {
-            if flushing.load(Ordering::Acquire) {
-                let _ = self.discard_requested_prefix(queue);
-                result.still_pending = !queue.lock_irqsave().is_empty();
-                draining.store(false, Ordering::Release);
-                break;
-            }
-            if discarding.load(Ordering::Acquire) {
-                result.still_pending = !queue.lock_irqsave().is_empty();
-                draining.store(false, Ordering::Release);
-                break;
-            }
-
-            let discarded = self.discard_requested_prefix(queue);
-            if discarded != 0 {
-                result.freed_backlog += discarded;
-                if !queue.lock_irqsave().is_empty() {
-                    continue;
-                }
-                draining.store(false, Ordering::Release);
-                if drain_requested.swap(false, Ordering::AcqRel)
-                    && draining
-                        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                        .is_ok()
-                {
-                    continue;
-                }
-                break;
-            }
-
             let mut chunk = [0u8; PTY_DRAIN_CHUNK];
-            let chunk_len = queue.lock_irqsave().copy_front(&mut chunk);
-
-            if chunk_len == 0 {
-                draining.store(false, Ordering::Release);
-                if drain_requested.swap(false, Ordering::AcqRel)
-                    && draining
-                        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                        .is_ok()
-                {
-                    continue;
+            let chunk_len = {
+                let mut q = queue.lock_irqsave();
+                result.freed_backlog += q.discard_requested_prefix();
+                if flushing.load(Ordering::Acquire) || q.is_empty() {
+                    q.drain = DrainState::Idle;
+                    result.still_pending = !q.is_empty();
+                    break;
                 }
-                break;
-            }
-
-            if flushing.load(Ordering::Acquire) {
-                queue.lock_irqsave().advance_front(chunk_len);
-                result.freed_backlog += chunk_len;
-                draining.store(false, Ordering::Release);
-                break;
-            }
-            if discarding.load(Ordering::Acquire) {
-                queue.lock_irqsave().request_discard_prefix();
-                continue;
-            }
+                // All requests up to this point are covered by this pass.
+                q.drain = DrainState::Active;
+                q.copy_front(&mut chunk)
+            };
 
             let delivered = match to.core().port().unwrap().receive_buf_termios_locked(
                 &chunk[..chunk_len],
@@ -623,46 +546,32 @@ impl PtyDevPtsLink {
             ) {
                 Ok(delivered) => delivered,
                 Err(err) => {
-                    let _ = self.discard_requested_prefix(queue);
-                    draining.store(false, Ordering::Release);
+                    let mut q = queue.lock_irqsave();
+                    q.discard_requested_prefix();
+                    q.drain = DrainState::Idle;
                     return Err(err);
                 }
             };
-            queue.lock_irqsave().advance_front(delivered);
+            let mut q = queue.lock_irqsave();
+            q.advance_front(delivered);
             result.delivered += delivered;
-            result.freed_backlog += delivered;
-            let discarded = self.discard_requested_prefix(queue);
-            if discarded != 0 {
-                result.freed_backlog += discarded;
-                if !queue.lock_irqsave().is_empty() {
-                    continue;
-                }
-                draining.store(false, Ordering::Release);
-                if drain_requested.swap(false, Ordering::AcqRel)
-                    && draining
-                        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-                        .is_ok()
-                {
-                    continue;
-                }
+            let discarded = q.discard_requested_prefix();
+            result.freed_backlog += delivered + discarded;
+            if q.is_empty() {
+                q.drain = DrainState::Idle;
                 break;
             }
-            if delivered < chunk_len {
+            if delivered < chunk_len && discarded == 0 && !q.drain.finish_or_retry() {
                 result.still_pending = true;
-                draining.store(false, Ordering::Release);
                 break;
             }
             chunks += 1;
-            if chunks >= max_chunks && !queue.lock_irqsave().is_empty() {
+            if chunks >= max_chunks {
                 result.still_pending = true;
                 result.yielded = true;
-                draining.store(false, Ordering::Release);
+                q.drain = DrainState::Idle;
                 break;
             }
-        }
-
-        if !result.still_pending {
-            result.still_pending = !queue.lock_irqsave().is_empty();
         }
 
         Ok(result)

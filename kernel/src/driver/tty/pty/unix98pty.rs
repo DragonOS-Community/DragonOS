@@ -376,17 +376,16 @@ impl PtyDevPtsLink {
             spin_loop();
         }
 
+        queue.lock_irqsave().request_discard_prefix();
+        drain_requested.store(true, Ordering::SeqCst);
         if draining
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
-            drain_requested.store(false, Ordering::Release);
+            drain_requested.store(false, Ordering::SeqCst);
             discarding.store(false, Ordering::Release);
             queue.lock_irqsave().clear();
-            draining.store(false, Ordering::Release);
-        } else {
-            queue.lock_irqsave().request_discard_prefix();
-            drain_requested.store(true, Ordering::Release);
+            draining.store(false, Ordering::SeqCst);
         }
 
         Ok(())
@@ -550,14 +549,15 @@ impl PtyDevPtsLink {
             result.still_pending = !queue.lock_irqsave().is_empty();
             return Ok(result);
         }
+        drain_requested.store(true, Ordering::SeqCst);
         if draining
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
-            drain_requested.store(true, Ordering::Release);
             result.still_pending = !queue.lock_irqsave().is_empty();
             return Ok(result);
         }
+        drain_requested.store(false, Ordering::SeqCst);
 
         let mut chunks = 0;
         loop {
@@ -579,10 +579,10 @@ impl PtyDevPtsLink {
                 if !queue.lock_irqsave().is_empty() {
                     continue;
                 }
-                draining.store(false, Ordering::Release);
-                if drain_requested.swap(false, Ordering::AcqRel)
+                draining.store(false, Ordering::SeqCst);
+                if drain_requested.swap(false, Ordering::SeqCst)
                     && draining
-                        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
                 {
                     continue;
@@ -594,10 +594,10 @@ impl PtyDevPtsLink {
             let chunk_len = queue.lock_irqsave().copy_front(&mut chunk);
 
             if chunk_len == 0 {
-                draining.store(false, Ordering::Release);
-                if drain_requested.swap(false, Ordering::AcqRel)
+                draining.store(false, Ordering::SeqCst);
+                if drain_requested.swap(false, Ordering::SeqCst)
                     && draining
-                        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
                 {
                     continue;
@@ -637,10 +637,10 @@ impl PtyDevPtsLink {
                 if !queue.lock_irqsave().is_empty() {
                     continue;
                 }
-                draining.store(false, Ordering::Release);
-                if drain_requested.swap(false, Ordering::AcqRel)
+                draining.store(false, Ordering::SeqCst);
+                if drain_requested.swap(false, Ordering::SeqCst)
                     && draining
-                        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                         .is_ok()
                 {
                     continue;

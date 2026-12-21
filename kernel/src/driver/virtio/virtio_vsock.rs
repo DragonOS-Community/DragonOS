@@ -161,7 +161,24 @@ impl VsockTransport for VirtioVsockTransport {
     fn poll_events(&self) -> Result<Vec<VsockTransportEvent>, SystemError> {
         let mut manager = self.manager.lock();
         let mut events = Vec::new();
-        while let Some((token, event)) = manager.0.poll_with_token().map_err(map_vsock_error)? {
+        // One cumulative update covers consecutive fragments from the same
+        // connection. Never carry a pending update across a poll boundary.
+        let mut pending_credit = None;
+        loop {
+            let next = manager.0.poll_with_token();
+            if let Some(owner) = pending_credit {
+                let continues = matches!(&next, Ok(Some((token, event)))
+                    if *token == owner && matches!(event.event_type, VsockEventType::Received { length } if length != 0));
+                if !continues {
+                    if let Err(error) = manager.0.flush_credit(owner) {
+                        log::warn!("vsock: credit update failed: {:?}", map_vsock_error(error));
+                    }
+                    pending_credit = None;
+                }
+            }
+            let Some((token, event)) = next.map_err(map_vsock_error)? else {
+                break;
+            };
             let Some(local) = Self::event_addr_to_endpoint(event.destination) else {
                 log::warn!(
                     "drop vsock event with invalid destination cid={}",
@@ -235,18 +252,7 @@ impl VsockTransport for VirtioVsockTransport {
                         Ok(read_len) => {
                             data.truncate(read_len);
                             if read_len > 0 {
-                                if let Err(error) = manager
-                                    .0
-                                    .update_credit(Self::endpoint_to_vsock_addr(peer), local.port)
-                                {
-                                    log::warn!(
-                                        "vsock: credit update failed after receiving {} bytes for {:?}->{:?}: {:?}",
-                                        read_len,
-                                        peer,
-                                        local,
-                                        map_vsock_error(error)
-                                    );
-                                }
+                                pending_credit = Some(token);
                             }
                             events.push(VsockTransportEvent {
                                 token,

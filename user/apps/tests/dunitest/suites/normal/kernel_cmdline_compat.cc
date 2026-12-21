@@ -246,6 +246,37 @@ TEST(KernelCmdlineCompat, DoubleDashArgsSurviveInitParameterCleanup) {
         << kAfterDashMarker << " was removed while handling init=";
 }
 
+// A parameter given on the command line must reach the code that reads it.
+TEST(KernelCmdlineCompat, ClocksourceParameterSelectsClocksource) {
+    std::string kernel_cmdline;
+    ASSERT_TRUE(read_file("/proc/cmdline", &kernel_cmdline))
+        << "read /proc/cmdline failed: errno=" << errno << " (" << strerror(errno) << ")";
+
+    const std::string prefix = "clocksource=";
+    std::string wanted;
+    for (const std::string& token : kernel_param_tokens(kernel_cmdline)) {
+        if (token.rfind(prefix, 0) == 0) {
+            wanted = token.substr(prefix.size());
+            break;
+        }
+    }
+    // The clocksource watchdog replaces a source that drifts, as jiffies may.
+    if (wanted.empty() || wanted == "jiffies") {
+        GTEST_SKIP() << "kernel cmdline does not name a stable clocksource";
+    }
+
+    const std::string dir = "/sys/devices/system/clocksource/clocksource0/";
+    std::string available;
+    std::string current;
+    ASSERT_TRUE(read_file((dir + "available_clocksource").c_str(), &available));
+    ASSERT_TRUE(read_file((dir + "current_clocksource").c_str(), &current));
+    if (!contains_token(split_whitespace(available), wanted)) {
+        GTEST_SKIP() << wanted << " is not an available clocksource: " << available;
+    }
+
+    EXPECT_EQ(split_whitespace(current), std::vector<std::string>{wanted});
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

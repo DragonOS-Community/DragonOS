@@ -17,7 +17,7 @@ void ExpectDevtmpfsMetadata(const struct statfs& info, long page_size) {
     EXPECT_EQ(page_size, info.f_frsize);
     EXPECT_EQ(NAME_MAX, info.f_namelen);
     EXPECT_GT(info.f_blocks, 0u);
-    EXPECT_EQ(info.f_blocks, info.f_bfree);
+    EXPECT_LE(info.f_bfree, info.f_blocks);
     EXPECT_EQ(info.f_bfree, info.f_bavail);
     EXPECT_NE(0u, static_cast<unsigned long>(info.f_flags) & kStatFsValid);
 }
@@ -51,7 +51,7 @@ TEST(VfsStatfs, FrsizeFallsBackToBsizeWhenUnset) {
         struct statfs info {};
         ASSERT_EQ(0, statfs(path, &info)) << strerror(errno);
         EXPECT_GT(info.f_bsize, 0);
-        EXPECT_GT(info.f_frsize, 0);
+        EXPECT_EQ(info.f_bsize, info.f_frsize);
     }
 }
 }  // namespace

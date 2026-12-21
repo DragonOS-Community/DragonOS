@@ -46,8 +46,6 @@ use system_error::SystemError;
 
 const DEVFS_BLOCK_SIZE: u64 = 4096;
 const DEVFS_MAX_NAMELEN: usize = 255;
-const DEVFS_DEFAULT_MIN_SIZE_BYTES: usize = 16 * 1024 * 1024; // 16MiB
-const DEVFS_DEFAULT_MAX_SIZE_BYTES: usize = 4 * 1024 * 1024 * 1024; // 4GiB
 
 static DEVFS_INIT: Once = Once::new();
 static mut DEVFS_INSTANCE: Option<Arc<DevFS>> = None;
@@ -202,26 +200,19 @@ impl FileSystem for DevFS {
 }
 
 impl DevFS {
-    #[inline]
-    fn default_size_bytes() -> usize {
-        // Match Linux devtmpfs (backed by tmpfs/shmem) and DragonOS tmpfs:
-        // default capacity is half of total physical RAM.
-        let total = unsafe { LockedFrameAllocator.usage() }.total().bytes();
-        let half = total / 2;
-        half.clamp(DEVFS_DEFAULT_MIN_SIZE_BYTES, DEVFS_DEFAULT_MAX_SIZE_BYTES)
-    }
-
     pub fn new() -> Arc<Self> {
         let mut super_block = SuperBlock::new(
             Magic::TMPFS_MAGIC,
             DEVFS_BLOCK_SIZE,
             DEVFS_MAX_NAMELEN as u64,
         );
-        let total_blocks = (Self::default_size_bytes() as u64) / DEVFS_BLOCK_SIZE;
+        // Linux shmem_default_max_blocks reports half of RAM. Device nodes
+        // consume no data blocks, and reporting capacity reserves no memory.
+        let total_bytes = unsafe { LockedFrameAllocator.usage() }.total().bytes();
+        let total_blocks = total_bytes as u64 / DEVFS_BLOCK_SIZE / 2;
         super_block.blocks = total_blocks;
         super_block.bfree = total_blocks;
         super_block.bavail = total_blocks;
-        super_block.frsize = DEVFS_BLOCK_SIZE;
         // 初始化root inode
         let root: Arc<LockedDevFSInode> = Arc::new(LockedDevFSInode(Mutex::new(
             // /dev 的权限设置为 读+执行，root 可以读写

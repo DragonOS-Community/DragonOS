@@ -628,7 +628,29 @@ impl super::TcpSocket {
             }
             Options::INQ => Self::set_bool_option(self.tcp_inq_enabled(), val, |_| Ok(())),
             Options::QuickAck => {
-                Self::set_bool_option(self.tcp_quickack_enabled(), val, |_| Ok(()))
+                let value = byte_parser::read_i32(val)?;
+                let mut guard = self.inner.write();
+                let mut enabled = value != 0;
+                let mut stack = None;
+                if enabled {
+                    if let Some(inner) = guard.as_mut() {
+                        if inner.with_data_socket_mut(|socket| socket.request_quick_ack())
+                            == Some(true)
+                        {
+                            // Linux returns to ping-pong mode after an even-valued push.
+                            enabled = value & 1 != 0;
+                            stack = inner.stack().cloned();
+                        }
+                    }
+                }
+                self.tcp_quickack_enabled()
+                    .store(enabled, core::sync::atomic::Ordering::Relaxed);
+                drop(guard);
+                // Polling may synchronously notify this same socket.
+                if let Some(stack) = stack {
+                    stack.poll();
+                }
+                Ok(())
             }
             Options::Cork => {
                 self.set_cork(byte_parser::read_bool_flag(val)?);

@@ -300,7 +300,7 @@ pub fn on_fuse_io_limits_negotiated(limits: NegotiatedFuseIoLimits) {
             .compare_exchange(
                 current,
                 current.wrapping_add(1),
-                Ordering::Acquire,
+                Ordering::AcqRel,
                 Ordering::Relaxed,
             )
             .is_ok()
@@ -308,6 +308,7 @@ pub fn on_fuse_io_limits_negotiated(limits: NegotiatedFuseIoLimits) {
             break current;
         }
     };
+    core::sync::atomic::fence(Ordering::Release);
     NEGOTIATED_MAX_READ_BYTES.store(limits.max_read as u64, Ordering::Relaxed);
     NEGOTIATED_MAX_WRITE_BYTES.store(limits.max_write as u64, Ordering::Relaxed);
     NEGOTIATED_MAX_PAGES.store(limits.max_pages as u64, Ordering::Relaxed);
@@ -344,7 +345,8 @@ fn fuse_init_limits_snapshot() -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) 
             EFFECTIVE_READ_PAYLOAD_LIMIT_BYTES.load(Ordering::Relaxed),
             EFFECTIVE_WRITE_PAYLOAD_LIMIT_BYTES.load(Ordering::Relaxed),
         );
-        if before == INIT_LIMITS_SEQ.load(Ordering::Acquire) {
+        core::sync::atomic::fence(Ordering::Acquire);
+        if before == INIT_LIMITS_SEQ.load(Ordering::Relaxed) {
             return values;
         }
     }

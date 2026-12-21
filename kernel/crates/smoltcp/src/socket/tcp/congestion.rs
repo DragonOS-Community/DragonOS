@@ -51,6 +51,18 @@ pub(super) enum AnyController {
 }
 
 impl AnyController {
+    /// Whether pre_transmit can advance the window without new traffic.
+    #[cfg(feature = "alloc")]
+    pub(super) fn needs_output_poll(&self) -> bool {
+        match self {
+            Self::None(_) => false,
+            #[cfg(feature = "socket-tcp-reno")]
+            Self::Reno(_) => false,
+            #[cfg(feature = "socket-tcp-cubic")]
+            Self::Cubic(c) => c.active_epoch().is_some(),
+        }
+    }
+
     /// Create a new congestion controller.
     /// `AnyController::new()` selects the best congestion controller based on the features.
     ///

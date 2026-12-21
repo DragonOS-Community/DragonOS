@@ -40,6 +40,13 @@ pub struct Cubic {
 }
 
 impl Cubic {
+    pub(super) fn active_epoch(&self) -> Option<Instant> {
+        match self.epoch {
+            Epoch::SlowStart | Epoch::Paused(_) => None,
+            Epoch::Running(start) | Epoch::Recovery(start) => Some(start),
+        }
+    }
+
     pub(super) fn pause(&mut self, now: Instant) {
         // An ACK can drain the queue after a retransmission but before
         // the next dispatch has applied the loss response.
@@ -124,9 +131,8 @@ impl Controller for Cubic {
     }
 
     fn pre_transmit(&mut self, now: Instant) {
-        let recovery_start = match self.epoch {
-            Epoch::SlowStart | Epoch::Paused(_) => return,
-            Epoch::Running(start) | Epoch::Recovery(start) => start,
+        let Some(recovery_start) = self.active_epoch() else {
+            return;
         };
 
         // Elapsed time since the start of the recovery phase.

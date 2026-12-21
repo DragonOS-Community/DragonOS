@@ -1335,8 +1335,8 @@ impl<'a> Socket<'a> {
         }
 
         // A flight that has been sent in full cannot advance until ingress,
-        // a local write or the retransmission timer. CUBIC also updates its
-        // window on output passes while the send queue is nonempty.
+        // a local write or the retransmission timer. During a timed CUBIC
+        // epoch, keep running output passes for window maintenance.
         let queued = self.send_queue();
         if self.remote_last_seq != self.local_seq_no + queued {
             return None;
@@ -1344,8 +1344,7 @@ impl<'a> Socket<'a> {
         match self.timer {
             Timer::Idle { .. } if queued == 0 => {}
             Timer::Retransmit { .. } if queued != 0 => {
-                #[cfg(feature = "socket-tcp-cubic")]
-                if matches!(self.congestion_control(), CongestionControl::Cubic) {
+                if self.congestion_controller.needs_output_poll() {
                     return None;
                 }
             }
@@ -4832,6 +4831,13 @@ mod test {
         #[cfg(feature = "socket-tcp-cubic")]
         {
             s.set_congestion_control(CongestionControl::Cubic);
+            assert_eq!(
+                s.socket.idle_schedule(true),
+                Some(PollAt::Time(Instant::from_millis(1005)))
+            );
+            s.congestion_controller
+                .inner_mut()
+                .on_retransmit(Instant::from_millis(1000));
             assert!(s.socket.idle_schedule(true).is_none());
             s.set_congestion_control(CongestionControl::None);
         }
@@ -5057,7 +5063,15 @@ mod test {
         set.get_mut::<Socket>(h).send_slice(b"hello").unwrap();
         iface.poll_egress(Instant::from_millis(120001), &mut device, &mut set);
         assert_eq!(device.tx_queue.len(), 1);
-        assert_eq!(set.next_due(0, Instant::from_millis(120001)), Some(h));
+        // Slow start advances on ACKs. A timed recovery epoch starts on loss.
+        let sent = Instant::from_millis(120001);
+        let expiry = iface.poll_at_after_egress(sent, &mut set).unwrap();
+        assert!(expiry > sent);
+        assert_eq!(set.next_due(0, sent), None);
+        assert_eq!(set.next_due(0, expiry), Some(h));
+        iface.poll_egress(expiry, &mut device, &mut set);
+        assert_eq!(device.tx_queue.len(), 2);
+        assert_eq!(set.next_due(0, expiry), Some(h));
     }
 
     fn pmtu_dispatch(

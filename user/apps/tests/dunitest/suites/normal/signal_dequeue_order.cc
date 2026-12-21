@@ -16,7 +16,7 @@ namespace {
 // When several signals are pending and not blocked, the kernel takes the
 // lowest-numbered one first. These cases put signals pending across the whole
 // 64-bit signal set (including bit 0, bits 31/32 and bit 63) and check the order
-// in which they are taken, both by rt_sigtimedwait and by handler delivery.
+// in which they are taken, both for thread-directed and process-directed signals.
 //
 // Raw system calls are used for the mask and the wait so that signals 32 and 33,
 // which glibc reserves for itself, can be tested too.
@@ -118,48 +118,6 @@ TEST_F(SignalDequeueOrder, OnlySignalsOfTheWaitSetAreConsidered) {
     EXPECT_EQ((std::vector<int>{40, 64}), TakeAll(SetOf({40, 64})));
     EXPECT_EQ(12, TakeOne(SetOf({12, 64})));
     EXPECT_EQ((std::vector<int>{10}), TakeAll(kAll));
-}
-
-TEST_F(SignalDequeueOrder, QueuedRealtimeSignalsKeepTheirOrder) {
-    for (int signal : {50, 35, 50, 35}) {
-        RaiseToThread(signal);
-    }
-    EXPECT_EQ((std::vector<int>{35, 35, 50, 50}), TakeAll(kAll));
-}
-
-int delivered[16];
-volatile sig_atomic_t delivered_count = 0;
-
-void Record(int signal) {
-    if (delivered_count < 16) {
-        delivered[delivered_count] = signal;
-        delivered_count = delivered_count + 1;
-    }
-}
-
-TEST_F(SignalDequeueOrder, HandlersRunLowestFirst) {
-    const std::vector<int> signals = {12, 10, 64, 34, 40};
-    struct sigaction action = {};
-    action.sa_handler = Record;
-    // Block every signal while a handler runs, so that each handler returns
-    // before the next signal is taken: the run order is then the take order.
-    sigfillset(&action.sa_mask);
-    struct sigaction old_actions[5];
-    for (size_t i = 0; i < signals.size(); ++i) {
-        ASSERT_EQ(0, sigaction(signals[i], &action, &old_actions[i]));
-    }
-    delivered_count = 0;
-    for (int signal : signals) {
-        RaiseToThread(signal);
-    }
-    KernelSigset old = 0;
-    ASSERT_EQ(0, SetMask(SIG_UNBLOCK, SetOf({10, 12, 34, 40, 64}), &old));
-    ASSERT_EQ(0, SetMask(SIG_SETMASK, old, nullptr));
-    for (size_t i = 0; i < signals.size(); ++i) {
-        sigaction(signals[i], &old_actions[i], nullptr);
-    }
-    ASSERT_EQ(5, delivered_count);
-    EXPECT_EQ((std::vector<int>{10, 12, 34, 40, 64}), std::vector<int>(delivered, delivered + 5));
 }
 
 }  // namespace

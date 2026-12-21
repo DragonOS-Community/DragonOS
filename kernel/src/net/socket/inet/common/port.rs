@@ -2,7 +2,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use hashbrown::{hash_map::Entry, HashMap, HashSet};
 use smoltcp::socket::tcp::{LifecycleObserver, State};
 use smoltcp::wire::{IpAddress, IpEndpoint, IpListenEndpoint, IpVersion};
@@ -300,6 +300,7 @@ impl Iterator for PortScan {
 /// locks and does not own a namespace, interface, or identity handle.
 #[derive(Debug)]
 pub struct PortManager {
+    pub(crate) poll_map: crate::net::tcp_bounds::PollMap,
     bindings: Mutex<Bindings>,
     next_id: AtomicU64,
     passive_opens: AtomicU64,
@@ -308,6 +309,7 @@ pub struct PortManager {
 impl Default for PortManager {
     fn default() -> Self {
         Self {
+            poll_map: Default::default(),
             bindings: Mutex::new(Bindings::default()),
             next_id: AtomicU64::new(1),
             passive_opens: AtomicU64::new(0),
@@ -319,11 +321,18 @@ pub const DEFAULT_LOCAL_PORT_RANGE: u32 = (32768u32 << 16) | 60999u32;
 
 #[derive(Debug)]
 struct Identity {
+    poll_slot: AtomicUsize,
     manager: Arc<PortManager>,
     id: u64,
 }
 
 impl Identity {
+    fn activate(&self) {
+        self.manager
+            .poll_map
+            .activate(self.poll_slot.load(Ordering::Acquire));
+    }
+
     fn observer(self: &Arc<Self>) -> Arc<dyn LifecycleObserver> {
         let mut table = self.manager.bindings.lock();
         let binding = table.owners.get_mut(&self.id).unwrap();
@@ -366,6 +375,23 @@ pub(crate) struct PreparedTcpAcceptBinding {
 }
 
 impl TcpPortOwner {
+    pub(crate) fn poll_id(&self) -> u64 {
+        self.0.id
+    }
+
+    pub(crate) fn poll_slot(&self, manager: &PortManager) -> Option<usize> {
+        core::ptr::eq(manager, self.0.manager.as_ref())
+            .then(|| self.0.poll_slot.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn bind_poll_slot(&self, index: usize) {
+        self.0.poll_slot.store(index, Ordering::Release);
+    }
+
+    pub(crate) fn activate_poll(&self) {
+        self.0.activate();
+    }
+
     /// Prepare one private passive-open child in task context. The caller must
     /// revalidate this parent identity before publishing its protocol slot.
     pub(crate) fn prepare_child(
@@ -593,6 +619,10 @@ impl Drop for PortObserver {
 }
 
 impl LifecycleObserver for PortObserver {
+    fn invalidate_poll_idle(&self) {
+        self.identity.activate();
+    }
+
     fn identity(&self) -> u64 {
         self.identity.id
     }
@@ -783,6 +813,7 @@ impl PortManager {
     pub fn new_owner(self: &Arc<Self>, device: Arc<SocketDeviceBinding>) -> TcpPortOwner {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let identity = Arc::new(Identity {
+            poll_slot: AtomicUsize::new(usize::MAX),
             manager: self.clone(),
             id,
         });

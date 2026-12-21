@@ -1637,7 +1637,10 @@ impl NetNamespace {
     }
 
     pub fn new_root() -> Arc<Self> {
-        let bounds = Arc::new(crate::net::tcp_bounds::BoundRegistry::new());
+        let tcp_ports = Arc::new(crate::net::socket::inet::common::PortManager::default());
+        let bounds = Arc::new(crate::net::tcp_bounds::BoundRegistry::for_tcp(
+            tcp_ports.clone(),
+        ));
         let router = Router::new("root_netns_router".to_string());
 
         let ns_common = NsCommon::new(0, NamespaceType::Net);
@@ -1658,7 +1661,7 @@ impl NetNamespace {
             conntrack: CtState::new(),
             ipv4_identification: AtomicU16::new(crate::arch::rand::rand() as u16),
             ipv6_fragment_identification: AtomicU32::new(crate::arch::rand::rand() as u32),
-            tcp_ports: Arc::new(crate::net::socket::inet::common::PortManager::default()),
+            tcp_ports,
             tcp_stack: Arc::new(crate::net::tcp_stack::TcpStack::new(
                 self_ref.clone(),
                 bounds,
@@ -1698,8 +1701,12 @@ impl NetNamespace {
     }
 
     pub fn new_empty(user_ns: Arc<UserNamespace>) -> Result<Arc<Self>, SystemError> {
-        let bounds = Arc::try_new(crate::net::tcp_bounds::BoundRegistry::new())
+        let tcp_ports = Arc::try_new(crate::net::socket::inet::common::PortManager::default())
             .map_err(|_| SystemError::ENOMEM)?;
+        let bounds = Arc::try_new(crate::net::tcp_bounds::BoundRegistry::for_tcp(
+            tcp_ports.clone(),
+        ))
+        .map_err(|_| SystemError::ENOMEM)?;
         let counter = get_next_netns_counter();
         let loopback = crate::driver::net::loopback::LoopbackInterface::new_with_ifindex(
             crate::driver::net::loopback::LoopbackDriver::default(),
@@ -1725,7 +1732,7 @@ impl NetNamespace {
             conntrack: CtState::new(),
             ipv4_identification: AtomicU16::new(crate::arch::rand::rand() as u16),
             ipv6_fragment_identification: AtomicU32::new(crate::arch::rand::rand() as u32),
-            tcp_ports: Arc::new(crate::net::socket::inet::common::PortManager::default()),
+            tcp_ports,
             tcp_stack: Arc::new(crate::net::tcp_stack::TcpStack::new(
                 self_ref.clone(),
                 bounds,

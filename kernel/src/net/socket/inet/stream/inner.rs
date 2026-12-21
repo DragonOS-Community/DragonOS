@@ -1806,6 +1806,18 @@ impl Established {
                 if broadcast && matches!(action, super::TcpPoll::Notify) {
                     action = super::TcpPoll::Events(published);
                 }
+                // Claim notifications and publish the cache under the same
+                // SocketSet lock. Only the transport's current owner may skip.
+                if broadcast
+                    && matches!(action, super::TcpPoll::Idle)
+                    && !socket.has_urgent_notification()
+                    && socket
+                        .lifecycle_observer()
+                        .is_some_and(|o| o.identity() == owner.port_owner.poll_id())
+                    && !owner.needs_cork_flush()
+                {
+                    self.stack().mark_poll_idle(owner);
+                }
                 super::events::Refresh::transport(action, socket)
             })
     }

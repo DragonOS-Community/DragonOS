@@ -177,7 +177,80 @@ impl Drop for Storage {
     }
 }
 
+use crate::net::socket::inet::{common::PortManager, stream::TcpSocket};
+
+/// One bit per physical slot. Out-of-range slots stay on the ordinary walk.
+/// Only a verified current owner may clear a bit. A late activation can at
+/// worst request an additional visit after the slot has been reused.
+#[derive(Debug)]
+pub(crate) struct PollMap([AtomicU64; 64]);
+
+impl Default for PollMap {
+    fn default() -> Self {
+        Self([const { AtomicU64::new(0) }; 64])
+    }
+}
+impl PollMap {
+    pub(crate) fn activate(&self, index: usize) {
+        if let Some(word) = self.0.get(index / 64) {
+            let bit = 1u64 << (index % 64);
+            if word.load(Ordering::Relaxed) & bit == 0 {
+                word.fetch_or(bit, Ordering::Release);
+            }
+        }
+    }
+
+    fn clear(&self, index: usize) {
+        if let Some(word) = self.0.get(index / 64) {
+            word.fetch_and(!(1u64 << (index % 64)), Ordering::Release);
+        }
+    }
+
+    // Return the first candidate at or after start. Skip entire empty words.
+    fn next(&self, mut start: usize, end: usize) -> usize {
+        while start < end {
+            let Some(word) = self.0.get(start / 64) else {
+                return start;
+            };
+            let mask = word.load(Ordering::Acquire) & (u64::MAX << (start % 64));
+            if mask != 0 {
+                return (start / 64 * 64 + mask.trailing_zeros() as usize).min(end);
+            }
+            start = (start / 64 + 1) * 64;
+        }
+        end
+    }
+}
+
+#[cfg(test)]
+mod poll_map_tests {
+    use super::PollMap;
+
+    #[test]
+    fn sparse_walk_preserves_order_and_falls_back_beyond_coverage() {
+        let map = PollMap::default();
+        let limit = map.0.len() * 64;
+        for i in [0, 31, 32, 63, 64, 129, limit - 1] {
+            map.activate(i);
+        }
+        map.clear(63);
+        map.activate(usize::MAX);
+        assert_eq!(map.next(33, 64), 64);
+        assert_eq!(map.next(63, 65), 64);
+        assert_eq!(map.next(130, 500), 500);
+        let mut cursor = 0;
+        for i in [0, 31, 32, 64, 129, limit - 1, limit, limit + 1] {
+            assert_eq!(map.next(cursor, limit + 2), i);
+            cursor = i + 1;
+        }
+        // A previously idle slot is live again when published to a new owner.
+        map.activate(63);
+        assert_eq!(map.next(63, 65), 63);
+    }
+}
+
 pub(crate) struct BoundRegistry {
+    ports: Option<Arc<PortManager>>,
     storage: RwLock<Storage>,
     next_id: AtomicU64,
     bound_count: AtomicUsize,
@@ -186,12 +259,35 @@ pub(crate) struct BoundRegistry {
 impl BoundRegistry {
     pub(crate) fn new() -> Self {
         Self {
+            ports: None,
             storage: RwLock::new(Storage {
                 slots: Vec::new(),
                 _charge: None,
             }),
             next_id: AtomicU64::new(1),
             bound_count: AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn for_tcp(ports: Arc<PortManager>) -> Self {
+        Self {
+            ports: Some(ports),
+            ..Self::new()
+        }
+    }
+
+    pub(crate) fn mark_poll_idle(&self, owner: &TcpSocket) {
+        let Some(ports) = &self.ports else {
+            return;
+        };
+        let storage = self.storage.read_irqsave();
+        let Some(index) = owner.port_owner.poll_slot(ports) else {
+            return;
+        };
+        if let Some(Slot::Bound(_, bound)) = storage.slots.get(index) {
+            if core::ptr::addr_eq(bound.as_ref(), owner) {
+                ports.poll_map.clear(index);
+            }
         }
     }
 
@@ -293,6 +389,12 @@ impl BoundRegistry {
         if already_bound {
             storage.slots[index] = Slot::Vacant;
         } else {
+            if let Some(ports) = &self.ports {
+                if let Some(tcp) = socket.as_any_ref().downcast_ref::<TcpSocket>() {
+                    tcp.port_owner.bind_poll_slot(index);
+                }
+                ports.poll_map.activate(index);
+            }
             storage.slots[index] = Slot::Bound(id, socket.clone());
             self.bound_count.fetch_add(1, Ordering::Release);
         }
@@ -314,6 +416,9 @@ impl BoundRegistry {
         let retired = {
             let mut storage = self.storage.write();
             if matches!(storage.slots.get(index), Some(Slot::Bound(actual, _)) if *actual == id) {
+                if let Some(ports) = &self.ports {
+                    ports.poll_map.clear(index);
+                }
                 self.bound_count.fetch_sub(1, Ordering::Release);
                 Some(core::mem::replace(&mut storage.slots[index], Slot::Vacant))
             } else {
@@ -333,6 +438,9 @@ impl BoundRegistry {
                     |slot| matches!(slot, Slot::Bound(_, bound) if Arc::ptr_eq(bound, socket)),
                 )
                 .map(|index| {
+                    if let Some(ports) = &self.ports {
+                        ports.poll_map.clear(index);
+                    }
                     self.bound_count.fetch_sub(1, Ordering::Release);
                     core::mem::replace(&mut storage.slots[index], Slot::Vacant)
                 })
@@ -359,6 +467,9 @@ impl BoundRegistry {
             unreachable!()
         };
         storage.slots[index] = Slot::Reserved(id);
+        if let Some(ports) = &self.ports {
+            ports.poll_map.clear(index);
+        }
         self.bound_count.fetch_sub(1, Ordering::Release);
         Some((
             BoundSlotReservation {
@@ -399,6 +510,37 @@ impl BoundRegistry {
                 visit(socket);
             }
             start = start.saturating_add(BOUND_BATCH);
+        }
+    }
+
+    /// Pin only active bindings. Never clear work when taking a snapshot.
+    /// A concurrent poll may already be running the same callback.
+    pub(crate) fn for_each_poll(&self, mut visit: impl FnMut(&Arc<dyn InetSocket>)) {
+        let Some(ports) = &self.ports else {
+            return self.for_each(visit);
+        };
+        let mut cursor = 0;
+        let mut end = usize::MAX;
+        while cursor < end {
+            let mut pins = [const { None }; BOUND_BATCH];
+            let storage = self.storage.read_irqsave();
+            end = end.min(storage.slots.len());
+            let mut count = 0;
+            for _ in 0..BOUND_BATCH {
+                cursor = ports.poll_map.next(cursor, end);
+                if cursor == end {
+                    break;
+                }
+                if let Slot::Bound(_, socket) = &storage.slots[cursor] {
+                    pins[count] = Some(socket.clone());
+                    count += 1;
+                }
+                cursor += 1;
+            }
+            drop(storage);
+            for socket in pins[..count].iter().flatten() {
+                visit(socket);
+            }
         }
     }
 

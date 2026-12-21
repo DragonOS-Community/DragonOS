@@ -44,6 +44,9 @@ pub enum TimeWaitReuse {
 #[cfg(feature = "alloc")]
 pub trait LifecycleObserver: fmt::Debug + Send + Sync {
     fn identity(&self) -> u64;
+    /// Called before mutable access. Must not block or reenter the socket set.
+    fn invalidate_poll_idle(&self) {}
+
     fn prepare_open(
         &self,
         local: IpEndpoint,
@@ -716,6 +719,7 @@ impl<'a> Socket<'a> {
 
     #[cfg(feature = "alloc")]
     pub fn set_lifecycle_observer(&mut self, observer: Option<Shared<dyn LifecycleObserver>>) {
+        self.invalidate_poll_idle();
         self.lifecycle_observer = observer;
         self.lifecycle_published = None;
         self.notify_lifecycle();
@@ -724,6 +728,13 @@ impl<'a> Socket<'a> {
     #[cfg(feature = "alloc")]
     pub fn lifecycle_observer(&self) -> Option<&Shared<dyn LifecycleObserver>> {
         self.lifecycle_observer.as_ref()
+    }
+
+    #[cfg(feature = "alloc")]
+    pub(crate) fn invalidate_poll_idle(&self) {
+        if let Some(observer) = self.lifecycle_observer() {
+            observer.invalidate_poll_idle();
+        }
     }
 
     pub(crate) fn notify_lifecycle(&mut self) {

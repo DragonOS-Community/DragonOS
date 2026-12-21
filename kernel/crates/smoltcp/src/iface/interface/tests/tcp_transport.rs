@@ -927,3 +927,126 @@ fn dense_egress_resumes_at_blocked_socket() {
         assert_eq!(iface.poll_at_after_egress(now, &mut sockets), Some(retry));
     }
 }
+
+#[test]
+fn ingress_invalidates_idle_on_ack_data_and_reset() {
+    use core::sync::atomic::AtomicBool;
+    use Ordering::Relaxed;
+    #[derive(Debug)]
+    struct Observer(AtomicBool);
+    impl tcp::LifecycleObserver for Observer {
+        fn identity(&self) -> u64 {
+            1
+        }
+        fn invalidate_poll_idle(&self) {
+            self.0.store(false, Relaxed);
+        }
+        fn prepare_open(&self, _: IpEndpoint, _: IpEndpoint, _: u32, _: Option<u64>) -> bool {
+            true
+        }
+        fn on_state_change(
+            &self,
+            _: tcp::State,
+            _: Option<IpEndpoint>,
+            _: Option<IpEndpoint>,
+            _: u32,
+        ) {
+        }
+    }
+    let observer = Arc::new(Observer(AtomicBool::new(false)));
+    for (mut ip, compact, batch_reset) in addresses()
+        .into_iter()
+        .flat_map(|ip| [(ip.clone(), false), (ip, true)])
+        .flat_map(|(ip, compact)| [(ip.clone(), compact, false), (ip, compact, true)])
+    {
+        let (mut iface, mut sockets, mut device) = setup(Medium::Ip);
+        let mut socket = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 256]),
+            tcp::SocketBuffer::new(vec![0; 8]),
+        );
+        socket.listen(80).unwrap();
+        socket.set_lifecycle_observer(Some(observer.clone()));
+        let h = sockets.add(socket);
+        let syn = segment(&mut ip);
+        let now = Instant::ZERO;
+        assert!(iface.process_tcp_ingress(
+            now,
+            &mut device,
+            &mut sockets,
+            PacketMeta::default(),
+            ip.clone(),
+            &syn
+        ));
+        iface.poll_egress(now, &mut device, &mut sockets);
+        let response = device.tx_queue.pop_front().unwrap();
+        let ack = TcpPacket::new_checked(&response[ip.header_len()..])
+            .unwrap()
+            .seq_number()
+            + 1;
+        for step in 0..4 {
+            let mut bytes = segment_with(&mut ip, if step == 2 { b"x" } else { b"" }, None);
+            let mut pkt = TcpPacket::new_unchecked(&mut bytes);
+            pkt.set_syn(false);
+            pkt.set_ack(true);
+            pkt.set_rst(step == 3);
+            pkt.set_seq_number(TcpSeqNumber(if step == 3 { 102 } else { 101 }));
+            pkt.set_ack_number(if step == 0 { ack } else { ack + 8 });
+            pkt.fill_checksum(&ip.src_addr(), &ip.dst_addr());
+            // A single notification pass can follow both data and reset.
+            let rearm = !batch_reset || step != 3;
+            if rearm {
+                observer.0.store(true, Relaxed);
+            }
+            if compact && step != 2 {
+                let handler = Arc::new(ControlHandler::default());
+                sockets.set_tcp_ingress_handler(Some(handler.clone()));
+                assert!(iface
+                    .inner
+                    .process_tcp(&mut sockets, PacketMeta::default(), ip.clone(), &bytes)
+                    .is_none());
+                sockets.set_tcp_ingress_handler(None);
+                assert_eq!(observer.0.load(Relaxed), rearm);
+                let control = handler.control.get().unwrap();
+                assert!(iface.process_tcp_control(now, &mut device, &mut sockets, control));
+            } else {
+                assert!(iface.process_tcp_ingress(
+                    now,
+                    &mut device,
+                    &mut sockets,
+                    PacketMeta::default(),
+                    ip.clone(),
+                    &bytes
+                ));
+            }
+            assert!(!observer.0.load(Relaxed));
+            let s = sockets.get::<tcp::Socket>(h);
+            match step {
+                0 => {
+                    assert_eq!(s.state(), tcp::State::Established);
+                    assert_eq!(
+                        sockets
+                            .get_mut::<tcp::Socket>(h)
+                            .send_slice(b"12345678")
+                            .unwrap(),
+                        8
+                    );
+                    assert!(!sockets.get::<tcp::Socket>(h).can_send());
+                    iface.poll_egress(now, &mut device, &mut sockets);
+                }
+                1 => {
+                    assert!(s.can_send());
+                    s.take_notifications(tcp::Notifications::all());
+                }
+                2 => assert_eq!(s.recv_queue(), 1),
+                _ => {
+                    assert_eq!(s.state(), tcp::State::Closed);
+                    assert_eq!(s.reset_state(), Some(tcp::State::Established));
+                    let pending = s.take_notifications(tcp::Notifications::all());
+                    assert!(pending.contains(tcp::Notifications::ERROR));
+                    assert!(pending.contains(tcp::Notifications::READ));
+                    assert!(s.take_notifications(tcp::Notifications::all()).is_empty());
+                }
+            }
+        }
+    }
+}

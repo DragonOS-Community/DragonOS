@@ -435,11 +435,15 @@ impl TcpStack {
     }
 
     pub fn notify_all_bound_sockets(&self) {
-        self.notify_bound_sockets(false);
+        self.notify_bound_sockets(false, false);
     }
 
-    fn notify_bound_sockets(&self, mut handoff: bool) {
-        self.bounds.for_each(|socket| {
+    pub(super) fn mark_poll_idle(&self, owner: &crate::net::socket::inet::stream::TcpSocket) {
+        self.bounds.mark_poll_idle(owner);
+    }
+
+    fn notify_bound_sockets(&self, targeted: bool, mut handoff: bool) {
+        let deliver = |socket: &Arc<dyn InetSocket>| {
             // Each delivery drains the direct queue once. New waiters
             // recheck readiness after registration, even after an empty wake.
             let action = socket.on_tcp_poll();
@@ -462,7 +466,12 @@ impl TcpStack {
                     socket.notify_waiters();
                 }
             }
-        });
+        };
+        if targeted {
+            self.bounds.for_each_poll(deliver);
+        } else {
+            self.bounds.for_each(deliver);
+        }
     }
 
     pub(crate) fn refill_listeners(&self, sweep: &mut crate::net::tcp_bounds::RefillSweep) {
@@ -723,6 +732,7 @@ impl TcpStack {
         // The worker may sleep after draining a single packet. This is
         // only a placement hint. All pending work is still checked below.
         self.notify_bound_sockets(
+            true,
             matches!(origin, PollOrigin::Worker { handoff: true })
                 && packets == 1
                 && feedback_count == 0

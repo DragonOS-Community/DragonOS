@@ -177,6 +177,15 @@ pub struct Item<'a> {
     pub socket: Socket<'a>,
 }
 
+impl Item<'_> {
+    fn invalidate_poll_idle(&self) {
+        #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+        if let Some(tcp) = crate::socket::tcp::Socket::downcast(&self.socket) {
+            tcp.invalidate_poll_idle();
+        }
+    }
+}
+
 /// A handle, identifying a socket in an Interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Hash)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -506,6 +515,7 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
             Self::mark_dirty(slots, handle);
         }
         let item = slots[handle.0].inner.as_mut().unwrap();
+        item.invalidate_poll_idle();
         let socket =
             T::downcast_mut(&mut item.socket).expect("handle refers to a socket of a wrong type");
         Some((handle, socket))
@@ -523,7 +533,10 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
             Self::clear_slot(slots, handle);
         }
         match slots[handle.0].inner.take() {
-            Some(item) => item.socket,
+            Some(item) => {
+                item.invalidate_poll_idle();
+                item.socket
+            }
             None => panic!("handle does not refer to a valid socket"),
         }
     }
@@ -580,6 +593,9 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
     pub fn items_mut(&mut self) -> impl Iterator<Item = &mut Item<'a>> + '_ {
         #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
         self.rebuild_deadlines(true);
-        self.sockets.iter_mut().filter_map(|x| x.inner.as_mut())
+        self.sockets
+            .iter_mut()
+            .filter_map(|x| x.inner.as_mut())
+            .inspect(|item| item.invalidate_poll_idle())
     }
 }

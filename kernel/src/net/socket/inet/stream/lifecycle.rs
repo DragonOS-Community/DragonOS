@@ -924,6 +924,7 @@ impl TcpSocket {
         };
 
         if !record_bits.is_empty() {
+            self.port_owner.activate_poll();
             self.shutdown.fetch_or(
                 record_bits.bits() as usize,
                 core::sync::atomic::Ordering::AcqRel,
@@ -1034,6 +1035,7 @@ impl TcpSocket {
                 // queues the tail. No new user writes or SHUT_WR can overtake it.
                 self.send_fin_deferred
                     .store(false, core::sync::atomic::Ordering::Relaxed);
+                self.port_owner.activate_poll();
                 self.shutdown.fetch_or(
                     ShutdownBit::SHUT_WR.bits() as usize,
                     core::sync::atomic::Ordering::AcqRel,

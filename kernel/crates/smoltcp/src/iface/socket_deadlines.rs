@@ -150,7 +150,9 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
     }
 
     pub(in crate::iface) fn due_item(&mut self, handle: SocketHandle) -> (&mut Item<'a>, usize) {
-        (self.sockets[handle.0].inner.as_mut().unwrap(), handle.0 + 1)
+        let item = self.sockets[handle.0].inner.as_mut().unwrap();
+        item.invalidate_poll_idle();
+        (item, handle.0 + 1)
     }
 
     pub(in crate::iface) fn record_schedule(
@@ -258,6 +260,56 @@ mod tests {
         SocketSetStorage {
             slots: BufferStorage::Managed(slots(count).into()),
         }
+    }
+
+    #[test]
+    fn mutable_access_invalidates_only_the_selected_transport() {
+        use crate::wire::IpEndpoint;
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        #[derive(Debug)]
+        struct Observer(AtomicBool);
+        impl tcp::LifecycleObserver for Observer {
+            fn identity(&self) -> u64 {
+                1
+            }
+            fn invalidate_poll_idle(&self) {
+                self.0.store(false, Relaxed);
+            }
+            fn prepare_open(&self, _: IpEndpoint, _: IpEndpoint, _: u32, _: Option<u64>) -> bool {
+                true
+            }
+            fn on_state_change(
+                &self,
+                _: tcp::State,
+                _: Option<IpEndpoint>,
+                _: Option<IpEndpoint>,
+                _: u32,
+            ) {
+            }
+        }
+        let observer = Arc::new(Observer(AtomicBool::new(false)));
+        let mut socket = tcp_socket();
+        socket.set_lifecycle_observer(Some(observer.clone()));
+        let mut set = SocketSet::new(slots(2));
+        let first = set.add(socket);
+        let second = set.add(tcp_socket());
+        let idle = &observer.0;
+        idle.store(true, Relaxed);
+        set.get::<tcp::Socket>(first);
+        set.get_mut::<tcp::Socket>(second);
+        assert!(idle.load(Relaxed));
+        set.get_mut::<tcp::Socket>(first);
+        assert!(!idle.load(Relaxed));
+        idle.store(true, Relaxed);
+        set.due_item(first);
+        assert!(!idle.load(Relaxed));
+        idle.store(true, Relaxed);
+        set.iter_mut().next().unwrap();
+        assert!(!idle.load(Relaxed));
+        idle.store(true, Relaxed);
+        set.remove(first);
+        assert!(!idle.load(Relaxed));
     }
 
     #[test]

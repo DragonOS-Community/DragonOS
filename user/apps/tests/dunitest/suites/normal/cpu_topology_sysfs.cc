@@ -202,6 +202,25 @@ TEST(CpuTopologySysfs, PresentAndTopologyAbi) {
     }
 
     ASSERT_EQ(topology.size(), records.size());
+#if defined(__x86_64__)
+    // The guest exposes the same CPU signature on each vCPU.
+    unsigned int eax, ebx, ecx, edx;
+    ASSERT_TRUE(__get_cpuid(1, &eax, &ebx, &ecx, &edx));
+    unsigned family = (eax >> 8) & 0xf;
+    if (family == 0xf) {
+        family += (eax >> 20) & 0xff;
+    }
+    unsigned model = (eax >> 4) & 0xf;
+    if (family >= 6) {
+        model |= ((eax >> 16) & 0xf) << 4;
+    }
+    ASSERT_FALSE(records.empty());
+    const auto& first = records.begin()->second;
+    EXPECT_EQ(model, std::stoul(first.at("model")));
+    if (edx & (1u << 19)) {
+        EXPECT_EQ(((ebx >> 8) & 0xff) * 8, std::stoul(first.at("clflush size")));
+    }
+#endif
     for (const auto& [id, ids] : topology) {
         const auto record = records.find(id);
         ASSERT_NE(records.end(), record) << id;

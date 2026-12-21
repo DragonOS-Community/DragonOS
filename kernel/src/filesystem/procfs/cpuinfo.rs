@@ -96,7 +96,13 @@ fn generate_cpu_info(cpu_id: crate::smp::cpu::ProcessorId) -> String {
         // 获取 CPU 特性信息
         if let Some(feature_info) = cpuid.get_feature_info() {
             info.push_str(&format!("cpu family\t: {}\n", feature_info.family_id()));
-            info.push_str(&format!("model\t\t: {}\n", feature_info.model_id()));
+            // Linux decodes the extended model by family, even when the
+            // virtual CPU vendor differs from the emulated model's vendor.
+            let mut model = feature_info.base_model_id();
+            if feature_info.base_family_id() >= 6 {
+                model |= feature_info.extended_model_id() << 4;
+            }
+            info.push_str(&format!("model\t\t: {}\n", model));
             info.push_str(&format!("stepping\t: {}\n", feature_info.stepping_id()));
         }
 
@@ -282,14 +288,14 @@ fn generate_cpu_info(cpu_id: crate::smp::cpu::ProcessorId) -> String {
             // bugs 内核根据 CPUID、微码版本以及已知漏洞列表汇总出来
             // 这里暂时不实现
 
-            info.push_str(&format!(
-                "clflush size\t: {}\n",
-                feature_info.cflush_cache_line_size()
-            ));
-            info.push_str(&format!(
-                "cache_alignment\t: {}\n",
-                feature_info.cflush_cache_line_size()
-            ));
+            // CPUID reports the flush line size in units of eight bytes.
+            let clflush_size = if feature_info.has_clflush() {
+                u32::from(feature_info.cflush_cache_line_size()) * 8
+            } else {
+                64
+            };
+            info.push_str(&format!("clflush size\t: {}\n", clflush_size));
+            info.push_str(&format!("cache_alignment\t: {}\n", clflush_size));
         }
 
         // BogoMIPS（基于TSC频率的简化计算）在虚拟机中无意义 暂时不实现

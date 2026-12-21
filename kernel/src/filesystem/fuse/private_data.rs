@@ -93,8 +93,8 @@ impl FuseOpenLifetime {
         if self.closing.load(Ordering::Acquire) {
             return None;
         }
-        self.inflight.fetch_add(1, Ordering::AcqRel);
-        if self.closing.load(Ordering::Acquire) {
+        self.inflight.fetch_add(1, Ordering::SeqCst);
+        if self.closing.load(Ordering::SeqCst) {
             self.unpin();
             return None;
         }
@@ -102,11 +102,11 @@ impl FuseOpenLifetime {
     }
 
     pub fn close_or_defer(&self, release: impl FnOnce() + Send + 'static) {
-        if self.closing.swap(true, Ordering::AcqRel) {
+        if self.closing.swap(true, Ordering::SeqCst) {
             return;
         }
         let mut deferred = self.deferred_release.lock();
-        if self.inflight.load(Ordering::Acquire) == 0 {
+        if self.inflight.load(Ordering::SeqCst) == 0 {
             drop(deferred);
             release();
         } else {

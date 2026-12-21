@@ -1293,6 +1293,7 @@ impl Futex {
             "3:",
             "sc.w.rl {status}, {new}, ({ptr})",
             "bnez {status}, 2b",
+            "fence rw, rw",
             "j 5f",
             "4:",
             "li {fault}, 1",

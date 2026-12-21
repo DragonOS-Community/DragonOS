@@ -14,6 +14,7 @@ use super::{
 };
 
 use crate::{
+    arch::mm::LockedFrameAllocator,
     driver::base::device::device_number::DeviceNumber,
     filesystem::{
         devfs::zero_dev::LockedZeroInode,
@@ -25,6 +26,7 @@ use crate::{
         once::Once,
     },
     mm::{
+        allocator::page_frame::FrameAllocator,
         fault::{PageFaultHandler, PageFaultMessage},
         VmFaultReason,
     },
@@ -199,11 +201,18 @@ impl FileSystem for DevFS {
 
 impl DevFS {
     pub fn new() -> Arc<Self> {
-        let super_block = SuperBlock::new(
+        let mut super_block = SuperBlock::new(
             Magic::TMPFS_MAGIC,
             DEVFS_BLOCK_SIZE,
             DEVFS_MAX_NAMELEN as u64,
         );
+        // Linux shmem_default_max_blocks reports half of RAM. Device nodes
+        // consume no data blocks, and reporting capacity reserves no memory.
+        let total_bytes = unsafe { LockedFrameAllocator.usage() }.total().bytes();
+        let total_blocks = total_bytes as u64 / DEVFS_BLOCK_SIZE / 2;
+        super_block.blocks = total_blocks;
+        super_block.bfree = total_blocks;
+        super_block.bavail = total_blocks;
         // 初始化root inode
         let root: Arc<LockedDevFSInode> = Arc::new(LockedDevFSInode(Mutex::new(
             // /dev 的权限设置为 读+执行，root 可以读写

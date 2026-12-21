@@ -333,6 +333,14 @@ impl<H: Hal, T: Transport> VsockConnectionManager<H, T> {
         self.driver.credit_update(&connection.info)
     }
 
+    /// Publish cumulative credit unless a subsequent packet retired this connection.
+    pub fn flush_credit(&mut self, token: ConnectionToken) -> Result {
+        let Some(connection) = self.connections.iter().find(|c| c.token == token) else {
+            return Ok(());
+        };
+        self.driver.credit_update(&connection.info)
+    }
+
     /// Blocks until we get some event from the vsock device.
     pub fn wait_for_event(&mut self) -> Result<VsockEvent> {
         loop {
@@ -538,13 +546,14 @@ mod tests {
         }
     }
 
-    fn queued_data_after_internal_packet(op: VirtioVsockOp, with_data: bool) {
-        let peer = VsockAddr { cid: 2, port: 1234 };
-        let guest_port = 4321;
-        let mut config_space = VirtioVsockConfig {
-            guest_cid_low: ReadOnly::new(66),
-            guest_cid_high: ReadOnly::new(0),
-        };
+    fn connected_socket(
+        config: &mut VirtioVsockConfig,
+        peer: VsockAddr,
+        guest_port: u32,
+    ) -> (
+        VsockConnectionManager<FakeHal, FakeTransport<VirtioVsockConfig>>,
+        Arc<Mutex<State>>,
+    ) {
         let state = Arc::new(Mutex::new(State {
             queues: vec![
                 QueueStatus::default(),
@@ -557,7 +566,7 @@ mod tests {
             device_type: DeviceType::Socket,
             max_queue_size: 32,
             device_features: 0,
-            config_space: NonNull::from(&mut config_space),
+            config_space: NonNull::from(config),
             state: state.clone(),
         };
         let mut socket =
@@ -567,6 +576,55 @@ mod tests {
             guest_port,
             ConnectionToken::allocate(),
         ));
+        (socket, state)
+    }
+
+    #[test]
+    fn cumulative_credit_is_bound_to_the_original_connection() {
+        let peer = VsockAddr { cid: 2, port: 1234 };
+        let guest_port = 4321;
+        let mut config_space = VirtioVsockConfig {
+            guest_cid_low: ReadOnly::new(66),
+            guest_cid_high: ReadOnly::new(0),
+        };
+        let (mut socket, state) = connected_socket(&mut config_space, peer, guest_port);
+        let owner = socket.connections[0].token;
+        for size in [468, 468, 88] {
+            assert!(socket.connections[0].buffer.add(&[7; 468][..size]));
+            let mut data = [0; 468];
+            assert_eq!(socket.recv(peer, guest_port, &mut data).unwrap(), size);
+        }
+
+        let device = state.clone();
+        let ack = thread::spawn(move || {
+            State::wait_until_queue_notified(&device, TX_QUEUE_IDX);
+            let bytes = device
+                .lock()
+                .unwrap()
+                .read_from_queue::<QUEUE_SIZE>(TX_QUEUE_IDX);
+            VirtioVsockHdr::read_from(bytes.as_slice()).unwrap()
+        });
+        socket.flush_credit(owner).unwrap();
+        let ack = ack.join().unwrap();
+        assert_eq!(ack.op.get(), VirtioVsockOp::CreditUpdate as u16);
+        assert_eq!(ack.fwd_cnt.get(), 1024);
+
+        // Reusing both endpoints must not publish the new connection's credit.
+        socket.connections[0] = Connection::new(peer, guest_port, ConnectionToken::allocate());
+        socket.flush_credit(owner).unwrap();
+        assert!(!state.lock().unwrap().queues[TX_QUEUE_IDX as usize]
+            .notified
+            .load(Ordering::Acquire));
+    }
+
+    fn queued_data_after_internal_packet(op: VirtioVsockOp, with_data: bool) {
+        let peer = VsockAddr { cid: 2, port: 1234 };
+        let guest_port = 4321;
+        let mut config_space = VirtioVsockConfig {
+            guest_cid_low: ReadOnly::new(66),
+            guest_cid_high: ReadOnly::new(0),
+        };
+        let (mut socket, state) = connected_socket(&mut config_space, peer, guest_port);
         let header = VirtioVsockHdr {
             op: op.into(),
             src_cid: peer.cid.into(),

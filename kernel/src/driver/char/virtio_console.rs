@@ -117,6 +117,7 @@ struct VirtIOConsoleConfig {
 
 struct DragonVirtIOConsole {
     transport: VirtIOTransport,
+    irq_is_msix: bool,
     config_space: NonNull<VirtIOConsoleConfig>,
     receiveq: VirtQueue<HalImpl, VIRTIO_CONSOLE_QUEUE_SIZE>,
     transmitq: VirtQueue<HalImpl, VIRTIO_CONSOLE_QUEUE_SIZE>,
@@ -131,6 +132,7 @@ struct DragonVirtIOConsole {
 
 impl DragonVirtIOConsole {
     fn new(mut transport: VirtIOTransport) -> Result<Self, VirtioError> {
+        let irq_is_msix = transport.irq_is_msix();
         transport.set_status(DeviceStatus::empty());
         transport.set_status(DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER);
 
@@ -163,6 +165,7 @@ impl DragonVirtIOConsole {
 
         let mut console = Self {
             transport,
+            irq_is_msix,
             config_space,
             receiveq,
             transmitq,
@@ -287,6 +290,14 @@ impl DragonVirtIOConsole {
     fn enable_interrupts(&mut self) {
         self.receiveq.set_dev_notify(true);
         self.transmitq.set_dev_notify(true);
+    }
+
+    /// MSI-X identifies the device. With any other interrupt the device keeps
+    /// it asserted until the driver acknowledges it.
+    fn ack_interrupt(&mut self) {
+        if !self.irq_is_msix {
+            self.transport.ack_interrupt();
+        }
     }
 }
 
@@ -717,6 +728,7 @@ impl Device for VirtIOConsoleDevice {
 
 impl VirtIODevice for VirtIOConsoleDevice {
     fn handle_irq(&self, _irq: IrqNumber) -> Result<IrqReturn, SystemError> {
+        self.inner().device_inner.ack_interrupt();
         let _ = self.pump_input(VIRTIO_CONSOLE_RX_IRQ_LIMIT);
         if let Ok((_, tty)) = self.flush_output_budget(VIRTIO_CONSOLE_IRQ_TX_FLUSH_BUDGET) {
             Self::wake_output_tty(tty);

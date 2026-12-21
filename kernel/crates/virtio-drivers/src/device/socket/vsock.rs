@@ -263,12 +263,15 @@ impl<H: Hal, T: Transport> VirtIOSocket<H, T> {
             false,
             negotiated_features.contains(Feature::RING_EVENT_IDX),
         )?;
-        let tx = VirtQueue::new(
+        let mut tx = VirtQueue::new(
             &mut transport,
             TX_QUEUE_IDX,
             false,
             negotiated_features.contains(Feature::RING_EVENT_IDX),
         )?;
+        // All TX submissions poll and reclaim their own descriptors. A TX
+        // interrupt would only wake the receive worker on the shared vector.
+        tx.set_dev_notify(false);
         let event = VirtQueue::new(
             &mut transport,
             EVENT_QUEUE_IDX,
@@ -578,7 +581,13 @@ mod tests {
     }
 
     #[test]
-    fn config() {
+    fn config_and_queue_notifications() {
+        for features in [0, Feature::RING_EVENT_IDX.bits()] {
+            check_socket_config(features);
+        }
+    }
+
+    fn check_socket_config(features: u64) {
         let mut config_space = VirtioVsockConfig {
             guest_cid_low: ReadOnly::new(66),
             guest_cid_high: ReadOnly::new(0),
@@ -594,12 +603,15 @@ mod tests {
         let transport = FakeTransport {
             device_type: DeviceType::Socket,
             max_queue_size: 32,
-            device_features: 0,
+            device_features: features,
             config_space: NonNull::from(&mut config_space),
             state: state.clone(),
         };
         let socket =
             VirtIOSocket::<FakeHal, FakeTransport<VirtioVsockConfig>>::new(transport).unwrap();
         assert_eq!(socket.guest_cid(), 0x00_0000_0042);
+        assert!(socket.rx.dev_notify_enabled());
+        assert!(!socket.tx.dev_notify_enabled());
+        assert!(socket.event.dev_notify_enabled());
     }
 }

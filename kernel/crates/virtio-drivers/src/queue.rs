@@ -406,6 +406,11 @@ impl<H: Hal, const SIZE: usize> VirtQueue<H, SIZE> {
         unsafe { self.pop_used(token, inputs, outputs) }
     }
 
+    #[cfg(test)]
+    pub(crate) fn dev_notify_enabled(&self) -> bool {
+        self.dev_notify_enabled
+    }
+
     /// Advise the device whether used buffer notifications are needed.
     ///
     /// See Virtio v1.1 2.6.7 Used Buffer Notification Suppression

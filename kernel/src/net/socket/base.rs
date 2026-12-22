@@ -9,7 +9,10 @@ use crate::{
     libs::wait_queue::WaitQueue,
     net::{
         posix::{MsgHdr, SockAddr},
-        socket::common::{EPollItems, ShutdownBit},
+        socket::{
+            common::{EPollItems, ShutdownBit},
+            recv_buffer::RecvBuffer,
+        },
     },
     process::namespace::net_namespace::NetNamespace,
 };
@@ -24,6 +27,10 @@ use super::{
     endpoint::Endpoint,
     posix::{PMSG, PSOL},
 };
+
+/// Largest kernel storage of the default `Socket::recv_from_user_buffer`: the
+/// largest ring of a Unix stream socket. IP and packet records are smaller.
+const RECV_STORAGE_LIMIT: usize = 512 * 1024;
 
 /// Layout information for mmap-backed sockets (e.g. AF_PACKET TPACKET rings).
 ///
@@ -212,29 +219,64 @@ pub trait Socket: PollableInode + IndexNode {
         true
     }
 
-    /// Scalar userspace receive. Protocols with a protected receive engine
-    /// override this without ever borrowing a slice over userspace.
+    /// Scalar userspace receive.
     ///
-    /// The default preserves the legacy scalar path of the other families;
-    /// it does not provide fault protection. Only contiguous backing is valid.
+    /// The default receives into kernel storage and then copies to user space.
+    /// It suits streams and records of at most `RECV_STORAGE_LIMIT` bytes;
+    /// owners of larger records must override it.
     fn recv_from_user_buffer(
         &self,
         buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,
         flags: PMSG,
     ) -> Result<(usize, Endpoint), SystemError> {
         self.check_recv_flags(flags)?;
-        let address = buffer.as_contiguous_address().ok_or(SystemError::EINVAL)?;
-        let bytes = if buffer.is_empty() {
-            &mut []
-        } else {
-            if address.data() == 0 {
-                return Err(SystemError::EFAULT);
+        if !buffer.is_empty() && buffer.user_addr().is_null() {
+            return Err(SystemError::EFAULT);
+        }
+        let total = buffer.len();
+        // The kernel buffer never exceeds RECV_STORAGE_LIMIT. For a stream
+        // fill (MSG_WAITALL) the user buffer is copied in bounded chunks.
+        // PEEK/TRUNC do not fill. Datagram sockets use this default path too
+        // (e.g. UDP): a record is smaller than RECV_STORAGE_LIMIT, so the first
+        // chunk does not fill and the loop below stops after one record.
+        let waitall = flags.contains(PMSG::WAITALL)
+            && !flags.contains(PMSG::PEEK)
+            && !flags.contains(PMSG::TRUNC);
+        let chunk_cap = total.min(RECV_STORAGE_LIMIT);
+        let mut storage = RecvBuffer::default();
+        storage.prepare(chunk_cap)?;
+
+        let (received, endpoint) = self.recv_from(storage.bytes_mut(chunk_cap), flags, None)?;
+        let n = received.min(chunk_cap);
+        buffer.write_to_user(0, storage.bytes(n))?;
+        if !waitall {
+            // One receive. With MSG_TRUNC, `received` is the record length.
+            return Ok((received, endpoint));
+        }
+
+        // MSG_WAITALL: keep receiving until the user buffer is full or a chunk
+        // comes up short (EOF / peer shutdown). On an error after progress,
+        // return what was received, as a single MSG_WAITALL call does.
+        let mut copied = n;
+        let mut filled = n == chunk_cap;
+        while filled && copied < total {
+            let want = (total - copied).min(RECV_STORAGE_LIMIT);
+            let received = match self.recv_from(storage.bytes_mut(want), flags, None) {
+                Ok((received, _)) => received,
+                // A receive error after progress returns what was received.
+                Err(_) => break,
+            };
+            let m = received.min(want);
+            if m != 0 {
+                // A copy fault after progress also returns the bytes so far.
+                match buffer.write_to_user(copied, storage.bytes(m)) {
+                    Ok(written) => copied += written,
+                    Err(_) => break,
+                }
             }
-            // The syscall has checked the scalar address range. This adapter
-            // retains the pre-existing legacy access contract of these owners.
-            unsafe { core::slice::from_raw_parts_mut(address.data() as *mut u8, buffer.len()) }
-        };
-        self.recv_from(bytes, flags, None)
+            filled = m == want;
+        }
+        Ok((copied, endpoint))
     }
 
     /// Receive using the syscall's validated iovec snapshot. Owners must not

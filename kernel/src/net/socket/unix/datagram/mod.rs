@@ -876,6 +876,36 @@ impl Socket for UnixDatagramSocket {
         }
     }
 
+    fn recv_from_user_buffer(
+        &self,
+        buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,
+        flags: PMSG,
+    ) -> Result<(usize, Endpoint), SystemError> {
+        let peek = flags.contains(PMSG::PEEK);
+        let nonblock = self.is_nonblocking() || flags.contains(PMSG::DONTWAIT);
+        let mut timeout = SocketTimeout::new(self.recv_timeout());
+
+        let mut storage = RecvBuffer::default();
+        let received = loop {
+            match self.try_recvmsg_record(&mut storage, buffer.len(), peek) {
+                Ok(ReceiveAttempt::Ready(received)) => break received,
+                Ok(ReceiveAttempt::NeedBuffer(required)) => storage.prepare(required)?,
+                Err(SystemError::EAGAIN_OR_EWOULDBLOCK) if !nonblock => {
+                    timeout.wait(&self.wait_queue, || self.can_recv())?;
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        buffer.write_to_user(0, storage.bytes(received.copy_len))?;
+
+        let endpoint = received
+            .sender_addr
+            .map(|addr| Endpoint::Unix(addr.into()))
+            .unwrap_or(Endpoint::Unix(UnixEndpoint::Unnamed));
+        let len = Self::recv_return_len(received.copy_len, received.orig_len, flags);
+        Ok((len, endpoint))
+    }
+
     fn read_to_user_buffer(
         &self,
         user_buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,

@@ -443,6 +443,20 @@ where
         Ok((Self::recv_return_len(copy_len, orig_len, flags), endpoint))
     }
 
+    fn recv_from_user_buffer(
+        &self,
+        buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,
+        flags: PMSG,
+    ) -> Result<(usize, Endpoint), SystemError> {
+        let packet = self.recv_packet(flags, None)?;
+        let bytes = P::message_bytes(&packet);
+        let copied = buffer.write_to_user(0, bytes)?;
+        Ok((
+            Self::recv_return_len(copied, bytes.len(), flags),
+            P::message_source(&packet).into(),
+        ))
+    }
+
     fn check_io_event(&self) -> crate::filesystem::epoll::EPollEventType {
         EPollEventType::from_bits_truncate(self.do_poll() as u32)
     }

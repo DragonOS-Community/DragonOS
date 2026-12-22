@@ -1,6 +1,9 @@
 #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
 #[path = "socket_deadlines.rs"]
 mod deadlines;
+#[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+#[path = "tcp_lookup.rs"]
+mod tcp_lookup;
 use core::fmt;
 #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
 #[path = "tcp_time_wait.rs"]
@@ -137,6 +140,8 @@ pub trait TcpListenRegistry: fmt::Debug + Send + Sync {
 #[derive(Debug, Default)]
 pub struct SocketStorage<'a> {
     #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+    links: tcp_lookup::Links,
+    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
     deadlines: deadlines::Deadlines,
     inner: Option<Item<'a>>,
     reserved: bool,
@@ -163,6 +168,8 @@ impl<'storage, 'a: 'storage> SocketSetStorage<'storage, 'a> {
 
 impl<'a> SocketStorage<'a> {
     pub const EMPTY: Self = Self {
+        #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+        links: tcp_lookup::Links::EMPTY,
         #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
         deadlines: deadlines::Deadlines::EMPTY,
         inner: None,
@@ -206,6 +213,8 @@ impl fmt::Display for SocketHandle {
 #[derive(Debug)]
 pub struct SocketSet<'storage, 'a: 'storage> {
     sockets: BufferStorage<'storage, SocketStorage<'a>>,
+    #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+    lookup: tcp_lookup::Index,
     #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
     indexed: bool,
     #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
@@ -258,7 +267,10 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
         }
         core::mem::swap(&mut self.sockets, &mut candidate.slots);
         #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
-        self.rebuild_deadlines(false);
+        {
+            self.lookup.invalidate();
+            self.rebuild_deadlines(false);
+        }
         Ok(candidate)
     }
 
@@ -282,6 +294,7 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
         Self::install(slots, handle, socket.upcast());
         #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
         if self.indexed {
+            self.lookup.dirty(slots, handle);
             Self::mark_dirty(slots, handle);
         }
         Ok(handle)
@@ -350,6 +363,7 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
         Self::install(slots, handle, socket);
         #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
         if self.indexed {
+            self.lookup.dirty(slots, handle);
             Self::mark_dirty(slots, handle);
         }
         handle
@@ -363,6 +377,8 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
         let sockets = sockets.into();
         SocketSet {
             sockets: BufferStorage::Managed(sockets),
+            #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+            lookup: tcp_lookup::Index::default(),
             #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
             indexed: false,
             #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
@@ -466,7 +482,10 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
                 let handle = SocketHandle(index);
                 Self::install(sockets, handle, socket);
                 #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
-                self.rebuild_deadlines(true);
+                {
+                    self.lookup.invalidate();
+                    self.rebuild_deadlines(true);
+                }
                 handle
             }
             #[cfg(feature = "alloc")]
@@ -496,15 +515,20 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
     /// This function may panic if the handle does not belong to this socket set
     /// or the socket has the wrong type.
     pub fn get_mut<T: AnySocket<'a>>(&mut self, handle: SocketHandle) -> &mut T {
-        self.select_mut(|_| Some(handle)).unwrap().1
+        self.select_mut(false, |_| Some(handle)).unwrap().1
     }
 
     // Keep lookup and deadline invalidation on the same storage borrow.
     fn select_mut<T: AnySocket<'a>>(
         &mut self,
+        _by_tuple: bool,
         select: impl FnOnce(&[SocketStorage<'a>]) -> Option<SocketHandle>,
     ) -> Option<(SocketHandle, &mut T)> {
         let slots = &mut self.sockets[..];
+        #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+        if self.indexed && _by_tuple {
+            self.lookup.refresh(slots);
+        }
         let handle = select(slots)?;
         assert!(
             slots[handle.0].inner.is_some(),
@@ -512,6 +536,7 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
         );
         #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
         if self.indexed {
+            self.lookup.dirty(slots, handle);
             Self::mark_dirty(slots, handle);
         }
         let item = slots[handle.0].inner.as_mut().unwrap();
@@ -530,6 +555,7 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
         let slots = &mut self.sockets[..];
         #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
         if self.indexed {
+            self.lookup.dirty(slots, handle);
             Self::clear_slot(slots, handle);
         }
         match slots[handle.0].inner.take() {
@@ -563,14 +589,25 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
         listening: bool,
         eligible: impl Fn(&crate::socket::tcp::Socket<'a>) -> bool,
     ) -> Option<(SocketHandle, &mut crate::socket::tcp::Socket<'a>)> {
-        self.select_mut(|slots| {
-            Self::tcp_sockets(slots).find_map(|(handle, socket)| {
-                (socket.is_listening() == listening
+        #[cfg(feature = "alloc")]
+        let indexed = self.indexed;
+        self.select_mut(!listening, |slots| {
+            let mut accepts = |socket: &crate::socket::tcp::Socket<'a>| {
+                socket.is_listening() == listening
                     && socket.accepts_ingress(meta)
                     && socket.accepts(cx, ip, tcp)
-                    && eligible(socket))
-                .then_some(handle)
-            })
+                    && eligible(socket)
+            };
+            #[cfg(feature = "alloc")]
+            if indexed && !listening && tcp_lookup::Index::supported(slots.len()) {
+                return tcp_lookup::Index::find(
+                    slots,
+                    IpEndpoint::new(ip.dst_addr(), tcp.dst_port),
+                    IpEndpoint::new(ip.src_addr(), tcp.src_port),
+                    accepts,
+                );
+            }
+            Self::tcp_sockets(slots).find_map(|(handle, socket)| accepts(socket).then_some(handle))
         })
     }
 
@@ -592,7 +629,10 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
     /// Iterate every socket in this set.
     pub fn items_mut(&mut self) -> impl Iterator<Item = &mut Item<'a>> + '_ {
         #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
-        self.rebuild_deadlines(true);
+        {
+            self.lookup.invalidate();
+            self.rebuild_deadlines(true);
+        }
         self.sockets
             .iter_mut()
             .filter_map(|x| x.inner.as_mut())

@@ -960,6 +960,16 @@ fn ingress_invalidates_idle_on_ack_data_and_reset() {
         .flat_map(|(ip, compact)| [(ip.clone(), compact, false), (ip, compact, true)])
     {
         let (mut iface, mut sockets, mut device) = setup(Medium::Ip);
+        // Exercise the indexed path as well as the small linear set.
+        if batch_reset {
+            sockets.enable_deadlines();
+            for _ in 0..16 {
+                sockets.add(tcp::Socket::new(
+                    tcp::SocketBuffer::new(vec![0; 8]),
+                    tcp::SocketBuffer::new(vec![0; 8]),
+                ));
+            }
+        }
         let mut socket = tcp::Socket::new(
             tcp::SocketBuffer::new(vec![0; 256]),
             tcp::SocketBuffer::new(vec![0; 8]),
@@ -1048,5 +1058,92 @@ fn ingress_invalidates_idle_on_ack_data_and_reset() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn indexed_tcp_ingress_preserves_first_match_after_mutation_and_reuse() {
+    for ip in addresses() {
+        let (mut iface, mut set, _) = setup(Medium::Ip);
+        set.enable_deadlines();
+        let make = |cx: &mut crate::iface::Context, port: u16| {
+            let mut s = tcp::Socket::new(
+                tcp::SocketBuffer::new(vec![0; 64]),
+                tcp::SocketBuffer::new(vec![0; 64]),
+            );
+            s.connect(cx, (ip.src_addr(), port), (ip.dst_addr(), 80))
+                .unwrap();
+            s
+        };
+        let handles: Vec<_> = (0..96)
+            .map(|i| set.add(make(iface.context(), 40000 + i)))
+            .collect();
+        let first = handles[3];
+        let last = handles[93];
+        let lookup = |set: &mut SocketSet<'_, '_>, cx: &mut crate::iface::Context, port: u16| {
+            let repr = TcpRepr {
+                src_port: port,
+                dst_port: 80,
+                control: TcpControl::None,
+                seq_number: TcpSeqNumber(1),
+                ack_number: Some(TcpSeqNumber(2)),
+                urgent_at: None,
+                window_len: 64,
+                window_scale: None,
+                max_seg_size: None,
+                sack_permitted: false,
+                sack_ranges: [None; 3],
+                timestamp: None,
+                payload: &[],
+            };
+            set.find_tcp_socket_mut(cx, PacketMeta::default(), &ip, &repr, false, |_| true)
+                .map(|(h, _)| h)
+        };
+        for (i, h) in handles.iter().enumerate() {
+            assert_eq!(
+                lookup(&mut set, iface.context(), 40000 + i as u16),
+                Some(*h)
+            );
+        }
+        *set.get_mut::<tcp::Socket>(first) = make(iface.context(), 40093);
+        assert_eq!(lookup(&mut set, iface.context(), 40003), None);
+        assert_eq!(lookup(&mut set, iface.context(), 40093), Some(first));
+        #[cfg(feature = "packetmeta-id")]
+        {
+            set.get_mut::<tcp::Socket>(first)
+                .set_bound_device(core::num::NonZeroU32::new(7));
+            assert_eq!(lookup(&mut set, iface.context(), 40093), Some(last));
+        }
+        set.remove(first);
+        assert_eq!(lookup(&mut set, iface.context(), 40093), Some(last));
+        let reserved = set.reserve_slot_no_grow().unwrap();
+        assert_eq!(reserved, first);
+        set.add_reserved(reserved, make(iface.context(), 40093));
+        assert_eq!(lookup(&mut set, iface.context(), 40093), Some(first));
+        *set.iter_mut().find(|(h, _)| *h == first).unwrap().1 =
+            crate::socket::Socket::Tcp(make(iface.context(), 40100));
+        assert_eq!(lookup(&mut set, iface.context(), 40093), Some(last));
+        // A pending change followed by growth must rebuild the buckets
+        // using the new capacity, including old entries with colliding keys.
+        let added = set.add(make(iface.context(), 40101));
+        assert_eq!(lookup(&mut set, iface.context(), 40101), Some(added));
+        for (i, h) in handles.iter().enumerate() {
+            if i != 3 {
+                assert_eq!(
+                    lookup(&mut set, iface.context(), 40000 + i as u16),
+                    Some(*h)
+                );
+            }
+        }
+        assert_eq!(lookup(&mut set, iface.context(), 40100), Some(first));
+        // Egress can retire a tuple without going through get_mut.
+        set.due_item(first).0.socket = crate::socket::Socket::Tcp(make(iface.context(), 40102));
+        assert_eq!(lookup(&mut set, iface.context(), 40100), None);
+        assert_eq!(lookup(&mut set, iface.context(), 40102), Some(first));
+        // Removal and replacement before the next lookup share one dirty link.
+        set.remove(first);
+        assert_eq!(set.add(make(iface.context(), 40103)), first);
+        assert_eq!(lookup(&mut set, iface.context(), 40102), None);
+        assert_eq!(lookup(&mut set, iface.context(), 40103), Some(first));
     }
 }

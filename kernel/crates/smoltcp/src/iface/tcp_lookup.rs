@@ -81,51 +81,61 @@ impl Index {
         }
     }
 
-    // Leave bucket order alone for ordinary I/O. Removal and immediate
-    // reuse may coalesce into one dirty entry, so use the recorded bucket
-    // rather than the tuple currently in the slot to unlink the old entry.
-    fn update(slots: &mut [SocketStorage<'_>], i: u32) {
-        let old = slots[i as usize].links;
-        let new = key(&slots[i as usize], slots.len()).unwrap_or(END);
-        if old.bucket == new {
-            return;
+    fn insert(slots: &mut [SocketStorage<'_>], i: u32, bucket: u32) {
+        slots[i as usize].links.bucket = bucket;
+        if bucket != END {
+            slots[i as usize].links.next = slots[bucket as usize].links.head;
+            slots[bucket as usize].links.head = i;
         }
-        if old.bucket != END {
-            let mut prev = old.bucket;
-            if slots[prev as usize].links.head == i {
-                slots[prev as usize].links.head = old.next;
-            } else {
-                prev = slots[prev as usize].links.head;
-                while slots[prev as usize].links.next != i {
-                    prev = slots[prev as usize].links.next;
+    }
+
+    // Charge all predecessor searches to one budget. A batch of removals
+    // from the tail of a long chain must not turn one refresh quadratic.
+    fn apply_pending(slots: &mut [SocketStorage<'_>], mut i: u32) -> bool {
+        let mut budget = slots.len();
+        while i != END {
+            let old = slots[i as usize].links;
+            slots[i as usize].links.dirty_next = CLEAN;
+            let new = key(&slots[i as usize], slots.len()).unwrap_or(END);
+            // Removal and immediate reuse may coalesce into a single dirty
+            // entry. Unlink by the recorded bucket, not the current tuple.
+            if old.bucket != new {
+                if old.bucket != END {
+                    let mut link = &mut slots[old.bucket as usize].links.head;
+                    while *link != i {
+                        if budget == 0 {
+                            return false;
+                        }
+                        budget -= 1;
+                        let prev = *link as usize;
+                        link = &mut slots[prev].links.next;
+                    }
+                    *link = old.next;
                 }
-                slots[prev as usize].links.next = old.next;
+                Self::insert(slots, i, new);
             }
+            i = old.dirty_next;
         }
-        slots[i as usize].links.bucket = new;
-        if new != END {
-            slots[i as usize].links.next = slots[new as usize].links.head;
-            slots[new as usize].links.head = i;
-        }
+        true
     }
 
     pub(super) fn refresh(&mut self, slots: &mut [SocketStorage<'_>]) {
         if !Self::supported(slots.len()) {
             return;
         }
-        if let Some(mut i) = self.pending {
-            while i != END {
-                let next = slots[i as usize].links.dirty_next;
-                slots[i as usize].links.dirty_next = CLEAN;
-                Self::update(slots, i);
-                i = next;
-            }
-        } else {
+        if !self
+            .pending
+            .is_some_and(|head| Self::apply_pending(slots, head))
+        {
+            // Drop even partially updated links. Current socket state is
+            // authoritative, so rebuilding needs only one insertion per slot.
             for slot in slots.iter_mut() {
                 slot.links = Links::EMPTY;
             }
             for i in 0..slots.len() {
-                Self::update(slots, i as u32);
+                if let Some(bucket) = key(&slots[i], slots.len()) {
+                    Self::insert(slots, i as u32, bucket);
+                }
             }
         }
         self.pending = Some(END);
@@ -158,5 +168,27 @@ impl Index {
             i = slot.links.next;
         }
         (best != END).then_some(SocketHandle(best as usize))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn predecessor_budget_is_shared_across_removals() {
+        let mut slots: alloc::vec::Vec<_> = (0..32).map(|_| SocketStorage::EMPTY).collect();
+        // Model an indexed bucket after its three oldest sockets were removed.
+        // Each individual walk fits the budget, but their sum does not.
+        for i in 0..32 {
+            Index::insert(&mut slots, i, 0);
+        }
+        let mut index = Index { pending: Some(END) };
+        for i in (0..3).rev() {
+            index.dirty(&mut slots, SocketHandle(i));
+        }
+        assert!(!Index::apply_pending(&mut slots, index.pending.unwrap()));
+        assert_eq!(slots[0].links.bucket, END);
+        assert_eq!(slots[1].links.bucket, 0);
     }
 }

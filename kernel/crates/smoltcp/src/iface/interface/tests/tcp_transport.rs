@@ -1145,5 +1145,20 @@ fn indexed_tcp_ingress_preserves_first_match_after_mutation_and_reuse() {
         assert_eq!(set.add(make(iface.context(), 40103)), first);
         assert_eq!(lookup(&mut set, iface.context(), 40102), None);
         assert_eq!(lookup(&mut set, iface.context(), 40103), Some(first));
+
+        // Bulk replacement forces a rebuild, with the oldest slots at
+        // the tail. Remove those first, then reuse one before lookup.
+        for (_, socket) in set.iter_mut() {
+            *socket = crate::socket::Socket::Tcp(make(iface.context(), 40000));
+        }
+        assert_eq!(lookup(&mut set, iface.context(), 40000), Some(handles[0]));
+        for &h in handles[..64].iter().rev() {
+            set.remove(h);
+        }
+        assert_eq!(set.add(make(iface.context(), 40001)), handles[0]);
+        assert_eq!(lookup(&mut set, iface.context(), 40000), Some(handles[64]));
+        assert_eq!(lookup(&mut set, iface.context(), 40001), Some(handles[0]));
+        set.remove(handles[64]);
+        assert_eq!(lookup(&mut set, iface.context(), 40000), Some(handles[65]));
     }
 }

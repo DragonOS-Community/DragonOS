@@ -10,7 +10,7 @@ use crate::libs::spinlock::SpinLock;
 use crate::mm::allocator::page_frame::PageFrameCount;
 use crate::mm::page::{allocate_registered_intrinsic_unevictable_pages_exact, PageFlags};
 use crate::mm::MemoryManagementArch;
-use crate::perf::util::{LostSamples, PerfProbeArgs, PerfSample, SampleHeader};
+use crate::perf::util::PerfProbeArgs;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -395,4 +395,47 @@ impl PerfEventOps for BpfPerfEvent {
 
 pub fn perf_event_open_bpf(args: PerfProbeArgs) -> BpfPerfEvent {
     BpfPerfEvent::new(args)
+}
+
+/// The event type in our particular use case will be `PERF_RECORD_SAMPLE` or `PERF_RECORD_LOST`.
+/// `PERF_RECORD_SAMPLE` indicating that there is an actual sample after this header.
+/// And `PERF_RECORD_LOST` indicating that there is a record lost header following the perf event header.
+#[repr(C)]
+#[derive(Debug)]
+pub struct LostSamples {
+    pub header: perf_event_header,
+    pub id: u64,
+    pub count: u64,
+}
+
+impl LostSamples {
+    pub fn as_bytes(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self as *const Self as *const u8, size_of::<Self>()) }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct SampleHeader {
+    pub header: perf_event_header,
+    pub size: u32,
+}
+
+impl SampleHeader {
+    pub fn as_bytes(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self as *const Self as *const u8, size_of::<Self>()) }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct PerfSample<'a> {
+    pub s_hdr: SampleHeader,
+    pub value: &'a [u8],
+}
+
+impl PerfSample<'_> {
+    pub fn calculate_size(value_size: usize) -> usize {
+        size_of::<SampleHeader>() + value_size
+    }
 }

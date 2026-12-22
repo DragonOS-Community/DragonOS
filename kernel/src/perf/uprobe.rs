@@ -10,19 +10,14 @@
 //!   [`UprobePerfCallBack`] guarantees the BPF entry `pt_regs.rip = break_address()` (the original probe address,
 //!   review F5: never expose the XOL slot address).
 
-use super::{MemoryAllocationError, Result};
-use crate::arch::interrupt::TrapFrame;
-use crate::arch::kprobe::KProbeContext;
-use crate::bpf::prog::BpfProg;
+use super::Result;
 use crate::filesystem::page_cache::PageCache;
-use crate::filesystem::vfs::file::File;
 use crate::filesystem::vfs::{
     fcntl::AtFlags,
     utils::{user_resolved_path_at, ResolvedPath},
     FilePrivateData, FileSystem, IndexNode, VFS_MAX_FOLLOW_SYMLINK_TIMES,
 };
-use crate::include::bindings::linux_bpf::{bpf_prog_type, perf_event_attr};
-use crate::libs::casting::DowncastArc;
+use crate::include::bindings::linux_bpf::perf_event_attr;
 use crate::libs::mutex::{Mutex, MutexGuard};
 use crate::mm::ucontext::{
     uprobe_new_consumer_id, uprobe_registry_add, uprobe_registry_quiesce_consumer,
@@ -30,9 +25,8 @@ use crate::mm::ucontext::{
     UprobeConsumerScope, UprobeDefinition, UprobeTaskScope,
 };
 use crate::perf::util::{PerfProbeArgs, PerfProbeConfig};
-use crate::perf::{BasicPerfEbpfCallBack, PerfEventOps};
+use crate::perf::PerfEventOps;
 use crate::process::{ProcessManager, RawPid};
-use crate::rcu::RcuOptionArcSlot;
 use crate::smp::core::smp_get_processor_id;
 use crate::smp::cpu::{smp_cpu_manager, ProcessorId};
 use alloc::string::String;
@@ -43,6 +37,14 @@ use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use system_error::SystemError;
 use uprobe::{CallBackFunc, ProbeArgs};
+#[cfg(feature = "ebpf")]
+use {
+    super::MemoryAllocationError, crate::arch::interrupt::TrapFrame,
+    crate::arch::kprobe::KProbeContext, crate::bpf::prog::BpfProg,
+    crate::filesystem::vfs::file::File, crate::include::bindings::linux_bpf::bpf_prog_type,
+    crate::libs::casting::DowncastArc, crate::perf::BasicPerfEbpfCallBack,
+    crate::rcu::RcuOptionArcSlot,
+};
 
 /// One `perf_event_open(uprobe)` maps to one persistent consumer. Each per-mm site is
 /// owned by the AddressSpace hit table; the consumer only keeps a weak index for close revocation.
@@ -91,9 +93,11 @@ impl UprobePerfEvent {
             return;
         }
         uprobe_registry_remove_consumer(&self.consumer);
+        #[cfg(feature = "ebpf")]
         self.callback.retire_bpf();
     }
 
+    #[cfg(feature = "ebpf")]
     /// JIT-compiles the BPF program and injects it into each per-mm instance's `event_callback`.
     ///
     /// The same `Arc<UprobePerfCallBack>` is shared by all handles (multiple mm / multiple mappings share one JIT
@@ -126,9 +130,11 @@ pub struct UprobePerfCallBack {
     /// Process-context owner of the BPF/JIT allocation. The published RCU slot
     /// below contains only a clone, so a hit-side pin can never become the last
     /// reference and run the JIT destructor from exception context.
+    #[cfg(feature = "ebpf")]
     bpf_owner: crate::libs::spinlock::SpinLock<Option<Arc<BasicPerfEbpfCallBack>>>,
     /// Lockless hit-path publication. Writers are serialized by `bpf_owner`;
     /// release closes and drains the consumer epoch before withdrawing it.
+    #[cfg(feature = "ebpf")]
     bpf_callback: RcuOptionArcSlot<BasicPerfEbpfCallBack>,
 }
 
@@ -137,11 +143,14 @@ impl UprobePerfCallBack {
         Self {
             cpu,
             hit_count: AtomicU64::new(0),
+            #[cfg(feature = "ebpf")]
             bpf_owner: crate::libs::spinlock::SpinLock::new(None),
+            #[cfg(feature = "ebpf")]
             bpf_callback: RcuOptionArcSlot::new_none(),
         }
     }
 
+    #[cfg(feature = "ebpf")]
     fn attach_bpf(&self, callback: Arc<BasicPerfEbpfCallBack>) -> Result<()> {
         let mut owner = self.bpf_owner.lock_irqsave();
         if owner.is_some() {
@@ -152,6 +161,7 @@ impl UprobePerfCallBack {
         Ok(())
     }
 
+    #[cfg(feature = "ebpf")]
     fn retire_bpf(&self) {
         let mut owner = self.bpf_owner.lock_irqsave();
         // `release_consumer()` has already closed and drained the consumer
@@ -183,19 +193,28 @@ impl UprobePerfCallBack {
 }
 
 impl CallBackFunc for UprobePerfCallBack {
-    fn call(&self, trap_frame: &dyn ProbeArgs) {
+    fn call(&self, _trap_frame: &dyn ProbeArgs) {
         if self.cpu >= 0 && smp_get_processor_id().data() != self.cpu as u32 {
             return;
         }
-        let Some(bpf_callback) = self.bpf_callback.load() else {
-            self.hit_count.fetch_add(1, Ordering::Relaxed);
-            return;
-        };
+        #[cfg(feature = "ebpf")]
+        if let Some(callback) = self.bpf_callback.load() {
+            if !Self::accept_hit(&callback, _trap_frame) {
+                return;
+            }
+        }
+        self.hit_count.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(feature = "ebpf")]
+impl UprobePerfCallBack {
+    fn accept_hit(bpf_callback: &BasicPerfEbpfCallBack, trap_frame: &dyn ProbeArgs) -> bool {
         // F5: the rip seen by BPF is the original probe address (break_address), not the XOL slot, nor rip+1.
         let probe_addr = trap_frame.break_address();
         let trap_frame = match trap_frame.as_any().downcast_ref::<TrapFrame>() {
             Some(tf) => tf,
-            None => return,
+            None => return false,
         };
         let mut pt_regs = KProbeContext::from(trap_frame);
         pt_regs.rip = probe_addr as u64;
@@ -205,12 +224,9 @@ impl CallBackFunc for UprobePerfCallBack {
                 size_of::<KProbeContext>(),
             )
         };
-        if bpf_callback
+        bpf_callback
             .call_with_result(probe_context)
             .is_some_and(|result| result != 0)
-        {
-            self.hit_count.fetch_add(1, Ordering::Relaxed);
-        }
     }
 }
 
@@ -260,6 +276,7 @@ impl IndexNode for UprobePerfEvent {
 }
 
 impl PerfEventOps for UprobePerfEvent {
+    #[cfg(feature = "ebpf")]
     fn set_bpf_prog(&self, bpf_prog: Arc<File>) -> Result<(), MemoryAllocationError> {
         let _lifecycle = self.lifecycle.lock();
         if self.release_started.load(Ordering::Acquire) {

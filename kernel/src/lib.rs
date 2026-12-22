@@ -63,7 +63,9 @@ mod arch;
 mod libs;
 #[macro_use]
 mod include;
+#[cfg(feature = "ebpf")]
 mod bpf;
+mod cbpf;
 mod cgroup;
 mod debug;
 mod driver; // 如果driver依赖了libs，应该在libs后面导出

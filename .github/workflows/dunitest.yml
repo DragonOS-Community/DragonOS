@@ -9,7 +9,8 @@ on:
 
 env:
   ARCH: x86_64
-  KERNEL_FEATURES: mm_selftest,sched_selftest,cred_selftest
+  # Program load, perf mmap, uprobe and page retirement tests require eBPF.
+  KERNEL_FEATURES: mm_selftest,sched_selftest,cred_selftest,ebpf
   HOME: /root
   # The CI container has no Docker daemon; use the archive-backed manifest.
   ROOTFS_MANIFEST: default

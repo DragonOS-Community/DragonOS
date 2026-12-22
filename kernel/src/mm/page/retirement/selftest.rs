@@ -1246,6 +1246,7 @@ pub(crate) fn report() -> String {
         ("elf_scratch_birth", || {
             Ok(crate::libs::elf::scratch_birth_selftest())
         }),
+        #[cfg(feature = "ebpf")]
         (
             "heap_denied_bpf_program_birth",
             crate::bpf::prog::program_birth_selftest,

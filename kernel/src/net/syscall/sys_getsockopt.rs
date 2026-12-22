@@ -4,7 +4,7 @@ use super::socket_fd::SocketFdRef;
 use crate::arch::interrupt::TrapFrame;
 use crate::arch::syscall::nr::SYS_GETSOCKOPT;
 use crate::arch::MMArch;
-use crate::bpf::classic::{SockFilter, BPF_MAXINSNS};
+use crate::cbpf::{SockFilter, BPF_MAXINSNS};
 use crate::mm::MemoryManagementArch;
 use crate::net::socket::inet::stream::TcpOption;
 use crate::net::socket::packet::packet_option;

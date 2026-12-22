@@ -1,20 +1,23 @@
-use super::{MemoryAllocationError, Result};
-use crate::bpf::prog::BpfProg;
+use super::Result;
 use crate::filesystem::page_cache::PageCache;
-use crate::libs::casting::DowncastArc;
 use crate::libs::mutex::{Mutex, MutexGuard};
 use crate::perf::util::PerfProbeConfig;
-use crate::perf::BasicPerfEbpfCallBack;
 use crate::tracepoint::{TracePoint, TracePointCallBackFunc};
 use crate::{
-    filesystem::vfs::{file::File, FilePrivateData, FileSystem, IndexNode},
+    filesystem::vfs::{FilePrivateData, FileSystem, IndexNode},
     perf::{util::PerfProbeArgs, PerfEventOps},
 };
 use alloc::sync::Arc;
 use alloc::{string::String, vec::Vec};
 use core::any::Any;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 use system_error::SystemError;
+#[cfg(feature = "ebpf")]
+use {
+    super::MemoryAllocationError, crate::bpf::prog::BpfProg, crate::filesystem::vfs::file::File,
+    crate::libs::casting::DowncastArc, crate::perf::BasicPerfEbpfCallBack,
+    core::sync::atomic::AtomicUsize,
+};
 
 pub struct TracepointPerfEvent {
     _args: PerfProbeArgs,
@@ -97,8 +100,10 @@ impl IndexNode for TracepointPerfEvent {
     }
 }
 
+#[cfg(feature = "ebpf")]
 pub struct TracePointPerfCallBack(BasicPerfEbpfCallBack);
 
+#[cfg(feature = "ebpf")]
 impl TracePointPerfCallBack {
     fn call(&self, entry: &[u8]) {
         // rbpf passes an empty context slice as a NULL pointer to the JIT'd
@@ -116,6 +121,7 @@ impl TracePointPerfCallBack {
     }
 }
 
+#[cfg(feature = "ebpf")]
 impl TracePointCallBackFunc for TracePointPerfCallBack {
     fn call(&self, entry: &[u8]) {
         TracePointPerfCallBack::call(self, entry)
@@ -123,6 +129,7 @@ impl TracePointCallBackFunc for TracePointPerfCallBack {
 }
 
 impl PerfEventOps for TracepointPerfEvent {
+    #[cfg(feature = "ebpf")]
     fn set_bpf_prog(&self, bpf_prog: Arc<File>) -> Result<(), MemoryAllocationError> {
         static CALLBACK_ID: AtomicUsize = AtomicUsize::new(0);
 

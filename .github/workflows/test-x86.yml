@@ -9,6 +9,8 @@ on:
 
 env:
   ARCH: x86_64
+  # Keep the syscall suite on the eBPF-free build. Dunitest covers eBPF.
+  KERNEL_EBPF: "0"
   HOME: /root
   DISK_SAVE_MODE: "1"
   # The CI container has no Docker daemon; use the archive-backed manifest.
@@ -38,6 +40,15 @@ jobs:
         run: |
           make clean
           make -j$(nproc) all
+
+      - name: Check that the guest built with KERNEL_EBPF=0 excludes eBPF
+        shell: bash -ileo pipefail {0}
+        run: |
+          nm -C bin/kernel/kernel.elf > "$RUNNER_TEMP/kernel-symbols"
+          if grep -Eq 'rbpf::|dragonos_kernel::bpf::|BasicPerfEbpfCallBack' "$RUNNER_TEMP/kernel-symbols"; then
+            echo "Unexpected eBPF symbols in the guest kernel"
+            exit 1
+          fi
 
       - name: Run syscall test
         id: test-syscall

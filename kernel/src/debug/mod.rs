@@ -1,4 +1,5 @@
 pub mod block;
+#[cfg(feature = "ebpf")]
 pub mod bpf;
 #[cfg(feature = "cred_selftest")]
 pub(crate) mod credentials;

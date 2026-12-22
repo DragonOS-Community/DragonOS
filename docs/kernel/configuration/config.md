@@ -10,6 +10,7 @@ Compile-time feature flags for the kernel are defined under the `[features]` sec
 
 | Feature | Description |
 | --- | --- |
+| `ebpf` | Enables `bpf()`, programs, maps, perf attachments and cgroup device policies. See [eBPF](../trace/eBPF.md) |
 | `fatfs` | Enables FAT filesystem support |
 | `fatfs-secure` | Enables FAT security-related options (depends on `fatfs`) |
 | `kvm` | Enables basic in-kernel KVM virtualization support |
@@ -51,6 +52,7 @@ In addition to Cargo features, you can customize the build via command-line vari
 | Variable | Default | Description |
 | --- | --- | --- |
 | `ARCH` | `x86_64` | Target architecture: `x86_64`, `riscv64`, or `loongarch64` (see [Target Architecture Configuration](/kernel/configuration/arch.html)) |
+| `KERNEL_EBPF` | `1` | Set to `0` to exclude eBPF and retain all other defaults. |
 | `KERNEL_FEATURES` | Empty | Additional kernel Cargo features to enable (comma-separated) |
 | `ROOTFS_MANIFEST` | `ubuntu2404` (`x86_64`)<br>`default` (other archs) | RootFS manifest name under `config/rootfs-manifests/` |
 | `UNWIND_ENABLE` | `yes` (`no` on `loongarch64`) | Whether to enable kernel stack unwinding (`.eh_frame` and `panic=unwind`) |

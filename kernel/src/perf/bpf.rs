@@ -85,7 +85,18 @@ impl RingPage {
         data_size <= capacity
     }
 
+    /// Whether the user has not mapped the ring yet: there is no memory
+    /// behind it.
+    #[inline]
+    fn is_unmapped(&self) -> bool {
+        self.size == 0
+    }
+
     pub fn write_event(&mut self, data: &[u8]) -> Result<()> {
+        if self.is_unmapped() {
+            // As perf_event_output() of Linux without a buffer.
+            return Err(SystemError::ENOSPC);
+        }
         let data_tail = unsafe { &mut (*(self.ptr as *mut perf_event_mmap_page)).data_tail };
         let data_head = unsafe { &mut (*(self.ptr as *mut perf_event_mmap_page)).data_head };
 
@@ -212,6 +223,9 @@ impl RingPage {
     }
 
     pub fn readable(&self) -> bool {
+        if self.is_unmapped() {
+            return false;
+        }
         let data_tail = unsafe { &(*(self.ptr as *mut perf_event_mmap_page)).data_tail };
         let data_head = unsafe { &(*(self.ptr as *mut perf_event_mmap_page)).data_head };
         data_tail != data_head

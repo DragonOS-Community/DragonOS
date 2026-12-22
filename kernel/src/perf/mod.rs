@@ -269,7 +269,10 @@ impl PerfEventInode {
     }
     fn do_poll(&self) -> Result<usize> {
         let mut events = EPollEventType::empty();
-        if self.core.event.readable() {
+        if self.mmap_size() == 0 {
+            // As perf_poll() of Linux for an event without a ring buffer.
+            events |= EPollEventType::EPOLLHUP;
+        } else if self.core.event.readable() {
             events |= EPollEventType::EPOLLIN | EPollEventType::EPOLLRDNORM;
         }
         return Ok(events.bits() as usize);

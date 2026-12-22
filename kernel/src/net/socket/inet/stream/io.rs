@@ -246,14 +246,19 @@ impl TcpSocket {
                 .store(CorkMode::Enabled, Ordering::Release);
             return;
         }
-        self.options
-            .tcp_cork
-            .store(CorkMode::Draining, Ordering::Release);
+        {
+            // Serialize the retry obligation with idle publication.
+            let _guard = self.inner.write();
+            self.options
+                .tcp_cork
+                .store(CorkMode::Draining, Ordering::Release);
+            self.port_owner.activate_poll();
+        }
         // Explicit uncork pushes accepted bytes without consuming SO_ERROR.
         let _ = self.push_cork(cork);
     }
 
-    fn needs_cork_flush(&self) -> bool {
+    pub(super) fn needs_cork_flush(&self) -> bool {
         match self.options.tcp_cork.load(Ordering::Acquire) {
             CorkMode::Off => false,
             CorkMode::Enabled => self.is_send_shutdown(),

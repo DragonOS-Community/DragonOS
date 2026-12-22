@@ -1,23 +1,26 @@
-#![allow(function_casts_as_integer)]
+#![allow(non_upper_case_globals)]
 
 use core::ffi::CStr;
 
+// An empty symbol table, for a kernel that is linked without one: the first
+// link, from which the table is generated. The strong definitions of
+// `kallsyms.o` take the place of these.
 #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
 #[linkage = "weak"]
 #[no_mangle]
-fn kallsyms_address() {}
+static kallsyms_address: u64 = 0;
 #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
 #[linkage = "weak"]
 #[no_mangle]
-fn kallsyms_num() {}
+static kallsyms_num: usize = 0;
 #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
 #[linkage = "weak"]
 #[no_mangle]
-fn kallsyms_names_index() {}
+static kallsyms_names_index: u64 = 0;
 #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
 #[linkage = "weak"]
 #[no_mangle]
-fn kallsyms_names() {}
+static kallsyms_names: u8 = 0;
 
 #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
 extern "C" {
@@ -29,24 +32,12 @@ extern "C" {
 }
 
 unsafe fn symbol_tables() -> (&'static [u64], &'static [u64], *const u8) {
-    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
-    let (addresses, names_index, names, count) = (
-        &raw const kallsyms_address,
-        &raw const kallsyms_names_index,
-        &raw const kallsyms_names,
-        kallsyms_num,
-    );
-    #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
-    let (addresses, names_index, names, count) = (
-        kallsyms_address as *const u64,
-        kallsyms_names_index as *const u64,
-        kallsyms_names as *const u8,
-        kallsyms_num as usize,
-    );
+    // Volatile: the linker decides the value, not the initializer above.
+    let count = core::ptr::read_volatile(&raw const kallsyms_num);
     (
-        core::slice::from_raw_parts(addresses, count),
-        core::slice::from_raw_parts(names_index, count),
-        names,
+        core::slice::from_raw_parts(&raw const kallsyms_address, count),
+        core::slice::from_raw_parts(&raw const kallsyms_names_index, count),
+        &raw const kallsyms_names,
     )
 }
 
@@ -64,7 +55,6 @@ fn runtime_address(address: u64) -> u64 {
 pub unsafe fn lookup_kallsyms(addr: u64, level: i32) -> bool {
     let (kallsyms_address_list, sym_names_index, sym_names) = symbol_tables();
     let sym_num = kallsyms_address_list.len();
-    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
     if sym_num == 0 {
         println!("[{}] function:unknown address:{:#018x}", level, addr);
         return false;
@@ -95,10 +85,7 @@ pub unsafe fn lookup_kallsyms(addr: u64, level: i32) -> bool {
         );
     } else {
         let last_address = runtime_address(kallsyms_address_list[sym_num - 1]);
-        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
         let offset = addr.saturating_sub(last_address);
-        #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
-        let offset = addr - last_address;
         println!(
             "[{}] function:unknown \t(+) {:04} address:{:#018x}",
             level, offset, addr

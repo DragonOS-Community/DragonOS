@@ -33,7 +33,7 @@ impl TryFrom<KprobeInfo> for KprobeBuilder {
                     "register_kprobe: the symbol: {:?} not found",
                     kprobe_info.symbol
                 );
-                return Err(SystemError::ENXIO);
+                return Err(SystemError::ENOENT);
             }
             func_addr.unwrap() as usize
         } else {

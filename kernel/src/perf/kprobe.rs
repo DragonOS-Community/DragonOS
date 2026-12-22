@@ -122,7 +122,7 @@ impl PerfEventOps for KprobePerfEvent {
     }
 }
 
-pub fn perf_event_open_kprobe(args: PerfProbeArgs) -> KprobePerfEvent {
+pub fn perf_event_open_kprobe(args: PerfProbeArgs) -> Result<KprobePerfEvent> {
     let symbol = args.name.clone();
     log::info!("create kprobe for symbol: {symbol}");
     let kprobe_info = KprobeInfo {
@@ -135,9 +135,9 @@ pub fn perf_event_open_kprobe(args: PerfProbeArgs) -> KprobePerfEvent {
         offset: 0,
         enable: false,
     };
-    let kprobe = register_kprobe(kprobe_info).expect("create kprobe failed");
-    KprobePerfEvent {
+    let kprobe = register_kprobe(kprobe_info)?;
+    Ok(KprobePerfEvent {
         _args: args,
         kprobe,
-    }
+    })
 }

@@ -41,6 +41,14 @@ std::string ReadChildren(pid_t tid, size_t chunk = 32) {
     again.append(buf, n);
   EXPECT_EQ(n, 0);
   EXPECT_EQ(again, out);
+  if (out.size() > sizeof(buf)) {
+    const off_t offset = out.size() / 2;
+    EXPECT_EQ(lseek(fd, offset, SEEK_SET), offset);
+    n = read(fd, buf, sizeof(buf));
+    EXPECT_GT(n, 0);
+    if (n > 0)
+      EXPECT_EQ(std::string(buf, n), out.substr(offset, n));
+  }
   close(fd);
   return out;
 }
@@ -143,19 +151,7 @@ TEST(ProcfsChildren, LiveZombieAndReapedChild) {
   EXPECT_EQ(ReadChildren(getpid()), "");
 }
 
-TEST(ProcfsChildren, ManyChildrenSurviveShortReadsAndSeek) {
-  std::vector<std::unique_ptr<Child>> children;
-  std::string expected;
-  for (int i = 0; i < 70; ++i) {
-    auto child = std::make_unique<Child>();
-    ASSERT_GT(child->pid, 0);
-    expected += std::to_string(child->pid) + " ";
-    children.push_back(std::move(child));
-  }
-  EXPECT_EQ(ReadChildren(getpid(), 1), expected);
-}
-
-void CheckThreadChildren(int mode) {
+void CheckThreadChildren(int mode, const std::string &leader = "") {
   ThreadChild data;
   data.mode = mode;
   ASSERT_EQ(pipe(data.report), 0);
@@ -174,7 +170,7 @@ void CheckThreadChildren(int mode) {
       expected += std::to_string(data.sibling) + " ";
     }
     EXPECT_EQ(ReadChildren(data.tid, 1), expected);
-    EXPECT_EQ(ReadChildren(getpid()), "");
+    EXPECT_EQ(ReadChildren(getpid()), leader);
   } else
     ADD_FAILURE() << "worker fork failed";
   EXPECT_EQ(write(data.release[1], "x", 1), 1);
@@ -183,7 +179,7 @@ void CheckThreadChildren(int mode) {
     std::string expected = std::to_string(data.child) + " ";
     if (data.sibling > 0)
       expected += std::to_string(data.sibling) + " ";
-    EXPECT_EQ(ReadChildren(getpid()), expected);
+    EXPECT_EQ(ReadChildren(getpid()), leader + expected);
     kill(data.child, SIGKILL);
     EXPECT_EQ(waitpid(data.child, nullptr, 0), data.child);
   }
@@ -194,7 +190,21 @@ void CheckThreadChildren(int mode) {
   for (int fd : {data.ready[0], data.ready[1], data.release[0], data.release[1],
                  data.report[0], data.report[1]})
     close(fd);
-  EXPECT_EQ(ReadChildren(getpid()), "");
+  EXPECT_EQ(ReadChildren(getpid()), leader);
+}
+
+TEST(ProcfsChildren, ManyChildrenSurviveShortReadsAndSeek) {
+  std::vector<std::unique_ptr<Child>> children;
+  std::string expected;
+  for (int i = 0; i < 70; ++i) {
+    auto child = std::make_unique<Child>();
+    ASSERT_GT(child->pid, 0);
+    expected += std::to_string(child->pid) + " ";
+    children.push_back(std::move(child));
+  }
+  EXPECT_EQ(ReadChildren(getpid(), 1), expected);
+  // The worker's first match follows multiple windows of unrelated children.
+  CheckThreadChildren(0, expected);
 }
 
 TEST(ProcfsChildren, ThreadOwnsChildUntilItExits) { CheckThreadChildren(0); }

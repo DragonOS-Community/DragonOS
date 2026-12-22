@@ -10,14 +10,19 @@ https://github.com/torvalds/linux/blob/v6.6/fs/proc/array.c#L670-L769
 
 ## 实现与生命周期
 
-`ChildrenFileOps` 复用 `proc_read_seq`，每次最多固定 64 个 PID 对象并缓冲其输出，
-支持短读、EOF 和 seek。任务消失时结束枚举，已经缓冲的字节仍可读完。
-与 Linux 一样，并发退出或重新托管期间不保证整个列表是原子快照。
+`ChildrenFileOps` 复用 `proc_seq_operation` 支持短读、EOF 和按字节 seek。
+内部游标记录线程组成员下标和该成员 children 列表的槽位。稳定列表的一次顺序读取
+只遍历每个成员和槽位一次。线程组组长通常保存 fork 产生的索引，重新托管也可能把
+子进程交给其他成员。按 `fork_parent_pcb` 过滤，ptrace 的等待关系不参与判断。
 
-`ProcessControlBlock::child_pids_range()` 扫描同一线程组维护的 children 索引，
-通过 `fork_parent_pcb` 按具体父线程过滤。关系检查与 PID 对象固定在现有
-`PTRACE_RELATION_LOCK` 事务内完成，格式化发生在释放关系锁之后。
-ptrace 的等待关系不参与自然子进程列表。
+每次获取 `PTRACE_RELATION_LOCK` 最多检查一个成员的 32 个槽位。通过目标任务
+取得共享 PID namespace，避免访问已分离 PID 的兄弟线程。挂载视图与该 namespace
+相同则直接使用索引中的编号，否则在锁内转换。栈上暂存 32 个编号，解锁后直接写入
+可复用的 seq 缓冲区。整批都属于其他线程时继续扫描。无需分配线程组快照、
+每批 PID 向量或逐项字符串，也不增加进程常驻字段。
+
+目标任务消失时结束枚举，已缓冲字节仍可读完。与 Linux 一样，跨批次的退出和
+重新托管可能改变列表位置，读取不保证原子快照。
 
 `CLONE_PARENT`/`CLONE_THREAD` 和非组长线程 exec 的身份交接必须分别继承
 `wait_parent_pcb` 与 `fork_parent_pcb`，不能用组长级 `real_parent_pcb` 覆盖它们。
@@ -28,7 +33,7 @@ ptrace 的等待关系不参与自然子进程列表。
 `user/apps/tests/dunitest/suites/normal/procfs_children.cc` 覆盖：
 
 - 活跃、僵尸与已回收子进程。
-- 70 个子进程跨输出分片，单字节读取与回卷。
+- 70 个子进程跨输出分片，单字节读取、回卷和跨越无匹配分片。
 - 非组长线程 fork 及退出后的重新托管。
 - `CLONE_PARENT` 和非组长 exec 保持父线程归属。
 - 私有 PID namespace 内重新挂载 proc 后的 ID 转换。

@@ -40,7 +40,7 @@ use crate::{
     process::{
         cred::{cred_cap_issubset, Cred, INIT_CRED, SUID_DUMPABLE, SUID_DUMP_DISABLE},
         kthread::WorkerPrivate,
-        namespace::{ipc_namespace::IpcNamespace, nsproxy::NsProxy},
+        namespace::{ipc_namespace::IpcNamespace, nsproxy::NsProxy, pid_namespace::PidNamespace},
         pid::{Pid, PidLink, PidType},
         resource::{RLimit64, RLimitID, RUsage},
         AtomicProcessFlags, AtomicRawPid, ExitState, KernelStack, ProcessBasicInfo, ProcessCpuTime,
@@ -1724,48 +1724,58 @@ impl ProcessControlBlock {
         ptrace::tracees_of(&this)
     }
 
-    /// Enumerate a bounded slice of this thread's natural child processes.
-    ///
-    /// The per-group `children` lists are indexes, not thread ownership. The
-    /// thread-level natural parent is `fork_parent_pcb`, which also follows
-    /// reparent/de_thread and is independent of the ptrace wait relationship.
-    /// Pin PID objects while holding the same relationship lock used to publish
-    /// fork, reparent and release, so PID reuse cannot change an emitted ID.
+    /// Scan one bounded window of a group member's child index. Fork normally
+    /// publishes on the leader, but reparenting may publish on another member.
+    /// Resume at the physical slot even when no child belongs to this thread.
     pub(crate) fn child_pids_range(
         self: &Arc<Self>,
-        skip: usize,
-        limit: usize,
-    ) -> Result<Vec<Arc<Pid>>, SystemError> {
-        let owners = ProcessManager::thread_group_tasks_snapshot(self.clone());
-        let mut result = Vec::new();
-        result.try_reserve(limit).map_err(|_| SystemError::ENOMEM)?;
+        view: &Arc<PidNamespace>,
+        (member, slot): (usize, usize),
+        out: &mut [RawPid],
+    ) -> (usize, Option<(usize, usize)>) {
         let _relations = PTRACE_RELATION_LOCK.lock_irqsave();
-        let mut position = 0;
-        for owner in owners {
-            let ns = owner.active_pid_ns();
-            for nr in owner.children.read().iter().copied() {
-                let Some(child) = ProcessManager::find_task_by_pid_ns(nr, &ns) else {
-                    continue;
-                };
-                if !child
-                    .fork_parent_pcb()
-                    .is_some_and(|parent| Arc::ptr_eq(&parent, self))
-                {
-                    continue;
-                }
-                let Some(pid) = child.task_pid_ptr(PidType::PID) else {
-                    continue;
-                };
-                if position >= skip {
-                    if result.len() == limit {
-                        return Ok(result);
-                    }
-                    result.push(pid);
-                }
-                position += 1;
+        // A proc lookup can race with PID detachment. All members share this
+        // namespace, including siblings whose PID has already been detached.
+        let Some(ns) = self.try_active_pid_ns() else {
+            return (0, None);
+        };
+        let leader = ProcessManager::thread_group_leader_of(self);
+        let threads = leader.threads_read_irqsave();
+        let members = threads.group_tasks();
+        let next_member = (member < members.len()).then_some((member + 1, 0));
+        let owner = if member == 0 {
+            None
+        } else {
+            let Some(task) = members.get(member - 1).and_then(Weak::upgrade) else {
+                return (0, next_member);
+            };
+            Some(task)
+        };
+        drop(threads);
+        let owner = owner.as_ref().unwrap_or(&leader);
+        let local = Arc::ptr_eq(&ns, view);
+        let children = owner.children.read();
+        let end = children.len().min(slot + out.len());
+        let mut count = 0;
+        for &nr in children.get(slot..end).unwrap_or_default() {
+            let Some(pid) = ns.find_pid_in_ns(nr) else {
+                continue;
+            };
+            let Some(child) = pid.pid_task(PidType::PID) else {
+                continue;
+            };
+            // A tracer can change the wait parent independently of ownership.
+            if Weak::ptr_eq(&child.fork_parent_pcb.read(), &self.self_ref) {
+                out[count] = if local { nr } else { pid.pid_nr_ns(view) };
+                count += 1;
             }
         }
-        Ok(result)
+        let next = if end < children.len() {
+            Some((member, end))
+        } else {
+            next_member
+        };
+        (count, next)
     }
 
     pub fn fork_parent_pcb(&self) -> Option<Arc<ProcessControlBlock>> {

@@ -1,9 +1,6 @@
 //! /proc/<pid>/task/<tid>/children: the named thread's natural children.
 
-use alloc::{
-    format,
-    sync::{Arc, Weak},
-};
+use alloc::sync::{Arc, Weak};
 use system_error::SystemError;
 
 use crate::{
@@ -18,6 +15,7 @@ use crate::{
         vfs::{FilePrivateData, IndexNode, InodeMode, OpenFileBehavior},
     },
     libs::mutex::MutexGuard,
+    process::RawPid,
 };
 
 #[derive(Debug)]
@@ -57,18 +55,43 @@ impl FileOps for ChildrenFileOps {
                 // get_children_pid() returns NULL once the named task is gone.
                 return Ok(None);
             };
-            // Bound both pinned PIDs and rendered bytes (at most 64 u32 IDs).
-            const SLICE_CHILDREN: usize = 64;
-            let start = cursor.unwrap_or(0);
-            let children = parent.child_pids_range(start, SLICE_CHILDREN)?;
-            for pid in &children {
-                // IDs belong to the proc mount's namespace, not the reader's.
-                let nr = pid.pid_nr_ns(self.target.view_pid_ns());
-                out.extend_from_slice(format!("{} ", nr.data()).as_bytes());
+            // The opaque seq cursor packs two indices, each bounded by the
+            // PID space. Only byte positions are exposed to userspace.
+            let pos = cursor.unwrap_or_default();
+            let mut position = (pos >> 32, pos & u32::MAX as usize);
+            let mut ids = [RawPid::new(0); 32];
+            loop {
+                let (count, next) =
+                    parent.child_pids_range(self.target.view_pid_ns(), position, &mut ids);
+                // Empty slices mean EOF to proc_seq_operation. Skip windows
+                // owned by other threads, releasing the lock between scans.
+                if count == 0 {
+                    let Some(resume) = next else { return Ok(None) };
+                    position = resume;
+                    continue;
+                }
+                // A decimal PID and the trailing space fit in eleven bytes.
+                out.try_reserve(count * 11)
+                    .map_err(|_| SystemError::ENOMEM)?;
+                for id in &ids[..count] {
+                    append_pid(out, id.data());
+                }
+                return Ok(next.map(|(member, slot)| (member << 32) | slot));
             }
-            // Like Linux's positional fallback, concurrent removal can skip a
-            // child between slices. No atomic tree snapshot is promised.
-            Ok((children.len() == SLICE_CHILDREN).then_some(start + children.len()))
         })
     }
+}
+
+fn append_pid(out: &mut alloc::vec::Vec<u8>, mut nr: usize) {
+    let mut digits = [b' '; 11];
+    let mut start = digits.len() - 1;
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (nr % 10) as u8;
+        nr /= 10;
+        if nr == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&digits[start..]);
 }

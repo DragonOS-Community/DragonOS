@@ -150,7 +150,9 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
     }
 
     pub(in crate::iface) fn due_item(&mut self, handle: SocketHandle) -> (&mut Item<'a>, usize) {
-        let item = self.sockets[handle.0].inner.as_mut().unwrap();
+        let slots = &mut self.sockets[..];
+        self.lookup.dirty(slots, handle);
+        let item = slots[handle.0].inner.as_mut().unwrap();
         item.invalidate_poll_idle();
         (item, handle.0 + 1)
     }
@@ -356,12 +358,12 @@ mod tests {
 
             set.record_deadline(handle, None);
             calls.store(0, Relaxed);
-            assert!(set.select_mut::<tcp::Socket>(|_| None).is_none());
+            assert!(set.select_mut::<tcp::Socket>(true, |_| None).is_none());
             assert_eq!(calls.swap(0, Relaxed), 1);
             assert_eq!(set.earliest_deadline(), Ok(None));
             calls.store(0, Relaxed);
             let (selected, _) = set
-                .select_mut::<tcp::Socket>(|slots| {
+                .select_mut::<tcp::Socket>(true, |slots| {
                     SocketSet::tcp_sockets(slots).next().map(|(h, _)| h)
                 })
                 .unwrap();

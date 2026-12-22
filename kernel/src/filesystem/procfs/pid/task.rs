@@ -4,6 +4,7 @@
 
 use super::{
     cgroup::CgroupFileOps,
+    children::ChildrenFileOps,
     fd::FdDirOps,
     fdinfo::FdInfoDirOps,
     mem::MemFileOps,
@@ -217,6 +218,9 @@ impl TidDirOps {
         // the named task for ownership and the group leader for score data.
         ("cgroup", |ops, parent| {
             CgroupFileOps::new_inode(ops.target.clone(), parent)
+        }),
+        ("children", |ops, parent| {
+            ChildrenFileOps::new_inode(ops.target.clone(), parent)
         }),
         ("stat", |ops, parent| {
             StatFileOps::new_inode(ops.target.clone(), super::stat::StatScope::Thread, parent)

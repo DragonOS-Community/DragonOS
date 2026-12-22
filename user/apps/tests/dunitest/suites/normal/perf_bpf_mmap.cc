@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <linux/perf_event.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -44,6 +45,23 @@ int OpenBpfOutputEvent() {
 
 void* Map(int fd, size_t length) {
     return mmap(nullptr, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+}
+
+// Without a mapping there is no ring to read the state of.
+TEST(PerfBpfMmap, PollBeforeMmapReportsHangup) {
+    const size_t length = 2 * static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    FdGuard fd(OpenBpfOutputEvent());
+    ASSERT_GE(fd.Get(), 0) << Error();
+
+    struct pollfd event {fd.Get(), POLLIN, 0};
+    ASSERT_EQ(poll(&event, 1, 0), 1) << Error();
+    EXPECT_EQ(event.revents, POLLHUP);
+
+    void* ring = Map(fd.Get(), length);
+    ASSERT_NE(ring, MAP_FAILED) << Error();
+    EXPECT_EQ(poll(&event, 1, 0), 0) << Error();
+    EXPECT_EQ(event.revents, 0);
+    EXPECT_EQ(munmap(ring, length), 0) << Error();
 }
 
 TEST(PerfBpfMmap, GeometrySharingAndFailedRequestIsolation) {

@@ -7,12 +7,7 @@ use core::sync::atomic::{AtomicU8, Ordering};
 
 use system_error::SystemError;
 
-use crate::init::{
-    boot_params,
-    cmdline::{
-        kenrel_cmdline_param_manager, KernelCmdlineKV, KernelCmdlineParameter, KCMDLINE_PARAM_KV,
-    },
-};
+use crate::init::{boot_params, cmdline::kenrel_cmdline_param_manager};
 
 /// 全局内核日志级别配置
 ///
@@ -172,19 +167,12 @@ impl KernelLogLevel {
     }
 }
 
-/// loglevel命令行参数处理
-///
-/// 支持格式：loglevel=N (N=0-8)
-/// 示例：loglevel=4 只输出ERROR及更严重的日志
-/// 示例：loglevel=8 输出DEBUG及以上级别的日志
-#[linkme::distributed_slice(KCMDLINE_PARAM_KV)]
-static LOGLEVEL_PARAM: KernelCmdlineParameter = KernelCmdlineParameter::KV(KernelCmdlineKV {
-    name: "loglevel",
-    value: None,
-    initialized: false,
-    supplied: false,
-    default: "7",
-});
+// loglevel命令行参数处理
+//
+// 支持格式：loglevel=N (N=0-8)
+// 示例：loglevel=4 只输出ERROR及更严重的日志
+// 示例：loglevel=8 输出DEBUG及以上级别的日志
+kernel_cmdline_param_kv!(LOGLEVEL_PARAM, loglevel, "7");
 
 kernel_cmdline_param_arg!(QUIET_PARAM, quiet, false, false);
 

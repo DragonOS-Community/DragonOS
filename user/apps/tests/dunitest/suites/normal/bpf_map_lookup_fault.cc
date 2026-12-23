@@ -250,6 +250,50 @@ TEST_F(BpfMapLookup, HashUpdateCapacityAndIteration) {
     EXPECT_EQ(EEXIST, update(BPF_NOEXIST));
 }
 
+TEST_F(BpfMapLookup, HashPrefetchedSuccessorSurvivesDeletion) {
+    union bpf_attr create{};
+    create.map_type = BPF_MAP_TYPE_HASH;
+    create.key_size = create.value_size = sizeof(uint32_t);
+    create.max_entries = 3;
+    map_ = static_cast<int>(Bpf(BPF_MAP_CREATE, &create));
+    ASSERT_GE(map_, 0);
+
+    uint32_t key = 0, value = 17, next = 0;
+    union bpf_attr elem{};
+    elem.map_fd = static_cast<uint32_t>(map_);
+    elem.key = reinterpret_cast<uint64_t>(&key);
+    elem.value = reinterpret_cast<uint64_t>(&value);
+    union bpf_attr cursor{};
+    cursor.map_fd = elem.map_fd;
+    cursor.next_key = reinterpret_cast<uint64_t>(&next);
+    for (bool take_value : {false, true}) {
+        for (key = 1; key <= create.max_entries; ++key)
+            ASSERT_EQ(0, Bpf(BPF_MAP_UPDATE_ELEM, &elem));
+
+        cursor.key = 0;
+        ASSERT_EQ(0, Bpf(BPF_MAP_GET_NEXT_KEY, &cursor));
+        cursor.key = elem.key;
+        key = next;
+        ASSERT_EQ(0, Bpf(BPF_MAP_GET_NEXT_KEY, &cursor));
+        if (take_value) {
+            ASSERT_EQ(0, Bpf(kBpfMapLookupAndDeleteElem, &elem));
+        } else {
+            union bpf_attr del{};
+            del.map_fd = elem.map_fd;
+            del.key = elem.key;
+            ASSERT_EQ(0, Bpf(BPF_MAP_DELETE_ELEM, &del));
+        }
+        const uint32_t removed = key;
+        key = next;
+        ASSERT_EQ(0, Bpf(BPF_MAP_GET_NEXT_KEY, &cursor));
+        EXPECT_NE(removed, next);
+        EXPECT_NE(key, next);
+        ASSERT_EQ(0, Bpf(kBpfMapLookupAndDeleteElem, &elem));
+        key = next;
+        ASSERT_EQ(0, Bpf(kBpfMapLookupAndDeleteElem, &elem));
+    }
+}
+
 TEST_F(BpfMapLookup, HashLookupAndDeleteReturnsRemovedValue) {
     union bpf_attr create{};
     create.map_type = BPF_MAP_TYPE_HASH;

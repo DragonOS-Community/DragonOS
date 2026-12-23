@@ -15,7 +15,7 @@ exclude = ["crates/pvm-bootstrap", "crates/smoltcp"]
 
 [features]
 default = ["base", "ebpf"]
-ebpf = ["dep:rbpf", "dep:bpf-verifier", "dep:indexmap"]
+ebpf = ["dep:rbpf", "dep:bpf-verifier"]
 # Keep the other defaults together so disabling eBPF preserves them.
 base = ["fatfs", "kvm", "fatfs-secure", "static_keys_test", "kstack_protect"]
 pvm = []
@@ -70,7 +70,6 @@ elf = { version = "=0.7.2", default-features = false }
 fdt = { git = "https://git.mirrors.dragonos.org.cn/DragonOS-Community/fdt", rev = "9862813020" }
 # 一个no_std的hashmap、hashset
 hashbrown = { version = "=0.14.5", features = ["raw"] }
-indexmap = { version = "=2.8.0", default-features = false, optional = true }
 allocator-api2 = { version = "=0.2.21", default-features = false, features = ["alloc"] }
 ida = { path = "crates/ida" }
 jhash = { path = "crates/rust-jhash" }

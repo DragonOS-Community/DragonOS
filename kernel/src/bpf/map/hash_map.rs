@@ -3,18 +3,15 @@ use crate::bpf::map::util::BpfMapUpdateElemFlags as Flags;
 use crate::bpf::map::{BpfCallBackFn, BpfMapCommonOps, BpfMapMeta};
 use crate::mm::percpu::{PerCpu, PerCpuVar};
 use crate::smp::cpu::ProcessorId;
-use alloc::vec::Vec;
+use alloc::{collections::BTreeMap, vec::Vec};
 use core::fmt::Debug;
-use hashbrown::hash_map::DefaultHashBuilder;
-use indexmap::IndexMap;
+use core::ops::Bound::{Included, Unbounded};
 use system_error::SystemError;
 
-/// Dense indices let GET_NEXT_KEY advance without rescanning the map.
-/// Iteration order is unspecified, so removal can swap in the last entry.
 #[derive(Debug)]
 pub struct BpfHashMap {
     max_entries: usize,
-    data: IndexMap<Vec<u8>, Vec<u8>, DefaultHashBuilder>,
+    data: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 impl BpfHashMap {
@@ -24,7 +21,7 @@ impl BpfHashMap {
         }
         Ok(Self {
             max_entries: attr.max_entries as usize,
-            data: IndexMap::default(),
+            data: BTreeMap::new(),
         })
     }
 
@@ -35,7 +32,6 @@ impl BpfHashMap {
         }
         let key = copy_bytes(key)?;
         let value = copy_bytes(value)?;
-        self.data.try_reserve(1).map_err(|_| SystemError::ENOMEM)?;
         self.data.insert(key, value);
         Ok(())
     }
@@ -77,7 +73,7 @@ impl BpfMapCommonOps for BpfHashMap {
     }
 
     fn delete_elem(&mut self, key: &[u8]) -> Result<()> {
-        self.data.swap_remove(key).ok_or(SystemError::ENOENT)?;
+        self.data.remove(key).ok_or(SystemError::ENOENT)?;
         Ok(())
     }
 
@@ -98,17 +94,26 @@ impl BpfMapCommonOps for BpfHashMap {
     }
 
     fn lookup_and_delete_elem(&mut self, key: &[u8], value: &mut [u8]) -> Result<()> {
-        let removed = self.data.swap_remove(key).ok_or(SystemError::ENOENT)?;
+        let removed = self.data.remove(key).ok_or(SystemError::ENOENT)?;
         value.copy_from_slice(&removed);
         Ok(())
     }
 
     fn get_next_key(&self, key: Option<&[u8]>, next_key: &mut [u8]) -> Result<()> {
-        // Linux restarts at the first key if the requested key disappeared.
-        let index = key
-            .and_then(|k| self.data.get_index_of(k))
-            .map_or(0, |i| i + 1);
-        let (next, _) = self.data.get_index(index).ok_or(SystemError::ENOENT)?;
+        // Seek directly to the cursor. Deleting a previous key must not
+        // change the order of the remaining keys during a walk.
+        let entry = match key {
+            Some(key) => {
+                let mut range = self.data.range::<[u8], _>((Included(key), Unbounded));
+                match range.next() {
+                    Some((found, _)) if found.as_slice() == key => range.next(),
+                    // Linux restarts at the first key for an unknown cursor.
+                    _ => self.data.first_key_value(),
+                }
+            }
+            None => self.data.first_key_value(),
+        };
+        let (next, _) = entry.ok_or(SystemError::ENOENT)?;
         next_key.copy_from_slice(next);
         Ok(())
     }
@@ -153,7 +158,7 @@ impl BpfMapCommonOps for PerCpuHashMap {
     }
     fn delete_elem(&mut self, key: &[u8]) -> Result<()> {
         // A miss in the current CPU's table does not imply a global miss.
-        self.per_cpu_maps.get_mut().data.swap_remove(key);
+        self.per_cpu_maps.get_mut().data.remove(key);
         Ok(())
     }
     fn for_each_elem(&mut self, cb: BpfCallBackFn, ctx: *const u8, flags: u64) -> Result<u32> {

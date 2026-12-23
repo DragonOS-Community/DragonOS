@@ -17,9 +17,7 @@ mod util;
 pub(crate) use util::{PERF_TYPE_KPROBE, PERF_TYPE_UPROBE};
 
 use crate::filesystem::anon_inode::{anon_inode_metadata, anon_inode_path, AnonInodeFs};
-use crate::filesystem::epoll::event_poll::EPollItemList;
-#[cfg(feature = "ebpf")]
-use crate::filesystem::epoll::event_poll::EventPoll;
+use crate::filesystem::epoll::event_poll::{EPollItemList, EventPoll};
 use crate::filesystem::epoll::{EPollEventType, EPollItem};
 use crate::filesystem::page_cache::PageCache;
 use crate::filesystem::vfs::file::{File, FileFlags};
@@ -149,7 +147,6 @@ impl PerfEventInode {
         }
         return Ok(events.bits() as usize);
     }
-    #[cfg(feature = "ebpf")]
     fn epoll_callback(&self) -> Result<()> {
         let pollflag = EPollEventType::from_bits_truncate(self.do_poll()? as u32);
         // 唤醒epoll中等待的进程

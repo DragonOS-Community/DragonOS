@@ -101,10 +101,11 @@ int LoadNamedProgram(const char* name, const void* license) {
 // A load result: the returned fd (or -1) and the errno the kernel reported.
 class LoadedProgram {
  public:
-  explicit LoadedProgram(std::vector<bpf_insn> instructions) {
+  explicit LoadedProgram(std::vector<bpf_insn> instructions, uint32_t flags = 0) {
     static constexpr char kLicense[] = "GPL";
     union bpf_attr attr{};
     attr.prog_type = BPF_PROG_TYPE_SOCKET_FILTER;
+    attr.prog_flags = flags;
     attr.insn_cnt = static_cast<uint32_t>(instructions.size());
     attr.insns = reinterpret_cast<uintptr_t>(instructions.data());
     attr.license = reinterpret_cast<uintptr_t>(kLicense);
@@ -260,6 +261,8 @@ TEST_F(BpfProgLoadTest, MalformedSecondSlotIsRejected) {
   // A reserved offset in the first slot is invalid too (`check_ld_imm()`).
   ExpectFailure(LoadedProgram({LdDwImm(0, 0, 7), LdDwImmHigh(0), Exit()}), EINVAL);
 }
+
+#include "bpf_linux_basic.inc"
 
 TEST_F(BpfProgLoadTest, GenericImm64IsAccepted) {
   LoadedProgram program({LdDwImm(0, 0x11223344), LdDwImmHigh(0x55667788), MovR0(0), Exit()});

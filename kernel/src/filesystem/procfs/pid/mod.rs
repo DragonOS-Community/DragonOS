@@ -9,7 +9,7 @@ use crate::{
             },
             Builder,
         },
-        vfs::{IndexNode, InodeMode},
+        vfs::{permission::PermissionMask, IndexNode, InodeMode, Metadata},
     },
     process::{
         namespace::pid_namespace::PidNamespace,
@@ -368,6 +368,21 @@ impl PidDirOps {
 }
 
 impl DirOps for PidDirOps {
+    fn check_dac_permission(
+        &self,
+        metadata: &Metadata,
+        mask: PermissionMask,
+    ) -> Result<(), SystemError> {
+        // Check the original PID before walking even a cached child. The
+        // directory itself can still be stat'ed after the task is reaped.
+        self.get_process().ok_or(SystemError::ESRCH)?;
+        crate::process::ProcessManager::current_cred().inode_permission(metadata, mask.bits())
+    }
+
+    fn before_read_dir(&self) -> Result<(), SystemError> {
+        self.get_process().map(|_| ()).ok_or(SystemError::ENOENT)
+    }
+
     fn owner(&self) -> Option<(usize, usize)> {
         self.target.directory_owner_uid_gid()
     }

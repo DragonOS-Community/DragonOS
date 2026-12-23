@@ -1,11 +1,14 @@
 #include <gtest/gtest.h>
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/sched.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mount.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -119,7 +122,92 @@ bool run_namespace_thread(NamespaceThreadResult* result) {
     return pthread_join(thread, nullptr) == 0;
 }
 
+void expect_reaped_directory(int dir) {
+    struct stat st = {};
+    EXPECT_EQ(0, fstat(dir, &st));
+    for (const char* name : {"status", "cmdline"}) {
+        EXPECT_EQ(-1, fstatat(dir, name, &st, 0)) << name;
+        EXPECT_EQ(ESRCH, errno) << name;
+    }
+    const int fd = openat(dir, "status", O_RDONLY);
+    EXPECT_EQ(-1, fd);
+    EXPECT_EQ(ESRCH, errno);
+    if (fd >= 0) {
+        close(fd);
+    }
+    // libc readdir translates ENOENT to end of directory.
+    char buf[1024];
+    EXPECT_EQ(-1, syscall(SYS_getdents64, dir, buf, sizeof(buf)));
+    EXPECT_EQ(ENOENT, errno);
+}
+
 }  // namespace
+
+TEST(ProcPidReuseCache, DirectorySurvivesZombieButRejectsLookupAfterReap) {
+    int release = -1;
+    const pid_t child = fork_waiting_child(&release);
+    ASSERT_GT(child, 0);
+    const auto name = std::to_string(child);
+    const auto path = "/proc/" + name;
+    const int dir = open(path.c_str(), O_RDONLY | O_DIRECTORY);
+    close(release);
+    EXPECT_TRUE(wait_for_zombie(child));
+    struct stat st = {};
+    EXPECT_EQ(0, fstatat(dir, "status", &st, 0));
+    release_child(child, -1);
+    ASSERT_GE(dir, 0);
+    expect_reaped_directory(dir);
+    close(dir);
+    EXPECT_EQ(-1, stat(path.c_str(), &st));
+    EXPECT_EQ(ENOENT, errno);
+    DIR* root = opendir("/proc");
+    ASSERT_NE(nullptr, root);
+    errno = 0;
+    while (auto* entry = readdir(root)) {
+        EXPECT_NE(name, entry->d_name);
+    }
+    EXPECT_EQ(0, errno);
+    closedir(root);
+}
+
+TEST(ProcPidReuseCache, RetainedDirectoryUsesMountPidNamespace) {
+    const pid_t outer = fork();
+    ASSERT_GE(outer, 0);
+    if (outer == 0) {
+        if (unshare(CLONE_NEWNS | CLONE_NEWPID) != 0 ||
+            mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) != 0) {
+            _exit(1);
+        }
+        const pid_t init = fork();
+        if (init == 0) {
+            if (mount("proc", "/proc", "proc", 0, nullptr) != 0 || getpid() != 1) {
+                _exit(2);
+            }
+            int release = -1;
+            const pid_t child = fork_waiting_child(&release);
+            if (child <= 1) {
+                _exit(3);
+            }
+            const auto path = "/proc/" + std::to_string(child);
+            const int dir = open(path.c_str(), O_RDONLY | O_DIRECTORY);
+            struct stat st = {};
+            EXPECT_EQ(0, fstatat(dir, "status", &st, 0));
+            release_child(child, release);
+            expect_reaped_directory(dir);
+            close(dir);
+            _exit(HasFailure() ? 4 : 0);
+        }
+        int status = 0;
+        if (init < 0 || waitpid(init, &status, 0) != init || !WIFEXITED(status)) {
+            _exit(5);
+        }
+        _exit(WEXITSTATUS(status));
+    }
+    int status = 0;
+    ASSERT_EQ(outer, waitpid(outer, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(0, WEXITSTATUS(status));
+}
 
 TEST(ProcPidReuseCache, NumericProcDirRefreshesAfterPidReuse) {
     int first_release = -1;
@@ -135,7 +223,9 @@ TEST(ProcPidReuseCache, NumericProcDirRefreshesAfterPidReuse) {
         << "initial read of " << status_path << " failed: errno=" << errno << " ("
         << strerror(errno) << ")";
 
+    const int old_dir = open(("/proc/" + std::to_string(first)).c_str(), O_RDONLY | O_DIRECTORY);
     release_child(first, first_release);
+    ASSERT_GE(old_dir, 0);
 
     int reused_release = -1;
     // Linux cyclic allocation does not promise reuse within 128 forks.
@@ -143,11 +233,14 @@ TEST(ProcPidReuseCache, NumericProcDirRefreshesAfterPidReuse) {
     // a non-portable allocator timing assumption.
     const pid_t reused = fork_waiting_child(&reused_release, first);
     if (reused < 0 && (errno == EPERM || errno == ENOSYS)) {
+        close(old_dir);
         GTEST_SKIP() << "deterministic PID reuse needs clone3 set_tid privilege";
     }
 
     ASSERT_EQ(first, reused) << "test requires PID reuse to exercise cached /proc/<pid> inode";
 
+    expect_reaped_directory(old_dir);
+    close(old_dir);
     status.clear();
     ASSERT_TRUE(read_text_file(status_path, &status))
         << "read after PID reuse should refresh stale /proc/<pid> cache: errno=" << errno << " ("

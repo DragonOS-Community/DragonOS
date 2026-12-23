@@ -53,6 +53,11 @@ const ARRAY: TestMap = TestMap {
     writable: true,
 };
 
+const PER_CPU_ARRAY: TestMap = TestMap {
+    kind: MapKind::PerCpuArray,
+    ..ARRAY
+};
+
 const EXIT: Slot = [0x95, 0, 0, 0, 0, 0, 0, 0];
 const ZERO: Slot = [0xb7, 0, 0, 0, 0, 0, 0, 0];
 const MAP: Slot = [0x18, 0x11, 0, 0, 0, 0, 0, 0];
@@ -112,6 +117,7 @@ fn lookup_refines_spilled_aliases_and_the_null_return() {
     ];
     let stats = verify(&program, &ARRAY).unwrap();
     assert_eq!(stats.stack_depth, 16);
+    assert_eq!(verify(&program, &PER_CPU_ARRAY).unwrap(), stats);
     // Both failed lookups share the same return path. The saved R0 there
     // must be scalar zero, with no third spill buffer for the second edge.
     let shared = [
@@ -161,6 +167,13 @@ fn direct_values_use_the_resolved_offset_and_permissions() {
         EXIT,
     ];
     assert_eq!(verify(&program, &ARRAY).unwrap().peak_heap_bytes, 0);
+    assert_eq!(
+        verify(&program, &PER_CPU_ARRAY).unwrap_err(),
+        VerifyError {
+            pc: 0,
+            kind: ErrorKind::InvalidEncoding,
+        }
+    );
     let read_only = TestMap {
         writable: false,
         ..ARRAY
@@ -191,7 +204,13 @@ fn update_reads_the_entire_value_and_clobbers_arguments() {
         value_size: 16,
         ..ARRAY
     };
-    assert_eq!(verify(&program, &array).unwrap().stack_depth, 16);
+    let stats = verify(&program, &array).unwrap();
+    assert_eq!(stats.stack_depth, 16);
+    let per_cpu = TestMap {
+        kind: MapKind::PerCpuArray,
+        ..array
+    };
+    assert_eq!(verify(&program, &per_cpu).unwrap(), stats);
     program[10] = [0xbf, 0x40, 0, 0, 0, 0, 0, 0];
     assert_eq!(verify(&program, &array).unwrap_err().pc, 10);
     program[1] = ZERO;

@@ -1,7 +1,7 @@
 //! Syscall tracepoints aligned with Linux 6.6 `include/trace/events/syscalls.h`.
 //!
-//! Raw ABI (BPF ctx) layout, byte-identical to Linux
-//! `struct trace_event_raw_sys_enter/exit`:
+//! Syscall payload offsets match Linux syscall_trace_enter/exit and
+//! perf_call_bpf_enter/exit on 64-bit architectures.
 //!
 //! sys_enter:
 //! ```text
@@ -13,12 +13,14 @@
 //!
 //! sys_exit:
 //! ```text
-//! offset 0..8 : struct trace_entry
-//! offset 8    : long ret
+//! offset 0..8   : struct trace_entry
+//! offset 8      : int id (syscall nr, 4 bytes)
+//! offset 12..16 : padding
+//! offset 16     : long ret
 //! ```
 //!
 //! DragonOS packs the payload after the 8-byte `TraceEntry`, so an explicit
-//! padding field keeps `args` at offset 16 exactly like Linux.
+//! padding field keeps `args` and `ret` at offset 16 exactly like Linux.
 
 use crate::unsafe_define_event_trace;
 
@@ -55,16 +57,20 @@ unsafe_define_event_trace!(
 unsafe_define_event_trace!(
     sys_exit_execve,
     TP_system(syscalls),
-    TP_PROTO(ret: i64),
+    TP_PROTO(id: i32, ret: i64),
     TP_STRUCT__entry {
+        id: i32,
+        __pad: u32,
         ret: i64,
     },
     TP_fast_assign {
+        id: id,
+        __pad: 0,
         ret: ret,
     },
     TP_ident(__entry),
     TP_printk({
-        format!("ret: {}", __entry.ret)
+        format!("id: {}, ret: {}", __entry.id, __entry.ret)
     })
 );
 

@@ -186,7 +186,7 @@ impl Syscall {
                 if dispatch_nr == SYS_EXECVE {
                     // Match Linux sys_exit: the traced `ret` is the raw
                     // syscall return value (-errno on failure).
-                    trace::trace_sys_exit_execve(ret_value);
+                    trace::trace_sys_exit_execve(SYS_EXECVE as i32, ret_value);
                 }
             } else {
                 // fallback: an unregistered or unknown syscall.

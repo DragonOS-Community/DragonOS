@@ -6,16 +6,11 @@
 
 use alloc::{collections::VecDeque, vec::Vec};
 
-use smoltcp::{
-    phy::PacketMeta,
-    wire::{IpAddress, IpEndpoint},
-};
+use smoltcp::wire::{IpAddress, IpEndpoint};
 
 use crate::{libs::mutex::Mutex, net::socket::recv_buffer::ReceiveAttempt};
 
-/// The copied length, original length and identity of one accepted datagram.
-/// Keep the receive metadata separate from the owned queue storage.
-type ReceivedDatagram = (usize, usize, IpEndpoint, IpEndpoint, i32, PacketMeta);
+use super::inner::UdpReceived;
 
 #[derive(Clone, Copy, Debug)]
 struct ConnectedPeer {
@@ -28,7 +23,6 @@ pub(super) struct UdpRxDatagram {
     pub source: IpEndpoint,
     pub destination: IpEndpoint,
     pub ifindex: i32,
-    pub meta: PacketMeta,
     pub payload: Vec<u8>,
     accounted_bytes: usize,
 }
@@ -124,7 +118,6 @@ impl UdpReceiveQueue {
         source: IpEndpoint,
         destination: IpEndpoint,
         ifindex: i32,
-        meta: PacketMeta,
         payload: &[u8],
     ) -> bool {
         let accounted_bytes = payload
@@ -169,7 +162,6 @@ impl UdpReceiveQueue {
             source,
             destination,
             ifindex,
-            meta,
             payload: owned,
             accounted_bytes,
         });
@@ -193,27 +185,29 @@ impl UdpReceiveQueue {
         buf: &mut [u8],
         peek: bool,
         capacity: usize,
-    ) -> Option<ReceiveAttempt<ReceivedDatagram>> {
+    ) -> Option<ReceiveAttempt<UdpReceived>> {
         let mut state = self.state.lock();
         let packet = state.packets.front()?;
         let copy_len = core::cmp::min(capacity, packet.payload.len());
-        if buf.len() < copy_len {
-            return Some(ReceiveAttempt::NeedBuffer(copy_len));
-        }
-        buf[..copy_len].copy_from_slice(&packet.payload[..copy_len]);
-        let result = (
-            copy_len,
-            packet.payload.len(),
-            packet.source,
-            packet.destination,
-            packet.ifindex,
-            packet.meta,
-        );
-        if !peek {
+        let mut received = UdpReceived {
+            owned: None,
+            copied: copy_len,
+            original_len: packet.payload.len(),
+            source: packet.source,
+            destination: packet.destination,
+            ifindex: packet.ifindex,
+        };
+        if peek {
+            if buf.len() < copy_len {
+                return Some(ReceiveAttempt::NeedBuffer(copy_len));
+            }
+            buf[..copy_len].copy_from_slice(&packet.payload[..copy_len]);
+        } else {
             let packet = state.packets.pop_front().unwrap();
             state.bytes -= packet.accounted_bytes;
+            received.owned = Some(packet.payload);
         }
-        Some(ReceiveAttempt::Ready(result))
+        Some(ReceiveAttempt::Ready(received))
     }
 }
 

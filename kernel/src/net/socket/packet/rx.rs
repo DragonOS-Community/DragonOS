@@ -1018,14 +1018,13 @@ impl PacketSocket {
             n
         })
     }
-    pub(super) fn recv_packet_from(
+    pub(super) fn recv_packet_into(
         &self,
-        buf: &mut [u8],
         flags: PMSG,
+        copy: impl FnOnce(&[u8]) -> Result<usize, SystemError>,
     ) -> Result<(usize, Endpoint), SystemError> {
         let packet = self.wait_dequeue(flags)?;
-        let n = buf.len().min(packet.data.len());
-        buf[..n].copy_from_slice(&packet.data[..n]);
+        let n = copy(&packet.data)?;
         let mut ll = LinkLayerEndpoint::new(packet.metadata.ifindex as usize);
         ll.addr[..6].copy_from_slice(&packet.metadata.src_mac);
         ll.protocol = packet.metadata.protocol;
@@ -1052,8 +1051,8 @@ impl PacketSocket {
             return Err(SystemError::EINVAL);
         }
         let packet = self.wait_dequeue(flags)?;
-        let copy_len = capacity.min(packet.data.len());
-        iovs.scatter_exact(&packet.data[..copy_len])?;
+        let mut dst = crate::syscall::user_buffer::UserBuffer::new_vectored(iovs, capacity);
+        let copy_len = super::super::recv_buffer::copy_record(&mut dst, &packet.data)?;
         if !msg.msg_name.is_null() {
             let full = core::mem::size_of::<SockAddrLl>();
             let n = (msg.msg_namelen as usize).min(full);

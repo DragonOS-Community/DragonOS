@@ -1,8 +1,10 @@
+use crate::net::socket::endpoint::{Endpoint, InetEndpoint};
 use crate::net::socket::timeout::SocketTimeout;
+use crate::syscall::user_buffer::UserBuffer;
 use smoltcp::wire::{IpAddress, IpProtocol, IpVersion};
 use system_error::SystemError;
 
-use crate::net::socket::recv_buffer::{ReceiveAttempt, RecvBuffer};
+use crate::net::socket::recv_buffer::{copy_record, ReceiveAttempt, RecvBuffer};
 use crate::net::socket::unix::utils::CmsgBuffer;
 use crate::net::socket::utils::extract_src_addr_from_ip_header;
 use crate::net::socket::utils::{IPV4_MIN_HEADER_LEN, IPV6_HEADER_LEN};
@@ -14,22 +16,22 @@ use super::loopback::loopback_rx_mem_cost;
 use super::packet::ipv6_udp_checksum;
 use super::{RawSocket, RawSocketOptions};
 
-/// Scalar receives copy a prefix directly; recvmsg stages the actual complete
-/// IP packet for checksum verification and ancillary header parsing.
+/// Kernel slices accept a prefix. User receives retain an owned packet
+/// or snapshot the transport ring before releasing its guard.
 enum RawReceiveTarget<'a> {
     Buffer(&'a mut [u8]),
-    Staged(&'a mut RecvBuffer),
+    Record(&'a mut RecvBuffer),
 }
 
 impl RawReceiveTarget<'_> {
     fn needs_buffer(&self, packet_len: usize) -> bool {
-        matches!(self, Self::Staged(buffer) if buffer.capacity() < packet_len)
+        matches!(self, Self::Record(buffer) if buffer.capacity() < packet_len)
     }
 
     fn copy_packet(&mut self, packet: &[u8]) -> usize {
         let output = match self {
             Self::Buffer(buffer) => &mut **buffer,
-            Self::Staged(buffer) => buffer.bytes_mut(packet.len()),
+            Self::Record(buffer) => buffer.bytes_mut(packet.len()),
         };
         let copied = output.len().min(packet.len());
         output[..copied].copy_from_slice(&packet[..copied]);
@@ -38,10 +40,18 @@ impl RawReceiveTarget<'_> {
 }
 
 struct RawReceived {
+    owned: Option<crate::driver::net::PacketBuffer>,
     copied: usize,
-    original_len: usize,
     source: IpAddress,
     ifindex: u32,
+}
+
+impl RawReceived {
+    fn packet<'a>(&'a self, scratch: &'a RecvBuffer) -> &'a [u8] {
+        self.owned
+            .as_deref()
+            .unwrap_or_else(|| scratch.bytes(self.copied))
+    }
 }
 
 #[repr(C)]
@@ -131,13 +141,13 @@ impl RawSocket {
             if let Some(packet) = queue.pkts.front() {
                 // Ingress already applied address, ICMP and checksum admission.
                 // Do not reinterpret queued packets after socket options change.
-                if target.needs_buffer(packet.bytes.len()) {
-                    return Ok(ReceiveAttempt::NeedBuffer(packet.bytes.len()));
-                }
                 if peek {
+                    if target.needs_buffer(packet.bytes.len()) {
+                        return Ok(ReceiveAttempt::NeedBuffer(packet.bytes.len()));
+                    }
                     let received = RawReceived {
+                        owned: None,
                         copied: target.copy_packet(&packet.bytes),
-                        original_len: packet.bytes.len(),
                         source: self.packet_source(&packet.bytes),
                         ifindex: packet.ingress_ifindex,
                     };
@@ -150,10 +160,16 @@ impl RawSocket {
                     .bytes
                     .saturating_sub(loopback_rx_mem_cost(packet.bytes.len()));
                 drop(queue);
+                let source = self.packet_source(&packet.bytes);
+                let original_len = packet.bytes.len();
+                let (copied, owned) = match target {
+                    RawReceiveTarget::Buffer(_) => (target.copy_packet(&packet.bytes), None),
+                    RawReceiveTarget::Record(_) => (original_len, Some(packet.bytes)),
+                };
                 return Ok(ReceiveAttempt::Ready(RawReceived {
-                    copied: target.copy_packet(&packet.bytes),
-                    original_len: packet.bytes.len(),
-                    source: self.packet_source(&packet.bytes),
+                    owned,
+                    copied,
+                    source,
                     ifindex: packet.ingress_ifindex,
                 }));
             }
@@ -183,8 +199,8 @@ impl RawSocket {
                     return Ok(ReceiveAttempt::NeedBuffer(packet.len()));
                 }
                 let received = RawReceived {
+                    owned: None,
                     copied: target.copy_packet(packet),
-                    original_len: packet.len(),
                     source: self.packet_source(packet),
                     ifindex,
                 };
@@ -205,7 +221,7 @@ impl RawSocket {
         result
     }
 
-    fn recv_packet_staged(
+    fn recv_packet_record(
         &self,
         buffer: &mut RecvBuffer,
         flags: PMSG,
@@ -214,7 +230,7 @@ impl RawSocket {
         let mut timeout = SocketTimeout::new(self.recv_timeout());
         loop {
             match self.try_recv_packet(
-                &mut RawReceiveTarget::Staged(buffer),
+                &mut RawReceiveTarget::Record(buffer),
                 flags.contains(PMSG::PEEK),
             ) {
                 Ok(ReceiveAttempt::Ready(received)) => return Ok(received),
@@ -248,11 +264,11 @@ impl RawSocket {
             }
             IpVersion::Ipv6 => {
                 let mut buffer = RecvBuffer::default();
-                let received = self.recv_packet_staged(&mut buffer, PMSG::DONTWAIT)?;
+                let received = self.recv_packet_record(&mut buffer, PMSG::DONTWAIT)?;
                 let recv_size = received.copied;
                 let src_addr = received.source;
                 let ifindex = received.ifindex;
-                let tmp = buffer.bytes(recv_size);
+                let tmp = received.packet(&buffer);
                 let start = IPV6_HEADER_LEN.min(recv_size);
                 let payload = &tmp[start..recv_size];
                 let to_copy = core::cmp::min(payload.len(), user_buf.len());
@@ -496,47 +512,44 @@ impl RawSocket {
             );
         }
 
-        let user_len = iovs.total_len();
-        let mut buffer = RecvBuffer::default();
-        let received = self.recv_packet_staged(&mut buffer, flags)?;
-        let recv_size = received.copied;
-        let src_addr = received.source;
-        let ingress_ifindex = received.ifindex;
-        let tmp = buffer.bytes(recv_size);
+        let mut dst = UserBuffer::new_vectored(iovs, iovs.total_len());
+        let (n, _) = self.recv_user_record(&mut dst, flags, Some(msg))?;
+        Ok(n)
+    }
 
-        // IPv4: 向用户返回整个 IPv4 包(含 IPv4 头)。
-        // IPv6: 向用户仅返回 payload（不含 IPv6 固定头）。
-        let (user_data, full_user_len) = match self.ip_version {
-            IpVersion::Ipv4 => (&tmp[..recv_size], recv_size),
-            IpVersion::Ipv6 => {
-                let start = IPV6_HEADER_LEN.min(recv_size);
-                let payload = &tmp[start..recv_size];
-                (payload, payload.len())
-            }
+    pub(super) fn recv_user_record(
+        &self,
+        dst: &mut UserBuffer<'_>,
+        flags: PMSG,
+        msg: Option<&mut crate::net::posix::MsgHdr>,
+    ) -> Result<(usize, Endpoint), SystemError> {
+        let mut scratch = RecvBuffer::default();
+        let received = self.recv_packet_record(&mut scratch, flags)?;
+        let packet = received.packet(&scratch);
+        // IPv6 raw sockets omit the fixed header, including in MSG_TRUNC.
+        let payload = match self.ip_version {
+            IpVersion::Ipv4 => packet,
+            IpVersion::Ipv6 => &packet[IPV6_HEADER_LEN.min(packet.len())..],
         };
-        let user_recv_size = full_user_len.min(user_len);
-        iovs.scatter_exact(&user_data[..user_recv_size])?;
-
-        msg.msg_flags = if user_recv_size < full_user_len {
-            PMSG::TRUNC.bits() as i32
+        let copied = copy_record(dst, payload)?;
+        if let Some(msg) = msg {
+            msg.msg_flags = if copied < payload.len() {
+                PMSG::TRUNC.bits() as i32
+            } else {
+                0
+            };
+            self.fill_peer_addr(msg, received.source, received.ifindex)?;
+            msg.msg_controllen =
+                self.build_recv_cmsgs(msg, packet, packet.len(), received.ifindex)?;
+        }
+        let source = InetEndpoint::from(smoltcp::wire::IpEndpoint::new(received.source, 0))
+            .with_scope(received.ifindex);
+        let len = if flags.contains(PMSG::TRUNC) {
+            payload.len()
         } else {
-            0
+            copied
         };
-
-        // 填充 peer 地址
-        self.fill_peer_addr(msg, src_addr, ingress_ifindex)?;
-
-        // 构建控制消息
-        msg.msg_controllen = self.build_recv_cmsgs(msg, tmp, recv_size, ingress_ifindex)?;
-
-        Ok(if flags.contains(PMSG::TRUNC) {
-            match self.ip_version {
-                IpVersion::Ipv4 => received.original_len,
-                IpVersion::Ipv6 => received.original_len.saturating_sub(IPV6_HEADER_LEN),
-            }
-        } else {
-            user_recv_size
-        })
+        Ok((len, Endpoint::ip(source)))
     }
 
     pub fn validate_sendto_addr(

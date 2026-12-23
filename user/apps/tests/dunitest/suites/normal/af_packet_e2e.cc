@@ -1226,6 +1226,11 @@ TEST(AfPacketE2E, OutgoingRawFilterPreservesInlineVlanHeader) {
               static_cast<ssize_t>(sizeof(frame)))
         << ErrnoString(errno);
 
+    uint8_t prefix[8]{};
+    ASSERT_EQ(static_cast<ssize_t>(sizeof(frame)),
+              recv(receiver.Get(), prefix, sizeof(prefix), MSG_PEEK | MSG_TRUNC));
+    EXPECT_EQ(0, std::memcmp(prefix, frame, sizeof(prefix)));
+
     uint8_t received[sizeof(frame)]{};
     struct sockaddr_ll from{};
     socklen_t from_len = sizeof(from);

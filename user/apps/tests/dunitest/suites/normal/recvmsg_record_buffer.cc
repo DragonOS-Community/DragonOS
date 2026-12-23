@@ -8,6 +8,7 @@
 #include <vector>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <chrono>
 #include <unistd.h>
 
@@ -67,6 +68,25 @@ class RecvmsgRecordBuffer : public testing::TestWithParam<int> {
     int descriptors_[2] = {-1, -1};
     void* memory_ = MAP_FAILED;
 };
+TEST_P(RecvmsgRecordBuffer, ScalarPeekAndVectoredReadShareOneRecord) {
+    constexpr char payload[] = "one record";
+    constexpr ssize_t size = sizeof(payload);
+    ASSERT_EQ(size, send(descriptors_[0], payload, size, 0));
+    pollfd ready{descriptors_[1], POLLIN, 0};
+    ASSERT_EQ(1, poll(&ready, 1, 2000));
+    char prefix[3]{};
+    ASSERT_EQ(size, recv(descriptors_[1], prefix, sizeof(prefix), MSG_PEEK | MSG_TRUNC));
+    EXPECT_EQ(0, memcmp(prefix, payload, sizeof(prefix)));
+    ASSERT_EQ(0, read(descriptors_[1], memory_, 0));
+    char first[2]{};
+    iovec parts[] = {{first, sizeof(first)}, {nullptr, 0}, {memory_, kLargeCapacity}};
+    ASSERT_EQ(size, readv(descriptors_[1], parts, 3)) << strerror(errno);
+    EXPECT_EQ(0, memcmp(first, payload, sizeof(first)));
+    EXPECT_EQ(0, memcmp(memory_, payload + sizeof(first), size - sizeof(first)));
+    EXPECT_EQ(-1, Receive(1));
+    EXPECT_EQ(EAGAIN, errno);
+}
+
 TEST_P(RecvmsgRecordBuffer, SmallRecordDoesNotAllocateAdvertisedCapacity) {
     constexpr char payload[] = "record";
     ASSERT_EQ(static_cast<ssize_t>(sizeof(payload)),
@@ -415,6 +435,18 @@ class RecvmsgRawRecord : public testing::Test {
     }
     int raw_ = -1, receiver_ = -1, sender_ = -1;
 };
+TEST_F(RecvmsgRawRecord, ScalarTruncationKeepsIpv4HeaderAndPeek) {
+    unsigned char prefix[2]{};
+    ASSERT_EQ(32, recv(raw_, prefix, sizeof(prefix), MSG_PEEK | MSG_TRUNC));
+    EXPECT_EQ(4, prefix[0] >> 4);
+    unsigned char packet[32]{};
+    ASSERT_EQ(32, read(raw_, packet, sizeof(packet)));
+    EXPECT_EQ(0, memcmp(prefix, packet, sizeof(prefix)));
+    EXPECT_EQ(0, memcmp(packet + 28, "raw", 4));
+    EXPECT_EQ(-1, Receive(1, 0));
+    EXPECT_EQ(EAGAIN, errno);
+}
+
 TEST_F(RecvmsgRawRecord, PeekPreservesWholePacket) {
     EXPECT_EQ(32, Receive(4096, MSG_PEEK));
     EXPECT_EQ(32, Receive(4096, 0)) << strerror(errno);
@@ -487,6 +519,17 @@ class RecvmsgRawIpv6Record : public testing::Test {
     uint16_t destination_port_ = 0;
     void* memory_ = MAP_FAILED;
 };
+
+TEST_F(RecvmsgRawIpv6Record, ScalarPeekAndConsumeExcludeIpv6Header) {
+    unsigned char prefix[4]{};
+    ASSERT_EQ(static_cast<ssize_t>(kDatagramLength),
+              recv(raw_, prefix, sizeof(prefix), MSG_PEEK | MSG_TRUNC));
+    ASSERT_EQ(static_cast<ssize_t>(kDatagramLength), recv(raw_, memory_, kLargeCapacity, 0));
+    EXPECT_EQ(0, memcmp(prefix, memory_, sizeof(prefix)));
+    EXPECT_EQ(0, memcmp(static_cast<char*>(memory_) + 8, kPayload, sizeof(kPayload)));
+    EXPECT_EQ(-1, recv(raw_, prefix, sizeof(prefix), MSG_DONTWAIT));
+    EXPECT_EQ(EAGAIN, errno);
+}
 
 TEST_F(RecvmsgRawIpv6Record, PeekTruncationAndZeroIovExcludeIpv6Header) {
     iovec vector{memory_, kLargeCapacity};

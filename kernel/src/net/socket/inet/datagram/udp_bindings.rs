@@ -81,7 +81,6 @@ impl smoltcp::iface::UdpIngressHandler for NetnsUdpIngress {
                         src,
                         ingress_ifindex,
                         is_broadcast,
-                        meta,
                         payload,
                     );
                 }
@@ -96,17 +95,13 @@ impl smoltcp::iface::UdpIngressHandler for NetnsUdpIngress {
             // Never fall back to its single-socket inventory for multicast.
             netns
                 .udp_bindings()
-                .deliver_ingress(dest, src, ingress_ifindex, false, meta, payload);
+                .deliver_ingress(dest, src, ingress_ifindex, false, payload);
             return smoltcp::iface::UdpIngressResult::Consumed;
         }
-        if netns.udp_bindings().deliver_ingress(
-            dest,
-            src,
-            ingress_ifindex,
-            is_broadcast,
-            meta,
-            payload,
-        ) {
+        if netns
+            .udp_bindings()
+            .deliver_ingress(dest, src, ingress_ifindex, is_broadcast, payload)
+        {
             smoltcp::iface::UdpIngressResult::Consumed
         } else {
             smoltcp::iface::UdpIngressResult::NotHandled
@@ -322,7 +317,6 @@ impl UdpBindingTable {
         src: IpEndpoint,
         ifindex: i32,
         is_broadcast: bool,
-        meta: PacketMeta,
         payload: &[u8],
     ) -> bool {
         let candidates = match self.match_bindings(dest.addr, dest.port, src, ifindex) {
@@ -342,7 +336,6 @@ impl UdpBindingTable {
                         src,
                         dest,
                         ifindex,
-                        meta,
                         payload,
                     );
                 }
@@ -354,21 +347,15 @@ impl UdpBindingTable {
                     src,
                     dest,
                     ifindex,
-                    meta,
                     payload,
                 );
             }
         } else {
             let chosen = choose_unicast_socket(&candidates, dest, src);
             if let Some(socket) = chosen {
-                socket.socket.inject_ingress_packet(
-                    socket.generation,
-                    src,
-                    dest,
-                    ifindex,
-                    meta,
-                    payload,
-                );
+                socket
+                    .socket
+                    .inject_ingress_packet(socket.generation, src, dest, ifindex, payload);
             }
         }
         true

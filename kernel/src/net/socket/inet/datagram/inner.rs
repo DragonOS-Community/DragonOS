@@ -23,6 +23,9 @@ pub const DEFAULT_TX_BUF_SIZE: usize = 128 * 1024; // 128 KB
 
 /// Identity belongs to the accepted datagram, never to a later binding.
 pub(super) struct UdpReceived {
+    // A consumed socket-wide datagram owns its bytes. PEEK and the
+    // smoltcp ring instead snapshot into the supplied destination.
+    pub owned: Option<alloc::vec::Vec<u8>>,
     pub copied: usize,
     pub source: smoltcp::wire::IpEndpoint,
     pub original_len: usize,
@@ -45,6 +48,7 @@ fn receive(
     }
     buf[..copied].copy_from_slice(&payload[..copied]);
     let result = UdpReceived {
+        owned: None,
         copied,
         source: meta.endpoint,
         original_len: payload.len(),

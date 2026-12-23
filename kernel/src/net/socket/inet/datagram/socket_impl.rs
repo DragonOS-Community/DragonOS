@@ -1,9 +1,59 @@
 use super::*;
 use crate::net::socket::timeout::SocketTimeout;
 use crate::net::socket::SocketInodeMetadata;
+use crate::syscall::user_buffer::UserBuffer;
 use smoltcp::phy::EMPTY_ROUTE_COOKIE;
 
 impl UdpSocket {
+    /// None denotes shutdown after draining the queue. A zero-length
+    /// datagram still carries a source and is returned as Some.
+    fn recv_user_record(
+        &self,
+        dst: &mut UserBuffer<'_>,
+        flags: PMSG,
+    ) -> Result<Option<inner::UdpReceived>, SystemError> {
+        let nonblock = self.is_nonblock() || flags.contains(PMSG::DONTWAIT);
+        let mut timeout = SocketTimeout::new(self.recv_timeout());
+        // User capacity is independent of the storage admitted for this record.
+        let buf_cap = dst.len();
+        let mut buf = RecvBuffer::default();
+
+        let peek = flags.contains(PMSG::PEEK);
+        let mut received = loop {
+            let storage_capacity = buf.capacity();
+            match self.try_recv_record(buf.bytes_mut(storage_capacity), peek, buf_cap) {
+                Ok(ReceiveAttempt::Ready(received)) => break received,
+                Ok(ReceiveAttempt::NeedBuffer(required)) => {
+                    // The attempt has released queue, inner and socket-set guards.
+                    // Admission can recover here without replaying a receive.
+                    buf.prepare(required)?;
+                }
+                Err(SystemError::EAGAIN_OR_EWOULDBLOCK) if !nonblock => {
+                    if self.shutdown.load(Ordering::Acquire) & 0x01 != 0 {
+                        return Ok(None);
+                    }
+                    timeout.wait_io(&self.wait_queue, || self.can_recv())?;
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let owned = received.owned.take();
+        let bytes = owned
+            .as_deref()
+            .unwrap_or_else(|| buf.bytes(received.copied));
+        crate::net::socket::recv_buffer::copy_record(dst, bytes)?;
+        Ok(Some(received))
+    }
+
+    fn shutdown_peer(&self) -> Result<IpEndpoint, SystemError> {
+        if let Some(UdpInner::Bound(bound)) = self.inner.read().as_ref() {
+            if let Ok(remote) = bound.remote_endpoint() {
+                return Ok(remote);
+            }
+        }
+        Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
+    }
+
     /// Keep the socket's address family at the name-query ABI boundary while
     /// routing and receive matching continue to use normalized IPv4 endpoints.
     fn name_endpoint(&self, mut endpoint: IpEndpoint) -> Endpoint {
@@ -386,15 +436,30 @@ impl Socket for UdpSocket {
         }
     }
 
-    fn read_to_user_buffer(
+    fn read_to_user_buffer(&self, dst: &mut UserBuffer<'_>) -> Result<usize, SystemError> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        Ok(self
+            .recv_user_record(dst, PMSG::empty())?
+            .map_or(0, |record| record.copied))
+    }
+
+    fn recv_from_user_buffer(
         &self,
-        user_buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,
-    ) -> Result<usize, SystemError> {
-        crate::net::socket::base::read_to_user_buffer_via_kernel_buf(
-            self,
-            user_buffer,
-            self.recv_buffer_size(),
-        )
+        buffer: &mut UserBuffer<'_>,
+        flags: PMSG,
+    ) -> Result<(usize, Endpoint), SystemError> {
+        crate::net::socket::recv_buffer::check_record_buffer(buffer)?;
+        let Some(received) = self.recv_user_record(buffer, flags)? else {
+            return Ok((0, self.name_endpoint(self.shutdown_peer()?)));
+        };
+        let source = crate::net::socket::endpoint::InetEndpoint::from(received.source)
+            .with_scope(received.ifindex as u32);
+        Ok((
+            Self::recv_return_len(received.copied, received.original_len, flags),
+            Endpoint::ip(source),
+        ))
     }
 
     fn recv_from(
@@ -436,13 +501,7 @@ impl Socket for UdpSocket {
                     Err(SystemError::EAGAIN_OR_EWOULDBLOCK) => {
                         // If shutdown and no data available, return EOF
                         if is_recv_shutdown {
-                            // If connected, return EOF with remote endpoint
-                            if let Some(UdpInner::Bound(bound)) = self.inner.read().as_ref() {
-                                if let Ok(remote) = bound.remote_endpoint() {
-                                    return Ok((0, self.name_endpoint(remote)));
-                                }
-                            }
-                            return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
+                            return Ok((0, self.name_endpoint(self.shutdown_peer()?)));
                         }
                         timeout.wait_io(&self.wait_queue, || self.can_recv())?;
                         // log::debug!("UdpSocket::recv_from: wake up");
@@ -616,15 +675,6 @@ impl Socket for UdpSocket {
         flags: PMSG,
         iovs: &crate::syscall::iov::IoVecs,
     ) -> Result<usize, SystemError> {
-        let nonblock = self.is_nonblock() || flags.contains(PMSG::DONTWAIT);
-        let mut timeout = SocketTimeout::new(self.recv_timeout());
-        // log::debug!(
-        //     "recv_msg: msg_name={:?}, msg_namelen={}, flags={:?}",
-        //     msg.msg_name,
-        //     msg.msg_namelen,
-        //     flags
-        // );
-
         // Handle MSG_ERRQUEUE for socket error queue
         if flags.contains(PMSG::ERRQUEUE) {
             let entry = self
@@ -646,41 +696,17 @@ impl Socket for UdpSocket {
             return entry.recv_msg_with_options(msg, options, iovs);
         }
 
-        // User capacity is independent of the storage admitted for this record.
-        let buf_cap = iovs.total_len();
-        let mut buf = RecvBuffer::default();
-
-        // Receive data from socket
-        let peek = flags.contains(PMSG::PEEK);
-        let received = loop {
-            let storage_capacity = buf.capacity();
-            match self.try_recv_record(buf.bytes_mut(storage_capacity), peek, buf_cap) {
-                Ok(ReceiveAttempt::Ready(received)) => break received,
-                Ok(ReceiveAttempt::NeedBuffer(required)) => {
-                    // The attempt has released queue, inner and socket-set guards.
-                    // Admission can recover here without replaying a receive.
-                    buf.prepare(required)?;
-                }
-                Err(SystemError::EAGAIN_OR_EWOULDBLOCK) if !nonblock => {
-                    if self.shutdown.load(Ordering::Acquire) & 0x01 != 0 {
-                        let inner = self.inner.read();
-                        if let Some(UdpInner::Bound(bound)) = inner.as_ref() {
-                            if let Ok(remote) = bound.remote_endpoint() {
-                                break inner::UdpReceived {
-                                    copied: 0,
-                                    source: remote,
-                                    original_len: 0,
-                                    destination: IpEndpoint::new(self.unspecified_addr(), 0),
-                                    ifindex: 0,
-                                };
-                            }
-                        }
-                        return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
-                    }
-                    timeout.wait_io(&self.wait_queue, || self.can_recv())?;
-                }
-                Err(error) => return Err(error),
-            }
+        let mut dst = UserBuffer::new_vectored(iovs, iovs.total_len());
+        let received = match self.recv_user_record(&mut dst, flags)? {
+            Some(record) => record,
+            None => inner::UdpReceived {
+                owned: None,
+                copied: 0,
+                source: self.shutdown_peer()?,
+                original_len: 0,
+                destination: IpEndpoint::new(self.unspecified_addr(), 0),
+                ifindex: 0,
+            },
         };
         let copy_len = received.copied;
         let orig_len = received.original_len;
@@ -694,9 +720,6 @@ impl Socket for UdpSocket {
         //     recv_size,
         //     src_endpoint
         // );
-
-        // Scatter received data to user iovecs
-        iovs.scatter_exact(buf.bytes(copy_len))?;
 
         // Write source address if requested
         if !msg.msg_name.is_null() {
@@ -719,7 +742,7 @@ impl Socket for UdpSocket {
         let cmsg_len = msg.msg_controllen;
         msg.msg_controllen = 0;
         msg.msg_flags = 0;
-        if orig_len > buf_cap {
+        if orig_len > copy_len {
             msg.msg_flags |= PMSG::TRUNC.bits() as i32;
         }
         if cmsg_len > 0 {

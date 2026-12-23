@@ -4,6 +4,14 @@
 > 
 > Email: chenlinfeng25@outlook.com
 
+## 编译开关
+
+DragonOS 默认启用 eBPF。执行 `make kernel KERNEL_EBPF=0` 可单独关闭它，保留其他默认功能。可以同时追加功能，例如 `make kernel KERNEL_EBPF=0 KERNEL_FEATURES=pvm`。直接使用 Cargo 时传入 `--no-default-features --features base`。dunitest CI 显式启用 eBPF，x86 系统调用集成测试用关闭配置。
+
+关闭时，`bpf()` 返回 `ENOSYS`，内核不编译 eBPF 验证器、解释器、JIT、映射、perf 程序挂载和 cgroup 设备程序。seccomp 和经典套接字过滤仍使用独立的 cBPF 实现，普通 uprobe 计数仍可用。
+
+依赖 cgroup 设备策略的运行时必须检查策略安装结果。若无法安装必要的策略，应停止启动相应工作负载。启用 eBPF 前请评估程序来源和加载权限，此开关不会增强验证器。
+
 ## 概述
 
 eBPF 是一项革命性的技术，起源于 Linux 内核，它可以在特权上下文中（如操作系统内核）运行沙盒程序。它用于安全有效地扩展内核的功能，而无需通过更改内核源代码或加载内核模块的方式来实现。

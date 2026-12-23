@@ -44,6 +44,7 @@ pub(super) fn mknod_and_notify(
             if !capable(CAPFlags::CAP_MKNOD) {
                 return Err(SystemError::EPERM);
             }
+            #[cfg(feature = "ebpf")]
             crate::bpf::check_device_permission(kind, dev, 1)?;
         }
     }

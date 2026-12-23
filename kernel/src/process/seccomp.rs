@@ -11,7 +11,7 @@ use core::sync::atomic::Ordering;
 use log::warn;
 use system_error::SystemError;
 
-use crate::bpf::classic::{self, BpfWidth, ClassicBpfInput, SockFilter};
+use crate::cbpf::{self, BpfWidth, ClassicBpfInput, SockFilter};
 use crate::{
     arch::{interrupt::TrapFrame, ipc::signal::Signal},
     ipc::signal_types::{SaHandlerType, SigCode, SigInfo, SigType, SigactionType, SignalFlags},
@@ -172,7 +172,7 @@ impl SeccompFilter {
     /// 执行此过滤器
     fn run(&self, data: &SeccompData) -> u32 {
         let input = SeccompBpfInput(data);
-        let result = classic::run_cbpf(&self.insns, &input);
+        let result = cbpf::run_cbpf(&self.insns, &input);
 
         // 如果启用了 log 且结果不是 ALLOW，记录日志
         if self.log && (result & SECCOMP_RET_ACTION_FULL) != SECCOMP_RET_ALLOW {
@@ -233,7 +233,7 @@ fn native_u64_word(value: u64, index: usize) -> u32 {
 /// 2. BPF_IND indexed loads are not allowed
 /// 3. BPF_ABS offsets must be within the SeccompData range and 4-byte aligned
 fn validate_seccomp_filter(insns: &[SockFilter]) -> Result<(), SystemError> {
-    classic::validate_cbpf(insns)?;
+    cbpf::validate_cbpf(insns)?;
 
     for insn in insns {
         match insn.code {
@@ -692,13 +692,13 @@ pub fn seccomp_set_mode_filter(fprog_ptr: u64, flags: u32) -> Result<(), SystemE
     let tsync = (flags & SECCOMP_FILTER_FLAG_TSYNC) != 0;
 
     // Read the sock_fprog structure from userspace (16 bytes)
-    let fprog_size = core::mem::size_of::<classic::SockFprog>();
-    let mut fprog_buf = [0u8; core::mem::size_of::<classic::SockFprog>()];
+    let fprog_size = core::mem::size_of::<cbpf::SockFprog>();
+    let mut fprog_buf = [0u8; core::mem::size_of::<cbpf::SockFprog>()];
     let reader = UserBufferReader::new(fprog_ptr as *const u8, fprog_size, true)?;
     reader.copy_from_user_protected(&mut fprog_buf, 0)?;
 
     // Parse and read filter instructions
-    let insns = classic::read_sock_fprog(&fprog_buf)?;
+    let insns = cbpf::read_sock_fprog(&fprog_buf)?;
 
     // 获取当前 filter 链头作为 prev
     let prev = current.seccomp_filter.lock().clone();

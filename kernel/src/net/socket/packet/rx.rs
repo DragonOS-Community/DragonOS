@@ -3,7 +3,7 @@ use core::cell::Cell;
 use core::sync::atomic::Ordering;
 use system_error::SystemError;
 
-use crate::bpf::classic::{
+use crate::cbpf::{
     BpfWidth, ClassicBpfInput, SKF_AD_CPU, SKF_AD_HATYPE, SKF_AD_IFINDEX, SKF_AD_MARK,
     SKF_AD_NLATTR, SKF_AD_NLATTR_NEST, SKF_AD_PAY_OFFSET, SKF_AD_PKTTYPE, SKF_AD_PROTOCOL,
     SKF_AD_QUEUE, SKF_AD_RANDOM, SKF_AD_RXHASH, SKF_AD_VLAN_TAG, SKF_AD_VLAN_TAG_PRESENT,
@@ -809,7 +809,7 @@ impl PacketSocket {
         let filter_result = self
             .filter
             .load()
-            .map(|prog| crate::bpf::classic::run_cbpf(&prog, &input));
+            .map(|prog| crate::cbpf::run_cbpf(&prog, &input));
         let data_len = match filter_result {
             Some(0) => return,
             Some(snaplen) => wire_len.min(snaplen as usize),

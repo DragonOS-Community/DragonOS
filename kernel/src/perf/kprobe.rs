@@ -1,24 +1,29 @@
-use super::{MemoryAllocationError, Result};
-use crate::arch::interrupt::TrapFrame;
-use crate::arch::kprobe::KProbeContext;
-use crate::bpf::prog::BpfProg;
+use super::Result;
 use crate::debug::kprobe::args::KprobeInfo;
 use crate::debug::kprobe::{register_kprobe, unregister_kprobe, LockKprobe};
 use crate::filesystem::page_cache::PageCache;
-use crate::filesystem::vfs::file::File;
 use crate::filesystem::vfs::{FilePrivateData, FileSystem, IndexNode};
-use crate::libs::casting::DowncastArc;
 use crate::libs::mutex::MutexGuard;
 use crate::perf::util::PerfProbeArgs;
-use crate::perf::{BasicPerfEbpfCallBack, PerfEventOps};
-use alloc::boxed::Box;
+use crate::perf::PerfEventOps;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt::Debug;
-use kprobe::{CallBackFunc, ProbeArgs};
 use system_error::SystemError;
+#[cfg(feature = "ebpf")]
+use {
+    super::MemoryAllocationError,
+    crate::arch::interrupt::TrapFrame,
+    crate::arch::kprobe::KProbeContext,
+    crate::bpf::prog::BpfProg,
+    crate::filesystem::vfs::file::File,
+    crate::libs::casting::DowncastArc,
+    crate::perf::BasicPerfEbpfCallBack,
+    alloc::boxed::Box,
+    kprobe::{CallBackFunc, ProbeArgs},
+};
 #[derive(Debug)]
 pub struct KprobePerfEvent {
     _args: PerfProbeArgs,
@@ -31,6 +36,7 @@ impl Drop for KprobePerfEvent {
     }
 }
 
+#[cfg(feature = "ebpf")]
 impl KprobePerfEvent {
     pub fn do_set_bpf_prog(&self, prog_file: Arc<File>) -> Result<(), MemoryAllocationError> {
         let file = prog_file
@@ -46,8 +52,10 @@ impl KprobePerfEvent {
     }
 }
 
+#[cfg(feature = "ebpf")]
 pub struct KprobePerfCallBack(BasicPerfEbpfCallBack);
 
+#[cfg(feature = "ebpf")]
 impl CallBackFunc for KprobePerfCallBack {
     fn call(&self, trap_frame: &dyn ProbeArgs) {
         let trap_frame = trap_frame.as_any().downcast_ref::<TrapFrame>().unwrap();
@@ -105,6 +113,7 @@ impl IndexNode for KprobePerfEvent {
 }
 
 impl PerfEventOps for KprobePerfEvent {
+    #[cfg(feature = "ebpf")]
     fn set_bpf_prog(&self, bpf_prog: Arc<File>) -> Result<(), MemoryAllocationError> {
         self.do_set_bpf_prog(bpf_prog)
     }

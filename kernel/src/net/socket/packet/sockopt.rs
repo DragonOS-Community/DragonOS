@@ -2,7 +2,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
 use system_error::SystemError;
 
-use crate::bpf::classic::{self, validate_cbpf, SockFilter};
+use crate::cbpf::{self, validate_cbpf, SockFilter};
 use crate::net::socket::common::{
     parse_socket_buffer_size, parse_timeval_ticks, write_i32_getsockopt, write_timeval_ticks,
     write_u32_getsockopt, INFINITE_TIMEOUT_TICKS, SOCK_MIN_RCVBUF, SOCK_MIN_SNDBUF,
@@ -270,7 +270,7 @@ impl PacketSocket {
                 Ok(())
             }
             Ok(PSO::ATTACH_FILTER) => {
-                let fprog = classic::parse_sock_fprog(val)?;
+                let fprog = cbpf::parse_sock_fprog(val)?;
                 // Linux checks SOCK_FILTER_LOCKED after copying the fprog
                 // header, but before validating or reading its instruction
                 // pointer. Keep the final check below to close the race with
@@ -278,7 +278,7 @@ impl PacketSocket {
                 if *self.filter_locked.lock() {
                     return Err(SystemError::EPERM);
                 }
-                let insns = classic::read_sock_fprog_insns(&fprog)?;
+                let insns = cbpf::read_sock_fprog_insns(&fprog)?;
                 validate_cbpf(&insns)?;
                 let new_filter = Arc::try_new(insns).map_err(|_| SystemError::ENOMEM)?;
 

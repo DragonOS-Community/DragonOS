@@ -10,6 +10,7 @@ DragonOS 的内核编译配置基于 **Cargo Features** 与 **Makefile / `env.mk
 
 | Feature | 说明 |
 | --- | --- |
+| `ebpf` | 启用 `bpf()`、程序与映射、perf 挂载和 cgroup 设备策略。详见 [eBPF](../trace/eBPF.md) |
 | `fatfs` | 启用 FAT 文件系统支持 |
 | `fatfs-secure` | 启用 FAT 安全相关选项（依赖 `fatfs`） |
 | `kvm` | 启用基础 KVM 虚拟化支持 |
@@ -51,6 +52,7 @@ DragonOS 的内核编译配置基于 **Cargo Features** 与 **Makefile / `env.mk
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
 | `ARCH` | `x86_64` | 目标架构，支持 `x86_64`、`riscv64`、`loongarch64`（详见 [目标架构配置](/zh/kernel/configuration/arch.html)） |
+| `KERNEL_EBPF` | `1` | 设为 `0` 可单独关闭 eBPF，保留其余默认功能。 |
 | `KERNEL_FEATURES` | 空 | 追加启用的内核 Cargo features，逗号分隔 |
 | `ROOTFS_MANIFEST` | `ubuntu2404`（`x86_64`）<br>`default`（其他架构） | RootFS 清单名称，对应 `config/rootfs-manifests/` 下的配置 |
 | `UNWIND_ENABLE` | `yes`（`loongarch64` 为 `no`） | 是否启用内核栈展开（`.eh_frame` 与 `panic=unwind`） |

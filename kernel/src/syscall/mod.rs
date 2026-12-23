@@ -191,6 +191,8 @@ impl Syscall {
             } else {
                 // fallback: an unregistered or unknown syscall.
                 let r = match dispatch_nr {
+                    #[cfg(not(feature = "ebpf"))]
+                    SYS_BPF => Err(SystemError::ENOSYS),
                     SYS_PUT_STRING => Self::put_string(
                         dispatch_args[0] as *const u8,
                         dispatch_args[1] as u32,

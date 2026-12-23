@@ -4,6 +4,14 @@
 > 
 > Email: chenlinfeng25@outlook.com
 
+## Build option
+
+DragonOS enables eBPF by default. Use `make kernel KERNEL_EBPF=0` to omit it while retaining other defaults. Additional features still work, for example `make kernel KERNEL_EBPF=0 KERNEL_FEATURES=pvm`. For direct Cargo builds use `--no-default-features --features base`. Dunitest CI explicitly enables eBPF. The x86 syscall integration job disables it.
+
+With the feature off, `bpf()` returns `ENOSYS`. The kernel excludes the eBPF verifier, interpreter, JIT, maps, perf program attachments and cgroup device programs. Seccomp and classic socket filters retain their independent cBPF implementation. Ordinary uprobe counting remains available.
+
+Runtimes that require cgroup device policies must check installation results and stop the workload from starting if a required policy cannot be installed. Review program sources and loading permissions before enabling eBPF. This option does not strengthen the verifier.
+
 ## Overview
 
 eBPF is a revolutionary technology that originated from the Linux kernel. It allows sandboxed programs to run in privileged contexts (such as the operating system kernel). It is used to extend the kernel's functionality in a secure and efficient manner without modifying the kernel source code or loading kernel modules.

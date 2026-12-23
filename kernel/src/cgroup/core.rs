@@ -3,32 +3,41 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
+#[cfg(feature = "ebpf")]
 use core::cmp::Reverse;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use hashbrown::{HashMap, HashSet};
 use system_error::SystemError;
 
+#[cfg(feature = "ebpf")]
 use crate::{
     bpf::prog::{device::DeviceAccess, BpfProg},
-    cgroup::{CgroupCpuState, CgroupMemoryState},
     include::bindings::linux_bpf::{
         bpf_prog_type, BPF_F_ALLOW_MULTI, BPF_F_ALLOW_OVERRIDE, BPF_F_REPLACE,
     },
+};
+use crate::{
+    cgroup::{CgroupCpuState, CgroupMemoryState},
     libs::{mutex::Mutex, rwlock::RwLock, spinlock::SpinLock},
     process::{ProcessManager, RawPid},
 };
 
+#[cfg(feature = "ebpf")]
 /// `BPF_F_PREORDER` is not generated in the current Linux BPF bindings.
 pub const BPF_DEVICE_F_PREORDER: u32 = 1 << 6;
+#[cfg(feature = "ebpf")]
 const BPF_CGROUP_MAX_PROGS: usize = 64;
+#[cfg(feature = "ebpf")]
 type DeviceSnapshotUpdates = Vec<(Arc<CgroupNode>, Arc<Vec<Arc<BpfProg>>>)>;
 
+#[cfg(feature = "ebpf")]
 #[derive(Debug, Clone)]
 struct AttachedDeviceProgram {
     prog: Arc<BpfProg>,
     flags: u32,
 }
 
+#[cfg(feature = "ebpf")]
 #[derive(Debug)]
 struct DeviceBpfState {
     direct: Vec<AttachedDeviceProgram>,
@@ -37,6 +46,7 @@ struct DeviceBpfState {
     effective: Arc<Vec<Arc<BpfProg>>>,
 }
 
+#[cfg(feature = "ebpf")]
 impl DeviceBpfState {
     fn empty() -> Self {
         Self {
@@ -109,6 +119,7 @@ pub struct CgroupNode {
     /// Inclusive live population, serialized by cgroup_accounting_lock.
     populated_tasks: AtomicUsize,
     core_events_sequence: AtomicU64,
+    #[cfg(feature = "ebpf")]
     device_bpf: RwLock<DeviceBpfState>,
 }
 
@@ -171,6 +182,7 @@ impl CgroupNode {
                 .expect("initial pids account allocation failed"),
             populated_tasks: AtomicUsize::new(0),
             core_events_sequence: AtomicU64::new(0),
+            #[cfg(feature = "ebpf")]
             device_bpf: RwLock::new(DeviceBpfState::empty()),
         })
     }
@@ -219,6 +231,7 @@ impl CgroupNode {
             ))?,
             populated_tasks: AtomicUsize::new(0),
             core_events_sequence: AtomicU64::new(0),
+            #[cfg(feature = "ebpf")]
             device_bpf: RwLock::new(DeviceBpfState::empty()),
         })
         .map_err(|_| SystemError::ENOMEM)?;
@@ -743,6 +756,7 @@ impl CgroupNode {
         false
     }
 
+    #[cfg(feature = "ebpf")]
     /// Apply the complete effective chain to one device operation. Linux does
     /// not short-circuit this chain when a program denies access.
     pub fn allows_device_access(&self, access: DeviceAccess) -> bool {
@@ -899,7 +913,10 @@ impl CgroupRoot {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (child, memory_prepared) = CgroupNode::new_child(id, child_name, parent)?;
         super::freezer::initialize(&child, parent);
-        child.device_bpf.write().effective = parent.device_bpf.read().effective.clone();
+        #[cfg(feature = "ebpf")]
+        {
+            child.device_bpf.write().effective = parent.device_bpf.read().effective.clone();
+        }
         super::cpu::initialize_node_locked(&child)?;
         init(&child)?;
         parent.children.write().insert(key, child.clone());
@@ -950,19 +967,26 @@ impl CgroupRoot {
 
         // Open directory FDs may keep this node alive; they do not keep its
         // attachments installed after rmdir. Drop program refs outside locks.
-        let empty_state = DeviceBpfState::empty();
-        let old_state = core::mem::replace(&mut *child.device_bpf.write(), empty_state);
+        #[cfg(feature = "ebpf")]
+        let old_state = {
+            let empty_state = DeviceBpfState::empty();
+            core::mem::replace(&mut *child.device_bpf.write(), empty_state)
+        };
         drop(_structure_guard);
         super::cpu::retire_node_locked(&child);
         if let Some(generation) = child.replace_memory_generation(None) {
             generation.retire();
         }
+        #[cfg(feature = "ebpf")]
         drop(old_state);
         drop(removed);
         drop(removed_child);
         Ok(())
     }
+}
 
+#[cfg(feature = "ebpf")]
+impl CgroupRoot {
     /// Legacy `BPF_PROG_ATTACH` for `BPF_CGROUP_DEVICE`. All descendants are
     /// prepared before any visible policy is changed.
     pub fn attach_device_program(
@@ -1262,7 +1286,9 @@ impl CgroupRoot {
             core::mem::swap(&mut node.device_bpf.write().effective, snapshot);
         }
     }
+}
 
+impl CgroupRoot {
     #[allow(dead_code)]
     pub fn find_or_create_path(&self, path: &str) -> Result<Arc<CgroupNode>, SystemError> {
         let rel = normalize_cgroup_abs_path(path)?;

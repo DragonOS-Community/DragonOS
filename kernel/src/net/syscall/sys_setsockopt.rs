@@ -203,7 +203,7 @@ impl SysSetsockoptHandle {
                 _ if optlen < INT_LEN => return Err(SystemError::EINVAL),
                 Ok(PSO::DETACH_FILTER | PSO::LOCK_FILTER) => OptvalCopySpec::bytes(INT_LEN),
                 Ok(PSO::ATTACH_FILTER) => {
-                    let fprog_len = core::mem::size_of::<crate::bpf::classic::SockFprog>();
+                    let fprog_len = core::mem::size_of::<crate::cbpf::SockFprog>();
                     if optlen == fprog_len {
                         OptvalCopySpec::bytes(fprog_len)
                     } else {

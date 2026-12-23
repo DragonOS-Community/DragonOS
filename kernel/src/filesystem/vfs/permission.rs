@@ -655,6 +655,16 @@ pub fn check_inode_permission(
     check_device_inode_permission(metadata, mask)
 }
 
+#[cfg(not(feature = "ebpf"))]
+#[inline]
+pub(crate) fn check_device_inode_permission(
+    _metadata: &Metadata,
+    _mask: PermissionMask,
+) -> Result<(), SystemError> {
+    Ok(())
+}
+
+#[cfg(feature = "ebpf")]
 /// Device BPF is an additional VFS permission layer, independent of DAC and
 /// the filesystem's remote-permission policy. This also runs for F_OK, where
 /// Linux passes an access type with no READ/WRITE bits.

@@ -14,7 +14,10 @@ members = ["crates/*"]
 exclude = ["crates/pvm-bootstrap", "crates/smoltcp"]
 
 [features]
-default = ["fatfs", "kvm", "fatfs-secure", "static_keys_test", "kstack_protect"]
+default = ["base", "ebpf"]
+ebpf = ["dep:rbpf"]
+# Keep the other defaults together so disabling eBPF preserves them.
+base = ["fatfs", "kvm", "fatfs-secure", "static_keys_test", "kstack_protect"]
 pvm = []
 # kvm
 kvm = []
@@ -118,7 +121,7 @@ kprobe = { path = "crates/kprobe" }
 uprobe = { path = "crates/uprobe" }
 lru = "0.12.3"
 
-rbpf = { git = "https://git.mirrors.dragonos.org.cn/DragonOS-Community/rbpf", rev = "f31e471a29", default-features = false }
+rbpf = { optional = true, git = "https://git.mirrors.dragonos.org.cn/DragonOS-Community/rbpf", rev = "f31e471a29", default-features = false }
 printf-compat = { version = "=0.3.1", default-features = false }
 
 static-keys = { path = "crates/static-keys" }

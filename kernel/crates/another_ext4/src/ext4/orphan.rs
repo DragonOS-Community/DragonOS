@@ -78,7 +78,12 @@ impl LegacyOrphanIndex {
         if let Some(entry) = self.entries.get_mut(&next) {
             entry.0 = previous;
         }
-        self.entries.remove(&id);
+        if self.head == 0 {
+            // BTreeMap::remove retains its last root allocation.
+            self.entries = BTreeMap::new();
+        } else {
+            self.entries.remove(&id);
+        }
         Ok(())
     }
 }
@@ -190,12 +195,6 @@ impl Ext4 {
         &self,
         inode: &InodeRef,
     ) -> Result<LegacyOrphanMembership> {
-        // The overwhelmingly common steady state after mount recovery has no
-        // legacy orphan members.  Avoid a complete chain validation on every
-        // ordinary final unlink when the durable head proves that directly.
-        if self.read_super_block_cached().last_orphan() == 0 {
-            return Ok(LegacyOrphanMembership::Absent);
-        }
         if !self.legacy_orphan_contains(inode.id)? {
             return Ok(LegacyOrphanMembership::Absent);
         }
@@ -226,12 +225,14 @@ impl Ext4 {
         // The caller's metadata gate excludes every chain mutation. Compatible
         // read callers can build the same validated snapshot concurrently.
         let chain = self.validate_legacy_orphan_chain()?;
-        *self.orphan_index.lock() = LegacyOrphanIndex::from_chain(&chain.inodes);
+        let mut rebuilt = LegacyOrphanIndex::from_chain(&chain.inodes);
+        // Release any invalidated tree outside the spinlock.
+        core::mem::swap(&mut *self.orphan_index.lock(), &mut rebuilt);
         self.orphan_index_valid.store(true, Ordering::Release);
         Ok(())
     }
 
-    fn index_orphan_add(
+    pub(super) fn index_orphan_add(
         &self,
         transaction: &mut super::journal_transaction::Transaction<'_>,
         inode: InodeId,
@@ -314,15 +315,8 @@ impl Ext4 {
         let membership = self.legacy_orphan_membership(inode)?;
         match membership {
             LegacyOrphanMembership::Absent => {
-                // A mapper can split one logical tail into several segments
-                // within one transaction.  The first call has already staged
-                // this inode as the transaction-private list head, while the
-                // mounted cache still correctly reports it absent until
-                // checkpoint publication.  Treat precisely that state as an
-                // idempotent ensure instead of trying to add a self-head.
-                if sb.last_orphan() == inode.id {
-                    return Ok(false);
-                }
+                // A repeated ensure in the same transaction observes the
+                // staged index entry and takes the LinkedTail arm below.
                 self.transaction_orphan_add_linked_tail(transaction, inode, sb)?;
                 Ok(true)
             }

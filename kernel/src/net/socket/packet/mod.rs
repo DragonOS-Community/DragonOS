@@ -37,7 +37,6 @@ pub use uapi::{
 
 const DEFAULT_RX_BUFFER_SIZE: usize = 256 * 1024;
 const DEFAULT_TX_BUFFER_SIZE: usize = 256 * 1024;
-const READ_SCRATCH_BUFFER_SIZE: usize = DEFAULT_RX_BUFFER_SIZE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PacketSocketType {
@@ -364,15 +363,16 @@ impl Socket for PacketSocket {
     fn recv(&self, b: &mut [u8], f: PMSG) -> Result<usize, SystemError> {
         self.recv_packet(b, f)
     }
-    fn read_to_user_buffer(
+    fn recv_from_user_buffer(
         &self,
-        b: &mut crate::syscall::user_buffer::UserBuffer<'_>,
-    ) -> Result<usize, SystemError> {
-        crate::net::socket::base::read_to_user_buffer_via_kernel_buf(
-            self,
-            b,
-            READ_SCRATCH_BUFFER_SIZE,
-        )
+        buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,
+        flags: PMSG,
+    ) -> Result<(usize, Endpoint), SystemError> {
+        if let Err(error) = super::recv_buffer::check_record_buffer(buffer) {
+            self.check_recv_flags(flags)?;
+            return Err(error);
+        }
+        self.recv_packet_into(flags, |data| super::recv_buffer::copy_record(buffer, data))
     }
     fn recv_from(
         &self,
@@ -380,7 +380,11 @@ impl Socket for PacketSocket {
         f: PMSG,
         _: Option<Endpoint>,
     ) -> Result<(usize, Endpoint), SystemError> {
-        self.recv_packet_from(b, f)
+        self.recv_packet_into(f, |data| {
+            let n = b.len().min(data.len());
+            b[..n].copy_from_slice(&data[..n]);
+            Ok(n)
+        })
     }
     fn do_close(&self) -> Result<(), SystemError> {
         self.close_binding()

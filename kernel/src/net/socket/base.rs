@@ -9,10 +9,7 @@ use crate::{
     libs::wait_queue::WaitQueue,
     net::{
         posix::{MsgHdr, SockAddr},
-        socket::{
-            common::{EPollItems, ShutdownBit},
-            recv_buffer::RecvBuffer,
-        },
+        socket::common::{EPollItems, ShutdownBit},
     },
     process::namespace::net_namespace::NetNamespace,
 };
@@ -27,10 +24,6 @@ use super::{
     endpoint::Endpoint,
     posix::{PMSG, PSOL},
 };
-
-/// Bound scratch space for IP and packet records independently of the
-/// caller's advertised capacity.
-const RECV_STORAGE_LIMIT: usize = 512 * 1024;
 
 /// Layout information for mmap-backed sockets (e.g. AF_PACKET TPACKET rings).
 ///
@@ -191,7 +184,14 @@ pub trait Socket: PollableInode + IndexNode {
     fn read_to_user_buffer(
         &self,
         user_buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,
-    ) -> Result<usize, SystemError>;
+    ) -> Result<usize, SystemError> {
+        // Unlike recv, an empty read must not dequeue a record.
+        if user_buffer.is_empty() {
+            return Ok(0);
+        }
+        self.recv_from_user_buffer(user_buffer, PMSG::empty())
+            .map(|(n, _)| n)
+    }
 
     /// # `recv`
     /// 接收数据，`read` = `recv` with flags = 0
@@ -219,27 +219,13 @@ pub trait Socket: PollableInode + IndexNode {
         true
     }
 
-    /// Scalar userspace receive.
-    ///
-    /// The default handles one bounded record. Streams implement their
-    /// own copy/commit protocol and owners of larger records override this.
+    /// Receive directly into a protected destination. Record owners must
+    /// release queue and transport locks before faultable copyout.
     fn recv_from_user_buffer(
         &self,
         buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,
         flags: PMSG,
-    ) -> Result<(usize, Endpoint), SystemError> {
-        self.check_recv_flags(flags)?;
-        if !buffer.is_empty() && buffer.user_addr().is_null() {
-            return Err(SystemError::EFAULT);
-        }
-        let capacity = buffer.len().min(RECV_STORAGE_LIMIT);
-        let mut storage = RecvBuffer::default();
-        storage.prepare(capacity)?;
-        let (received, endpoint) = self.recv_from(storage.bytes_mut(capacity), flags, None)?;
-        // MSG_TRUNC may report the original length of a truncated record.
-        buffer.write_to_user(0, storage.bytes(received.min(capacity)))?;
-        Ok((received, endpoint))
-    }
+    ) -> Result<(usize, Endpoint), SystemError>;
 
     /// Receive using the syscall's validated iovec snapshot. Owners must not
     /// reimport msg_iov: the borrowed snapshot stays alive across waiting and

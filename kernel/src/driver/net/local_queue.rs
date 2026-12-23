@@ -351,6 +351,7 @@ impl LocalInputPacket {
 
 #[derive(Debug)]
 pub(super) struct LocalInputQueueState {
+    pub(super) inline_pollers: usize,
     pub(super) packets: PreparedQueue<LocalInputPacket>,
     pub(super) bytes: usize,
 }
@@ -1027,6 +1028,7 @@ impl LocalInputQueue {
     pub(super) fn new() -> Self {
         Self {
             state: SpinLock::new(LocalInputQueueState {
+                inline_pollers: 0,
                 packets: PreparedQueue::new(),
                 bytes: 0,
             }),
@@ -1040,7 +1042,7 @@ impl LocalInputQueue {
         &self,
         packet: LocalInputPacket,
         owner_still_current: impl FnOnce() -> bool,
-    ) -> Result<(), SystemError> {
+    ) -> Result<bool, SystemError> {
         let node = PreparedNode::try_new(packet)?;
         let mut state = self.state.lock();
         if !self.accepting.load(Ordering::Acquire) || !owner_still_current() {
@@ -1052,8 +1054,15 @@ impl LocalInputQueue {
             return Err(SystemError::ENOBUFS);
         }
         state.bytes += node.value().resident_bytes();
+        // Publication and the poller's final backlog check use this lock.
+        // A racing producer either leaves visible work or schedules it itself.
+        let schedule = state.inline_pollers == 0
+            || !matches!(
+                node.value().ingress_stage,
+                IngressStage::LocalOutput | IngressStage::ExplicitIpv6LocalOutput(_)
+            );
         state.packets.push_node(node);
-        Ok(())
+        Ok(schedule)
     }
 
     pub(super) fn retire_bridge_input(&self) {

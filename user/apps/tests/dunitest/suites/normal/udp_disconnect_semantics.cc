@@ -14,6 +14,7 @@
 #include <array>
 #include <cstring>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -143,6 +144,43 @@ class UdpDisconnectSemantics : public testing::TestWithParam<int> {
         EXPECT_EQ(errno, EAGAIN);
     }
 };
+
+TEST_P(UdpDisconnectSemantics, ConcurrentLoopbackBurstsDrainWithoutFurtherSends) {
+    Fd receiver(socket(GetParam(), SOCK_DGRAM, 0));
+    ASSERT_GE(receiver.get(), 0);
+    ASSERT_EQ(0, bind_at(receiver.get(), loopback()));
+    auto target = local(receiver.get());
+    const auto size = length();
+    constexpr int kSenders = 4;
+    constexpr int kBurst = 16;
+    const int family = GetParam();
+    std::array<std::thread, kSenders> workers;
+    for (int i = 0; i < kSenders; ++i) {
+        workers[i] = std::thread([&, i] {
+            Fd sender(socket(family, SOCK_DGRAM, 0));
+            ASSERT_GE(sender.get(), 0);
+            for (int j = 0; j < kBurst; ++j) {
+                const int tag = i * kBurst + j;
+                ASSERT_EQ(static_cast<ssize_t>(sizeof(tag)),
+                          sendto(sender.get(), &tag, sizeof(tag), 0,
+                                 reinterpret_cast<const sockaddr*>(&target), size));
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+
+    std::array<bool, kSenders * kBurst> seen{};
+    for (size_t i = 0; i < seen.size(); ++i) {
+        pollfd ready{receiver.get(), POLLIN, 0};
+        ASSERT_EQ(1, poll(&ready, 1, 2000));
+        int tag = -1;
+        ASSERT_EQ(static_cast<ssize_t>(sizeof(tag)),
+                  recv(receiver.get(), &tag, sizeof(tag), MSG_DONTWAIT));
+        ASSERT_LT(static_cast<size_t>(tag), seen.size());
+        EXPECT_FALSE(seen[tag]);
+        seen[tag] = true;
+    }
+}
 
 TEST_P(UdpDisconnectSemantics, ReadEdgeFollowsDatagramsAcrossDisconnect) {
     Fd receiver(socket(GetParam(), SOCK_DGRAM, 0));

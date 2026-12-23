@@ -169,15 +169,13 @@ impl crate::net::socket::Socket for RawSocket {
         RawSocket::recv(self, buffer, flags)
     }
 
-    fn read_to_user_buffer(
+    fn recv_from_user_buffer(
         &self,
-        user_buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,
-    ) -> Result<usize, SystemError> {
-        crate::net::socket::base::read_to_user_buffer_via_kernel_buf(
-            self,
-            user_buffer,
-            self.recv_buffer_size(),
-        )
+        buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,
+        flags: PMSG,
+    ) -> Result<(usize, Endpoint), SystemError> {
+        crate::net::socket::recv_buffer::check_record_buffer(buffer)?;
+        self.recv_user_record(buffer, flags, None)
     }
 
     fn recv_from(

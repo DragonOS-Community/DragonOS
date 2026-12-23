@@ -572,7 +572,7 @@ impl IfaceCommon {
         &self,
         packet: LocalInputPacket,
         expected_epoch: Option<u64>,
-    ) -> Result<(), SystemError> {
+    ) -> Result<bool, SystemError> {
         self.local_input_queue.enqueue(packet, || {
             expected_epoch
                 .is_none_or(|expected| self.namespace_epoch.load(Ordering::Acquire) == expected)
@@ -787,6 +787,38 @@ impl IfaceCommon {
         } else if let Some(netns) = netns {
             netns.wakeup_poll_thread();
         }
+    }
+
+    pub(super) fn publish_prepared_output(
+        &self,
+        disposition: LocalOutputDisposition,
+        inline: bool,
+    ) {
+        // Only bypass the initial kick for same-device local delivery.
+        // Rerouting, deferred neighbors and loopback rejects stay asynchronous.
+        if inline
+            && matches!(disposition, LocalOutputDisposition::Local { oif, .. } if oif as usize == self.iface_id)
+        {
+            self.namespace_routed_stack.store(true, Ordering::Release);
+        } else {
+            self.schedule_registered_local_output(crate::time::Instant::now().into());
+        }
+    }
+
+    /// During bounded local service, output may immediately become input
+    /// on this same interface. Avoid waking a competing poller for each
+    /// handoff. Always kick ready work left by a busy or exhausted poll.
+    pub(crate) fn with_inline_local_poll(&self, poll: impl FnOnce() -> bool) {
+        let exhausted = core::cell::Cell::new(true);
+        self.local_input_queue.state.lock().inline_pollers += 1;
+        defer::defer!({
+            self.local_input_queue.state.lock().inline_pollers -= 1;
+            let now = crate::time::Instant::now().into();
+            if exhausted.get() || self.has_ready_local_work(now) {
+                self.schedule_registered_local_output(now);
+            }
+        });
+        exhausted.set(poll());
     }
 
     pub(super) fn schedule_registered_local_output(&self, retry_at: smoltcp::time::Instant) {

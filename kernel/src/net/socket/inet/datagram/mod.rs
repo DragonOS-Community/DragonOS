@@ -511,28 +511,6 @@ impl UdpSocket {
         Ok(())
     }
 
-    fn try_recv_queued(
-        &self,
-        buf: &mut [u8],
-        peek: bool,
-        capacity: usize,
-    ) -> Option<ReceiveAttempt<inner::UdpReceived>> {
-        self.receive_queue
-            .recv(buf, peek, capacity)
-            .map(|attempt| match attempt {
-                ReceiveAttempt::Ready((copied, original_len, source, destination, ifindex, _)) => {
-                    ReceiveAttempt::Ready(inner::UdpReceived {
-                        copied,
-                        original_len,
-                        source,
-                        destination,
-                        ifindex,
-                    })
-                }
-                ReceiveAttempt::NeedBuffer(required) => ReceiveAttempt::NeedBuffer(required),
-            })
-    }
-
     pub fn do_bind(
         &self,
         address: crate::net::socket::endpoint::InetEndpoint,
@@ -941,7 +919,12 @@ impl UdpSocket {
         // Reuse the record transaction without introducing a second consumer.
         let capacity = buf.len();
         match self.try_recv_record(buf, peek, capacity)? {
-            ReceiveAttempt::Ready(received) => Ok(received),
+            ReceiveAttempt::Ready(mut received) => {
+                if let Some(bytes) = received.owned.take() {
+                    buf[..received.copied].copy_from_slice(&bytes[..received.copied]);
+                }
+                Ok(received)
+            }
             ReceiveAttempt::NeedBuffer(_) => unreachable!("scalar UDP buffer covers its capacity"),
         }
     }
@@ -955,7 +938,7 @@ impl UdpSocket {
         self.take_socket_error()?;
         // NeedBuffer means this queue has a record. Only an empty authoritative
         // queue may fall through to the per-interface ring.
-        if let Some(attempt) = self.try_recv_queued(buf, peek, capacity) {
+        if let Some(attempt) = self.receive_queue.recv(buf, peek, capacity) {
             return Ok(attempt);
         }
         match self.inner.write().as_mut() {
@@ -1614,6 +1597,7 @@ impl UdpSocket {
             snapshot.checksum_enabled,
         )?;
         reservation.set_charge(charge);
+        reservation.prefer_inline_local_poll();
         let result = crate::net::output::submit_prepared_ipv4_with_pmtu(
             &self.netns,
             reservation,
@@ -1805,6 +1789,7 @@ impl UdpSocket {
             },
         )?;
         reservation.set_charge(charge);
+        reservation.prefer_inline_local_poll();
         let policy = self.pmtu_policy(IpVersion::Ipv6);
         let ceiling = self.ipv6_mtu.load(Ordering::Acquire);
         let result = crate::net::output::submit_prepared_ipv6_with_pmtu(
@@ -1865,7 +1850,6 @@ impl UdpSocket {
         source: IpEndpoint,
         destination: IpEndpoint,
         ifindex: i32,
-        meta: smoltcp::phy::PacketMeta,
         payload: &[u8],
     ) -> bool {
         if ifindex <= 0 || !self.device_binding.allows(ifindex as usize) {
@@ -1873,7 +1857,7 @@ impl UdpSocket {
         }
         if !self
             .receive_queue
-            .enqueue(generation, source, destination, ifindex, meta, payload)
+            .enqueue(generation, source, destination, ifindex, payload)
         {
             return false;
         }

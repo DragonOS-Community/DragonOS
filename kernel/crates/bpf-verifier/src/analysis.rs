@@ -3,11 +3,13 @@
 
 mod memory;
 mod stack;
+pub(crate) mod trace;
 use crate::flow::{self, imm, off, Slot};
 use crate::{alu, check_slot, decode_ld_dw_imm_layout, LdDwImm, INSN_SIZE, LD_DW_IMM_OPC};
 use alloc::collections::VecDeque;
 use core::mem::size_of;
 use stack::Stack;
+use trace::Branch;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ErrorKind {
@@ -36,6 +38,8 @@ pub struct Stats {
     pub peak_heap_bytes: usize,
     /// Deepest stack access on any feasible path, rounded up to eight bytes.
     pub stack_depth: usize,
+    /// Highest exclusive end of an accessed context field.
+    pub max_ctx_offset: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,6 +49,10 @@ enum Reg {
     SocketContext,
     Map(u32),
     MapValue { index: u32, offset: u32 },
+    NullableMap { index: u32, origin: u32 },
+    Lookup { index: u32, origin: u32 },
+    NullableRing { origin: u32, size: u32 },
+    Ring { origin: u32, size: u32 },
     Frame(i16),
     Scalar(Option<u64>),
 }
@@ -81,6 +89,7 @@ impl Budget {
 struct State {
     regs: [Reg; 11],
     stack: Stack,
+    reservation: Option<u32>,
 }
 
 impl State {
@@ -91,19 +100,34 @@ impl State {
         Self {
             regs,
             stack: Stack::new(),
+            reservation: None,
         }
     }
 
-    fn join(&mut self, other: &Self) {
-        self.stack.join(&other.stack);
+    fn join(&mut self, other: &Self, edge: Branch) -> Result<(), ErrorKind> {
+        if self.reservation != edge.reservation(other.reservation) {
+            // This forward pass cannot represent conditional ownership.
+            return Err(ErrorKind::Unsupported);
+        }
+        self.stack.join(&other.stack, edge);
         for (dst, src) in self.regs.iter_mut().zip(&other.regs) {
-            if dst != src {
-                *dst = match (*dst, *src) {
+            let src = edge.value(*src);
+            if *dst != src {
+                *dst = match (*dst, src) {
                     (Reg::Scalar(_), Reg::Scalar(_)) => Reg::Scalar(None),
                     _ => Reg::Uninit,
                 };
             }
         }
+        Ok(())
+    }
+
+    fn try_fork(&self, budget: &mut Budget) -> Result<Self, ErrorKind> {
+        Ok(Self {
+            regs: self.regs,
+            stack: self.stack.try_fork(budget)?,
+            reservation: self.reservation,
+        })
     }
 
     fn read(&self, reg: usize) -> Result<Reg, ErrorKind> {
@@ -140,7 +164,7 @@ impl State {
         }
     }
 
-    fn arithmetic(&mut self, slot: &Slot) -> Result<(), ErrorKind> {
+    fn arithmetic(&mut self, slot: &Slot, tracing: bool) -> Result<(), ErrorKind> {
         let code = slot[0];
         let dst = usize::from(slot[1] & 15);
         let rhs = self.source(slot)?;
@@ -165,7 +189,10 @@ impl State {
         let result = alu::eval(code, off(slot), lhs, rhs.scalar()?)?;
         // Linux check_alu_op uses DST_OP for NEG and END, dropping the
         // constant even when the source value was known.
-        let known = if matches!(code & 0xf0, 0x80 | 0xd0) {
+        // The tracing interpreter can sign-extend ADD/SUB/MUL32 results.
+        // Do not prune a branch based on a disputed upper half.
+        let disputed = tracing && matches!(code & !8, 0x04 | 0x14 | 0x24);
+        let known = if disputed || matches!(code & 0xf0, 0x80 | 0xd0) {
             None
         } else {
             result
@@ -189,11 +216,12 @@ impl Pending {
         &mut self,
         pc: usize,
         state: &State,
+        edge: Branch,
         budget: &mut Budget,
     ) -> Result<Option<usize>, ErrorKind> {
         let pos = match self.0.binary_search_by(|(key, _)| pc.cmp(key)) {
             Ok(i) => {
-                self.0[i].1.join(state);
+                self.0[i].1.join(state, edge)?;
                 return Ok(None);
             }
             Err(i) => i,
@@ -223,7 +251,7 @@ impl Pending {
 enum Step {
     Next,
     Jump(usize),
-    Fork(usize),
+    Fork(usize, Branch),
     Exit,
 }
 
@@ -261,12 +289,24 @@ impl State {
                 if s[1] != 0 || imm(s) != 0 {
                     return Err(ErrorKind::InvalidEncoding);
                 }
+                if self.reservation.is_some() {
+                    // Linux check_reference_leak reports EINVAL at exit.
+                    return Err(ErrorKind::InvalidEncoding);
+                }
                 self.read(0)?.scalar()?;
                 return Ok(Step::Exit);
             }
-            0x85 => return Err(ErrorKind::Unsupported),
+            0x85 => {
+                let trace = program.trace()?;
+                if s[1] != 0 || off(s) != 0 {
+                    return Err(ErrorKind::InvalidEncoding);
+                }
+                self.call(trace, imm(s) as u32, pc, budget)?;
+            }
             _ if matches!(code & 7, 1..=3) => self.memory(s, program, budget)?,
-            _ if matches!(code & 7, 4 | 7) => self.arithmetic(s)?,
+            _ if matches!(code & 7, 4 | 7) => {
+                self.arithmetic(s, matches!(program, Program::Trace(_)))?
+            }
             _ if matches!(code & 7, 5 | 6) => {
                 let take = if matches!(code, 0x05 | 0x06) {
                     if s[1] != 0 || (code == 5 && imm(s) != 0) || (code == 6 && off(s) != 0) {
@@ -274,12 +314,25 @@ impl State {
                     }
                     Some(true)
                 } else {
-                    alu::compare(code, self.read(dst)?.scalar()?, self.source(s)?.scalar()?)?
+                    let lhs = self.read(dst)?;
+                    let rhs = self.source(s)?;
+                    if matches!(code, 0x15 | 0x55 | 0x1d | 0x5d)
+                        && rhs == Reg::Scalar(Some(0))
+                        && matches!(lhs, Reg::NullableMap { .. } | Reg::NullableRing { .. })
+                    {
+                        let edge = if code & 0xf0 == 0x10 {
+                            Branch::Null(lhs)
+                        } else {
+                            Branch::Present(lhs)
+                        };
+                        return Ok(Step::Fork(flow::target(pc, s)?, edge));
+                    }
+                    alu::compare(code, lhs.scalar()?, rhs.scalar()?)?
                 };
                 return Ok(match take {
                     Some(false) => Step::Next,
                     Some(true) => Step::Jump(flow::target(pc, s)?),
-                    None => Step::Fork(flow::target(pc, s)?),
+                    None => Step::Fork(flow::target(pc, s)?, Branch::Plain),
                 });
             }
             _ => return Err(ErrorKind::Unsupported),
@@ -323,11 +376,20 @@ pub fn analyze_socket(
 enum Program<'a> {
     Scalar,
     Socket(&'a dyn MapEnvironment),
+    Trace(trace::Trace<'a>),
 }
 
 impl Program<'_> {
+    fn trace(&self) -> Result<&trace::Trace<'_>, ErrorKind> {
+        match self {
+            Self::Trace(trace) => Ok(trace),
+            _ => Err(ErrorKind::Unsupported),
+        }
+    }
+
     fn map(&self, index: u32) -> Result<MapInfo, ErrorKind> {
         match self {
+            Self::Trace(trace) => trace.map(index),
             Self::Socket(env) => env.map(index).ok_or(ErrorKind::InvalidEncoding),
             Self::Scalar => Err(ErrorKind::Unsupported),
         }
@@ -336,13 +398,21 @@ impl Program<'_> {
     fn check_pair(&self, bytes: &[u8], pc: usize) -> Result<(), ErrorKind> {
         let pair = match self {
             Self::Scalar => crate::decode_ld_dw_imm(bytes, pc),
-            Self::Socket(_) => decode_ld_dw_imm_layout(bytes, pc),
+            Self::Socket(_) | Self::Trace(_) => decode_ld_dw_imm_layout(bytes, pc),
         }
         .map_err(|_| ErrorKind::InvalidEncoding)?;
         match pair {
             LdDwImm::Imm64 => Ok(()),
-            LdDwImm::MapFd { fd } => self.map(fd).map(|_| ()),
+            LdDwImm::MapFd { fd } => match self {
+                Self::Trace(trace) => trace.map_kind(fd).map(|_| ()),
+                _ => self.map(fd).map(|_| ()),
+            },
             LdDwImm::MapValue { fd, offset } => {
+                if let Self::Trace(trace) = self {
+                    if trace.map_kind(fd)?.0 != trace::MapKind::Array {
+                        return Err(ErrorKind::InvalidEncoding);
+                    }
+                }
                 if offset >= self.map(fd)?.value_size {
                     return Err(ErrorKind::InvalidEncoding);
                 }
@@ -394,29 +464,28 @@ fn run(bytes: &[u8], program: Program<'_>, budget: &mut Budget) -> Result<(), Ve
     flow::check(slots, budget.limit, &mut budget.stats.peak_heap_bytes)?;
     let mut pending = Pending::default();
     let mut current = State::initial(match program {
-        Program::Scalar => Reg::Context,
+        Program::Scalar | Program::Trace(_) => Reg::Context,
         Program::Socket(_) => Reg::SocketContext,
     });
     pc = 0;
     loop {
+        let fail = |kind| VerifyError { pc, kind };
         if pending.0.back().is_some_and(|p| p.0 == pc) {
             let (_, incoming) = pending.0.pop_back().unwrap();
-            current.join(&incoming);
+            current.join(&incoming, Branch::Plain).map_err(fail)?;
             incoming.stack.release(budget);
         }
         budget.stats.processed += 1;
-        let fail = |kind| VerifyError { pc, kind };
         let step = current.step(slots, pc, &program, budget).map_err(fail)?;
         match step {
             Step::Next => pc += if slots[pc][0] == LD_DW_IMM_OPC { 2 } else { 1 },
-            Step::Fork(to) => {
-                if let Some(pos) = pending.prepare(to, &current, budget).map_err(fail)? {
-                    let fork = State {
-                        regs: current.regs,
-                        stack: current.stack.try_fork(budget).map_err(fail)?,
-                    };
+            Step::Fork(to, edge) => {
+                if let Some(pos) = pending.prepare(to, &current, edge, budget).map_err(fail)? {
+                    let mut fork = current.try_fork(budget).map_err(fail)?;
+                    fork.refine(edge);
                     pending.insert(pos, to, fork, &mut budget.stats);
                 }
+                current.refine(edge.opposite());
                 pc += 1;
             }
             Step::Jump(to) if pending.0.back().is_none_or(|p| p.0 >= to) => pc = to,
@@ -427,7 +496,10 @@ fn run(bytes: &[u8], program: Program<'_>, budget: &mut Budget) -> Result<(), Ve
                     break;
                 };
                 if let Step::Jump(to) = step {
-                    if let Some(pos) = pending.prepare(to, &current, budget).map_err(fail)? {
+                    if let Some(pos) = pending
+                        .prepare(to, &current, Branch::Plain, budget)
+                        .map_err(fail)?
+                    {
                         pending.insert(pos, to, current, &mut budget.stats);
                     } else {
                         current.stack.release(budget);
@@ -570,14 +642,20 @@ mod tests {
         let mut pending = Pending::default();
         for pc in [8, 2, 5] {
             let state = State::initial(Reg::Context);
-            let pos = pending.prepare(pc, &state, &mut budget).unwrap().unwrap();
+            let pos = pending
+                .prepare(pc, &state, Branch::Plain, &mut budget)
+                .unwrap()
+                .unwrap();
             pending.insert(pos, pc, state, &mut budget.stats);
         }
         assert_eq!(budget.stats.moved_states, MAX_MOVED_STATES);
         let state = State::initial(Reg::Context);
-        assert_eq!(pending.prepare(5, &state, &mut budget), Ok(None));
         assert_eq!(
-            pending.prepare(3, &state, &mut budget),
+            pending.prepare(5, &state, Branch::Plain, &mut budget),
+            Ok(None)
+        );
+        assert_eq!(
+            pending.prepare(3, &state, Branch::Plain, &mut budget),
             Err(ErrorKind::Budget)
         );
     }
@@ -616,7 +694,7 @@ mod tests {
         state.write(0, Reg::Scalar(Some(0))).unwrap();
         other.write(0, Reg::Scalar(Some(1))).unwrap();
         other.write(2, Reg::Scalar(Some(2))).unwrap();
-        state.join(&other);
+        state.join(&other, Branch::Plain).unwrap();
         assert_eq!(state.read(0).unwrap().scalar(), Ok(None));
         assert!(matches!(state.read(2), Err(ErrorKind::AccessDenied)));
     }

@@ -25,16 +25,41 @@ impl Access {
                 socket_access(offset, width, write)?;
                 Ok(Self::Scalar)
             }
-            Reg::MapValue {
-                index,
-                offset: base,
-            } => {
+            Reg::Context => {
+                let trace = program.trace()?;
+                if write {
+                    return Err(ErrorKind::AccessDenied);
+                }
+                trace.context_access(offset, width, &mut budget.stats)?;
+                Ok(Self::Scalar)
+            }
+            Reg::MapValue { .. } | Reg::Lookup { .. } => {
+                let (index, base) = base.map_value()?;
                 program
                     .map(index)?
                     .value_access(base, offset, width as u32, write)?;
                 Ok(Self::Scalar)
             }
-            Reg::Context | Reg::Map(_) => Err(ErrorKind::Unsupported),
+            Reg::Ring { size, .. } => {
+                if !write {
+                    return Err(ErrorKind::Unsupported);
+                }
+                if offset < 0 || (offset + width) as u32 > size {
+                    return Err(ErrorKind::AccessDenied);
+                }
+                Ok(Self::Scalar)
+            }
+            Reg::Map(_) => Err(ErrorKind::Unsupported),
+            _ => Err(ErrorKind::AccessDenied),
+        }
+    }
+}
+
+impl Reg {
+    pub(super) fn map_value(self) -> Result<(u32, u32), ErrorKind> {
+        match self {
+            Reg::MapValue { index, offset } => Ok((index, offset)),
+            Reg::Lookup { index, .. } => Ok((index, 0)),
             _ => Err(ErrorKind::AccessDenied),
         }
     }

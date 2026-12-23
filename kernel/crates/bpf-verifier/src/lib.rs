@@ -9,6 +9,7 @@ extern crate alloc;
 mod alu;
 mod analysis;
 mod flow;
+pub use analysis::trace::{analyze_trace, Helper, MapKind, TraceContext, TraceEnvironment};
 pub use analysis::{
     analyze_scalar, analyze_socket, ErrorKind, MapEnvironment, MapInfo, Stats, VerifyError,
 };

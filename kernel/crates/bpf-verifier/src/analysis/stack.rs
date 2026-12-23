@@ -1,6 +1,6 @@
 //! Fixed-offset stack access under the strict initialization policy.
 
-use super::{Budget, ErrorKind, Reg};
+use super::{trace::Buffer, Branch, Budget, ErrorKind, Reg};
 use alloc::vec::Vec;
 use core::mem::size_of;
 
@@ -76,14 +76,99 @@ impl Stack {
         budget.live -= self.spills.capacity() * size_of::<Spill>();
     }
 
-    pub(super) fn join(&mut self, other: &Self) {
-        for (left, right) in self.initialized.iter_mut().zip(&other.initialized) {
+    pub(super) fn join(&mut self, other: &Self, edge: Branch) {
+        let mut zeros = other.zeros;
+        let mut projected;
+        let initialized = if let Branch::Null(from) = edge {
+            projected = other.initialized;
+            for spill in &other.spills {
+                if spill.value == from {
+                    projected[spill.slot] = u8::MAX;
+                    zeros |= 1 << spill.slot;
+                }
+            }
+            &projected
+        } else {
+            &other.initialized
+        };
+        for (left, right) in self.initialized.iter_mut().zip(initialized) {
             *left &= *right;
         }
-        self.pointers |= other.pointers;
-        self.zeros &= other.zeros;
+        self.pointers |= other.pointers & !zeros;
+        self.zeros &= zeros;
         self.spills
-            .retain(|spill| other.spill(spill.slot) == Some(spill.value));
+            .retain(|spill| other.spill(spill.slot).map(|v| edge.value(v)) == Some(spill.value));
+    }
+
+    // Refine or invalidate aliases held in whole-register spills.
+    pub(super) fn replace(&mut self, from: Reg, to: Reg) {
+        self.spills.retain_mut(|spill| {
+            if spill.value != from {
+                return true;
+            }
+            if to == Reg::Scalar(Some(0)) {
+                let bit = 1u64 << spill.slot;
+                self.pointers &= !bit;
+                self.zeros |= bit;
+                self.initialized[spill.slot] = u8::MAX;
+                return false;
+            }
+            spill.value = to;
+            to != Reg::Uninit
+        });
+    }
+
+    // Helper buffers can cross slots and need not be naturally aligned.
+    pub(super) fn buffer(
+        &mut self,
+        frame: i16,
+        size: u32,
+        mode: Buffer,
+        budget: &mut Budget,
+    ) -> Result<(), ErrorKind> {
+        let depth = usize::from(frame.unsigned_abs());
+        if size as usize > depth {
+            return Err(ErrorKind::AccessDenied);
+        }
+        if size == 0 {
+            return Ok(());
+        }
+        budget.stats.stack_depth = budget
+            .stats
+            .stack_depth
+            .max(depth.next_multiple_of(SLOT_BYTES));
+        let end = depth - size as usize;
+        let mut distance = depth;
+        while distance > end {
+            let slot = (distance - 1) / SLOT_BYTES;
+            let low = (slot + 1) * SLOT_BYTES - distance;
+            let count = (distance - end).min(SLOT_BYTES - low);
+            let mask = (((1u16 << count) - 1) << low) as u8;
+            if mode == Buffer::Read {
+                if self.initialized[slot] & mask != mask {
+                    return Err(ErrorKind::AccessDenied);
+                }
+            } else {
+                let bit = 1u64 << slot;
+                if self.pointers & bit != 0 {
+                    return Err(ErrorKind::AccessDenied);
+                }
+                self.zeros &= !bit;
+                // A short string only guarantees the first byte was written.
+                if mode == Buffer::Write {
+                    self.initialized[slot] |= mask;
+                } else if distance == depth {
+                    self.initialized[slot] |= 1 << low;
+                }
+            }
+            distance -= count;
+        }
+        if mode != Buffer::Read {
+            self.spills.retain(|spill| {
+                spill.slot < end / SLOT_BYTES || spill.slot > (depth - 1) / SLOT_BYTES
+            });
+        }
+        Ok(())
     }
 
     fn spill(&self, slot: usize) -> Option<Reg> {

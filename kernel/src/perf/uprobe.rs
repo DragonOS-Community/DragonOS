@@ -39,10 +39,11 @@ use system_error::SystemError;
 use uprobe::{CallBackFunc, ProbeArgs};
 #[cfg(feature = "ebpf")]
 use {
-    super::MemoryAllocationError, crate::arch::interrupt::TrapFrame,
-    crate::arch::kprobe::KProbeContext, crate::bpf::prog::BpfProg,
-    crate::filesystem::vfs::file::File, crate::include::bindings::linux_bpf::bpf_prog_type,
-    crate::libs::casting::DowncastArc, crate::perf::BasicPerfEbpfCallBack,
+    super::MemoryAllocationError,
+    crate::arch::interrupt::TrapFrame,
+    crate::arch::kprobe::KProbeContext,
+    crate::filesystem::vfs::file::File,
+    crate::perf::{BasicPerfEbpfCallBack, TraceEventKind},
     crate::rcu::RcuOptionArcSlot,
 };
 
@@ -103,18 +104,8 @@ impl UprobePerfEvent {
     /// The same `Arc<UprobePerfCallBack>` is shared by all handles (multiple mm / multiple mappings share one JIT
     /// output), matching the kprobe injection path.
     pub fn do_set_bpf_prog(&self, prog_file: Arc<File>) -> Result<(), MemoryAllocationError> {
-        let file = prog_file
-            .inode()
-            .downcast_arc::<BpfProg>()
-            .ok_or(SystemError::EINVAL)?;
-        if file.prog_type() != bpf_prog_type::BPF_PROG_TYPE_KPROBE {
-            return Err(SystemError::EINVAL.into());
-        }
-        if file.is_sleepable() {
-            return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP.into());
-        }
-        let callback = Arc::try_new(BasicPerfEbpfCallBack::new(file)?)
-            .map_err(|_| MemoryAllocationError::Physical)?;
+        let bpf = BasicPerfEbpfCallBack::new(&prog_file, TraceEventKind::Uprobe)?;
+        let callback = Arc::try_new(bpf).map_err(|_| MemoryAllocationError::Physical)?;
         Ok(self.callback.attach_bpf(callback)?)
     }
 }

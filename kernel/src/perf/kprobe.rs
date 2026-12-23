@@ -17,10 +17,8 @@ use {
     super::MemoryAllocationError,
     crate::arch::interrupt::TrapFrame,
     crate::arch::kprobe::KProbeContext,
-    crate::bpf::prog::BpfProg,
     crate::filesystem::vfs::file::File,
-    crate::libs::casting::DowncastArc,
-    crate::perf::BasicPerfEbpfCallBack,
+    crate::perf::{BasicPerfEbpfCallBack, TraceEventKind},
     alloc::boxed::Box,
     kprobe::{CallBackFunc, ProbeArgs},
 };
@@ -39,12 +37,9 @@ impl Drop for KprobePerfEvent {
 #[cfg(feature = "ebpf")]
 impl KprobePerfEvent {
     pub fn do_set_bpf_prog(&self, prog_file: Arc<File>) -> Result<(), MemoryAllocationError> {
-        let file = prog_file
-            .inode()
-            .downcast_arc::<BpfProg>()
-            .ok_or(SystemError::EINVAL)?;
-        let callback = Box::try_new(KprobePerfCallBack(BasicPerfEbpfCallBack::new(file)?))
-            .map_err(|_| MemoryAllocationError::Physical)?;
+        let bpf = BasicPerfEbpfCallBack::new(&prog_file, TraceEventKind::Kprobe)?;
+        let callback =
+            Box::try_new(KprobePerfCallBack(bpf)).map_err(|_| MemoryAllocationError::Physical)?;
 
         // update callback for kprobe
         self.kprobe.write().update_event_callback(callback);

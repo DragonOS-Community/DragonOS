@@ -14,8 +14,9 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use system_error::SystemError;
 #[cfg(feature = "ebpf")]
 use {
-    super::MemoryAllocationError, crate::bpf::prog::BpfProg, crate::filesystem::vfs::file::File,
-    crate::libs::casting::DowncastArc, crate::perf::BasicPerfEbpfCallBack,
+    super::MemoryAllocationError,
+    crate::filesystem::vfs::file::File,
+    crate::perf::{BasicPerfEbpfCallBack, TraceEventKind},
     core::sync::atomic::AtomicUsize,
 };
 
@@ -133,11 +134,8 @@ impl PerfEventOps for TracepointPerfEvent {
     fn set_bpf_prog(&self, bpf_prog: Arc<File>) -> Result<(), MemoryAllocationError> {
         static CALLBACK_ID: AtomicUsize = AtomicUsize::new(0);
 
-        let file = bpf_prog
-            .inode()
-            .downcast_arc::<BpfProg>()
-            .ok_or(SystemError::EINVAL)?;
-        let callback = Arc::try_new(TracePointPerfCallBack(BasicPerfEbpfCallBack::new(file)?))
+        let bpf = BasicPerfEbpfCallBack::new(&bpf_prog, TraceEventKind::Tracepoint)?;
+        let callback = Arc::try_new(TracePointPerfCallBack(bpf))
             .map_err(|_| MemoryAllocationError::Physical)?;
 
         let id = CALLBACK_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);

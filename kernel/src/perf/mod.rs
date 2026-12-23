@@ -5,7 +5,7 @@ mod bpf;
 #[cfg(feature = "ebpf")]
 mod ebpf;
 #[cfg(feature = "ebpf")]
-use ebpf::BasicPerfEbpfCallBack;
+use ebpf::{BasicPerfEbpfCallBack, TraceEventKind};
 mod kprobe;
 pub(crate) mod release;
 mod sys_perf_event_open;

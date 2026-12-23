@@ -352,17 +352,21 @@ static void test_maps(void)
 
 /* ---------------- T2: prog load ---------------- */
 
+static int load_minimal_kprobe(void)
+{
+    const struct bpf_insn minimal[] = {
+        { .code = BPF_MOV64_K, .dst_reg = 0, .imm = 0 },
+        { .code = BPF_EXIT },
+    };
+    return prog_load(BPF_PROG_TYPE_KPROBE, minimal,
+                     sizeof(minimal) / sizeof(minimal[0]));
+}
+
 static void test_prog_load(void)
 {
     printf("T2: BPF_PROG_LOAD\n");
 
-    /* minimal: r0 = 0; exit */
-    struct bpf_insn minimal[] = {
-        { .code = BPF_MOV64_K, .dst_reg = 0, .imm = 0 },
-        { .code = BPF_EXIT },
-    };
-    int fd = prog_load(BPF_PROG_TYPE_KPROBE, minimal,
-                       sizeof(minimal) / sizeof(minimal[0]));
+    int fd = load_minimal_kprobe();
     report(fd >= 0, "minimal prog load", NULL);
     if (fd >= 0)
         close(fd);
@@ -470,6 +474,13 @@ static void test_tracepoint(void)
         return;
     }
     report(1, "perf_event_open(tracepoint)", NULL);
+
+    /* A rejected attachment must leave the event available for the correct type. */
+    int wrong = load_minimal_kprobe();
+    report(wrong >= 0 && ioctl(evfd, PERF_IOC_SET_BPF, wrong) < 0 && errno == EINVAL,
+           "tracepoint rejects KPROBE program", NULL);
+    if (wrong >= 0)
+        close(wrong);
 
     if (ioctl(evfd, PERF_IOC_SET_BPF, pfd) != 0) {
         report(0, "PERF_EVENT_IOC_SET_BPF", NULL);

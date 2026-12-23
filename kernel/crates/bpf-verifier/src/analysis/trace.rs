@@ -15,6 +15,7 @@ pub enum TraceContext {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MapKind {
     Array,
+    PerCpuArray,
     PerfEventArray,
     RingBuf,
 }
@@ -106,13 +107,13 @@ impl State {
         &self,
         trace: &Trace<'_>,
         arg: usize,
-        kind: MapKind,
+        allowed: &[MapKind],
     ) -> Result<(u32, u32, MapInfo), ErrorKind> {
         let Reg::Map(index) = self.read(arg)? else {
             return Err(AccessDenied);
         };
         let (actual, key_size) = trace.map_kind(index)?;
-        if actual != kind {
+        if !allowed.contains(&actual) {
             // Linux check_map_func_compatibility reports EINVAL.
             return Err(ErrorKind::InvalidEncoding);
         }
@@ -141,7 +142,8 @@ impl State {
         let scalar = Reg::Scalar(None);
         let result = match helper {
             MapLookup | MapUpdate => {
-                let (index, key_size, map) = self.map_arg(trace, 1, MapKind::Array)?;
+                let (index, key_size, map) =
+                    self.map_arg(trace, 1, &[MapKind::Array, MapKind::PerCpuArray])?;
                 self.buffer(trace, 2, key_size, Buffer::Read, budget)?;
                 if helper == MapLookup {
                     Reg::NullableMap { index, origin }
@@ -176,7 +178,7 @@ impl State {
                 if self.read(1)? != Reg::Context {
                     return Err(AccessDenied);
                 }
-                let (_, _, map) = self.map_arg(trace, 2, MapKind::PerfEventArray)?;
+                let (_, _, map) = self.map_arg(trace, 2, &[MapKind::PerfEventArray])?;
                 if !map.readable {
                     return Err(AccessDenied);
                 }
@@ -185,7 +187,7 @@ impl State {
                 scalar
             }
             RingBufReserve => {
-                let (_, _, map) = self.map_arg(trace, 1, MapKind::RingBuf)?;
+                let (_, _, map) = self.map_arg(trace, 1, &[MapKind::RingBuf])?;
                 if !map.writable {
                     return Err(AccessDenied);
                 }

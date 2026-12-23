@@ -3,6 +3,11 @@ use super::{MemoryAllocationError, Result};
 use crate::arch::MMArch;
 use crate::bpf::helper::BPF_HELPER_FUN_SET;
 use crate::bpf::prog::BpfProg;
+use crate::filesystem::vfs::file::File;
+use crate::include::bindings::linux_bpf::bpf_prog_type::{
+    BPF_PROG_TYPE_KPROBE, BPF_PROG_TYPE_TRACEPOINT,
+};
+use crate::libs::casting::DowncastArc;
 #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
 use crate::mm::allocator::page_frame::{
     allocate_page_frames, deallocate_page_frames, PageFrameCount, PhysPageFrame,
@@ -90,8 +95,34 @@ pub struct BasicPerfEbpfCallBack {
 unsafe impl Send for BasicPerfEbpfCallBack {}
 unsafe impl Sync for BasicPerfEbpfCallBack {}
 
+pub(super) enum TraceEventKind {
+    Kprobe,
+    #[cfg(target_arch = "x86_64")]
+    Uprobe,
+    Tracepoint,
+}
+
 impl BasicPerfEbpfCallBack {
-    pub(super) fn new(program: Arc<BpfProg>) -> Result<Self, MemoryAllocationError> {
+    pub(super) fn new(file: &File, event: TraceEventKind) -> Result<Self, MemoryAllocationError> {
+        let program = file
+            .inode()
+            .downcast_arc::<BpfProg>()
+            .ok_or(SystemError::EINVAL)?;
+        // Match Linux __perf_event_set_bpf_prog before allocating JIT memory.
+        // DragonOS does not yet support sleepable uprobe callbacks.
+        let (expected, sleep_error) = match event {
+            TraceEventKind::Kprobe => (BPF_PROG_TYPE_KPROBE, SystemError::EINVAL),
+            #[cfg(target_arch = "x86_64")]
+            TraceEventKind::Uprobe => (BPF_PROG_TYPE_KPROBE, SystemError::EOPNOTSUPP_OR_ENOTSUP),
+            TraceEventKind::Tracepoint => (BPF_PROG_TYPE_TRACEPOINT, SystemError::EINVAL),
+        };
+        if program.prog_type() != expected {
+            return Err(SystemError::EINVAL.into());
+        }
+        if program.is_sleepable() {
+            return Err(sleep_error.into());
+        }
+
         #[cfg(target_arch = "x86_64")]
         let jit = JitMemory::new(program.insns().len())?;
         // The backing storage stays at a stable address and outlives vm, also

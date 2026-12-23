@@ -37,6 +37,14 @@ struct QueueState {
     binding_generation: u64,
 }
 
+impl QueueState {
+    // Allow one datagram even when its charge exceeds SO_RCVBUF. Once
+    // queued, its full charge blocks further admission until it is drained.
+    fn can_charge(&self, cost: usize) -> bool {
+        self.packets.is_empty() || cost <= self.capacity.saturating_sub(self.bytes)
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct UdpReceiveQueue {
     state: Mutex<QueueState>,
@@ -128,7 +136,7 @@ impl UdpReceiveQueue {
             if !state.accepting
                 || state.binding_generation != generation
                 || !peer_accepts(state.connected, source, destination.addr)
-                || accounted_bytes > state.capacity.saturating_sub(state.bytes)
+                || !state.can_charge(accounted_bytes)
             {
                 return false;
             }
@@ -151,7 +159,7 @@ impl UdpReceiveQueue {
         }
         // Linux charges receive-queue metadata as well as payload. Accounting
         // a fixed per-datagram cost also bounds a flood of zero-length UDP.
-        if accounted_bytes > state.capacity.saturating_sub(state.bytes) {
+        if !state.can_charge(accounted_bytes) {
             return false;
         }
         if state.packets.try_reserve(1).is_err() {

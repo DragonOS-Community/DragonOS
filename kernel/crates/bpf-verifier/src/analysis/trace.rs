@@ -1,0 +1,303 @@
+//! Borrowed platform contracts for tracing programs. The loader resolves
+//! descriptors before analysis and retains the same maps until program drop.
+
+use super::{
+    analyze, Budget, ErrorKind, MapEnvironment, MapInfo, Program, Reg, State, Stats, VerifyError,
+};
+use ErrorKind::{AccessDenied, Unsupported};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TraceContext {
+    Kprobe { size: usize },
+    Tracepoint,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapKind {
+    Array,
+    PerfEventArray,
+    RingBuf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Helper {
+    MapLookup,
+    MapUpdate,
+    KtimeGetNs,
+    GetCurrentPidTgid,
+    GetCurrentUidGid,
+    GetCurrentComm,
+    PerfEventOutput,
+    ProbeReadUser,
+    ProbeReadUserStr,
+    RingBufReserve,
+    RingBufSubmit,
+    RingBufDiscard,
+}
+
+/// Immutable metadata for this load. Only expose helpers registered for this
+/// program type and map implementations whose value lifetime is guaranteed.
+pub trait TraceEnvironment: MapEnvironment {
+    /// Return the supported map kind and key size in bytes.
+    fn map_kind(&self, index: u32) -> Option<(MapKind, u32)>;
+    fn helper(&self, id: u32) -> Option<Helper>;
+}
+
+pub(super) struct Trace<'a> {
+    context: TraceContext,
+    gpl: bool,
+    env: &'a dyn TraceEnvironment,
+}
+
+/// The loader must validate direct values against single-element arrays
+/// before passing resolved indices. For tracepoints the caller must check
+/// max_ctx_offset against the fixed record size of each event at attachment.
+pub fn analyze_trace(
+    bytes: &[u8],
+    context: TraceContext,
+    gpl_compatible: bool,
+    env: &dyn TraceEnvironment,
+    heap_limit: usize,
+) -> Result<Stats, (VerifyError, Stats)> {
+    analyze(
+        bytes,
+        Program::Trace(Trace {
+            context,
+            gpl: gpl_compatible,
+            env,
+        }),
+        heap_limit,
+    )
+}
+
+impl Trace<'_> {
+    pub(super) fn map(&self, index: u32) -> Result<MapInfo, ErrorKind> {
+        self.env.map(index).ok_or(Unsupported)
+    }
+
+    pub(super) fn context_access(
+        &self,
+        offset: i32,
+        width: i32,
+        stats: &mut Stats,
+    ) -> Result<(), ErrorKind> {
+        // Linux tp_prog_is_valid_access reserves the leading pointer and
+        // bounds the record by PERF_MAX_TRACE_SIZE.
+        let (first, end) = match self.context {
+            TraceContext::Kprobe { size } => (0, size),
+            TraceContext::Tracepoint => (size_of::<usize>(), 8192),
+        };
+        let offset = usize::try_from(offset).map_err(|_| AccessDenied)?;
+        let width = width as usize;
+        if offset < first || offset + width > end || !offset.is_multiple_of(width) {
+            return Err(AccessDenied);
+        }
+        stats.max_ctx_offset = stats.max_ctx_offset.max(offset + width);
+        Ok(())
+    }
+
+    pub(super) fn map_kind(&self, index: u32) -> Result<(MapKind, u32), ErrorKind> {
+        self.env.map_kind(index).ok_or(Unsupported)
+    }
+}
+
+impl State {
+    fn map_arg(
+        &self,
+        trace: &Trace<'_>,
+        arg: usize,
+        kind: MapKind,
+    ) -> Result<(u32, u32, MapInfo), ErrorKind> {
+        let Reg::Map(index) = self.read(arg)? else {
+            return Err(AccessDenied);
+        };
+        let (actual, key_size) = trace.map_kind(index)?;
+        if actual != kind {
+            // Linux check_map_func_compatibility reports EINVAL.
+            return Err(ErrorKind::InvalidEncoding);
+        }
+        Ok((index, key_size, trace.map(index)?))
+    }
+
+    fn size_arg(&self, arg: usize) -> Result<u32, ErrorKind> {
+        let size = self.read(arg)?.scalar()?.ok_or(AccessDenied)?;
+        u32::try_from(size).map_err(|_| AccessDenied)
+    }
+
+    pub(super) fn call(
+        &mut self,
+        trace: &Trace<'_>,
+        id: u32,
+        pc: usize,
+        budget: &mut Budget,
+    ) -> Result<(), ErrorKind> {
+        use Helper::*;
+        let helper = trace.env.helper(id).ok_or(Unsupported)?;
+        if matches!(helper, PerfEventOutput | ProbeReadUser | ProbeReadUserStr) && !trace.gpl {
+            return Err(ErrorKind::InvalidEncoding);
+        }
+        // Forward-only control flow visits each call site once.
+        let origin = u32::try_from(pc).map_err(|_| ErrorKind::Budget)?;
+        let scalar = Reg::Scalar(None);
+        let result = match helper {
+            MapLookup | MapUpdate => {
+                let (index, key_size, map) = self.map_arg(trace, 1, MapKind::Array)?;
+                self.buffer(trace, 2, key_size, Buffer::Read, budget)?;
+                if helper == MapLookup {
+                    Reg::NullableMap { index, origin }
+                } else {
+                    if !map.writable {
+                        return Err(AccessDenied);
+                    }
+                    self.buffer(trace, 3, map.value_size, Buffer::Read, budget)?;
+                    self.read(4)?.scalar()?;
+                    scalar
+                }
+            }
+            KtimeGetNs | GetCurrentPidTgid | GetCurrentUidGid => scalar,
+            GetCurrentComm | ProbeReadUser | ProbeReadUserStr => {
+                let size = self.size_arg(2)?;
+                if helper == GetCurrentComm {
+                    if size == 0 {
+                        return Err(AccessDenied);
+                    }
+                } else {
+                    self.read(3)?.scalar()?;
+                }
+                let mode = if helper == ProbeReadUserStr {
+                    Buffer::String
+                } else {
+                    Buffer::Write
+                };
+                self.buffer(trace, 1, size, mode, budget)?;
+                scalar
+            }
+            PerfEventOutput => {
+                if self.read(1)? != Reg::Context {
+                    return Err(AccessDenied);
+                }
+                let (_, _, map) = self.map_arg(trace, 2, MapKind::PerfEventArray)?;
+                if !map.readable {
+                    return Err(AccessDenied);
+                }
+                self.read(3)?.scalar()?;
+                self.buffer(trace, 4, self.size_arg(5)?, Buffer::Read, budget)?;
+                scalar
+            }
+            RingBufReserve => {
+                let (_, _, map) = self.map_arg(trace, 1, MapKind::RingBuf)?;
+                if !map.writable {
+                    return Err(AccessDenied);
+                }
+                if self.reservation.is_some() {
+                    return Err(Unsupported);
+                }
+                let size = self.size_arg(2)?;
+                self.read(3)?.scalar()?;
+                self.reservation = Some(origin);
+                Reg::NullableRing { origin, size }
+            }
+            RingBufSubmit | RingBufDiscard => {
+                let data = self.read(1)?;
+                let Reg::Ring { origin, .. } = data else {
+                    return Err(AccessDenied);
+                };
+                if self.reservation != Some(origin) {
+                    return Err(AccessDenied);
+                }
+                self.read(2)?.scalar()?;
+                self.reservation = None;
+                self.replace(data, Reg::Uninit);
+                Reg::Uninit
+            }
+        };
+        self.regs[1..=5].fill(Reg::Uninit);
+        self.regs[0] = result;
+        Ok(())
+    }
+
+    fn buffer(
+        &mut self,
+        trace: &Trace<'_>,
+        arg: usize,
+        size: u32,
+        mode: Buffer,
+        budget: &mut Budget,
+    ) -> Result<(), ErrorKind> {
+        match self.read(arg)? {
+            Reg::Frame(frame) => self.stack.buffer(frame, size, mode, budget),
+            value => {
+                let (index, base) = value.map_value()?;
+                trace
+                    .map(index)?
+                    .value_access(base, 0, size, mode != Buffer::Read)
+            }
+        }
+    }
+
+    fn replace(&mut self, from: Reg, to: Reg) {
+        for reg in &mut self.regs {
+            if *reg == from {
+                *reg = to;
+            }
+        }
+        self.stack.replace(from, to);
+    }
+
+    pub(super) fn refine(&mut self, edge: Branch) {
+        let (Branch::Null(from) | Branch::Present(from)) = edge else {
+            return;
+        };
+        self.reservation = edge.reservation(self.reservation);
+        self.replace(from, edge.value(from));
+    }
+}
+
+// A duplicate target joins through this projection directly. Only a genuinely
+// new pending target needs its own allocation for spilled registers.
+#[derive(Clone, Copy)]
+pub(super) enum Branch {
+    Plain,
+    Null(Reg),
+    Present(Reg),
+}
+
+impl Branch {
+    pub(super) fn opposite(self) -> Self {
+        match self {
+            Self::Plain => Self::Plain,
+            Self::Null(r) => Self::Present(r),
+            Self::Present(r) => Self::Null(r),
+        }
+    }
+
+    pub(super) fn reservation(self, origin: Option<u32>) -> Option<u32> {
+        match self {
+            Self::Null(Reg::NullableRing { .. }) => None,
+            _ => origin,
+        }
+    }
+
+    pub(super) fn value(self, reg: Reg) -> Reg {
+        match self {
+            Self::Null(from) if from == reg => Reg::Scalar(Some(0)),
+            Self::Present(from) if from == reg => match reg {
+                Reg::NullableMap { index, origin } => Reg::Lookup { index, origin },
+                Reg::NullableRing { origin, size } => Reg::Ring { origin, size },
+                _ => reg,
+            },
+            _ => reg,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Buffer {
+    Read,
+    Write,
+    String,
+}
+
+#[cfg(test)]
+#[path = "trace_tests.rs"]
+mod tests;

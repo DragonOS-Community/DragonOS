@@ -5,6 +5,12 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
+extern crate alloc;
+mod alu;
+mod analysis;
+mod flow;
+pub use analysis::{analyze_scalar, ErrorKind, Stats, VerifyError};
+
 /// Width of a single instruction slot in bytes.
 pub const INSN_SIZE: usize = 8;
 

@@ -401,6 +401,64 @@ TEST(RecvmsgRecordScm, EmptySeqpacketRecordRetainsAncillaryIdentity) {
     close(source); close(sockets[0]); close(sockets[1]);
 }
 
+class RawReceiveBurst : public testing::TestWithParam<int> {
+ protected:
+    void SetUp() override {
+        fd = socket(GetParam(), SOCK_RAW | SOCK_NONBLOCK, IPPROTO_UDP);
+        ASSERT_GE(fd, 0) << strerror(errno);
+        sockaddr_storage peer{};
+        socklen_t len;
+        if (GetParam() == AF_INET) {
+            auto* v4 = reinterpret_cast<sockaddr_in*>(&peer);
+            v4->sin_family = AF_INET;
+            v4->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            len = sizeof(*v4);
+        } else {
+            auto* v6 = reinterpret_cast<sockaddr_in6*>(&peer);
+            v6->sin6_family = AF_INET6;
+            v6->sin6_addr = in6addr_loopback;
+            len = sizeof(*v6);
+        }
+        auto* addr = reinterpret_cast<sockaddr*>(&peer);
+        ASSERT_EQ(0, bind(fd, addr, len));
+        ASSERT_EQ(0, connect(fd, addr, len));
+    }
+    void TearDown() override {
+        if (fd >= 0) close(fd);
+    }
+    int fd = -1;
+};
+
+TEST_P(RawReceiveBurst, LocalAdmissionPrecedesQueueDrain) {
+    int minimum = 0;
+    socklen_t size = sizeof(minimum);
+    ASSERT_EQ(0, setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &minimum, size));
+    ASSERT_EQ(0, getsockopt(fd, SOL_SOCKET, SO_RCVBUF, &minimum, &size));
+    ASSERT_GT(minimum, 8);
+    int requested = 2 * minimum;
+    ASSERT_EQ(0, setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &requested, size));
+    std::vector<unsigned char> payload(minimum);
+    std::vector<unsigned char> packet(minimum + (GetParam() == AF_INET ? 20 : 0));
+
+    // Linux charges per-packet overhead, so only three packets fit. A
+    // late fourth admission must not use space freed by the first read.
+    for (int round = 0; round < 32; ++round) {
+        SCOPED_TRACE(round);
+        for (int i = 0; i < 4; ++i) {
+            payload.back() = round * 4 + i;
+            ASSERT_EQ(minimum, send(fd, payload.data(), payload.size(), 0)) << strerror(errno);
+        }
+        for (int i = 0; i < 3; ++i) {
+            ASSERT_EQ(static_cast<ssize_t>(packet.size()), recv(fd, packet.data(), packet.size(), 0));
+            ASSERT_EQ(round * 4 + i, packet.back());
+        }
+        ASSERT_EQ(-1, recv(fd, packet.data(), packet.size(), 0));
+        ASSERT_EQ(EAGAIN, errno);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(IpFamilies, RawReceiveBurst, testing::Values(AF_INET, AF_INET6));
+
 class RecvmsgRawRecord : public testing::Test {
  protected:
     void SetUp() override {

@@ -75,6 +75,22 @@ TEST(RecvfromUserBuffer, UnmappedBufferOfUnixStreamFaults) {
     Pair pair;
     ASSERT_NO_FATAL_FAILURE(OpenUnixPair(SOCK_STREAM, &pair));
     ExpectFault(pair);
+    char retry[4] = {};
+    ASSERT_EQ(4, recv(pair.receiver, retry, sizeof(retry), MSG_DONTWAIT));
+    EXPECT_EQ(0, std::memcmp(retry, "data", sizeof(retry)));
+}
+
+TEST(RecvfromUserBuffer, StreamPeekAndNonblockingWaitallPreserveProgress) {
+    Pair pair;
+    ASSERT_NO_FATAL_FAILURE(OpenUnixPair(SOCK_STREAM, &pair));
+    ASSERT_EQ(4, send(pair.sender, "data", 4, 0));
+    char buf[8] = {};
+    ASSERT_EQ(4, recv(pair.receiver, buf, sizeof(buf), MSG_PEEK | MSG_DONTWAIT));
+    EXPECT_EQ(0, std::memcmp(buf, "data", 4));
+    ASSERT_EQ(4, recv(pair.receiver, buf, sizeof(buf), MSG_WAITALL | MSG_DONTWAIT));
+    EXPECT_EQ(0, std::memcmp(buf, "data", 4));
+    EXPECT_EQ(-1, recv(pair.receiver, buf, sizeof(buf), MSG_DONTWAIT));
+    EXPECT_EQ(EAGAIN, errno);
 }
 
 TEST(RecvfromUserBuffer, UnmappedBufferOfUdpFaults) {

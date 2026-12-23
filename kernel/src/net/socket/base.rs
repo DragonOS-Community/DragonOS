@@ -28,8 +28,8 @@ use super::{
     posix::{PMSG, PSOL},
 };
 
-/// Largest kernel storage of the default `Socket::recv_from_user_buffer`: the
-/// largest ring of a Unix stream socket. IP and packet records are smaller.
+/// Bound scratch space for IP and packet records independently of the
+/// caller's advertised capacity.
 const RECV_STORAGE_LIMIT: usize = 512 * 1024;
 
 /// Layout information for mmap-backed sockets (e.g. AF_PACKET TPACKET rings).
@@ -221,9 +221,8 @@ pub trait Socket: PollableInode + IndexNode {
 
     /// Scalar userspace receive.
     ///
-    /// The default receives into kernel storage and then copies to user space.
-    /// It suits streams and records of at most `RECV_STORAGE_LIMIT` bytes;
-    /// owners of larger records must override it.
+    /// The default handles one bounded record. Streams implement their
+    /// own copy/commit protocol and owners of larger records override this.
     fn recv_from_user_buffer(
         &self,
         buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,
@@ -233,50 +232,13 @@ pub trait Socket: PollableInode + IndexNode {
         if !buffer.is_empty() && buffer.user_addr().is_null() {
             return Err(SystemError::EFAULT);
         }
-        let total = buffer.len();
-        // The kernel buffer never exceeds RECV_STORAGE_LIMIT. For a stream
-        // fill (MSG_WAITALL) the user buffer is copied in bounded chunks.
-        // PEEK/TRUNC do not fill. Datagram sockets use this default path too
-        // (e.g. UDP): a record is smaller than RECV_STORAGE_LIMIT, so the first
-        // chunk does not fill and the loop below stops after one record.
-        let waitall = flags.contains(PMSG::WAITALL)
-            && !flags.contains(PMSG::PEEK)
-            && !flags.contains(PMSG::TRUNC);
-        let chunk_cap = total.min(RECV_STORAGE_LIMIT);
+        let capacity = buffer.len().min(RECV_STORAGE_LIMIT);
         let mut storage = RecvBuffer::default();
-        storage.prepare(chunk_cap)?;
-
-        let (received, endpoint) = self.recv_from(storage.bytes_mut(chunk_cap), flags, None)?;
-        let n = received.min(chunk_cap);
-        buffer.write_to_user(0, storage.bytes(n))?;
-        if !waitall {
-            // One receive. With MSG_TRUNC, `received` is the record length.
-            return Ok((received, endpoint));
-        }
-
-        // MSG_WAITALL: keep receiving until the user buffer is full or a chunk
-        // comes up short (EOF / peer shutdown). On an error after progress,
-        // return what was received, as a single MSG_WAITALL call does.
-        let mut copied = n;
-        let mut filled = n == chunk_cap;
-        while filled && copied < total {
-            let want = (total - copied).min(RECV_STORAGE_LIMIT);
-            let received = match self.recv_from(storage.bytes_mut(want), flags, None) {
-                Ok((received, _)) => received,
-                // A receive error after progress returns what was received.
-                Err(_) => break,
-            };
-            let m = received.min(want);
-            if m != 0 {
-                // A copy fault after progress also returns the bytes so far.
-                match buffer.write_to_user(copied, storage.bytes(m)) {
-                    Ok(written) => copied += written,
-                    Err(_) => break,
-                }
-            }
-            filled = m == want;
-        }
-        Ok((copied, endpoint))
+        storage.prepare(capacity)?;
+        let (received, endpoint) = self.recv_from(storage.bytes_mut(capacity), flags, None)?;
+        // MSG_TRUNC may report the original length of a truncated record.
+        buffer.write_to_user(0, storage.bytes(received.min(capacity)))?;
+        Ok((received, endpoint))
     }
 
     /// Receive using the syscall's validated iovec snapshot. Owners must not

@@ -383,8 +383,12 @@ impl Connected {
         &self,
         out: &mut crate::syscall::user_buffer::UserBuffer<'_>,
         is_seqpacket: bool,
+        flags: crate::net::socket::PMSG,
+        offset: usize,
         queue_consumed: &mut bool,
     ) -> Result<usize, SystemError> {
+        use crate::net::socket::PMSG;
+        let peek = flags.contains(PMSG::PEEK);
         *queue_consumed = false;
         let mut guard = self.reader.lock();
         if is_seqpacket {
@@ -410,11 +414,19 @@ impl Connected {
             // Linux consumes a non-PEEK seqpacket record even when copying
             // its payload to userspace faults. Stream sockets differ: their
             // byte queue advances only after a successful copy.
-            guard
-                .consume(size_of::<u32>() + record_len)
-                .ok_or(SystemError::EIO)?;
-            *queue_consumed = true;
-            return copy_result;
+            if !peek {
+                guard
+                    .consume(size_of::<u32>() + record_len)
+                    .ok_or(SystemError::EIO)?;
+                *queue_consumed = true;
+            }
+            return copy_result.map(|n| {
+                if flags.contains(PMSG::TRUNC) {
+                    record_len
+                } else {
+                    n
+                }
+            });
         }
 
         let available = guard.len();
@@ -425,15 +437,17 @@ impl Connected {
             return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
         }
 
-        let copy_len = out.len().min(available);
+        let copy_len = (out.len() - offset).min(available);
         let mut data = Vec::new();
         data.try_reserve(copy_len)
             .map_err(|_| SystemError::ENOMEM)?;
         data.resize(copy_len, 0);
         guard.peek_slice(&mut data).ok_or(SystemError::EFAULT)?;
-        out.write_to_user(0, &data)?;
-        guard.consume(copy_len).ok_or(SystemError::EIO)?;
-        *queue_consumed = true;
+        out.write_to_user(offset, &data)?;
+        if !peek && copy_len != 0 {
+            guard.consume(copy_len).ok_or(SystemError::EIO)?;
+            *queue_consumed = true;
+        }
         Ok(copy_len)
     }
 

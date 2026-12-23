@@ -785,14 +785,68 @@ static void test_perf_event_output(void)
 
 /* ---------------- T6: new helpers (pid_tgid/uid_gid/comm/probe_read_user) ---------------- */
 
-/* slot layout in the 5-entry ARRAY map (value = 16 bytes each):
- * [0] pid_tgid, [1] uid_gid, [2] probe_read_user dst, [3] user src addr,
- * [4] comm (first 16 bytes of value) */
+/* Look up an array slot in place. Each caller checks R0 before use. */
+#define LOOKUP_TP_SLOT(FD, KEY)                                               \
+    { .code = BPF_ST_DW, .dst_reg = 10, .off = -8, .imm = KEY },              \
+    LD_MAP_FD(1, FD),                                                         \
+    { .code = BPF_MOV64_X, .dst_reg = 2, .src_reg = 10 },                     \
+    { .code = BPF_ALU64_ADD_K, .dst_reg = 2, .imm = -8 },                     \
+    { .code = BPF_CALL, .imm = 1 }
+
+static void check_user_str(int mfd, const char *src, int64_t result,
+                           const char *expected, const char *name)
+{
+    uint32_t key = 5;
+    struct {
+        int64_t addr_or_ret;
+        char buf[8];
+    } slot = {.addr_or_ret = (intptr_t)src};
+    memset(slot.buf, 0x55, sizeof(slot.buf));
+    if (map_update(mfd, &key, &slot, BPF_ANY) != 0) {
+        report(0, name, "initialize string slot");
+        return;
+    }
+    trigger_openat();
+    /* Linux can zero the rest of the last word but never copies trailing junk. */
+    size_t len = result < 0 ? sizeof(slot.buf) : strlen(expected) + 1;
+    report(map_lookup(mfd, &key, &slot) == 0 && slot.addr_or_ret == result &&
+           memcmp(slot.buf, expected, len) == 0 &&
+           !memchr(slot.buf, '!', sizeof(slot.buf)), name, NULL);
+}
+
+static void test_user_strings(int mfd)
+{
+    size_t page = getpagesize();
+    char *src = mmap(NULL, 2 * page, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (src == MAP_FAILED || mprotect(src + page, page, PROT_NONE) != 0) {
+        report(0, "prepare user string boundary", NULL);
+        if (src != MAP_FAILED)
+            munmap(src, 2 * page);
+        return;
+    }
+    memcpy(src, "ok\0!!!!!", 8);
+    check_user_str(mfd, src, 3, "ok", "user string stops at NUL");
+    check_user_str(mfd, src + 2, 0, "", "empty user string");
+    memcpy(src, "12345678", 8);
+    check_user_str(mfd, src, 8, "1234567", "truncated user string");
+
+    char *tail = src + page - 7;
+    memcpy(tail, "abcdef", 7);
+    check_user_str(mfd, tail, 7, "abcdef", "user string ends at page boundary");
+    tail[6] = 'g';
+    check_user_str(mfd, tail, -EFAULT, (const char[8]){0},
+                   "user string fault clears the whole buffer");
+    munmap(src, 2 * page);
+}
+
+/* ARRAY slots (16 bytes each): [0] pid_tgid, [1] uid_gid and update result,
+ * [2] probe_read_user dst, [3] user src addr, [4] comm, [5] string probe. */
 static void test_current_helpers(void)
 {
     printf("T6: current-task helpers + bpf_probe_read_user\n");
 
-    int mfd = map_create(BPF_MAP_TYPE_ARRAY, 4, 16, 5);
+    int mfd = map_create(BPF_MAP_TYPE_ARRAY, 4, 16, 6);
     if (mfd < 0) {
         report(0, "helper scratch map", NULL);
         return;
@@ -873,10 +927,20 @@ static void test_current_helpers(void)
         { .code = BPF_MOV64_X, .dst_reg = 2, .src_reg = 10 },
         { .code = BPF_ALU64_ADD_K, .dst_reg = 2, .imm = -8 },
         { .code = BPF_CALL, .imm = 1 },
-        { .code = BPF_JEQ_K, .dst_reg = 0, .imm = 0, .off = 4 },
+        { .code = BPF_JEQ_K, .dst_reg = 0, .imm = 0, .off = 3 },
         { .code = BPF_MOV64_X, .dst_reg = 1, .src_reg = 0 },
         { .code = BPF_MOV64_K, .dst_reg = 2, .imm = 16 },
         { .code = BPF_CALL, .imm = 16 }, /* bpf_get_current_comm */
+        /* m[5]: replace the source address with the signed helper result. */
+        LOOKUP_TP_SLOT(mfd, 5),
+        { .code = BPF_JEQ_K, .dst_reg = 0, .imm = 0, .off = 7 },
+        { .code = BPF_MOV64_X, .dst_reg = 6, .src_reg = 0 },
+        { .code = BPF_LDX_DW, .dst_reg = 3, .src_reg = 6, .off = 0 },
+        { .code = BPF_MOV64_X, .dst_reg = 1, .src_reg = 6 },
+        { .code = BPF_ALU64_ADD_K, .dst_reg = 1, .imm = 8 },
+        { .code = BPF_MOV64_K, .dst_reg = 2, .imm = 8 },
+        { .code = BPF_CALL, .imm = 114 }, /* bpf_probe_read_user_str */
+        { .code = BPF_STX_DW, .dst_reg = 6, .src_reg = 0, .off = 0 },
         { .code = BPF_MOV64_K, .dst_reg = 0, .imm = 0 },
         { .code = BPF_EXIT },
     };
@@ -904,7 +968,7 @@ static void test_current_helpers(void)
     attr.size = sizeof(attr);
     attr.config = tp_id;
     attr.bits1 = 1;
-    int evfd = perf_event_open_x(&attr, -1, 0, -1, 0);
+    int evfd = perf_event_open_x(&attr, 0, -1, -1, 0);
     if (evfd < 0 || ioctl(evfd, PERF_IOC_SET_BPF, pfd) != 0) {
         report(0, "helper prog attach", NULL);
         if (evfd >= 0)
@@ -915,9 +979,8 @@ static void test_current_helpers(void)
     }
     ioctl(evfd, PERF_IOC_ENABLE, 0);
 
-    /* trigger: open in our own process so pid/uid/comm/magic addr all
-     * belong to us */
-    trigger_openat();
+    /* Each string case triggers the same openat event in this process. */
+    test_user_strings(mfd);
     ioctl(evfd, PERF_IOC_DISABLE, 0);
     close(evfd);
     close(pfd);
@@ -967,14 +1030,6 @@ static int saw_execve_exit(int mfd, int64_t expected)
     return map_lookup(mfd, &key, record) == 0 &&
            record[0] == __NR_execve && record[1] == expected;
 }
-
-/* Look up the 128-byte array slot in place. Each caller checks R0 before use. */
-#define LOOKUP_TP_SLOT(FD, KEY)                                               \
-    { .code = BPF_ST_DW, .dst_reg = 10, .off = -8, .imm = KEY },              \
-    LD_MAP_FD(1, FD),                                                         \
-    { .code = BPF_MOV64_X, .dst_reg = 2, .src_reg = 10 },                     \
-    { .code = BPF_ALU64_ADD_K, .dst_reg = 2, .imm = -8 },                     \
-    { .code = BPF_CALL, .imm = 1 }
 
 static void test_new_tracepoints(void)
 {

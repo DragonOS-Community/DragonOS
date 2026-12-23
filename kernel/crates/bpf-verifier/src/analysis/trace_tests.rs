@@ -463,3 +463,17 @@ fn stackless_leaf_still_consumes_a_minimum_frame() {
         512
     );
 }
+
+#[test]
+fn a_leaf_can_return_the_context_for_a_checked_caller_read() {
+    let mut program = [
+        local_call(2),
+        [0x79, 0, 8, 0, 0, 0, 0, 0],
+        EXIT,
+        [0xbf, 0x10, 0, 0, 0, 0, 0, 0],
+        EXIT,
+    ];
+    assert_eq!(verify(&program, &ARRAY).unwrap().max_ctx_offset, 16);
+    program[1] = [0xbf, 0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(verify(&program, &ARRAY).unwrap_err().pc, 2);
+}

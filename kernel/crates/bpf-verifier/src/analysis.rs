@@ -322,8 +322,9 @@ impl State {
                 if in_leaf && matches!(self.regs[0], Reg::Frame(_)) {
                     return Err(ErrorKind::InvalidEncoding);
                 }
-                // A void subprogram leaves R0 unreadable in its caller.
-                if !in_leaf || self.regs[0] != Reg::Uninit {
+                // Linux prepare_func_exit passes non-stack R0 types to the caller.
+                // Only the program exit requires a readable scalar.
+                if !in_leaf {
                     self.read(0)?.scalar()?;
                 }
                 return Ok(Step::Exit);

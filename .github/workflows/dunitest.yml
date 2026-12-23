@@ -45,6 +45,13 @@ jobs:
           cargo test --manifest-path kernel/crates/virtio-drivers/Cargo.toml --locked
           cargo check --manifest-path kernel/crates/virtio-drivers/Cargo.toml --locked --no-default-features
 
+      - name: Run eBPF verifier tests and require Guest load coverage
+        shell: bash -ileo pipefail {0}
+        run: |
+          source /root/.cargo/env
+          cargo test --manifest-path kernel/crates/bpf-verifier/Cargo.toml --locked
+          echo normal/bpf_prog_load >> user/apps/tests/dunitest/no_skip.txt
+
       - name: Require credential regression tests
         shell: bash
         run: echo normal/credential_override_selftest >> user/apps/tests/dunitest/no_skip.txt

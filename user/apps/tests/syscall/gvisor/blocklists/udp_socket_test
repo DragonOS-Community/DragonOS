@@ -11,11 +11,6 @@ AllInetTests/UdpSocketTest.TimestampIoctlNothingRead/1
 AllInetTests/UdpSocketTest.TimestampIoctlPersistence/0
 AllInetTests/UdpSocketTest.TimestampIoctlPersistence/1
 
-# 接收缓冲区上限与空缓冲区语义
-AllInetTests/UdpSocketTest.RecvBufLimitsEmptyRcvBuf/0
-AllInetTests/UdpSocketTest.RecvBufLimitsEmptyRcvBuf/1
-AllInetTests/UdpSocketTest.RecvBufLimits/1
-
 # SO_ATTACH_FILTER / SO_DETACH_FILTER
 AllInetTests/UdpSocketTest.SetSocketDetachFilter/0
 AllInetTests/UdpSocketTest.SetSocketDetachFilter/1

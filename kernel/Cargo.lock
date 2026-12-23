@@ -209,6 +209,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "bpf-verifier"
+version = "0.1.0"
+
+[[package]]
 name = "bumpalo"
 version = "3.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -518,6 +522,7 @@ dependencies = [
  "bitflags 1.3.2",
  "bitflags 2.9.1",
  "bitmap",
+ "bpf-verifier",
  "cfg-if",
  "cpio_reader",
  "defer",

@@ -263,6 +263,7 @@ TEST_F(BpfProgLoadTest, MalformedSecondSlotIsRejected) {
 }
 
 #include "bpf_linux_basic.inc"
+#include "bpf_linux_flow.inc"
 
 TEST_F(BpfProgLoadTest, GenericImm64IsAccepted) {
   LoadedProgram program({LdDwImm(0, 0x11223344), LdDwImmHigh(0x55667788), MovR0(0), Exit()});
@@ -332,6 +333,20 @@ TEST_F(BpfProgLoadTest, MapValueOffsetBounds) {
   ExpectFailure(load_with_offset(static_cast<int32_t>(kVarOffLimit)), EINVAL);
 }
 
+TEST_F(BpfProgLoadTest, GlobalDataProbeWritesWithinArrayValue) {
+  // Aya probes global data support by writing to a direct array value.
+  ScopedFd map(CreateArrayMap(32, 1));
+  ASSERT_GE(map.get(), 0);
+  auto store = [&](int16_t displacement) {
+    return LoadedProgram({LdDwImm(BPF_PSEUDO_MAP_VALUE, map.get()), LdDwImmHigh(16),
+                          Insn(BPF_ST | BPF_MEM | BPF_DW, 1, 0, displacement, 42),
+                          MovR0(0), Exit()});
+  };
+  EXPECT_TRUE(store(0).ok());
+  EXPECT_TRUE(store(8).ok());
+  ExpectFailure(store(16), EACCES);
+}
+
 TEST_F(BpfProgLoadTest, MapValueRequiresDirectValueSupport) {
   ScopedFd one_entry(CreateArrayMap(8, 1));
   ScopedFd two_entries(CreateArrayMap(8, 2));
@@ -362,6 +377,16 @@ TEST_F(BpfProgLoadTest, MapValueResolvesDescriptorBeforeOffset) {
                                MovR0(0), Exit()}),
                 EBADF);
   ExpectFailure(LoadedProgram({LdDwImm(BPF_PSEUDO_MAP_VALUE, 0x7ffffff), LdDwImmHigh(5), MovR0(0), Exit()}),
+                EBADF);
+}
+
+TEST_F(BpfProgLoadTest, ResolvesAllMapsBeforeCheckingImmediateOperands) {
+  ExpectFailure(LoadedProgram({LdDwImm(BPF_PSEUDO_MAP_FD, -1, 7), LdDwImmHigh(0),
+                               MovR0(0), Exit()}),
+                EBADF);
+  ExpectFailure(LoadedProgram({LdDwImm(0, 1, 7), LdDwImmHigh(0),
+                               LdDwImm(BPF_PSEUDO_MAP_FD, -1), LdDwImmHigh(0),
+                               MovR0(0), Exit()}),
                 EBADF);
 }
 
@@ -457,6 +482,41 @@ LogResult LoadWithLog(uint32_t level, char* log, uint32_t size,
   attr.log_true_size = kUnwrittenSize;
   ScopedFd fd(syscall(SYS_bpf, BPF_PROG_LOAD, &attr, attr_size));
   return {fd.get() < 0 ? errno : 0, attr.log_true_size};
+}
+
+TEST_F(BpfProgLoadTest, VerifiedInstructionsCountWideLoadsOnce) {
+  const std::vector<bpf_insn> program = {LdDwImm(0, 42), LdDwImmHigh(0), MovR0(0), Exit()};
+  LoadedProgram loaded(program);
+  ASSERT_TRUE(loaded.ok()) << "errno=" << loaded.err();
+  bpf_prog_info info{};
+  union bpf_attr attr{};
+  attr.info.bpf_fd = loaded.fd();
+  attr.info.info_len = sizeof(info);
+  attr.info.info = reinterpret_cast<uintptr_t>(&info);
+  ASSERT_EQ(syscall(SYS_bpf, BPF_OBJ_GET_INFO_BY_FD, &attr, sizeof(attr)), 0)
+      << "errno=" << errno;
+  EXPECT_EQ(info.verified_insns, 3u);
+  char log[1024]{};
+  ASSERT_EQ(LoadWithLog(4, log, sizeof(log), program).error, 0);
+  EXPECT_NE(std::strstr(log, "processed 3 insns"), nullptr);
+}
+
+TEST_F(BpfProgLoadTest, MapResolutionFailureProcessesNoInstructions) {
+  const std::vector<bpf_insn> program = {
+      MovR0(0), LdDwImm(BPF_PSEUDO_MAP_FD, -1), LdDwImmHigh(0), Exit()};
+  char log[1024]{};
+  ASSERT_EQ(LoadWithLog(4, log, sizeof(log), program).error, EBADF);
+  EXPECT_NE(std::strstr(log, "processed 0 insns"), nullptr);
+  EXPECT_NE(std::strstr(log, "stack depth 0"), nullptr);
+}
+
+TEST_F(BpfProgLoadTest, VerifierStatsIncludeStackDepth) {
+  const std::vector<bpf_insn> program = {
+      Insn(BPF_ST | BPF_MEM | BPF_DW, 10, 0, -16, 1),
+      Insn(BPF_LDX | BPF_MEM | BPF_DW, 0, 10, -16), Exit()};
+  char log[1024]{};
+  ASSERT_EQ(LoadWithLog(4, log, sizeof(log), program).error, 0);
+  EXPECT_NE(std::strstr(log, "stack depth 16"), nullptr);
 }
 
 TEST_F(BpfProgLoadTest, VerifierLogPreservesPrefixOrSuffix) {

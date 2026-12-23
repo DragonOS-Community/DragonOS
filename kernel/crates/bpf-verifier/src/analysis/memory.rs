@@ -1,0 +1,140 @@
+//! Direct memory operations. Pointer identity determines the access rules.
+
+use super::{imm, off, stack, Budget, ErrorKind, MapInfo, Program, Reg, Slot, State};
+
+enum Access {
+    Stack(stack::Access),
+    Scalar,
+}
+
+impl Access {
+    fn new(
+        base: Reg,
+        insn: &Slot,
+        program: &Program<'_>,
+        budget: &mut Budget,
+    ) -> Result<Self, ErrorKind> {
+        let width = [4, 2, 1, 8][usize::from((insn[0] >> 3) & 3)];
+        let write = insn[0] & 7 != crate::BPF_LDX;
+        let offset = i32::from(off(insn));
+        match base {
+            Reg::Frame(frame) => {
+                stack::Access::new(frame, off(insn), width, budget).map(Self::Stack)
+            }
+            Reg::SocketContext => {
+                socket_access(offset, width, write)?;
+                Ok(Self::Scalar)
+            }
+            Reg::MapValue {
+                index,
+                offset: base,
+            } => {
+                program
+                    .map(index)?
+                    .value_access(base, offset, width as u32, write)?;
+                Ok(Self::Scalar)
+            }
+            Reg::Context | Reg::Map(_) => Err(ErrorKind::Unsupported),
+            _ => Err(ErrorKind::AccessDenied),
+        }
+    }
+}
+
+impl MapInfo {
+    // Linux check_map_access_type and __check_mem_access. The instruction
+    // displacement is signed, while the direct value offset is unsigned.
+    pub(super) fn value_access(
+        self,
+        base: u32,
+        displacement: i32,
+        size: u32,
+        write: bool,
+    ) -> Result<(), ErrorKind> {
+        let offset = i64::from(base) + i64::from(displacement);
+        if offset < 0
+            || offset + i64::from(size) > i64::from(self.value_size)
+            || (write && !self.writable)
+            || (!write && !self.readable)
+        {
+            return Err(ErrorKind::AccessDenied);
+        }
+        Ok(())
+    }
+}
+
+// Linux 6.6 __sk_buff offsets, sk_filter_is_valid_access and bpf_skb_is_valid_access.
+// Only cb[5] accepts writes or wide scalar accesses. Never treat sk as a scalar.
+fn socket_access(offset: i32, width: i32, write: bool) -> Result<(), ErrorKind> {
+    if offset % width != 0 {
+        return Err(ErrorKind::AccessDenied);
+    }
+    match offset {
+        48..68 if offset + width <= 68 => Ok(()), // cb
+        0..48 | 68..72 | 84..88 | 164..168 | 176..180 if !write && width <= 4 => {
+            // len through tc_index, hash, napi_id, gso_segs and gso_size.
+            Ok(())
+        }
+        168 if !write && width == 8 => Err(ErrorKind::Unsupported), // sk
+        _ => Err(ErrorKind::AccessDenied),
+    }
+}
+
+impl State {
+    pub(super) fn memory(
+        &mut self,
+        insn: &Slot,
+        program: &Program<'_>,
+        budget: &mut Budget,
+    ) -> Result<(), ErrorKind> {
+        let src = usize::from(insn[1] >> 4);
+        let dst = usize::from(insn[1] & 15);
+        match insn[0] & 7 {
+            crate::BPF_LDX => {
+                let base = self.read(src)?;
+                let dest = Self::destination(&mut self.regs, dst)?;
+                *dest = match Access::new(base, insn, program, budget)? {
+                    Access::Stack(access) => self.stack.load(access)?,
+                    Access::Scalar => Reg::Scalar(None),
+                };
+                Ok(())
+            }
+            2 | 3 if insn[0] & crate::BPF_MODE_MASK == crate::BPF_MEM => {
+                let value = match insn[0] & 7 {
+                    2 if src == 0 => Reg::Scalar(Some(imm(insn) as u64)),
+                    3 if imm(insn) == 0 => self.read(src)?,
+                    _ => return Err(ErrorKind::InvalidEncoding),
+                };
+                match Access::new(self.read(dst)?, insn, program, budget)? {
+                    Access::Stack(access) => self.stack.store(access, value, budget),
+                    Access::Scalar => value.scalar().map(|_| ()),
+                }
+            }
+            _ => Err(ErrorKind::Unsupported),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{analyze_scalar, analyze_socket};
+
+    #[test]
+    fn socket_context_separates_control_buffer_and_scalar_fields() {
+        let exit = [0x95, 0, 0, 0, 0, 0, 0, 0];
+        let len = [0x61, 0x10, 0, 0, 0, 0, 0, 0];
+        let save = [0x7b, 1, 48, 0, 0, 0, 0, 0];
+        let load = [0x79, 0x10, 48, 0, 0, 0, 0, 0];
+        let prog = [len, save, load, exit];
+        let stats = analyze_socket(prog.as_flattened(), &[], 0).unwrap();
+        assert_eq!(stats.stack_depth, 0);
+        assert_eq!(
+            analyze_scalar(prog.as_flattened(), 0).unwrap_err().kind,
+            ErrorKind::Unsupported
+        );
+        assert_eq!(socket_access(0, 4, true), Err(ErrorKind::AccessDenied));
+        assert_eq!(socket_access(64, 8, false), Err(ErrorKind::AccessDenied));
+        assert_eq!(socket_access(76, 4, false), Err(ErrorKind::AccessDenied));
+        assert_eq!(socket_access(168, 8, false), Err(ErrorKind::Unsupported));
+    }
+}

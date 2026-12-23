@@ -32,6 +32,7 @@ use system_error::SystemError;
 #[derive(Debug)]
 pub struct BpfProg {
     id: u32,
+    verified_insns: u32,
     tag: [u8; 8],
     meta: BpfProgMeta,
     device: Option<DeviceProgram>,
@@ -55,6 +56,7 @@ impl BpfProg {
     fn new(meta: BpfProgMeta, id: u32, device: Option<DeviceProgram>) -> Self {
         Self {
             id,
+            verified_insns: 0,
             tag: [0; 8],
             meta,
             device,

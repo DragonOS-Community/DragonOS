@@ -31,7 +31,7 @@ pub(super) fn target(pc: usize, slot: &Slot) -> Result<usize, ErrorKind> {
 
 /// One bit per input slot only for programs with branch targets. The bitmap
 /// is dropped before any register snapshots are allocated.
-pub(super) fn check(slots: &[Slot], budget: usize) -> Result<usize, VerifyError> {
+pub(super) fn check(slots: &[Slot], budget: usize, peak: &mut usize) -> Result<(), VerifyError> {
     let mut incoming = Vec::<u8>::new();
     let mut falls_through = true;
     let mut pc = 0;
@@ -66,6 +66,7 @@ pub(super) fn check(slots: &[Slot], budget: usize) -> Result<usize, VerifyError>
                         incoming
                             .try_reserve_exact(bytes)
                             .map_err(|_| fail(ErrorKind::Allocation))?;
+                        *peak = incoming.capacity();
                         incoming.resize(bytes, 0);
                     }
                     incoming[to / 8] |= 1 << (to % 8);
@@ -79,5 +80,5 @@ pub(super) fn check(slots: &[Slot], budget: usize) -> Result<usize, VerifyError>
         }
         pc += width;
     }
-    Ok(incoming.capacity())
+    Ok(())
 }

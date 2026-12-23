@@ -1,6 +1,6 @@
 //! Fixed-offset stack access under the strict initialization policy.
 
-use super::{imm, off, Budget, ErrorKind, Reg, Slot, State};
+use super::{Budget, ErrorKind, Reg};
 use alloc::vec::Vec;
 use core::mem::size_of;
 
@@ -23,20 +23,19 @@ pub(super) struct Stack {
     spills: Vec<Spill>,
 }
 
-struct Access {
+pub(super) struct Access {
     slot: usize,
     mask: u8,
 }
 
 impl Access {
-    fn new(base: Reg, insn: &Slot, budget: &mut Budget) -> Result<Self, ErrorKind> {
-        let frame = match base {
-            Reg::Frame(frame) => frame,
-            Reg::Context => return Err(ErrorKind::Unsupported),
-            _ => return Err(ErrorKind::AccessDenied),
-        };
-        let offset = i32::from(frame) + i32::from(off(insn));
-        let width = [4, 2, 1, 8][usize::from((insn[0] >> 3) & 3)];
+    pub(super) fn new(
+        frame: i16,
+        off: i16,
+        width: i32,
+        budget: &mut Budget,
+    ) -> Result<Self, ErrorKind> {
+        let offset = i32::from(frame) + i32::from(off);
         if offset < -STACK_SIZE || offset + width > 0 || offset % width != 0 {
             return Err(ErrorKind::AccessDenied);
         }
@@ -94,7 +93,7 @@ impl Stack {
             .map(|i| self.spills[i].value)
     }
 
-    fn load(&self, Access { slot, mask }: Access) -> Result<Reg, ErrorKind> {
+    pub(super) fn load(&self, Access { slot, mask }: Access) -> Result<Reg, ErrorKind> {
         if self.zeros & (1 << slot) != 0 {
             return Ok(Reg::Scalar(Some(0)));
         }
@@ -109,7 +108,7 @@ impl Stack {
         Ok(Reg::Scalar(None))
     }
 
-    fn store(
+    pub(super) fn store(
         &mut self,
         Access { slot, mask }: Access,
         value: Reg,
@@ -155,32 +154,6 @@ impl Stack {
     }
 }
 
-impl State {
-    pub(super) fn memory(&mut self, insn: &Slot, budget: &mut Budget) -> Result<(), ErrorKind> {
-        let src = usize::from(insn[1] >> 4);
-        let dst = usize::from(insn[1] & 15);
-        match insn[0] & 7 {
-            crate::BPF_LDX => {
-                let base = self.read(src)?;
-                let dest = Self::destination(&mut self.regs, dst)?;
-                let access = Access::new(base, insn, budget)?;
-                *dest = self.stack.load(access)?;
-                Ok(())
-            }
-            2 | 3 if insn[0] & crate::BPF_MODE_MASK == crate::BPF_MEM => {
-                let value = match insn[0] & 7 {
-                    2 if src == 0 => Reg::Scalar(Some(imm(insn) as u64)),
-                    3 if imm(insn) == 0 => self.read(src)?,
-                    _ => return Err(ErrorKind::InvalidEncoding),
-                };
-                let access = Access::new(self.read(dst)?, insn, budget)?;
-                self.stack.store(access, value, budget)
-            }
-            _ => Err(ErrorKind::Unsupported),
-        }
-    }
-}
-
 impl Reg {
     pub(super) fn add_frame(frame: i16, delta: Option<u64>) -> Result<Self, ErrorKind> {
         let delta = delta.ok_or(ErrorKind::Unsupported)? as i64;
@@ -197,7 +170,7 @@ impl Reg {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{analyze_scalar, VerifyError};
+    use crate::{analysis::State, analyze_scalar, flow::Slot, VerifyError};
 
     const EXIT: Slot = [0x95, 0, 0, 0, 0, 0, 0, 0];
     const ZERO: Slot = [0xb7, 0, 0, 0, 0, 0, 0, 0];

@@ -18,6 +18,10 @@ pub(super) fn check_slot(insns: &[u8], index: usize) -> Result<bool, SystemError
     bpf_verifier::check_slot(insns, index).map_err(errno)
 }
 
+pub(super) fn decode_layout(insns: &[u8], index: usize) -> Result<LdDwImm, SystemError> {
+    bpf_verifier::decode_ld_dw_imm_layout(insns, index).map_err(errno)
+}
+
 pub(super) fn decode_ld_dw_imm(insns: &[u8], index: usize) -> Result<LdDwImm, SystemError> {
     bpf_verifier::decode_ld_dw_imm(insns, index).map_err(errno)
 }

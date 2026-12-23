@@ -15,7 +15,7 @@ exclude = ["crates/pvm-bootstrap", "crates/smoltcp"]
 
 [features]
 default = ["base", "ebpf"]
-ebpf = ["dep:rbpf"]
+ebpf = ["dep:rbpf", "dep:bpf-verifier"]
 # Keep the other defaults together so disabling eBPF preserves them.
 base = ["fatfs", "kvm", "fatfs-secure", "static_keys_test", "kstack_protect"]
 pvm = []
@@ -121,6 +121,7 @@ kprobe = { path = "crates/kprobe" }
 uprobe = { path = "crates/uprobe" }
 lru = "0.12.3"
 
+bpf-verifier = { optional = true, path = "crates/bpf-verifier" }
 rbpf = { optional = true, git = "https://git.mirrors.dragonos.org.cn/DragonOS-Community/rbpf", rev = "f31e471a29", default-features = false }
 printf-compat = { version = "=0.3.1", default-features = false }
 

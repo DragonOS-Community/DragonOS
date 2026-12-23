@@ -19,7 +19,7 @@ use crate::{
                 EPollItems,
             },
             endpoint::Endpoint,
-            recv_buffer::{ReceiveAttempt, RecvBuffer},
+            recv_buffer::RecvBuffer,
             unix::{UnixBinding, UnixEndpoint, UnixEndpointBound, UnixSocketType},
             AddressFamily, Socket, SocketInodeMetadata, PMSG, PSOCK, PSOL,
         },
@@ -582,52 +582,65 @@ impl UnixDatagramSocket {
         Ok((copy_len, msg.sender_addr, orig_len))
     }
 
-    /// Admit storage before removing a record. A retry after lock-free buffer
-    /// preparation always selects the current head and its matching metadata.
-    fn try_recvmsg_record(
+    /// Select one record for recvfrom or recvmsg. A consumed datagram owns
+    /// its payload throughout copyout. Only PEEK needs a private snapshot.
+    fn recv_record(
         &self,
-        buffer: &mut RecvBuffer,
         capacity: usize,
-        peek: bool,
-    ) -> Result<ReceiveAttempt<DatagramRecvMeta>, SystemError> {
-        let mut inner = self.inner.lock();
-        let msg = inner
-            .recv_queue
-            .front()
-            .ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)?;
-        let orig_len = msg.data.len();
-        let copy_len = capacity.min(orig_len);
-        if buffer.capacity() < copy_len {
-            return Ok(ReceiveAttempt::NeedBuffer(copy_len));
-        }
-        if peek {
-            buffer
-                .bytes_mut(copy_len)
-                .copy_from_slice(&msg.data[..copy_len]);
-            return Ok(ReceiveAttempt::Ready(DatagramRecvMeta {
+        flags: PMSG,
+        copy: impl FnOnce(&[u8]) -> Result<(), SystemError>,
+    ) -> Result<DatagramRecvMeta, SystemError> {
+        let peek = flags.contains(PMSG::PEEK);
+        let nonblock = self.is_nonblocking() || flags.contains(PMSG::DONTWAIT);
+        let mut timeout = SocketTimeout::new(self.recv_timeout());
+        let mut snapshot = RecvBuffer::default();
+
+        loop {
+            let mut inner = self.inner.lock();
+            let Some(head) = inner.recv_queue.front() else {
+                drop(inner);
+                if nonblock {
+                    return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
+                }
+                timeout.wait(&self.wait_queue, || self.can_recv())?;
+                continue;
+            };
+            let orig_len = head.data.len();
+            let copy_len = capacity.min(orig_len);
+            if peek {
+                if snapshot.capacity() < copy_len {
+                    // Allocation can sleep. Reselect the current head on retry.
+                    drop(inner);
+                    snapshot.prepare(copy_len)?;
+                    continue;
+                }
+                snapshot
+                    .bytes_mut(copy_len)
+                    .copy_from_slice(&head.data[..copy_len]);
+                let meta = DatagramRecvMeta {
+                    copy_len,
+                    orig_len,
+                    sender_addr: head.sender_addr.clone(),
+                    rights: head.rights.clone(),
+                    creds: head.creds.clone(),
+                };
+                drop(inner);
+                copy(snapshot.bytes(copy_len))?;
+                return Ok(meta);
+            }
+
+            let msg = inner.pop_message().ok_or(SystemError::EIO)?;
+            drop(inner);
+            Self::release_sender_accounting(&msg.sender_addr, msg.sender_accounted_len);
+            copy(&msg.data[..copy_len])?;
+            return Ok(DatagramRecvMeta {
                 copy_len,
                 orig_len,
-                sender_addr: msg.sender_addr.clone(),
-                rights: msg.rights.clone(),
-                creds: msg.creds.clone(),
-            }));
+                sender_addr: msg.sender_addr,
+                rights: msg.rights,
+                creds: msg.creds,
+            });
         }
-
-        // Keep the existing short critical section: the owned message remains
-        // valid after dequeue, and sender wakeup must not retain our inner lock.
-        let msg = inner.pop_message().ok_or(SystemError::EIO)?;
-        drop(inner);
-        buffer
-            .bytes_mut(copy_len)
-            .copy_from_slice(&msg.data[..copy_len]);
-        Self::release_sender_accounting(&msg.sender_addr, msg.sender_accounted_len);
-        Ok(ReceiveAttempt::Ready(DatagramRecvMeta {
-            copy_len,
-            orig_len,
-            sender_addr: msg.sender_addr,
-            rights: msg.rights,
-            creds: msg.creds,
-        }))
     }
 
     fn recv_return_len(copy_len: usize, orig_len: usize, flags: PMSG) -> usize {
@@ -881,23 +894,9 @@ impl Socket for UnixDatagramSocket {
         buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,
         flags: PMSG,
     ) -> Result<(usize, Endpoint), SystemError> {
-        let peek = flags.contains(PMSG::PEEK);
-        let nonblock = self.is_nonblocking() || flags.contains(PMSG::DONTWAIT);
-        let mut timeout = SocketTimeout::new(self.recv_timeout());
-
-        let mut storage = RecvBuffer::default();
-        let received = loop {
-            match self.try_recvmsg_record(&mut storage, buffer.len(), peek) {
-                Ok(ReceiveAttempt::Ready(received)) => break received,
-                Ok(ReceiveAttempt::NeedBuffer(required)) => storage.prepare(required)?,
-                Err(SystemError::EAGAIN_OR_EWOULDBLOCK) if !nonblock => {
-                    timeout.wait(&self.wait_queue, || self.can_recv())?;
-                }
-                Err(error) => return Err(error),
-            }
-        };
-        buffer.write_to_user(0, storage.bytes(received.copy_len))?;
-
+        let received = self.recv_record(buffer.len(), flags, |bytes| {
+            buffer.write_to_user(0, bytes).map(|_| ())
+        })?;
         let endpoint = received
             .sender_addr
             .map(|addr| Endpoint::Unix(addr.into()))
@@ -929,29 +928,16 @@ impl Socket for UnixDatagramSocket {
         // - If control buffer is insufficient or missing, set MSG_CTRUNC.
         // - Fill msg_name/msg_namelen when provided.
 
-        let mut buf = RecvBuffer::default();
         let capacity = iovs.total_len();
-        let nonblock = self.is_nonblocking() || flags.contains(PMSG::DONTWAIT);
-        let mut timeout = SocketTimeout::new(self.recv_timeout());
-        let peek = flags.contains(PMSG::PEEK);
         let DatagramRecvMeta {
             copy_len: payload_copy_len,
             sender_addr,
             orig_len,
             rights,
             creds,
-        } = loop {
-            match self.try_recvmsg_record(&mut buf, capacity, peek) {
-                Ok(ReceiveAttempt::Ready(meta)) => break meta,
-                Ok(ReceiveAttempt::NeedBuffer(required)) => buf.prepare(required)?,
-                Err(SystemError::EAGAIN_OR_EWOULDBLOCK) if !nonblock => {
-                    timeout.wait(&self.wait_queue, || self.can_recv())?;
-                }
-                Err(error) => return Err(error),
-            }
-        };
-
-        iovs.scatter_exact(buf.bytes(payload_copy_len))?;
+        } = self.recv_record(capacity, flags, |bytes| {
+            iovs.scatter_exact(bytes).map(|_| ())
+        })?;
 
         // 写回来源地址
         let endpoint = sender_addr

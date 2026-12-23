@@ -553,7 +553,7 @@ pub fn perf_event_open(
         // Dynamic software PMUs are routed solely by their sysfs-advertised
         // type. Probe names and paths are data, never dispatch metadata.
         PERF_TYPE_KPROBE => {
-            let kprobe_event = kprobe::perf_event_open_kprobe(args);
+            let kprobe_event = kprobe::perf_event_open_kprobe(args)?;
             Box::new(kprobe_event)
         }
         PERF_TYPE_UPROBE => {

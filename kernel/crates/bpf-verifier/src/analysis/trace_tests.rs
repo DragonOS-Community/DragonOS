@@ -336,3 +336,144 @@ fn perf_output_requires_a_perf_event_array() {
         }
     );
 }
+
+const fn local_call(delta: u8) -> Slot {
+    [0x85, 0x10, 0, 0, delta, 0, 0, 0]
+}
+
+#[test]
+fn leaf_receives_arguments_and_clobbers_them_on_return() {
+    for arg in 1..=5 {
+        let read_arg = [0xbf, arg << 4, 0, 0, 0, 0, 0, 0];
+        let mut program = [
+            [0xb7, arg, 0, 0, 7, 0, 0, 0],
+            local_call(2),
+            [0x07, 0, 0, 0, 1, 0, 0, 0],
+            EXIT,
+            read_arg,
+            EXIT,
+        ];
+        verify(&program, &ARRAY).unwrap();
+        program[2] = read_arg;
+        assert_eq!(verify(&program, &ARRAY).unwrap_err().pc, 2);
+    }
+}
+
+#[test]
+fn leaf_has_private_registers_but_no_frame_pointer() {
+    for reg in 6..=9 {
+        // A scalar written by the leaf must not replace the caller's context.
+        let mut program = [
+            [0xbf, 0x10 | reg, 0, 0, 0, 0, 0, 0],
+            local_call(2),
+            [0x79, reg << 4, 8, 0, 0, 0, 0, 0],
+            EXIT,
+            [0xb7, reg, 0, 0, 1, 0, 0, 0],
+            ZERO,
+            EXIT,
+        ];
+        verify(&program, &ARRAY).unwrap();
+        program[4] = [0xbf, reg << 4, 0, 0, 0, 0, 0, 0];
+        assert_eq!(verify(&program, &ARRAY).unwrap_err().pc, 4);
+    }
+    for read in [FP, [0xbf, 1, 0, 0, 0, 0, 0, 0]] {
+        let program = [ZERO, local_call(1), EXIT, read, ZERO, EXIT];
+        assert_eq!(verify(&program, &ARRAY).unwrap_err().pc, 3);
+    }
+}
+
+#[test]
+fn leaf_writes_through_each_callers_stack_argument() {
+    let mut program = [
+        FP,
+        KEY,
+        local_call(6),
+        FP,
+        [0x07, 2, 0, 0, 0xf0, 0xff, 0xff, 0xff],
+        local_call(3),
+        [0x79, 0xa0, 0xf8, 0xff, 0, 0, 0, 0],
+        [0x79, 0xa0, 0xf0, 0xff, 0, 0, 0, 0],
+        EXIT,
+        [0x7a, 2, 0, 0, 1, 0, 0, 0],
+        ZERO,
+        EXIT,
+    ];
+    assert_eq!(verify(&program, &ARRAY).unwrap().stack_depth, 16);
+    program[4] = KEY;
+    assert_eq!(verify(&program, &ARRAY).unwrap_err().pc, 7);
+}
+
+#[test]
+fn leaf_exits_merge_stack_writes_before_resuming_the_caller() {
+    let store = [0x7a, 2, 0, 0, 1, 0, 0, 0];
+    let mut program = [
+        [0x79, 0x13, 8, 0, 0, 0, 0, 0],
+        [0x15, 3, 5, 0, 0, 0, 0, 0], // Keep the caller's other exit pending.
+        FP,
+        KEY,
+        local_call(4),
+        [0x79, 0xa0, 0xf8, 0xff, 0, 0, 0, 0],
+        EXIT,
+        ZERO,
+        EXIT,
+        [0x15, 3, 3, 0, 1, 0, 0, 0],
+        store,
+        ZERO,
+        EXIT,
+        store,
+        ZERO,
+        EXIT,
+    ];
+    assert_eq!(verify(&program, &ARRAY).unwrap().peak_pending, 2);
+    program[13] = ZERO;
+    assert_eq!(verify(&program, &ARRAY).unwrap_err().pc, 5);
+    program[13] = store;
+    program[14] = [0xbf, 0x20, 0, 0, 0, 0, 0, 0]; // Return a frame pointer.
+    let error = verify(&program, &ARRAY).unwrap_err();
+    assert_eq!(error.pc, 15);
+    assert_eq!(error.kind, ErrorKind::InvalidEncoding);
+}
+
+#[test]
+fn void_leaf_does_not_preserve_the_callers_return_value() {
+    // Aya's DisplayHint writer returns without assigning R0.
+    let mut program = [ZERO, local_call(2), ZERO, EXIT, EXIT];
+    verify(&program, &ARRAY).unwrap();
+    program[2] = [0x07, 0, 0, 0, 1, 0, 0, 0];
+    assert_eq!(verify(&program, &ARRAY).unwrap_err().pc, 2);
+}
+
+#[test]
+fn stackless_leaf_still_consumes_a_minimum_frame() {
+    let store = |offset: i16| {
+        let [lo, hi] = offset.to_le_bytes();
+        [0x7a, 10, lo, hi, 1, 0, 0, 0]
+    };
+    let mut program = [local_call(2), store(-480), EXIT, ZERO, EXIT];
+    assert_eq!(verify(&program, &ARRAY).unwrap().stack_depth, 480);
+    program[1] = store(-488);
+    assert_eq!(
+        verify(&program, &ARRAY).unwrap_err().kind,
+        ErrorKind::AccessDenied
+    );
+    assert_eq!(
+        verify(&[store(-512), ZERO, EXIT], &ARRAY)
+            .unwrap()
+            .stack_depth,
+        512
+    );
+}
+
+#[test]
+fn a_leaf_can_return_the_context_for_a_checked_caller_read() {
+    let mut program = [
+        local_call(2),
+        [0x79, 0, 8, 0, 0, 0, 0, 0],
+        EXIT,
+        [0xbf, 0x10, 0, 0, 0, 0, 0, 0],
+        EXIT,
+    ];
+    assert_eq!(verify(&program, &ARRAY).unwrap().max_ctx_offset, 16);
+    program[1] = [0xbf, 0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(verify(&program, &ARRAY).unwrap_err().pc, 2);
+}

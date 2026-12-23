@@ -241,15 +241,40 @@ impl Pending {
         Ok(Some(pos))
     }
 
-    fn insert(&mut self, pos: usize, pc: usize, state: State, stats: &mut Stats) {
+    fn insert(&mut self, pos: usize, pc: usize, state: State, suspended: usize, stats: &mut Stats) {
         stats.moved_states += pos.min(self.0.len() - pos);
         self.0.insert(pos, (pc, state));
-        stats.peak_pending = stats.peak_pending.max(self.0.len());
+        stats.peak_pending = stats.peak_pending.max(self.0.len() + suspended);
+    }
+}
+
+// The tracing backend supports leaf calls without a separate stack frame.
+// Save only the caller's preserved registers. The active State keeps its
+// stack so pointers passed in R1-R5 still address the caller's spills.
+struct Caller {
+    resume: usize,
+    preserved: [Reg; 4],
+}
+
+impl Caller {
+    fn suspend(state: &mut State, resume: usize) -> Self {
+        let preserved = core::array::from_fn(|i| state.regs[6 + i]);
+        state.regs[0] = Reg::Uninit;
+        state.regs[6..].fill(Reg::Uninit);
+        Self { resume, preserved }
+    }
+
+    fn restore(self, state: &mut State) -> usize {
+        state.regs[1..=5].fill(Reg::Uninit);
+        state.regs[6..=9].copy_from_slice(&self.preserved);
+        state.regs[10] = Reg::Frame(0);
+        self.resume
     }
 }
 
 enum Step {
     Next,
+    Call(usize),
     Jump(usize),
     Fork(usize, Branch),
     Exit,
@@ -261,6 +286,7 @@ impl State {
         slots: &[Slot],
         pc: usize,
         program: &Program<'_>,
+        in_leaf: bool,
         budget: &mut Budget,
     ) -> Result<Step, ErrorKind> {
         let s = &slots[pc];
@@ -293,8 +319,21 @@ impl State {
                     // Linux check_reference_leak reports EINVAL at exit.
                     return Err(ErrorKind::InvalidEncoding);
                 }
-                self.read(0)?.scalar()?;
+                if in_leaf && matches!(self.regs[0], Reg::Frame(_)) {
+                    return Err(ErrorKind::InvalidEncoding);
+                }
+                // Linux prepare_func_exit passes non-stack R0 types to the caller.
+                // Only the program exit requires a readable scalar.
+                if !in_leaf {
+                    self.read(0)?.scalar()?;
+                }
                 return Ok(Step::Exit);
+            }
+            0x85 if s[1] == 0x10 => {
+                if self.reservation.is_some() {
+                    return Err(ErrorKind::Unsupported);
+                }
+                return Ok(Step::Call(flow::call_target(pc, s)?));
             }
             0x85 => {
                 let trace = program.trace()?;
@@ -447,6 +486,7 @@ fn run(bytes: &[u8], program: Program<'_>, budget: &mut Budget) -> Result<(), Ve
         });
     }
     let mut pc = 0;
+    let mut has_calls = false;
     while pc < slots.len() {
         let invalid = |_| VerifyError {
             pc,
@@ -458,11 +498,20 @@ fn run(bytes: &[u8], program: Program<'_>, budget: &mut Budget) -> Result<(), Ve
                 .map_err(|kind| VerifyError { pc, kind })?;
             pc += 2;
         } else {
+            has_calls |= slots[pc][0] == 0x85 && slots[pc][1] >> 4 == 1;
             pc += 1;
         }
     }
-    flow::check(slots, budget.limit, &mut budget.stats.peak_heap_bytes)?;
+    flow::check(
+        slots,
+        budget.limit,
+        &mut budget.stats.peak_heap_bytes,
+        matches!(program, Program::Trace(_)),
+        has_calls,
+    )?;
     let mut pending = Pending::default();
+    let mut suspended = Pending::default();
+    let mut caller: Option<Caller> = None;
     let mut current = State::initial(match program {
         Program::Scalar | Program::Trace(_) => Reg::Context,
         Program::Socket(_) => Reg::SocketContext,
@@ -475,15 +524,40 @@ fn run(bytes: &[u8], program: Program<'_>, budget: &mut Budget) -> Result<(), Ve
             current.join(&incoming, Branch::Plain).map_err(fail)?;
             incoming.stack.release(budget);
         }
+        // All leaf exits join at a synthetic target past the final slot.
+        // The structural pass disallows nested calls and ordinary jumps here.
+        if pc == slots.len() {
+            let frame = caller
+                .take()
+                .ok_or_else(|| fail(ErrorKind::InvalidTarget))?;
+            pc = frame.restore(&mut current);
+            core::mem::swap(&mut pending, &mut suspended);
+            continue;
+        }
+        // A shared leaf can be visited more than once per program.
+        if budget.stats.processed >= 1_000_000 {
+            return Err(fail(ErrorKind::Budget));
+        }
         budget.stats.processed += 1;
-        let step = current.step(slots, pc, &program, budget).map_err(fail)?;
+        let step = match current
+            .step(slots, pc, &program, caller.is_some(), budget)
+            .map_err(fail)?
+        {
+            Step::Exit if caller.is_some() => Step::Jump(slots.len()),
+            step => step,
+        };
         match step {
+            Step::Call(to) => {
+                caller = Some(Caller::suspend(&mut current, pc + 1));
+                core::mem::swap(&mut pending, &mut suspended);
+                pc = to;
+            }
             Step::Next => pc += if slots[pc][0] == LD_DW_IMM_OPC { 2 } else { 1 },
             Step::Fork(to, edge) => {
                 if let Some(pos) = pending.prepare(to, &current, edge, budget).map_err(fail)? {
                     let mut fork = current.try_fork(budget).map_err(fail)?;
                     fork.refine(edge);
-                    pending.insert(pos, to, fork, &mut budget.stats);
+                    pending.insert(pos, to, fork, suspended.0.len(), &mut budget.stats);
                 }
                 current.refine(edge.opposite());
                 pc += 1;
@@ -500,7 +574,7 @@ fn run(bytes: &[u8], program: Program<'_>, budget: &mut Budget) -> Result<(), Ve
                         .prepare(to, &current, Branch::Plain, budget)
                         .map_err(fail)?
                     {
-                        pending.insert(pos, to, current, &mut budget.stats);
+                        pending.insert(pos, to, current, suspended.0.len(), &mut budget.stats);
                     } else {
                         current.stack.release(budget);
                     }
@@ -511,6 +585,14 @@ fn run(bytes: &[u8], program: Program<'_>, budget: &mut Budget) -> Result<(), Ve
                 pc = target;
             }
         }
+    }
+    // Linux rounds every frame up to at least 32 bytes, even a leaf
+    // without local storage. The caller may access deeper slots after CALL.
+    if has_calls && budget.stats.stack_depth > stack::STACK_SIZE as usize - 32 {
+        return Err(VerifyError {
+            pc,
+            kind: ErrorKind::AccessDenied,
+        });
     }
     Ok(())
 }
@@ -646,7 +728,7 @@ mod tests {
                 .prepare(pc, &state, Branch::Plain, &mut budget)
                 .unwrap()
                 .unwrap();
-            pending.insert(pos, pc, state, &mut budget.stats);
+            pending.insert(pos, pc, state, 0, &mut budget.stats);
         }
         assert_eq!(budget.stats.moved_states, MAX_MOVED_STATES);
         let state = State::initial(Reg::Context);

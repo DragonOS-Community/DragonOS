@@ -1,56 +1,82 @@
 use super::Result;
-use crate::bpf::map::util::{round_up, BpfMapUpdateElemFlags};
+use crate::bpf::map::util::BpfMapUpdateElemFlags as Flags;
 use crate::bpf::map::{BpfCallBackFn, BpfMapCommonOps, BpfMapMeta};
 use crate::mm::percpu::{PerCpu, PerCpuVar};
 use crate::smp::cpu::ProcessorId;
 use alloc::{collections::BTreeMap, vec::Vec};
 use core::fmt::Debug;
+use core::ops::Bound::{Included, Unbounded};
 use system_error::SystemError;
 
-type BpfHashMapKey = Vec<u8>;
-type BpfHashMapValue = Vec<u8>;
-
-/// The hash map type is a generic map type with no restrictions on the structure of the key and value.
-/// Hash-maps are implemented using a hash table, allowing for lookups with arbitrary keys.
-///
-/// See https://ebpf-docs.dylanreimerink.nl/linux/map-type/BPF_MAP_TYPE_HASH/
 #[derive(Debug)]
 pub struct BpfHashMap {
-    _max_entries: u32,
-    _key_size: u32,
-    _value_size: u32,
-    data: BTreeMap<BpfHashMapKey, BpfHashMapValue>,
+    max_entries: usize,
+    data: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 impl BpfHashMap {
     pub fn new(attr: &BpfMapMeta) -> Result<Self> {
-        if attr.value_size == 0 || attr.max_entries == 0 {
+        if attr.key_size == 0 || attr.value_size == 0 || attr.max_entries == 0 {
             return Err(SystemError::EINVAL);
         }
-        let value_size = round_up(attr.value_size as usize, 8);
         Ok(Self {
-            _max_entries: attr.max_entries,
-            _key_size: attr.key_size,
-            _value_size: value_size as u32,
+            max_entries: attr.max_entries as usize,
             data: BTreeMap::new(),
         })
     }
+
+    fn try_insert(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        if let Some(old) = self.data.get_mut(key) {
+            *old = copy_bytes(value)?;
+            return Ok(());
+        }
+        let key = copy_bytes(key)?;
+        let value = copy_bytes(value)?;
+        self.data.insert(key, value);
+        Ok(())
+    }
+}
+
+fn copy_bytes(src: &[u8]) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(src.len())
+        .map_err(|_| SystemError::ENOMEM)?;
+    bytes.extend_from_slice(src);
+    Ok(bytes)
 }
 
 impl BpfMapCommonOps for BpfHashMap {
     fn lookup_elem(&mut self, key: &[u8]) -> Result<Option<&[u8]>> {
-        let value = self.data.get(key).map(|v| v.as_slice());
-        Ok(value)
+        Ok(self.data.get(key).map(Vec::as_slice))
     }
+
     fn update_elem(&mut self, key: &[u8], value: &[u8], flags: u64) -> Result<()> {
-        let _flags = BpfMapUpdateElemFlags::from_bits_truncate(flags);
-        self.data.insert(key.to_vec(), value.to_vec());
-        Ok(())
+        // HASH has no BTF spin lock. Only ANY, NOEXIST and EXIST are valid.
+        if flags > Flags::BPF_EXIST.bits() {
+            return Err(SystemError::EINVAL);
+        }
+        let full = self.data.len() == self.max_entries;
+        if full || flags != Flags::BPF_ANY.bits() {
+            let exists = self.data.contains_key(key);
+            if exists && flags == Flags::BPF_NOEXIST.bits() {
+                return Err(SystemError::EEXIST);
+            }
+            if !exists && flags == Flags::BPF_EXIST.bits() {
+                return Err(SystemError::ENOENT);
+            }
+            if !exists && full {
+                return Err(SystemError::E2BIG);
+            }
+        }
+        self.try_insert(key, value)
     }
+
     fn delete_elem(&mut self, key: &[u8]) -> Result<()> {
-        self.data.remove(key);
+        self.data.remove(key).ok_or(SystemError::ENOENT)?;
         Ok(())
     }
+
     fn for_each_elem(&mut self, cb: BpfCallBackFn, ctx: *const u8, flags: u64) -> Result<u32> {
         if flags != 0 {
             return Err(SystemError::EINVAL);
@@ -66,33 +92,30 @@ impl BpfMapCommonOps for BpfHashMap {
         }
         Ok(total_used)
     }
+
     fn lookup_and_delete_elem(&mut self, key: &[u8], value: &mut [u8]) -> Result<()> {
-        let v = self
-            .data
-            .get(key)
-            .map(|v| v.as_slice())
-            .ok_or(SystemError::ENOENT)?;
-        value.copy_from_slice(v);
-        self.data.remove(key);
+        let removed = self.data.remove(key).ok_or(SystemError::ENOENT)?;
+        value.copy_from_slice(&removed);
         Ok(())
     }
+
     fn get_next_key(&self, key: Option<&[u8]>, next_key: &mut [u8]) -> Result<()> {
-        let mut iter = self.data.iter();
-        if let Some(key) = key {
-            for (k, _) in iter.by_ref() {
-                if k.as_slice() == key {
-                    break;
+        // Seek directly to the cursor. Deleting a previous key must not
+        // change the order of the remaining keys during a walk.
+        let entry = match key {
+            Some(key) => {
+                let mut range = self.data.range::<[u8], _>((Included(key), Unbounded));
+                match range.next() {
+                    Some((found, _)) if found.as_slice() == key => range.next(),
+                    // Linux restarts at the first key for an unknown cursor.
+                    _ => self.data.first_key_value(),
                 }
             }
-        }
-        let res = iter.next();
-        match res {
-            Some((k, _)) => {
-                next_key.copy_from_slice(k.as_slice());
-                Ok(())
-            }
-            None => Err(SystemError::ENOENT),
-        }
+            None => self.data.first_key_value(),
+        };
+        let (next, _) = entry.ok_or(SystemError::ENOENT)?;
+        next_key.copy_from_slice(next);
+        Ok(())
     }
 }
 
@@ -113,7 +136,9 @@ impl Debug for PerCpuHashMap {
 impl PerCpuHashMap {
     pub fn new(attr: &BpfMapMeta) -> Result<Self> {
         let num_cpus = PerCpu::MAX_CPU_NUM;
-        let mut data = Vec::with_capacity(num_cpus as usize);
+        let mut data = Vec::new();
+        data.try_reserve_exact(num_cpus as usize)
+            .map_err(|_| SystemError::ENOMEM)?;
         for _ in 0..num_cpus {
             let array_map = BpfHashMap::new(attr)?;
             data.push(array_map);
@@ -126,11 +151,15 @@ impl BpfMapCommonOps for PerCpuHashMap {
     fn lookup_elem(&mut self, key: &[u8]) -> Result<Option<&[u8]>> {
         self.per_cpu_maps.get_mut().lookup_elem(key)
     }
-    fn update_elem(&mut self, key: &[u8], value: &[u8], flags: u64) -> Result<()> {
-        self.per_cpu_maps.get_mut().update_elem(key, value, flags)
+    fn update_elem(&mut self, key: &[u8], value: &[u8], _flags: u64) -> Result<()> {
+        // Existence and capacity belong to the shared key set. The current
+        // CPU's private table cannot determine either for PERCPU_HASH.
+        self.per_cpu_maps.get_mut().try_insert(key, value)
     }
     fn delete_elem(&mut self, key: &[u8]) -> Result<()> {
-        self.per_cpu_maps.get_mut().delete_elem(key)
+        // A miss in the current CPU's table does not imply a global miss.
+        self.per_cpu_maps.get_mut().data.remove(key);
+        Ok(())
     }
     fn for_each_elem(&mut self, cb: BpfCallBackFn, ctx: *const u8, flags: u64) -> Result<u32> {
         self.per_cpu_maps.get_mut().for_each_elem(cb, ctx, flags)

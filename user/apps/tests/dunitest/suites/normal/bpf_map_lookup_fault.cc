@@ -94,7 +94,10 @@ TEST_F(BpfMapLookup, ValueCopyFaultsWhileAddressSpaceIsContended) {
         ASSERT_EQ(0, rc) << "round " << round << ": errno=" << lookup_errno;
     }
 
-    ASSERT_EQ(0, Bpf(BPF_MAP_DELETE_ELEM, &update));
+    union bpf_attr del{};
+    del.map_fd = update.map_fd;
+    del.key = update.key;
+    ASSERT_EQ(0, Bpf(BPF_MAP_DELETE_ELEM, &del));
     EXPECT_EQ(-1, Bpf(BPF_MAP_LOOKUP_ELEM, &update));
     EXPECT_EQ(ENOENT, errno);
 }
@@ -171,6 +174,124 @@ TEST_F(BpfMapLookup, ArrayLookupCopiesOnlyLogicalValue) {
     ASSERT_EQ(0, Bpf(BPF_MAP_LOOKUP_ELEM, &elem));
     EXPECT_EQ(value, output[0]);
     EXPECT_EQ(0xaabbccddu, output[1]);
+}
+
+// Adapted from Linux tools/testing/selftests/bpf/test_maps.c, test_hashmap.
+TEST_F(BpfMapLookup, HashUpdateCapacityAndIteration) {
+    union bpf_attr create{};
+    create.map_type = BPF_MAP_TYPE_HASH;
+    create.key_size = sizeof(uint32_t);
+    create.value_size = sizeof(uint32_t);
+    create.max_entries = 2;
+    map_ = static_cast<int>(Bpf(BPF_MAP_CREATE, &create));
+    ASSERT_GE(map_, 0);
+
+    uint32_t key = 1;
+    uint32_t value = 17;
+    union bpf_attr elem{};
+    elem.map_fd = static_cast<uint32_t>(map_);
+    elem.key = reinterpret_cast<uint64_t>(&key);
+    elem.value = reinterpret_cast<uint64_t>(&value);
+    auto update = [&](uint64_t flags) {
+        union bpf_attr attr = elem;
+        attr.flags = flags;
+        return Bpf(BPF_MAP_UPDATE_ELEM, &attr) == 0 ? 0 : errno;
+    };
+    ASSERT_EQ(0, update(BPF_ANY));
+    value = 23;
+    EXPECT_EQ(EEXIST, update(BPF_NOEXIST));
+    EXPECT_EQ(EINVAL, update(BPF_NOEXIST | BPF_EXIST));
+    EXPECT_EQ(EINVAL, update(1ULL << 32));
+    ASSERT_EQ(0, Bpf(BPF_MAP_LOOKUP_ELEM, &elem));
+    EXPECT_EQ(17u, value);
+
+    key = 2;
+    EXPECT_EQ(ENOENT, update(BPF_EXIST));
+    ASSERT_EQ(0, update(BPF_NOEXIST));
+    key = 3;
+    EXPECT_EQ(E2BIG, update(BPF_ANY));
+    union bpf_attr del{};
+    del.map_fd = elem.map_fd;
+    del.key = elem.key;
+    EXPECT_EQ(-1, Bpf(BPF_MAP_DELETE_ELEM, &del));
+    EXPECT_EQ(ENOENT, errno);
+
+    key = 1;
+    value = 42;
+    ASSERT_EQ(0, update(BPF_EXIST));
+    value = 0;
+    ASSERT_EQ(0, Bpf(BPF_MAP_LOOKUP_ELEM, &elem));
+    EXPECT_EQ(42u, value);
+
+    uint32_t next = 0;
+    elem.next_key = reinterpret_cast<uint64_t>(&next);
+    elem.key = 0;
+    ASSERT_EQ(0, Bpf(BPF_MAP_GET_NEXT_KEY, &elem));
+    const uint32_t first = next;
+    ASSERT_TRUE(first == 1 || first == 2);
+    key = 3;
+    elem.key = reinterpret_cast<uint64_t>(&key);
+    ASSERT_EQ(0, Bpf(BPF_MAP_GET_NEXT_KEY, &elem));
+    EXPECT_EQ(first, next);
+    key = first;
+    ASSERT_EQ(0, Bpf(BPF_MAP_GET_NEXT_KEY, &elem));
+    EXPECT_EQ(first == 1 ? 2u : 1u, next);
+    key = next;
+    EXPECT_EQ(-1, Bpf(BPF_MAP_GET_NEXT_KEY, &elem));
+    EXPECT_EQ(ENOENT, errno);
+
+    const uint32_t remaining = key;
+    key = first;
+    ASSERT_EQ(0, Bpf(BPF_MAP_DELETE_ELEM, &del));
+    ASSERT_EQ(0, Bpf(BPF_MAP_GET_NEXT_KEY, &elem));
+    EXPECT_EQ(remaining, next);
+    elem.value = reinterpret_cast<uint64_t>(&value);
+    ASSERT_EQ(0, update(BPF_NOEXIST));
+    EXPECT_EQ(EEXIST, update(BPF_NOEXIST));
+}
+
+TEST_F(BpfMapLookup, HashPrefetchedSuccessorSurvivesDeletion) {
+    union bpf_attr create{};
+    create.map_type = BPF_MAP_TYPE_HASH;
+    create.key_size = create.value_size = sizeof(uint32_t);
+    create.max_entries = 3;
+    map_ = static_cast<int>(Bpf(BPF_MAP_CREATE, &create));
+    ASSERT_GE(map_, 0);
+
+    uint32_t key = 0, value = 17, next = 0;
+    union bpf_attr elem{};
+    elem.map_fd = static_cast<uint32_t>(map_);
+    elem.key = reinterpret_cast<uint64_t>(&key);
+    elem.value = reinterpret_cast<uint64_t>(&value);
+    union bpf_attr cursor{};
+    cursor.map_fd = elem.map_fd;
+    cursor.next_key = reinterpret_cast<uint64_t>(&next);
+    for (bool take_value : {false, true}) {
+        for (key = 1; key <= create.max_entries; ++key)
+            ASSERT_EQ(0, Bpf(BPF_MAP_UPDATE_ELEM, &elem));
+
+        cursor.key = 0;
+        ASSERT_EQ(0, Bpf(BPF_MAP_GET_NEXT_KEY, &cursor));
+        cursor.key = elem.key;
+        key = next;
+        ASSERT_EQ(0, Bpf(BPF_MAP_GET_NEXT_KEY, &cursor));
+        if (take_value) {
+            ASSERT_EQ(0, Bpf(kBpfMapLookupAndDeleteElem, &elem));
+        } else {
+            union bpf_attr del{};
+            del.map_fd = elem.map_fd;
+            del.key = elem.key;
+            ASSERT_EQ(0, Bpf(BPF_MAP_DELETE_ELEM, &del));
+        }
+        const uint32_t removed = key;
+        key = next;
+        ASSERT_EQ(0, Bpf(BPF_MAP_GET_NEXT_KEY, &cursor));
+        EXPECT_NE(removed, next);
+        EXPECT_NE(key, next);
+        ASSERT_EQ(0, Bpf(kBpfMapLookupAndDeleteElem, &elem));
+        key = next;
+        ASSERT_EQ(0, Bpf(kBpfMapLookupAndDeleteElem, &elem));
+    }
 }
 
 TEST_F(BpfMapLookup, HashLookupAndDeleteReturnsRemovedValue) {

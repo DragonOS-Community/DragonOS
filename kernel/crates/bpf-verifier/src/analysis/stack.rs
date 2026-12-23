@@ -4,7 +4,7 @@ use super::{trace::Buffer, Branch, Budget, ErrorKind, Reg};
 use alloc::vec::Vec;
 use core::mem::size_of;
 
-const STACK_SIZE: i32 = 512;
+pub(super) const STACK_SIZE: i32 = 512;
 const SLOT_BYTES: usize = 8;
 const SLOTS: usize = STACK_SIZE as usize / SLOT_BYTES;
 

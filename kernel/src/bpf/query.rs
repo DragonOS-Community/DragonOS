@@ -1,6 +1,7 @@
 //! Query cgroup BPF attachments. Program attachment is not implemented yet,
 //! so every live cgroup currently has an empty attachment set.
 
+use super::sys_bpf::write_attr_u32;
 use crate::cgroup::cgroup_root;
 use crate::filesystem::cgroup2::cgroup2_inode_to_node;
 use crate::include::bindings::linux_bpf::{
@@ -8,7 +9,6 @@ use crate::include::bindings::linux_bpf::{
 };
 use crate::process::cred::{capable, CAPFlags};
 use crate::process::ProcessManager;
-use crate::syscall::user_access::UserBufferWriter;
 use core::mem::{offset_of, size_of};
 use num_traits::FromPrimitive;
 use system_error::SystemError;
@@ -44,19 +44,6 @@ fn is_cgroup_attach_type(value: u32) -> bool {
                 | BPF_LSM_CGROUP
         )
     )
-}
-
-pub(super) fn write_query_field(
-    base: *mut u8,
-    offset: usize,
-    value: u32,
-) -> Result<(), SystemError> {
-    let addr = (base as usize)
-        .checked_add(offset)
-        .ok_or(SystemError::EFAULT)?;
-    let mut writer = UserBufferWriter::new(addr as *mut u8, size_of::<u32>(), true)?;
-    writer.copy_to_user_protected(&value.to_ne_bytes(), 0)?;
-    Ok(())
 }
 
 pub(super) fn bpf_prog_query(attr: &bpf_attr, user_attr: *mut u8) -> Result<usize, SystemError> {
@@ -109,12 +96,12 @@ pub(super) fn bpf_prog_query(attr: &bpf_attr, user_attr: *mut u8) -> Result<usiz
 
     // Other cgroup attachment types still have no management support.
     let zero: u32 = 0;
-    write_query_field(
+    write_attr_u32(
         user_attr,
         offset_of!(bpf_attr__bindgen_ty_10, attach_flags),
         zero,
     )?;
-    write_query_field(
+    write_attr_u32(
         user_attr,
         offset_of!(bpf_attr__bindgen_ty_10, __bindgen_anon_2),
         zero,

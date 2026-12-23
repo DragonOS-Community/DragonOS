@@ -435,6 +435,132 @@ TEST_F(BpfProgLoadTest, ArrayMapAllocationBounds) {
   // depends on the machine's available memory and accounting limits.
 }
 
+// As in Linux's prog_tests/verifier_log.c, compare truncation against the
+// same kernel's full log. The diagnostic wording can vary between kernels.
+struct LogResult {
+  int error;
+  uint32_t required;
+};
+
+constexpr uint32_t kUnwrittenSize = 0xaabbccdd;
+
+LogResult LoadWithLog(uint32_t level, char* log, uint32_t size,
+                      const std::vector<bpf_insn>& insns, size_t attr_size = 144) {
+  union bpf_attr attr{};
+  attr.prog_type = BPF_PROG_TYPE_SOCKET_FILTER;
+  attr.insn_cnt = insns.size();
+  attr.insns = reinterpret_cast<uintptr_t>(insns.data());
+  attr.license = reinterpret_cast<uintptr_t>("GPL");
+  attr.log_level = level;
+  attr.log_buf = reinterpret_cast<uintptr_t>(log);
+  attr.log_size = size;
+  attr.log_true_size = kUnwrittenSize;
+  ScopedFd fd(syscall(SYS_bpf, BPF_PROG_LOAD, &attr, attr_size));
+  return {fd.get() < 0 ? errno : 0, attr.log_true_size};
+}
+
+TEST_F(BpfProgLoadTest, VerifierLogPreservesPrefixOrSuffix) {
+  constexpr uint32_t kFixed = 8;
+  const std::vector<bpf_insn> program = {MovR0(1), Exit()};
+  char full[1024];
+  for (uint32_t level : {1u, 2u}) {
+    const auto result = LoadWithLog(level, full, sizeof(full), program);
+    ASSERT_EQ(result.error, 0);
+    ASSERT_GT(result.required, 25u);
+    ASSERT_LE(result.required, sizeof(full));
+    ASSERT_EQ(strnlen(full, sizeof(full)) + 1, result.required);
+    EXPECT_NE(std::strstr(full, "processed 2 insns"), nullptr);
+    for (uint32_t mode : {level, level | kFixed}) {
+      const auto query = LoadWithLog(mode, nullptr, 0, program);
+      EXPECT_EQ(query.error, 0);
+      EXPECT_EQ(query.required, result.required);
+      for (uint32_t size : {1u, 25u, result.required - 1, result.required}) {
+        SCOPED_TRACE(::testing::Message() << "mode=" << mode << " size=" << size);
+        char buffer[sizeof(full) + 1];
+        std::memset(buffer, 'Z', sizeof(buffer));
+        const auto actual = LoadWithLog(mode, buffer, size, program);
+        EXPECT_EQ(actual.error, size < result.required ? ENOSPC : 0);
+        EXPECT_EQ(actual.required, result.required);
+        const char* expected = full + ((mode & kFixed) ? 0 : result.required - size);
+        EXPECT_EQ(std::memcmp(buffer, expected, size - 1), 0);
+        EXPECT_EQ(buffer[size - 1], '\0');
+        EXPECT_EQ(buffer[size], 'Z');
+      }
+    }
+  }
+}
+
+TEST_F(BpfProgLoadTest, VerifierLogRetainsPeakAcrossTraceResetAndWrap) {
+  std::vector<bpf_insn> program(128, MovR0(1));
+  program.push_back(Exit());
+  for (uint32_t level : {1u, 2u}) {
+    SCOPED_TRACE(level);
+    const auto query = LoadWithLog(level, nullptr, 0, program);
+    ASSERT_EQ(query.error, 0);
+    ASSERT_GT(query.required, 513u);
+    ASSERT_LT(query.required, 64u * 1024u);
+    std::vector<char> full(query.required, 'Z');
+    const auto exact = LoadWithLog(level, full.data(), full.size(), program);
+    ASSERT_EQ(exact.error, 0);
+    ASSERT_EQ(exact.required, query.required);
+    const size_t visible = strnlen(full.data(), full.size()) + 1;
+    // Level one discards the successful trace but reports its high-water mark.
+    if (level == 1) {
+      ASSERT_LT(visible, query.required);
+      EXPECT_NE(std::strstr(full.data(), "processed 129 insns"), nullptr);
+    } else {
+      ASSERT_EQ(visible, query.required);
+      char tail[514];
+      std::memset(tail, 'Z', sizeof(tail));
+      const auto short_log = LoadWithLog(level, tail, 513, program);
+      EXPECT_EQ(short_log.error, ENOSPC);
+      EXPECT_EQ(short_log.required, query.required);
+      EXPECT_EQ(std::memcmp(tail, full.data() + full.size() - 513, 513), 0);
+      EXPECT_EQ(tail[513], 'Z');
+    }
+    const auto short_by_one = LoadWithLog(level, full.data(), full.size() - 1, program);
+    EXPECT_EQ(short_by_one.error, ENOSPC);
+    EXPECT_EQ(short_by_one.required, query.required);
+  }
+}
+
+TEST_F(BpfProgLoadTest, VerifierLogReportsFailureAndTruncation) {
+  const std::vector<bpf_insn> program = {MovR0(1), Insn(0, 0), Exit()};
+  char buffer[1024]{};
+  const auto failure = LoadWithLog(2, buffer, sizeof(buffer), program);
+  ASSERT_EQ(failure.error, EINVAL);
+  ASSERT_LT(strnlen(buffer, sizeof(buffer)), sizeof(buffer));
+  EXPECT_NE(std::strstr(buffer, "unknown opcode 00"), nullptr);
+  const auto truncated = LoadWithLog(2, buffer, 1, program);
+  EXPECT_EQ(truncated.error, ENOSPC);
+  EXPECT_EQ(truncated.required, failure.required);
+}
+
+TEST_F(BpfProgLoadTest, VerifierLogChecksParametersAndAttributeSize) {
+  const std::vector<bpf_insn> program = {MovR0(1), Exit()};
+  char buffer[1024]{};
+  EXPECT_EQ(LoadWithLog(0, nullptr, 0, program).required, 0u);
+  const auto short_attr = LoadWithLog(2, buffer, sizeof(buffer), program, 143);
+  EXPECT_EQ(short_attr.error, 0);
+  EXPECT_EQ(short_attr.required, kUnwrittenSize);
+  EXPECT_NE(buffer[0], '\0');
+  EXPECT_EQ(LoadWithLog(16, nullptr, 0, program).error, EINVAL);
+  EXPECT_EQ(LoadWithLog(1, nullptr, 1, program).error, EINVAL);
+  EXPECT_EQ(LoadWithLog(1, buffer, 0, program).error, EINVAL);
+  EXPECT_EQ(LoadWithLog(0, buffer, sizeof(buffer), program).error, EINVAL);
+  EXPECT_EQ(LoadWithLog(1, buffer, 1u << 30, program).error, EINVAL);
+
+  const long page_size = sysconf(_SC_PAGESIZE);
+  ASSERT_GT(page_size, 0);
+  auto* ro = static_cast<char*>(mmap(nullptr, page_size, PROT_READ,
+                                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  ASSERT_NE(ro, MAP_FAILED);
+  const auto fault = LoadWithLog(2, ro, 1, program);
+  EXPECT_EQ(fault.error, EFAULT);
+  EXPECT_NE(fault.required, kUnwrittenSize);
+  munmap(ro, page_size);
+}
+
 TEST_F(BpfProgLoadTest, MapOwnershipAndVerifierRollback) {
   // F_GETFD on the program cannot observe map ownership. The kernel selftest
   // uses Weak references and an isolated descriptor table to check the real

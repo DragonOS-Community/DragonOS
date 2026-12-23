@@ -1,7 +1,7 @@
 use super::super::Result;
+use super::log::VerifierLog;
 use crate::bpf::map::map_by_fd;
 use crate::bpf::prog::instructions::{self, LdDwImm};
-use crate::bpf::prog::util::VerifierLogLevel;
 use crate::bpf::prog::BpfProg;
 use crate::filesystem::vfs::fdtable::FileDescriptorTable;
 use alloc::sync::Arc;
@@ -17,17 +17,12 @@ const BPF_MAX_VAR_OFF: u32 = 1 << 29;
 #[derive(Debug)]
 pub struct BpfProgVerifier<'a> {
     prog: BpfProg,
-    _log_level: VerifierLogLevel,
-    _log_buf: &'a mut [u8],
+    log: &'a mut VerifierLog,
 }
 
 impl<'a> BpfProgVerifier<'a> {
-    pub fn new(prog: BpfProg, log_level: VerifierLogLevel, log_buf: &'a mut [u8]) -> Self {
-        Self {
-            prog,
-            _log_level: log_level,
-            _log_buf: log_buf,
-        }
+    pub(super) fn new(prog: BpfProg, log: &'a mut VerifierLog) -> Self {
+        Self { prog, log }
     }
 
     /// Validate in source order and replace map descriptors with indices into
@@ -37,7 +32,17 @@ impl<'a> BpfProgVerifier<'a> {
         let count = self.prog.insns().len() / instructions::INSN_SIZE;
         let mut index = 0;
         while index < count {
-            if !instructions::check_slot(self.prog.insns(), index)? {
+            let opcode = self.prog.insns()[index * instructions::INSN_SIZE];
+            self.log.instruction(index, opcode);
+            if !instructions::check_slot(self.prog.insns(), index).inspect_err(|_| {
+                if opcode & rbpf::ebpf::BPF_CLS_MASK == rbpf::ebpf::BPF_LDX {
+                    self.log
+                        .diagnostic(index, format_args!("BPF_LDX uses reserved fields"));
+                } else {
+                    self.log
+                        .diagnostic(index, format_args!("unknown opcode {opcode:02x}"));
+                }
+            })? {
                 index += 1;
                 continue;
             }

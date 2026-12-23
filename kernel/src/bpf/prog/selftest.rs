@@ -1,6 +1,6 @@
 //! Bounded, isolated ownership checks using the real relocation path.
 
-use super::{util::BpfProgMeta, util::VerifierLogLevel, verifier::BpfProgVerifier, BpfProg};
+use super::{log::VerifierLog, util::BpfProgMeta, verifier::BpfProgVerifier, BpfProg};
 use crate::bpf::map::{array_map::ArrayMap, util::BpfMapMeta, BpfMap};
 use crate::filesystem::vfs::{
     fdtable::FdTableState, fdtable::FileDescriptorTable, file::File, file::FileFlags,
@@ -92,12 +92,8 @@ fn ownership_case(src: u32, fail: bool) -> Result<bool, SystemError> {
     // VFS File retains the inode through several guards. Compare against its
     // actual baseline rather than coupling this check to those internals.
     let descriptor_refs = weak.strong_count();
-    let result = BpfProgVerifier::new(
-        BpfProg::new(meta, 0, None),
-        VerifierLogLevel::DISABLE,
-        &mut [],
-    )
-    .verify(&table);
+    let result = BpfProgVerifier::new(BpfProg::new(meta, 0, None), &mut VerifierLog::default())
+        .verify(&table);
     table.drop_fd(other_fd)?.finish_close()?;
     if fail {
         let rejected = matches!(&result, Err(SystemError::EBADF));

@@ -117,7 +117,7 @@ pub(super) fn query(attr: &bpf_attr, user_attr: *mut u8) -> Result<usize> {
     let effective = request.query_flags & BPF_F_QUERY_EFFECTIVE != 0;
     let node = target_node(unsafe { request.__bindgen_anon_1.target_fd })?;
     let (flags, ids, per_prog_flags) = cgroup_root().query_device_programs(&node, effective)?;
-    super::query::write_query_field(
+    super::sys_bpf::write_attr_u32(
         user_attr,
         offset_of!(
             crate::include::bindings::linux_bpf::bpf_attr__bindgen_ty_10,
@@ -125,7 +125,7 @@ pub(super) fn query(attr: &bpf_attr, user_attr: *mut u8) -> Result<usize> {
         ),
         flags,
     )?;
-    super::query::write_query_field(
+    super::sys_bpf::write_attr_u32(
         user_attr,
         offset_of!(
             crate::include::bindings::linux_bpf::bpf_attr__bindgen_ty_10,

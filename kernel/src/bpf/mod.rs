@@ -64,7 +64,7 @@ pub(crate) fn check_device_permission(
     }
 }
 
-pub fn bpf(cmd: bpf_cmd, attr: &bpf_attr, user_attr: *mut u8) -> Result<usize> {
+pub fn bpf(cmd: bpf_cmd, attr: &bpf_attr, user_attr: *mut u8, size: usize) -> Result<usize> {
     let res = match cmd {
         // Map related commands
         bpf_cmd::BPF_MAP_CREATE => map::bpf_map_create(attr),
@@ -75,7 +75,7 @@ pub fn bpf(cmd: bpf_cmd, attr: &bpf_attr, user_attr: *mut u8) -> Result<usize> {
         bpf_cmd::BPF_MAP_LOOKUP_AND_DELETE_ELEM => map::bpf_map_lookup_and_delete_elem(attr),
         bpf_cmd::BPF_MAP_FREEZE => map::bpf_map_freeze(attr),
         // Program related commands
-        bpf_cmd::BPF_PROG_LOAD => prog::bpf_prog_load(attr),
+        bpf_cmd::BPF_PROG_LOAD => prog::bpf_prog_load(attr, user_attr, size),
         bpf_cmd::BPF_PROG_ATTACH => cgroup_device::attach(attr),
         bpf_cmd::BPF_PROG_DETACH => cgroup_device::detach(attr),
         bpf_cmd::BPF_PROG_GET_FD_BY_ID => prog::get_fd_by_id(attr),

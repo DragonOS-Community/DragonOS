@@ -5,6 +5,7 @@
 //! program types: a device filter is invoked from the VFS permission path and
 //! must never turn an untrusted register into a kernel pointer.
 
+use super::log::VerifierLog;
 use alloc::vec::Vec;
 use rbpf::ebpf;
 use system_error::SystemError;
@@ -106,7 +107,15 @@ impl DeviceProgram {
     /// Decode and verify all possible paths before the program becomes visible
     /// to a cgroup. Unknown instructions are rejected, never interpreted as a
     /// no-op or an implicit allow.
+    #[cfg(test)]
     pub fn verify(insns: &[u8]) -> Result<Self, SystemError> {
+        Self::verify_with_log(insns, &mut VerifierLog::default())
+    }
+
+    pub(super) fn verify_with_log(
+        insns: &[u8],
+        log: &mut VerifierLog,
+    ) -> Result<Self, SystemError> {
         if insns.is_empty() || !insns.len().is_multiple_of(INSN_SIZE) {
             return Err(SystemError::EINVAL);
         }
@@ -120,7 +129,7 @@ impl DeviceProgram {
             .try_reserve_exact(count)
             .map_err(|_| SystemError::ENOMEM)?;
         for (pc, raw) in insns.chunks_exact(INSN_SIZE).enumerate() {
-            instructions.push(decode(raw, pc, count)?);
+            instructions.push(decode(raw, pc, count).inspect_err(|_| log.instruction(pc, raw[0]))?);
         }
 
         // All branch edges are strictly forward. A single increasing-PC pass
@@ -138,6 +147,7 @@ impl DeviceProgram {
             let Some(mut state) = incoming[pc] else {
                 continue;
             };
+            log.instruction(pc, insns[pc * INSN_SIZE]);
             match instructions[pc] {
                 Instruction::LoadContext { dst, src, .. } => {
                     if state[src as usize] != RegisterKind::Context {

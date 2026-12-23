@@ -86,7 +86,7 @@ impl BpfProg {
         &self.meta.insns
     }
 
-    pub fn insns_mut(&mut self) -> &mut [u8] {
+    fn insns_mut(&mut self) -> &mut [u8] {
         &mut self.meta.insns
     }
 
@@ -103,16 +103,16 @@ impl BpfProg {
     /// Repeated references to the same map are folded into a single held
     /// reference, exactly like the `used_maps` scan in Linux
     /// `resolve_pseudo_ldimm64()`.
-    pub fn hold_map(&mut self, map: Arc<BpfMap>) -> Result<()> {
-        if self.maps.iter().any(|held| Arc::ptr_eq(held, &map)) {
-            return Ok(());
+    fn hold_map(&mut self, map: Arc<BpfMap>) -> Result<usize> {
+        if let Some(index) = self.maps.iter().position(|held| Arc::ptr_eq(held, &map)) {
+            return Ok(index);
         }
         if self.maps.len() >= MAX_USED_MAPS {
             return Err(SystemError::E2BIG);
         }
         self.maps.try_reserve(1).map_err(|_| SystemError::ENOMEM)?;
         self.maps.push(map);
-        Ok(())
+        Ok(self.maps.len() - 1)
     }
 }
 

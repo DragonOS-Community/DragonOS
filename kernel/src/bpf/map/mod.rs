@@ -202,6 +202,14 @@ impl BpfMap {
         self.meta.value_size as usize
     }
 
+    /// Validate against immutable creation parameters without locking map data.
+    pub(in crate::bpf) fn check_direct_value_offset(&self, offset: u32) -> Result<()> {
+        if self.meta.map_type != bpf_map_type::BPF_MAP_TYPE_ARRAY {
+            return Err(SystemError::EINVAL);
+        }
+        ArrayMap::check_direct_value_offset(self.meta.max_entries, self.meta.value_size, offset)
+    }
+
     /// Address of the directly addressable value at `offset`.
     ///
     /// The per-map-type rules (which map types support direct value access,

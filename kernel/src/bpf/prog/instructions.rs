@@ -129,10 +129,19 @@ fn is_known_opcode(opcode: u8) -> bool {
     INSN_TABLE.binary_search(&opcode).is_ok()
 }
 
+/// Keep the original pseudo type and direct-value offset for analysis.
+/// The program owns the map at this index, even if the user closes the fd.
+pub(super) fn set_map_index(insns: &mut [u8], index: usize, map: usize) {
+    let start = index * INSN_SIZE + 4;
+    insns[start..start + 4].copy_from_slice(&(map as u32).to_le_bytes());
+}
+
 /// Store a 64-bit address in the immediate fields of two consecutive slots.
 ///
 /// The caller must have validated the slots with [`decode_ld_dw_imm`].
 pub(super) fn write_imm64(insns: &mut [u8], index: usize, value: u64) {
+    // The backend consumes an ordinary immediate, with the original dst.
+    insns[index * INSN_SIZE + 1] &= 0x0f;
     let low = (value as u32).to_le_bytes();
     let high = ((value >> 32) as u32).to_le_bytes();
     insns[index * INSN_SIZE + 4..(index + 1) * INSN_SIZE].copy_from_slice(&low);

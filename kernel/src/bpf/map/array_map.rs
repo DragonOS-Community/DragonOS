@@ -78,6 +78,20 @@ impl IndexMut<u32> for ArrayMapData {
 }
 
 impl ArrayMap {
+    pub(super) fn check_direct_value_offset(
+        max_entries: u32,
+        value_size: u32,
+        offset: u32,
+    ) -> Result<()> {
+        if max_entries != 1 {
+            return Err(SystemError::ENOTSUPP);
+        }
+        if offset >= value_size {
+            return Err(SystemError::EINVAL);
+        }
+        Ok(())
+    }
+
     pub fn new(attr: &BpfMapMeta) -> Result<Self> {
         if attr.value_size == 0 || attr.max_entries == 0 || attr.key_size != 4 {
             return Err(SystemError::EINVAL);
@@ -175,12 +189,7 @@ impl BpfMapCommonOps for ArrayMap {
     /// a stable direct value address, and the offset must stay inside the
     /// requested `value_size`.
     fn direct_value_ptr(&self, offset: u32) -> Result<*const u8> {
-        if self.max_entries != 1 {
-            return Err(SystemError::ENOTSUPP);
-        }
-        if offset >= self.value_size {
-            return Err(SystemError::EINVAL);
-        }
+        Self::check_direct_value_offset(self.max_entries, self.value_size, offset)?;
         Ok(unsafe { self.data.data.as_ptr().add(offset as usize) })
     }
 }

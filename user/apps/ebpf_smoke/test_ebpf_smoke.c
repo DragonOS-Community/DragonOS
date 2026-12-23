@@ -47,6 +47,7 @@
 #define BPF_MAP_TYPE_LRU_HASH 9
 
 #define BPF_PROG_TYPE_KPROBE 2
+#define BPF_PROG_TYPE_TRACEPOINT 5
 
 #define BPF_ANY 0
 
@@ -143,7 +144,6 @@ struct regs_layout {
 
 static int g_failures;
 static int g_passes;
-static int g_kmsg = -1;
 
 static void report(int ok, const char *name, const char *detail)
 {
@@ -211,11 +211,11 @@ static int map_delete(int fd, const void *key)
     return bpf_syscall(BPF_MAP_DELETE_ELEM, &attr);
 }
 
-static int prog_load_kprobe(const struct bpf_insn *insns, size_t cnt)
+static int prog_load(uint32_t type, const struct bpf_insn *insns, size_t cnt)
 {
     char license[] = "GPL";
     union bpf_attr_map attr = {0};
-    attr.prog.prog_type = BPF_PROG_TYPE_KPROBE;
+    attr.prog.prog_type = type;
     attr.prog.insn_cnt = cnt;
     attr.prog.insns = (uint64_t)(uintptr_t)insns;
     attr.prog.license = (uint64_t)(uintptr_t)license;
@@ -361,7 +361,8 @@ static void test_prog_load(void)
         { .code = BPF_MOV64_K, .dst_reg = 0, .imm = 0 },
         { .code = BPF_EXIT },
     };
-    int fd = prog_load_kprobe(minimal, sizeof(minimal) / sizeof(minimal[0]));
+    int fd = prog_load(BPF_PROG_TYPE_KPROBE, minimal,
+                       sizeof(minimal) / sizeof(minimal[0]));
     report(fd >= 0, "minimal prog load", NULL);
     if (fd >= 0)
         close(fd);
@@ -389,7 +390,7 @@ static void test_prog_load(void)
         { .code = BPF_EXIT },
     };
     size_t cnt = sizeof(with_helper) / sizeof(with_helper[0]);
-    fd = prog_load_kprobe(with_helper, cnt);
+    fd = prog_load(BPF_PROG_TYPE_KPROBE, with_helper, cnt);
     report(fd >= 0, "prog with map-fd relocation + ktime helper", NULL);
     if (fd >= 0)
         close(fd);
@@ -399,12 +400,21 @@ static void test_prog_load(void)
         LD_MAP_FD(1, 12345),
         { .code = BPF_EXIT },
     };
-    fd = prog_load_kprobe(badfd, sizeof(badfd) / sizeof(badfd[0]));
+    fd = prog_load(BPF_PROG_TYPE_KPROBE, badfd,
+                   sizeof(badfd) / sizeof(badfd[0]));
     report(fd < 0, "bogus map fd rejected", NULL);
     close(mfd);
 }
 
 /* ---------------- T3: tracepoint ---------------- */
+
+/* Some libcs use SYS_open for open(), which never triggers sys_enter_openat. */
+static void trigger_openat(void)
+{
+    int fd = openat(AT_FDCWD, "/bin/busybox", O_RDONLY);
+    if (fd >= 0)
+        close(fd);
+}
 
 static void test_tracepoint(void)
 {
@@ -439,7 +449,8 @@ static void test_tracepoint(void)
         { .code = BPF_EXIT },
     };
 
-    int pfd = prog_load_kprobe(prog, sizeof(prog) / sizeof(prog[0]));
+    int pfd = prog_load(BPF_PROG_TYPE_TRACEPOINT, prog,
+                        sizeof(prog) / sizeof(prog[0]));
     if (pfd < 0) {
         report(0, "tp prog load", NULL);
         close(mfd);
@@ -470,12 +481,7 @@ static void test_tracepoint(void)
     report(1, "PERF_EVENT_IOC_SET_BPF", NULL);
     ioctl(evfd, PERF_IOC_ENABLE, 0);
 
-    /* trigger */
-    int t = open("/tmp/ebpf_smoke_tp_trigger", O_CREAT | O_RDWR, 0644);
-    if (t >= 0) {
-        close(t);
-        unlink("/tmp/ebpf_smoke_tp_trigger");
-    }
+    trigger_openat();
 
     uint32_t key = 0;
     uint64_t hits = 0;
@@ -567,7 +573,8 @@ static void test_uprobe(void)
         { .code = BPF_EXIT },
     };
 
-    int pfd = prog_load_kprobe(prog, sizeof(prog) / sizeof(prog[0]));
+    int pfd = prog_load(BPF_PROG_TYPE_KPROBE, prog,
+                        sizeof(prog) / sizeof(prog[0]));
     if (pfd < 0) {
         report(0, "uprobe prog load", NULL);
         close(mfd);
@@ -702,7 +709,8 @@ static void test_perf_event_output(void)
         { .code = BPF_EXIT },
     };
 
-    int pfd = prog_load_kprobe(p, sizeof(p) / sizeof(p[0]));
+    int pfd = prog_load(BPF_PROG_TYPE_TRACEPOINT, p,
+                        sizeof(p) / sizeof(p[0]));
     if (pfd < 0) {
         report(0, "perf-output prog load", NULL);
         munmap(ring, 2 * 4096);
@@ -729,11 +737,7 @@ static void test_perf_event_output(void)
         }
     }
 
-    int t = open("/tmp/ebpf_smoke_perf_trigger", O_CREAT | O_RDWR, 0644);
-    if (t >= 0) {
-        close(t);
-        unlink("/tmp/ebpf_smoke_perf_trigger");
-    }
+    trigger_openat();
 
     /* read ring: data_head@1024, data_tail@1032 (uapi perf_event_mmap_page) */
     volatile uint8_t *meta = (volatile uint8_t *)ring;
@@ -785,10 +789,20 @@ static void test_current_helpers(void)
     /* magic buffer in user memory to be read by bpf_probe_read_user */
     static const uint64_t magic_src = 0xCAFEBABEDEADBEEFULL;
     uint32_t k3 = 3;
-    uint64_t src_addr = (uint64_t)(uintptr_t)&magic_src;
-    map_update(mfd, &k3, &src_addr, BPF_ANY);
+    uint64_t src_addr[2] = {(uint64_t)(uintptr_t)&magic_src, 0};
+    /* Root's uid/gid can match the default zero-filled array element. */
+    uint32_t k1 = 1;
+    uint64_t sentinel[2] = {UINT64_MAX, UINT64_MAX};
+    if (map_update(mfd, &k3, src_addr, BPF_ANY) != 0 ||
+        map_update(mfd, &k1, sentinel, BPF_ANY) != 0) {
+        report(0, "initialize helper scratch map", NULL);
+        close(mfd);
+        return;
+    }
 
     struct bpf_insn prog[] = {
+        /* Both scalar updates copy a full 16-byte value. */
+        { .code = BPF_ST_DW, .dst_reg = 10, .off = -16, .imm = 0 },
         /* m[0] = bpf_get_current_pid_tgid(): value at r10-24, key 0 at r10-8 */
         { .code = BPF_CALL, .imm = 14 },
         { .code = BPF_STX_DW, .dst_reg = 10, .src_reg = 0, .off = -24 },
@@ -798,6 +812,7 @@ static void test_current_helpers(void)
         { .code = BPF_ALU64_ADD_K, .dst_reg = 2, .imm = -8 },
         { .code = BPF_MOV64_X, .dst_reg = 3, .src_reg = 10 },
         { .code = BPF_ALU64_ADD_K, .dst_reg = 3, .imm = -24 },
+        { .code = BPF_MOV64_K, .dst_reg = 4, .imm = BPF_ANY },
         { .code = BPF_CALL, .imm = 2 },
         /* m[1] = bpf_get_current_uid_gid(): value at r10-24, key 1 */
         { .code = BPF_CALL, .imm = 15 },
@@ -808,6 +823,7 @@ static void test_current_helpers(void)
         { .code = BPF_ALU64_ADD_K, .dst_reg = 2, .imm = -8 },
         { .code = BPF_MOV64_X, .dst_reg = 3, .src_reg = 10 },
         { .code = BPF_ALU64_ADD_K, .dst_reg = 3, .imm = -24 },
+        { .code = BPF_MOV64_K, .dst_reg = 4, .imm = BPF_ANY },
         { .code = BPF_CALL, .imm = 2 },
         /* r7 = m[3] (user src addr); r1 = m[2] dst; r2 = 8; r3 = r7;
          * call bpf_probe_read_user(112), then fall through to the comm path */
@@ -843,7 +859,8 @@ static void test_current_helpers(void)
         { .code = BPF_EXIT },
     };
 
-    int pfd = prog_load_kprobe(prog, sizeof(prog) / sizeof(prog[0]));
+    int pfd = prog_load(BPF_PROG_TYPE_TRACEPOINT, prog,
+                        sizeof(prog) / sizeof(prog[0]));
     if (pfd < 0) {
         report(0, "helper prog load", NULL);
         close(mfd);
@@ -878,43 +895,29 @@ static void test_current_helpers(void)
 
     /* trigger: open in our own process so pid/uid/comm/magic addr all
      * belong to us */
-    int t = open("/tmp/ebpf_smoke_h_trigger", O_CREAT | O_RDWR, 0644);
-    if (t >= 0) {
-        close(t);
-        unlink("/tmp/ebpf_smoke_h_trigger");
-    }
+    trigger_openat();
     ioctl(evfd, PERF_IOC_DISABLE, 0);
     close(evfd);
     close(pfd);
 
-    uint8_t val[16];
-    uint32_t k;
-    k = 0;
-    uint64_t pid_tgid = 0;
-    map_lookup(mfd, &k, val);
-    memcpy(&pid_tgid, val, 8);
+    uint64_t val[2];
+    uint32_t k = 0;
     uint64_t expect = ((uint64_t)getpid() << 32) | (uint64_t)getpid();
-    report(pid_tgid == expect, "bpf_get_current_pid_tgid", NULL);
+    report(map_lookup(mfd, &k, val) == 0 && val[0] == expect,
+           "bpf_get_current_pid_tgid", NULL);
 
-    k = 1;
-    uint64_t uid_gid = 0;
-    map_lookup(mfd, &k, val);
-    memcpy(&uid_gid, val, 8);
-    report((uint32_t)uid_gid == (uint32_t)getuid() &&
-           (uid_gid >> 32) == (uint64_t)getgid(), "bpf_get_current_uid_gid",
-           NULL);
+    expect = ((uint64_t)getgid() << 32) | (uint64_t)getuid();
+    report(map_lookup(mfd, &k1, val) == 0 && val[0] == expect && val[1] == 0,
+           "bpf_get_current_uid_gid", NULL);
 
     k = 2;
-    uint64_t got_magic = 0;
-    map_lookup(mfd, &k, val);
-    memcpy(&got_magic, val, 8);
-    report(got_magic == 0xCAFEBABEDEADBEEFULL, "bpf_probe_read_user", NULL);
+    report(map_lookup(mfd, &k, val) == 0 && val[0] == magic_src,
+           "bpf_probe_read_user", NULL);
 
     k = 4;
     char comm[17] = {0};
-    map_lookup(mfd, &k, val);
-    memcpy(comm, val, 16);
-    report(strncmp(comm, "test_ebpf_smoke", 15) == 0,
+    report(map_lookup(mfd, &k, comm) == 0 &&
+           strncmp(comm, "test_ebpf_smoke", 15) == 0,
            "bpf_get_current_comm", comm);
 
     close(mfd);
@@ -926,12 +929,35 @@ static void test_current_helpers(void)
 #define __NR_execve 59
 #endif
 
+/* Clear earlier observations so stage D must see all three events again. */
+static int reset_tp_value(int mfd, uint32_t key)
+{
+    int64_t record[16] = {-1, -1};
+    return map_update(mfd, &key, record, BPF_ANY) == 0;
+}
+
+static int saw_execve_exit(int mfd, int64_t expected)
+{
+    uint32_t key = 1;
+    int64_t record[16];
+    return map_lookup(mfd, &key, record) == 0 &&
+           record[0] == __NR_execve && record[1] == expected;
+}
+
+/* Look up the 128-byte array slot in place. Each caller checks R0 before use. */
+#define LOOKUP_TP_SLOT(FD, KEY)                                               \
+    { .code = BPF_ST_DW, .dst_reg = 10, .off = -8, .imm = KEY },              \
+    LD_MAP_FD(1, FD),                                                         \
+    { .code = BPF_MOV64_X, .dst_reg = 2, .src_reg = 10 },                     \
+    { .code = BPF_ALU64_ADD_K, .dst_reg = 2, .imm = -8 },                     \
+    { .code = BPF_CALL, .imm = 1 }
+
 static void test_new_tracepoints(void)
 {
     printf("T7: sys_enter/exit_execve + sys_enter_write + sched_process_exit\n");
 
     /* single map: [0]=enter_execve filename str (64B in 128B slot),
-     * [1]=exit ret, [2]=write count, [3]=exit pid, [4]=enter id */
+     * [1]=exit id and ret, [2]=write count, [3]=exit pid, [4]=enter id */
     int mfd = map_create(BPF_MAP_TYPE_ARRAY, 4, 128, 5);
     if (mfd < 0) {
         report(0, "tp scratch map", NULL);
@@ -946,21 +972,12 @@ static void test_new_tracepoints(void)
         { .code = BPF_MOV64_X, .dst_reg = 8, .src_reg = 1 },
         { .code = 0x61 /* BPF_LDX|BPF_MEM|BPF_W */, .dst_reg = 7,
           .src_reg = 1, .off = 8 },
-        { .code = BPF_STX_DW, .dst_reg = 10, .src_reg = 7, .off = -24 },
-        { .code = BPF_ST_DW, .dst_reg = 10, .off = -8, .imm = 4 },
-        LD_MAP_FD(1, mfd),
-        { .code = BPF_MOV64_X, .dst_reg = 2, .src_reg = 10 },
-        { .code = BPF_ALU64_ADD_K, .dst_reg = 2, .imm = -8 },
-        { .code = BPF_MOV64_X, .dst_reg = 3, .src_reg = 10 },
-        { .code = BPF_ALU64_ADD_K, .dst_reg = 3, .imm = -24 },
-        { .code = BPF_CALL, .imm = 2 },
+        LOOKUP_TP_SLOT(mfd, 4),
+        { .code = BPF_JEQ_K, .dst_reg = 0, .imm = 0, .off = 1 },
+        { .code = BPF_STX_DW, .dst_reg = 0, .src_reg = 7, .off = 0 },
         /* filename ptr = ctx->args[0] @16, via the saved ctx in r8 */
         { .code = BPF_LDX_DW, .dst_reg = 7, .src_reg = 8, .off = 16 },
-        { .code = BPF_ST_DW, .dst_reg = 10, .off = -8, .imm = 0 },
-        LD_MAP_FD(1, mfd),
-        { .code = BPF_MOV64_X, .dst_reg = 2, .src_reg = 10 },
-        { .code = BPF_ALU64_ADD_K, .dst_reg = 2, .imm = -8 },
-        { .code = BPF_CALL, .imm = 1 },
+        LOOKUP_TP_SLOT(mfd, 0),
         { .code = BPF_JEQ_K, .dst_reg = 0, .imm = 0, .off = 4 },
         { .code = BPF_MOV64_X, .dst_reg = 1, .src_reg = 0 },
         { .code = BPF_MOV64_K, .dst_reg = 2, .imm = 64 },
@@ -969,31 +986,23 @@ static void test_new_tracepoints(void)
         { .code = BPF_MOV64_K, .dst_reg = 0, .imm = 0 },
         { .code = BPF_EXIT },
     };
-    /* exit_execve: m[1] = ctx->ret (i64 @8). value at r10-24, key at r10-8 */
+    /* exit_execve: syscall number at offset 8, return value at offset 16. */
     struct bpf_insn p_exit[] = {
-        { .code = BPF_LDX_DW, .dst_reg = 7, .src_reg = 1, .off = 8 },
-        { .code = BPF_STX_DW, .dst_reg = 10, .src_reg = 7, .off = -24 },
-        { .code = BPF_ST_DW, .dst_reg = 10, .off = -8, .imm = 1 },
-        LD_MAP_FD(1, mfd),
-        { .code = BPF_MOV64_X, .dst_reg = 2, .src_reg = 10 },
-        { .code = BPF_ALU64_ADD_K, .dst_reg = 2, .imm = -8 },
-        { .code = BPF_MOV64_X, .dst_reg = 3, .src_reg = 10 },
-        { .code = BPF_ALU64_ADD_K, .dst_reg = 3, .imm = -24 },
-        { .code = BPF_CALL, .imm = 2 },
+        { .code = BPF_LDX_DW, .dst_reg = 6, .src_reg = 1, .off = 8 },
+        { .code = BPF_LDX_DW, .dst_reg = 7, .src_reg = 1, .off = 16 },
+        LOOKUP_TP_SLOT(mfd, 1),
+        { .code = BPF_JEQ_K, .dst_reg = 0, .imm = 0, .off = 2 },
+        { .code = BPF_STX_DW, .dst_reg = 0, .src_reg = 6, .off = 0 },
+        { .code = BPF_STX_DW, .dst_reg = 0, .src_reg = 7, .off = 8 },
         { .code = BPF_MOV64_K, .dst_reg = 0, .imm = 0 },
         { .code = BPF_EXIT },
     };
     /* enter_write: m[2] = ctx->args[2] (count) */
     struct bpf_insn p_write[] = {
         { .code = BPF_LDX_DW, .dst_reg = 7, .src_reg = 1, .off = 32 },
-        { .code = BPF_STX_DW, .dst_reg = 10, .src_reg = 7, .off = -24 },
-        { .code = BPF_ST_DW, .dst_reg = 10, .off = -8, .imm = 2 },
-        LD_MAP_FD(1, mfd),
-        { .code = BPF_MOV64_X, .dst_reg = 2, .src_reg = 10 },
-        { .code = BPF_ALU64_ADD_K, .dst_reg = 2, .imm = -8 },
-        { .code = BPF_MOV64_X, .dst_reg = 3, .src_reg = 10 },
-        { .code = BPF_ALU64_ADD_K, .dst_reg = 3, .imm = -24 },
-        { .code = BPF_CALL, .imm = 2 },
+        LOOKUP_TP_SLOT(mfd, 2),
+        { .code = BPF_JEQ_K, .dst_reg = 0, .imm = 0, .off = 1 },
+        { .code = BPF_STX_DW, .dst_reg = 0, .src_reg = 7, .off = 0 },
         { .code = BPF_MOV64_K, .dst_reg = 0, .imm = 0 },
         { .code = BPF_EXIT },
     };
@@ -1002,14 +1011,9 @@ static void test_new_tracepoints(void)
      * m[3] = ctx->pid */
     struct bpf_insn p_exit_ev[] = {
         { .code = 0x61 /* LDX W */, .dst_reg = 7, .src_reg = 1, .off = 24 },
-        { .code = BPF_STX_DW, .dst_reg = 10, .src_reg = 7, .off = -24 },
-        { .code = BPF_ST_DW, .dst_reg = 10, .off = -8, .imm = 3 },
-        LD_MAP_FD(1, mfd),
-        { .code = BPF_MOV64_X, .dst_reg = 2, .src_reg = 10 },
-        { .code = BPF_ALU64_ADD_K, .dst_reg = 2, .imm = -8 },
-        { .code = BPF_MOV64_X, .dst_reg = 3, .src_reg = 10 },
-        { .code = BPF_ALU64_ADD_K, .dst_reg = 3, .imm = -24 },
-        { .code = BPF_CALL, .imm = 2 },
+        LOOKUP_TP_SLOT(mfd, 3),
+        { .code = BPF_JEQ_K, .dst_reg = 0, .imm = 0, .off = 1 },
+        { .code = BPF_STX_DW, .dst_reg = 0, .src_reg = 7, .off = 0 },
         { .code = BPF_MOV64_K, .dst_reg = 0, .imm = 0 },
         { .code = BPF_EXIT },
     };
@@ -1037,7 +1041,7 @@ static void test_new_tracepoints(void)
             evfds[i] = -1;
             continue;
         }
-        int pfd = prog_load_kprobe(progs[i], cnts[i]);
+        int pfd = prog_load(BPF_PROG_TYPE_TRACEPOINT, progs[i], cnts[i]);
         if (pfd < 0) {
             evfds[i] = -1;
             continue;
@@ -1058,7 +1062,7 @@ static void test_new_tracepoints(void)
         close(pfd);
     }
 
-    uint8_t val[128];
+    int64_t val[16];
     uint32_t k;
     char wbuf[777];
 
@@ -1071,10 +1075,8 @@ static void test_new_tracepoints(void)
         ssize_t wr = write(2, wbuf, 777);
         (void)wr;
         k = 2;
-        uint64_t wcount = 0;
-        map_lookup(mfd, &k, val);
-        memcpy(&wcount, val, 8);
-        report(wcount == 777, "stageA sys_enter_write count", NULL);
+        report(map_lookup(mfd, &k, val) == 0 && val[0] == 777,
+               "stageA sys_enter_write count", NULL);
         ioctl(evfds[2], PERF_IOC_DISABLE, 0);
         close(evfds[2]);
         evfds[2] = -1;
@@ -1084,20 +1086,13 @@ static void test_new_tracepoints(void)
     if (evfds[1] < 0) {
         report(0, "stageB attach sys_exit_execve", NULL);
     } else {
+        /* A failed exec checks the signed return value without replacing us. */
         ioctl(evfds[1], PERF_IOC_ENABLE, 0);
-        pid_t child = fork();
-        if (child == 0) {
-            char *argv[] = {"/bin/busybox", NULL};
-            execve("/bin/busybox", argv, NULL);
-            _exit(127);
-        }
-        int wstatus = 0;
-        waitpid(child, &wstatus, 0);
-        k = 1;
-        int64_t execve_ret = -99;
-        map_lookup(mfd, &k, val);
-        memcpy(&execve_ret, val, 8);
-        report(execve_ret == 0, "stageB sys_exit_execve ret==0", NULL);
+        char *argv[] = {"", NULL};
+        int rc = execve("", argv, NULL);
+        int err = errno;
+        report(rc == -1 && saw_execve_exit(mfd, -err),
+               "stageB sys_exit_execve id and negative errno", NULL);
         ioctl(evfds[1], PERF_IOC_DISABLE, 0);
         close(evfds[1]);
         evfds[1] = -1;
@@ -1117,15 +1112,11 @@ static void test_new_tracepoints(void)
         int wstatus = 0;
         waitpid(child, &wstatus, 0);
         k = 4;
-        int32_t enter_id = 0;
-        map_lookup(mfd, &k, val);
-        memcpy(&enter_id, val, 4);
-        report(enter_id == __NR_execve, "stageC sys_enter_execve id field", NULL);
+        report(map_lookup(mfd, &k, val) == 0 && val[0] == __NR_execve,
+               "stageC sys_enter_execve id field", NULL);
         k = 0;
-        char fname[65] = {0};
-        map_lookup(mfd, &k, val);
-        memcpy(fname, val, 64);
-        report(strncmp(fname, "/bin/busybox", 12) == 0,
+        char fname[129] = {0};
+        report(map_lookup(mfd, &k, fname) == 0 && strcmp(fname, "/bin/busybox") == 0,
                "stageC sys_enter_execve filename", fname);
         ioctl(evfds[0], PERF_IOC_DISABLE, 0);
         close(evfds[0]);
@@ -1140,7 +1131,7 @@ static void test_new_tracepoints(void)
             ok = 0;
             continue;
         }
-        int pfd = prog_load_kprobe(progs[i], cnts[i]);
+        int pfd = prog_load(BPF_PROG_TYPE_TRACEPOINT, progs[i], cnts[i]);
         if (pfd < 0) {
             ok = 0;
             continue;
@@ -1161,6 +1152,11 @@ static void test_new_tracepoints(void)
         close(pfd);
     }
     report(ok, "stageD attach all 3 concurrently", NULL);
+    if (ok && (!reset_tp_value(mfd, 1) || !reset_tp_value(mfd, 2) ||
+               !reset_tp_value(mfd, 4))) {
+        report(0, "reset stageD tracepoint values", NULL);
+        ok = 0;
+    }
     if (ok) {
         pid_t child = fork();
         if (child == 0) {
@@ -1174,27 +1170,18 @@ static void test_new_tracepoints(void)
         /* Write last: the write tp is system-wide, and the child's own
          * writes would overwrite m[2] if ours came first. */
         memset(wbuf, 'w', sizeof(wbuf));
-        ssize_t wr = write(2, wbuf, 777);
-        (void)wr;
-
+        ssize_t wr = write(2, wbuf, sizeof(wbuf));
+        /* Snapshot the write before report() flushes stdout. */
+        k = 2;
+        int saw_write = wr == sizeof(wbuf) && map_lookup(mfd, &k, val) == 0 &&
+                        val[0] == sizeof(wbuf);
+        report(saw_write, "stageD sys_enter_write count", NULL);
 
         k = 4;
-        int32_t enter_id = 0;
-        map_lookup(mfd, &k, val);
-        memcpy(&enter_id, val, 4);
-        report(enter_id == __NR_execve, "stageD sys_enter_execve id field", NULL);
-
-        k = 1;
-        int64_t execve_ret = -99;
-        map_lookup(mfd, &k, val);
-        memcpy(&execve_ret, val, 8);
-        report(execve_ret == 0, "stageD sys_exit_execve ret==0", NULL);
-
-        k = 2;
-        uint64_t wcount = 0;
-        map_lookup(mfd, &k, val);
-        memcpy(&wcount, val, 8);
-        report(wcount == 777, "stageD sys_enter_write count", NULL);
+        report(map_lookup(mfd, &k, val) == 0 && val[0] == __NR_execve,
+               "stageD sys_enter_execve id field", NULL);
+        report(saw_execve_exit(mfd, 0),
+               "stageD sys_exit_execve id and ret==0", NULL);
     }
     for (int i = 0; i < 3; i++) {
         if (evfds[i] >= 0) {
@@ -1212,8 +1199,8 @@ static void test_new_tracepoints(void)
         close(mfd);
         return;
     }
-    int pfd5 = prog_load_kprobe(p_exit_ev,
-                                sizeof(p_exit_ev) / sizeof(p_exit_ev[0]));
+    int pfd5 = prog_load(BPF_PROG_TYPE_TRACEPOINT, p_exit_ev,
+                         sizeof(p_exit_ev) / sizeof(p_exit_ev[0]));
     if (pfd5 < 0) {
         report(0, "stageE prog load", NULL);
         close(mfd);
@@ -1246,10 +1233,8 @@ static void test_new_tracepoints(void)
     close(evfd5);
     close(pfd5);
     k = 3;
-    int32_t exit_pid = 0;
-    map_lookup(mfd, &k, val);
-    memcpy(&exit_pid, val, 4);
-    report(exit_pid == child5, "stageE sched_process_exit pid", NULL);
+    report(map_lookup(mfd, &k, val) == 0 && val[0] == child5,
+           "stageE sched_process_exit pid", NULL);
 
     close(mfd);
 }
@@ -1308,7 +1293,8 @@ static void test_ringbuf(void)
         { .code = BPF_MOV64_K, .dst_reg = 2, .imm = 16 },
         { .code = BPF_MOV64_K, .dst_reg = 3, .imm = 0 },
         { .code = BPF_CALL, .imm = 131 }, /* bpf_ringbuf_reserve */
-        { .code = BPF_JEQ_K, .dst_reg = 0, .imm = 0, .off = 8 },
+        /* Skip submit on NULL. LD_IMM64 occupies two instruction slots. */
+        { .code = BPF_JEQ_K, .dst_reg = 0, .imm = 0, .off = 9 },
         { .code = BPF_MOV64_X, .dst_reg = 6, .src_reg = 0 },
         LD_IMM64(7, 0x9e37beefULL),
         { .code = BPF_STX_DW, .dst_reg = 6, .src_reg = 7, .off = 0 },
@@ -1321,7 +1307,8 @@ static void test_ringbuf(void)
         { .code = BPF_EXIT },
     };
 
-    int pfd = prog_load_kprobe(prog, sizeof(prog) / sizeof(prog[0]));
+    int pfd = prog_load(BPF_PROG_TYPE_TRACEPOINT, prog,
+                        sizeof(prog) / sizeof(prog[0]));
     if (pfd < 0) {
         report(0, "ringbuf prog load", NULL);
         close(mfd);
@@ -1354,12 +1341,8 @@ static void test_ringbuf(void)
     ioctl(evfd, PERF_IOC_ENABLE, 0);
 
     /* trigger several events (also exercises the producer lock) */
-    for (int i = 0; i < 32; i++) {
-        int t = open("/tmp/ebpf_smoke_rb", O_CREAT | O_RDWR, 0644);
-        if (t >= 0)
-            close(t);
-    }
-    unlink("/tmp/ebpf_smoke_rb");
+    for (int i = 0; i < 32; i++)
+        trigger_openat();
     ioctl(evfd, PERF_IOC_DISABLE, 0);
     close(evfd);
     close(pfd);
@@ -1492,7 +1475,8 @@ static void test_uretprobe(void)
         { .code = BPF_EXIT },
     };
 
-    int pfd = prog_load_kprobe(prog, sizeof(prog) / sizeof(prog[0]));
+    int pfd = prog_load(BPF_PROG_TYPE_KPROBE, prog,
+                        sizeof(prog) / sizeof(prog[0]));
     if (pfd < 0) {
         report(0, "uret prog load", NULL);
         close(mfd);

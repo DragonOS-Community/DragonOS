@@ -46,21 +46,36 @@ pub struct Stats {
 enum Reg {
     Uninit,
     Context,
+    ContextAddr(u32),
     SocketContext,
     Map(u32),
+    // Separate signs keep the entire u32 relocation range without widening Reg.
     MapValue { index: u32, offset: u32 },
+    BeforeMapValue { index: u32, offset: i32 },
     NullableMap { index: u32, origin: u32 },
-    Lookup { index: u32, origin: u32 },
     NullableRing { origin: u32, size: u32 },
     Ring { origin: u32, size: u32 },
     Frame(i16),
     Scalar(Option<u64>),
+    // Unsigned scalar with an inclusive upper bound.
+    Bounded(u32),
 }
 
+const MAX_VAR_OFF: u64 = 1 << 29;
+
 impl Reg {
+    fn upper_bound(self) -> Option<u32> {
+        match self {
+            Self::Scalar(Some(n)) => u32::try_from(n).ok(),
+            Self::Bounded(max) => Some(max),
+            _ => None,
+        }
+    }
+
     fn scalar(self) -> Result<Option<u64>, ErrorKind> {
         match self {
             Self::Scalar(n) => Ok(n),
+            Self::Bounded(_) => Ok(None),
             _ => Err(ErrorKind::AccessDenied),
         }
     }
@@ -113,9 +128,13 @@ impl State {
         for (dst, src) in self.regs.iter_mut().zip(&other.regs) {
             let src = edge.value(*src);
             if *dst != src {
-                *dst = match (*dst, src) {
-                    (Reg::Scalar(_), Reg::Scalar(_)) => Reg::Scalar(None),
-                    _ => Reg::Uninit,
+                *dst = if dst.scalar().is_ok() && src.scalar().is_ok() {
+                    match (dst.upper_bound(), src.upper_bound()) {
+                        (Some(a), Some(b)) => Reg::Bounded(a.max(b)),
+                        _ => Reg::Scalar(None),
+                    }
+                } else {
+                    Reg::Uninit
                 };
             }
         }
@@ -175,11 +194,35 @@ impl State {
             None
         } else {
             let lhs = self.read(dst)?;
-            if matches!(code, 0x07 | 0x0f) && off(slot) == 0 {
-                match (lhs, rhs) {
-                    (Reg::Frame(frame), Reg::Scalar(delta))
-                    | (Reg::Scalar(delta), Reg::Frame(frame)) => {
-                        return self.write(dst, Reg::add_frame(frame, delta)?);
+            if matches!(code, 0x07 | 0x0f | 0x17 | 0x1f) && off(slot) == 0 {
+                let subtract = code & 0xf0 == 0x10;
+                let (ptr, delta) = if !subtract && matches!(lhs, Reg::Scalar(_)) {
+                    (rhs, lhs)
+                } else {
+                    (lhs, rhs)
+                };
+                match ptr {
+                    Reg::Context if tracing && !subtract => {
+                        let offset = delta.scalar()?.ok_or(ErrorKind::AccessDenied)?;
+                        if offset >= MAX_VAR_OFF {
+                            return Err(ErrorKind::InvalidEncoding);
+                        }
+                        return self.write(dst, Reg::ContextAddr(offset as u32));
+                    }
+                    Reg::Frame(frame) if !subtract => {
+                        return self.write(dst, Reg::add_frame(frame, delta.scalar()?)?);
+                    }
+                    Reg::MapValue { .. } | Reg::BeforeMapValue { .. } if tracing => {
+                        return self.write(dst, ptr.adjust_map(delta.scalar()?, subtract)?);
+                    }
+                    Reg::Bounded(max) if !subtract => {
+                        if let Some(n) = delta.scalar()? {
+                            if let Some(max) =
+                                u32::try_from(n).ok().and_then(|n| max.checked_add(n))
+                            {
+                                return self.write(dst, Reg::Bounded(max));
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -560,6 +603,9 @@ fn run(bytes: &[u8], program: Program<'_>, budget: &mut Budget) -> Result<(), Ve
                     pending.insert(pos, to, fork, suspended.0.len(), &mut budget.stats);
                 }
                 current.refine(edge.opposite());
+                if matches!(program, Program::Trace(_)) {
+                    current.refine_fallthrough(&slots[pc]);
+                }
                 pc += 1;
             }
             Step::Jump(to) if pending.0.back().is_none_or(|p| p.0 >= to) => pc = to,

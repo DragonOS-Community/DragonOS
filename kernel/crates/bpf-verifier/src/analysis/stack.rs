@@ -199,7 +199,7 @@ impl Stack {
         value: Reg,
         budget: &mut Budget,
     ) -> Result<(), ErrorKind> {
-        let pointer = !matches!(value, Reg::Scalar(_));
+        let pointer = !matches!(value, Reg::Scalar(_) | Reg::Bounded(_));
         let bit = 1u64 << slot;
         if mask != u8::MAX && (pointer || self.pointers & bit != 0) {
             return Err(ErrorKind::AccessDenied);
@@ -215,8 +215,9 @@ impl Stack {
                 self.zeros |= bit;
             }
         }
-        // Common zero fills and unknown scalars need no spill allocation.
-        let save = mask == u8::MAX && !matches!(value, Reg::Scalar(None | Some(0)));
+        // Keep bounds in registers only. Spilled nonconstant scalars need no allocation.
+        let save =
+            mask == u8::MAX && !matches!(value, Reg::Scalar(None | Some(0)) | Reg::Bounded(_));
         match self.spills.binary_search_by_key(&slot, |s| s.slot) {
             Ok(i) if save => self.spills[i].value = value,
             Ok(i) => {

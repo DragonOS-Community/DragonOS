@@ -29,6 +29,8 @@ pub enum Helper {
     GetCurrentUidGid,
     GetCurrentComm,
     PerfEventOutput,
+    /// Legacy probe read with a source proven to lie inside the event.
+    ProbeRead,
     ProbeReadUser,
     ProbeReadUserStr,
     RingBufReserve,
@@ -82,18 +84,28 @@ impl Trace<'_> {
         width: i32,
         stats: &mut Stats,
     ) -> Result<(), ErrorKind> {
+        if offset % width != 0 {
+            return Err(AccessDenied);
+        }
+        self.context_range(
+            u32::try_from(offset).map_err(|_| AccessDenied)?,
+            width as u32,
+            stats,
+        )
+    }
+
+    fn context_range(&self, offset: u32, size: u32, stats: &mut Stats) -> Result<(), ErrorKind> {
         // Linux tp_prog_is_valid_access reserves the leading pointer and
         // bounds the record by PERF_MAX_TRACE_SIZE.
         let (first, end) = match self.context {
             TraceContext::Kprobe { size } => (0, size),
             TraceContext::Tracepoint => (size_of::<usize>(), 8192),
         };
-        let offset = usize::try_from(offset).map_err(|_| AccessDenied)?;
-        let width = width as usize;
-        if offset < first || offset + width > end || !offset.is_multiple_of(width) {
+        let limit = offset.checked_add(size).ok_or(AccessDenied)? as usize;
+        if (offset as usize) < first || limit > end {
             return Err(AccessDenied);
         }
-        stats.max_ctx_offset = stats.max_ctx_offset.max(offset + width);
+        stats.max_ctx_offset = stats.max_ctx_offset.max(limit);
         Ok(())
     }
 
@@ -103,6 +115,23 @@ impl Trace<'_> {
 }
 
 impl State {
+    // Linux 6.6 reg_set_min_max bounds the fallthrough of JGT64.
+    // JEQ only refines the taken branch, even at the upper endpoint.
+    pub(super) fn refine_fallthrough(&mut self, slot: &super::Slot) {
+        if slot[0] != 0x25 {
+            return;
+        }
+        let Ok(limit) = u32::try_from(super::imm(slot)) else {
+            return;
+        };
+        let dst = &mut self.regs[usize::from(slot[1] & 15)];
+        match dst {
+            Reg::Scalar(None) => *dst = Reg::Bounded(limit),
+            Reg::Bounded(max) => *max = (*max).min(limit),
+            _ => {}
+        }
+    }
+
     fn map_arg(
         &self,
         trace: &Trace<'_>,
@@ -134,7 +163,11 @@ impl State {
     ) -> Result<(), ErrorKind> {
         use Helper::*;
         let helper = trace.env.helper(id).ok_or(Unsupported)?;
-        if matches!(helper, PerfEventOutput | ProbeReadUser | ProbeReadUserStr) && !trace.gpl {
+        if matches!(
+            helper,
+            PerfEventOutput | ProbeRead | ProbeReadUser | ProbeReadUserStr
+        ) && !trace.gpl
+        {
             return Err(ErrorKind::InvalidEncoding);
         }
         // Forward-only control flow visits each call site once.
@@ -157,6 +190,19 @@ impl State {
                 }
             }
             KtimeGetNs | GetCurrentPidTgid | GetCurrentUidGid => scalar,
+            ProbeRead => {
+                // The backend copies bytes directly. Only accept a bounded
+                // context source, never an arbitrary numeric address.
+                let size = self.size_arg(2)?;
+                let offset = match self.read(3)? {
+                    Reg::Context => 0,
+                    Reg::ContextAddr(offset) => offset,
+                    _ => return Err(AccessDenied),
+                };
+                trace.context_range(offset, size, &mut budget.stats)?;
+                self.buffer(trace, 1, size, Buffer::Write, budget)?;
+                scalar
+            }
             GetCurrentComm | ProbeReadUser | ProbeReadUserStr => {
                 let size = self.size_arg(2)?;
                 if helper == GetCurrentComm {
@@ -183,7 +229,15 @@ impl State {
                     return Err(AccessDenied);
                 }
                 self.read(3)?.scalar()?;
-                self.buffer(trace, 4, self.size_arg(5)?, Buffer::Read, budget)?;
+                // Linux check_mem_size_reg validates the full possible read.
+                // A bound alone cannot establish how much a writer initializes.
+                const BPF_MAX_VAR_SIZ: u32 = 1 << 29;
+                let size = self
+                    .read(5)?
+                    .upper_bound()
+                    .filter(|&n| n < BPF_MAX_VAR_SIZ)
+                    .ok_or(AccessDenied)?;
+                self.buffer(trace, 4, size, Buffer::Read, budget)?;
                 scalar
             }
             RingBufReserve => {
@@ -284,7 +338,8 @@ impl Branch {
         match self {
             Self::Null(from) if from == reg => Reg::Scalar(Some(0)),
             Self::Present(from) if from == reg => match reg {
-                Reg::NullableMap { index, origin } => Reg::Lookup { index, origin },
+                // Only nullable aliases need the lookup identity.
+                Reg::NullableMap { index, .. } => Reg::MapValue { index, offset: 0 },
                 Reg::NullableRing { origin, size } => Reg::Ring { origin, size },
                 _ => reg,
             },

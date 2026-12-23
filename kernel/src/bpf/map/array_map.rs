@@ -4,7 +4,7 @@
 //! See https://docs.kernel.org/bpf/map_array.html
 
 use super::super::Result;
-use crate::bpf::map::util::round_up;
+use crate::bpf::map::util::{round_up, BpfMapUpdateElemFlags as Update};
 use crate::bpf::map::{BpfCallBackFn, BpfMapCommonOps, BpfMapMeta};
 use crate::mm::percpu::{PerCpu, PerCpuVar};
 use crate::smp::cpu::{smp_cpu_manager, ProcessorId};
@@ -119,20 +119,24 @@ impl BpfMapCommonOps for ArrayMap {
         }
         let index = u32::from_ne_bytes(key.try_into().map_err(|_| SystemError::EINVAL)?);
         if index >= self.max_entries {
-            return Err(SystemError::EINVAL);
+            return Ok(None);
         }
         let val = self.data.index(index);
         Ok(Some(val))
     }
-    fn update_elem(&mut self, key: &[u8], value: &[u8], _flags: u64) -> Result<()> {
-        if key.len() != 4 {
+    fn update_elem(&mut self, key: &[u8], value: &[u8], flags: u64) -> Result<()> {
+        if key.len() != 4 || flags & !Update::BPF_F_LOCK.bits() > Update::BPF_EXIST.bits() {
             return Err(SystemError::EINVAL);
         }
         let index = u32::from_ne_bytes(key.try_into().map_err(|_| SystemError::EINVAL)?);
         if index >= self.max_entries {
-            return Err(SystemError::EINVAL);
+            return Err(SystemError::E2BIG);
         }
-        if value.len() > self.data.elem_size {
+        // Array slots already exist, including before the first write.
+        if flags & Update::BPF_NOEXIST.bits() != 0 {
+            return Err(SystemError::EEXIST);
+        }
+        if flags & Update::BPF_F_LOCK.bits() != 0 || value.len() > self.data.elem_size {
             return Err(SystemError::EINVAL);
         }
         let old_value = self.data.index_mut(index);

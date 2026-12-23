@@ -99,6 +99,52 @@ TEST_F(BpfMapLookup, ValueCopyFaultsWhileAddressSpaceIsContended) {
     EXPECT_EQ(ENOENT, errno);
 }
 
+TEST_F(BpfMapLookup, ArrayUpdateUsesPreallocatedSlots) {
+    union bpf_attr create{};
+    create.map_type = BPF_MAP_TYPE_ARRAY;
+    create.key_size = sizeof(uint32_t);
+    create.value_size = sizeof(uint64_t);
+    create.max_entries = 1;
+    map_ = static_cast<int>(Bpf(BPF_MAP_CREATE, &create));
+    ASSERT_GE(map_, 0);
+
+    uint32_t key = 0;
+    uint64_t value = 42;
+    union bpf_attr elem{};
+    elem.map_fd = map_;
+    elem.key = reinterpret_cast<uintptr_t>(&key);
+    elem.value = reinterpret_cast<uintptr_t>(&value);
+    elem.flags = BPF_EXIST;
+    ASSERT_EQ(0, Bpf(BPF_MAP_UPDATE_ELEM, &elem));
+
+    value = 7;
+    elem.flags = BPF_NOEXIST;
+    EXPECT_EQ(-1, Bpf(BPF_MAP_UPDATE_ELEM, &elem));
+    EXPECT_EQ(EEXIST, errno);
+    elem.flags = 1ULL << 32;
+    EXPECT_EQ(-1, Bpf(BPF_MAP_UPDATE_ELEM, &elem));
+    EXPECT_EQ(EINVAL, errno);
+    elem.flags = 0;
+    ASSERT_EQ(0, Bpf(BPF_MAP_LOOKUP_ELEM, &elem));
+    EXPECT_EQ(42u, value);
+
+    key = 1;
+    elem.flags = BPF_NOEXIST;
+    EXPECT_EQ(-1, Bpf(BPF_MAP_UPDATE_ELEM, &elem));
+    EXPECT_EQ(E2BIG, errno);
+    elem.flags = 0;
+    EXPECT_EQ(-1, Bpf(BPF_MAP_LOOKUP_ELEM, &elem));
+    EXPECT_EQ(ENOENT, errno);
+
+    // LOCK requires a value with a BTF spin lock, even before copying the key.
+    elem.key = 0;
+    elem.flags = 4;  // BPF_F_LOCK is absent in older UAPI headers.
+    EXPECT_EQ(-1, Bpf(BPF_MAP_UPDATE_ELEM, &elem));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(-1, Bpf(BPF_MAP_LOOKUP_ELEM, &elem));
+    EXPECT_EQ(EINVAL, errno);
+}
+
 TEST_F(BpfMapLookup, ArrayLookupCopiesOnlyLogicalValue) {
     union bpf_attr create{};
     create.map_type = BPF_MAP_TYPE_ARRAY;

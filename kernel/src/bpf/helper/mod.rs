@@ -123,7 +123,7 @@ unsafe fn raw_map_update_elem(
     let value = unsafe { core::slice::from_raw_parts(value as *const u8, value_size) };
     match map_update_elem(map, key, value, flags) {
         Ok(_) => 0,
-        Err(e) => e as _,
+        Err(e) => i64::from(e.to_posix_errno()),
     }
 }
 

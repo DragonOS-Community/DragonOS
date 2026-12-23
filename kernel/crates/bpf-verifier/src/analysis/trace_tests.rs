@@ -631,3 +631,61 @@ fn joins_keep_only_matching_map_offsets() {
     program[6][4] = 5;
     assert_eq!(verify(&program, &ARRAY).unwrap_err().pc, 7);
 }
+
+#[test]
+fn leaf_copy_checks_the_largest_guarded_length() {
+    let mut program = [
+        [0x79, 0x13, 8, 0, 0, 0, 0, 0], // R3 = length from the event.
+        [0x25, 3, 5, 0, 4, 0, 0, 0],
+        [0x18, 0x21, 0, 0, 0, 0, 0, 0], // Destination starts at byte 4.
+        [0, 0, 0, 0, 4, 0, 0, 0],
+        [0x18, 0x22, 0, 0, 0, 0, 0, 0], // Source starts at byte 0.
+        [0; 8],
+        local_call(2),
+        ZERO,
+        EXIT,
+        // Aya's byte copy skips the entire loop for a zero length.
+        [0x15, 3, 9, 0, 0, 0, 0, 0],
+        [0xb7, 4, 0, 0, 0, 0, 0, 0],
+        [0xbf, 0x15, 0, 0, 0, 0, 0, 0],
+        [0x0f, 0x45, 0, 0, 0, 0, 0, 0],
+        [0xbf, 0x20, 0, 0, 0, 0, 0, 0],
+        [0x0f, 0x40, 0, 0, 0, 0, 0, 0],
+        [0x71, 0, 0, 0, 0, 0, 0, 0],
+        [0x73, 5, 0, 0, 0, 0, 0, 0],
+        [0x07, 4, 0, 0, 1, 0, 0, 0],
+        [0x2d, 0x43, 0xf8, 0xff, 0, 0, 0, 0],
+        EXIT,
+    ];
+    verify(&program, &ARRAY).unwrap();
+    program[1][4] = 5;
+    assert_eq!(verify(&program, &ARRAY).unwrap_err().pc, 16);
+    program[1][4] = 4;
+    program[1][0] = 0x26; // JMP32 leaves the high half of R3 unknown.
+    assert!(verify(&program, &ARRAY).is_err());
+}
+
+#[test]
+fn a_counted_leaf_joins_early_returns_with_the_last_iteration() {
+    // The caller reads an uninitialized register if the leaf returns one.
+    // An unknown bound permits this exit even when its maximum is two.
+    let mut program = [
+        [0x79, 0x13, 8, 0, 0, 0, 0, 0],
+        [0x25, 3, 3, 0, 2, 0, 0, 0],
+        local_call(4),
+        [0x55, 0, 1, 0, 1, 0, 0, 0],
+        [0xbf, 0x10, 0, 0, 0, 0, 0, 0],
+        ZERO,
+        EXIT,
+        [0xb7, 4, 0, 0, 0, 0, 0, 0],
+        [0x07, 4, 0, 0, 1, 0, 0, 0],
+        [0x2d, 0x43, 0xfe, 0xff, 0, 0, 0, 0],
+        [0xbf, 0x40, 0, 0, 0, 0, 0, 0],
+        EXIT,
+    ];
+    assert_eq!(verify(&program, &ARRAY).unwrap_err().pc, 4);
+    program[0] = [0xb7, 3, 0, 0, 2, 0, 0, 0];
+    verify(&program, &ARRAY).unwrap();
+    program[8][4] = 0;
+    assert_eq!(verify(&program, &ARRAY).unwrap_err().pc, 9);
+}

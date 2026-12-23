@@ -9,7 +9,10 @@ use crate::{
     libs::wait_queue::WaitQueue,
     net::{
         posix::{MsgHdr, SockAddr},
-        socket::common::{EPollItems, ShutdownBit},
+        socket::{
+            common::{EPollItems, ShutdownBit},
+            recv_buffer::RecvBuffer,
+        },
     },
     process::namespace::net_namespace::NetNamespace,
 };
@@ -24,6 +27,10 @@ use super::{
     endpoint::Endpoint,
     posix::{PMSG, PSOL},
 };
+
+/// Bound scratch space for IP and packet records independently of the
+/// caller's advertised capacity.
+const RECV_STORAGE_LIMIT: usize = 512 * 1024;
 
 /// Layout information for mmap-backed sockets (e.g. AF_PACKET TPACKET rings).
 ///
@@ -212,29 +219,26 @@ pub trait Socket: PollableInode + IndexNode {
         true
     }
 
-    /// Scalar userspace receive. Protocols with a protected receive engine
-    /// override this without ever borrowing a slice over userspace.
+    /// Scalar userspace receive.
     ///
-    /// The default preserves the legacy scalar path of the other families;
-    /// it does not provide fault protection. Only contiguous backing is valid.
+    /// The default handles one bounded record. Streams implement their
+    /// own copy/commit protocol and owners of larger records override this.
     fn recv_from_user_buffer(
         &self,
         buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,
         flags: PMSG,
     ) -> Result<(usize, Endpoint), SystemError> {
         self.check_recv_flags(flags)?;
-        let address = buffer.as_contiguous_address().ok_or(SystemError::EINVAL)?;
-        let bytes = if buffer.is_empty() {
-            &mut []
-        } else {
-            if address.data() == 0 {
-                return Err(SystemError::EFAULT);
-            }
-            // The syscall has checked the scalar address range. This adapter
-            // retains the pre-existing legacy access contract of these owners.
-            unsafe { core::slice::from_raw_parts_mut(address.data() as *mut u8, buffer.len()) }
-        };
-        self.recv_from(bytes, flags, None)
+        if !buffer.is_empty() && buffer.user_addr().is_null() {
+            return Err(SystemError::EFAULT);
+        }
+        let capacity = buffer.len().min(RECV_STORAGE_LIMIT);
+        let mut storage = RecvBuffer::default();
+        storage.prepare(capacity)?;
+        let (received, endpoint) = self.recv_from(storage.bytes_mut(capacity), flags, None)?;
+        // MSG_TRUNC may report the original length of a truncated record.
+        buffer.write_to_user(0, storage.bytes(received.min(capacity)))?;
+        Ok((received, endpoint))
     }
 
     /// Receive using the syscall's validated iovec snapshot. Owners must not

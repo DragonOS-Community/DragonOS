@@ -384,6 +384,7 @@ impl VsockStreamSocket {
     fn try_read_to_user_buffer_once(
         &self,
         user_buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,
+        peek: bool,
     ) -> Result<usize, SystemError> {
         let mut inner = self.inner.lock();
 
@@ -403,6 +404,9 @@ impl VsockStreamSocket {
                 user_buffer.write_to_user(front_n, &back[..back_n])?;
             }
 
+            if peek {
+                return Ok(n);
+            }
             inner.recv_buf.drain(..n);
             let wake_peer_writer = inner.peer_socket.as_ref().and_then(|weak| weak.upgrade());
             drop(inner);
@@ -425,14 +429,15 @@ impl VsockStreamSocket {
     fn recv_to_user_buffer_impl(
         &self,
         user_buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,
-        nonblock: bool,
+        flags: PMSG,
     ) -> Result<usize, SystemError> {
         if user_buffer.is_empty() {
             return Ok(0);
         }
 
+        let nonblock = self.is_nonblock() || flags.contains(PMSG::DONTWAIT);
         loop {
-            match self.try_read_to_user_buffer_once(user_buffer) {
+            match self.try_read_to_user_buffer_once(user_buffer, flags.contains(PMSG::PEEK)) {
                 Err(SystemError::EAGAIN_OR_EWOULDBLOCK) if !nonblock => {
                     wq_wait_event_interruptible!(self.wait_queue, self.can_recv(), {})?;
                 }
@@ -1359,7 +1364,19 @@ impl Socket for VsockStreamSocket {
         &self,
         user_buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,
     ) -> Result<usize, SystemError> {
-        self.recv_to_user_buffer_impl(user_buffer, self.is_nonblock())
+        self.recv_to_user_buffer_impl(user_buffer, PMSG::empty())
+    }
+
+    fn recv_from_user_buffer(
+        &self,
+        buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,
+        flags: PMSG,
+    ) -> Result<(usize, Endpoint), SystemError> {
+        let n = self.recv_to_user_buffer_impl(buffer, flags)?;
+        let endpoint = self
+            .remote_endpoint()
+            .unwrap_or_else(|_| Endpoint::Vsock(Self::unspecified_local_endpoint()));
+        Ok((n, endpoint))
     }
 
     /// `recvfrom` 变体，地址参数对 stream 语义仅做兼容返回。
@@ -1385,15 +1402,7 @@ impl Socket for VsockStreamSocket {
     ) -> Result<usize, SystemError> {
         let total = min(iovs.total_len(), DEFAULT_RECV_BUF_SIZE);
         let mut user_buffer = crate::syscall::user_buffer::UserBuffer::new_vectored(iovs, total);
-        let written = if flags.contains(PMSG::PEEK) {
-            let mut tmp = vec![0u8; total];
-            let n = self.recv(&mut tmp, flags)?;
-            user_buffer.write_to_user(0, &tmp[..n])?;
-            n
-        } else {
-            let nonblock = self.is_nonblock() || flags.contains(PMSG::DONTWAIT);
-            self.recv_to_user_buffer_impl(&mut user_buffer, nonblock)?
-        };
+        let written = self.recv_to_user_buffer_impl(&mut user_buffer, flags)?;
         msg.msg_flags = 0;
         msg.msg_namelen = 0;
         Ok(written)

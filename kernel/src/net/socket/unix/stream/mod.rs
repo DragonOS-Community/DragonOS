@@ -657,6 +657,62 @@ impl UnixStreamSocket {
             .wakeup_all(Some(crate::process::ProcessState::Blocked(true)));
         let _ = EventPoll::wakeup_epoll(self.epoll_items().as_ref(), self.check_io_event());
     }
+
+    fn recv_user(
+        &self,
+        user_buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,
+        flags: socket::PMSG,
+    ) -> Result<usize, SystemError> {
+        let waitall = !self.is_seqpacket
+            && flags.contains(socket::PMSG::WAITALL)
+            && !flags.intersects(socket::PMSG::PEEK | socket::PMSG::TRUNC);
+        let mut copied = 0;
+        let nonblock = self.is_nonblocking() || flags.contains(socket::PMSG::DONTWAIT);
+        let mut timeout = SocketTimeout::new(self.recv_timeout());
+        loop {
+            self.admit_seqpacket_receive()?;
+            let mut queue_consumed = false;
+            let result = match self.inner.read().as_ref().expect("inner is None") {
+                Inner::Connected(connected) => connected.try_recv_to_user(
+                    user_buffer,
+                    self.is_seqpacket,
+                    flags,
+                    copied,
+                    &mut queue_consumed,
+                ),
+                _ => Err(if self.is_seqpacket {
+                    SystemError::ENOTCONN
+                } else {
+                    SystemError::EINVAL
+                }),
+            };
+            if queue_consumed {
+                self.wake_peer_writable();
+            }
+
+            match result {
+                Err(SystemError::EAGAIN_OR_EWOULDBLOCK) if !nonblock => {
+                    if let Err(error) = timeout.wait(&self.wait_queue, || self.can_recv()) {
+                        return if copied == 0 { Err(error) } else { Ok(copied) };
+                    }
+                }
+                Ok(0) => {
+                    if !queue_consumed && self.take_pending_reset() && copied == 0 {
+                        return Err(SystemError::ECONNRESET);
+                    }
+                    return Ok(copied);
+                }
+                Ok(n) => {
+                    copied += n;
+                    if !waitall || copied == user_buffer.len() {
+                        return Ok(copied);
+                    }
+                }
+                Err(_) if copied != 0 => return Ok(copied),
+                Err(error) => return Err(error),
+            }
+        }
+    }
 }
 
 impl Socket for UnixStreamSocket {
@@ -1137,38 +1193,21 @@ impl Socket for UnixStreamSocket {
             return Ok(0);
         }
 
-        let nonblock = self.is_nonblocking();
-        let mut timeout = SocketTimeout::new(self.recv_timeout());
-        loop {
-            self.admit_seqpacket_receive()?;
-            let mut queue_consumed = false;
-            let result = match self.inner.read().as_ref().expect("inner is None") {
-                Inner::Connected(connected) => {
-                    connected.try_recv_to_user(user_buffer, self.is_seqpacket, &mut queue_consumed)
-                }
-                _ => Err(if self.is_seqpacket {
-                    SystemError::ENOTCONN
-                } else {
-                    SystemError::EINVAL
-                }),
-            };
-            if queue_consumed {
-                self.wake_peer_writable();
-            }
+        self.recv_user(user_buffer, socket::PMSG::empty())
+    }
 
-            match result {
-                Err(SystemError::EAGAIN_OR_EWOULDBLOCK) if !nonblock => {
-                    timeout.wait(&self.wait_queue, || self.can_recv())?;
-                }
-                Ok(n) => {
-                    if n == 0 && self.take_pending_reset() {
-                        return Err(SystemError::ECONNRESET);
-                    }
-                    return Ok(n);
-                }
-                result => return result,
-            }
+    fn recv_from_user_buffer(
+        &self,
+        buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,
+        flags: socket::PMSG,
+    ) -> Result<(usize, Endpoint), SystemError> {
+        // Zero-length receives still select a record and handle SCM_RIGHTS
+        // and pending reset ordering. No user memory is touched.
+        if buffer.is_empty() {
+            return self.recv_from(&mut [], flags, None);
         }
+        let n = self.recv_user(buffer, flags)?;
+        Ok((n, self.remote_endpoint()?))
     }
 
     fn recv_msg(

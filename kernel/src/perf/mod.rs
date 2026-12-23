@@ -98,9 +98,12 @@ pub trait PerfEventOps: Send + Sync + Debug + CastFromSync + CastFrom + IndexNod
     /// Whether the perf event is readable
     fn readable(&self) -> bool;
 
-    // The initial mapping is accounted by mmap. Fork and split duplicate it.
+    // The initial mapping is accounted by mmap. Splits duplicate the mapping.
     fn mapping_opened(&self) {}
-    fn mapping_closed(&self) {}
+    /// True only when this close detached the final mapping.
+    fn mapping_closed(&self) -> bool {
+        false
+    }
 
     /// Internal size of the currently published mmap backing.
     ///
@@ -315,6 +318,10 @@ impl IndexNode for PerfEventInode {
         false
     }
 
+    fn mmap_vm_flags(&self, _file: &Arc<File>, flags: VmFlags) -> Result<VmFlags> {
+        Ok(flags | VmFlags::VM_DONTCOPY | VmFlags::VM_DONTEXPAND | VmFlags::VM_DONTDUMP)
+    }
+
     fn mmap(&self, start: usize, len: usize, offset: usize) -> Result<()> {
         self.core.event.mmap(start, len, offset)
     }
@@ -473,7 +480,10 @@ impl FileSystem for PerfFakeFs {
 
     fn vma_close(&self, file: &Arc<File>, _region: VirtRegion, _flags: VmFlags) {
         if let Some(inode) = file.inode().as_any_ref().downcast_ref::<PerfEventInode>() {
-            inode.core.event.mapping_closed();
+            if inode.core.event.mapping_closed() {
+                // Recheck readiness outside the data lock in case of a remap.
+                let _ = inode.epoll_callback();
+            }
         }
     }
 

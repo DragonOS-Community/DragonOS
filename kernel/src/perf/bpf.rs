@@ -373,7 +373,7 @@ impl PerfEventOps for BpfPerfEvent {
         self.data.lock().mappings += 1;
     }
 
-    fn mapping_closed(&self) {
+    fn mapping_closed(&self) -> bool {
         let mut data = self.data.lock();
         data.mappings -= 1;
         if data.mappings == 0 {
@@ -383,7 +383,9 @@ impl PerfEventOps for BpfPerfEvent {
             let cache = data.page_cache.take();
             drop(data);
             drop(cache);
+            return true;
         }
+        false
     }
 
     fn mmap_size(&self) -> usize {

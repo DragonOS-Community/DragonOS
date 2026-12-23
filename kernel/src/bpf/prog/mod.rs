@@ -1,15 +1,17 @@
 pub mod device;
 mod info;
 mod instructions;
+mod log;
 mod selftest;
 mod tag;
 mod util;
 mod verifier;
 
+use self::log::VerifierLog;
 use super::Result;
 use crate::bpf::map::BpfMap;
 use crate::bpf::prog::device::{DeviceAccess, DeviceProgram};
-use crate::bpf::prog::util::{BpfProgMeta, BpfProgVerifierInfo};
+use crate::bpf::prog::util::BpfProgMeta;
 use crate::bpf::prog::verifier::BpfProgVerifier;
 use crate::filesystem::anon_inode::{anon_inode_metadata, anon_inode_path, AnonInodeFs};
 use crate::filesystem::vfs::file::{File, FileFlags};
@@ -191,32 +193,33 @@ impl Drop for BpfProg {
 /// Load a BPF program into the kernel.
 ///
 /// See https://ebpf-docs.dylanreimerink.nl/linux/syscall/BPF_PROG_LOAD/
-pub fn bpf_prog_load(attr: &bpf_attr) -> Result<usize> {
+pub(super) fn bpf_prog_load(attr: &bpf_attr, user_attr: *mut u8, size: usize) -> Result<usize> {
     let args = BpfProgMeta::try_from(attr)?;
-    let log_info = BpfProgVerifierInfo::from(attr);
-    let device = if args.prog_type == bpf_prog_type::BPF_PROG_TYPE_CGROUP_DEVICE {
-        if args.prog_flags != 0 {
-            return Err(SystemError::EINVAL);
-        }
-        Some(DeviceProgram::verify(&args.insns)?)
-    } else {
-        None
-    };
-    let id = NEXT_PROG_ID
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
-        .map_err(|_| SystemError::ENOSPC)?;
-    // The tag covers the program as submitted: relocation overwrites map
-    // immediates, so hashing before it matches Linux `bpf_prog_calc_tag()`
-    // ordering (and keeps the tag independent of `write_imm64`).
-    let mut prog = BpfProg::new(args, id, device);
-    prog.tag = tag::tag(prog.insns());
+    let is_device = args.prog_type == bpf_prog_type::BPF_PROG_TYPE_CGROUP_DEVICE;
+    if is_device && args.prog_flags != 0 {
+        return Err(SystemError::EINVAL);
+    }
     let current = ProcessManager::current_pcb();
     let fd_table = current.fd_table();
-    let prog = if prog.device.is_some() {
-        prog
-    } else {
-        BpfProgVerifier::new(prog, log_info.log_level, &mut []).verify(&fd_table)?
-    };
+    let prog = VerifierLog::verify(attr, user_attr, size, |log| {
+        let device = if is_device {
+            Some(DeviceProgram::verify_with_log(&args.insns, log)?)
+        } else {
+            None
+        };
+        let id = NEXT_PROG_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| SystemError::ENOSPC)?;
+        // Hash the submitted instructions before resolving map references.
+        let mut prog = BpfProg::new(args, id, device);
+        prog.tag = tag::tag(prog.insns());
+        if is_device {
+            Ok(prog)
+        } else {
+            BpfProgVerifier::new(prog, log).verify(&fd_table)
+        }
+    })?;
+    let id = prog.id();
     let storage = crate::filesystem::vfs::file::PreparedFile::new_recovering()?;
     let prog = Arc::try_new(prog).map_err(|_| SystemError::ENOMEM)?;
     let file = File::new_prepared_recovering(prog.clone(), FileFlags::O_RDWR, storage)?;

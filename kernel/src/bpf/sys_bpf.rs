@@ -6,7 +6,7 @@ use crate::include::bindings::linux_bpf::{bpf_attr, bpf_attr__bindgen_ty_4, bpf_
 use crate::mm::MemoryManagementArch;
 use crate::syscall::table::FormattedSyscallParam;
 use crate::syscall::table::Syscall;
-use crate::syscall::user_access::UserBufferReader;
+use crate::syscall::user_access::{UserBufferReader, UserBufferWriter};
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::mem::{offset_of, size_of};
@@ -24,6 +24,15 @@ pub struct SysBpfHandle;
 pub(super) const BPF_ATTR_SIZE_6_6: usize =
     offset_of!(bpf_attr__bindgen_ty_4, log_true_size) + size_of::<u32>();
 const _: () = assert!(BPF_ATTR_SIZE_6_6 == 144);
+
+pub(super) fn write_attr_u32(base: *mut u8, offset: usize, value: u32) -> Result<(), SystemError> {
+    let addr = (base as usize)
+        .checked_add(offset)
+        .ok_or(SystemError::EFAULT)?;
+    let mut writer = UserBufferWriter::new(addr as *mut u8, size_of::<u32>(), true)?;
+    writer.copy_to_user_protected(&value.to_ne_bytes(), 0)?;
+    Ok(())
+}
 
 impl SysBpfHandle {
     /// The bpf_attr argument is versioned by `size`: missing bytes are zero,
@@ -105,7 +114,7 @@ impl Syscall for SysBpfHandle {
 
         let attr_value = Self::read_attr(attr, size as usize)?;
         let cmd = bpf_cmd::from_u32(cmd).ok_or(SystemError::EINVAL)?;
-        bpf(cmd, &attr_value, attr)
+        bpf(cmd, &attr_value, attr, size as usize)
     }
 
     /// Formats the syscall parameters for display/debug purposes

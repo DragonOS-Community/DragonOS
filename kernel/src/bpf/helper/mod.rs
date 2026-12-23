@@ -283,43 +283,58 @@ pub fn bpf_ktime_get_ns() -> u64 {
 ///
 /// See https://docs.ebpf.io/linux/helper-function/bpf_probe_read_user_str/
 unsafe fn raw_probe_read_user_str(dst: *mut c_void, size: u32, unsafe_ptr: *const c_void) -> i64 {
-    // log::info!(
-    //     "<raw_probe_read_user_str>: dst:{:x}, size:{}, unsafe_ptr: {:x}",
-    //     dst as usize,
-    //     size,
-    //     unsafe_ptr as usize
-    // );
-    let dst = core::slice::from_raw_parts_mut(dst as *mut u8, size as usize);
-    let res = probe_read_user_str(dst, unsafe_ptr as *const u8);
-    match res {
+    if size == 0 {
+        return 0;
+    }
+    let dst = core::slice::from_raw_parts_mut(dst.cast::<u8>(), size as usize);
+    match probe_read_user_str(dst, unsafe_ptr.cast()) {
         Ok(len) => len as i64,
-        Err(e) => e as i64,
+        Err(e) => {
+            dst.fill(0);
+            i64::from(e.to_posix_errno())
+        }
     }
 }
 
 pub fn probe_read_user_str(dst: &mut [u8], src: *const u8) -> Result<usize> {
-    // A BPF program may pass any pointer. Match Linux strncpy_from_user
-    // semantics: stop at the first NUL (or at size-1), and stop cleanly at
-    // the first unreadable byte instead of faulting. A whole-buffer copy
-    // would fault past short strings that end near a page boundary and
-    // discard the readable prefix.
-    if dst.is_empty() {
-        return Err(SystemError::EFAULT);
-    }
-    let mut end = 0usize;
-    let limit = dst.len() - 1;
-    while end < limit {
-        let mut byte = [0u8; 1];
-        let ok = unsafe { copy_from_user_protected(&mut byte, VirtAddr::new(src as usize + end)) }
-            .is_ok();
-        if !ok || byte[0] == 0 {
-            break;
+    let _no_fault = crate::process::preempt::PageFaultDisabledGuard::new();
+    let mut copied = 0;
+    let mut word = [0u8; size_of::<usize>()];
+    let mut width = word.len();
+    while copied < dst.len() {
+        let addr = VirtAddr::new(
+            (src as usize)
+                .checked_add(copied)
+                .ok_or(SystemError::EFAULT)?,
+        );
+        // A word can span an unreadable page after an earlier NUL. Retry
+        // bytewise in that case, as in Linux do_strncpy_from_user().
+        if width > 1
+            && (dst.len() - copied < width
+                || unsafe { copy_from_user_protected(&mut word, addr) }.is_err())
+        {
+            width = 1;
         }
-        dst[end] = byte[0];
-        end += 1;
+        if width == 1 {
+            unsafe { copy_from_user_protected(&mut word[..1], addr)? };
+        }
+        let bytes = &mut word[..width];
+        let nul = bytes.iter().position(|&b| b == 0);
+        if let Some(n) = nul {
+            bytes[n..].fill(0);
+        }
+        dst[copied..copied + width].copy_from_slice(bytes);
+        if let Some(n) = nul {
+            // Linux 6.6 adds the terminator only for positive lengths.
+            let len = copied + n;
+            return Ok(if len == 0 { 0 } else { len + 1 });
+        }
+        copied += width;
     }
-    dst[end] = 0;
-    Ok(end + 1)
+    if let Some(last) = dst.last_mut() {
+        *last = 0;
+    }
+    Ok(copied)
 }
 
 /// A helper function that returns the process ID of the current process

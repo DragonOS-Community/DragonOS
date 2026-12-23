@@ -186,6 +186,8 @@ normal/af_packet_sockopt
 normal/af_packet_ring
 normal/perf_bpf_mmap
 normal/bpf_prog_load
+normal/bpf_syscall_abi
+normal/cgroup_device_bpf
 normal/perf_kprobe_symbol
 normal/af_packet_e2e
 normal/af_packet_mcast

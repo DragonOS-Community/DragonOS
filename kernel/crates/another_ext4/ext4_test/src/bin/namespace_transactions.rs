@@ -18,6 +18,35 @@ fn fsck(path: &str) {
     );
 }
 
+// Keep the whole chain live, then race reclamation of alternating nodes.
+// The metadata gate may ask a contending caller to retry with the same handle.
+fn concurrent_orphan_reclaim(fs: &Ext4, directory: u32) {
+    let mut workers = [Vec::new(), Vec::new()];
+    for index in 0..32 {
+        let name = format!("pending-{index}");
+        fs.create(directory, &name, InodeMode::FILE | InodeMode::ALL_RW)
+            .unwrap();
+        workers[index % 2].push(fs.unlink(directory, &name).unwrap().unwrap());
+    }
+    let start = std::sync::Barrier::new(workers.len());
+    std::thread::scope(|scope| {
+        for handles in workers {
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                for mut handle in handles {
+                    while let Err(failure) = fs.reclaim_inode(handle) {
+                        let (err, returned) = failure.into_parts();
+                        assert_eq!(err.code(), ErrCode::EAGAIN);
+                        handle = returned;
+                        std::thread::yield_now();
+                    }
+                }
+            });
+        }
+    });
+}
+
 fn run(journal: bool) {
     let path = if journal {
         "namespace-journal.img"
@@ -42,6 +71,9 @@ fn run(journal: bool) {
     let directory = fs
         .mkdir(EXT4_ROOT_INO, "namespace", InodeMode::ALL_RWX)
         .unwrap();
+    if journal {
+        concurrent_orphan_reclaim(&fs, directory);
+    }
     // Long names force repeated directory block allocation, exercising the
     // append helper's single ownership of i_blocks accounting.
     for index in 0..96 {

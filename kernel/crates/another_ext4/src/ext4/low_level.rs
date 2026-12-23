@@ -5178,6 +5178,8 @@ mod tests {
             block_device,
             metadata_cache: crate::ext4::MetadataBlockCache::new(16),
             cached_super_block: Box::new(crate::ext4::ShortSpinLock::new(sb)),
+            orphan_index: spin::Mutex::new(crate::ext4::orphan::LegacyOrphanIndex::default()),
+            orphan_index_valid: Arc::new(core::sync::atomic::AtomicBool::new(false)),
             cached_block_groups: Vec::new(),
             system_metadata_ranges: Vec::new(),
             inode_cache: crate::ext4::ShortSpinLock::new(crate::ext4::InodeCache::new(16)),

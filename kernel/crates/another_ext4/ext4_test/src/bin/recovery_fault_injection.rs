@@ -3143,6 +3143,11 @@ fn main() {
     if let Ok(case) = std::env::var("DRAGONOS_EXT4_RECOVERY_CASE") {
         for persistence in [PersistenceModel::WriteBack, PersistenceModel::WriteThrough] {
             match case.as_str() {
+                "orphan-index" => {
+                    run_journal_reclaim_matrix(persistence);
+                    run_journal_linked_tail_final_unlink_matrix(persistence);
+                    run_journal_linked_tail_rename_matrix(persistence);
+                }
                 "reserved-payload-retry" => run_reserved_delalloc_payload_retry_test(persistence),
                 "production-append" => run_production_delalloc_append_block_test(persistence),
                 "production-split" => run_production_delalloc_extent_split_test(persistence),

@@ -625,6 +625,7 @@ impl Ext4 {
 
         let result = (|| {
             let mut head = self.transaction_start(1)?;
+            self.index_orphan_add(&mut head, fresh.id, sb.last_orphan())?;
             sb.set_last_orphan(fresh.id);
             self.transaction_stage_super_block(&mut head, &sb)?;
             self.finish_direct_phase(head)

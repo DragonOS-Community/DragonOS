@@ -61,7 +61,65 @@ TEST(PerfBpfMmap, PollBeforeMmapReportsHangup) {
     ASSERT_NE(ring, MAP_FAILED) << Error();
     EXPECT_EQ(poll(&event, 1, 0), 0) << Error();
     EXPECT_EQ(event.revents, 0);
+    ASSERT_EQ(munmap(ring, length), 0) << Error();
+    ASSERT_EQ(poll(&event, 1, 0), 1) << Error();
+    EXPECT_EQ(event.revents, POLLHUP);
+}
+
+TEST(PerfBpfMmap, LastSplitMappingReleasesRingAndAllowsNewGeometry) {
+    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    FdGuard fd(OpenBpfOutputEvent());
+    ASSERT_GE(fd.Get(), 0) << Error();
+    auto* ring = static_cast<uint8_t*>(Map(fd.Get(), page * 3));
+    ASSERT_NE(ring, MAP_FAILED) << Error();
+    void* alias = Map(fd.Get(), page * 3);
+    ASSERT_NE(alias, MAP_FAILED) << Error();
+    ring[page * 2] = 42;
+    ASSERT_EQ(munmap(ring + page, page), 0) << Error();
+    ASSERT_EQ(munmap(alias, page * 3), 0) << Error();
+    ASSERT_EQ(munmap(ring, page), 0) << Error();
+    struct pollfd event {fd.Get(), POLLIN, 0};
+    EXPECT_EQ(poll(&event, 1, 0), 0) << Error();
+    EXPECT_EQ(ring[page * 2], 42);
+    ASSERT_EQ(munmap(ring + page * 2, page), 0) << Error();
+    ASSERT_EQ(poll(&event, 1, 0), 1) << Error();
+    EXPECT_EQ(event.revents, POLLHUP);
+
+    auto* next = static_cast<uint8_t*>(Map(fd.Get(), page * 5));
+    ASSERT_NE(next, MAP_FAILED) << Error();
+    EXPECT_EQ(next[page * 2], 0);
+    EXPECT_EQ(poll(&event, 1, 0), 0) << Error();
+    EXPECT_EQ(munmap(next, page * 5), 0) << Error();
+}
+
+TEST(PerfBpfMmap, ForkKeepsRingUntilChildExit) {
+    const size_t length = 2 * static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    FdGuard fd(OpenBpfOutputEvent());
+    ASSERT_GE(fd.Get(), 0) << Error();
+    auto* ring = static_cast<uint8_t*>(Map(fd.Get(), length));
+    ASSERT_NE(ring, MAP_FAILED) << Error();
+    ring[length - 1] = 42;
+    int gate[2];
+    ASSERT_EQ(pipe(gate), 0);
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        close(gate[1]);
+        char byte;
+        if (read(gate[0], &byte, 1) != 0) _exit(1);
+        _exit(ring[length - 1] == 42 ? 0 : 2);
+    }
+    close(gate[0]);
     EXPECT_EQ(munmap(ring, length), 0) << Error();
+    struct pollfd event {fd.Get(), POLLIN, 0};
+    EXPECT_EQ(poll(&event, 1, 0), 0) << Error();
+    close(gate[1]);
+    int status = 0;
+    ASSERT_EQ(waitpid(child, &status, 0), child);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+    ASSERT_EQ(poll(&event, 1, 0), 1) << Error();
+    EXPECT_EQ(event.revents, POLLHUP);
 }
 
 TEST(PerfBpfMmap, GeometrySharingAndFailedRequestIsolation) {

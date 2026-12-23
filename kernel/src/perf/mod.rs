@@ -23,6 +23,7 @@ use crate::filesystem::vfs::file::{File, FileFlags};
 use crate::filesystem::vfs::InodeMode;
 use crate::filesystem::vfs::{
     FilePrivateData, FileSystem, FsInfo, IndexNode, Metadata, PollableInode, SuperBlock,
+    VmaOpenRollback,
 };
 use crate::include::bindings::linux_bpf::{
     perf_event_attr, perf_event_sample_format, perf_sw_ids, perf_type_id,
@@ -38,6 +39,7 @@ use crate::mm::fault::{PageFaultHandler, PageFaultMessage};
 use crate::mm::VmFaultReason;
 #[cfg(target_arch = "x86_64")]
 use crate::mm::{MemoryManagementArch, VirtAddr};
+use crate::mm::{VirtRegion, VmFlags};
 use crate::perf::bpf::BpfPerfEvent;
 use crate::perf::util::{PerfEventIoc, PerfEventOpenFlags, PerfProbeArgs, PerfProbeConfig};
 use crate::process::ProcessManager;
@@ -95,6 +97,10 @@ pub trait PerfEventOps: Send + Sync + Debug + CastFromSync + CastFrom + IndexNod
     }
     /// Whether the perf event is readable
     fn readable(&self) -> bool;
+
+    // The initial mapping is accounted by mmap. Fork and split duplicate it.
+    fn mapping_opened(&self) {}
+    fn mapping_closed(&self) {}
 
     /// Internal size of the currently published mmap backing.
     ///
@@ -456,6 +462,21 @@ lazy_static! {
 struct PerfFakeFs;
 
 impl FileSystem for PerfFakeFs {
+    fn vma_open(&self, file: &Arc<File>, _region: VirtRegion, _flags: VmFlags) -> VmaOpenRollback {
+        if let Some(inode) = file.inode().as_any_ref().downcast_ref::<PerfEventInode>() {
+            inode.core.event.mapping_opened();
+            VmaOpenRollback::Close
+        } else {
+            VmaOpenRollback::NotRequired
+        }
+    }
+
+    fn vma_close(&self, file: &Arc<File>, _region: VirtRegion, _flags: VmFlags) {
+        if let Some(inode) = file.inode().as_any_ref().downcast_ref::<PerfEventInode>() {
+            inode.core.event.mapping_closed();
+        }
+    }
+
     fn page_cache_writeback_domain(
         &self,
     ) -> Option<&Arc<crate::filesystem::page_cache::PageCacheWritebackDomain>> {

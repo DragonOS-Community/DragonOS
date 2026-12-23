@@ -31,7 +31,8 @@ pub struct BpfPerfEvent {
 pub struct BpfPerfEventData {
     enabled: bool,
     mmap_page: RingPage,
-    page_cache: Arc<PageCache>,
+    page_cache: Option<Arc<PageCache>>,
+    mappings: usize,
     offset: usize,
 }
 
@@ -248,7 +249,8 @@ impl BpfPerfEvent {
             data: SpinLock::new(BpfPerfEventData {
                 enabled: false,
                 mmap_page: RingPage::empty(),
-                page_cache: PageCache::new_unowned(None, None),
+                page_cache: None,
+                mappings: 0,
                 offset: 0,
             }),
         }
@@ -268,11 +270,12 @@ impl BpfPerfEvent {
 
         let _setup = self.setup_lock.lock();
         {
-            let data = self.data.lock();
+            let mut data = self.data.lock();
             if data.mmap_page.size != 0 {
                 return if data.mmap_page.size == len && data.offset == offset {
                     // Additional VMAs of the same perf event share the original
                     // backing; replacing it would invalidate live mappings.
+                    data.mappings += 1;
                     Ok(())
                 } else {
                     Err(SystemError::EINVAL)
@@ -294,13 +297,10 @@ impl BpfPerfEvent {
         let mmap_page = RingPage::new_init(virt_addr.data(), len);
         let mut data = self.data.lock();
         debug_assert_eq!(data.mmap_page.size, 0);
-        let old_page_cache = core::mem::replace(&mut data.page_cache, page_cache);
+        data.page_cache = Some(page_cache);
         data.mmap_page = mmap_page;
+        data.mappings = 1;
         data.offset = offset;
-        drop(data);
-        // PageCache destruction may take sleeping global MM locks; never run
-        // it while holding the event's data-plane spinlock.
-        drop(old_page_cache);
         Ok(())
     }
 
@@ -348,7 +348,7 @@ impl IndexNode for BpfPerfEvent {
     }
 
     fn page_cache(&self) -> Option<Arc<PageCache>> {
-        Some(self.data.lock().page_cache.clone())
+        self.data.lock().page_cache.clone()
     }
 
     fn absolute_path(&self) -> core::result::Result<String, SystemError> {
@@ -367,6 +367,23 @@ impl PerfEventOps for BpfPerfEvent {
     }
     fn readable(&self) -> bool {
         self.data.lock().mmap_page.readable()
+    }
+
+    fn mapping_opened(&self) {
+        self.data.lock().mappings += 1;
+    }
+
+    fn mapping_closed(&self) {
+        let mut data = self.data.lock();
+        data.mappings -= 1;
+        if data.mappings == 0 {
+            // Detach the ring under the same lock used by poll and output.
+            // Cache destruction can sleep and must run outside the lock.
+            data.mmap_page = RingPage::empty();
+            let cache = data.page_cache.take();
+            drop(data);
+            drop(cache);
+        }
     }
 
     fn mmap_size(&self) -> usize {

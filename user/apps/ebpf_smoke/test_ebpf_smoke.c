@@ -50,6 +50,7 @@
 #define BPF_PROG_TYPE_TRACEPOINT 5
 
 #define BPF_ANY 0
+#define BPF_NOEXIST 1
 
 union bpf_attr_map {
     struct {
@@ -825,6 +826,16 @@ static void test_current_helpers(void)
         { .code = BPF_ALU64_ADD_K, .dst_reg = 3, .imm = -24 },
         { .code = BPF_MOV64_K, .dst_reg = 4, .imm = BPF_ANY },
         { .code = BPF_CALL, .imm = 2 },
+        /* A failed insert must preserve m[0]. Save the signed result in m[1]. */
+        { .code = BPF_ST_DW, .dst_reg = 10, .off = -24, .imm = 0 },
+        LD_MAP_FD(1, mfd),
+        { .code = BPF_MOV64_X, .dst_reg = 2, .src_reg = 10 },
+        { .code = BPF_ALU64_ADD_K, .dst_reg = 2, .imm = -8 },
+        { .code = BPF_MOV64_X, .dst_reg = 3, .src_reg = 10 },
+        { .code = BPF_ALU64_ADD_K, .dst_reg = 3, .imm = -24 },
+        { .code = BPF_MOV64_K, .dst_reg = 4, .imm = BPF_NOEXIST },
+        { .code = BPF_CALL, .imm = 2 },
+        { .code = BPF_STX_DW, .dst_reg = 10, .src_reg = 0, .off = -16 },
         /* m[1] = bpf_get_current_uid_gid(): value at r10-24, key 1 */
         { .code = BPF_CALL, .imm = 15 },
         { .code = BPF_STX_DW, .dst_reg = 10, .src_reg = 0, .off = -24 },
@@ -918,8 +929,10 @@ static void test_current_helpers(void)
            "bpf_get_current_pid_tgid", NULL);
 
     expect = ((uint64_t)getgid() << 32) | (uint64_t)getuid();
-    report(map_lookup(mfd, &k1, val) == 0 && val[0] == expect && val[1] == 0,
-           "bpf_get_current_uid_gid", NULL);
+    int read_uid = map_lookup(mfd, &k1, val);
+    report(read_uid == 0 && val[0] == expect, "bpf_get_current_uid_gid", NULL);
+    report(read_uid == 0 && val[1] == (uint64_t)-EEXIST,
+           "array update helper returns -EEXIST", NULL);
 
     k = 2;
     report(map_lookup(mfd, &k, val) == 0 && val[0] == magic_src,

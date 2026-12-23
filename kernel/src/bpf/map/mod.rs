@@ -9,7 +9,9 @@ use super::Result;
 use crate::arch::MMArch;
 use crate::bpf::map::array_map::{ArrayMap, PerCpuArrayMap, PerfEventArrayMap};
 use crate::bpf::map::hash_map::PerCpuHashMap;
-use crate::bpf::map::util::{BpfMapGetNextKeyArg, BpfMapMeta, BpfMapUpdateArg};
+use crate::bpf::map::util::{
+    BpfMapGetNextKeyArg, BpfMapMeta, BpfMapUpdateArg, BpfMapUpdateElemFlags,
+};
 use crate::filesystem::anon_inode::{anon_inode_metadata, anon_inode_path, AnonInodeFs};
 use crate::filesystem::epoll::EPollItem;
 use crate::filesystem::vfs::fdtable::FileDescriptorTable;
@@ -482,6 +484,10 @@ fn write_map_syscall_buffer(addr: u64, buffer: &[u8]) -> Result<()> {
 pub fn bpf_map_update_elem(attr: &bpf_attr) -> Result<usize> {
     let arg = BpfMapUpdateArg::from(attr);
     let map = get_map_file(arg.map_fd as i32)?;
+    // No supported map value contains a BTF spin lock.
+    if arg.flags & BpfMapUpdateElemFlags::BPF_F_LOCK.bits() != 0 {
+        return Err(SystemError::EINVAL);
+    }
     let meta = &map.meta;
     let key_size = meta.key_size as usize;
     let value_size = meta.value_size as usize;
@@ -505,8 +511,14 @@ pub fn bpf_map_freeze(attr: &bpf_attr) -> Result<usize> {
 /// See https://ebpf-docs.dylanreimerink.nl/linux/syscall/BPF_MAP_LOOKUP_ELEM/
 pub fn bpf_lookup_elem(attr: &bpf_attr) -> Result<usize> {
     let arg = BpfMapUpdateArg::from(attr);
-    // info!("<bpf_lookup_elem>: {:#x?}", arg);
+    if arg.flags & !BpfMapUpdateElemFlags::BPF_F_LOCK.bits() != 0 {
+        return Err(SystemError::EINVAL);
+    }
     let map = get_map_file(arg.map_fd as _)?;
+    // Linux validates the value lock after resolving the descriptor.
+    if arg.flags != 0 {
+        return Err(SystemError::EINVAL);
+    }
     let meta = &map.meta;
     let key_size = meta.key_size as usize;
     let value_size = meta.value_size as usize;

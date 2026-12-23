@@ -534,6 +534,7 @@ dependencies = [
  "fdt",
  "hashbrown 0.14.5",
  "ida",
+ "indexmap",
  "inherit-methods-macro",
  "intertrait",
  "jhash",

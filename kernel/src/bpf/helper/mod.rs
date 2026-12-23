@@ -121,7 +121,11 @@ unsafe fn raw_map_update_elem(
     // log::info!("<raw_map_update_elem>: flags: {:x?}", flags);
     let key = unsafe { core::slice::from_raw_parts(key as *const u8, key_size) };
     let value = unsafe { core::slice::from_raw_parts(value as *const u8, value_size) };
-    match map_update_elem(map, key, value, flags) {
+    map_mutation_result(map_update_elem(map, key, value, flags))
+}
+
+fn map_mutation_result(result: Result<()>) -> i64 {
+    match result {
         Ok(_) => 0,
         Err(e) => i64::from(e.to_posix_errno()),
     }
@@ -139,10 +143,7 @@ pub fn map_update_elem(map: &BpfMap, key: &[u8], value: &[u8], flags: u64) -> Re
 unsafe fn raw_map_delete_elem(map: *mut c_void, key: *const c_void) -> i64 {
     let map = unsafe { &*(map as *const BpfMap) };
     let key = unsafe { core::slice::from_raw_parts(key as *const u8, map.key_size()) };
-    match map_delete_elem(map, key) {
-        Ok(_) => 0,
-        Err(e) => e as i64,
-    }
+    map_mutation_result(map_delete_elem(map, key))
 }
 
 pub fn map_delete_elem(map: &BpfMap, key: &[u8]) -> Result<()> {

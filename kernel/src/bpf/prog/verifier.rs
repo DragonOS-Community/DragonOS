@@ -4,12 +4,24 @@ use crate::bpf::map::map_by_fd;
 use crate::bpf::prog::instructions::{self, LdDwImm};
 use crate::bpf::prog::BpfProg;
 use crate::filesystem::vfs::fdtable::FileDescriptorTable;
+use crate::include::bindings::linux_bpf::bpf_prog_type;
 use alloc::sync::Arc;
+use bpf_verifier::{analyze_socket, ErrorKind};
 use system_error::SystemError;
 
 /// Linux rejects a direct value offset that cannot be encoded in the immediate
 /// pair (`BPF_MAX_VAR_OFF`).
 const BPF_MAX_VAR_OFF: u32 = 1 << 29;
+
+// Enough for a one-bit-per-slot CFG at the maximum program length. The
+// branch queue and stack spills reuse this budget after CFG validation.
+const ANALYSIS_HEAP_LIMIT: usize = 128 * 1024;
+
+impl bpf_verifier::MapEnvironment for BpfProg {
+    fn map(&self, index: u32) -> Option<bpf_verifier::MapInfo> {
+        self.maps.get(index as usize).map(|map| map.verifier_info())
+    }
+}
 
 /// The BPF program verifier.
 ///
@@ -28,7 +40,13 @@ impl<'a> BpfProgVerifier<'a> {
     /// Validate in source order and replace map descriptors with indices into
     /// the private program's held maps. Reuse the low immediate instead of
     /// allocating per-slot bookkeeping for potentially sparse references.
-    fn resolve_maps(&mut self, fd_table: &Arc<FileDescriptorTable>) -> Result<()> {
+    fn resolve_maps(&mut self, fd_table: &Arc<FileDescriptorTable>, socket: bool) -> Result<()> {
+        // Socket programs check first-slot operands after resolving all fds.
+        let decode = if socket {
+            instructions::decode_layout
+        } else {
+            instructions::decode_ld_dw_imm
+        };
         let count = self.prog.insns().len() / instructions::INSN_SIZE;
         let mut index = 0;
         while index < count {
@@ -47,7 +65,7 @@ impl<'a> BpfProgVerifier<'a> {
                 continue;
             }
 
-            let (fd, offset) = match instructions::decode_ld_dw_imm(self.prog.insns(), index)? {
+            let (fd, offset) = match decode(self.prog.insns(), index)? {
                 LdDwImm::Imm64 => {
                     index += 2;
                     continue;
@@ -82,7 +100,7 @@ impl<'a> BpfProgVerifier<'a> {
                 index += 1;
                 continue;
             }
-            let addr = match instructions::decode_ld_dw_imm(self.prog.insns(), index)? {
+            let addr = match instructions::decode_layout(self.prog.insns(), index)? {
                 LdDwImm::Imm64 => {
                     index += 2;
                     continue;
@@ -99,7 +117,31 @@ impl<'a> BpfProgVerifier<'a> {
     }
 
     pub fn verify(mut self, fd_table: &Arc<FileDescriptorTable>) -> Result<BpfProg> {
-        self.resolve_maps(fd_table)?;
+        let socket = self.prog.prog_type() == bpf_prog_type::BPF_PROG_TYPE_SOCKET_FILTER;
+        self.resolve_maps(fd_table, socket).inspect_err(|_| {
+            // Descriptor and layout failures precede semantic processing.
+            if socket {
+                self.log.analysis(&Default::default());
+            }
+        })?;
+        if socket {
+            let stats = analyze_socket(self.prog.insns(), &self.prog, ANALYSIS_HEAP_LIMIT)
+                .map_err(|(err, stats)| {
+                    self.log.analysis(&stats);
+                    self.log.diagnostic(err.pc, format_args!("{:?}", err.kind));
+                    match err.kind {
+                        ErrorKind::Allocation => SystemError::ENOMEM,
+                        ErrorKind::Budget => SystemError::E2BIG,
+                        ErrorKind::AccessDenied => SystemError::EACCES,
+                        ErrorKind::InvalidEncoding
+                        | ErrorKind::InvalidTarget
+                        | ErrorKind::Unreachable
+                        | ErrorKind::Unsupported => SystemError::EINVAL,
+                    }
+                })?;
+            self.log.analysis(&stats);
+            self.prog.verified_insns = stats.processed as u32;
+        }
         self.relocate_maps()?;
         Ok(self.prog)
     }

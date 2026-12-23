@@ -1,4 +1,4 @@
-//! Allocation-free layout checks for little-endian eBPF instruction streams.
+//! Allocation-free layout checks and bounded forward analysis for little-endian eBPF.
 //! The caller walks the original slots in order, resolving map references
 //! between instructions to preserve Linux load error ordering.
 
@@ -9,7 +9,9 @@ extern crate alloc;
 mod alu;
 mod analysis;
 mod flow;
-pub use analysis::{analyze_scalar, ErrorKind, Stats, VerifyError};
+pub use analysis::{
+    analyze_scalar, analyze_socket, ErrorKind, MapEnvironment, MapInfo, Stats, VerifyError,
+};
 
 /// Width of a single instruction slot in bytes.
 pub const INSN_SIZE: usize = 8;
@@ -87,6 +89,18 @@ pub fn check_slot(insns: &[u8], pc: usize) -> Result<bool, DecodeError> {
 /// The caller supplies no fd array, so indexed map loads have a distinct error.
 #[inline]
 pub fn decode_ld_dw_imm(insns: &[u8], pc: usize) -> Result<LdDwImm, DecodeError> {
+    decode_pair(insns, pc, true)
+}
+
+/// Decode the layout checked by Linux resolve_pseudo_ldimm64(). Callers must
+/// still check the first offset in the semantic pass, after resolving maps.
+#[inline]
+pub fn decode_ld_dw_imm_layout(insns: &[u8], pc: usize) -> Result<LdDwImm, DecodeError> {
+    decode_pair(insns, pc, false)
+}
+
+#[inline]
+fn decode_pair(insns: &[u8], pc: usize, check_offset: bool) -> Result<LdDwImm, DecodeError> {
     let (slots, _) = insns.as_chunks::<INSN_SIZE>();
     let [slot, next] = slots
         .get(pc..)
@@ -98,7 +112,7 @@ pub fn decode_ld_dw_imm(insns: &[u8], pc: usize) -> Result<LdDwImm, DecodeError>
 
     // The first offset and all non-immediate fields of the second slot
     // are reserved. See Linux resolve_pseudo_ldimm64() and check_ld_imm().
-    if slot[2..4] != [0; 2] || next[..4] != [0; 4] {
+    if (check_offset && slot[2..4] != [0; 2]) || next[..4] != [0; 4] {
         return Err(DecodeError::ReservedField { pc });
     }
 
@@ -120,7 +134,18 @@ pub fn decode_ld_dw_imm(insns: &[u8], pc: usize) -> Result<LdDwImm, DecodeError>
 ///
 /// Taken from `BPF_INSN_MAP` in Linux 6.6 `kernel/bpf/core.c`.
 fn is_known_opcode(opcode: u8) -> bool {
-    INSN_TABLE.binary_search(&opcode).is_ok()
+    // Build the bitmap at compile time from the UAPI list below.
+    const KNOWN: [u64; 4] = {
+        let mut bits = [0; 4];
+        let mut i = 0;
+        while i < INSN_TABLE.len() {
+            let op = INSN_TABLE[i];
+            bits[(op / 64) as usize] |= 1 << (op % 64);
+            i += 1;
+        }
+        bits
+    };
+    KNOWN[(opcode / 64) as usize] & (1 << (opcode % 64)) != 0
 }
 
 /// Sorted opcodes of Linux `BPF_INSN_MAP` (`kernel/bpf/core.c`) plus the six
@@ -184,6 +209,10 @@ mod tests {
         assert_eq!(decode_ld_dw_imm(&bytes, 0), Err(ReservedField { pc: 0 }));
         let mut bytes = ld_dw_imm(BPF_PSEUDO_MAP_FD, 7, 0);
         bytes[3] = 0x80;
+        assert_eq!(
+            decode_ld_dw_imm_layout(&bytes, 0),
+            Ok(LdDwImm::MapFd { fd: 7 })
+        );
         assert_eq!(decode_ld_dw_imm(&bytes, 0), Err(ReservedField { pc: 0 }));
     }
 
@@ -276,5 +305,8 @@ mod tests {
     #[test]
     fn insn_table_is_sorted_and_unique() {
         assert!(INSN_TABLE.windows(2).all(|pair| pair[0] < pair[1]));
+        for code in 0..=u8::MAX {
+            assert_eq!(is_known_opcode(code), INSN_TABLE.contains(&code));
+        }
     }
 }

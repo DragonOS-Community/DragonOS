@@ -26,6 +26,7 @@ pub(super) struct VerifierLog {
     peak: usize,
     fault: bool,
     processed: usize,
+    stack_depth: Option<usize>,
     pc: usize,
 }
 
@@ -90,6 +91,11 @@ impl VerifierLog {
         }
     }
 
+    pub(super) fn analysis(&mut self, stats: &bpf_verifier::Stats) {
+        self.processed = stats.processed;
+        self.stack_depth = Some(stats.stack_depth);
+    }
+
     pub(super) fn diagnostic(&mut self, pc: usize, reason: fmt::Arguments<'_>) {
         if self.level != 0 {
             self.pc = pc;
@@ -108,6 +114,9 @@ impl VerifierLog {
         if self.level & STATS != 0 {
             let elapsed = now_ns().saturating_sub(start) / 1000;
             let _ = writeln!(self, "verification time {elapsed} usec");
+            if let Some(depth) = self.stack_depth {
+                let _ = writeln!(self, "stack depth {depth}");
+            }
         }
         let processed = self.processed;
         let _ = writeln!(

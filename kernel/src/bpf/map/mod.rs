@@ -194,6 +194,15 @@ impl BpfMap {
             .map(|m| m.page_cache())
     }
 
+    pub(super) fn verifier_info(&self) -> bpf_verifier::MapInfo {
+        use crate::include::bindings::linux_bpf::{BPF_F_RDONLY_PROG, BPF_F_WRONLY_PROG};
+        bpf_verifier::MapInfo {
+            value_size: self.meta.value_size,
+            readable: self.meta._map_flags & BPF_F_WRONLY_PROG == 0,
+            writable: self.meta._map_flags & BPF_F_RDONLY_PROG == 0,
+        }
+    }
+
     pub fn key_size(&self) -> usize {
         self.meta.key_size as usize
     }

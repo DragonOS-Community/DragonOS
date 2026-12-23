@@ -93,6 +93,7 @@ pub(in crate::bpf) fn get_info_by_fd(attr: &bpf_attr, user_attr: *mut u8) -> Res
     info.type_ = program.prog_type() as u32;
     info.id = program.id();
     info.tag = program.tag();
+    info.verified_insns = program.verified_insns;
     // The device program has no relocated kernel pointers. Do not expose the
     // generic verifier's raw, potentially pointer-bearing instruction stream.
     if program.prog_type() == bpf_prog_type::BPF_PROG_TYPE_CGROUP_DEVICE {

@@ -1,9 +1,10 @@
 //! Register and stack propagation for forward-only programs.
 //! This layer does not authorize execution or resolve host resources.
 
+mod memory;
 mod stack;
 use crate::flow::{self, imm, off, Slot};
-use crate::{alu, check_slot, decode_ld_dw_imm, LdDwImm, INSN_SIZE, LD_DW_IMM_OPC};
+use crate::{alu, check_slot, decode_ld_dw_imm_layout, LdDwImm, INSN_SIZE, LD_DW_IMM_OPC};
 use alloc::collections::VecDeque;
 use core::mem::size_of;
 use stack::Stack;
@@ -29,6 +30,9 @@ pub struct VerifyError {
 pub struct Stats {
     pub processed: usize,
     pub peak_pending: usize,
+    /// Pending states shifted by sorted insertion, excluding reallocations.
+    pub moved_states: usize,
+    /// Peak requested buffer capacity, counting both buffers during growth.
     pub peak_heap_bytes: usize,
     /// Deepest stack access on any feasible path, rounded up to eight bytes.
     pub stack_depth: usize,
@@ -38,6 +42,9 @@ pub struct Stats {
 enum Reg {
     Uninit,
     Context,
+    SocketContext,
+    Map(u32),
+    MapValue { index: u32, offset: u32 },
     Frame(i16),
     Scalar(Option<u64>),
 }
@@ -77,9 +84,9 @@ struct State {
 }
 
 impl State {
-    fn initial() -> Self {
+    fn initial(context: Reg) -> Self {
         let mut regs = [Reg::Uninit; 11];
-        regs[1] = Reg::Context;
+        regs[1] = context;
         regs[10] = Reg::Frame(0);
         Self {
             regs,
@@ -172,6 +179,10 @@ impl State {
 #[derive(Default)]
 struct Pending(VecDeque<(usize, State)>);
 
+// Count work independently of the live memory limit. Inserting near either
+// end stays cheap, while interleaved targets otherwise cost quadratic copies.
+const MAX_MOVED_STATES: usize = 1_000_000;
+
 impl Pending {
     // Coalesce equal targets before reserving storage or copying any spills.
     fn prepare(
@@ -187,6 +198,10 @@ impl Pending {
             }
             Err(i) => i,
         };
+        let moved = pos.min(self.0.len() - pos);
+        if moved > MAX_MOVED_STATES - budget.stats.moved_states {
+            return Err(ErrorKind::Budget);
+        }
         let capacity = self.0.capacity();
         if capacity == self.0.len() {
             let additional = capacity.max(1);
@@ -195,8 +210,13 @@ impl Pending {
                 .try_reserve_exact(additional)
                 .map_err(|_| ErrorKind::Allocation)?;
         }
-        budget.stats.peak_pending = budget.stats.peak_pending.max(self.0.len() + 1);
         Ok(Some(pos))
+    }
+
+    fn insert(&mut self, pos: usize, pc: usize, state: State, stats: &mut Stats) {
+        stats.moved_states += pos.min(self.0.len() - pos);
+        self.0.insert(pos, (pc, state));
+        stats.peak_pending = stats.peak_pending.max(self.0.len());
     }
 }
 
@@ -208,17 +228,34 @@ enum Step {
 }
 
 impl State {
-    fn step(&mut self, slots: &[Slot], pc: usize, budget: &mut Budget) -> Result<Step, ErrorKind> {
+    fn step(
+        &mut self,
+        slots: &[Slot],
+        pc: usize,
+        program: &Program<'_>,
+        budget: &mut Budget,
+    ) -> Result<Step, ErrorKind> {
         let s = &slots[pc];
         let code = s[0];
         let dst = usize::from(s[1] & 15);
         match code {
             LD_DW_IMM_OPC => {
-                if s[1] >> 4 != 0 {
-                    return Err(ErrorKind::Unsupported);
+                // Linux check_ld_imm checks the first offset only on visited paths.
+                if off(s) != 0 {
+                    return Err(ErrorKind::InvalidEncoding);
                 }
-                let value = u64::from(imm(s) as u32) | ((imm(&slots[pc + 1]) as u64) << 32);
-                self.write(dst, Reg::Scalar(Some(value)))?;
+                let low = imm(s) as u32;
+                let high = imm(&slots[pc + 1]) as u32;
+                let value = match s[1] >> 4 {
+                    0 => Reg::Scalar(Some(u64::from(low) | (u64::from(high) << 32))),
+                    crate::BPF_PSEUDO_MAP_FD => Reg::Map(low),
+                    crate::BPF_PSEUDO_MAP_VALUE => Reg::MapValue {
+                        index: low,
+                        offset: high,
+                    },
+                    _ => return Err(ErrorKind::Unsupported),
+                };
+                self.write(dst, value)?;
             }
             0x95 => {
                 if s[1] != 0 || imm(s) != 0 {
@@ -228,7 +265,7 @@ impl State {
                 return Ok(Step::Exit);
             }
             0x85 => return Err(ErrorKind::Unsupported),
-            _ if matches!(code & 7, 1..=3) => self.memory(s, budget)?,
+            _ if matches!(code & 7, 1..=3) => self.memory(s, program, budget)?,
             _ if matches!(code & 7, 4 | 7) => self.arithmetic(s)?,
             _ if matches!(code & 7, 5 | 6) => {
                 let take = if matches!(code, 0x05 | 0x06) {
@@ -256,6 +293,82 @@ impl State {
 /// would grant allow_uninit_stack. Full-width scalar spills preserve constants
 /// as for a BPF-capable caller. Host resources need a typed environment.
 pub fn analyze_scalar(bytes: &[u8], heap_limit: usize) -> Result<Stats, VerifyError> {
+    analyze(bytes, Program::Scalar, heap_limit).map_err(|(error, _)| error)
+}
+
+/// Program-side permissions and byte size of one value.
+#[derive(Clone, Copy, Debug)]
+pub struct MapInfo {
+    pub value_size: u32,
+    pub readable: bool,
+    pub writable: bool,
+}
+
+/// Borrow immutable metadata from the maps held by the loader.
+pub trait MapEnvironment {
+    fn map(&self, index: u32) -> Option<MapInfo>;
+}
+
+/// Analyze a socket filter after the loader has resolved descriptors to indices
+/// and restricted direct values to single-element arrays. Statistics count
+/// semantic instructions, including a failing instruction, even on error.
+pub fn analyze_socket(
+    bytes: &[u8],
+    env: &dyn MapEnvironment,
+    heap_limit: usize,
+) -> Result<Stats, (VerifyError, Stats)> {
+    analyze(bytes, Program::Socket(env), heap_limit)
+}
+
+enum Program<'a> {
+    Scalar,
+    Socket(&'a dyn MapEnvironment),
+}
+
+impl Program<'_> {
+    fn map(&self, index: u32) -> Result<MapInfo, ErrorKind> {
+        match self {
+            Self::Socket(env) => env.map(index).ok_or(ErrorKind::InvalidEncoding),
+            Self::Scalar => Err(ErrorKind::Unsupported),
+        }
+    }
+
+    fn check_pair(&self, bytes: &[u8], pc: usize) -> Result<(), ErrorKind> {
+        let pair = match self {
+            Self::Scalar => crate::decode_ld_dw_imm(bytes, pc),
+            Self::Socket(_) => decode_ld_dw_imm_layout(bytes, pc),
+        }
+        .map_err(|_| ErrorKind::InvalidEncoding)?;
+        match pair {
+            LdDwImm::Imm64 => Ok(()),
+            LdDwImm::MapFd { fd } => self.map(fd).map(|_| ()),
+            LdDwImm::MapValue { fd, offset } => {
+                if offset >= self.map(fd)?.value_size {
+                    return Err(ErrorKind::InvalidEncoding);
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+fn analyze(
+    bytes: &[u8],
+    program: Program<'_>,
+    heap_limit: usize,
+) -> Result<Stats, (VerifyError, Stats)> {
+    let mut budget = Budget {
+        limit: heap_limit,
+        live: 0,
+        stats: Stats::default(),
+    };
+    match run(bytes, program, &mut budget) {
+        Ok(()) => Ok(budget.stats),
+        Err(error) => Err((error, budget.stats)),
+    }
+}
+
+fn run(bytes: &[u8], program: Program<'_>, budget: &mut Budget) -> Result<(), VerifyError> {
     let (slots, rest) = bytes.as_chunks::<INSN_SIZE>();
     if slots.is_empty() || !rest.is_empty() {
         return Err(VerifyError {
@@ -270,49 +383,39 @@ pub fn analyze_scalar(bytes: &[u8], heap_limit: usize) -> Result<Stats, VerifyEr
             kind: ErrorKind::InvalidEncoding,
         };
         if check_slot(bytes, pc).map_err(invalid)? {
-            if !matches!(
-                decode_ld_dw_imm(bytes, pc).map_err(invalid)?,
-                LdDwImm::Imm64
-            ) {
-                return Err(VerifyError {
-                    pc,
-                    kind: ErrorKind::Unsupported,
-                });
-            }
+            program
+                .check_pair(bytes, pc)
+                .map_err(|kind| VerifyError { pc, kind })?;
             pc += 2;
         } else {
             pc += 1;
         }
     }
-    let mut budget = Budget {
-        limit: heap_limit,
-        live: 0,
-        stats: Stats {
-            peak_heap_bytes: flow::check(slots, heap_limit)?,
-            ..Stats::default()
-        },
-    };
+    flow::check(slots, budget.limit, &mut budget.stats.peak_heap_bytes)?;
     let mut pending = Pending::default();
-    let mut current = State::initial();
+    let mut current = State::initial(match program {
+        Program::Scalar => Reg::Context,
+        Program::Socket(_) => Reg::SocketContext,
+    });
     pc = 0;
     loop {
         if pending.0.back().is_some_and(|p| p.0 == pc) {
             let (_, incoming) = pending.0.pop_back().unwrap();
             current.join(&incoming);
-            incoming.stack.release(&mut budget);
+            incoming.stack.release(budget);
         }
         budget.stats.processed += 1;
         let fail = |kind| VerifyError { pc, kind };
-        let step = current.step(slots, pc, &mut budget).map_err(fail)?;
+        let step = current.step(slots, pc, &program, budget).map_err(fail)?;
         match step {
             Step::Next => pc += if slots[pc][0] == LD_DW_IMM_OPC { 2 } else { 1 },
             Step::Fork(to) => {
-                if let Some(pos) = pending.prepare(to, &current, &mut budget).map_err(fail)? {
+                if let Some(pos) = pending.prepare(to, &current, budget).map_err(fail)? {
                     let fork = State {
                         regs: current.regs,
-                        stack: current.stack.try_fork(&mut budget).map_err(fail)?,
+                        stack: current.stack.try_fork(budget).map_err(fail)?,
                     };
-                    pending.0.insert(pos, (to, fork));
+                    pending.insert(pos, to, fork, &mut budget.stats);
                 }
                 pc += 1;
             }
@@ -324,20 +427,20 @@ pub fn analyze_scalar(bytes: &[u8], heap_limit: usize) -> Result<Stats, VerifyEr
                     break;
                 };
                 if let Step::Jump(to) = step {
-                    if let Some(pos) = pending.prepare(to, &current, &mut budget).map_err(fail)? {
-                        pending.0.insert(pos, (to, current));
+                    if let Some(pos) = pending.prepare(to, &current, budget).map_err(fail)? {
+                        pending.insert(pos, to, current, &mut budget.stats);
                     } else {
-                        current.stack.release(&mut budget);
+                        current.stack.release(budget);
                     }
                 } else {
-                    current.stack.release(&mut budget);
+                    current.stack.release(budget);
                 }
                 current = state;
                 pc = target;
             }
         }
     }
-    Ok(budget.stats)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -346,6 +449,138 @@ mod tests {
 
     const EXIT: Slot = [0x95, 0, 0, 0, 0, 0, 0, 0];
     const ZERO: Slot = [0xb7, 0, 0, 0, 0, 0, 0, 0];
+
+    impl<const N: usize> MapEnvironment for [MapInfo; N] {
+        fn map(&self, index: u32) -> Option<MapInfo> {
+            self.get(index as usize).copied()
+        }
+    }
+
+    const MAP: MapInfo = MapInfo {
+        value_size: 32,
+        readable: true,
+        writable: true,
+    };
+
+    #[test]
+    fn socket_global_data_probe() {
+        // Aya 0.13.1 is_bpf_global_data_supported, with the fd resolved to index zero.
+        let program = [
+            [LD_DW_IMM_OPC, 0x21, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 16, 0, 0, 0],
+            [0x7a, 1, 0, 0, 42, 0, 0, 0],
+            ZERO,
+            EXIT,
+        ];
+        let stats = analyze_socket(program.as_flattened(), &[MAP], 0).unwrap();
+        assert_eq!(stats.processed, 4);
+        assert_eq!(stats.peak_heap_bytes, 0);
+    }
+
+    #[test]
+    fn direct_access_combines_signed_displacement_with_the_value_offset() {
+        let mut program = [
+            [LD_DW_IMM_OPC, 0x21, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 16, 0, 0, 0],
+            [0x79, 0x10, 0xf0, 0xff, 0, 0, 0, 0], // R0 = *(u64 *)(R1 - 16)
+            [0x7b, 1, 8, 0, 0, 0, 0, 0],          // *(u64 *)(R1 + 8) = R0
+            EXIT,
+        ];
+        let denied_at = |p: &[Slot], map, pc| {
+            let (error, _) = analyze_socket(p.as_flattened(), &[map], 0).unwrap_err();
+            assert_eq!(
+                error,
+                VerifyError {
+                    pc,
+                    kind: ErrorKind::AccessDenied
+                }
+            );
+        };
+        analyze_socket(program.as_flattened(), &[MAP], 0).unwrap();
+        let write_only = MapInfo {
+            readable: false,
+            ..MAP
+        };
+        let read_only = MapInfo {
+            writable: false,
+            ..MAP
+        };
+        denied_at(&program, write_only, 2);
+        denied_at(&program, read_only, 3);
+        program[2][2] = 0xef; // Start one byte before the value.
+        denied_at(&program, MAP, 2);
+        program[2][2] = 0xf0;
+        program[3][2] = 9; // End one byte past the value.
+        denied_at(&program, MAP, 3);
+        program[3] = [0x7b, 0x11, 0, 0, 0, 0, 0, 0]; // Store a pointer.
+        denied_at(&program, MAP, 3);
+    }
+
+    #[test]
+    fn socket_checks_map_indices_before_visited_operands() {
+        for source in [crate::BPF_PSEUDO_MAP_FD, crate::BPF_PSEUDO_MAP_VALUE] {
+            let mut pair = [LD_DW_IMM_OPC, source << 4, 0, 0, 1, 0, 0, 0];
+            let load = [pair, [0; 8], ZERO, EXIT];
+            let (error, stats) = analyze_socket(load.as_flattened(), &[MAP], 0).unwrap_err();
+            assert_eq!(error.kind, ErrorKind::InvalidEncoding);
+            assert_eq!(stats.processed, 0);
+            assert_eq!(
+                analyze_socket(load.as_flattened(), &[MAP; 2], 0)
+                    .unwrap()
+                    .processed,
+                3
+            );
+            let (error, stats) =
+                analyze_socket([pair, [0; 8], EXIT].as_flattened(), &[MAP; 2], 0).unwrap_err();
+            assert_eq!(
+                error,
+                VerifyError {
+                    pc: 2,
+                    kind: ErrorKind::AccessDenied
+                }
+            );
+            assert_eq!(stats.processed, 2);
+            pair[2] = 1;
+            let (error, stats) =
+                analyze_socket([pair, [0; 8], ZERO, EXIT].as_flattened(), &[MAP; 2], 0)
+                    .unwrap_err();
+            assert_eq!(error.kind, ErrorKind::InvalidEncoding);
+            assert_eq!(stats.processed, 1);
+            let skip = [0x15, 0, 2, 0, 0, 0, 0, 0];
+            let dead = [ZERO, skip, pair, [0; 8], EXIT];
+            assert_eq!(
+                analyze_socket(dead.as_flattened(), &[MAP; 2], 1)
+                    .unwrap()
+                    .processed,
+                3
+            );
+        }
+    }
+
+    #[test]
+    fn movement_budget_only_counts_shifted_states() {
+        let mut budget = Budget {
+            limit: usize::MAX,
+            live: 0,
+            stats: Stats {
+                moved_states: MAX_MOVED_STATES - 1,
+                ..Stats::default()
+            },
+        };
+        let mut pending = Pending::default();
+        for pc in [8, 2, 5] {
+            let state = State::initial(Reg::Context);
+            let pos = pending.prepare(pc, &state, &mut budget).unwrap().unwrap();
+            pending.insert(pos, pc, state, &mut budget.stats);
+        }
+        assert_eq!(budget.stats.moved_states, MAX_MOVED_STATES);
+        let state = State::initial(Reg::Context);
+        assert_eq!(pending.prepare(5, &state, &mut budget), Ok(None));
+        assert_eq!(
+            pending.prepare(3, &state, &mut budget),
+            Err(ErrorKind::Budget)
+        );
+    }
 
     #[test]
     fn straight_line_uses_no_heap() {
@@ -376,8 +611,8 @@ mod tests {
 
     #[test]
     fn both_predecessors_must_initialize_a_register() {
-        let mut state = State::initial();
-        let mut other = State::initial();
+        let mut state = State::initial(Reg::Context);
+        let mut other = State::initial(Reg::Context);
         state.write(0, Reg::Scalar(Some(0))).unwrap();
         other.write(0, Reg::Scalar(Some(1))).unwrap();
         other.write(2, Reg::Scalar(Some(2))).unwrap();
@@ -400,6 +635,11 @@ mod tests {
                 kind
             );
         }
+        let unreachable = [jump, ZERO, EXIT];
+        let (error, stats) = analyze_socket(unreachable.as_flattened(), &[], 1).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unreachable);
+        assert_eq!(stats.processed, 0);
+        assert_eq!(stats.peak_heap_bytes, 1);
         let diamond = [ZERO, [0x15, 0, 1, 0, 1, 0, 0, 0], jump, ZERO, EXIT];
         assert_eq!(
             analyze_scalar(diamond.as_flattened(), 1).unwrap().processed,

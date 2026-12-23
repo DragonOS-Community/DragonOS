@@ -683,9 +683,7 @@ impl Transaction<'_> {
         if let Err(error) = write_bytes(device, inode_home, inode.bytes()) {
             return self.fail(error, CommitFailure::CommitUncertain, true);
         }
-        publisher.publish_home_current(&self.staged, &self.retired);
-        self.orphan_index = None;
-        self.release_writer();
+        self.publish_direct(publisher);
         Ok(())
     }
 
@@ -754,9 +752,14 @@ impl Transaction<'_> {
         if let Err(error) = device.flush() {
             return self.fail(error, CommitFailure::CommitUncertain, true);
         }
-        publisher.publish_home_current(&self.staged, &self.retired);
-        self.release_writer();
+        self.publish_direct(publisher);
         Ok(())
+    }
+
+    fn publish_direct(&mut self, publisher: &dyn CachePublisher) {
+        publisher.publish_home_current(&self.staged, &self.retired);
+        self.orphan_index = None;
+        self.release_writer();
     }
 
     fn commit_direct(
@@ -814,9 +817,7 @@ impl Transaction<'_> {
                 return self.fail(error, CommitFailure::CheckpointFailed, true);
             }
         }
-        publisher.publish_home_current(&self.staged, &self.retired);
-        self.orphan_index = None;
-        self.release_writer();
+        self.publish_direct(publisher);
         Ok(())
     }
 
@@ -1589,11 +1590,14 @@ pub(super) mod tests {
         let publisher = DurablePublisher(&device, AtomicUsize::new(0));
         let core = DirectTransactionCore::new(128).unwrap();
         let mut transaction = core.start(2).unwrap();
+        let valid = Arc::new(AtomicBool::new(true));
+        transaction.track_orphan_index(valid.clone());
         transaction.stage(5, Box::new([5; BLOCK_SIZE])).unwrap();
         transaction.stage(2, Box::new([2; BLOCK_SIZE])).unwrap();
         transaction
             .commit_direct_flush_before_publish(&device, &publisher)
             .unwrap();
+        assert!(valid.load(Ordering::Acquire));
         assert_eq!(publisher.1.load(Ordering::SeqCst), 1);
         assert_eq!(device.flushes.load(Ordering::SeqCst), 1);
         assert!(core.start(1).is_ok());
@@ -1607,6 +1611,8 @@ pub(super) mod tests {
         let publisher = Publisher(AtomicUsize::new(0));
         let core = DirectTransactionCore::new(128).unwrap();
         let mut transaction = core.start(3).unwrap();
+        let valid = Arc::new(AtomicBool::new(true));
+        transaction.track_orphan_index(valid.clone());
         for home in [2, 3, 8] {
             transaction
                 .stage(home, Box::new([home as u8; BLOCK_SIZE]))
@@ -1615,6 +1621,7 @@ pub(super) mod tests {
         let error = transaction
             .commit_direct_flush_before_publish(&device, &publisher)
             .unwrap_err();
+        assert!(!valid.load(Ordering::Acquire));
         assert_eq!(error.failure, CommitFailure::CommitUncertain);
         assert!(error.poisoned);
         assert_eq!(&*device.bulk_writes.lock(), &[(2, 2)]);
@@ -1633,11 +1640,14 @@ pub(super) mod tests {
             let publisher = Publisher(AtomicUsize::new(0));
             let core = DirectTransactionCore::new(128).unwrap();
             let mut transaction = core.start(2).unwrap();
+            let valid = Arc::new(AtomicBool::new(true));
+            transaction.track_orphan_index(valid.clone());
             transaction.stage(2, Box::new([2; BLOCK_SIZE])).unwrap();
             transaction.stage(5, Box::new([5; BLOCK_SIZE])).unwrap();
             let error = transaction
                 .commit_direct_flush_before_publish(&device, &publisher)
                 .unwrap_err();
+            assert!(!valid.load(Ordering::Acquire));
             assert_eq!(error.failure, CommitFailure::CommitUncertain);
             assert!(error.poisoned);
             assert_eq!(publisher.0.load(Ordering::SeqCst), 0);

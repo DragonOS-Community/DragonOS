@@ -170,6 +170,7 @@ impl RawSocket {
                 .dst_addr(),
         );
         let mut hint = None;
+        reservation.prefer_inline_local_poll();
         let result = crate::net::output::submit_prepared_ipv6_raw(
             &self.netns,
             reservation,
@@ -363,6 +364,7 @@ impl RawSocket {
                 .dst_addr(),
         );
         let mut hint = None;
+        reservation.prefer_inline_local_poll();
         let result = crate::net::output::submit_prepared_ipv4_raw(
             &self.netns,
             reservation,

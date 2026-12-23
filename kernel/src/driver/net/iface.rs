@@ -331,11 +331,14 @@ pub(super) fn enqueue_ip_input<I: Iface + ?Sized>(
     if napi.is_none() && netns.is_none() {
         return Err(SystemError::ENODEV);
     }
-    iface.common().enqueue_local_input(packet, expected_epoch)?;
+    let schedule = iface.common().enqueue_local_input(packet, expected_epoch)?;
     iface
         .common()
         .namespace_routed_stack
         .store(true, Ordering::Release);
+    if !schedule {
+        return Ok(());
+    }
     if let Some(napi) = napi {
         napi::napi_schedule(napi);
     } else if let Some(netns) = netns {

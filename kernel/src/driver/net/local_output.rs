@@ -484,6 +484,7 @@ pub(crate) struct PreparedIpOutputReservation<'a> {
     len: usize,
     version: smoltcp::wire::IpVersion,
     charge: Option<OutputCharge>,
+    inline_local: bool,
 }
 
 pub(crate) fn reserve_prepared_ip_output<'a>(
@@ -542,7 +543,14 @@ impl<'a> PreparedIpOutputReservation<'a> {
             len,
             version,
             charge: None,
+            inline_local: false,
         })
+    }
+
+    /// The caller will poll the owner synchronously after a successful
+    /// local submission, then hand remaining work back to the poller.
+    pub(crate) fn prefer_inline_local_poll(&mut self) {
+        self.inline_local = true;
     }
 
     pub(crate) fn set_charge(&mut self, charge: OutputCharge) {
@@ -631,7 +639,7 @@ impl<'a> PreparedIpOutputReservation<'a> {
             mark,
         );
         self.common
-            .schedule_registered_local_output(crate::time::Instant::now().into());
+            .publish_prepared_output(disposition, self.inline_local);
         Ok(())
     }
 
@@ -707,7 +715,7 @@ impl<'a> PreparedIpOutputReservation<'a> {
             mark,
         );
         self.common
-            .schedule_registered_local_output(crate::time::Instant::now().into());
+            .publish_prepared_output(disposition, self.inline_local);
         Ok(())
     }
 

@@ -46,14 +46,20 @@ pub(crate) fn poll_local_output(
             if !iface
                 .net_namespace()
                 .is_some_and(|owner| Arc::ptr_eq(&owner, netns))
-                || !iface.poll()
             {
-                break;
+                return true;
+            }
+            if !iface.poll() {
+                return false;
             }
         }
+        true
     };
-    poll(source);
-    if !Arc::ptr_eq(source, target) {
+    if Arc::ptr_eq(source, target) {
+        // The output drain may feed the same interface's input queue.
+        source.common().with_inline_local_poll(|| poll(source));
+    } else {
+        poll(source);
         poll(target);
     }
 }

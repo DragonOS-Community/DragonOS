@@ -1597,6 +1597,7 @@ impl UdpSocket {
             snapshot.checksum_enabled,
         )?;
         reservation.set_charge(charge);
+        reservation.prefer_inline_local_poll();
         let result = crate::net::output::submit_prepared_ipv4_with_pmtu(
             &self.netns,
             reservation,
@@ -1788,6 +1789,7 @@ impl UdpSocket {
             },
         )?;
         reservation.set_charge(charge);
+        reservation.prefer_inline_local_poll();
         let policy = self.pmtu_policy(IpVersion::Ipv6);
         let ceiling = self.ipv6_mtu.load(Ordering::Acquire);
         let result = crate::net::output::submit_prepared_ipv6_with_pmtu(

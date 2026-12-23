@@ -1,10 +1,12 @@
-//! Register propagation for the scalar, forward-only instruction subset.
+//! Register and stack propagation for forward-only programs.
 //! This layer does not authorize execution or resolve host resources.
 
+mod stack;
 use crate::flow::{self, imm, off, Slot};
 use crate::{alu, check_slot, decode_ld_dw_imm, LdDwImm, INSN_SIZE, LD_DW_IMM_OPC};
 use alloc::collections::VecDeque;
 use core::mem::size_of;
+use stack::Stack;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ErrorKind {
@@ -28,13 +30,15 @@ pub struct Stats {
     pub processed: usize,
     pub peak_pending: usize,
     pub peak_heap_bytes: usize,
+    /// Deepest stack access on any feasible path, rounded up to eight bytes.
+    pub stack_depth: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reg {
     Uninit,
     Context,
-    Frame,
+    Frame(i16),
     Scalar(Option<u64>),
 }
 
@@ -47,19 +51,45 @@ impl Reg {
     }
 }
 
-#[derive(Clone, Copy)]
-struct State([Reg; 11]);
+struct Budget {
+    limit: usize,
+    live: usize,
+    stats: Stats,
+}
+
+impl Budget {
+    // Count both buffers until the old allocation can be released. Allocation
+    // failure aborts the analysis, so no rollback is required.
+    fn grow<T>(&mut self, capacity: usize, additional: usize) -> Result<(), ErrorKind> {
+        let bytes = (capacity + additional) * size_of::<T>();
+        if bytes > self.limit - self.live {
+            return Err(ErrorKind::Budget);
+        }
+        self.stats.peak_heap_bytes = self.stats.peak_heap_bytes.max(self.live + bytes);
+        self.live += additional * size_of::<T>();
+        Ok(())
+    }
+}
+
+struct State {
+    regs: [Reg; 11],
+    stack: Stack,
+}
 
 impl State {
     fn initial() -> Self {
         let mut regs = [Reg::Uninit; 11];
         regs[1] = Reg::Context;
-        regs[10] = Reg::Frame;
-        Self(regs)
+        regs[10] = Reg::Frame(0);
+        Self {
+            regs,
+            stack: Stack::new(),
+        }
     }
 
     fn join(&mut self, other: &Self) {
-        for (dst, src) in self.0.iter_mut().zip(&other.0) {
+        self.stack.join(&other.stack);
+        for (dst, src) in self.regs.iter_mut().zip(&other.regs) {
             if dst != src {
                 *dst = match (*dst, *src) {
                     (Reg::Scalar(_), Reg::Scalar(_)) => Reg::Scalar(None),
@@ -70,18 +100,22 @@ impl State {
     }
 
     fn read(&self, reg: usize) -> Result<Reg, ErrorKind> {
-        match self.0.get(reg) {
+        match self.regs.get(reg) {
             None => Err(ErrorKind::InvalidEncoding),
             Some(Reg::Uninit) => Err(ErrorKind::AccessDenied),
             Some(value) => Ok(*value),
         }
     }
 
-    fn write(&mut self, reg: usize, value: Reg) -> Result<(), ErrorKind> {
+    fn destination(regs: &mut [Reg; 11], reg: usize) -> Result<&mut Reg, ErrorKind> {
         if reg == 10 {
             return Err(ErrorKind::AccessDenied);
         }
-        *self.0.get_mut(reg).ok_or(ErrorKind::InvalidEncoding)? = value;
+        regs.get_mut(reg).ok_or(ErrorKind::InvalidEncoding)
+    }
+
+    fn write(&mut self, reg: usize, value: Reg) -> Result<(), ErrorKind> {
+        *Self::destination(&mut self.regs, reg)? = value;
         Ok(())
     }
 
@@ -109,7 +143,17 @@ impl State {
         let lhs = if code & 0xf0 == 0xb0 {
             None
         } else {
-            self.read(dst)?.scalar()?
+            let lhs = self.read(dst)?;
+            if matches!(code, 0x07 | 0x0f) && off(slot) == 0 {
+                match (lhs, rhs) {
+                    (Reg::Frame(frame), Reg::Scalar(delta))
+                    | (Reg::Scalar(delta), Reg::Frame(frame)) => {
+                        return self.write(dst, Reg::add_frame(frame, delta)?);
+                    }
+                    _ => {}
+                }
+            }
+            lhs.scalar()?
         };
         let result = alu::eval(code, off(slot), lhs, rhs.scalar()?)?;
         // Linux check_alu_op uses DST_OP for NEG and END, dropping the
@@ -129,36 +173,30 @@ impl State {
 struct Pending(VecDeque<(usize, State)>);
 
 impl Pending {
-    fn push(
+    // Coalesce equal targets before reserving storage or copying any spills.
+    fn prepare(
         &mut self,
         pc: usize,
-        state: State,
-        limit: usize,
-        stats: &mut Stats,
-    ) -> Result<(), ErrorKind> {
+        state: &State,
+        budget: &mut Budget,
+    ) -> Result<Option<usize>, ErrorKind> {
         let pos = match self.0.binary_search_by(|(key, _)| pc.cmp(key)) {
             Ok(i) => {
-                self.0[i].1.join(&state);
-                return Ok(());
+                self.0[i].1.join(state);
+                return Ok(None);
             }
             Err(i) => i,
         };
         let capacity = self.0.capacity();
         if capacity == self.0.len() {
             let additional = capacity.max(1);
-            // Account for a possible old and new allocation during growth.
-            let peak = (2 * capacity + additional) * size_of::<(usize, State)>();
-            if peak > limit {
-                return Err(ErrorKind::Budget);
-            }
+            budget.grow::<(usize, State)>(capacity, additional)?;
             self.0
                 .try_reserve_exact(additional)
                 .map_err(|_| ErrorKind::Allocation)?;
-            stats.peak_heap_bytes = stats.peak_heap_bytes.max(peak);
         }
-        self.0.insert(pos, (pc, state));
-        stats.peak_pending = stats.peak_pending.max(self.0.len());
-        Ok(())
+        budget.stats.peak_pending = budget.stats.peak_pending.max(self.0.len() + 1);
+        Ok(Some(pos))
     }
 }
 
@@ -170,7 +208,7 @@ enum Step {
 }
 
 impl State {
-    fn step(&mut self, slots: &[Slot], pc: usize) -> Result<Step, ErrorKind> {
+    fn step(&mut self, slots: &[Slot], pc: usize, budget: &mut Budget) -> Result<Step, ErrorKind> {
         let s = &slots[pc];
         let code = s[0];
         let dst = usize::from(s[1] & 15);
@@ -190,6 +228,7 @@ impl State {
                 return Ok(Step::Exit);
             }
             0x85 => return Err(ErrorKind::Unsupported),
+            _ if matches!(code & 7, 1..=3) => self.memory(s, budget)?,
             _ if matches!(code & 7, 4 | 7) => self.arithmetic(s)?,
             _ if matches!(code & 7, 5 | 6) => {
                 let take = if matches!(code, 0x05 | 0x06) {
@@ -212,8 +251,10 @@ impl State {
     }
 }
 
-/// Analyze a standalone scalar program. Resource-dependent instructions need
-/// a typed environment and are outside this entry point's contract.
+/// Analyze a standalone scalar program with fixed-offset stack access.
+/// This always requires initialized stack bytes, even for callers that Linux
+/// would grant allow_uninit_stack. Full-width scalar spills preserve constants
+/// as for a BPF-capable caller. Host resources need a typed environment.
 pub fn analyze_scalar(bytes: &[u8], heap_limit: usize) -> Result<Stats, VerifyError> {
     let (slots, rest) = bytes.as_chunks::<INSN_SIZE>();
     if slots.is_empty() || !rest.is_empty() {
@@ -243,9 +284,13 @@ pub fn analyze_scalar(bytes: &[u8], heap_limit: usize) -> Result<Stats, VerifyEr
             pc += 1;
         }
     }
-    let mut stats = Stats {
-        peak_heap_bytes: flow::check(slots, heap_limit)?,
-        ..Stats::default()
+    let mut budget = Budget {
+        limit: heap_limit,
+        live: 0,
+        stats: Stats {
+            peak_heap_bytes: flow::check(slots, heap_limit)?,
+            ..Stats::default()
+        },
     };
     let mut pending = Pending::default();
     let mut current = State::initial();
@@ -254,16 +299,21 @@ pub fn analyze_scalar(bytes: &[u8], heap_limit: usize) -> Result<Stats, VerifyEr
         if pending.0.back().is_some_and(|p| p.0 == pc) {
             let (_, incoming) = pending.0.pop_back().unwrap();
             current.join(&incoming);
+            incoming.stack.release(&mut budget);
         }
-        stats.processed += 1;
+        budget.stats.processed += 1;
         let fail = |kind| VerifyError { pc, kind };
-        let step = current.step(slots, pc).map_err(fail)?;
+        let step = current.step(slots, pc, &mut budget).map_err(fail)?;
         match step {
             Step::Next => pc += if slots[pc][0] == LD_DW_IMM_OPC { 2 } else { 1 },
             Step::Fork(to) => {
-                pending
-                    .push(to, current, heap_limit, &mut stats)
-                    .map_err(fail)?;
+                if let Some(pos) = pending.prepare(to, &current, &mut budget).map_err(fail)? {
+                    let fork = State {
+                        regs: current.regs,
+                        stack: current.stack.try_fork(&mut budget).map_err(fail)?,
+                    };
+                    pending.0.insert(pos, (to, fork));
+                }
                 pc += 1;
             }
             Step::Jump(to) if pending.0.back().is_none_or(|p| p.0 >= to) => pc = to,
@@ -274,16 +324,20 @@ pub fn analyze_scalar(bytes: &[u8], heap_limit: usize) -> Result<Stats, VerifyEr
                     break;
                 };
                 if let Step::Jump(to) = step {
-                    pending
-                        .push(to, current, heap_limit, &mut stats)
-                        .map_err(fail)?;
+                    if let Some(pos) = pending.prepare(to, &current, &mut budget).map_err(fail)? {
+                        pending.0.insert(pos, (to, current));
+                    } else {
+                        current.stack.release(&mut budget);
+                    }
+                } else {
+                    current.stack.release(&mut budget);
                 }
                 current = state;
                 pc = target;
             }
         }
     }
-    Ok(stats)
+    Ok(budget.stats)
 }
 
 #[cfg(test)]
@@ -323,7 +377,7 @@ mod tests {
     #[test]
     fn both_predecessors_must_initialize_a_register() {
         let mut state = State::initial();
-        let mut other = state;
+        let mut other = State::initial();
         state.write(0, Reg::Scalar(Some(0))).unwrap();
         other.write(0, Reg::Scalar(Some(1))).unwrap();
         other.write(2, Reg::Scalar(Some(2))).unwrap();

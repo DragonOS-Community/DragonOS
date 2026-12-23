@@ -316,7 +316,7 @@ TEST_F(BpfProgLoadTest, MapFdResolution) {
 }
 
 TEST_F(BpfProgLoadTest, MapValueOffsetBounds) {
-  ScopedFd map(CreateArrayMap(8, 1));
+  ScopedFd map(CreateArrayMap(7, 1));
   ASSERT_GE(map.get(), 0) << "errno=" << errno;
 
   auto load_with_offset = [&](int32_t offset) {
@@ -325,9 +325,9 @@ TEST_F(BpfProgLoadTest, MapValueOffsetBounds) {
   };
 
   EXPECT_TRUE(load_with_offset(0).ok());
-  EXPECT_TRUE(load_with_offset(7).ok());
+  EXPECT_TRUE(load_with_offset(6).ok());
   // `value_size` is the unrounded request, not the slot-aligned element size.
-  ExpectFailure(load_with_offset(8), EINVAL);
+  ExpectFailure(load_with_offset(7), EINVAL);
   ExpectFailure(load_with_offset(-1), EINVAL);
   ExpectFailure(load_with_offset(static_cast<int32_t>(kVarOffLimit)), EINVAL);
 }
@@ -348,7 +348,7 @@ TEST_F(BpfProgLoadTest, MapValueRequiresDirectValueSupport) {
 
   EXPECT_TRUE(load_value(one_entry.get(), 0).ok());
   // Multi-entry arrays report `ENOTSUPP` before the offset is even looked at.
-  ExpectFailure(load_value(two_entries.get(), 1), kEnotsupp);
+  ExpectFailure(load_value(two_entries.get(), 8), kEnotsupp);
   ExpectFailure(load_value(two_entries.get(), kVarOffLimit), EINVAL);
   // Hash maps have no direct value address at all, for any entry count.
   ExpectFailure(load_value(hash_one.get(), 0), EINVAL);

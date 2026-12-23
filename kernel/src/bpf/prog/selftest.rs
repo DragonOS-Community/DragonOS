@@ -11,10 +11,11 @@ use crate::include::bindings::linux_bpf::{
 use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
 use system_error::SystemError;
 
-fn append_load(insns: &mut Vec<u8>, src: u32, fd: i32) {
+fn append_load(insns: &mut Vec<u8>, src: u32, low: i32, high: u32) {
     insns.extend_from_slice(&[rbpf::ebpf::LD_DW_IMM, ((src as u8) << 4) | 1, 0, 0]);
-    insns.extend_from_slice(&fd.to_le_bytes());
-    insns.extend_from_slice(&[0; 8]);
+    insns.extend_from_slice(&low.to_le_bytes());
+    insns.extend_from_slice(&[0; 4]);
+    insns.extend_from_slice(&high.to_le_bytes());
 }
 
 fn ownership_case(src: u32, fail: bool) -> Result<bool, SystemError> {
@@ -26,7 +27,18 @@ fn ownership_case(src: u32, fail: bool) -> Result<bool, SystemError> {
         _map_flags: 0,
         _map_name: String::new(),
     };
-    let map = Arc::new(BpfMap::new(Box::new(ArrayMap::new(&meta)?), meta));
+    let map = Arc::new(BpfMap::new(Box::new(ArrayMap::new(&meta)?), meta.clone()));
+    let other = Arc::new(BpfMap::new(Box::new(ArrayMap::new(&meta)?), meta));
+    let offset = if src == BPF_PSEUDO_MAP_VALUE { 3 } else { 0 };
+    let address = |map: &Arc<BpfMap>| -> Result<u64, SystemError> {
+        if src == BPF_PSEUDO_MAP_VALUE {
+            Ok(map.direct_value_ptr(offset)? as u64)
+        } else {
+            Ok(Arc::as_ptr(map) as u64)
+        }
+    };
+    let first = address(&map)?;
+    let second = address(&other)?;
     let weak = Arc::downgrade(&map);
     let task = crate::process::ProcessManager::current_pcb();
     let table = File::recover_io(|| {
@@ -36,31 +48,34 @@ fn ownership_case(src: u32, fail: bool) -> Result<bool, SystemError> {
         )
     })?;
     let table = Arc::try_new(table).map_err(|_| SystemError::ENOMEM)?;
-    let storage = crate::filesystem::vfs::file::PreparedFile::new_recovering()?;
-    let file = Arc::try_new(File::new_prepared_recovering(
-        map,
-        FileFlags::O_RDWR,
-        storage,
-    )?)
-    .map_err(|_| SystemError::ENOMEM)?;
-    let fd = File::recover_io(|| {
-        table.alloc_fd_arc(
-            file.clone(),
-            false,
-            16,
-            &crate::cgroup::memory::object_for_task(&task),
-        )
-    })?;
-    // The descriptor must be the only File owner for the close/rollback
-    // checks below; alloc_fd_arc clones rather than consumes this handle.
-    drop(file);
+    let install = |map: Arc<BpfMap>| -> Result<i32, SystemError> {
+        let storage = crate::filesystem::vfs::file::PreparedFile::new_recovering()?;
+        let file = Arc::try_new(File::new_prepared_recovering(
+            map,
+            FileFlags::O_RDWR,
+            storage,
+        )?)
+        .map_err(|_| SystemError::ENOMEM)?;
+        File::recover_io(|| {
+            table.alloc_fd_arc(
+                file.clone(),
+                false,
+                16,
+                &crate::cgroup::memory::object_for_task(&task),
+            )
+        })
+    };
+    let fd = install(map)?;
+    let other_fd = install(other)?;
     let mut insns = Vec::new();
-    append_load(&mut insns, src, fd);
+    append_load(&mut insns, src, fd, offset);
+    append_load(&mut insns, 0, 0x1234, 0x5678);
+    append_load(&mut insns, src, other_fd, offset);
     // A duplicate must not acquire a second persistent map reference.
-    append_load(&mut insns, src, fd);
+    append_load(&mut insns, src, fd, offset);
     if fail {
         // The earlier relocations have already acquired a map reference.
-        append_load(&mut insns, src, -1);
+        append_load(&mut insns, src, -1, 0);
     }
     insns.extend_from_slice(&[rbpf::ebpf::MOV64_IMM, 0, 0, 0, 0, 0, 0, 0]);
     insns.extend_from_slice(&[rbpf::ebpf::EXIT, 0, 0, 0, 0, 0, 0, 0]);
@@ -83,6 +98,7 @@ fn ownership_case(src: u32, fail: bool) -> Result<bool, SystemError> {
         &mut [],
     )
     .verify(&table);
+    table.drop_fd(other_fd)?.finish_close()?;
     if fail {
         let rejected = matches!(&result, Err(SystemError::EBADF));
         // Only the descriptor may remain after verifier rollback.
@@ -93,10 +109,21 @@ fn ownership_case(src: u32, fail: bool) -> Result<bool, SystemError> {
     } else {
         let program = result?;
         let deduplicated = weak.strong_count() == descriptor_refs + 1;
+        // The backend sees ordinary loads and the original destination.
+        let expected = [first, 0x5678_0000_1234, second, first];
+        let relocated = program
+            .insns()
+            .chunks_exact(2 * rbpf::ebpf::INSN_SIZE)
+            .zip(expected)
+            .all(|(pair, value)| {
+                pair[1] == 1
+                    && pair[4..8] == (value as u32).to_le_bytes()
+                    && pair[12..16] == ((value >> 32) as u32).to_le_bytes()
+            });
         table.drop_fd(fd)?.finish_close()?;
         let kept_alive = weak.strong_count() == 1;
         drop(program);
-        Ok(deduplicated && kept_alive && weak.strong_count() == 0)
+        Ok(relocated && deduplicated && kept_alive && weak.strong_count() == 0)
     }
 }
 

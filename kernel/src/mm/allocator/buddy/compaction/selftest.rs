@@ -12,6 +12,39 @@ const BACKING_PAGES: usize = 2048;
 const TARGET_OFFSET: usize = 1024;
 const TARGET_PAGES: usize = 512;
 
+// The largest scan models fewer than 20,000 non-adjacent order-0 blocks.
+const FOREIGN_BYTES: usize = 192 << 20;
+
+// Model PFNs in the requested zone without ever aliasing the real backing.
+// The gap between candidate spans exceeds the entire backing allocation.
+fn foreign_base(backing: PhysAddr, zone: BuddyZone) -> PhysAddr {
+    let offset = if zone == BuddyZone::Normal {
+        1usize << 32
+    } else {
+        0
+    };
+    let first = PhysAddr::new(offset + (1 << 28));
+    if backing < first + FOREIGN_BYTES && first < backing + (BACKING_PAGES << MIN_ORDER) {
+        first + (1 << 28)
+    } else {
+        first
+    }
+}
+
+// Exercise the collision independently of where the guest allocates RAM.
+fn disjoint_foreign_spans() -> bool {
+    for (zone, offset) in [(BuddyZone::Dma32, 0), (BuddyZone::Normal, 1usize << 32)] {
+        for start in [256usize, 512] {
+            let backing = PhysAddr::new(offset + (start << 20));
+            let base = foreign_base(backing, zone);
+            if base < backing + (BACKING_PAGES << MIN_ORDER) && backing < base + FOREIGN_BYTES {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 struct Backing(PhysAddr);
 impl Drop for Backing {
     fn drop(&mut self) {
@@ -48,38 +81,21 @@ unsafe fn empty(backing: PhysAddr) -> BuddyAllocator<MMArch> {
         BACKING_PAGES * page,
         crate::mm::memblock::MemoryAreaAttr::empty(),
     )];
-    for offset in [0usize, 1usize << 32] {
+    let backing_zone = BuddyAllocator::<MMArch>::zone_for(backing, MIN_ORDER);
+    for zone in [BuddyZone::Dma32, BuddyZone::Normal] {
+        let size = if zone == backing_zone {
+            FOREIGN_BYTES
+        } else {
+            16 * page
+        };
         areas.push(crate::mm::PhysMemoryArea::new(
-            PhysAddr::new(offset + 0x0200_0000),
-            16 * page,
-            crate::mm::memblock::MemoryAreaAttr::empty(),
-        ));
-    }
-    let foreign_zone = if backing.data() >= 1usize << 32 {
-        1usize << 32
-    } else {
-        0
-    };
-    for base in [1usize << 28, 2usize << 28] {
-        areas.push(crate::mm::PhysMemoryArea::new(
-            PhysAddr::new(foreign_zone + base),
-            192 << 20,
+            foreign_base(backing, zone),
+            size,
             crate::mm::memblock::MemoryAreaAttr::empty(),
         ));
     }
     areas.sort_unstable_by_key(|area| area.base);
-    let mut merged: Vec<crate::mm::PhysMemoryArea> = Vec::new();
-    for area in areas {
-        if let Some(previous) = merged.last_mut() {
-            let end = previous.base.data() + previous.size;
-            if area.base.data() <= end {
-                previous.size = end.max(area.base.data() + area.size) - previous.base.data();
-                continue;
-            }
-        }
-        merged.push(area);
-    }
-    let free_index = super::super::free_index::FreeIndex::<MMArch>::fixture(&merged).unwrap();
+    let free_index = super::super::free_index::FreeIndex::<MMArch>::fixture(&areas).unwrap();
     BuddyAllocator {
         free_index,
         dma32_free_area: [PhysAddr::new(0); super::super::BUDDY_ORDER_COUNT],
@@ -433,8 +449,8 @@ fn zone_models_and_reuse(backing: PhysAddr) -> bool {
     let mut allocator = unsafe { empty(backing) };
     // Only free-list addresses are modelled here, as in the existing buddy
     // DMA32 selftest. Metadata is real backed RAM; neither data PFN is read.
-    let low = PhysAddr::new(0x0200_0000);
-    let high = PhysAddr::new((1usize << 32) + 0x0200_0000);
+    let low = foreign_base(backing, BuddyZone::Dma32);
+    let high = foreign_base(backing, BuddyZone::Normal);
     unsafe {
         allocator.free(low, PageFrameCount::new(8));
         allocator.free(high, PageFrameCount::new(8));
@@ -458,27 +474,12 @@ fn zone_models_and_reuse(backing: PhysAddr) -> bool {
         && counts(&allocator)
 }
 
-// Model distant free PFNs without touching their contents, as in zone_models.
-// Only metadata and the selected target use the exclusively owned backing.
-fn foreign_address(base: PhysAddr, ordinal: usize, target: PhysAddr) -> PhysAddr {
-    let address = base + (ordinal << (MIN_ORDER + 1));
-    if address >= target && address < target + (TARGET_PAGES << MIN_ORDER) {
-        address + (1 << 28)
-    } else {
-        address
-    }
-}
-
 fn large_single_scan(backing: PhysAddr) -> bool {
     const NODES: usize = 40;
     let mut allocator = unsafe { empty(backing) };
     let target = backing + (TARGET_OFFSET << MIN_ORDER);
     let zone = BuddyAllocator::<MMArch>::zone_for(target, MIN_ORDER + 3);
-    let foreign_base = PhysAddr::new(if zone == BuddyZone::Normal {
-        (1usize << 32) + (1 << 28)
-    } else {
-        1 << 28
-    });
+    let foreign_base = foreign_base(backing, zone);
     let capacity = BuddyAllocator::<MMArch>::BUDDY_ENTRIES;
     // A partial head and E-1 entries in every non-head exercise the tight
     // metadata bound, including head recycling during replacement donations.
@@ -501,7 +502,7 @@ fn large_single_scan(backing: PhysAddr) -> bool {
             let address = if let Some(page) = selected.iter().position(|&slot| slot == ordinal) {
                 target + ((2 * page) << MIN_ORDER)
             } else {
-                foreign_address(foreign_base, ordinal, target)
+                foreign_base + (ordinal << (MIN_ORDER + 1))
             };
             unsafe {
                 MMArch::write(
@@ -590,15 +591,9 @@ fn large_single_scan(backing: PhysAddr) -> bool {
         if address < foreign_base {
             return false;
         }
-        let mut offset = address.data() - foreign_base.data();
-        if offset >= 1 << 28 {
-            offset -= 1 << 28;
-        }
+        let offset = address.data() - foreign_base.data();
         let index = offset >> (MIN_ORDER + 1);
-        if index >= entries
-            || seen[index]
-            || foreign_address(foreign_base, index, target) != address
-        {
+        if index >= entries || seen[index] || !offset.is_multiple_of(1 << (MIN_ORDER + 1)) {
             return false;
         }
         seen[index] = true;
@@ -623,11 +618,7 @@ fn split_without_spare_metadata(backing: PhysAddr) -> bool {
     let target = backing + (TARGET_OFFSET << MIN_ORDER);
     let zone = BuddyAllocator::<MMArch>::zone_for(target, MIN_ORDER + 2);
     let capacity = BuddyAllocator::<MMArch>::BUDDY_ENTRIES;
-    let foreign_base = PhysAddr::new(if zone == BuddyZone::Normal {
-        (1usize << 32) + (1 << 28)
-    } else {
-        1 << 28
-    });
+    let foreign_base = foreign_base(backing, zone);
     let metadata = backing + (64 << MIN_ORDER);
     let metadata_source = backing + (128 << MIN_ORDER);
     let mut list = PageList::new(capacity, PhysAddr::new(0));
@@ -637,7 +628,7 @@ fn split_without_spare_metadata(backing: PhysAddr) -> bool {
         let address = if index + 1 == capacity {
             metadata_source
         } else {
-            foreign_address(foreign_base, 2 * index, target)
+            foreign_base + (index << (MIN_ORDER + 2))
         };
         unsafe {
             MMArch::write(
@@ -693,6 +684,7 @@ pub(crate) fn checks() -> Vec<(&'static str, bool)> {
     assert_eq!(count.data(), BACKING_PAGES);
     let _backing = Backing(base);
     vec![
+        ("buddy_compaction_disjoint_spans", disjoint_foreign_spans()),
         ("buddy_compaction_split_capture", split_and_capture(base)),
         ("buddy_compaction_metadata_slots", many_metadata_slots(base)),
         ("buddy_compaction_local_index", large_single_scan(base)),

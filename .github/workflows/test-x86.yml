@@ -38,6 +38,9 @@ jobs:
       - name: Build DragonOS
         shell: bash -ileo pipefail {0}
         run: |
+          # The separate dunitest job owns the 1 GiB sparse ext4 fixture.
+          # FAT32 materializes its holes, leaving too little space for gVisor.
+          sed -i '/^blocked_apps = \[$/a\    { name = "dunitest", reason = "Separate test job" },' config/app-blocklist.toml
           make clean
           make -j$(nproc) all
 

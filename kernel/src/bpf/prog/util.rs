@@ -50,8 +50,11 @@ fn check_load_request(raw_type: u32, flags: u32, count: u32) -> Result<bpf_prog_
     if flags & !KNOWN_FLAGS != 0 {
         return Err(SystemError::EINVAL);
     }
-    let admin = capable(CAPFlags::CAP_SYS_ADMIN);
-    let privileged = admin || capable(CAPFlags::CAP_BPF);
+    // A socket filter within the unprivileged size limit has the same
+    // admission rules regardless of the caller's effective capabilities.
+    let needs_privilege = raw_type != BPF_PROG_TYPE_SOCKET_FILTER as u32 || count > 4096;
+    let admin = needs_privilege && capable(CAPFlags::CAP_SYS_ADMIN);
+    let privileged = admin || (needs_privilege && capable(CAPFlags::CAP_BPF));
     let limit = if privileged { 1_000_000 } else { 4096 };
     if count == 0 || count > limit {
         return Err(SystemError::E2BIG);

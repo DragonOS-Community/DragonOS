@@ -10,6 +10,8 @@ use aya_ebpf::{
 use aya_log_ebpf::info;
 
 const MAX_PATH: usize = 4096;
+// sys_enter_openat: trace header, syscall number, then the dfd argument.
+const FILENAME_OFFSET: usize = 24;
 
 #[repr(C)]
 pub struct Buf {
@@ -39,10 +41,6 @@ fn try_mytrace(ctx: TracePointContext) -> Result<u32, u32> {
 }
 
 fn try_aya_tracepoint_echo_open(ctx: &TracePointContext) -> Result<u32, i64> {
-    // Load the pointer to the filename. The offset value can be found running:
-    // sudo cat /sys/kernel/debug/tracing/events/syscalls/sys_enter_open/format
-    const FILENAME_OFFSET: usize = 12;
-
     if let Ok(filename_addr) = unsafe { ctx.read_at::<u64>(FILENAME_OFFSET) } {
         // get the map-backed buffer that we're going to use as storage for the filename
         let buf = unsafe {
@@ -77,9 +75,6 @@ fn try_aya_tracepoint_echo_open_small_file_path(ctx: &TracePointContext) -> Resu
     const MAX_SMALL_PATH: usize = 16;
     let mut buf: [u8; MAX_SMALL_PATH] = [0; MAX_SMALL_PATH];
 
-    // Load the pointer to the filename. The offset value can be found running:
-    // sudo cat /sys/kernel/debug/tracing/events/syscalls/sys_enter_open/format
-    const FILENAME_OFFSET: usize = 12;
     if let Ok(filename_addr) = unsafe { ctx.read_at::<u64>(FILENAME_OFFSET) } {
         // read the filename
         let filename = unsafe {

@@ -257,10 +257,11 @@ TEST(SyscallTracepoint, OpenatRecordsItsOwnCalls) {
     const std::string enable = std::string(root) + "/tracing/events/syscalls/sys_enter_openat/enable";
     const std::string format_path = std::string(root) + "/tracing/events/syscalls/sys_enter_openat/format";
     const std::string format = read_all(format_path.c_str());
-    EXPECT_NE(std::string::npos, format.find("field: i32 dfd offset: 8; size: 4; signed: 1;"));
-    EXPECT_NE(std::string::npos, format.find("field: u64 path offset: 12; size: 8; signed: 0;"));
-    EXPECT_NE(std::string::npos, format.find("field: u32 o_flags offset: 20; size: 4; signed: 0;"));
-    EXPECT_NE(std::string::npos, format.find("field: u32 mode offset: 24; size: 4; signed: 0;"));
+    EXPECT_NE(std::string::npos, format.find("field: i32 __syscall_nr offset: 8; size: 4; signed: 1;"));
+    EXPECT_NE(std::string::npos, format.find("field: u64 dfd offset: 16; size: 8; signed: 0;"));
+    EXPECT_NE(std::string::npos, format.find("field: u64 filename offset: 24; size: 8; signed: 0;"));
+    EXPECT_NE(std::string::npos, format.find("field: u64 flags offset: 32; size: 8; signed: 0;"));
+    EXPECT_NE(std::string::npos, format.find("field: u64 mode offset: 40; size: 8; signed: 0;"));
     ASSERT_TRUE(write_file(trace.c_str(), "0"));
     const int control = open(enable.c_str(), O_WRONLY);
     ASSERT_GE(control, 0) << strerror(errno);

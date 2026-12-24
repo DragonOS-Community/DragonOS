@@ -47,7 +47,7 @@ impl Syscall for SysOpenatHandle {
         let path_ptr = Self::path(args);
         let o_flags = Self::o_flags(args);
         let mode = Self::mode(args);
-        trace_sys_enter_openat(dirfd, path_ptr, o_flags, mode);
+        trace_sys_enter_openat(args);
         let path = vfs_check_and_clone_cstr(path_ptr, Some(MAX_PATHLEN))?
             .into_string()
             .map_err(|_| SystemError::EINVAL)?;
@@ -97,27 +97,32 @@ syscall_table_macros::declare_syscall!(SYS_OPENAT, SysOpenatHandle);
 unsafe_define_event_trace!(
     sys_enter_openat,
     TP_system(syscalls),
-    TP_PROTO(dfd: i32, path:*const u8, o_flags: u32, mode: u32),
-    TP_STRUCT__entry{
-        dfd: i32,
-        path: u64,
-        o_flags: u32,
-        mode: u32,
+    TP_PROTO(args: &[usize]),
+    // Linux perf_call_bpf_enter preserves the raw argument registers.
+    TP_STRUCT__entry {
+        __syscall_nr: i32,
+        __pad: u32,
+        dfd: u64,
+        filename: u64,
+        flags: u64,
+        mode: u64,
     },
-    TP_fast_assign{
-        dfd: dfd,
-        path: path as u64,
-        o_flags: o_flags,
-        mode: mode,
+    TP_fast_assign {
+        __syscall_nr: SYS_OPENAT as i32,
+        __pad: 0,
+        dfd: args[0] as u64,
+        filename: args[1] as u64,
+        flags: args[2] as u64,
+        mode: args[3] as u64,
     },
     TP_ident(__entry),
     TP_printk({
         format!(
             "dfd: {}, path: {:#x}, o_flags: {:?}, mode: {:?}",
-            __entry.dfd,
-            __entry.path,
-            __entry.o_flags,
-            __entry.mode
+            __entry.dfd as i32,
+            __entry.filename,
+            __entry.flags as u32,
+            __entry.mode as u32
         )
     })
 );

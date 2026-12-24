@@ -448,23 +448,34 @@ static void test_tracepoint(void)
         return;
     }
 
-    int mfd = map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 1);
+    struct {
+        uint64_t hits;
+        uint64_t filename;
+        uint64_t mode;
+    } sample = {0};
+    int mfd = map_create(BPF_MAP_TYPE_ARRAY, 4, sizeof(sample), 1);
     if (mfd < 0) {
         report(0, "tp counter map", NULL);
         return;
     }
 
-    /* counter++ on array[0] */
+    /* Capture the filename and last argument of Linux's sys_enter_openat. */
+    const uint64_t task = current_pid_tgid();
     struct bpf_insn prog[] = {
+        { .code = BPF_LDX_DW, .dst_reg = 6, .src_reg = 1, .off = 24 },
+        { .code = BPF_LDX_DW, .dst_reg = 7, .src_reg = 1, .off = 40 },
+        REQUIRE_CURRENT_THREAD(task),
         { .code = BPF_ST_DW, .dst_reg = 10, .off = -8, .imm = 0 },
         LD_MAP_FD(1, mfd),
         { .code = BPF_MOV64_X, .dst_reg = 2, .src_reg = 10 },
         { .code = BPF_ALU64_ADD_K, .dst_reg = 2, .imm = -8 },
         { .code = BPF_CALL, .imm = 1 },
-        { .code = BPF_JEQ_K, .dst_reg = 0, .imm = 0, .off = 4 },
+        { .code = BPF_JEQ_K, .dst_reg = 0, .imm = 0, .off = 6 },
         { .code = BPF_LDX_DW, .dst_reg = 1, .src_reg = 0, .off = 0 },
         { .code = BPF_ALU64_ADD_K, .dst_reg = 1, .imm = 1 },
         { .code = BPF_STX_DW, .dst_reg = 0, .src_reg = 1 },
+        { .code = BPF_STX_DW, .dst_reg = 0, .src_reg = 6, .off = 8 },
+        { .code = BPF_STX_DW, .dst_reg = 0, .src_reg = 7, .off = 16 },
         { .code = BPF_MOV64_K, .dst_reg = 0, .imm = 0 },
         { .code = BPF_EXIT },
     };
@@ -482,7 +493,7 @@ static void test_tracepoint(void)
     attr.size = sizeof(attr);
     attr.config = tp_id;
     attr.bits1 = 1; /* disabled */
-    int evfd = perf_event_open_x(&attr, -1, 0, -1, 0);
+    int evfd = perf_event_open_x(&attr, 0, -1, -1, 0);
     if (evfd < 0) {
         report(0, "perf_event_open(tracepoint)", NULL);
         close(pfd);
@@ -520,14 +531,18 @@ static void test_tracepoint(void)
     report(1, "PERF_EVENT_IOC_SET_BPF", NULL);
     ioctl(evfd, PERF_IOC_ENABLE, 0);
 
-    trigger_openat();
+    /* Pass mode explicitly even though a read-only open ignores it. */
+    const char path[] = "/bin/busybox";
+    int fd = syscall(__NR_openat, AT_FDCWD, path, O_RDONLY, 0600L);
+    ioctl(evfd, PERF_IOC_DISABLE, 0);
+    if (fd >= 0)
+        close(fd);
 
     uint32_t key = 0;
-    uint64_t hits = 0;
-    map_lookup(mfd, &key, &hits);
-    report(hits > 0, "tracepoint counter incremented", NULL);
-
-    ioctl(evfd, PERF_IOC_DISABLE, 0);
+    report(map_lookup(mfd, &key, &sample) == 0 && sample.hits > 0,
+           "tracepoint counter incremented", NULL);
+    report(sample.filename == (uintptr_t)path && sample.mode == 0600,
+           "sys_enter_openat filename and mode", NULL);
     close(evfd);
     close(pfd);
     close(mfd);

@@ -106,6 +106,20 @@ impl Queue {
         }
     }
 
+    fn arm_runtime_check(&mut self, deadline: u64, start: u64) -> Option<u64> {
+        if deadline >= self.next_tick || deadline >= self.runtime_check {
+            return None;
+        }
+        let previous = self.next_deadline();
+        // A runtime query can shorten the deadline without accounting any
+        // user or system time. Keep the entire unpaid interval until dispatch.
+        if self.runtime_check == u64::MAX {
+            self.runtime_start = start;
+        }
+        self.runtime_check = deadline;
+        Some(previous)
+    }
+
     /// Advance the phase once and return the number of elapsed boundaries.
     fn consume_ticks(&mut self, now: u64) -> u64 {
         let Some(overdue) = now.checked_sub(self.next_tick) else {
@@ -479,12 +493,9 @@ pub(crate) fn check_runtime_after(cpu: ProcessorId, remaining: i64, start: u64) 
     let mut guard = OwnerGuard::lock(cpu);
     let queue = guard.queue();
     let deadline = now_ns().saturating_add(remaining as u64);
-    if deadline >= queue.next_tick || deadline >= queue.runtime_check {
+    let Some(previous) = queue.arm_runtime_check(deadline, start) else {
         return;
-    }
-    let previous = queue.next_deadline();
-    queue.runtime_check = deadline;
-    queue.runtime_start = start;
+    };
     let notify = queue.commit_change(previous, cpu, smp_get_processor_id());
     drop(guard);
     if let Some(owner) = notify {
@@ -1167,6 +1178,16 @@ fn deadline_queue_selftest() {
     assert_eq!(queue.next_deadline(), 100);
     queue.pending.remove(&(200, 1)).unwrap();
     assert_eq!(queue.next_deadline(), 100);
+
+    assert_eq!(queue.arm_runtime_check(90, 10), Some(100));
+    assert_eq!(queue.arm_runtime_check(89, 80), Some(90));
+    assert_eq!(queue.arm_runtime_check(95, 85), None);
+    assert_eq!(queue.runtime_start, 10);
+    assert_eq!(queue.next_deadline(), 89);
+    queue.runtime_check = u64::MAX;
+    assert_eq!(queue.arm_runtime_check(99, 91), Some(100));
+    assert_eq!(queue.runtime_start, 91);
+    queue.runtime_check = u64::MAX;
 
     // A remote update needs exactly one notification if the head changes.
     // The destination is fixed even when the producer later migrates.

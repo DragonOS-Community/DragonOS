@@ -132,6 +132,7 @@ pub struct KernelCpuStat {
     irq_total: AtomicU64,
     pending_hardirq: AtomicU64,
     pending_softirq: AtomicU64,
+    prepaid_task: AtomicU64,
 }
 
 impl KernelCpuStat {
@@ -143,6 +144,7 @@ impl KernelCpuStat {
             irq_total: AtomicU64::new(0),
             pending_hardirq: AtomicU64::new(0),
             pending_softirq: AtomicU64::new(0),
+            prepaid_task: AtomicU64::new(0),
         }
     }
 
@@ -237,13 +239,23 @@ fn add_local(counter: &AtomicU64, delta: u64) {
 /// and return with IRQs disabled.
 #[inline]
 pub(crate) unsafe fn account_softirq(cpu: ProcessorId, run: impl FnOnce()) {
-    let start = SchedClock::local_clock_irq_disabled(cpu);
+    let cursor = crate::exception::softirq::accounting_start(cpu);
+    cursor.store(SchedClock::local_clock_irq_disabled(cpu), Ordering::Relaxed);
     run();
-    let elapsed = SchedClock::local_clock_irq_disabled(cpu) - start;
     debug_assert!(!CurrentIrqArch::is_irq_enabled());
     debug_assert_eq!(cpu, smp_get_processor_id());
-    // A nested tick may have consumed an earlier balance during run().
-    kcpustat_cpu(cpu).charge_softirq(elapsed);
+    kcpustat_cpu(cpu).settle_softirq(cursor, SchedClock::local_clock_irq_disabled(cpu));
+    cursor.store(u64::MAX, Ordering::Relaxed);
+}
+
+/// Publish the in-flight prefix before sampling task time in a nested IRQ.
+pub(super) fn flush_softirq(cpu: ProcessorId) {
+    debug_assert!(!CurrentIrqArch::is_irq_enabled());
+    debug_assert_eq!(cpu, smp_get_processor_id());
+    let cursor = crate::exception::softirq::accounting_start(cpu);
+    if cursor.load(Ordering::Relaxed) != u64::MAX {
+        kcpustat_cpu(cpu).settle_softirq(cursor, SchedClock::local_clock_irq_disabled(cpu));
+    }
 }
 
 pub(crate) enum Tick<'a> {
@@ -270,6 +282,12 @@ impl Tick<'_> {
 }
 
 impl KernelCpuStat {
+    fn settle_softirq(&self, cursor: &AtomicU64, now: u64) {
+        let start = cursor.load(Ordering::Relaxed);
+        cursor.store(now, Ordering::Relaxed);
+        self.charge_softirq(now.saturating_sub(start));
+    }
+
     fn charge_softirq(&self, elapsed: u64) {
         add_local(&self.irq_total, elapsed);
         add_local(&self.pending_softirq, elapsed);
@@ -290,7 +308,13 @@ impl KernelCpuStat {
         let hard = self.consume_irq(&self.pending_hardirq, CpuUsageStat::Irq, limit);
         let soft = self.consume_irq(&self.pending_softirq, CpuUsageStat::Softirq, limit - hard);
         // Rounding can make the other time exceed the entire tick budget.
-        budget.saturating_sub(steal + hard + soft)
+        let prepaid = self.prepaid_task.load(Ordering::Relaxed);
+        if prepaid != 0 {
+            self.prepaid_task.store(0, Ordering::Relaxed);
+        }
+        budget
+            .saturating_sub(steal + hard + soft)
+            .saturating_sub(prepaid)
     }
 
     fn account_idle(&self, iowait: usize, delta: u64) {
@@ -335,12 +359,27 @@ impl KernelCpuStat {
     }
 }
 
+/// A short grant can expire entirely between ticks. Classify its actual
+/// task time now and deduct it from the next regular or idle sample.
+pub(crate) fn account_partial_tick(pcb: &Arc<ProcessControlBlock>, user: bool, delta: u64) {
+    debug_assert!(!CurrentIrqArch::is_irq_enabled());
+    let cpu = smp_get_processor_id();
+    let stat = kcpustat_cpu(cpu);
+    let paid = stat.prepaid_task.load(Ordering::Relaxed);
+    let charge = delta.min((TICK_NESC as u64).saturating_sub(paid));
+    if charge != 0 {
+        stat.prepaid_task.store(paid + charge, Ordering::Relaxed);
+        stat.account_task(cpu, pcb, user, charge);
+    }
+}
+
 pub(crate) fn account_tick(tick: Tick<'_>) {
     assert!(!CurrentIrqArch::is_irq_enabled());
     // Select the owner here, after checking IRQ state. The IRQ balance is
     // local to this CPU and must never be consumed on behalf of a remote CPU.
     let cpu = smp_get_processor_id();
     let stat = kcpustat_cpu(cpu);
+    flush_softirq(cpu);
     let ticks = match tick {
         #[cfg(target_arch = "x86_64")]
         Tick::Idle(count) => count,

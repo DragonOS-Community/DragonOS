@@ -129,6 +129,7 @@ impl Handler {
 struct LocalState {
     pending: AtomicU64,
     active: AtomicBool,
+    accounting_start: AtomicU64,
     bh_depth: AtomicUsize,
 }
 
@@ -141,6 +142,12 @@ impl LocalState {
             && self.bh_depth.load(Ordering::SeqCst) == 0
             && !self.active.load(Ordering::Relaxed)
     }
+}
+
+/// The executor and nested clockevents access this cursor only on the
+/// owning CPU with interrupts masked. Daemon work leaves it inactive.
+pub(crate) fn accounting_start(cpu: ProcessorId) -> &'static AtomicU64 {
+    &SOFTIRQ_VECTORS.local(cpu).accounting_start
 }
 
 // BH guards can be used before handler registration.
@@ -166,6 +173,7 @@ impl Softirq {
                 LocalState {
                     pending: AtomicU64::new(0),
                     active: AtomicBool::new(false),
+                    accounting_start: AtomicU64::new(u64::MAX),
                     bh_depth: AtomicUsize::new(0),
                 }
             }; PerCpu::MAX_CPU_NUM as usize],

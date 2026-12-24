@@ -34,6 +34,7 @@ ext4_host_tool = cargo $(TOOLCHAIN) run --quiet --release --manifest-path $(EXT4
 ext4_host_tool_deps = $(EXT4_HOST_TEST_DIR)/src/bin/$(1).rs $(EXT4_HOST_TEST_DIR)/src/block_file.rs $(EXT4_HOST_TEST_DIR)/Cargo.toml $(EXT4_HOST_TEST_DIR)/Cargo.lock $(EXT4_HOST_TEST_DIR)/../Cargo.toml $(wildcard $(EXT4_HOST_TEST_DIR)/../src/*.rs $(EXT4_HOST_TEST_DIR)/../src/*/*.rs $(EXT4_HOST_TEST_DIR)/../src/*/*/*.rs) \
 	$(EXT4_HOST_TREE_DIR)/Cargo.toml $(EXT4_HOST_TREE_DIR)/src/lib.rs
 endif
+EXT4_TRUNCATE_FIXTURE = $(BUILD_DIR)/fixtures/ext4_truncate_delalloc.img
 EXT4_UNINIT_FIXTURE = $(BUILD_DIR)/fixtures/ext4_uninit_bitmap.img
 FAT_STAT_FIXTURE = $(BUILD_DIR)/fixtures/fat_stat_blocks.img
 FAT32_STAT_FIXTURE = $(BUILD_DIR)/fixtures/fat32_stat_blocks.img
@@ -78,7 +79,7 @@ $(GTEST_SRC):
 	@mv "$(GTEST_TMP_ROOT)" "$(GTEST_ROOT)"
 	@test -f "$(GTEST_SRC)"
 
-build-suites: $(EXT4_SHARED_XATTR_FIXTURE) $(TEST_BINS) $(EXT4_ORPHAN_FIXTURE) $(EXT4_FIXTURE) $(EXT4_UNINIT_FIXTURE) $(FAT_STAT_FIXTURE) $(FAT32_STAT_FIXTURE) $(FAT12_DIRECTORY_FIXTURE) $(FAT12_NEAR_LIMIT_FIXTURE) $(FAT16_DIRECTORY_FIXTURE)
+build-suites: $(EXT4_TRUNCATE_FIXTURE) $(EXT4_SHARED_XATTR_FIXTURE) $(TEST_BINS) $(EXT4_ORPHAN_FIXTURE) $(EXT4_FIXTURE) $(EXT4_UNINIT_FIXTURE) $(FAT_STAT_FIXTURE) $(FAT32_STAT_FIXTURE) $(FAT12_DIRECTORY_FIXTURE) $(FAT12_NEAR_LIMIT_FIXTURE) $(FAT16_DIRECTORY_FIXTURE)
 
 # 4108 sectors, 1 reserved, 2x12 FAT sectors, 2 root sectors: 4081 data
 # clusters. Highest index 4082 (0xff2) is a legal FAT12 link destination.
@@ -149,6 +150,20 @@ $(EXT4_ORPHAN_FIXTURE): $(call ext4_host_tool_deps,orphan_recovery_fixture)
 	}
 	@$(call ext4_host_tool,orphan_recovery_fixture) --in-place "$@"
 
+# Preserve the original two 64 MiB file preparation on a disposable 1 GiB FS.
+$(EXT4_TRUNCATE_FIXTURE):
+	@mkdir -p "$(dir $@)"
+	@truncate -s 1G "$@"
+	@output=$$(mke2fs -q -t ext4 -F -O ^orphan_file "$@" 2>&1) || { \
+		case "$$output" in \
+			*"Invalid filesystem option set: ^orphan_file"*) \
+				rm -f "$@"; \
+				truncate -s 1G "$@"; \
+				mke2fs -q -t ext4 -F "$@" ;; \
+			*) printf '%s\n' "$$output" >&2; exit 1 ;; \
+		esac; \
+	}
+
 # Small block groups force a modest payload into legal BLOCK_UNINIT groups.
 # Keep lazy bitmap initialization enabled; never pre-mount this source image.
 $(EXT4_UNINIT_FIXTURE):
@@ -186,6 +201,8 @@ $(BIN_DIR)/normal/mount_idmap_test $(BIN_DIR)/normal/proc_fd_permission_test: su
 
 $(BIN_DIR)/fuse/directory_requests_test $(BIN_DIR)/fuse/overlay_lookup_test $(BIN_DIR)/fuse/stat_blocks_test $(BIN_DIR)/fuse/fuse_extended_test: suites/fuse/fuse_gtest_common.h suites/fuse/fuse_test_simplefs_local.h
 
+$(addprefix $(BIN_DIR)/normal/ext4_truncate_,$(addsuffix _test,dirty synced remounted)): suites/normal/loop_ext4_test_support.h suites/normal/ext4_truncate_delalloc_test.h
+
 $(BIN_DIR)/normal/forward_mtu_test: suites/normal/forward_mtu_nft_support.h
 $(BIN_DIR)/normal/endpoint_pmtu_test $(BIN_DIR)/normal/udp_source_route_test: suites/normal/rtnetlink_route_test_support.h
 $(BIN_DIR)/normal/udp_ipv6_multicast_network_test: suites/normal/rtnetlink_route_test_support.h
@@ -207,7 +224,7 @@ install: build
 	@chmod +x $(INSTALL_DIR)/dunitest-runner
 	@cp -rf $(BIN_DIR) $(INSTALL_DIR)/
 	@mkdir -p $(INSTALL_DIR)/fixtures
-	@cp --sparse=always -f $(EXT4_SHARED_XATTR_FIXTURE) $(EXT4_ORPHAN_FIXTURE) $(EXT4_FIXTURE) $(EXT4_UNINIT_FIXTURE) $(FAT_STAT_FIXTURE) $(FAT32_STAT_FIXTURE) $(FAT12_DIRECTORY_FIXTURE) $(FAT12_NEAR_LIMIT_FIXTURE) $(FAT16_DIRECTORY_FIXTURE) $(INSTALL_DIR)/fixtures/
+	@cp --sparse=always -f $(EXT4_SHARED_XATTR_FIXTURE) $(EXT4_ORPHAN_FIXTURE) $(EXT4_FIXTURE) $(EXT4_UNINIT_FIXTURE) $(FAT_STAT_FIXTURE) $(FAT32_STAT_FIXTURE) $(FAT12_DIRECTORY_FIXTURE) $(FAT12_NEAR_LIMIT_FIXTURE) $(FAT16_DIRECTORY_FIXTURE) $(EXT4_TRUNCATE_FIXTURE) $(INSTALL_DIR)/fixtures/
 	@cp -f whitelist.txt $(INSTALL_DIR)/whitelist.txt
 	@cp -f no_skip.txt $(INSTALL_DIR)/no_skip.txt
 	@cp -f scripts/run_tests.sh $(INSTALL_DIR)/run_tests.sh

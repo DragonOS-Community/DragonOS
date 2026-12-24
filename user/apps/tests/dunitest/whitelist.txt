@@ -348,3 +348,6 @@ normal/arch_prctl_fault
 normal/sysv_shm_lock_fault
 normal/tty_fasync_concurrency
 normal/sysinfo_padding
+normal/ext4_truncate_dirty
+normal/ext4_truncate_synced
+normal/ext4_truncate_remounted

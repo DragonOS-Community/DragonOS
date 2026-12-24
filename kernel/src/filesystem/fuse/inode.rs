@@ -487,6 +487,10 @@ impl FuseNode {
         self.writeback_barrier.read()
     }
 
+    pub(crate) fn dax_try_layout_read(&self) -> Option<RwSemReadGuard<'_, ()>> {
+        self.writeback_barrier.try_read()
+    }
+
     pub(crate) fn dax_layout_write(&self) -> RwSemWriteGuard<'_, ()> {
         self.writeback_barrier.write()
     }

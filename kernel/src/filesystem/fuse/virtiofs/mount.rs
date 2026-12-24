@@ -23,7 +23,7 @@ use crate::{
     },
     libs::mutex::Mutex,
     mm::{
-        fault::{FaultFlags, PageFaultMessage},
+        fault::{FaultFlags, FaultRetryWait, PageFaultMessage},
         MemoryManagementArch, VirtRegion, VmFaultReason, VmFlags,
     },
     process::{namespace::user_namespace::UserNamespace, Cred, ProcessManager},
@@ -33,6 +33,7 @@ use crate::{
 use super::super::{
     conn::FuseConn,
     fs::{FuseFS, FuseMountData},
+    inode::FuseNode,
     private_data::FuseFilePrivateData,
     protocol::FuseOutHeader,
 };
@@ -137,6 +138,18 @@ pub(crate) fn snapshot_external_user_write(
     })
 }
 
+#[derive(Debug)]
+struct DaxLayoutRetry(Arc<FuseNode>);
+
+impl FaultRetryWait for DaxLayoutRetry {
+    fn wait(&self) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
+        // Wait outside the MM lock. The next fault revalidates the VMA and
+        // acquires its own layout guard before looking up the mapping.
+        drop(self.0.dax_layout_read());
+        Ok(())
+    }
+}
+
 impl VirtioFsFs {
     unsafe fn dax_fault(&self, pfm: &mut PageFaultMessage) -> Option<VmFaultReason> {
         let vma = pfm.vma();
@@ -163,7 +176,12 @@ impl VirtioFsFs {
             Some(offset) => offset,
             None => return Some(VmFaultReason::VM_FAULT_SIGBUS),
         };
-        let _layout = node.dax_layout_read();
+        // A layout writer can need this address space to unmap stale PTEs.
+        // Never sleep on that writer while servicing a fault under the MM lock.
+        let Some(_layout) = node.dax_try_layout_read() else {
+            pfm.set_retry_wait(Arc::new(DaxLayoutRetry(node.clone())));
+            return Some(VmFaultReason::VM_FAULT_RETRY);
+        };
         let file_size = match node.dax_file_size() {
             Ok(size) => size,
             Err(_) => return Some(VmFaultReason::VM_FAULT_SIGBUS),

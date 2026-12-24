@@ -85,8 +85,3 @@ pub fn bpf(cmd: bpf_cmd, attr: &bpf_attr, user_attr: *mut u8, size: usize) -> Re
     };
     res
 }
-
-/// Initialize the BPF system
-pub fn init_bpf_system() {
-    helper::init_helper_functions();
-}

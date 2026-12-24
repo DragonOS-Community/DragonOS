@@ -1,5 +1,3 @@
-#![allow(function_casts_as_integer)]
-
 mod consts;
 mod print;
 
@@ -7,24 +5,15 @@ use crate::bpf::helper::print::trace_printf;
 use crate::bpf::map::ringbuf::{ringbuf_discard, ringbuf_reserve, ringbuf_submit};
 use crate::bpf::map::{BpfCallBackFn, BpfMap};
 use crate::include::bindings::linux_bpf::BPF_F_CURRENT_CPU;
-use crate::libs::lazy_init::Lazy;
 use crate::mm::VirtAddr;
 use crate::process::ProcessManager;
 use crate::smp::core::smp_get_processor_id;
 use crate::syscall::user_access::copy_from_user_protected;
 use crate::time::Instant;
-use alloc::collections::BTreeMap;
 use core::ffi::c_void;
 use system_error::SystemError;
 
-type RawBPFHelperFn = fn(u64, u64, u64, u64, u64) -> u64;
 type Result<T> = core::result::Result<T, SystemError>;
-macro_rules! define_func {
-    ($name:ident) => {
-        core::mem::transmute::<usize, RawBPFHelperFn>($name as usize)
-    };
-}
-
 /// See https://ebpf-docs.dylanreimerink.nl/linux/helper-function/bpf_map_lookup_elem/
 unsafe fn raw_map_lookup_elem(map: *mut c_void, key: *const c_void) -> *const c_void {
     // The program holds the map alive; the helper only borrows it.
@@ -334,7 +323,7 @@ pub fn probe_read_user_str(dst: &mut [u8], src: *const u8) -> Result<usize> {
 /// thread (lower 32 bits).
 ///
 /// See https://docs.ebpf.io/linux/helper-function/bpf_get_current_pid_tgid/
-unsafe fn raw_get_current_pid_tgid() -> u64 {
+fn raw_get_current_pid_tgid() -> u64 {
     let pcb = ProcessManager::current_pcb();
     ((pcb.raw_tgid().data() as u64) << 32) | (pcb.raw_pid().data() as u64)
 }
@@ -343,7 +332,7 @@ unsafe fn raw_get_current_pid_tgid() -> u64 {
 /// (upper 32 bits) of the current task.
 ///
 /// See https://docs.ebpf.io/linux/helper-function/bpf_get_current_uid_gid/
-unsafe fn raw_get_current_uid_gid() -> u64 {
+fn raw_get_current_uid_gid() -> u64 {
     let cred = ProcessManager::current_cred();
     ((cred.gid.data() as u64) << 32) | (cred.uid.data() as u64)
 }
@@ -453,69 +442,134 @@ pub(super) fn verifier_helper(id: u32) -> Option<bpf_verifier::Helper> {
     })
 }
 
-pub static BPF_HELPER_FUN_SET: Lazy<BTreeMap<u32, RawBPFHelperFn>> = Lazy::new();
-
-/// Initialize the helper functions.
-pub fn init_helper_functions() {
+// The VM always passes five registers. Non-capturing closures coerce to
+// rbpf's exact function type, including for helpers with fewer arguments.
+// Keep verifier admission separate: registration alone never permits a call.
+const HELPERS: &[(u32, rbpf::Helper)] = {
     use consts::*;
-    let mut map = BTreeMap::new();
-    unsafe {
-        // Map helpers::Generic map helpers
-        map.insert(HELPER_MAP_LOOKUP_ELEM, define_func!(raw_map_lookup_elem));
-        map.insert(HELPER_MAP_UPDATE_ELEM, define_func!(raw_map_update_elem));
-        map.insert(HELPER_MAP_DELETE_ELEM, define_func!(raw_map_delete_elem));
-        map.insert(HELPER_KTIME_GET_NS, define_func!(bpf_ktime_get_ns));
-        map.insert(
-            HELPER_MAP_FOR_EACH_ELEM,
-            define_func!(raw_map_for_each_elem),
-        );
-        map.insert(
-            HELPER_MAP_LOOKUP_PERCPU_ELEM,
-            define_func!(raw_map_lookup_percpu_elem),
-        );
-        // map.insert(93,define_func!(raw_bpf_spin_lock);
-        // map.insert(94,define_func!(raw_bpf_spin_unlock);
-        // Map helpers::Perf event array helpers
-        map.insert(
+    // SAFETY: the verifier and program loader establish the map handles,
+    // buffers and ranges expected by the corresponding raw implementations.
+    // Signed errors are sign-extended before returning the register bits.
+    &[
+        (HELPER_MAP_LOOKUP_ELEM, |map, key, _, _, _| unsafe {
+            raw_map_lookup_elem(map as *mut c_void, key as *const c_void) as u64
+        }),
+        (HELPER_MAP_UPDATE_ELEM, |map, key, value, flags, _| unsafe {
+            raw_map_update_elem(
+                map as *mut c_void,
+                key as *const c_void,
+                value as *const c_void,
+                flags,
+            ) as u64
+        }),
+        (HELPER_MAP_DELETE_ELEM, |map, key, _, _, _| unsafe {
+            raw_map_delete_elem(map as *mut c_void, key as *const c_void) as u64
+        }),
+        (HELPER_BPF_PROBE_READ, |dst, size, unsafe_ptr, _, _| {
+            raw_bpf_probe_read(dst as *mut c_void, size as u32, unsafe_ptr as *const c_void) as u64
+        }),
+        (HELPER_KTIME_GET_NS, |_, _, _, _, _| bpf_ktime_get_ns()),
+        (HELPER_TRACE_PRINTF, trace_printf),
+        (HELPER_GET_CURRENT_PID_TGID, |_, _, _, _, _| {
+            raw_get_current_pid_tgid()
+        }),
+        (HELPER_GET_CURRENT_UID_GID, |_, _, _, _, _| {
+            raw_get_current_uid_gid()
+        }),
+        (HELPER_GET_CURRENT_COMM, |buf, size, _, _, _| unsafe {
+            raw_get_current_comm(buf as *mut c_void, size) as u64
+        }),
+        (
             HELPER_PERF_EVENT_OUTPUT,
-            define_func!(raw_perf_event_output),
-        );
-        // Probe and trace helpers::Memory helpers
-        map.insert(HELPER_BPF_PROBE_READ, define_func!(raw_bpf_probe_read));
-        // Print helpers
-        map.insert(HELPER_TRACE_PRINTF, define_func!(trace_printf));
-
-        // Map helpers::Queue and stack helpers
-        map.insert(HELPER_MAP_PUSH_ELEM, define_func!(raw_map_push_elem));
-        map.insert(HELPER_MAP_POP_ELEM, define_func!(raw_map_pop_elem));
-        map.insert(HELPER_MAP_PEEK_ELEM, define_func!(raw_map_peek_elem));
-
-        // User access helpers
-        map.insert(HELPER_PROBE_READ_USER, define_func!(raw_probe_read_user));
-        // Aya may fall back to legacy helper 45. Support only the user-address
-        // branch of Linux bpf_probe_read_compat_str; kernel reads remain disabled.
-        map.insert(HELPER_PROBE_READ_STR, define_func!(raw_probe_read_user_str));
-        map.insert(
+            |_ctx, map, flags, data, size| unsafe {
+                raw_perf_event_output(
+                    _ctx as *mut c_void,
+                    map as *mut c_void,
+                    flags,
+                    data as *mut c_void,
+                    size,
+                ) as u64
+            },
+        ),
+        (
+            HELPER_PROBE_READ_STR,
+            |dst, size, unsafe_ptr, _, _| unsafe {
+                raw_probe_read_user_str(
+                    dst as *mut c_void,
+                    size as u32,
+                    unsafe_ptr as *const c_void,
+                ) as u64
+            },
+        ),
+        (HELPER_MAP_PUSH_ELEM, |map, value, flags, _, _| unsafe {
+            raw_map_push_elem(map as *mut c_void, value as *const c_void, flags) as u64
+        }),
+        (HELPER_MAP_POP_ELEM, |map, value, _, _, _| unsafe {
+            raw_map_pop_elem(map as *mut c_void, value as *mut c_void) as u64
+        }),
+        (HELPER_MAP_PEEK_ELEM, |map, value, _, _, _| unsafe {
+            raw_map_peek_elem(map as *mut c_void, value as *mut c_void) as u64
+        }),
+        (
+            HELPER_PROBE_READ_USER,
+            |dst, size, unsafe_ptr, _, _| unsafe {
+                raw_probe_read_user(dst as *mut c_void, size as u32, unsafe_ptr as *const c_void)
+                    as u64
+            },
+        ),
+        (
             HELPER_PROBE_READ_USER_STR,
-            define_func!(raw_probe_read_user_str),
-        );
+            |dst, size, unsafe_ptr, _, _| unsafe {
+                raw_probe_read_user_str(
+                    dst as *mut c_void,
+                    size as u32,
+                    unsafe_ptr as *const c_void,
+                ) as u64
+            },
+        ),
+        (HELPER_RINGBUF_OUTPUT, |map, data, size, flags, _| unsafe {
+            raw_ringbuf_output(map as *mut c_void, data as *mut c_void, size, flags)
+        }),
+        (HELPER_RINGBUF_RESERVE, |map, size, flags, _, _| unsafe {
+            raw_ringbuf_reserve(map as *mut c_void, size, flags)
+        }),
+        (HELPER_RINGBUF_SUBMIT, |data, flags, _, _, _| unsafe {
+            raw_ringbuf_submit(data as *mut c_void, flags)
+        }),
+        (HELPER_RINGBUF_DISCARD, |data, flags, _, _, _| unsafe {
+            raw_ringbuf_discard(data as *mut c_void, flags)
+        }),
+        (HELPER_MAP_FOR_EACH_ELEM, |map, cb, ctx, flags, _| unsafe {
+            raw_map_for_each_elem(
+                map as *mut c_void,
+                cb as *const c_void,
+                ctx as *const c_void,
+                flags,
+            ) as u64
+        }),
+        (
+            HELPER_MAP_LOOKUP_PERCPU_ELEM,
+            |map, key, cpu, _, _| unsafe {
+                raw_map_lookup_percpu_elem(map as *mut c_void, key as *const c_void, cpu as u32)
+                    as u64
+            },
+        ),
+    ]
+};
 
-        // Current task helpers
-        map.insert(
-            HELPER_GET_CURRENT_PID_TGID,
-            define_func!(raw_get_current_pid_tgid),
-        );
-        map.insert(
-            HELPER_GET_CURRENT_UID_GID,
-            define_func!(raw_get_current_uid_gid),
-        );
-        map.insert(HELPER_GET_CURRENT_COMM, define_func!(raw_get_current_comm));
-
-        // Ring buffer helpers
-        map.insert(HELPER_RINGBUF_OUTPUT, define_func!(raw_ringbuf_output));
-        map.insert(HELPER_RINGBUF_RESERVE, define_func!(raw_ringbuf_reserve));
-        map.insert(HELPER_RINGBUF_SUBMIT, define_func!(raw_ringbuf_submit));
-        map.insert(HELPER_RINGBUF_DISCARD, define_func!(raw_ringbuf_discard));
+// Duplicate IDs must not silently replace an earlier registration.
+const _: () = {
+    let mut i = 1;
+    while i < HELPERS.len() {
+        assert!(HELPERS[i - 1].0 < HELPERS[i].0);
+        i += 1;
     }
-    BPF_HELPER_FUN_SET.init(map);
+};
+
+pub(crate) fn register_helpers(vm: &mut rbpf::EbpfVmRaw<'_>) -> Result<()> {
+    for &(id, helper) in HELPERS {
+        vm.register_helper(id, helper)
+            .map_err(|_| SystemError::EINVAL)?;
+    }
+    Ok(())
 }

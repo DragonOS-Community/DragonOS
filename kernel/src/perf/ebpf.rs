@@ -1,7 +1,6 @@
 use super::{MemoryAllocationError, Result};
 #[cfg(target_arch = "x86_64")]
 use crate::arch::MMArch;
-use crate::bpf::helper::BPF_HELPER_FUN_SET;
 use crate::bpf::prog::BpfProg;
 use crate::filesystem::vfs::file::File;
 use crate::include::bindings::linux_bpf::bpf_prog_type::{
@@ -141,10 +140,7 @@ impl BasicPerfEbpfCallBack {
             log::error!("create perf BPF VM failed: {error:?}");
             SystemError::EINVAL
         })?;
-        for (id, helper) in BPF_HELPER_FUN_SET.get() {
-            vm.register_helper(*id, *helper)
-                .map_err(|_| SystemError::EINVAL)?;
-        }
+        crate::bpf::helper::register_helpers(&mut vm)?;
 
         #[cfg(target_arch = "x86_64")]
         {

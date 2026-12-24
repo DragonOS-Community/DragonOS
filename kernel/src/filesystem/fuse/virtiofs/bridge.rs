@@ -12,7 +12,7 @@ use log::{debug, info, warn};
 use system_error::SystemError;
 use virtio_drivers::{
     transport::{DeviceStatus, Transport},
-    Error as VirtioError, PAGE_SIZE,
+    Error as VirtioError,
 };
 
 use crate::filesystem::page_cache::PageCacheReadDmaReservation;
@@ -41,6 +41,13 @@ use super::{
     VIRTIOFS_MAX_REQUEST_SIZE,
 };
 use crate::filesystem::fuse::reply::FuseReply;
+
+bitflags2::bitflags! {
+    #[derive(Debug)]
+    struct VirtioFsFeatures: u64 {
+        const VERSION_1 = 1 << 32;
+    }
+}
 
 const FUSE_HEADER_OVERHEAD: usize = 4;
 const FUSE_MAX_MAX_PAGES: usize = 256;
@@ -2038,24 +2045,18 @@ pub(super) fn start_bridge(
         instance.num_request_queues()
     );
 
-    transport.set_status(DeviceStatus::empty());
-    transport.set_status(DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER);
-    let _device_features = transport.read_device_features();
-    transport.write_driver_features(0);
-    transport
-        .set_status(DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER | DeviceStatus::FEATURES_OK);
-    let status = transport.get_status();
-    if !status.contains(DeviceStatus::FEATURES_OK) {
+    // The backend must see VERSION_1 before queue activation on modern
+    // transports. Optional ring and device features remain disabled.
+    if let Err(error) = transport.try_begin_init(VirtioFsFeatures::VERSION_1) {
         warn!(
-            "virtiofs bridge: device rejected features tag='{}' dev={:?} status={:?}",
+            "virtiofs bridge: feature negotiation failed tag='{}' dev={:?}: {:?}",
             instance.tag(),
             instance.dev_id(),
-            status
+            error
         );
         reset_transport_after_start_failure(&instance, session_id, transport);
         return Err(SystemError::ENODEV);
     }
-    transport.set_guest_page_size(PAGE_SIZE as u32);
 
     let (hiprio_vq, hiprio_device_max, hiprio_size) =
         match create_queue(&mut transport, instance.hiprio_queue_index()) {

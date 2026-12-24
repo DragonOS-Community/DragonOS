@@ -110,6 +110,7 @@ struct bpf_insn {
 #define BPF_ST_DW 0x7a
 #define BPF_JMP_K 0x05
 #define BPF_JEQ_K 0x15
+#define BPF_JEQ_X 0x1d
 #define BPF_JNE_K 0x55
 #define BPF_CALL 0x85
 #define BPF_EXIT 0x95
@@ -134,6 +135,20 @@ struct regs_layout {
       .imm = (int32_t)((uint64_t)(IMM) & 0xffffffff) },                         \
     { .code = 0, .dst_reg = 0, .src_reg = 0, .off = 0,                          \
       .imm = (int32_t)(((uint64_t)(IMM)) >> 32) }
+
+/* Tracepoint programs can run for other tasks on the same CPU. Filter
+ * before touching shared state, leaving the matching pid_tgid in R0. */
+static uint64_t current_pid_tgid(void)
+{
+    return ((uint64_t)getpid() << 32) | (uint32_t)syscall(__NR_gettid);
+}
+
+#define REQUIRE_CURRENT_THREAD(id)                                              \
+    { .code = BPF_CALL, .imm = 14 },                                            \
+    LD_IMM64(1, id),                                                            \
+    { .code = BPF_JEQ_X, .dst_reg = 0, .src_reg = 1, .off = 2 },                 \
+    { .code = BPF_MOV64_K, .dst_reg = 0, .imm = 0 },                             \
+    { .code = BPF_EXIT }
 
 /* emit `r1 = map_fd` pseudo load (src_reg = BPF_PSEUDO_MAP_FD = 1) */
 #define LD_MAP_FD(D, FD)                                                        \
@@ -575,13 +590,13 @@ static void test_uprobe(void)
     }
     printf("    uprobe_target at file offset %#lx\n", (unsigned long)file_off);
 
-    int mfd = map_create(BPF_MAP_TYPE_ARRAY, 4, 8, 1);
+    int mfd = map_create(BPF_MAP_TYPE_ARRAY, 4, 16, 1);
     if (mfd < 0) {
         report(0, "uprobe arg map", NULL);
         return;
     }
 
-    /* on hit: map[0] = ctx->rdi (first C arg) */
+    /* Compare the first argument read directly and through bpf_probe_read. */
     struct bpf_insn prog[] = {
         { .code = BPF_MOV64_X, .dst_reg = 6, .src_reg = 1 }, /* r6 = ctx */
         { .code = BPF_LDX_DW, .dst_reg = 7, .src_reg = 6,
@@ -591,8 +606,14 @@ static void test_uprobe(void)
         { .code = BPF_MOV64_X, .dst_reg = 2, .src_reg = 10 },
         { .code = BPF_ALU64_ADD_K, .dst_reg = 2, .imm = -8 },
         { .code = BPF_CALL, .imm = 1 },
-        { .code = BPF_JEQ_K, .dst_reg = 0, .imm = 0, .off = 2 },
+        { .code = BPF_JEQ_K, .dst_reg = 0, .imm = 0, .off = 7 },
         { .code = BPF_STX_DW, .dst_reg = 0, .src_reg = 7, .off = 0 },
+        { .code = BPF_MOV64_X, .dst_reg = 1, .src_reg = 0 },
+        { .code = BPF_ALU64_ADD_K, .dst_reg = 1, .imm = 8 },
+        { .code = BPF_MOV64_K, .dst_reg = 2, .imm = 8 },
+        { .code = BPF_MOV64_X, .dst_reg = 3, .src_reg = 6 },
+        { .code = BPF_ALU64_ADD_K, .dst_reg = 3, .imm = PT_REGS_PARM1_OFF },
+        { .code = BPF_CALL, .imm = 4 },
         { .code = BPF_MOV64_K, .dst_reg = 0, .imm = 0 },
         { .code = BPF_EXIT },
     };
@@ -636,9 +657,10 @@ static void test_uprobe(void)
     (void)ret;
 
     uint32_t key = 0;
-    uint64_t arg = 0;
-    map_lookup(mfd, &key, &arg);
-    report(arg == 1234, "uprobe captured rdi arg", NULL);
+    uint64_t args[2] = {0};
+    int found = map_lookup(mfd, &key, args) == 0;
+    report(found && args[0] == 1234, "uprobe captured rdi arg", NULL);
+    report(found && args[1] == 1234, "bpf_probe_read copied rdi", NULL);
 
     ioctl(evfd, PERF_IOC_DISABLE, 0);
     close(evfd);
@@ -878,6 +900,30 @@ static void test_user_strings(int mfd)
     munmap(src, 2 * page);
 }
 
+/* Follow the calling task across CPUs. The program filters its own hits. */
+static int attach_openat(int pfd)
+{
+    uint64_t tp_id;
+    if (read_file_u64(
+            "/sys/kernel/debug/tracing/events/syscalls/sys_enter_openat/id",
+            &tp_id) != 0)
+        return -1;
+    struct perf_event_attr_x attr = {0};
+    attr.type_ = 2;
+    attr.size = sizeof(attr);
+    attr.config = tp_id;
+    attr.bits1 = 1;
+    int evfd = perf_event_open_x(&attr, 0, -1, -1, 0);
+    if (evfd < 0)
+        return -1;
+    if (ioctl(evfd, PERF_IOC_SET_BPF, pfd) != 0 ||
+        ioctl(evfd, PERF_IOC_ENABLE, 0) != 0) {
+        close(evfd);
+        return -1;
+    }
+    return evfd;
+}
+
 /* ARRAY slots (16 bytes each): [0] pid_tgid, [1] uid_gid and update result,
  * [2] probe_read_user dst, [3] user src addr, [4] comm, [5] string probe. */
 static void test_current_helpers(void)
@@ -904,11 +950,12 @@ static void test_current_helpers(void)
         return;
     }
 
+    const uint64_t task = current_pid_tgid();
     struct bpf_insn prog[] = {
+        REQUIRE_CURRENT_THREAD(task),
         /* Both scalar updates copy a full 16-byte value. */
         { .code = BPF_ST_DW, .dst_reg = 10, .off = -16, .imm = 0 },
-        /* m[0] = bpf_get_current_pid_tgid(): value at r10-24, key 0 at r10-8 */
-        { .code = BPF_CALL, .imm = 14 },
+        /* Store the pid_tgid returned by the filter at r10-24. */
         { .code = BPF_STX_DW, .dst_reg = 10, .src_reg = 0, .off = -24 },
         { .code = BPF_ST_DW, .dst_reg = 10, .off = -8, .imm = 0 },
         LD_MAP_FD(1, mfd),
@@ -991,31 +1038,13 @@ static void test_current_helpers(void)
         return;
     }
 
-    /* attach to sys_enter_openat to get a trigger context */
-    uint64_t tp_id;
-    if (read_file_u64(
-            "/sys/kernel/debug/tracing/events/syscalls/sys_enter_openat/id",
-            &tp_id) != 0) {
-        report(0, "read openat tp id", NULL);
-        close(pfd);
-        close(mfd);
-        return;
-    }
-    struct perf_event_attr_x attr = {0};
-    attr.type_ = 2;
-    attr.size = sizeof(attr);
-    attr.config = tp_id;
-    attr.bits1 = 1;
-    int evfd = perf_event_open_x(&attr, 0, -1, -1, 0);
-    if (evfd < 0 || ioctl(evfd, PERF_IOC_SET_BPF, pfd) != 0) {
+    int evfd = attach_openat(pfd);
+    if (evfd < 0) {
         report(0, "helper prog attach", NULL);
-        if (evfd >= 0)
-            close(evfd);
         close(pfd);
         close(mfd);
         return;
     }
-    ioctl(evfd, PERF_IOC_ENABLE, 0);
 
     /* Each string case triggers the same openat event in this process. */
     test_user_strings(mfd);
@@ -1366,7 +1395,7 @@ static void test_new_tracepoints(void)
 
 #define BPF_MAP_TYPE_RINGBUF 27
 
-/* ---------------- T8: ringbuf map + reserve/submit helpers ---------------- */
+/* ---------------- T8: ringbuf map and output helpers ---------------- */
 
 static void test_ringbuf(void)
 {
@@ -1413,7 +1442,9 @@ static void test_ringbuf(void)
 
     /* prog: reserve(map=r1, size=r2=16, flags=r3=0) -> r0; if r0==0 skip;
      * *(u64*)r0 = magic; *(u64*)(r0+8) = pid_tgid; submit(data=r1=r0, r2=0) */
+    const uint64_t task = current_pid_tgid();
     struct bpf_insn prog[] = {
+        REQUIRE_CURRENT_THREAD(task),
         LD_MAP_FD(1, mfd),
         { .code = BPF_MOV64_K, .dst_reg = 2, .imm = 16 },
         { .code = BPF_MOV64_K, .dst_reg = 3, .imm = 0 },
@@ -1428,6 +1459,22 @@ static void test_ringbuf(void)
         { .code = BPF_MOV64_X, .dst_reg = 1, .src_reg = 6 },
         { .code = BPF_MOV64_K, .dst_reg = 2, .imm = 0 },
         { .code = BPF_CALL, .imm = 132 }, /* bpf_ringbuf_submit */
+        /* Discard a second reservation and copy a distinct stack payload. */
+        LD_MAP_FD(1, mfd),
+        { .code = BPF_MOV64_K, .dst_reg = 2, .imm = 8 },
+        { .code = BPF_MOV64_K, .dst_reg = 3, .imm = 0 },
+        { .code = BPF_CALL, .imm = 131 },
+        { .code = BPF_JEQ_K, .dst_reg = 0, .imm = 0, .off = 3 },
+        { .code = BPF_MOV64_X, .dst_reg = 1, .src_reg = 0 },
+        { .code = BPF_MOV64_K, .dst_reg = 2, .imm = 0 },
+        { .code = BPF_CALL, .imm = 133 }, /* bpf_ringbuf_discard */
+        { .code = BPF_ST_DW, .dst_reg = 10, .off = -8, .imm = 0x1234 },
+        LD_MAP_FD(1, mfd),
+        { .code = BPF_MOV64_X, .dst_reg = 2, .src_reg = 10 },
+        { .code = BPF_ALU64_ADD_K, .dst_reg = 2, .imm = -8 },
+        { .code = BPF_MOV64_K, .dst_reg = 3, .imm = 8 },
+        { .code = BPF_MOV64_K, .dst_reg = 4, .imm = 0 },
+        { .code = BPF_CALL, .imm = 130 }, /* bpf_ringbuf_output */
         { .code = BPF_MOV64_K, .dst_reg = 0, .imm = 0 },
         { .code = BPF_EXIT },
     };
@@ -1440,33 +1487,17 @@ static void test_ringbuf(void)
         return;
     }
 
-    uint64_t tp_id;
-    if (read_file_u64(
-            "/sys/kernel/debug/tracing/events/syscalls/sys_enter_openat/id",
-            &tp_id) != 0) {
-        report(0, "read openat tp id", NULL);
-        close(pfd);
-        close(mfd);
-        return;
-    }
-    struct perf_event_attr_x attr = {0};
-    attr.type_ = 2;
-    attr.size = sizeof(attr);
-    attr.config = tp_id;
-    attr.bits1 = 1;
-    int evfd = perf_event_open_x(&attr, -1, 0, -1, 0);
-    if (evfd < 0 || ioctl(evfd, PERF_IOC_SET_BPF, pfd) != 0) {
+    int evfd = attach_openat(pfd);
+    if (evfd < 0) {
         report(0, "ringbuf prog attach", NULL);
-        if (evfd >= 0)
-            close(evfd);
         close(pfd);
         close(mfd);
         return;
     }
-    ioctl(evfd, PERF_IOC_ENABLE, 0);
 
-    /* trigger several events (also exercises the producer lock) */
-    for (int i = 0; i < 32; i++)
+    /* Each trigger produces three records without wrapping the ring. */
+    const int triggers = 32;
+    for (int i = 0; i < triggers; i++)
         trigger_openat();
     ioctl(evfd, PERF_IOC_DISABLE, 0);
     close(evfd);
@@ -1487,9 +1518,8 @@ static void test_ringbuf(void)
     printf("    ring: consumer=%llu producer=%llu\n",
            (unsigned long long)cons, (unsigned long long)prod);
 
-    uint64_t expect_pid = ((uint64_t)getpid() << 32) | (uint64_t)getpid();
-    int seen = 0, ok = 0;
-    while (cons < prod && seen < 64) {
+    int submitted = 0, discarded = 0, copied = 0;
+    while (cons < prod) {
         uint64_t off = cons % data_sz;
         uint32_t hdr = *(const uint32_t *)(data + off);
         uint32_t len = hdr & ((1u << 30) - 1);
@@ -1499,18 +1529,21 @@ static void test_ringbuf(void)
             break;
         }
         uint64_t total = 8 + ((len + 7) & ~7u);
-        if (!(hdr & (1u << 30) /* DISCARD */) && len == 16) {
+        if (hdr & (1u << 30) /* DISCARD */) {
+            discarded += len == 8;
+        } else if (len == 8) {
+            copied += *(const uint64_t *)(data + off + 8) == 0x1234;
+        } else if (len == 16) {
             uint64_t m0 = *(const uint64_t *)(data + off + 8);
             uint64_t m1 = *(const uint64_t *)(data + off + 16);
-            if (m0 == 0x9e37beefULL && m1 == expect_pid) {
-                seen++;
-                ok = 1;
-            }
+            submitted += m0 == 0x9e37beefULL && m1 == task;
         }
         cons += total;
         *consumer = cons; /* publish consumed position */
     }
-    report(ok, "ringbuf record received and consumed", NULL);
+    report(submitted == triggers, "ringbuf record received and consumed", NULL);
+    report(discarded == triggers, "ringbuf discarded reservations", NULL);
+    report(copied == triggers && cons == prod, "ringbuf copied stack payloads", NULL);
     size_t mapped_len = 4096 + 2 * data_sz;
     void *destination = mmap(NULL, mapped_len, PROT_NONE,
                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -1671,6 +1704,88 @@ static void test_uretprobe(void)
 }
 
 
+/* ---------------- T10: current-CPU scratch and hash helpers ---------------- */
+
+static void test_map_helpers(void)
+{
+    printf("T10: map helper round trip on one openat event\n");
+    struct {
+        uint64_t timestamp, copied;
+        int64_t removed, missing;
+    } result = {0};
+    uint32_t key = 0;
+    uint64_t value = 1;
+    int output = map_create(BPF_MAP_TYPE_ARRAY, 4, sizeof(result), 1);
+    int scratch = map_create(BPF_MAP_TYPE_PERCPU_ARRAY, 4, 8, 1);
+    int hash = map_create(BPF_MAP_TYPE_HASH, 4, 8, 1);
+    if (output < 0 || scratch < 0 || hash < 0 ||
+        map_update(hash, &key, &value, BPF_ANY) != 0) {
+        report(0, "prepare helper maps", NULL);
+        goto out;
+    }
+
+    /* All keys are zero at fp-8. Keep the output slot in R6 across calls. */
+    const uint64_t task = current_pid_tgid();
+    struct bpf_insn prog[] = {
+        REQUIRE_CURRENT_THREAD(task),
+        LOOKUP_TP_SLOT(output, 0),
+        { .code = BPF_JNE_K, .dst_reg = 0, .imm = 0, .off = 1 },
+        { .code = BPF_EXIT },
+        { .code = BPF_MOV64_X, .dst_reg = 6, .src_reg = 0 },
+        { .code = BPF_CALL, .imm = 5 }, /* bpf_ktime_get_ns */
+        { .code = BPF_STX_DW, .dst_reg = 6, .src_reg = 0, .off = 0 },
+        LD_MAP_FD(1, scratch),
+        { .code = BPF_MOV64_X, .dst_reg = 2, .src_reg = 10 },
+        { .code = BPF_ALU64_ADD_K, .dst_reg = 2, .imm = -8 },
+        { .code = BPF_MOV64_X, .dst_reg = 3, .src_reg = 6 },
+        { .code = BPF_MOV64_K, .dst_reg = 4, .imm = BPF_ANY },
+        { .code = BPF_CALL, .imm = 2 },
+        LOOKUP_TP_SLOT(scratch, 0),
+        { .code = BPF_JNE_K, .dst_reg = 0, .imm = 0, .off = 1 },
+        { .code = BPF_EXIT },
+        { .code = BPF_LDX_DW, .dst_reg = 7, .src_reg = 0, .off = 0 },
+        { .code = BPF_STX_DW, .dst_reg = 6, .src_reg = 7, .off = 8 },
+        LD_MAP_FD(1, hash),
+        { .code = BPF_MOV64_X, .dst_reg = 2, .src_reg = 10 },
+        { .code = BPF_ALU64_ADD_K, .dst_reg = 2, .imm = -8 },
+        { .code = BPF_CALL, .imm = 3 }, /* bpf_map_delete_elem */
+        { .code = BPF_STX_DW, .dst_reg = 6, .src_reg = 0, .off = 16 },
+        LD_MAP_FD(1, hash),
+        { .code = BPF_MOV64_X, .dst_reg = 2, .src_reg = 10 },
+        { .code = BPF_ALU64_ADD_K, .dst_reg = 2, .imm = -8 },
+        { .code = BPF_CALL, .imm = 3 },
+        { .code = BPF_STX_DW, .dst_reg = 6, .src_reg = 0, .off = 24 },
+        { .code = BPF_MOV64_K, .dst_reg = 0, .imm = 0 },
+        { .code = BPF_EXIT },
+    };
+    int pfd = prog_load(BPF_PROG_TYPE_TRACEPOINT, prog,
+                        sizeof(prog) / sizeof(prog[0]));
+    if (pfd < 0) {
+        report(0, "map helper prog load", NULL);
+        goto out;
+    }
+    int evfd = attach_openat(pfd);
+    close(pfd);
+    if (evfd < 0) {
+        report(0, "map helper prog attach", NULL);
+        goto out;
+    }
+    trigger_openat();
+    ioctl(evfd, PERF_IOC_DISABLE, 0);
+    close(evfd);
+
+    int found = map_lookup(output, &key, &result) == 0;
+    report(found && result.timestamp && result.timestamp == result.copied,
+           "per-CPU helper round trip of ktime", NULL);
+    report(found && result.removed == 0 && result.missing == -ENOENT &&
+           map_lookup(hash, &key, &value) < 0 && errno == ENOENT,
+           "hash delete helper removes once and returns -ENOENT on retry", NULL);
+out:
+    if (hash >= 0) close(hash);
+    if (scratch >= 0) close(scratch);
+    if (output >= 0) close(output);
+}
+
 int main(int argc, char **argv)
 {
     /* The DragonOS tty intermittently eats output; mirror everything to a
@@ -1680,12 +1795,13 @@ int main(int argc, char **argv)
         dup2(logfd, 1);
         dup2(logfd, 2);
     }
-    /* Optional section selector: run only part of the suite when argv[1] is
-     * given ("t6", "t7", "t8", or anything else = all). */
+    /* Optionally run a single section. */
     const char *only = argc > 1 ? argv[1] : NULL;
     printf("=== DragonOS eBPF smoke test (agentrace capability matrix) ===\n");
     if (only) {
-        if (strcmp(only, "t6") == 0) {
+        if (strcmp(only, "t4") == 0) {
+            test_uprobe();
+        } else if (strcmp(only, "t6") == 0) {
             test_current_helpers();
         } else if (strcmp(only, "t7") == 0) {
             test_new_tracepoints();
@@ -1693,6 +1809,8 @@ int main(int argc, char **argv)
             test_ringbuf();
         } else if (strcmp(only, "t9") == 0) {
             test_uretprobe();
+        } else if (strcmp(only, "t10") == 0) {
+            test_map_helpers();
         }
         printf("=== smoke(section %s): %d passed, %d failed ===\n", only,
                g_passes, g_failures);
@@ -1707,6 +1825,7 @@ int main(int argc, char **argv)
     test_new_tracepoints();
     test_ringbuf();
     test_uretprobe();
+    test_map_helpers();
     printf("=== smoke: %d passed, %d failed ===\n", g_passes, g_failures);
     return g_failures ? 1 : 0;
 }

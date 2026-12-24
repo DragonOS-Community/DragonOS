@@ -38,7 +38,7 @@ unsafe fn raw_map_lookup_elem(map: *mut c_void, key: *const c_void) -> *const c_
 
 pub fn map_lookup_elem(map: &BpfMap, key: &[u8]) -> Result<Option<*const u8>> {
     let mut binding = map.inner_map().lock();
-    let value = binding.lookup_elem(key);
+    let value = binding.lookup_for_helper(key);
     match value {
         Ok(Some(value)) => Ok(Some(value.as_ptr())),
         _ => Ok(None),

@@ -2,16 +2,76 @@ use super::Result;
 use crate::bpf::map::util::BpfMapUpdateElemFlags as Flags;
 use crate::bpf::map::{BpfCallBackFn, BpfMapCommonOps, BpfMapMeta};
 use crate::mm::percpu::{PerCpu, PerCpuVar};
+use crate::rcu::{call_rcu_raw, RcuHead};
 use crate::smp::cpu::ProcessorId;
-use alloc::{collections::BTreeMap, vec::Vec};
+use alloc::{boxed::Box, collections::BTreeMap, vec::Vec};
 use core::fmt::Debug;
 use core::ops::Bound::{Included, Unbounded};
+use core::ptr::NonNull;
 use system_error::SystemError;
+
+// Allocate callback storage before unlinking a value. Once the mutation
+// commits, queueing cannot fail and the callback needs no reference to the map.
+#[repr(C)]
+struct RetiredValue {
+    head: RcuHead,
+    bytes: Box<[u8]>,
+}
+
+impl RetiredValue {
+    fn prepare(value: &HashValue) -> Result<Option<Box<Self>>> {
+        if !value.borrowed {
+            return Ok(None);
+        }
+        Box::try_new(Self {
+            head: RcuHead::new(),
+            bytes: Box::default(),
+        })
+        .map(Some)
+        .map_err(|_| SystemError::ENOMEM)
+    }
+
+    fn release(prepared: Option<Box<Self>>, bytes: Box<[u8]>) {
+        if let Some(mut entry) = prepared {
+            entry.bytes = bytes;
+            let head = NonNull::from(Box::leak(entry)).cast::<RcuHead>();
+            // SAFETY: head is the first field of the repr(C) allocation.
+            // Only reclaim owns this allocation after admission.
+            unsafe { call_rcu_raw(head, Self::reclaim) };
+        }
+    }
+
+    unsafe fn reclaim(head: NonNull<RcuHead>) {
+        // SAFETY: release transferred exactly one Box to this callback.
+        drop(unsafe { Box::from_raw(head.as_ptr().cast::<Self>()) });
+    }
+}
+
+// Remember a helper borrow until this version of the value is unlinked.
+// Syscall lookups copy under the lock and need no grace period.
+#[derive(Debug)]
+struct HashValue {
+    bytes: Box<[u8]>,
+    borrowed: bool,
+}
+
+impl HashValue {
+    fn copy(src: &[u8]) -> Result<Self> {
+        let mut bytes =
+            Box::<[u8]>::try_new_uninit_slice(src.len()).map_err(|_| SystemError::ENOMEM)?;
+        bytes.write_copy_of_slice(src);
+        Ok(Self {
+            // SAFETY: the entire allocation was initialized above.
+            bytes: unsafe { bytes.assume_init() },
+            borrowed: false,
+        })
+    }
+}
 
 #[derive(Debug)]
 pub struct BpfHashMap {
     max_entries: usize,
-    data: BTreeMap<Vec<u8>, Vec<u8>>,
+    data: BTreeMap<Vec<u8>, HashValue>,
 }
 
 impl BpfHashMap {
@@ -27,17 +87,30 @@ impl BpfHashMap {
 
     fn try_insert(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         if let Some(old) = self.data.get_mut(key) {
-            *old = copy_bytes(value)?;
+            let replacement = HashValue::copy(value)?;
+            let prepared = RetiredValue::prepare(old)?;
+            RetiredValue::release(prepared, core::mem::replace(old, replacement).bytes);
             return Ok(());
         }
-        let key = copy_bytes(key)?;
-        let value = copy_bytes(value)?;
+        let key = copy_key(key)?;
+        let value = HashValue::copy(value)?;
         self.data.insert(key, value);
+        Ok(())
+    }
+
+    fn remove(&mut self, key: &[u8], out: Option<&mut [u8]>) -> Result<()> {
+        let value = self.data.get(key).ok_or(SystemError::ENOENT)?;
+        let prepared = RetiredValue::prepare(value)?;
+        let old = self.data.remove(key).unwrap();
+        if let Some(dst) = out {
+            dst.copy_from_slice(&old.bytes);
+        }
+        RetiredValue::release(prepared, old.bytes);
         Ok(())
     }
 }
 
-fn copy_bytes(src: &[u8]) -> Result<Vec<u8>> {
+fn copy_key(src: &[u8]) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(src.len())
@@ -48,7 +121,14 @@ fn copy_bytes(src: &[u8]) -> Result<Vec<u8>> {
 
 impl BpfMapCommonOps for BpfHashMap {
     fn lookup_elem(&mut self, key: &[u8]) -> Result<Option<&[u8]>> {
-        Ok(self.data.get(key).map(Vec::as_slice))
+        Ok(self.data.get(key).map(|v| v.bytes.as_ref()))
+    }
+
+    fn lookup_for_helper(&mut self, key: &[u8]) -> Result<Option<&[u8]>> {
+        Ok(self.data.get_mut(key).map(|v| {
+            v.borrowed = true;
+            v.bytes.as_ref()
+        }))
     }
 
     fn update_elem(&mut self, key: &[u8], value: &[u8], flags: u64) -> Result<()> {
@@ -73,8 +153,7 @@ impl BpfMapCommonOps for BpfHashMap {
     }
 
     fn delete_elem(&mut self, key: &[u8]) -> Result<()> {
-        self.data.remove(key).ok_or(SystemError::ENOENT)?;
-        Ok(())
+        self.remove(key, None)
     }
 
     fn for_each_elem(&mut self, cb: BpfCallBackFn, ctx: *const u8, flags: u64) -> Result<u32> {
@@ -83,7 +162,7 @@ impl BpfMapCommonOps for BpfHashMap {
         }
         let mut total_used = 0;
         for (key, value) in self.data.iter() {
-            let res = cb(key, value, ctx);
+            let res = cb(key, &value.bytes, ctx);
             // return value: 0 - continue, 1 - stop and return
             if res != 0 {
                 break;
@@ -94,9 +173,7 @@ impl BpfMapCommonOps for BpfHashMap {
     }
 
     fn lookup_and_delete_elem(&mut self, key: &[u8], value: &mut [u8]) -> Result<()> {
-        let removed = self.data.remove(key).ok_or(SystemError::ENOENT)?;
-        value.copy_from_slice(&removed);
-        Ok(())
+        self.remove(key, Some(value))
     }
 
     fn get_next_key(&self, key: Option<&[u8]>, next_key: &mut [u8]) -> Result<()> {

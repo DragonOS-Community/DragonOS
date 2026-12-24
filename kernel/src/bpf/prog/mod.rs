@@ -102,6 +102,10 @@ impl BpfProg {
         self.meta.prog_flags & BPF_F_SLEEPABLE != 0
     }
 
+    pub(crate) fn uses_hash(&self) -> bool {
+        self.maps.iter().any(|map| map.is_hash())
+    }
+
     /// Keep `map` alive for as long as this program exists.
     ///
     /// Repeated references to the same map are folded into a single held

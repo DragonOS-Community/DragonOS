@@ -1,5 +1,5 @@
 pub(super) mod array_map;
-mod hash_map;
+pub(super) mod hash_map;
 mod lru;
 mod queue;
 pub(super) mod ringbuf;
@@ -87,6 +87,10 @@ pub trait BpfMapCommonOps: Send + Sync + Debug + CastFromSync {
     /// See https://ebpf-docs.dylanreimerink.nl/linux/helper-function/bpf_map_lookup_elem/
     fn lookup_elem(&mut self, _key: &[u8]) -> Result<Option<&[u8]>> {
         Err(SystemError::ENOSYS)
+    }
+    /// Helper results can remain live after the map lock is released.
+    fn lookup_for_helper(&mut self, key: &[u8]) -> Result<Option<&[u8]>> {
+        self.lookup_elem(key)
     }
     /// Update an element in the map.
     ///
@@ -204,6 +208,10 @@ impl BpfMap {
             readable: self.meta._map_flags & BPF_F_WRONLY_PROG == 0,
             writable: self.meta._map_flags & BPF_F_RDONLY_PROG == 0,
         }
+    }
+
+    pub(super) fn is_hash(&self) -> bool {
+        self.meta.map_type == bpf_map_type::BPF_MAP_TYPE_HASH
     }
 
     pub fn key_size(&self) -> usize {

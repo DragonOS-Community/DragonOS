@@ -90,6 +90,7 @@ pub struct BasicPerfEbpfCallBack {
     #[cfg(target_arch = "x86_64")]
     _jit: JitMemory,
     _program: Arc<BpfProg>,
+    uses_hash: bool,
 }
 
 unsafe impl Send for BasicPerfEbpfCallBack {}
@@ -159,16 +160,21 @@ impl BasicPerfEbpfCallBack {
             vm,
             #[cfg(target_arch = "x86_64")]
             _jit: jit,
+            uses_hash: program.uses_hash(),
             _program: program,
         })
     }
 
     pub fn call_with_result(&self, entry: &mut [u8]) -> Option<u64> {
+        // A HASH lookup borrows bytes beyond the map lock. Keep them live
+        // through this non-sleepable execution on either backend.
+        let guard = self.uses_hash.then(crate::rcu::rcu_read_lock);
         let res = if cfg!(target_arch = "x86_64") {
             unsafe { self.vm.execute_program_jit(entry) }
         } else {
             self.vm.execute_program(entry)
         };
+        drop(guard);
         match res {
             Ok(value) => Some(value),
             Err(err) => {

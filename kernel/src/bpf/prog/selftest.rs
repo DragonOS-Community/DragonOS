@@ -206,6 +206,35 @@ pub(crate) fn program_birth_selftest() -> Result<bool, SystemError> {
     drop(map);
     passed &= weak_map.upgrade().is_none();
 
+    // Only the version borrowed by a helper needs a retirement allocation.
+    let meta = BpfMapMeta {
+        map_type: bpf_map_type::BPF_MAP_TYPE_HASH,
+        key_size: 1,
+        value_size: 1,
+        max_entries: 1,
+        _map_flags: 0,
+        _map_name: String::new(),
+    };
+    let hash = crate::bpf::map::hash_map::BpfHashMap::new(&meta)?;
+    let map = BpfMap::new(Box::try_new(hash).map_err(|_| SystemError::ENOMEM)?, meta);
+    map.inner_map().lock().update_elem(&[1], &[2], 0)?;
+    {
+        let _reader = crate::rcu::rcu_read_lock();
+        let _denied = denial::Scope::enter(true);
+        passed &= crate::bpf::helper::map_lookup_elem(&map, &[1])?.is_some();
+        let mut hash = map.inner_map().lock();
+        passed &= hash.delete_elem(&[1]) == Err(SystemError::ENOMEM);
+        passed &= hash.lookup_and_delete_elem(&[1], &mut [0]) == Err(SystemError::ENOMEM);
+        passed &= hash.lookup_elem(&[1])? == Some(&[2][..]);
+    }
+    map.inner_map().lock().update_elem(&[1], &[3], 0)?;
+    {
+        let _denied = denial::Scope::enter(true);
+        let mut hash = map.inner_map().lock();
+        passed &= hash.lookup_elem(&[1])? == Some(&[3][..]);
+        passed &= hash.delete_elem(&[1]).is_ok();
+    }
+
     let task = crate::process::ProcessManager::current_pcb();
     let creator = crate::cgroup::memory::object_for_task(&task);
     let table = Arc::try_new(File::recover_io(|| {

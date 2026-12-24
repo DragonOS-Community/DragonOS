@@ -2,7 +2,7 @@
 // Copyright 2024 Akenes SA <wouter.dullaert@exoscale.ch>
 
 extern crate elf;
-use std::{ptr::addr_of};
+use std::ptr::addr_of;
 
 extern crate rbpf;
 

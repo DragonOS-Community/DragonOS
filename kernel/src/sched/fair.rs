@@ -883,14 +883,9 @@ impl CfsRunQueue {
     fn check_runtime(self: &Arc<Self>, rq: &mut LockedRunQueue<'_>) -> bool {
         let group = {
             let mut state = self.write(rq.key);
-            if !state.runtime_enabled {
-                return true;
-            }
+            debug_assert!(state.needs_runtime_check());
             if state.throttled {
                 return false;
-            }
-            if state.runtime_remaining > 0 {
-                return true;
             }
             let group = state.task_group();
             if group.bandwidth.assign_slice(&mut state.runtime_remaining) {
@@ -902,6 +897,11 @@ impl CfsRunQueue {
     }
 }
 impl CfsState {
+    #[inline]
+    fn needs_runtime_check(&self) -> bool {
+        self.runtime_enabled && (self.throttled || self.runtime_remaining <= 0)
+    }
+
     /// 计算deadline，如果vruntime到期会重调度
     pub fn update_deadline(&mut self, rq: &LockedRunQueue<'_>, se: &Arc<FairSchedEntity>) {
         if virtual_delta(se.vruntime(), se.deadline()) < 0 {
@@ -1336,15 +1336,17 @@ impl CfsState {
 }
 impl CfsRunQueue {
     fn put_prev_entity(self: &Arc<Self>, rq: &mut LockedRunQueue<'_>, prev: &Arc<FairSchedEntity>) {
+        let mut queue = self.write(rq.key);
         if prev.on_rq() {
-            self.write(rq.key).update_current(rq);
+            queue.update_current(rq);
         }
 
-        // Account for exhaustion even when the next task belongs to RT.
-        // Throttling can revisit this queue through its parent.
-        self.check_runtime(rq);
-
-        let queue = &mut *self.write(rq.key);
+        // The slow path can revisit this leaf via its parent.
+        if queue.needs_runtime_check() {
+            drop(queue);
+            self.check_runtime(rq);
+            queue = self.write(rq.key);
+        }
         if prev.on_rq() {
             queue.inner_enqueue_entity(prev);
         }
@@ -2080,14 +2082,10 @@ impl Scheduler for CompletelyFairScheduler {
 
     fn pick_task(rq: &mut LockedRunQueue<'_>) -> Option<Arc<crate::process::ProcessControlBlock>> {
         let mut cfs_rq = Some(rq.cfs_rq());
-        if cfs_rq.as_ref().unwrap().read(rq.key).nr_running == 0 {
-            return None;
-        }
-
         loop {
             let cfs = cfs_rq.unwrap();
             let cfs = &mut *cfs.write(rq.key);
-            if cfs.throttled {
+            if cfs.nr_running() == 0 || cfs.throttled {
                 return None;
             }
             let curr = cfs.current();
@@ -2146,20 +2144,23 @@ impl Scheduler for CompletelyFairScheduler {
     fn pick_next_task(rq: &mut LockedRunQueue<'_>) -> Option<Arc<ProcessControlBlock>> {
         'retry: loop {
             let mut cfs_rq = rq.cfs_rq();
-            if cfs_rq.read(rq.key).nr_running() == 0 {
-                return None;
-            }
             loop {
-                let curr = cfs_rq.read(rq.key).current().filter(|se| se.on_rq());
+                let mut view = cfs_rq.write(rq.key);
+                if view.nr_running() == 0 {
+                    return None;
+                }
+                let curr = view.current().filter(|se| se.on_rq());
                 if let Some(running) = curr.as_ref() {
-                    cfs_rq.write(rq.key).account_current(rq, Some(running));
+                    view.account_current(rq, Some(running));
                 }
-                // Throttling changes the parent timeline. Restart at root,
-                // rather than skipping all of the group's runnable siblings.
-                if !cfs_rq.check_runtime(rq) {
-                    continue 'retry;
+                if view.needs_runtime_check() {
+                    drop(view);
+                    // Throttling can change the parent timeline.
+                    if !cfs_rq.check_runtime(rq) {
+                        continue 'retry;
+                    }
+                    view = cfs_rq.write(rq.key);
                 }
-                let view = cfs_rq.read(rq.key);
                 let winner = view.pick_next_entity_with_curr(curr.as_ref())?;
                 if winner.is_task() {
                     return Some(winner.pcb());

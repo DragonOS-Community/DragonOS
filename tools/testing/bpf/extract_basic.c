@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Compile the upstream initializers with their own instruction macros. Only
-// static cases in basic_instr.c are supported, with no fixups or external fds.
+// static cases without fixups or external file descriptors are supported.
 #include <stdio.h>
 #include <string.h>
 #include "tools/include/linux/filter.h"
@@ -9,11 +9,12 @@ static const struct sample {
     const char *description;
     struct bpf_insn insns[BPF_MAXINSNS];
     enum bpf_prog_type prog_type;
-    enum { UNDEF, ACCEPT, REJECT } result;
+    enum { UNDEF, ACCEPT, REJECT } result, result_unpriv;
     int retval;
-    const char *errstr;
+    const char *errstr, *errstr_unpriv;
 } cases[] = {
 #include "tools/testing/selftests/bpf/verifier/basic_instr.c"
+#include "tools/testing/selftests/bpf/verifier/dead_code.c"
 };
 
 int main(int argc, char **argv)

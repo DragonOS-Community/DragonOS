@@ -478,6 +478,9 @@ pub fn init_helper_functions() {
 
         // User access helpers
         map.insert(HELPER_PROBE_READ_USER, define_func!(raw_probe_read_user));
+        // Aya may fall back to legacy helper 45. Support only the user-address
+        // branch of Linux bpf_probe_read_compat_str; kernel reads remain disabled.
+        map.insert(HELPER_PROBE_READ_STR, define_func!(raw_probe_read_user_str));
         map.insert(
             HELPER_PROBE_READ_USER_STR,
             define_func!(raw_probe_read_user_str),

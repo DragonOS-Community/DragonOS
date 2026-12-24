@@ -1035,7 +1035,7 @@ static void test_new_tracepoints(void)
 {
     printf("T7: sys_enter/exit_execve + sys_enter_write + sched_process_exit\n");
 
-    /* single map: [0]=enter_execve filename str (64B in 128B slot),
+    /* single map: [0]=enter_execve filename strings (2 x 64B),
      * [1]=exit id and ret, [2]=write count, [3]=exit pid, [4]=enter id */
     int mfd = map_create(BPF_MAP_TYPE_ARRAY, 4, 128, 5);
     if (mfd < 0) {
@@ -1043,8 +1043,8 @@ static void test_new_tracepoints(void)
         return;
     }
 
-    /* enter_execve: m[4] = ctx->id; m[0] = string at ctx->args[0] via
-     * bpf_probe_read_user_str (helper 114) */
+    /* Read ctx->args[0] with both bpf_probe_read_user_str and Aya's
+     * fallback bpf_probe_read_str, one per half of m[0]. */
     struct bpf_insn p_enter[] = {
         /* BPF r1-r5 are clobbered by every helper call; the ctx must be
          * saved to a callee-saved register before reading fields later. */
@@ -1057,11 +1057,17 @@ static void test_new_tracepoints(void)
         /* filename ptr = ctx->args[0] @16, via the saved ctx in r8 */
         { .code = BPF_LDX_DW, .dst_reg = 7, .src_reg = 8, .off = 16 },
         LOOKUP_TP_SLOT(mfd, 0),
-        { .code = BPF_JEQ_K, .dst_reg = 0, .imm = 0, .off = 4 },
+        { .code = BPF_JEQ_K, .dst_reg = 0, .imm = 0, .off = 10 },
+        { .code = BPF_MOV64_X, .dst_reg = 6, .src_reg = 0 },
         { .code = BPF_MOV64_X, .dst_reg = 1, .src_reg = 0 },
         { .code = BPF_MOV64_K, .dst_reg = 2, .imm = 64 },
         { .code = BPF_MOV64_X, .dst_reg = 3, .src_reg = 7 },
         { .code = BPF_CALL, .imm = 114 },
+        { .code = BPF_MOV64_X, .dst_reg = 1, .src_reg = 6 },
+        { .code = BPF_ALU64_ADD_K, .dst_reg = 1, .imm = 64 },
+        { .code = BPF_MOV64_K, .dst_reg = 2, .imm = 64 },
+        { .code = BPF_MOV64_X, .dst_reg = 3, .src_reg = 7 },
+        { .code = BPF_CALL, .imm = 45 },
         { .code = BPF_MOV64_K, .dst_reg = 0, .imm = 0 },
         { .code = BPF_EXIT },
     };
@@ -1197,6 +1203,8 @@ static void test_new_tracepoints(void)
         char fname[129] = {0};
         report(map_lookup(mfd, &k, fname) == 0 && strcmp(fname, "/bin/busybox") == 0,
                "stageC sys_enter_execve filename", fname);
+        report(strcmp(fname + 64, "/bin/busybox") == 0,
+               "stageC bpf_probe_read_str filename", fname + 64);
         ioctl(evfds[0], PERF_IOC_DISABLE, 0);
         close(evfds[0]);
         evfds[0] = -1;

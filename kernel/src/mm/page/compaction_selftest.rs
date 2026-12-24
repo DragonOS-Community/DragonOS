@@ -95,7 +95,7 @@ impl Fixture {
     fn with_range(
         alias: bool,
         unknown: bool,
-        range: Option<(PhysAddr, PhysAddr)>,
+        range: Option<FixtureRange>,
     ) -> Result<Self, SystemError> {
         let mut phase = "fixture";
         let mut range_error = None;
@@ -105,7 +105,7 @@ impl Fixture {
     fn with_range_detail(
         alias: bool,
         unknown: bool,
-        range: Option<(PhysAddr, PhysAddr)>,
+        range: Option<FixtureRange>,
         phase: &mut &'static str,
         range_error: &mut Option<Stop>,
     ) -> Result<Self, SystemError> {
@@ -163,9 +163,10 @@ impl Fixture {
             .try_reserve_exact(SOURCES)
             .map_err(|_| SystemError::ENOMEM)?;
         *phase = "fixture_backing_run";
-        let (base, count) = if let Some((start, end)) = range {
+        let (base, count) = if let Some(range) = range {
             let mut entries = 65_536;
-            try_allocate_in_range(start, end, ORDER + 1, &mut entries)
+            range
+                .allocate(ORDER + 1, &mut entries)
                 .map_err(|error| {
                     *range_error = Some(error);
                     SystemError::ENOMEM
@@ -812,7 +813,10 @@ fn dma_recovery_reserve_guard() -> bool {
 // modern virtio-blk rings. Any reclaimed reachable page suffices; high-order
 // adjacency and migration are covered by the independent fragmented fixtures.
 // The finite prefix denies the baseline without starving the whole guest.
-fn dma_capacity_recovery(minimum_expected_base: usize) -> (bool, alloc::string::String) {
+fn dma_capacity_recovery(
+    minimum_expected_base: usize,
+    reservation_limit: Option<usize>,
+) -> (bool, alloc::string::String) {
     let mut detail = alloc::string::String::new();
     let mut phase = "headroom";
     let result = (|| -> Result<bool, SystemError> {
@@ -833,19 +837,15 @@ fn dma_capacity_recovery(minimum_expected_base: usize) -> (bool, alloc::string::
         // Choose from the currently available DMA32 inventory, retaining the
         // same bounded prefix/headroom policy as the other real DMA fixtures.
         // A fixed low-address prefix need not contain any free aligned run.
-        let end = dma_fixture_budget(free, None)?
-            .checked_mul(MMArch::PAGE_SIZE)
-            .ok_or(SystemError::ENOMEM)?
-            .min(DMA32_END);
+        let budget = dma_fixture_budget(free, reservation_limit)?;
         let mut entries = 65536;
         phase = "fixture_run";
         // The range/isolation helper handles high-order runs. Donate its two
         // frames as independent clean owners; the DMA request below is one page.
-        let allocation =
-            try_allocate_in_range(PhysAddr::new(0), PhysAddr::new(end), 1, &mut entries);
+        let allocation = FixtureRange::dma32(budget).allocate(1, &mut entries);
         let _ = writeln!(
             detail,
-            "search_end={end} range_stop={:?} range_found={} scan_remaining={entries}",
+            "search_end={DMA32_END} range_stop={:?} range_found={} scan_remaining={entries}",
             allocation.as_ref().err(),
             allocation.as_ref().is_ok_and(Option::is_some)
         );
@@ -892,7 +892,7 @@ fn dma_capacity_recovery(minimum_expected_base: usize) -> (bool, alloc::string::
         // Only the first donated page is device-reachable. The second is a
         // clean negative control which must survive the constrained scan.
         let mask_end = base.data() + MMArch::PAGE_SIZE;
-        let mut prefix = PrefixReservations::new(mask_end)?;
+        let mut prefix = PrefixReservations::new(mask_end, budget)?;
         phase = "prefix_hold";
         prefix.hold_remaining()?;
         let _ = writeln!(detail, "mask_end={mask_end} held_pages={}", prefix.pages);
@@ -976,7 +976,7 @@ fn dma_capacity_occupied_prefix() -> (bool, alloc::string::String) {
     let mut recovery_detail = alloc::string::String::new();
     let result = (|| -> Result<bool, SystemError> {
         // Prepare reservation metadata before taking the headroom snapshot.
-        let mut held = PrefixReservations::new(PREFIX_END)?;
+        let mut held = PrefixReservations::new(PREFIX_END, PREFIX_END / MMArch::PAGE_SIZE)?;
         let free = unsafe { LockedFrameAllocator.usage() }.free().data();
         let dma32_free = LockedFrameAllocator::diagnostic_snapshot()
             .ok_or(SystemError::ENOMEM)?
@@ -989,7 +989,10 @@ fn dma_capacity_occupied_prefix() -> (bool, alloc::string::String) {
         }
         held.hold_remaining()?;
         held_pages = held.pages;
-        let (passed, detail) = dma_capacity_recovery(PREFIX_END);
+        // The backing must be beyond the occupied prefix even when the
+        // reservation budget is smaller than its physical page number.
+        let (passed, detail) =
+            dma_capacity_recovery(PREFIX_END, Some((32 << 20) / MMArch::PAGE_SIZE));
         recovery_detail = detail;
         drop(held);
         Ok(passed)
@@ -1120,22 +1123,70 @@ const DMA32_END: usize = 1usize << 32;
 // managed source pages. No recovery owner is prewarmed by this fixture.
 const DMA_REQUEST_PAGES: usize = TARGET / 2;
 
+struct FixtureRange {
+    start: PhysAddr,
+    end: PhysAddr,
+    budget: usize,
+}
+
+impl FixtureRange {
+    fn dma32(budget: usize) -> Self {
+        Self {
+            start: PhysAddr::new(0),
+            end: PhysAddr::new(DMA32_END),
+            budget,
+        }
+    }
+
+    fn allocate(
+        self,
+        order: usize,
+        entries: &mut usize,
+    ) -> Result<Option<crate::mm::compaction::CompactedFrames>, Stop> {
+        const WINDOW: usize = 64 << 20;
+        let mut start = self.start;
+        while start < self.end {
+            let next = (start + WINDOW).min(self.end);
+            if let Some(mut run) = try_allocate_in_range(start, next, order, entries)? {
+                // Buddy prefers exact orders. If the prefix might exceed our
+                // budget, check below this hit for a cheaper splittable block.
+                // Occupied pages cost nothing, so only hold_remaining can
+                // decide whether even the lowest available run is too high.
+                while run.start() > start
+                    && run.start().data() / MMArch::PAGE_SIZE + run.pages() > self.budget
+                {
+                    let Some(lower) = try_allocate_in_range(start, run.start(), order, entries)?
+                    else {
+                        break;
+                    };
+                    run = lower;
+                }
+                return Ok(Some(run));
+            }
+            start = next;
+        }
+        Ok(None)
+    }
+}
+
 struct PrefixReservations {
     runs: Vec<(PhysAddr, PageFrameCount)>,
     pages: usize,
     end: usize,
+    budget: usize,
 }
 
 impl PrefixReservations {
-    fn new(end: usize) -> Result<Self, SystemError> {
+    fn new(end: usize, budget: usize) -> Result<Self, SystemError> {
         let mut runs = Vec::new();
         // Prepare the worst-case owner count before consuming the prefix.
-        runs.try_reserve_exact(end / MMArch::PAGE_SIZE)
+        runs.try_reserve_exact(budget.min(end / MMArch::PAGE_SIZE))
             .map_err(|_| SystemError::ENOMEM)?;
         Ok(Self {
             runs,
             pages: 0,
             end,
+            budget,
         })
     }
 
@@ -1144,8 +1195,10 @@ impl PrefixReservations {
         for order in (0..=14).rev() {
             let count = PageFrameCount::new(1 << order);
             loop {
-                if self.runs.len() == self.runs.capacity() {
-                    return Err(SystemError::ENOMEM);
+                // The physical prefix may include reserved or occupied pages.
+                // Bound what we actually hold, independently of its address.
+                if order != 0 && count.data() > self.budget - self.pages {
+                    break;
                 }
                 let Some((base, actual)) = LockedFrameAllocator::admit(
                     crate::mm::allocator::page_frame::FrameAllocationRequest::kernel(count, max),
@@ -1153,6 +1206,14 @@ impl PrefixReservations {
                 ) else {
                     break;
                 };
+                // At the exact limit, a failed single-page probe confirms
+                // exhaustion. Return any extra page without retaining it.
+                if actual.data() > self.budget - self.pages
+                    || self.runs.len() == self.runs.capacity()
+                {
+                    unsafe { LockedFrameAllocator.free(base, actual) };
+                    return Err(SystemError::ENOMEM);
+                }
                 self.runs.push((base, actual));
                 self.pages += actual.data();
                 if actual != count
@@ -1204,7 +1265,7 @@ fn dma_recovery_inventory(max: PhysAddr) -> Result<(usize, usize, usize, usize),
     Ok((len, buckets, mask_entries, bound))
 }
 
-/// Both pressure fixtures must leave headroom in the DMA-addressable zone,
+/// Pressure fixtures must leave headroom in the DMA-addressable zone,
 /// not merely in Normal memory which cannot satisfy their bounded requests.
 fn dma_fixture_budget(free: usize, reservation_limit: Option<usize>) -> Result<usize, SystemError> {
     if free < 2 * DMA_HEADROOM_PAGES {
@@ -1223,15 +1284,11 @@ fn dma_fixture_budget(free: usize, reservation_limit: Option<usize>) -> Result<u
 /// a private owner. The global DMA consumer's cursor/backoff is never changed.
 fn dma_discovery_deferral_progress() -> Result<bool, SystemError> {
     let free = unsafe { LockedFrameAllocator.usage() }.free().data();
-    let end = dma_fixture_budget(free, None)?
-        .checked_mul(MMArch::PAGE_SIZE)
-        .ok_or(SystemError::ENOMEM)?
-        .min(DMA32_END);
-    let mut fixture =
-        Fixture::with_range(false, true, Some((PhysAddr::new(0), PhysAddr::new(end))))?;
+    let budget = dma_fixture_budget(free, None)?;
+    let mut fixture = Fixture::with_range(false, true, Some(FixtureRange::dma32(budget)))?;
     let base = fixture.base.unwrap();
     let end = base + BACKING * MMArch::PAGE_SIZE;
-    let mut prefix = PrefixReservations::new(end.data())?;
+    let mut prefix = PrefixReservations::new(end.data(), budget)?;
     prefix.hold_remaining()?;
     fixture.release_holes();
     let source = fixture.sources[0].physical;
@@ -1412,14 +1469,11 @@ fn dma_automatic_recovery(
         detail.free_before = unsafe { LockedFrameAllocator.usage() }.free().data();
         // Include external layout owners while preserving real DMA32 headroom.
         let budget = dma_fixture_budget(detail.free_before, reservation_limit)?;
-        detail.search_end = budget
-            .checked_mul(MMArch::PAGE_SIZE)
-            .ok_or(SystemError::ENOMEM)?
-            .min(DMA32_END);
+        detail.search_end = DMA32_END;
         let mut fixture = Fixture::with_range_detail(
             false,
             false,
-            Some((PhysAddr::new(0), PhysAddr::new(detail.search_end))),
+            Some(FixtureRange::dma32(budget)),
             &mut detail.phase,
             &mut detail.fixture_range_stop,
         )?;
@@ -1440,7 +1494,7 @@ fn dma_automatic_recovery(
             .try_reserve_exact(foreign_limit)
             .map_err(|_| SystemError::ENOMEM)?;
         detail.foreign_limit = foreign_limit;
-        let mut prefix = PrefixReservations::new(prefix_end)?;
+        let mut prefix = PrefixReservations::new(prefix_end, budget)?;
         detail.phase = "prefix_reservation";
         let reservation = prefix.hold_remaining();
         detail.prefix_pages = prefix.pages;
@@ -1671,7 +1725,11 @@ fn dma_occupied_layout() -> ((bool, bool, bool, bool, bool), alloc::string::Stri
         let fixed = Fixture::with_range_detail(
             false,
             false,
-            Some((PhysAddr::new(START), PhysAddr::new(END))),
+            Some(FixtureRange {
+                start: PhysAddr::new(START),
+                end: PhysAddr::new(END),
+                budget: END / MMArch::PAGE_SIZE,
+            }),
             &mut phase,
             &mut range_error,
         );
@@ -1790,23 +1848,17 @@ fn proactive_background_recovery() -> ((bool, bool, bool), alloc::string::String
     let mut detail = alloc::string::String::new();
     let result = (|| -> Result<(bool, bool, bool), SystemError> {
         let free = unsafe { LockedFrameAllocator.usage() }.free().data();
-        if free < 2 * DMA_HEADROOM_PAGES {
-            return Err(SystemError::ENOMEM);
-        }
-        let end = (free / 2)
-            .checked_mul(MMArch::PAGE_SIZE)
-            .ok_or(SystemError::ENOMEM)?
-            .min(DMA32_END);
+        let budget = dma_fixture_budget(free, None)?;
         phase = "fixture";
-        let mut fixture =
-            Fixture::with_range(false, false, Some((PhysAddr::new(0), PhysAddr::new(end))))?;
+        let mut fixture = Fixture::with_range(false, false, Some(FixtureRange::dma32(budget)))?;
         // Retain a real free run before allocating fixture metadata. Otherwise
         // that metadata can consume the last initial run inside the final mask.
         // Raw ownership does not publish a successful-demand lease.
         let order = DMA_REQUEST_PAGES.trailing_zeros() as usize;
         let mut entries = 65_536;
         let mut initial_run = Some(
-            try_allocate_in_range(PhysAddr::new(0), PhysAddr::new(end), order, &mut entries)
+            FixtureRange::dma32(budget)
+                .allocate(order, &mut entries)
                 .map_err(|_| SystemError::ENOMEM)?
                 .ok_or(SystemError::ENOMEM)?,
         );
@@ -1814,7 +1866,7 @@ fn proactive_background_recovery() -> ((bool, bool, bool), alloc::string::String
             initial_run.as_ref().unwrap().start().data() + DMA_REQUEST_PAGES * MMArch::PAGE_SIZE,
         );
         let max = PhysAddr::new(prefix_end - 1);
-        let mut prefix = PrefixReservations::new(prefix_end)?;
+        let mut prefix = PrefixReservations::new(prefix_end, budget)?;
         let mut foreign = Vec::new();
         foreign
             .try_reserve_exact(prefix_end / (DMA_REQUEST_PAGES * MMArch::PAGE_SIZE))
@@ -1882,6 +1934,13 @@ fn proactive_background_recovery() -> ((bool, bool, bool), alloc::string::String
                     break observed;
                 }
                 if crate::time::timer::clock() >= deadline {
+                    let _ = writeln!(detail,
+                        "mask={max:?} runs={} rounds={} slices={} discoveries={} moved={} failures={} expired={} stops={:?}",
+                        sample.runs, observed.rounds - initial.rounds,
+                        observed.slices - initial.slices, observed.discoveries - initial.discoveries,
+                        observed.moved - initial.moved, observed.failures - initial.failures,
+                        observed.expired - initial.expired,
+                        core::array::from_fn::<_, 7, _>(|i| observed.stops[i] - initial.stops[i]));
                     return Err(SystemError::ETIMEDOUT);
                 }
                 crate::time::sleep::nanosleep(crate::time::PosixTimeSpec::new(0, 5_000_000))?;
@@ -1982,20 +2041,13 @@ fn dma_background_recovery() -> ((bool, bool, bool), alloc::string::String) {
                 .ok_or(SystemError::ETIMEDOUT)?;
         let initial_proactive = observe_proactive();
         let free = unsafe { LockedFrameAllocator.usage() }.free().data();
-        if free < 2 * DMA_HEADROOM_PAGES {
-            return Err(SystemError::ENOMEM);
-        }
-        let end = (free / 2)
-            .checked_mul(MMArch::PAGE_SIZE)
-            .ok_or(SystemError::ENOMEM)?
-            .min(DMA32_END);
+        let budget = dma_fixture_budget(free, None)?;
         phase = "fixture";
-        let mut fixture =
-            Fixture::with_range(false, false, Some((PhysAddr::new(0), PhysAddr::new(end))))?;
+        let mut fixture = Fixture::with_range(false, false, Some(FixtureRange::dma32(budget)))?;
         let prefix_end = fixture.base.unwrap().data() + BACKING * MMArch::PAGE_SIZE;
         let max = PhysAddr::new(prefix_end - 1);
         let order = DMA_REQUEST_PAGES.trailing_zeros() as usize;
-        let mut prefix = PrefixReservations::new(prefix_end)?;
+        let mut prefix = PrefixReservations::new(prefix_end, budget)?;
         let mut foreign = Vec::new();
         foreign
             .try_reserve_exact(prefix_end / (DMA_REQUEST_PAGES * MMArch::PAGE_SIZE))
@@ -2211,7 +2263,7 @@ fn dma_background_recovery() -> ((bool, bool, bool), alloc::string::String) {
 pub(crate) fn report() -> alloc::string::String {
     let _serial = TEST_LOCK.lock();
     let deferred_detail;
-    let (capacity_recovery, capacity_detail) = dma_capacity_recovery(0);
+    let (capacity_recovery, capacity_detail) = dma_capacity_recovery(0, None);
     let (capacity_occupied, capacity_occupied_detail) = dma_capacity_occupied_prefix();
     let mut checks = alloc::vec![
         (

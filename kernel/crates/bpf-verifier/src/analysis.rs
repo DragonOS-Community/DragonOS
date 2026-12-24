@@ -2,12 +2,14 @@
 //! This layer does not authorize execution or resolve host resources.
 
 mod memory;
+mod range;
 mod stack;
 pub(crate) mod trace;
 use crate::flow::{self, imm, off, Slot};
 use crate::{alu, check_slot, decode_ld_dw_imm_layout, LdDwImm, INSN_SIZE, LD_DW_IMM_OPC};
 use alloc::collections::VecDeque;
 use core::mem::size_of;
+use range::Bounds;
 use stack::Stack;
 use trace::Branch;
 
@@ -57,19 +59,14 @@ enum Reg {
     Ring { origin: u32, size: u32 },
     Frame(i16),
     Scalar(Option<u64>),
-    // Unsigned scalar with an inclusive upper bound.
-    Bounded(u32),
+    Bounded(Bounds),
 }
 
 const MAX_VAR_OFF: u64 = 1 << 29;
 
 impl Reg {
     fn upper_bound(self) -> Option<u32> {
-        match self {
-            Self::Scalar(Some(n)) => u32::try_from(n).ok(),
-            Self::Bounded(max) => Some(max),
-            _ => None,
-        }
+        self.bounds().map(|b| b.max)
     }
 
     fn scalar(self) -> Result<Option<u64>, ErrorKind> {
@@ -141,8 +138,8 @@ impl State {
             let src = edge.value(*src);
             if *dst != src {
                 *dst = if dst.scalar().is_ok() && src.scalar().is_ok() {
-                    match (dst.upper_bound(), src.upper_bound()) {
-                        (Some(a), Some(b)) => Reg::Bounded(a.max(b)),
+                    match (dst.bounds(), src.bounds()) {
+                        (Some(a), Some(b)) => a.union(b).reg(),
                         _ => Reg::Scalar(None),
                     }
                 } else {
@@ -203,7 +200,7 @@ impl State {
             return self.write(dst, rhs);
         }
         let lhs = if code & 0xf0 == 0xb0 {
-            None
+            Reg::Scalar(None)
         } else {
             let lhs = self.read(dst)?;
             if matches!(code, 0x07 | 0x0f | 0x17 | 0x1f) && off(slot) == 0 {
@@ -227,32 +224,22 @@ impl State {
                     Reg::MapValue { .. } | Reg::BeforeMapValue { .. } if tracing => {
                         return self.write(dst, ptr.adjust_map(delta.scalar()?, subtract)?);
                     }
-                    Reg::Bounded(max) if !subtract => {
-                        if let Some(n) = delta.scalar()? {
-                            if let Some(max) =
-                                u32::try_from(n).ok().and_then(|n| max.checked_add(n))
-                            {
-                                return self.write(dst, Reg::Bounded(max));
-                            }
-                        }
-                    }
                     _ => {}
                 }
             }
-            lhs.scalar()?
+            lhs
         };
-        let result = alu::eval(code, off(slot), lhs, rhs.scalar()?)?;
+        let result = alu::eval(code, off(slot), lhs.scalar()?, rhs.scalar()?)?;
         // Linux check_alu_op uses DST_OP for NEG and END, dropping the
         // constant even when the source value was known.
-        // The tracing interpreter can sign-extend ADD/SUB/MUL32 results.
-        // Do not prune a branch based on a disputed upper half.
-        let disputed = tracing && matches!(code & !8, 0x04 | 0x14 | 0x24);
-        let known = if disputed || matches!(code & 0xf0, 0x80 | 0xd0) {
-            None
+        let value = if matches!(code & 0xf0, 0x80 | 0xd0) {
+            Reg::Scalar(None)
+        } else if result.is_some() {
+            Reg::Scalar(result)
         } else {
-            result
+            lhs.arithmetic_bounds(code, rhs)
         };
-        self.write(dst, Reg::Scalar(known))
+        self.write(dst, value)
     }
 }
 
@@ -701,6 +688,19 @@ fn run(bytes: &[u8], program: Program<'_>, budget: &mut Budget) -> Result<(), Ve
                 edge,
                 next,
             } => {
+                // Project the taken value before prepare so duplicate targets
+                // see the same bounds as newly allocated states. A counted
+                // back edge queues the loop exit instead of the taken path.
+                let mut fallthrough = None;
+                if matches!(edge, Branch::Plain) && next == pc + 1 {
+                    let slot = &slots[pc];
+                    let dst = usize::from(slot[1] & 15);
+                    if let Reg::Scalar(Some(rhs)) = current.source(slot).map_err(fail)? {
+                        let (taken, other) = current.regs[dst].split(slot[0], rhs);
+                        current.regs[dst] = taken;
+                        fallthrough = Some((dst, other));
+                    }
+                }
                 if let Some(pos) = pending
                     .prepare(to, &current, edge, separate_buffers, budget)
                     .map_err(fail)?
@@ -710,8 +710,8 @@ fn run(bytes: &[u8], program: Program<'_>, budget: &mut Budget) -> Result<(), Ve
                     pending.insert(pos, to, fork, suspended.0.len(), &mut budget.stats);
                 }
                 current.refine(edge.opposite());
-                if matches!(program, Program::Trace(_)) {
-                    current.refine_fallthrough(&slots[pc]);
+                if let Some((dst, other)) = fallthrough {
+                    current.regs[dst] = other;
                 }
                 pc = next;
             }

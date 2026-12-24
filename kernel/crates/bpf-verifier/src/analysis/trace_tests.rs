@@ -408,7 +408,7 @@ fn ring_reservations_must_be_released_and_return_void() {
 }
 
 #[test]
-fn tracing_does_not_prune_with_disputed_alu32_upper_bits() {
+fn tracing_uses_zero_extended_alu32_results() {
     let program = [
         ZERO,
         [0x14, 0, 0, 0, 9, 0, 0, 0],
@@ -417,7 +417,8 @@ fn tracing_does_not_prune_with_disputed_alu32_upper_bits() {
         EXIT,
     ];
     let stats = verify(&program, &ARRAY).unwrap();
-    assert_eq!(stats.peak_pending, 1);
+    assert_eq!(stats.peak_pending, 0);
+    assert_eq!(stats.processed, 5);
 }
 
 #[test]
@@ -485,15 +486,42 @@ fn perf_output_checks_the_largest_guarded_length() {
 }
 
 #[test]
+fn byte_reload_preserves_width_but_not_the_original_mask() {
+    let load_ctx = [0x71, 0x15, 8, 0, 0, 0, 0, 0];
+    let mask = [0x57, 5, 0, 0, 7, 0, 0, 0];
+    let store = [0x73, 0x5a, 0xff, 0xff, 0, 0, 0, 0];
+    let reload = [0x71, 0xa5, 0xff, 0xff, 0, 0, 0, 0];
+    let mut state = State::initial(Reg::Context);
+    let mut budget = Budget {
+        live: 0,
+        limit: 0,
+        skipped_states: 0,
+        stats: Stats::default(),
+    };
+    let trace = Program::Trace(Trace {
+        context: TraceContext::Tracepoint,
+        gpl: true,
+        env: &ARRAY,
+    });
+    state.memory(&load_ctx, &trace, &mut budget).unwrap();
+    assert_eq!(state.regs[5].upper_bound(), Some(255));
+    state.arithmetic(&mask, true).unwrap();
+    assert_eq!(state.regs[5].upper_bound(), Some(7));
+    state.memory(&store, &trace, &mut budget).unwrap();
+    state.memory(&reload, &trace, &mut budget).unwrap();
+    assert_eq!(state.regs[5].upper_bound(), Some(255));
+    assert_eq!(budget.stats.peak_heap_bytes, 0);
+}
+
+#[test]
 fn guarded_lengths_keep_the_upper_endpoint_across_joins() {
     let mut state = State::initial(Reg::Context);
     state.regs[0] = Reg::Scalar(None);
-    let guard = [0x25, 0, 0, 0, 0, 16, 0, 0];
-    state.refine_fallthrough(&guard);
+    state.regs[0] = state.regs[0].split(0x25, 4096).1;
     state
         .arithmetic(&[0xbf, 9, 0, 0, 0, 0, 0, 0], true)
         .unwrap();
-    state.refine_fallthrough(&[0x15, 0, 0, 0, 0, 16, 0, 0]);
+    state.regs[0] = state.regs[0].split(0x15, 4096).1;
     assert_eq!(state.regs[0].upper_bound(), Some(4096));
     assert_eq!(state.regs[9].upper_bound(), Some(4096));
     state

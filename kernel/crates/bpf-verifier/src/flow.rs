@@ -1,4 +1,4 @@
-//! Forward control flow. Structural reachability is independent of the
+//! Control flow and leaf function boundaries. Structural reachability is independent of the
 //! register values used for branch pruning during abstract execution.
 
 use super::{ErrorKind, VerifyError, INSN_SIZE, LD_DW_IMM_OPC};
@@ -35,6 +35,33 @@ fn forward_target(pc: usize, delta: i32) -> Result<usize, ErrorKind> {
         return Err(ErrorKind::Unsupported);
     }
     Ok(to)
+}
+
+// A straight-line leaf body may repeat if its final ADD64 increments
+// the counter and no other instruction changes the counter or bound.
+// Accepted bodies are disjoint, so this structural scan stays linear.
+fn check_repeat(slots: &[Slot], start: usize, pc: usize) -> Result<(), ErrorKind> {
+    let jump = &slots[pc];
+    let bound = jump[1] & 15;
+    let counter = jump[1] >> 4;
+    let to = (pc + 1)
+        .checked_add_signed(off(jump) as isize)
+        .ok_or(ErrorKind::InvalidTarget)?;
+    if to < start || to >= pc || slots[to][0] == 0 {
+        return Err(ErrorKind::InvalidTarget);
+    }
+    if bound == counter || slots[pc - 1] != [0x07, counter, 0, 0, 1, 0, 0, 0] {
+        return Err(ErrorKind::Unsupported);
+    }
+    for slot in &slots[to..pc - 1] {
+        let dst = slot[1] & 15;
+        match slot[0] & 7 {
+            2 | 3 if slot[0] & 0xe0 == 0x60 => {}
+            1 | 4 | 7 if dst != counter && dst != bound => {}
+            _ => return Err(ErrorKind::Unsupported),
+        }
+    }
+    Ok(())
 }
 
 // Linux BPF_MAX_SUBPROGS includes the main program at PC zero.
@@ -94,12 +121,14 @@ pub(super) fn check(
     let mut ends = entries.iter().map(|&pc| pc as usize);
     let mut end = ends.next().unwrap_or(slots.len());
     let mut in_leaf = false;
+    let mut start = 0;
     let mut incoming = Vec::<u8>::new();
     let mut falls_through = true;
     let mut pc = 0;
     while pc < slots.len() {
         if pc == end {
             in_leaf = true;
+            start = pc;
             end = ends.next().unwrap_or(slots.len());
             falls_through = true;
         }
@@ -118,6 +147,9 @@ pub(super) fn check(
                     if in_leaf || !(src == 0 || (src == 1 && !entries.is_empty())) {
                         return Err(fail(ErrorKind::Unsupported));
                     }
+                }
+                0x20 if in_leaf && code == 0x2d && off(slot) < 0 => {
+                    check_repeat(slots, start, pc).map_err(fail)?;
                 }
                 op => {
                     let to = target(pc, slot).map_err(fail)?;

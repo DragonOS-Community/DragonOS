@@ -1,4 +1,4 @@
-//! Register and stack propagation for forward-only programs.
+//! Register and stack propagation for forward programs and counted leaf loops.
 //! This layer does not authorize execution or resolve host resources.
 
 mod memory;
@@ -319,7 +319,11 @@ enum Step {
     Next,
     Call(usize),
     Jump(usize),
-    Fork(usize, Branch),
+    Fork {
+        pending: usize,
+        edge: Branch,
+        next: usize,
+    },
     Exit,
 }
 
@@ -407,14 +411,41 @@ impl State {
                         } else {
                             Branch::Present(lhs)
                         };
-                        return Ok(Step::Fork(flow::target(pc, s)?, edge));
+                        return Ok(Step::Fork {
+                            pending: flow::target(pc, s)?,
+                            edge,
+                            next: pc + 1,
+                        });
+                    }
+                    if in_leaf && code == 0x2d && off(s) < 0 {
+                        // The structural pass proved a unit stride. Unroll
+                        // with an exact counter and join every possible exit.
+                        let max = lhs.upper_bound().ok_or(ErrorKind::Unsupported)?;
+                        let counter = rhs.scalar()?.ok_or(ErrorKind::Unsupported)?;
+                        if counter >= u64::from(max) {
+                            return Ok(Step::Next);
+                        }
+                        let next = (pc + 1).wrapping_add_signed(off(s) as isize);
+                        return Ok(if lhs.scalar()?.is_some() {
+                            Step::Jump(next)
+                        } else {
+                            Step::Fork {
+                                pending: pc + 1,
+                                edge: Branch::Plain,
+                                next,
+                            }
+                        });
                     }
                     alu::compare(code, lhs.scalar()?, rhs.scalar()?)?
                 };
                 return Ok(match take {
                     Some(false) => Step::Next,
                     Some(true) => Step::Jump(flow::target(pc, s)?),
-                    None => Step::Fork(flow::target(pc, s)?, Branch::Plain),
+                    None => Step::Fork {
+                        pending: flow::target(pc, s)?,
+                        edge: Branch::Plain,
+                        next: pc + 1,
+                    },
                 });
             }
             _ => return Err(ErrorKind::Unsupported),
@@ -596,7 +627,11 @@ fn run(bytes: &[u8], program: Program<'_>, budget: &mut Budget) -> Result<(), Ve
                 pc = to;
             }
             Step::Next => pc += if slots[pc][0] == LD_DW_IMM_OPC { 2 } else { 1 },
-            Step::Fork(to, edge) => {
+            Step::Fork {
+                pending: to,
+                edge,
+                next,
+            } => {
                 if let Some(pos) = pending.prepare(to, &current, edge, budget).map_err(fail)? {
                     let mut fork = current.try_fork(budget).map_err(fail)?;
                     fork.refine(edge);
@@ -606,7 +641,7 @@ fn run(bytes: &[u8], program: Program<'_>, budget: &mut Budget) -> Result<(), Ve
                 if matches!(program, Program::Trace(_)) {
                     current.refine_fallthrough(&slots[pc]);
                 }
-                pc += 1;
+                pc = next;
             }
             Step::Jump(to) if pending.0.back().is_none_or(|p| p.0 >= to) => pc = to,
             Step::Jump(_) | Step::Exit => {

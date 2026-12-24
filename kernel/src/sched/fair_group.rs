@@ -140,7 +140,8 @@ impl TaskGroup {
         if let Some(parent) = &group.parent {
             for cpu in 0..PerCpu::MAX_CPU_NUM as usize {
                 let binding = cpu_rq(cpu);
-                let (rq, _guard) = binding.self_lock();
+                let mut rq_guard = binding.self_lock();
+                let rq = &mut rq_guard.locked();
                 let leaf = group.cfs[cpu].force_mut();
                 leaf.throttled_count = parent.cfs[cpu].throttled_count;
                 if leaf.throttled_count != 0 {
@@ -198,7 +199,8 @@ impl TaskGroup {
                 continue;
             }
             let binding = cpu_rq(cpu);
-            let (rq, _guard) = binding.self_lock();
+            let mut rq_guard = binding.self_lock();
+            let rq = &mut rq_guard.locked();
             rq.update_rq_clock();
             FairSchedEntity::for_each_in_group(&self.entities[cpu], |se| {
                 se.cfs_rq().force_mut().refresh_group_entity(rq, se);
@@ -217,7 +219,8 @@ impl TaskGroup {
                 continue;
             }
             let binding = cpu_rq(cpu);
-            let (rq, _guard) = binding.self_lock();
+            let mut rq_guard = binding.self_lock();
+            let rq = &mut rq_guard.locked();
             rq.update_rq_clock();
             self.cfs[cpu]
                 .force_mut()
@@ -238,7 +241,8 @@ impl TaskGroup {
         self.bandwidth.retire();
         for cpu in 0..PerCpu::MAX_CPU_NUM as usize {
             let binding = cpu_rq(cpu);
-            let (rq, _guard) = binding.self_lock();
+            let mut rq_guard = binding.self_lock();
+            let rq = &mut rq_guard.locked();
             rq.update_rq_clock();
             let leaf = self.cfs[cpu].force_mut();
             leaf.runtime_enabled = false;
@@ -296,13 +300,14 @@ pub(crate) fn attach_cpu_group(task: &Arc<ProcessControlBlock>, group: Option<Ar
             return;
         };
         let binding = cpu_rq(cpu.data() as usize);
-        let (rq, _guard) = binding.self_lock();
+        let mut rq_guard = binding.self_lock();
+        let rq = &mut rq_guard.locked();
         let migrating = task.sched_info().on_rq() == OnRq::Migrating;
         if migrating || task.sched_info().on_cpu() != Some(cpu) {
             // The switch tail owns the detached entity while Migrating. It needs
             // pi_lock to publish destination placement, so release both locks
             // before waiting; never attach PELT to the obsolete source rq.
-            drop(_guard);
+            drop(rq_guard);
             drop(_pi);
             if migrating {
                 super::wait_cpu_placement(task);

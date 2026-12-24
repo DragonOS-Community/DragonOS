@@ -670,7 +670,8 @@ impl ProcessManager {
                         .on_cpu()
                         .expect("a cancelled current migration must retain its source CPU");
                     let src_rq = cpu_rq(src_cpu.data() as usize);
-                    let (src_rq, _src_rq_guard) = src_rq.lock_under_pi(&pi_guard);
+                    let mut rq_guard = src_rq.lock_under_pi(&pi_guard);
+                    let src_rq = &mut rq_guard.locked();
                     src_rq.update_rq_clock();
                     crate::sched::fair::CompletelyFairScheduler::cancel_task_rq_migration(
                         src_rq, &prev_pcb,
@@ -706,7 +707,8 @@ impl ProcessManager {
             // read while holding the target rq lock.
             let should_kick = if cpu_id != current_cpu_id {
                 let rq = cpu_rq(cpu_id.data() as usize);
-                let (rq, _guard) = rq.self_lock();
+                let mut rq_guard = rq.self_lock();
+                let rq = &mut rq_guard.locked();
                 rq.is_current(pcb)
             } else {
                 false

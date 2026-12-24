@@ -1,12 +1,8 @@
 use core::intrinsics::unlikely;
 
-use alloc::sync::Arc;
-
-use crate::process::ProcessControlBlock;
-
 use super::{
     fair::{CfsRunQueue, FairSchedEntity},
-    CpuRunQueue, LoadWeight, SchedClass, SCHED_CAPACITY_SCALE, SCHED_CAPACITY_SHIFT,
+    LoadWeight, LockedRunQueue, SCHED_CAPACITY_SHIFT,
 };
 
 const RUNNABLE_AVG_Y_N_INV: [u32; 32] = [
@@ -164,54 +160,15 @@ impl SchedulerAvg {
         self.runnable_avg = self.runnable_sum as usize / divider;
         self.util_avg = self.util_sum as usize / divider;
     }
-
-    #[allow(dead_code)]
-    pub fn post_init_entity_util_avg(pcb: &Arc<ProcessControlBlock>) {
-        let se = pcb.sched_info().sched_entity();
-        let cfs_rq = se.cfs_rq();
-        let sa = &mut se.force_mut().avg;
-
-        // TODO: 这里和架构相关
-        let cpu_scale = SCHED_CAPACITY_SCALE;
-
-        let cap = (cpu_scale as isize - cfs_rq.avg.util_avg as isize) / 2;
-
-        if pcb.sched_info().sched_class() != SchedClass::Fair {
-            sa.last_update_time = cfs_rq.cfs_rq_clock_pelt();
-        }
-
-        if cap > 0 {
-            if cfs_rq.avg.util_avg != 0 {
-                sa.util_avg = cfs_rq.avg.util_avg * se.load.weight as usize;
-                sa.util_avg /= cfs_rq.avg.load_avg + 1;
-
-                if sa.util_avg as isize > cap {
-                    sa.util_avg = cap as usize;
-                }
-            } else {
-                sa.util_avg = cap as usize;
-            }
-        }
-
-        sa.runnable_avg = sa.util_avg;
-    }
 }
 
-impl CpuRunQueue {
+impl LockedRunQueue<'_> {
     pub fn rq_clock_pelt(&self) -> u64 {
-        self.clock_pelt - self.lost_idle_time
+        self.state.clock_pelt - self.state.lost_idle_time
     }
 }
 
 impl CfsRunQueue {
-    pub fn cfs_rq_clock_pelt(&self) -> u64 {
-        self.pelt_clock_with(|| {
-            let rq = self.rq();
-            assert!(rq.lock.is_locked());
-            rq.rq_clock_pelt()
-        })
-    }
-
     pub(super) fn pelt_clock_with(&self, source: impl FnOnce() -> u64) -> u64 {
         let now = if unlikely(self.throttled_count > 0) {
             self.throttled_clock_pelt

@@ -2,7 +2,7 @@ use core::sync::atomic::{AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 
 use crate::time::{clocksource::HZ, timer::clock};
 
-use super::CpuRunQueue;
+use super::LockedRunQueue;
 
 pub const FSHIFT: u32 = 11;
 pub const FIXED_1: u64 = 1 << FSHIFT;
@@ -86,22 +86,22 @@ pub(super) fn dec_nr_uninterruptible(delta: usize) {
     NR_UNINTERRUPTIBLE.fetch_sub(delta, Ordering::Relaxed);
 }
 
-pub fn calc_global_load_tick(rq: &mut CpuRunQueue) {
+pub fn calc_global_load_tick(rq: &mut LockedRunQueue<'_>) {
     let now = clock();
-    if now < rq.calc_load_update {
+    if now < rq.state.calc_load_update {
         return;
     }
 
     fold_active(rq);
-    rq.calc_load_update = rq.calc_load_update.saturating_add(LOAD_FREQ);
+    rq.state.calc_load_update = rq.state.calc_load_update.saturating_add(LOAD_FREQ);
 }
 
-pub(super) fn fold_active(rq: &mut CpuRunQueue) {
-    let nr_active = rq.nr_running() as isize + rq.nr_uninterruptible as isize;
-    let delta = nr_active - rq.calc_load_active;
+pub(super) fn fold_active(rq: &mut LockedRunQueue<'_>) {
+    let nr_active = rq.nr_running() as isize + rq.state.nr_uninterruptible as isize;
+    let delta = nr_active - rq.state.calc_load_active;
     if delta != 0 {
         CALC_LOAD_TASKS.fetch_add(delta, Ordering::SeqCst);
-        rq.calc_load_active = nr_active;
+        rq.state.calc_load_active = nr_active;
     }
 }
 

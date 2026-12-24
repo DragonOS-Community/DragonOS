@@ -92,7 +92,7 @@ fn task_is_idle(pcb: &Arc<ProcessControlBlock>) -> bool {
 }
 
 #[inline]
-pub(crate) fn rq_is_idle_cpu(rq: &CpuRunQueue) -> bool {
+pub(crate) fn rq_is_idle_cpu(rq: &LockedRunQueue<'_>) -> bool {
     task_is_idle(rq.current()) && rq.nr_running() == 0
 }
 
@@ -263,35 +263,35 @@ pub const SCHED_FEATURES: SchedFeature = SchedFeature::GENTLE_FAIR_SLEEPERS
 
 pub trait Scheduler {
     /// ## 加入当任务进入可运行状态时调用。它将调度实体（任务）放到红黑树中，增加nr_running变量的值。
-    fn enqueue(rq: &mut CpuRunQueue, pcb: &Arc<ProcessControlBlock>, flags: EnqueueFlag);
+    fn enqueue(rq: &mut LockedRunQueue<'_>, pcb: &Arc<ProcessControlBlock>, flags: EnqueueFlag);
 
     /// ## 当任务不再可运行时被调用，对应的调度实体被移出红黑树。它减少nr_running变量的值。
-    fn dequeue(rq: &mut CpuRunQueue, pcb: &Arc<ProcessControlBlock>, flags: DequeueFlag);
+    fn dequeue(rq: &mut LockedRunQueue<'_>, pcb: &Arc<ProcessControlBlock>, flags: DequeueFlag);
 
     /// ## 主动让出cpu，这个函数的行为基本上是出队，紧接着入队
-    fn yield_task(rq: &mut CpuRunQueue);
+    fn yield_task(rq: &mut LockedRunQueue<'_>);
 
     /// ## 检查进入可运行状态的任务能否抢占当前正在运行的任务
     fn check_preempt_current(
-        rq: &mut CpuRunQueue,
+        rq: &mut LockedRunQueue<'_>,
         pcb: &Arc<ProcessControlBlock>,
         flags: WakeupFlags,
     );
 
     /// ## 选择接下来最适合运行的任务
     #[allow(dead_code)]
-    fn pick_task(rq: &mut CpuRunQueue) -> Option<Arc<ProcessControlBlock>>;
+    fn pick_task(rq: &mut LockedRunQueue<'_>) -> Option<Arc<ProcessControlBlock>>;
 
     /// ## 选择接下来最适合运行的任务
-    fn pick_next_task(rq: &mut CpuRunQueue) -> Option<Arc<ProcessControlBlock>>;
+    fn pick_next_task(rq: &mut LockedRunQueue<'_>) -> Option<Arc<ProcessControlBlock>>;
 
     /// ## 被时间滴答函数调用，它可能导致进程切换。驱动了运行时抢占。
-    fn tick(rq: &mut CpuRunQueue, pcb: &Arc<ProcessControlBlock>, queued: bool);
+    fn tick(rq: &mut LockedRunQueue<'_>, pcb: &Arc<ProcessControlBlock>, queued: bool);
 
     /// ## 在进程fork时，如需加入cfs，则调用
     fn task_fork(pcb: Arc<ProcessControlBlock>);
 
-    fn put_prev_task(rq: &mut CpuRunQueue, prev: &Arc<ProcessControlBlock>);
+    fn put_prev_task(rq: &mut LockedRunQueue<'_>, prev: &Arc<ProcessControlBlock>);
 }
 
 #[derive(Debug)]
@@ -500,11 +500,51 @@ enum ReschedIpi {
 #[allow(dead_code)]
 #[derive(Debug)]
 pub struct CpuRunQueue {
-    lock: SpinLock<()>,
-    // Accessed under the rq lock. Only remote enqueue collects notifications.
-    resched_ipi: AtomicU8,
-
+    lock: SpinLock<RunQueueState>,
     cpu: ProcessorId,
+    cfs: Arc<CfsRunQueue>,
+    // Placement and accounting may sample these without the queue lock.
+    nr_running: AtomicUsize,
+    nr_iowait: AtomicUsize,
+    resched_ipi: AtomicU8,
+}
+
+/// Owns the lock until the queue transaction is complete.
+pub struct RunQueueGuard<'a> {
+    queue: &'a CpuRunQueue,
+    state: SpinLockGuard<'a, RunQueueState>,
+}
+
+impl RunQueueGuard<'_> {
+    #[inline]
+    pub fn locked(&mut self) -> LockedRunQueue<'_> {
+        LockedRunQueue {
+            queue: self.queue,
+            state: &mut self.state,
+        }
+    }
+}
+
+/// The guard lends the stable identity and unique state for one transaction.
+pub struct LockedRunQueue<'a> {
+    queue: &'a CpuRunQueue,
+    state: &'a mut RunQueueState,
+}
+
+// A borrowed transaction must stay on the CPU that masked interrupts.
+impl !Send for LockedRunQueue<'_> {}
+impl !Sync for LockedRunQueue<'_> {}
+
+impl core::ops::Deref for LockedRunQueue<'_> {
+    type Target = CpuRunQueue;
+
+    fn deref(&self) -> &CpuRunQueue {
+        self.queue
+    }
+}
+
+#[derive(Debug)]
+struct RunQueueState {
     clock_task: u64,
     clock: u64,
     prev_irq_time: u64,
@@ -514,23 +554,13 @@ pub struct CpuRunQueue {
     /// 过载
     overload: bool,
 
-    next_balance: u64,
-
-    /// Runnable count. Writers hold rq; placement may read an advisory snapshot.
-    nr_running: AtomicUsize,
-
     /// 被阻塞的任务数量
     nr_uninterruptible: usize,
-
-    /// 因 IO 阻塞而睡眠的任务数量（用于区分 iowait）
-    nr_iowait: AtomicUsize,
 
     /// 记录上次更新负载时间
     calc_load_update: u64,
     calc_load_active: isize,
 
-    /// CFS调度器
-    cfs: Arc<CfsRunQueue>,
     /// CPU-local active/blocked CFS queues in child-before-parent order.
     /// Weak payloads do not pin deleted CPU controller instances. Unique nodes
     /// are prepared by each CFS queue, not allocated during wakeup or tick.
@@ -541,7 +571,6 @@ pub struct CpuRunQueue {
 
     clock_pelt: u64,
     lost_idle_time: u64,
-    clock_idle: u64,
 
     stats: stats::RunQueueStats,
 
@@ -559,58 +588,55 @@ impl CpuRunQueue {
 
     pub fn new(cpu: ProcessorId) -> Self {
         Self {
-            lock: SpinLock::new(()),
             resched_ipi: AtomicU8::new(ReschedIpi::Immediate as u8),
             cpu,
-            clock_task: 0,
-            clock: 0,
-            prev_irq_time: 0,
-            prev_steal_time_rq: 0,
-            clock_updata_flags: ClockUpdataFlag::empty(),
-            overload: false,
-            next_balance: 0,
             nr_running: AtomicUsize::new(0),
-            nr_uninterruptible: 0,
             nr_iowait: AtomicUsize::new(0),
-            calc_load_update: clock() + (5 * HZ + 1),
-            calc_load_active: 0,
             cfs: Arc::new(CfsRunQueue::new()),
-            cfs_pelt_queues: pelt_list::PeltList::default(),
-            rt: realtime::RealtimeRunQueue::new(),
-            runnable_stop: None,
-            clock_pelt: 0,
-            lost_idle_time: 0,
-            clock_idle: 0,
-            stats: stats::RunQueueStats::default(),
-            current: None,
-            idle: Weak::new(),
+            lock: SpinLock::new(RunQueueState {
+                clock_task: 0,
+                clock: 0,
+                prev_irq_time: 0,
+                prev_steal_time_rq: 0,
+                clock_updata_flags: ClockUpdataFlag::empty(),
+                overload: false,
+                nr_uninterruptible: 0,
+                calc_load_update: clock() + (5 * HZ + 1),
+                calc_load_active: 0,
+                cfs_pelt_queues: pelt_list::PeltList::default(),
+                rt: realtime::RealtimeRunQueue::new(),
+                runnable_stop: None,
+                clock_pelt: 0,
+                lost_idle_time: 0,
+                stats: stats::RunQueueStats::default(),
+                current: None,
+                idle: Weak::new(),
+            }),
         }
     }
 
-    /// Save local IRQ state while holding the runqueue lock.
-    #[allow(clippy::mut_from_ref)]
-    pub fn self_lock(&self) -> (&mut Self, SpinLockGuard<'_, ()>) {
-        let guard = self.lock.lock_irqsave();
-        (self.force_mut_locked(), guard)
+    /// Mask local interrupts until the queue transaction ends.
+    pub fn self_lock(&self) -> RunQueueGuard<'_> {
+        RunQueueGuard {
+            queue: self,
+            state: self.lock.lock_irqsave(),
+        }
     }
 
-    /// The scheduler keeps IRQs masked across the entire rq transaction.
-    #[allow(clippy::mut_from_ref)]
-    fn lock_irq_disabled(&self) -> (&mut Self, SpinLockGuard<'_, ()>) {
+    fn lock_irq_disabled(&self) -> RunQueueGuard<'_> {
         debug_assert!(!CurrentIrqArch::is_irq_enabled());
         // SAFETY: Scheduler transactions release the rq before restoring IRQs.
-        let guard = unsafe { self.lock.lock_irq_disabled() };
-        (self.force_mut_locked(), guard)
+        RunQueueGuard {
+            queue: self,
+            state: unsafe { self.lock.lock_irq_disabled() },
+        }
     }
 
-    /// Task placement holds pi_lock_irqsave through the rq transaction.
-    /// Tie the nested guard to both borrows so it cannot outlive that mask.
-    #[inline]
-    #[allow(clippy::mut_from_ref)]
+    /// The PI guard keeps interrupts masked for the nested transaction.
     pub(crate) fn lock_under_pi<'a>(
         &'a self,
         _pi: &'a SpinLockGuard<'_, PiProtected>,
-    ) -> (&'a mut Self, SpinLockGuard<'a, ()>) {
+    ) -> RunQueueGuard<'a> {
         self.lock_irq_disabled()
     }
 
@@ -628,39 +654,46 @@ impl CpuRunQueue {
     /// runqueue lock, so diagnostic code must never spin waiting for it.
     pub(crate) fn try_current_task(&self) -> Option<Arc<ProcessControlBlock>> {
         let guard = self.lock.try_lock_irqsave().ok()?;
-        let current = self.current.clone();
+        let current = guard.current.clone();
         drop(guard);
         current
     }
 
-    #[allow(clippy::mut_from_ref)]
-    fn force_mut(&self) -> &mut Self {
-        unsafe { (self as *const Self as *mut Self).as_mut().unwrap() }
+    pub fn cfs_rq(&self) -> Arc<CfsRunQueue> {
+        self.cfs.clone()
     }
 
-    /// 仅允许在已经持有 rq 锁的路径中使用。
-    #[allow(clippy::mut_from_ref)]
-    pub fn force_mut_locked(&self) -> &mut Self {
-        assert!(
-            self.lock.is_locked(),
-            "rq must be locked before mutable access"
-        );
-        self.force_mut()
+    /// Snapshot the number of tasks waiting for I/O.
+    #[inline]
+    pub fn nr_iowait(&self) -> usize {
+        self.nr_iowait.load(Ordering::Relaxed)
     }
 
+    pub fn dec_nr_iowait(&self) {
+        let result = self
+            .nr_iowait
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |nr| nr.checked_sub(1));
+        debug_assert!(result.is_ok(), "nr_iowait underflow");
+    }
+}
+
+impl LockedRunQueue<'_> {
     pub fn enqueue_task(&mut self, pcb: &Arc<ProcessControlBlock>, flags: EnqueueFlag) {
         if !flags.contains(EnqueueFlag::ENQUEUE_NOCLOCK) {
             self.update_rq_clock();
         }
 
         if !flags.contains(EnqueueFlag::ENQUEUE_RESTORE) {
-            pcb.sched_info().sched_stat.enqueue(self.clock);
+            pcb.sched_info().sched_stat.enqueue(self.state.clock);
         }
 
         match pcb.sched_info().sched_class() {
             SchedClass::Stop => {
-                assert!(self.runnable_stop.is_none(), "duplicate stop task on rq");
-                self.runnable_stop = Some(pcb.clone());
+                assert!(
+                    self.state.runnable_stop.is_none(),
+                    "duplicate stop task on rq"
+                );
+                self.state.runnable_stop = Some(pcb.clone());
                 self.add_nr_running(1);
             }
             SchedClass::Realtime => RealtimeScheduler::enqueue(self, pcb, flags),
@@ -679,14 +712,19 @@ impl CpuRunQueue {
         }
 
         if !flags.contains(DequeueFlag::DEQUEUE_SAVE) {
+            let state = &mut *self.state;
             pcb.sched_info()
                 .sched_stat
-                .dequeue(&mut self.stats, self.clock);
+                .dequeue(&mut state.stats, state.clock);
         }
 
         match pcb.sched_info().sched_class() {
             SchedClass::Stop => {
-                let queued = self.runnable_stop.take().expect("missing stop task on rq");
+                let queued = self
+                    .state
+                    .runnable_stop
+                    .take()
+                    .expect("missing stop task on rq");
                 assert!(Arc::ptr_eq(&queued, pcb));
                 self.sub_nr_running(1);
             }
@@ -700,9 +738,9 @@ impl CpuRunQueue {
     /// elapsed task time against the same rq clock used by the other classes.
     fn account_stop_runtime(&self, task: &ProcessControlBlock) {
         let se = task.sched_info().sched_entity();
-        let delta = self.clock_task.saturating_sub(se.exec_start);
+        let delta = self.state.clock_task.saturating_sub(se.exec_start);
         let se = se.force_mut();
-        se.exec_start = self.clock_task;
+        se.exec_start = self.state.clock_task;
         se.sum_exec_runtime += delta;
         task.add_sum_exec_runtime(delta);
         task.account_cgroup_runtime(delta);
@@ -728,7 +766,7 @@ impl CpuRunQueue {
     ) {
         match class {
             SchedClass::Stop => {
-                pcb.sched_info().sched_entity().force_mut().exec_start = self.clock_task
+                pcb.sched_info().sched_entity().force_mut().exec_start = self.state.clock_task
             }
             SchedClass::Realtime => RealtimeScheduler::set_next_task(self, pcb),
             SchedClass::Fair => CompletelyFairScheduler::set_next_task(self, pcb),
@@ -768,6 +806,7 @@ impl CpuRunQueue {
         if new_class == SchedClass::Realtime
             && new_prio > old_prio
             && self
+                .state
                 .rt
                 .highest_prio()
                 .is_some_and(|highest| highest < new_prio as usize)
@@ -815,7 +854,7 @@ impl CpuRunQueue {
     #[inline]
     fn suppress_wakeup(&self, current: SchedClass, waking: SchedClass) -> bool {
         match waking {
-            SchedClass::Realtime => self.rt.is_throttled(),
+            SchedClass::Realtime => self.state.rt.is_throttled(),
             SchedClass::Fair => {
                 current == SchedClass::Idle
                     && self.nr_running() == 0
@@ -900,7 +939,8 @@ impl CpuRunQueue {
         if current.sched_info().on_rq() == OnRq::Queued
             && current.flags().contains(ProcessFlags::NEED_SCHEDULE)
         {
-            self.clock_updata_flags
+            self.state
+                .clock_updata_flags
                 .insert(ClockUpdataFlag::RQCF_REQ_SKIP);
         }
     }
@@ -921,27 +961,10 @@ impl CpuRunQueue {
     }
 
     #[inline]
-    pub fn cfs_rq(&self) -> Arc<CfsRunQueue> {
-        self.cfs.clone()
-    }
-
-    /// 获取因 IO 阻塞而睡眠的任务数量
-    #[inline]
-    pub fn nr_iowait(&self) -> usize {
-        self.nr_iowait.load(Ordering::Relaxed)
-    }
-
-    pub fn dec_nr_iowait(&self) {
-        let result = self
-            .nr_iowait
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |nr| nr.checked_sub(1));
-        debug_assert!(result.is_ok(), "nr_iowait underflow");
-    }
-
-    /// 更新rq时钟
     pub fn update_rq_clock(&mut self) {
         // 需要跳过这次时钟更新
         if self
+            .state
             .clock_updata_flags
             .contains(ClockUpdataFlag::RQCF_ACT_SKIP)
         {
@@ -950,42 +973,42 @@ impl CpuRunQueue {
 
         // The caller holds the target rq lock with local IRQs disabled.
         let clock = SchedClock::rq_clock_irq_disabled(self.cpu);
-        if clock < self.clock {
+        if clock < self.state.clock {
             return;
         }
 
-        let delta = clock - self.clock;
-        self.clock += delta;
-        // error!("clock {}", self.clock);
+        let delta = clock - self.state.clock;
+        self.state.clock += delta;
+        // error!("clock {}", self.state.clock);
         self.update_rq_clock_task(delta);
     }
 
     /// 更新任务时钟
     pub fn update_rq_clock_task(&mut self, mut delta: u64) {
-        let mut irq_delta = irq_time_read(self.cpu) - self.prev_irq_time;
+        let mut irq_delta = irq_time_read(self.cpu) - self.state.prev_irq_time;
         compiler_fence(Ordering::SeqCst);
 
         if irq_delta > delta {
             irq_delta = delta;
         }
 
-        self.prev_irq_time += irq_delta;
+        self.state.prev_irq_time += irq_delta;
 
         delta -= irq_delta;
 
         if let Some(total) = cputime::steal_clock(self.cpu) {
-            delta -= cputime::rq_steal_time(total, &mut self.prev_steal_time_rq, delta);
+            delta -= cputime::rq_steal_time(total, &mut self.state.prev_steal_time_rq, delta);
         }
 
         // todo: psi?
 
         compiler_fence(Ordering::SeqCst);
-        self.clock_task += delta;
+        self.state.clock_task += delta;
         compiler_fence(Ordering::SeqCst);
         // This platform currently models CPU and frequency capacity as 1024.
         // Linux's scaled PELT delta is therefore exactly task-clock delta,
         // including idle time. No capacity-induced lost idle time exists.
-        self.clock_pelt = self.clock_task;
+        self.state.clock_pelt = self.state.clock_task;
     }
 
     pub fn calculate_global_load_tick(&mut self) {
@@ -999,11 +1022,11 @@ impl CpuRunQueue {
         let prev = self.nr_running();
         let next = prev + count;
         self.nr_running.store(next, Ordering::Relaxed);
-        if prev == 0 && next != 0 && self.current.as_ref().is_some_and(task_is_idle) {
+        if prev == 0 && next != 0 && self.state.current.as_ref().is_some_and(task_is_idle) {
             idle.clear(self.cpu);
         }
-        if prev < 2 && next >= 2 && !self.overload {
-            self.overload = true;
+        if prev < 2 && next >= 2 && !self.state.overload {
+            self.state.overload = true;
         }
     }
 
@@ -1016,29 +1039,26 @@ impl CpuRunQueue {
         let next = self.nr_running() - count;
         self.nr_running.store(next, Ordering::Relaxed);
         loadavg::dec_nr_running(count);
-        if next < 2 && self.overload {
-            self.overload = false;
+        if next < 2 && self.state.overload {
+            self.state.overload = false;
         }
     }
 
     pub fn dec_nr_uninterruptible(&mut self) {
-        if self.nr_uninterruptible > 0 {
-            self.nr_uninterruptible -= 1;
+        if self.state.nr_uninterruptible > 0 {
+            self.state.nr_uninterruptible -= 1;
             loadavg::dec_nr_uninterruptible(1);
         }
-    }
-
-    /// 在运行idle？
-    pub fn sched_idle_rq(&self) -> bool {
-        let nr_running = self.nr_running();
-        unlikely(nr_running == self.cfs.idle_h_nr_running as usize && nr_running > 0)
     }
 
     #[inline]
     fn current(&self) -> &Arc<ProcessControlBlock> {
         // Borrow only under the rq lock. A diagnostic snapshot that
         // outlives the lock must take its own reference.
-        self.current.as_ref().expect("runqueue has no current task")
+        self.state
+            .current
+            .as_ref()
+            .expect("runqueue has no current task")
     }
 
     #[inline]
@@ -1048,17 +1068,17 @@ impl CpuRunQueue {
 
     #[inline]
     pub(crate) fn set_current(&mut self, pcb: &Arc<ProcessControlBlock>) {
-        self.current = Some(pcb.clone());
+        self.state.current = Some(pcb.clone());
     }
 
     #[inline]
     pub fn set_idle(&mut self, pcb: Weak<ProcessControlBlock>) {
-        self.idle = pcb;
+        self.state.idle = pcb;
     }
 
     #[inline]
     pub fn clock_task(&self) -> u64 {
-        self.clock_task
+        self.state.clock_task
     }
 
     /// 重新调度当前进程
@@ -1095,9 +1115,9 @@ impl CpuRunQueue {
         // its bandwidth.
         RealtimeScheduler::update_bandwidth(self, prev.sched_info().sched_class());
 
-        let mut next = self.runnable_stop.clone();
+        let mut next = self.state.runnable_stop.clone();
 
-        if next.is_none() && self.rt.nr_running() > 0 {
+        if next.is_none() && self.state.rt.nr_running() > 0 {
             next = RealtimeScheduler::pick_next_task(self);
         }
 
@@ -1109,14 +1129,15 @@ impl CpuRunQueue {
             && !task_is_idle(prev)
             && prev.sched_info().state().is_runnable()
             && prev.sched_info().on_rq() == OnRq::Queued
-            && !(prev.sched_info().sched_class() == SchedClass::Realtime && self.rt.is_throttled())
+            && !(prev.sched_info().sched_class() == SchedClass::Realtime
+                && self.state.rt.is_throttled())
             && !(prev.sched_info().sched_class() == SchedClass::Fair
                 && CompletelyFairScheduler::task_throttled(prev))
         {
             next = Some(prev.clone());
         }
 
-        let next = next.unwrap_or_else(|| self.idle.upgrade().unwrap());
+        let next = next.unwrap_or_else(|| self.state.idle.upgrade().unwrap());
 
         if !Arc::ptr_eq(prev, &next) {
             match (
@@ -1247,9 +1268,10 @@ pub(crate) fn scheduler_tick(
     // 获取当前CPU的请求队列
     let rq = cpu_rq(cpu_idx);
 
-    let (rq, guard) = rq.lock_irq_disabled();
+    let mut guard = rq.lock_irq_disabled();
+    let rq = &mut guard.locked();
 
-    // Task switches publish rq.current with local interrupts masked.
+    // Task switches publish rq.state.current with local interrupts masked.
     debug_assert!(rq.is_current(current));
 
     // 更新请求队列时钟
@@ -1353,15 +1375,17 @@ fn schedule_switch(sched_mod: SchedMode, prev: Arc<ProcessControlBlock>) {
 
     // TODO: hrtick_clear(rq);
 
-    let (rq, guard) = rq.lock_irq_disabled();
+    let mut guard = rq.lock_irq_disabled();
+    let rq = &mut guard.locked();
     // 对标 Linux __schedule() rq_lock 后的 smp_mb__after_spinlock()：
     // x86_64 (TSO) 上 spinlock 已含 full barrier，此处为冗余；RISC-V 上必要。
     fence(Ordering::SeqCst);
 
-    rq.clock_updata_flags = ClockUpdataFlag::from_bits_truncate(rq.clock_updata_flags.bits() << 1);
+    rq.state.clock_updata_flags =
+        ClockUpdataFlag::from_bits_truncate(rq.state.clock_updata_flags.bits() << 1);
 
     rq.update_rq_clock();
-    rq.clock_updata_flags = ClockUpdataFlag::RQCF_UPDATE;
+    rq.state.clock_updata_flags = ClockUpdataFlag::RQCF_UPDATE;
 
     // 对标 Linux __schedule() 的 prev_state 检查：
     //   Linux 条件: (!(sched_mode & SM_MASK_PREEMPT) && prev_state)
@@ -1397,7 +1421,7 @@ fn schedule_switch(sched_mod: SchedMode, prev: Arc<ProcessControlBlock>) {
             if prev.sched_info().on_rq() == OnRq::Queued {
                 // sched_contributes_to_load 在 deactivate_task 之前
                 if prev_state.contributes_to_load() {
-                    rq.nr_uninterruptible += 1;
+                    rq.state.nr_uninterruptible += 1;
                     loadavg::inc_nr_uninterruptible(1);
                 }
 
@@ -1476,10 +1500,13 @@ fn schedule_switch(sched_mod: SchedMode, prev: Arc<ProcessControlBlock>) {
         // A preempted task stays queued. A sleeping or migrating task has
         // already left this rq and will open a new interval on activation.
         if !prev_idle && prev.sched_info().on_rq() == OnRq::Queued {
-            prev.sched_info().sched_stat.enqueue(rq.clock);
+            prev.sched_info().sched_stat.enqueue(rq.state.clock);
         }
         if !next_idle {
-            next.sched_info().sched_stat.arrive(&mut rq.stats, rq.clock);
+            let state = &mut *rq.state;
+            next.sched_info()
+                .sched_stat
+                .arrive(&mut state.stats, state.clock);
         }
         // The switch handoff owns prev until the old stack is inactive,
         // so replacing the slot cannot release the last reference here.
@@ -1628,7 +1655,8 @@ pub(crate) fn enqueue_task_on_cpu(
     pcb.sched_info().set_on_cpu(Some(target_cpu));
 
     let rq = cpu_rq(target_cpu.data() as usize);
-    let (rq, guard) = rq.lock_under_pi(pi);
+    let mut guard = rq.lock_under_pi(pi);
+    let rq = &mut guard.locked();
     let remote = target_cpu != smp_get_processor_id();
     if remote {
         rq.resched_ipi
@@ -1675,7 +1703,8 @@ pub(crate) fn request_task_migration(
     }
 
     let rq = cpu_rq(src_cpu.data() as usize);
-    let (rq, _guard) = rq.lock_under_pi(pi);
+    let mut rq_guard = rq.lock_under_pi(pi);
+    let rq = &mut rq_guard.locked();
 
     rq.update_rq_clock();
 
@@ -1697,7 +1726,7 @@ pub(crate) fn request_task_migration(
             DequeueFlag::DEQUEUE_MOVE | DequeueFlag::DEQUEUE_NOCLOCK,
         );
         crate::process::rseq::Rseq::on_migrate(pcb);
-        drop(_guard);
+        drop(rq_guard);
 
         pcb.sched_info().wait_until_not_running();
         enqueue_task_on_cpu(pcb, dest_cpu, WakeupFlags::WF_MIGRATED, pi);
@@ -1802,7 +1831,8 @@ pub fn sched_yield() {
 
     let pcb = ProcessManager::current_pcb();
     let rq = cpu_rq(pcb.sched_info().on_cpu().unwrap_or(current_cpu_id()).data() as usize);
-    let (rq, guard) = rq.self_lock();
+    let mut guard = rq.self_lock();
+    let rq = &mut guard.locked();
 
     // TODO: schedstat_inc(rq->yld_count);
 
@@ -1844,28 +1874,29 @@ mod tests {
 
     #[test]
     fn rq_load_snapshot_does_not_wait_for_held_runqueue_lock() {
-        let mut rq = CpuRunQueue::new(ProcessorId::new(0));
+        let queue = CpuRunQueue::new(ProcessorId::new(0));
+        let mut guard = queue.self_lock();
+        let mut rq = guard.locked();
         // Balance the global accounting before returning from this test.
         rq.add_nr_running(2);
-        {
-            let _guard = rq.lock.lock_irqsave();
-            assert_eq!(rq.nr_running(), 2);
-        }
+        assert_eq!(queue.nr_running(), 2);
         rq.sub_nr_running(2);
         assert_eq!(rq.nr_running(), 0);
     }
 
     #[test]
     fn rq_overload_clears_after_nr_running_drops_below_two() {
-        let mut rq = CpuRunQueue::new(ProcessorId::new(0));
+        let queue = CpuRunQueue::new(ProcessorId::new(0));
+        let mut guard = queue.self_lock();
+        let mut rq = guard.locked();
         let global_before = loadavg::nr_running();
 
         rq.add_nr_running(2);
-        assert!(rq.overload);
+        assert!(rq.state.overload);
         assert_eq!(rq.nr_running(), 2);
 
         rq.sub_nr_running(1);
-        assert!(!rq.overload);
+        assert!(!rq.state.overload);
         assert_eq!(rq.nr_running(), 1);
 
         assert_eq!(loadavg::nr_running(), global_before + 1);

@@ -7,7 +7,9 @@ use crate::{
     time::clocksource::HZ,
 };
 
-use super::{CpuRunQueue, DequeueFlag, EnqueueFlag, PrioUtil, SchedClass, Scheduler, WakeupFlags};
+use super::{
+    DequeueFlag, EnqueueFlag, LockedRunQueue, PrioUtil, SchedClass, Scheduler, WakeupFlags,
+};
 
 /// Match Linux's default root realtime bandwidth: reserve 5% of each CPU for
 /// non-RT work in every one-second period.
@@ -427,25 +429,27 @@ impl RealtimeScheduler {
     }
 
     /// Bring the local RT bandwidth state up to date under the rq lock.
-    pub fn update_bandwidth(rq: &mut CpuRunQueue, current_class: SchedClass) {
-        let was_throttled = rq.rt.is_throttled();
+    pub fn update_bandwidth(rq: &mut LockedRunQueue<'_>, current_class: SchedClass) {
+        let was_throttled = rq.state.rt.is_throttled();
         if current_class == SchedClass::Realtime {
-            let delta = rq.rt.update_current(rq.clock_task, rq.clock);
+            let state = &mut *rq.state;
+            let delta = state.rt.update_current(state.clock_task, state.clock);
             let task = rq.current();
             task.add_sum_exec_runtime(delta);
             task.account_cgroup_runtime(delta);
         } else {
-            rq.rt.update_period(rq.clock);
+            let state = &mut *rq.state;
+            state.rt.update_period(state.clock);
         }
 
-        if !was_throttled && rq.rt.is_throttled() {
+        if !was_throttled && rq.state.rt.is_throttled() {
             // Match Linux's dequeue_top_rt_rq(): throttled RT tasks stay on
             // their class queue but no longer contribute to the top-level rq.
-            let nr_running = rq.rt.nr_running();
+            let nr_running = rq.state.rt.nr_running();
             rq.sub_nr_running(nr_running);
             rq.resched_current();
-        } else if was_throttled && !rq.rt.is_throttled() {
-            let nr_running = rq.rt.nr_running();
+        } else if was_throttled && !rq.state.rt.is_throttled() {
+            let nr_running = rq.state.rt.nr_running();
             rq.add_nr_running(nr_running);
             if nr_running > 0 {
                 rq.resched_current();
@@ -455,11 +459,12 @@ impl RealtimeScheduler {
 
     /// Start charging the selected realtime task on this runqueue.
     pub fn set_next_task(
-        rq: &mut super::CpuRunQueue,
+        rq: &mut LockedRunQueue<'_>,
         _pcb: &alloc::sync::Arc<crate::process::ProcessControlBlock>,
     ) {
-        rq.rt.set_current(rq.clock_task);
-        if rq.rt.is_throttled() {
+        let state = &mut *rq.state;
+        state.rt.set_current(state.clock_task);
+        if rq.state.rt.is_throttled() {
             // This is reachable when a running Fair task is changed to RT on
             // an already-throttled rq. Charge its bounded tail, then switch it
             // out instead of letting the policy transaction bypass bandwidth.
@@ -469,38 +474,39 @@ impl RealtimeScheduler {
 }
 
 impl Scheduler for RealtimeScheduler {
-    fn enqueue(rq: &mut CpuRunQueue, pcb: &Arc<ProcessControlBlock>, flags: EnqueueFlag) {
+    fn enqueue(rq: &mut LockedRunQueue<'_>, pcb: &Arc<ProcessControlBlock>, flags: EnqueueFlag) {
         let current_class = rq.current().sched_info().sched_class();
         Self::update_bandwidth(rq, current_class);
         if flags.contains(EnqueueFlag::ENQUEUE_HEAD) {
-            rq.rt.enqueue_head(pcb.clone());
+            rq.state.rt.enqueue_head(pcb.clone());
         } else {
-            rq.rt.enqueue_tail(pcb.clone());
+            rq.state.rt.enqueue_tail(pcb.clone());
         }
-        if !rq.rt.is_throttled() {
+        if !rq.state.rt.is_throttled() {
             rq.add_nr_running(1);
         }
     }
 
-    fn dequeue(rq: &mut CpuRunQueue, pcb: &Arc<ProcessControlBlock>, _flags: DequeueFlag) {
-        if rq.rt.dequeue(pcb) && !rq.rt.is_throttled() {
+    fn dequeue(rq: &mut LockedRunQueue<'_>, pcb: &Arc<ProcessControlBlock>, _flags: DequeueFlag) {
+        if rq.state.rt.dequeue(pcb) && !rq.state.rt.is_throttled() {
             rq.sub_nr_running(1);
         }
     }
 
-    fn yield_task(rq: &mut CpuRunQueue) {
-        let curr = rq
+    fn yield_task(rq: &mut LockedRunQueue<'_>) {
+        let state = &mut *rq.state;
+        let curr = state
             .current
             .as_ref()
             .expect("RT yield without a current task");
         debug_assert_eq!(curr.sched_info().sched_class(), SchedClass::Realtime);
-        if rq.rt.requeue_to_tail(curr) {
+        if state.rt.requeue_to_tail(curr) {
             rq.resched_current();
         }
     }
 
     fn check_preempt_current(
-        rq: &mut CpuRunQueue,
+        rq: &mut LockedRunQueue<'_>,
         pcb: &Arc<ProcessControlBlock>,
         _flags: WakeupFlags,
     ) {
@@ -514,21 +520,21 @@ impl Scheduler for RealtimeScheduler {
         }
     }
 
-    fn pick_task(rq: &mut CpuRunQueue) -> Option<Arc<ProcessControlBlock>> {
+    fn pick_task(rq: &mut LockedRunQueue<'_>) -> Option<Arc<ProcessControlBlock>> {
         RealtimeScheduler::pick_next_task(rq)
     }
 
-    fn pick_next_task(rq: &mut CpuRunQueue) -> Option<Arc<ProcessControlBlock>> {
-        if rq.rt.is_throttled() {
+    fn pick_next_task(rq: &mut LockedRunQueue<'_>) -> Option<Arc<ProcessControlBlock>> {
+        if rq.state.rt.is_throttled() {
             return None;
         }
-        rq.rt.pick_next()
+        rq.state.rt.pick_next()
     }
 
-    fn tick(rq: &mut CpuRunQueue, pcb: &Arc<ProcessControlBlock>, _queued: bool) {
+    fn tick(rq: &mut LockedRunQueue<'_>, pcb: &Arc<ProcessControlBlock>, _queued: bool) {
         debug_assert_eq!(pcb.sched_info().sched_class(), SchedClass::Realtime);
 
-        let Some(highest) = rq.rt.highest_prio() else {
+        let Some(highest) = rq.state.rt.highest_prio() else {
             return;
         };
 
@@ -553,15 +559,15 @@ impl Scheduler for RealtimeScheduler {
         // run next.
         pcb.sched_info()
             .set_rr_time_slice_remaining(RR_TIMESLICE_TICKS);
-        if rq.rt.requeue_to_tail_if_peer(pcb) {
+        if rq.state.rt.requeue_to_tail_if_peer(pcb) {
             rq.resched_current();
         }
     }
 
     fn task_fork(_pcb: Arc<ProcessControlBlock>) {}
 
-    fn put_prev_task(rq: &mut CpuRunQueue, _prev: &Arc<ProcessControlBlock>) {
+    fn put_prev_task(rq: &mut LockedRunQueue<'_>, _prev: &Arc<ProcessControlBlock>) {
         Self::update_bandwidth(rq, SchedClass::Realtime);
-        rq.rt.clear_current();
+        rq.state.rt.clear_current();
     }
 }

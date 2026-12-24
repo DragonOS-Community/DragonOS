@@ -1221,13 +1221,27 @@ pub enum OnRq {
 }
 
 /// A sub-tick runtime check must not charge a tick or advance PELT twice.
-pub(crate) fn check_fair_runtime(cpu: ProcessorId, current: &Arc<ProcessControlBlock>) {
+pub(crate) fn check_fair_runtime(
+    cpu: ProcessorId,
+    current: &Arc<ProcessControlBlock>,
+    start: u64,
+    user: bool,
+) {
     let owner = cpu_rq(cpu.data() as usize);
     let mut guard = owner.lock_irq_disabled();
     let mut rq = guard.locked();
     if rq.is_current(current) && current.sched_info().sched_class() == SchedClass::Fair {
         rq.update_rq_clock();
         CompletelyFairScheduler::update_current_chain(&rq, current);
+        // A stale timer may straddle a switch. Limit the sample to both
+        // the armed interval and the current uninterrupted execution.
+        let delta = rq
+            .clock_task()
+            .saturating_sub(start)
+            .min(current.sched_info().sched_entity.current_slice_runtime());
+        drop(guard);
+        // CPU timers may signal a task and acquire a runqueue lock.
+        cputime::account_partial_tick(current, user, delta);
     }
 }
 

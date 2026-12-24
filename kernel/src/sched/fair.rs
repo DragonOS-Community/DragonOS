@@ -230,6 +230,13 @@ impl FairSchedEntity {
     pub(crate) fn exec_start(&self) -> u64 {
         self.exec_start.load(Ordering::Relaxed)
     }
+
+    pub(super) fn current_slice_runtime(&self) -> u64 {
+        self.sum_exec_runtime()
+            .saturating_sub(self.prev_sum_exec_runtime.load(Ordering::Relaxed))
+    }
+
+    #[inline]
     pub(crate) fn sum_exec_runtime(&self) -> u64 {
         self.sum_exec_runtime.load(Ordering::Relaxed)
     }
@@ -849,10 +856,7 @@ impl CfsState {
     }
 
     pub fn check_preempt_tick(&mut self, rq: &LockedRunQueue<'_>, curr: &Arc<FairSchedEntity>) {
-        let delta_exec = curr
-            .sum_exec_runtime
-            .load(Ordering::Relaxed)
-            .saturating_sub(curr.prev_sum_exec_runtime.load(Ordering::Relaxed));
+        let delta_exec = curr.current_slice_runtime();
 
         if delta_exec < SYSCTL_SHCED_MIN_GRANULARITY.load(Ordering::SeqCst) {
             return;
@@ -985,7 +989,11 @@ impl CfsState {
     #[inline]
     fn check_short_grant(&self, rq: &LockedRunQueue<'_>) {
         if self.runtime_enabled {
-            crate::time::deadline::check_runtime_after(rq.cpu(), self.runtime_remaining);
+            crate::time::deadline::check_runtime_after(
+                rq.cpu(),
+                self.runtime_remaining,
+                rq.clock_task(),
+            );
         }
     }
 }

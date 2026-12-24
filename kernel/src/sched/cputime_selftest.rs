@@ -64,6 +64,13 @@ fn irq_balance() -> bool {
         && stat.remaining_tick_time(10, 1) == 9
 }
 
+fn partial_tick() -> bool {
+    let stat = KernelCpuStat::new();
+    stat.prepaid_task.store(3, Ordering::Relaxed);
+    stat.charge_softirq(2);
+    stat.remaining_tick_time(10, 1) == 4 && stat.remaining_tick_time(10, 0) == 10
+}
+
 fn nested_tick() -> bool {
     let stat = KernelCpuStat::new();
     stat.charge_softirq(5);
@@ -131,6 +138,7 @@ pub(crate) fn run_virtual_time_selftests() -> (usize, usize, String) {
         ("rq_bounded", rq_bounded()),
         ("rq_reset", rq_reset()),
         ("irq_balance", irq_balance()),
+        ("partial_tick", partial_tick()),
         ("nested_tick", nested_tick()),
         #[cfg(target_arch = "x86_64")]
         ("idle_interval", idle_interval()),

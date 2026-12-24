@@ -132,6 +132,7 @@ pub struct KernelCpuStat {
     irq_total: AtomicU64,
     pending_hardirq: AtomicU64,
     pending_softirq: AtomicU64,
+    prepaid_task: AtomicU64,
 }
 
 impl KernelCpuStat {
@@ -143,6 +144,7 @@ impl KernelCpuStat {
             irq_total: AtomicU64::new(0),
             pending_hardirq: AtomicU64::new(0),
             pending_softirq: AtomicU64::new(0),
+            prepaid_task: AtomicU64::new(0),
         }
     }
 
@@ -290,7 +292,13 @@ impl KernelCpuStat {
         let hard = self.consume_irq(&self.pending_hardirq, CpuUsageStat::Irq, limit);
         let soft = self.consume_irq(&self.pending_softirq, CpuUsageStat::Softirq, limit - hard);
         // Rounding can make the other time exceed the entire tick budget.
-        budget.saturating_sub(steal + hard + soft)
+        let prepaid = self.prepaid_task.load(Ordering::Relaxed);
+        if prepaid != 0 {
+            self.prepaid_task.store(0, Ordering::Relaxed);
+        }
+        budget
+            .saturating_sub(steal + hard + soft)
+            .saturating_sub(prepaid)
     }
 
     fn account_idle(&self, iowait: usize, delta: u64) {
@@ -332,6 +340,20 @@ impl KernelCpuStat {
         }
         pcb.account_cgroup_cputime(user, delta);
         pcb.account_itimers(user, delta);
+    }
+}
+
+/// A short grant can expire entirely between ticks. Classify its actual
+/// task time now and deduct it from the next regular or idle sample.
+pub(crate) fn account_partial_tick(pcb: &Arc<ProcessControlBlock>, user: bool, delta: u64) {
+    debug_assert!(!CurrentIrqArch::is_irq_enabled());
+    let cpu = smp_get_processor_id();
+    let stat = kcpustat_cpu(cpu);
+    let paid = stat.prepaid_task.load(Ordering::Relaxed);
+    let charge = delta.min((TICK_NESC as u64).saturating_sub(paid));
+    if charge != 0 {
+        stat.prepaid_task.store(paid + charge, Ordering::Relaxed);
+        stat.account_task(cpu, pcb, user, charge);
     }
 }
 

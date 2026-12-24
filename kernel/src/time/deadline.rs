@@ -87,6 +87,7 @@ struct Queue {
     next_tick: u64,
     // One advisory accounting boundary per CPU. It owns no task references.
     runtime_check: u64,
+    runtime_start: u64,
     #[cfg(target_arch = "x86_64")]
     idle_wake: Option<u64>,
     pending: DeadlineQueue,
@@ -98,6 +99,7 @@ impl Queue {
             servicing: false,
             next_tick: 0,
             runtime_check: u64::MAX,
+            runtime_start: 0,
             #[cfg(target_arch = "x86_64")]
             idle_wake: None,
             pending: DeadlineQueue::new(),
@@ -468,7 +470,7 @@ pub(crate) fn cancel_local_cpu_start() {
 /// share the earliest check. A context switch may make it early, but the
 /// handler always re-evaluates the actual running task under its rq lock.
 #[inline]
-pub(crate) fn check_runtime_after(cpu: ProcessorId, remaining: i64) {
+pub(crate) fn check_runtime_after(cpu: ProcessorId, remaining: i64, start: u64) {
     if remaining <= 0 || remaining >= TICK_NS as i64 || !supported_on(cpu) {
         return;
     }
@@ -482,6 +484,7 @@ pub(crate) fn check_runtime_after(cpu: ProcessorId, remaining: i64) {
     }
     let previous = queue.next_deadline();
     queue.runtime_check = deadline;
+    queue.runtime_start = start;
     let notify = queue.commit_change(previous, cpu, smp_get_processor_id());
     drop(guard);
     if let Some(owner) = notify {
@@ -709,14 +712,14 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, context: &mut IrqContext) {
     let fallback = !supported_on(cpu);
     let mut elapsed = 0;
     let mut maintenance = false;
-    let check_runtime;
+    let mut runtime_start = None;
     let was_servicing;
     {
         let mut guard = OwnerGuard::local_irq_disabled(cpu);
         let queue = guard.queue();
         was_servicing = core::mem::replace(&mut queue.servicing, true);
-        check_runtime = queue.runtime_check != u64::MAX && queue.runtime_check <= now_ns();
-        if check_runtime {
+        if queue.runtime_check != u64::MAX && queue.runtime_check <= now_ns() {
+            runtime_start = Some(queue.runtime_start);
             queue.runtime_check = u64::MAX;
         }
         if owner {
@@ -759,8 +762,8 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, context: &mut IrqContext) {
         #[cfg(target_arch = "x86_64")]
         let charge = charge.after_idle(idle.is_some(), elapsed);
         tick_handle_periodic(cpu, charge, current);
-    } else if check_runtime {
-        crate::sched::check_fair_runtime(cpu, context.current());
+    } else if let Some(start) = runtime_start {
+        crate::sched::check_fair_runtime(cpu, context.current(), start, frame.is_from_user());
     }
     if fallback {
         OwnerGuard::local_irq_disabled(cpu).queue().next_tick = now_ns().saturating_add(TICK_NS);

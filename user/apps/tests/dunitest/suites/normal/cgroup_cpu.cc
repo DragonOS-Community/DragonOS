@@ -6,6 +6,7 @@
 #include <sched.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -883,6 +884,46 @@ TEST_F(CgroupCpuTest, OrdinaryQuotaRefillsDoNotReportBurstConsumption) {
   ASSERT_GT(after_period, stopped_period);
   EXPECT_EQ(0U, Stat(after, "nr_bursts"));
   EXPECT_EQ(0U, Stat(after, "burst_usec"));
+}
+
+TEST_F(CgroupCpuTest, ShortGrantsAdvanceCpuTimers) {
+  const int cpu = OneCpu();
+  ASSERT_GE(cpu, 0);
+  // A period aligned with the scheduler tick can repeatedly run a worker
+  // entirely between samples. Both timers must advance while it runs.
+  ASSERT_EQ(0, Write(node_ + "/cpu.max", "1000 8000"));
+  child_ = fork();
+  ASSERT_GE(child_, 0);
+  if (child_ == 0) {
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    CPU_SET(cpu, &mask);
+    if (sched_setaffinity(0, sizeof(mask), &mask) != 0) _exit(1);
+    if (Write(node_ + "/cgroup.procs", std::to_string(getpid())) != 0) _exit(2);
+    sigset_t blocked;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGVTALRM);
+    sigaddset(&blocked, SIGPROF);
+    if (sigprocmask(SIG_BLOCK, &blocked, nullptr) != 0) _exit(3);
+    itimerval timer{};
+    timer.it_value.tv_usec = 3000;
+    if (setitimer(ITIMER_VIRTUAL, &timer, nullptr) != 0 ||
+        setitimer(ITIMER_PROF, &timer, nullptr) != 0) _exit(4);
+
+    const uint64_t end = Clock(CLOCK_MONOTONIC) + 400000000ULL;
+    volatile unsigned long work = 0;
+    do {
+      for (unsigned i = 0; i < 100000; ++i) work = work * 33 + i;
+      sigset_t pending;
+      if (sigpending(&pending) != 0) _exit(5);
+      if (sigismember(&pending, SIGVTALRM) && sigismember(&pending, SIGPROF)) _exit(0);
+    } while (Clock(CLOCK_MONOTONIC) < end);
+    _exit(6);
+  }
+  int status;
+  ASSERT_TRUE(ReapChild(&status));
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(0, WEXITSTATUS(status));
 }
 
 TEST_F(CgroupCpuTest, ShortGrantsExpireBeforeThePeriodicTick) {

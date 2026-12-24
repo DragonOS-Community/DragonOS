@@ -689,3 +689,85 @@ fn a_counted_leaf_joins_early_returns_with_the_last_iteration() {
     program[8][4] = 0;
     assert_eq!(verify(&program, &ARRAY).unwrap_err().pc, 9);
 }
+
+#[test]
+fn update_reads_both_stack_and_map_alternatives() {
+    // Aya selects either an initialized stack word or a direct map value.
+    let mut program = [
+        INIT,
+        call(5),
+        [0x15, 0, 3, 0, 0, 0, 0, 0],
+        [0x18, 0x23, 0, 0, 0, 0, 0, 0],
+        [0; 8],
+        [0x05, 0, 3, 0, 0, 0, 0, 0],
+        [0x62, 10, 0xf0, 0xff, 1, 0, 0, 0],
+        [0xbf, 0xa3, 0, 0, 0, 0, 0, 0],
+        [0x07, 3, 0, 0, 0xf0, 0xff, 0xff, 0xff],
+        ZERO,
+        MAP,
+        [0; 8],
+        FP,
+        KEY,
+        [0xb7, 4, 0, 0, 0, 0, 0, 0],
+        call(2),
+        EXIT,
+    ];
+    let map = TestMap {
+        value_size: 4,
+        ..ARRAY
+    };
+    verify(&program, &map).unwrap();
+    // Both paths can enqueue the same later helper block.
+    let mut branched = program.to_vec();
+    branched[9] = [0x15, 0, 1, 0, 0, 0, 0, 0];
+    branched.insert(10, EXIT);
+    verify(&branched, &map).unwrap();
+    let write_only = TestMap {
+        readable: false,
+        ..map
+    };
+    assert_eq!(verify(&program, &write_only).unwrap_err().pc, 15);
+    program[6][0] = 0x6a; // Only two stack bytes are initialized.
+    assert_eq!(verify(&program, &map).unwrap_err().pc, 15);
+    program[6][0] = 0x62;
+    program[9] = [0x7b, 0x3a, 0xf0, 0xff, 0, 0, 0, 0];
+    assert_eq!(verify(&program, &map).unwrap_err().pc, 15);
+}
+
+#[test]
+fn overwritten_buffer_choices_rejoin_before_the_next_branch() {
+    let mut program = [call(5)].to_vec();
+    for _ in 0..10 {
+        program.extend([
+            [0x15, 0, 3, 0, 0, 0, 0, 0],
+            [0x18, 0x26, 0, 0, 0, 0, 0, 0],
+            [0; 8],
+            [0x05, 0, 1, 0, 0, 0, 0, 0],
+            [0xbf, 0xa6, 0, 0, 0, 0, 0, 0],
+            [0xb7, 6, 0, 0, 0, 0, 0, 0],
+        ]);
+    }
+    program.push(EXIT);
+    let stats = verify(&program, &ARRAY).unwrap();
+    assert_eq!(stats.peak_pending, 1);
+    assert_eq!(stats.processed, 62);
+}
+
+#[test]
+fn repeated_predecessors_share_two_buffer_states() {
+    let mut program = [call(5)].to_vec();
+    for i in 0..8 {
+        let skip = 5 * (7 - i);
+        program.extend([
+            [0x18, 0x26, 0, 0, 0, 0, 0, 0],
+            [0; 8],
+            [0x15, 0, skip + 3, 0, 0, 0, 0, 0],
+            [0xbf, 0xa6, 0, 0, 0, 0, 0, 0],
+            [0x15, 0, skip + 1, 0, 1, 0, 0, 0],
+        ]);
+    }
+    program.extend([ZERO, [0xb7, 6, 0, 0, 0, 0, 0, 0], EXIT]);
+    let stats = verify(&program, &ARRAY).unwrap();
+    assert_eq!(stats.peak_pending, 2);
+    assert_eq!(stats.processed, 37);
+}

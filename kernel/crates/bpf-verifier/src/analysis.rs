@@ -84,6 +84,7 @@ impl Reg {
 struct Budget {
     limit: usize,
     live: usize,
+    skipped_states: usize,
     stats: Stats,
 }
 
@@ -117,6 +118,17 @@ impl State {
             stack: Stack::new(),
             reservation: None,
         }
+    }
+
+    // A helper can consume either a map value or stack bytes. Joining
+    // these addresses loses the association with the initialized stack.
+    fn different_buffers(&self, other: &Self, edge: Branch) -> bool {
+        self.regs.iter().zip(&other.regs).any(|(a, b)| {
+            matches!(
+                (a, edge.value(*b)),
+                (Reg::Frame(_), Reg::MapValue { .. }) | (Reg::MapValue { .. }, Reg::Frame(_))
+            )
+        })
     }
 
     fn join(&mut self, other: &Self, edge: Branch) -> Result<(), ErrorKind> {
@@ -244,7 +256,7 @@ impl State {
     }
 }
 
-/// Keep at most one state per target, greatest PC first. Forward traversal
+/// Keep compatible states together, greatest PC first. Forward traversal
 /// consumes the last element, so taking a pending state never shifts entries.
 #[derive(Default)]
 struct Pending(VecDeque<(usize, State)>);
@@ -254,21 +266,41 @@ struct Pending(VecDeque<(usize, State)>);
 const MAX_MOVED_STATES: usize = 1_000_000;
 
 impl Pending {
+    fn compatible<'a>(
+        candidates: impl Iterator<Item = &'a (usize, State)>,
+        state: &State,
+        edge: Branch,
+        separate_buffers: bool,
+        budget: &mut Budget,
+    ) -> Result<Option<usize>, ErrorKind> {
+        for (offset, (_, incoming)) in candidates.enumerate() {
+            if !separate_buffers || !incoming.different_buffers(state, edge) {
+                return Ok(Some(offset));
+            }
+            // Bound equal-target scans even if every buffer choice differs.
+            if budget.skipped_states == MAX_MOVED_STATES {
+                return Err(ErrorKind::Budget);
+            }
+            budget.skipped_states += 1;
+        }
+        Ok(None)
+    }
+
     // Coalesce equal targets before reserving storage or copying any spills.
     fn prepare(
         &mut self,
         pc: usize,
         state: &State,
         edge: Branch,
+        separate_buffers: bool,
         budget: &mut Budget,
     ) -> Result<Option<usize>, ErrorKind> {
-        let pos = match self.0.binary_search_by(|(key, _)| pc.cmp(key)) {
-            Ok(i) => {
-                self.0[i].1.join(state, edge)?;
-                return Ok(None);
-            }
-            Err(i) => i,
-        };
+        let pos = self.0.partition_point(|(key, _)| *key > pc);
+        let candidates = self.0.range(pos..).take_while(|(target, _)| *target == pc);
+        if let Some(offset) = Self::compatible(candidates, state, edge, separate_buffers, budget)? {
+            self.0[pos + offset].1.join(state, edge)?;
+            return Ok(None);
+        }
         let moved = pos.min(self.0.len() - pos);
         if moved > MAX_MOVED_STATES - budget.stats.moved_states {
             return Err(ErrorKind::Budget);
@@ -543,6 +575,7 @@ fn analyze(
     let mut budget = Budget {
         limit: heap_limit,
         live: 0,
+        skipped_states: 0,
         stats: Stats::default(),
     };
     match run(bytes, program, &mut budget) {
@@ -593,8 +626,42 @@ fn run(bytes: &[u8], program: Program<'_>, budget: &mut Budget) -> Result<(), Ve
     pc = 0;
     loop {
         let fail = |kind| VerifyError { pc, kind };
-        if pending.0.back().is_some_and(|p| p.0 == pc) {
-            let (_, incoming) = pending.0.pop_back().unwrap();
+        // Keep distinct buffer sources on separate paths in the tracing
+        // entry point. Leaves have no helpers and must join at return.
+        let separate_buffers = caller.is_none() && matches!(program, Program::Trace(_));
+        // Fallthrough and leaf returns can also pass a pending alternative.
+        // Reuse its slot so paths rejoin as soon as their buffers agree.
+        if pending.0.back().is_some_and(|(target, _)| *target < pc) {
+            let (target, state) = pending.0.pop_back().unwrap();
+            if let Some(pos) = pending
+                .prepare(pc, &current, Branch::Plain, separate_buffers, budget)
+                .map_err(fail)?
+            {
+                pending.insert(pos, pc, current, suspended.0.len(), &mut budget.stats);
+            } else {
+                current.stack.release(budget);
+            }
+            current = state;
+            pc = target;
+            continue;
+        }
+        let candidates = pending
+            .0
+            .iter()
+            .rev()
+            .take_while(|(target, _)| *target == pc);
+        if let Some(offset) = Pending::compatible(
+            candidates,
+            &current,
+            Branch::Plain,
+            separate_buffers,
+            budget,
+        )
+        .map_err(fail)?
+        {
+            // Both positions have the same PC, preserving queue order.
+            let index = pending.0.len() - 1 - offset;
+            let (_, incoming) = pending.0.swap_remove_back(index).unwrap();
             current.join(&incoming, Branch::Plain).map_err(fail)?;
             incoming.stack.release(budget);
         }
@@ -632,7 +699,10 @@ fn run(bytes: &[u8], program: Program<'_>, budget: &mut Budget) -> Result<(), Ve
                 edge,
                 next,
             } => {
-                if let Some(pos) = pending.prepare(to, &current, edge, budget).map_err(fail)? {
+                if let Some(pos) = pending
+                    .prepare(to, &current, edge, separate_buffers, budget)
+                    .map_err(fail)?
+                {
                     let mut fork = current.try_fork(budget).map_err(fail)?;
                     fork.refine(edge);
                     pending.insert(pos, to, fork, suspended.0.len(), &mut budget.stats);
@@ -643,25 +713,12 @@ fn run(bytes: &[u8], program: Program<'_>, budget: &mut Budget) -> Result<(), Ve
                 }
                 pc = next;
             }
-            Step::Jump(to) if pending.0.back().is_none_or(|p| p.0 >= to) => pc = to,
-            Step::Jump(_) | Step::Exit => {
-                // Consume the earlier target first, freeing its storage for
-                // the later jump without growing the queue.
+            Step::Jump(to) => pc = to,
+            Step::Exit => {
                 let Some((target, state)) = pending.0.pop_back() else {
                     break;
                 };
-                if let Step::Jump(to) = step {
-                    if let Some(pos) = pending
-                        .prepare(to, &current, Branch::Plain, budget)
-                        .map_err(fail)?
-                    {
-                        pending.insert(pos, to, current, suspended.0.len(), &mut budget.stats);
-                    } else {
-                        current.stack.release(budget);
-                    }
-                } else {
-                    current.stack.release(budget);
-                }
+                current.stack.release(budget);
                 current = state;
                 pc = target;
             }
@@ -797,6 +854,7 @@ mod tests {
         let mut budget = Budget {
             limit: usize::MAX,
             live: 0,
+            skipped_states: 0,
             stats: Stats {
                 moved_states: MAX_MOVED_STATES - 1,
                 ..Stats::default()
@@ -806,7 +864,7 @@ mod tests {
         for pc in [8, 2, 5] {
             let state = State::initial(Reg::Context);
             let pos = pending
-                .prepare(pc, &state, Branch::Plain, &mut budget)
+                .prepare(pc, &state, Branch::Plain, false, &mut budget)
                 .unwrap()
                 .unwrap();
             pending.insert(pos, pc, state, 0, &mut budget.stats);
@@ -814,11 +872,11 @@ mod tests {
         assert_eq!(budget.stats.moved_states, MAX_MOVED_STATES);
         let state = State::initial(Reg::Context);
         assert_eq!(
-            pending.prepare(5, &state, Branch::Plain, &mut budget),
+            pending.prepare(5, &state, Branch::Plain, false, &mut budget),
             Ok(None)
         );
         assert_eq!(
-            pending.prepare(3, &state, Branch::Plain, &mut budget),
+            pending.prepare(3, &state, Branch::Plain, false, &mut budget),
             Err(ErrorKind::Budget)
         );
     }

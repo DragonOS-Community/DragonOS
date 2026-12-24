@@ -1197,14 +1197,8 @@ impl PrefixReservations {
             loop {
                 // The physical prefix may include reserved or occupied pages.
                 // Bound what we actually hold, independently of its address.
-                if count.data() > self.budget - self.pages {
-                    if order == 0 {
-                        return Err(SystemError::ENOMEM);
-                    }
+                if order != 0 && count.data() > self.budget - self.pages {
                     break;
-                }
-                if self.runs.len() == self.runs.capacity() {
-                    return Err(SystemError::ENOMEM);
                 }
                 let Some((base, actual)) = LockedFrameAllocator::admit(
                     crate::mm::allocator::page_frame::FrameAllocationRequest::kernel(count, max),
@@ -1212,6 +1206,14 @@ impl PrefixReservations {
                 ) else {
                     break;
                 };
+                // At the exact limit, a failed single-page probe confirms
+                // exhaustion. Return any extra page without retaining it.
+                if actual.data() > self.budget - self.pages
+                    || self.runs.len() == self.runs.capacity()
+                {
+                    unsafe { LockedFrameAllocator.free(base, actual) };
+                    return Err(SystemError::ENOMEM);
+                }
                 self.runs.push((base, actual));
                 self.pages += actual.data();
                 if actual != count

@@ -105,7 +105,7 @@ pub(super) fn do_sendmsg_prepared(
 ) -> Result<usize, SystemError> {
     let socket = sock.socket()?;
 
-    let endpoint = if msg.msg_name.is_null() {
+    let endpoint = if msg.msg_name == 0 {
         None
     } else {
         socket.validate_sendto_addr(msg.msg_name as *const SockAddr, msg.msg_namelen)?;
@@ -123,7 +123,7 @@ pub(super) fn do_sendmsg_prepared(
     }
 
     // Validate and parse iovecs, then gather user data.
-    let iovs = unsafe { IoVecs::from_user(msg.msg_iov, msg.msg_iovlen, false)? };
+    let iovs = IoVecs::from_user(msg.msg_iov, msg.msg_iovlen)?;
     let buf = iovs.gather()?;
     if let Some(endpoint) = endpoint {
         socket.send_to(&buf, pmsg, endpoint)

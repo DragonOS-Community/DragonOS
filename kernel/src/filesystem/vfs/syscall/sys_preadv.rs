@@ -30,7 +30,7 @@ impl Syscall for SysPreadVHandle {
 
         let file = super::sys_read::get_read_file(fd)?;
         file.verify_pread_access()?;
-        let iovecs = unsafe { IoVecs::from_user(iov, iov_count, true) }?;
+        let iovecs = IoVecs::from_user(iov as usize, iov_count)?;
         read_iovecs(file.as_ref(), &iovecs, offset as usize, 0)
     }
 

@@ -1345,7 +1345,7 @@ impl Socket for UnixStreamSocket {
         }
 
         // If userspace didn't provide a control buffer, just report truncation.
-        if control_ptr.is_null() || control_len == 0 {
+        if control_ptr == 0 || control_len == 0 {
             msg.msg_flags |= MSG_CTRUNC;
             msg.msg_controllen = 0;
             return Ok(ret_len);
@@ -1430,13 +1430,13 @@ impl Socket for UnixStreamSocket {
     fn send_msg(&self, _msg: &MsgHdr, _flags: socket::PMSG) -> Result<usize, SystemError> {
         let msg = _msg;
 
-        if !msg.msg_name.is_null() {
+        if msg.msg_name != 0 {
             // Connected SOCK_STREAM does not accept a destination address.
             return Err(SystemError::EISCONN);
         }
 
         // Gather payload from user iovecs.
-        let iovs = unsafe { IoVecs::from_user(msg.msg_iov, msg.msg_iovlen, false)? };
+        let iovs = IoVecs::from_user(msg.msg_iov, msg.msg_iovlen)?;
         let buf = iovs.gather()?;
 
         // Send/timeout semantics must match send(2), including EMSGSIZE checks.
@@ -1447,7 +1447,7 @@ impl Socket for UnixStreamSocket {
         > = alloc::vec::Vec::new();
         let mut force_creds = false;
 
-        if !msg.msg_control.is_null() && msg.msg_controllen != 0 {
+        if msg.msg_control != 0 && msg.msg_controllen != 0 {
             if msg.msg_controllen < core::mem::size_of::<Cmsghdr>() {
                 return Err(SystemError::EINVAL);
             }

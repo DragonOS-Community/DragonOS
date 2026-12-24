@@ -722,7 +722,7 @@ impl Socket for UdpSocket {
         // );
 
         // Write source address if requested
-        if !msg.msg_name.is_null() {
+        if msg.msg_name != 0 {
             let src_addr = msg.msg_name;
             // log::debug!(
             //     "recv_msg: writing endpoint to user, msg_namelen={}",
@@ -768,11 +768,11 @@ impl Socket for UdpSocket {
     fn send_msg(&self, msg: &crate::net::posix::MsgHdr, flags: PMSG) -> Result<usize, SystemError> {
         // Validate and gather iovecs
         // TODO: Actual iovecs sends
-        let iovs = unsafe { IoVecs::from_user(msg.msg_iov, msg.msg_iovlen, false)? };
+        let iovs = IoVecs::from_user(msg.msg_iov, msg.msg_iovlen)?;
         let data = iovs.gather()?;
 
         // Check if destination address is provided
-        if !msg.msg_name.is_null() && msg.msg_namelen > 0 {
+        if msg.msg_name != 0 && msg.msg_namelen > 0 {
             // Send to specific address
             let endpoint = SockAddr::to_endpoint(msg.msg_name as *const SockAddr, msg.msg_namelen)?;
             self.send_to(&data, flags, endpoint)

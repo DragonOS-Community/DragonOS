@@ -40,7 +40,7 @@ impl Syscall for SysPwriteV2Handle {
 
         // Import snapshots metadata and checks numerical ranges, without
         // materializing payload before the owner's write transaction.
-        let iovecs = unsafe { IoVecs::from_user(iov, iov_count, false) }?;
+        let iovecs = IoVecs::from_user(iov as usize, iov_count)?;
         if offset == -1 {
             file.write_user_vectored_with_flags(&iovecs, flags)
         } else {

@@ -76,7 +76,7 @@ impl Syscall for SysPreadV2Handle {
         // and RWF checks belong after importing the complete vector snapshot.
         let file = get_read_file(fd)?;
         file.verify_pread_access()?;
-        let iovecs = unsafe { IoVecs::from_user(iov, iov_count, true) }?;
+        let iovecs = IoVecs::from_user(iov as usize, iov_count)?;
         read_iovecs(file.as_ref(), &iovecs, offset as usize, flags)
     }
 

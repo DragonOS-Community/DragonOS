@@ -1431,7 +1431,7 @@ impl Socket for VsockStreamSocket {
 
     /// `sendmsg` 实现：先 gather iovec，再复用 `send`。
     fn send_msg(&self, msg: &crate::net::posix::MsgHdr, flags: PMSG) -> Result<usize, SystemError> {
-        let iovs = unsafe { IoVecs::from_user(msg.msg_iov, msg.msg_iovlen, false)? };
+        let iovs = IoVecs::from_user(msg.msg_iov, msg.msg_iovlen)?;
         let data = iovs.gather()?;
         self.send(&data, flags)
     }

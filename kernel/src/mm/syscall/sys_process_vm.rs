@@ -193,8 +193,7 @@ fn prepare_local_iovecs(iovecs: &mut [IoVec]) -> Result<usize, SystemError> {
         // one-segment import_ubuf() fast path instead checks the capped size.
         let len = min(iov.iov_len, max_rw_count - total);
         let checked_len = if single_segment { len } else { iov.iov_len };
-        access_ok(VirtAddr::new(iov.iov_base as usize), checked_len)
-            .map_err(|_| SystemError::EFAULT)?;
+        access_ok(VirtAddr::new(iov.iov_base), checked_len).map_err(|_| SystemError::EFAULT)?;
         iov.iov_len = len;
         total += len;
     }
@@ -306,10 +305,10 @@ fn process_vm_rw(
             ),
             bounce.len(),
         );
-        let Some(local_addr) = (local.iov_base as usize).checked_add(cursor.local_offset) else {
+        let Some(local_addr) = local.iov_base.checked_add(cursor.local_offset) else {
             return partial_or_fault(bytes_copied);
         };
-        let Some(remote_addr) = (remote.iov_base as usize).checked_add(cursor.remote_offset) else {
+        let Some(remote_addr) = remote.iov_base.checked_add(cursor.remote_offset) else {
             return partial_or_fault(bytes_copied);
         };
         // Linux advances its local iov_iter by the bytes copied before a user

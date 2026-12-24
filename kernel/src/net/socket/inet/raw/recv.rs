@@ -293,7 +293,7 @@ impl RawSocket {
         src_addr: IpAddress,
         ifindex: u32,
     ) -> Result<(), SystemError> {
-        if msg.msg_name.is_null() {
+        if msg.msg_name == 0 {
             return Ok(());
         }
         let endpoint = crate::net::socket::endpoint::InetEndpoint::from(

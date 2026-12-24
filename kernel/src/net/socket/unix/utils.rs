@@ -4,7 +4,6 @@ use core::mem::size_of;
 use system_error::SystemError;
 
 use crate::filesystem::vfs::file::File;
-use crate::syscall::user_access::UserBufferWriter;
 use crate::syscall::user_buffer::UserBuffer;
 
 // ===== Ancillary message (cmsg) support =====
@@ -38,7 +37,7 @@ pub fn cmsg_align(len: usize) -> usize {
 
 /// Control message buffer for writing ancillary data.
 pub struct CmsgBuffer<'a> {
-    pub ptr: *mut u8,
+    pub ptr: usize,
     pub len: usize,
     pub write_off: &'a mut usize,
 }
@@ -49,7 +48,7 @@ impl<'a> CmsgBuffer<'a> {
     pub(super) fn put_rights(&mut self, msg_flags: &mut i32, rights: &[Arc<File>], cloexec: bool) {
         let hdr_len = size_of::<Cmsghdr>();
         let remaining = self.len.saturating_sub(*self.write_off);
-        let fit = if self.ptr.is_null() {
+        let fit = if self.ptr == 0 {
             0
         } else {
             (remaining.saturating_sub(hdr_len) / size_of::<i32>()).min(rights.len())
@@ -70,7 +69,7 @@ impl<'a> CmsgBuffer<'a> {
             };
             let offset = hdr_len + delivered * size_of::<i32>();
             if self
-                .write_rights_field(offset, &reservation.fd(0).to_ne_bytes())
+                .write_field(offset, &reservation.fd(0).to_ne_bytes())
                 .is_err()
             {
                 // Dropping this reservation only releases its unpublished slot.
@@ -97,15 +96,15 @@ impl<'a> CmsgBuffer<'a> {
     /// fault. This differs from put(), which writes the header before data.
     fn write_rights_header(&self, data_len: usize) -> Result<(), SystemError> {
         let cmsg_len = size_of::<Cmsghdr>() + data_len;
-        self.write_rights_field(
+        self.write_field(
             core::mem::offset_of!(Cmsghdr, cmsg_level),
             &SOL_SOCKET.to_ne_bytes(),
         )?;
-        self.write_rights_field(
+        self.write_field(
             core::mem::offset_of!(Cmsghdr, cmsg_type),
             &SCM_RIGHTS.to_ne_bytes(),
         )?;
-        self.write_rights_field(
+        self.write_field(
             core::mem::offset_of!(Cmsghdr, cmsg_len),
             &cmsg_len.to_ne_bytes(),
         )
@@ -113,8 +112,9 @@ impl<'a> CmsgBuffer<'a> {
 
     /// Write just the current field, so an inaccessible later page does not
     /// prevent delivery of the writable prefix. Do not form a user Rust slice.
-    fn write_rights_field(&self, offset: usize, bytes: &[u8]) -> Result<(), SystemError> {
-        let addr = (self.ptr as usize)
+    fn write_field(&self, offset: usize, bytes: &[u8]) -> Result<(), SystemError> {
+        let addr = self
+            .ptr
             .checked_add(*self.write_off)
             .and_then(|addr| addr.checked_add(offset))
             .ok_or(SystemError::EFAULT)?;
@@ -136,7 +136,7 @@ impl<'a> CmsgBuffer<'a> {
         data: &[u8],
     ) -> Result<(), SystemError> {
         let hdr_len = size_of::<Cmsghdr>();
-        if self.ptr.is_null() || self.len < hdr_len {
+        if self.ptr == 0 || self.len < hdr_len {
             *msg_flags |= MSG_CTRUNC;
             return Ok(());
         }
@@ -162,21 +162,13 @@ impl<'a> CmsgBuffer<'a> {
 
         let hdr_bytes: &[u8] =
             unsafe { core::slice::from_raw_parts((&hdr as *const Cmsghdr) as *const u8, hdr_len) };
-        {
-            let ptr = unsafe { self.ptr.add(*self.write_off) };
-            let mut w = UserBufferWriter::new(ptr, hdr_len, true)?;
-            w.buffer_protected(0)?.write_to_user(0, hdr_bytes)?;
-        }
+        self.write_field(0, hdr_bytes)?;
 
-        let data_off = *self.write_off + cmsg_align(hdr_len);
         let data_can_write = cmsg_len_to_write
             .saturating_sub(cmsg_align(hdr_len))
             .min(data.len());
         if data_can_write != 0 {
-            let ptr = unsafe { self.ptr.add(data_off) };
-            let mut w = UserBufferWriter::new(ptr, data_can_write, true)?;
-            w.buffer_protected(0)?
-                .write_to_user(0, &data[..data_can_write])?;
+            self.write_field(cmsg_align(hdr_len), &data[..data_can_write])?;
         }
 
         let cmsg_space = cmsg_align(hdr_len) + cmsg_align(full_len);

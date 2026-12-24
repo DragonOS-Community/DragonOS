@@ -516,7 +516,7 @@ impl Socket for TcpSocket {
 
         // Ancillary data: SO_TIMESTAMP and TCP_INQ.
         let mut cmsg_write_off = 0usize;
-        if (!msg.msg_control.is_null() && msg.msg_controllen != 0) || self.inq_enabled() {
+        if (msg.msg_control != 0 && msg.msg_controllen != 0) || self.inq_enabled() {
             let mut cbuf = CmsgBuffer {
                 ptr: msg.msg_control,
                 len: msg.msg_controllen,
@@ -562,7 +562,7 @@ impl Socket for TcpSocket {
 
     fn send_msg(&self, msg: &crate::net::posix::MsgHdr, flags: PMSG) -> Result<usize, SystemError> {
         // TCP: msg_name 作为目的地址被忽略，等价于 send(2)。
-        let iovs = unsafe { IoVecs::from_user(msg.msg_iov, msg.msg_iovlen, false)? };
+        let iovs = IoVecs::from_user(msg.msg_iov, msg.msg_iovlen)?;
         let data = iovs.gather()?;
         self.send(&data, flags)
     }

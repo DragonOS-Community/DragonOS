@@ -270,14 +270,14 @@ impl Endpoint {
     /// 返回实际需要的 sockaddr 长度（即使缓冲区较小也返回完整长度，符合 Linux 语义）
     pub fn write_to_user_msghdr(
         &self,
-        addr: *mut SockAddr,
+        addr: usize,
         user_len: u32,
     ) -> Result<u32, system_error::SystemError> {
-        if addr.is_null() {
+        if addr == 0 {
             return Ok(user_len);
         }
 
-        self.write_sockaddr_to_user(addr, user_len as usize)
+        self.write_sockaddr_to_user(addr as *mut SockAddr, user_len as usize)
     }
 }
 

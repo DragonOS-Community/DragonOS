@@ -88,7 +88,7 @@ impl<'a> UserBuffer<'a> {
             UserBufferBacking::Vectored(segments) => segments
                 .iter()
                 .find(|segment| segment.iov_len != 0)
-                .map(|segment| VirtAddr::new(segment.iov_base as usize))
+                .map(|segment| VirtAddr::new(segment.iov_base))
                 .unwrap_or_default(),
         }
     }
@@ -157,7 +157,7 @@ impl<'a> UserBuffer<'a> {
                         continue;
                     }
                     let count = remaining.min(segment.iov_len - skip);
-                    if !visit(segment.iov_base as usize + skip, count) {
+                    if !visit(segment.iov_base + skip, count) {
                         break;
                     }
                     skip = 0;
@@ -199,7 +199,7 @@ impl<'a> UserBuffer<'a> {
                     }
                     let want = (segment.iov_len - skip).min(copy_len - copied);
                     let n = match copy(
-                        VirtAddr::new(segment.iov_base as usize) + skip,
+                        VirtAddr::new(segment.iov_base) + skip,
                         &mut dst[copied..copied + want],
                     ) {
                         Ok(n) => n,
@@ -263,7 +263,7 @@ impl<'a> UserBuffer<'a> {
                     unsafe {
                         crate::syscall::user_access::copy_from_user_protected(
                             &mut dst[copied..copied + chunk],
-                            VirtAddr::new(segment.iov_base as usize) + skip,
+                            VirtAddr::new(segment.iov_base) + skip,
                         )?;
                     }
                     copied += chunk;
@@ -348,7 +348,7 @@ impl<'a> UserBuffer<'a> {
                     }
                     let want = (segment.iov_len - skip).min(copy_len - copied);
                     let n = match copy(
-                        VirtAddr::new(segment.iov_base as usize) + skip,
+                        VirtAddr::new(segment.iov_base) + skip,
                         &src[copied..copied + want],
                     ) {
                         Ok(n) => n,
@@ -532,10 +532,7 @@ impl<'a> UserBuffer<'a> {
                     }
                     let chunk = (segment.iov_len - skip).min(clear_len - cleared);
                     unsafe {
-                        clear_user_cow_protected(
-                            VirtAddr::new(segment.iov_base as usize) + skip,
-                            chunk,
-                        )?
+                        clear_user_cow_protected(VirtAddr::new(segment.iov_base) + skip, chunk)?
                     };
                     cleared += chunk;
                     skip = 0;

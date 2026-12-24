@@ -3235,9 +3235,8 @@ impl File {
             if index != 0 && iov.iov_len == 0 {
                 continue;
             }
-            let input = unsafe {
-                UserBuffer::new(crate::mm::VirtAddr::new(iov.iov_base as usize), iov.iov_len)
-            };
+            let input =
+                unsafe { UserBuffer::new(crate::mm::VirtAddr::new(iov.iov_base), iov.iov_len) };
             // Recovery is scoped to this unpublished segment. An outer retry
             // would replay earlier successful owner calls.
             let attempt = Self::recover_io(|| {

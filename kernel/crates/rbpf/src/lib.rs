@@ -47,6 +47,8 @@ pub mod insn_builder;
 mod interpreter;
 #[cfg(not(windows))]
 mod jit;
+#[cfg(all(not(windows), target_arch = "x86_64"))]
+pub use jit::jit_memory_size;
 #[cfg(not(feature = "std"))]
 mod no_std_error;
 mod stack;

@@ -29,19 +29,12 @@ struct JitMemory {
 
 #[cfg(target_arch = "x86_64")]
 impl JitMemory {
-    fn new(program_len: usize) -> Result<Self, MemoryAllocationError> {
-        const BPF_INSN_SIZE: usize = 8;
-        // The pinned emitter expands each slot to less than 128 bytes.
-        // Allow separately for the fixed entry and exit sequences.
-        const MAX_JIT_BYTES_PER_INSN: usize = 128;
-        const MAX_JIT_FIXED_BYTES: usize = 128;
-
-        if program_len == 0 || !program_len.is_multiple_of(BPF_INSN_SIZE) {
+    fn new(insns: &[u8]) -> Result<Self, MemoryAllocationError> {
+        let (slots, tail) = insns.as_chunks::<{ rbpf::ebpf::INSN_SIZE }>();
+        if slots.is_empty() || !tail.is_empty() {
             return Err(SystemError::EINVAL.into());
         }
-        let len = (program_len / BPF_INSN_SIZE)
-            .checked_mul(MAX_JIT_BYTES_PER_INSN)
-            .and_then(|bytes| bytes.checked_add(MAX_JIT_FIXED_BYTES))
+        let len = rbpf::jit_memory_size(slots)
             .and_then(|bytes| bytes.checked_next_multiple_of(MMArch::PAGE_SIZE))
             .ok_or(SystemError::E2BIG)?;
 
@@ -131,7 +124,7 @@ impl BasicPerfEbpfCallBack {
         }
 
         #[cfg(target_arch = "x86_64")]
-        let jit = JitMemory::new(program.insns().len())?;
+        let jit = JitMemory::new(program.insns())?;
         // The backing storage stays at a stable address and outlives vm, also
         // when initialization returns early (locals drop in reverse order).
         let insns = program.insns();

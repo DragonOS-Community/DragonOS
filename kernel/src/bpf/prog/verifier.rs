@@ -63,17 +63,7 @@ impl<'a> BpfProgVerifier<'a> {
     /// Validate in source order and replace map descriptors with indices into
     /// the private program's held maps. Reuse the low immediate instead of
     /// allocating per-slot bookkeeping for potentially sparse references.
-    fn resolve_maps(
-        &mut self,
-        fd_table: &Arc<FileDescriptorTable>,
-        semantic_checks: bool,
-    ) -> Result<()> {
-        // Typed programs check first-slot operands after resolving all fds.
-        let decode = if semantic_checks {
-            instructions::decode_layout
-        } else {
-            instructions::decode_ld_dw_imm
-        };
+    fn resolve_maps(&mut self, fd_table: &Arc<FileDescriptorTable>) -> Result<()> {
         let count = self.prog.insns().len() / instructions::INSN_SIZE;
         let mut index = 0;
         while index < count {
@@ -92,7 +82,7 @@ impl<'a> BpfProgVerifier<'a> {
                 continue;
             }
 
-            let (fd, offset) = match decode(self.prog.insns(), index)? {
+            let (fd, offset) = match instructions::decode_layout(self.prog.insns(), index)? {
                 LdDwImm::Imm64 => {
                     index += 2;
                     continue;
@@ -149,43 +139,38 @@ impl<'a> BpfProgVerifier<'a> {
                 size: core::mem::size_of::<crate::arch::kprobe::KProbeContext>(),
             }),
             bpf_prog_type::BPF_PROG_TYPE_TRACEPOINT => Some(TraceContext::Tracepoint),
-            _ => None,
+            bpf_prog_type::BPF_PROG_TYPE_SOCKET_FILTER => None,
+            _ => return Err(SystemError::EINVAL),
         };
-        let typed =
-            trace.is_some() || self.prog.prog_type() == bpf_prog_type::BPF_PROG_TYPE_SOCKET_FILTER;
-        self.resolve_maps(fd_table, typed).inspect_err(|_| {
-            if typed {
-                self.log.analysis(&Default::default());
+        self.resolve_maps(fd_table).inspect_err(|_| {
+            self.log.analysis(&Default::default());
+        })?;
+        let stats = match trace {
+            Some(context) => analyze_trace(
+                self.prog.insns(),
+                context,
+                gpl_compatible(&self.prog.meta.license),
+                &self.prog,
+                ANALYSIS_HEAP_LIMIT,
+            ),
+            None => analyze_socket(self.prog.insns(), &self.prog, ANALYSIS_HEAP_LIMIT),
+        }
+        .map_err(|(err, stats)| {
+            self.log.analysis(&stats);
+            self.log.diagnostic(err.pc, format_args!("{:?}", err.kind));
+            match err.kind {
+                ErrorKind::Allocation => SystemError::ENOMEM,
+                ErrorKind::Budget => SystemError::E2BIG,
+                ErrorKind::AccessDenied => SystemError::EACCES,
+                ErrorKind::InvalidEncoding
+                | ErrorKind::InvalidTarget
+                | ErrorKind::Unreachable
+                | ErrorKind::Unsupported => SystemError::EINVAL,
             }
         })?;
-        if typed {
-            let stats = match trace {
-                Some(context) => analyze_trace(
-                    self.prog.insns(),
-                    context,
-                    gpl_compatible(&self.prog.meta.license),
-                    &self.prog,
-                    ANALYSIS_HEAP_LIMIT,
-                ),
-                None => analyze_socket(self.prog.insns(), &self.prog, ANALYSIS_HEAP_LIMIT),
-            }
-            .map_err(|(err, stats)| {
-                self.log.analysis(&stats);
-                self.log.diagnostic(err.pc, format_args!("{:?}", err.kind));
-                match err.kind {
-                    ErrorKind::Allocation => SystemError::ENOMEM,
-                    ErrorKind::Budget => SystemError::E2BIG,
-                    ErrorKind::AccessDenied => SystemError::EACCES,
-                    ErrorKind::InvalidEncoding
-                    | ErrorKind::InvalidTarget
-                    | ErrorKind::Unreachable
-                    | ErrorKind::Unsupported => SystemError::EINVAL,
-                }
-            })?;
-            self.log.analysis(&stats);
-            self.prog.verified_insns = stats.processed as u32;
-            self.prog.max_ctx_offset = stats.max_ctx_offset as u32;
-        }
+        self.log.analysis(&stats);
+        self.prog.verified_insns = stats.processed as u32;
+        self.prog.max_ctx_offset = stats.max_ctx_offset as u32;
         self.relocate_maps()?;
         Ok(self.prog)
     }

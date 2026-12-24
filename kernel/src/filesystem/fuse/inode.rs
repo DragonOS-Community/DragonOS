@@ -141,8 +141,13 @@ impl DaxHostInvalidationGate {
         if self.blockers.load(Ordering::Acquire) != 0 {
             return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
         }
-        self.active.fetch_add(1, Ordering::AcqRel);
-        if self.blockers.load(Ordering::Acquire) != 0 {
+        // The initial check only avoids work. Order registration and the
+        // second check against begin's registration and drain check. If both
+        // checks missed the other registration, the SC order would cycle:
+        // active++ < read blockers < blockers++ < read active < active++.
+        // A concurrent decrement can remove only an already completed user.
+        self.active.fetch_add(1, Ordering::SeqCst);
+        if self.blockers.load(Ordering::SeqCst) != 0 {
             self.leave_active();
             return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
         }
@@ -151,12 +156,12 @@ impl DaxHostInvalidationGate {
 
     fn begin(self: &Arc<Self>) -> Result<DaxHostInvalidationBlocker, SystemError> {
         self.blockers
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            .fetch_update(Ordering::SeqCst, Ordering::Acquire, |count| {
                 count.checked_add(1)
             })
             .map_err(|_| SystemError::EOVERFLOW)?;
         self.wait
-            .wait_until(|| (self.active.load(Ordering::Acquire) == 0).then_some(()));
+            .wait_until(|| (self.active.load(Ordering::SeqCst) == 0).then_some(()));
         Ok(DaxHostInvalidationBlocker { gate: self.clone() })
     }
 

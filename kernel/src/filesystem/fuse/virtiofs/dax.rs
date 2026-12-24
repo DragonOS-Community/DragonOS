@@ -1411,6 +1411,7 @@ mod tests {
         let allocator = DaxRangeAllocator::new(DAX_RANGE_SIZE * 3).unwrap();
         let reserved = allocator.try_allocate().unwrap();
         let owned = assign(&allocator, 2);
+        allocator.get(&owned).unwrap();
         let reclaim_owned = assign(&allocator, 3);
         let candidate = candidates(&allocator, 3)
             .into_iter()
@@ -1430,8 +1431,13 @@ mod tests {
             allocator.cancel_reservation(&reserved),
             Err(SystemError::EINVAL)
         );
-        assert_eq!(allocator.get(&owned), Err(SystemError::EINVAL));
+        // Shutdown rejects new references before token validation. A late
+        // release still validates the token against the retired slot.
+        assert_eq!(allocator.get(&owned), Err(SystemError::ENODEV));
+        assert_eq!(allocator.put(&owned), Err(SystemError::EINVAL));
         assert_eq!(allocator.finish_reclaim(&reclaim), Err(SystemError::EINVAL));
+        assert_eq!(allocator.disconnect_cleanup(), 0);
+        assert_eq!(allocator.snapshot().retired, 3);
     }
 
     #[test]

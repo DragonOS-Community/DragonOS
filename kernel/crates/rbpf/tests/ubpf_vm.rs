@@ -24,6 +24,22 @@ use rbpf::assembler::assemble;
 use rbpf::helpers;
 
 #[test]
+fn test_vm_alu32_zero_extends_negative_low_words() {
+    for (op, input, factor, expected) in [
+        ("add32", 0x7fff_ffff, 1, 0x8000_0000),
+        ("sub32", 0, 1, 0xffff_ffff),
+        ("mul32", 0x4000_0001, 2, 0x8000_0002),
+    ] {
+        for rhs in [factor.to_string(), "r1".to_string()] {
+            let code = format!("mov r0, {input}\nmov r1, {factor}\n{op} r0, {rhs}\nexit");
+            let prog = assemble(&code).unwrap();
+            let vm = rbpf::EbpfVmNoData::new(Some(&prog)).unwrap();
+            assert_eq!(vm.execute_program().unwrap(), expected, "{code}");
+        }
+    }
+}
+
+#[test]
 fn test_vm_add() {
     let prog = assemble(
         "

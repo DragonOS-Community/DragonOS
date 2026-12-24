@@ -2552,13 +2552,13 @@ fn test_jit_ldxw() {
 fn test_jit_le16() {
     let prog = assemble(
         "
-        ldxh r0, [r1]
+        ldxdw r0, [r1]
         le16 r0
         exit
         ",
     )
     .unwrap();
-    let mem = &mut [0x22, 0x11];
+    let mem = &mut [0x22, 0x11, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff];
     let mut vm = rbpf::EbpfVmRaw::new(Some(&prog)).unwrap();
     #[cfg(not(feature = "std"))]
     let mut exec_mem = alloc_exec_memory();
@@ -2574,13 +2574,13 @@ fn test_jit_le16() {
 fn test_jit_le32() {
     let prog = assemble(
         "
-        ldxw r0, [r1]
+        ldxdw r0, [r1]
         le32 r0
         exit
         ",
     )
     .unwrap();
-    let mem = &mut [0x44, 0x33, 0x22, 0x11];
+    let mem = &mut [0x44, 0x33, 0x22, 0x11, 0xcc, 0xdd, 0xee, 0xff];
     let mut vm = rbpf::EbpfVmRaw::new(Some(&prog)).unwrap();
     #[cfg(not(feature = "std"))]
     let mut exec_mem = alloc_exec_memory();
@@ -2711,7 +2711,7 @@ fn test_jit_mod64() {
 fn test_jit_mov() {
     let prog = assemble(
         "
-        mov32 r1, 1
+        lddw r1, 0x1234567800000001
         mov32 r0, r1
         exit
         ",

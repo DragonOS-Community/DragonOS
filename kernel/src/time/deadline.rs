@@ -85,6 +85,8 @@ struct Queue {
     // The clockevent handler will program the final head before returning.
     servicing: bool,
     next_tick: u64,
+    // One advisory accounting boundary per CPU. It owns no task references.
+    runtime_check: u64,
     #[cfg(target_arch = "x86_64")]
     idle_wake: Option<u64>,
     pending: DeadlineQueue,
@@ -95,6 +97,7 @@ impl Queue {
             ready: false,
             servicing: false,
             next_tick: 0,
+            runtime_check: u64::MAX,
             #[cfg(target_arch = "x86_64")]
             idle_wake: None,
             pending: DeadlineQueue::new(),
@@ -136,7 +139,7 @@ impl Queue {
         let tick = self.next_tick;
         #[cfg(target_arch = "x86_64")]
         let tick = self.idle_wake.unwrap_or(tick);
-        event.map_or(tick, |deadline| deadline.min(tick))
+        event.unwrap_or(u64::MAX).min(tick).min(self.runtime_check)
     }
 
     /// Decide under the owner lock. The producer can migrate as soon as the
@@ -461,6 +464,31 @@ pub(crate) fn cancel_local_cpu_start() {
     CAPABLE[cpu].store(false, Ordering::Release);
 }
 
+/// Account a short grant before the next periodic tick. Nested groups
+/// share the earliest check. A context switch may make it early, but the
+/// handler always re-evaluates the actual running task under its rq lock.
+#[inline]
+pub(crate) fn check_runtime_after(cpu: ProcessorId, remaining: i64) {
+    if remaining <= 0 || remaining >= TICK_NS as i64 || !supported_on(cpu) {
+        return;
+    }
+    // The owner rq pins the caller. Remote accounting may shorten the
+    // running task's credit, so use the same notification as a timer arm.
+    let mut guard = OwnerGuard::lock(cpu);
+    let queue = guard.queue();
+    let deadline = now_ns().saturating_add(remaining as u64);
+    if deadline >= queue.next_tick || deadline >= queue.runtime_check {
+        return;
+    }
+    let previous = queue.next_deadline();
+    queue.runtime_check = deadline;
+    let notify = queue.commit_change(previous, cpu, smp_get_processor_id());
+    drop(guard);
+    if let Some(owner) = notify {
+        notify_owner(owner);
+    }
+}
+
 pub fn reprogram_local() {
     // Pin before selecting the queue, including for task-context callers.
     let _irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
@@ -495,6 +523,7 @@ pub(crate) fn enter_idle() {
         return;
     }
 
+    queue.runtime_check = u64::MAX;
     // RT periods use the scheduler clock, not the clockevent epoch.
     // Sample the monotonic base first so a deschedule between the two
     // reads cannot postpone replenishment by the duration of the stall.
@@ -680,11 +709,16 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, context: &mut IrqContext) {
     let fallback = !supported_on(cpu);
     let mut elapsed = 0;
     let mut maintenance = false;
+    let check_runtime;
     let was_servicing;
     {
         let mut guard = OwnerGuard::local_irq_disabled(cpu);
         let queue = guard.queue();
         was_servicing = core::mem::replace(&mut queue.servicing, true);
+        check_runtime = queue.runtime_check != u64::MAX && queue.runtime_check <= now_ns();
+        if check_runtime {
+            queue.runtime_check = u64::MAX;
+        }
         if owner {
             // Queue before timekeeper, as in deadline programming. Publish
             // the global count before any AP can observe our idle bit clear.
@@ -725,6 +759,8 @@ pub(crate) fn handle_clockevent(frame: &TrapFrame, context: &mut IrqContext) {
         #[cfg(target_arch = "x86_64")]
         let charge = charge.after_idle(idle.is_some(), elapsed);
         tick_handle_periodic(cpu, charge, current);
+    } else if check_runtime {
+        crate::sched::check_fair_runtime(cpu, context.current());
     }
     if fallback {
         OwnerGuard::local_irq_disabled(cpu).queue().next_tick = now_ns().saturating_add(TICK_NS);

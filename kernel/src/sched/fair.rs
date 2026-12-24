@@ -913,11 +913,30 @@ impl CfsState {
     // Keep the owner local to one operation under the rq lock. The identity
     // stays fixed, but the entity's weight, position and on-rq state can change.
     fn account_current(&mut self, rq: &LockedRunQueue<'_>, curr: Option<&Arc<FairSchedEntity>>) {
-        let Some(curr) = curr else { return };
+        if let Some(delta) = self.commit_execution(rq, curr) {
+            self.account_cfs_rq_runtime(rq, delta);
+        }
+    }
+
+    /// Close the old execution interval before installing new local credit.
+    /// The group pool has already been replaced, so this interval must not
+    /// request a grant from it. CPU usage and virtual time still advance.
+    pub(super) fn reset_bandwidth(&mut self, rq: &LockedRunQueue<'_>, enabled: bool) {
+        self.commit_execution(rq, self.current().as_ref());
+        self.runtime_enabled = enabled;
+        self.runtime_remaining = 0;
+    }
+
+    fn commit_execution(
+        &mut self,
+        rq: &LockedRunQueue<'_>,
+        curr: Option<&Arc<FairSchedEntity>>,
+    ) -> Option<u64> {
+        let curr = curr?;
         let now = rq.clock_task();
         let start = curr.exec_start();
         if unlikely(now <= start) {
-            return;
+            return None;
         }
 
         let delta_exec = now - start;
@@ -935,7 +954,7 @@ impl CfsState {
         entity.vruntime.store(next, Ordering::Relaxed);
         self.update_deadline(rq, curr);
         self.update_min_vruntime_with_current(Some(curr));
-        self.account_cfs_rq_runtime(rq, delta_exec);
+        Some(delta_exec)
     }
 
     /// 计算当前cfs队列的运行时间是否到期
@@ -946,16 +965,27 @@ impl CfsState {
         self.runtime_remaining = self
             .runtime_remaining
             .saturating_sub(delta_exec.min(i64::MAX as u64) as i64);
-        if self.runtime_remaining > 0 || self.throttled {
+        if self.throttled {
             return;
         }
-        if !self
-            .task_group()
-            .bandwidth
-            .assign_slice(&mut self.runtime_remaining)
-            && self.current().is_some()
+        if self.runtime_remaining <= 0
+            && !self
+                .task_group()
+                .bandwidth
+                .assign_slice(&mut self.runtime_remaining)
         {
-            rq.resched_current();
+            if self.current().is_some() {
+                rq.resched_current();
+            }
+            return;
+        }
+        self.check_short_grant(rq);
+    }
+
+    #[inline]
+    fn check_short_grant(&self, rq: &LockedRunQueue<'_>) {
+        if self.runtime_enabled {
+            crate::time::deadline::check_runtime_after(rq.cpu(), self.runtime_remaining);
         }
     }
 }
@@ -969,6 +999,7 @@ impl CfsRunQueue {
             }
             let group = state.task_group();
             if group.bandwidth.assign_slice(&mut state.runtime_remaining) {
+                state.check_short_grant(rq);
                 return true;
             }
             group
@@ -1440,6 +1471,7 @@ impl CfsState {
             se.vlag.store(se.deadline() as i64, Ordering::Relaxed);
         }
 
+        self.check_short_grant(rq);
         se.set_exec_start(rq.clock_task());
         self.set_current(Arc::downgrade(se));
 

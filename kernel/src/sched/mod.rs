@@ -1220,6 +1220,17 @@ pub enum OnRq {
     None,
 }
 
+/// A sub-tick runtime check must not charge a tick or advance PELT twice.
+pub(crate) fn check_fair_runtime(cpu: ProcessorId, current: &Arc<ProcessControlBlock>) {
+    let owner = cpu_rq(cpu.data() as usize);
+    let mut guard = owner.lock_irq_disabled();
+    let mut rq = guard.locked();
+    if rq.is_current(current) && current.sched_info().sched_class() == SchedClass::Fair {
+        rq.update_rq_clock();
+        CompletelyFairScheduler::update_current_chain(&rq, current);
+    }
+}
+
 /// The clockevent handler keeps local interrupts disabled through accounting
 /// and scheduler maintenance, even if IRQ time consumes the entire tick.
 pub(crate) fn scheduler_tick(

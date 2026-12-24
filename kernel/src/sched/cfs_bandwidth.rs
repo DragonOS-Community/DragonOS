@@ -321,8 +321,7 @@ impl CfsBandwidth {
                 rq.update_rq_clock();
                 let leaf = group.cfs_rq(ProcessorId::new(cpu as u32));
                 let mut queue = leaf.write(rq.key);
-                queue.runtime_enabled = quota_us.is_some();
-                queue.runtime_remaining = 0;
+                queue.reset_bandwidth(rq, quota_us.is_some());
                 let resume = queue.throttled;
                 drop(queue);
                 if resume {

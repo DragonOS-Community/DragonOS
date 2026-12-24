@@ -885,6 +885,33 @@ TEST_F(CgroupCpuTest, OrdinaryQuotaRefillsDoNotReportBurstConsumption) {
   EXPECT_EQ(0U, Stat(after, "burst_usec"));
 }
 
+TEST_F(CgroupCpuTest, ShortGrantsExpireBeforeThePeriodicTick) {
+  ASSERT_EQ(0, Write(node_ + "/cpu.max", "1000 1000000"));
+  int cpu = OneCpu();
+  ASSERT_GE(cpu, 0);
+  BusyWorker worker(node_, 1, cpu);
+  ASSERT_GT(worker.pid(), 0);
+  usleep(30000);
+
+  // Each update releases an already throttled worker with one millisecond
+  // of credit. Vary the phase to avoid testing just one tick alignment.
+  // Measure across the write as the worker may run before it returns.
+  constexpr unsigned rounds = 12;
+  uint64_t periods = Stat(Read(node_ + "/cpu.stat"), "nr_periods");
+  ASSERT_NE(UINT64_MAX, periods);
+  uint64_t before = Usage(node_);
+  for (unsigned i = 0; i < rounds; ++i) {
+    ASSERT_EQ(0, Write(node_ + "/cpu.max",
+                       i % 2 == 0 ? "1000 900000" : "1000 1000000"));
+    usleep(12000 + (i % 4) * 1000);
+  }
+  uint64_t used = Usage(node_) - before;
+  EXPECT_EQ(periods, Stat(Read(node_ + "/cpu.stat"), "nr_periods"));
+  // Allow for interrupt latency and execution stolen by the host.
+  EXPECT_GT(used, rounds * 500U);
+  EXPECT_LT(used, rounds * 1750U);
+}
+
 TEST_F(CgroupCpuTest, FiniteQuotaAndPeriodUpdatesResetRunningCredits) {
   ASSERT_EQ(0, Write(node_ + "/cpu.max", "75000 100000"));
   int cpu = OneCpu(); ASSERT_GE(cpu, 0);

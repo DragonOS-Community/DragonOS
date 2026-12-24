@@ -1,7 +1,7 @@
 use core::intrinsics::unlikely;
 
 use super::{
-    fair::{CfsRunQueue, FairSchedEntity},
+    fair::{CfsState, FairSchedEntity},
     LoadWeight, LockedRunQueue, SCHED_CAPACITY_SHIFT,
 };
 
@@ -168,7 +168,7 @@ impl LockedRunQueue<'_> {
     }
 }
 
-impl CfsRunQueue {
+impl CfsState {
     pub(super) fn pelt_clock_with(&self, source: impl FnOnce() -> u64) -> u64 {
         let now = if unlikely(self.throttled_count > 0) {
             self.throttled_clock_pelt
@@ -180,7 +180,7 @@ impl CfsRunQueue {
 }
 
 impl FairSchedEntity {
-    pub fn update_load_avg(&mut self, cfs_rq: &mut CfsRunQueue, now: u64) -> bool {
+    pub fn update_load_avg(&mut self, cfs_rq: &mut CfsState, now: u64) -> bool {
         let running = cfs_rq.is_curr(self) as u32;
         if self
             .avg
@@ -221,7 +221,7 @@ pub fn sub_positive(x: &mut usize, y: usize) {
 /// Exercise the production PELT arithmetic without touching a live runqueue.
 pub(crate) fn run_selftests() {
     let entity = FairSchedEntity::new();
-    let mut queue = CfsRunQueue::new();
+    let mut queue = CfsState::new();
     queue.throttled_clock_pelt_time = 13;
     assert_eq!(queue.pelt_clock_with(|| 100), 87);
     queue.throttled_count = 1;

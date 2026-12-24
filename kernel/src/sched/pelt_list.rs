@@ -5,7 +5,6 @@ use alloc::{
 };
 
 use super::fair::CfsRunQueue;
-use crate::smp::cpu::ProcessorId;
 
 #[derive(Debug)]
 pub(super) struct PeltNode {
@@ -45,19 +44,20 @@ pub(super) enum PeltDisposition {
 impl PeltList {
     /// Splice the missing branch in postorder, immediately before its first
     /// listed ancestor. A branch reaching the root goes at the end.
-    pub(super) fn register(&mut self, leaf: &Arc<CfsRunQueue>, cpu: ProcessorId) {
-        let Some(mut branch) = leaf.take_pelt_node() else {
+    pub(super) fn register(&mut self, leaf: &Arc<CfsRunQueue>, key: super::QueueKey<'_>) {
+        let Some(mut branch) = leaf.take_pelt_node(key) else {
             return;
         };
         let parent_of = |queue: &CfsRunQueue| {
             queue
+                .read(key)
                 .task_group_optional()
-                .map(|group| group.entity(cpu).cfs_rq())
+                .map(|group| group.entity(key.queue().cpu()).cfs_rq())
         };
         let mut tail = &mut branch;
         let mut parent = parent_of(leaf);
         while let Some(queue) = &parent {
-            let Some(node) = queue.take_pelt_node() else {
+            let Some(node) = queue.take_pelt_node(key) else {
                 break;
             };
             tail = tail.next.insert(node);
@@ -95,6 +95,7 @@ impl PeltList {
     /// retirement, since their Weak may own the last allocation reference.
     pub(super) fn sweep(
         &mut self,
+        key: super::QueueKey<'_>,
         mut visit: impl FnMut(&Weak<CfsRunQueue>) -> PeltDisposition,
     ) -> Option<Box<PeltNode>> {
         let mut retired = None;
@@ -106,7 +107,7 @@ impl PeltList {
                     let mut node = link.take().unwrap();
                     *link = node.next.take();
                     match action {
-                        PeltDisposition::Recycle(queue) => queue.force_mut().return_pelt_node(node),
+                        PeltDisposition::Recycle(queue) => queue.write(key).return_pelt_node(node),
                         PeltDisposition::Retire => {
                             node.next = retired;
                             retired = Some(node);

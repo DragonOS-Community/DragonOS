@@ -509,25 +509,13 @@ pub struct CpuRunQueue {
     resched_ipi: AtomicU8,
 }
 
-/// Owns the lock until the queue transaction is complete.
-pub struct RunQueueGuard<'a> {
-    queue: &'a CpuRunQueue,
-    state: SpinLockGuard<'a, RunQueueState>,
-}
-
-impl RunQueueGuard<'_> {
-    #[inline]
-    pub fn locked(&mut self) -> LockedRunQueue<'_> {
-        LockedRunQueue {
-            queue: self.queue,
-            state: &mut self.state,
-        }
-    }
-}
+mod ownership;
+use ownership::QueueKey;
+pub use ownership::RunQueueGuard;
 
 /// The guard lends the stable identity and unique state for one transaction.
 pub struct LockedRunQueue<'a> {
-    queue: &'a CpuRunQueue,
+    key: QueueKey<'a>,
     state: &'a mut RunQueueState,
 }
 
@@ -539,7 +527,7 @@ impl core::ops::Deref for LockedRunQueue<'_> {
     type Target = CpuRunQueue;
 
     fn deref(&self) -> &CpuRunQueue {
-        self.queue
+        self.key.queue()
     }
 }
 
@@ -612,23 +600,6 @@ impl CpuRunQueue {
                 current: None,
                 idle: Weak::new(),
             }),
-        }
-    }
-
-    /// Mask local interrupts until the queue transaction ends.
-    pub fn self_lock(&self) -> RunQueueGuard<'_> {
-        RunQueueGuard {
-            queue: self,
-            state: self.lock.lock_irqsave(),
-        }
-    }
-
-    fn lock_irq_disabled(&self) -> RunQueueGuard<'_> {
-        debug_assert!(!CurrentIrqArch::is_irq_enabled());
-        // SAFETY: Scheduler transactions release the rq before restoring IRQs.
-        RunQueueGuard {
-            queue: self,
-            state: unsafe { self.lock.lock_irq_disabled() },
         }
     }
 
@@ -828,7 +799,13 @@ impl LockedRunQueue<'_> {
         // request entirely and so does this.
         if new_class == SchedClass::Fair
             && new_prio > old_prio
-            && pcb.sched_info().sched_entity().cfs_rq().nr_running() > 1
+            && pcb
+                .sched_info()
+                .sched_entity()
+                .cfs_rq()
+                .read(self.key)
+                .nr_running()
+                > 1
         {
             self.resched_current();
         }
@@ -1132,7 +1109,7 @@ impl LockedRunQueue<'_> {
             && !(prev.sched_info().sched_class() == SchedClass::Realtime
                 && self.state.rt.is_throttled())
             && !(prev.sched_info().sched_class() == SchedClass::Fair
-                && CompletelyFairScheduler::task_throttled(prev))
+                && CompletelyFairScheduler::task_throttled(self, prev))
         {
             next = Some(prev.clone());
         }
@@ -1807,7 +1784,7 @@ pub fn sched_init() {
     let mut cpu_runqueue = Vec::with_capacity(PerCpu::MAX_CPU_NUM as usize);
     for cpu in 0..PerCpu::MAX_CPU_NUM as usize {
         let rq = Arc::new(CpuRunQueue::new(ProcessorId::new(cpu as u32)));
-        rq.cfs.force_mut().set_rq(Arc::downgrade(&rq));
+        rq.cfs.init(Arc::downgrade(&rq), fair::CfsState::new());
         cpu_runqueue.push(rq);
     }
 

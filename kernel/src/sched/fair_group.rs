@@ -27,6 +27,12 @@ pub(super) struct GroupLoad {
 impl TaskGroup {
     /// Allocate an unpublished non-root group. Parent None denotes root.
     pub(crate) fn try_new(parent: Option<Arc<TaskGroup>>) -> Result<Arc<Self>, SystemError> {
+        Self::try_new_with(parent, cpu_rq)
+    }
+    pub(super) fn try_new_with(
+        parent: Option<Arc<TaskGroup>>,
+        queue: impl Fn(usize) -> Arc<super::CpuRunQueue>,
+    ) -> Result<Arc<Self>, SystemError> {
         let cpus = PerCpu::MAX_CPU_NUM as usize;
         let mut entities = Vec::new();
         let mut cfs = Vec::new();
@@ -36,12 +42,8 @@ impl TaskGroup {
         cfs.try_reserve_exact(cpus)
             .map_err(|_| SystemError::ENOMEM)?;
         for cpu in 0..cpus {
-            let rq = cpu_rq(cpu);
-            let leaf = Arc::try_new(CfsRunQueue::try_new().map_err(|_| SystemError::ENOMEM)?)
-                .map_err(|_| SystemError::ENOMEM)?;
-            // All entities/queues are still unpublished. No callback, rq list
-            // or registry can observe these initialization-only mutations.
-            leaf.force_mut().set_rq(Arc::downgrade(&rq));
+            let rq = queue(cpu);
+            let leaf = Arc::try_new(CfsRunQueue::new()).map_err(|_| SystemError::ENOMEM)?;
             let entity = FairSchedEntity::try_new().map_err(|_| SystemError::ENOMEM)?;
             let parent_entity = parent.as_ref().map(|tg| tg.entities[cpu].clone());
             let parent_cfs = parent
@@ -72,8 +74,12 @@ impl TaskGroup {
         let bandwidth = super::cfs_bandwidth::CfsBandwidth::try_new(weak.clone())
             .map_err(|_| SystemError::ENOMEM)?;
         group.bandwidth.init(bandwidth);
-        for leaf in &group.cfs {
-            leaf.force_mut().set_task_group(&group);
+        // Publish the complete binding once. No remote rq lock is needed
+        // while the group and its leaves are still private.
+        for (cpu, leaf) in group.cfs.iter().enumerate() {
+            let mut state = super::fair::CfsState::try_new().map_err(|_| SystemError::ENOMEM)?;
+            state.set_task_group(&group);
+            leaf.init(Arc::downgrade(&queue(cpu)), state);
         }
         // Parent registries are deliberately untouched until the entire
         // controller transaction has prepared all groups and reserved capacity.
@@ -142,8 +148,8 @@ impl TaskGroup {
                 let binding = cpu_rq(cpu);
                 let mut rq_guard = binding.self_lock();
                 let rq = &mut rq_guard.locked();
-                let leaf = group.cfs[cpu].force_mut();
-                leaf.throttled_count = parent.cfs[cpu].throttled_count;
+                let mut leaf = group.cfs[cpu].write(rq.key);
+                leaf.throttled_count = parent.cfs[cpu].read(rq.key).throttled_count;
                 if leaf.throttled_count != 0 {
                     leaf.throttled_clock_pelt = rq.rq_clock_pelt();
                 }
@@ -203,7 +209,7 @@ impl TaskGroup {
             let rq = &mut rq_guard.locked();
             rq.update_rq_clock();
             FairSchedEntity::for_each_in_group(&self.entities[cpu], |se| {
-                se.cfs_rq().force_mut().refresh_group_entity(rq, se);
+                se.cfs_rq().write(rq.key).refresh_group_entity(rq, se);
                 true
             });
             rq.resched_current();
@@ -223,8 +229,8 @@ impl TaskGroup {
             let rq = &mut rq_guard.locked();
             rq.update_rq_clock();
             self.cfs[cpu]
-                .force_mut()
-                .set_group_idle(&self.entities[cpu], idle);
+                .write(rq.key)
+                .set_group_idle(rq, &self.entities[cpu], idle);
             rq.resched_current();
         }
         // Linux intentionally resets shares when leaving idle mode.
@@ -244,10 +250,12 @@ impl TaskGroup {
             let mut rq_guard = binding.self_lock();
             let rq = &mut rq_guard.locked();
             rq.update_rq_clock();
-            let leaf = self.cfs[cpu].force_mut();
+            let mut leaf = self.cfs[cpu].write(rq.key);
             leaf.runtime_enabled = false;
             leaf.runtime_remaining = 0;
-            if leaf.throttled {
+            let resume = leaf.throttled;
+            drop(leaf);
+            if resume {
                 self.cfs[cpu].unthrottle_bandwidth(rq);
             }
             self.cfs[cpu].retire_group(rq, &self.entities[cpu]);

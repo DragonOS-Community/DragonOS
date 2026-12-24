@@ -118,23 +118,6 @@ impl Trace<'_> {
 }
 
 impl State {
-    // Linux 6.6 reg_set_min_max bounds the fallthrough of JGT64.
-    // JEQ only refines the taken branch, even at the upper endpoint.
-    pub(super) fn refine_fallthrough(&mut self, slot: &super::Slot) {
-        if slot[0] != 0x25 {
-            return;
-        }
-        let Ok(limit) = u32::try_from(super::imm(slot)) else {
-            return;
-        };
-        let dst = &mut self.regs[usize::from(slot[1] & 15)];
-        match dst {
-            Reg::Scalar(None) => *dst = Reg::Bounded(limit),
-            Reg::Bounded(max) => *max = (*max).min(limit),
-            _ => {}
-        }
-    }
-
     fn map_arg(
         &self,
         trace: &Trace<'_>,

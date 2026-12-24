@@ -1,6 +1,6 @@
 //! Direct memory operations. Pointer identity determines the access rules.
 
-use super::{imm, off, stack, Budget, ErrorKind, MapInfo, Program, Reg, Slot, State};
+use super::{imm, off, stack, Bounds, Budget, ErrorKind, MapInfo, Program, Reg, Slot, State};
 
 enum Access {
     Stack(stack::Access),
@@ -141,9 +141,17 @@ impl State {
             crate::BPF_LDX => {
                 let base = self.read(src)?;
                 let dest = Self::destination(&mut self.regs, dst)?;
-                *dest = match Access::new(base, insn, program, budget)? {
+                let value = match Access::new(base, insn, program, budget)? {
                     Access::Stack(access) => self.stack.load(access)?,
                     Access::Scalar => Reg::Scalar(None),
+                };
+                // An unsigned narrow load zero-extends even when a partial
+                // stack write discarded the original register identity.
+                *dest = match (value, insn[0]) {
+                    (Reg::Scalar(None), 0x71) => Bounds::through(u8::MAX.into()).reg(),
+                    (Reg::Scalar(None), 0x69) => Bounds::through(u16::MAX.into()).reg(),
+                    (Reg::Scalar(None), 0x61) => Bounds::through(u32::MAX).reg(),
+                    _ => value,
                 };
                 Ok(())
             }

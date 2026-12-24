@@ -1,18 +1,26 @@
-use crate::debug::kprobe::args::KprobeInfo;
 use crate::libs::rwlock::RwLock;
 use crate::libs::spinlock::SpinLock;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use kprobe::{Kprobe, KprobeBuilder, KprobeOps, KprobePoint};
-use system_error::SystemError;
+use kprobe::Kprobe;
 
+// x86-64 perf uses declared entries instead of dynamic breakpoint registration.
+#[cfg(any(not(target_arch = "x86_64"), feature = "kprobe_test"))]
+use {
+    args::KprobeInfo,
+    kprobe::{KprobeBuilder, KprobeOps, KprobePoint},
+    system_error::SystemError,
+};
+
+#[cfg(any(not(target_arch = "x86_64"), feature = "kprobe_test"))]
 pub mod args;
 #[cfg(feature = "kprobe_test")]
 mod test;
 
 pub type LockKprobe = Arc<RwLock<Kprobe>>;
 pub static KPROBE_MANAGER: SpinLock<KprobeManager> = SpinLock::new(KprobeManager::new());
+#[cfg(any(not(target_arch = "x86_64"), feature = "kprobe_test"))]
 static KPROBE_POINT_LIST: SpinLock<BTreeMap<usize, Arc<KprobePoint>>> =
     SpinLock::new(BTreeMap::new());
 
@@ -30,6 +38,17 @@ impl KprobeManager {
             debug_list: BTreeMap::new(),
         }
     }
+    pub fn get_break_list(&self, address: usize) -> Option<&Vec<LockKprobe>> {
+        self.break_list.get(&address)
+    }
+
+    pub fn get_debug_list(&self, address: usize) -> Option<&Vec<LockKprobe>> {
+        self.debug_list.get(&address)
+    }
+}
+
+#[cfg(any(not(target_arch = "x86_64"), feature = "kprobe_test"))]
+impl KprobeManager {
     /// # 插入一个kprobe
     ///
     /// ## 参数
@@ -58,14 +77,6 @@ impl KprobeManager {
     fn insert_debug_point(&mut self, address: usize, kprobe: LockKprobe) {
         let list = self.debug_list.entry(address).or_default();
         list.push(kprobe);
-    }
-
-    pub fn get_break_list(&self, address: usize) -> Option<&Vec<LockKprobe>> {
-        self.break_list.get(&address)
-    }
-
-    pub fn get_debug_list(&self, address: usize) -> Option<&Vec<LockKprobe>> {
-        self.debug_list.get(&address)
     }
 
     /// # 返回一个地址上注册的kprobe数量
@@ -147,6 +158,7 @@ pub fn kprobe_test() {
 ///
 /// ## 参数
 /// - `kprobe_info`: kprobe的信息
+#[cfg(any(not(target_arch = "x86_64"), feature = "kprobe_test"))]
 pub fn register_kprobe(kprobe_info: KprobeInfo) -> Result<LockKprobe, SystemError> {
     let kprobe_builder = KprobeBuilder::try_from(kprobe_info)?;
     let address = kprobe_builder.probe_addr();
@@ -173,6 +185,7 @@ pub fn register_kprobe(kprobe_info: KprobeInfo) -> Result<LockKprobe, SystemErro
 ///
 /// ## 参数
 /// - `kprobe`: 已安装的kprobe
+#[cfg(any(not(target_arch = "x86_64"), feature = "kprobe_test"))]
 pub fn unregister_kprobe(kprobe: LockKprobe) {
     let kprobe_addr = kprobe.read().probe_point().break_address();
     KPROBE_MANAGER.lock().remove_kprobe(&kprobe);

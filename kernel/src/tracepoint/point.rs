@@ -308,6 +308,19 @@ impl TracePoint {
             func,
             data: data.into(),
         });
+        self.publish_initial_snapshot(snapshot)
+    }
+
+    /// Function entries have raw subscribers only. Initialize on first open.
+    #[cfg(all(target_arch = "x86_64", feature = "ebpf"))]
+    pub(crate) fn init_raw_callbacks(&self) -> Result<(), SystemError> {
+        if !self.callbacks.load(Ordering::Acquire).is_null() {
+            return Ok(());
+        }
+        self.publish_initial_snapshot(TracePointSnapshot::new())
+    }
+
+    fn publish_initial_snapshot(&self, snapshot: TracePointSnapshot) -> Result<(), SystemError> {
         let snapshot = Box::try_new(snapshot).map_err(|_| SystemError::ENOMEM)?;
         let raw = Box::into_raw(snapshot);
         if self

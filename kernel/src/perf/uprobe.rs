@@ -28,7 +28,6 @@ use crate::perf::util::{PerfProbeArgs, PerfProbeConfig};
 use crate::perf::PerfEventOps;
 use crate::process::{ProcessManager, RawPid};
 use crate::smp::core::smp_get_processor_id;
-use crate::smp::cpu::{smp_cpu_manager, ProcessorId};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -330,32 +329,7 @@ impl PerfEventOps for UprobePerfEvent {
 /// - `pid >= 0`: only the target process's mm (`pid == 0` = the current process); `pid == -1`: walk the inode rmap
 ///   to cover every mm that maps the file (review B8).
 pub fn perf_event_open_uprobe(args: PerfProbeArgs) -> Result<UprobePerfEvent> {
-    // Linux perf accepts task events with cpu=-1 or a concrete CPU, and CPU
-    // events only with a concrete CPU. Values below -1 are never meaningful.
-    if args.pid < -1
-        || args.cpu < -1
-        || (args.pid == -1 && args.cpu == -1)
-        || (args.cpu >= 0
-            && smp_cpu_manager()
-                .possible_cpus()
-                .get(ProcessorId::new(args.cpu as u32))
-                != Some(true))
-    {
-        return Err(SystemError::EINVAL);
-    }
-    // Linux checks CPU online state only for a per-CPU event (task == NULL),
-    // not for a task event constrained to one CPU. Keep the possible-CPU
-    // validation above so an out-of-range CPU remains EINVAL, while a real
-    // but offline per-CPU target reports ENODEV.
-    if args.pid == -1
-        && args.cpu >= 0
-        && !smp_cpu_manager().is_online_cpu(ProcessorId::new(args.cpu as u32))
-    {
-        return Err(SystemError::ENODEV);
-    }
-    if args.inherit || args.enable_on_exec || args.remove_on_exec {
-        return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
-    }
+    args.validate_probe_scope()?;
     // Phase one exposes the native singleton count. Advanced perf read
     // layouts require generic PMU scheduling/time accounting and must not be
     // silently encoded with incorrect values here.

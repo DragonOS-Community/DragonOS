@@ -346,7 +346,8 @@ fn task_is_current(pcb: &Arc<ProcessControlBlock>) -> bool {
         return false;
     };
     let rq = crate::sched::cpu_rq(cpu.data() as usize);
-    let (rq, _guard) = rq.self_lock();
+    let mut rq_guard = rq.self_lock();
+    let rq = &mut rq_guard.locked();
     rq.is_current(pcb)
 }
 

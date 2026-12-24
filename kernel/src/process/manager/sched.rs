@@ -13,8 +13,8 @@ use crate::{
     sched::{
         cpu_rq, enqueue_task_on_cpu,
         prio::{PrioUtil, MAX_NICE, MIN_NICE},
-        select_task_rq, CpuRunQueue, DequeueFlag, EnqueueFlag, LinuxSchedPolicy, LoadWeight, OnRq,
-        SchedClass, WakeupFlags,
+        select_task_rq, DequeueFlag, EnqueueFlag, LinuxSchedPolicy, LoadWeight, LockedRunQueue,
+        OnRq, SchedClass, WakeupFlags,
     },
     smp::{core::smp_get_processor_id, kick_cpu},
 };
@@ -101,7 +101,8 @@ impl ProcessManager {
         if pcb.sched_info().on_rq() == OnRq::Queued {
             if let Some(target_cpu) = pcb.sched_info().on_cpu() {
                 let rq = cpu_rq(target_cpu.data() as usize);
-                let (rq, _rq_guard) = rq.lock_under_pi(&pi_guard);
+                let mut rq_guard = rq.lock_under_pi(&pi_guard);
+                let rq = &mut rq_guard.locked();
 
                 // Linux ttwu_runnable(): a blocked-but-still-queued task has
                 // not yet been dequeued by schedule(). Recheck on_rq under the
@@ -132,7 +133,8 @@ impl ProcessManager {
 
         if contributed_to_load || pcb.flags().contains(ProcessFlags::IN_IOWAIT) {
             let prev_rq = cpu_rq(prev_cpu.data() as usize);
-            let (prev_rq, _prev_rq_guard) = prev_rq.lock_under_pi(&pi_guard);
+            let mut rq_guard = prev_rq.lock_under_pi(&pi_guard);
+            let prev_rq = &mut rq_guard.locked();
             if contributed_to_load {
                 prev_rq.dec_nr_uninterruptible();
             }
@@ -316,7 +318,8 @@ impl ProcessManager {
                 }
             };
             let rq = cpu_rq(target_cpu.data() as usize);
-            let (rq, rq_guard) = rq.self_lock();
+            let mut rq_guard = rq.self_lock();
+            let rq = &mut rq_guard.locked();
 
             let migrating = pcb.sched_info().on_rq() == OnRq::Migrating;
             let stable = pcb.sched_info().on_cpu() == Some(target_cpu) && !migrating;
@@ -503,7 +506,7 @@ impl ProcessManager {
     /// one.
     fn commit_nice(
         pcb: &Arc<ProcessControlBlock>,
-        rq: Option<&mut CpuRunQueue>,
+        rq: Option<&mut LockedRunQueue<'_>>,
         nice: i32,
         inherited: Option<i32>,
     ) -> Result<(), SystemError> {
@@ -621,7 +624,7 @@ impl ProcessManager {
             // the caller holds is only the right serialization point if the
             // entity really belongs to it.
             debug_assert!(
-                core::ptr::eq(Arc::as_ptr(&se.cfs_rq().rq()), rq as *const CpuRunQueue),
+                core::ptr::eq(se.cfs_rq().rq().as_ref(), &**rq),
                 "the reweighted entity must belong to the runqueue being held"
             );
             // Safe because the caller holds this runqueue's lock, which is the
@@ -745,7 +748,8 @@ impl ProcessManager {
         // different rq first would attempt to dequeue it from the wrong queue.
         if pcb.sched_info().on_rq() == OnRq::Queued {
             let rq = cpu_rq(prev_cpu.data() as usize);
-            let (rq, _rq_guard) = rq.lock_under_pi(&pi_guard);
+            let mut rq_guard = rq.lock_under_pi(&pi_guard);
+            let rq = &mut rq_guard.locked();
             if pcb.sched_info().on_rq() == OnRq::Queued {
                 let local = prev_cpu == smp_get_processor_id();
                 if !rq.is_current(pcb) {

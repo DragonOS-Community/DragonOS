@@ -263,7 +263,8 @@ impl CfsBandwidth {
                 continue;
             }
             let binding = cpu_rq(cpu);
-            let (rq, _guard) = binding.self_lock();
+            let mut rq_guard = binding.self_lock();
+            let rq = &mut rq_guard.locked();
             rq.update_rq_clock();
             // Revalidate after rq acquisition; never budget -> rq nesting.
             if self.budget.lock_irqsave().generation != generation {
@@ -311,7 +312,8 @@ impl CfsBandwidth {
         if let Some(group) = self.group.upgrade() {
             for cpu in 0..CPUS {
                 let binding = cpu_rq(cpu);
-                let (rq, _guard) = binding.self_lock();
+                let mut rq_guard = binding.self_lock();
+                let rq = &mut rq_guard.locked();
                 rq.update_rq_clock();
                 let leaf = group.cfs_rq(ProcessorId::new(cpu as u32));
                 let queue = leaf.force_mut();

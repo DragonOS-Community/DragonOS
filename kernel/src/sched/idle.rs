@@ -1,20 +1,21 @@
-use super::Scheduler;
+use super::{LockedRunQueue, Scheduler};
 
 /// Fold load and snapshot the next RT budget check under the same rq lock.
 /// Release it before taking the clockevent lock, as the scheduler can arm timers.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn prepare_idle(cpu: usize) -> Option<u64> {
     let queue = super::cpu_rq(cpu);
-    let (rq, _guard) = queue.lock_irq_disabled();
+    let mut rq_guard = queue.lock_irq_disabled();
+    let rq = &mut rq_guard.locked();
     super::loadavg::fold_active(rq);
-    rq.rt.replenishment_deadline()
+    rq.state.rt.replenishment_deadline()
 }
 
 pub struct IdleScheduler;
 
 impl Scheduler for IdleScheduler {
     fn enqueue(
-        _rq: &mut super::CpuRunQueue,
+        _rq: &mut LockedRunQueue<'_>,
         _pcb: &alloc::sync::Arc<crate::process::ProcessControlBlock>,
         _flags: super::EnqueueFlag,
     ) {
@@ -22,16 +23,16 @@ impl Scheduler for IdleScheduler {
     }
 
     fn dequeue(
-        _rq: &mut super::CpuRunQueue,
+        _rq: &mut LockedRunQueue<'_>,
         _pcb: &alloc::sync::Arc<crate::process::ProcessControlBlock>,
         _flags: super::DequeueFlag,
     ) {
     }
 
-    fn yield_task(_rq: &mut super::CpuRunQueue) {}
+    fn yield_task(_rq: &mut LockedRunQueue<'_>) {}
 
     fn check_preempt_current(
-        rq: &mut super::CpuRunQueue,
+        rq: &mut LockedRunQueue<'_>,
         _pcb: &alloc::sync::Arc<crate::process::ProcessControlBlock>,
         _flags: super::WakeupFlags,
     ) {
@@ -39,7 +40,7 @@ impl Scheduler for IdleScheduler {
     }
 
     fn pick_task(
-        _rq: &mut super::CpuRunQueue,
+        _rq: &mut LockedRunQueue<'_>,
     ) -> Option<alloc::sync::Arc<crate::process::ProcessControlBlock>> {
         panic!()
     }
@@ -48,7 +49,7 @@ impl Scheduler for IdleScheduler {
     ///
     /// 主要做一些统计工作
     fn pick_next_task(
-        _rq: &mut super::CpuRunQueue,
+        _rq: &mut LockedRunQueue<'_>,
     ) -> Option<alloc::sync::Arc<crate::process::ProcessControlBlock>> {
         // TODO: Fixme
         // 做一些统计工作
@@ -56,7 +57,7 @@ impl Scheduler for IdleScheduler {
     }
 
     fn tick(
-        _rq: &mut super::CpuRunQueue,
+        _rq: &mut LockedRunQueue<'_>,
         _pcb: &alloc::sync::Arc<crate::process::ProcessControlBlock>,
         _queued: bool,
     ) {
@@ -68,7 +69,7 @@ impl Scheduler for IdleScheduler {
     }
 
     fn put_prev_task(
-        _rq: &mut super::CpuRunQueue,
+        _rq: &mut LockedRunQueue<'_>,
         _prev: &alloc::sync::Arc<crate::process::ProcessControlBlock>,
     ) {
         // Nothing todo

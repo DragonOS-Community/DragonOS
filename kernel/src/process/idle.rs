@@ -57,7 +57,8 @@ impl ProcessManager {
             // 锁序：先取 pi_lock，再取 rq_lock（禁止反向）
             let mut pi_guard = idle_pcb.sched_info().pi_lock_irqsave();
             let rq = cpu_rq(i as usize);
-            let (rq, rq_guard) = rq.self_lock();
+            let mut rq_guard = rq.self_lock();
+            let rq = &mut rq_guard.locked();
 
             // 在双锁保护下设置 cpus_allowed 和 task_cpu
             pi_guard.set_cpus_allowed(CpuMask::from_cpu(ProcessorId::new(i)));

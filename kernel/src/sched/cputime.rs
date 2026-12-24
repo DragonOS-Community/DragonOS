@@ -77,7 +77,8 @@ pub(crate) fn task_sched_runtime(task: &ProcessControlBlock) -> u64 {
             return task.cputime().sched_runtime();
         }
         let binding = cpu_rq(cpu.data() as usize);
-        let (rq, _guard) = binding.self_lock();
+        let mut rq_guard = binding.self_lock();
+        let rq = &mut rq_guard.locked();
         if task.sched_info().on_cpu() != Some(cpu) {
             continue;
         }

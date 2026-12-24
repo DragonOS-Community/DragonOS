@@ -7,7 +7,6 @@ use crate::sched::clock::ClockUpdataFlag;
 use crate::sched::fair_tree::{virtual_delta, FairTimeline, SpareNode};
 use crate::sched::{SchedFeature, SCHED_FEATURES};
 use crate::time::jiffies::TICK_NESC;
-use crate::time::timer::clock;
 use alloc::{
     borrow::Cow,
     boxed::Box,
@@ -17,8 +16,8 @@ use alloc::{
 use super::pelt::{sub_positive, SchedulerAvg, UpdateAvgFlags, PELT_MIN_DIVIDER};
 use super::pelt_list::{PeltDisposition, PeltNode};
 use super::{
-    CpuRunQueue, DequeueFlag, EnqueueFlag, LoadWeight, OnRq, Scheduler, TaskGroup, WakeupFlags,
-    SCHED_CAPACITY_SHIFT,
+    CpuRunQueue, DequeueFlag, EnqueueFlag, LoadWeight, LockedRunQueue, OnRq, Scheduler, TaskGroup,
+    WakeupFlags, SCHED_CAPACITY_SHIFT,
 };
 
 /// 用于设置 CPU-bound 任务的最小抢占粒度的参数。
@@ -495,7 +494,7 @@ impl CfsRunQueue {
 
     // The caller already has exclusive access to the parent queue. Only
     // borrow the child to compute shares before changing the parent timeline.
-    fn update_cfs_group(&mut self, rq: &CpuRunQueue, se: &Arc<FairSchedEntity>) {
+    fn update_cfs_group(&mut self, rq: &LockedRunQueue<'_>, se: &Arc<FairSchedEntity>) {
         let Some(child) = &se.my_cfs_rq else { return };
         if child.throttled_count > 0 {
             return;
@@ -506,7 +505,11 @@ impl CfsRunQueue {
         }
     }
 
-    pub(crate) fn refresh_group_entity(&mut self, rq: &CpuRunQueue, se: &Arc<FairSchedEntity>) {
+    pub(crate) fn refresh_group_entity(
+        &mut self,
+        rq: &LockedRunQueue<'_>,
+        se: &Arc<FairSchedEntity>,
+    ) {
         self.update_load_avg(rq, se, UpdateAvgFlags::UPDATE_TG);
         se.force_mut().update_runnable();
         self.update_cfs_group(rq, se);
@@ -540,7 +543,7 @@ impl CfsRunQueue {
 
     pub(super) fn retire_group(
         self: &Arc<Self>,
-        rq: &mut CpuRunQueue,
+        rq: &mut LockedRunQueue<'_>,
         entity: &Arc<FairSchedEntity>,
     ) {
         // Membership can disappear before the exiting task's terminal dequeue.
@@ -570,8 +573,9 @@ impl CfsRunQueue {
         }
         leaf.tg_load_avg_contrib = 0;
         if leaf.pelt_node.is_none() {
-            debug_assert!(core::ptr::eq(leaf.rq.as_ptr(), rq));
+            debug_assert!(core::ptr::eq(leaf.rq.as_ptr(), rq.queue));
             let node = rq
+                .state
                 .cfs_pelt_queues
                 .remove(leaf)
                 .expect("listed CFS queue missing PELT node");
@@ -614,8 +618,12 @@ impl CfsRunQueue {
 
     /// A failed last-credit check removes the group from its parent.
     /// Keep only the queue handle across propagation back into this child.
-    fn throttle_bandwidth(self: &Arc<Self>, rq: &mut CpuRunQueue, group: &Arc<TaskGroup>) -> bool {
-        debug_assert!(core::ptr::eq(self.rq.as_ptr(), rq));
+    fn throttle_bandwidth(
+        self: &Arc<Self>,
+        rq: &mut LockedRunQueue<'_>,
+        group: &Arc<TaskGroup>,
+    ) -> bool {
+        debug_assert!(core::ptr::eq(self.rq.as_ptr(), rq.queue));
         let cpu = rq.cpu();
         let now = crate::time::deadline::now_ns();
         if !group
@@ -675,14 +683,14 @@ impl CfsRunQueue {
     }
 
     /// Restore a refilled group's representation, stopping at throttled parents.
-    pub(crate) fn unthrottle_bandwidth(self: &Arc<Self>, rq: &mut CpuRunQueue) {
+    pub(crate) fn unthrottle_bandwidth(self: &Arc<Self>, rq: &mut LockedRunQueue<'_>) {
         if !self.throttled {
             return;
         }
         let Some(group) = self.task_group_optional() else {
             return;
         };
-        debug_assert!(core::ptr::eq(self.rq.as_ptr(), rq));
+        debug_assert!(core::ptr::eq(self.rq.as_ptr(), rq.queue));
         let cpu = rq.cpu();
         let now = crate::time::deadline::now_ns();
         self.force_mut().throttled = false;
@@ -805,7 +813,7 @@ impl CfsRunQueue {
         slice
     }
 
-    pub fn check_preempt_tick(&mut self, rq: &CpuRunQueue, curr: &Arc<FairSchedEntity>) {
+    pub fn check_preempt_tick(&mut self, rq: &LockedRunQueue<'_>, curr: &Arc<FairSchedEntity>) {
         let delta_exec = curr
             .sum_exec_runtime
             .saturating_sub(curr.prev_sum_exec_runtime);
@@ -839,7 +847,12 @@ impl CfsRunQueue {
     }
 
     /// 处理调度实体的时间片到期事件
-    pub fn entity_tick(&mut self, rq: &CpuRunQueue, curr: &Arc<FairSchedEntity>, queued: bool) {
+    pub fn entity_tick(
+        &mut self,
+        rq: &LockedRunQueue<'_>,
+        curr: &Arc<FairSchedEntity>,
+        queued: bool,
+    ) {
         // 更新当前调度实体的运行时间统计信息
         self.update_current(rq);
 
@@ -857,13 +870,13 @@ impl CfsRunQueue {
     }
 
     /// 更新当前调度实体的运行时间统计信息
-    pub fn update_current(&mut self, rq: &CpuRunQueue) {
+    pub fn update_current(&mut self, rq: &LockedRunQueue<'_>) {
         self.account_current(rq, self.current().as_ref());
     }
 
     // Keep the owner local to one operation under the rq lock. The identity
     // stays fixed, but the entity's weight, position and on-rq state can change.
-    fn account_current(&mut self, rq: &CpuRunQueue, curr: Option<&Arc<FairSchedEntity>>) {
+    fn account_current(&mut self, rq: &LockedRunQueue<'_>, curr: Option<&Arc<FairSchedEntity>>) {
         let Some(curr) = curr else { return };
         let now = rq.clock_task();
         if unlikely(now <= curr.exec_start) {
@@ -890,7 +903,7 @@ impl CfsRunQueue {
     }
 
     /// 计算当前cfs队列的运行时间是否到期
-    fn account_cfs_rq_runtime(&mut self, rq: &CpuRunQueue, delta_exec: u64) {
+    fn account_cfs_rq_runtime(&mut self, rq: &LockedRunQueue<'_>, delta_exec: u64) {
         if !self.runtime_enabled {
             return;
         }
@@ -910,7 +923,7 @@ impl CfsRunQueue {
         }
     }
 
-    fn check_runtime(self: &Arc<Self>, rq: &mut CpuRunQueue) -> bool {
+    fn check_runtime(self: &Arc<Self>, rq: &mut LockedRunQueue<'_>) -> bool {
         if !self.runtime_enabled {
             return true;
         }
@@ -931,7 +944,7 @@ impl CfsRunQueue {
     }
 
     /// 计算deadline，如果vruntime到期会重调度
-    pub fn update_deadline(&mut self, rq: &CpuRunQueue, se: &Arc<FairSchedEntity>) {
+    pub fn update_deadline(&mut self, rq: &LockedRunQueue<'_>, se: &Arc<FairSchedEntity>) {
         if virtual_delta(se.vruntime(), se.deadline()) < 0 {
             return;
         }
@@ -983,7 +996,12 @@ impl CfsRunQueue {
         core::ptr::eq(self.current.as_ptr(), se)
     }
 
-    pub fn reweight_entity(&mut self, rq: &CpuRunQueue, se: &Arc<FairSchedEntity>, weight: u64) {
+    pub fn reweight_entity(
+        &mut self,
+        rq: &LockedRunQueue<'_>,
+        se: &Arc<FairSchedEntity>,
+        weight: u64,
+    ) {
         // 判断是否为当前任务
         let is_curr = self.is_curr(se);
         let curr = self.current();
@@ -1150,19 +1168,12 @@ impl CfsRunQueue {
     /// 更新负载均值
     fn update_load_avg(
         &mut self,
-        rq: &CpuRunQueue,
+        rq: &LockedRunQueue<'_>,
         se: &Arc<FairSchedEntity>,
         flags: UpdateAvgFlags,
     ) {
-        debug_assert!(core::ptr::eq(self.rq.as_ptr(), rq));
-        self.update_load_avg_at(
-            se,
-            flags,
-            self.pelt_clock_with(|| {
-                assert!(rq.lock.is_locked());
-                rq.rq_clock_pelt()
-            }),
-        );
+        debug_assert!(core::ptr::eq(self.rq.as_ptr(), rq.queue));
+        self.update_load_avg_at(se, flags, self.pelt_clock_with(|| rq.rq_clock_pelt()));
     }
 
     fn update_load_avg_at(&mut self, se: &Arc<FairSchedEntity>, flags: UpdateAvgFlags, now: u64) {
@@ -1255,7 +1266,12 @@ impl CfsRunQueue {
     }
 
     /// 将实体加入队列
-    fn enqueue_entity(&mut self, rq: &CpuRunQueue, se: &Arc<FairSchedEntity>, flags: EnqueueFlag) {
+    fn enqueue_entity(
+        &mut self,
+        rq: &LockedRunQueue<'_>,
+        se: &Arc<FairSchedEntity>,
+        flags: EnqueueFlag,
+    ) {
         #[cfg(any(debug_assertions, feature = "fifo_demo"))]
         if flags.contains(EnqueueFlag::ENQUEUE_MIGRATED) {
             assert_eq!(
@@ -1307,7 +1323,7 @@ impl CfsRunQueue {
 
     pub fn dequeue_entity(
         &mut self,
-        rq: &CpuRunQueue,
+        rq: &LockedRunQueue<'_>,
         se: &Arc<FairSchedEntity>,
         flags: DequeueFlag,
     ) {
@@ -1349,7 +1365,7 @@ impl CfsRunQueue {
         }
     }
 
-    fn put_prev_entity(self: &Arc<Self>, rq: &mut CpuRunQueue, prev: &Arc<FairSchedEntity>) {
+    fn put_prev_entity(self: &Arc<Self>, rq: &mut LockedRunQueue<'_>, prev: &Arc<FairSchedEntity>) {
         if prev.on_rq() {
             self.force_mut().update_current(rq);
         }
@@ -1366,7 +1382,7 @@ impl CfsRunQueue {
     }
 
     /// 将下一个运行的task设置为current
-    pub fn set_next_entity(&mut self, rq: &CpuRunQueue, se: &Arc<FairSchedEntity>) {
+    pub fn set_next_entity(&mut self, rq: &LockedRunQueue<'_>, se: &Arc<FairSchedEntity>) {
         if se.on_rq() {
             self.inner_dequeue_entity(se);
             self.update_load_avg(rq, se, UpdateAvgFlags::UPDATE_TG);
@@ -1413,7 +1429,7 @@ impl CfsRunQueue {
         }
     }
 
-    fn account_entity_enqueue(&mut self, rq: &CpuRunQueue, se: &Arc<FairSchedEntity>) {
+    fn account_entity_enqueue(&mut self, rq: &LockedRunQueue<'_>, se: &Arc<FairSchedEntity>) {
         debug_assert!(self.pelt_node.is_none());
         self.load.update_load_add(se.load.weight);
 
@@ -1432,7 +1448,7 @@ impl CfsRunQueue {
         }
     }
 
-    fn account_entity_dequeue(&mut self, rq: &CpuRunQueue, se: &Arc<FairSchedEntity>) {
+    fn account_entity_dequeue(&mut self, rq: &LockedRunQueue<'_>, se: &Arc<FairSchedEntity>) {
         self.load.update_load_sub(se.load.weight);
 
         self.nr_running -= 1;
@@ -1654,10 +1670,9 @@ impl TaskGroup {
     /// reenter the walk or change the topology.
     fn walk_throttle_tree(
         self: &Arc<Self>,
-        rq: &CpuRunQueue,
+        rq: &LockedRunQueue<'_>,
         mut visit: impl FnMut(&TaskGroup, &mut CfsRunQueue),
     ) {
-        debug_assert!(rq.lock.is_locked());
         let index = rq.cpu().data() as usize;
         let mut pending = Some(self.clone());
         while let Some(group) = pending.take() {
@@ -1685,11 +1700,11 @@ impl Default for CfsRunQueue {
         Self::new()
     }
 }
-impl CpuRunQueue {
+impl LockedRunQueue<'_> {
     // Register before borrowing the leaf for enqueue or load attachment.
     fn register_cfs_pelt_queue(&mut self, leaf: &Arc<CfsRunQueue>) {
-        debug_assert!(core::ptr::eq(leaf.rq.as_ptr(), self));
-        self.cfs_pelt_queues.register(leaf, self.cpu);
+        debug_assert!(core::ptr::eq(leaf.rq.as_ptr(), self.queue));
+        self.state.cfs_pelt_queues.register(leaf, self.queue.cpu);
     }
 }
 
@@ -1698,16 +1713,15 @@ pub struct CompletelyFairScheduler;
 impl CompletelyFairScheduler {
     /// Ordinary tick service, including idle CPUs. Only the owner rq is
     /// touched: blocked history must keep decaying after tasks leave a CPU.
-    pub(super) fn update_blocked_averages(rq: &mut CpuRunQueue) -> Option<Box<PeltNode>> {
+    pub(super) fn update_blocked_averages(rq: &mut LockedRunQueue<'_>) -> Option<Box<PeltNode>> {
         // The sweep borrows the PELT list exclusively. Snapshot its owner's
         // stable clock here so the visitor never needs to reborrow the rq.
-        assert!(rq.lock.is_locked());
         let rq_now = rq.rq_clock_pelt();
         let cpu = rq.cpu();
         // The locked postorder list cannot gain nodes during the sweep.
         // Compare identities only, without pinning a possibly retired parent.
         let mut previous_parent = None;
-        rq.cfs_pelt_queues.sweep(|entry| {
+        rq.state.cfs_pelt_queues.sweep(|entry| {
             let Some(binding) = entry.upgrade() else {
                 return PeltDisposition::Retire;
             };
@@ -1745,7 +1759,7 @@ impl CompletelyFairScheduler {
         })
     }
 
-    pub(crate) fn update_current_chain(rq: &CpuRunQueue, task: &Arc<ProcessControlBlock>) {
+    pub(crate) fn update_current_chain(rq: &LockedRunQueue<'_>, task: &Arc<ProcessControlBlock>) {
         FairSchedEntity::for_each_in_group(&task.sched_info().sched_entity, |entity| {
             entity.cfs_rq().force_mut().update_current(rq);
             true
@@ -1755,9 +1769,9 @@ impl CompletelyFairScheduler {
     pub(crate) fn task_throttled(task: &Arc<ProcessControlBlock>) -> bool {
         task.sched_info().sched_entity.cfs_rq().throttled_count > 0
     }
-    fn detach_task_load_avg(rq: &mut CpuRunQueue, pcb: &Arc<ProcessControlBlock>) {
+    fn detach_task_load_avg(rq: &mut LockedRunQueue<'_>, pcb: &Arc<ProcessControlBlock>) {
         let se = pcb.sched_info().sched_entity();
-        debug_assert!(core::ptr::eq(se.cfs_rq().rq.as_ptr(), rq));
+        debug_assert!(core::ptr::eq(se.cfs_rq().rq.as_ptr(), rq.queue));
         if se.avg.last_update_time == 0 {
             return;
         }
@@ -1779,13 +1793,13 @@ impl CompletelyFairScheduler {
     }
 
     /// Remove a task's PELT contribution when it leaves the fair class.
-    pub fn switched_from_fair(rq: &mut CpuRunQueue, pcb: &Arc<ProcessControlBlock>) {
+    pub fn switched_from_fair(rq: &mut LockedRunQueue<'_>, pcb: &Arc<ProcessControlBlock>) {
         Self::detach_task_load_avg(rq, pcb);
     }
 
-    fn attach_task_load_avg(rq: &mut CpuRunQueue, pcb: &Arc<ProcessControlBlock>) {
+    fn attach_task_load_avg(rq: &mut LockedRunQueue<'_>, pcb: &Arc<ProcessControlBlock>) {
         let se = pcb.sched_info().sched_entity();
-        debug_assert!(core::ptr::eq(se.cfs_rq().rq.as_ptr(), rq));
+        debug_assert!(core::ptr::eq(se.cfs_rq().rq.as_ptr(), rq.queue));
         let cfs = se.cfs_rq();
         rq.register_cfs_pelt_queue(&cfs);
         let cfs = cfs.force_mut();
@@ -1805,7 +1819,7 @@ impl CompletelyFairScheduler {
     }
 
     /// Attach a task's PELT contribution before it enters the fair class.
-    pub fn switched_to_fair(rq: &mut CpuRunQueue, pcb: &Arc<ProcessControlBlock>) {
+    pub fn switched_to_fair(rq: &mut LockedRunQueue<'_>, pcb: &Arc<ProcessControlBlock>) {
         Self::attach_task_load_avg(rq, pcb);
     }
 
@@ -1822,7 +1836,8 @@ impl CompletelyFairScheduler {
 
         if pcb.sched_info().on_rq() != OnRq::Migrating {
             let old_rq = se.cfs_rq().rq();
-            let (old_rq, _old_rq_guard) = old_rq.self_lock();
+            let mut rq_guard = old_rq.self_lock();
+            let old_rq = &mut rq_guard.locked();
             old_rq.update_rq_clock();
             Self::detach_task_load_avg(old_rq, pcb);
         }
@@ -1834,18 +1849,21 @@ impl CompletelyFairScheduler {
 
     /// Restore the source PELT attachment when an asynchronous stop cancels
     /// a current-task migration after source dequeue.
-    pub(crate) fn cancel_task_rq_migration(rq: &mut CpuRunQueue, pcb: &Arc<ProcessControlBlock>) {
+    pub(crate) fn cancel_task_rq_migration(
+        rq: &mut LockedRunQueue<'_>,
+        pcb: &Arc<ProcessControlBlock>,
+    ) {
         Self::attach_task_load_avg(rq, pcb);
     }
 
     /// Remove the final PELT contribution after a Fair task exits and leaves
     /// its runqueue. Sleeping tasks deliberately remain attached.
-    pub(crate) fn task_dead_fair(rq: &mut CpuRunQueue, pcb: &Arc<ProcessControlBlock>) {
+    pub(crate) fn task_dead_fair(rq: &mut LockedRunQueue<'_>, pcb: &Arc<ProcessControlBlock>) {
         Self::detach_task_load_avg(rq, pcb);
         Self::retire_ancestors(rq, pcb.sched_info().cpu_group());
     }
 
-    fn retire_ancestors(rq: &mut CpuRunQueue, mut cursor: Option<Arc<TaskGroup>>) {
+    fn retire_ancestors(rq: &mut LockedRunQueue<'_>, mut cursor: Option<Arc<TaskGroup>>) {
         let cpu = rq.cpu();
         while let Some(group) = cursor {
             if group.retired.load(Ordering::Acquire) {
@@ -1855,7 +1873,7 @@ impl CompletelyFairScheduler {
         }
     }
 
-    pub fn set_next_task(rq: &mut CpuRunQueue, next: &Arc<ProcessControlBlock>) {
+    pub fn set_next_task(rq: &mut LockedRunQueue<'_>, next: &Arc<ProcessControlBlock>) {
         FairSchedEntity::for_each_in_group(&next.sched_info().sched_entity, |se| {
             let cfs = se.cfs_rq();
             cfs.force_mut().set_next_entity(rq, se);
@@ -1867,7 +1885,7 @@ impl CompletelyFairScheduler {
     /// replace the diverging entity chains: a shared ancestor stays current,
     /// preserving its request's RUN_TO_PARITY token and PELT/tree position.
     pub(super) fn switch_task(
-        rq: &mut CpuRunQueue,
+        rq: &mut LockedRunQueue<'_>,
         prev: &Arc<ProcessControlBlock>,
         next: &Arc<ProcessControlBlock>,
     ) {
@@ -1888,7 +1906,7 @@ impl CompletelyFairScheduler {
     fn matching_entities<'a>(
         previous: &'a Arc<FairSchedEntity>,
         selected: &'a Arc<FairSchedEntity>,
-        mut switching: Option<&mut CpuRunQueue>,
+        mut switching: Option<&mut LockedRunQueue<'_>>,
     ) -> (Cow<'a, Arc<FairSchedEntity>>, Cow<'a, Arc<FairSchedEntity>>) {
         let mut previous = Cow::Borrowed(previous);
         let mut selected = Cow::Borrowed(selected);
@@ -1918,12 +1936,12 @@ impl CompletelyFairScheduler {
 
 impl Scheduler for CompletelyFairScheduler {
     fn enqueue(
-        rq: &mut CpuRunQueue,
+        rq: &mut LockedRunQueue<'_>,
         pcb: &Arc<crate::process::ProcessControlBlock>,
         mut flags: EnqueueFlag,
     ) {
         let se = pcb.sched_info().sched_entity();
-        debug_assert!(core::ptr::eq(se.cfs_rq().rq.as_ptr(), rq));
+        debug_assert!(core::ptr::eq(se.cfs_rq().rq.as_ptr(), rq.queue));
         let mut idle_h_nr_running = se.is_idle();
         let mut cursor = Some(se);
         // First attach only missing representative entities.
@@ -1961,13 +1979,12 @@ impl Scheduler for CompletelyFairScheduler {
     }
 
     fn dequeue(
-        rq: &mut CpuRunQueue,
+        rq: &mut LockedRunQueue<'_>,
         pcb: &Arc<crate::process::ProcessControlBlock>,
         mut flags: DequeueFlag,
     ) {
         let se = pcb.sched_info().sched_entity();
         let mut idle_h_nr_running = se.is_idle();
-        let was_sched_idle = rq.sched_idle_rq();
 
         let mut cursor = Some(se);
         while let Some(entity) = cursor {
@@ -1999,13 +2016,9 @@ impl Scheduler for CompletelyFairScheduler {
             cursor = entity.parent();
         }
         rq.sub_nr_running(1);
-
-        if unlikely(!was_sched_idle && rq.sched_idle_rq()) {
-            rq.next_balance = clock();
-        }
     }
 
-    fn yield_task(rq: &mut CpuRunQueue) {
+    fn yield_task(rq: &mut LockedRunQueue<'_>) {
         let curr = rq.current();
         let se = curr.sched_info().sched_entity();
         let binding = se.cfs_rq();
@@ -2019,7 +2032,7 @@ impl Scheduler for CompletelyFairScheduler {
 
         cfs_rq.update_current(rq);
 
-        rq.clock_updata_flags |= ClockUpdataFlag::RQCF_REQ_SKIP;
+        rq.state.clock_updata_flags |= ClockUpdataFlag::RQCF_REQ_SKIP;
 
         if cfs_rq.entity_eligible(&se) {
             let se_mut = se.force_mut();
@@ -2031,7 +2044,7 @@ impl Scheduler for CompletelyFairScheduler {
     }
 
     fn check_preempt_current(
-        rq: &mut CpuRunQueue,
+        rq: &mut LockedRunQueue<'_>,
         pcb: &Arc<crate::process::ProcessControlBlock>,
         _wake_flags: WakeupFlags,
     ) {
@@ -2080,7 +2093,7 @@ impl Scheduler for CompletelyFairScheduler {
         }
     }
 
-    fn pick_task(rq: &mut CpuRunQueue) -> Option<Arc<crate::process::ProcessControlBlock>> {
+    fn pick_task(rq: &mut LockedRunQueue<'_>) -> Option<Arc<crate::process::ProcessControlBlock>> {
         let mut cfs_rq = Some(rq.cfs_rq());
         if cfs_rq.as_ref().unwrap().nr_running == 0 {
             return None;
@@ -2112,7 +2125,11 @@ impl Scheduler for CompletelyFairScheduler {
         }
     }
 
-    fn tick(rq: &mut CpuRunQueue, pcb: &Arc<crate::process::ProcessControlBlock>, queued: bool) {
+    fn tick(
+        rq: &mut LockedRunQueue<'_>,
+        pcb: &Arc<crate::process::ProcessControlBlock>,
+        queued: bool,
+    ) {
         FairSchedEntity::for_each_in_group(&pcb.sched_info().sched_entity, |se| {
             let binding = se.cfs_rq();
             let cfs_rq = binding.force_mut();
@@ -2127,7 +2144,8 @@ impl Scheduler for CompletelyFairScheduler {
         let cfs_rq = se.cfs_rq();
         let rq = cfs_rq.rq();
 
-        let (rq, _guard) = rq.self_lock();
+        let mut rq_guard = rq.self_lock();
+        let rq = &mut rq_guard.locked();
 
         rq.update_rq_clock();
 
@@ -2140,7 +2158,7 @@ impl Scheduler for CompletelyFairScheduler {
         cfs_rq.place_entity(&se, EnqueueFlag::ENQUEUE_INITIAL);
     }
 
-    fn pick_next_task(rq: &mut CpuRunQueue) -> Option<Arc<ProcessControlBlock>> {
+    fn pick_next_task(rq: &mut LockedRunQueue<'_>) -> Option<Arc<ProcessControlBlock>> {
         'retry: loop {
             let mut cfs_rq = rq.cfs_rq();
             if cfs_rq.nr_running() == 0 {
@@ -2165,7 +2183,7 @@ impl Scheduler for CompletelyFairScheduler {
         }
     }
 
-    fn put_prev_task(rq: &mut CpuRunQueue, prev: &Arc<ProcessControlBlock>) {
+    fn put_prev_task(rq: &mut LockedRunQueue<'_>, prev: &Arc<ProcessControlBlock>) {
         FairSchedEntity::for_each_in_group(&prev.sched_info().sched_entity, |se| {
             let cfs = se.cfs_rq();
             cfs.put_prev_entity(rq, se);

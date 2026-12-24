@@ -60,7 +60,8 @@ fn bandwidth_walk() -> Result<bool, SystemError> {
     for group in order {
         group.cfs[0].force_mut().set_rq(Arc::downgrade(&rq));
     }
-    let (locked, _guard) = rq.self_lock();
+    let mut rq_guard = rq.self_lock();
+    let locked = &mut rq_guard.locked();
     let mut ok = true;
     for _ in 0..2 {
         let mut expected = order.iter();
@@ -90,7 +91,9 @@ fn shared_group_load() -> Result<bool, SystemError> {
     first.force_mut().avg.load_avg = 129;
     first.force_mut().update_task_group_load_avg();
     ok &= group.load.load_avg.load(Ordering::Relaxed) == 256;
-    let mut rq = CpuRunQueue::new(ProcessorId::new(0));
+    let queue = CpuRunQueue::new(ProcessorId::new(0));
+    let mut guard = queue.self_lock();
+    let mut rq = guard.locked();
     for _ in 0..2 {
         first.retire_group(&mut rq, &group.entities[0]);
         ok &= group.load.load_avg.load(Ordering::Relaxed) == 128 && second.group_shares() == shares;
@@ -117,7 +120,8 @@ fn blocked_branch() -> Result<bool, SystemError> {
         queue.force_mut().set_rq(Arc::downgrade(&rq));
     }
     let queues = [&child, &parent, &root];
-    let (locked, guard) = rq.self_lock();
+    let mut guard = rq.self_lock();
+    let locked = &mut guard.locked();
     // A throttled child keeps its old weight until the parent can apply
     // the new shares. An off-queue entity must not change runnable weight.
     let shares = bottom.shares();
@@ -129,10 +133,10 @@ fn blocked_branch() -> Result<bool, SystemError> {
     parent.force_mut().update_cfs_group(locked, &entity);
     ok &= entity.load.weight == shares && parent.load.weight == 0;
 
-    let in_order = |rq: &mut CpuRunQueue| {
+    let in_order = |rq: &mut LockedRunQueue<'_>| {
         let mut expected = queues.iter();
         let mut matches = true;
-        let retired = rq.cfs_pelt_queues.sweep(|entry| {
+        let retired = rq.state.cfs_pelt_queues.sweep(|entry| {
             matches &= expected
                 .next()
                 .is_some_and(|q| entry.as_ptr() == Arc::as_ptr(q));
@@ -144,7 +148,7 @@ fn blocked_branch() -> Result<bool, SystemError> {
     locked.register_cfs_pelt_queue(&child);
     ok &= in_order(locked);
     // Attach blocked history, with no live task on the private queues.
-    locked.clock_pelt = PERIOD;
+    locked.state.clock_pelt = PERIOD;
     for queue in queues {
         queue.force_mut().update_self_load_avg(PERIOD);
     }
@@ -159,7 +163,7 @@ fn blocked_branch() -> Result<bool, SystemError> {
         queue.force_mut().throttled_count = 1;
         queue.force_mut().throttled_clock_pelt = PERIOD;
     }
-    locked.clock_pelt = 9 * PERIOD;
+    locked.state.clock_pelt = 9 * PERIOD;
     let frozen = CompletelyFairScheduler::update_blocked_averages(locked);
     ok &= frozen.is_none()
         && queues.iter().all(|q| q.pelt_node.is_none())
@@ -169,7 +173,7 @@ fn blocked_branch() -> Result<bool, SystemError> {
         queue.force_mut().throttled_count = 0;
         queue.force_mut().throttled_clock_pelt_time = 8 * PERIOD;
     }
-    locked.clock_pelt += 32 * PERIOD;
+    locked.state.clock_pelt += 32 * PERIOD;
     let resumed = CompletelyFairScheduler::update_blocked_averages(locked);
     let contribution = child.tg_load_avg_contrib;
     ok &= resumed.is_none()
@@ -204,7 +208,7 @@ fn blocked_branch() -> Result<bool, SystemError> {
     ok &= ancestor.avg.last_update_time == 0 && root.avg.util_avg == 0;
     // Queue and entity sums round independently during decay. Allow any
     // residual history to expire before checking that the list is empty.
-    locked.clock_pelt += 2048 * PERIOD;
+    locked.state.clock_pelt += 2048 * PERIOD;
     let drained = CompletelyFairScheduler::update_blocked_averages(locked);
     ok &= drained.is_none() && queues.iter().all(|q| q.pelt_node.is_some());
     // Reuse all three nodes and splice two levels before a listed root.
@@ -261,10 +265,12 @@ fn placement() -> Result<bool, SystemError> {
     Ok(ok)
 }
 
-fn virtual_time_wrap(rq: &CpuRunQueue) -> Result<bool, SystemError> {
+fn virtual_time_wrap(queue_owner: &CpuRunQueue) -> Result<bool, SystemError> {
     let mut queue = CfsRunQueue::try_new().map_err(|_| SystemError::ENOMEM)?;
     let running = FairSchedEntity::try_new().map_err(|_| SystemError::ENOMEM)?;
     let queued = FairSchedEntity::try_new().map_err(|_| SystemError::ENOMEM)?;
+    let mut guard = queue_owner.self_lock();
+    let rq = &guard.locked();
     for entity in [&running, &queued] {
         entity.force_mut().load.weight = LoadWeight::NICE_0_LOAD;
         entity.force_mut().on_rq = OnRq::Queued;
@@ -342,7 +348,7 @@ fn current_accounting(other: &FairSchedEntity) -> Result<bool, SystemError> {
 
 // Exercise the idle decision with private flags and a private CPU mask.
 // Never send an IPI or change the live idle task's reschedule request.
-fn idle_wakeup(rq: &mut CpuRunQueue, task: &Arc<ProcessControlBlock>) -> bool {
+fn idle_wakeup(rq: &mut LockedRunQueue<'_>, task: &Arc<ProcessControlBlock>) -> bool {
     use crate::{
         libs::cpumask::AtomicCpuMask,
         process::{ProcessFlags, ProcessManager},
@@ -367,8 +373,8 @@ fn idle_wakeup(rq: &mut CpuRunQueue, task: &Arc<ProcessControlBlock>) -> bool {
     rq.publish_runnable(2, &mask);
     ok &= !mask.get(rq.cpu()) && !rq.suppress_wakeup(Idle, Fair);
     rq.nr_running.store(0, Ordering::Relaxed);
-    rq.overload = false;
-    rq.current = None;
+    rq.state.overload = false;
+    rq.state.current = None;
     ok
 }
 
@@ -405,7 +411,8 @@ pub(crate) fn run() -> Result<Report, SystemError> {
     };
     let retired;
     {
-        let (locked, guard) = rq.self_lock();
+        let mut guard = rq.self_lock();
+        let locked = &mut guard.locked();
         root.force_mut().set_rq(Arc::downgrade(&rq));
         child.force_mut().set_rq(Arc::downgrade(&rq));
         group.force_mut().init_group(child.clone(), &root, None);
@@ -563,13 +570,13 @@ pub(crate) fn run() -> Result<Report, SystemError> {
             queue.force_mut().account_entity_dequeue(locked, entity);
             entity.force_mut().on_rq = OnRq::None;
         }
-        retired = locked.cfs_pelt_queues.sweep(|entry| {
+        retired = locked.state.cfs_pelt_queues.sweep(|entry| {
             entry
                 .upgrade()
                 .map_or(PeltDisposition::Retire, PeltDisposition::Recycle)
         });
         let owners = Arc::strong_count(&second);
-        locked.current = None;
+        locked.state.current = None;
         assert_eq!(Arc::strong_count(&second), owners - 1);
         locked.nr_running.store(0, Ordering::Relaxed);
         root.force_mut().h_nr_running = 0;

@@ -1,4 +1,8 @@
-use crate::include::bindings::linux_bpf::{bpf_attach_type, bpf_attr, bpf_prog_type};
+use crate::include::bindings::linux_bpf::{
+    bpf_attach_type, bpf_attr, bpf_prog_type, BPF_F_ANY_ALIGNMENT, BPF_F_SLEEPABLE,
+    BPF_F_STRICT_ALIGNMENT, BPF_F_TEST_RND_HI32, BPF_F_TEST_STATE_FREQ, BPF_F_XDP_DEV_BOUND_ONLY,
+    BPF_F_XDP_HAS_FRAGS,
+};
 use crate::process::cred::{capable, CAPFlags};
 use crate::syscall::user_access::UserBufferReader;
 use alloc::string::String;
@@ -32,27 +36,66 @@ impl Debug for BpfProgMeta {
     }
 }
 
+// Keep the load policy separate from perf and cgroup attachment checks.
+fn check_load_request(raw_type: u32, flags: u32, count: u32) -> Result<bpf_prog_type, SystemError> {
+    use bpf_prog_type::*;
+    const KNOWN_FLAGS: u32 = BPF_F_STRICT_ALIGNMENT
+        | BPF_F_ANY_ALIGNMENT
+        | BPF_F_TEST_STATE_FREQ
+        | BPF_F_TEST_RND_HI32
+        | BPF_F_SLEEPABLE
+        | BPF_F_XDP_HAS_FRAGS
+        | BPF_F_XDP_DEV_BOUND_ONLY;
+
+    if flags & !KNOWN_FLAGS != 0 {
+        return Err(SystemError::EINVAL);
+    }
+    let admin = capable(CAPFlags::CAP_SYS_ADMIN);
+    let privileged = admin || capable(CAPFlags::CAP_BPF);
+    let limit = if privileged { 1_000_000 } else { 4096 };
+    if count == 0 || count > limit {
+        return Err(SystemError::E2BIG);
+    }
+
+    let kind = bpf_prog_type::from_u32(raw_type).ok_or(SystemError::EINVAL)?;
+    if kind != BPF_PROG_TYPE_SOCKET_FILTER && !privileged {
+        return Err(SystemError::EPERM);
+    }
+    match kind {
+        BPF_PROG_TYPE_SOCKET_FILTER => {}
+        BPF_PROG_TYPE_KPROBE | BPF_PROG_TYPE_TRACEPOINT => {
+            if !admin && !capable(CAPFlags::CAP_PERFMON) {
+                return Err(SystemError::EPERM);
+            }
+        }
+        BPF_PROG_TYPE_CGROUP_DEVICE => {
+            if !admin && !capable(CAPFlags::CAP_NET_ADMIN) {
+                return Err(SystemError::EPERM);
+            }
+            // The dedicated device interpreter has a smaller program budget.
+            if count > 8192 {
+                return Err(SystemError::E2BIG);
+            }
+            if flags != 0 {
+                return Err(SystemError::EINVAL);
+            }
+        }
+        _ => return Err(SystemError::EINVAL),
+    }
+    // Sleepable uprobes share the kprobe load type. Check the event at attach.
+    if flags & BPF_F_SLEEPABLE != 0 && kind != BPF_PROG_TYPE_KPROBE {
+        return Err(SystemError::EINVAL);
+    }
+    Ok(kind)
+}
+
 impl TryFrom<&bpf_attr> for BpfProgMeta {
     type Error = SystemError;
     fn try_from(attr: &bpf_attr) -> Result<Self, Self::Error> {
         let u = unsafe { &attr.__bindgen_anon_3 };
-        let prog_type = bpf_prog_type::from_u32(u.prog_type).ok_or(SystemError::EINVAL)?;
+        let prog_type = check_load_request(u.prog_type, u.prog_flags, u.insn_cnt)?;
         let expected_attach_type =
             bpf_attach_type::from_u32(u.expected_attach_type).ok_or(SystemError::EINVAL)?;
-        // Bound and authorize the request before copying any user-controlled
-        // program or license data. The device interpreter has a deliberately
-        // smaller bound than Linux's general-purpose verifier.
-        let is_device = prog_type == bpf_prog_type::BPF_PROG_TYPE_CGROUP_DEVICE;
-        if is_device
-            && (!(capable(CAPFlags::CAP_BPF) || capable(CAPFlags::CAP_SYS_ADMIN))
-                || !(capable(CAPFlags::CAP_NET_ADMIN) || capable(CAPFlags::CAP_SYS_ADMIN)))
-        {
-            return Err(SystemError::EPERM);
-        }
-        let max_insns = if is_device { 8192 } else { 1_000_000 };
-        if u.insn_cnt == 0 || u.insn_cnt > max_insns {
-            return Err(SystemError::E2BIG);
-        }
         let insns_len = (u.insn_cnt as usize)
             .checked_mul(8)
             .ok_or(SystemError::E2BIG)?;

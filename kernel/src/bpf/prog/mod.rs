@@ -208,9 +208,6 @@ impl Drop for BpfProg {
 pub(super) fn bpf_prog_load(attr: &bpf_attr, user_attr: *mut u8, size: usize) -> Result<usize> {
     let args = BpfProgMeta::try_from(attr)?;
     let is_device = args.prog_type == bpf_prog_type::BPF_PROG_TYPE_CGROUP_DEVICE;
-    if is_device && args.prog_flags != 0 {
-        return Err(SystemError::EINVAL);
-    }
     let current = ProcessManager::current_pcb();
     let fd_table = current.fd_table();
     let prog = VerifierLog::verify(attr, user_attr, size, |log| {

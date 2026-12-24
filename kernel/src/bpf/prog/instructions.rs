@@ -22,10 +22,6 @@ pub(super) fn decode_layout(insns: &[u8], index: usize) -> Result<LdDwImm, Syste
     bpf_verifier::decode_ld_dw_imm_layout(insns, index).map_err(errno)
 }
 
-pub(super) fn decode_ld_dw_imm(insns: &[u8], index: usize) -> Result<LdDwImm, SystemError> {
-    bpf_verifier::decode_ld_dw_imm(insns, index).map_err(errno)
-}
-
 /// Keep the original pseudo type and direct-value offset for analysis.
 /// The program owns the map at this index, even if the user closes the fd.
 pub(super) fn set_map_index(insns: &mut [u8], index: usize, map: usize) {
@@ -35,7 +31,7 @@ pub(super) fn set_map_index(insns: &mut [u8], index: usize, map: usize) {
 
 /// Store a 64-bit address in the immediate fields of two consecutive slots.
 ///
-/// The caller must have validated the slots with [`decode_ld_dw_imm`].
+/// The caller must have validated the slots with [`decode_layout`].
 pub(super) fn write_imm64(insns: &mut [u8], index: usize, value: u64) {
     // The backend consumes an ordinary immediate, with the original dst.
     insns[index * INSN_SIZE + 1] &= 0x0f;

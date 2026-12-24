@@ -1227,6 +1227,7 @@ pub(crate) fn check_fair_runtime(
     start: u64,
     user: bool,
 ) {
+    cputime::flush_softirq(cpu);
     let owner = cpu_rq(cpu.data() as usize);
     let mut guard = owner.lock_irq_disabled();
     let mut rq = guard.locked();

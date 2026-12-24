@@ -73,10 +73,11 @@ fn partial_tick() -> bool {
 
 fn nested_tick() -> bool {
     let stat = KernelCpuStat::new();
-    stat.charge_softirq(5);
+    let cursor = AtomicU64::new(100);
+    stat.settle_softirq(&cursor, 105);
     let remaining = stat.remaining_tick_time(9, 1);
-    // The outer handler publishes only after the nested tick has returned.
-    stat.charge_softirq(7);
+    // Only the suffix remains for the outer handler after the nested sample.
+    stat.settle_softirq(&cursor, 112);
     remaining == 3
         && stat.irq_total.load(Ordering::Relaxed) == 12
         && stat.remaining_tick_time(10, 0) == 3

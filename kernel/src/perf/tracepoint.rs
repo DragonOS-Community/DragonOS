@@ -134,7 +134,12 @@ impl PerfEventOps for TracepointPerfEvent {
     fn set_bpf_prog(&self, bpf_prog: Arc<File>) -> Result<(), MemoryAllocationError> {
         static CALLBACK_ID: AtomicUsize = AtomicUsize::new(0);
 
-        let bpf = BasicPerfEbpfCallBack::new(&bpf_prog, TraceEventKind::Tracepoint)?;
+        let bpf = BasicPerfEbpfCallBack::new(
+            &bpf_prog,
+            TraceEventKind::Tracepoint {
+                record_size: self.tp.fixed_size(),
+            },
+        )?;
         let callback = Arc::try_new(TracePointPerfCallBack(bpf))
             .map_err(|_| MemoryAllocationError::Physical)?;
 

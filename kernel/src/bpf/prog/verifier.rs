@@ -6,7 +6,7 @@ use crate::bpf::prog::BpfProg;
 use crate::filesystem::vfs::fdtable::FileDescriptorTable;
 use crate::include::bindings::linux_bpf::bpf_prog_type;
 use alloc::sync::Arc;
-use bpf_verifier::{analyze_socket, ErrorKind};
+use bpf_verifier::{analyze_socket, analyze_trace, ErrorKind, TraceContext, TraceEnvironment};
 use system_error::SystemError;
 
 /// Linux rejects a direct value offset that cannot be encoded in the immediate
@@ -21,6 +21,29 @@ impl bpf_verifier::MapEnvironment for BpfProg {
     fn map(&self, index: u32) -> Option<bpf_verifier::MapInfo> {
         self.maps.get(index as usize).map(|map| map.verifier_info())
     }
+}
+
+impl TraceEnvironment for BpfProg {
+    fn map_kind(&self, index: u32) -> Option<(bpf_verifier::MapKind, u32)> {
+        self.maps.get(index as usize)?.verifier_kind()
+    }
+
+    fn helper(&self, id: u32) -> Option<bpf_verifier::Helper> {
+        crate::bpf::helper::verifier_helper(id)
+    }
+}
+
+// Linux include/linux/license.h license_is_gpl_compatible().
+fn gpl_compatible(license: &[u8]) -> bool {
+    matches!(
+        license,
+        b"GPL"
+            | b"GPL v2"
+            | b"GPL and additional rights"
+            | b"Dual BSD/GPL"
+            | b"Dual MIT/GPL"
+            | b"Dual MPL/GPL"
+    )
 }
 
 /// The BPF program verifier.
@@ -40,9 +63,13 @@ impl<'a> BpfProgVerifier<'a> {
     /// Validate in source order and replace map descriptors with indices into
     /// the private program's held maps. Reuse the low immediate instead of
     /// allocating per-slot bookkeeping for potentially sparse references.
-    fn resolve_maps(&mut self, fd_table: &Arc<FileDescriptorTable>, socket: bool) -> Result<()> {
-        // Socket programs check first-slot operands after resolving all fds.
-        let decode = if socket {
+    fn resolve_maps(
+        &mut self,
+        fd_table: &Arc<FileDescriptorTable>,
+        semantic_checks: bool,
+    ) -> Result<()> {
+        // Typed programs check first-slot operands after resolving all fds.
+        let decode = if semantic_checks {
             instructions::decode_layout
         } else {
             instructions::decode_ld_dw_imm
@@ -117,30 +144,47 @@ impl<'a> BpfProgVerifier<'a> {
     }
 
     pub fn verify(mut self, fd_table: &Arc<FileDescriptorTable>) -> Result<BpfProg> {
-        let socket = self.prog.prog_type() == bpf_prog_type::BPF_PROG_TYPE_SOCKET_FILTER;
-        self.resolve_maps(fd_table, socket).inspect_err(|_| {
-            // Descriptor and layout failures precede semantic processing.
-            if socket {
+        let trace = match self.prog.prog_type() {
+            bpf_prog_type::BPF_PROG_TYPE_KPROBE => Some(TraceContext::Kprobe {
+                size: core::mem::size_of::<crate::arch::kprobe::KProbeContext>(),
+            }),
+            bpf_prog_type::BPF_PROG_TYPE_TRACEPOINT => Some(TraceContext::Tracepoint),
+            _ => None,
+        };
+        let typed =
+            trace.is_some() || self.prog.prog_type() == bpf_prog_type::BPF_PROG_TYPE_SOCKET_FILTER;
+        self.resolve_maps(fd_table, typed).inspect_err(|_| {
+            if typed {
                 self.log.analysis(&Default::default());
             }
         })?;
-        if socket {
-            let stats = analyze_socket(self.prog.insns(), &self.prog, ANALYSIS_HEAP_LIMIT)
-                .map_err(|(err, stats)| {
-                    self.log.analysis(&stats);
-                    self.log.diagnostic(err.pc, format_args!("{:?}", err.kind));
-                    match err.kind {
-                        ErrorKind::Allocation => SystemError::ENOMEM,
-                        ErrorKind::Budget => SystemError::E2BIG,
-                        ErrorKind::AccessDenied => SystemError::EACCES,
-                        ErrorKind::InvalidEncoding
-                        | ErrorKind::InvalidTarget
-                        | ErrorKind::Unreachable
-                        | ErrorKind::Unsupported => SystemError::EINVAL,
-                    }
-                })?;
+        if typed {
+            let stats = match trace {
+                Some(context) => analyze_trace(
+                    self.prog.insns(),
+                    context,
+                    gpl_compatible(&self.prog.meta.license),
+                    &self.prog,
+                    ANALYSIS_HEAP_LIMIT,
+                ),
+                None => analyze_socket(self.prog.insns(), &self.prog, ANALYSIS_HEAP_LIMIT),
+            }
+            .map_err(|(err, stats)| {
+                self.log.analysis(&stats);
+                self.log.diagnostic(err.pc, format_args!("{:?}", err.kind));
+                match err.kind {
+                    ErrorKind::Allocation => SystemError::ENOMEM,
+                    ErrorKind::Budget => SystemError::E2BIG,
+                    ErrorKind::AccessDenied => SystemError::EACCES,
+                    ErrorKind::InvalidEncoding
+                    | ErrorKind::InvalidTarget
+                    | ErrorKind::Unreachable
+                    | ErrorKind::Unsupported => SystemError::EINVAL,
+                }
+            })?;
             self.log.analysis(&stats);
             self.prog.verified_insns = stats.processed as u32;
+            self.prog.max_ctx_offset = stats.max_ctx_offset as u32;
         }
         self.relocate_maps()?;
         Ok(self.prog)

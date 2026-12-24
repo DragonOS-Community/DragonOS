@@ -33,6 +33,7 @@ use system_error::SystemError;
 pub struct BpfProg {
     id: u32,
     verified_insns: u32,
+    max_ctx_offset: u32,
     tag: [u8; 8],
     meta: BpfProgMeta,
     device: Option<DeviceProgram>,
@@ -57,6 +58,7 @@ impl BpfProg {
         Self {
             id,
             verified_insns: 0,
+            max_ctx_offset: 0,
             tag: [0; 8],
             meta,
             device,
@@ -92,6 +94,10 @@ impl BpfProg {
 
     fn insns_mut(&mut self) -> &mut [u8] {
         &mut self.meta.insns
+    }
+
+    pub(crate) fn max_ctx_offset(&self) -> usize {
+        self.max_ctx_offset as usize
     }
 
     pub fn prog_type(&self) -> bpf_prog_type {

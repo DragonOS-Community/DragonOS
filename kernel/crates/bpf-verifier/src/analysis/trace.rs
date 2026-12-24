@@ -16,6 +16,7 @@ pub enum TraceContext {
 pub enum MapKind {
     Array,
     PerCpuArray,
+    Hash,
     PerfEventArray,
     RingBuf,
 }
@@ -24,6 +25,7 @@ pub enum MapKind {
 pub enum Helper {
     MapLookup,
     MapUpdate,
+    MapDelete,
     KtimeGetNs,
     GetCurrentPidTgid,
     GetCurrentUidGid,
@@ -33,6 +35,7 @@ pub enum Helper {
     ProbeRead,
     ProbeReadUser,
     ProbeReadUserStr,
+    RingBufOutput,
     RingBufReserve,
     RingBufSubmit,
     RingBufDiscard,
@@ -174,9 +177,12 @@ impl State {
         let origin = u32::try_from(pc).map_err(|_| ErrorKind::Budget)?;
         let scalar = Reg::Scalar(None);
         let result = match helper {
-            MapLookup | MapUpdate => {
-                let (index, key_size, map) =
-                    self.map_arg(trace, 1, &[MapKind::Array, MapKind::PerCpuArray])?;
+            MapLookup | MapUpdate | MapDelete => {
+                let (index, key_size, map) = self.map_arg(
+                    trace,
+                    1,
+                    &[MapKind::Array, MapKind::PerCpuArray, MapKind::Hash],
+                )?;
                 self.buffer(trace, 2, key_size, Buffer::Read, budget)?;
                 if helper == MapLookup {
                     Reg::NullableMap { index, origin }
@@ -184,8 +190,10 @@ impl State {
                     if !map.writable {
                         return Err(AccessDenied);
                     }
-                    self.buffer(trace, 3, map.value_size, Buffer::Read, budget)?;
-                    self.read(4)?.scalar()?;
+                    if helper == MapUpdate {
+                        self.buffer(trace, 3, map.value_size, Buffer::Read, budget)?;
+                        self.read(4)?.scalar()?;
+                    }
                     scalar
                 }
             }
@@ -229,29 +237,27 @@ impl State {
                     return Err(AccessDenied);
                 }
                 self.read(3)?.scalar()?;
-                // Linux check_mem_size_reg validates the full possible read.
-                // A bound alone cannot establish how much a writer initializes.
-                const BPF_MAX_VAR_SIZ: u32 = 1 << 29;
-                let size = self
-                    .read(5)?
-                    .upper_bound()
-                    .filter(|&n| n < BPF_MAX_VAR_SIZ)
-                    .ok_or(AccessDenied)?;
-                self.buffer(trace, 4, size, Buffer::Read, budget)?;
+                self.output_buffer(trace, 4, budget)?;
                 scalar
             }
-            RingBufReserve => {
+            RingBufOutput | RingBufReserve => {
                 let (_, _, map) = self.map_arg(trace, 1, &[MapKind::RingBuf])?;
                 if !map.writable {
                     return Err(AccessDenied);
                 }
-                if self.reservation.is_some() {
-                    return Err(Unsupported);
+                if helper == RingBufOutput {
+                    self.output_buffer(trace, 2, budget)?;
+                    self.read(4)?.scalar()?;
+                    scalar
+                } else {
+                    if self.reservation.is_some() {
+                        return Err(Unsupported);
+                    }
+                    let size = self.size_arg(2)?;
+                    self.read(3)?.scalar()?;
+                    self.reservation = Some(origin);
+                    Reg::NullableRing { origin, size }
                 }
-                let size = self.size_arg(2)?;
-                self.read(3)?.scalar()?;
-                self.reservation = Some(origin);
-                Reg::NullableRing { origin, size }
             }
             RingBufSubmit | RingBufDiscard => {
                 let data = self.read(1)?;
@@ -270,6 +276,23 @@ impl State {
         self.regs[1..=5].fill(Reg::Uninit);
         self.regs[0] = result;
         Ok(())
+    }
+
+    // Linux check_mem_size_reg validates the full possible read. An upper
+    // bound alone cannot establish how much a writer initializes.
+    fn output_buffer(
+        &mut self,
+        trace: &Trace<'_>,
+        arg: usize,
+        budget: &mut Budget,
+    ) -> Result<(), ErrorKind> {
+        const BPF_MAX_VAR_SIZ: u32 = 1 << 29;
+        let size = self
+            .read(arg + 1)?
+            .upper_bound()
+            .filter(|&n| n < BPF_MAX_VAR_SIZ)
+            .ok_or(AccessDenied)?;
+        self.buffer(trace, arg, size, Buffer::Read, budget)
     }
 
     fn buffer(

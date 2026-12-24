@@ -55,6 +55,7 @@ pub struct TracePoint {
     trace_entry_fmt_func: fn(&[u8]) -> String,
     trace_print_func: fn() -> String,
     flags: u8,
+    fixed_size: usize,
 }
 
 struct TracePointSnapshot {
@@ -258,18 +259,25 @@ impl_trace_array_field!(u8, 64);
 impl_trace_array_field!(u64, 6);
 
 impl TracePoint {
+    /// Minimum record length, excluding any dynamic string payload.
+    pub const fn fixed_size(&self) -> usize {
+        self.fixed_size
+    }
+
     pub(crate) const fn new(
         key: &'static MaskableStaticFalseKey,
         name: &'static str,
         system: &'static str,
         fmt_func: fn(&[u8]) -> String,
         trace_print_func: fn() -> String,
+        fixed_size: usize,
     ) -> Self {
         Self {
             name,
             system,
             key,
             id: AtomicU32::new(0),
+            fixed_size,
             flags: 0,
             trace_entry_fmt_func: fmt_func,
             trace_print_func,

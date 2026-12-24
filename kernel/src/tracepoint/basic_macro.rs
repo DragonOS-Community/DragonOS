@@ -65,6 +65,19 @@ macro_rules! unsafe_define_event_trace{
                 stringify!($system),
                 [<trace_fmt_ $name>],
                 [<trace_fmt_show $name>],
+                {
+                    let mut len = core::mem::size_of::<$crate::tracepoint::TraceEntry>() + 4;
+                    let mut alignment = core::mem::align_of::<u32>();
+                    $(
+                        let field_align = <$entry_type as $crate::tracepoint::TraceEventField>::ALIGN;
+                        len = len.next_multiple_of(field_align)
+                            + <$entry_type as $crate::tracepoint::TraceEventField>::SIZE;
+                        if alignment < field_align {
+                            alignment = field_align;
+                        }
+                    )*
+                    len.next_multiple_of(alignment)
+                },
             );
 
             #[inline(always)]
@@ -144,19 +157,7 @@ macro_rules! unsafe_define_event_trace{
                     return;
                 };
 
-                let mut fixed_len = core::mem::size_of::<$crate::tracepoint::TraceEntry>()
-                    + core::mem::size_of::<u32>();
-                let mut max_align = core::mem::align_of::<u32>();
-                $(
-                    let field_align = <$entry_type as $crate::tracepoint::TraceEventField>::ALIGN;
-                    let Some(aligned) = align_up(fixed_len, field_align) else { return; };
-                    let Some(next) = aligned.checked_add(
-                        <$entry_type as $crate::tracepoint::TraceEventField>::SIZE
-                    ) else { return; };
-                    fixed_len = next;
-                    max_align = max_align.max(field_align);
-                )*
-                let Some(fixed_len) = align_up(fixed_len, max_align) else { return; };
+                let fixed_len = [<__ $name>].fixed_size();
                 let Ok(dynamic_offset) = u16::try_from(fixed_len) else { return; };
                 let Ok(dynamic_len_u16) = u16::try_from(dynamic_len) else { return; };
                 let Some(record_len) = fixed_len.checked_add(dynamic_len) else { return; };
@@ -310,7 +311,15 @@ macro_rules! unsafe_define_event_trace{
             $crate::unsafe_define_maskable_static_key_false!([<__ $name _KEY>]);
             #[allow(non_upper_case_globals)]
             #[used]
-            static [<__ $name>]: $crate::tracepoint::TracePoint = $crate::tracepoint::TracePoint::new(&[<__ $name _KEY>],stringify!($name), stringify!($system),[<trace_fmt_ $name>], [<trace_fmt_show $name>]);
+            static [<__ $name>]: $crate::tracepoint::TracePoint = $crate::tracepoint::TracePoint::new(
+                &[<__ $name _KEY>],
+                stringify!($name),
+                stringify!($system),
+                [<trace_fmt_ $name>],
+                [<trace_fmt_show $name>],
+                core::mem::size_of::<$crate::tracepoint::TraceEntry>()
+                    + core::mem::size_of::<[<__ $name _PackedEntry>]>(),
+            );
 
             #[inline(always)]
             #[allow(non_snake_case)]

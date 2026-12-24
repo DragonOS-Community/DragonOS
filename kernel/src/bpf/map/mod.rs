@@ -201,6 +201,19 @@ impl BpfMap {
             .map(|m| m.page_cache())
     }
 
+    pub(super) fn verifier_kind(&self) -> Option<(bpf_verifier::MapKind, u32)> {
+        use bpf_verifier::MapKind;
+        let kind = match self.meta.map_type {
+            bpf_map_type::BPF_MAP_TYPE_HASH => MapKind::Hash,
+            bpf_map_type::BPF_MAP_TYPE_ARRAY => MapKind::Array,
+            bpf_map_type::BPF_MAP_TYPE_PERCPU_ARRAY => MapKind::PerCpuArray,
+            bpf_map_type::BPF_MAP_TYPE_PERF_EVENT_ARRAY => MapKind::PerfEventArray,
+            bpf_map_type::BPF_MAP_TYPE_RINGBUF => MapKind::RingBuf,
+            _ => return None,
+        };
+        Some((kind, self.meta.key_size))
+    }
+
     pub(super) fn verifier_info(&self) -> bpf_verifier::MapInfo {
         use crate::include::bindings::linux_bpf::{BPF_F_RDONLY_PROG, BPF_F_WRONLY_PROG};
         bpf_verifier::MapInfo {

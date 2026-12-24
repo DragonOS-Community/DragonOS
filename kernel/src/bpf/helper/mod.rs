@@ -430,6 +430,29 @@ unsafe fn raw_ringbuf_output(map: *mut c_void, data: *mut c_void, size: u64, fla
     0
 }
 
+pub(super) fn verifier_helper(id: u32) -> Option<bpf_verifier::Helper> {
+    use bpf_verifier::Helper;
+    use consts::*;
+    Some(match id {
+        HELPER_MAP_LOOKUP_ELEM => Helper::MapLookup,
+        HELPER_MAP_UPDATE_ELEM => Helper::MapUpdate,
+        HELPER_MAP_DELETE_ELEM => Helper::MapDelete,
+        HELPER_KTIME_GET_NS => Helper::KtimeGetNs,
+        HELPER_GET_CURRENT_PID_TGID => Helper::GetCurrentPidTgid,
+        HELPER_GET_CURRENT_UID_GID => Helper::GetCurrentUidGid,
+        HELPER_GET_CURRENT_COMM => Helper::GetCurrentComm,
+        HELPER_PERF_EVENT_OUTPUT => Helper::PerfEventOutput,
+        HELPER_BPF_PROBE_READ => Helper::ProbeRead,
+        HELPER_PROBE_READ_USER => Helper::ProbeReadUser,
+        HELPER_PROBE_READ_STR | HELPER_PROBE_READ_USER_STR => Helper::ProbeReadUserStr,
+        HELPER_RINGBUF_OUTPUT => Helper::RingBufOutput,
+        HELPER_RINGBUF_RESERVE => Helper::RingBufReserve,
+        HELPER_RINGBUF_SUBMIT => Helper::RingBufSubmit,
+        HELPER_RINGBUF_DISCARD => Helper::RingBufDiscard,
+        _ => return None,
+    })
+}
+
 pub static BPF_HELPER_FUN_SET: Lazy<BTreeMap<u32, RawBPFHelperFn>> = Lazy::new();
 
 /// Initialize the helper functions.

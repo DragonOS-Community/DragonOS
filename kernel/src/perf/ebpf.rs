@@ -100,7 +100,9 @@ pub(super) enum TraceEventKind {
     Kprobe,
     #[cfg(target_arch = "x86_64")]
     Uprobe,
-    Tracepoint,
+    Tracepoint {
+        record_size: usize,
+    },
 }
 
 impl BasicPerfEbpfCallBack {
@@ -115,10 +117,15 @@ impl BasicPerfEbpfCallBack {
             TraceEventKind::Kprobe => (BPF_PROG_TYPE_KPROBE, SystemError::EINVAL),
             #[cfg(target_arch = "x86_64")]
             TraceEventKind::Uprobe => (BPF_PROG_TYPE_KPROBE, SystemError::EOPNOTSUPP_OR_ENOTSUP),
-            TraceEventKind::Tracepoint => (BPF_PROG_TYPE_TRACEPOINT, SystemError::EINVAL),
+            TraceEventKind::Tracepoint { .. } => (BPF_PROG_TYPE_TRACEPOINT, SystemError::EINVAL),
         };
         if program.prog_type() != expected {
             return Err(SystemError::EINVAL.into());
+        }
+        if let TraceEventKind::Tracepoint { record_size } = event {
+            if program.max_ctx_offset() > record_size {
+                return Err(SystemError::EACCES.into());
+            }
         }
         if program.is_sleepable() {
             return Err(sleep_error.into());

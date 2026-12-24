@@ -30,6 +30,7 @@ impl TraceEnvironment for TestMap {
         Some(match id {
             1 => MapLookup,
             2 => MapUpdate,
+            3 => MapDelete,
             4 => ProbeRead,
             5 => KtimeGetNs,
             14 => GetCurrentPidTgid,
@@ -38,6 +39,7 @@ impl TraceEnvironment for TestMap {
             25 => PerfEventOutput,
             112 => ProbeReadUser,
             114 => ProbeReadUserStr,
+            130 => RingBufOutput,
             131 => RingBufReserve,
             132 => RingBufSubmit,
             133 => RingBufDiscard,
@@ -52,6 +54,11 @@ const ARRAY: TestMap = TestMap {
     value_size: 8,
     readable: true,
     writable: true,
+};
+
+const HASH: TestMap = TestMap {
+    kind: MapKind::Hash,
+    ..ARRAY
 };
 
 const PER_CPU_ARRAY: TestMap = TestMap {
@@ -119,6 +126,7 @@ fn lookup_refines_spilled_aliases_and_the_null_return() {
     let stats = verify(&program, &ARRAY).unwrap();
     assert_eq!(stats.stack_depth, 16);
     assert_eq!(verify(&program, &PER_CPU_ARRAY).unwrap(), stats);
+    assert_eq!(verify(&program, &HASH).unwrap(), stats);
     // Both failed lookups share the same return path. The saved R0 there
     // must be scalar zero, with no third spill buffer for the second edge.
     let shared = [
@@ -174,6 +182,10 @@ fn direct_values_use_the_resolved_offset_and_permissions() {
             pc: 0,
             kind: ErrorKind::InvalidEncoding,
         }
+    );
+    assert_eq!(
+        verify(&program, &HASH).unwrap_err().kind,
+        ErrorKind::InvalidEncoding
     );
     let read_only = TestMap {
         writable: false,
@@ -256,6 +268,17 @@ fn update_reads_the_entire_value_and_clobbers_arguments() {
     };
     let stats = verify(&program, &array).unwrap();
     assert_eq!(stats.stack_depth, 16);
+    assert_eq!(
+        verify(
+            &program,
+            &TestMap {
+                kind: MapKind::Hash,
+                ..array
+            }
+        )
+        .unwrap(),
+        stats
+    );
     let per_cpu = TestMap {
         kind: MapKind::PerCpuArray,
         ..array
@@ -299,13 +322,53 @@ fn helper_writes_respect_short_strings_and_license() {
 }
 
 #[test]
-fn ring_reservations_must_be_released_and_return_void() {
-    let ring = TestMap {
-        kind: MapKind::RingBuf,
-        key_size: 0,
-        value_size: 0,
-        ..ARRAY
+fn delete_needs_a_writable_map_and_only_the_key() {
+    let mut program = [INIT, MAP, [0; 8], FP, KEY, call(3), EXIT];
+    verify(&program, &HASH).unwrap();
+    // Linux allows the call on arrays and returns -EINVAL at runtime.
+    verify(&program, &ARRAY).unwrap();
+    let read_only = TestMap {
+        writable: false,
+        ..HASH
     };
+    assert_eq!(verify(&program, &read_only).unwrap_err().kind, AccessDenied);
+    program[0] = ZERO;
+    assert_eq!(verify(&program, &HASH).unwrap_err().pc, 5);
+}
+
+const RING: TestMap = TestMap {
+    kind: MapKind::RingBuf,
+    key_size: 0,
+    value_size: 0,
+    ..ARRAY
+};
+
+#[test]
+fn ring_output_reads_the_guarded_length_without_a_reservation() {
+    let mut program = [
+        INIT,
+        [0x79, 0x13, 8, 0, 0, 0, 0, 0],
+        [0x25, 3, 6, 0, 8, 0, 0, 0],
+        MAP,
+        [0; 8],
+        FP,
+        KEY,
+        [0xb7, 4, 0, 0, 0, 0, 0, 0],
+        call(130),
+        ZERO,
+        EXIT,
+    ];
+    verify(&program, &RING).unwrap();
+    assert_eq!(
+        verify(&program, &ARRAY).unwrap_err().kind,
+        ErrorKind::InvalidEncoding
+    );
+    program[2][4] = 9;
+    assert_eq!(verify(&program, &RING).unwrap_err().pc, 8);
+}
+
+#[test]
+fn ring_reservations_must_be_released_and_return_void() {
     let mut program = [
         MAP,
         [0; 8],
@@ -325,18 +388,18 @@ fn ring_reservations_must_be_released_and_return_void() {
     ];
     for id in [132, 133] {
         program[11] = call(id);
-        assert!(verify(&program, &ring).is_ok());
+        assert!(verify(&program, &RING).is_ok());
     }
     program[12] = [0xbf, 7, 0, 0, 0, 0, 0, 0];
-    assert_eq!(verify(&program, &ring).unwrap_err().pc, 12);
+    assert_eq!(verify(&program, &RING).unwrap_err().pc, 12);
     program[12] = [0x7a, 6, 0, 0, 0, 0, 0, 0];
-    assert_eq!(verify(&program, &ring).unwrap_err().pc, 12);
+    assert_eq!(verify(&program, &RING).unwrap_err().pc, 12);
     program[12] = ZERO;
     program[11] = ZERO;
-    assert_eq!(verify(&program, &ring).unwrap_err().pc, 13);
+    assert_eq!(verify(&program, &RING).unwrap_err().pc, 13);
     program[12] = EXIT;
     assert_eq!(
-        verify(&program, &ring).unwrap_err(),
+        verify(&program, &RING).unwrap_err(),
         VerifyError {
             pc: 12,
             kind: ErrorKind::InvalidEncoding

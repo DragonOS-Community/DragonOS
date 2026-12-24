@@ -483,6 +483,18 @@ static void test_tracepoint(void)
     if (wrong >= 0)
         close(wrong);
 
+    /* The event-specific record size becomes known at attachment. */
+    struct bpf_insn wide[] = {
+        { .code = BPF_LDX_DW, .dst_reg = 0, .src_reg = 1, .off = 128 },
+        { .code = BPF_EXIT },
+    };
+    int wide_fd = prog_load(BPF_PROG_TYPE_TRACEPOINT, wide,
+                            sizeof(wide) / sizeof(wide[0]));
+    report(wide_fd >= 0 && ioctl(evfd, PERF_IOC_SET_BPF, wide_fd) < 0 && errno == EACCES,
+           "tracepoint checks the fixed record size at attachment", NULL);
+    if (wide_fd >= 0)
+        close(wide_fd);
+
     if (ioctl(evfd, PERF_IOC_SET_BPF, pfd) != 0) {
         report(0, "PERF_EVENT_IOC_SET_BPF", NULL);
         close(evfd);

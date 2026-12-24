@@ -30,6 +30,7 @@ impl TraceEnvironment for TestMap {
         Some(match id {
             1 => MapLookup,
             2 => MapUpdate,
+            4 => ProbeRead,
             5 => KtimeGetNs,
             14 => GetCurrentPidTgid,
             15 => GetCurrentUidGid,
@@ -181,6 +182,55 @@ fn direct_values_use_the_resolved_offset_and_permissions() {
     assert_eq!(verify(&program, &read_only).unwrap_err().pc, 2);
     program[2][2] = 4;
     assert_eq!(verify(&program, &ARRAY).unwrap_err().pc, 2);
+}
+
+#[test]
+fn lookup_offsets_require_a_non_null_value_and_fit_the_helper_buffer() {
+    // Aya copies the checked lookup result and skips a three-byte header.
+    let mut program = [
+        INIT,
+        MAP,
+        [0; 8],
+        FP,
+        KEY,
+        call(1),
+        [0x15, 0, 4, 0, 0, 0, 0, 0],
+        [0xbf, 1, 0, 0, 0, 0, 0, 0],
+        [0x07, 1, 0, 0, 3, 0, 0, 0],
+        [0xb7, 2, 0, 0, 5, 0, 0, 0],
+        call(16),
+        EXIT,
+    ];
+    verify(&program, &PER_CPU_ARRAY).unwrap();
+    let read_only = TestMap {
+        writable: false,
+        ..PER_CPU_ARRAY
+    };
+    assert_eq!(verify(&program, &read_only).unwrap_err().pc, 10);
+    program[9][4] = 6;
+    assert_eq!(verify(&program, &PER_CPU_ARRAY).unwrap_err().pc, 10);
+    program[9][4] = 5;
+    program[6] = [0xb7, 2, 0, 0, 0, 0, 0, 0]; // No null check.
+    assert_eq!(verify(&program, &PER_CPU_ARRAY).unwrap_err().pc, 8);
+}
+
+#[test]
+fn direct_values_combine_constant_arithmetic_and_displacement() {
+    let mut program = [
+        [0x18, 0x21, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 4, 0, 0, 0],
+        [0xb7, 2, 0, 0, 5, 0, 0, 0],
+        [0x1f, 0x21, 0, 0, 0, 0, 0, 0],
+        [0x79, 0x10, 1, 0, 0, 0, 0, 0],
+        EXIT,
+    ];
+    assert_eq!(verify(&program, &ARRAY).unwrap().peak_heap_bytes, 0);
+    program[4][2] = 0;
+    assert_eq!(verify(&program, &ARRAY).unwrap_err().pc, 4);
+    program[2][4..].copy_from_slice(&(1i32 << 29).to_le_bytes());
+    assert_eq!(verify(&program, &ARRAY).unwrap_err().pc, 3);
+    program[2] = [0x79, 0x12, 0xfc, 0xff, 0, 0, 0, 0];
+    assert_eq!(verify(&program, &ARRAY).unwrap_err().pc, 3);
 }
 
 #[test]
@@ -337,6 +387,65 @@ fn perf_output_requires_a_perf_event_array() {
     );
 }
 
+#[test]
+fn perf_output_checks_the_largest_guarded_length() {
+    // Linux 6.6 keeps the JGT upper bound on the fallthrough of JEQ.
+    let mut map = MAP;
+    map[1] = 0x12;
+    let mut program = [
+        INIT,
+        [0x79, 0x10, 8, 0, 0, 0, 0, 0],
+        [0x25, 0, 10, 0, 8, 0, 0, 0],
+        [0xbf, 9, 0, 0, 0, 0, 0, 0],
+        [0x15, 0, 8, 0, 8, 0, 0, 0],
+        [0x07, 9, 0, 0, 1, 0, 0, 0],
+        map,
+        [0; 8],
+        [0xb7, 3, 0, 0, 0, 0, 0, 0],
+        [0xbf, 0xa4, 0, 0, 0, 0, 0, 0],
+        [0x07, 4, 0, 0, 0xf8, 0xff, 0xff, 0xff],
+        [0xbf, 0x95, 0, 0, 0, 0, 0, 0],
+        call(25),
+        ZERO,
+        EXIT,
+    ];
+    let perf = TestMap {
+        kind: MapKind::PerfEventArray,
+        value_size: 4,
+        ..ARRAY
+    };
+    assert_eq!(verify(&program, &perf).unwrap_err().pc, 12);
+    program[2][4] = 7;
+    assert_eq!(verify(&program, &perf).unwrap().stack_depth, 8);
+    program[2][0] = 0x26; // A JMP32 comparison cannot bound the upper half.
+    assert_eq!(verify(&program, &perf).unwrap_err().pc, 12);
+}
+
+#[test]
+fn guarded_lengths_keep_the_upper_endpoint_across_joins() {
+    let mut state = State::initial(Reg::Context);
+    state.regs[0] = Reg::Scalar(None);
+    let guard = [0x25, 0, 0, 0, 0, 16, 0, 0];
+    state.refine_fallthrough(&guard);
+    state
+        .arithmetic(&[0xbf, 9, 0, 0, 0, 0, 0, 0], true)
+        .unwrap();
+    state.refine_fallthrough(&[0x15, 0, 0, 0, 0, 16, 0, 0]);
+    assert_eq!(state.regs[0].upper_bound(), Some(4096));
+    assert_eq!(state.regs[9].upper_bound(), Some(4096));
+    state
+        .arithmetic(&[0x07, 9, 0, 0, 133, 0, 0, 0], true)
+        .unwrap();
+    let mut other = State::initial(Reg::Context);
+    other.regs[9] = Reg::Scalar(Some(130));
+    state.join(&other, Branch::Plain).unwrap();
+    assert_eq!(state.regs[9].upper_bound(), Some(4229));
+    let add = [0x07, 9, 0, 0, 255, 255, 255, 127];
+    state.arithmetic(&add, true).unwrap();
+    state.arithmetic(&add, true).unwrap();
+    assert_eq!(state.regs[9], Reg::Scalar(None));
+}
+
 const fn local_call(delta: u8) -> Slot {
     [0x85, 0x10, 0, 0, delta, 0, 0, 0]
 }
@@ -465,6 +574,33 @@ fn stackless_leaf_still_consumes_a_minimum_frame() {
 }
 
 #[test]
+fn probe_read_tracks_unaligned_context_bytes_for_attachment() {
+    let mut program = [
+        [0xbf, 0x13, 0, 0, 0, 0, 0, 0],
+        [0x07, 3, 0, 0, 12, 0, 0, 0],
+        [0xbf, 0xa1, 0, 0, 0, 0, 0, 0],
+        [0x07, 1, 0, 0, 0xf8, 0xff, 0xff, 0xff],
+        [0xb7, 2, 0, 0, 8, 0, 0, 0],
+        call(4),
+        [0x79, 0xa0, 0xf8, 0xff, 0, 0, 0, 0],
+        EXIT,
+    ];
+    assert_eq!(verify(&program, &ARRAY).unwrap().max_ctx_offset, 20);
+    assert!(analyze_trace(
+        program.as_flattened(),
+        TraceContext::Kprobe { size: 19 },
+        true,
+        &ARRAY,
+        4096
+    )
+    .is_err());
+    program[1][4] = 4;
+    assert_eq!(verify(&program, &ARRAY).unwrap_err().kind, AccessDenied);
+    program[1] = [0xb7, 3, 0, 0, 12, 0, 0, 0];
+    assert_eq!(verify(&program, &ARRAY).unwrap_err().kind, AccessDenied);
+}
+
+#[test]
 fn a_leaf_can_return_the_context_for_a_checked_caller_read() {
     let mut program = [
         local_call(2),
@@ -476,4 +612,22 @@ fn a_leaf_can_return_the_context_for_a_checked_caller_read() {
     assert_eq!(verify(&program, &ARRAY).unwrap().max_ctx_offset, 16);
     program[1] = [0xbf, 0, 0, 0, 0, 0, 0, 0];
     assert_eq!(verify(&program, &ARRAY).unwrap_err().pc, 2);
+}
+
+#[test]
+fn joins_keep_only_matching_map_offsets() {
+    let mut program = [
+        call(5),
+        [0x18, 0x21, 0, 0, 0, 0, 0, 0],
+        [0; 8],
+        [0x15, 0, 2, 0, 0, 0, 0, 0],
+        [0x07, 1, 0, 0, 4, 0, 0, 0],
+        [0x05, 0, 1, 0, 0, 0, 0, 0],
+        [0x07, 1, 0, 0, 4, 0, 0, 0],
+        [0x61, 0x10, 0, 0, 0, 0, 0, 0],
+        EXIT,
+    ];
+    verify(&program, &ARRAY).unwrap();
+    program[6][4] = 5;
+    assert_eq!(verify(&program, &ARRAY).unwrap_err().pc, 7);
 }

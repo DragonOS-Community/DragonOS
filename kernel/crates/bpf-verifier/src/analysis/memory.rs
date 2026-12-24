@@ -33,7 +33,7 @@ impl Access {
                 trace.context_access(offset, width, &mut budget.stats)?;
                 Ok(Self::Scalar)
             }
-            Reg::MapValue { .. } | Reg::Lookup { .. } => {
+            Reg::MapValue { .. } | Reg::BeforeMapValue { .. } => {
                 let (index, base) = base.map_value()?;
                 program
                     .map(index)?
@@ -56,26 +56,50 @@ impl Access {
 }
 
 impl Reg {
-    pub(super) fn map_value(self) -> Result<(u32, u32), ErrorKind> {
+    pub(super) fn adjust_map(self, delta: Option<u64>, subtract: bool) -> Result<Self, ErrorKind> {
+        // Linux check_reg_sane_offset bounds the operands and the new fixed
+        // offset. Check the actual access only after adding its displacement.
+        let (index, base) = self.map_value()?;
+        let delta = delta.ok_or(ErrorKind::Unsupported)? as i64;
+        if base.unsigned_abs() >= super::MAX_VAR_OFF || delta.unsigned_abs() >= super::MAX_VAR_OFF {
+            return Err(ErrorKind::InvalidEncoding);
+        }
+        let offset = if subtract { base - delta } else { base + delta };
+        if offset.unsigned_abs() >= super::MAX_VAR_OFF {
+            return Err(ErrorKind::InvalidEncoding);
+        }
+        Ok(if offset < 0 {
+            Self::BeforeMapValue {
+                index,
+                offset: offset as i32,
+            }
+        } else {
+            Self::MapValue {
+                index,
+                offset: offset as u32,
+            }
+        })
+    }
+
+    pub(super) fn map_value(self) -> Result<(u32, i64), ErrorKind> {
         match self {
-            Reg::MapValue { index, offset } => Ok((index, offset)),
-            Reg::Lookup { index, .. } => Ok((index, 0)),
+            Reg::MapValue { index, offset } => Ok((index, i64::from(offset))),
+            Reg::BeforeMapValue { index, offset } => Ok((index, i64::from(offset))),
             _ => Err(ErrorKind::AccessDenied),
         }
     }
 }
 
 impl MapInfo {
-    // Linux check_map_access_type and __check_mem_access. The instruction
-    // displacement is signed, while the direct value offset is unsigned.
+    // Linux check_map_access_type and __check_mem_access.
     pub(super) fn value_access(
         self,
-        base: u32,
+        base: i64,
         displacement: i32,
         size: u32,
         write: bool,
     ) -> Result<(), ErrorKind> {
-        let offset = i64::from(base) + i64::from(displacement);
+        let offset = base + i64::from(displacement);
         if offset < 0
             || offset + i64::from(size) > i64::from(self.value_size)
             || (write && !self.writable)

@@ -132,9 +132,9 @@ fn blocked_branch() -> Result<bool, SystemError> {
     let child = bottom.cfs_rq(cpu);
     let entity = bottom.entity(cpu);
     let task = FairSchedEntity::try_new().map_err(|_| SystemError::ENOMEM)?;
-    task.force_mut().bind_task(&child, Some(&entity));
+    task.bind_task(&child, Some(&entity));
     let ancestor = top.entity(cpu);
-    ancestor.force_mut().set_cfs(Arc::downgrade(&root));
+    ancestor.set_cfs(Arc::downgrade(&root));
 
     let queues = [&child, &parent, &root];
     let mut guard = rq.self_lock();
@@ -142,13 +142,13 @@ fn blocked_branch() -> Result<bool, SystemError> {
     // A throttled child keeps its old weight until the parent can apply
     // the new shares. An off-queue entity must not change runnable weight.
     let shares = bottom.shares();
-    entity.force_mut().load.update_load_set(2 * shares);
+    entity.set_weight(2 * shares);
     child.write(locked.key).throttled_count = 1;
     parent.write(locked.key).update_cfs_group(locked, &entity);
-    let mut ok = entity.load.weight == 2 * shares;
+    let mut ok = entity.weight() == 2 * shares;
     child.write(locked.key).throttled_count = 0;
     parent.write(locked.key).update_cfs_group(locked, &entity);
-    ok &= entity.load.weight == shares && parent.read(locked.key).load.weight == 0;
+    ok &= entity.weight() == shares && parent.read(locked.key).load.weight == 0;
 
     let in_order = |rq: &mut LockedRunQueue<'_>| {
         let mut expected = queues.iter();
@@ -169,12 +169,17 @@ fn blocked_branch() -> Result<bool, SystemError> {
     for queue in queues {
         queue.write(locked.key).update_self_load_avg(PERIOD);
     }
-    root.write(locked.key).attach_entity_load_avg(&ancestor);
-    parent.write(locked.key).attach_entity_load_avg(&entity);
-    task.force_mut().avg.load_avg = 128;
-    task.force_mut().avg.util_avg = 128;
-    task.force_mut().avg.runnable_avg = 128;
-    child.write(locked.key).attach_entity_load_avg(&task);
+    root.write(locked.key)
+        .attach_entity_load_avg(&ancestor, &mut ancestor.avg.borrow_mut());
+    parent
+        .write(locked.key)
+        .attach_entity_load_avg(&entity, &mut entity.avg.borrow_mut());
+    task.avg.borrow_mut().load_avg = 128;
+    task.avg.borrow_mut().util_avg = 128;
+    task.avg.borrow_mut().runnable_avg = 128;
+    child
+        .write(locked.key)
+        .attach_entity_load_avg(&task, &mut task.avg.borrow_mut());
     child.write(locked.key).update_task_group_load_avg();
     for queue in [&parent, &child] {
         queue.write(locked.key).throttled_count = 1;
@@ -202,11 +207,13 @@ fn blocked_branch() -> Result<bool, SystemError> {
         && child.read(locked.key).avg.last_update_time == 33 * PERIOD
         && child.read(locked.key).propagate == 0
         && parent.read(locked.key).propagate == 0
-        && entity.avg.last_update_time == 33 * PERIOD
-        && ancestor.avg.last_update_time == 41 * PERIOD
-        && [&entity, &ancestor]
-            .iter()
-            .all(|se| se.avg.load_avg > 0 && se.avg.runnable_avg > 0 && se.avg.util_avg > 0)
+        && entity.avg.borrow().last_update_time == 33 * PERIOD
+        && ancestor.avg.borrow().last_update_time == 41 * PERIOD
+        && [&entity, &ancestor].iter().all(|se| {
+            se.avg.borrow().load_avg > 0
+                && se.avg.borrow().runnable_avg > 0
+                && se.avg.borrow().util_avg > 0
+        })
         && (1..128).contains(&contribution)
         && bottom.load.load_avg.load(Ordering::Relaxed) == contribution;
 
@@ -216,9 +223,14 @@ fn blocked_branch() -> Result<bool, SystemError> {
     child.retire_group(locked, &entity);
     ok &= child.read(locked.key).pelt_node.is_none()
         && bottom.load.load_avg.load(Ordering::Relaxed) == contribution;
-    task.force_mut()
-        .update_load_avg(&mut child.write(locked.key), 33 * PERIOD);
-    child.write(locked.key).detach_entity_load_avg(&task);
+    task.update_load_avg(
+        &mut task.avg.borrow_mut(),
+        &mut child.write(locked.key),
+        33 * PERIOD,
+    );
+    child
+        .write(locked.key)
+        .detach_entity_load_avg(&task, &mut task.avg.borrow_mut());
     child.write(locked.key).h_nr_running = 0;
     bottom.retired.store(true, Ordering::Release);
     top.retired.store(true, Ordering::Release);
@@ -228,8 +240,8 @@ fn blocked_branch() -> Result<bool, SystemError> {
     CompletelyFairScheduler::retire_ancestors(locked, Some(bottom.clone()));
     ok &= bottom.load.load_avg.load(Ordering::Relaxed) == 0
         && child.read(locked.key).tg_load_avg_contrib == 0;
-    ok &= entity.avg.last_update_time == 0 && parent.read(locked.key).avg.util_avg == 0;
-    ok &= ancestor.avg.last_update_time == 0 && root.read(locked.key).avg.util_avg == 0;
+    ok &= entity.avg.borrow().last_update_time == 0 && parent.read(locked.key).avg.util_avg == 0;
+    ok &= ancestor.avg.borrow().last_update_time == 0 && root.read(locked.key).avg.util_avg == 0;
     // Queue and entity sums round independently during decay. Allow any
     // residual history to expire before checking that the list is empty.
     locked.state.clock_pelt += 2048 * PERIOD;
@@ -274,7 +286,10 @@ fn placement() -> Result<bool, SystemError> {
     queue.inner_enqueue_entity(&resident);
     queue.nr_running = 1;
     for lag in [-100, 100] {
-        Arc::get_mut(&mut arriving).unwrap().vlag = lag;
+        Arc::get_mut(&mut arriving)
+            .unwrap()
+            .vlag
+            .store(lag, Ordering::Relaxed);
         arriving.slice.store(0, Ordering::Relaxed);
         queue.place_entity(&arriving, EnqueueFlag::ENQUEUE_WAKEUP);
         let expected = base.wrapping_add_signed(-2 * lag);
@@ -286,9 +301,9 @@ fn placement() -> Result<bool, SystemError> {
     queue.nr_running = 0;
     queue.min_vruntime = u64::MAX - 5;
     let entity = Arc::get_mut(&mut arriving).unwrap();
-    entity.load.update_load_set(2 * LoadWeight::NICE_0_LOAD);
+    entity.set_weight(2 * LoadWeight::NICE_0_LOAD);
     let delta = entity.calculate_delta_fair(slice);
-    entity.load.inv_weight = 0;
+    entity.inv_weight.store(0, Ordering::Relaxed);
     queue.place_entity(&arriving, EnqueueFlag::ENQUEUE_WAKEUP);
     ok &= arriving.vruntime() == queue.min_vruntime
         && arriving.deadline() == queue.min_vruntime.wrapping_add(delta);
@@ -302,8 +317,8 @@ fn virtual_time_wrap(queue_owner: &CpuRunQueue) -> Result<bool, SystemError> {
     let mut guard = queue_owner.self_lock();
     let rq = &guard.locked();
     for entity in [&running, &queued] {
-        entity.force_mut().load.weight = LoadWeight::NICE_0_LOAD;
-        entity.force_mut().on_rq = OnRq::Queued;
+        entity.set_weight(LoadWeight::NICE_0_LOAD);
+        entity.queued.store(true, Ordering::Relaxed);
     }
     // Relative to zero the floor is -11 and equal-weight tasks are at -4 and 6.
     queue.min_vruntime = u64::MAX - 10;
@@ -340,25 +355,26 @@ fn current_accounting(other: &FairSchedEntity) -> Result<bool, SystemError> {
     ok &= queue.is_curr(&entity) && !queue.is_curr(other);
     ok &= queue.update_self_load_avg(PERIOD) != 0 && queue.avg.util_sum > 0;
 
-    let current = entity.force_mut();
-    current.on_rq = OnRq::Queued;
-    ok &= current.update_load_avg(&mut queue, PERIOD) && current.avg.util_sum == queue.avg.util_sum;
+    let current = &entity;
+    current.queued.store(true, Ordering::Relaxed);
+    ok &= current.update_load_avg(&mut current.avg.borrow_mut(), &mut queue, PERIOD)
+        && current.avg.borrow().util_sum == queue.avg.util_sum;
     // A queued entity contributes runnable time even when it isn't running.
     queue.set_current(Weak::new());
-    current.avg = SchedulerAvg::default();
-    ok &= current.update_load_avg(&mut queue, PERIOD)
-        && current.avg.runnable_sum > 0
-        && current.avg.util_sum == 0;
-    current.on_rq = OnRq::None;
+    *current.avg.borrow_mut() = SchedulerAvg::default();
+    ok &= current.update_load_avg(&mut current.avg.borrow_mut(), &mut queue, PERIOD)
+        && current.avg.borrow().runnable_sum > 0
+        && current.avg.borrow().util_sum == 0;
+    current.queued.store(false, Ordering::Relaxed);
     queue.set_current(Arc::downgrade(&entity));
 
     // The current entity advances the floor only while runnable.
     let floor = queue.min_vruntime + PERIOD;
     entity.vruntime.store(floor, Ordering::Relaxed);
-    entity.force_mut().on_rq = OnRq::Queued;
+    entity.queued.store(true, Ordering::Relaxed);
     queue.update_min_vruntime_with_current(Some(&entity));
     ok &= queue.min_vruntime == floor;
-    entity.force_mut().on_rq = OnRq::None;
+    entity.queued.store(false, Ordering::Relaxed);
     entity.vruntime.store(floor + PERIOD, Ordering::Relaxed);
     queue.update_min_vruntime();
     ok &= queue.min_vruntime == floor && queue.pick_next_entity().is_none();
@@ -423,12 +439,15 @@ pub(crate) fn run() -> Result<Report, SystemError> {
         Arc::downgrade(&rq),
         CfsState::try_new().map_err(|_| SystemError::ENOMEM)?,
     );
-    let group = FairSchedEntity::try_new().map_err(|_| SystemError::ENOMEM)?;
+    let mut group = FairSchedEntity::try_new().map_err(|_| SystemError::ENOMEM)?;
     let competitor = FairSchedEntity::try_new().map_err(|_| SystemError::ENOMEM)?;
     let root = rq.cfs_rq();
     root.init(Arc::downgrade(&rq), CfsState::new());
     let one = first.sched_info().sched_entity();
     let two = second.sched_info().sched_entity();
+    Arc::get_mut(&mut group)
+        .unwrap()
+        .init_group(child.clone(), &root, None);
     let dead_tasks = [Arc::downgrade(&first), Arc::downgrade(&second)];
     let dead_entities = [
         Arc::downgrade(&one),
@@ -448,10 +467,9 @@ pub(crate) fn run() -> Result<Report, SystemError> {
         let mut guard = rq.self_lock();
         let locked = &mut guard.locked();
 
-        group.force_mut().init_group(child.clone(), &root, None);
-        one.force_mut().bind_task(&child, Some(&group));
-        two.force_mut().bind_task(&child, Some(&group));
-        competitor.force_mut().set_cfs(Arc::downgrade(&root));
+        one.bind_task(&child, Some(&group));
+        two.bind_task(&child, Some(&group));
+        competitor.set_cfs(Arc::downgrade(&root));
         first.sched_info().set_on_cpu(Some(locked.cpu()));
         second.sched_info().set_on_cpu(Some(locked.cpu()));
         first
@@ -474,15 +492,14 @@ pub(crate) fn run() -> Result<Report, SystemError> {
         root.write(locked.key).min_vruntime = base;
         child.write(locked.key).min_vruntime = base;
         for entity in [&group, &one, &two, &competitor] {
-            let entity = entity.force_mut();
             entity.vruntime.store(base, Ordering::Relaxed);
             entity.deadline.store(base, Ordering::Relaxed);
-            entity.exec_start = locked.clock_task();
-            entity.on_rq = OnRq::Queued;
+            entity.set_exec_start(locked.clock_task());
+            entity.queued.store(true, Ordering::Relaxed);
         }
         // Input is a just-exhausted old request. Only the real production
         // update_deadline generates the new request; no post-switch vlag write.
-        group.force_mut().vlag = base as i64;
+        group.vlag.store(base as i64, Ordering::Relaxed);
         // These synthetic queues have no TaskGroup linking them.
         locked.register_cfs_pelt_queue(&root);
         locked.register_cfs_pelt_queue(&child);
@@ -492,14 +509,14 @@ pub(crate) fn run() -> Result<Report, SystemError> {
         root.write(locked.key).h_nr_running = 2;
         root.write(locked.key).update_deadline(locked, &group);
         one.deadline.store(base + slice, Ordering::Relaxed);
-        one.force_mut().vlag = (base - 1) as i64;
+        one.vlag.store((base - 1) as i64, Ordering::Relaxed);
         two.deadline.store(base + slice / 2, Ordering::Relaxed);
         child.write(locked.key).account_entity_enqueue(locked, &one);
         child.write(locked.key).account_entity_enqueue(locked, &two);
         child.write(locked.key).h_nr_running = 2;
         child.write(locked.key).set_current(Arc::downgrade(&one));
         child.write(locked.key).inner_enqueue_entity(&two);
-        report.old_token = group.vlag;
+        report.old_token = group.vlag.load(Ordering::Relaxed);
         report.deadline = group.deadline();
         report.setup = SCHED_FEATURES.contains(SchedFeature::RUN_TO_PARITY)
             && child.read(locked.key).is_curr(&one)
@@ -507,7 +524,7 @@ pub(crate) fn run() -> Result<Report, SystemError> {
             && root.read(locked.key).is_curr(&group)
             && slice > 1
             && group.deadline() > base
-            && group.vlag != group.deadline() as i64
+            && group.vlag.load(Ordering::Relaxed) != group.deadline() as i64
             && root.read(locked.key).nr_running == 1
             && child.read(locked.key).nr_running == 2
             && root.read(locked.key).entities.leftmost().is_none()
@@ -530,14 +547,14 @@ pub(crate) fn run() -> Result<Report, SystemError> {
                 .read(locked.key)
                 .current()
                 .is_some_and(|e| Arc::ptr_eq(&e, &group));
-        report.observed_token = group.vlag;
-        report.token_preserved = group.vlag == report.old_token
+        report.observed_token = group.vlag.load(Ordering::Relaxed);
+        report.token_preserved = group.vlag.load(Ordering::Relaxed) == report.old_token
             && group.deadline() == report.deadline
             && group.vruntime() == base;
 
         // Always observe B even when old code has already refreshed the token.
-        competitor.force_mut().load.weight = 2 * LoadWeight::NICE_0_LOAD;
-        competitor.force_mut().load.inv_weight = 0;
+        competitor.set_weight(2 * LoadWeight::NICE_0_LOAD);
+
         root.write(locked.key).update_deadline(locked, &competitor);
         root.write(locked.key)
             .account_entity_enqueue(locked, &competitor);
@@ -560,7 +577,7 @@ pub(crate) fn run() -> Result<Report, SystemError> {
         root.write(locked.key).inner_dequeue_entity(&competitor);
         root.write(locked.key)
             .account_entity_dequeue(locked, &competitor);
-        competitor.force_mut().on_rq = OnRq::None;
+        competitor.queued.store(false, Ordering::Relaxed);
         let owners = Arc::strong_count(&first);
         locked.set_current(&second);
         assert_eq!(Arc::strong_count(&first), owners - 1);
@@ -590,7 +607,7 @@ pub(crate) fn run() -> Result<Report, SystemError> {
         root.write(locked.key).set_current(Weak::new());
         let hidden = CompletelyFairScheduler::pick_next_task(locked).is_none();
         root.write(locked.key).set_current(Arc::downgrade(&group));
-        let token = group.vlag;
+        let token = group.vlag.load(Ordering::Relaxed);
         let sibling = CompletelyFairScheduler::pick_next_task(locked);
         if let Some(next) = sibling.filter(|_| report.leaf_switch) {
             CompletelyFairScheduler::switch_task(locked, &second, &next);
@@ -599,7 +616,7 @@ pub(crate) fn run() -> Result<Report, SystemError> {
                 && Arc::ptr_eq(&next, &first)
                 && root.read(locked.key).is_curr(&group)
                 && child.read(locked.key).is_curr(&one)
-                && group.vlag == token
+                && group.vlag.load(Ordering::Relaxed) == token
                 && two.timeline_node.is_some();
         }
 
@@ -619,7 +636,7 @@ pub(crate) fn run() -> Result<Report, SystemError> {
             queue
                 .write(locked.key)
                 .account_entity_dequeue(locked, entity);
-            entity.force_mut().on_rq = OnRq::None;
+            entity.queued.store(false, Ordering::Relaxed);
         }
         retired = locked.state.cfs_pelt_queues.sweep(locked.key, |entry| {
             entry
@@ -648,8 +665,8 @@ pub(crate) fn run() -> Result<Report, SystemError> {
             && [&group, &competitor, &one, &two]
                 .iter()
                 .all(|e| e.timeline_node.is_some());
-        one.force_mut().set_cfs(Weak::new());
-        two.force_mut().set_cfs(Weak::new());
+        one.set_cfs(Weak::new());
+        two.set_cfs(Weak::new());
 
         drop(guard);
     }

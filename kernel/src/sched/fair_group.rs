@@ -44,14 +44,16 @@ impl TaskGroup {
         for cpu in 0..cpus {
             let rq = queue(cpu);
             let leaf = Arc::try_new(CfsRunQueue::new()).map_err(|_| SystemError::ENOMEM)?;
-            let entity = FairSchedEntity::try_new().map_err(|_| SystemError::ENOMEM)?;
+            let mut entity = FairSchedEntity::try_new().map_err(|_| SystemError::ENOMEM)?;
             let parent_entity = parent.as_ref().map(|tg| tg.entities[cpu].clone());
             let parent_cfs = parent
                 .as_ref()
                 .map_or_else(|| rq.cfs_rq(), |tg| tg.cfs[cpu].clone());
-            entity
-                .force_mut()
-                .init_group(leaf.clone(), &parent_cfs, parent_entity.as_ref());
+            Arc::get_mut(&mut entity).unwrap().init_group(
+                leaf.clone(),
+                &parent_cfs,
+                parent_entity.as_ref(),
+            );
             entities.push(entity);
             cfs.push(leaf);
         }
@@ -287,7 +289,7 @@ pub(crate) fn bind_task_group_cpu(task: &Arc<ProcessControlBlock>, cpu: Processo
         Some(group) => (group.cfs_rq(cpu), Some(group.entity(cpu))),
         None => (cpu_rq(cpu.data() as usize).cfs_rq(), None),
     };
-    entity.force_mut().bind_task(&leaf, parent.as_ref());
+    entity.bind_task(&leaf, parent.as_ref());
 }
 
 /// Move a task between CPU css instances, preserving its lag and PELT.
@@ -358,8 +360,8 @@ pub(crate) fn attach_cpu_group(task: &Arc<ProcessControlBlock>, group: Option<Ar
             CompletelyFairScheduler::switched_from_fair(rq, task);
             task.sched_info()
                 .sched_entity()
-                .force_mut()
                 .avg
+                .borrow_mut()
                 .last_update_time = 0;
         }
         task.replace_cpu_accounting_locked(accounting);

@@ -709,10 +709,8 @@ impl LockedRunQueue<'_> {
     /// elapsed task time against the same rq clock used by the other classes.
     fn account_stop_runtime(&self, task: &ProcessControlBlock) {
         let se = task.sched_info().sched_entity();
-        let delta = self.state.clock_task.saturating_sub(se.exec_start);
-        let se = se.force_mut();
-        se.exec_start = self.state.clock_task;
-        se.sum_exec_runtime += delta;
+        let delta = self.state.clock_task.saturating_sub(se.exec_start());
+        se.charge_runtime(self.state.clock_task, delta);
         task.add_sum_exec_runtime(delta);
         task.account_cgroup_runtime(delta);
     }
@@ -736,9 +734,10 @@ impl LockedRunQueue<'_> {
         pcb: &Arc<ProcessControlBlock>,
     ) {
         match class {
-            SchedClass::Stop => {
-                pcb.sched_info().sched_entity().force_mut().exec_start = self.state.clock_task
-            }
+            SchedClass::Stop => pcb
+                .sched_info()
+                .sched_entity()
+                .set_exec_start(self.state.clock_task),
             SchedClass::Realtime => RealtimeScheduler::set_next_task(self, pcb),
             SchedClass::Fair => CompletelyFairScheduler::set_next_task(self, pcb),
             SchedClass::Idle => {}
@@ -1562,13 +1561,10 @@ pub fn sched_fork(pcb: &Arc<ProcessControlBlock>) -> Result<(), SystemError> {
 
     pcb.sched_info()
         .sched_entity()
-        .force_mut()
-        .load
         .set_load_weight_from_prio(fork_static_prio);
 
     pcb.sched_info()
         .sched_entity()
-        .force_mut()
         .init_entity_runnable_average();
 
     Ok(())

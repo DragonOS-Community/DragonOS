@@ -180,14 +180,15 @@ impl CfsState {
 }
 
 impl FairSchedEntity {
-    pub fn update_load_avg(&mut self, cfs_rq: &mut CfsState, now: u64) -> bool {
+    pub(super) fn update_load_avg(
+        &self,
+        avg: &mut SchedulerAvg,
+        cfs_rq: &mut CfsState,
+        now: u64,
+    ) -> bool {
         let running = cfs_rq.is_curr(self) as u32;
-        if self
-            .avg
-            .update_load_sum(now, self.on_rq() as u64, self.runnable(), running)
-        {
-            self.avg
-                .update_load_avg(LoadWeight::scale_load_down(self.load.weight));
+        if avg.update_load_sum(now, self.on_rq() as u64, self.runnable(), running) {
+            avg.update_load_avg(LoadWeight::scale_load_down(self.weight()));
 
             return true;
         }
@@ -231,19 +232,20 @@ pub(crate) fn run_selftests() {
     queue.throttled_clock_pelt_time = 0;
     queue.throttled_clock_pelt = 0;
 
-    let se = entity.force_mut();
-    se.on_rq = super::OnRq::Queued;
+    let se = entity;
+    se.queued.store(true, core::sync::atomic::Ordering::Relaxed);
     assert!(se.on_rq());
     assert_eq!(se.runnable(), 1);
-    assert!(se.update_load_avg(&mut queue, 64 * 1024 * 1024));
-    let load = se.avg.load_sum;
-    let runnable = se.avg.runnable_sum;
+    assert!(se.update_load_avg(&mut se.avg.borrow_mut(), &mut queue, 64 * 1024 * 1024));
+    let load = se.avg.borrow().load_sum;
+    let runnable = se.avg.borrow().runnable_sum;
     assert!(load != 0 && runnable != 0);
-    se.on_rq = super::OnRq::None;
+    se.queued
+        .store(false, core::sync::atomic::Ordering::Relaxed);
     assert!(!se.on_rq());
     assert_eq!(se.runnable(), 0);
-    assert!(se.update_load_avg(&mut queue, 128 * 1024 * 1024));
-    assert!(se.avg.load_sum < load && se.avg.runnable_sum < runnable);
+    assert!(se.update_load_avg(&mut se.avg.borrow_mut(), &mut queue, 128 * 1024 * 1024));
+    assert!(se.avg.borrow().load_sum < load && se.avg.borrow().runnable_sum < runnable);
 
     let mut heavy = SchedulerAvg::default();
     let mut unit = SchedulerAvg::default();

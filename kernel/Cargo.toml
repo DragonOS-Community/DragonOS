@@ -138,6 +138,7 @@ derive_builder = { version = "0.20.2", default-features = false, features = [
 device-output-buffer = { path = "crates/device-output-buffer" }
 
 inherit-methods-macro = { git = "https://git.mirrors.dragonos.org.cn/DragonOS-Community/inherit-methods-macro", rev = "98f7e3e" }
+atomic_refcell = { version = "0.1.14", default-features = false }
 
 # target为x86_64时，使用下面的依赖
 [target.'cfg(target_arch = "x86_64")'.dependencies]

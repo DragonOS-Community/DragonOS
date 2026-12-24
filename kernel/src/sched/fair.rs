@@ -1,6 +1,8 @@
 use super::ownership::{QueueKey, QueueLocal};
+use atomic_refcell::AtomicRefCell;
 use core::intrinsics::unlikely;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use spin::Once;
 
 use crate::process::ProcessControlBlock;
 use crate::process::ProcessFlags;
@@ -41,52 +43,64 @@ fn add_signed(value: u64, delta: isize) -> u64 {
     }
 }
 
-/// 调度实体单位，一个调度实体可以是一个进程、一个进程组或者是一个用户等等划分
-#[derive(Debug)]
+/// Replaced as a unit when a detached task changes CPU or group. The
+/// pi/rq protocol still serializes migration with scheduling. Checked
+/// borrows keep weak references alive until upgrade has completed.
+#[derive(Debug, Default)]
+struct EntityBinding {
+    parent: Weak<FairSchedEntity>,
+    cfs_rq: Weak<CfsRunQueue>,
+    depth: u32,
+}
+
 pub struct FairSchedEntity {
-    /// 负载相关
-    pub load: LoadWeight,
+    weight: AtomicU64,
+    inv_weight: AtomicU32,
     // The rq lock serializes placement and timeline changes. Shared entity
     // handles need interior mutability even under that lock. Relaxed accesses
     // do not provide a consistent multi-field snapshot outside the lock.
     deadline: AtomicU64,
 
     /// 是否在运行队列中
-    pub on_rq: OnRq,
+    pub(super) queued: AtomicBool,
     /// 当前调度实体的开始执行时间
-    pub exec_start: u64,
+    exec_start: AtomicU64,
     /// 总运行时长
-    pub sum_exec_runtime: u64,
+    sum_exec_runtime: AtomicU64,
     /// 虚拟运行时间
     vruntime: AtomicU64,
     /// 进程的调度延迟 它等于进程的权重（weight）乘以（V - v_i），其中V是系统当前的时间，v_i是进程的运行时间
-    pub vlag: i64,
+    vlag: AtomicI64,
     // 运行时间片
     slice: AtomicU64,
     /// 上一个调度实体运行总时间
-    pub prev_sum_exec_runtime: u64,
+    prev_sum_exec_runtime: AtomicU64,
 
-    pub avg: SchedulerAvg,
-
-    /// 父节点
-    parent: Weak<FairSchedEntity>,
-
-    pub depth: u32,
-
-    /// 所在的CFS运行队列
-    cfs_rq: Weak<CfsRunQueue>,
+    pub(super) avg: AtomicRefCell<SchedulerAvg>,
+    binding: AtomicRefCell<EntityBinding>,
 
     /// group持有的私有cfs队列
     my_cfs_rq: Option<Arc<CfsRunQueue>>,
 
-    runnable_weight: u64,
+    runnable_weight: AtomicU64,
 
-    pcb: Weak<ProcessControlBlock>,
+    pcb: Once<Weak<ProcessControlBlock>>,
 
     /// Unique preallocated timeline node. Current and sleeping entities own
     /// the empty node here; a queued timeline owns it instead. The spare never
     /// holds an Arc back to this entity.
     pub(super) timeline_node: SpareNode,
+}
+
+// Diagnostics may run inside an active PELT or migration transaction.
+impl core::fmt::Debug for FairSchedEntity {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FairSchedEntity")
+            .field("queued", &self.on_rq())
+            .field("vruntime", &self.vruntime())
+            .field("weight", &self.weight())
+            .finish_non_exhaustive()
+    }
 }
 
 impl FairSchedEntity {
@@ -103,16 +117,13 @@ impl FairSchedEntity {
     pub fn try_new() -> Result<Arc<Self>, core::alloc::AllocError> {
         let timeline_node = SpareNode::try_new()?;
         Arc::try_new(Self {
-            parent: Weak::new(),
-            pcb: Weak::new(),
-            cfs_rq: Weak::new(),
+            binding: AtomicRefCell::default(),
+            pcb: Once::new(),
             my_cfs_rq: None,
-            on_rq: OnRq::None,
+            queued: AtomicBool::new(false),
             slice: AtomicU64::new(SYSCTL_SHCED_BASE_SLICE.load(Ordering::SeqCst)),
-            load: LoadWeight {
-                weight: LoadWeight::NICE_0_LOAD,
-                inv_weight: 0,
-            },
+            weight: AtomicU64::new(LoadWeight::NICE_0_LOAD),
+            inv_weight: AtomicU32::new(0),
             deadline: Default::default(),
             exec_start: Default::default(),
             sum_exec_runtime: Default::default(),
@@ -120,7 +131,7 @@ impl FairSchedEntity {
             vlag: Default::default(),
             prev_sum_exec_runtime: Default::default(),
             avg: Default::default(),
-            depth: Default::default(),
+
             runnable_weight: Default::default(),
             timeline_node,
         })
@@ -128,59 +139,98 @@ impl FairSchedEntity {
 
     #[inline]
     pub fn on_rq(&self) -> bool {
-        self.on_rq != OnRq::None
+        self.queued.load(Ordering::Relaxed)
     }
 
     pub fn pcb(&self) -> Arc<ProcessControlBlock> {
-        self.pcb.upgrade().unwrap()
+        self.pcb.get().expect("unbound task").upgrade().unwrap()
     }
 
-    pub fn set_pcb(&mut self, pcb: Weak<ProcessControlBlock>) {
-        self.pcb = pcb
+    pub(crate) fn set_pcb(&self, pcb: Weak<ProcessControlBlock>) {
+        assert!(self.pcb.get().is_none());
+        self.pcb.call_once(|| pcb);
     }
 
     #[inline]
     pub fn cfs_rq(&self) -> Arc<CfsRunQueue> {
-        self.cfs_rq.upgrade().unwrap()
+        self.binding.borrow().cfs_rq.upgrade().unwrap()
     }
 
-    pub fn set_cfs(&mut self, cfs: Weak<CfsRunQueue>) {
-        self.cfs_rq = cfs;
+    pub(crate) fn set_cfs(&self, cfs: Weak<CfsRunQueue>) {
+        self.binding.borrow_mut().cfs_rq = cfs;
     }
 
-    pub(crate) fn init_group(
+    pub(super) fn init_group(
         &mut self,
         leaf: Arc<CfsRunQueue>,
         parent_rq: &Arc<CfsRunQueue>,
         parent: Option<&Arc<FairSchedEntity>>,
     ) {
+        self.bind_task(parent_rq, parent);
         self.my_cfs_rq = Some(leaf);
-        self.cfs_rq = Arc::downgrade(parent_rq);
-        self.parent = parent.map_or_else(Weak::new, Arc::downgrade);
-        self.depth = parent.map_or(0, |parent| parent.depth + 1);
     }
 
-    pub(crate) fn bind_task(
-        &mut self,
-        leaf: &Arc<CfsRunQueue>,
-        parent: Option<&Arc<FairSchedEntity>>,
-    ) {
+    pub(super) fn bind_task(&self, leaf: &Arc<CfsRunQueue>, parent: Option<&Arc<FairSchedEntity>>) {
         debug_assert!(self.is_task());
-        self.cfs_rq = Arc::downgrade(leaf);
-        self.parent = parent.map_or_else(Weak::new, Arc::downgrade);
-        self.depth = parent.map_or(0, |parent| parent.depth + 1);
+        *self.binding.borrow_mut() = EntityBinding {
+            cfs_rq: Arc::downgrade(leaf),
+            parent: parent.map_or_else(Weak::new, Arc::downgrade),
+            depth: parent.map_or(0, |p| p.binding.borrow().depth + 1),
+        };
     }
 
     pub fn parent(&self) -> Option<Arc<FairSchedEntity>> {
-        self.parent.upgrade()
+        self.binding.borrow().parent.upgrade()
     }
 
-    #[allow(clippy::mut_from_ref)]
-    pub fn force_mut(&self) -> &mut Self {
-        unsafe {
-            let p = self as *const Self as usize;
-            (p as *mut Self).as_mut().unwrap()
-        }
+    #[inline]
+    pub(super) fn weight(&self) -> u64 {
+        self.weight.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn set_weight(&self, weight: u64) {
+        self.weight.store(weight, Ordering::Relaxed);
+        self.inv_weight.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_load_weight_from_prio(&self, prio: i32) {
+        self.set_weight(LoadWeight::weight_from_prio(prio));
+    }
+
+    pub(crate) fn reweight_detached(&self, weight: u64) {
+        self.rescale_lag(weight);
+        self.set_weight_and_update_avg(weight, &mut self.avg.borrow_mut());
+    }
+
+    fn set_weight_and_update_avg(&self, weight: u64, avg: &mut SchedulerAvg) {
+        self.set_weight(weight);
+        avg.load_avg = LoadWeight::scale_load_down(weight) as usize * avg.load_sum as usize
+            / avg.get_pelt_divider();
+    }
+
+    fn rescale_lag(&self, weight: u64) {
+        self.vlag.store(
+            self.vlag.load(Ordering::Relaxed) * self.weight() as i64 / weight as i64,
+            Ordering::Relaxed,
+        );
+    }
+
+    pub(crate) fn exec_start(&self) -> u64 {
+        self.exec_start.load(Ordering::Relaxed)
+    }
+    pub(crate) fn sum_exec_runtime(&self) -> u64 {
+        self.sum_exec_runtime.load(Ordering::Relaxed)
+    }
+    pub(super) fn set_exec_start(&self, start: u64) {
+        self.exec_start.store(start, Ordering::Relaxed);
+    }
+
+    pub(super) fn charge_runtime(&self, now: u64, delta: u64) {
+        self.set_exec_start(now);
+        self.sum_exec_runtime.store(
+            self.sum_exec_runtime.load(Ordering::Relaxed) + delta,
+            Ordering::Relaxed,
+        );
     }
 
     /// 判断是否是进程持有的调度实体
@@ -217,8 +267,18 @@ impl FairSchedEntity {
         self.deadline.store(deadline, Ordering::Relaxed);
     }
 
-    pub fn calculate_delta_fair(&mut self, delta: u64) -> u64 {
-        Self::scale_delta(&mut self.load, delta)
+    pub fn calculate_delta_fair(&self, delta: u64) -> u64 {
+        let weight = self.weight();
+        if weight == LoadWeight::NICE_0_LOAD {
+            return delta;
+        }
+        let inv_weight = self.inv_weight.load(Ordering::Relaxed);
+        let mut load = LoadWeight { weight, inv_weight };
+        let scaled = load.calculate_delta(delta, LoadWeight::NICE_0_LOAD);
+        if inv_weight == 0 {
+            self.inv_weight.store(load.inv_weight, Ordering::Relaxed);
+        }
+        scaled
     }
 
     fn scale_delta(load: &mut LoadWeight, delta: u64) -> u64 {
@@ -248,11 +308,16 @@ impl FairSchedEntity {
         if self.is_task() {
             return self.on_rq() as u64;
         } else {
-            self.runnable_weight
+            self.runnable_weight.load(Ordering::Relaxed)
         }
     }
 
-    fn propagate_entity_load_avg(&mut self, key: QueueKey<'_>, parent: &mut CfsState) {
+    fn propagate_entity_load_avg(
+        &self,
+        avg: &mut SchedulerAvg,
+        key: QueueKey<'_>,
+        parent: &mut CfsState,
+    ) {
         let Some(child) = &self.my_cfs_rq else { return };
         let child = &mut *child.write(key);
         if child.propagate == 0 {
@@ -261,24 +326,26 @@ impl FairSchedEntity {
 
         child.propagate = 0;
         parent.add_task_group_propagate(child.prop_runnable_sum);
-        parent.update_task_group_util(&mut self.avg, child);
-        parent.update_task_group_runnable(&mut self.avg, child);
-        parent.update_task_group_load(&mut self.avg, self.load.weight, child);
+        parent.update_task_group_util(avg, child);
+        parent.update_task_group_runnable(avg, child);
+        parent.update_task_group_load(avg, self.weight(), child);
     }
 
     /// 更新runnable_weight
-    fn update_runnable(&mut self, key: QueueKey<'_>) {
+    fn update_runnable(&self, key: QueueKey<'_>) {
         if let Some(child) = &self.my_cfs_rq {
-            self.runnable_weight = child.read(key).h_nr_running;
+            self.runnable_weight
+                .store(child.read(key).h_nr_running, Ordering::Relaxed);
         }
     }
 
     /// 初始化实体运行均值
-    pub fn init_entity_runnable_average(&mut self) {
-        self.avg = SchedulerAvg::default();
+    pub fn init_entity_runnable_average(&self) {
+        let mut avg = self.avg.borrow_mut();
+        *avg = SchedulerAvg::default();
 
         if self.is_task() {
-            self.avg.load_avg = LoadWeight::scale_load_down(self.load.weight) as usize;
+            avg.load_avg = LoadWeight::scale_load_down(self.weight()) as usize;
         }
     }
 }
@@ -498,7 +565,7 @@ impl CfsState {
             return;
         }
         let shares = child.read(rq.key).group_shares();
-        if unlikely(se.load.weight != shares) {
+        if unlikely(se.weight() != shares) {
             self.reweight_entity(rq, se, shares);
         }
     }
@@ -509,7 +576,7 @@ impl CfsState {
         se: &Arc<FairSchedEntity>,
     ) {
         self.update_load_avg(rq, se, UpdateAvgFlags::UPDATE_TG);
-        se.force_mut().update_runnable(rq.key);
+        se.update_runnable(rq.key);
         self.update_cfs_group(rq, se);
     }
 
@@ -556,14 +623,14 @@ impl CfsRunQueue {
         if self.read(rq.key).h_nr_running != 0 || entity.on_rq() {
             return;
         }
-        if entity.avg.last_update_time != 0 {
+        if entity.avg.borrow().last_update_time != 0 {
             let parent = entity.cfs_rq();
             {
                 let parent = &mut *parent.write(rq.key);
                 parent.update_load_avg(rq, entity, UpdateAvgFlags::empty());
-                parent.detach_entity_load_avg(entity);
+                parent.detach_entity_load_avg(entity, &mut entity.avg.borrow_mut());
             }
-            entity.force_mut().avg.last_update_time = 0;
+            entity.avg.borrow_mut().last_update_time = 0;
             let mut next = entity.parent();
             while let Some(se) = next {
                 se.cfs_rq().write(rq.key).refresh_group_entity(rq, &se);
@@ -772,7 +839,8 @@ impl CfsState {
     pub fn check_preempt_tick(&mut self, rq: &LockedRunQueue<'_>, curr: &Arc<FairSchedEntity>) {
         let delta_exec = curr
             .sum_exec_runtime
-            .saturating_sub(curr.prev_sum_exec_runtime);
+            .load(Ordering::Relaxed)
+            .saturating_sub(curr.prev_sum_exec_runtime.load(Ordering::Relaxed));
 
         if delta_exec < SYSCTL_SHCED_MIN_GRANULARITY.load(Ordering::SeqCst) {
             return;
@@ -835,14 +903,14 @@ impl CfsState {
     fn account_current(&mut self, rq: &LockedRunQueue<'_>, curr: Option<&Arc<FairSchedEntity>>) {
         let Some(curr) = curr else { return };
         let now = rq.clock_task();
-        if unlikely(now <= curr.exec_start) {
+        let start = curr.exec_start();
+        if unlikely(now <= start) {
             return;
         }
 
-        let delta_exec = now - curr.exec_start;
-        let entity = curr.force_mut();
-        entity.exec_start = now;
-        entity.sum_exec_runtime += delta_exec;
+        let delta_exec = now - start;
+        let entity = curr;
+        entity.charge_runtime(now, delta_exec);
         if entity.is_task() {
             let task = entity.pcb();
             task.add_sum_exec_runtime(delta_exec);
@@ -908,7 +976,6 @@ impl CfsState {
             return;
         }
 
-        let se = se.force_mut();
         let slice = SYSCTL_SHCED_BASE_SLICE.load(Ordering::SeqCst);
         let deadline = se.vruntime().wrapping_add(se.calculate_delta_fair(slice));
         se.slice.store(slice, Ordering::Relaxed);
@@ -977,28 +1044,23 @@ impl CfsState {
             }
 
             // 减去该权重
-            self.load.update_load_sub(se.load.weight);
+            self.load.update_load_sub(se.weight());
         }
 
-        self.dequeue_load_avg(se);
+        let mut avg = se.avg.borrow_mut();
+        self.dequeue_load_avg(se, &avg);
 
         if !se.on_rq() {
-            se.force_mut().vlag = se.vlag * se.load.weight as i64 / weight as i64;
+            se.rescale_lag(weight);
         } else {
             self.reweight_eevdf(se, avruntime, weight);
         }
-        se.force_mut().load.update_load_set(weight);
-
-        // SMP
-        let divider = se.avg.get_pelt_divider();
-        se.force_mut().avg.load_avg = LoadWeight::scale_load_down(se.load.weight) as usize
-            * se.avg.load_sum as usize
-            / divider;
-
-        self.enqueue_load_avg(se);
+        se.set_weight_and_update_avg(weight, &mut avg);
+        self.enqueue_load_avg(se, &avg);
+        drop(avg);
 
         if se.on_rq() {
-            self.load.update_load_add(se.load.weight);
+            self.load.update_load_add(se.weight());
             if !is_curr {
                 self.inner_enqueue_entity(se);
             }
@@ -1009,7 +1071,7 @@ impl CfsState {
 
     /// 用于重新计算调度实体（sched_entity）的权重（weight）和虚拟运行时间（vruntime）
     fn reweight_eevdf(&mut self, se: &Arc<FairSchedEntity>, avg_vruntime: u64, weight: u64) {
-        let old_weight = se.load.weight;
+        let old_weight = se.weight();
         let mut vlag;
         if avg_vruntime != se.vruntime() {
             vlag = virtual_delta(avg_vruntime, se.vruntime());
@@ -1034,7 +1096,7 @@ impl CfsState {
 
         if let Some(curr) = curr {
             if curr.on_rq() {
-                let weight = LoadWeight::scale_load_down(curr.load.weight);
+                let weight = LoadWeight::scale_load_down(curr.weight());
                 avg += self.entity_key(curr) * weight as i64;
                 load += weight as i64;
             }
@@ -1053,7 +1115,7 @@ impl CfsState {
     }
 
     pub fn avg_vruntime_add(&mut self, se: &Arc<FairSchedEntity>) {
-        let weight = LoadWeight::scale_load_down(se.load.weight);
+        let weight = LoadWeight::scale_load_down(se.weight());
 
         let key = self.entity_key(se);
 
@@ -1064,7 +1126,7 @@ impl CfsState {
     }
 
     pub fn avg_vruntime_sub(&mut self, se: &Arc<FairSchedEntity>) {
-        let weight = LoadWeight::scale_load_down(se.load.weight);
+        let weight = LoadWeight::scale_load_down(se.weight());
 
         let key = self.entity_key(se);
 
@@ -1093,17 +1155,17 @@ impl CfsState {
         // Scaling can populate the reciprocal cache. Keep that scratch write
         // local while placing an entity through a shared handle.
         let mut load_weight = LoadWeight {
-            weight: se.load.weight,
-            inv_weight: se.load.inv_weight,
+            weight: se.weight(),
+            inv_weight: se.inv_weight.load(Ordering::Relaxed),
         };
         let mut vslice = FairSchedEntity::scale_delta(&mut load_weight, slice);
 
         if SCHED_FEATURES.contains(SchedFeature::PLACE_LAG) && self.nr_running > 0 {
-            lag = se.vlag;
+            lag = se.vlag.load(Ordering::Relaxed);
 
             let mut load = snapshot.load;
 
-            lag *= load + LoadWeight::scale_load_down(se.load.weight) as i64;
+            lag *= load + LoadWeight::scale_load_down(se.weight()) as i64;
 
             if load == 0 {
                 load = 1;
@@ -1146,17 +1208,18 @@ impl CfsState {
         flags: UpdateAvgFlags,
         now: u64,
     ) {
-        if se.avg.last_update_time > 0 && !flags.contains(UpdateAvgFlags::SKIP_AGE_LOAD) {
-            se.force_mut().update_load_avg(self, now);
+        let mut avg = se.avg.borrow_mut();
+        if avg.last_update_time > 0 && !flags.contains(UpdateAvgFlags::SKIP_AGE_LOAD) {
+            se.update_load_avg(&mut avg, self, now);
         }
 
         self.update_self_load_avg(now);
-        se.force_mut().propagate_entity_load_avg(key, self);
+        se.propagate_entity_load_avg(&mut avg, key, self);
 
-        if se.avg.last_update_time == 0 && flags.contains(UpdateAvgFlags::DO_ATTACH) {
-            self.attach_entity_load_avg(se);
+        if avg.last_update_time == 0 && flags.contains(UpdateAvgFlags::DO_ATTACH) {
+            self.attach_entity_load_avg(se, &mut avg);
         } else if flags.contains(UpdateAvgFlags::DO_DETACH) {
-            self.detach_entity_load_avg(se);
+            self.detach_entity_load_avg(se, &mut avg);
         }
         if flags.contains(UpdateAvgFlags::UPDATE_TG) {
             self.update_task_group_load_avg();
@@ -1166,52 +1229,51 @@ impl CfsState {
     /// Attach an entity's PELT contribution to this CFS runqueue.
     ///
     /// The CFS rq average must be current before this method is called.
-    fn attach_entity_load_avg(&mut self, se: &Arc<FairSchedEntity>) {
+    fn attach_entity_load_avg(&mut self, se: &Arc<FairSchedEntity>, avg: &mut SchedulerAvg) {
         debug_assert!(self.pelt_node.is_none());
         let divider = self.avg.get_pelt_divider();
-        let scaled_weight = LoadWeight::scale_load_down(se.load.weight);
+        let scaled_weight = LoadWeight::scale_load_down(se.weight());
 
-        let se_mut = se.force_mut();
-        se_mut.avg.last_update_time = self.avg.last_update_time;
-        se_mut.avg.period_contrib = self.avg.period_contrib;
-        se_mut.avg.util_sum = (se_mut.avg.util_avg * divider) as u64;
-        se_mut.avg.runnable_sum = (se_mut.avg.runnable_avg * divider) as u64;
-        se_mut.avg.load_sum = (se_mut.avg.load_avg * divider) as u64;
-        se_mut.avg.load_sum = if scaled_weight < se_mut.avg.load_sum {
-            se_mut.avg.load_sum / scaled_weight
+        avg.last_update_time = self.avg.last_update_time;
+        avg.period_contrib = self.avg.period_contrib;
+        avg.util_sum = (avg.util_avg * divider) as u64;
+        avg.runnable_sum = (avg.runnable_avg * divider) as u64;
+        avg.load_sum = (avg.load_avg * divider) as u64;
+        avg.load_sum = if scaled_weight < avg.load_sum {
+            avg.load_sum / scaled_weight
         } else {
             1
         };
 
-        self.enqueue_load_avg(se);
-        self.avg.util_avg += se.avg.util_avg;
-        self.avg.util_sum += se.avg.util_sum;
-        self.avg.runnable_avg += se.avg.runnable_avg;
-        self.avg.runnable_sum += se.avg.runnable_sum;
+        self.enqueue_load_avg(se, avg);
+        self.avg.util_avg += avg.util_avg;
+        self.avg.util_sum += avg.util_sum;
+        self.avg.runnable_avg += avg.runnable_avg;
+        self.avg.runnable_sum += avg.runnable_sum;
         self.propagate = 1;
-        self.prop_runnable_sum += se.avg.load_sum as isize;
+        self.prop_runnable_sum += avg.load_sum as isize;
     }
 
     /// 将实体的负载均值与对应cfs分离
-    fn detach_entity_load_avg(&mut self, se: &Arc<FairSchedEntity>) {
-        self.dequeue_load_avg(se);
+    fn detach_entity_load_avg(&mut self, se: &Arc<FairSchedEntity>, avg: &mut SchedulerAvg) {
+        self.dequeue_load_avg(se, avg);
 
-        sub_positive(&mut self.avg.util_avg, se.avg.util_avg);
-        self.avg.util_sum = self.avg.util_sum.saturating_sub(se.avg.util_sum);
+        sub_positive(&mut self.avg.util_avg, avg.util_avg);
+        self.avg.util_sum = self.avg.util_sum.saturating_sub(avg.util_sum);
         self.avg.util_sum = self
             .avg
             .util_sum
             .max((self.avg.util_avg * PELT_MIN_DIVIDER) as u64);
 
-        sub_positive(&mut self.avg.runnable_avg, se.avg.runnable_avg);
-        self.avg.runnable_sum = self.avg.runnable_sum.saturating_sub(se.avg.runnable_sum);
+        sub_positive(&mut self.avg.runnable_avg, avg.runnable_avg);
+        self.avg.runnable_sum = self.avg.runnable_sum.saturating_sub(avg.runnable_sum);
         self.avg.runnable_sum = self
             .avg
             .runnable_sum
             .max((self.avg.runnable_avg * PELT_MIN_DIVIDER) as u64);
 
         self.propagate = 1;
-        self.prop_runnable_sum -= se.avg.load_sum as isize;
+        self.prop_runnable_sum -= avg.load_sum as isize;
     }
 
     // Migration and exit detach contributions synchronously under the
@@ -1244,7 +1306,8 @@ impl CfsState {
         #[cfg(any(debug_assertions, feature = "fifo_demo"))]
         if flags.contains(EnqueueFlag::ENQUEUE_MIGRATED) {
             assert_eq!(
-                se.avg.last_update_time, 0,
+                se.avg.borrow().last_update_time,
+                0,
                 "a migrated Fair entity must be detached before destination enqueue"
             );
         }
@@ -1264,7 +1327,7 @@ impl CfsState {
             UpdateAvgFlags::UPDATE_TG | UpdateAvgFlags::DO_ATTACH,
         );
 
-        se.force_mut().update_runnable(rq.key);
+        se.update_runnable(rq.key);
 
         self.update_cfs_group(rq, se);
 
@@ -1275,14 +1338,14 @@ impl CfsState {
         self.account_entity_enqueue(rq, se);
 
         if flags.contains(EnqueueFlag::ENQUEUE_MIGRATED) {
-            se.force_mut().exec_start = 0;
+            se.set_exec_start(0);
         }
 
         if !is_curr {
             self.inner_enqueue_entity(se);
         }
 
-        se.force_mut().on_rq = OnRq::Queued;
+        se.queued.store(true, Ordering::Relaxed);
 
         if self.nr_running == 1 {
             // 只有上面加入的
@@ -1307,14 +1370,14 @@ impl CfsState {
         let curr = if is_curr { Some(se) } else { other.as_ref() };
         self.account_current(rq, curr);
         self.update_load_avg(rq, se, action);
-        se.force_mut().update_runnable(rq.key);
+        se.update_runnable(rq.key);
 
         self.update_entity_lag(se, curr);
         if !is_curr {
             self.inner_dequeue_entity(se);
         }
 
-        se.force_mut().on_rq = OnRq::None;
+        se.queued.store(false, Ordering::Relaxed);
 
         self.account_entity_dequeue(rq, se);
 
@@ -1362,13 +1425,16 @@ impl CfsState {
             // Match Linux EEVDF: stash the picked deadline in vlag so
             // RUN_TO_PARITY can keep the selected entity running until it
             // becomes ineligible or receives a new slice.
-            se.force_mut().vlag = se.deadline() as i64;
+            se.vlag.store(se.deadline() as i64, Ordering::Relaxed);
         }
 
-        se.force_mut().exec_start = rq.clock_task();
+        se.set_exec_start(rq.clock_task());
         self.set_current(Arc::downgrade(se));
 
-        se.force_mut().prev_sum_exec_runtime = se.sum_exec_runtime;
+        se.prev_sum_exec_runtime.store(
+            se.sum_exec_runtime.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
     }
 
     fn update_idle_clock_pelt(&mut self) {
@@ -1388,23 +1454,16 @@ impl CfsState {
     ) {
         let lag = virtual_delta(self.snapshot_with_current(curr).average(), se.vruntime());
 
-        let se = se.force_mut();
         let limit = se
             .calculate_delta_fair((TICK_NESC as u64).max(2 * se.slice.load(Ordering::Relaxed)))
             as i64;
 
-        se.vlag = if lag < -limit {
-            -limit
-        } else if lag > limit {
-            limit
-        } else {
-            lag
-        }
+        se.vlag.store(lag.clamp(-limit, limit), Ordering::Relaxed);
     }
 
     fn account_entity_enqueue(&mut self, rq: &LockedRunQueue<'_>, se: &Arc<FairSchedEntity>) {
         debug_assert!(self.pelt_node.is_none());
-        self.load.update_load_add(se.load.weight);
+        self.load.update_load_add(se.weight());
 
         // FairTimeline owns queued entities. Do not add a second owning task
         // list here: unlike Linux's SMP/NUMA list, it has no consumer in DragonOS.
@@ -1422,7 +1481,7 @@ impl CfsState {
     }
 
     fn account_entity_dequeue(&mut self, rq: &LockedRunQueue<'_>, se: &Arc<FairSchedEntity>) {
-        self.load.update_load_sub(se.load.weight);
+        self.load.update_load_sub(se.weight());
 
         self.nr_running -= 1;
         if self.nr_running == 0 && self.runtime_enabled {
@@ -1458,19 +1517,19 @@ impl CfsState {
         self.avg_vruntime_sub(se);
     }
 
-    fn enqueue_load_avg(&mut self, se: &FairSchedEntity) {
-        self.avg.load_avg += se.avg.load_avg;
-        self.avg.load_sum += LoadWeight::scale_load_down(se.load.weight) * se.avg.load_sum;
+    fn enqueue_load_avg(&mut self, se: &FairSchedEntity, avg: &SchedulerAvg) {
+        self.avg.load_avg += avg.load_avg;
+        self.avg.load_sum += LoadWeight::scale_load_down(se.weight()) * avg.load_sum;
     }
 
-    pub fn dequeue_load_avg(&mut self, se: &Arc<FairSchedEntity>) {
-        if self.avg.load_avg > se.avg.load_avg {
-            self.avg.load_avg -= se.avg.load_avg;
+    pub fn dequeue_load_avg(&mut self, se: &Arc<FairSchedEntity>, avg: &SchedulerAvg) {
+        if self.avg.load_avg > avg.load_avg {
+            self.avg.load_avg -= avg.load_avg;
         } else {
             self.avg.load_avg = 0;
         };
 
-        let se_load = LoadWeight::scale_load_down(se.load.weight) * se.avg.load_sum;
+        let se_load = LoadWeight::scale_load_down(se.weight()) * avg.load_sum;
 
         if self.avg.load_sum > se_load {
             self.avg.load_sum -= se_load;
@@ -1596,7 +1655,7 @@ impl CfsState {
         let snapshot = self.vruntime_snapshot();
         if SCHED_FEATURES.contains(SchedFeature::RUN_TO_PARITY) {
             if let Some(curr) = curr.filter(|se| se.on_rq() && snapshot.eligible(se)) {
-                if curr.vlag == curr.deadline() as i64 {
+                if curr.vlag.load(Ordering::Relaxed) == curr.deadline() as i64 {
                     return Some(curr);
                 }
             }
@@ -1732,7 +1791,7 @@ impl CompletelyFairScheduler {
             {
                 return PeltDisposition::Recycle(binding);
             }
-            previous_parent = entity.map(|se| se.cfs_rq.as_ptr());
+            previous_parent = entity.map(|se| se.binding.borrow().cfs_rq.as_ptr());
             PeltDisposition::Keep
         })
     }
@@ -1754,7 +1813,7 @@ impl CompletelyFairScheduler {
     }
     fn detach_task_load_avg(rq: &mut LockedRunQueue<'_>, pcb: &Arc<ProcessControlBlock>) {
         let se = pcb.sched_info().sched_entity();
-        if se.avg.last_update_time == 0 {
+        if se.avg.borrow().last_update_time == 0 {
             return;
         }
 
@@ -1762,10 +1821,10 @@ impl CompletelyFairScheduler {
         {
             let cfs = &mut *cfs.write(rq.key);
             cfs.update_load_avg(rq, &se, UpdateAvgFlags::empty());
-            cfs.detach_entity_load_avg(&se);
+            cfs.detach_entity_load_avg(&se, &mut se.avg.borrow_mut());
             cfs.update_task_group_load_avg();
         }
-        se.force_mut().avg.last_update_time = 0;
+        se.avg.borrow_mut().last_update_time = 0;
         let mut parent = se.parent();
         while let Some(entity) = parent {
             entity
@@ -1790,7 +1849,7 @@ impl CompletelyFairScheduler {
             // Linux enables ATTACH_AGE_LOAD by default: age a detached entity to
             // the destination rq clock before restoring its contribution.
             cfs.update_load_avg(rq, &se, UpdateAvgFlags::empty());
-            cfs.attach_entity_load_avg(&se);
+            cfs.attach_entity_load_avg(&se, &mut se.avg.borrow_mut());
             cfs.update_task_group_load_avg();
         }
         let mut parent = se.parent();
@@ -1815,7 +1874,7 @@ impl CompletelyFairScheduler {
     /// synchronize and detach that contribution from the retained source rq.
     pub(crate) fn prepare_task_rq_migration(pcb: &Arc<ProcessControlBlock>) {
         let se = pcb.sched_info().sched_entity();
-        if se.avg.last_update_time == 0 {
+        if se.avg.borrow().last_update_time == 0 {
             return;
         }
 
@@ -1829,7 +1888,7 @@ impl CompletelyFairScheduler {
 
         // A zero timestamp tells destination enqueue_entity() to attach the
         // migrated entity to its new CFS runqueue.
-        se.force_mut().avg.last_update_time = 0;
+        se.avg.borrow_mut().last_update_time = 0;
     }
 
     /// Restore the source PELT attachment when an asynchronous stop cancels
@@ -1897,10 +1956,13 @@ impl CompletelyFairScheduler {
         let mut selected = Cow::Borrowed(selected);
         // Membership is stable under the rq lock. Upgrade only queues
         // that we actually access, never just to compare their identity.
-        while !Weak::ptr_eq(&previous.cfs_rq, &selected.cfs_rq) {
+        while !Weak::ptr_eq(
+            &previous.binding.borrow().cfs_rq,
+            &selected.binding.borrow().cfs_rq,
+        ) {
             // Both decisions must use the depths before either side moves.
-            let previous_depth = previous.depth;
-            let selected_depth = selected.depth;
+            let previous_depth = previous.binding.borrow().depth;
+            let selected_depth = selected.binding.borrow().depth;
             if previous_depth >= selected_depth {
                 let parent = previous.parent().expect("disjoint Fair entity roots");
                 if let Some(rq) = switching.as_deref_mut() {
@@ -2022,10 +2084,9 @@ impl Scheduler for CompletelyFairScheduler {
         rq.state.clock_updata_flags |= ClockUpdataFlag::RQCF_REQ_SKIP;
 
         if cfs_rq.entity_eligible(&se) {
-            let se_mut = se.force_mut();
-            let start = se_mut.deadline();
-            let delta = se_mut.calculate_delta_fair(se_mut.slice.load(Ordering::Relaxed));
-            se_mut.set_position(start, start.wrapping_add(delta));
+            let start = se.deadline();
+            let delta = se.calculate_delta_fair(se.slice.load(Ordering::Relaxed));
+            se.set_position(start, start.wrapping_add(delta));
             cfs_rq.update_min_vruntime();
         }
     }

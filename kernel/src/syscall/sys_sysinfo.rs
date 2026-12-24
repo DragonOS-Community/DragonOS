@@ -28,9 +28,12 @@ struct PosixSysInfo {
     freeswap: u64,
     procs: u16,
     pad: u16,
+    // Name the alignment holes so that they are copied to userspace as zeros.
+    pad1: [u8; 4],
     totalhigh: u64,
     freehigh: u64,
     mem_unit: u32,
+    pad2: [u8; 4],
 }
 
 /// System call handler for the `sysinfo` syscall

@@ -48,9 +48,18 @@ impl Syscall for SysMincoreHandle {
 
         // 严格验证 vec 映射与写权限，失败返回 EFAULT
         let mut writer = UserBufferWriter::new_checked(vec as *mut u8, page_count, true)?;
-        let buf: &mut [u8] = writer.buffer(0)?;
-        let page_count = PageFrameCount::new(page_count);
-        current_address_space.mincore_wait(start_frame, page_count, buf)?;
+        // Release the address-space read guard before any faultable output.
+        let mut residency = [0u8; 256];
+        for offset in (0..page_count).step_by(residency.len()) {
+            let count = (page_count - offset).min(residency.len());
+            let chunk = &mut residency[..count];
+            current_address_space.mincore_wait(
+                start_frame.next_by(offset),
+                PageFrameCount::new(count),
+                chunk,
+            )?;
+            writer.copy_to_user(chunk, offset)?;
+        }
         return Ok(0);
     }
 

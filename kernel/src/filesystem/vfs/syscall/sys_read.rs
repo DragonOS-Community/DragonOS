@@ -11,7 +11,6 @@ use crate::mm::{access_ok, VirtAddr};
 use crate::process::ProcessManager;
 use crate::syscall::table::FormattedSyscallParam;
 use crate::syscall::table::Syscall;
-use crate::syscall::user_access::UserBufferWriter;
 use crate::syscall::user_buffer::UserBuffer;
 use alloc::string::ToString;
 use alloc::sync::Arc;
@@ -55,11 +54,13 @@ impl Syscall for SysReadHandle {
                 let mut empty = [];
                 return do_read_file(file.as_ref(), &mut empty);
             }
-            // 内核态：直接借用内核缓冲区
-            let mut user_buffer_writer =
-                UserBufferWriter::new(buf_vaddr, len, frame.is_from_user())?;
-            let user_buf = user_buffer_writer.buffer(0)?;
-            do_read_file(file.as_ref(), user_buf)
+            if buf_vaddr.is_null() || len > isize::MAX as usize {
+                return Err(SystemError::EFAULT);
+            }
+            // SAFETY: only the kernel-origin branch accepts a caller-owned
+            // kernel buffer, valid for this synchronous operation.
+            let dst = unsafe { core::slice::from_raw_parts_mut(buf_vaddr, len) };
+            do_read_file(file.as_ref(), dst)
         }
     }
 

@@ -8,7 +8,6 @@ use crate::mm::{access_ok, MemoryManagementArch, VirtAddr};
 use crate::process::ProcessManager;
 use crate::syscall::table::FormattedSyscallParam;
 use crate::syscall::table::Syscall;
-use crate::syscall::user_access::UserBufferReader;
 use crate::syscall::user_buffer::UserBuffer;
 use alloc::string::ToString;
 use alloc::sync::Arc;
@@ -70,9 +69,13 @@ impl Syscall for SysWriteHandle {
             let count = len.min((i32::MAX as usize) & !(MMArch::PAGE_SIZE - 1));
             file.write_user(count, &input)
         } else {
-            let reader = UserBufferReader::new(buf_vaddr, len, false)?;
-            let kernel_buf = reader.read_from_user(0)?.to_vec();
-            file.write(kernel_buf.len(), &kernel_buf)
+            if buf_vaddr.is_null() || len > isize::MAX as usize {
+                return Err(SystemError::EFAULT);
+            }
+            // SAFETY: only the kernel-origin branch accepts a caller-owned
+            // kernel buffer, valid for this synchronous operation.
+            let src = unsafe { core::slice::from_raw_parts(buf_vaddr, len) };
+            file.write(len, src)
         }
     }
 

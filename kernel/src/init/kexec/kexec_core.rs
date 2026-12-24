@@ -240,11 +240,13 @@ pub fn kimage_load_normal_segment(
 
         if uchunk != 0 {
             let usegments_buf = UserBufferReader::new::<u8>(buf, uchunk, true)?;
-            let ksegment: &[u8] = usegments_buf.read_from_user(0)?;
-            unsafe { core::ptr::copy(ksegment.as_ptr(), virt_data as *mut u8, uchunk) };
+            // SAFETY: the newly allocated destination page is exclusively
+            // owned by this image and uchunk is bounded by its remaining bytes.
+            let dst = unsafe { core::slice::from_raw_parts_mut(virt_data as *mut u8, uchunk) };
+            usegments_buf.copy_from_user(dst, 0)?;
 
             ubytes -= uchunk;
-            unsafe { buf = buf.add(uchunk) };
+            buf = buf.wrapping_add(uchunk);
         }
 
         maddr += mchunk;

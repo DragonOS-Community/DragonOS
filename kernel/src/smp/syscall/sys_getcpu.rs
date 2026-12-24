@@ -36,8 +36,7 @@ impl Syscall for SysGetcpu {
                 core::mem::size_of::<u32>(),
                 frame.is_from_user(),
             )?;
-            let buffer = writer.buffer::<u32>(0)?;
-            buffer[0] = cpu_num;
+            writer.copy_one_to_user(&cpu_num, 0)?;
         }
 
         // 如果需要返回 NUMA 节点编号
@@ -48,8 +47,7 @@ impl Syscall for SysGetcpu {
                 core::mem::size_of::<u32>(),
                 frame.is_from_user(),
             )?;
-            let buffer = writer.buffer::<u32>(0)?;
-            buffer[0] = 0; // 固定返回节点 0
+            writer.copy_one_to_user(&0u32, 0)?; // 固定返回节点 0
         }
 
         // 第三个参数 cache 在 Linux 中也未使用，直接忽略

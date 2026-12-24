@@ -8,11 +8,13 @@ use system_error::SystemError;
 
 use super::iov::IoVecs;
 
+#[derive(Debug)]
 enum UserBufferBacking<'a> {
     Contiguous(VirtAddr),
     Vectored(&'a IoVecs),
 }
 
+#[derive(Debug)]
 pub struct UserBuffer<'a> {
     backing: UserBufferBacking<'a>,
     /// 缓冲区长度
@@ -22,10 +24,6 @@ pub struct UserBuffer<'a> {
 impl<'a> UserBuffer<'a> {
     /// Build an address-only protected userspace buffer.
     ///
-    /// Unlike `UserBufferWriter`, this does not construct a Rust slice over
-    /// the user range. Individual accesses remain exception-table protected,
-    /// so a range containing a later unmapped page can safely report EFAULT
-    /// at the exact copy operation.
     pub fn new_protected<U>(
         addr: *mut U,
         len: usize,
@@ -40,6 +38,15 @@ impl<'a> UserBuffer<'a> {
         }
         Ok(Self {
             backing: UserBufferBacking::Contiguous(user_addr),
+            len,
+        })
+    }
+
+    pub(super) fn contiguous_suffix(&self, offset: usize) -> Result<UserBuffer<'_>, SystemError> {
+        let len = self.len.checked_sub(offset).ok_or(SystemError::EINVAL)?;
+        let addr = self.as_contiguous_address().ok_or(SystemError::EINVAL)?;
+        Ok(Self {
+            backing: UserBufferBacking::Contiguous(addr + offset),
             len,
         })
     }
@@ -385,11 +392,11 @@ impl<'a> UserBuffer<'a> {
     /// - `Err(SystemError)`: 读取失败
     pub fn read_one<T>(&self, offset: usize) -> Result<T, SystemError> {
         let size = core::mem::size_of::<T>();
-        if offset + size > self.len {
+        if offset.checked_add(size).is_none_or(|end| end > self.len) {
             return Err(SystemError::EINVAL);
         }
 
-        let mut value = core::mem::MaybeUninit::<T>::uninit();
+        let mut value = core::mem::MaybeUninit::<T>::zeroed();
         let dst_slice =
             unsafe { core::slice::from_raw_parts_mut(value.as_mut_ptr() as *mut u8, size) };
 
@@ -412,7 +419,7 @@ impl<'a> UserBuffer<'a> {
     /// - `Err(SystemError)`: 写入失败
     pub fn write_one<T>(&mut self, offset: usize, value: &T) -> Result<(), SystemError> {
         let size = core::mem::size_of::<T>();
-        if offset + size > self.len {
+        if offset.checked_add(size).is_none_or(|end| end > self.len) {
             return Err(SystemError::EINVAL);
         }
 

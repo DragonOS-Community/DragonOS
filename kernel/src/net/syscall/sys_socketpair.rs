@@ -52,9 +52,7 @@ impl Syscall for SysSocketpairHandle {
             core::mem::size_of::<[c_int; 2]>(),
             frame.is_from_user(),
         )?;
-        let fds_slice = user_buffer_writer.buffer::<i32>(0)?;
-
-        do_socketpair(domain, socket_type, protocol, fds_slice)
+        do_socketpair(domain, socket_type, protocol, &mut user_buffer_writer)
     }
 
     /// Formats the syscall parameters for display/debug purposes
@@ -113,7 +111,7 @@ pub(super) fn do_socketpair(
     address_family: usize,
     socket_type: usize,
     protocol: usize,
-    fds: &mut [i32],
+    fds: &mut UserBufferWriter<'_>,
 ) -> Result<usize, SystemError> {
     let address_family = AddressFamily::try_from(address_family as u16)?;
     let socket_type = PosixArgsSocketType::from_bits_truncate(socket_type as u32);
@@ -143,8 +141,8 @@ pub(super) fn do_socketpair(
     let current = ProcessManager::current_pcb();
     let cloexec = socket_type.contains(PosixArgsSocketType::CLOEXEC);
     let reservation = super::reserve_socket_descriptors::<2>(&current, cloexec)?;
-    fds[0] = reservation.fd(0);
-    fds[1] = reservation.fd(1);
+    // A failed copy drops the reservation before either descriptor is installed.
+    fds.copy_one_to_user(&[reservation.fd(0), reservation.fd(1)], 0)?;
 
     let nonblocking = socket_type.contains(PosixArgsSocketType::NONBLOCK);
 

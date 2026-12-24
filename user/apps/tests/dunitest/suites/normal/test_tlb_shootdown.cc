@@ -570,6 +570,82 @@ TEST(TlbShootdown, ForkCowNoStaleTlbLeak) {
     EXPECT_EQ(0, case_fork_cow_stale_tlb());
 }
 
+struct CowPair {
+    volatile uint8_t* pages;
+    pthread_barrier_t barrier;
+};
+
+struct CowWriter {
+    CowPair* pair;
+    int cpu;
+    size_t lane;
+};
+
+void* race_cow_faults(void* arg) {
+    auto& worker = *static_cast<CowWriter*>(arg);
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    CPU_SET(worker.cpu, &mask);
+    if (sched_setaffinity(0, sizeof(mask), &mask) != 0) _exit(11);
+
+    auto& pair = *worker.pair;
+    for (size_t i = 0; i < kNrPages; i += 2) {
+        auto* own = pair.pages + (i + worker.lane) * kPageSize;
+        auto* peer = pair.pages + (i + 1 - worker.lane) * kPageSize;
+        // Cache both translations before the two CPUs fault on distinct pages.
+        if (*own != 1 || *peer != 1) _exit(12);
+        pthread_barrier_wait(&pair.barrier);
+        *own = 2;
+        pthread_barrier_wait(&pair.barrier);
+        if (*peer != 2) _exit(13);
+    }
+    return nullptr;
+}
+
+TEST(TlbShootdown, ConcurrentCowFaultsRefreshPeerTranslations) {
+    cpu_set_t mask;
+    ASSERT_EQ(0, sched_getaffinity(0, sizeof(mask), &mask));
+    int cpus[2];
+    int count = 0;
+    for (int cpu = 0; cpu < CPU_SETSIZE && count < 2; ++cpu) {
+        if (CPU_ISSET(cpu, &mask)) cpus[count++] = cpu;
+    }
+    if (count < 2) GTEST_SKIP() << "needs two allowed CPUs";
+
+    constexpr size_t len = kNrPages * kPageSize;
+    auto* pages = static_cast<uint8_t*>(
+        mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    ASSERT_NE(MAP_FAILED, pages);
+    memset(pages, 1, len);
+    pid_t child = fork();
+    if (child == 0) {
+        alarm(15);
+        CowPair pair{pages, {}};
+        if (pthread_barrier_init(&pair.barrier, nullptr, 2) != 0) _exit(14);
+        CowWriter writers[] = {{&pair, cpus[0], 0}, {&pair, cpus[1], 1}};
+        pthread_t thread;
+        if (pthread_create(&thread, nullptr, race_cow_faults, &writers[1]) != 0) _exit(15);
+        race_cow_faults(&writers[0]);
+        if (pthread_join(thread, nullptr) != 0) _exit(16);
+        _exit(0);
+    }
+    if (child > 0) {
+        int status = 0;
+        pid_t result;
+        do {
+            result = waitpid(child, &status, 0);
+        } while (result < 0 && errno == EINTR);
+        EXPECT_EQ(child, result);
+        EXPECT_EQ(0, status);
+        for (size_t i = 0; i < kNrPages; ++i) {
+            EXPECT_EQ(1, pages[i * kPageSize]);
+        }
+    } else {
+        ADD_FAILURE() << "fork: " << strerror(errno);
+    }
+    EXPECT_EQ(0, munmap(pages, len));
+}
+
 // Keep this in the TLB suite: the ordinary COW/permission workloads above
 // precede the two-CPU teardown and its missing-flush/missing-ack controls.
 TEST(TlbShootdown, TeardownRetainsRemoteHolderUntilAcknowledged) {

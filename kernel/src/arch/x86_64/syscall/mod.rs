@@ -6,7 +6,7 @@ use crate::{
     libs::align::SafeForZero,
     mm::VirtAddr,
     process::ProcessManager,
-    syscall::{Syscall, SYS_SCHED},
+    syscall::Syscall,
 };
 use log::debug;
 use system_error::SystemError;
@@ -67,15 +67,8 @@ pub extern "sysv64" fn syscall_handler(frame: &mut TrapFrame) {
     // The syscall entry unconditionally sets pt_regs->ax to -ENOSYS (the errcode field has already saved the syscall number).
     // This happens before any ptrace/seccomp checks. Neither the SYSEMU skip nor normal dispatch relies on frame.rax as input.
     frame.rax = SystemError::ENOSYS.to_posix_errno() as i64 as u64;
-    // 防止sys_sched由于超时无法退出导致的死锁
-    if syscall_num == SYS_SCHED {
-        unsafe {
-            CurrentIrqArch::interrupt_disable();
-        }
-    } else {
-        unsafe {
-            CurrentIrqArch::interrupt_enable();
-        }
+    unsafe {
+        CurrentIrqArch::interrupt_enable();
     }
 
     let args = [

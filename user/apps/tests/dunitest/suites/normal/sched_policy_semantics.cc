@@ -278,6 +278,16 @@ int CurrentCpu() {
     return syscall(SYS_getcpu, &cpu, nullptr, nullptr) == 0 ? static_cast<int>(cpu) : -1;
 }
 
+TEST(SchedSyscallAbi, RetiredPrivateNumberReturnsEnosys) {
+    // DragonOS previously used this private number to enter the scheduler.
+    constexpr long kRetiredSched = 100003;
+    const long result = syscall(kRetiredSched, 0, 0, 0, 0, 0, 0);
+    const int saved_errno = errno;
+    ASSERT_EQ(-1L, result);
+    EXPECT_EQ(ENOSYS, saved_errno);
+    EXPECT_EQ(0, syscall(SYS_sched_yield));
+}
+
 TEST(SchedParamAbi, GetParamWritesExactlyFourBytes) {
     RawSchedParamWithCanary value {};
     value.param.sched_priority = -1;

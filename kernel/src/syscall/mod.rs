@@ -28,7 +28,6 @@ pub const SYS_PUT_STRING: usize = 100000;
 pub const SYS_SBRK: usize = 100001;
 /// todo: 该系统调用与Linux不一致，将来需要删除该系统调用！！！ 删的时候记得改C版本的libc
 pub const SYS_CLOCK: usize = 100002;
-pub const SYS_SCHED: usize = 100003;
 
 #[derive(Debug)]
 pub struct Syscall;
@@ -203,11 +202,6 @@ impl Syscall {
                         crate::mm::syscall::sys_sbrk::sys_sbrk(incr)
                     }
                     SYS_CLOCK => Self::clock(),
-                    SYS_SCHED => {
-                        warn!("syscall sched");
-                        schedule(SchedMode::SM_NONE);
-                        Ok(0)
-                    }
                     SYS_SYSLOG => Self::do_syslog(
                         dispatch_args[0] as i32,
                         dispatch_args[1],

@@ -260,15 +260,13 @@ pub fn execute_program(
             ebpf::ST_DW_XADD => unimplemented!(),
 
             // BPF_ALU class
-            // TODO Check how overflow works in kernel. Should we &= U32MAX all src register value
-            // before we do the operation?
-            // Cf ((0x11 << 32) - (0x1 << 32)) as u32 VS ((0x11 << 32) as u32 - (0x1 << 32) as u32
-            ebpf::ADD32_IMM  => reg[_dst] = (reg[_dst] as i32).wrapping_add(insn.imm)         as u64, //((reg[_dst] & U32MAX) + insn.imm  as u64)     & U32MAX,
-            ebpf::ADD32_REG  => reg[_dst] = (reg[_dst] as i32).wrapping_add(reg[_src] as i32) as u64, //((reg[_dst] & U32MAX) + (reg[_src] & U32MAX)) & U32MAX,
-            ebpf::SUB32_IMM  => reg[_dst] = (reg[_dst] as i32).wrapping_sub(insn.imm)         as u64,
-            ebpf::SUB32_REG  => reg[_dst] = (reg[_dst] as i32).wrapping_sub(reg[_src] as i32) as u64,
-            ebpf::MUL32_IMM  => reg[_dst] = (reg[_dst] as i32).wrapping_mul(insn.imm)         as u64,
-            ebpf::MUL32_REG  => reg[_dst] = (reg[_dst] as i32).wrapping_mul(reg[_src] as i32) as u64,
+            // ALU32 arithmetic wraps at 32 bits and zero-extends the result.
+            ebpf::ADD32_IMM  => reg[_dst] = (reg[_dst] as u32).wrapping_add(insn.imm as u32)  as u64,
+            ebpf::ADD32_REG  => reg[_dst] = (reg[_dst] as u32).wrapping_add(reg[_src] as u32) as u64,
+            ebpf::SUB32_IMM  => reg[_dst] = (reg[_dst] as u32).wrapping_sub(insn.imm as u32)  as u64,
+            ebpf::SUB32_REG  => reg[_dst] = (reg[_dst] as u32).wrapping_sub(reg[_src] as u32) as u64,
+            ebpf::MUL32_IMM  => reg[_dst] = (reg[_dst] as u32).wrapping_mul(insn.imm as u32)  as u64,
+            ebpf::MUL32_REG  => reg[_dst] = (reg[_dst] as u32).wrapping_mul(reg[_src] as u32) as u64,
             ebpf::DIV32_IMM if insn.imm as u32 == 0 => reg[_dst] = 0,
             ebpf::DIV32_IMM  => reg[_dst] = (reg[_dst] as u32 / insn.imm              as u32) as u64,
             ebpf::DIV32_REG if reg[_src] as u32 == 0 => reg[_dst] = 0,

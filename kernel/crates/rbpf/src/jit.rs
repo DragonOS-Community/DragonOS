@@ -668,13 +668,19 @@ impl JitCompiler {
                 ebpf::XOR32_IMM  => self.emit_alu32_imm32(mem, 0x81, 6, dst, insn.imm),
                 ebpf::XOR32_REG  => self.emit_alu32(mem, 0x31, src, dst),
                 ebpf::MOV32_IMM  => self.emit_alu32_imm32(mem, 0xc7, 0, dst, insn.imm),
-                ebpf::MOV32_REG  => self.emit_mov(mem, src, dst),
+                ebpf::MOV32_REG  => self.emit_alu32(mem, 0x89, src, dst),
                 ebpf::ARSH32_IMM => self.emit_alu32_imm8(mem, 0xc1, 7, dst, insn.imm as i8),
                 ebpf::ARSH32_REG => {
                     self.emit_mov(mem, src, RCX);
                     self.emit_alu32(mem, 0xd3, 7, dst);
                 }
-                ebpf::LE         => {}, // No-op
+                ebpf::LE         => match insn.imm {
+                    // Little-endian conversion still truncates to the requested width.
+                    16 => self.emit_alu32_imm32(mem, 0x81, 4, dst, 0xffff),
+                    32 => self.emit_alu32(mem, 0x89, dst, dst),
+                    64 => {}
+                    _ => unreachable!(),
+                },
                 ebpf::BE         => {
                     match insn.imm {
                         16 => {

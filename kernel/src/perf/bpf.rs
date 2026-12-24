@@ -20,7 +20,7 @@ use system_error::SystemError;
 const PAGE_SIZE: usize = MMArch::PAGE_SIZE;
 #[derive(Debug)]
 pub struct BpfPerfEvent {
-    _args: PerfProbeArgs,
+    pub(super) inherit: bool,
     /// Serializes mmap backing construction without holding the event's
     /// data-plane spinlock across allocation or zeroing.
     setup_lock: Mutex<()>,
@@ -244,7 +244,7 @@ impl RingPage {
 impl BpfPerfEvent {
     pub fn new(args: PerfProbeArgs) -> Self {
         BpfPerfEvent {
-            _args: args,
+            inherit: args.inherit,
             setup_lock: Mutex::new(()),
             data: SpinLock::new(BpfPerfEventData {
                 enabled: false,

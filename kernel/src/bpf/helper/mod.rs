@@ -49,7 +49,7 @@ pub fn map_lookup_elem(map: &BpfMap, key: &[u8]) -> Result<Option<*const u8>> {
 ///
 /// See https://man7.org/linux/man-pages/man7/bpf-helpers.7.html
 unsafe fn raw_perf_event_output(
-    ctx: *mut c_void,
+    _ctx: *mut c_void,
     map: *mut c_void,
     flags: u64,
     data: *mut c_void,
@@ -57,27 +57,18 @@ unsafe fn raw_perf_event_output(
 ) -> i64 {
     let map = unsafe { &*(map as *const BpfMap) };
     let data = unsafe { core::slice::from_raw_parts(data as *const u8, size as usize) };
-    match perf_event_output(ctx, map, flags, data) {
-        Ok(_) => 0,
-        Err(e) => e as i64,
-    }
-}
-
-pub fn perf_event_output(ctx: *mut c_void, map: &BpfMap, flags: u64, data: &[u8]) -> Result<()> {
-    let mut binding = map.inner_map().lock();
-    let index = flags as u32;
-    let flags = (flags >> 32) as u32;
-    let key = if index == BPF_F_CURRENT_CPU as u32 {
+    let Ok(index) = u32::try_from(flags) else {
+        return SystemError::EINVAL.to_posix_errno() as i64;
+    };
+    let index = if index == BPF_F_CURRENT_CPU as u32 {
         smp_get_processor_id().data()
     } else {
         index
     };
-    let fd = binding
-        .lookup_elem(&key.to_ne_bytes())?
-        .ok_or(SystemError::ENOENT)?;
-    let fd = u32::from_ne_bytes(fd.try_into().map_err(|_| SystemError::EINVAL)?);
-    crate::perf::perf_event_output(ctx, fd as usize, flags, data)?;
-    Ok(())
+    match map.perf_event(index).and_then(|event| event.output(data)) {
+        Ok(()) => 0,
+        Err(e) => e.to_posix_errno() as i64,
+    }
 }
 
 /// See https://ebpf-docs.dylanreimerink.nl/linux/helper-function/bpf_probe_read/

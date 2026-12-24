@@ -47,8 +47,6 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
-#[cfg(feature = "ebpf")]
-use core::ffi::c_void;
 use core::fmt::Debug;
 use core::ops::Deref;
 use intertrait::{CastFrom, CastFromSync};
@@ -505,29 +503,42 @@ pub fn perf_event_open(
 }
 
 #[cfg(feature = "ebpf")]
-pub fn perf_event_output(_ctx: *mut c_void, fd: usize, _flags: u32, data: &[u8]) -> Result<()> {
-    let file = get_perf_event_file(fd)?;
-    let bpf_event_file = file.deref().deref();
-    let bpf_event_file = bpf_event_file
-        .deref()
-        .ref_any()
-        .downcast_ref::<BpfPerfEvent>()
-        .ok_or(SystemError::EINVAL)?;
-    bpf_event_file.write_event(data)?;
-    file.epoll_callback()?;
-    Ok(())
-}
+impl PerfEventInode {
+    /// Resolve the fd in the updating task, before taking the map lock.
+    pub(crate) fn output_file(fd: i32) -> Result<Arc<File>> {
+        let file = ProcessManager::current_pcb()
+            .fd_table()
+            .get_file_by_fd(fd)
+            .filter(|file| !file.mode().contains(FileMode::FMODE_PATH))
+            .ok_or(SystemError::EBADF)?;
+        let event = file
+            .inode()
+            .downcast_arc::<Self>()
+            .ok_or(SystemError::EBADF)?;
+        // Only software BPF output events are supported. Probe events can
+        // own the program that references this array and form a cycle.
+        let output = event
+            .core
+            .event
+            .as_ref()
+            .ref_any()
+            .downcast_ref::<BpfPerfEvent>()
+            .ok_or(SystemError::EOPNOTSUPP_OR_ENOTSUP)?;
+        // Linux perf_event_read_local cannot read inherited events atomically.
+        if output.inherit {
+            return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
+        }
+        Ok(file)
+    }
 
-#[cfg(feature = "ebpf")]
-fn get_perf_event_file(fd: usize) -> Result<Arc<PerfEventInode>> {
-    let fd_table = ProcessManager::current_pcb().fd_table();
-    let file = fd_table
-        .read()
-        .get_file_by_fd(fd as _)
-        .ok_or(SystemError::EBADF)?;
-    let event = file
-        .inode()
-        .downcast_arc::<PerfEventInode>()
-        .ok_or(SystemError::EINVAL)?;
-    Ok(event)
+    pub(crate) fn output(&self, data: &[u8]) -> Result<()> {
+        self.core
+            .event
+            .as_ref()
+            .ref_any()
+            .downcast_ref::<BpfPerfEvent>()
+            .ok_or(SystemError::EINVAL)?
+            .write_event(data)?;
+        self.epoll_callback()
+    }
 }

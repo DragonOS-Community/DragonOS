@@ -15,15 +15,16 @@ use crate::bpf::map::util::{
 use crate::filesystem::anon_inode::{anon_inode_metadata, anon_inode_path, AnonInodeFs};
 use crate::filesystem::epoll::EPollItem;
 use crate::filesystem::vfs::fdtable::FileDescriptorTable;
-use crate::filesystem::vfs::file::{File, FileFlags};
+use crate::filesystem::vfs::file::{File, FileFlags, FileMode};
 use crate::filesystem::vfs::InodeMode;
 use crate::filesystem::vfs::{FilePrivateData, FileSystem, IndexNode, Metadata, PollableInode};
-use crate::include::bindings::linux_bpf::{bpf_attr, bpf_map_type};
+use crate::include::bindings::linux_bpf::{bpf_attr, bpf_map_type, BPF_F_PRESERVE_ELEMS};
 use crate::libs::casting::DowncastArc;
 use crate::libs::mutex::MutexGuard;
 use crate::libs::spinlock::SpinLock;
 use crate::mm::{access_ok, MemoryManagementArch, VirtAddr, VmFlags};
 
+use crate::perf::PerfEventInode;
 use crate::process::ProcessManager;
 use crate::syscall::user_access::{copy_from_user_protected, copy_to_user_protected};
 use alloc::boxed::Box;
@@ -213,6 +214,60 @@ impl BpfMap {
         self.meta.value_size as usize
     }
 
+    pub(super) fn perf_event(&self, index: u32) -> Result<Arc<PerfEventInode>> {
+        // Clone only the inode so that an in-flight output never has to run
+        // File::drop. Keep the map lock out of the ring and epoll paths.
+        if index >= self.meta.max_entries {
+            return Err(SystemError::E2BIG);
+        }
+        let inode = {
+            let inner = self.inner_map.lock();
+            let array = (**inner)
+                .ref_any()
+                .downcast_ref::<PerfEventArrayMap>()
+                .ok_or(SystemError::EINVAL)?;
+            array
+                .events
+                .get(index as usize)
+                .and_then(Option::as_ref)
+                .ok_or(SystemError::ENOENT)?
+                .inode()
+        };
+        inode
+            .downcast_arc::<PerfEventInode>()
+            .ok_or(SystemError::EINVAL)
+    }
+
+    fn replace_perf_event(&self, key: &[u8], value: Option<&[u8]>) -> Result<()> {
+        let index = u32::from_ne_bytes(key.try_into().map_err(|_| SystemError::EINVAL)?);
+        if index >= self.meta.max_entries {
+            return Err(SystemError::E2BIG);
+        }
+        let event = match value {
+            Some(bytes) => {
+                let fd = i32::from_ne_bytes(bytes.try_into().map_err(|_| SystemError::EINVAL)?);
+                Some(PerfEventInode::output_file(fd)?)
+            }
+            None => None,
+        };
+        let old = {
+            let mut inner = self.inner_map.lock();
+            let array = (**inner)
+                .mut_any()
+                .downcast_mut::<PerfEventArrayMap>()
+                .ok_or(SystemError::EINVAL)?;
+            let slot = array
+                .events
+                .get_mut(index as usize)
+                .ok_or(SystemError::ENOENT)?;
+            core::mem::replace(slot, event)
+        };
+        if value.is_none() && old.is_none() {
+            return Err(SystemError::ENOENT);
+        }
+        Ok(())
+    }
+
     /// Validate against immutable creation parameters without locking map data.
     pub(in crate::bpf) fn check_direct_value_offset(&self, offset: u32) -> Result<()> {
         if self.meta.map_type != bpf_map_type::BPF_MAP_TYPE_ARRAY {
@@ -233,13 +288,31 @@ impl BpfMap {
 impl IndexNode for BpfMap {
     fn open(
         &self,
-        _data: MutexGuard<FilePrivateData>,
+        mut data: MutexGuard<FilePrivateData>,
         _flags: &FileFlags,
     ) -> core::result::Result<(), crate::mm::allocation::MemoryAllocationError> {
-        let result: core::result::Result<_, system_error::SystemError> = Ok(());
-        result.map_err(Into::into)
+        // Like Linux anonymous inodes, a map can be duplicated but not
+        // reopened as a new file description through /proc/self/fd.
+        match core::mem::take(&mut *data) {
+            FilePrivateData::BpfMapCreate => Ok(()),
+            _ => Err(SystemError::ENXIO.into()),
+        }
     }
     fn close(&self, _data: MutexGuard<FilePrivateData>) -> Result<()> {
+        // All descriptors for a perf array currently share one open file.
+        // Drop the event references outside the lock on its final close.
+        if self.meta.map_type == bpf_map_type::BPF_MAP_TYPE_PERF_EVENT_ARRAY
+            && self.meta._map_flags & BPF_F_PRESERVE_ELEMS == 0
+        {
+            let mut inner = self.inner_map.lock();
+            let array = (**inner)
+                .mut_any()
+                .downcast_mut::<PerfEventArrayMap>()
+                .ok_or(SystemError::EINVAL)?;
+            let events = core::mem::take(&mut array.events);
+            drop(inner);
+            drop(events);
+        }
         Ok(())
     }
     fn read_at(
@@ -424,9 +497,10 @@ pub fn bpf_map_create(attr: &bpf_attr) -> Result<usize> {
     let bpf_map = BpfMap::new(map, map_meta);
     let current = ProcessManager::current_pcb();
     let fd_table = current.fd_table();
-    let file = File::new_prepared_recovering(
+    let file = File::new_with_private_data_prepared_recovering(
         Arc::new(bpf_map),
         FileFlags::O_RDWR | FileFlags::O_CLOEXEC,
+        FilePrivateData::BpfMapCreate,
         storage,
     )?;
     let file = Arc::try_new(file).map_err(|_| SystemError::ENOMEM)?;
@@ -483,7 +557,8 @@ fn write_map_syscall_buffer(addr: u64, buffer: &[u8]) -> Result<()> {
 /// See https://ebpf-docs.dylanreimerink.nl/linux/syscall/BPF_MAP_UPDATE_ELEM/
 pub fn bpf_map_update_elem(attr: &bpf_attr) -> Result<usize> {
     let arg = BpfMapUpdateArg::from(attr);
-    let map = get_map_file(arg.map_fd as i32)?;
+    let (_file, map) =
+        map_file_by_fd(&ProcessManager::current_pcb().fd_table(), arg.map_fd as i32)?;
     // No supported map value contains a BTF spin lock.
     if arg.flags & BpfMapUpdateElemFlags::BPF_F_LOCK.bits() != 0 {
         return Err(SystemError::EINVAL);
@@ -494,7 +569,14 @@ pub fn bpf_map_update_elem(attr: &bpf_attr) -> Result<usize> {
 
     let key = read_map_syscall_buffer(arg.key, key_size)?;
     let value = read_map_syscall_buffer(arg.value, value_size)?;
-    map.inner_map.lock().update_elem(&key, &value, arg.flags)?;
+    if meta.map_type == bpf_map_type::BPF_MAP_TYPE_PERF_EVENT_ARRAY {
+        if arg.flags != BpfMapUpdateElemFlags::BPF_ANY.bits() {
+            return Err(SystemError::EINVAL);
+        }
+        map.replace_perf_event(&key, Some(&value))?;
+    } else {
+        map.inner_map.lock().update_elem(&key, &value, arg.flags)?;
+    }
     Ok(0)
 }
 
@@ -574,12 +656,17 @@ pub fn bpf_map_get_next_key(attr: &bpf_attr) -> Result<usize> {
 pub fn bpf_map_delete_elem(attr: &bpf_attr) -> Result<usize> {
     let arg = BpfMapUpdateArg::from(attr);
     // info!("<bpf_map_delete_elem>: {:#x?}", arg);
-    let map = get_map_file(arg.map_fd as i32)?;
+    let (_file, map) =
+        map_file_by_fd(&ProcessManager::current_pcb().fd_table(), arg.map_fd as i32)?;
     let meta = &map.meta;
     let key_size = meta.key_size as usize;
 
     let key = read_map_syscall_buffer(arg.key, key_size)?;
-    map.inner_map.lock().delete_elem(&key)?;
+    if meta.map_type == bpf_map_type::BPF_MAP_TYPE_PERF_EVENT_ARRAY {
+        map.replace_perf_event(&key, None)?;
+    } else {
+        map.inner_map.lock().delete_elem(&key)?;
+    }
     Ok(0)
 }
 
@@ -633,12 +720,24 @@ fn get_map_file(fd: i32) -> Result<Arc<BpfMap>> {
 /// Callers that resolve a descriptor on behalf of a `BPF_PROG_LOAD` request
 /// pass the loader's table; syscall handlers pass the current process's.
 pub(crate) fn map_by_fd(fd_table: &Arc<FileDescriptorTable>, fd: i32) -> Result<Arc<BpfMap>> {
-    let map = fd_table.get_file_by_fd(fd).ok_or(SystemError::EBADF)?;
-    let map = map
+    Ok(map_file_by_fd(fd_table, fd)?.1)
+}
+
+// Updates and deletes must pin the open file until the slot exchange
+// completes. Closing the last perf array file clears its entries.
+fn map_file_by_fd(
+    fd_table: &Arc<FileDescriptorTable>,
+    fd: i32,
+) -> Result<(Arc<File>, Arc<BpfMap>)> {
+    let file = fd_table
+        .get_file_by_fd(fd)
+        .filter(|file| !file.mode().contains(FileMode::FMODE_PATH))
+        .ok_or(SystemError::EBADF)?;
+    let map = file
         .inode()
         .downcast_arc::<BpfMap>()
         .ok_or(SystemError::EINVAL)?;
-    Ok(map)
+    Ok((file, map))
 }
 
 #[cfg(test)]

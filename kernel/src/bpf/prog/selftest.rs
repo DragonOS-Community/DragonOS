@@ -50,9 +50,10 @@ fn ownership_case(src: u32, fail: bool) -> Result<bool, SystemError> {
     let table = Arc::try_new(table).map_err(|_| SystemError::ENOMEM)?;
     let install = |map: Arc<BpfMap>| -> Result<i32, SystemError> {
         let storage = crate::filesystem::vfs::file::PreparedFile::new_recovering()?;
-        let file = Arc::try_new(File::new_prepared_recovering(
+        let file = Arc::try_new(File::new_with_private_data_prepared_recovering(
             map,
             FileFlags::O_RDWR,
+            crate::filesystem::vfs::FilePrivateData::BpfMapCreate,
             storage,
         )?)
         .map_err(|_| SystemError::ENOMEM)?;

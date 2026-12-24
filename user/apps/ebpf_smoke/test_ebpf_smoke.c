@@ -702,6 +702,32 @@ static void test_perf_event_output(void)
         return;
     }
 
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", mfd);
+    int reopened = open(path, O_RDONLY);
+    report(reopened < 0 && errno == ENXIO, "perf array rejects a pathname reopen", NULL);
+    if (reopened >= 0)
+        close(reopened);
+
+    int map_path = open(path, O_PATH);
+    report(map_path >= 0 && map_update(map_path, &cpu0, &val, BPF_ANY) < 0 && errno == EBADF,
+           "path-only descriptor cannot update a map", NULL);
+    if (map_path >= 0)
+        close(map_path);
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", evfd);
+    int event_path = open(path, O_PATH);
+    report(event_path >= 0 && map_update(mfd, &cpu0, &event_path, BPF_ANY) < 0 && errno == EBADF,
+           "path-only descriptor cannot supply a perf event", NULL);
+    if (event_path >= 0)
+        close(event_path);
+
+    /* Reuse the fd and try a failed replacement. The original ring must
+     * still receive the sample below.
+     */
+    report(dup2(mfd, evfd) == evfd && map_update(mfd, &cpu0, &val, BPF_ANY) < 0 &&
+               errno == EBADF,
+           "perf array rejects a reused non-perf fd", NULL);
+
     /* prog: bpf_perf_event_output(ctx, map, flags=0 -> cpu index 0, &magic32, 4):
      *   *(u32*)(r10-4) = 0xfeedface; r1 = ctx, r2 = map, r3 = 0,
      *   r4 = r10-4, r5 = 4, call helper 25, r0 = 0; exit.

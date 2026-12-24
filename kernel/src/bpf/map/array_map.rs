@@ -6,8 +6,10 @@
 use super::super::Result;
 use crate::bpf::map::util::{round_up, BpfMapUpdateElemFlags as Update};
 use crate::bpf::map::{BpfCallBackFn, BpfMapCommonOps, BpfMapMeta};
+use crate::filesystem::vfs::file::File;
 use crate::mm::percpu::{PerCpu, PerCpuVar};
 use crate::smp::cpu::{smp_cpu_manager, ProcessorId};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::{
     fmt::{Debug, Formatter},
@@ -45,8 +47,6 @@ impl Debug for ArrayMapData {
 
 impl ArrayMapData {
     fn new(elem_size: usize, max_entries: u32) -> Result<Self> {
-        // `elem_size` is not required to be 8-aligned: `BPF_MAP_TYPE_PERF_EVENT_ARRAY`
-        // stores one 4-byte fd per CPU. Only `ArrayMap` rounds its element size up.
         // Size the buffer in `usize` so the multiplication cannot wrap; Linux
         // computes `array_size` in `u64` for the same reason.
         let total_size = elem_size
@@ -254,18 +254,10 @@ impl BpfMapCommonOps for PerCpuArrayMap {
     }
 }
 
-/// See https://ebpf-docs.dylanreimerink.nl/linux/map-type/BPF_MAP_TYPE_PERF_EVENT_ARRAY/
+/// Keep the open file alive across descriptor close and reuse.
+#[derive(Debug)]
 pub struct PerfEventArrayMap {
-    // The value is the file descriptor of the perf event.
-    fds: ArrayMapData,
-}
-
-impl Debug for PerfEventArrayMap {
-    fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("PerfEventArrayMap")
-            .field("fds", &self.fds)
-            .finish()
-    }
+    pub(super) events: Vec<Option<Arc<File>>>,
 }
 
 impl PerfEventArrayMap {
@@ -274,43 +266,21 @@ impl PerfEventArrayMap {
         if attr.key_size != 4 || attr.value_size != 4 || attr.max_entries != num_cpus {
             return Err(SystemError::EINVAL);
         }
-        let fds = ArrayMapData::new(4, num_cpus)?;
-        Ok(PerfEventArrayMap { fds })
+        let mut events = Vec::new();
+        events
+            .try_reserve_exact(num_cpus as usize)
+            .map_err(|_| SystemError::ENOMEM)?;
+        events.resize_with(num_cpus as usize, || None);
+        Ok(Self { events })
     }
 }
 
 impl BpfMapCommonOps for PerfEventArrayMap {
-    fn lookup_elem(&mut self, key: &[u8]) -> Result<Option<&[u8]>> {
-        let cpu_id = u32::from_ne_bytes(key.try_into().map_err(|_| SystemError::EINVAL)?);
-        let value = self.fds.index(cpu_id);
-        Ok(Some(value))
+    // Linux perf arrays have no map_fd_sys_lookup_elem callback.
+    fn lookup_elem(&mut self, _key: &[u8]) -> Result<Option<&[u8]>> {
+        Err(SystemError::ENOTSUPP)
     }
-    fn update_elem(&mut self, key: &[u8], value: &[u8], _flags: u64) -> Result<()> {
-        assert_eq!(value.len(), 4);
-        let cpu_id = u32::from_ne_bytes(key.try_into().map_err(|_| SystemError::EINVAL)?);
-        let old_value = self.fds.index_mut(cpu_id);
-        old_value.copy_from_slice(value);
-        Ok(())
-    }
-    fn delete_elem(&mut self, key: &[u8]) -> Result<()> {
-        let cpu_id = u32::from_ne_bytes(key.try_into().map_err(|_| SystemError::EINVAL)?);
-        self.fds.index_mut(cpu_id).copy_from_slice(&[0; 4]);
-        Ok(())
-    }
-    fn for_each_elem(&mut self, cb: BpfCallBackFn, ctx: *const u8, _flags: u64) -> Result<u32> {
-        let mut total_used = 0;
-        let num_cpus = smp_cpu_manager().possible_cpus_count();
-        for i in 0..num_cpus {
-            let key = i.to_ne_bytes();
-            let value = self.fds.index(i);
-            total_used += 1;
-            let res = cb(&key, value, ctx);
-            if res != 0 {
-                break;
-            }
-        }
-        Ok(total_used)
-    }
+
     fn lookup_and_delete_elem(&mut self, _key: &[u8], _value: &mut [u8]) -> Result<()> {
         Err(SystemError::EINVAL)
     }

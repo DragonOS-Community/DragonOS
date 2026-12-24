@@ -42,6 +42,7 @@ void CheckReport(const std::string& report) {
             "dma_occupied_range_unavailable", "dma_occupied_same_mask_fragmentation",
             "dma_occupied_atomic_no_recovery", "dma_occupied_noio_no_recovery",
             "dma_occupied_automatic_recovery", "dma_discovery_deferral_progress",
+            "buddy_compaction_disjoint_spans", "buddy_compaction_split_metadata",
             "buddy_compaction_split_capture", "buddy_compaction_metadata_slots", "buddy_compaction_local_index", "buddy_compaction_ancestor_tail",
             "buddy_compaction_abort_stale", "buddy_compaction_cross_free",
             "buddy_compaction_budget_rollback", "buddy_compaction_range_validation",

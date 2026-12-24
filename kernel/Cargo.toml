@@ -11,7 +11,7 @@ crate-type = ["staticlib"]
 
 [workspace]
 members = ["crates/*"]
-exclude = ["crates/pvm-bootstrap", "crates/smoltcp"]
+exclude = ["crates/pvm-bootstrap", "crates/smoltcp", "crates/rbpf"]
 
 [features]
 default = ["base", "ebpf"]
@@ -122,7 +122,7 @@ uprobe = { path = "crates/uprobe" }
 lru = "0.12.3"
 
 bpf-verifier = { optional = true, path = "crates/bpf-verifier" }
-rbpf = { optional = true, git = "https://git.mirrors.dragonos.org.cn/DragonOS-Community/rbpf", rev = "f31e471a29", default-features = false }
+rbpf = { optional = true, path = "crates/rbpf", default-features = false }
 printf-compat = { version = "=0.3.1", default-features = false }
 
 static-keys = { path = "crates/static-keys" }

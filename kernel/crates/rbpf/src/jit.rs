@@ -21,6 +21,29 @@ const PAGE_SIZE: usize = 4096;
 // length
 const NUM_PAGES: usize = 1;
 
+/// Conservative byte capacity for the x86-64 emitter, before page rounding.
+#[cfg(target_arch = "x86_64")]
+pub fn jit_memory_size(slots: &[[u8; ebpf::INSN_SIZE]]) -> Option<usize> {
+    // Reserve the fixed entry and exit sequences separately. These ALU
+    // operations emit one native instruction (at most 15 bytes). Keep
+    // the original bound for every other slot, including continuations.
+    slots.iter().try_fold(128usize, |size, slot| {
+        let op = slot[0];
+        let single = matches!(op & ebpf::BPF_CLS_MASK, ebpf::BPF_ALU | ebpf::BPF_ALU64)
+            && matches!(
+                op & ebpf::BPF_ALU_OP_MASK,
+                ebpf::BPF_ADD
+                    | ebpf::BPF_SUB
+                    | ebpf::BPF_OR
+                    | ebpf::BPF_AND
+                    | ebpf::BPF_NEG
+                    | ebpf::BPF_XOR
+                    | ebpf::BPF_MOV
+            );
+        size.checked_add(if single { 16 } else { 128 })
+    })
+}
+
 // Special values for target_pc in struct Jump
 const TARGET_OFFSET: isize = ebpf::PROG_MAX_INSNS as isize;
 const TARGET_PC_EXIT: isize = TARGET_OFFSET + 1;
@@ -1131,4 +1154,20 @@ impl core::fmt::Debug for JitMemory<'_> {
             .field("offset", &self.offset)
             .finish()
     }
+}
+
+#[cfg(all(test, feature = "std", target_arch = "x86_64"))]
+#[test]
+fn jit_capacity_covers_emitted_code() {
+    let mut slots = [[0u8; ebpf::INSN_SIZE]; 66];
+    for slot in &mut slots[..64] {
+        slot[0] = ebpf::MOV64_IMM;
+    }
+    slots[64][0] = ebpf::DIV64_IMM;
+    slots[64][4] = 2;
+    slots[65][0] = ebpf::EXIT;
+    let capacity = jit_memory_size(&slots).unwrap();
+    let code = JitMemory::new(slots.as_flattened(), &HashMap::new(), false, false).unwrap();
+    assert!(code.offset <= capacity);
+    assert!(capacity < (slots.len() + 1) * 128);
 }

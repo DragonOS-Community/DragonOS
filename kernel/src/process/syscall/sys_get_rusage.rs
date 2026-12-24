@@ -35,8 +35,7 @@ impl Syscall for SysGetRusage {
         let pcb = ProcessManager::current_pcb();
         let rusage = pcb.get_rusage(who).ok_or(SystemError::EINVAL)?;
 
-        let ubuf = writer.buffer::<RUsage>(0).unwrap();
-        ubuf.copy_from_slice(&[rusage]);
+        writer.copy_one_to_user(&rusage, 0)?;
 
         return Ok(0);
     }

@@ -351,3 +351,4 @@ normal/sysinfo_padding
 normal/ext4_truncate_dirty
 normal/ext4_truncate_synced
 normal/ext4_truncate_remounted
+normal/user_buffer_output

@@ -40,12 +40,24 @@ impl Syscall for SysKexecLoad {
 
         // TODO: do some check
 
+        if nr_segments > super::KEXEC_SEGMENT_MAX {
+            return Err(SystemError::EINVAL);
+        }
         let usegments_buf = UserBufferReader::new::<KexecSegment>(
             segments_ptr as *mut KexecSegment,
             core::mem::size_of::<KexecSegment>() * nr_segments,
             true,
         )?;
-        let ksegments: &[KexecSegment] = usegments_buf.read_from_user(0)?;
+        let mut segments = [KexecSegment {
+            buffer: super::kexec_segment_buf {
+                buf: core::ptr::null_mut(),
+            },
+            bufsz: 0,
+            mem: 0,
+            memsz: 0,
+        }; super::KEXEC_SEGMENT_MAX];
+        let ksegments = &mut segments[..nr_segments];
+        usegments_buf.copy_from_user(ksegments, 0)?;
 
         do_kexec_load(entry, nr_segments, ksegments, flags)
     }

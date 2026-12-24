@@ -4,7 +4,7 @@ use crate::process::ProcessManager;
 use crate::sched::loadavg;
 use crate::syscall::table::FormattedSyscallParam;
 use crate::syscall::table::Syscall;
-use crate::syscall::user_access::UserBufferWriter;
+use crate::syscall::user_buffer::UserBuffer;
 use crate::time::uptime_secs;
 use alloc::vec::Vec;
 use system_error::SystemError;
@@ -35,6 +35,12 @@ struct PosixSysInfo {
     mem_unit: u32,
     pad2: [u8; 4],
 }
+
+const _: () = {
+    assert!(core::mem::size_of::<PosixSysInfo>() == 112);
+    assert!(core::mem::offset_of!(PosixSysInfo, totalhigh) == 88);
+    assert!(core::mem::offset_of!(PosixSysInfo, mem_unit) == 104);
+};
 
 /// System call handler for the `sysinfo` syscall
 ///
@@ -97,7 +103,7 @@ syscall_table_macros::declare_syscall!(SYS_SYSINFO, SysInfoHandle);
 /// * `Ok(0)` - Success
 /// * `Err(SystemError)` - Error code if operation fails
 fn do_sysinfo(info: *mut PosixSysInfo) -> Result<usize, SystemError> {
-    let mut writer = UserBufferWriter::new(info, core::mem::size_of::<PosixSysInfo>(), true)?;
+    let mut writer = UserBuffer::new_protected(info, core::mem::size_of::<PosixSysInfo>(), true)?;
     let mut sysinfo = PosixSysInfo::default();
 
     let mem = crate::mm::balloon::managed_usage();
@@ -119,7 +125,7 @@ fn do_sysinfo(info: *mut PosixSysInfo) -> Result<usize, SystemError> {
     sysinfo.freehigh = 0;
     sysinfo.mem_unit = 1;
 
-    writer.buffer_protected(0)?.write_one(0, &sysinfo)?;
+    writer.write_one(0, &sysinfo)?;
 
     Ok(0)
 }

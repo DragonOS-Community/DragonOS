@@ -891,7 +891,8 @@ impl InnerAddressSpace {
                 return Err(SystemError::ENOMEM);
             }
             let start_vaddr = last_vaddr;
-            let end_vaddr = core::cmp::min(region.end(), start_vaddr + page_count.bytes());
+            let end_vaddr =
+                core::cmp::min(region.end(), start_page.virt_address() + page_count.bytes());
             v.do_mincore(mapper, vec, start_vaddr, end_vaddr, offset)?;
             let page_count_this_vma = (end_vaddr - start_vaddr) >> MMArch::PAGE_SHIFT;
             offset += page_count_this_vma;

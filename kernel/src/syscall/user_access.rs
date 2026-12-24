@@ -2,9 +2,9 @@
 
 use core::{
     cmp::min,
-    mem::{size_of, MaybeUninit},
+    mem::size_of,
     num::NonZero,
-    slice::{from_raw_parts, from_raw_parts_mut},
+    slice::from_raw_parts,
     sync::atomic::{compiler_fence, Ordering},
 };
 
@@ -35,21 +35,6 @@ fn checked_user_range(buffer_len: usize, offset: usize, len: usize) -> Result<()
     }
 
     Ok(())
-}
-
-#[inline(always)]
-unsafe fn value_as_bytes<T>(value: &T) -> &[u8] {
-    core::slice::from_raw_parts((value as *const T).cast::<u8>(), core::mem::size_of::<T>())
-}
-
-#[inline(always)]
-unsafe fn value_as_bytes_mut<T>(value: &mut T) -> &mut [u8] {
-    core::slice::from_raw_parts_mut((value as *mut T).cast::<u8>(), core::mem::size_of::<T>())
-}
-
-#[inline(always)]
-unsafe fn maybe_uninit_as_bytes_mut<T>(value: &mut MaybeUninit<T>) -> &mut [u8] {
-    core::slice::from_raw_parts_mut(value.as_mut_ptr().cast::<u8>(), core::mem::size_of::<T>())
 }
 
 fn check_user_access_range(addr: VirtAddr, len: usize, write: bool) -> Result<(), SystemError> {
@@ -694,44 +679,23 @@ pub fn vfs_check_and_clone_cstr(
     UserCString::read(user, max_length.unwrap_or(usize::MAX)).map(UserCString::into_cstring)
 }
 
+/// Direction-specific adapters over a checked address range. Admission never
+/// borrows user memory or pins a mapping. Copies can still fault after a check.
 #[derive(Debug)]
 pub struct UserBufferWriter<'a> {
-    buffer: &'a mut [u8],
+    buffer: UserBuffer<'a>,
 }
 
 #[derive(Debug)]
 pub struct UserBufferReader<'a> {
-    buffer: &'a [u8],
+    buffer: UserBuffer<'a>,
 }
 
 impl UserBufferReader<'_> {
-    /// Construct a BufferReader pointing to a user space location.
-    /// Uses a separate generic for initialization to support cases like passing *const u8.
-    ///
-    /// # Arguments
-    /// * `addr` - User space pointer
-    /// * `len` - Byte length of the buffer
-    /// * `from_user` - Whether to verify the address is from user space
-    ///
-    /// # Returns
-    /// * Returns UserBufferReader instance on success, error code otherwise
-    ///
     pub fn new<U>(addr: *const U, len: usize, from_user: bool) -> Result<Self, SystemError> {
-        // SAFETY: constructing a slice from a null pointer with non-zero length is UB.
-        // Linux semantics: passing a null pointer for a non-empty user buffer should fail with EFAULT.
-        if len != 0 && (addr as usize) == 0 {
-            return Err(SystemError::EFAULT);
-        }
-        if from_user && access_ok(VirtAddr::new(addr as usize), len).is_err() {
-            return Err(SystemError::EFAULT);
-        }
-        return Ok(Self {
-            buffer: if len == 0 {
-                &[]
-            } else {
-                unsafe { core::slice::from_raw_parts(addr as *const u8, len) }
-            },
-        });
+        Ok(Self {
+            buffer: UserBuffer::new_protected(addr.cast_mut(), len, from_user)?,
+        })
     }
 
     pub fn new_checked<U>(
@@ -739,91 +703,36 @@ impl UserBufferReader<'_> {
         len: usize,
         from_user: bool,
     ) -> Result<Self, SystemError> {
-        let accessible_len = user_accessible_len(VirtAddr::new(addr as usize), len, false);
-        if accessible_len < len {
+        let reader = Self::new(addr, len, from_user)?;
+        if user_accessible_len(reader.buffer.user_addr(), len, false) < len {
             return Err(SystemError::EFAULT);
         }
-
-        return Self::new(addr, len, from_user);
+        Ok(reader)
     }
 
     pub fn size(&self) -> usize {
-        return self.buffer.len();
+        self.buffer.len()
     }
 
-    /// Read data from user space with page mapping and permission verification
-    ///
-    /// This function verifies that the pages are mapped AND have the required permissions,
-    /// not just performing permission checks.
-    ///
-    /// # Arguments
-    /// * `offset` - Byte offset
-    ///
-    /// # Returns
-    /// * Returns a slice of user space data (returns a slice of length 1 for a single struct)
-    ///
-    /// # Errors
-    /// * `EFAULT` - Pages are not mapped or lack required permissions
-    pub fn read_from_user_checked<T>(&self, offset: usize) -> Result<&[T], SystemError> {
-        return self.convert_with_offset_checked(self.buffer, offset);
+    pub fn buffer_protected(&self, offset: usize) -> Result<UserBuffer<'_>, SystemError> {
+        self.buffer.contiguous_suffix(offset)
     }
 
-    /// Read data from user space (into variables)
-    ///
-    /// # Arguments
-    /// * `offset` - Byte offset
-    ///
-    /// # Returns
-    /// * Returns a slice of user space data (returns a slice of length 1 for a single struct)
-    ///
-    pub fn read_from_user<T>(&self, offset: usize) -> Result<&[T], SystemError> {
-        return self.convert_with_offset(self.buffer, offset);
-    }
-    /// Read one data item with specified offset from user space (into variable)
-    ///
-    /// # Arguments
-    /// * `offset` - Byte offset
-    ///
-    /// # Returns
-    /// * Returns a copy of the user space data
-    ///
     pub fn read_one_from_user<T>(&self, offset: usize) -> Result<T, SystemError> {
-        let mut data = MaybeUninit::<T>::uninit();
-        self.copy_one_from_user_bytes(unsafe { maybe_uninit_as_bytes_mut(&mut data) }, offset)?;
-        return Ok(unsafe { data.assume_init() });
+        self.buffer.read_one(offset)
     }
 
-    /// Read one data item from user space with page mapping and permission verification
-    ///
-    /// This function verifies that the pages are mapped AND have the required permissions,
-    /// not just performing permission checks.
-    ///
-    /// # Arguments
-    /// * `offset` - Byte offset
-    ///
-    /// # Returns
-    /// * Returns a copy of the user space data
-    ///
-    /// # Errors
-    /// * `EFAULT` - Pages are not mapped or lack required permissions
     pub fn read_one_from_user_checked<T>(&self, offset: usize) -> Result<T, SystemError> {
-        let mut data = MaybeUninit::<T>::uninit();
-        self.copy_one_from_user_bytes_checked(
-            unsafe { maybe_uninit_as_bytes_mut(&mut data) },
-            offset,
-        )?;
-        return Ok(unsafe { data.assume_init() });
+        checked_user_range(self.size(), offset, size_of::<T>())?;
+        if user_accessible_len(self.buffer.user_addr() + offset, size_of::<T>(), false)
+            < size_of::<T>()
+        {
+            return Err(SystemError::EFAULT);
+        }
+        self.read_one_from_user(offset)
     }
 
-    /// Copy data from user space (to specified address)
-    ///
-    /// # Arguments
-    /// * `dst` - Destination address pointer
-    ///
-    /// # Returns
-    /// * Returns number of elements copied on success
-    ///
-    pub fn copy_from_user<T: core::marker::Copy>(
+    pub fn copy_from_user<T: Copy>(
         &self,
         dst: &mut [T],
         offset: usize,
@@ -831,563 +740,85 @@ impl UserBufferReader<'_> {
         if dst.is_empty() {
             return Ok(0);
         }
-
-        let bytes_needed = dst
-            .len()
-            .checked_mul(core::mem::size_of::<T>())
-            .ok_or(SystemError::EINVAL)?;
-
-        checked_user_range(self.buffer.len(), offset, bytes_needed)?;
-
-        let dst_bytes =
-            unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, bytes_needed) };
-        self.copy_from_user_protected(dst_bytes, offset)?;
+        let bytes = core::mem::size_of_val(dst);
+        checked_user_range(self.size(), offset, bytes)?;
+        // This slice covers only the caller's kernel storage.
+        let out = unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), bytes) };
+        self.buffer.read_from_user(offset, out)?;
         Ok(dst.len())
     }
 
-    /// Copy a write payload, preserving the prefix actually copied before a
-    /// user fault. Existing all-or-error copy APIs keep their original contract.
+    pub fn copy_one_from_user<T: Copy>(
+        &self,
+        dst: &mut T,
+        offset: usize,
+    ) -> Result<(), SystemError> {
+        self.copy_from_user(core::slice::from_mut(dst), offset)?;
+        Ok(())
+    }
+
     pub fn copy_from_user_prefix(
         &self,
         dst: &mut [u8],
         offset: usize,
     ) -> Result<usize, SystemError> {
-        checked_user_range(self.buffer.len(), offset, dst.len())?;
-        if dst.is_empty() {
-            return Ok(0);
-        }
-        let src = VirtAddr::new(self.buffer.as_ptr() as usize + offset);
-        unsafe { copy_from_user_prefix_protected(dst, src) }
+        checked_user_range(self.size(), offset, dst.len())?;
+        self.buffer.read_prefix_from_user(offset, dst)
     }
 
-    /// Copy data from user space with page mapping and permission verification
-    ///
-    /// This function verifies that the pages are mapped AND have the required permissions,
-    /// not just performing permission checks.
-    ///
-    /// # Arguments
-    /// * `dst` - Destination address pointer
-    /// * `offset` - Byte offset
-    ///
-    /// # Returns
-    /// * Returns number of elements copied on success
-    ///
-    /// # Errors
-    /// * `EFAULT` - Pages are not mapped or lack required permissions
-    pub fn copy_from_user_checked<T: core::marker::Copy>(
-        &self,
-        dst: &mut [T],
-        offset: usize,
-    ) -> Result<usize, SystemError> {
-        if dst.is_empty() {
-            return Ok(0);
-        }
-
-        let bytes_needed = dst
-            .len()
-            .checked_mul(core::mem::size_of::<T>())
-            .ok_or(SystemError::EINVAL)?;
-
-        checked_user_range(self.buffer.len(), offset, bytes_needed)?;
-
-        let accessible_len = user_accessible_len(
-            VirtAddr::new(self.buffer.as_ptr() as usize + offset),
-            bytes_needed,
-            false,
-        );
-        if accessible_len < bytes_needed {
-            return Err(SystemError::EFAULT);
-        }
-
-        let dst_bytes =
-            unsafe { core::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, bytes_needed) };
-        self.copy_from_user_protected(dst_bytes, offset)?;
-        Ok(dst.len())
-    }
-
-    /// Copy one data item from user space (to specified address)
-    ///
-    /// # Arguments
-    /// * `dst` - Destination address pointer
-    ///
-    /// # Returns
-    /// * Ok(()) on success
-    ///
-    pub fn copy_one_from_user<T: core::marker::Copy>(
-        &self,
-        dst: &mut T,
-        offset: usize,
-    ) -> Result<(), SystemError> {
-        self.copy_one_from_user_bytes(unsafe { value_as_bytes_mut(dst) }, offset)?;
-        return Ok(());
-    }
-
-    /// Copy one data item from user space with page mapping and permission verification
-    ///
-    /// This function verifies that the pages are mapped AND have the required permissions,
-    /// not just performing permission checks.
-    ///
-    /// # Arguments
-    /// * `dst` - Destination address pointer
-    /// * `offset` - Byte offset
-    ///
-    /// # Returns
-    /// * Ok(()) on success
-    ///
-    /// # Errors
-    /// * `EFAULT` - Pages are not mapped or lack required permissions
-    pub fn copy_one_from_user_checked<T: core::marker::Copy>(
-        &self,
-        dst: &mut T,
-        offset: usize,
-    ) -> Result<(), SystemError> {
-        self.copy_one_from_user_bytes_checked(unsafe { value_as_bytes_mut(dst) }, offset)?;
-        return Ok(());
-    }
-
-    /// Convert user space data to a slice of specified type
-    ///
-    /// # Arguments
-    ///
-    /// * `offset` - Byte offset
-    pub fn buffer<T>(&self, offset: usize) -> Result<&[T], SystemError> {
-        self.convert_with_offset::<T>(self.buffer, offset)
-            .map_err(|_| SystemError::EINVAL)
-    }
-
-    /// 返回一个受异常表保护的用户缓冲区包装
-    ///
-    /// 与 `buffer()` 不同，此方法返回的 `UserBuffer` 类型会在所有读写操作中
-    /// 使用异常表保护的拷贝函数，确保访问无效用户地址时能安全返回错误而不是panic
-    ///
-    /// # 参数
-    /// - `offset`: 字节偏移量
-    ///
-    /// # 返回值
-    /// - `Ok(UserBuffer)`: 受保护的用户缓冲区包装
-    /// - `Err(SystemError)`: 偏移量无效
-    pub fn buffer_protected(&'_ self, offset: usize) -> Result<UserBuffer<'_>, SystemError> {
-        if offset > self.buffer.len() {
-            return Err(SystemError::EINVAL);
-        }
-
-        let addr = VirtAddr::new(self.buffer.as_ptr() as usize + offset);
-        let len = self.buffer.len() - offset;
-
-        Ok(unsafe { UserBuffer::new(addr, len) })
-    }
-
-    /// Convert user space data to a slice of specified type with page mapping and permission verification
-    ///
-    /// This function verifies that the pages are mapped AND have the required permissions,
-    /// not just performing permission checks.
-    ///
-    /// # Arguments
-    /// * `offset` - Byte offset
-    ///
-    /// # Returns
-    /// * Returns a slice of the specified type
-    ///
-    /// # Errors
-    /// * `EINVAL` - Invalid offset or alignment
-    /// * `EFAULT` - Pages are not mapped or lack required permissions
-    pub fn buffer_checked<T>(&self, offset: usize) -> Result<&[T], SystemError> {
-        self.convert_with_offset_checked(self.buffer, offset)
-            .map_err(|_| SystemError::EINVAL)
-    }
-
-    fn convert_with_offset<T>(&self, src: &[u8], offset: usize) -> Result<&[T], SystemError> {
-        // offset == src.len is valid, as long as don't try to dereference it in &src[offset..]
-        if offset > src.len() {
-            return Err(SystemError::EINVAL);
-        }
-        let byte_buffer: &[u8] = &src[offset..];
-        if byte_buffer.is_empty() {
-            // Empty buffer is valid - return empty slice
-            return Ok(&[]);
-        }
-        if !byte_buffer.len().is_multiple_of(core::mem::size_of::<T>()) {
-            return Err(SystemError::EINVAL);
-        }
-
-        debug_assert!(offset < src.len());
-        let chunks = unsafe {
-            from_raw_parts(
-                byte_buffer.as_ptr() as *const T,
-                byte_buffer.len() / core::mem::size_of::<T>(),
-            )
-        };
-        return Ok(chunks);
-    }
-
-    fn convert_with_offset_checked<T>(
-        &self,
-        src: &[u8],
-        offset: usize,
-    ) -> Result<&[T], SystemError> {
-        let size = src.len().saturating_sub(offset);
-        if size > 0 {
-            let accessible_len =
-                user_accessible_len(VirtAddr::new(src.as_ptr() as usize + offset), size, false);
-            if accessible_len < size {
-                return Err(SystemError::EFAULT);
-            }
-        }
-        self.convert_with_offset(src, offset)
-    }
-
-    #[inline(always)]
-    fn copy_one_from_user_bytes(&self, dst: &mut [u8], offset: usize) -> Result<(), SystemError> {
-        checked_user_range(self.buffer.len(), offset, dst.len())?;
-        if dst.is_empty() {
-            return Ok(());
-        }
-
-        self.copy_from_user_protected(dst, offset).map(|_| ())
-    }
-
-    #[inline(always)]
-    fn copy_one_from_user_bytes_checked(
-        &self,
-        dst: &mut [u8],
-        offset: usize,
-    ) -> Result<(), SystemError> {
-        checked_user_range(self.buffer.len(), offset, dst.len())?;
-        if dst.is_empty() {
-            return Ok(());
-        }
-
-        let accessible_len = user_accessible_len(
-            VirtAddr::new(self.buffer.as_ptr() as usize + offset),
-            dst.len(),
-            false,
-        );
-        if accessible_len < dst.len() {
-            return Err(SystemError::EFAULT);
-        }
-
-        self.copy_from_user_protected(dst, offset).map(|_| ())
-    }
-}
-
-impl UserBufferReader<'_> {
-    /// 使用异常保护的方式从用户空间拷贝数据到内核空间
-    ///
-    /// 此方法使用异常表机制，即使在页错误时也能安全返回错误，
-    /// 而不是panic或无限循环。
-    ///
-    /// # Arguments
-    /// * `dst` - 目标缓冲区(内核空间)
-    /// * `offset` - 用户缓冲区的字节偏移
-    ///
-    /// # Returns
-    /// * `Ok(len)` - 成功拷贝的字节数
-    /// * `Err(SystemError::EFAULT)` - 访问失败
     pub fn copy_from_user_protected(
         &self,
         dst: &mut [u8],
         offset: usize,
     ) -> Result<usize, SystemError> {
-        if offset >= self.buffer.len() {
+        if offset >= self.size() {
             return Err(SystemError::EINVAL);
         }
-        let src_slice = &self.buffer[offset..];
-        let copy_len = core::cmp::min(dst.len(), src_slice.len());
-        if copy_len == 0 {
-            return Ok(0);
-        }
-
-        unsafe {
-            copy_from_user_protected(
-                &mut dst[..copy_len],
-                VirtAddr::new(src_slice.as_ptr() as usize),
-            )
-        }
+        self.buffer.read_from_user(offset, dst)
     }
 }
 
-#[allow(dead_code)]
-impl<'a> UserBufferWriter<'a> {
-    /// Construct a BufferWriter pointing to a user space location
-    ///
-    /// # Arguments
-    /// * `addr` - User space pointer
-    /// * `len` - Byte length of the buffer
-    ///
-    /// # Returns
-    /// * Returns UserBufferWriter instance on success, error code otherwise
-    ///
+impl UserBufferWriter<'_> {
     pub fn new<U>(addr: *mut U, len: usize, from_user: bool) -> Result<Self, SystemError> {
-        // SAFETY: constructing a slice from a null pointer with non-zero length is UB.
-        if len != 0 && (addr as usize) == 0 {
-            return Err(SystemError::EFAULT);
-        }
-        if from_user && access_ok(VirtAddr::new(addr as usize), len).is_err() {
-            return Err(SystemError::EFAULT);
-        }
-        return Ok(Self {
-            buffer: if len == 0 {
-                &mut []
-            } else {
-                unsafe { core::slice::from_raw_parts_mut(addr as *mut u8, len) }
-            },
-        });
+        Ok(Self {
+            buffer: UserBuffer::new_protected(addr, len, from_user)?,
+        })
     }
 
     pub fn new_checked<U>(addr: *mut U, len: usize, from_user: bool) -> Result<Self, SystemError> {
-        let accessible_len = user_accessible_len(VirtAddr::new(addr as usize), len, true);
-        if accessible_len < len {
+        let writer = Self::new(addr, len, from_user)?;
+        if user_accessible_len(writer.buffer.user_addr(), len, true) < len {
             return Err(SystemError::EFAULT);
         }
-
-        return Self::new(addr, len, from_user);
+        Ok(writer)
     }
 
     pub fn size(&self) -> usize {
-        return self.buffer.len();
+        self.buffer.len()
     }
 
-    /// Write data from specified address to user space
-    ///
-    /// # Arguments
-    /// * `src` - Source data address
-    /// * `offset` - Byte offset in UserBuffer
-    ///
-    /// # Returns
-    /// * Returns number of elements written
-    ///
-    pub fn copy_to_user<T: core::marker::Copy>(
-        &'a mut self,
-        src: &[T],
-        offset: usize,
-    ) -> Result<usize, SystemError> {
-        let dst = Self::convert_with_offset(self.buffer, offset)?;
-        if dst.len() < src.len() {
-            return Err(SystemError::EINVAL);
-        }
-        dst[..src.len()].copy_from_slice(src);
-        return Ok(src.len());
+    pub fn buffer_protected(&mut self, offset: usize) -> Result<UserBuffer<'_>, SystemError> {
+        self.buffer.contiguous_suffix(offset)
     }
 
-    /// Write data from specified address to user space with page mapping and permission verification
-    ///
-    /// This function verifies that the pages are mapped AND have the required permissions,
-    /// not just performing permission checks.
-    ///
-    /// # Arguments
-    /// * `src` - Source data address
-    /// * `offset` - Byte offset in UserBuffer
-    ///
-    /// # Returns
-    /// * Returns number of elements written
-    ///
-    /// # Errors
-    /// * `EFAULT` - Pages are not mapped or lack required permissions
-    pub fn copy_to_user_checked<T: core::marker::Copy>(
-        &'a mut self,
-        src: &[T],
-        offset: usize,
-    ) -> Result<usize, SystemError> {
-        let dst = Self::convert_with_offset_checked(self.buffer, offset)?;
-        if dst.len() < src.len() {
-            return Err(SystemError::EINVAL);
-        }
-        dst[..src.len()].copy_from_slice(src);
-        return Ok(src.len());
+    pub fn copy_to_user(&mut self, src: &[u8], offset: usize) -> Result<usize, SystemError> {
+        checked_user_range(self.size(), offset, src.len())?;
+        self.buffer.write_to_user(offset, src)
     }
 
-    /// Write one data item from specified address to user space
-    ///
-    /// # Arguments
-    /// * `src` - Source data address
-    /// * `offset` - Byte offset in UserBuffer
-    ///
-    /// # Returns
-    /// * Ok(()) on success
-    ///
     pub fn copy_one_to_user<T>(&mut self, src: &T, offset: usize) -> Result<(), SystemError> {
-        self.copy_one_to_user_bytes(unsafe { value_as_bytes(src) }, offset)?;
-        return Ok(());
+        self.buffer.write_one(offset, src)
     }
 
-    /// Write one data item from specified address to user space with page mapping and permission verification
-    ///
-    /// This function verifies that the pages are mapped AND have the required permissions,
-    /// not just performing permission checks.
-    ///
-    /// # Arguments
-    /// * `src` - Source data address
-    /// * `offset` - Byte offset in UserBuffer
-    ///
-    /// # Returns
-    /// * Ok(()) on success
-    ///
-    /// # Errors
-    /// * `EFAULT` - Pages are not mapped or lack required permissions
-    pub fn copy_one_to_user_checked<T>(
-        &mut self,
-        src: &T,
-        offset: usize,
-    ) -> Result<(), SystemError> {
-        self.copy_one_to_user_bytes_checked(unsafe { value_as_bytes(src) }, offset)?;
-        return Ok(());
-    }
-
-    pub fn buffer<T>(&'a mut self, offset: usize) -> Result<&'a mut [T], SystemError> {
-        Self::convert_with_offset::<T>(self.buffer, offset).map_err(|_| SystemError::EINVAL)
-    }
-
-    /// 返回一个受异常表保护的用户缓冲区包装
-    ///
-    /// 与 `buffer()` 不同，此方法返回的 `UserBuffer` 类型会在所有读写操作中
-    /// 使用异常表保护的拷贝函数，确保访问无效用户地址时能安全返回错误而不是panic
-    ///
-    /// # 参数
-    /// - `offset`: 字节偏移量
-    ///
-    /// # 返回值
-    /// - `Ok(UserBuffer)`: 受保护的用户缓冲区包装
-    /// - `Err(SystemError)`: 偏移量无效
-    ///
-    /// # 示例
-    /// ```rust
-    /// let mut writer = UserBufferWriter::new(user_ptr, len, true)?;
-    /// let mut buffer = writer.buffer_protected(0)?;
-    /// // 这个写入是安全的，即使地址无效也会返回 EFAULT 而不是 panic
-    /// buffer.write_to_user(0, kernel_data)?;
-    /// ```
-    pub fn buffer_protected(&'a mut self, offset: usize) -> Result<UserBuffer<'a>, SystemError> {
-        if offset > self.buffer.len() {
-            return Err(SystemError::EINVAL);
-        }
-
-        let addr = VirtAddr::new(self.buffer.as_ptr() as usize + offset);
-        let len = self.buffer.len() - offset;
-
-        Ok(unsafe { UserBuffer::new(addr, len) })
-    }
-
-    /// Convert to a mutable slice of specified type with page mapping and permission verification
-    ///
-    /// This function verifies that the pages are mapped AND have the required permissions,
-    /// not just performing permission checks.
-    ///
-    /// # Arguments
-    /// * `offset` - Byte offset
-    ///
-    /// # Returns
-    /// * Returns a mutable slice of the specified type
-    ///
-    /// # Errors
-    /// * `EINVAL` - Invalid offset or alignment
-    /// * `EFAULT` - Pages are not mapped or lack required permissions
-    pub fn buffer_checked<T>(&'a mut self, offset: usize) -> Result<&'a mut [T], SystemError> {
-        Self::convert_with_offset_checked::<T>(self.buffer, offset).map_err(|_| SystemError::EINVAL)
-    }
-
-    fn convert_with_offset<T>(src: &mut [u8], offset: usize) -> Result<&mut [T], SystemError> {
-        if offset > src.len() {
-            return Err(SystemError::EINVAL);
-        }
-        let byte_buffer: &mut [u8] = &mut src[offset..];
-
-        let len = byte_buffer.len() / core::mem::size_of::<T>();
-        if len == 0 {
-            // Empty buffer is valid - return empty slice
-            return Ok(&mut []);
-        }
-
-        if !byte_buffer.len().is_multiple_of(core::mem::size_of::<T>()) {
-            return Err(SystemError::EINVAL);
-        }
-
-        let chunks = unsafe { from_raw_parts_mut(byte_buffer.as_mut_ptr() as *mut T, len) };
-        return Ok(chunks);
-    }
-
-    fn convert_with_offset_checked<T>(
-        src: &mut [u8],
-        offset: usize,
-    ) -> Result<&mut [T], SystemError> {
-        let size = src.len().saturating_sub(offset);
-        if size > 0 {
-            let accessible_len =
-                user_accessible_len(VirtAddr::new(src.as_ptr() as usize + offset), size, true);
-            if accessible_len < size {
-                return Err(SystemError::EFAULT);
-            }
-        }
-        Self::convert_with_offset(src, offset)
-    }
-
-    #[inline(always)]
-    fn copy_one_to_user_bytes(&mut self, src: &[u8], offset: usize) -> Result<(), SystemError> {
-        checked_user_range(self.buffer.len(), offset, src.len())?;
-        if src.is_empty() {
-            return Ok(());
-        }
-
-        self.copy_to_user_protected(src, offset).map(|_| ())
-    }
-
-    #[inline(always)]
-    fn copy_one_to_user_bytes_checked(
-        &mut self,
-        src: &[u8],
-        offset: usize,
-    ) -> Result<(), SystemError> {
-        checked_user_range(self.buffer.len(), offset, src.len())?;
-        if src.is_empty() {
-            return Ok(());
-        }
-
-        let accessible_len = user_accessible_len(
-            VirtAddr::new(self.buffer.as_ptr() as usize + offset),
-            src.len(),
-            true,
-        );
-        if accessible_len < src.len() {
-            return Err(SystemError::EFAULT);
-        }
-
-        self.copy_to_user_protected(src, offset).map(|_| ())
-    }
-}
-
-impl<'a> UserBufferWriter<'a> {
-    /// Copy from kernel space to user space with exception-table protection.
-    ///
-    /// Uses the exception table so page faults return an error safely instead of
-    /// panicking or looping indefinitely.
-    ///
-    /// # Arguments
-    /// * `src` - source buffer (kernel space)
-    /// * `offset` - byte offset into the user buffer
-    ///
-    /// # Returns
-    /// * `Ok(len)` - number of bytes copied
-    /// * `Err(SystemError::EFAULT)` - access failed
-    #[allow(dead_code)]
     pub fn copy_to_user_protected(
         &mut self,
         src: &[u8],
         offset: usize,
     ) -> Result<usize, SystemError> {
-        if offset >= self.buffer.len() {
+        if offset >= self.size() {
             return Err(SystemError::EINVAL);
         }
-        let dst_slice = &mut self.buffer[offset..];
-        let copy_len = core::cmp::min(src.len(), dst_slice.len());
-        if copy_len == 0 {
-            return Ok(0);
-        }
-
-        unsafe {
-            copy_to_user_protected(
-                VirtAddr::new(dst_slice.as_mut_ptr() as usize),
-                &src[..copy_len],
-            )
-        }
+        self.buffer.write_to_user(offset, src)
     }
 }
 

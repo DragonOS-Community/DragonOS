@@ -233,14 +233,6 @@ struct TestPaths {
         return ensure_dir("/tmp") == 0 && ensure_dir(root) == 0 && ensure_dir(mountpoint) == 0 &&
                ensure_dir(debugfs) == 0;
     }
-
-    void cleanup() const {
-        umount(mountpoint);
-        umount(debugfs);
-        rmdir(mountpoint);
-        rmdir(debugfs);
-        rmdir(root);
-    }
 };
 
 bool mount_virtiofs(const char* mountpoint, const char* dax_mode, int* error);
@@ -248,7 +240,36 @@ bool mount_virtiofs(const char* mountpoint, const char* dax_mode, int* error);
 struct CleanupGuard {
     const TestPaths& paths;
 
+    std::string mode_path{};
+    std::string previous_mode{};
+
+    bool set_mode(const std::string& mode) const {
+        int fd = open(mode_path.c_str(), O_WRONLY);
+        if (fd < 0) {
+            return false;
+        }
+        ssize_t written = write(fd, mode.data(), mode.size());
+        close(fd);
+        return written == static_cast<ssize_t>(mode.size());
+    }
+
+    bool enable_opcode_stats() {
+        mode_path = std::string(paths.debugfs) + "/fuse/stats_mode";
+        std::string mode = read_all(mode_path.c_str());
+        if (mode == "detailed\n") {
+            return true;
+        }
+        if (mode.empty() || !set_mode("detailed\n")) {
+            return false;
+        }
+        previous_mode = mode;
+        return true;
+    }
+
     ~CleanupGuard() {
+        if (!previous_mode.empty()) {
+            EXPECT_TRUE(set_mode(previous_mode));
+        }
         // Fatal gtest assertions return immediately. Keep those paths from
         // leaking mounts or host-share fixtures into subsequent runs.
         umount(paths.mountpoint);
@@ -320,14 +341,6 @@ bool prepare_non_dax_pressure_file(const TestPaths& paths, off_t size, unsigned 
     return ok;
 }
 
-void remove_non_dax_file(const TestPaths& paths) {
-    int error = 0;
-    if (mount_virtiofs(paths.mountpoint, "never", &error)) {
-        unlink(paths.file);
-        umount(paths.mountpoint);
-    }
-}
-
 bool mount_debugfs(const TestPaths& paths, int* error) {
     if (mount("none", paths.debugfs, "debugfs", 0, nullptr) == 0) {
         return true;
@@ -381,7 +394,6 @@ TEST(VirtioFsDax, IoMmapPermissionsEofAndTeardown) {
     int error = 0;
     constexpr off_t initial_size = 8 * kDaxRangeSize + 123;
     if (!prepare_non_dax_file(paths, initial_size, &error)) {
-        paths.cleanup();
         if (dax_required()) {
             FAIL() << "DAX is required but ordinary virtiofs preparation failed: errno=" << error
                    << " (" << strerror(error) << ")";
@@ -390,10 +402,9 @@ TEST(VirtioFsDax, IoMmapPermissionsEofAndTeardown) {
                      << strerror(error) << ")";
     }
     ASSERT_TRUE(mount_debugfs(paths, &error)) << strerror(error);
+    ASSERT_TRUE(cleanup.enable_opcode_stats());
 
     if (!mount_virtiofs(paths.mountpoint, "always", &error)) {
-        remove_non_dax_file(paths);
-        paths.cleanup();
         if (dax_required()) {
             FAIL() << "DAX is required but dax=always mount failed: errno=" << error << " ("
                    << strerror(error) << ")";
@@ -411,7 +422,7 @@ TEST(VirtioFsDax, IoMmapPermissionsEofAndTeardown) {
     ASSERT_GE(fd, 0) << strerror(errno);
 
     OpcodeSnapshot before = snapshot(paths.stats);
-    ASSERT_EQ(0, lseek(fd, 64, SEEK_SET));
+    ASSERT_EQ(64, lseek(fd, 64, SEEK_SET));
     uint8_t read_buffer[64] = {};
     ASSERT_EQ(static_cast<ssize_t>(sizeof(read_buffer)), read(fd, read_buffer, sizeof(read_buffer)));
     for (size_t i = 0; i < sizeof(read_buffer); ++i) {
@@ -561,7 +572,6 @@ TEST(VirtioFsDax, IoMmapPermissionsEofAndTeardown) {
     ASSERT_EQ(0, close(fd));
     ASSERT_EQ(0, unlink(paths.file));
     ASSERT_EQ(0, umount(paths.mountpoint));
-    paths.cleanup();
 }
 
 TEST(VirtioFsDax, LayoutBreakingForTruncateFallocateAndAtomicOpen) {
@@ -572,16 +582,14 @@ TEST(VirtioFsDax, LayoutBreakingForTruncateFallocateAndAtomicOpen) {
     int error = 0;
     constexpr off_t initial_size = 3 * kDaxRangeSize;
     if (!prepare_non_dax_file(paths, initial_size, &error)) {
-        paths.cleanup();
         if (dax_required()) {
             FAIL() << "DAX layout test preparation failed: " << strerror(error);
         }
         GTEST_SKIP() << "ordinary virtiofs is unavailable: " << strerror(error);
     }
     ASSERT_TRUE(mount_debugfs(paths, &error)) << strerror(error);
+    ASSERT_TRUE(cleanup.enable_opcode_stats());
     if (!mount_virtiofs(paths.mountpoint, "always", &error)) {
-        remove_non_dax_file(paths);
-        paths.cleanup();
         if (dax_required()) {
             FAIL() << "DAX layout test requires dax=always: " << strerror(error);
         }
@@ -674,8 +682,6 @@ TEST(VirtioFsDax, LayoutBreakingForTruncateFallocateAndAtomicOpen) {
 
     ASSERT_EQ(0, close(fd));
     ASSERT_EQ(0, umount(paths.mountpoint));
-    remove_non_dax_file(paths);
-    paths.cleanup();
 }
 
 TEST(VirtioFsDax, ConcurrentFaultIoAndLayoutBreakingStress) {
@@ -686,16 +692,14 @@ TEST(VirtioFsDax, ConcurrentFaultIoAndLayoutBreakingStress) {
     int error = 0;
     constexpr off_t initial_size = 3 * kDaxRangeSize;
     if (!prepare_non_dax_file(paths, initial_size, &error)) {
-        paths.cleanup();
         if (dax_required()) {
             FAIL() << "DAX layout stress preparation failed: " << strerror(error);
         }
         GTEST_SKIP() << "ordinary virtiofs is unavailable: " << strerror(error);
     }
     ASSERT_TRUE(mount_debugfs(paths, &error)) << strerror(error);
+    ASSERT_TRUE(cleanup.enable_opcode_stats());
     if (!mount_virtiofs(paths.mountpoint, "always", &error)) {
-        remove_non_dax_file(paths);
-        paths.cleanup();
         if (dax_required()) {
             FAIL() << "DAX layout stress requires dax=always: " << strerror(error);
         }
@@ -795,8 +799,6 @@ TEST(VirtioFsDax, ConcurrentFaultIoAndLayoutBreakingStress) {
     ASSERT_EQ(0, munmap(state, sizeof(*state)));
     ASSERT_EQ(0, close(fd));
     ASSERT_EQ(0, umount(paths.mountpoint));
-    remove_non_dax_file(paths);
-    paths.cleanup();
 }
 
 TEST(VirtioFsDax, HostInvalidationRevokesMappedWindow) {
@@ -813,17 +815,15 @@ TEST(VirtioFsDax, HostInvalidationRevokesMappedWindow) {
     int error = 0;
     if (!prepare_non_dax_file(paths, 2 * kDaxRangeSize, &error)) {
         rmdir(ordinary_mount);
-        paths.cleanup();
         if (dax_required()) {
             FAIL() << "host invalidation preparation failed: " << strerror(error);
         }
         GTEST_SKIP() << "ordinary virtiofs is unavailable: " << strerror(error);
     }
     ASSERT_TRUE(mount_debugfs(paths, &error)) << strerror(error);
+    ASSERT_TRUE(cleanup.enable_opcode_stats());
     if (!mount_virtiofs(paths.mountpoint, "always", &error)) {
-        remove_non_dax_file(paths);
         rmdir(ordinary_mount);
-        paths.cleanup();
         if (dax_required()) {
             FAIL() << "host invalidation requires dax=always: " << strerror(error);
         }
@@ -866,9 +866,7 @@ TEST(VirtioFsDax, HostInvalidationRevokesMappedWindow) {
     ASSERT_EQ(0, umount(ordinary_mount));
     ordinary_cleanup.mounted = false;
     ASSERT_EQ(0, umount(paths.mountpoint));
-    remove_non_dax_file(paths);
     rmdir(ordinary_mount);
-    paths.cleanup();
 }
 
 TEST(VirtioFsDax, FaultRangePressureCompletesWithoutDeadlock) {
@@ -903,7 +901,6 @@ TEST(VirtioFsDax, FaultRangePressureCompletesWithoutDeadlock) {
     int error = 0;
     off_t file_size = static_cast<off_t>(ranges + 1) * kDaxRangeSize + kPageSize;
     if (!prepare_non_dax_pressure_file(paths, file_size, ranges, &error)) {
-        paths.cleanup();
         if (dax_required()) {
             FAIL() << "DAX pressure environment is required but ordinary virtiofs preparation "
                       "failed: "
@@ -912,9 +909,8 @@ TEST(VirtioFsDax, FaultRangePressureCompletesWithoutDeadlock) {
         GTEST_SKIP() << "ordinary virtiofs is unavailable: " << strerror(error);
     }
     ASSERT_TRUE(mount_debugfs(paths, &error)) << strerror(error);
+    ASSERT_TRUE(cleanup.enable_opcode_stats());
     if (!mount_virtiofs(paths.mountpoint, "always", &error)) {
-        remove_non_dax_file(paths);
-        paths.cleanup();
         if (dax_required()) {
             FAIL() << "DAX pressure environment is required: " << strerror(error);
         }
@@ -971,8 +967,6 @@ TEST(VirtioFsDax, FaultRangePressureCompletesWithoutDeadlock) {
     EXPECT_EQ(before.read, after.read);
 
     ASSERT_EQ(0, umount(paths.mountpoint));
-    remove_non_dax_file(paths);
-    paths.cleanup();
 }
 
 int main(int argc, char** argv) {

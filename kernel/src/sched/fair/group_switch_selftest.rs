@@ -1,5 +1,6 @@
 //! Private two-level witness. Calls the production pick path; never schedules.
 use super::*;
+use crate::sched::CpuRunQueue;
 use crate::{arch::CurrentIrqArch, exception::InterruptArch, smp::cpu::ProcessorId};
 use system_error::SystemError;
 

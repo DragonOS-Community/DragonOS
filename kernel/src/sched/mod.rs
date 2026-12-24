@@ -349,11 +349,6 @@ impl LoadWeight {
         self.inv_weight = 0;
     }
 
-    pub fn update_load_set(&mut self, weight: u64) {
-        self.weight = weight;
-        self.inv_weight = 0;
-    }
-
     /// Scaled fair class weight for a fair class priority.
     ///
     /// `prio` must be an internal priority in `[MAX_RT_PRIO, MAX_PRIO)`. The
@@ -364,9 +359,9 @@ impl LoadWeight {
     ///
     /// This is the single place that maps a priority to a scaled weight, so
     /// the assert and the table index cannot drift apart between the
-    /// assign-into-a-fresh-entity path ([`Self::set_load_weight_from_prio`])
+    /// assign-into-a-fresh-entity path ([`FairSchedEntity::set_load_weight_from_prio`])
     /// and the reweight-an-existing-entity path
-    /// ([`crate::sched::fair::CfsRunQueue::reweight_entity`]).
+    /// ([`crate::sched::fair::CfsState::reweight_entity`]).
     pub const fn weight_from_prio(prio: i32) -> u64 {
         assert!(
             prio >= MAX_RT_PRIO && prio < MAX_PRIO,
@@ -374,11 +369,6 @@ impl LoadWeight {
         );
         let index = (prio - MAX_RT_PRIO) as usize;
         Self::scale_load(Self::SCHED_PRIO_TO_WEIGHT[index])
-    }
-
-    /// Loads the fair class weight for a fair class priority.
-    pub fn set_load_weight_from_prio(&mut self, prio: i32) {
-        self.update_load_set(Self::weight_from_prio(prio));
     }
 
     /// ## 更新负载权重的倒数

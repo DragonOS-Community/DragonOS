@@ -19,8 +19,8 @@ use alloc::{
 use super::pelt::{sub_positive, SchedulerAvg, UpdateAvgFlags, PELT_MIN_DIVIDER};
 use super::pelt_list::{PeltDisposition, PeltNode};
 use super::{
-    CpuRunQueue, DequeueFlag, EnqueueFlag, LoadWeight, LockedRunQueue, OnRq, Scheduler, TaskGroup,
-    WakeupFlags, SCHED_CAPACITY_SHIFT,
+    DequeueFlag, EnqueueFlag, LoadWeight, LockedRunQueue, OnRq, Scheduler, TaskGroup, WakeupFlags,
+    SCHED_CAPACITY_SHIFT,
 };
 
 /// 用于设置 CPU-bound 任务的最小抢占粒度的参数。
@@ -131,7 +131,6 @@ impl FairSchedEntity {
             vlag: Default::default(),
             prev_sum_exec_runtime: Default::default(),
             avg: Default::default(),
-
             runnable_weight: Default::default(),
             timeline_node,
         })
@@ -154,6 +153,19 @@ impl FairSchedEntity {
     #[inline]
     pub fn cfs_rq(&self) -> Arc<CfsRunQueue> {
         self.binding.borrow().cfs_rq.upgrade().unwrap()
+    }
+
+    /// The locked CPU pins its root for the entire transaction. A group
+    /// leaf still needs a strong reference while we walk its ancestors.
+    #[inline]
+    fn local_cfs<'a>(&self, key: QueueKey<'a>) -> Cow<'a, Arc<CfsRunQueue>> {
+        let root = &key.queue().cfs;
+        let binding = self.binding.borrow();
+        if core::ptr::eq(binding.cfs_rq.as_ptr(), Arc::as_ptr(root)) {
+            Cow::Borrowed(root)
+        } else {
+            Cow::Owned(binding.cfs_rq.upgrade().unwrap())
+        }
     }
 
     pub(crate) fn set_cfs(&self, cfs: Weak<CfsRunQueue>) {
@@ -1798,7 +1810,7 @@ impl CompletelyFairScheduler {
 
     pub(crate) fn update_current_chain(rq: &LockedRunQueue<'_>, task: &Arc<ProcessControlBlock>) {
         FairSchedEntity::for_each_in_group(&task.sched_info().sched_entity, |entity| {
-            entity.cfs_rq().write(rq.key).update_current(rq);
+            entity.local_cfs(rq.key).write(rq.key).update_current(rq);
             true
         });
     }
@@ -1806,7 +1818,7 @@ impl CompletelyFairScheduler {
     pub(crate) fn task_throttled(rq: &LockedRunQueue<'_>, task: &Arc<ProcessControlBlock>) -> bool {
         task.sched_info()
             .sched_entity
-            .cfs_rq()
+            .local_cfs(rq.key)
             .read(rq.key)
             .throttled_count
             > 0
@@ -1919,7 +1931,7 @@ impl CompletelyFairScheduler {
 
     pub fn set_next_task(rq: &mut LockedRunQueue<'_>, next: &Arc<ProcessControlBlock>) {
         FairSchedEntity::for_each_in_group(&next.sched_info().sched_entity, |se| {
-            let cfs = se.cfs_rq();
+            let cfs = se.local_cfs(rq.key);
             cfs.write(rq.key).set_next_entity(rq, se);
             true
         });
@@ -1938,7 +1950,7 @@ impl CompletelyFairScheduler {
             &next.sched_info().sched_entity,
             Some(rq),
         );
-        let common = previous.cfs_rq();
+        let common = previous.local_cfs(rq.key);
         common.put_prev_entity(rq, &previous);
         common.write(rq.key).set_next_entity(rq, &selected);
     }
@@ -1966,14 +1978,14 @@ impl CompletelyFairScheduler {
             if previous_depth >= selected_depth {
                 let parent = previous.parent().expect("disjoint Fair entity roots");
                 if let Some(rq) = switching.as_deref_mut() {
-                    previous.cfs_rq().put_prev_entity(rq, &previous);
+                    previous.local_cfs(rq.key).put_prev_entity(rq, &previous);
                 }
                 previous = Cow::Owned(parent);
             }
             if selected_depth >= previous_depth {
                 if let Some(rq) = switching.as_deref_mut() {
                     selected
-                        .cfs_rq()
+                        .local_cfs(rq.key)
                         .write(rq.key)
                         .set_next_entity(rq, &selected);
                 }
@@ -1990,15 +2002,15 @@ impl Scheduler for CompletelyFairScheduler {
         pcb: &Arc<crate::process::ProcessControlBlock>,
         mut flags: EnqueueFlag,
     ) {
-        let se = pcb.sched_info().sched_entity();
+        let se = &pcb.sched_info().sched_entity;
         let mut idle_h_nr_running = se.is_idle(rq.key);
-        let mut cursor = Some(se);
+        let mut cursor = Some(Cow::Borrowed(se));
         // First attach only missing representative entities.
         while let Some(entity) = &cursor {
             if entity.on_rq() {
                 break;
             }
-            let binding = entity.cfs_rq();
+            let binding = entity.local_cfs(rq.key);
             rq.register_cfs_pelt_queue(&binding);
             let cfs = &mut *binding.write(rq.key);
             cfs.enqueue_entity(rq, entity, flags);
@@ -2008,12 +2020,12 @@ impl Scheduler for CompletelyFairScheduler {
             if cfs.throttled {
                 return;
             }
-            cursor = entity.parent();
+            cursor = entity.parent().map(Cow::Owned);
             flags = EnqueueFlag::ENQUEUE_WAKEUP;
         }
         // Already queued ancestors receive counts/PELT, not a second insert.
         while let Some(entity) = cursor {
-            let binding = entity.cfs_rq();
+            let binding = entity.local_cfs(rq.key);
             let cfs = &mut *binding.write(rq.key);
             cfs.refresh_group_entity(rq, &entity);
             cfs.h_nr_running += 1;
@@ -2022,7 +2034,7 @@ impl Scheduler for CompletelyFairScheduler {
             if cfs.throttled {
                 return;
             }
-            cursor = entity.parent();
+            cursor = entity.parent().map(Cow::Owned);
         }
         rq.add_nr_running(1);
     }
@@ -2032,12 +2044,12 @@ impl Scheduler for CompletelyFairScheduler {
         pcb: &Arc<crate::process::ProcessControlBlock>,
         mut flags: DequeueFlag,
     ) {
-        let se = pcb.sched_info().sched_entity();
+        let se = &pcb.sched_info().sched_entity;
         let mut idle_h_nr_running = se.is_idle(rq.key);
 
-        let mut cursor = Some(se);
+        let mut cursor = Some(Cow::Borrowed(se));
         while let Some(entity) = cursor {
-            let binding = entity.cfs_rq();
+            let binding = entity.local_cfs(rq.key);
             let cfs = &mut *binding.write(rq.key);
             cfs.dequeue_entity(rq, &entity, flags);
             cfs.h_nr_running -= 1;
@@ -2046,14 +2058,14 @@ impl Scheduler for CompletelyFairScheduler {
             if cfs.throttled {
                 return;
             }
-            cursor = entity.parent();
+            cursor = entity.parent().map(Cow::Owned);
             if cfs.load.weight > 0 {
                 break;
             }
             flags |= DequeueFlag::DEQUEUE_SLEEP;
         }
         while let Some(entity) = cursor {
-            let binding = entity.cfs_rq();
+            let binding = entity.local_cfs(rq.key);
             let cfs = &mut *binding.write(rq.key);
             cfs.refresh_group_entity(rq, &entity);
             cfs.h_nr_running -= 1;
@@ -2062,7 +2074,7 @@ impl Scheduler for CompletelyFairScheduler {
             if cfs.throttled {
                 return;
             }
-            cursor = entity.parent();
+            cursor = entity.parent().map(Cow::Owned);
         }
         rq.sub_nr_running(1);
     }
@@ -2070,7 +2082,7 @@ impl Scheduler for CompletelyFairScheduler {
     fn yield_task(rq: &mut LockedRunQueue<'_>) {
         let curr = rq.current();
         let se = curr.sched_info().sched_entity();
-        let binding = se.cfs_rq();
+        let binding = se.local_cfs(rq.key);
         let cfs_rq = &mut *binding.write(rq.key);
 
         if unlikely(rq.nr_running() == 1) {
@@ -2129,7 +2141,7 @@ impl Scheduler for CompletelyFairScheduler {
             return;
         }
 
-        let cfs_rq = se.cfs_rq();
+        let cfs_rq = se.local_cfs(rq.key);
         let cfs_rq = &mut *cfs_rq.write(rq.key);
         cfs_rq.update_current(rq);
 
@@ -2142,10 +2154,9 @@ impl Scheduler for CompletelyFairScheduler {
     }
 
     fn pick_task(rq: &mut LockedRunQueue<'_>) -> Option<Arc<crate::process::ProcessControlBlock>> {
-        let mut cfs_rq = Some(rq.cfs_rq());
+        let mut cfs_rq = Cow::Borrowed(&rq.key.queue().cfs);
         loop {
-            let cfs = cfs_rq.unwrap();
-            let cfs = &mut *cfs.write(rq.key);
+            let mut cfs = cfs_rq.write(rq.key);
             if cfs.nr_running() == 0 || cfs.throttled {
                 return None;
             }
@@ -2163,7 +2174,11 @@ impl Scheduler for CompletelyFairScheduler {
 
             let winner = cfs.pick_next_entity_with_curr(curr.as_ref())?;
             match &winner.my_cfs_rq {
-                Some(child) => cfs_rq = Some(child.clone()),
+                Some(child) => {
+                    let next = child.clone();
+                    drop(cfs);
+                    cfs_rq = Cow::Owned(next);
+                }
                 None => return Some(winner.pcb()),
             }
         }
@@ -2175,7 +2190,7 @@ impl Scheduler for CompletelyFairScheduler {
         queued: bool,
     ) {
         FairSchedEntity::for_each_in_group(&pcb.sched_info().sched_entity, |se| {
-            let binding = se.cfs_rq();
+            let binding = se.local_cfs(rq.key);
             let cfs_rq = &mut *binding.write(rq.key);
 
             cfs_rq.entity_tick(rq, se, queued);
@@ -2204,7 +2219,7 @@ impl Scheduler for CompletelyFairScheduler {
 
     fn pick_next_task(rq: &mut LockedRunQueue<'_>) -> Option<Arc<ProcessControlBlock>> {
         'retry: loop {
-            let mut cfs_rq = rq.cfs_rq();
+            let mut cfs_rq = Cow::Borrowed(&rq.key.queue().cfs);
             loop {
                 let mut view = cfs_rq.write(rq.key);
                 if view.nr_running() == 0 {
@@ -2228,14 +2243,14 @@ impl Scheduler for CompletelyFairScheduler {
                 }
                 let next = winner.my_cfs_rq.clone().unwrap();
                 drop(view);
-                cfs_rq = next;
+                cfs_rq = Cow::Owned(next);
             }
         }
     }
 
     fn put_prev_task(rq: &mut LockedRunQueue<'_>, prev: &Arc<ProcessControlBlock>) {
         FairSchedEntity::for_each_in_group(&prev.sched_info().sched_entity, |se| {
-            let cfs = se.cfs_rq();
+            let cfs = se.local_cfs(rq.key);
             cfs.put_prev_entity(rq, se);
 
             true

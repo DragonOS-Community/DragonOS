@@ -545,11 +545,11 @@ pub(crate) fn run_legacy_writev_completion() -> Result<bool, MemoryAllocationErr
         // No userspace import or copy primitive is replaced for the test.
         let vectors = [
             crate::filesystem::vfs::iov::IoVec {
-                iov_base: 0x1000 as *mut u8,
+                iov_base: 0x1000,
                 iov_len: 3,
             },
             crate::filesystem::vfs::iov::IoVec {
-                iov_base: 0x2000 as *mut u8,
+                iov_base: 0x2000,
                 iov_len: 5,
             },
         ];

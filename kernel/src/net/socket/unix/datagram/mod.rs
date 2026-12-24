@@ -962,7 +962,7 @@ impl Socket for UnixDatagramSocket {
             return Ok(Self::recv_return_len(payload_copy_len, orig_len, flags));
         }
 
-        if control_ptr.is_null() || control_len == 0 {
+        if control_ptr == 0 || control_len == 0 {
             msg.msg_flags |= MSG_CTRUNC;
             return Ok(Self::recv_return_len(payload_copy_len, orig_len, flags));
         }
@@ -1067,11 +1067,11 @@ impl Socket for UnixDatagramSocket {
         let msg = _msg;
 
         // Gather payload.
-        let iovs = unsafe { IoVecs::from_user(msg.msg_iov, msg.msg_iovlen, false)? };
+        let iovs = IoVecs::from_user(msg.msg_iov, msg.msg_iovlen)?;
         let buf = iovs.gather()?;
 
         // Resolve destination.
-        let connected_send = msg.msg_name.is_null();
+        let connected_send = msg.msg_name == 0;
         let target_addr = if !connected_send {
             let endpoint = crate::net::posix::SockAddr::to_endpoint(
                 msg.msg_name as *const crate::net::posix::SockAddr,
@@ -1089,7 +1089,7 @@ impl Socket for UnixDatagramSocket {
         // Parse SCM_RIGHTS / SCM_CREDENTIALS from msg_control.
         let mut rights_files: Vec<Arc<File>> = Vec::new();
         let mut force_creds = false;
-        if !msg.msg_control.is_null() && msg.msg_controllen != 0 {
+        if msg.msg_control != 0 && msg.msg_controllen != 0 {
             if msg.msg_controllen < core::mem::size_of::<Cmsghdr>() {
                 return Err(SystemError::EINVAL);
             }

@@ -119,7 +119,7 @@ pub(super) fn do_recvmsg_with_sock(
     let mut kmsg = reader.buffer_protected(0)?.read_one::<MsgHdr>(0)?;
 
     // Import the destination once; protocol owners scatter the selected payload.
-    let iovs = unsafe { IoVecs::from_user(kmsg.msg_iov, kmsg.msg_iovlen, true)? };
+    let iovs = IoVecs::from_user(kmsg.msg_iov, kmsg.msg_iovlen)?;
 
     // Honor O_NONBLOCK set via fcntl(F_SETFL) by translating it to MSG_DONTWAIT.
     // `PMSG` is imported rather than spelled `socket::PMSG`, matching the other

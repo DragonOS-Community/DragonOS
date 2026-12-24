@@ -518,18 +518,18 @@ impl SockAddr {
 #[derive(Debug, Clone, Copy)]
 pub struct MsgHdr {
     /// 指向一个SockAddr结构体的指针
-    pub msg_name: *mut SockAddr,
+    pub msg_name: usize,
     /// SockAddr结构体的大小
     pub msg_namelen: u32,
     /// Padding to keep the same layout as Linux `struct msghdr` on 64-bit.
     #[cfg(target_pointer_width = "64")]
     pub _pad0: u32,
     /// scatter/gather array
-    pub msg_iov: *mut crate::filesystem::vfs::iov::IoVec,
+    pub msg_iov: usize,
     /// elements in msg_iov
     pub msg_iovlen: usize,
     /// 辅助数据
-    pub msg_control: *mut u8,
+    pub msg_control: usize,
     /// 辅助数据长度
     pub msg_controllen: usize,
     /// 接收到的消息的标志
@@ -539,4 +539,11 @@ pub struct MsgHdr {
     pub _pad1: i32,
 }
 
-// TODO: 从用户态读取MsgHdr，以及写入MsgHdr
+// Nested user addresses remain integers throughout header import.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(core::mem::size_of::<MsgHdr>() == 56);
+    assert!(core::mem::offset_of!(MsgHdr, msg_iov) == 16);
+    assert!(core::mem::offset_of!(MsgHdr, msg_control) == 32);
+    assert!(core::mem::offset_of!(MsgHdr, msg_flags) == 48);
+};

@@ -230,13 +230,13 @@ impl PacketSocket {
         flags: PMSG,
     ) -> Result<usize, SystemError> {
         Self::validate_send_flags(flags)?;
-        let iovs = unsafe { IoVecs::from_user(msg.msg_iov, msg.msg_iovlen, false)? };
+        let iovs = IoVecs::from_user(msg.msg_iov, msg.msg_iovlen)?;
         let total = iovs.total_len();
         if total == usize::MAX {
             return Err(SystemError::EMSGSIZE);
         }
         // A partial user copy is not a shorter datagram.
-        let dest = if !msg.msg_name.is_null() && msg.msg_namelen > 0 {
+        let dest = if msg.msg_name != 0 && msg.msg_namelen > 0 {
             let endpoint = SockAddr::to_endpoint(msg.msg_name as *const SockAddr, msg.msg_namelen)?;
             Some(Self::endpoint_to_sockaddr(&endpoint)?)
         } else {

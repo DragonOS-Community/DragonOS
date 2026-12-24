@@ -8,9 +8,7 @@ use crate::{
     filesystem::vfs::{file::File, MAX_RW_COUNT},
     mm::{access_ok, allocation::MemoryAllocationError, VirtAddr},
     process::ProcessManager,
-    syscall::user_access::{
-        copy_from_user_protected, copy_to_user_protected, user_accessible_len, UserBufferReader,
-    },
+    syscall::user_access::{copy_from_user_protected, copy_to_user_protected, user_accessible_len},
 };
 
 /// Linux UIO_MAXIOV: maximum number of iovec structures per syscall
@@ -19,10 +17,12 @@ const IOV_MAX: usize = 1024;
 #[derive(Debug, Clone, Copy)]
 pub struct IoVec {
     /// 缓冲区的起始地址
-    pub iov_base: *mut u8,
+    pub iov_base: usize,
     /// 缓冲区的长度
     pub iov_len: usize,
 }
+
+const _: () = assert!(core::mem::size_of::<IoVec>() == 2 * core::mem::size_of::<usize>());
 
 // A CPU metadata allocation budget, independent of page-table geometry.
 // Each chunk is one order-0 page on the supported x86_64/RISC-V MM backends.
@@ -62,7 +62,7 @@ impl IoVecs {
                 KernelByteKind::SlabUnreclaimable,
                 remaining.min(ITEMS_PER_CHUNK),
                 IoVec {
-                    iov_base: core::ptr::null_mut(),
+                    iov_base: 0,
                     iov_len: 0,
                 },
             )?);
@@ -94,32 +94,10 @@ impl IoVecs {
             .expect("allocated iovec chunk")[index % ITEMS_PER_CHUNK]
     }
 
-    /// Constructs `IoVecs` from an array of `IoVec` in userspace.
-    ///
-    /// # Arguments
-    ///
-    /// * `iov` - Pointer to the array of `IoVec` in userspace
-    /// * `iovcnt` - Number of `IoVec` elements in the array
-    /// * `readv` - Whether this is for the `readv` syscall (true = check write permission)
-    ///
-    /// # Returns
-    ///
-    /// Returns `Ok(IoVecs)` on success, or `Err(SystemError)` if any error occurs.
-    ///
-    /// # Safety
-    ///
-    /// This function is unsafe because it operates on raw pointers from userspace.
-    /// The caller must ensure:
-    /// - The pointer `iov` is valid and points to at least `iovcnt` valid `IoVec` structures
-    ///
-    /// The copied metadata is retained once imported; userspace may race with
-    /// the copy, as with Linux import_iovec(), but cannot modify the snapshot.
+    /// Import a numeric user address into an owned snapshot. Payload access
+    /// stays deferred to the operation that consumes the vectors.
     #[inline(never)]
-    pub unsafe fn from_user(
-        iov: *const IoVec,
-        iovcnt: usize,
-        _readv: bool,
-    ) -> Result<Self, SystemError> {
+    pub fn from_user(iov: usize, iovcnt: usize) -> Result<Self, SystemError> {
         if iovcnt > IOV_MAX {
             return Err(SystemError::EINVAL);
         }
@@ -132,12 +110,11 @@ impl IoVecs {
         let elem_size = core::mem::size_of::<IoVec>();
         let total_bytes = iovcnt.checked_mul(elem_size).ok_or(SystemError::EINVAL)?;
 
-        // Only does range check (user range) here.
-        let iovs_reader =
-            UserBufferReader::new(iov, total_bytes, true).map_err(|_| SystemError::EFAULT)?;
-
-        // Use exception-table protected copy to avoid kernel faults when userspace pointer is bad.
-        let iovs_buf = iovs_reader.buffer_protected(0)?;
+        let iovs_buf = crate::syscall::user_buffer::UserBuffer::new_protected(
+            iov as *mut IoVec,
+            total_bytes,
+            true,
+        )?;
 
         // Prepare all owned storage before copying any userspace metadata.
         // Failed partial allocations drop before recovery; completed snapshots
@@ -162,8 +139,7 @@ impl IoVecs {
         }
         let mut remaining = MAX_RW_COUNT;
         for one in slices.iter_mut() {
-            access_ok(VirtAddr::new(one.iov_base as usize), one.iov_len)
-                .map_err(|_| SystemError::EFAULT)?;
+            access_ok(VirtAddr::new(one.iov_base), one.iov_len).map_err(|_| SystemError::EFAULT)?;
             one.iov_len = one.iov_len.min(remaining);
             remaining -= one.iov_len;
         }
@@ -206,7 +182,7 @@ impl IoVecs {
             if len == 0 {
                 continue;
             }
-            let base = VirtAddr::new(iov.iov_base as usize);
+            let base = VirtAddr::new(iov.iov_base);
             // 检查从 iov_base 开始有多少 bytes 在 vma 内部且实际可以访问
             let accessible = user_accessible_len(base, len, false /* read */);
 
@@ -291,7 +267,7 @@ impl IoVecs {
                 continue;
             }
 
-            let base = VirtAddr::new(iov.iov_base as usize);
+            let base = VirtAddr::new(iov.iov_base);
             let accessible = user_accessible_len(base, want, true /*write*/);
             if accessible == 0 {
                 if !written_any {

@@ -518,12 +518,12 @@ impl RawSocket {
         flags: PMSG,
     ) -> Result<usize, SystemError> {
         // Gather payload.
-        let iovs = unsafe { IoVecs::from_user(msg.msg_iov, msg.msg_iovlen, false)? };
+        let iovs = IoVecs::from_user(msg.msg_iov, msg.msg_iovlen)?;
         let buf = iovs.gather()?;
 
         // Parse destination address if provided.
         let mut scope_oif = None;
-        let mut to_ip: Option<IpAddress> = if msg.msg_name.is_null() {
+        let mut to_ip: Option<IpAddress> = if msg.msg_name == 0 {
             None
         } else {
             let ep = SockAddr::to_endpoint(msg.msg_name as *const SockAddr, msg.msg_namelen)?;
@@ -542,7 +542,7 @@ impl RawSocket {
         let mut ipv6_hop_limit = None;
         let is_ipv6 = self.is_ipv6();
 
-        if !msg.msg_control.is_null() && msg.msg_controllen != 0 {
+        if msg.msg_control != 0 && msg.msg_controllen != 0 {
             let reader =
                 UserBufferReader::new(msg.msg_control as *const u8, msg.msg_controllen, true)?;
             let mut cbuf = Vec::new();

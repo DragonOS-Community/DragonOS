@@ -72,7 +72,7 @@ impl ErrorQueueEntry {
         if copied < self.payload.len() {
             msg.msg_flags |= PMSG::TRUNC.bits() as i32;
         }
-        if !msg.msg_name.is_null() {
+        if msg.msg_name != 0 {
             msg.msg_namelen = self
                 .destination_endpoint()
                 .write_to_user_msghdr(msg.msg_name, msg.msg_namelen)?;

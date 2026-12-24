@@ -45,7 +45,7 @@ impl Syscall for SysPwriteVHandle {
         // Positional capability precedes importing even the iov metadata.
         // WRITE/CAN_WRITE are checked after import, inside the File entry.
         file.verify_pwrite_access()?;
-        let iovecs = unsafe { IoVecs::from_user(iov, iov_count, false) }?;
+        let iovecs = IoVecs::from_user(iov as usize, iov_count)?;
         file.pwrite_user_vectored(offset as usize, &iovecs)
     }
 

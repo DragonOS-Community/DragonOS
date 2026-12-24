@@ -52,7 +52,7 @@ impl Syscall for SysWriteVHandle {
             return Err(SystemError::EBADF);
         }
         // 将用户态传入的数据结构 `IoVecs` 重新在内核上构造
-        let iovecs = unsafe { IoVecs::from_user(iov, count, false) }?;
+        let iovecs = IoVecs::from_user(iov as usize, count)?;
         file.write_user_vectored(&iovecs)
     }
 

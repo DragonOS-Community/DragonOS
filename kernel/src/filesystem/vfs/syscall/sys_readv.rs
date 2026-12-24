@@ -72,7 +72,7 @@ pub(super) fn readv_from_user_with_flags(
         return Err(SystemError::EBADF);
     }
     let _position = file.lock_position();
-    let iovecs = unsafe { IoVecs::from_user(iov, count, true) }?;
+    let iovecs = IoVecs::from_user(iov as usize, count)?;
 
     read_iovecs(file.as_ref(), &iovecs, flags)
 }
@@ -163,7 +163,7 @@ pub(super) fn read_iovecs_at(
             let remain_iov = want - copied_this_iov;
             let chunk_len = core::cmp::min(MAX_CHUNK, remain_iov);
 
-            let current_base = one.iov_base as usize + copied_this_iov;
+            let current_base = one.iov_base + copied_this_iov;
 
             let kbuf = match scratch.prepare(chunk_len) {
                 Ok(buffer) => buffer,
@@ -231,7 +231,7 @@ fn readv_user_chunks(
             continue;
         }
 
-        let mut user_buffer = unsafe { UserBuffer::new(VirtAddr::new(one.iov_base as usize), len) };
+        let mut user_buffer = unsafe { UserBuffer::new(VirtAddr::new(one.iov_base), len) };
         let read = match position {
             Some(offset) => {
                 file.pread_user_syscall_chunk(offset + total_read, len, &mut user_buffer)

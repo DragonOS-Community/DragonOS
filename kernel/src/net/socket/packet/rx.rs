@@ -1053,7 +1053,7 @@ impl PacketSocket {
         let packet = self.wait_dequeue(flags)?;
         let mut dst = crate::syscall::user_buffer::UserBuffer::new_vectored(iovs, capacity);
         let copy_len = super::super::recv_buffer::copy_record(&mut dst, &packet.data)?;
-        if !msg.msg_name.is_null() {
+        if msg.msg_name != 0 {
             let full = core::mem::size_of::<SockAddrLl>();
             let n = (msg.msg_namelen as usize).min(full);
             let mut addr = [0; 8];

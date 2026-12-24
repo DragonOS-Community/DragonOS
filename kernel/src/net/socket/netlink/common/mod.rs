@@ -498,7 +498,7 @@ where
         iovs.scatter_exact(&bytes[..copy_len])?;
         let endpoint: Endpoint = P::message_source(&packet).into();
 
-        if !msg.msg_name.is_null() {
+        if msg.msg_name != 0 {
             let actual_len = endpoint.write_to_user_msghdr(msg.msg_name, msg.msg_namelen)?;
             msg.msg_namelen = actual_len;
         } else {
@@ -598,10 +598,10 @@ where
     }
 
     fn send_msg(&self, msg: &crate::net::posix::MsgHdr, flags: PMSG) -> Result<usize, SystemError> {
-        let iovs = unsafe { IoVecs::from_user(msg.msg_iov, msg.msg_iovlen, false)? };
+        let iovs = IoVecs::from_user(msg.msg_iov, msg.msg_iovlen)?;
         self.check_send_len(iovs.total_len())?;
         let data = iovs.gather()?;
-        let sent = if msg.msg_name.is_null() || msg.msg_namelen == 0 {
+        let sent = if msg.msg_name == 0 || msg.msg_namelen == 0 {
             self.try_send_vec(data, None, flags)?
         } else {
             let endpoint = SockAddr::to_endpoint(msg.msg_name as *const SockAddr, msg.msg_namelen)?;

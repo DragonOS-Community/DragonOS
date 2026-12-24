@@ -192,6 +192,7 @@ impl State {
         }
     }
 
+    #[inline]
     fn arithmetic(&mut self, slot: &Slot, tracing: bool) -> Result<(), ErrorKind> {
         let code = slot[0];
         let dst = usize::from(slot[1] & 15);
@@ -199,6 +200,12 @@ impl State {
         if matches!(code, 0xb7 | 0xbf) && off(slot) == 0 {
             return self.write(dst, rhs);
         }
+        self.evaluate_alu(slot, tracing, rhs)
+    }
+
+    fn evaluate_alu(&mut self, slot: &Slot, tracing: bool, rhs: Reg) -> Result<(), ErrorKind> {
+        let code = slot[0];
+        let dst = usize::from(slot[1] & 15);
         let lhs = if code & 0xf0 == 0xb0 {
             Reg::Scalar(None)
         } else {
@@ -581,6 +588,9 @@ fn run(bytes: &[u8], program: Program<'_>, budget: &mut Budget) -> Result<(), Ve
     }
     let mut pc = 0;
     let mut has_calls = false;
+    // An exit preceded only by fall-through instructions has exactly one
+    // path. Prove this while decoding, including all wide continuations.
+    let mut linear = slots[slots.len() - 1][0] == 0x95;
     while pc < slots.len() {
         let invalid = |_| VerifyError {
             pc,
@@ -592,17 +602,22 @@ fn run(bytes: &[u8], program: Program<'_>, budget: &mut Budget) -> Result<(), Ve
                 .map_err(|kind| VerifyError { pc, kind })?;
             pc += 2;
         } else {
-            has_calls |= slots[pc][0] == 0x85 && slots[pc][1] >> 4 == 1;
+            if matches!(slots[pc][0] & 7, 5 | 6) {
+                linear &= pc + 1 == slots.len();
+                has_calls |= slots[pc][0] == 0x85 && slots[pc][1] >> 4 == 1;
+            }
             pc += 1;
         }
     }
-    flow::check(
-        slots,
-        budget.limit,
-        &mut budget.stats.peak_heap_bytes,
-        matches!(program, Program::Trace(_)),
-        has_calls,
-    )?;
+    if !linear {
+        flow::check(
+            slots,
+            budget.limit,
+            &mut budget.stats.peak_heap_bytes,
+            matches!(program, Program::Trace(_)),
+            has_calls,
+        )?;
+    }
     let mut pending = Pending::default();
     let mut suspended = Pending::default();
     let mut caller: Option<Caller> = None;
@@ -945,6 +960,8 @@ mod tests {
             (&[jump, wide, [0; 8], EXIT][..], ErrorKind::InvalidTarget),
             (&[ZERO, EXIT, EXIT][..], ErrorKind::Unreachable),
             (&[ZERO][..], ErrorKind::InvalidTarget),
+            (&[wide, [0; 8]][..], ErrorKind::InvalidTarget),
+            (&[wide, [0; 8], EXIT, EXIT][..], ErrorKind::Unreachable),
         ] {
             assert_eq!(
                 analyze_scalar(prog.as_flattened(), 1024).unwrap_err().kind,

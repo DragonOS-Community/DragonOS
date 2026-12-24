@@ -199,7 +199,7 @@ impl State {
         let code = slot[0];
         let dst = usize::from(slot[1] & 15);
         let rhs = self.source(slot)?;
-        if code == 0xbf && off(slot) == 0 {
+        if matches!(code, 0xb7 | 0xbf) && off(slot) == 0 {
             return self.write(dst, rhs);
         }
         let lhs = if code & 0xf0 == 0xb0 {
@@ -645,25 +645,27 @@ fn run(bytes: &[u8], program: Program<'_>, budget: &mut Budget) -> Result<(), Ve
             pc = target;
             continue;
         }
-        let candidates = pending
-            .0
-            .iter()
-            .rev()
-            .take_while(|(target, _)| *target == pc);
-        if let Some(offset) = Pending::compatible(
-            candidates,
-            &current,
-            Branch::Plain,
-            separate_buffers,
-            budget,
-        )
-        .map_err(fail)?
-        {
-            // Both positions have the same PC, preserving queue order.
-            let index = pending.0.len() - 1 - offset;
-            let (_, incoming) = pending.0.swap_remove_back(index).unwrap();
-            current.join(&incoming, Branch::Plain).map_err(fail)?;
-            incoming.stack.release(budget);
+        if pending.0.back().is_some_and(|(target, _)| *target == pc) {
+            let candidates = pending
+                .0
+                .iter()
+                .rev()
+                .take_while(|(target, _)| *target == pc);
+            if let Some(offset) = Pending::compatible(
+                candidates,
+                &current,
+                Branch::Plain,
+                separate_buffers,
+                budget,
+            )
+            .map_err(fail)?
+            {
+                // Both positions have the same PC, preserving queue order.
+                let index = pending.0.len() - 1 - offset;
+                let (_, incoming) = pending.0.swap_remove_back(index).unwrap();
+                current.join(&incoming, Branch::Plain).map_err(fail)?;
+                incoming.stack.release(budget);
+            }
         }
         // All leaf exits join at a synthetic target past the final slot.
         // The structural pass disallows nested calls and ordinary jumps here.
@@ -906,6 +908,21 @@ mod tests {
                 kind: ErrorKind::AccessDenied
             })
         );
+    }
+
+    #[test]
+    fn mov_immediate_extends_to_the_instruction_width() {
+        // Only MOV64 sign-extends -1 to match the 64-bit comparison.
+        let mut program = [
+            [0xb7, 0, 0, 0, 0xff, 0xff, 0xff, 0xff],
+            [0x15, 0, 1, 0, 0xff, 0xff, 0xff, 0xff],
+            ZERO,
+            EXIT,
+        ];
+        let steps = |p: &[Slot]| analyze_scalar(p.as_flattened(), 1024).unwrap().processed;
+        assert_eq!(steps(&program), 3);
+        program[0][0] = 0xb4;
+        assert_eq!(steps(&program), 4);
     }
 
     #[test]

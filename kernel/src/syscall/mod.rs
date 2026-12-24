@@ -70,6 +70,8 @@ impl Syscall {
         args: &[usize],
         frame: &mut TrapFrame,
     ) -> Result<usize, SystemError> {
+        #[cfg(all(target_arch = "x86_64", feature = "ebpf"))]
+        crate::perf::syscall_entry(syscall_num, args.len());
         let mut seccomp_args = [args[0], args[1], args[2], args[3], args[4], args[5]];
         let current_pcb = ProcessManager::current_pcb();
         let nr = syscall_num as u64;

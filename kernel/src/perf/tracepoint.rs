@@ -21,7 +21,9 @@ use {
 };
 
 pub struct TracepointPerfEvent {
-    _args: PerfProbeArgs,
+    #[cfg(all(target_arch = "x86_64", feature = "ebpf"))]
+    pub(super) subscription: Option<Arc<super::entry_probe::Subscription>>,
+    args: PerfProbeArgs,
     tp: &'static TracePoint,
     state: Mutex<PerfTracepointState>,
     enable_ref_held: AtomicBool,
@@ -35,7 +37,7 @@ struct PerfTracepointState {
 impl core::fmt::Debug for TracepointPerfEvent {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("TracepointPerfEvent")
-            .field("args", &self._args)
+            .field("args", &self.args)
             .field("tracepoint", &self.tp)
             .finish()
     }
@@ -43,11 +45,14 @@ impl core::fmt::Debug for TracepointPerfEvent {
 
 impl TracepointPerfEvent {
     pub fn new(args: PerfProbeArgs, tp: &'static TracePoint) -> TracepointPerfEvent {
+        let enabled = args.type_ == super::PERF_TYPE_KPROBE && !args.disabled;
         TracepointPerfEvent {
-            _args: args,
+            #[cfg(all(target_arch = "x86_64", feature = "ebpf"))]
+            subscription: None,
+            args,
             tp,
             state: Mutex::new(PerfTracepointState {
-                enabled: false,
+                enabled,
                 callbacks: Vec::new(),
             }),
             enable_ref_held: AtomicBool::new(false),
@@ -130,27 +135,50 @@ impl TracePointCallBackFunc for TracePointPerfCallBack {
 }
 
 impl PerfEventOps for TracepointPerfEvent {
+    #[cfg(all(target_arch = "x86_64", feature = "ebpf"))]
+    fn begin_release(&self) {
+        if let Some(subscription) = &self.subscription {
+            subscription.close();
+        }
+    }
+
     #[cfg(feature = "ebpf")]
     fn set_bpf_prog(&self, bpf_prog: Arc<File>) -> Result<(), MemoryAllocationError> {
         static CALLBACK_ID: AtomicUsize = AtomicUsize::new(0);
 
-        let bpf = BasicPerfEbpfCallBack::new(
-            &bpf_prog,
-            TraceEventKind::Tracepoint {
-                record_size: self.tp.fixed_size(),
-            },
-        )?;
-        let callback = Arc::try_new(TracePointPerfCallBack(bpf))
-            .map_err(|_| MemoryAllocationError::Physical)?;
-
-        let id = CALLBACK_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let mut state = self.state.lock();
+        let callback: Arc<dyn TracePointCallBackFunc> = match self.args.type_ {
+            #[cfg(target_arch = "x86_64")]
+            super::PERF_TYPE_KPROBE => {
+                if !state.callbacks.is_empty() {
+                    return Err(SystemError::EEXIST.into());
+                }
+                let subscription = self.subscription.as_ref().ok_or(SystemError::EINVAL)?;
+                let program = BasicPerfEbpfCallBack::new(&bpf_prog, TraceEventKind::Kprobe)?;
+                subscription.callback(program)?
+            }
+            _ => {
+                let program = BasicPerfEbpfCallBack::new(
+                    &bpf_prog,
+                    TraceEventKind::Tracepoint {
+                        record_size: self.tp.fixed_size(),
+                    },
+                )?;
+                Arc::try_new(TracePointPerfCallBack(program))
+                    .map_err(|_| MemoryAllocationError::Physical)?
+            }
+        };
+        let id = CALLBACK_ID.fetch_add(1, Ordering::Relaxed);
         state
             .callbacks
             .try_reserve(1)
             .map_err(|_| SystemError::ENOMEM)?;
-        if state.enabled {
+        if self.enable_ref_held.load(Ordering::Acquire) {
             self.tp.register_raw_callback(id, callback.clone())?;
+        } else if state.enabled {
+            // An initially enabled function entry has no work until SET_BPF.
+            self.tp.enable_raw_callbacks(&[(id, callback.clone())])?;
+            self.enable_ref_held.store(true, Ordering::Release);
         }
 
         // Capacity was reserved before any external publication, so this cannot allocate.
@@ -175,6 +203,11 @@ impl PerfEventOps for TracepointPerfEvent {
         if state.enabled {
             return Ok(());
         }
+        #[cfg(all(target_arch = "x86_64", feature = "ebpf"))]
+        if self.subscription.is_some() && state.callbacks.is_empty() {
+            state.enabled = true;
+            return Ok(());
+        }
         self.tp.enable_raw_callbacks(&state.callbacks)?;
         state.enabled = true;
         self.enable_ref_held.store(true, Ordering::Release);
@@ -186,14 +219,16 @@ impl PerfEventOps for TracepointPerfEvent {
         if !state.enabled {
             return Ok(());
         }
-        self.tp.disable_raw_callbacks(&state.callbacks)?;
+        if self.enable_ref_held.load(Ordering::Acquire) {
+            self.tp.disable_raw_callbacks(&state.callbacks)?;
+        }
         state.enabled = false;
         self.enable_ref_held.store(false, Ordering::Release);
         Ok(())
     }
 
     fn readable(&self) -> bool {
-        true
+        self.args.type_ != super::PERF_TYPE_KPROBE
     }
 }
 

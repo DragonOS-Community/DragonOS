@@ -6,7 +6,12 @@ mod bpf;
 mod ebpf;
 #[cfg(feature = "ebpf")]
 use ebpf::{BasicPerfEbpfCallBack, TraceEventKind};
+#[cfg(target_arch = "x86_64")]
+mod entry_probe;
+#[cfg(not(target_arch = "x86_64"))]
 mod kprobe;
+#[cfg(all(target_arch = "x86_64", feature = "ebpf"))]
+pub(crate) use entry_probe::syscall_entry;
 pub(crate) mod release;
 mod sys_perf_event_open;
 mod tracepoint;
@@ -446,6 +451,9 @@ pub fn perf_event_open(
         // Dynamic software PMUs are routed solely by their sysfs-advertised
         // type. Probe names and paths are data, never dispatch metadata.
         PERF_TYPE_KPROBE => {
+            #[cfg(target_arch = "x86_64")]
+            let kprobe_event = entry_probe::open(args)?;
+            #[cfg(not(target_arch = "x86_64"))]
             let kprobe_event = kprobe::perf_event_open_kprobe(args)?;
             Box::new(kprobe_event)
         }

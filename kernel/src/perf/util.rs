@@ -86,6 +86,38 @@ pub enum PerfProbeConfig {
 }
 
 impl PerfProbeArgs {
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn validate_probe_scope(&self) -> Result<(), SystemError> {
+        use crate::smp::cpu::{smp_cpu_manager, ProcessorId};
+        // Linux perf accepts task events with cpu=-1 or a concrete CPU, and CPU
+        // events only with a concrete CPU. Values below -1 are never meaningful.
+        if self.pid < -1
+            || self.cpu < -1
+            || (self.pid == -1 && self.cpu == -1)
+            || (self.cpu >= 0
+                && smp_cpu_manager()
+                    .possible_cpus()
+                    .get(ProcessorId::new(self.cpu as u32))
+                    != Some(true))
+        {
+            return Err(SystemError::EINVAL);
+        }
+        // Linux checks CPU online state only for a per-CPU event (task == NULL),
+        // not for a task event constrained to one CPU. Keep the possible-CPU
+        // validation above so an out-of-range CPU remains EINVAL, while a real
+        // but offline per-CPU target reports ENODEV.
+        if self.pid == -1
+            && self.cpu >= 0
+            && !smp_cpu_manager().is_online_cpu(ProcessorId::new(self.cpu as u32))
+        {
+            return Err(SystemError::ENODEV);
+        }
+        if self.inherit || self.enable_on_exec || self.remove_on_exec {
+            return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
+        }
+        Ok(())
+    }
+
     pub fn try_from(
         attr: &perf_event_attr,
         pid: i32,

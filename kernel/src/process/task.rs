@@ -1089,7 +1089,6 @@ impl ProcessControlBlock {
         }
         pcb.sched_info()
             .sched_entity()
-            .force_mut()
             .set_pcb(Arc::downgrade(&pcb));
         // SAFETY: Neither stack is published yet. Only this constructor
         // accesses the reserved weak pointer slots until both are bound.

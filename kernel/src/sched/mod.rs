@@ -349,11 +349,6 @@ impl LoadWeight {
         self.inv_weight = 0;
     }
 
-    pub fn update_load_set(&mut self, weight: u64) {
-        self.weight = weight;
-        self.inv_weight = 0;
-    }
-
     /// Scaled fair class weight for a fair class priority.
     ///
     /// `prio` must be an internal priority in `[MAX_RT_PRIO, MAX_PRIO)`. The
@@ -364,9 +359,9 @@ impl LoadWeight {
     ///
     /// This is the single place that maps a priority to a scaled weight, so
     /// the assert and the table index cannot drift apart between the
-    /// assign-into-a-fresh-entity path ([`Self::set_load_weight_from_prio`])
+    /// assign-into-a-fresh-entity path ([`FairSchedEntity::set_load_weight_from_prio`])
     /// and the reweight-an-existing-entity path
-    /// ([`crate::sched::fair::CfsRunQueue::reweight_entity`]).
+    /// ([`crate::sched::fair::CfsState::reweight_entity`]).
     pub const fn weight_from_prio(prio: i32) -> u64 {
         assert!(
             prio >= MAX_RT_PRIO && prio < MAX_PRIO,
@@ -374,11 +369,6 @@ impl LoadWeight {
         );
         let index = (prio - MAX_RT_PRIO) as usize;
         Self::scale_load(Self::SCHED_PRIO_TO_WEIGHT[index])
-    }
-
-    /// Loads the fair class weight for a fair class priority.
-    pub fn set_load_weight_from_prio(&mut self, prio: i32) {
-        self.update_load_set(Self::weight_from_prio(prio));
     }
 
     /// ## 更新负载权重的倒数
@@ -509,25 +499,13 @@ pub struct CpuRunQueue {
     resched_ipi: AtomicU8,
 }
 
-/// Owns the lock until the queue transaction is complete.
-pub struct RunQueueGuard<'a> {
-    queue: &'a CpuRunQueue,
-    state: SpinLockGuard<'a, RunQueueState>,
-}
-
-impl RunQueueGuard<'_> {
-    #[inline]
-    pub fn locked(&mut self) -> LockedRunQueue<'_> {
-        LockedRunQueue {
-            queue: self.queue,
-            state: &mut self.state,
-        }
-    }
-}
+mod ownership;
+use ownership::QueueKey;
+pub use ownership::RunQueueGuard;
 
 /// The guard lends the stable identity and unique state for one transaction.
 pub struct LockedRunQueue<'a> {
-    queue: &'a CpuRunQueue,
+    key: QueueKey<'a>,
     state: &'a mut RunQueueState,
 }
 
@@ -539,7 +517,7 @@ impl core::ops::Deref for LockedRunQueue<'_> {
     type Target = CpuRunQueue;
 
     fn deref(&self) -> &CpuRunQueue {
-        self.queue
+        self.key.queue()
     }
 }
 
@@ -612,23 +590,6 @@ impl CpuRunQueue {
                 current: None,
                 idle: Weak::new(),
             }),
-        }
-    }
-
-    /// Mask local interrupts until the queue transaction ends.
-    pub fn self_lock(&self) -> RunQueueGuard<'_> {
-        RunQueueGuard {
-            queue: self,
-            state: self.lock.lock_irqsave(),
-        }
-    }
-
-    fn lock_irq_disabled(&self) -> RunQueueGuard<'_> {
-        debug_assert!(!CurrentIrqArch::is_irq_enabled());
-        // SAFETY: Scheduler transactions release the rq before restoring IRQs.
-        RunQueueGuard {
-            queue: self,
-            state: unsafe { self.lock.lock_irq_disabled() },
         }
     }
 
@@ -738,10 +699,8 @@ impl LockedRunQueue<'_> {
     /// elapsed task time against the same rq clock used by the other classes.
     fn account_stop_runtime(&self, task: &ProcessControlBlock) {
         let se = task.sched_info().sched_entity();
-        let delta = self.state.clock_task.saturating_sub(se.exec_start);
-        let se = se.force_mut();
-        se.exec_start = self.state.clock_task;
-        se.sum_exec_runtime += delta;
+        let delta = self.state.clock_task.saturating_sub(se.exec_start());
+        se.charge_runtime(self.state.clock_task, delta);
         task.add_sum_exec_runtime(delta);
         task.account_cgroup_runtime(delta);
     }
@@ -765,9 +724,10 @@ impl LockedRunQueue<'_> {
         pcb: &Arc<ProcessControlBlock>,
     ) {
         match class {
-            SchedClass::Stop => {
-                pcb.sched_info().sched_entity().force_mut().exec_start = self.state.clock_task
-            }
+            SchedClass::Stop => pcb
+                .sched_info()
+                .sched_entity()
+                .set_exec_start(self.state.clock_task),
             SchedClass::Realtime => RealtimeScheduler::set_next_task(self, pcb),
             SchedClass::Fair => CompletelyFairScheduler::set_next_task(self, pcb),
             SchedClass::Idle => {}
@@ -828,7 +788,13 @@ impl LockedRunQueue<'_> {
         // request entirely and so does this.
         if new_class == SchedClass::Fair
             && new_prio > old_prio
-            && pcb.sched_info().sched_entity().cfs_rq().nr_running() > 1
+            && pcb
+                .sched_info()
+                .sched_entity()
+                .cfs_rq()
+                .read(self.key)
+                .nr_running()
+                > 1
         {
             self.resched_current();
         }
@@ -1132,7 +1098,7 @@ impl LockedRunQueue<'_> {
             && !(prev.sched_info().sched_class() == SchedClass::Realtime
                 && self.state.rt.is_throttled())
             && !(prev.sched_info().sched_class() == SchedClass::Fair
-                && CompletelyFairScheduler::task_throttled(prev))
+                && CompletelyFairScheduler::task_throttled(self, prev))
         {
             next = Some(prev.clone());
         }
@@ -1585,13 +1551,10 @@ pub fn sched_fork(pcb: &Arc<ProcessControlBlock>) -> Result<(), SystemError> {
 
     pcb.sched_info()
         .sched_entity()
-        .force_mut()
-        .load
         .set_load_weight_from_prio(fork_static_prio);
 
     pcb.sched_info()
         .sched_entity()
-        .force_mut()
         .init_entity_runnable_average();
 
     Ok(())
@@ -1807,7 +1770,7 @@ pub fn sched_init() {
     let mut cpu_runqueue = Vec::with_capacity(PerCpu::MAX_CPU_NUM as usize);
     for cpu in 0..PerCpu::MAX_CPU_NUM as usize {
         let rq = Arc::new(CpuRunQueue::new(ProcessorId::new(cpu as u32)));
-        rq.cfs.force_mut().set_rq(Arc::downgrade(&rq));
+        rq.cfs.init(Arc::downgrade(&rq), fair::CfsState::new());
         cpu_runqueue.push(rq);
     }
 

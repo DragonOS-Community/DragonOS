@@ -463,8 +463,6 @@ impl ProcessManager {
                 // weight here would give it the wrong CPU share on return.
                 pcb.sched_info()
                     .sched_entity()
-                    .force_mut()
-                    .load
                     .set_load_weight_from_prio(pcb.sched_info().static_prio());
                 if account_class_change {
                     crate::sched::fair::CompletelyFairScheduler::switched_to_fair(rq, pcb);
@@ -549,8 +547,6 @@ impl ProcessManager {
             pcb.sched_info().set_normal_prio(new_static_prio);
             pcb.sched_info()
                 .sched_entity()
-                .force_mut()
-                .load
                 .set_load_weight_from_prio(new_static_prio);
             return Ok(());
         }
@@ -573,13 +569,7 @@ impl ProcessManager {
             // `lag_i = w_i * (V - v_i)`. A task reaches this state from `fork()`
             // carrying the zero-initial `vlag`, so this preserves the invariant
             // rather than moving today's value.
-            let se_mut = se.force_mut();
-            se_mut.vlag = se_mut.vlag * se_mut.load.weight as i64 / weight as i64;
-            se_mut.load.update_load_set(weight);
-            let divider = se_mut.avg.get_pelt_divider();
-            se_mut.avg.load_avg = LoadWeight::scale_load_down(weight) as usize
-                * se_mut.avg.load_sum as usize
-                / divider;
+            se.reweight_detached(weight);
 
             pcb.sched_info().set_static_prio(new_static_prio);
             pcb.sched_info().set_normal_prio(new_static_prio);
@@ -620,7 +610,7 @@ impl ProcessManager {
         if reweight {
             let se = pcb.sched_info().sched_entity();
             let weight = LoadWeight::weight_from_prio(new_static_prio);
-            // The reweight below is a raw write into the entity, so the lock
+            // Reweighting changes the timeline and PELT together, so the lock
             // the caller holds is only the right serialization point if the
             // entity really belongs to it.
             debug_assert!(
@@ -629,7 +619,7 @@ impl ProcessManager {
             );
             // Safe because the caller holds this runqueue's lock, which is the
             // serialization point for the entity's weight.
-            se.cfs_rq().force_mut().reweight_entity(rq, &se, weight);
+            se.cfs_rq().reweight(rq, &se, weight);
         }
 
         if queued {

@@ -415,6 +415,9 @@ pub enum FilePrivateData {
     Namespace(NamespaceFilePrivateData),
     /// Socket file created by socket syscalls (not by VFS open(2)).
     SocketCreate,
+    /// Anonymous map file created by BPF_MAP_CREATE.
+    #[cfg(feature = "ebpf")]
+    BpfMapCreate,
     /// FUSE file private data.
     Fuse(FuseFilePrivateData),
     /// OverlayFS per-open backing file private data.

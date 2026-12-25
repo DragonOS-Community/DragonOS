@@ -1042,27 +1042,6 @@ impl JournalTransactionCore {
                 poisoned: false,
             }
         })?;
-        let scratch_blocks = encoded
-            .len()
-            .max(images.len())
-            .min(MAX_COALESCED_WRITE_BLOCKS);
-        let scratch_capacity =
-            scratch_blocks
-                .checked_mul(BLOCK_SIZE)
-                .ok_or_else(|| CommitError {
-                    error: Ext4Error::new(ErrCode::E2BIG),
-                    failure: CommitFailure::BeforeCommit,
-                    poisoned: false,
-                })?;
-        let mut write_scratch = Vec::new();
-        write_scratch
-            .try_reserve_exact(scratch_capacity)
-            .map_err(|_| CommitError {
-                error: Ext4Error::new(ErrCode::ENOMEM),
-                failure: CommitFailure::BeforeCommit,
-                poisoned: false,
-            })?;
-
         // Preserve bytes outside the 1024-byte superblock once, before the
         // first write. Neither active nor clean tail updates may allocate a
         // block by calling read_block after the journal becomes active.
@@ -1090,6 +1069,11 @@ impl JournalTransactionCore {
         let clean_sb_block = Block::new(mapping[0], clean_sb_block);
         let commit_logical = *positions.last().unwrap();
         let commit_block = Block::new(mapping[commit_logical as usize], commit);
+
+        // Allocate optional scratch last so it never competes with the
+        // buffers needed to complete both superblock updates.
+        let (mut write_scratch, scratch_blocks) =
+            write_scratch_for(encoded.len().max(images.len()));
 
         // Publish an active tail before log payload.  Recovery may safely scan
         // an empty/uncommitted transaction after a crash at this point.
@@ -1394,11 +1378,20 @@ pub(super) fn write_private_blocks<'a>(
         }
         next_home = home.checked_add(1);
     }
+    let (mut scratch, limit) = write_scratch_for(longest);
+    write_contiguous_blocks(device, blocks, &mut scratch, limit)
+}
+
+/// Coalescing is optional. A fragmented allocator may still have enough
+/// individual pages to finish an already accepted transaction.
+fn write_scratch_for(blocks: usize) -> (Vec<u8>, usize) {
+    let limit = blocks.clamp(1, MAX_COALESCED_WRITE_BLOCKS);
     let mut scratch = Vec::new();
-    if longest > 1 && scratch.try_reserve_exact(longest * BLOCK_SIZE).is_err() {
-        longest = 1;
+    if limit > 1 && scratch.try_reserve_exact(limit * BLOCK_SIZE).is_ok() {
+        (scratch, limit)
+    } else {
+        (scratch, 1)
     }
-    write_contiguous_blocks(device, blocks, &mut scratch, longest)
 }
 
 fn write_contiguous_blocks<'a>(
@@ -2394,7 +2387,8 @@ pub(super) mod tests {
         let allocations = scope.attempts();
         drop(scope);
         result.unwrap();
-        assert!(allocations > 0);
+        assert!(allocations > 1);
+        let coalesced_writes = device.writes.load(Ordering::SeqCst);
 
         for fail_at in 0..allocations {
             let device = AllocationDevice::new(false);
@@ -2402,7 +2396,19 @@ pub(super) mod tests {
             let transaction = allocation_test_transaction(&core);
             let scope = crate::test_allocator::FailureScope::new(fail_at);
             let result = transaction.commit(&device, &publisher);
+            let attempts = scope.attempts();
             drop(scope);
+            // The last allocation only joins adjacent writes. Losing it
+            // must preserve the transaction and all persistence barriers.
+            if fail_at == allocations - 1 {
+                result.unwrap();
+                assert_eq!(attempts, allocations);
+                assert!(device.writes.load(Ordering::SeqCst) > coalesced_writes);
+                assert_eq!(device.flushes.load(Ordering::SeqCst), 5);
+                assert!(!device.corrupt_superblock_tail.load(Ordering::SeqCst));
+                assert!(!core.is_poisoned());
+                continue;
+            }
             let error = result.unwrap_err();
             assert_eq!(error.error.code(), ErrCode::ENOMEM, "allocation {fail_at}");
             assert_eq!(error.failure, CommitFailure::BeforeCommit);

@@ -274,7 +274,10 @@ impl IndexNode for KvmInstance {
                     false,
                     &crate::cgroup::memory::object_for_task(&current),
                 )?;
-                let ret = self.kvm.lock().create_vcpu(arg, storage, reservation);
+                // Both installation and cancellation take the sleeping fd-table lock.
+                // Keep the reservation outside the VM guard on every exit path.
+                let file = self.kvm.lock().create_vcpu(arg, storage)?;
+                let ret = Ok(reservation.commit_arc(file) as usize);
                 debug!("[KVM] create vcpu fd {ret:?}");
                 return ret;
             }

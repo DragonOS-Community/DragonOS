@@ -169,8 +169,7 @@ impl Vm {
         &mut self,
         id: usize,
         storage: crate::filesystem::vfs::file::PreparedFile,
-        reservation: crate::filesystem::vfs::fdtable::FdReservation<1>,
-    ) -> Result<usize, crate::mm::allocation::MemoryAllocationError> {
+    ) -> Result<Arc<File>, crate::mm::allocation::MemoryAllocationError> {
         self.validate_vcpu_id(id)?;
 
         let vcpu = self._create_vcpu(id)?;
@@ -186,9 +185,7 @@ impl Vm {
         self.vcpus.insert(self.online_vcpus, vcpu);
         self.created_vcpus += 1;
         self.online_vcpus += 1;
-        let fd = reservation.commit_arc(file);
-
-        Ok(fd as usize)
+        Ok(file)
     }
 
     /// ### 创建一个vcpu，并且初始化部分数据

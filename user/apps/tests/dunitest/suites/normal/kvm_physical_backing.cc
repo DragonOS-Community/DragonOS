@@ -8,6 +8,9 @@
 
 #if defined(__x86_64__)
 #include <linux/kvm.h>
+#include <dirent.h>
+#include <atomic>
+#include <thread>
 
 namespace {
 class KvmPhysicalBacking : public ::testing::Test {
@@ -41,6 +44,35 @@ TEST_F(KvmPhysicalBacking, RepeatedVcpuConstructionAndOwnerRelease) {
         EXPECT_EQ(close(vcpu), 0) << strerror(errno);
         EXPECT_EQ(close(vm), 0) << strerror(errno);
     }
+}
+TEST_F(KvmPhysicalBacking, PublishVcpuWhileEnumeratingDescriptors) {
+    std::atomic<bool> stop{false};
+    std::atomic<unsigned> scans{0};
+    std::thread reader([&] {
+        do {
+            DIR* dir = opendir("/proc/self/fd");
+            if (!dir) {
+                ADD_FAILURE() << strerror(errno);
+                break;
+            }
+            while (readdir(dir)) {}
+            closedir(dir);
+            ++scans;
+        } while (!stop.load());
+    });
+
+    for (int i = 0; i < 8; ++i) {
+        const int vm = ioctl(kvm_, KVM_CREATE_VM, 0);
+        EXPECT_GE(vm, 0) << strerror(errno);
+        if (vm < 0) break;
+        const int vcpu = ioctl(vm, KVM_CREATE_VCPU, 0);
+        EXPECT_GE(vcpu, 0) << strerror(errno);
+        if (vcpu >= 0) EXPECT_EQ(close(vcpu), 0);
+        EXPECT_EQ(close(vm), 0);
+    }
+    stop = true;
+    reader.join();
+    EXPECT_GT(scans.load(), 0u);
 }
 }  // namespace
 #else

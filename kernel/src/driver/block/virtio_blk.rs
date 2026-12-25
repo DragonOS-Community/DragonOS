@@ -1713,7 +1713,12 @@ fn bio_io_thread_loop(device_weak: Weak<VirtIOBlkDevice>) -> i32 {
                 let Some(bio) = bio_queue.pop() else {
                     break;
                 };
-                if let Err(error) = submit_bio_wait(&device, &bio) {
+                // Accepted I/O may be needed to free memory. This worker
+                // prepares descriptors in a different task from the issuer.
+                let result = crate::mm::allocator::reserve::with_reclaim_reserve(|| {
+                    submit_bio_wait(&device, &bio)
+                });
+                if let Err(error) = result {
                     device.complete_accounted_bio(&bio, Err(error));
                 }
                 processed += 1;

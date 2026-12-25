@@ -8,6 +8,7 @@ pub(crate) enum ReserveLevel {
     Kernel,
     User,
     OomExit,
+    Writeback,
     Reclaim,
 }
 
@@ -24,6 +25,8 @@ fn level_for_flags(flags: ProcessFlags, interrupt: bool) -> ReserveLevel {
     }
     if flags.contains(ProcessFlags::RECLAIM_RESERVE) {
         ReserveLevel::Reclaim
+    } else if flags.contains(ProcessFlags::WRITEBACK_RESERVE) {
+        ReserveLevel::Writeback
     } else if flags.contains(ProcessFlags::OOM_EXIT_RESERVE) {
         ReserveLevel::OomExit
     } else {
@@ -64,6 +67,12 @@ pub(crate) fn with_reclaim_reserve<R>(operation: impl FnOnce() -> R) -> R {
     with_reserve(ProcessFlags::RECLAIM_RESERVE, operation)
 }
 
+/// Async writeback prepares new requests. Leave the last reserve tier
+/// available to complete I/O on which these requests can depend.
+pub(crate) fn with_writeback_reserve<R>(operation: impl FnOnce() -> R) -> R {
+    with_reserve(ProcessFlags::WRITEBACK_RESERVE, operation)
+}
+
 /// Caller must establish the existing committed OOM-victim witness first.
 pub(crate) fn with_oom_exit_reserve<R>(operation: impl FnOnce() -> R) -> R {
     with_reserve(ProcessFlags::OOM_EXIT_RESERVE, operation)
@@ -82,10 +91,18 @@ pub(super) fn selftest() -> bool {
             && with_oom_exit_reserve(|| kernel_level() == ReserveLevel::Reclaim)
             && kernel_level() == ReserveLevel::Reclaim
     });
-    let both = ProcessFlags::RECLAIM_RESERVE | ProcessFlags::OOM_EXIT_RESERVE;
+    let writeback = with_writeback_reserve(|| {
+        kernel_level() == ReserveLevel::Writeback
+            && with_reclaim_reserve(|| kernel_level() == ReserveLevel::Reclaim)
+            && kernel_level() == ReserveLevel::Writeback
+    });
+    let scopes = ProcessFlags::RECLAIM_RESERVE
+        | ProcessFlags::OOM_EXIT_RESERVE
+        | ProcessFlags::WRITEBACK_RESERVE;
     nested
+        && writeback
         && ProcessManager::current_pcb().flags().load() == before
-        && level_for_flags(both, true) == ReserveLevel::Kernel
-        && !both.fork_inherited().intersects(both)
+        && level_for_flags(scopes, true) == ReserveLevel::Kernel
+        && !scopes.fork_inherited().intersects(scopes)
         && crate::mm::page::reclaim_io_admission_selftest()
 }

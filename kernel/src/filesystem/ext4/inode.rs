@@ -1011,8 +1011,15 @@ impl Ext4DelallocProgress {
             .map(|(failure, recorded)| {
                 let fs = inode.inner.lock().concret_fs();
                 let nojournal = !fs.fs.uses_journal();
-                let retryable = nojournal && !fs.fs.metadata_mutations_terminal();
-                let expected = (nojournal && (retryable || recorded)).then_some(observed);
+                // An unsubmitted allocation failure belongs to the current
+                // waiters. Do not permanently reject later writeback attempts.
+                let no_memory = matches!(
+                    failure,
+                    PageCacheWritebackProgressOutcome::Failed(SystemError::ENOMEM)
+                        | PageCacheWritebackProgressOutcome::FailedRecorded(SystemError::ENOMEM)
+                );
+                let retryable = (nojournal || no_memory) && !fs.fs.metadata_mutations_terminal();
+                let expected = (retryable || (nojournal && recorded)).then_some(observed);
                 let callbacks = progress.advance_outcome(&failure, retryable, expected);
                 (failure, callbacks, retryable)
             });

@@ -49,12 +49,12 @@ impl KernFSCallback for TimekeepingDirCallback {
 }
 
 #[derive(Debug)]
-struct TimekeepingSelftestCallback;
+struct TimekeepingSnapshot(fn() -> String);
 
-impl KernFSCallback for TimekeepingSelftestCallback {
+impl KernFSCallback for TimekeepingSnapshot {
     fn open(&self, mut data: KernCallbackData) -> Result<(), SystemError> {
         data.file_private_data_mut()
-            .replace(KernFilePrivateData::DebugTextSnapshot(run_selftests()));
+            .replace(KernFilePrivateData::DebugTextSnapshot((self.0)()));
         Ok(())
     }
 
@@ -146,7 +146,17 @@ pub fn init_debugfs_timekeeping() -> Result<(), SystemError> {
         InodeMode::S_IRUSR,
         Some(16 * 1024),
         None,
-        Some(&TimekeepingSelftestCallback),
+        Some(&TimekeepingSnapshot(run_selftests)),
+    )?;
+    #[cfg(target_arch = "x86_64")]
+    timekeeping_root.add_file(
+        "deadline_out_of_range".to_string(),
+        InodeMode::S_IRUSR,
+        Some(32),
+        None,
+        Some(&TimekeepingSnapshot(|| {
+            format!("{}\n", crate::time::deadline::out_of_range_count())
+        })),
     )?;
     Ok(())
 }

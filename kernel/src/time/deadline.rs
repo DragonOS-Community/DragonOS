@@ -655,6 +655,50 @@ pub(crate) fn kick_timer_owner(expire_jiffies: u64) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+static OUT_OF_RANGE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn out_of_range_count() -> u64 {
+    OUT_OF_RANGE.load(Ordering::Relaxed)
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Queue {
+    // Bound the device interval without changing the absolute event. The
+    // interrupt handler checks time again before delivering any callback.
+    fn device_delta(&self, next: u64, now: u64, counter: &AtomicU64) -> u64 {
+        let delta = next.saturating_sub(now).max(1);
+        let limit = if self.idle_wake.is_some() {
+            MAX_IDLE_NS
+        } else {
+            TICK_NS
+        };
+        if delta > limit {
+            counter.fetch_add(1, Ordering::Relaxed);
+            return limit;
+        }
+        delta
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn device_delta_selftest() -> bool {
+    let mut queue = Queue::new();
+    let count = AtomicU64::new(0);
+    queue.next_tick = TICK_NS + 1;
+    let delta = |q: &Queue, now| q.device_delta(q.next_deadline(), now, &count);
+    let active = delta(&queue, 1) == TICK_NS
+        && delta(&queue, TICK_NS + 2) == 1
+        && count.load(Ordering::Relaxed) == 0
+        && delta(&queue, 0) == TICK_NS
+        && count.load(Ordering::Relaxed) == 1;
+    queue.idle_wake = Some(MAX_IDLE_NS);
+    let idle = delta(&queue, 0) == MAX_IDLE_NS && count.load(Ordering::Relaxed) == 1;
+    queue.idle_wake = Some(u64::MAX);
+    active && idle && delta(&queue, 0) == MAX_IDLE_NS && count.load(Ordering::Relaxed) == 2
+}
+
 fn program_locked(cpu: ProcessorId, queue: &Queue) {
     program_next(
         cpu,
@@ -684,6 +728,9 @@ fn program_next(
         return;
     }
     let sample = sample();
+    #[cfg(target_arch = "x86_64")]
+    let delta = queue.device_delta(next, sample.monotonic, &OUT_OF_RANGE);
+    #[cfg(target_arch = "riscv64")]
     let delta = next.saturating_sub(sample.monotonic).max(1);
     #[cfg(target_arch = "x86_64")]
     crate::arch::driver::apic::apic_timer::program_deadline_delta(delta, sample.tsc);

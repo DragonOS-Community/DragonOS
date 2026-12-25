@@ -1084,6 +1084,17 @@ TEST(OomKiller, HeapDenialSelfVictimRetiresLargeAddressSpace) {
     ASSERT_TRUE(supported);
     ASSERT_GE(after, before);
     EXPECT_GE(after - before, 2ULL) << "GlobalAlloc and alloc_zeroed must both return null";
+
+    // The surviving task must still be able to allocate an inode, fd and page.
+    char path[] = "/tmp/oom-recovery-XXXXXX";
+    const int fd = mkstemp(path);
+    ASSERT_GE(fd, 0) << strerror(errno);
+    EXPECT_EQ(1, write(fd, "x", 1));
+    char value = 0;
+    EXPECT_EQ(1, pread(fd, &value, 1, 0));
+    EXPECT_EQ('x', value);
+    EXPECT_EQ(0, close(fd));
+    EXPECT_EQ(0, unlink(path));
 }
 
 TEST(OomKiller, HeapDenialOtherVictimAllowsProtectedTriggerRetry) {

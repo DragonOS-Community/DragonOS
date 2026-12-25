@@ -35,7 +35,7 @@ Workqueue 机制主要由以下三个组件构成：
 
 ```mermaid
 graph TD
-    User["调用者 (Driver/Interrupt)"] -->|schedule_work()| WQ[WorkQueue]
+    User["调用者 (Driver/Interrupt)"] -->|"schedule_work()"| WQ[WorkQueue]
     WQ -->|enqueue| Queue["待处理队列"]
     WQ -->|wakeup| Worker["Worker Thread"]
 

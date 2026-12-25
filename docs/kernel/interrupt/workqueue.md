@@ -35,7 +35,7 @@ The Workqueue mechanism primarily consists of the following three components:
 
 ```mermaid
 graph TD
-    User["Caller (Driver/Interrupt)"] -->|schedule_work()| WQ[WorkQueue]
+    User["Caller (Driver/Interrupt)"] -->|"schedule_work()"| WQ[WorkQueue]
     WQ -->|enqueue| Queue["Pending queue"]
     WQ -->|wakeup| Worker["Worker Thread"]
 

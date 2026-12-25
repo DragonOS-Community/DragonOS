@@ -547,6 +547,9 @@ pub enum PageCacheWritebackProgressOutcome {
     /// PageCache revalidates from that head; it never assumes later frozen
     /// pages were also cancelled.
     Cancelled,
+    /// The producer could not start I/O. Current waiters need the error,
+    /// but background reclaim can leave the data dirty for a later pass.
+    Retryable(SystemError),
     /// The backend cannot safely retry. PageCache must report the terminal
     /// error rather than turning it into another Deferred loop.
     Failed(SystemError),
@@ -862,6 +865,8 @@ pub enum PageCacheWritebackSubmitResult {
     /// Accepted; pages and exact-generation ownership remain in Writeback.
     Submitted(Arc<PageCacheWritebackCompletion>),
     Deferred(Arc<dyn PageCacheWritebackProgress>),
+    /// The token restored its private claim without publishing I/O.
+    Retryable(SystemError),
     /// Synchronous failure that has dependent waiters. PageCache records the
     /// error before returning the submission's storage to the backend.
     Failed {
@@ -2413,7 +2418,14 @@ impl PageCacheManager {
                 Self::finish_submitted_writeback(batch, Err(error.clone()), true);
                 Ok(WritebackSubmitOutcome::Failed(error))
             }
-            Err(error) => {
+            Ok(PageCacheWritebackSubmitResult::Retryable(error)) if submission_epoch.is_none() => {
+                // Return the start error to the caller without manufacturing
+                // a completion error. A tagged request still owes WAIT_AFTER
+                // a report, so it follows the recorded failure path below.
+                Self::defer_writeback_batch(batch);
+                Err(error)
+            }
+            Err(error) | Ok(PageCacheWritebackSubmitResult::Retryable(error)) => {
                 // Completion deliberately reports the supplied terminal
                 // error after it has restored every page to Dirty. That
                 // return value is not a second failure of cleanup: consume
@@ -3194,7 +3206,8 @@ impl PageCacheManager {
                         // promised progress.
                         progress.arm();
                         match progress.wait_for_progress() {
-                            PageCacheWritebackProgressOutcome::Failed(error) => {
+                            PageCacheWritebackProgressOutcome::Retryable(error)
+                            | PageCacheWritebackProgressOutcome::Failed(error) => {
                                 return Err(error.into());
                             }
                             PageCacheWritebackProgressOutcome::FailedRecorded(error) => {
@@ -4315,7 +4328,8 @@ impl PageCacheManager {
                         None,
                     );
                 }
-                PageCacheWritebackProgressOutcome::Failed(error) => {
+                PageCacheWritebackProgressOutcome::Retryable(error)
+                | PageCacheWritebackProgressOutcome::Failed(error) => {
                     match cache_arc.try_acquire_domain_io_classified() {
                         Ok(_permit) => Self::abandon_tagged_writeback_generation(
                             &cache_arc,
@@ -4375,6 +4389,7 @@ impl PageCacheManager {
                     let _ = manager.try_start_reclaimer_writeback_range(start_index, end_index);
                 }
                 PageCacheWritebackProgressOutcome::Cancelled
+                | PageCacheWritebackProgressOutcome::Retryable(_)
                 | PageCacheWritebackProgressOutcome::FailedRecorded(_) => {}
                 PageCacheWritebackProgressOutcome::Failed(error) => {
                     if let Ok(cache) = manager.upgrade() {

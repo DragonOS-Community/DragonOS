@@ -883,7 +883,8 @@ impl Ext4DelallocProgress {
         let sequence = current.wrapping_add(1);
         if matches!(
             outcome,
-            PageCacheWritebackProgressOutcome::Failed(_)
+            PageCacheWritebackProgressOutcome::Retryable(_)
+                | PageCacheWritebackProgressOutcome::Failed(_)
                 | PageCacheWritebackProgressOutcome::FailedRecorded(_)
         ) {
             if !retryable {
@@ -996,29 +997,24 @@ impl Ext4DelallocProgress {
             // A completed batch carries its error provenance through dispatch.
             // An inline completion may already have notified these waiters.
             let failure = match &outcome {
-                Ext4DelallocProducerRunOutcome::Dispatch(Err(error)) => Some((
-                    PageCacheWritebackProgressOutcome::Failed(error.clone()),
-                    false,
-                )),
+                Ext4DelallocProducerRunOutcome::Dispatch(Err(error)) => Some((error, false)),
                 Ext4DelallocProducerRunOutcome::Dispatch(Ok(
                     PageCacheWritebackDispatchOutcome::FailedRecorded(error),
-                )) => Some((
-                    PageCacheWritebackProgressOutcome::FailedRecorded(error.clone()),
-                    true,
-                )),
+                )) => Some((error, true)),
                 _ => None,
             }
-            .map(|(failure, recorded)| {
+            .map(|(error, recorded)| {
                 let fs = inode.inner.lock().concret_fs();
                 let nojournal = !fs.fs.uses_journal();
-                // An unsubmitted allocation failure belongs to the current
-                // waiters. Do not permanently reject later writeback attempts.
-                let no_memory = matches!(
-                    failure,
-                    PageCacheWritebackProgressOutcome::Failed(SystemError::ENOMEM)
-                        | PageCacheWritebackProgressOutcome::FailedRecorded(SystemError::ENOMEM)
-                );
+                let no_memory = *error == SystemError::ENOMEM;
                 let retryable = (nojournal || no_memory) && !fs.fs.metadata_mutations_terminal();
+                let failure = if recorded {
+                    PageCacheWritebackProgressOutcome::FailedRecorded(error.clone())
+                } else if retryable && no_memory {
+                    PageCacheWritebackProgressOutcome::Retryable(error.clone())
+                } else {
+                    PageCacheWritebackProgressOutcome::Failed(error.clone())
+                };
                 let expected = (retryable || (nojournal && recorded)).then_some(observed);
                 let callbacks = progress.advance_outcome(&failure, retryable, expected);
                 (failure, callbacks, retryable)
@@ -1778,6 +1774,22 @@ impl Ext4DelayedSubmission {
         Ok(())
     }
 
+    fn restore_unpublished(
+        &mut self,
+        error: SystemError,
+    ) -> Result<PageCacheWritebackSubmitResult, SystemError> {
+        self.restore_ready(false)?;
+        self.progress
+            .publish(PageCacheWritebackProgressOutcome::Progress);
+        // Only a restored, unpublished allocation failure can be retried
+        // without reporting a lost write to future file descriptions.
+        if error == SystemError::ENOMEM {
+            Ok(PageCacheWritebackSubmitResult::Retryable(error))
+        } else {
+            Err(error)
+        }
+    }
+
     fn restore_inline_ready(&mut self, outcome: PageCacheWritebackProgressOutcome) -> bool {
         let inode = self.inode.clone();
         let callbacks = {
@@ -2196,10 +2208,7 @@ impl PageCacheWritebackSubmission for Ext4DelayedSubmission {
                     return Ok(self.finish_journal_rejected());
                 }
                 Err(vfs::WritebackError::Unreported(SystemError::ENOMEM)) => {
-                    self.restore_ready(false)?;
-                    self.progress
-                        .publish(PageCacheWritebackProgressOutcome::Progress);
-                    return Err(SystemError::ENOMEM);
+                    return self.restore_unpublished(SystemError::ENOMEM);
                 }
                 Err(vfs::WritebackError::Unreported(error)) => {
                     self.finish_terminal();
@@ -2322,10 +2331,7 @@ impl PageCacheWritebackSubmission for Ext4DelayedSubmission {
                 return Ok(self.finish_journal_rejected());
             }
             Err(vfs::WritebackError::Unreported(SystemError::ENOMEM)) => {
-                self.restore_ready(false)?;
-                self.progress
-                    .publish(PageCacheWritebackProgressOutcome::Progress);
-                return Err(SystemError::ENOMEM);
+                return self.restore_unpublished(SystemError::ENOMEM);
             }
             Err(vfs::WritebackError::Unreported(error)) => {
                 self.finish_terminal();
@@ -2372,10 +2378,7 @@ impl PageCacheWritebackSubmission for Ext4DelayedSubmission {
                 ))
             }
             another_ext4::DelallocAppendBlockSubmitOutcome::RetryableNotPublished(error) => {
-                self.restore_ready(false)?;
-                self.progress
-                    .publish(PageCacheWritebackProgressOutcome::Progress);
-                Err(another_ext4::Ext4Error::new(error).into())
+                self.restore_unpublished(another_ext4::Ext4Error::new(error).into())
             }
             another_ext4::DelallocAppendBlockSubmitOutcome::JournalAborted => {
                 Ok(self.finish_journal_rejected())
@@ -6633,7 +6636,8 @@ impl LockedExt4Inode {
                     drop(_invalidate);
                     let wait_outcome = progress.wait_for_progress_interruptible();
                     match wait_outcome? {
-                        PageCacheWritebackProgressOutcome::Failed(error)
+                        PageCacheWritebackProgressOutcome::Retryable(error)
+                        | PageCacheWritebackProgressOutcome::Failed(error)
                         | PageCacheWritebackProgressOutcome::FailedRecorded(error) => {
                             return Err(error.into())
                         }

@@ -13,6 +13,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -188,6 +189,7 @@ public:
         }
         ASSERT_EQ(0, fsync(backing_.value));
     }
+    std::string Path(const char* name) const { return mount_ + "/" + name; }
     void WritePayload(uint64_t size) {
         Fd file {open((mount_ + "/DATA.BIN").c_str(), O_CREAT | O_EXCL | O_RDWR, 0600)};
         ASSERT_GE(file.value, 0) << strerror(errno);
@@ -232,6 +234,45 @@ private:
 };
 
 class FatTableMirrors : public testing::TestWithParam<const char*> {};
+
+TEST(FatTableDurability, ParallelSparseGrowthSurvivesColdRemount) {
+    FatCopy fs;
+    ASSERT_NO_FATAL_FAILURE(fs.SetUp("fat32_stat_blocks.img"));
+    ASSERT_NO_FATAL_FAILURE(fs.Mount());
+    const std::array<std::string, 2> paths {fs.Path("A.BIN"), fs.Path("B.BIN")};
+    constexpr size_t block = 4096;
+    constexpr size_t count = 32;
+    auto grow = [&](size_t index) {
+        Fd file {open(paths[index].c_str(), O_CREAT | O_EXCL | O_RDWR, 0600)};
+        ASSERT_GE(file.value, 0) << strerror(errno);
+        std::array<uint8_t, block> bytes;
+        for (size_t i = 0; i < count; ++i) {
+            bytes.fill(1 + index * count + i);
+            ASSERT_NO_FATAL_FAILURE(WriteAt(file.value, bytes.data(), block, (2 * i + 1) * block));
+        }
+        ASSERT_EQ(0, fsync(file.value));
+    };
+    std::thread worker(grow, 0);
+    grow(1);
+    worker.join();
+    ASSERT_NO_FATAL_FAILURE(fs.Unmount());
+    ASSERT_NO_FATAL_FAILURE(fs.Rebind());
+    ASSERT_NO_FATAL_FAILURE(fs.Mount());
+    for (size_t index = 0; index < paths.size(); ++index) {
+        Fd file {open(paths[index].c_str(), O_RDONLY)};
+        ASSERT_GE(file.value, 0);
+        ASSERT_EQ(static_cast<off_t>(2 * count * block), lseek(file.value, 0, SEEK_END));
+        std::array<uint8_t, block> bytes;
+        for (size_t i = 0; i < 2 * count; ++i) {
+            ASSERT_NO_FATAL_FAILURE(ReadAt(file.value, bytes.data(), block, i * block));
+            const uint8_t expected = i % 2 ? 1 + index * count + i / 2 : 0;
+            ASSERT_TRUE(std::all_of(bytes.begin(), bytes.end(),
+                                    [expected](uint8_t b) { return b == expected; }))
+                << "file=" << index << " block=" << i;
+        }
+    }
+    ASSERT_NO_FATAL_FAILURE(fs.Unmount());
+}
 
 TEST_P(FatTableMirrors, FsyncUnmountAndRemountUpdateBothCopies) {
     FatCopy fs;

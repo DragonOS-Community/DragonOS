@@ -337,6 +337,23 @@ TEST(GlobalReclaim, Ext4JournalRemainsWritableAfterPressure) {
   EXPECT_TRUE(!error || error == ENOMEM) << strerror(error);
   EXPECT_GT(created, 0);
 
+  // A failed attempt to start background writeback must not leave a
+  // historical mapping error on files whose dirty pages can still drain.
+  sync();
+  for (int i = 0; i < created; ++i) {
+    const int existing = open(file(i).c_str(), O_RDWR);
+    if (existing < 0) {
+      ADD_FAILURE() << "reopen " << i << ": " << strerror(errno);
+      break;
+    }
+    const int sync_error = fsync(existing) == 0 ? 0 : errno;
+    EXPECT_EQ(0, close(existing));
+    if (sync_error) {
+      ADD_FAILURE() << "first fsync " << i << ": " << strerror(sync_error);
+      break;
+    }
+  }
+
   const std::string probe = path + "/probe";
   const int fd = open(probe.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
   EXPECT_GE(fd, 0) << strerror(errno);

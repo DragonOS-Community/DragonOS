@@ -287,6 +287,77 @@ TEST(GlobalReclaim, GlobalPressureCanBreachLowAcrossBoundedScanBatches) {
   // memory.low must yield under global pressure; memory.min remains hard.
   CheckReclaim(false, true);
 }
+
+// Repeated inode growth forces journal checkpoints while dirty file pages
+// compete with resident anonymous memory. A foreground ENOMEM is recoverable.
+TEST(GlobalReclaim, Ext4JournalRemainsWritableAfterPressure) {
+  const uint64_t total = MemTotalKiB();
+  ASSERT_NE(total, 0u);
+  if (total < 960 * 1024 || total > 1024 * 1024)
+    GTEST_SKIP() << "requires a 1 GiB guest";
+  const char* directory = getenv("DUNITEST_MEMORY_FILE_DIR");
+  if (!directory || !*directory) directory = "/var/tmp";
+  struct statfs fs;
+  ASSERT_EQ(0, statfs(directory, &fs));
+  if (fs.f_type != 0xef53) GTEST_SKIP() << "requires ext4 scratch storage";
+  std::string path = std::string(directory) + "/journal-reclaim-XXXXXX";
+  auto file = [&](int i) { return path + "/" + std::to_string(i); };
+
+  constexpr size_t resident = 700 * kMiB;
+  void* mapping = mmap(nullptr, resident, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(MAP_FAILED, mapping);
+  if (!mkdtemp(path.data())) {
+    munmap(mapping, resident);
+    FAIL() << "cannot create scratch directory";
+  }
+  for (size_t i = 0; i < resident; i += 4096)
+    static_cast<volatile char*>(mapping)[i] = 1;
+
+  char block[4096] = {1};
+  int created = 0;
+  int error = 0;
+  while (created < 256 && !error) {
+    const int fd = open(file(created).c_str(), O_CREAT | O_EXCL | O_WRONLY, 0600);
+    if (fd < 0) {
+      error = errno;
+      break;
+    }
+    ++created;
+    for (size_t off = 0; off < kMiB; off += sizeof(block)) {
+      const ssize_t n = write(fd, block, sizeof(block));
+      if (n != sizeof(block)) {
+        error = n < 0 ? errno : EIO;
+        break;
+      }
+    }
+    if (close(fd) && !error) error = errno;
+  }
+  EXPECT_EQ(0, munmap(mapping, resident));
+  EXPECT_TRUE(!error || error == ENOMEM) << strerror(error);
+  EXPECT_GT(created, 0);
+
+  const std::string probe = path + "/probe";
+  const int fd = open(probe.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+  EXPECT_GE(fd, 0) << strerror(errno);
+  if (fd >= 0) {
+    EXPECT_EQ(1, write(fd, "x", 1));
+    EXPECT_EQ(0, fsync(fd)) << strerror(errno);
+    char value = 0;
+    EXPECT_EQ(1, pread(fd, &value, 1, 0));
+    EXPECT_EQ('x', value);
+    EXPECT_EQ(0, close(fd));
+    EXPECT_EQ(0, unlink(probe.c_str()));
+  }
+  for (int i = 0; i < created; ++i) {
+    if (unlink(file(i).c_str())) {
+      ADD_FAILURE() << "cleanup: " << strerror(errno);
+      break;
+    }
+  }
+  EXPECT_EQ(0, rmdir(path.c_str()));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {

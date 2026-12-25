@@ -561,7 +561,11 @@ fn reclaim_io_backing(
 ) -> bool {
     kind == MemoryKind::File
         && noio
-        && matches!(level, super::allocator::reserve::ReserveLevel::Reclaim)
+        && matches!(
+            level,
+            super::allocator::reserve::ReserveLevel::Reclaim
+                | super::allocator::reserve::ReserveLevel::Writeback
+        )
 }
 
 #[cfg(feature = "mm_selftest")]

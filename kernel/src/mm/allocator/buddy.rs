@@ -437,7 +437,7 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
         match level {
             ReserveLevel::User => marks.low,
             ReserveLevel::Kernel => marks.min,
-            ReserveLevel::OomExit => marks.min / 2,
+            ReserveLevel::Writeback | ReserveLevel::OomExit => marks.min / 2,
             ReserveLevel::Reclaim => 0,
         }
     }
@@ -2061,7 +2061,9 @@ fn watermark_selftest(fresh: impl Fn() -> BuddyAllocator<MMArch>, arena: PhysAdd
     let kernel = allocate(&mut allocator, 1, ReserveLevel::Kernel)
         && allocate(&mut allocator, 1, ReserveLevel::Kernel)
         && !allocate(&mut allocator, 1, ReserveLevel::Kernel);
-    let half = allocate(&mut allocator, 1, ReserveLevel::OomExit)
+    let half = allocator.held_handoff_allowed(low, ReserveLevel::Writeback)
+        && allocate(&mut allocator, 1, ReserveLevel::OomExit)
+        && !allocate(&mut allocator, 1, ReserveLevel::Writeback)
         && !allocate(&mut allocator, 1, ReserveLevel::OomExit);
     let handoff = !allocator.held_handoff_allowed(low, ReserveLevel::Kernel)
         && allocator.held_handoff_allowed(low, ReserveLevel::OomExit)

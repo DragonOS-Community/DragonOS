@@ -437,7 +437,12 @@ fn disk_loop(owner: Weak<Ext4Journal>, wake: Arc<JournalWake>) -> i32 {
                 // The next Running set may be populated during this I/O.
                 // Freeze notifications seed its deadline conservatively early.
                 oldest = None;
-                let result = fs.fs.commit_pending_batch();
+                // Reclaim can depend on checkpointing already accepted metadata.
+                // The disk worker runs in a different task from the writeback
+                // caller, so scope reserve access to this bounded batch only.
+                let result = crate::mm::allocator::reserve::with_reclaim_reserve(|| {
+                    fs.fs.commit_pending_batch()
+                });
                 let after = fs.fs.batch_progress().expect("mounted batch mode");
                 journal.observe(&fs, after.durable, result.is_err() || after.failed);
             }

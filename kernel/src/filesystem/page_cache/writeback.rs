@@ -5148,7 +5148,7 @@ impl PageCacheManager {
             else {
                 return;
             };
-            crate::mm::allocator::reserve::with_reclaim_reserve(|| {
+            crate::mm::allocator::reserve::with_writeback_reserve(|| {
                 let _runner = runner;
                 let _permit = permit;
                 let _domain_io: Option<super::PageCacheDomainIoPermit> = domain_io;

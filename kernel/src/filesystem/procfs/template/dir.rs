@@ -169,7 +169,8 @@ impl<Ops: DirOps + 'static> IndexNode for ProcDir<Ops> {
             keys.extend(cached_children.keys().cloned());
         }
 
-        return Ok(keys);
+        self.inner.order_children(&mut keys[2..]);
+        Ok(keys)
     }
 
     fn find(&self, name: &str) -> Result<Arc<dyn IndexNode>, SystemError> {
@@ -302,6 +303,9 @@ pub trait DirOps: Sync + Send + Sized + Debug {
     /// 填充子节点到缓存中
     /// 该方法内部获取写锁进行填充，完成后释放写锁
     fn populate_children(&self, dir: &ProcDir<Self>);
+
+    /// Order the snapshot after releasing the cache lock, excluding dot entries.
+    fn order_children(&self, _names: &mut [String]) {}
 
     #[must_use]
     fn validate_child(&self, _child: &dyn IndexNode) -> bool {

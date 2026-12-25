@@ -2,6 +2,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <stdlib.h>
 #include <fcntl.h>
 #include <linux/sched.h>
 #include <pthread.h>
@@ -142,6 +143,35 @@ void expect_reaped_directory(int dir) {
 }
 
 }  // namespace
+
+TEST(ProcPidReuseCache, RootListsStaticEntriesBeforeAscendingProcessIds) {
+    // A lookup must not seed the directory cache with a second name for a PID.
+    for (const char* alias : {"/proc/01", "/proc/+1"}) {
+        struct stat st {};
+        EXPECT_EQ(-1, stat(alias, &st));
+        EXPECT_EQ(ENOENT, errno);
+    }
+    DIR* dir = opendir("/proc");
+    ASSERT_NE(dir, nullptr);
+    long previous = 0;
+    bool saw_self = false;
+    bool saw_pid = false;
+    while (const auto* entry = readdir(dir)) {
+        char* end = nullptr;
+        const long pid = strtol(entry->d_name, &end, 10);
+        if (*end) {
+            EXPECT_EQ(previous, 0) << entry->d_name;
+            saw_self |= strcmp(entry->d_name, "self") == 0;
+        } else {
+            EXPECT_GT(pid, previous);
+            previous = pid;
+            saw_pid |= pid == getpid();
+        }
+    }
+    EXPECT_EQ(closedir(dir), 0);
+    EXPECT_TRUE(saw_self);
+    EXPECT_TRUE(saw_pid);
+}
 
 TEST(ProcPidReuseCache, DirectorySurvivesZombieButRejectsLookupAfterReap) {
     int release = -1;

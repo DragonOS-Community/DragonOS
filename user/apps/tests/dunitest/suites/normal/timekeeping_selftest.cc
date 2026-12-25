@@ -68,6 +68,7 @@ TEST(TimekeepingSelftest, KernelPureAndTransactionalChecksPass) {
     EXPECT_NE(std::string::npos,
               report.find("timekeeping.timer_notification=ok\n"))
         << report;
+    EXPECT_NE(std::string::npos, report.find("timekeeping.deadline_device_bounds=ok\n")) << report;
     EXPECT_NE(std::string::npos, report.find("timekeeping.tsc_deadline_conversion=ok\n")) << report;
     EXPECT_NE(std::string::npos, report.find("timekeeping.backward_delta_boundaries=ok\n")) << report;
     EXPECT_NE(std::string::npos, report.find("timekeeping.backward_read_zero_elapsed=ok\n")) << report;

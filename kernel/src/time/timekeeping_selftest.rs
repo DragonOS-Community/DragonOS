@@ -480,6 +480,10 @@ pub(crate) fn run_timekeeping_selftests() -> (usize, usize, String) {
                 && !due_or_busy(Ok(Some(u64::MAX))),
         );
         report.case(
+            "deadline_device_bounds",
+            crate::time::deadline::device_delta_selftest(),
+        );
+        report.case(
             "tsc_deadline_conversion",
             crate::arch::driver::apic::apic_timer::tsc_deadline_conversion_selftest(),
         );

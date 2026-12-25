@@ -38,7 +38,7 @@ use crate::{
     register_mountable_fs,
 };
 use alloc::{
-    string::ToString,
+    string::{String, ToString},
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -131,7 +131,10 @@ impl DirOps for RootDirOps {
         // in `populate_children()` and therefore yields leaders only, matching
         // Linux `next_tgid()`. The asymmetry between lookup and listing is
         // intentional and matches Linux.
-        // 首先检查是否是 PID 目录
+        // As in Linux name_to_int(), reject aliases before caching them.
+        if name.starts_with('+') || (name.len() > 1 && name.starts_with('0')) {
+            return Err(SystemError::ENOENT);
+        }
         if let Ok(pid) = name.parse::<RawPid>() {
             // 检查进程是否存在
             if let Some(target) = crate::filesystem::procfs::pid::ProcPidTarget::from_pid_in_ns(
@@ -221,6 +224,19 @@ impl DirOps for RootDirOps {
             (f)(dir.self_ref_weak().clone())
         });
         // 写锁在这里自动释放
+    }
+
+    fn order_children(&self, names: &mut [String]) {
+        // Linux emits static entries before walking thread group IDs.
+        // Canonical decimal IDs compare numerically by length, then bytes.
+        fn key(name: &str) -> (usize, &str) {
+            if name.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                (name.len(), name)
+            } else {
+                (0, name)
+            }
+        }
+        names.sort_unstable_by(|a, b| key(a).cmp(&key(b)));
     }
 
     fn validate_child(&self, child: &dyn IndexNode) -> bool {

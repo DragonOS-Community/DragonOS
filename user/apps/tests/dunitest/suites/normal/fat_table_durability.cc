@@ -366,6 +366,37 @@ TEST(FatTableDurability, Fat32RejectsOutOfRangeActiveTable) {
     EXPECT_EQ(EINVAL, errno);
 }
 
+TEST(FatTableDurability, ReverseReadsRespectFragmentedRuns) {
+    FatCopy fs;
+    ASSERT_NO_FATAL_FAILURE(fs.SetUp("fat12_directory.img"));
+    ASSERT_EQ(1U, fs.geometry.sectors_per_cluster);
+    std::vector<uint8_t> table;
+    ASSERT_NO_FATAL_FAILURE(fs.ReadTable(0, &table));
+    // Leave exactly two four-cluster runs separated by a bad cluster.
+    for (unsigned i = 2; i <= fs.geometry.clusters + 1; ++i) {
+        SetFat12Entry(table, i, (i == 6 || i > 10) ? 0xff7 : 0);
+    }
+    ASSERT_NO_FATAL_FAILURE(fs.WriteTable(0, table));
+    ASSERT_NO_FATAL_FAILURE(fs.WriteTable(1, table));
+    ASSERT_NO_FATAL_FAILURE(fs.Mount());
+    ASSERT_NO_FATAL_FAILURE(fs.WritePayload(8 * 512));
+    ASSERT_NO_FATAL_FAILURE(fs.Unmount());
+    ASSERT_NO_FATAL_FAILURE(fs.Rebind());
+    ASSERT_NO_FATAL_FAILURE(fs.Mount());
+
+    // Bypass the page cache so each read exercises the logical mapping.
+    Fd file {open(fs.Path("DATA.BIN").c_str(), O_RDONLY | O_DIRECT)};
+    ASSERT_GE(file.value, 0) << strerror(errno);
+    alignas(4096) std::array<uint8_t, 512> block {};
+    for (int index : {7, 4, 3, 0}) {
+        const off_t offset = index * block.size();
+        ASSERT_NO_FATAL_FAILURE(ReadAt(file.value, block.data(), block.size(), offset));
+        for (size_t i = 0; i < block.size(); ++i) {
+            ASSERT_EQ(PayloadByte(offset + i), block[i]) << "offset=" << offset + i;
+        }
+    }
+}
+
 TEST(FatTableDurability, Fat12NearLimitNextLinksSurviveColdRemount) {
     FatCopy fs;
     ASSERT_NO_FATAL_FAILURE(fs.SetUp("fat12_near_limit.img"));

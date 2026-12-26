@@ -119,6 +119,15 @@ struct SlotChange {
     after: [u8; 32],
 }
 
+/// A verified contiguous suffix of the FAT chain, inclusive at both ends.
+/// Out-of-order readahead can revisit it without rewinding the forward cursor.
+#[derive(Debug, Clone, Copy)]
+struct ClusterRun {
+    first_index: u64,
+    last_index: u64,
+    last_cluster: u64,
+}
+
 /// FAT文件系统中的文件
 #[derive(Debug, Default, Clone)]
 pub struct FATFile {
@@ -136,7 +145,7 @@ pub struct FATFile {
     chain_extent: Option<(u64, Cluster)>,
     /// Shared logical/physical position for reads and writeback. The inode
     /// mutex serializes users; append preserves the old reachable prefix.
-    mapping_cursor: Option<(u64, Cluster)>,
+    mapping_run: Option<ClusterRun>,
     /// The directory slot has been removed and may already belong to another file.
     detached: bool,
 }
@@ -148,12 +157,25 @@ impl FATFile {
         if index >= fs.max_cluster_number().cluster_num.saturating_sub(1) {
             return Err(SystemError::EIO);
         }
-        let (cursor_index, cursor_cluster) = self
-            .mapping_cursor
-            .filter(|(cursor_index, _)| *cursor_index <= index)
-            .unwrap_or((0, self.first_cluster));
-        let cluster = fs.walk_cluster(cursor_cluster, index - cursor_index)?;
-        self.mapping_cursor = Some((index, cluster));
+        let mut run = self
+            .mapping_run
+            .filter(|run| run.first_index <= index)
+            .unwrap_or(ClusterRun {
+                first_index: 0,
+                last_index: 0,
+                last_cluster: self.first_cluster.cluster_num,
+            });
+        if index < run.last_index {
+            return Ok(Cluster::new(run.last_cluster - (run.last_index - index)));
+        }
+        let steps = index - run.last_index;
+        let (cluster, contiguous) = fs.walk_cluster(Cluster::new(run.last_cluster), steps)?;
+        if contiguous < steps {
+            run.first_index = index - contiguous;
+        }
+        run.last_index = index;
+        run.last_cluster = cluster.cluster_num;
+        self.mapping_run = Some(run);
         Ok(cluster)
     }
 
@@ -460,7 +482,7 @@ impl FATFile {
                     }
                     Err(AttachReservedError::Ambiguous(error)) => {
                         self.chain_extent = None;
-                        self.mapping_cursor = None;
+                        self.mapping_run = None;
                         return Err(error);
                     }
                 }
@@ -470,7 +492,7 @@ impl FATFile {
         let resulting_first = if old_chain_exists {
             self.first_cluster
         } else {
-            self.mapping_cursor = None;
+            self.mapping_run = None;
             reserved_first.ok_or(SystemError::EIO)?
         };
         if let Some(tail) = reserved_last {
@@ -553,7 +575,7 @@ impl FATFile {
             proposed.set_first_cluster(Cluster::new(0));
         }
         self.commit_directory_entry(fs, &proposed, true)?;
-        self.mapping_cursor = None;
+        self.mapping_run = None;
         self.chain_extent = None;
         self.short_dir_entry = proposed;
         if new_size == 0 {
@@ -1669,7 +1691,7 @@ impl ShortDirEntry {
                 short_dir_entry: *self,
                 loc: (loc, loc),
                 chain_extent: None,
-                mapping_cursor: None,
+                mapping_run: None,
                 detached: false,
             };
 
@@ -1715,7 +1737,7 @@ impl ShortDirEntry {
                 loc,
                 short_dir_entry: *self,
                 chain_extent: None,
-                mapping_cursor: None,
+                mapping_run: None,
                 detached: false,
             };
 

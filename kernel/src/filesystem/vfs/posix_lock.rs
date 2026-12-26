@@ -4,7 +4,10 @@ use hashbrown::{HashMap, HashSet};
 use jhash::jhash2;
 use system_error::SystemError;
 
-use crate::libs::{lazy_init::Lazy, mutex::Mutex, wait_queue::WaitQueue};
+use crate::{
+    libs::{lazy_init::Lazy, mutex::Mutex, wait_queue::WaitQueue},
+    process::{ProcessManager, RawPid},
+};
 
 use super::{
     fcntl::{PosixFlock, F_RDLCK, F_UNLCK, F_WRLCK},
@@ -71,8 +74,19 @@ struct PosixLockRecord {
     end: i64,
 }
 
+struct BlockedLock {
+    owner: usize,
+    blocker: usize,
+    lock_type: PosixLockType,
+    // One conflicting byte suffices to keep the request blocked. When it
+    // stops conflicting, the waiter retries its entire range.
+    offset: i64,
+}
+
 #[derive(Default)]
 struct PosixLockEntryState {
+    // A thread can block on only one request, even when many share an owner.
+    blocked: HashMap<RawPid, BlockedLock>,
     locks: Vec<PosixLockRecord>,
 }
 
@@ -111,6 +125,40 @@ impl PosixLockEntryState {
             }
         }
         None
+    }
+
+    // Retire invalid dependencies before publishing the new lock state.
+    // A partial unlock or downgrade may leave unrelated locks on this file.
+    fn retire_waiters(
+        &mut self,
+        owner: usize,
+        change: Option<ParsedRangeLock>,
+        graph: &Mutex<WaitGraph>,
+    ) {
+        if self.blocked.is_empty() {
+            return;
+        }
+        let mut graph_guard = None;
+        self.blocked.retain(|_, wait| {
+            if wait.blocker != owner {
+                return true;
+            }
+            // Closing the file releases every lock held by this owner.
+            if let Some(req) = change {
+                if !(req.start..=req.end).contains(&wait.offset)
+                    || req
+                        .req_type
+                        .as_lock_type()
+                        .is_some_and(|ty| Self::conflict(wait.lock_type, ty))
+                {
+                    return true;
+                }
+            }
+            graph_guard
+                .get_or_insert_with(|| graph.lock())
+                .remove_edge(wait.owner, owner);
+            false
+        });
     }
 
     fn remove_all_for_owner(&mut self, owner_id: usize) -> bool {
@@ -221,49 +269,25 @@ struct PosixLockShard {
 struct WaitGraph {
     /// waiter_owner -> {blocker_owner -> edge_count}
     edges: HashMap<usize, HashMap<usize, usize>>,
-    /// Reverse index: (blocker_owner, file_key) -> set of waiters blocked on this file.
-    /// Used for O(1) per-file cleanup when a blocker releases locks.
-    file_blockers: HashMap<(usize, PosixLockKey), HashSet<usize>>,
 }
 
 impl WaitGraph {
-    fn add_edge(&mut self, src_owner: usize, dst_owner: usize, key: PosixLockKey) {
-        let dsts = self.edges.entry(src_owner).or_default();
-        *dsts.entry(dst_owner).or_insert(0) += 1;
-        self.file_blockers
-            .entry((dst_owner, key))
-            .or_default()
-            .insert(src_owner);
+    fn add_edge(&mut self, src: usize, dst: usize) {
+        *self.edges.entry(src).or_default().entry(dst).or_insert(0) += 1;
     }
 
-    fn remove_edge(&mut self, src_owner: usize, dst_owner: usize, key: PosixLockKey) {
-        let mut need_remove_src = false;
-        if let Some(dsts) = self.edges.get_mut(&src_owner) {
-            let mut need_remove_dst = false;
-            if let Some(cnt) = dsts.get_mut(&dst_owner) {
-                if *cnt <= 1 {
-                    need_remove_dst = true;
-                } else {
-                    *cnt -= 1;
-                }
-            }
-            if need_remove_dst {
-                dsts.remove(&dst_owner);
-            }
-            if dsts.is_empty() {
-                need_remove_src = true;
+    fn remove_edge(&mut self, src: usize, dst: usize) {
+        let Some(dsts) = self.edges.get_mut(&src) else {
+            return;
+        };
+        if let Some(count) = dsts.get_mut(&dst) {
+            *count -= 1;
+            if *count == 0 {
+                dsts.remove(&dst);
             }
         }
-        if need_remove_src {
-            self.edges.remove(&src_owner);
-        }
-
-        // Clean up reverse index
-        if let Some(waiters) = self.file_blockers.get_mut(&(dst_owner, key)) {
-            waiters.remove(&src_owner);
-            if waiters.is_empty() {
-                self.file_blockers.remove(&(dst_owner, key));
-            }
+        if dsts.is_empty() {
+            self.edges.remove(&src);
         }
     }
 
@@ -294,30 +318,6 @@ impl WaitGraph {
             }
         }
         false
-    }
-
-    /// Remove all edges where `owner_id` is the blocker on the given file key.
-    ///
-    /// Uses count-aware removal to respect the reference counting in `edges`.
-    /// Only safe to call when the owner has no remaining locks on the file;
-    /// otherwise still-valid edges would be incorrectly removed.
-    fn cleanup_blocker_edges(&mut self, owner_id: usize, key: PosixLockKey) {
-        if let Some(waiters) = self.file_blockers.remove(&(owner_id, key)) {
-            for waiter in &waiters {
-                if let Some(dsts) = self.edges.get_mut(waiter) {
-                    if let Some(cnt) = dsts.get_mut(&owner_id) {
-                        if *cnt <= 1 {
-                            dsts.remove(&owner_id);
-                        } else {
-                            *cnt -= 1;
-                        }
-                    }
-                    if dsts.is_empty() {
-                        self.edges.remove(waiter);
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -396,20 +396,6 @@ impl PosixLockManager {
         }
     }
 
-    /// Check if an owner has any remaining locks on a file entry.
-    /// Used to guard cleanup_blocker_edges: cleanup is only safe when the
-    /// owner has no remaining locks after an unlock (full unlock), to avoid
-    /// removing still-valid edges during partial unlocks.
-    #[inline]
-    fn owner_has_locks_on_entry(&self, entry: &PosixLockEntry, owner_id: usize) -> bool {
-        entry
-            .state
-            .lock()
-            .locks
-            .iter()
-            .any(|rec| rec.owner_id == owner_id)
-    }
-
     fn lock_or_wait(
         &self,
         entry: &Arc<PosixLockEntry>,
@@ -417,7 +403,6 @@ impl PosixLockManager {
         owner_pid: i32,
         req: ParsedRangeLock,
         blocking: bool,
-        key: PosixLockKey,
     ) -> Result<bool, SystemError> {
         let req_type = req
             .req_type
@@ -425,71 +410,50 @@ impl PosixLockManager {
             .expect("lock_or_wait requires lock request");
 
         loop {
-            let conflict_owner = {
-                let mut state = entry.state.lock();
-                if let Some(conflict) = state.first_conflict(owner_id, req_type, req.start, req.end)
-                {
-                    conflict.owner_id
-                } else {
-                    return Ok(state.apply_owner_request(owner_id, owner_pid, req));
+            let mut state = entry.state.lock();
+            let Some(conflict) = state.first_conflict(owner_id, req_type, req.start, req.end)
+            else {
+                let changed = state.apply_owner_request(owner_id, owner_pid, req);
+                if changed {
+                    state.retire_waiters(owner_id, Some(req), &self.wait_graph);
                 }
+                return Ok(changed);
             };
-
             if !blocking {
                 return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
             }
 
+            // Lock order is always file state then wait graph. The blocker
+            // cannot disappear between the conflict check and registration.
+            let tid = ProcessManager::current_pid();
             {
                 let mut graph = self.wait_graph.lock();
-                if graph.has_path(conflict_owner, owner_id) {
+                if graph.has_path(conflict.owner_id, owner_id) {
                     return Err(SystemError::EDEADLK_OR_EDEADLOCK);
                 }
-                graph.add_edge(owner_id, conflict_owner, key);
+                graph.add_edge(owner_id, conflict.owner_id);
             }
+            state.blocked.insert(
+                tid,
+                BlockedLock {
+                    owner: owner_id,
+                    blocker: conflict.owner_id,
+                    lock_type: req_type,
+                    offset: req.start.max(conflict.start),
+                },
+            );
+            drop(state);
 
-            // Recheck once after edge insertion. If conflict already disappeared,
-            // remove the edge immediately and retry acquisition without sleeping.
-            {
-                let state = entry.state.lock();
-                let conflict_after_edge = state
-                    .first_conflict(owner_id, req_type, req.start, req.end)
-                    .map(|c| c.owner_id);
-                drop(state);
-
-                match conflict_after_edge {
-                    None => {
-                        self.wait_graph
-                            .lock()
-                            .remove_edge(owner_id, conflict_owner, key);
-                        continue;
-                    }
-                    Some(new_conflict_owner) if new_conflict_owner != conflict_owner => {
-                        // Blocker changed before sleeping. Rebuild edge in next loop
-                        // so deadlock detection is checked against the new blocker.
-                        self.wait_graph
-                            .lock()
-                            .remove_edge(owner_id, conflict_owner, key);
-                        continue;
-                    }
-                    Some(_) => {}
+            // Retry even if the same owner reacquired the range before we ran.
+            if let Err(err) = entry.waitq.wait_until_interruptible(|| {
+                (!entry.state.lock().blocked.contains_key(&tid)).then_some(())
+            }) {
+                let mut state = entry.state.lock();
+                if let Some(wait) = state.blocked.remove(&tid) {
+                    self.wait_graph.lock().remove_edge(owner_id, wait.blocker);
                 }
+                return Err(err);
             }
-
-            let wait_result = entry.waitq.wait_until_interruptible(|| {
-                let state = entry.state.lock();
-                match state.first_conflict(owner_id, req_type, req.start, req.end) {
-                    None => Some(()),
-                    Some(conflict) if conflict.owner_id != conflict_owner => {
-                        // Current blocker changed; wake and re-evaluate wait graph edge.
-                        Some(())
-                    }
-                    Some(_) => None,
-                }
-            });
-            self.wait_graph
-                .lock()
-                .remove_edge(owner_id, conflict_owner, key);
-            wait_result?;
         }
     }
 
@@ -576,23 +540,14 @@ impl PosixLockManager {
         };
 
         let changed = if matches!(req.req_type, PosixLockRequestType::Unlock) {
-            let changed = entry
-                .state
-                .lock()
-                .apply_owner_request(owner_id, owner_pid, req);
+            let mut state = entry.state.lock();
+            let changed = state.apply_owner_request(owner_id, owner_pid, req);
             if changed {
-                // Clean up stale wait graph edges for the unlocking owner.
-                // Guard: only cleanup when owner has no remaining locks on this file.
-                // For partial unlocks (owner still holds other locks), skip cleanup:
-                // the existing lock_or_wait wakeup path handles edge removal when
-                // the waiter confirms its blocker changed.
-                if !self.owner_has_locks_on_entry(&entry, owner_id) {
-                    self.wait_graph.lock().cleanup_blocker_edges(owner_id, key);
-                }
+                state.retire_waiters(owner_id, Some(req), &self.wait_graph);
             }
             changed
         } else {
-            self.lock_or_wait(&entry, owner_id, owner_pid, req, blocking, key)?
+            self.lock_or_wait(&entry, owner_id, owner_pid, req, blocking)?
         };
 
         if changed {
@@ -609,11 +564,13 @@ impl PosixLockManager {
             return;
         };
 
-        let changed = entry.state.lock().remove_all_for_owner(owner_id);
+        let mut state = entry.state.lock();
+        let changed = state.remove_all_for_owner(owner_id);
         if changed {
-            // Owner has no remaining locks on this file after remove_all_for_owner,
-            // so all edges pointing to this owner on this file are stale.
-            self.wait_graph.lock().cleanup_blocker_edges(owner_id, key);
+            state.retire_waiters(owner_id, None, &self.wait_graph);
+        }
+        drop(state);
+        if changed {
             entry.waitq.wakeup_all(None);
         }
 

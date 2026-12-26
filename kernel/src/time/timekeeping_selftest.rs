@@ -488,6 +488,10 @@ pub(crate) fn run_timekeeping_selftests() -> (usize, usize, String) {
             crate::time::deadline::device_delta_selftest(),
         );
         report.case(
+            "pvclock_resume_anchor",
+            crate::arch::pvclock::resume_anchor_selftest(),
+        );
+        report.case(
             "tsc_deadline_conversion",
             crate::arch::driver::apic::apic_timer::tsc_deadline_conversion_selftest(),
         );

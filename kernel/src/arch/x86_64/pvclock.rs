@@ -187,6 +187,36 @@ pub(crate) struct PvclockSample {
     pub tsc: Option<core::num::NonZeroU64>,
 }
 
+// KVM preserves GUEST_STOPPED until a watchdog consumes it. A past pause
+// does not invalidate the TSC paired with this version-checked reading.
+#[inline]
+fn stable_sample(
+    valid: u8,
+    flags: u8,
+    ns: u64,
+    tsc: u64,
+    can_anchor: bool,
+) -> Option<PvclockSample> {
+    if valid & flags & PVCLOCK_TSC_STABLE_BIT == 0 {
+        return None;
+    }
+    Some(PvclockSample {
+        ns,
+        tsc: core::num::NonZeroU64::new(if can_anchor { tsc } else { 0 }),
+    })
+}
+
+pub(crate) fn resume_anchor_selftest() -> bool {
+    let stable = PVCLOCK_TSC_STABLE_BIT;
+    let resumed = stable | PVCLOCK_GUEST_STOPPED;
+    [stable, resumed].into_iter().all(|flags| {
+        stable_sample(stable, flags, 100, 900, true)
+            .is_some_and(|s| s.ns == 100 && s.tsc == core::num::NonZeroU64::new(900))
+    }) && stable_sample(stable, resumed, 100, 900, false).is_some_and(|s| s.tsc.is_none())
+        && stable_sample(stable, PVCLOCK_GUEST_STOPPED, 100, 900, true).is_none()
+        && stable_sample(0, resumed, 100, 900, true).is_none()
+}
+
 pub(crate) fn pvclock_clocksource_read_nowd(
     src: &PvclockVsyscallTimeInfo,
     use_lfence: bool,
@@ -214,12 +244,14 @@ pub(crate) fn pvclock_clocksource_read_nowd(
     let ret = pvclock_read_cycles(tsc, stamp, system, mul, shift);
 
     let valid = VALID_FLAGS.load(Ordering::Relaxed);
-    if (valid & PVCLOCK_TSC_STABLE_BIT) != 0 && (flags & PVCLOCK_TSC_STABLE_BIT) != 0 {
-        let anchor = use_lfence && tsc >= stamp && mul != 0 && flags & PVCLOCK_GUEST_STOPPED == 0;
-        return PvclockSample {
-            ns: ret,
-            tsc: core::num::NonZeroU64::new(if anchor { tsc } else { 0 }),
-        };
+    if let Some(sample) = stable_sample(
+        valid,
+        flags,
+        ret,
+        tsc,
+        use_lfence && tsc >= stamp && mul != 0,
+    ) {
+        return sample;
     }
 
     loop {

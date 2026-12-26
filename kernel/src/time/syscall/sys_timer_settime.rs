@@ -51,9 +51,7 @@ impl Syscall for SysTimerSettimeHandle {
         let pcb = ProcessManager::current_pcb();
         let group = pcb.process_signal();
         let timer = group.posix_timers().lock_irqsave().get_timer(timerid)?;
-        let old = timer.settime(flags, new_value)?;
-
-        if !old_value_ptr.is_null() {
+        if let Some(old) = timer.settime(flags, new_value, !old_value_ptr.is_null())? {
             let mut writer =
                 UserBufferWriter::new(old_value_ptr, size_of::<PosixItimerspec>(), true)?;
             // 用异常表保护版本写回

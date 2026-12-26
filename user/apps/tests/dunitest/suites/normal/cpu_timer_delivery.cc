@@ -154,10 +154,14 @@ TEST_P(CpuTimerDeliveryKinds, SettimeOldValueProjectsExpiredPeriodicDeadline) {
     itimerspec current{}, old{};
     ASSERT_EQ(0, syscall(SYS_timer_gettime, timer.id, &current));
     EXPECT_EQ(1ULL, Ns(current.it_value)); // gettime does not reload.
-    ASSERT_EQ(0, timer.Arm(0, 0, 0, &old));
+    ASSERT_EQ(0, timer.Arm(0, 300000000, 0, &old));
     EXPECT_GT(Ns(old.it_value), 1ULL); // settime does reload its old value.
     EXPECT_LE(Ns(old.it_value), 200000000ULL);
     EXPECT_EQ(200000000ULL, Ns(old.it_interval));
+    // Unlike wall timers, disarmed CPU timers keep the new interval.
+    ASSERT_EQ(0, syscall(SYS_timer_gettime, timer.id, &current));
+    EXPECT_EQ(0ULL, Ns(current.it_value));
+    EXPECT_EQ(300000000ULL, Ns(current.it_interval));
   });
 }
 

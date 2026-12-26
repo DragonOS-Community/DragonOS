@@ -157,24 +157,7 @@ impl Notification {
                 .handler(*signo)
                 .is_some_and(|handler| handler.is_ignore())
     }
-    pub(super) fn reset_overrun(&self, serial: u64, id: i32) {
-        self.with_pending(|pending| {
-            for info in pending.queue_mut().q.iter_mut() {
-                if info
-                    .timer_token()
-                    .is_some_and(|token| token.incarnation == serial)
-                {
-                    info.reset_posix_timer_overrun(id);
-                }
-            }
-        });
-    }
-    pub(super) fn deliver(
-        &self,
-        id: i32,
-        mut token: TimerSignalToken,
-        overrun: i32,
-    ) -> Option<u64> {
+    pub(super) fn deliver(&self, id: i32, mut token: TimerSignalToken) -> Option<u64> {
         let Destination::Signal {
             signo,
             sigval,
@@ -204,7 +187,7 @@ impl Notification {
                 {
                     token.delivery = old.delivery;
                     info.set_timer_token(token);
-                    info.bump_posix_timer_overrun(id, overrun.saturating_add(1));
+                    info.bump_posix_timer_overrun(id, 1);
                     return Some(token.delivery);
                 }
             }
@@ -214,7 +197,7 @@ impl Notification {
                 SigCode::Timer,
                 SigType::PosixTimer {
                     timerid: id,
-                    overrun,
+                    overrun: 0,
                     sigval: *sigval,
                 },
             );

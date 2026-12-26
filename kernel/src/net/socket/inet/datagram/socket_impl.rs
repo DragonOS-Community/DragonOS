@@ -92,6 +92,10 @@ impl Socket for UdpSocket {
         Ok(())
     }
 
+    fn uses_ipv4_ifreq(&self) -> bool {
+        self.ip_version == IpVersion::Ipv4
+    }
+
     fn netns(&self) -> Arc<crate::process::namespace::net_namespace::NetNamespace> {
         UdpSocket::netns(self)
     }

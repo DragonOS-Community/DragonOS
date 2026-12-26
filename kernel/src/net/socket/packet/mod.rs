@@ -312,6 +312,10 @@ impl Socket for PacketSocket {
         self.nonblock.store(nonblocking, Ordering::Relaxed);
     }
 
+    fn uses_ipv4_ifreq(&self) -> bool {
+        true
+    }
+
     fn netns(&self) -> Arc<NetNamespace> {
         PacketSocket::netns(self)
     }

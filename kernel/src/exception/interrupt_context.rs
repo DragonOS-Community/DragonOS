@@ -1,7 +1,7 @@
 use alloc::sync::Arc;
 use core::{
     marker::PhantomData,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
 use crate::{
@@ -15,10 +15,45 @@ use crate::{
 /// Keep independently updated CPU counters on separate cache lines. Hardirq
 /// entry/exit is a hot path, so sharing one line would bounce it between CPUs.
 #[repr(align(64))]
-struct HardirqDepth(AtomicU32);
+struct IrqState {
+    depth: AtomicU32,
+    interrupts: AtomicU64,
+    softirqs: [AtomicU64; super::softirq::NR_SOFTIRQS],
+}
 
-static HARDIRQ_DEPTH: [HardirqDepth; PerCpu::MAX_CPU_NUM as usize] =
-    [const { HardirqDepth(AtomicU32::new(0)) }; PerCpu::MAX_CPU_NUM as usize];
+static IRQ_STATE: [IrqState; PerCpu::MAX_CPU_NUM as usize] = [const {
+    IrqState {
+        depth: AtomicU32::new(0),
+        interrupts: AtomicU64::new(0),
+        softirqs: [const { AtomicU64::new(0) }; super::softirq::NR_SOFTIRQS],
+    }
+}; PerCpu::MAX_CPU_NUM as usize];
+
+pub(crate) fn irq_counts(cpu: ProcessorId) -> (u64, [u64; super::softirq::NR_SOFTIRQS]) {
+    let state = &IRQ_STATE[cpu.data() as usize];
+    (
+        state.interrupts.load(Ordering::Relaxed),
+        state
+            .softirqs
+            .each_ref()
+            .map(|count| count.load(Ordering::Relaxed)),
+    )
+}
+
+// Each counter has one writer. Hard IRQs enter with interrupts masked,
+// and the per-CPU softirq executor cannot be reentered by a nested IRQ.
+#[inline]
+fn increment(counter: &AtomicU64) {
+    counter.store(
+        counter.load(Ordering::Relaxed).wrapping_add(1),
+        Ordering::Relaxed,
+    );
+}
+
+#[inline]
+pub(super) fn count_softirq(cpu: ProcessorId, vector: usize) {
+    increment(&IRQ_STATE[cpu.data() as usize].softirqs[vector]);
+}
 
 /// Marks the current CPU as executing a hard interrupt handler.
 ///
@@ -32,7 +67,7 @@ pub struct HardirqContextGuard {
 
 #[inline]
 fn depth(cpu_id: ProcessorId) -> &'static AtomicU32 {
-    &HARDIRQ_DEPTH[cpu_id.data() as usize].0
+    &IRQ_STATE[cpu_id.data() as usize].depth
 }
 
 /// Stay on this CPU until the guard is dropped. Only the local CPU writes
@@ -115,6 +150,7 @@ impl IrqContext {
 #[inline]
 pub(crate) fn handle_irq(dispatch: impl FnOnce(&mut IrqContext) -> IrqReturn) {
     let hardirq = enter_hardirq();
+    increment(&IRQ_STATE[hardirq.cpu().data() as usize].interrupts);
     let token = irq_enter_hardirq(&hardirq);
     let mut context = IrqContext {
         cpu: hardirq.cpu(),

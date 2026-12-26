@@ -26,7 +26,8 @@ use crate::{
     time::{clocksource::HZ, timer::clock},
 };
 
-const MAX_SOFTIRQ_NUM: usize = u64::BITS as usize;
+// Size the tables for every bit that can be published in the pending mask.
+pub(crate) const NR_SOFTIRQS: usize = VecStatus::all().bits().ilog2() as usize + 1;
 const MAX_SOFTIRQ_RESTART: i32 = 20;
 // Match Linux msecs_to_jiffies(2), rounding up to the current tick granularity.
 const MAX_SOFTIRQ_TIME_JIFFIES: u64 = (2 * HZ).div_ceil(1000);
@@ -159,16 +160,16 @@ pub(super) fn bh_depth(cpu: ProcessorId) -> &'static AtomicUsize {
 #[derive(Debug)]
 pub struct Softirq {
     // The table lock serializes all writers, including static publication.
-    dynamic: RwLock<[Option<Arc<dyn SoftirqVec>>; MAX_SOFTIRQ_NUM]>,
-    builtins: [AtomicPtr<StaticAction>; MAX_SOFTIRQ_NUM],
+    dynamic: RwLock<[Option<Arc<dyn SoftirqVec>>; NR_SOFTIRQS]>,
+    builtins: [AtomicPtr<StaticAction>; NR_SOFTIRQS],
     cpus: [LocalState; PerCpu::MAX_CPU_NUM as usize],
 }
 
 impl Softirq {
     const fn new() -> Self {
         Self {
-            dynamic: RwLock::new([const { None }; MAX_SOFTIRQ_NUM]),
-            builtins: [const { AtomicPtr::new(null_mut()) }; MAX_SOFTIRQ_NUM],
+            dynamic: RwLock::new([const { None }; NR_SOFTIRQS]),
+            builtins: [const { AtomicPtr::new(null_mut()) }; NR_SOFTIRQS],
             cpus: [const {
                 LocalState {
                     pending: AtomicU64::new(0),
@@ -284,6 +285,7 @@ impl Softirq {
                     continue;
                 };
 
+                super::interrupt_context::count_softirq(cpu, i);
                 handler.run();
                 #[cfg(debug_assertions)]
                 debug_assert_eq!(readers, current.rcu_read_depth(), "unbalanced RCU reader");

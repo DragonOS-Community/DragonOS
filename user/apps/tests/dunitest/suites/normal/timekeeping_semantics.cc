@@ -11,8 +11,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sstream>
 #include <string>
 #include <sys/syscall.h>
+#include <sys/timerfd.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <time.h>
@@ -954,6 +956,53 @@ TEST(TimekeepingSemantics, ConcurrentReadersAreMonotonicPerThread) {
             << results[i].previous.tv_nsec << " current=" << results[i].current.tv_sec << "."
             << results[i].current.tv_nsec;
     }
+}
+
+TEST(TimekeepingSemantics, ProcStatCountsInterruptsAcrossTimerWakeup) {
+    uint64_t interrupts[2] = {};
+    uint64_t softirqs[2] = {};
+    for (int sample = 0; sample < 2; ++sample) {
+        if (sample == 1) {
+            // A sleep can wake directly from hardirq. A timerfd expiry
+            // runs a timer callback and exercises deferred processing.
+            const int fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC);
+            ASSERT_GE(fd, 0);
+            itimerspec timer = {};
+            timer.it_value.tv_nsec = 10000000;
+            ASSERT_EQ(0, timerfd_settime(fd, 0, &timer, nullptr));
+            uint64_t expirations;
+            ASSERT_EQ(static_cast<ssize_t>(sizeof(expirations)),
+                      read(fd, &expirations, sizeof(expirations)));
+            ASSERT_EQ(0, close(fd));
+        }
+        std::string contents;
+        int error = 0;
+        ASSERT_TRUE(ReadWholeFile("/proc/stat", &contents, &error)) << error;
+        ASSERT_FALSE(contents.empty());
+        EXPECT_EQ('\n', contents.back());
+        std::istringstream stat(contents);
+        std::string line;
+        while (std::getline(stat, line)) {
+            std::istringstream fields(line);
+            std::string name;
+            fields >> name;
+            if (name == "intr") {
+                ASSERT_TRUE(fields >> interrupts[sample]);
+            } else if (name == "softirq") {
+                ASSERT_TRUE(fields >> softirqs[sample]);
+                uint64_t count, sum = 0;
+                int vectors = 0;
+                while (fields >> count) {
+                    sum += count;
+                    ++vectors;
+                }
+                EXPECT_GE(vectors, 10);
+                EXPECT_EQ(softirqs[sample], sum);
+            }
+        }
+    }
+    EXPECT_GT(interrupts[1], interrupts[0]);
+    EXPECT_GT(softirqs[1], softirqs[0]);
 }
 
 TEST(TimekeepingSemantics, ProcStatBtimeIsStableBootEpoch) {

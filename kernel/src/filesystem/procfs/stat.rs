@@ -3,10 +3,14 @@
 use crate::filesystem::procfs::template::configure_seq_file;
 use crate::filesystem::vfs::OpenFileBehavior;
 use crate::{
+    exception::{
+        interrupt_context::irq_counts,
+        softirq::{SoftirqNumber, NR_SOFTIRQS},
+    },
     filesystem::{
         procfs::{
             template::{Builder, FileOps, ProcFileBuilder},
-            utils::{proc_snapshot_operation, trim_string},
+            utils::proc_snapshot_operation,
         },
         vfs::{FilePrivateData, IndexNode, InodeMode},
     },
@@ -48,7 +52,14 @@ impl StatFileOps {
         };
 
         let mut total_stats = [0u64; NR_CPU_STATS];
+        let mut intr_total = 0;
+        let mut softirqs = [0u64; NR_SOFTIRQS];
         for cpu_id in &cpu_ids {
+            let (interrupts, counts) = irq_counts(*cpu_id);
+            intr_total += interrupts;
+            for (total, count) in softirqs.iter_mut().zip(counts) {
+                *total += count;
+            }
             let snapshot = kcpustat_cpu(*cpu_id).snapshot();
             for i in 0..NR_CPU_STATS {
                 total_stats[i] += snapshot[i];
@@ -95,7 +106,6 @@ impl StatFileOps {
             );
         }
 
-        let intr_total = 0u64;
         data.append(&mut format!("intr {}\n", intr_total).as_bytes().to_owned());
         data.append(
             &mut format!("ctxt {}\n", nr_context_switches())
@@ -123,10 +133,21 @@ impl StatFileOps {
                 .to_owned(),
         );
 
-        let softirq_total = 0u64;
-        data.append(&mut format!("softirq {}\n", softirq_total).as_bytes().to_owned());
-
-        trim_string(&mut data);
+        // Preserve Linux vector positions. Append DragonOS-specific work
+        // after RCU so it contributes to the total without mislabeling it.
+        let softirq_total: u64 = softirqs.iter().sum();
+        data.extend_from_slice(
+            format!(
+                "softirq {softirq_total} 0 {} 0 0 0 0 {} 0 0 {} {} {} {}\n",
+                softirqs[SoftirqNumber::TIMER as usize],
+                softirqs[SoftirqNumber::TASKLET as usize],
+                softirqs[SoftirqNumber::RCU as usize],
+                softirqs[SoftirqNumber::VideoRefresh as usize],
+                softirqs[SoftirqNumber::SRCU as usize],
+                softirqs[SoftirqNumber::MemoryNotify as usize],
+            )
+            .as_bytes(),
+        );
         data
     }
 }

@@ -1,8 +1,4 @@
-//! Terminal handling of exhausted infallible allocations.
-//!
-//! This is not OOM recovery. The allocation call cannot return a value, and
-//! its caller may hold arbitrary locks. Do not reclaim, unwind, schedule, or
-//! enter the normal logging, clock, console, or shutdown infrastructure here.
+//! Terminal kernel failures that cannot unwind into a syscall or task exit.
 
 use core::{
     alloc::Layout,
@@ -19,15 +15,38 @@ pub(crate) fn is_active() -> bool {
     FATAL_ACTIVE.load(Ordering::Acquire)
 }
 
-/// Allocation-free final failure of an infallible allocation, not a task exit.
+/// Disable interrupts and let only the first CPU request a peer stop.
+#[cold]
+fn begin_fatal() -> bool {
+    unsafe { CurrentIrqArch::interrupt_disable() };
+    if FATAL_ACTIVE.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    #[cfg(target_arch = "x86_64")]
+    crate::arch::driver::apic::try_fatal_stop_others();
+    true
+}
+
+/// Unlike a recoverable Rust panic, a kernel panic cannot return through
+/// catch_unwind. Print before stopping peers that may own console locks.
+#[cold]
+pub(crate) fn kernel_panic(message: core::fmt::Arguments<'_>) -> ! {
+    let mut record = crate::libs::printk::BoundedLogRecord::new();
+    let _ = writeln!(record, "Kernel Panic Occurred. {message}");
+    print!("{}", record.as_str());
+    // Asynchronous consoles may still have pending output when CPUs halt.
+    if begin_fatal() {
+        report_bytes(record.as_bytes());
+    }
+    halt_current_cpu()
+}
+
+/// The caller may hold arbitrary locks. Do not reclaim, unwind, schedule, or
+/// enter the normal logging, clock, console, or shutdown infrastructure here.
 /// Only the first CPU attempts a bounded diagnostic and peer-stop request.
 #[cold]
 pub(crate) fn allocation_failure(layout: Layout) -> ! {
-    unsafe { CurrentIrqArch::interrupt_disable() };
-    if !FATAL_ACTIVE.swap(true, Ordering::AcqRel) {
-        #[cfg(target_arch = "x86_64")]
-        crate::arch::driver::apic::try_fatal_stop_others();
-
+    if begin_fatal() {
         // Only static text and integer formatting: arbitrary Display code is
         // intentionally excluded from this emergency reporting contract.
         let mut record = crate::libs::printk::BoundedLogRecord::new();

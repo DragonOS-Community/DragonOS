@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/futex.h>
 #include <linux/sched.h>
 #include <poll.h>
 #include <pthread.h>
@@ -147,10 +148,20 @@ void ExistingZombieAndDescendants() {
     ForkDescendantTree();
 }
 
-void* LastInitThread(void*) {
-    // The leader must have entered SYS_exit before this fork. Namespace PID
-    // allocation and reaper ownership remain usable while this thread lives.
-    usleep(100000);
+struct InitFamily {
+    int leader_tid;
+    pid_t child;
+};
+
+void* LastInitThread(void* arg) {
+    auto* family = static_cast<InitFamily*>(arg);
+    // Wait for clear_child_tid from SYS_exit before exercising the surviving
+    // init thread. It must be able to reap both existing and new children.
+    while (__atomic_load_n(&family->leader_tid, __ATOMIC_ACQUIRE) != 0) {
+        long rc = syscall(SYS_futex, &family->leader_tid, FUTEX_WAIT, 1, nullptr);
+        Check(rc == 0 || errno == EAGAIN || errno == EINTR, 23);
+    }
+    Reap(family->child);
     pid_t child = fork();
     Check(child >= 0, 20);
     if (child == 0) _exit(0);
@@ -161,8 +172,14 @@ void* LastInitThread(void*) {
 }
 
 void LeaderExitsFirst() {
+    static InitFamily family;
+    family.child = fork();
+    Check(family.child >= 0, 24);
+    if (family.child == 0) _exit(0);
+    family.leader_tid = syscall(SYS_set_tid_address, &family.leader_tid);
+    Check(family.leader_tid == 1, 25);
     pthread_t thread;
-    Check(pthread_create(&thread, nullptr, LastInitThread, nullptr) == 0, 21);
+    Check(pthread_create(&thread, nullptr, LastInitThread, &family) == 0, 21);
     syscall(SYS_exit, 0);
     _exit(22);
 }

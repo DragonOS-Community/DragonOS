@@ -102,8 +102,9 @@ impl ProcessManager {
             return;
         }
 
-        // Have the INIT process adopt all children.
-        if current.raw_pid() != RawPid(1) {
+        // Even the global init leader can exit with live siblings. Reparent
+        // its children and publish its zombie state like any other leader.
+        {
             unsafe {
                 current
                     .adopt_childen()
@@ -421,22 +422,11 @@ impl ProcessManager {
     /// been shifted as appropriate.
     pub fn exit(exit_code: usize) -> ! {
         ProcessManager::current_pcb().assert_no_credential_override();
-        // Check if the init process is attempting to exit; panic if so.
         let current_pcb = ProcessManager::current_pcb();
 
         if current_pcb.raw_pid() == RawPid(0) {
             log::error!(
                 "Idle process (pid=0) attempted to exit with code {}. Halting current cpu.",
-                exit_code
-            );
-            loop {
-                spin_loop();
-            }
-        }
-
-        if current_pcb.raw_pid() == RawPid(1) {
-            log::error!(
-                "Init process (pid=1) attempted to exit with code {}. This should not happen and indicates a serious system error.",
                 exit_code
             );
             loop {
@@ -493,6 +483,19 @@ impl ProcessManager {
                     let previous = live.fetch_sub(1, Ordering::AcqRel);
                     assert_ne!(previous, 0, "thread-group live count underflow");
                     let group_dead = previous == 1;
+                    // Like Linux do_exit(), only the last thread of global init
+                    // is fatal. A namespace-local PID 1 still needs normal teardown.
+                    if group_dead && pcb.raw_tgid() == RawPid(1) {
+                        drop(_membership_guard);
+                        let status = pcb
+                            .process_signal()
+                            .group_exit_code_if_set()
+                            .filter(|&code| code != 0)
+                            .unwrap_or(exit_code);
+                        crate::debug::fatal::kernel_panic(format_args!(
+                            "Attempted to kill init! exitcode=0x{status:08x}"
+                        ));
+                    }
                     let namespace_shutdown = pcb.prepare_pid_namespace_exit(group_dead);
                     (group_leader, group_dead, namespace_shutdown)
                 };
@@ -666,18 +669,7 @@ impl ProcessManager {
 
         // Use a closure to ensure all pointers held here are dropped.
         {
-            // Check if this is the init process.
             let current_pcb = ProcessManager::current_pcb();
-
-            if current_pcb.raw_pid() == RawPid(1) {
-                log::error!(
-                "Init process (pid=1) attempted to group_exit with code {}. This should not happen and indicates a serious system error.",
-                exit_code
-            );
-                loop {
-                    spin_loop();
-                }
-            }
 
             // 1. Atomically set the GROUP_EXIT flag and group_exit_code on the
             //    shared signal_state. If another thread has already set it, reuse

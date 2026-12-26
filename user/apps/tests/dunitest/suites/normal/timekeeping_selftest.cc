@@ -63,6 +63,9 @@ TEST(TimekeepingSelftest, KernelPureAndTransactionalChecksPass) {
     }
 #if defined(__x86_64__)
     EXPECT_NE(std::string::npos,
+              report.find("timekeeping.apic_calibration_window=ok\n"))
+        << report;
+    EXPECT_NE(std::string::npos,
               report.find("timekeeping.clockevent_route=ok\n"))
         << report;
     EXPECT_NE(std::string::npos,

@@ -264,6 +264,8 @@ impl WriteOperation {
     };
 }
 
+const USER_WRITE_CHUNK: usize = 64 * 1024;
+
 /// Input retained only for the duration of one primary write. Native local
 /// filesystems materialize user input after privilege removal, while holding
 /// their canonical content guard but no metadata or namespace spin locks.
@@ -375,8 +377,8 @@ impl PrimaryWriteSource<'_, '_> {
             return Ok(0);
         }
         let mut scratch = write_buffer::WriteBuffer::new();
-        scratch.try_reserve(creator, len.min(64 * 1024))?;
-        scratch.resize(len.min(64 * 1024));
+        scratch.try_reserve(creator, len.min(USER_WRITE_CHUNK))?;
+        scratch.resize(len.min(USER_WRITE_CHUNK));
         let mut completed = 0;
         while completed < len {
             let want = scratch.bytes().len().min(len - completed);
@@ -399,8 +401,8 @@ impl PrimaryWriteSource<'_, '_> {
             // As with a user-copy fault, we can sleep between chunks.
             // Keep the inode transaction intact, with no page or backend
             // I/O lock held. Do not defer a large write to syscall exit.
-            if completed < len {
-                writeback::balance_dirty_pages();
+            if completed < len && writeback::balance_dirty_pages() {
+                break;
             }
         }
         Ok(completed)

@@ -429,6 +429,13 @@ struct PageCacheWritebackDomainState {
     registrations_in_flight: usize,
 }
 
+/// Shared with producers without keeping a mount or its workers alive.
+#[derive(Debug, Default)]
+pub(crate) struct DirtyPressure {
+    pub(crate) pages: AtomicUsize,
+    pub(crate) terminal: AtomicBool,
+}
+
 /// Stable ownership and shutdown domain for file-backed page caches.
 ///
 /// The registry is deliberately separate from `state`: registry compaction
@@ -441,6 +448,7 @@ pub struct PageCacheWritebackDomain {
     writeback_executor: Mutex<Option<Arc<WritebackExecutor>>>,
     prepare_writeback_on_bind: bool,
     sync_passes: AtomicUsize,
+    pressure: Option<Arc<DirtyPressure>>,
 }
 
 pub(crate) trait PageCacheDomainMember: Send + Sync {
@@ -505,6 +513,7 @@ impl PageCacheWritebackDomain {
             writeback_executor: Mutex::new(None),
             prepare_writeback_on_bind,
             sync_passes: AtomicUsize::new(0),
+            pressure: prepare_writeback_on_bind.then(Arc::default),
         })
     }
 
@@ -670,6 +679,9 @@ impl PageCacheWritebackDomain {
             superblock.record_wb_error(error.clone());
         }
         state.terminal_writeback_error = Some(error);
+        if let Some(pressure) = &self.pressure {
+            pressure.terminal.store(true, Ordering::Release);
+        }
         drop(state);
     }
 
@@ -1031,28 +1043,11 @@ pub(crate) fn dispatch_dirty_mappings(budget: usize, periodic_only: bool) -> (us
             PAGECACHE_REGISTRY.lock_irqsave().enqueue(cache.instance_id);
             continue;
         }
-        let cursor = cache.writeback_cursor.load(Ordering::Relaxed);
-        let first = match cache.inner.try_lock() {
-            Ok(inner) => match cyclic_dirty_start(&inner.dirty_pages, cursor) {
-                Some(index) => Some(index),
-                None => continue,
-            },
-            Err(_) => None,
+        let Some(admission) = cache.dispatch_dirty_range() else {
+            continue;
         };
-        let mut admission = BatchAdmission::Busy;
-        if let Some(first) = first {
-            let end = first.saturating_add(511);
-            admission = cache
-                .manager()
-                .start_background_range(first, end)
-                .unwrap_or(BatchAdmission::Busy);
-            if admission != BatchAdmission::Busy {
-                // Only the flusher advances the cursor, after admission.
-                cache
-                    .writeback_cursor
-                    .store(end.wrapping_add(1), Ordering::Relaxed);
-                started += 1;
-            }
+        if admission != BatchAdmission::Busy {
+            started += 1;
         }
         PAGECACHE_REGISTRY.lock_irqsave().enqueue(cache.instance_id);
         // Leave the next mapping at the front for the next free slot.
@@ -1285,6 +1280,8 @@ pub struct InnerPageCache {
     kind: PageCacheKind,
     page_cache_ref: Weak<PageCache>,
     instance_id: u64,
+    pressure: Option<Arc<DirtyPressure>>,
+    background_retry_ns: u64,
     accounting_backend: Option<Arc<dyn PageCacheBackend>>,
 }
 
@@ -2460,18 +2457,39 @@ impl PageEntry {
         Ok(Self { storage })
     }
 
-    fn take_index_node(&self, slot: usize, index: usize) -> OwnedBox<CacheIndexNode> {
-        let mut node = self.index_spares.lock_irqsave()[slot]
-            .take()
-            .expect("entry index already linked");
+    fn take_index_node(
+        &self,
+        slot: usize,
+        index: usize,
+        pending: Option<&DirtyPressure>,
+    ) -> OwnedBox<CacheIndexNode> {
+        let mut spares = self.index_spares.lock_irqsave();
+        let mut node = spares[slot].take().expect("entry index already linked");
+        // A missing spare denotes a linked index. Count the union of dirty
+        // and writeback membership, including a redirty during submission.
+        if slot != 0 && spares[3 - slot].is_some() {
+            if let Some(pending) = pending {
+                pending.pages.fetch_add(1, Ordering::Relaxed);
+            }
+        }
         node.key = index;
         node
     }
 
-    fn return_index_node(&self, slot: usize, node: OwnedBox<CacheIndexNode>) {
+    fn return_index_node(
+        &self,
+        slot: usize,
+        node: OwnedBox<CacheIndexNode>,
+        pending: Option<&DirtyPressure>,
+    ) {
         let mut spares = self.index_spares.lock_irqsave();
         assert!(spares[slot].is_none(), "entry index returned twice");
         spares[slot] = Some(node);
+        if slot != 0 && spares[3 - slot].is_some() {
+            if let Some(pending) = pending {
+                pending.pages.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
     }
 
     fn accounting(&self) -> PageEntryAccounting {
@@ -2815,6 +2833,7 @@ impl InnerPageCache {
         Ok(Some(retired))
     }
     fn update_index(
+        pending: Option<&DirtyPressure>,
         index: &mut CacheIndex,
         entry: &PageEntry,
         slot: usize,
@@ -2823,10 +2842,10 @@ impl InnerPageCache {
     ) {
         if linked {
             if !index.contains(&offset) {
-                index.insert(entry.take_index_node(slot, offset));
+                index.insert(entry.take_index_node(slot, offset, pending));
             }
         } else if let Some(node) = index.remove(&offset) {
-            entry.return_index_node(slot, node);
+            entry.return_index_node(slot, node, pending);
         }
     }
 
@@ -2852,13 +2871,14 @@ impl InnerPageCache {
             2 => &mut self.writeback_pages,
             _ => unreachable!(),
         };
-        Self::update_index(index, entry, slot, offset, linked);
+        Self::update_index(self.pressure.as_deref(), index, entry, slot, offset, linked);
     }
 
     fn new(
         page_cache_ref: Weak<PageCache>,
         instance_id: u64,
         kind: PageCacheKind,
+        pressure: Option<Arc<DirtyPressure>>,
         accounting_backend: Option<Arc<dyn PageCacheBackend>>,
     ) -> InnerPageCache {
         Self {
@@ -2874,6 +2894,8 @@ impl InnerPageCache {
             kind,
             page_cache_ref,
             instance_id,
+            pressure,
+            background_retry_ns: 0,
             accounting_backend,
         }
     }
@@ -2988,6 +3010,17 @@ impl InnerPageCache {
 
 impl Drop for InnerPageCache {
     fn drop(&mut self) {
+        if let Some(pending) = &self.pressure {
+            let left = self.dirty_pages.iter().count()
+                + self
+                    .writeback_pages
+                    .iter()
+                    .filter(|index| !self.dirty_pages.contains(index))
+                    .count();
+            if left != 0 {
+                pending.pages.fetch_sub(left, Ordering::Relaxed);
+            }
+        }
         // Accounting/backend callbacks and final Arc destruction must never
         // extend either global page-registry critical section.
         for entry in self.pages.values() {
@@ -3003,6 +3036,45 @@ impl Drop for InnerPageCache {
 }
 
 impl PageCache {
+    // None means clean. A busy mapping must retain its place in the queue.
+    fn dispatch_dirty_range(&self) -> Option<writeback::BatchAdmission> {
+        use writeback::BatchAdmission;
+        let cursor = self.writeback_cursor.load(Ordering::Relaxed);
+        let first = {
+            let Ok(mut inner) = self.inner.try_lock() else {
+                return Some(BatchAdmission::Busy);
+            };
+            let first = cyclic_dirty_start(&inner.dirty_pages, cursor)?;
+            if inner.background_retry_ns != 0 {
+                if crate::time::deadline::now_ns() < inner.background_retry_ns {
+                    return Some(BatchAdmission::Busy);
+                }
+                inner.background_retry_ns = 0;
+            }
+            first
+        };
+        let end = first.saturating_add(511);
+        let admission = self
+            .manager()
+            .start_background_range(first, end)
+            .unwrap_or(BatchAdmission::Busy);
+        if admission != BatchAdmission::Busy {
+            // A producer and the flusher can race across runner generations.
+            // Never overwrite a newer cursor with a stale admission.
+            let _ = self.writeback_cursor.compare_exchange(
+                cursor,
+                end.wrapping_add(1),
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            );
+        }
+        Some(admission)
+    }
+
+    pub(crate) fn assist_writeback(&self) {
+        let _ = self.dispatch_dirty_range();
+    }
+
     fn try_get_or_create_page_pinned(
         &self,
         page_index: usize,
@@ -3183,6 +3255,10 @@ impl PageCache {
                 weak.clone(),
                 instance_id,
                 kind,
+                writeback_domain
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .and_then(|domain| domain.pressure.clone()),
                 accounting_backend,
             )),
             inode: {
@@ -4600,14 +4676,21 @@ impl PageCache {
         let old_state = entry.state();
         let transition = entry.begin_front_dirty_transition(page_index, old_state);
         inner.queue_first_dirty(entry);
-        InnerPageCache::update_index(&mut inner.dirty_pages, entry, 1, page_index, true);
+        InnerPageCache::update_index(
+            inner.pressure.as_deref(),
+            &mut inner.dirty_pages,
+            entry,
+            1,
+            page_index,
+            true,
+        );
         if old_state != PageState::Writeback {
             entry.account_state_transition(old_state, PageState::Dirty);
             entry.set_state(PageState::Dirty);
             if old_state != PageState::Dirty
                 && PageEntryAccounting::accounts_dirty(entry.accounting.load(Ordering::Acquire))
             {
-                super::vfs::writeback::note_dirtied();
+                super::vfs::writeback::note_dirtied(inner.pressure.as_ref(), &inner.page_cache_ref);
             }
         }
         transition
@@ -4806,8 +4889,8 @@ impl PageCache {
                 .writeback_incarnation
                 .store(writeback_incarnation, Ordering::Release);
             entry.set_state(PageState::Writeback);
-            guard.set_index(page_index, 1, false);
             guard.set_index(page_index, 2, true);
+            guard.set_index(page_index, 1, false);
             return true;
         }
         false

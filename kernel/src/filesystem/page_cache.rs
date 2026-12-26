@@ -440,9 +440,11 @@ pub struct PageCacheWritebackDomain {
     drained: Completion,
     writeback_executor: Mutex<Option<Arc<WritebackExecutor>>>,
     prepare_writeback_on_bind: bool,
+    sync_passes: AtomicUsize,
 }
 
 pub(crate) trait PageCacheDomainMember: Send + Sync {
+    fn writeback_counts(&self) -> (usize, usize);
     fn start_sync_for_domain(&self) -> Result<Option<PageCacheDomainWriteback>, SystemError>;
     fn retire_for_domain(&self) -> Result<(), SystemError>;
 }
@@ -458,7 +460,26 @@ impl core::fmt::Debug for PageCacheWritebackDomain {
     }
 }
 
+pub(crate) struct DomainSyncPass<'a>(&'a AtomicUsize);
+
+impl Drop for DomainSyncPass<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 impl PageCacheWritebackDomain {
+    // A scheduling hint only. Concurrent sync callers still take independent
+    // snapshots and the normal I/O admission rules remain authoritative.
+    pub(crate) fn begin_sync_pass(&self) -> DomainSyncPass<'_> {
+        self.sync_passes.fetch_add(1, Ordering::Relaxed);
+        DomainSyncPass(&self.sync_passes)
+    }
+
+    fn syncing(&self) -> bool {
+        self.sync_passes.load(Ordering::Relaxed) != 0
+    }
+
     pub fn new() -> Arc<Self> {
         Self::with_writeback_preparation(true)
     }
@@ -483,6 +504,7 @@ impl PageCacheWritebackDomain {
             drained: Completion::new(),
             writeback_executor: Mutex::new(None),
             prepare_writeback_on_bind,
+            sync_passes: AtomicUsize::new(0),
         })
     }
 
@@ -587,6 +609,22 @@ impl PageCacheWritebackDomain {
         }
         self.finish_registration();
         Ok(())
+    }
+
+    /// Debug reads only. Reuse the domain snapshot so mapping locks are
+    /// taken after releasing the registry, with no per-page counter updates.
+    pub(crate) fn writeback_counts(&self) -> Option<(usize, usize)> {
+        if !self.prepare_writeback_on_bind {
+            return None;
+        }
+        Some(
+            self.snapshot()
+                .into_iter()
+                .fold((0, 0), |(dirty, writing), mapping| {
+                    let (d, w) = mapping.writeback_counts();
+                    (dirty + d, writing + w)
+                }),
+        )
     }
 
     pub(crate) fn snapshot(&self) -> Vec<Arc<dyn PageCacheDomainMember>> {
@@ -776,38 +814,260 @@ pub(crate) fn schedule_read_completion(work: Arc<Work>) {
     READ_COMPLETION_WQ.enqueue(work);
 }
 
-// Registry membership follows the mapping's lifetime, not future allocations
-// or an explicit drop_caches request. A tree releases retired storage without
-// retaining a vector/hash table sized for the historical peak mapping count.
+// Group consecutive instance IDs so clean mappings share queue links.
+// Members are packed in ascending bit order. Only registration can grow
+// the vector, and retirement shifts at most 63 weak references.
+#[derive(Default)]
+struct CacheGroup {
+    members: CacheMembers,
+    live: u64,
+    ready: u64,
+    later: u64,
+    prev: u64,
+    next: u64,
+}
+
+// Keep a lone survivor inline so it cannot pin the full group's allocation.
+// Shrinking to one member must not allocate from the destructor.
+enum CacheMembers {
+    One(Weak<PageCache>),
+    Many(Vec<Weak<PageCache>>),
+}
+
+impl Default for CacheMembers {
+    fn default() -> Self {
+        Self::One(Weak::new())
+    }
+}
+
+impl CacheMembers {
+    fn as_slice(&self) -> &[Weak<PageCache>] {
+        match self {
+            Self::One(cache) => core::slice::from_ref(cache),
+            Self::Many(caches) => caches,
+        }
+    }
+
+    fn remove(&mut self, index: usize) -> Weak<PageCache> {
+        match self {
+            Self::One(cache) => mem::take(cache),
+            Self::Many(caches) => {
+                let retired = caches.remove(index);
+                if caches.len() == 1 {
+                    *self = Self::One(caches.pop().unwrap());
+                }
+                retired
+            }
+        }
+    }
+}
+
+impl CacheGroup {
+    fn rank(&self, bit: u64) -> usize {
+        (self.live & (bit - 1)).count_ones() as usize
+    }
+}
+
 struct PageCacheRegistry {
-    entries: BTreeMap<u64, Weak<PageCache>>,
+    groups: BTreeMap<u64, CacheGroup>,
+    head: u64,
+    tail: u64,
+    queued: usize,
 }
 
 impl PageCacheRegistry {
     const fn new() -> Self {
         Self {
-            entries: BTreeMap::new(),
+            groups: BTreeMap::new(),
+            head: 0,
+            tail: 0,
+            queued: 0,
         }
     }
 
-    fn register(&mut self, cache: &Arc<PageCache>) {
-        // Unlike the diagnostic id, instance_id cannot wrap or be reused.
-        self.entries
-            .insert(cache.instance_id, Arc::downgrade(cache));
+    // Instance IDs start at one. Reserve group zero for the end of the list.
+    fn slot(id: u64) -> (u64, u64) {
+        ((id - 1) / 64 + 1, 1 << ((id - 1) % 64))
     }
 
-    fn unregister(&mut self, instance_id: u64) -> Option<Weak<PageCache>> {
-        let retired = self.entries.remove(&instance_id);
-        if self.entries.is_empty() {
-            // BTreeMap may keep an empty root after removing its last entry.
-            self.entries.clear();
+    fn register(&mut self, id: u64, cache: Weak<PageCache>) {
+        let (key, bit) = Self::slot(id);
+        let group = self.groups.entry(key).or_default();
+        let index = group.rank(bit);
+        match &mut group.members {
+            CacheMembers::One(first) if group.live == 0 => *first = cache,
+            CacheMembers::One(first) => {
+                let mut members = Vec::with_capacity(4);
+                members.push(mem::take(first));
+                members.insert(index, cache);
+                group.members = CacheMembers::Many(members);
+            }
+            CacheMembers::Many(members) => members.insert(index, cache),
         }
-        retired
+        group.live |= bit;
+    }
+
+    fn append(&mut self, key: u64) {
+        self.groups.get_mut(&key).unwrap().prev = self.tail;
+        if self.tail == 0 {
+            self.head = key;
+        } else {
+            self.groups.get_mut(&self.tail).unwrap().next = key;
+        }
+        self.tail = key;
+    }
+
+    fn enqueue(&mut self, id: u64) {
+        let (key, bit) = Self::slot(id);
+        let Some(group) = self.groups.get_mut(&key) else {
+            return;
+        };
+        let queued = group.ready | group.later;
+        if group.live & bit == 0 || queued & bit != 0 {
+            return;
+        }
+        group.later |= bit;
+        self.queued += 1;
+        if queued == 0 {
+            self.append(key);
+        }
+    }
+
+    fn unlink(&mut self, key: u64, bit: u64) {
+        let group = self.groups.get_mut(&key).unwrap();
+        if (group.ready | group.later) & bit == 0 {
+            return;
+        }
+        self.queued -= 1;
+        let finished_round = group.ready == bit;
+        group.ready &= !bit;
+        group.later &= !bit;
+        let pending = group.later != 0;
+        if group.ready != 0 || (pending && !finished_round) {
+            return;
+        }
+        let prev = mem::take(&mut group.prev);
+        let next = mem::take(&mut group.next);
+        if prev == 0 {
+            self.head = next;
+        } else {
+            self.groups.get_mut(&prev).unwrap().next = next;
+        }
+        if next == 0 {
+            self.tail = prev;
+        } else {
+            self.groups.get_mut(&next).unwrap().prev = prev;
+        }
+        // New arrivals and retries must yield to the other groups.
+        if pending {
+            self.append(key);
+        }
+    }
+
+    fn pop(&mut self) -> Option<Weak<PageCache>> {
+        let key = self.head;
+        let group = self.groups.get_mut(&key)?;
+        if group.ready == 0 {
+            group.ready = mem::take(&mut group.later);
+        }
+        let bit = 1 << group.ready.trailing_zeros();
+        let cache = group.members.as_slice()[group.rank(bit)].clone();
+        self.unlink(key, bit);
+        Some(cache)
+    }
+
+    fn unregister(&mut self, id: u64) -> Option<Weak<PageCache>> {
+        let (key, bit) = Self::slot(id);
+        let group = self.groups.get_mut(&key)?;
+        if group.live & bit == 0 {
+            return None;
+        }
+        let retired = group.members.remove(group.rank(bit));
+        group.live &= !bit;
+        let empty = group.live == 0;
+        self.unlink(key, bit);
+        if empty {
+            self.groups.remove(&key);
+            if self.groups.is_empty() {
+                self.groups.clear();
+            }
+        }
+        Some(retired)
     }
 }
 
+// A hot or repeatedly failing low offset must not starve later ranges.
+fn cyclic_dirty_start(index: &CacheIndex, cursor: usize) -> Option<usize> {
+    index
+        .range(cursor..)
+        .next()
+        .or_else(|| index.iter().next())
+        .copied()
+}
+
+/// Bound attempts by the initial queue length and budget. Never take a cache
+/// lock, submit work or release the last strong reference under the FIFO lock.
+pub(crate) fn dispatch_dirty_mappings(budget: usize, periodic_only: bool) -> (usize, usize) {
+    use writeback::BatchAdmission;
+    let count = PAGECACHE_REGISTRY.lock_irqsave().queued.min(budget);
+    let mut visited = 0;
+    let mut started = 0;
+    for _ in 0..count {
+        let weak = PAGECACHE_REGISTRY.lock_irqsave().pop();
+        let Some(weak) = weak else { break };
+        visited += 1;
+        let Some(cache) = weak.upgrade() else {
+            continue;
+        };
+        // Do not break up an explicit sync's cross-inode batches with
+        // opportunistic work. Pressure and reclaim must still make progress.
+        if periodic_only
+            && cache
+                .writeback_domain
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .is_some_and(|domain| domain.syncing())
+        {
+            PAGECACHE_REGISTRY.lock_irqsave().enqueue(cache.instance_id);
+            continue;
+        }
+        let cursor = cache.writeback_cursor.load(Ordering::Relaxed);
+        let first = match cache.inner.try_lock() {
+            Ok(inner) => match cyclic_dirty_start(&inner.dirty_pages, cursor) {
+                Some(index) => Some(index),
+                None => continue,
+            },
+            Err(_) => None,
+        };
+        let mut admission = BatchAdmission::Busy;
+        if let Some(first) = first {
+            let end = first.saturating_add(511);
+            admission = cache
+                .manager()
+                .start_background_range(first, end)
+                .unwrap_or(BatchAdmission::Busy);
+            if admission != BatchAdmission::Busy {
+                // Only the flusher advances the cursor, after admission.
+                cache
+                    .writeback_cursor
+                    .store(end.wrapping_add(1), Ordering::Relaxed);
+                started += 1;
+            }
+        }
+        PAGECACHE_REGISTRY.lock_irqsave().enqueue(cache.instance_id);
+        // Leave the next mapping at the front for the next free slot.
+        // A busy domain alone must not stop visits to other domains.
+        if admission == BatchAdmission::LastSlot {
+            break;
+        }
+    }
+    (visited, started)
+}
+
 fn register_page_cache(cache: &Arc<PageCache>) {
-    PAGECACHE_REGISTRY.lock_irqsave().register(cache);
+    PAGECACHE_REGISTRY
+        .lock_irqsave()
+        .register(cache.instance_id, Arc::downgrade(cache));
 }
 
 fn unregister_page_cache(cache: &PageCache) {
@@ -824,7 +1084,12 @@ pub fn list_page_caches() -> Vec<Arc<PageCache>> {
     // Snapshot references outlive the registry lock: their final release may
     // enter PageCache::drop and acquire this same lock to unregister. A failed
     // upgrade means that destructor is already responsible for retirement.
-    let caches = guard.entries.values().filter_map(Weak::upgrade).collect();
+    let caches = guard
+        .groups
+        .values()
+        .flat_map(|group| group.members.as_slice())
+        .filter_map(Weak::upgrade)
+        .collect();
     drop(guard);
     caches
 }
@@ -837,6 +1102,7 @@ pub struct PageCache {
     /// diagnostic/registry key and may wrap, so it must not escape into a
     /// delayed-writeback capability.
     instance_id: u64,
+    writeback_cursor: AtomicUsize,
     inner: Mutex<InnerPageCache>,
     inode: Lazy<Weak<dyn IndexNode>>,
     backend: Lazy<Arc<dyn PageCacheBackend>>,
@@ -994,8 +1260,6 @@ fn drop_page_map(pages: AccountedPageMap, charge: Option<ObjectCharge>) {
 
 #[derive(Debug)]
 pub struct InnerPageCache {
-    #[allow(unused)]
-    id: usize,
     pages: AccountedPageMap,
     // The table allocation is physically freed before its byte receipt.
     pages_charge: Option<ObjectCharge>,
@@ -1020,6 +1284,7 @@ pub struct InnerPageCache {
     dirty_preparations: usize,
     kind: PageCacheKind,
     page_cache_ref: Weak<PageCache>,
+    instance_id: u64,
     accounting_backend: Option<Arc<dyn PageCacheBackend>>,
 }
 
@@ -1905,9 +2170,8 @@ impl PageCacheManager {
             }
         };
         page_guard.add_flags(PageFlags::PG_DIRTY);
-        let transition =
-            PageCache::publish_front_dirty_locked(&mut inner.dirty_pages, page_index, &entry)
-                .into_transition(cache.instance_id, &entry);
+        let transition = PageCache::publish_front_dirty_locked(&mut inner, page_index, &entry)
+            .into_transition(cache.instance_id, &entry);
         Ok((admitted, transition))
     }
 
@@ -2566,11 +2830,22 @@ impl InnerPageCache {
         }
     }
 
+    fn queue_first_dirty(&self, entry: &PageEntry) {
+        if self.dirty_pages.is_empty()
+            && PageEntryAccounting::accounts_dirty(entry.accounting.load(Ordering::Acquire))
+        {
+            PAGECACHE_REGISTRY.lock_irqsave().enqueue(self.instance_id);
+        }
+    }
+
     fn set_index(&mut self, offset: usize, slot: usize, linked: bool) {
         let entry = self
             .pages
             .get(&offset)
             .expect("ordered index has no cache entry");
+        if slot == 1 && linked {
+            self.queue_first_dirty(entry);
+        }
         let index = match slot {
             0 => &mut self.page_indices,
             1 => &mut self.dirty_pages,
@@ -2582,12 +2857,11 @@ impl InnerPageCache {
 
     fn new(
         page_cache_ref: Weak<PageCache>,
-        id: usize,
+        instance_id: u64,
         kind: PageCacheKind,
         accounting_backend: Option<Arc<dyn PageCacheBackend>>,
     ) -> InnerPageCache {
         Self {
-            id,
             pages: AccountedPageMap::new_in(HeapPlanAllocator::Auto),
             pages_charge: None,
             page_indices: CacheIndex::new(),
@@ -2599,6 +2873,7 @@ impl InnerPageCache {
             dirty_preparations: 0,
             kind,
             page_cache_ref,
+            instance_id,
             accounting_backend,
         }
     }
@@ -2903,9 +3178,10 @@ impl PageCache {
         let cache = Arc::new_cyclic(|weak| Self {
             id,
             instance_id,
+            writeback_cursor: AtomicUsize::new(0),
             inner: Mutex::new(InnerPageCache::new(
                 weak.clone(),
-                id,
+                instance_id,
                 kind,
                 accounting_backend,
             )),
@@ -4307,15 +4583,15 @@ impl PageCache {
     /// lock before sampling the flag, so it cannot fold this write into an
     /// older writeback incarnation between flagging and publication.
     fn publish_front_dirty_locked(
-        dirty_pages: &mut CacheIndex,
+        inner: &mut InnerPageCache,
         page_index: usize,
         entry: &Arc<PageEntry>,
     ) -> PageCacheDirtyPublication {
-        Self::publish_front_dirty_blocks_locked(dirty_pages, page_index, entry, ALL_BLOCKS)
+        Self::publish_front_dirty_blocks_locked(inner, page_index, entry, ALL_BLOCKS)
     }
 
     fn publish_front_dirty_blocks_locked(
-        dirty_pages: &mut CacheIndex,
+        inner: &mut InnerPageCache,
         page_index: usize,
         entry: &Arc<PageEntry>,
         blocks: u8,
@@ -4323,10 +4599,16 @@ impl PageCache {
         entry.dirty_blocks.fetch_or(blocks, Ordering::Relaxed);
         let old_state = entry.state();
         let transition = entry.begin_front_dirty_transition(page_index, old_state);
-        InnerPageCache::update_index(dirty_pages, entry, 1, page_index, true);
+        inner.queue_first_dirty(entry);
+        InnerPageCache::update_index(&mut inner.dirty_pages, entry, 1, page_index, true);
         if old_state != PageState::Writeback {
             entry.account_state_transition(old_state, PageState::Dirty);
             entry.set_state(PageState::Dirty);
+            if old_state != PageState::Dirty
+                && PageEntryAccounting::accounts_dirty(entry.accounting.load(Ordering::Acquire))
+            {
+                super::vfs::writeback::note_dirtied();
+            }
         }
         transition
     }
@@ -4346,7 +4628,7 @@ impl PageCache {
         assert!(inner.dirty_preparations != 0);
         inner.dirty_preparations -= 1;
         reservation.active = false;
-        Self::publish_front_dirty_locked(&mut inner.dirty_pages, page_index, entry)
+        Self::publish_front_dirty_locked(inner, page_index, entry)
     }
 
     fn validate_page_locked_entry(
@@ -4376,8 +4658,7 @@ impl PageCache {
             return Ok(None);
         };
         Self::validate_page_locked_entry(&entry, page_locked)?;
-        let publication =
-            Self::publish_front_dirty_locked(&mut guard.dirty_pages, page_index, &entry);
+        let publication = Self::publish_front_dirty_locked(&mut guard, page_index, &entry);
         Ok(Some(publication.into_transition(self.instance_id, &entry)))
     }
 
@@ -4396,7 +4677,7 @@ impl PageCache {
             return Ok(());
         };
         Self::validate_page_locked_entry(&entry, page_locked)?;
-        let _ = Self::publish_front_dirty_locked(&mut guard.dirty_pages, page_index, &entry);
+        let _ = Self::publish_front_dirty_locked(&mut guard, page_index, &entry);
         Ok(())
     }
 
@@ -5401,6 +5682,17 @@ impl PageCache {
 }
 
 impl PageCacheDomainMember for PageCache {
+    fn writeback_counts(&self) -> (usize, usize) {
+        let inner = self.inner.lock();
+        // A redirtied page is still accounted as writeback until completion.
+        let dirty = inner
+            .dirty_pages
+            .iter()
+            .filter(|index| !inner.writeback_pages.contains(index))
+            .count();
+        (dirty, inner.writeback_pages.iter().count())
+    }
+
     fn start_sync_for_domain(&self) -> Result<Option<PageCacheDomainWriteback>, SystemError> {
         self.manager.start_sync_for_domain()
     }

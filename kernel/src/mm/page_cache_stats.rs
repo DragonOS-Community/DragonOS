@@ -121,3 +121,8 @@ pub fn snapshot() -> PageCacheStatsSnapshot {
         invalidation_launder_pages: INVALIDATION_LAUNDER_PAGES.load(Ordering::Relaxed),
     }
 }
+
+#[inline]
+pub(crate) fn dirty_pages() -> u64 {
+    FILE_DIRTY.load(Ordering::Relaxed)
+}

@@ -34,18 +34,25 @@ impl Drop for PageCacheAccountingSelftestGuard {
     }
 }
 
+impl PageCacheRegistry {
+    fn member(&self, id: u64) -> Option<&Weak<PageCache>> {
+        let (key, bit) = Self::slot(id);
+        let group = self.groups.get(&key)?;
+        (group.live & bit != 0).then(|| &group.members.as_slice()[group.rank(bit)])
+    }
+}
+
 fn registry_contains_instance(instance_id: u64) -> bool {
     PAGECACHE_REGISTRY
         .lock_irqsave()
-        .entries
-        .contains_key(&instance_id)
+        .member(instance_id)
+        .is_some()
 }
 
 fn registry_contains_mapping(cache: &Arc<PageCache>) -> bool {
     PAGECACHE_REGISTRY
         .lock_irqsave()
-        .entries
-        .get(&cache.instance_id)
+        .member(cache.instance_id)
         .is_some_and(|entry| Weak::ptr_eq(entry, &Arc::downgrade(cache)))
 }
 
@@ -53,9 +60,7 @@ fn wait_for_registry_retirement(identities: &[u64]) -> bool {
     // Concurrent drop_caches snapshots can outlive the original owner.
     wait_for_retirement(|| {
         let registry = PAGECACHE_REGISTRY.lock_irqsave();
-        identities
-            .iter()
-            .all(|id| !registry.entries.contains_key(id))
+        identities.iter().all(|id| registry.member(*id).is_none())
     })
 }
 
@@ -117,6 +122,20 @@ fn run_registry_churn_selftest() -> bool {
 }
 
 fn run_registry_snapshot_lifetime_selftest() -> bool {
+    let (_, creator) = MemoryIoSource::current_allocation_owners();
+    let mut dirty = CacheIndex::new();
+    for key in [0, 1024] {
+        let Ok(mut node) = CacheIndexNode::try_new(&creator) else {
+            return false;
+        };
+        node.key = key;
+        dirty.insert(node);
+    }
+    if cyclic_dirty_start(&dirty, 512) != Some(1024) || cyclic_dirty_start(&dirty, 1536) != Some(0)
+    {
+        return false;
+    }
+    drop(dirty);
     let cache = PageCache::new_unowned(None, None);
     let id = cache.instance_id;
     let identity = Arc::downgrade(&cache);
@@ -131,11 +150,37 @@ fn run_registry_snapshot_lifetime_selftest() -> bool {
     // storage in a private registry after all its members retire.
     let mut registry = PageCacheRegistry::new();
     let cache = PageCache::new_unowned(None, None);
-    registry.register(&cache);
-    let removed = registry
-        .unregister(cache.instance_id)
-        .is_some_and(|entry| Weak::ptr_eq(&entry, &Arc::downgrade(&cache)));
-    found && snapshot_pins_mapping && retired && removed && registry.entries.is_empty()
+    let middle = PageCache::new_unowned(None, None);
+    let last = PageCache::new_unowned(None, None);
+    // Race registration order across a group boundary. A retried first
+    // member must yield to both its neighbor and the next group.
+    for (id, entry) in [(64, &middle), (1, &cache), (65, &last), (2, &last)] {
+        registry.register(id, Arc::downgrade(entry));
+        registry.enqueue(id);
+    }
+    registry.enqueue(1);
+    registry.unregister(2);
+    let matches = |entry: Option<Weak<PageCache>>, expected: &Arc<PageCache>| {
+        entry.is_some_and(|weak| Weak::ptr_eq(&weak, &Arc::downgrade(expected)))
+    };
+    let first = registry.queued == 3 && matches(registry.pop(), &cache);
+    registry.enqueue(1);
+    let ordered = first && matches(registry.pop(), &middle) && matches(registry.pop(), &last);
+    registry.unregister(64);
+    if !matches!(registry.groups[&1].members, CacheMembers::One(_)) {
+        return false;
+    }
+    registry.unregister(65);
+    let removed = matches(registry.unregister(1), &cache);
+    found
+        && snapshot_pins_mapping
+        && retired
+        && removed
+        && ordered
+        && registry.groups.is_empty()
+        && registry.queued == 0
+        && registry.head == 0
+        && registry.tail == 0
 }
 
 fn run_registry_concurrent_snapshot_selftest() -> bool {
@@ -221,6 +266,16 @@ fn run_writeback_domain_lifecycle_selftest() -> bool {
         crate::filesystem::vfs::mount::MountFlags::empty(),
     ));
     let active = PageCacheWritebackDomain::new();
+    let first = active.begin_sync_pass();
+    let second = active.begin_sync_pass();
+    drop(first);
+    if !active.syncing() {
+        return false;
+    }
+    drop(second);
+    if active.syncing() {
+        return false;
+    }
     if active.bind(&owner, &superblock).is_err() {
         return false;
     }
@@ -5880,7 +5935,7 @@ pub(crate) fn run_accounting_debug_selftest() -> Result<alloc::string::String, S
         if successor {
             page.write().add_flags(PageFlags::PG_DIRTY);
             let mut inner = cache.inner.lock();
-            let _ = PageCache::publish_front_dirty_locked(&mut inner.dirty_pages, 0, &entry);
+            let _ = PageCache::publish_front_dirty_locked(&mut inner, 0, &entry);
         }
         let result = PageCacheManager::finish_writeback_entry_state(
             cache.clone(),
@@ -5966,7 +6021,7 @@ pub(crate) fn run_accounting_debug_selftest() -> Result<alloc::string::String, S
         page.write().add_flags(PageFlags::PG_DIRTY);
         {
             let mut inner = cache.inner.lock();
-            let _ = PageCache::publish_front_dirty_locked(&mut inner.dirty_pages, 0, &entry);
+            let _ = PageCache::publish_front_dirty_locked(&mut inner, 0, &entry);
         }
         let result = cache
             .manager()

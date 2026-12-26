@@ -149,14 +149,14 @@ int ExerciseReclaim(int fd, bool dirty, bool syscall_io) {
   return 0;
 }
 
-uint64_t OomKills() {
+uint64_t Vmstat(const char* field) {
   std::ifstream input("/proc/vmstat");
   std::string key;
   uint64_t value;
   while (input >> key >> value) {
-    if (key == "oom_kill") return value;
+    if (key == field) return value;
   }
-  ADD_FAILURE() << "oom_kill counter missing from /proc/vmstat";
+  ADD_FAILURE() << field << " counter missing from /proc/vmstat";
   return UINT64_MAX;
 }
 
@@ -216,7 +216,7 @@ void CheckReclaim(bool dirty, bool protect_low = false, bool syscall_io = false)
       FAIL() << "cannot prepare memory.low cgroup: " << errno;
     }
   }
-  const uint64_t before = OomKills();
+  const uint64_t before = Vmstat("oom_kill");
   pid_t child = fork();
   if (child == 0) {
     if (protect_low && !WriteText(group + "/cgroup.procs", std::to_string(getpid())))
@@ -266,7 +266,7 @@ void CheckReclaim(bool dirty, bool protect_low = false, bool syscall_io = false)
                            << timeout_seconds << "s";
   ASSERT_TRUE(WIFEXITED(status)) << "unexpected signal: " << status;
   EXPECT_EQ(WEXITSTATUS(status), 0);
-  EXPECT_EQ(OomKills(), before) << "reclaimable cache must not cause an OOM kill";
+  EXPECT_EQ(Vmstat("oom_kill"), before) << "reclaimable cache must not cause an OOM kill";
 }
 
 TEST(GlobalReclaim, CleanCacheRemainsReclaimableWhenPreparationCannotAllocate) {
@@ -286,6 +286,48 @@ TEST(GlobalReclaim, GlobalPressureCanBreachLowAcrossBoundedScanBatches) {
   // 192 MiB is 49,152 pages, well beyond one 4,096-candidate scan.
   // memory.low must yield under global pressure; memory.min remains hard.
   CheckReclaim(false, true);
+}
+
+// This working set exceeds the background threshold without requiring
+// direct reclaim. Check progress before issuing any durability request.
+TEST(GlobalReclaim, BufferedWritesStartBackgroundWriteback) {
+  const uint64_t total = MemTotalKiB();
+  if (total < 960 * 1024 || total > 1024 * 1024)
+    GTEST_SKIP() << "requires a 1 GiB guest";
+  const char* directory = getenv("DUNITEST_MEMORY_FILE_DIR");
+  if (!directory || !*directory) directory = "/var/tmp";
+  struct statfs fs;
+  ASSERT_EQ(0, statfs(directory, &fs));
+  if (fs.f_type != 0xef53) GTEST_SKIP() << "requires ext4 scratch storage";
+
+  std::string path = std::string(directory) + "/dirty-balance-XXXXXX";
+  const int fd = mkstemp(path.data());
+  ASSERT_GE(fd, 0);
+  constexpr size_t resident = 600 * kMiB;
+  void* mapping = mmap(nullptr, resident, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (mapping == MAP_FAILED) {
+    close(fd);
+    unlink(path.c_str());
+    FAIL() << "cannot reserve anonymous working set";
+  }
+  for (size_t i = 0; i < resident; i += 4096)
+    static_cast<volatile char*>(mapping)[i] = 1;
+  const uint64_t background = Vmstat("nr_dirty_background_threshold");
+  const uint64_t limit = Vmstat("nr_dirty_threshold");
+  EXPECT_GT(background, 0u);
+  EXPECT_LT(background, limit);
+  // A single call must give writeback a chance before syscall exit.
+  constexpr size_t bytes = 128 * kMiB;
+  const ssize_t written = write(fd, mapping, bytes);
+  EXPECT_EQ(static_cast<ssize_t>(bytes), written) << strerror(errno);
+  const uint64_t pending = Vmstat("nr_dirty") + Vmstat("nr_writeback");
+  EXPECT_LT(pending, bytes / 4096);
+  EXPECT_LE(pending, limit + background / 2);
+  EXPECT_EQ(0, munmap(mapping, resident));
+  EXPECT_EQ(0, fsync(fd));
+  EXPECT_EQ(0, close(fd));
+  EXPECT_EQ(0, unlink(path.c_str()));
 }
 
 // Repeated inode growth forces journal checkpoints while dirty file pages

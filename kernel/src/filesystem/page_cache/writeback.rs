@@ -142,17 +142,29 @@ pub(crate) fn schedule_pagecache_writeback(executor: &WritebackExecutor, work: A
     executor.queue.enqueue(work);
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) enum BatchAdmission {
+    Busy,
+    Started,
+    LastSlot,
+}
+
 struct AsyncWritebackPermit {
     executor: Arc<WritebackExecutor>,
 }
 
 impl AsyncWritebackPermit {
     fn try_acquire(executor: &Arc<WritebackExecutor>) -> Option<Self> {
+        Self::try_acquire_with_capacity(executor).map(|(permit, _)| permit)
+    }
+
+    fn try_acquire_with_capacity(executor: &Arc<WritebackExecutor>) -> Option<(Self, bool)> {
         let mut budget = ResourceMutexGuard::try_lock(&executor.budget)?;
         if !budget.retries.is_empty() {
             return None;
         }
-        Self::try_acquire_locked(executor, &mut budget)
+        let permit = Self::try_acquire_locked(executor, &mut budget)?;
+        Some((permit, budget.in_flight == MAX_ASYNC_WRITEBACK_BATCHES))
     }
 
     fn try_acquire_locked(
@@ -396,11 +408,14 @@ pub(super) fn run_async_writeback_budget_retry_selftest() -> bool {
     drop(permits);
 
     let mut cancel_permits = Vec::with_capacity(MAX_ASYNC_WRITEBACK_BATCHES);
-    for _ in 0..MAX_ASYNC_WRITEBACK_BATCHES {
-        let Some(permit) = AsyncWritebackPermit::try_acquire(&executor) else {
-            drop(cancel_permits);
+    for slot in 1..=MAX_ASYNC_WRITEBACK_BATCHES {
+        let Some((permit, last_slot)) = AsyncWritebackPermit::try_acquire_with_capacity(&executor)
+        else {
             return false;
         };
+        if last_slot != (slot == MAX_ASYNC_WRITEBACK_BATCHES) {
+            return false;
+        }
         cancel_permits.push(permit);
     }
     let cancelled = Arc::new(AsyncWritebackRetryTicket::new(
@@ -5134,21 +5149,40 @@ impl PageCacheManager {
         start_index: usize,
         end_index: usize,
     ) -> Result<bool, SystemError> {
+        self.start_background_range(start_index, end_index)
+            .map(|result| result != BatchAdmission::Busy)
+    }
+
+    pub(super) fn start_background_range(
+        &self,
+        start_index: usize,
+        end_index: usize,
+    ) -> Result<BatchAdmission, SystemError> {
         let cache = self.upgrade()?;
         if !cache.supports_writeback() {
-            return Ok(false);
+            return Ok(BatchAdmission::Busy);
         }
         let domain_io = match cache.try_acquire_domain_io() {
             Ok(permit) => permit,
-            Err(SystemError::ESTALE) => return Ok(false),
+            Err(SystemError::ESTALE) => return Ok(BatchAdmission::Busy),
             Err(error) => return Err(error),
         };
         let Some(runner) = ReclaimerRunnerGuard::try_acquire(&cache) else {
-            return Ok(false);
+            return Ok(BatchAdmission::Busy);
         };
         let Some(executor) = cache.existing_writeback_executor()? else {
-            return Ok(false);
+            return Ok(BatchAdmission::Busy);
         };
+        // Avoid allocating a work item for every queued inode when all
+        // slots are busy. Admission is still rechecked after preparation.
+        {
+            let Some(budget) = ResourceMutexGuard::try_lock(&executor.budget) else {
+                return Ok(BatchAdmission::Busy);
+            };
+            if budget.in_flight >= MAX_ASYNC_WRITEBACK_BATCHES || !budget.retries.is_empty() {
+                return Ok(BatchAdmission::Busy);
+            }
+        }
         let inode = cache
             .inode()
             .and_then(|inode| inode.upgrade())
@@ -5232,14 +5266,19 @@ impl PageCacheManager {
                 }
             });
         })?;
-        let Some(permit) = AsyncWritebackPermit::try_acquire(&executor) else {
-            return Ok(false);
+        let Some((permit, last_slot)) = AsyncWritebackPermit::try_acquire_with_capacity(&executor)
+        else {
+            return Ok(BatchAdmission::Busy);
         };
         // Admission is the last step: no allocation or fallible operation
         // occurs between storing the permit and publishing the prepared work.
         *work_state.lock() = Some((runner, permit, domain_io, cache, inode));
         schedule_pagecache_writeback(&executor, work);
-        Ok(true)
+        Ok(if last_slot {
+            BatchAdmission::LastSlot
+        } else {
+            BatchAdmission::Started
+        })
     }
 }
 

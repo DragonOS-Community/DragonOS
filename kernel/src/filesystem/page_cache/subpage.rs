@@ -52,12 +52,7 @@ impl PageCache {
             inner.dirty_preparations -= 1;
             reservation.active = false;
         }
-        Self::publish_front_dirty_blocks_locked(
-            &mut inner.dirty_pages,
-            item.page_index,
-            entry,
-            mask,
-        )
+        Self::publish_front_dirty_blocks_locked(inner, item.page_index, entry, mask)
     }
 
     pub(super) fn subpage_block_size(&self) -> Option<usize> {

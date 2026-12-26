@@ -1707,7 +1707,9 @@ impl FATFileSystem {
     /// @brief 获取从start_cluster开始的簇链中，第n个簇的信息。（请注意，下标从0开始）
     #[inline]
     pub fn get_cluster_by_relative(&self, start_cluster: Cluster, n: usize) -> Option<Cluster> {
-        self.walk_cluster(start_cluster, n as u64).ok()
+        self.walk_cluster(start_cluster, n as u64)
+            .ok()
+            .map(|(cluster, _)| cluster)
     }
 
     /// @brief 判断FAT文件系统的shut bit是否正常。

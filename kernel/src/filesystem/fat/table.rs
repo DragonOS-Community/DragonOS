@@ -424,11 +424,13 @@ impl FATFileSystem {
         result
     }
 
+    /// Return the destination and the number of consecutive physical links
+    /// at the end of the walk. Matching endpoints alone cannot prove a run.
     pub(super) fn walk_cluster(
         &self,
         mut cluster: Cluster,
         n: u64,
-    ) -> Result<Cluster, SystemError> {
+    ) -> Result<(Cluster, u64), SystemError> {
         let limit = self
             .max_cluster_number()
             .cluster_num
@@ -437,6 +439,7 @@ impl FATFileSystem {
         if n >= limit {
             return Err(SystemError::EIO);
         }
+        let mut contiguous = 0;
         for index in 0..=n {
             self.check_data_cluster(cluster)?;
             let entry = self.get_fat_entry(cluster)?;
@@ -444,10 +447,17 @@ impl FATFileSystem {
                 return Err(SystemError::EIO);
             }
             if index == n {
-                return Ok(cluster);
+                return Ok((cluster, contiguous));
             }
             cluster = match entry {
-                FATEntry::Next(next) => next,
+                FATEntry::Next(next) => {
+                    contiguous = if next.cluster_num == cluster.cluster_num + 1 {
+                        contiguous + 1
+                    } else {
+                        0
+                    };
+                    next
+                }
                 _ => return Err(SystemError::EIO),
             };
         }

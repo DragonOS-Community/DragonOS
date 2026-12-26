@@ -198,6 +198,8 @@ $(BIN_DIR)/normal/fat_rename_aliases_test $(BIN_DIR)/normal/fat_rename_atomicity
 
 $(BIN_DIR)/normal/bpf_prog_load_test: suites/normal/bpf_linux_basic.inc suites/normal/bpf_linux_flow.inc
 
+$(BIN_DIR)/normal/tty_fionread_test $(BIN_DIR)/normal/arch_prctl_fault_test: suites/normal/address_space_churn.h
+
 $(BIN_DIR)/normal/shared_page_migration_test $(BIN_DIR)/normal/directory_entry_metadata_test: suites/normal/loop_ext4_test_support.h
 
 $(BIN_DIR)/normal/mount_propagation_test $(BIN_DIR)/normal/test_pivot_root_test $(BIN_DIR)/normal/user_namespace_admission_test: suites/normal/user_namespace_test_support.h

@@ -32,28 +32,25 @@ fn read_pmtmr() -> u32 {
         & ACPI_PM_MASK as u32;
 }
 
-//参考： https://code.dragonos.org.cn/xref/linux-6.6.21/drivers/clocksource/acpi_pm.c#41
-/// # 读取acpi_pmtmr的值，并进行多次读取以保证获取正确的值
-///
-/// ## 返回值
-/// - u32: 读取到的acpi_pmtmr值
-#[allow(dead_code)]
+/// One consistency check for chipsets with an unlatched PM counter.
+/// Timed calibration must be able to reject a faulty sample without
+/// entering an unbounded retry loop inside the counter read.
+pub(crate) fn try_read_pmtmr() -> Option<u32> {
+    let v1 = read_pmtmr();
+    let v2 = read_pmtmr();
+    let v3 = read_pmtmr();
+    if unlikely((v2 > v3 || v1 < v3) && v1 > v2 || v1 < v3 && v2 > v3) {
+        return None;
+    }
+    Some(v2)
+}
+
 pub fn acpi_pm_read_verified() -> u32 {
-    let mut v2: u32;
-
-    // 因为某些损坏芯片组（如ICH4、PIIX4和PIIX4E）可能导致APCI PM时钟源未锁存
-    // 因此需要多次读取以保证获取正确的值
     loop {
-        let v1 = read_pmtmr();
-        v2 = read_pmtmr();
-        let v3 = read_pmtmr();
-
-        if !(unlikely((v2 > v3 || v1 < v3) && v1 > v2 || v1 < v3 && v2 > v3)) {
-            break;
+        if let Some(value) = try_read_pmtmr() {
+            return value;
         }
     }
-
-    return v2;
 }
 
 /// # 作为时钟源的读取函数

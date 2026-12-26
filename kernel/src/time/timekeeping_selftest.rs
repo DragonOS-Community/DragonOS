@@ -469,6 +469,10 @@ pub(crate) fn run_timekeeping_selftests() -> (usize, usize, String) {
     {
         use crate::time::timer::due_or_busy;
         report.case(
+            "apic_calibration_window",
+            crate::arch::driver::apic::apic_timer::calibration_window_selftest(),
+        );
+        report.case(
             "clockevent_route",
             crate::arch::driver::apic::apic_timer::timer_flow_selftest(),
         );

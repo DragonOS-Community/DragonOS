@@ -9,9 +9,9 @@ use crate::arch::driver::{
     tsc::TSCManager,
 };
 use crate::arch::interrupt::TrapFrame;
-use crate::driver::acpi::pmtmr::{acpi_pm_read_early, ACPI_PM_MASK, PMTMR_TICKS_PER_SEC};
+use crate::driver::acpi::pmtmr::{ACPI_PM_MASK, PMTMR_TICKS_PER_SEC};
 use crate::driver::base::device::DeviceId;
-use crate::driver::clocksource::acpi_pm::PMTMR_IO_PORT;
+use crate::driver::clocksource::acpi_pm::{try_read_pmtmr, PMTMR_IO_PORT};
 use crate::exception::irqdata::{IrqHandlerData, IrqLineStatus};
 use crate::exception::irqdesc::{
     irq_desc_manager, IrqDesc, IrqFlow, IrqHandleFlags, IrqHandler, IrqReturn,
@@ -39,6 +39,63 @@ use super::{CurrentApic, LVTRegister, LocalAPIC, LVT};
 pub const APIC_TIMER_IRQ_NUM: IrqNumber = IrqNumber::new(151);
 const APIC_CALIBRATE_MS: u64 = 10;
 const IA32_TSC_DEADLINE: u32 = 0x6e0;
+
+fn wait_for_calibration() -> Option<()> {
+    let cycles = TSCManager::tsc_khz().checked_mul(APIC_CALIBRATE_MS)?;
+    let tsc = || unsafe { x86::time::rdtsc() };
+    if is_hpet_enabled() {
+        let hpet = hpet_instance();
+        let ticks = (APIC_CALIBRATE_MS * 1_000_000_000_000).checked_div(hpet.period())?;
+        wait_for_ticks(ticks, u64::MAX, cycles, tsc, |_| {
+            Some(hpet.main_counter_value())
+        })
+    } else if PMTMR_IO_PORT.load(Ordering::SeqCst) != 0 {
+        let ticks = PMTMR_TICKS_PER_SEC * APIC_CALIBRATE_MS / 1000;
+        wait_for_ticks(ticks, ACPI_PM_MASK, cycles, tsc, |_| {
+            try_read_pmtmr().map(u64::from)
+        })
+    } else {
+        wait_for_ticks(cycles, u64::MAX, cycles, tsc, Some)
+    }
+}
+
+fn wait_for_ticks(
+    ticks: u64,
+    mask: u64,
+    cycles: u64,
+    mut tsc: impl FnMut() -> u64,
+    mut reference: impl FnMut(u64) -> Option<u64>,
+) -> Option<()> {
+    if ticks == 0 || cycles == 0 {
+        return None;
+    }
+    // One extra sample window allows for slow reference reads. A stalled
+    // TSC must not make its own deadline unreachable with IRQs disabled.
+    let mut previous = tsc();
+    let deadline = previous.checked_add(cycles.checked_mul(2)?)?;
+    // A single unlatched PM sample should not disable high-resolution
+    // events. Keep both the initial read and TSC progress checks finite.
+    const SAMPLE_ATTEMPTS: usize = 8;
+    let first = (0..SAMPLE_ATTEMPTS).find_map(|_| reference(previous))?;
+    loop {
+        let now = (0..SAMPLE_ATTEMPTS).find_map(|_| {
+            spin_loop();
+            let now = tsc();
+            (now != previous).then_some(now)
+        })?;
+        if now < previous || now >= deadline {
+            return None;
+        }
+        previous = now;
+        if let Some(value) = reference(now) {
+            let delta = value.wrapping_sub(first) & mask;
+            if delta >= ticks {
+                // A backward jump appears as a large modular delta.
+                return (delta < ticks * 2).then_some(());
+            }
+        }
+    }
+}
 
 // The borrow flag is written even when only the deadline MSR changes.
 #[repr(align(64))]
@@ -271,38 +328,10 @@ impl LocalApicTimer {
         self.set_lvt_masked(LocalApicTimerMode::Periodic);
         self.start_current();
 
-        if is_hpet_enabled() {
-            let period_fs = hpet_instance().period();
-            if period_fs == 0 {
-                return None;
-            }
-            let start = hpet_instance().main_counter_value();
-            let target_ticks = (APIC_CALIBRATE_MS * 1_000_000u64 * 1_000_000u64) / period_fs;
-            while (hpet_instance().main_counter_value() - start) < target_ticks {
-                spin_loop();
-            }
-        } else if PMTMR_IO_PORT.load(Ordering::SeqCst) != 0 {
-            let start = acpi_pm_read_early() as u64;
-            let target_ticks = PMTMR_TICKS_PER_SEC * APIC_CALIBRATE_MS / 1000;
-            while ((acpi_pm_read_early() as u64).wrapping_sub(start) & ACPI_PM_MASK) < target_ticks
-            {
-                spin_loop();
-            }
-        } else {
-            let start = TSCManager::cpu_khz();
-            if start == 0 {
-                return None;
-            }
-            let tsc_start = unsafe { x86::time::rdtsc() };
-            let mut tsc_now = tsc_start;
-            let target = start * APIC_CALIBRATE_MS;
-            while (tsc_now - tsc_start) < target {
-                tsc_now = unsafe { x86::time::rdtsc() };
-            }
-        }
-
+        let sample = wait_for_calibration();
         let cur = CurrentApic.read_timer_current_count() as u64;
         self.stop_current();
+        sample?;
 
         let elapsed = (u32::MAX as u64).saturating_sub(cur);
         if elapsed == 0 {
@@ -488,6 +517,34 @@ fn tsc_deadline_value(delta_ns: u64, tsc_khz: u64, now: u64) -> Option<u64> {
 /// Called only after local IRQs are disabled, before disabling this APIC.
 pub(super) fn shutdown_local() {
     local_apic_timer_instance_mut(smp_get_processor_id()).stop_current();
+}
+
+/// Exercise the polling contract without changing a live timer.
+pub(crate) fn calibration_window_selftest() -> bool {
+    fn clock() -> impl FnMut() -> u64 {
+        let mut ticks = 0;
+        move || {
+            ticks += 1;
+            ticks
+        }
+    }
+    let mut reject_first = true;
+    let transient = |t| {
+        if core::mem::take(&mut reject_first) {
+            None
+        } else {
+            Some(t)
+        }
+    };
+    wait_for_ticks(4, u64::MAX, 4, clock(), transient).is_some()
+        && wait_for_ticks(4, ACPI_PM_MASK, 4, clock(), |t| {
+            Some((ACPI_PM_MASK - 2 + t) & ACPI_PM_MASK)
+        })
+        .is_some()
+        && wait_for_ticks(4, u64::MAX, 4, clock(), |_| Some(0)).is_none()
+        && wait_for_ticks(4, u64::MAX, 4, clock(), |_| None).is_none()
+        && wait_for_ticks(4, u64::MAX, 4, clock(), |t| Some(u64::MAX - t)).is_none()
+        && wait_for_ticks(4, u64::MAX, 4, || 0, Some).is_none()
 }
 
 /// Pure conversion checks; does not touch an APIC or change any live timer.

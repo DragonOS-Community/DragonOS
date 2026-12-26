@@ -106,7 +106,7 @@ impl Ext4 {
                 self.metadata_csum_enabled(),
             ) {
                 self.set_dir_block_checksum(dir, &mut dir_block, layout)?;
-                transaction.stage(fblock, dir_block.block().data.clone())?;
+                transaction.stage(fblock, dir_block.into_data())?;
                 return Ok(());
             }
         }
@@ -159,7 +159,7 @@ impl Ext4 {
             return Err(Ext4Error::new(ErrCode::EIO));
         }
         self.set_dir_block_checksum(dir, &mut block, DirBlockLayout::Leaf)?;
-        transaction.stage(home, block.block().data.clone())?;
+        transaction.stage(home, block.into_data())?;
         self.stage_journaled_right_spine_append(transaction, dir, &plan, &nodes, home, 1)?;
         let size = dir
             .inode
@@ -343,7 +343,7 @@ impl Ext4 {
             }
             if dir_block.remove(name, self.metadata_csum_enabled()) {
                 self.set_dir_block_checksum(dir, &mut dir_block, layout)?;
-                transaction.stage(fblock, dir_block.block().data.clone())?;
+                transaction.stage(fblock, dir_block.into_data())?;
                 return Ok(());
             }
         }
@@ -404,7 +404,7 @@ impl Ext4 {
             let layout = self.validate_dir_block(dir, iblock, &dir_block)?;
             if dir_block.replace(name, new_inode, new_type, self.metadata_csum_enabled()) {
                 self.set_dir_block_checksum(dir, &mut dir_block, layout)?;
-                transaction.stage(fblock, dir_block.block().data.clone())?;
+                transaction.stage(fblock, dir_block.into_data())?;
                 return Ok(());
             }
         }

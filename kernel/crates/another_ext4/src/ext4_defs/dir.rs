@@ -197,6 +197,11 @@ impl DirBlock {
         &self.0
     }
 
+    /// Hand the private directory image to the transaction without a second allocation.
+    pub(crate) fn into_data(self) -> Box<[u8; BLOCK_SIZE]> {
+        self.0.data
+    }
+
     /// Validate the complete linear directory layout before any entry is
     /// interpreted.  The checksum tail is not a directory entry and every
     /// record must end at or before that tail with a bounded name payload.
@@ -600,6 +605,18 @@ mod tests {
         assert!(block.insert("entry", 12, FileType::RegularFile, true));
         block.set_checksum(seed(), 2, 9);
         block
+    }
+
+    #[test]
+    fn directory_image_transfer_reuses_the_private_allocation() {
+        let block = valid_block();
+        let original = block.block().data.as_ptr();
+        let scope = crate::test_allocator::FailureScope::new(usize::MAX);
+        let image = block.into_data();
+        let attempts = scope.attempts();
+        drop(scope);
+        assert_eq!(attempts, 0);
+        assert_eq!(image.as_ptr(), original);
     }
 
     fn valid_htree_root() -> DirBlock {

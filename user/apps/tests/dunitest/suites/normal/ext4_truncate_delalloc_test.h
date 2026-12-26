@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -43,12 +44,33 @@ class FdGuard {
     int fd_;
 };
 
+// FAT roots cannot preserve holes. Restore the same sparse tmpfs image
+// without reading a GiB of zeros into the guest page cache.
+void RestoreTruncateFixture(const std::string& source, int destination) {
+    constexpr off_t kSize = 1LL << 30;
+    char chunk[64 * 1024];
+    std::ifstream packed(source, std::ios::binary);
+    ASSERT_TRUE(packed) << source;
+    for (off_t offset = 0; offset < kSize; offset += sizeof(chunk)) {
+        const int present = packed.get();
+        if (present == 0) continue;
+        ASSERT_EQ(1, present) << "Invalid chunk at " << offset;
+        ASSERT_TRUE(packed.read(chunk, sizeof(chunk))) << "Short chunk at " << offset;
+        ASSERT_EQ(static_cast<ssize_t>(sizeof(chunk)),
+                  pwrite(destination, chunk, sizeof(chunk), offset)) << strerror(errno);
+    }
+    ASSERT_EQ(EOF, packed.get());
+    ASSERT_TRUE(packed.eof());
+    ASSERT_EQ(0, ftruncate(destination, kSize)) << strerror(errno);
+}
+
 class Ext4TruncateDelalloc : public ::testing::TestWithParam<int> {};
 
 TEST_P(Ext4TruncateDelalloc, TruncateAfterTwoLargeBufferedFiles) {
     Deadline deadline;
     dunitest::LoopExt4 fs;
-    ASSERT_NO_FATAL_FAILURE(fs.SetUp("ext4_truncate_delalloc.img"));
+    ASSERT_NO_FATAL_FAILURE(fs.SetUp("ext4_truncate_delalloc.sparse", "/tmp",
+                                    "ext4_truncate", RestoreTruncateFixture));
     ASSERT_NO_FATAL_FAILURE(fs.Mount());
     const int mode = GetParam(); // 0: dirty, 1: fsync, 2: fresh remount.
     std::vector<char> zeros(1024 * 1024, 0);

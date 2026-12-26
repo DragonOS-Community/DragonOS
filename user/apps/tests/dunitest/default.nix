@@ -75,6 +75,7 @@ let
       "^whitelist\\.txt$"
       "^no_skip\\.txt$"
       "^scripts$"
+      "^scripts/pack_sparse_fixture\\.py$"
       "^scripts/run_tests\\.sh$"
     ];
 
@@ -82,6 +83,7 @@ let
       pkgs.autoPatchelfHook
       pkgs.e2fsprogs
       pkgs.dosfstools
+      pkgs.python3
     ];
 
     buildInputs = [ pkgs.stdenv.cc.cc.lib ];

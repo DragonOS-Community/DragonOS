@@ -103,7 +103,8 @@ class LoopExt4 {
 
     void SetUp(const char* fixture = "ext4_inode_identity.img",
                const char* backing_directory = "/tmp",
-               const char* instance_name = "ext4_inode_identity") {
+               const char* instance_name = "ext4_inode_identity",
+               void (*copy_fixture)(const std::string&, int) = CopySparseFile) {
         instance_name_ = instance_name;
         image_ = std::string(backing_directory) + "/" + instance_name_ + "_"
             + std::to_string(getpid()) + ".img";
@@ -113,7 +114,7 @@ class LoopExt4 {
 
         backing_fd_ = open(image_.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
         ASSERT_GE(backing_fd_, 0) << strerror(errno);
-        ASSERT_NO_FATAL_FAILURE(CopySparseFile(FixturePath(fixture), backing_fd_));
+        ASSERT_NO_FATAL_FAILURE(copy_fixture(FixturePath(fixture), backing_fd_));
         close(backing_fd_);
         backing_fd_ = -1;
 

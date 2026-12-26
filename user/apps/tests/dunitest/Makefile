@@ -34,7 +34,7 @@ ext4_host_tool = cargo $(TOOLCHAIN) run --quiet --release --manifest-path $(EXT4
 ext4_host_tool_deps = $(EXT4_HOST_TEST_DIR)/src/bin/$(1).rs $(EXT4_HOST_TEST_DIR)/src/block_file.rs $(EXT4_HOST_TEST_DIR)/Cargo.toml $(EXT4_HOST_TEST_DIR)/Cargo.lock $(EXT4_HOST_TEST_DIR)/../Cargo.toml $(wildcard $(EXT4_HOST_TEST_DIR)/../src/*.rs $(EXT4_HOST_TEST_DIR)/../src/*/*.rs $(EXT4_HOST_TEST_DIR)/../src/*/*/*.rs) \
 	$(EXT4_HOST_TREE_DIR)/Cargo.toml $(EXT4_HOST_TREE_DIR)/src/lib.rs
 endif
-EXT4_TRUNCATE_FIXTURE = $(BUILD_DIR)/fixtures/ext4_truncate_delalloc.img
+EXT4_TRUNCATE_FIXTURE = $(BUILD_DIR)/fixtures/ext4_truncate_delalloc.sparse
 EXT4_UNINIT_FIXTURE = $(BUILD_DIR)/fixtures/ext4_uninit_bitmap.img
 FAT_STAT_FIXTURE = $(BUILD_DIR)/fixtures/fat_stat_blocks.img
 FAT32_STAT_FIXTURE = $(BUILD_DIR)/fixtures/fat32_stat_blocks.img
@@ -151,18 +151,23 @@ $(EXT4_ORPHAN_FIXTURE): $(call ext4_host_tool_deps,orphan_recovery_fixture)
 	@$(call ext4_host_tool,orphan_recovery_fixture) --in-place "$@"
 
 # Preserve the original two 64 MiB file preparation on a disposable 1 GiB FS.
-$(EXT4_TRUNCATE_FIXTURE):
+$(EXT4_TRUNCATE_FIXTURE): scripts/pack_sparse_fixture.py Makefile
 	@mkdir -p "$(dir $@)"
-	@truncate -s 1G "$@"
-	@output=$$(mke2fs -q -t ext4 -F -O ^orphan_file "$@" 2>&1) || { \
+	@set -e; \
+	trap 'rm -f "$@.raw" "$@.tmp"' EXIT; \
+	: > "$@.raw"; \
+	truncate -s 1G "$@.raw"; \
+	output=$$(mke2fs -q -t ext4 -F -O ^orphan_file "$@.raw" 2>&1) || { \
 		case "$$output" in \
 			*"Invalid filesystem option set: ^orphan_file"*) \
-				rm -f "$@"; \
-				truncate -s 1G "$@"; \
-				mke2fs -q -t ext4 -F "$@" ;; \
+				rm -f "$@.raw"; \
+				truncate -s 1G "$@.raw"; \
+				mke2fs -q -t ext4 -F "$@.raw" ;; \
 			*) printf '%s\n' "$$output" >&2; exit 1 ;; \
 		esac; \
-	}
+	}; \
+	python3 "$<" "$@.raw" "$@.tmp"; \
+	mv "$@.tmp" "$@"
 
 # Small block groups force a modest payload into legal BLOCK_UNINIT groups.
 # Keep lazy bitmap initialization enabled; never pre-mount this source image.

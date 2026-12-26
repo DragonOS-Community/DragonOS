@@ -2108,31 +2108,35 @@ impl PageCacheWritebackSubmission for Ext4EagerSubmission {
         if data.len() != descriptor.valid_bytes() {
             return Err(SystemError::EIO);
         }
-        let completed_end = offset
-            .checked_add(data.len())
-            .ok_or(SystemError::EOVERFLOW)?;
-        let admission = self.inode.close_production_delalloc_admission()?;
-        let deferred = {
+        // Delayed admission and size publication both take io_lock. Keep
+        // it through replay so neither can invalidate the checked range.
+        let io = self.inode.io_lock.lock();
+        let eof = {
             let guard = self.inode.inner.lock();
-            (!guard.delalloc.production.entries.is_empty()).then(|| {
-                self.inode.delalloc_progress.ticket(
+            if !guard.delalloc.production.entries.is_empty() {
+                let progress = self.inode.delalloc_progress.ticket(
                     guard.self_ref.clone(),
                     guard
                         .page_cache
                         .as_ref()
                         .map(Arc::downgrade)
                         .unwrap_or_default(),
-                )
-            })
+                );
+                return Ok(PageCacheWritebackSubmitResult::Deferred(progress));
+            }
+            guard.cached_file_size.ok_or(SystemError::EIO)? as usize
         };
-        if let Some(progress) = deferred {
-            drop(admission);
-            return Ok(PageCacheWritebackSubmitResult::Deferred(progress));
+        // Truncate can publish a shorter EOF after the batch was claimed.
+        // Complete discarded bytes without extending the file again.
+        let data = &data[..data.len().min(eof.saturating_sub(offset))];
+        if data.is_empty() {
+            return Ok(PageCacheWritebackSubmitResult::Completed);
         }
-        let written = match self
-            .inode
-            .write_eager_data_admitted(offset, data, completed_end, false)
-        {
+        let result =
+            self.inode
+                .write_eager_data_locked(&io, offset, data, offset + data.len(), false);
+        drop(io);
+        let written = match result {
             Ok(written) => written,
             Err(vfs::WritebackError::SuperblockReported(error)) => {
                 self.inode
@@ -5866,8 +5870,9 @@ impl LockedExt4Inode {
                 PageCacheRangeResult::Ready(()) => {}
             }
             let _size = self.size_lock.read();
+            let io = self.io_lock.lock();
             return self
-                .write_eager_data_admitted(offset, bytes, end, true)
+                .write_eager_data_locked(&io, offset, bytes, end, true)
                 .map_err(SystemError::from);
         }
     }
@@ -5890,21 +5895,22 @@ impl LockedExt4Inode {
         let _operation = self.begin_operation()?;
         let _delalloc_admission = self.close_production_delalloc_admission()?;
         self.drain_delalloc_before_eager()?;
-        self.write_eager_data_admitted(offset, buf, completed_end, false)
+        let io = self.io_lock.lock();
+        self.write_eager_data_locked(&io, offset, buf, completed_end, false)
             .map_err(SystemError::from)
     }
 
-    /// The caller keeps delayed admission closed and has established an
-    /// empty delayed queue. Background submission must defer instead of
+    /// The caller holds io_lock and has established an empty delayed
+    /// queue. Background submission must defer instead of
     /// waiting for another submission on its serial filesystem worker.
-    fn write_eager_data_admitted(
+    fn write_eager_data_locked(
         &self,
+        _io: &MutexGuard<'_, ()>,
         offset: usize,
         buf: &[u8],
         completed_end: usize,
         allocate: bool,
     ) -> Result<usize, vfs::WritebackError> {
-        let _io_guard = self.io_lock.lock();
         let _metadata_commit = self.metadata_commit_lock.lock();
         let (fs, inode_num) = {
             let guard = self.inner.lock();

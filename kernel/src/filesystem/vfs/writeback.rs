@@ -55,7 +55,7 @@ pub(crate) fn note_dirtied() {
     let dirty = page_cache_stats::dirty_pages();
     let background = LIMIT.load(Ordering::Relaxed) / 2;
     if dirty < background {
-        if dirty % 32 != 0 {
+        if !dirty.is_multiple_of(32) {
             return;
         }
     } else if !REQUESTED.load(Ordering::Relaxed) {

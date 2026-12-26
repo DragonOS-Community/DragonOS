@@ -585,6 +585,7 @@ TEST(UnixAcceptClose, BlockedAcceptReturnsEintrAfterCloseAndSignal) {
 
     // Thread-directed signal: a process-directed one may be taken by another
     // thread and would then never interrupt the blocked accept.
+    const int hits_before = g_sigusr1_hits.load();
     ASSERT_EQ(0, pthread_kill(thread, SIGUSR1));
 
     ExpectAcceptorExited(args, "signalled accept");
@@ -592,7 +593,7 @@ TEST(UnixAcceptClose, BlockedAcceptReturnsEintrAfterCloseAndSignal) {
     EXPECT_EQ(-1, args.fds[0].load());
     EXPECT_EQ(EINTR, args.last_errno.load())
         << "blocked accept must report EINTR, got errno " << args.last_errno.load();
-    EXPECT_GE(g_sigusr1_hits.load(), 1) << "SIGUSR1 handler never ran";
+    EXPECT_GT(g_sigusr1_hits.load(), hits_before) << "SIGUSR1 handler did not run this time";
 }
 
 // `shutdown(listener, SHUT_RD)` is the only legal release for a blocked accept

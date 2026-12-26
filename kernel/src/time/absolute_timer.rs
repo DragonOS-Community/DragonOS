@@ -1,6 +1,9 @@
-//! One-shot absolute timers. Queue keys remain in their original clock domain.
+//! Absolute timers. Queue keys remain in their original clock domain.
 //! Publication, cancellation and expiry consume only previously prepared storage.
-use alloc::{boxed::Box, sync::Arc};
+use alloc::{
+    boxed::Box,
+    sync::{Arc, Weak},
+};
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use system_error::SystemError;
@@ -29,22 +32,21 @@ type TimerNode = PreparedNode<AbsoluteTimer, Callback>;
 // The detached node uniquely owns delivery. Waiters need no boxed adapter.
 #[derive(Debug)]
 enum Callback {
-    // The first timer pins the notification through its key. Only a
-    // standalone key needs a separate notification reference here.
-    Wake(Option<Arc<Waker>>),
+    // None means the key itself holds the notification.
+    Notify(Option<Arc<Waker>>),
     Function(Box<dyn TimerFunction>),
 }
 
 impl Callback {
     fn run(self, timer: &AbsoluteTimer) {
         match self {
-            Self::Wake(None) => {
+            Self::Notify(None) => {
                 let Identity::Wake(waker, _) = &timer.0 else {
                     unreachable!("inline wake owns its notification through the key")
                 };
                 waker.wake();
             }
-            Self::Wake(Some(waker)) => {
+            Self::Notify(Some(waker)) => {
                 waker.wake();
             }
             Self::Function(mut callback) => {
@@ -136,14 +138,16 @@ lazy_static! {
 struct TimerNotification;
 
 // An IRQ can deliver the same task notification as a sleep deadline. Leave
-// function callbacks and cross-domain ordering to the TIMER round robin.
+// function callbacks, rearmable owners and cross-domain ordering to TIMER.
 #[cfg(target_arch = "x86_64")]
 fn take_irq_wake(base: &mut AbsoluteBase, now: impl FnOnce() -> u64) -> Option<TimerNode> {
     if !base.realtime.is_empty() || !base.boottime.is_empty() {
         return None;
     }
     base.monotonic.extract_first_if(|timer, callback| {
-        matches!(callback, Callback::Wake(_)) && mark_due(timer, now)
+        matches!(callback, Callback::Notify(_))
+            && !matches!(timer.0, Identity::Rearmable(..))
+            && mark_due(timer, now)
     })
 }
 
@@ -427,14 +431,49 @@ impl TimerState {
     }
 }
 
+/// The owner serializes rearming and cancellation. Expiry runs without BASE.
+pub(crate) trait Rearmable: core::fmt::Debug + Send + Sync {
+    fn expired(self: Arc<Self>, timer: ExpiredTimer);
+}
+
+#[derive(Debug)]
+struct RearmableState {
+    slot: TimerState,
+    owner: Weak<dyn Rearmable>,
+}
+
+/// Exclusive ownership of a detached node. Only this node may be requeued,
+/// and only while its owner still recognizes the original setting.
+#[derive(Debug)]
+pub(crate) struct ExpiredTimer(TimerNode);
+
+impl ExpiredTimer {
+    pub(crate) fn matches(&mut self, timer: &AbsoluteTimer) -> bool {
+        self.0.key_mut() == timer
+    }
+
+    pub(crate) fn rearm(mut self, deadline_ns: u64) {
+        let timer = self.0.key_mut().clone();
+        let slot = timer.slot();
+        slot.deadline_ns.store(deadline_ns, Ordering::Relaxed);
+        slot.state.store(PREPARED, Ordering::Release);
+        PreparedAbsoluteTimer {
+            timer,
+            node: self.0,
+        }
+        .activate();
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Identity {
+    Rearmable(Arc<RearmableState>, AbsoluteClock),
     Wake(Arc<Waker>, AbsoluteClock),
     Standalone(Arc<TimerState>, AbsoluteClock),
 }
 
-/// The queue key pins its state. Neither its deadline nor its address changes
-/// while any handle exists, including after selection for delivery.
+/// The queue key pins its state. A deadline can only change while detached.
+/// One-shot identities keep their original deadline even after delivery.
 #[derive(Clone, Debug)]
 pub(crate) struct AbsoluteTimer(Identity);
 
@@ -443,12 +482,15 @@ impl AbsoluteTimer {
         match &self.0 {
             Identity::Wake(waker, _) => waker.timer_slot().unwrap(),
             Identity::Standalone(state, _) => state,
+            Identity::Rearmable(state, _) => &state.slot,
         }
     }
 
     fn clock(&self) -> AbsoluteClock {
         match &self.0 {
-            Identity::Wake(_, clock) | Identity::Standalone(_, clock) => *clock,
+            Identity::Wake(_, clock)
+            | Identity::Standalone(_, clock)
+            | Identity::Rearmable(_, clock) => *clock,
         }
     }
 
@@ -519,6 +561,22 @@ impl AbsoluteTimer {
         Self::prepare(clock, deadline.to_ktime_ns(), Callback::Function(callback))
     }
 
+    pub(crate) fn try_prepare_rearmable(
+        clock: AbsoluteClock,
+        deadline_ns: u64,
+        owner: Weak<dyn Rearmable>,
+    ) -> Result<PreparedAbsoluteTimer, SystemError> {
+        let state = Arc::try_new(RearmableState {
+            slot: TimerState::new(deadline_ns),
+            owner,
+        })
+        .map_err(|_| SystemError::ENOMEM)?;
+        let timer = Self(Identity::Rearmable(state, clock));
+        let node = PreparedNode::try_new(timer.clone(), Callback::Notify(None))
+            .map_err(|_| SystemError::ENOMEM)?;
+        Ok(PreparedAbsoluteTimer { timer, node })
+    }
+
     pub(crate) fn try_prepare_wake(
         clock: AbsoluteClock,
         deadline: PosixTimeSpec,
@@ -535,7 +593,7 @@ impl AbsoluteTimer {
         deadline_ns: u64,
         waker: Arc<Waker>,
     ) -> Result<PreparedAbsoluteTimer, SystemError> {
-        Self::prepare(clock, deadline_ns, Callback::Wake(Some(waker)))
+        Self::prepare(clock, deadline_ns, Callback::Notify(Some(waker)))
     }
 
     fn prepare(
@@ -545,10 +603,10 @@ impl AbsoluteTimer {
     ) -> Result<PreparedAbsoluteTimer, SystemError> {
         let deadline_ns = deadline_ns.min(i64::MAX as u64);
         let (identity, callback) = match callback {
-            Callback::Wake(Some(waker))
+            Callback::Notify(Some(waker))
                 if waker.timer_slot().is_some_and(|s| s.claim(deadline_ns)) =>
             {
-                (Identity::Wake(waker, clock), Callback::Wake(None))
+                (Identity::Wake(waker, clock), Callback::Notify(None))
             }
             // Multiple timers may target the same notification. Each must
             // keep independent ordering, cancellation and sticky expiry.
@@ -564,15 +622,15 @@ impl AbsoluteTimer {
         Ok(PreparedAbsoluteTimer { timer, node })
     }
 
-    /// Expiry is sticky, including after cancellation or a later backward step.
+    /// One-shot expiry is sticky, even after a later backward step.
     pub(crate) fn fired(&self) -> bool {
         self.slot().state.load(Ordering::Acquire) == FIRED
     }
 
     /// A callback already selected for expiry may still run after cancellation.
     pub(crate) fn cancel(&self) -> bool {
-        // Terminal states cannot be republished. A selected callback may
-        // still be running, just as when cancellation loses under BASE.
+        // An already selected callback owns its detached node. A rearmable
+        // owner serializes cancel with rearm and rejects retired settings.
         if matches!(self.slot().state.load(Ordering::Acquire), FIRED | CANCELLED) {
             return false;
         }
@@ -648,10 +706,16 @@ pub(super) fn run_one_due(domains: &[AbsoluteClock]) -> (usize, bool) {
         return (1, false);
     };
     for (index, &domain) in domains.iter().enumerate() {
-        if let Some(node) = take_sampled_due(base.tree_mut(domain), || domain.now_ns()) {
+        if let Some(mut node) = take_sampled_due(base.tree_mut(domain), || domain.now_ns()) {
             drop(base);
-            let (timer, callback) = node.into_pair();
-            callback.run(&timer);
+            if let Identity::Rearmable(state, _) = &node.key_mut().0 {
+                if let Some(owner) = state.owner.upgrade() {
+                    owner.expired(ExpiredTimer(node));
+                }
+            } else {
+                let (timer, callback) = node.into_pair();
+                callback.run(&timer);
+            }
             return (index + 1, true);
         }
     }
@@ -684,7 +748,7 @@ pub(super) fn may_have_due_timer() -> bool {
 }
 
 /// Called without the timekeeper write lock. No callback takes a PI registry
-/// lock; expiry is serialized by removing a one-shot node, not by the ordinary
+/// lock; expiry is serialized by removing the selected node, not by the ordinary
 /// softirq's running gate, so concurrent clock-set/softirq drains are safe.
 pub(super) fn clock_was_set() {
     for _ in 0..CLOCK_SET_BUDGET {
@@ -823,13 +887,13 @@ pub(super) fn queue_selftest() -> Result<bool, SystemError> {
         };
         let first = insert(
             AbsoluteClock::Monotonic,
-            Callback::Wake(Some(waker.clone())),
+            Callback::Notify(Some(waker.clone())),
         )?;
         let second = insert(
             AbsoluteClock::Monotonic,
-            Callback::Wake(Some(waker.clone())),
+            Callback::Notify(Some(waker.clone())),
         )?;
-        let other = insert(AbsoluteClock::Boottime, Callback::Wake(Some(waker)))?;
+        let other = insert(AbsoluteClock::Boottime, Callback::Notify(Some(waker)))?;
         if !matches!(first.0, Identity::Wake(..))
             || !matches!(second.0, Identity::Standalone(..))
             || first == second

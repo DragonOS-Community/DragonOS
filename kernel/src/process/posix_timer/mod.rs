@@ -4,10 +4,14 @@ mod notification;
 mod wall;
 
 use crate::{
-    ipc::signal_types::{SigInfo, SigType, TimerSignalToken},
+    ipc::signal_types::{SigInfo, TimerSignalToken},
     libs::spinlock::SpinLock,
     process::ProcessControlBlock,
-    time::{syscall::PosixClockID, PosixTimeSpec},
+    time::{
+        absolute_timer::{AbsoluteClock, AbsoluteTimer, ExpiredTimer},
+        syscall::PosixClockID,
+        PosixTimeSpec,
+    },
 };
 use alloc::sync::{Arc, Weak};
 use core::mem::size_of;
@@ -86,7 +90,7 @@ impl ProcessPosixTimers {
 
 enum Backend {
     Cpu(cpu::CpuBackend),
-    Wall(wall::WallBackend),
+    Wall(AbsoluteClock),
 }
 impl core::fmt::Debug for Backend {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -107,8 +111,10 @@ struct State {
     pending: Option<u64>,
     next_delivery: u64,
     last_overrun: i32,
-    overrun: u64,
-    wall_event: Option<Arc<crate::time::timer::Timer>>,
+    expirations: u64,
+    realtime: bool,
+    wall_event: Option<AbsoluteTimer>,
+    deferred: Option<ExpiredTimer>,
 }
 #[derive(Debug)]
 pub struct PosixIntervalTimer {
@@ -126,14 +132,19 @@ impl PosixIntervalTimer {
         clock: PosixClockID,
         event: Option<PosixSigevent>,
     ) -> Result<Arc<Self>, SystemError> {
-        let callback = Arc::try_new(Callback {
-            timer: SpinLock::new(Weak::new()),
-        })
-        .map_err(|_| SystemError::ENOMEM)?;
-        let backend = if matches!(clock, PosixClockID::Realtime | PosixClockID::Monotonic) {
-            Backend::Wall(wall::WallBackend)
-        } else {
-            Backend::Cpu(cpu::CpuBackend::create(pcb, clock, callback.clone())?)
+        let (backend, callback) = match clock {
+            PosixClockID::Realtime => (Backend::Wall(AbsoluteClock::Realtime), None),
+            PosixClockID::Monotonic => (Backend::Wall(AbsoluteClock::Monotonic), None),
+            _ => {
+                let callback = Arc::try_new(Callback {
+                    timer: SpinLock::new(Weak::new()),
+                })
+                .map_err(|_| SystemError::ENOMEM)?;
+                (
+                    Backend::Cpu(cpu::CpuBackend::create(pcb, clock, callback.clone())?),
+                    Some(callback),
+                )
+            }
         };
         let notify = Notification::create(pcb, id, event)?;
         let timer = Arc::try_new(Self {
@@ -144,50 +155,55 @@ impl PosixIntervalTimer {
             state: SpinLock::new(State::default()),
         })
         .map_err(|_| SystemError::ENOMEM)?;
-        *callback.timer.lock_irqsave() = Arc::downgrade(&timer);
+        if let Some(callback) = callback {
+            *callback.timer.lock_irqsave() = Arc::downgrade(&timer);
+        }
         Ok(timer)
     }
-    fn sample(&self) -> Option<u64> {
+    fn sample_cpu(&self) -> Option<u64> {
         match &self.backend {
             Backend::Cpu(cpu) => cpu.sample(),
-            Backend::Wall(_) => Some(wall::now()),
+            Backend::Wall(_) => None,
         }
     }
     fn cancel(&self, state: &mut State) {
         match &self.backend {
             Backend::Cpu(cpu) => cpu.cancel(),
             Backend::Wall(_) => {
+                state.deferred = None;
                 if let Some(timer) = state.wall_event.take() {
                     timer.cancel();
                 }
             }
         }
     }
-    fn arm(self: &Arc<Self>, state: &mut State) -> Result<(), SystemError> {
+    fn rearm(&self, state: &mut State) {
         let Some(deadline) = state.deadline else {
-            return Ok(());
+            return;
         };
         match &self.backend {
-            Backend::Cpu(cpu) => cpu.arm(deadline, state.generation),
+            Backend::Cpu(cpu) => {
+                let _ = cpu.arm(deadline, state.generation);
+            }
             Backend::Wall(_) => {
-                state.wall_event =
-                    Some(wall::arm(Arc::downgrade(self), deadline, state.generation));
-                Ok(())
+                if let Some(event) = state.deferred.take() {
+                    event.rearm(deadline);
+                }
             }
         }
     }
-    fn current(&self, state: &State, now: Option<u64>) -> PosixItimerspec {
-        let Some(now) = now else {
-            return PosixItimerspec::default();
-        };
-        let mut value = state
-            .deadline
-            .map_or(0, |deadline| deadline.saturating_sub(now).max(1));
-        if matches!(self.backend, Backend::Wall(_)) && state.interval > 0 && value == 1 {
-            if let Some(deadline) = state.deadline {
-                value = state.interval - now.saturating_sub(deadline) % state.interval;
+    fn current(&self, state: &mut State, cpu_now: Option<u64>) -> PosixItimerspec {
+        let value = match &self.backend {
+            Backend::Wall(_) => state.wall_remaining(self.notify.is_none()),
+            Backend::Cpu(_) => {
+                let Some(now) = cpu_now else {
+                    return PosixItimerspec::default();
+                };
+                state
+                    .deadline
+                    .map_or(0, |deadline| deadline.saturating_sub(now).max(1))
             }
-        }
+        };
         PosixItimerspec {
             it_value: PosixTimeSpec::from_ns(value),
             it_interval: PosixTimeSpec::from_ns(state.interval),
@@ -195,12 +211,12 @@ impl PosixIntervalTimer {
     }
     pub fn gettime(&self) -> Result<PosixItimerspec, SystemError> {
         // SCHED sampling can acquire an rq lock. Never do it under timer state.
-        let now = self.sample();
-        let state = self.state.lock_irqsave();
+        let now = self.sample_cpu();
+        let mut state = self.state.lock_irqsave();
         if state.deleted {
             return Err(SystemError::EINVAL);
         }
-        Ok(self.current(&state, now))
+        Ok(self.current(&mut state, now))
     }
     pub fn getoverrun(&self) -> Result<i32, SystemError> {
         let state = self.state.lock_irqsave();
@@ -213,51 +229,82 @@ impl PosixIntervalTimer {
         self: &Arc<Self>,
         flags: i32,
         new: PosixItimerspec,
-    ) -> Result<PosixItimerspec, SystemError> {
-        if matches!(self.backend, Backend::Wall(_)) && flags != 0 {
-            return Err(SystemError::EINVAL);
-        }
+        return_old: bool,
+    ) -> Result<Option<PosixItimerspec>, SystemError> {
         let value = validate_ns(new.it_value)?;
         let interval = validate_ns(new.it_interval)?;
-        let now = self.sample().ok_or(SystemError::ESRCH)?;
-        if let Backend::Cpu(cpu) = &self.backend {
-            cpu.validate_set()?;
-        }
+        // Linux common_timer_set only interprets TIMER_ABSTIME. Relative
+        // CLOCK_REALTIME settings count elapsed time, even after clock steps.
+        let absolute = flags & 1 != 0;
+        let clock = match self.backend {
+            Backend::Wall(clock) if absolute => clock,
+            _ => AbsoluteClock::Monotonic,
+        };
+        let now = match &self.backend {
+            Backend::Cpu(cpu) => {
+                let now = cpu.sample().ok_or(SystemError::ESRCH)?;
+                cpu.validate_set()?;
+                now
+            }
+            Backend::Wall(_) => clock.now_ns(),
+        };
+        let deadline = match value {
+            0 => None,
+            _ if absolute => Some(value),
+            _ => Some(now.saturating_add(value).min(i64::MAX as u64)),
+        };
+        // Reserve all storage before replacing the previous setting. Silent
+        // timers need no event, even for periodic absolute deadlines.
+        let event = match (&self.backend, deadline) {
+            (Backend::Wall(_), Some(due)) if !self.notify.is_none() => {
+                let owner = Arc::downgrade(self);
+                Some(AbsoluteTimer::try_prepare_rearmable(clock, due, owner)?)
+            }
+            _ => None,
+        };
         let mut state = self.state.lock_irqsave();
         if state.deleted {
             return Err(SystemError::EINVAL);
         }
-        let mut old = self.current(&state, Some(now));
-        // Unlike gettime's due-but-not-yet-fired 1ns, settime reports the
-        // old periodic setting with its next reload already projected.
-        if matches!(self.backend, Backend::Cpu(_)) && state.interval != 0 {
-            if let Some(deadline) = state.deadline.filter(|deadline| *deadline <= now) {
-                let remaining = state.interval - (now - deadline) % state.interval;
-                old.it_value = PosixTimeSpec::from_ns(remaining);
+        // Reading an overdue wall timer advances its period and accounts
+        // overruns. Linux only does this when old_setting was requested.
+        let old = return_old.then(|| {
+            let mut old = self.current(&mut state, Some(now));
+            // Unlike gettime's due-but-not-yet-fired 1ns, settime reports
+            // the old CPU timer with its next reload already projected.
+            if matches!(self.backend, Backend::Cpu(_)) && state.interval != 0 {
+                if let Some(deadline) = state.deadline.filter(|deadline| *deadline <= now) {
+                    let remaining = state.interval - (now - deadline) % state.interval;
+                    old.it_value = PosixTimeSpec::from_ns(remaining);
+                }
             }
-        }
+            old
+        });
         self.cancel(&mut state);
         state.generation = state.generation.wrapping_add(1);
-        state.interval = interval;
-        state.deadline = if value == 0 {
-            None
-        } else {
-            Some(if flags & 1 != 0 {
-                value
-            } else {
-                now.saturating_add(value).min(i64::MAX as u64)
-            })
+        // posix_cpu_timer_set retains the requested reload on disarm,
+        // unlike common_timer_set for wall clocks.
+        state.interval = match self.backend {
+            Backend::Wall(_) if value == 0 => 0,
+            _ => interval,
         };
-        state.overrun = 0;
+        state.deadline = deadline;
+        state.realtime = clock == AbsoluteClock::Realtime;
+        // Only CPU timers reset the running overrun count on settime.
+        // A pending signal retains its own coalesced count until dequeue.
+        if matches!(self.backend, Backend::Cpu(_)) {
+            state.expirations = 0;
+        }
         state.last_overrun = 0;
-        // A previously queued signal remains, but cannot rearm a new setting.
-        self.notify.reset_overrun(self.incarnation, self.id);
-        let generation = state.generation;
-        if state.deadline.is_some_and(|deadline| deadline <= now) {
-            drop(state);
-            self.expire(generation);
-        } else {
-            self.arm(&mut state)?;
+        match (&self.backend, deadline) {
+            (Backend::Wall(_), _) => state.wall_event = event.map(|event| event.activate()),
+            (Backend::Cpu(_), Some(due)) if due <= now => {
+                let generation = state.generation;
+                drop(state);
+                self.expire_cpu(generation);
+            }
+            (Backend::Cpu(cpu), Some(due)) => cpu.arm(due, state.generation)?,
+            (_, None) => {}
         }
         Ok(old)
     }
@@ -270,7 +317,6 @@ impl PosixIntervalTimer {
         state.generation = state.generation.wrapping_add(1);
         self.cancel(&mut state);
         state.deadline = None;
-        self.notify.reset_overrun(self.incarnation, self.id);
         self.notify.release();
     }
     fn advance(state: &mut State, now: u64) {
@@ -281,79 +327,63 @@ impl PosixIntervalTimer {
             state.deadline = None;
             return;
         }
-        let periods = now.saturating_sub(deadline) / state.interval + 1;
-        state.overrun = state.overrun.saturating_add(periods.saturating_sub(1));
-        state.deadline = Some(deadline.saturating_add(periods.saturating_mul(state.interval)));
-    }
-    fn expire(self: &Arc<Self>, generation: u64) {
-        let now = match &self.backend {
-            Backend::Cpu(cpu) => cpu.domain.sample(cpu.target.kind),
-            Backend::Wall(_) => wall::now(),
+        // Realtime can move backwards between expiry and signal delivery.
+        let Some(elapsed) = now.checked_sub(deadline) else {
+            return;
         };
+        let periods = elapsed / state.interval + 1;
+        state.expirations = state.expirations.saturating_add(periods);
+        state.deadline = Some(
+            deadline
+                .saturating_add(periods.saturating_mul(state.interval))
+                .min(i64::MAX as u64),
+        );
+    }
+    fn expire_cpu(self: &Arc<Self>, generation: u64) {
+        let Backend::Cpu(cpu) = &self.backend else {
+            return;
+        };
+        let now = cpu.domain.sample(cpu.target.kind);
         let ignored = self.notify.ignored();
         let mut state = self.state.lock_irqsave();
         if state.deleted || state.generation != generation || state.deadline.is_none() {
             return;
         }
-        if let Backend::Cpu(cpu) = &self.backend {
-            if cpu.target.task().is_none() {
-                state.deadline = None;
-                return;
-            }
-        }
-        if self.notify.is_none() {
-            if matches!(self.backend, Backend::Cpu(_)) {
-                state.deadline = None;
-            } else {
-                Self::advance(&mut state, now);
-                let _ = self.arm(&mut state);
-            }
+        if cpu.target.task().is_none() || self.notify.is_none() {
+            state.deadline = None;
             return;
         }
-        if ignored {
-            Self::advance(&mut state, now);
-            state.overrun = state.overrun.saturating_add(1);
-            let _ = self.arm(&mut state);
-            return;
-        }
-        let delivery = state.next_delivery.wrapping_add(1);
-        let token = TimerSignalToken {
-            incarnation: self.incarnation,
-            generation,
-            delivery,
-        };
-        match self.notify.deliver(
-            self.id,
-            token,
-            if matches!(self.backend, Backend::Cpu(_)) {
-                0
-            } else {
-                state.overrun.min(i32::MAX as u64) as i32
-            },
-        ) {
-            Some(delivery) => {
+        self.deliver(&mut state, ignored.then_some(now));
+    }
+    fn deliver(&self, state: &mut State, ignored_at: Option<u64>) {
+        if let Some(now) = ignored_at {
+            Self::advance(state, now);
+            self.rearm(state);
+        } else {
+            let token = TimerSignalToken {
+                incarnation: self.incarnation,
+                generation: state.generation,
+                delivery: state.next_delivery.wrapping_add(1),
+            };
+            if let Some(delivery) = self.notify.deliver(self.id, token) {
                 state.pending = Some(delivery);
                 state.next_delivery = delivery;
-                if matches!(self.backend, Backend::Wall(_)) {
-                    state.overrun = 0;
-                }
+            } else {
+                state.deadline = None;
             }
-            None => state.deadline = None,
+            if state.interval == 0 {
+                state.deadline = None;
+            }
         }
-        if state.interval == 0 {
-            state.deadline = None;
-        }
-        // CPU periodic timers wait for signal dequeue; wall timers retain their
-        // existing periodic service and coalescing behavior.
-        if matches!(self.backend, Backend::Wall(_)) && state.interval > 0 {
-            Self::advance(&mut state, now);
-            let _ = self.arm(&mut state);
+        if state.deadline.is_none() {
+            state.deferred = None;
+            state.wall_event = None;
         }
     }
     pub(crate) fn signal_dequeued(self: &Arc<Self>, token: TimerSignalToken, info: &mut SigInfo) {
         let now = match &self.backend {
-            Backend::Cpu(cpu) => cpu.domain.sample(cpu.target.kind),
-            Backend::Wall(_) => wall::now(),
+            Backend::Cpu(cpu) => Some(cpu.domain.sample(cpu.target.kind)),
+            Backend::Wall(_) => None,
         };
         let mut state = self.state.lock_irqsave();
         if token.incarnation != self.incarnation || state.pending != Some(token.delivery) {
@@ -363,18 +393,15 @@ impl PosixIntervalTimer {
         if state.deleted || token.generation != state.generation {
             return;
         }
-        if matches!(self.backend, Backend::Cpu(_)) && state.interval > 0 && state.deadline.is_some()
-        {
+        if state.interval > 0 && state.deadline.is_some() {
+            let now = now.unwrap_or_else(|| state.wall_now());
             Self::advance(&mut state, now);
-            state.last_overrun = state.overrun.min(i32::MAX as u64) as i32;
+            // The first expiration produced the signal. Its independently
+            // coalesced count belongs only in si_overrun.
+            state.last_overrun = state.expirations.saturating_sub(1).min(i32::MAX as u64) as i32;
             info.bump_posix_timer_overrun(self.id, state.last_overrun);
-            state.overrun = 0;
-            let _ = self.arm(&mut state);
-        }
-        if matches!(self.backend, Backend::Wall(_)) {
-            if let SigType::PosixTimer { overrun, .. } = info.sig_type() {
-                state.last_overrun = *overrun;
-            }
+            state.expirations = 0;
+            self.rearm(&mut state);
         }
     }
 }
@@ -387,10 +414,7 @@ fn validate_ns(value: PosixTimeSpec) -> Result<u64, SystemError> {
     if !value.is_valid_timeout() {
         return Err(SystemError::EINVAL);
     }
-    Ok((value.tv_sec as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(value.tv_nsec as u64)
-        .min(i64::MAX as u64))
+    Ok(value.to_ktime_ns())
 }
 struct Callback {
     timer: SpinLock<Weak<PosixIntervalTimer>>,
@@ -399,7 +423,7 @@ impl crate::time::cpu_events::CpuEventCallback for Callback {
     fn expired(&self, generation: u64) {
         let timer = self.timer.lock_irqsave().upgrade();
         if let Some(timer) = timer {
-            timer.expire(generation);
+            timer.expire_cpu(generation);
         }
     }
 }

@@ -262,6 +262,10 @@ impl Socket for TcpSocket {
         crate::net::posix::SockAddr::to_endpoint_preserving_mapped(addr, len)
     }
 
+    fn uses_ipv4_ifreq(&self) -> bool {
+        self.ip_version == smoltcp::wire::IpVersion::Ipv4
+    }
+
     fn netns(&self) -> Arc<crate::process::namespace::net_namespace::NetNamespace> {
         TcpSocket::netns(self)
     }

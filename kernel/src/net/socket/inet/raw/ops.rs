@@ -40,6 +40,10 @@ impl crate::net::socket::Socket for RawSocket {
         }
     }
 
+    fn uses_ipv4_ifreq(&self) -> bool {
+        !self.is_ipv6()
+    }
+
     fn netns(&self) -> Arc<crate::process::namespace::net_namespace::NetNamespace> {
         RawSocket::netns(self)
     }

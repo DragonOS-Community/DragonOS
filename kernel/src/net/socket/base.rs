@@ -301,6 +301,12 @@ pub trait Socket: PollableInode + IndexNode {
         Err(SystemError::ENOSYS)
     }
 
+    /// Linux dispatches IPv4 address setters through inet_ioctl. In
+    /// particular, AF_INET6 uses an unrelated in6_ifreq for the same command.
+    fn uses_ipv4_ifreq(&self) -> bool {
+        false
+    }
+
     /// Socket-specific ioctl handler.
     ///
     /// By default sockets do not implement any ioctl commands.

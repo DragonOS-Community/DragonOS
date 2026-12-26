@@ -6,7 +6,9 @@
 
 use alloc::{ffi::CString, string::String, sync::Arc, vec::Vec};
 
-use smoltcp::wire::{IpAddress, IpCidr, Ipv4Address, Ipv6Address, Ipv6AddressExt, Ipv6Cidr};
+use smoltcp::wire::{
+    IpAddress, IpCidr, Ipv4Address, Ipv4Cidr, Ipv6Address, Ipv6AddressExt, Ipv6Cidr,
+};
 use system_error::SystemError;
 
 use crate::{
@@ -283,11 +285,7 @@ pub(in crate::net) fn detach_for_netns_move(iface: &Arc<dyn Iface>) {
 }
 
 impl AddressCandidates {
-    fn prepare(iface: &Arc<dyn Iface>, mutation: CommitMutation) -> Result<Self, SystemError> {
-        let additional = usize::from(matches!(
-            mutation,
-            CommitMutation::Plain(AddressMutation::Add(_) | AddressMutation::Replace(_))
-        ));
+    fn prepare(iface: &Arc<dyn Iface>, additional: usize) -> Result<Self, SystemError> {
         let mirror = iface.router_common().ip_addrs.read();
         let before = try_clone_copy_slice(&mirror, 0)?;
         let after = try_clone_copy_slice(&mirror, additional)?;
@@ -298,6 +296,31 @@ impl AddressCandidates {
             after,
             metadata,
         })
+    }
+
+    fn prepare_routes(
+        self,
+        netns: &Arc<NetNamespace>,
+        iface: &Arc<dyn Iface>,
+        deleted_addresses: &[IpAddress],
+    ) -> Result<crate::net::route::PreparedAddressRouteCommit, SystemError> {
+        let up = iface.flags().contains(InterfaceFlags::UP);
+        crate::net::route::prepare_address_link_change(
+            netns,
+            iface,
+            crate::net::route::AddressLinkChange {
+                before: &self.before,
+                after: &self.after,
+                metadata: self.metadata,
+                deleted_addresses,
+                ipv6_prefix_change: None,
+                ensure_mroute: false,
+                was_up: up,
+                is_up: up,
+                ipv6_enabled: None,
+                withdraw_ipv6_routes: false,
+            },
+        )
     }
 }
 
@@ -317,6 +340,96 @@ pub(in crate::net) fn mutate_address_with_options(
     options: AddressOptions,
 ) -> Result<AddressMutationCommit, SystemError> {
     commit_published(rtnl, iface, CommitMutation::Plain(mutation), options)
+}
+
+/// SIOCSIFADDR replaces the first address with the requested label. Unlike
+/// RTM_NEWADDR with REPLACE, this can change both address and prefix.
+pub(in crate::net) fn set_ipv4_address(
+    _rtnl: &RtnlGuard,
+    iface: &Arc<dyn Iface>,
+    label: &[u8],
+    old: Option<Ipv4Cidr>,
+    address: Ipv4Address,
+) -> Result<(), SystemError> {
+    let flags = iface.flags();
+    // Linux inet_abc_len uses classful defaults, except on point-to-point links.
+    let prefix = match address.octets()[0] {
+        224..=239 => return Err(SystemError::EINVAL),
+        _ if flags.contains(InterfaceFlags::POINTOPOINT) => 32,
+        0..=127 => 8,
+        128..=191 => 16,
+        192..=223 => 24,
+        _ => 32,
+    };
+    let cidr = Ipv4Cidr::new(address, prefix);
+    let new = (!address.is_unspecified()).then_some(IpCidr::Ipv4(cidr));
+    if let Some(new) = new {
+        validate_cidr(new)?;
+    }
+    validate_published_address_addition(iface, IpCidr::Ipv4(cidr))?;
+    if old.map_or(Ipv4Address::UNSPECIFIED, |v4| v4.address()) == address {
+        return Ok(());
+    }
+
+    let netns = iface.net_namespace().ok_or(SystemError::ENODEV)?;
+    let mut candidate = AddressCandidates::prepare(iface, usize::from(new.is_some()))?;
+    let (removed, deleted) = if let Some(old) = old {
+        // Linux's default promote_secondaries=0 removes the rest of the
+        // prefix with its primary. Removing a secondary only removes itself.
+        let same_prefix = |entry: IpCidr| {
+            matches!(
+                entry, IpCidr::Ipv4(v4) if v4.network() == old.network()
+            )
+        };
+        let primary =
+            candidate.before.iter().copied().find(|&ip| same_prefix(ip)) == Some(IpCidr::Ipv4(old));
+        let (mut removed, deleted) = prepare_address_removal(
+            iface,
+            &mut candidate.after,
+            &mut candidate.metadata,
+            |entry| entry == IpCidr::Ipv4(old) || (primary && same_prefix(entry)),
+            false,
+        )?;
+        // __inet_del_ifa announces secondaries before their primary.
+        if removed.len() > 1 {
+            removed.rotate_left(1);
+        }
+        (removed, deleted)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    // devinet_ioctl deletes the old label before checking for conflicts.
+    // Prepare both steps against a single address and FIB snapshot.
+    let duplicate = new.is_some_and(|entry| candidate.after.contains(&entry));
+    let added = new.filter(|_| !duplicate);
+    if let Some(entry) = added {
+        let mut metadata = AddressMetadata::configured(entry);
+        if label.contains(&b':') {
+            metadata.label = Some(try_build_label(label, &[])?);
+        }
+        if flags.contains(InterfaceFlags::BROADCAST) {
+            metadata.broadcast = cidr.broadcast();
+        }
+        insert_address_candidate(&mut candidate.after, entry);
+        candidate.metadata.push(metadata);
+    } else if removed.is_empty() {
+        return Err(SystemError::EEXIST);
+    }
+    let routes = candidate.prepare_routes(&netns, iface, &deleted)?;
+    let changes = routes.publish(&netns, iface);
+    crate::net::socket::netlink::notify_iface_protocol_change(
+        &netns,
+        iface,
+        removed,
+        added,
+        Some(changes),
+        Vec::new(),
+    );
+    if duplicate {
+        return Err(SystemError::EEXIST);
+    }
+    Ok(())
 }
 
 pub(in crate::net) fn address_label(
@@ -904,7 +1017,13 @@ fn commit_published(
         before,
         mut after,
         mut metadata,
-    } = AddressCandidates::prepare(iface, mutation)?;
+    } = AddressCandidates::prepare(
+        iface,
+        usize::from(!matches!(
+            mutation,
+            CommitMutation::Plain(AddressMutation::Delete(_))
+        )),
+    )?;
     let existing = |requested| {
         after
             .iter()
@@ -1084,7 +1203,7 @@ fn prepare_automatic_address(
         before,
         mut after,
         mut metadata,
-    } = AddressCandidates::prepare(iface, CommitMutation::Plain(AddressMutation::Add(cidr)))?;
+    } = AddressCandidates::prepare(iface, 1)?;
     if let Some(entry) = metadata.iter_mut().find(|entry| entry.cidr == cidr) {
         if !matches!(
             (entry.state, state),
@@ -1117,23 +1236,12 @@ fn prepare_automatic_address(
     if state.is_usable() && !after.contains(&cidr) {
         insert_address_candidate(&mut after, cidr);
     }
-    let up = iface.flags().contains(InterfaceFlags::UP);
-    crate::net::route::prepare_address_link_change(
-        netns,
-        iface,
-        crate::net::route::AddressLinkChange {
-            before: &before,
-            after: &after,
-            metadata,
-            deleted_addresses: &[],
-            ipv6_prefix_change: None,
-            ensure_mroute: false,
-            was_up: up,
-            is_up: up,
-            ipv6_enabled: None,
-            withdraw_ipv6_routes: false,
-        },
-    )
+    AddressCandidates {
+        before,
+        after,
+        metadata,
+    }
+    .prepare_routes(netns, iface, &[])
 }
 
 fn validate_published_address_addition(

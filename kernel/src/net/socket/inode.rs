@@ -18,7 +18,7 @@ use super::{
     ioctl::{
         handle_netdev_mutation, handle_netdev_query, handle_siocgifconf, SIOCGIFADDR,
         SIOCGIFBRDADDR, SIOCGIFCONF, SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFINDEX, SIOCGIFMTU,
-        SIOCGIFNETMASK, SIOCGIFTXQLEN, SIOCSIFFLAGS, SIOCSIFMTU,
+        SIOCGIFNETMASK, SIOCGIFTXQLEN, SIOCSIFADDR, SIOCSIFFLAGS, SIOCSIFMTU,
     },
     Socket,
 };
@@ -287,7 +287,10 @@ impl<T: Socket + 'static> IndexNode for T {
             | SIOCGIFMTU
             | SIOCGIFHWADDR
             | SIOCGIFTXQLEN => handle_netdev_query(self.netns(), cmd, data).map_err(Into::into),
-            SIOCSIFFLAGS | SIOCSIFMTU => handle_netdev_mutation(self.netns(), cmd, data).map_err(Into::into),
+            SIOCSIFADDR if !self.uses_ipv4_ifreq() => Err(SystemError::ENOTTY.into()),
+            SIOCSIFFLAGS | SIOCSIFMTU | SIOCSIFADDR => {
+                handle_netdev_mutation(self.netns(), cmd, data).map_err(Into::into)
+            }
             FIONREAD /* TIOCINQ */ => {
                 // Get number of bytes available to read
                 let bytes_available = self.recv_bytes_available();

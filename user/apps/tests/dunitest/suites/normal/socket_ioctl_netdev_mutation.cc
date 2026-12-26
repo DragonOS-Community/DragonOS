@@ -230,6 +230,28 @@ int SetMtu(int fd, const char* name, int mtu, bool verify_no_copyout) {
     return 0;
 }
 
+int SetAddress(int fd, const char* name, const char* ip, int family = AF_INET) {
+    ifreq request{};
+    InitIfreq(&request, name);
+    sockaddr_in address{};
+    address.sin_family = family;
+    address.sin_addr.s_addr = inet_addr(ip);
+    std::memcpy(&request.ifr_addr, &address, sizeof(address));
+    const ifreq before = request;
+    if (ioctl(fd, SIOCSIFADDR, &request) != 0) return errno;
+    return std::memcmp(&request, &before, sizeof(request)) == 0 ? 0 : EIO;
+}
+
+int CheckAddress(int fd, const char* name, unsigned long cmd, const char* expected) {
+    ifreq request{};
+    InitIfreq(&request, name);
+    if (ioctl(fd, cmd, &request) != 0) return errno;
+    sockaddr_in address{};
+    std::memcpy(&address, &request.ifr_addr, sizeof(address));
+    return address.sin_family == AF_INET && address.sin_addr.s_addr == inet_addr(expected)
+               ? 0 : EIO;
+}
+
 bool DropAllCapabilities() {
     __user_cap_header_struct header{};
     std::array<__user_cap_data_struct, 2> data{};
@@ -593,6 +615,63 @@ TEST(SocketIoctlNetdevMutation, LowMtuWithdrawsLoopbackIpv4State) {
     });
 }
 
+TEST(SocketIoctlNetdevMutation, IPv4AddressReplacementUpdatesAliasesAndBinding) {
+    ExpectIsolatedChild([] {
+        ChildResult isolated = EnterIsolatedNetwork();
+        if (isolated.stage != 0) return isolated;
+        FdGuard socket(OpenInetSocket());
+        const int fd = socket.Get();
+        if (fd < 0) return Failure(1, errno);
+        if (int e = SetFlags(fd, "lo", IFF_UP, false)) return Failure(2, e);
+        if (int e = SetAddress(fd, "lo", "10.1.2.3")) return Failure(3, e);
+        if (int e = SetAddress(fd, "lo:a", "10.1.2.4")) return Failure(4, e);
+        if (int e = SetAddress(fd, "lo:b", "192.0.2.1")) return Failure(5, e);
+
+        // Setting an unchanged primary must not invalidate its secondary.
+        if (int e = SetAddress(fd, "lo", "10.1.2.3")) return Failure(6, e);
+        if (int e = CheckAddress(fd, "lo:a", SIOCGIFADDR, "10.1.2.4")) return Failure(7, e);
+        if (int e = SetAddress(fd, "lo", "172.16.2.1")) return Failure(8, e);
+        if (int e = CheckAddress(fd, "lo", SIOCGIFADDR, "172.16.2.1")) return Failure(9, e);
+        if (int e = CheckAddress(fd, "lo", SIOCGIFNETMASK, "255.255.0.0")) return Failure(10, e);
+        if (int e = CheckAddress(fd, "lo:b", SIOCGIFADDR, "192.0.2.1")) return Failure(11, e);
+        if (int e = CheckAddress(fd, "lo:a", SIOCGIFADDR, "10.1.2.4"); e != EADDRNOTAVAIL) {
+            return Failure(12, e);
+        }
+
+        sockaddr_in local{};
+        local.sin_family = AF_INET;
+        local.sin_addr.s_addr = inet_addr("172.16.2.1");
+        if (bind(fd, reinterpret_cast<sockaddr*>(&local), sizeof(local))) return Failure(13, errno);
+        if (int e = SetAddress(fd, "lo", "0.0.0.0")) return Failure(14, e);
+        if (int e = CheckAddress(fd, "lo", SIOCGIFADDR, "172.16.2.1"); e != EADDRNOTAVAIL) {
+            return Failure(15, e);
+        }
+        FdGuard other(OpenInetSocket());
+        if (bind(other.Get(), reinterpret_cast<sockaddr*>(&local), sizeof(local)) != -1 ||
+            errno != EADDRNOTAVAIL) return Failure(16, errno);
+        return Success();
+    });
+}
+
+TEST(SocketIoctlNetdevMutation, IPv4AddressValidationOrder) {
+    ExpectIsolatedChild([] {
+        ChildResult isolated = EnterIsolatedNetwork();
+        if (isolated.stage != 0) return isolated;
+        FdGuard socket(OpenInetSocket());
+        const int fd = socket.Get();
+        if (fd < 0) return Failure(1, errno);
+        if (int e = SetAddress(fd, "missing", "10.0.0.1", AF_UNSPEC); e != EINVAL) {
+            return Failure(2, e);
+        }
+        if (int e = SetAddress(fd, "missing", "224.0.0.1"); e != ENODEV) return Failure(3, e);
+        if (int e = SetAddress(fd, "lo", "224.0.0.1"); e != EINVAL) return Failure(4, e);
+        if (int e = SetAddress(fd, "lo", "10.0.0.1")) return Failure(5, e);
+        if (int e = SetAddress(fd, "lo:a", "10.0.0.1"); e != EEXIST) return Failure(6, e);
+        if (int e = CheckAddress(fd, "lo", SIOCGIFADDR, "10.0.0.1")) return Failure(7, e);
+        return Success();
+    });
+}
+
 TEST(SocketIoctlNetdevMutation, UserCopyFaultsPrecedeMutation) {
     ExpectIsolatedChild([] {
         ChildResult isolated = EnterIsolatedNetwork();
@@ -600,7 +679,7 @@ TEST(SocketIoctlNetdevMutation, UserCopyFaultsPrecedeMutation) {
         FdGuard fd(OpenInetSocket());
         if (fd.Get() < 0) return Failure(1, errno);
 
-        constexpr std::array<unsigned long, 2> commands = {SIOCSIFFLAGS, SIOCSIFMTU};
+        constexpr std::array<unsigned long, 3> commands = {SIOCSIFFLAGS, SIOCSIFMTU, SIOCSIFADDR};
         for (size_t i = 0; i < commands.size(); ++i) {
             errno = 0;
             if (ioctl(fd.Get(), commands[i], nullptr) != -1 || errno != EFAULT) {
@@ -643,7 +722,7 @@ TEST(SocketIoctlNetdevMutation, NetAdminIsCheckedBeforeDeviceLookup) {
         if (fd.Get() < 0) return Failure(1, errno);
         if (!DropAllCapabilities()) return Failure(2, errno);
 
-        constexpr std::array<unsigned long, 2> commands = {SIOCSIFFLAGS, SIOCSIFMTU};
+        constexpr std::array<unsigned long, 3> commands = {SIOCSIFFLAGS, SIOCSIFMTU, SIOCSIFADDR};
         constexpr std::array<const char*, 2> names = {"lo", "no-such-netdev"};
         for (size_t command = 0; command < commands.size(); ++command) {
             for (size_t name = 0; name < names.size(); ++name) {

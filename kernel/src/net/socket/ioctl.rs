@@ -3,7 +3,7 @@
 //! Query commands read the namespace captured by the socket at creation time,
 //! matching Linux `sock_net(sk)`. Query commands return one device property
 //! through the `ifreq` union. Mutation commands only translate the ABI and
-//! delegate to the same RTNL-serialized link core as rtnetlink.
+//! delegate to the same RTNL-serialized link and address cores as rtnetlink.
 
 use alloc::{sync::Arc, vec::Vec};
 use core::mem::size_of;
@@ -29,6 +29,7 @@ pub(super) const SIOCGIFCONF: u32 = 0x8912;
 pub(super) const SIOCGIFFLAGS: u32 = 0x8913;
 pub(super) const SIOCSIFFLAGS: u32 = 0x8914;
 pub(super) const SIOCGIFADDR: u32 = 0x8915;
+pub(super) const SIOCSIFADDR: u32 = 0x8916;
 pub(super) const SIOCGIFBRDADDR: u32 = 0x8919;
 pub(super) const SIOCGIFNETMASK: u32 = 0x891b;
 pub(super) const SIOCGIFMTU: u32 = 0x8921;
@@ -124,6 +125,12 @@ impl IfReq {
         self.ifr_name[..len].copy_from_slice(&bytes[..len]);
     }
 
+    fn ipv4_addr(&self) -> Option<Ipv4Address> {
+        let bytes = &self.ifr_ifru;
+        (u16::from_ne_bytes([bytes[0], bytes[1]]) == super::AddressFamily::INet as u16)
+            .then(|| Ipv4Address::new(bytes[4], bytes[5], bytes[6], bytes[7]))
+    }
+
     fn set_sockaddr_in(&mut self, addr: &SockAddrIn) {
         let bytes = unsafe {
             core::slice::from_raw_parts(
@@ -168,7 +175,7 @@ fn lookup_ipv4_ifaddr(
     iface: &Arc<dyn Iface>,
     label: &[u8],
     preferred: Option<Ipv4Address>,
-) -> Result<(Ipv4Cidr, Option<Ipv4Address>), SystemError> {
+) -> Option<(Ipv4Cidr, Option<Ipv4Address>)> {
     let default_label = iface.iface_name();
     let smol = iface.smol_iface().lock();
     let metadata = iface.common().address_metadata().lock();
@@ -184,11 +191,11 @@ fn lookup_ipv4_ifaddr(
         }
         let address = (*v4, entry.and_then(|entry| entry.broadcast));
         if preferred.is_none() || preferred == Some(v4.address()) {
-            return Ok(address);
+            return Some(address);
         }
         first.get_or_insert(address);
     }
-    first.ok_or(SystemError::EADDRNOTAVAIL)
+    first
 }
 
 pub(super) fn handle_netdev_query(
@@ -210,10 +217,9 @@ pub(super) fn handle_netdev_query(
         SIOCGIFTXQLEN => ifreq.set_i32(iface.common().tx_queue_len() as i32),
         SIOCGIFHWADDR => ifreq.set_hwaddr(&iface),
         SIOCGIFADDR | SIOCGIFBRDADDR | SIOCGIFNETMASK => {
-            let bytes = &ifreq.ifr_ifru;
-            let preferred = (u16::from_ne_bytes([bytes[0], bytes[1]]) == 2)
-                .then(|| Ipv4Address::new(bytes[4], bytes[5], bytes[6], bytes[7]));
-            let (cidr, broadcast) = lookup_ipv4_ifaddr(&iface, ifreq.full_name_bytes(), preferred)?;
+            let preferred = ifreq.ipv4_addr();
+            let (cidr, broadcast) = lookup_ipv4_ifaddr(&iface, ifreq.full_name_bytes(), preferred)
+                .ok_or(SystemError::EADDRNOTAVAIL)?;
             let addr = match cmd {
                 SIOCGIFADDR => cidr.address(),
                 SIOCGIFBRDADDR => broadcast.unwrap_or(Ipv4Address::UNSPECIFIED),
@@ -238,18 +244,17 @@ pub(super) fn handle_netdev_mutation(
     // Linux copies the whole ifreq before the capability check, so EFAULT has
     // precedence over EPERM and device lookup errors.
     let mut ifreq = read_ifreq(data)?;
-    let mut name_storage = [0u8; IFNAMSIZ];
-    let name_len = {
-        let name = ifreq.canonical_name_bytes();
-        name_storage[..name.len()].copy_from_slice(name);
-        name.len()
-    };
     if !ns_capable(netns.user_ns(), CAPFlags::CAP_NET_ADMIN) {
         return Err(SystemError::EPERM);
     }
-    let name = core::str::from_utf8(&name_storage[..name_len]).map_err(|_| SystemError::ENODEV)?;
-    if name.is_empty() {
-        return Err(SystemError::ENODEV);
+    if cmd == SIOCSIFADDR {
+        let addr = ifreq.ipv4_addr().ok_or(SystemError::EINVAL)?;
+        let rtnl = crate::net::rtnl::lock();
+        let iface = find_iface(&netns, ifreq.lookup_name()?)?;
+        let label = ifreq.full_name_bytes();
+        let old = lookup_ipv4_ifaddr(&iface, label, None).map(|(cidr, _)| cidr);
+        crate::net::address::set_ipv4_address(&rtnl, &iface, label, old, addr)?;
+        return Ok(0);
     }
 
     let update = match cmd {
@@ -264,6 +269,7 @@ pub(super) fn handle_netdev_mutation(
         _ => return Err(SystemError::ENOTTY),
     };
 
+    let name = ifreq.lookup_name()?;
     let rtnl = crate::net::rtnl::lock();
     let committed = crate::net::link::mutate_link(&rtnl, &netns, LinkTarget::Name(name), update)?;
     super::netlink::notify_link_commit(&rtnl, &netns, committed);

@@ -128,7 +128,8 @@ fn vfs_writeback_thread() -> i32 {
             LIMIT.store(limit, Ordering::Relaxed);
             let dirty = page_cache_stats::dirty_pages();
             let generation = page_cache::async_writeback_progress_snapshot();
-            let (visited, started) = page_cache::dispatch_dirty_mappings(32);
+            let (visited, started) =
+                page_cache::dispatch_dirty_mappings(32, periodic && dirty < bg);
             active = visited != 0 && dirty > if periodic { 0 } else { bg / 2 };
             if active {
                 if started != 0 || page_cache::async_writeback_in_flight() {

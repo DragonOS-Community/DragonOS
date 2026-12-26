@@ -99,6 +99,7 @@ pub(super) fn sync_inodes(
         return Ok(());
     };
     let mut last_err = Ok(());
+    let _pass = domain.begin_sync_pass();
     let mut members = domain
         .snapshot()
         .into_iter()

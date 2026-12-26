@@ -367,6 +367,42 @@ TEST(FcntlLock, NegativeLenRangeAndInvalidCase) {
     unlink(tf.path.c_str());
 }
 
+TEST(FcntlLock, PartialUnlockRetiresWaitBeforeReverseLock) {
+    auto tf = make_temp_file();
+    ASSERT_GE(tf.fd, 0);
+    unlink(tf.path.c_str());
+
+    // The parent keeps byte 0 but releases byte 1 before requesting byte 2.
+    // The child can now acquire byte 1 and exit, so no cycle is possible.
+    ASSERT_EQ(0, set_lock_errno(tf.fd, F_SETLK, F_WRLCK, SEEK_SET, 0, 2));
+    int ready[2];
+    ASSERT_EQ(0, pipe(ready));
+    pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        close(ready[0]);
+        int err = set_lock_errno(tf.fd, F_SETLK, F_WRLCK, SEEK_SET, 2, 1);
+        write_or_die(ready[1], &err, sizeof(err), 1);
+        if (!err) {
+            err = set_lock_errno(tf.fd, F_SETLKW, F_WRLCK, SEEK_SET, 1, 1);
+        }
+        _exit(err);
+    }
+
+    close(ready[1]);
+    int err = -1;
+    EXPECT_EQ(static_cast<ssize_t>(sizeof(err)), read(ready[0], &err, sizeof(err)));
+    close(ready[0]);
+    EXPECT_EQ(0, err);
+    EXPECT_EQ(0, set_lock_errno(tf.fd, F_SETLK, F_UNLCK, SEEK_SET, 1, 1));
+    EXPECT_EQ(0, set_lock_errno(tf.fd, F_SETLKW, F_WRLCK, SEEK_SET, 2, 1));
+    close(tf.fd);
+    int status;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(0, WEXITSTATUS(status));
+}
+
 TEST(FcntlLock, SetlkwDeadlockDetection) {
     auto tf = make_temp_file();
     ASSERT_GE(tf.fd, 0);

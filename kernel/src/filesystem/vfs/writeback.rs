@@ -1,4 +1,7 @@
-use alloc::{string::ToString, sync::Arc};
+use alloc::{
+    string::ToString,
+    sync::{Arc, Weak},
+};
 
 use system_error::SystemError;
 use unified_init::macros::unified_init;
@@ -49,9 +52,18 @@ pub(crate) fn thresholds() -> (u64, u64) {
     (hard / 2, hard)
 }
 
+#[derive(Debug)]
+pub(crate) struct DirtyProducer {
+    domain: Arc<page_cache::DirtyPressure>,
+    mapping: Weak<page_cache::PageCache>,
+}
+
 /// Called under page and mapping locks. Defer both allocator sampling and
 /// any scheduler interaction until the writer has left its critical section.
-pub(crate) fn note_dirtied() {
+pub(crate) fn note_dirtied(
+    domain: Option<&Arc<page_cache::DirtyPressure>>,
+    mapping: &Weak<page_cache::PageCache>,
+) {
     let dirty = page_cache_stats::dirty_pages();
     let background = LIMIT.load(Ordering::Relaxed) / 2;
     if dirty < background {
@@ -64,7 +76,13 @@ pub(crate) fn note_dirtied() {
     }
     if ProcessManager::initialized() && !crate::exception::in_interrupt() {
         let task = ProcessManager::current_pcb();
-        if !task.flags().contains(ProcessFlags::KTHREAD) {
+        if !task.flags().contains(ProcessFlags::KTHREAD)
+            && !task.flags().contains(ProcessFlags::NEED_DIRTY_BALANCE)
+        {
+            *task.dirty_producer.lock_irqsave() = domain.map(|domain| DirtyProducer {
+                domain: domain.clone(),
+                mapping: mapping.clone(),
+            });
             task.flags().insert(ProcessFlags::NEED_DIRTY_BALANCE);
         }
     }
@@ -76,26 +94,61 @@ fn request_flush() {
     }
 }
 
-pub(crate) fn balance_dirty_pages() {
-    if !ProcessManager::current_pcb()
+// Leave one copy chunk per executor slot to start writeback on a
+// lightly loaded domain when another device fills the global budget.
+const DOMAIN_HEADROOM: usize = page_cache::DOMAIN_WRITEBACK_WINDOW * super::USER_WRITE_CHUNK
+    / <crate::arch::MMArch as crate::mm::MemoryManagementArch>::PAGE_SIZE;
+
+/// Return true when a signal or terminal filesystem failure stops a write.
+/// Elapsed time alone must never truncate a blocking write.
+pub(crate) fn balance_dirty_pages() -> bool {
+    let task = ProcessManager::current_pcb();
+    if !task
         .flags()
         .test_and_clear(ProcessFlags::NEED_DIRTY_BALANCE)
     {
-        return;
+        return false;
     }
-    let (background, limit) = thresholds();
-    LIMIT.store(limit, Ordering::Relaxed);
-    let stats = page_cache_stats::snapshot();
-    let pending = stats.file_dirty + stats.file_writeback;
-    if pending >= background && !REQUESTED.load(Ordering::Relaxed) {
-        request_flush();
-    }
-    if pending >= limit {
+    let producer = task.dirty_producer.lock_irqsave().take();
+    let mut pause_ms = 1u64;
+    loop {
+        let (background, limit) = thresholds();
+        LIMIT.store(limit, Ordering::Relaxed);
+        let stats = page_cache_stats::snapshot();
+        let pending = stats.file_dirty + stats.file_writeback;
+        if pending >= background && !REQUESTED.load(Ordering::Relaxed) {
+            request_flush();
+        }
+        if pending < limit {
+            return false;
+        }
+        if let Some(DirtyProducer { domain, mapping }) = &producer {
+            // An aborted journal cannot drain even if the device recovers.
+            // Preserve the written prefix and let the filesystem report errors.
+            if domain.terminal.load(Ordering::Acquire) {
+                return true;
+            }
+            if domain.pages.load(Ordering::Relaxed) <= DOMAIN_HEADROOM {
+                return false;
+            }
+            // Periodic metadata I/O on another device can stall the flusher.
+            // After a real wait, offer one range to our own async executor.
+            if pause_ms > 1 {
+                if let Some(cache) = mapping.upgrade() {
+                    cache.assist_writeback();
+                }
+            }
+        }
         THROTTLES.fetch_add(1, Ordering::Relaxed);
-        // Pace only producing tasks, outside page and I/O locks. Bound the
-        // pause even on a failed device and allow signals to interrupt it.
-        let ms = (1 + (pending - limit) * 200 / limit).min(200);
-        let _ = crate::cgroup::memory::high::pause_for_pressure(ms * 1_000_000);
+        if let Err(error) = crate::cgroup::memory::high::pause_for_pressure(pause_ms * 1_000_000) {
+            return error == system_error::SystemError::EINTR;
+        }
+        // Without a mounted writeback domain there is no local progress
+        // signal. Do not wait indefinitely for an unrelated filesystem.
+        if producer.is_none() {
+            return false;
+        }
+        pause_ms = (pause_ms * 2).min(200);
     }
 }
 

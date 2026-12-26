@@ -116,6 +116,68 @@ fn late_backend() -> Result<bool, SystemError> {
     Ok(initialized && born_resident && rejected)
 }
 
+fn domain_pressure() -> Result<bool, SystemError> {
+    use crate::filesystem::vfs::{FileType, InodeMode};
+    let fs = crate::filesystem::ramfs::RamFS::new();
+    let inode = fs
+        .root_inode()
+        .create(
+            "domain-pressure",
+            FileType::File,
+            InodeMode::from_bits_truncate(0o600),
+        )
+        .map_err(MemoryAllocationError::into_errno)?;
+    inode
+        .resize(MMArch::PAGE_SIZE)
+        .map_err(MemoryAllocationError::into_errno)?;
+    let domain = PageCacheWritebackDomain::new();
+    let cache = PageCache::new_file(
+        Arc::downgrade(&inode),
+        Arc::new(Backend { writeback: true }),
+        &domain,
+    )?;
+    let _runner = reserve_fixture_runner(&cache)?;
+    let page = cache.get_or_create_page_zero(0)?;
+    let pending = || {
+        domain
+            .pressure
+            .as_ref()
+            .unwrap()
+            .pages
+            .load(Ordering::Relaxed)
+    };
+    {
+        let mut locked = page.write();
+        locked.add_flags(PageFlags::PG_DIRTY);
+        cache.mark_page_dirty_page_locked(0, &locked)?;
+        if pending() != 1 || !cache.try_mark_page_writeback(0, locked.phys_address()) {
+            return Ok(false);
+        }
+    }
+    // A concurrent redirty and a failed completion still own just one page.
+    cache.mark_page_dirty_page_locked(0, &page.write())?;
+    if pending() != 1 {
+        return Ok(false);
+    }
+    cache.mark_page_error(0, SystemError::EIO);
+    if pending() != 1 {
+        return Ok(false);
+    }
+    cache.mark_page_uptodate(0);
+    if pending() != 0 {
+        return Ok(false);
+    }
+    cache.mark_page_dirty_page_locked(0, &page.write())?;
+    drop(page);
+    cache.truncate_locked(0)?;
+    let pressure = domain.pressure.as_ref().unwrap();
+    if pressure.terminal.load(Ordering::Acquire) {
+        return Ok(false);
+    }
+    domain.record_terminal_writeback_error(SystemError::EIO);
+    Ok(pending() == 0 && pressure.terminal.load(Ordering::Acquire))
+}
+
 pub(super) fn run() -> Result<bool, SystemError> {
-    Ok(lifecycle(false)? && lifecycle(true)? && late_backend()?)
+    Ok(lifecycle(false)? && lifecycle(true)? && late_backend()? && domain_pressure()?)
 }

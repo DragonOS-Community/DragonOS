@@ -158,6 +158,8 @@ impl core::ops::DerefMut for ProcessControlBlock {
 pub struct ProcessControlBlockData {
     // Set before publication. Non-leader exec inherits the old leader's value.
     start_boottime_ns: AtomicU64,
+    /// Outstanding pages in the producing domain, without pinning its mount.
+    pub(crate) dirty_producer: SpinLock<Option<crate::filesystem::vfs::writeback::DirtyProducer>>,
     pub(crate) memory_high_debt: AtomicU64,
     pub(crate) memory_high_wait: SpinLock<Option<Arc<crate::cgroup::memory::high::HighWait>>>,
     /// Temporary stacked-I/O allocation ownership, not cgroup membership.
@@ -992,6 +994,7 @@ impl ProcessControlBlock {
                 pending_group_stop_generation: AtomicU64::new(0),
                 pending_group_stop_counted: AtomicBool::new(false),
                 memory_high_wait: SpinLock::new(None),
+                dirty_producer: SpinLock::new(None),
                 sem_undo: SpinLock::new(None),
                 preempt_count,
                 pagefault_disabled,

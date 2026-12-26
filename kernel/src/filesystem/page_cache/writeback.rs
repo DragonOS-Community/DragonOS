@@ -2055,8 +2055,8 @@ impl PageCacheManager {
                     entry.set_writeback_tag(0);
                 }
                 entry.account_state_transition(PageState::Dirty, PageState::Writeback);
-                inner.set_index(page_index, 1, false);
                 inner.set_index(page_index, 2, true);
+                inner.set_index(page_index, 1, false);
                 let page = entry.page.clone();
                 guards.push(WritebackGuard::new(
                     cache.clone(),
@@ -5332,8 +5332,8 @@ impl PageCacheManager {
                 .dirty_blocks
                 .fetch_or(remaining_blocks, Ordering::Relaxed);
             entry.account_state_transition(PageState::Writeback, PageState::Dirty);
-            inner.set_index(page_index, 2, false);
             inner.set_index(page_index, 1, true);
+            inner.set_index(page_index, 2, false);
         }
         entry.set_state(PageState::Dirty);
     }
@@ -5402,6 +5402,12 @@ impl PageCacheManager {
             }
             {
                 let mut inner = cache.inner.lock();
+                // A failed batch releases its permit but frees no dirty
+                // memory. Pace only automatic retries of this mapping.
+                if matches!(e, SystemError::EIO | SystemError::ENOSPC) {
+                    inner.background_retry_ns =
+                        crate::time::deadline::now_ns().saturating_add(200_000_000);
+                }
                 Self::redirty_writeback_entry_locked(
                     &mut inner,
                     page_index,
@@ -5465,7 +5471,6 @@ impl PageCacheManager {
             // writeback paths acquire the page lock before updating the page
             // cache, so doing so would invert the established lock order.
             let redirtied = page_dirty || inner.dirty_pages.contains(&page_index);
-            inner.set_index(page_index, 2, false);
             if redirtied {
                 entry.account_state_transition(PageState::Writeback, PageState::Dirty);
                 inner.set_index(page_index, 1, true);
@@ -5475,6 +5480,7 @@ impl PageCacheManager {
                 inner.set_index(page_index, 1, false);
                 entry.set_state(PageState::UpToDate);
             }
+            inner.set_index(page_index, 2, false);
         }
         entry.notify_waiters();
         Self::dispatch_writeback_incarnation_retries(&cache, &entry, completed_incarnation);

@@ -79,6 +79,12 @@ unsafe fn exit_to_user_mode_loop(frame: &mut TrapFrame, mut process_flags_work: 
                 }
                 process_flags_work = pcb.flags().load();
             }
+            if process_flags_work.contains(ProcessFlags::NEED_DIRTY_BALANCE) {
+                CurrentIrqArch::interrupt_enable();
+                crate::filesystem::vfs::writeback::balance_dirty_pages();
+                CurrentIrqArch::interrupt_disable();
+                process_flags_work = ProcessManager::current_pcb().flags().load();
+            }
             if process_flags_work.contains(ProcessFlags::NEED_MEMORY_HIGH) {
                 CurrentIrqArch::interrupt_enable();
                 crate::cgroup::memory::high::handle_user_return();

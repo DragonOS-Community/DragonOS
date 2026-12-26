@@ -396,6 +396,12 @@ impl PrimaryWriteSource<'_, '_> {
             if written < copied || copied < want {
                 break;
             }
+            // As with a user-copy fault, we can sleep between chunks.
+            // Keep the inode transaction intact, with no page or backend
+            // I/O lock held. Do not defer a large write to syscall exit.
+            if completed < len {
+                writeback::balance_dirty_pages();
+            }
         }
         Ok(completed)
     }

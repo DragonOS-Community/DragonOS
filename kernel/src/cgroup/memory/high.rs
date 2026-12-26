@@ -147,6 +147,18 @@ pub(crate) fn prepare_for_task(
     Ok(())
 }
 
+/// Share the user task's prepared deadline between sequential memory
+/// pressure waits. No memory.high debt is consumed by dirty balancing.
+pub(crate) fn pause_for_pressure(delay_ns: u64) -> Result<(), SystemError> {
+    let task = ProcessManager::current_pcb();
+    let prepared = task
+        .memory_high_wait
+        .lock_irqsave()
+        .clone()
+        .ok_or(SystemError::ESRCH)?;
+    prepared.sleep(monotonic_now().to_ktime_ns().saturating_add(delay_ns))
+}
+
 pub(crate) fn current_prepared() -> bool {
     ProcessManager::current_pcb()
         .memory_high_wait

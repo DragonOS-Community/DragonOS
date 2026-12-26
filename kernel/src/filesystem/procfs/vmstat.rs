@@ -23,6 +23,8 @@ enum VmstatSource {
     FilePages,
     FileMapped,
     FileDirty,
+    DirtyLimit,
+    DirtyBackground,
     FileWriteback,
     Shmem,
     Unevictable,
@@ -243,11 +245,11 @@ const VMSTAT_FIELDS: &[VmstatField] = &[
     // enum writeback_stat_item counters
     VmstatField {
         name: "nr_dirty_threshold",
-        source: VmstatSource::Zero,
+        source: VmstatSource::DirtyLimit,
     },
     VmstatField {
         name: "nr_dirty_background_threshold",
-        source: VmstatSource::Zero,
+        source: VmstatSource::DirtyBackground,
     },
     // enum vm_event_item counters (CONFIG_VM_EVENT_COUNTERS)
     VmstatField {
@@ -466,6 +468,7 @@ impl VmstatFileOps {
 
     fn generate_vmstat_content() -> Vec<u8> {
         let stats = page_cache_stats::snapshot();
+        let (background, limit) = crate::filesystem::vfs::writeback::thresholds();
         let slab_pages = slab_usage().total() / MMArch::PAGE_SIZE as u64;
         let mut data: Vec<u8> = Vec::new();
 
@@ -474,6 +477,8 @@ impl VmstatFileOps {
                 VmstatSource::Zero => 0,
                 VmstatSource::FilePages => stats.file_pages,
                 VmstatSource::FileMapped => stats.file_mapped,
+                VmstatSource::DirtyLimit => limit,
+                VmstatSource::DirtyBackground => background,
                 VmstatSource::FileDirty => stats.file_dirty,
                 VmstatSource::FileWriteback => stats.file_writeback,
                 VmstatSource::Shmem => stats.shmem_pages,

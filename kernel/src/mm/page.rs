@@ -1240,12 +1240,8 @@ fn page_reclaim_thread() -> i32 {
                 }
             }
         } else {
-            //TODO Temporarily let page reclaim thread handle dirty page writeback; should be separated later.
-            crate::mm::allocator::reserve::with_reclaim_reserve(PageReclaimer::flush_dirty_pages);
-
-            // Sleep 5 seconds, matching the Linux dirty_writeback_centisecs default.
-            // Metadata writeback is handled by the VFS writeback thread. Keeping
-            // sync_fs out of reclaim avoids coupling page reclaim to umount_lock.
+            // The VFS flusher owns periodic writeback. Retain the pressure
+            // watchdog without scanning the file LRU on an idle guest.
             waits.pause_us(5_000_000, pressure_epoch);
         }
     }

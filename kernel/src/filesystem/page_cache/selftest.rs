@@ -46,7 +46,7 @@ fn registry_contains_mapping(cache: &Arc<PageCache>) -> bool {
         .lock_irqsave()
         .entries
         .get(&cache.instance_id)
-        .is_some_and(|entry| Weak::ptr_eq(entry, &Arc::downgrade(cache)))
+        .is_some_and(|entry| Weak::ptr_eq(&entry.cache, &Arc::downgrade(cache)))
 }
 
 fn wait_for_registry_retirement(identities: &[u64]) -> bool {
@@ -117,6 +117,20 @@ fn run_registry_churn_selftest() -> bool {
 }
 
 fn run_registry_snapshot_lifetime_selftest() -> bool {
+    let (_, creator) = MemoryIoSource::current_allocation_owners();
+    let mut dirty = CacheIndex::new();
+    for key in [0, 1024] {
+        let Ok(mut node) = CacheIndexNode::try_new(&creator) else {
+            return false;
+        };
+        node.key = key;
+        dirty.insert(node);
+    }
+    if cyclic_dirty_start(&dirty, 512) != Some(1024) || cyclic_dirty_start(&dirty, 1536) != Some(0)
+    {
+        return false;
+    }
+    drop(dirty);
     let cache = PageCache::new_unowned(None, None);
     let id = cache.instance_id;
     let identity = Arc::downgrade(&cache);
@@ -132,10 +146,35 @@ fn run_registry_snapshot_lifetime_selftest() -> bool {
     let mut registry = PageCacheRegistry::new();
     let cache = PageCache::new_unowned(None, None);
     registry.register(&cache);
+    let middle = PageCache::new_unowned(None, None);
+    let last = PageCache::new_unowned(None, None);
+    registry.register(&middle);
+    registry.register(&last);
+    for id in [
+        cache.instance_id,
+        middle.instance_id,
+        last.instance_id,
+        cache.instance_id,
+    ] {
+        registry.enqueue(id);
+    }
+    registry.unregister(middle.instance_id);
+    let ordered = registry.queued == 2
+        && registry.entries[&cache.instance_id].next == last.instance_id
+        && registry.entries[&last.instance_id].prev == cache.instance_id;
+    registry.unregister(last.instance_id);
     let removed = registry
         .unregister(cache.instance_id)
         .is_some_and(|entry| Weak::ptr_eq(&entry, &Arc::downgrade(&cache)));
-    found && snapshot_pins_mapping && retired && removed && registry.entries.is_empty()
+    found
+        && snapshot_pins_mapping
+        && retired
+        && removed
+        && ordered
+        && registry.entries.is_empty()
+        && registry.queued == 0
+        && registry.head == 0
+        && registry.tail == 0
 }
 
 fn run_registry_concurrent_snapshot_selftest() -> bool {
@@ -5880,7 +5919,7 @@ pub(crate) fn run_accounting_debug_selftest() -> Result<alloc::string::String, S
         if successor {
             page.write().add_flags(PageFlags::PG_DIRTY);
             let mut inner = cache.inner.lock();
-            let _ = PageCache::publish_front_dirty_locked(&mut inner.dirty_pages, 0, &entry);
+            let _ = PageCache::publish_front_dirty_locked(&mut inner, 0, &entry);
         }
         let result = PageCacheManager::finish_writeback_entry_state(
             cache.clone(),
@@ -5966,7 +6005,7 @@ pub(crate) fn run_accounting_debug_selftest() -> Result<alloc::string::String, S
         page.write().add_flags(PageFlags::PG_DIRTY);
         {
             let mut inner = cache.inner.lock();
-            let _ = PageCache::publish_front_dirty_locked(&mut inner.dirty_pages, 0, &entry);
+            let _ = PageCache::publish_front_dirty_locked(&mut inner, 0, &entry);
         }
         let result = cache
             .manager()

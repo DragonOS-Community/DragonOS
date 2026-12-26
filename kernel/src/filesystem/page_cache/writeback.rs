@@ -5149,6 +5149,16 @@ impl PageCacheManager {
         let Some(executor) = cache.existing_writeback_executor()? else {
             return Ok(false);
         };
+        // Avoid allocating a work item for every queued inode when all
+        // slots are busy. Admission is still rechecked after preparation.
+        {
+            let Some(budget) = ResourceMutexGuard::try_lock(&executor.budget) else {
+                return Ok(false);
+            };
+            if budget.in_flight >= MAX_ASYNC_WRITEBACK_BATCHES || !budget.retries.is_empty() {
+                return Ok(false);
+            }
+        }
         let inode = cache
             .inode()
             .and_then(|inode| inode.upgrade())

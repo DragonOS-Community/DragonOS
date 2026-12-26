@@ -96,6 +96,15 @@ pub extern "sysv64" fn syscall_handler(frame: &mut TrapFrame) {
     let mut pcb = ProcessManager::current_pcb();
     if pcb
         .flags()
+        .contains(crate::process::ProcessFlags::NEED_DIRTY_BALANCE)
+    {
+        unsafe {
+            CurrentIrqArch::interrupt_enable();
+        }
+        crate::filesystem::vfs::writeback::balance_dirty_pages();
+    }
+    if pcb
+        .flags()
         .contains(crate::process::ProcessFlags::NEED_MEMORY_HIGH)
     {
         unsafe {

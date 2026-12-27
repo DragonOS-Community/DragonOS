@@ -28,7 +28,6 @@ lazy_static! {
 
 pub struct PidNamespace {
     ns_common: NsCommon,
-    self_ref: Weak<PidNamespace>,
     /// 父namespace的弱引用
     parent: Option<Weak<PidNamespace>>,
     user_ns: Arc<UserNamespace>,
@@ -71,8 +70,7 @@ impl PidNamespace {
 
     /// 创建root PID namespace
     pub(in crate::process) fn new_root() -> Arc<Self> {
-        Arc::new_cyclic(|self_ref| Self {
-            self_ref: self_ref.clone(),
+        Arc::new(Self {
             ns_common: NsCommon::new(0, NamespaceType::Pid),
             parent: None,
             user_ns: super::user_namespace::INIT_USER_NAMESPACE.clone(),
@@ -204,17 +202,14 @@ impl PidNamespace {
 
     /// https://code.dragonos.org.cn/xref/linux-6.6.21/kernel/pid_namespace.c#145
     pub(super) fn copy_pid_ns(
-        &self,
+        self: &Arc<Self>,
         clone_flags: &CloneFlags,
         user_ns: Arc<UserNamespace>,
     ) -> Result<Arc<Self>, SystemError> {
         if !clone_flags.contains(CloneFlags::CLONE_NEWPID) {
-            return Ok(self.self_ref.upgrade().unwrap());
+            return Ok(self.clone());
         }
-        if !Arc::ptr_eq(
-            &ProcessManager::current_pcb().active_pid_ns(),
-            &self.self_ref.upgrade().unwrap(),
-        ) {
+        if !Arc::ptr_eq(&ProcessManager::current_pcb().active_pid_ns(), self) {
             return Err(SystemError::EINVAL);
         }
 
@@ -223,7 +218,7 @@ impl PidNamespace {
 
     /// https://code.dragonos.org.cn/xref/linux-6.6.21/kernel/pid_namespace.c#72
     pub(super) fn create_pid_namespace(
-        &self,
+        self: &Arc<Self>,
         user_ns: Arc<UserNamespace>,
     ) -> Result<Arc<Self>, SystemError> {
         let level = self.level() + 1;
@@ -237,10 +232,9 @@ impl PidNamespace {
 
         // todo: 补充ucount相关
 
-        let pidns = Arc::new_cyclic(|self_ref| Self {
-            self_ref: self_ref.clone(),
+        let pidns = Arc::try_new(Self {
             ns_common: NsCommon::new(level, NamespaceType::Pid),
-            parent: Some(self.self_ref.clone()),
+            parent: Some(Arc::downgrade(self)),
             user_ns,
             processes_created: AtomicU64::new(0),
             inner: SpinLock::new(InnerPidNamespace {
@@ -251,12 +245,16 @@ impl PidNamespace {
                 pid_map: HashMap::new(),
                 children: Vec::new(),
             }),
-        });
+        })
+        .map_err(|_| SystemError::ENOMEM)?;
 
-        // todo: procfs相关,申请inode号,赋值operations等
-
-        self.inner().children.push(pidns.clone());
-        return Ok(pidns);
+        let mut parent = self.inner();
+        parent
+            .children
+            .try_reserve(1)
+            .map_err(|_| SystemError::ENOMEM)?;
+        parent.children.push(pidns.clone());
+        Ok(pidns)
     }
 
     pub fn inner(&self) -> SpinLockGuard<'_, InnerPidNamespace> {
@@ -365,6 +363,17 @@ impl PidNamespace {
 
     pub(in crate::process) fn selftest_discard_unpublished() -> Result<bool, SystemError> {
         let parent = Self::new_root();
+        #[cfg(feature = "mm_selftest")]
+        {
+            let _scope = crate::mm::oom::denial::Scope::enter(true);
+            if !matches!(
+                parent.create_pid_namespace(parent.user_ns.clone()),
+                Err(SystemError::ENOMEM)
+            ) || !parent.inner().children.is_empty()
+            {
+                return Ok(false);
+            }
+        }
         for _ in 0..32 {
             let child = parent.create_pid_namespace(parent.user_ns.clone())?;
             let weak = Arc::downgrade(&child);
@@ -387,9 +396,10 @@ impl PidNamespace {
 
     /// 从父namespace中删除当前PID namespace
     pub fn delete_current_pidns_in_parent(&self) {
-        let current = self.self_ref.upgrade().unwrap();
         if let Some(p) = self.parent() {
-            p.inner().children.retain(|c| !Arc::ptr_eq(c, &current));
+            p.inner()
+                .children
+                .retain(|c| !core::ptr::eq(c.as_ref(), self));
         }
     }
 }

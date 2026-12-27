@@ -472,17 +472,8 @@ impl ProcessManager {
                 let (group_leader, group_dead, namespace_shutdown) = {
                     let _membership_guard = crate::process::pid::pid_membership_lock();
                     pcb.mark_exiting();
-                    let thread = pcb.threads_read_irqsave();
-                    let group_leader = thread.group_leader().unwrap_or_else(|| pcb.clone());
-                    let live = thread.thread_group_live.clone();
-                    drop(thread);
-                    // Match Linux signal_struct::live: every successfully
-                    // published thread contributes once and consumes its token on
-                    // first entering do_exit(). The unique 1 -> 0 transition owns
-                    // thread-group finalization without scanning group_tasks.
-                    let previous = live.fetch_sub(1, Ordering::AcqRel);
-                    assert_ne!(previous, 0, "thread-group live count underflow");
-                    let group_dead = previous == 1;
+                    let group_leader = Self::thread_group_leader_of(&pcb);
+                    let group_dead = pcb.process_signal().exit_thread_is_last();
                     // Like Linux do_exit(), only the last thread of global init
                     // is fatal. A namespace-local PID 1 still needs normal teardown.
                     if group_dead && pcb.raw_tgid() == RawPid(1) {

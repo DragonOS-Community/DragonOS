@@ -252,7 +252,7 @@ pub(super) fn create_new_namespaces(
             cgroup_ns,
         };
 
-        Ok(Arc::new(result))
+        Arc::try_new(result).map_err(|_| SystemError::ENOMEM)
     })();
     if result.is_err() && clone_flags.contains(CloneFlags::CLONE_NEWPID) {
         pid_ns_for_children.discard_unpublished();

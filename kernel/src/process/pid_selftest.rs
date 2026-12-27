@@ -73,6 +73,26 @@ fn group_lifetime(leader_first: bool) -> Result<bool, SystemError> {
         leader.attach_pid(ty);
         member.attach_pid(ty);
     }
+    #[cfg(feature = "mm_selftest")]
+    {
+        use crate::process::{
+            abi::WaitOption, exit::kernel_waitid, wait::WaitSelector, ThreadInfo,
+        };
+        let _scope = crate::mm::oom::denial::Scope::enter(true);
+        let _thread = ThreadInfo::new();
+        // Private tasks have no children and are unrelated to the caller.
+        unsafe { leader.adopt_childen()? };
+        let wait = kernel_waitid(
+            WaitSelector::Pid(leader_pid.clone()),
+            None,
+            WaitOption::WEXITED | WaitOption::WNOHANG,
+            None,
+            false,
+        );
+        if wait != Err(SystemError::ECHILD) {
+            return Ok(false);
+        }
+    }
     // A failed, unpublished thread must not detach another task's shared
     // logical TGID. Also exercise a second cleanup through PCB::drop.
     unpublished.__exit_signal();

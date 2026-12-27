@@ -1802,6 +1802,20 @@ impl ProcessControlBlock {
             && !pcb.is_dead()
     }
 
+    /// The relation lock serializes thread publication and unlink. An exec
+    /// cannot complete a leader handoff until this exiting member is gone.
+    /// Release the thread lock before inspecting any child or parent links.
+    fn exiting_group_members_locked(
+        exiting: &Arc<ProcessControlBlock>,
+    ) -> impl Iterator<Item = Arc<ProcessControlBlock>> {
+        let leader = ProcessManager::thread_group_leader_of(exiting);
+        let count = leader.threads_read_irqsave().group_tasks().len();
+        core::iter::once(leader.clone()).chain((0..count).filter_map(move |slot| {
+            let threads = leader.threads_read_irqsave();
+            threads.group_tasks().get(slot)?.upgrade()
+        }))
+    }
+
     fn find_alive_thread_in_group(
         pcb: Arc<ProcessControlBlock>,
     ) -> Option<Arc<ProcessControlBlock>> {
@@ -1813,11 +1827,9 @@ impl ProcessControlBlock {
     fn find_alive_thread_reaper(
         exiting: &Arc<ProcessControlBlock>,
     ) -> Option<Arc<ProcessControlBlock>> {
-        ProcessManager::thread_group_tasks_snapshot(exiting.clone())
-            .into_iter()
-            .find(|task| {
-                !Arc::ptr_eq(task, exiting) && ProcessControlBlock::is_alive_reparent_target(task)
-            })
+        Self::exiting_group_members_locked(exiting).find(|task| {
+            !Arc::ptr_eq(task, exiting) && ProcessControlBlock::is_alive_reparent_target(task)
+        })
     }
 
     /// Called with PID_MEMBERSHIP_LOCK after consuming this task's live token.
@@ -1988,7 +2000,7 @@ impl ProcessControlBlock {
                 result.push(child);
             };
 
-        for owner in ProcessManager::thread_group_tasks_snapshot(exiting.clone()) {
+        for owner in Self::exiting_group_members_locked(exiting) {
             let pids_to_rehome: Vec<RawPid> = if Arc::ptr_eq(&owner, exiting) {
                 let mut children = owner.children.write_irqsave();
                 core::mem::take(&mut *children)

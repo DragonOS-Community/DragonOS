@@ -269,8 +269,6 @@ TEST(ChildWaitLifecycle, SubreaperWaitsForZombieAndLiveChild) {
     EXPECT_EQ(WEXITSTATUS(status), 0);
 }
 
-// Either side of de_thread may win. Both thread identities request the
-// same blocked signal, so the new image must observe it in either case.
 void* ExecToExit(void*) {
     execl("/proc/self/exe", "child_wait_lifecycle_test", "--exit-success", nullptr);
     _exit(34);
@@ -303,6 +301,8 @@ TEST(ChildWaitLifecycle, WaitByPidSurvivesNonleaderExec) {
     EXPECT_EQ(errno, ECHILD);
 }
 
+// Either side of de_thread may win. Both thread identities request the
+// same blocked signal, so the new image must observe it in either case.
 void* ExecAtParentExit(void* arg) {
     const int ready = *static_cast<int*>(arg);
     if (prctl(PR_SET_PDEATHSIG, SIGUSR1) || write(ready, "x", 1) != 1) _exit(21);

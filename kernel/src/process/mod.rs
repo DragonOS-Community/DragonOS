@@ -1,4 +1,5 @@
 pub mod abi;
+pub(crate) mod children;
 pub mod cputime;
 pub mod cred;
 pub mod exec;

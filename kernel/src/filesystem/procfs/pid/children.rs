@@ -55,10 +55,7 @@ impl FileOps for ChildrenFileOps {
                 // get_children_pid() returns NULL once the named task is gone.
                 return Ok(None);
             };
-            // The opaque seq cursor packs two indices, each bounded by the
-            // PID space. Only byte positions are exposed to userspace.
-            let pos = cursor.unwrap_or_default();
-            let mut position = (pos >> 32, pos & u32::MAX as usize);
+            let mut position = cursor.unwrap_or_default();
             let mut ids = [RawPid::new(0); 32];
             loop {
                 let (count, next) =
@@ -76,7 +73,7 @@ impl FileOps for ChildrenFileOps {
                 for id in &ids[..count] {
                     append_pid(out, id.data());
                 }
-                return Ok(next.map(|(member, slot)| (member << 32) | slot));
+                return Ok(next);
             }
         })
     }

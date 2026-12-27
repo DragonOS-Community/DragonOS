@@ -208,6 +208,19 @@ pub(super) fn pop_tracee_locked(
     Some(tracee)
 }
 
+/// Pin one tracee at a time, releasing the index lock before wait may
+/// consume a report. A concurrent swap_remove only moves tasks to lower
+/// slots, so descending traversal cannot skip an unvisited survivor.
+pub(crate) fn wait_tracees(
+    tracer: &ProcessControlBlock,
+) -> impl Iterator<Item = Arc<ProcessControlBlock>> + '_ {
+    let tracees = &tracer.ptrace.relations.tracees;
+    let count = tracees.read_irqsave().len();
+    (0..count)
+        .rev()
+        .filter_map(move |slot| tracees.read_irqsave().get(slot).cloned())
+}
+
 pub fn tracees_of(tracer: &Arc<ProcessControlBlock>) -> Vec<RawPid> {
     // This is a weak wait-candidate snapshot; report consumption revalidates
     // the relation transactionally.  Relation writers already serialize the

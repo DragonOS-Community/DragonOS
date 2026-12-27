@@ -619,7 +619,8 @@ fn de_thread(
         let membership_guard = crate::process::pid::pid_membership_lock();
         // A non-leader exec keeps the process birth time when it takes the TGID.
         current.set_start_boottime_ns(leader.start_boottime_ns());
-        ProcessManager::exchange_tid_and_raw_pids(&current, leader);
+        let _relation_guard = PTRACE_RELATION_LOCK.lock_irqsave();
+        ProcessManager::exchange_tid_and_raw_pids_locked(&current, leader);
 
         current
             .exit_signal
@@ -663,44 +664,20 @@ fn de_thread(
             leader_ti.group_leader = Arc::downgrade(&current);
             leader_ti.group_tasks.clear();
         }
-        drop(membership_guard);
 
-        // Transfer the old leader's children list and parent links as one
-        // tasklist-like transaction. A concurrent release must observe both
-        // the new owner and its index entry, or neither.
-        let _relation_guard = PTRACE_RELATION_LOCK.lock_irqsave();
-        let leader_pid_ns = leader.active_pid_ns();
-        let moved_child_pids = {
-            let (first, second) =
-                if (Arc::as_ptr(&current) as usize) <= (Arc::as_ptr(leader) as usize) {
-                    (current.clone(), leader.clone())
-                } else {
-                    (leader.clone(), current.clone())
-                };
-
-            let mut first_children = first.children.write_irqsave();
-            let mut second_children = second.children.write_irqsave();
-
-            if Arc::ptr_eq(leader, &first) {
-                let moved = core::mem::take(&mut *first_children);
-                second_children.extend(moved.iter().copied());
-                moved
-            } else {
-                let moved = core::mem::take(&mut *second_children);
-                first_children.extend(moved.iter().copied());
-                moved
+        // The group keeps its child index across the identity exchange.
+        // Only the concrete parent pointers need to follow the new leader.
+        let owner = current.process_signal();
+        let mut cursor = owner.first_child_locked();
+        while let Some(pid) = cursor {
+            cursor = owner.next_child_locked(&pid).unwrap();
+            if let Some(child) = pid.pid_task(PidType::PID) {
+                ProcessControlBlock::reparent_child_links_from_thread_group_locked(
+                    &child,
+                    current.raw_tgid(),
+                    &current,
+                );
             }
-        };
-        let moved_children = moved_child_pids
-            .into_iter()
-            .filter_map(|pid| ProcessManager::find_task_by_pid_ns(pid, &leader_pid_ns))
-            .collect::<Vec<_>>();
-        for child in moved_children {
-            ProcessControlBlock::reparent_child_links_from_thread_group_locked(
-                &child,
-                current.raw_tgid(),
-                &current,
-            );
         }
 
         // Inherit parent process relationships from the old leader.
@@ -715,6 +692,7 @@ fn de_thread(
                 leader.fork_parent_pcb.read_irqsave().clone();
         }
         drop(_relation_guard);
+        drop(membership_guard);
 
         // log::info!("de_thread: reparented current to old leader's parent");
 

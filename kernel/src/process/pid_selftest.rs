@@ -81,7 +81,7 @@ fn group_lifetime(leader_first: bool) -> Result<bool, SystemError> {
         let _scope = crate::mm::oom::denial::Scope::enter(true);
         let _thread = ThreadInfo::new();
         // Private tasks have no children and are unrelated to the caller.
-        unsafe { leader.adopt_childen()? };
+        leader.adopt_children()?;
         let wait = kernel_waitid(
             WaitSelector::Pid(leader_pid.clone()),
             None,
@@ -186,9 +186,43 @@ fn heap_denied_pid_lifetime() -> Result<bool, SystemError> {
     Ok(ok && recovered && ns.pid_allocated() == 0)
 }
 
+#[cfg(feature = "mm_selftest")]
+fn heap_denied_adoption() -> Result<bool, SystemError> {
+    let ns = PidNamespace::new_root();
+    let reaper = task()?;
+    let parent = task()?;
+    let child = task()?;
+    for task in [&reaper, &parent, &child] {
+        install_private_pid(task, alloc_pid(&ns)?, &ns);
+        task.attach_pid(PidType::PID);
+    }
+    ns.set_child_reaper(Arc::downgrade(&reaper));
+    let pid = child.pid();
+    {
+        let _guard = crate::process::PTRACE_RELATION_LOCK.lock_irqsave();
+        *child.wait_parent_pcb.write() = Arc::downgrade(&parent);
+        pid.link_child_locked(&parent);
+    }
+    // The first adoption into an empty reaper used to grow several vectors.
+    let _scope = crate::mm::oom::denial::Scope::enter(true);
+    parent.adopt_children()?;
+    let _guard = crate::process::PTRACE_RELATION_LOCK.lock_irqsave();
+    let moved = parent.process_signal().child_count_locked() == 0
+        && reaper.process_signal().child_count_locked() == 1
+        && reaper
+            .process_signal()
+            .first_child_locked()
+            .is_some_and(|first| Arc::ptr_eq(&first, &pid))
+        && child
+            .wait_parent_pcb()
+            .is_some_and(|p| Arc::ptr_eq(&p, &reaper));
+    pid.unlink_child_locked();
+    Ok(moved && reaper.process_signal().first_child_locked().is_none())
+}
+
 pub(crate) fn selftest_membership_lifetime() -> Result<bool, SystemError> {
     #[cfg(feature = "mm_selftest")]
-    if !heap_denied_pid_lifetime()? {
+    if !heap_denied_pid_lifetime()? || !heap_denied_adoption()? {
         return Ok(false);
     }
 

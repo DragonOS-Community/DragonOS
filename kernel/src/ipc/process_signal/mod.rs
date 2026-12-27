@@ -1,4 +1,5 @@
 //! Thread-group signal identity and lifecycle, shared only by CLONE_THREAD.
+mod child_wait;
 mod cpu_time;
 mod exec;
 mod job_control;
@@ -11,6 +12,7 @@ use alloc::sync::{Arc, Weak};
 
 use system_error::SystemError;
 
+use self::child_wait::ChildWaitQueue;
 use crate::{
     arch::ipc::signal::{SigSet, Signal},
     cgroup::memory::{accounting::KernelByteKind, object::ObjectAccount, owned::OwnedBox},
@@ -80,7 +82,8 @@ struct ProcessSignalStateData {
     group_exec_wait_queue: WaitQueue,
     /// Child state changes belong to the thread group, not its current leader.
     /// Unlike the per-task trapping queue, this survives a leader's exit.
-    child_wait_queue: WaitQueue,
+    child_wait_queue: ChildWaitQueue,
+    children: SpinLock<crate::process::children::Children>,
     pending: SpinLock<SigPending>,
     posix_timers: SpinLock<crate::process::posix_timer::ProcessPosixTimers>,
     cpu_events: Arc<crate::time::cpu_events::CpuEventDomain>,
@@ -143,7 +146,8 @@ impl ProcessSignalState {
             group_exit_started: AtomicBool::new(false),
             live: AtomicUsize::new(1),
             group_exec_wait_queue: WaitQueue::default(),
-            child_wait_queue: WaitQueue::default(),
+            child_wait_queue: ChildWaitQueue::new(),
+            children: SpinLock::new(Default::default()),
             pending: SpinLock::new(SigPending::default()),
             posix_timers: SpinLock::new(crate::process::posix_timer::ProcessPosixTimers::default()),
             cpu_events: crate::time::cpu_events::CpuEventDomain::try_new_for(creator)?,
@@ -183,7 +187,11 @@ impl ProcessSignalState {
         self.body.inner.read_irqsave()
     }
 
-    pub(crate) fn child_wait_queue(&self) -> &WaitQueue {
+    pub(crate) fn children(&self) -> &SpinLock<crate::process::children::Children> {
+        &self.body.children
+    }
+
+    pub(crate) fn child_wait_queue(&self) -> &ChildWaitQueue {
         &self.body.child_wait_queue
     }
 

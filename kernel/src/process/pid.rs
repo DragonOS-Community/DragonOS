@@ -77,15 +77,15 @@ pub(crate) fn pid_membership_lock() -> SpinLockGuard<'static, ()> {
 #[repr(u8)]
 pub enum PidType {
     /// pid类型是进程id
-    PID = 1,
-    TGID = 2,
-    PGID = 3,
-    SID = 4,
-    MAX = 5,
+    PID = 0,
+    TGID = 1,
+    PGID = 2,
+    SID = 3,
+    MAX = 4,
 }
 
 impl PidType {
-    pub const ALL: [PidType; Self::PIDTYPE_MAX - 1] =
+    pub const ALL: [PidType; Self::PIDTYPE_MAX] =
         [PidType::PID, PidType::TGID, PidType::PGID, PidType::SID];
     pub const PIDTYPE_MAX: usize = PidType::MAX as usize;
 }
@@ -126,6 +126,7 @@ pub struct Pid {
     numbers: Vec<UPid>,
     /// All namespace mappings are committed and retired in one map transaction.
     registered: AtomicBool,
+    pub(super) sibling: SpinLock<super::children::Sibling>,
     /// pidfd poll/epoll waiters. Linux keeps this wakeup edge on struct pid.
     pidfd_epitems: EPollItemList,
 }
@@ -144,6 +145,7 @@ impl Pid {
             tasks: core::array::from_fn(|_| SpinLock::new(Vec::new())),
             numbers,
             registered: AtomicBool::new(false),
+            sibling: SpinLock::new(Default::default()),
             pidfd_epitems: EPollItemList::default(),
         })
         .map_err(|_| SystemError::ENOMEM)

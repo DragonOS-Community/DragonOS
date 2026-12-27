@@ -662,24 +662,25 @@ impl KernelThreadMechanism {
     }
 
     fn reap_zombie_kthreads(current_pcb: &Arc<ProcessControlBlock>) {
-        let child_pids = {
-            let guard = current_pcb.children_read_irqsave();
-            guard.clone()
-        };
-
-        for pid in child_pids {
-            let Some(task) = ProcessManager::find_task_by_vpid(pid) else {
+        let mut guard = super::PTRACE_RELATION_LOCK.lock_irqsave();
+        let owner = current_pcb.process_signal();
+        let mut cursor = owner.first_child_locked();
+        while let Some(pid) = cursor {
+            cursor = owner.next_child_locked(&pid).unwrap();
+            let Some(task) = pid.pid_task(super::pid::PidType::PID) else {
                 continue;
             };
-            if !task.is_kthread() || !task.is_zombie() {
-                continue;
-            }
-            if task.try_mark_dead_from_zombie() {
-                unsafe {
-                    ProcessManager::release(task.raw_pid());
+            if task.is_kthread() && task.try_mark_dead_from_zombie() {
+                drop(guard);
+                unsafe { ProcessManager::release(task.raw_pid()) };
+                guard = super::PTRACE_RELATION_LOCK.lock_irqsave();
+                if cursor
+                    .as_ref()
+                    .is_some_and(|next| !owner.owns_child_locked(next))
+                {
+                    cursor = owner.first_child_locked();
                 }
             }
-            drop(task);
         }
     }
 }

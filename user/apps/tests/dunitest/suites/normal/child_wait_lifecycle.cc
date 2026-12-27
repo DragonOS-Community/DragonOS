@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -215,6 +216,56 @@ TEST(ChildWaitLifecycle, AnyExitWakesSurvivingWorker) { CheckScenario(Selector::
 TEST(ChildWaitLifecycle, GroupExitWakesSurvivingWorker) { CheckScenario(Selector::Group, false); }
 TEST(ChildWaitLifecycle, NotThreadKeepsSiblingChildOwnership) {
     CheckScenario(Selector::Pid, false, true);
+}
+
+// Reap the original parent first so both wait selectors must walk the
+// subreaper's adopted list. A pipe keeps the second child alive across exit.
+int CheckAdoptedChildren() {
+    alarm(8);
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) return 1;
+    const pid_t root = getpid();
+    int gate[2];
+    if (pipe(gate)) return 2;
+    const pid_t parent = fork();
+    if (parent < 0) return 3;
+    if (!parent) {
+        close(gate[1]);
+        const pid_t zombie = fork();
+        if (zombie < 0) _exit(4);
+        if (!zombie) _exit(41);
+        siginfo_t info{};
+        if (waitid(P_PID, zombie, &info, WEXITED | WNOWAIT)) _exit(5);
+        const pid_t live = fork();
+        if (live < 0) _exit(6);
+        if (!live) {
+            char byte;
+            if (read(gate[0], &byte, 1) != 0 || getppid() != root) _exit(7);
+            _exit(42);
+        }
+        _exit(0);
+    }
+    close(gate[0]);
+    int status;
+    if (waitpid(parent, &status, 0) != parent || status != 0) return 8;
+    siginfo_t peek{};
+    if (waitid(P_ALL, 0, &peek, WEXITED | WNOWAIT) || peek.si_status != 41) return 9;
+    if (waitpid(0, &status, 0) != peek.si_pid || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 41) return 10;
+    if (waitpid(-1, &status, WNOHANG) != 0) return 11;
+    close(gate[1]);
+    if (waitpid(-1, &status, 0) <= 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 42)
+        return 12;
+    return waitpid(0, &status, WNOHANG) == -1 && errno == ECHILD ? 0 : 13;
+}
+
+TEST(ChildWaitLifecycle, SubreaperWaitsForZombieAndLiveChild) {
+    const pid_t process = fork();
+    ASSERT_GE(process, 0);
+    if (!process) _exit(CheckAdoptedChildren());
+    int status;
+    ASSERT_EQ(waitpid(process, &status, 0), process);
+    ASSERT_TRUE(WIFEXITED(status)) << status;
+    EXPECT_EQ(WEXITSTATUS(status), 0);
 }
 
 }  // namespace

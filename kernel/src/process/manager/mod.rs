@@ -514,14 +514,13 @@ impl ProcessManager {
         map.insert(pcb.raw_pid(), pcb.clone());
     }
 
-    pub(crate) fn exchange_tid_and_raw_pids(
+    pub(crate) fn exchange_tid_and_raw_pids_locked(
         left: &Arc<ProcessControlBlock>,
         right: &Arc<ProcessControlBlock>,
     ) {
         // Keep this order aligned with fork/release publication: ptrace
         // relations, cgroup accounting, global raw-PID lookup, then the
         // ordered per-task and struct-Pid locks acquired by exchange_tid_with.
-        let _relation_guard = PTRACE_RELATION_LOCK.lock_irqsave();
         let left_old_pid = left.raw_pid();
         let right_old_pid = right.raw_pid();
         let _cgroup_guard = crate::cgroup::cgroup_accounting_lock().lock();

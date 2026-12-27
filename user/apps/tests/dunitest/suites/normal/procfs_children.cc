@@ -179,6 +179,17 @@ void CheckThreadChildren(int mode, const std::string &leader = "") {
     std::string expected = std::to_string(data.child) + " ";
     if (data.sibling > 0)
       expected += std::to_string(data.sibling) + " ";
+    // clear_child_tid precedes exit_notify. Joining the worker alone
+    // does not guarantee that this thread has inherited its children.
+    for (pid_t pid : {data.child, data.sibling}) {
+      if (pid <= 0)
+        continue;
+      pid_t rc;
+      while ((rc = waitpid(pid, nullptr, WNOHANG | __WNOTHREAD)) < 0 &&
+             errno == ECHILD)
+        sched_yield();
+      EXPECT_EQ(rc, 0);
+    }
     EXPECT_EQ(ReadChildren(getpid()), leader + expected);
     kill(data.child, SIGKILL);
     EXPECT_EQ(waitpid(data.child, nullptr, 0), data.child);
@@ -205,6 +216,23 @@ TEST(ProcfsChildren, ManyChildrenSurviveShortReadsAndSeek) {
   EXPECT_EQ(ReadChildren(getpid(), 1), expected);
   // The worker's first match follows multiple windows of unrelated children.
   CheckThreadChildren(0, expected);
+
+  // A disappearing continuation point may skip records but must not
+  // truncate the entire surviving suffix.
+  int fd = open(Path(getpid()).c_str(), O_RDONLY);
+  ASSERT_GE(fd, 0);
+  char buf[32];
+  ASSERT_EQ(read(fd, buf, 1), 1);
+  children[31]->Reap();
+  children[32]->Reap();
+  std::string rest;
+  ssize_t n;
+  while ((n = read(fd, buf, sizeof(buf))) > 0)
+    rest.append(buf, n);
+  close(fd);
+  ASSERT_EQ(n, 0);
+  const auto last = std::to_string(children.back()->pid) + " ";
+  EXPECT_NE(rest.find(last), std::string::npos);
 }
 
 TEST(ProcfsChildren, ThreadOwnsChildUntilItExits) { CheckThreadChildren(0); }

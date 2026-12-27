@@ -61,7 +61,7 @@ impl Syscall for SysSetPgid {
         if !p.is_thread_group_leader() {
             return Err(SystemError::EINVAL);
         }
-        let real_parent = p.real_parent_pcb.read().clone();
+        let real_parent = p.real_parent_weak();
         if ProcessManager::same_thread_group(&group_leader, &real_parent) {
             if !Arc::ptr_eq(
                 &p.task_session().unwrap(),

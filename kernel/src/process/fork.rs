@@ -1167,14 +1167,7 @@ impl ProcessManager {
                     break Err(err);
                 }
                 let result = if clone_flags.contains(CloneFlags::CLONE_THREAD) {
-                    let inherited_parent = current_pcb.parent_pcb.read_irqsave().clone();
-                    let inherited_real_parent = current_pcb.real_parent_pcb.read_irqsave().clone();
-                    *pcb.parent_pcb.write_irqsave() = inherited_parent;
-                    *pcb.real_parent_pcb.write_irqsave() = inherited_real_parent.clone();
-                    *pcb.wait_parent_pcb.write_irqsave() =
-                        current_pcb.wait_parent_pcb.read_irqsave().clone();
-                    *pcb.fork_parent_pcb.write_irqsave() =
-                        current_pcb.fork_parent_pcb.read_irqsave().clone();
+                    pcb.inherit_parents(current_pcb);
                     pcb.exit_signal.store(-1, Ordering::SeqCst);
 
                     let group_leader = thread_group_leader
@@ -1207,34 +1200,17 @@ impl ProcessManager {
                     Ok(())
                 } else {
                     if clone_flags.contains(CloneFlags::CLONE_PARENT) {
-                        let inherited_parent = current_pcb.parent_pcb.read_irqsave().clone();
-                        let inherited_real_parent =
-                            current_pcb.real_parent_pcb.read_irqsave().clone();
-                        *pcb.parent_pcb.write_irqsave() = inherited_parent;
-                        *pcb.real_parent_pcb.write_irqsave() = inherited_real_parent.clone();
-                        *pcb.wait_parent_pcb.write_irqsave() =
-                            current_pcb.wait_parent_pcb.read_irqsave().clone();
-                        *pcb.fork_parent_pcb.write_irqsave() =
-                            current_pcb.fork_parent_pcb.read_irqsave().clone();
+                        pcb.inherit_parents(current_pcb);
                         pcb.exit_signal.store(
                             current_leader.exit_signal.load(Ordering::SeqCst),
                             Ordering::SeqCst,
                         );
                     } else {
-                        *pcb.parent_pcb.write_irqsave() = Arc::downgrade(&current_leader);
-                        *pcb.real_parent_pcb.write_irqsave() = Arc::downgrade(&current_leader);
-                        *pcb.wait_parent_pcb.write_irqsave() = Arc::downgrade(current_pcb);
-                        *pcb.fork_parent_pcb.write_irqsave() = Arc::downgrade(current_pcb);
+                        pcb.set_parents(&current_leader, current_pcb);
                         pcb.exit_signal
                             .store(clone_args.exit_signal, Ordering::SeqCst);
                     }
 
-                    if let Some(parent) = pcb.parent_pcb() {
-                        let ppid_in_child_ns = parent
-                            .task_pid_nr_ns(PidType::PID, Some(pcb.active_pid_ns()))
-                            .unwrap_or(RawPid::new(0));
-                        pcb.basic.write_irqsave().ppid = ppid_in_child_ns;
-                    }
                     // The child inherits the parent's execution domain flags (personality)
                     pcb.basic
                         .write_irqsave()

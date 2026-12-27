@@ -32,10 +32,7 @@ pub(crate) fn task() -> Result<Arc<ProcessControlBlock>, SystemError> {
     };
     // PCB::new inherits a real parent; this fixture must not alter that
     // parent's children on Drop, including after a test PID has been reused.
-    *task.parent_pcb.write() = Weak::new();
-    *task.real_parent_pcb.write() = Weak::new();
-    *task.wait_parent_pcb.write() = Weak::new();
-    *task.fork_parent_pcb.write() = Weak::new();
+    task.clear_test_parents();
     task.sig_info_mut().set_tty(None);
     Ok(task)
 }
@@ -200,7 +197,7 @@ fn heap_denied_adoption() -> Result<bool, SystemError> {
     let pid = child.pid();
     {
         let _guard = crate::process::PTRACE_RELATION_LOCK.lock_irqsave();
-        *child.wait_parent_pcb.write() = Arc::downgrade(&parent);
+        child.set_parents(&parent, &parent);
         pid.link_child_locked(&parent);
     }
     // The first adoption into an empty reaper used to grow several vectors.

@@ -11,7 +11,7 @@ use crate::{
     ipc::signal_types::{SigInfo, SigPending},
     libs::rwlock::RwLock,
     mm::{ucontext::AddressSpace, VirtAddr},
-    process::{ProcessControlBlock, ProcessManager, RawPid},
+    process::{ProcessControlBlock, ProcessManager},
     sched::completion::Completion,
 };
 
@@ -104,8 +104,6 @@ impl ThreadInfo {
 /// lifetime.
 #[derive(Debug)]
 pub struct ProcessBasicInfo {
-    /// PID of the current process's parent.
-    pub(super) ppid: RawPid,
     /// Process name.
     name: String,
 
@@ -177,22 +175,16 @@ impl Drop for FdTableAttachment {
 impl ProcessBasicInfo {
     #[inline(never)]
     pub fn new(
-        ppid: RawPid,
         name: String,
         user_vm: Option<Arc<AddressSpace>>,
         fd_table: Arc<FileDescriptorTable>,
     ) -> RwLock<Self> {
         return RwLock::new(Self {
-            ppid,
             name,
             user_vm,
             fd_table: Some(FdTableAttachment::new(fd_table)),
             personality: 0,
         });
-    }
-
-    pub fn ppid(&self) -> RawPid {
-        return self.ppid;
     }
 
     pub fn name(&self) -> &str {

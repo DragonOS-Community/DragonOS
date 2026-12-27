@@ -266,35 +266,8 @@ pub struct ProcessControlBlockData {
     pub(super) seccomp_mode: AtomicU8,
     pub(super) seccomp_filter: SpinLock<Option<Arc<seccomp::SeccompFilter>>>,
 
-    /// Parent process pointer.
-    ///
-    /// Per-task: every task gets its own copy at fork (see the `CLONE_PARENT` /
-    /// `CLONE_THREAD` branches in `fork.rs`), and re-parenting updates the
-    /// whole thread group member by member, the way Linux
-    /// `forget_original_parent()` walks `for_each_thread()`.
-    pub(super) parent_pcb: RwLock<Weak<ProcessControlBlock>>,
-    /// Real (original) parent process pointer. Per-task, see `parent_pcb`.
-    pub(super) real_parent_pcb: RwLock<Weak<ProcessControlBlock>>,
-    /// The natural parent pointer for wait operations.
-    ///
-    /// Linux's wait_task_zombie()/wait_consider_task() `__WNOTHREAD` depends on
-    /// task_struct::parent, whereas DragonOS models parent_pcb/real_parent_pcb
-    /// on the thread-group leader. This field preserves the thread-level parent
-    /// relationship required by wait.
-    ///
-    /// Re-parenting updates it together with the other three pointers. The only
-    /// Linux difference is the `if (likely(!t->ptrace))` guard: a traced task's
-    /// `->parent` is its tracer. DragonOS keeps tracing in the ptrace relation
-    /// table instead, so there is nothing to guard here today.
-    pub(super) wait_parent_pcb: RwLock<Weak<ProcessControlBlock>>,
-    /// Thread-level natural-parent compensation for PTRACE_TRACEME.
-    ///
-    /// On normal fork it points to the creating thread, compensating for the
-    /// fact that real_parent_pcb is still modeled on the thread-group leader.
-    /// After CLONE_PARENT, reparent, and de_thread it must be updated to follow
-    /// Linux real_parent semantics. It is NOT an immutable “first-fork creator”
-    /// record.
-    pub(super) fork_parent_pcb: RwLock<Weak<ProcessControlBlock>>,
+    /// The two natural parent identities are published together.
+    parents: RwLock<NaturalParents>,
 
     /// Ptrace relation ownership and the per-tracee stop/event state machine.
     /// The header preserves the existing inner locks and field order.
@@ -738,6 +711,15 @@ impl Drop for RcuReadGuard {
     }
 }
 
+/// Ptrace ownership lives in the relation table. Ordinary fork records
+/// the leader for process queries and the creating thread for __WNOTHREAD,
+/// /proc children and TRACEME. Reparenting updates every member separately.
+#[derive(Clone, Debug, Default)]
+struct NaturalParents {
+    process: Weak<ProcessControlBlock>,
+    thread: Weak<ProcessControlBlock>,
+}
+
 impl ProcessControlBlock {
     /// Complete the group identity before publishing the child. The child
     /// already has weak references, so its body cannot be borrowed mutably.
@@ -944,7 +926,7 @@ impl ProcessControlBlock {
         } = resources;
         // Only idle tasks lack a later executable-path inheritance step.
         let executable_path = if is_idle { name.clone() } else { String::new() };
-        let basic_info = ProcessBasicInfo::new(ppid, name, None, fd_table);
+        let basic_info = ProcessBasicInfo::new(name, None, fd_table);
         #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
         let preempt_count = super::preempt::Count::for_stack(if is_idle || is_kthread {
             &kstack
@@ -1027,10 +1009,10 @@ impl ProcessControlBlock {
                 no_new_privs: AtomicBool::new(false),
                 seccomp_mode: AtomicU8::new(seccomp::SeccompMode::Disabled as u8),
                 seccomp_filter: SpinLock::new(None),
-                parent_pcb: RwLock::new(ppcb.clone()),
-                real_parent_pcb: RwLock::new(ppcb.clone()),
-                wait_parent_pcb: RwLock::new(ppcb.clone()),
-                fork_parent_pcb: RwLock::new(ppcb),
+                parents: RwLock::new(NaturalParents {
+                    process: ppcb.clone(),
+                    thread: ppcb,
+                }),
                 ptrace: ptrace::PtraceTask::new(),
                 wait_queue: WaitQueue::default(),
                 thread: RwLock::new(ThreadInfo::new()),
@@ -1700,8 +1682,28 @@ impl ProcessControlBlock {
         drop(old);
     }
 
+    pub(super) fn inherit_parents(&self, from: &Self) {
+        let parents = from.parents.read_irqsave().clone();
+        *self.parents.write_irqsave() = parents;
+    }
+
+    pub(super) fn set_parents(&self, process: &Arc<Self>, thread: &Arc<Self>) {
+        *self.parents.write_irqsave() = NaturalParents {
+            process: Arc::downgrade(process),
+            thread: Arc::downgrade(thread),
+        };
+    }
+
+    pub(super) fn clear_test_parents(&self) {
+        *self.parents.write_irqsave() = NaturalParents::default();
+    }
+
+    pub(super) fn real_parent_weak(&self) -> Weak<Self> {
+        self.parents.read_irqsave().process.clone()
+    }
+
     pub fn real_parent_pcb(&self) -> Option<Arc<ProcessControlBlock>> {
-        return self.real_parent_pcb.read_irqsave().upgrade();
+        self.parents.read_irqsave().process.upgrade()
     }
 
     pub fn ptracer_pcb(&self) -> Option<Arc<ProcessControlBlock>> {
@@ -1761,7 +1763,7 @@ impl ProcessControlBlock {
             position += 1;
             last = pid.pid_nr_ns(&ns).data();
             if let Some(child) = pid.pid_task(PidType::PID) {
-                if Weak::ptr_eq(&child.fork_parent_pcb.read(), &self.self_ref) {
+                if Weak::ptr_eq(&child.parents.read().thread, &self.self_ref) {
                     out[count] = pid.pid_nr_ns(view);
                     count += 1;
                 }
@@ -1771,11 +1773,11 @@ impl ProcessControlBlock {
     }
 
     pub fn fork_parent_pcb(&self) -> Option<Arc<ProcessControlBlock>> {
-        self.fork_parent_pcb.read_irqsave().upgrade()
+        self.wait_parent_pcb()
     }
 
     pub fn wait_parent_pcb(&self) -> Option<Arc<ProcessControlBlock>> {
-        self.wait_parent_pcb.read_irqsave().upgrade()
+        self.parents.read_irqsave().thread.upgrade()
     }
 
     /// Returns whether the current process is the global init process.
@@ -1793,9 +1795,8 @@ impl ProcessControlBlock {
     /// Thread publication, unlink and identity handoff are serialized by the
     /// relation lock. Release the thread lock before visiting each member.
     fn group_members_locked(
-        exiting: &Arc<ProcessControlBlock>,
+        leader: Arc<ProcessControlBlock>,
     ) -> impl Iterator<Item = Arc<ProcessControlBlock>> {
-        let leader = ProcessManager::thread_group_leader_of(exiting);
         let count = leader.threads_read_irqsave().group_tasks().len();
         core::iter::once(leader.clone()).chain((0..count).filter_map(move |slot| {
             let threads = leader.threads_read_irqsave();
@@ -1806,13 +1807,13 @@ impl ProcessControlBlock {
     fn find_alive_thread_in_group(
         pcb: Arc<ProcessControlBlock>,
     ) -> Option<Arc<ProcessControlBlock>> {
-        Self::group_members_locked(&pcb).find(ProcessControlBlock::is_alive_reparent_target)
+        Self::group_members_locked(pcb).find(ProcessControlBlock::is_alive_reparent_target)
     }
 
     fn find_alive_thread_reaper(
         exiting: &Arc<ProcessControlBlock>,
     ) -> Option<Arc<ProcessControlBlock>> {
-        Self::group_members_locked(exiting).find(|task| {
+        Self::group_members_locked(ProcessManager::thread_group_leader_of(exiting)).find(|task| {
             !Arc::ptr_eq(task, exiting) && ProcessControlBlock::is_alive_reparent_target(task)
         })
     }
@@ -1846,36 +1847,6 @@ impl ProcessControlBlock {
         None
     }
 
-    /// Update the parent links of one task.
-    ///
-    /// The four parent pointers are per-task state (`fork.rs` copies them into
-    /// every newly created task, and `CLONE_THREAD` children inherit them
-    /// independently), so a thread group is only fully re-parented when every
-    /// member is updated. Linux does the same with `for_each_thread()` in
-    /// `forget_original_parent()`.
-    ///
-    /// Linux additionally guards the wait parent with `if (likely(!t->ptrace))`:
-    /// a traced task's `->parent` is its tracer, not the new parent. DragonOS
-    /// keeps the tracer relationship in `process::ptrace`'s relation table
-    /// (`ptracer_of()`) and never writes it into `wait_parent_pcb`, so the
-    /// unconditional update is equivalent today. If tracing is ever modelled
-    /// through these fields, the guard has to be added here as well.
-    fn reparent_one_task_locked(
-        task: &Arc<ProcessControlBlock>,
-        new_parent: &Arc<ProcessControlBlock>,
-        parent_pid_in_child_ns: RawPid,
-    ) {
-        *task.parent_pcb.write_irqsave() = Arc::downgrade(new_parent);
-        *task.real_parent_pcb.write_irqsave() = Arc::downgrade(new_parent);
-        *task.wait_parent_pcb.write_irqsave() = Arc::downgrade(new_parent);
-        *task.fork_parent_pcb.write_irqsave() = Arc::downgrade(new_parent);
-
-        // `basic.ppid` has no reader today (`stat`/`status` derive Ppid from
-        // `parent_pcb()`), but it belongs to the same parent record and must
-        // stay consistent with the pointers above.
-        task.basic.write_irqsave().ppid = parent_pid_in_child_ns;
-    }
-
     /// Attach a whole child thread group to `new_parent`.
     ///
     /// Only the group leader is registered in `children`, so the caller passes
@@ -1887,15 +1858,11 @@ impl ProcessControlBlock {
         child: &Arc<ProcessControlBlock>,
         new_parent: &Arc<ProcessControlBlock>,
     ) {
-        let parent_pid_in_child_ns = new_parent
-            .task_pid_nr_ns(PidType::PID, Some(child.active_pid_ns()))
-            .unwrap_or(RawPid::new(0));
-
-        for task in Self::group_members_locked(child) {
-            Self::reparent_one_task_locked(&task, new_parent, parent_pid_in_child_ns);
+        // The caller already holds the group leader. Only an external
+        // adoption changes the child index's owning thread group.
+        for task in Self::group_members_locked(child.clone()) {
+            task.set_parents(new_parent, new_parent);
         }
-
-        child.pid().link_child_locked(new_parent);
     }
 
     /// Update a child's parent links during a thread-group identity handoff.
@@ -1909,15 +1876,8 @@ impl ProcessControlBlock {
         new_parent: &Arc<ProcessControlBlock>,
     ) {
         let should_reparent = child
-            .parent_pcb()
-            .as_ref()
-            .map(|parent| parent.raw_tgid() == old_tgid)
-            .unwrap_or(false)
-            || child
-                .real_parent_pcb()
-                .as_ref()
-                .map(|parent| parent.raw_tgid() == old_tgid)
-                .unwrap_or(false)
+            .real_parent_pcb()
+            .is_some_and(|parent| parent.raw_tgid() == old_tgid)
             || child
                 .wait_parent_pcb()
                 .as_ref()
@@ -2013,6 +1973,7 @@ impl ProcessControlBlock {
             }
             let (reaper, external) = target.as_ref().unwrap();
             if *external {
+                pid.link_child_locked(reaper);
                 child
                     .exit_signal
                     .store(Signal::SIGCHLD as i32, Ordering::Release);
@@ -2286,7 +2247,7 @@ impl ProcessControlBlock {
     }
 
     pub fn parent_pcb(&self) -> Option<Arc<ProcessControlBlock>> {
-        self.parent_pcb.read().upgrade()
+        self.real_parent_pcb()
     }
 
     pub fn is_exited(&self) -> bool {

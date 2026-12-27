@@ -680,17 +680,7 @@ fn de_thread(
             }
         }
 
-        // Inherit parent process relationships from the old leader.
-        {
-            let leader_parent = leader.real_parent_pcb.read_irqsave().clone();
-            *current.parent_pcb.write_irqsave() = leader_parent.clone();
-            *current.real_parent_pcb.write_irqsave() = leader_parent.clone();
-            // Keep the exact parent thread across the leader identity handoff.
-            *current.wait_parent_pcb.write_irqsave() =
-                leader.wait_parent_pcb.read_irqsave().clone();
-            *current.fork_parent_pcb.write_irqsave() =
-                leader.fork_parent_pcb.read_irqsave().clone();
-        }
+        current.inherit_parents(&leader);
         drop(_relation_guard);
         drop(membership_guard);
 

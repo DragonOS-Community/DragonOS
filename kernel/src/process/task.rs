@@ -1993,12 +1993,14 @@ impl ProcessControlBlock {
             if sig != Signal::INVALID || event.is_some() {
                 drop(guard);
                 if sig != Signal::INVALID {
-                    if let Err(err) = crate::ipc::kill::send_signal_to_pcb(child.clone(), sig) {
-                        warn!(
-                            "Failed to send parent death signal to {:?}: {:?}",
-                            child.raw_pid(),
-                            err
-                        );
+                    // Job-control delivery can reenter the relation lock.
+                    // Resolve the pinned process PID after dropping it, and
+                    // exclude de_thread's identity exchange through enqueue.
+                    let _membership = crate::process::pid::pid_membership_lock();
+                    if let Some(target) = pid.pid_task(PidType::PID) {
+                        if let Err(err) = crate::ipc::kill::send_signal_to_pcb(target, sig) {
+                            warn!("Failed to deliver parent death signal: {:?}", err);
+                        }
                     }
                 }
                 if let Some(event) = event {

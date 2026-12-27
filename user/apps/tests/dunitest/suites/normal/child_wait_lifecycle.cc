@@ -268,9 +268,65 @@ TEST(ChildWaitLifecycle, SubreaperWaitsForZombieAndLiveChild) {
     EXPECT_EQ(WEXITSTATUS(status), 0);
 }
 
+// Either side of de_thread may win. Both thread identities request the
+// same blocked signal, so the new image must observe it in either case.
+void* ExecAtParentExit(void* arg) {
+    const int ready = *static_cast<int*>(arg);
+    if (prctl(PR_SET_PDEATHSIG, SIGUSR1) || write(ready, "x", 1) != 1) _exit(21);
+    execl("/proc/self/exe", "child_wait_lifecycle_test", "--death-signal", nullptr);
+    _exit(22);
+}
+
+int CheckParentExitDuringExec() {
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1)) return 23;
+    pid_t parent = fork();
+    if (parent < 0) return 24;
+    if (!parent) {
+        int ready[2];
+        if (pipe(ready)) _exit(25);
+        pid_t child = fork();
+        if (child < 0) _exit(26);
+        if (!child) {
+            close(ready[0]);
+            sigset_t set;
+            sigemptyset(&set);
+            sigaddset(&set, SIGUSR1);
+            if (sigprocmask(SIG_BLOCK, &set, nullptr) || prctl(PR_SET_PDEATHSIG, SIGUSR1))
+                _exit(27);
+            pthread_t worker;
+            if (pthread_create(&worker, nullptr, ExecAtParentExit, &ready[1])) _exit(28);
+            for (;;) pause();
+        }
+        close(ready[1]);
+        char byte;
+        _exit(read(ready[0], &byte, 1) == 1 ? 0 : 29);
+    }
+    int status;
+    if (waitpid(parent, &status, 0) != parent || status) return 30;
+    if (waitpid(-1, &status, 0) <= 0 || !WIFEXITED(status)) return 31;
+    return WEXITSTATUS(status);
+}
+
+TEST(ChildWaitLifecycle, ParentDeathSignalSurvivesNonleaderExec) {
+    const pid_t process = fork();
+    ASSERT_GE(process, 0);
+    if (!process) _exit(CheckParentExitDuringExec());
+    int status;
+    ASSERT_EQ(waitpid(process, &status, 0), process);
+    ASSERT_TRUE(WIFEXITED(status)) << status;
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--death-signal") {
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, SIGUSR1);
+        timespec timeout{5, 0};
+        return sigtimedwait(&set, nullptr, &timeout) == SIGUSR1 ? 0 : 32;
+    }
     if (argc == 5 && std::string(argv[1]) == "--scenario") {
         auto* scenario = new Scenario{pthread_self(), static_cast<Selector>(std::atoi(argv[2])),
                                       std::atoi(argv[3]) != 0, std::atoi(argv[4]) != 0};

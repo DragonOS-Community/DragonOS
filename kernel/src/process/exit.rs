@@ -799,26 +799,28 @@ fn do_wait(kwo: &mut KernelWaitOption, uninterruptible_pid: bool) -> Result<usiz
             let current = ProcessManager::current_pcb();
             let wait_queue_owner = current.process_signal();
             let check_child = |kwo: &mut KernelWaitOption| -> Result<Option<usize>, SystemError> {
-                let natural_child = pid.thread_group_leader_task();
-                let ptrace_child = pid.pid_task(PidType::PID);
-                let mut candidates = Vec::new();
-                if let Some(child_pcb) = natural_child {
-                    push_wait_candidate(&mut candidates, child_pcb, WaitRelation::Natural);
-                }
-                if let Some(child_pcb) = ptrace_child {
-                    if ptrace::is_wait_tracee_of(
-                        &child_pcb,
-                        &ProcessManager::current_pcb(),
-                        kwo.options,
-                    ) {
-                        push_wait_candidate(&mut candidates, child_pcb, WaitRelation::Ptraced);
+                // A PID selects at most one TGID leader and one tracee.
+                // Keep both references stable across an exec identity handoff.
+                let natural = pid.thread_group_leader_task();
+                let tracee = pid
+                    .pid_task(PidType::PID)
+                    .filter(|task| ptrace::is_wait_tracee_of(task, &current, kwo.options));
+                let mut targets = [
+                    (natural, WaitRelation::Natural),
+                    (tracee, WaitRelation::Ptraced),
+                ];
+                // Match report_candidate's ptrace precedence for a dual relation.
+                if let [(Some(child), _), (Some(traced), _)] = &targets {
+                    if Arc::ptr_eq(child, traced) {
+                        targets.swap(0, 1);
                     }
                 }
-
                 let mut scan = ScanDecision::new();
-                for candidate in &candidates {
-                    if report_candidate(candidate, kwo, &mut scan) {
-                        break;
+                for (target, relation) in targets {
+                    if let Some(task) = target {
+                        if report_candidate_relation(&task, relation, kwo, &mut scan) {
+                            break;
+                        }
                     }
                 }
 

@@ -5,7 +5,7 @@ mod job_control;
 mod pending;
 
 use core::fmt::Debug;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use alloc::sync::{Arc, Weak};
 
@@ -75,6 +75,8 @@ struct ProcessSignalStateData {
     /// Monotonic observation of established GROUP_EXIT. Scheduler readers
     /// cannot nest the authoritative inner lock underneath rq.
     group_exit_started: AtomicBool,
+    /// Linux signal_struct::live belongs to the group, even across leader changes.
+    live: AtomicUsize,
     group_exec_wait_queue: WaitQueue,
     /// Child state changes belong to the thread group, not its current leader.
     /// Unlike the per-task trapping queue, this survives a leader's exit.
@@ -139,6 +141,7 @@ impl ProcessSignalState {
         let body = storage.init(ProcessSignalStateData {
             inner: RwLock::new(inner),
             group_exit_started: AtomicBool::new(false),
+            live: AtomicUsize::new(1),
             group_exec_wait_queue: WaitQueue::default(),
             child_wait_queue: WaitQueue::default(),
             pending: SpinLock::new(SigPending::default()),
@@ -157,6 +160,19 @@ impl ProcessSignalState {
         &self,
     ) -> &SpinLock<crate::process::posix_timer::ProcessPosixTimers> {
         &self.body.posix_timers
+    }
+
+    /// Called once at thread publication, after the group exec/exit check.
+    pub(crate) fn publish_thread(&self) {
+        let previous = self.body.live.fetch_add(1, Ordering::Relaxed);
+        assert_ne!(previous, 0, "cannot publish a thread into a dead group");
+    }
+
+    /// Only the last live thread performs group finalization.
+    pub(crate) fn exit_thread_is_last(&self) -> bool {
+        let previous = self.body.live.fetch_sub(1, Ordering::AcqRel);
+        assert_ne!(previous, 0, "thread-group live count underflow");
+        previous == 1
     }
 
     pub(crate) fn group_exiting(&self) -> bool {

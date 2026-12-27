@@ -962,14 +962,8 @@ impl ProcessManager {
             // log::debug!("fork: clone_flags: {:?}", clone_flags);
             // 设置线程组id、组长
             if clone_flags.contains(CloneFlags::CLONE_THREAD) {
-                let current_thread = current_pcb.thread.read_irqsave();
-                let group_leader = current_thread.group_leader.clone();
-                let thread_group_live = current_thread.thread_group_live.clone();
-                drop(current_thread);
-                let mut child_thread = pcb.thread.write_irqsave();
-                child_thread.group_leader = group_leader;
-                child_thread.thread_group_live = thread_group_live;
-                drop(child_thread);
+                let leader = current_pcb.thread.read_irqsave().group_leader.clone();
+                pcb.thread.write_irqsave().group_leader = leader;
                 pcb.initialize_unpublished_group(current_pcb.raw_tgid());
             } else {
                 pcb.thread.write_irqsave().group_leader = Arc::downgrade(pcb);
@@ -1195,13 +1189,10 @@ impl ProcessManager {
                     // thread publication have a single linearization order.
                     let inherited_tty = current_pcb.sig_info_irqsave().tty();
                     pcb.sig_info_mut().set_tty(inherited_tty);
-                    if let Err(err) = current_pcb.process_signal().with_group_exec_check(|| {
+                    let signal = current_pcb.process_signal();
+                    if let Err(err) = signal.with_group_exec_check(|| {
                         attach_sem_undo();
-                        let live = pcb
-                            .threads_read_irqsave()
-                            .thread_group_live
-                            .fetch_add(1, Ordering::Relaxed);
-                        assert_ne!(live, 0, "cannot publish a thread into a dead group");
+                        signal.publish_thread();
                         pcb.attach_pid(PidType::PID);
                         group_leader
                             .threads_write_irqsave()

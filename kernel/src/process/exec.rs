@@ -680,7 +680,7 @@ fn de_thread(
             }
         }
 
-        current.inherit_parents(&leader);
+        current.inherit_parents(leader);
         drop(_relation_guard);
         drop(membership_guard);
 

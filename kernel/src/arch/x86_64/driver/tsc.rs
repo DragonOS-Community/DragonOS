@@ -151,13 +151,15 @@ fn sample_khz(
         }
         // A backward jump looks like a large modular advance. Restart
         // after an interrupted window without replenishing the poll budget.
-        // Keep endpoint uncertainty within 1% of the observed interval.
         let cycles = end.saturating_sub(start);
-        if ticks >= 2 * window || cycles == 0 || start_cost > cycles / 100 {
+        if ticks > 10 * window || cycles == 0 {
             (start, first, start_cost) = (end, last, cost);
             continue;
         }
-        if cost > cycles / 100 {
+        // A slow but consistent reference may need more than 1 ms to
+        // bound endpoint uncertainty to 1%. Extend up to Linux's normal
+        // 10 ms calibration interval rather than discarding that progress.
+        if start_cost.max(cost) > cycles / 100 {
             continue;
         }
         let khz = u128::from(cycles) * u128::from(hz) / (u128::from(ticks) * 1000);
@@ -178,8 +180,16 @@ pub(crate) fn calibration_selftest() -> bool {
     ]
     .into_iter();
     // A preempted first window and a slow endpoint must not poison the next sample.
-    let mut disturbed = [(0, 0, 2), (12000, 10, 2), (16500, 14, 500), (17000, 15, 2)].into_iter();
-    sample_khz(4000, ACPI_PM_MASK, || samples.next().flatten()) == Some(4000)
+    let mut disturbed = [(0, 0, 2), (50000, 50, 2), (54500, 54, 500), (55000, 55, 2)].into_iter();
+    // At 3 GHz, a 12 us read needs a 1.2 ms window.
+    let mut slow = [
+        (0, 0, 36_000),
+        (3_000_000, 1000, 36_000),
+        (3_600_000, 1200, 36_000),
+    ]
+    .into_iter();
+    sample_khz(1_000_000, ACPI_PM_MASK, || slow.next()) == Some(3_000_000)
+        && sample_khz(4000, ACPI_PM_MASK, || samples.next().flatten()) == Some(4000)
         && sample_khz(4000, ACPI_PM_MASK, || disturbed.next()) == Some(4000)
         && sample_khz(4000, ACPI_PM_MASK, || Some((1, 1, 0))).is_none()
         && sample_khz(4000, ACPI_PM_MASK, || None).is_none()

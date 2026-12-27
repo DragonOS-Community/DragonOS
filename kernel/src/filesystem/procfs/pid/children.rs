@@ -10,7 +10,7 @@ use crate::{
             template::{
                 configure_readonly_seq_file, Builder, FileOps, ProcFileBuilder, ProcfsSeekKind,
             },
-            utils::{proc_seq_operation, ProcfsSeqOperation},
+            utils::{proc_seq_operation_with_cursor, ProcfsSeqOperation, SeqCursor},
         },
         vfs::{FilePrivateData, IndexNode, InodeMode, OpenFileBehavior},
     },
@@ -50,24 +50,31 @@ impl FileOps for ChildrenFileOps {
     ) -> Result<usize, SystemError> {
         // Linux 6.6 fs/proc/array.c uses a seq iterator, not a per-read string.
         // Keep records buffered across short reads and support rewind/seek.
-        proc_seq_operation(operation, data, |cursor, _budget, out| {
+        proc_seq_operation_with_cursor(operation, data, |cursor, _budget, out| {
             let Some(parent) = self.target.task() else {
                 // get_children_pid() returns NULL once the named task is gone.
                 return Ok(None);
             };
-            // The opaque seq cursor packs two indices, each bounded by the
-            // PID space. Only byte positions are exposed to userspace.
-            let pos = cursor.unwrap_or_default();
-            let mut position = (pos >> 32, pos & u32::MAX as usize);
+            let (mut position, mut previous) = match cursor {
+                None => (0, None),
+                Some(SeqCursor::Child { position, previous }) => (*position, previous.upgrade()),
+                Some(SeqCursor::Index(_)) => return Err(SystemError::EINVAL),
+            };
             let mut ids = [RawPid::new(0); 32];
             loop {
-                let (count, next) =
-                    parent.child_pids_range(self.target.view_pid_ns(), position, &mut ids);
+                let (count, next) = parent.child_pids_range(
+                    self.target.view_pid_ns(),
+                    position,
+                    previous.as_deref(),
+                    &mut ids,
+                );
+                // Only a full physical window can have a successor.
+                position += ids.len() as u32;
                 // Empty slices mean EOF to proc_seq_operation. Skip windows
                 // owned by other threads, releasing the lock between scans.
                 if count == 0 {
-                    let Some(resume) = next else { return Ok(None) };
-                    position = resume;
+                    let Some(anchor) = next else { return Ok(None) };
+                    previous = Some(anchor);
                     continue;
                 }
                 // A decimal PID and the trailing space fit in eleven bytes.
@@ -76,7 +83,10 @@ impl FileOps for ChildrenFileOps {
                 for id in &ids[..count] {
                     append_pid(out, id.data());
                 }
-                return Ok(next.map(|(member, slot)| (member << 32) | slot));
+                return Ok(next.map(|anchor| SeqCursor::Child {
+                    position,
+                    previous: Arc::downgrade(&anchor),
+                }));
             }
         })
     }

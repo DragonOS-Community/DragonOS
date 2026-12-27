@@ -17,8 +17,7 @@ impl Syscall for SysGetPpid {
     /// 获取当前进程的父进程id
     fn handle(&self, _args: &[usize], _frame: &mut TrapFrame) -> Result<usize, SystemError> {
         let current_pcb = ProcessManager::current_pcb();
-        let parent_pcb = current_pcb.real_parent_pcb.read_irqsave().clone();
-        let parent_pcb = parent_pcb.upgrade().ok_or(SystemError::ESRCH)?;
+        let parent_pcb = current_pcb.real_parent_pcb().ok_or(SystemError::ESRCH)?;
 
         let r = parent_pcb.task_tgid_vnr().unwrap_or(RawPid::new(0));
         return Ok(r.into());

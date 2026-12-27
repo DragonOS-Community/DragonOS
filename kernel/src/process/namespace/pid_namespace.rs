@@ -335,7 +335,10 @@ impl PidNamespace {
         } else {
             2
         };
-        current.process_signal().child_wait_queue().wait_until(|| {
+        let signal = current.process_signal();
+        let queue = signal.child_wait_queue();
+        loop {
+            let seen = queue.generation();
             // Reparenting can add a previously external parent's zombie even
             // after an earlier wait returned ECHILD. Drain on every wake.
             loop {
@@ -349,8 +352,13 @@ impl PidNamespace {
                     Err(error) => panic!("namespace shutdown wait failed: {error:?}"),
                 }
             }
-            (self.pid_allocated() == init_pids).then_some(())
-        });
+            if self.pid_allocated() == init_pids {
+                break;
+            }
+            queue
+                .wait_for_change(seen, true)
+                .expect("namespace reaper must remain schedulable until shutdown");
+        }
     }
 
     /// Cancel a namespace created by this failed fork/unshare attempt. The

@@ -1167,14 +1167,7 @@ impl ProcessManager {
                     break Err(err);
                 }
                 let result = if clone_flags.contains(CloneFlags::CLONE_THREAD) {
-                    let inherited_parent = current_pcb.parent_pcb.read_irqsave().clone();
-                    let inherited_real_parent = current_pcb.real_parent_pcb.read_irqsave().clone();
-                    *pcb.parent_pcb.write_irqsave() = inherited_parent;
-                    *pcb.real_parent_pcb.write_irqsave() = inherited_real_parent.clone();
-                    *pcb.wait_parent_pcb.write_irqsave() =
-                        current_pcb.wait_parent_pcb.read_irqsave().clone();
-                    *pcb.fork_parent_pcb.write_irqsave() =
-                        current_pcb.fork_parent_pcb.read_irqsave().clone();
+                    pcb.inherit_parents(current_pcb);
                     pcb.exit_signal.store(-1, Ordering::SeqCst);
 
                     let group_leader = thread_group_leader
@@ -1207,34 +1200,17 @@ impl ProcessManager {
                     Ok(())
                 } else {
                     if clone_flags.contains(CloneFlags::CLONE_PARENT) {
-                        let inherited_parent = current_pcb.parent_pcb.read_irqsave().clone();
-                        let inherited_real_parent =
-                            current_pcb.real_parent_pcb.read_irqsave().clone();
-                        *pcb.parent_pcb.write_irqsave() = inherited_parent;
-                        *pcb.real_parent_pcb.write_irqsave() = inherited_real_parent.clone();
-                        *pcb.wait_parent_pcb.write_irqsave() =
-                            current_pcb.wait_parent_pcb.read_irqsave().clone();
-                        *pcb.fork_parent_pcb.write_irqsave() =
-                            current_pcb.fork_parent_pcb.read_irqsave().clone();
+                        pcb.inherit_parents(current_pcb);
                         pcb.exit_signal.store(
                             current_leader.exit_signal.load(Ordering::SeqCst),
                             Ordering::SeqCst,
                         );
                     } else {
-                        *pcb.parent_pcb.write_irqsave() = Arc::downgrade(&current_leader);
-                        *pcb.real_parent_pcb.write_irqsave() = Arc::downgrade(&current_leader);
-                        *pcb.wait_parent_pcb.write_irqsave() = Arc::downgrade(current_pcb);
-                        *pcb.fork_parent_pcb.write_irqsave() = Arc::downgrade(current_pcb);
+                        pcb.set_parents(&current_leader, current_pcb);
                         pcb.exit_signal
                             .store(clone_args.exit_signal, Ordering::SeqCst);
                     }
 
-                    if let Some(parent) = pcb.parent_pcb() {
-                        let ppid_in_child_ns = parent
-                            .task_pid_nr_ns(PidType::PID, Some(pcb.active_pid_ns()))
-                            .unwrap_or(RawPid::new(0));
-                        pcb.basic.write_irqsave().ppid = ppid_in_child_ns;
-                    }
                     // The child inherits the parent's execution domain flags (personality)
                     pcb.basic
                         .write_irqsave()
@@ -1255,23 +1231,6 @@ impl ProcessManager {
                     {
                         break Err(err);
                     }
-                    // The wait parent can differ from the real parent below.
-                    // PTRACE_RELATION_LOCK keeps its children index stable.
-                    let child_owner = if pcb.raw_pid() > RawPid(1) {
-                        let parent = pcb.parent_pcb().unwrap_or_else(|| current_leader.clone());
-                        let owner = parent
-                            .thread
-                            .read_irqsave()
-                            .group_leader()
-                            .unwrap_or_else(|| parent.clone());
-                        if owner.children.write_irqsave().try_reserve(1).is_err() {
-                            break Err(SystemError::ENOMEM);
-                        }
-                        Some(owner)
-                    } else {
-                        None
-                    };
-
                     attach_sem_undo();
                     pcb.init_task_pid(PidType::TGID, pid.clone());
                     pcb.init_task_pid(PidType::PGID, pgid);
@@ -1310,27 +1269,11 @@ impl ProcessManager {
                     // happen inside the same relation-lock critical section as parent
                     // field init and PID attach, to close the window where exit/adopt
                     // sees a parent pointer but the children list is still empty.
-                    if let Some(parent_leader) = child_owner {
-                        let mut children = parent_leader.children.write_irqsave();
-                        let parent_ns = parent_leader.active_pid_ns();
-                        let child_vpid = pcb.task_pid_nr_ns(PidType::PID, Some(parent_ns));
-                        if let Some(vpid) = child_vpid {
-                            if vpid.data() != 0 {
-                                children.push(vpid);
-                            } else {
-                                warn!(
-                                "fork: child pid is 0 in parent pidns, parent pid={:?}, child pid={:?}",
-                                parent_leader.raw_pid(),
-                                pcb.raw_pid()
-                            );
-                            }
-                        } else {
-                            warn!(
-                            "fork: failed to resolve child pid in parent pidns, parent pid={:?}, child pid={:?}",
-                            parent_leader.raw_pid(),
-                            pcb.raw_pid()
-                        );
-                        }
+                    if pcb.raw_pid() > RawPid(1) {
+                        let owner = pcb
+                            .wait_parent_pcb()
+                            .unwrap_or_else(|| current_leader.clone());
+                        pid.link_child_locked(&owner);
                     }
 
                     Ok(())

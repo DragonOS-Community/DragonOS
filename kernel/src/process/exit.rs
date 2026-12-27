@@ -2,22 +2,22 @@ use super::{
     abi::WaitOption,
     dec_visible_thread_count,
     resource::{RUsage, RUsageWho},
-    ProcessControlBlock, ProcessFlags, ProcessManager, RawPid, PTRACE_RELATION_LOCK,
+    ExitState, ProcessControlBlock, ProcessFlags, ProcessManager, RawPid, PTRACE_RELATION_LOCK,
 };
 use crate::{
     arch::ipc::signal::{SigChildCode, SigFlags, Signal},
     driver::tty::tty_core::TtyCore,
     ipc::{process_signal::ReapTransition, signal_types::SignalFlags},
     process::{
-        cred::Kuid, namespace::user_namespace::from_kuid_munged, pid::PidType, ptrace,
+        cred::Kuid,
+        namespace::user_namespace::from_kuid_munged,
+        pid::{Pid, PidType},
+        ptrace,
         wait::WaitSelector,
     },
     syscall::user_access::UserBufferWriter,
 };
-use alloc::{
-    sync::{Arc, Weak},
-    vec::Vec,
-};
+use alloc::sync::{Arc, Weak};
 use core::sync::atomic::Ordering;
 use system_error::SystemError;
 
@@ -141,102 +141,6 @@ fn child_matches_wait_options(
 enum WaitRelation {
     Natural,
     Ptraced,
-}
-
-#[derive(Clone, Copy)]
-struct WaitRelations(u8);
-
-impl WaitRelations {
-    const NATURAL: u8 = 1 << 0;
-    const PTRACED: u8 = 1 << 1;
-
-    fn empty() -> Self {
-        Self(0)
-    }
-
-    fn insert(&mut self, relation: WaitRelation) {
-        self.0 |= match relation {
-            WaitRelation::Natural => Self::NATURAL,
-            WaitRelation::Ptraced => Self::PTRACED,
-        };
-    }
-
-    fn contains(self, relation: WaitRelation) -> bool {
-        let bit = match relation {
-            WaitRelation::Natural => Self::NATURAL,
-            WaitRelation::Ptraced => Self::PTRACED,
-        };
-        self.0 & bit != 0
-    }
-}
-
-struct WaitCandidate {
-    child: Arc<ProcessControlBlock>,
-    relations: WaitRelations,
-}
-
-fn push_wait_candidate(
-    candidates: &mut Vec<WaitCandidate>,
-    child: Arc<ProcessControlBlock>,
-    relation: WaitRelation,
-) {
-    let raw_pid = child.raw_pid();
-    if let Some(candidate) = candidates.iter_mut().find(|p| p.child.raw_pid() == raw_pid) {
-        candidate.relations.insert(relation);
-        return;
-    }
-
-    let mut relations = WaitRelations::empty();
-    relations.insert(relation);
-    candidates.push(WaitCandidate { child, relations });
-}
-
-// Wait invariants:
-// - Natural children and ptrace tracees are separate relations. A task that is
-//   present in both sets must be considered through ptrace first, matching Linux
-//   wait_consider_task() for children traced by the caller's thread group.
-// - `children` is a scan index; `wait_parent_pcb` is the thread-level owner used
-//   by __WNOTHREAD. Reparent and ptrace unlink paths must wake the concrete
-//   parent and its group leader via ProcessManager::wake_wait_parent().
-// - `ProcessState::Exited` carries the wait status; `ExitState::Zombie` publishes
-//   wait visibility; `try_mark_dead_from_zombie()` is the only non-WNOWAIT reap
-//   ownership transition. WNOWAIT must not release or account child rusage.
-// - DragonOS does not yet model Linux EXIT_TRACE. Ptrace wait support is limited
-//   to the current ptrace relation list and basic exit/stop reporting; full
-//   ptrace detach/real-parent cascade semantics require a separate design.
-fn wait_candidate_children(options: WaitOption) -> Vec<WaitCandidate> {
-    let current = ProcessManager::current_pcb();
-    let leader = get_thread_group_leader(&current);
-
-    // New children are normally inserted on the thread-group leader, but Linux
-    // reparenting can hand a dying thread's children to another live thread in
-    // the same group. Scan the whole group and let is_eligible_child() enforce
-    // __WNOTHREAD's exact wait parent check.
-    let natural_owners = ProcessManager::thread_group_tasks_snapshot(leader.clone());
-
-    let mut candidates = Vec::new();
-    for waiter in natural_owners {
-        let parent_ns = waiter.active_pid_ns();
-        for pid in waiter.children.read().iter().copied() {
-            if let Some(pcb) = ProcessManager::find_task_by_pid_ns(pid, &parent_ns) {
-                push_wait_candidate(&mut candidates, pcb, WaitRelation::Natural);
-            }
-        }
-    }
-
-    let ptrace_waiters = if options.contains(WaitOption::WNOTHREAD) {
-        vec![current]
-    } else {
-        ProcessManager::thread_group_tasks_snapshot(leader)
-    };
-    for waiter in ptrace_waiters {
-        for pid in ptrace::tracees_of(&waiter) {
-            if let Some(pcb) = ProcessManager::find(pid) {
-                push_wait_candidate(&mut candidates, pcb, WaitRelation::Ptraced);
-            }
-        }
-    }
-    candidates
 }
 
 fn fill_wait_rusage(child_pcb: &Arc<ProcessControlBlock>, kwo: &mut KernelWaitOption) -> RUsage {
@@ -438,17 +342,9 @@ fn is_eligible_child(child_pcb: &Arc<ProcessControlBlock>, options: WaitOption) 
     }
 }
 
-/// 获取当前线程组 leader 的 PCB
-///
-/// 用于在 wait 时遍历整个线程组的 children
-fn get_thread_group_leader(pcb: &Arc<ProcessControlBlock>) -> Arc<ProcessControlBlock> {
-    let ti = pcb.thread.read_irqsave();
-    ti.group_leader().unwrap_or_else(|| pcb.clone())
-}
-
 fn wait_visible_pid(child_pcb: &Arc<ProcessControlBlock>) -> RawPid {
     let current = ProcessManager::current_pcb();
-    let leader = get_thread_group_leader(&current);
+    let leader = ProcessManager::thread_group_leader_of(&current);
     child_pcb
         .task_pid_nr_ns(PidType::PID, Some(leader.active_pid_ns()))
         .unwrap_or(RawPid(0))
@@ -526,31 +422,25 @@ fn report_wait_event(
     if !relation_is_eligible(child_pcb, relation, kwo.options) {
         return CandidateDecision::Ineligible;
     }
-    // A TGID lookup can select the old leader immediately before de_thread
-    // publishes exit_signal = -1.  It is no longer the natural-child leader,
-    // but the same PID may already resolve to the promoted exec task.  Retry
-    // instead of turning this transient identity snapshot into ECHILD.
-    if relation == WaitRelation::Natural && !child_pcb.is_thread_group_leader() {
-        return CandidateDecision::Pending { can_change: true };
-    }
     if !child_matches_wait_options(child_pcb, kwo.options, relation) {
-        // de_thread changes the old leader from a SIGCHLD child to a detached
-        // thread while transferring the visible TGID to the exec task.  The
-        // PID lookup and this exit_signal load are not covered by Linux's
-        // tasklist_lock in DragonOS, so a waiter can transiently select the
-        // old leader and then observe its post-handoff exit_signal.  Keep the
-        // candidate retryable until the explicit group-exec transaction is
-        // complete; the next scan will resolve the promoted leader.
-        if relation == WaitRelation::Natural && reap_blocked_by_group_exec(child_pcb) {
-            return CandidateDecision::Pending { can_change: true };
-        }
         return CandidateDecision::Ineligible;
     }
 
-    // exit_notify publishes ProcessState::Exited before the release-store that
-    // makes ExitState::Zombie visible. Observe Zombie first (Acquire), then read
-    // the scheduler state so the wait status cannot come from an older snapshot.
-    let is_zombie = child_pcb.is_zombie();
+    // Like wait_consider_task(), sample exit_state once. A competing
+    // waiter can reap a pinned task; a dead child has no future wakeup.
+    // Acquire Zombie before reading the status published by exit_notify.
+    let is_zombie = match child_pcb.exit_state() {
+        ExitState::Dead => return CandidateDecision::Ineligible,
+        ExitState::TraceClaimed => {
+            return if relation == WaitRelation::Natural {
+                CandidateDecision::Pending { can_change: true }
+            } else {
+                CandidateDecision::Ineligible
+            };
+        }
+        ExitState::Zombie => true,
+        ExitState::Running => false,
+    };
     let state = child_pcb.sched_info().state();
 
     // Linux wait_consider_task() checks zombie before stopped/continued.
@@ -584,10 +474,9 @@ fn report_wait_event(
             .unwrap_or(task_wstatus);
         let consume = !kwo.options.contains(WaitOption::WNOWAIT);
 
-        if child_pcb.is_ptraced()
-            && relation == WaitRelation::Ptraced
-            && !kwo.options.contains(WaitOption::WNOWAIT)
-        {
+        // A concurrent detach must lose the ptrace claim, never convert it
+        // into a natural-parent reap by a tracer that no longer owns it.
+        if relation == WaitRelation::Ptraced && consume {
             // Linux wait_task_zombie() first cmpxchg's EXIT_ZOMBIE to
             // EXIT_TRACE.  Claim before unlink so neither a natural waiter nor
             // another tracer thread can consume the same zombie.
@@ -620,6 +509,9 @@ fn report_wait_event(
                     account_reaped_child_rusage(&rusage);
                 }
                 unsafe { ProcessManager::release(child_pcb.raw_pid()) };
+                // A sibling may have observed TraceClaimed as the natural
+                // parent. No cascade will wake this group after the final reap.
+                ProcessManager::wake_wait_parent(&waiter);
             }
             return CandidateDecision::Ready(Ok(pid.into()));
         }
@@ -740,42 +632,119 @@ fn report_candidate_relation(
     ready
 }
 
-fn report_candidate(
-    candidate: &WaitCandidate,
+// Resolve PID and leader status together with respect to de_thread(). A
+// nonleader TID can be waited on only through a ptrace relationship.
+fn scan_wait_target(
+    pid: &Pid,
+    pgid: Option<&Arc<Pid>>,
     kwo: &mut KernelWaitOption,
     scan: &mut ScanDecision,
 ) -> bool {
-    // A tracee that is also a natural child should be observed through the
-    // ptrace relation first, matching Linux's wait_consider_task() switch to
-    // ptrace semantics for children traced by the caller's thread group.
-    if candidate.relations.contains(WaitRelation::Ptraced)
-        && report_candidate_relation(&candidate.child, WaitRelation::Ptraced, kwo, scan)
-    {
-        return true;
-    }
-    if candidate.relations.contains(WaitRelation::Natural)
-        && report_candidate_relation(&candidate.child, WaitRelation::Natural, kwo, scan)
-    {
-        return true;
-    }
-    false
-}
-
-fn scan_wait_candidates<F>(
-    kwo: &mut KernelWaitOption,
-    candidates: &[WaitCandidate],
-    mut matches_selector: F,
-) -> ScanDecision
-where
-    F: FnMut(&Arc<ProcessControlBlock>) -> bool,
-{
-    let mut scan = ScanDecision::new();
-    for candidate in candidates {
-        if !matches_selector(&candidate.child) {
+    loop {
+        let (task, leader) = {
+            let _relations = PTRACE_RELATION_LOCK.lock_irqsave();
+            let Some(task) = pid.pid_task(PidType::PID) else {
+                return false;
+            };
+            let leader = task.is_thread_group_leader();
+            (task, leader)
+        };
+        if let Some(group) = pgid {
+            if !task.task_pgrp().is_some_and(|p| Arc::ptr_eq(&p, group)) {
+                return false;
+            }
+        }
+        if task.flags().contains(ProcessFlags::PTRACED)
+            && report_candidate_relation(&task, WaitRelation::Ptraced, kwo, scan)
+        {
+            return true;
+        }
+        if !leader {
+            return false;
+        }
+        if !task.is_thread_group_leader() {
             continue;
         }
-        if report_candidate(candidate, kwo, &mut scan) {
-            break;
+        let decision = report_wait_event(&task, WaitRelation::Natural, kwo);
+        // Only de_thread can demote a leader. Its old PCB may already be
+        // dead, but the pinned PID now names the promoted exec task.
+        if !matches!(decision, CandidateDecision::Ready(_)) && !task.is_thread_group_leader() {
+            continue;
+        }
+        let ready = matches!(decision, CandidateDecision::Ready(_));
+        scan.observe(decision);
+        return ready;
+    }
+}
+
+/// Linux do_wait_thread / ptrace_do_wait. The child index is shared across
+/// the group. Eligibility still checks the exact wait parent for __WNOTHREAD.
+fn scan_wait_group(
+    owner: &crate::ipc::process_signal::ProcessSignalState,
+    current: &Arc<ProcessControlBlock>,
+    kwo: &mut KernelWaitOption,
+    pgid: Option<&Arc<Pid>>,
+) -> ScanDecision {
+    let matches_group = |task: &ProcessControlBlock| {
+        pgid.is_none_or(|group| task.task_pgrp().is_some_and(|p| Arc::ptr_eq(&p, group)))
+    };
+
+    // Pin the PID identity, not its reusable number. Release the relation
+    // lock before reporting: a successful wait can unlink and release a task.
+    let mut scan = 'rescan: loop {
+        let mut scan = ScanDecision::new();
+        let (mut cursor, count) = {
+            let _relations = PTRACE_RELATION_LOCK.lock_irqsave();
+            (owner.first_child_locked(), owner.child_count_locked())
+        };
+        // Concurrent appends cannot extend this scan indefinitely.
+        for index in 0..count {
+            let Some(pid) = cursor else { break };
+            if scan_wait_target(&pid, pgid, kwo, &mut scan) {
+                return scan;
+            }
+            if index + 1 == count {
+                break;
+            }
+            let _relations = PTRACE_RELATION_LOCK.lock_irqsave();
+            cursor = match owner.next_child_locked(&pid) {
+                Ok(next) => next,
+                // Another waiter removed our anchor. Do not follow it into
+                // an unrelated list or conclude that later children are gone.
+                Err(()) => continue 'rescan,
+            };
+        }
+        break scan;
+    };
+
+    // Tracer ownership is per thread. Visit the leader first, then walk
+    // siblings backwards: unlinking a member only shifts slots downward.
+    // Revisiting a pending task is safe; a report always ends the scan.
+    let local = kwo.options.contains(WaitOption::WNOTHREAD);
+    let first = if local {
+        current.clone()
+    } else {
+        ProcessManager::thread_group_leader_of(current)
+    };
+    let count = if local {
+        0
+    } else {
+        first.threads_read_irqsave().group_tasks().len()
+    };
+    let siblings = (0..count).rev().filter_map(|slot| {
+        first
+            .threads_read_irqsave()
+            .group_tasks()
+            .get(slot)?
+            .upgrade()
+    });
+    for tracer in core::iter::once(first.clone()).chain(siblings) {
+        for tracee in ptrace::wait_tracees(&tracer) {
+            if matches_group(&tracee)
+                && report_candidate_relation(&tracee, WaitRelation::Ptraced, kwo, &mut scan)
+            {
+                return scan;
+            }
         }
     }
     scan
@@ -791,199 +760,39 @@ fn scan_result_or_wait(scan: ScanDecision) -> Result<Option<usize>, SystemError>
     Ok(None)
 }
 
-/// 参考 https://code.dragonos.org.cn/xref/linux-6.1.9/kernel/exit.c#1573
+/// As in Linux do_wait, an eligible event wins over a pending signal.
 fn do_wait(kwo: &mut KernelWaitOption, uninterruptible_pid: bool) -> Result<usize, SystemError> {
     kwo.no_task_error = Some(SystemError::ECHILD);
-    let retval = match kwo.selector.clone() {
-        WaitSelector::Pid(pid) => {
-            let current = ProcessManager::current_pcb();
-            let wait_queue_owner = current.process_signal();
-            let check_child = |kwo: &mut KernelWaitOption| -> Result<Option<usize>, SystemError> {
-                // A PID selects at most one TGID leader and one tracee.
-                // Keep both references stable across an exec identity handoff.
-                let natural = pid.thread_group_leader_task();
-                let tracee = pid
-                    .pid_task(PidType::PID)
-                    .filter(|task| ptrace::is_wait_tracee_of(task, &current, kwo.options));
-                let mut targets = [
-                    (natural, WaitRelation::Natural),
-                    (tracee, WaitRelation::Ptraced),
-                ];
-                // Match report_candidate's ptrace precedence for a dual relation.
-                if let [(Some(child), _), (Some(traced), _)] = &targets {
-                    if Arc::ptr_eq(child, traced) {
-                        targets.swap(0, 1);
-                    }
-                }
+    let selector = kwo.selector.clone();
+    let current = ProcessManager::current_pcb();
+    let signal = current.process_signal();
+    let queue = signal.child_wait_queue();
+    let mut interrupted = None;
+    loop {
+        // Observe publication before looking for events. Never register a
+        // resource waiter across a scan: reporting can itself need resources.
+        let seen = queue.generation();
+        let scan = match &selector {
+            WaitSelector::Pid(pid) => {
                 let mut scan = ScanDecision::new();
-                for (target, relation) in targets {
-                    if let Some(task) = target {
-                        if report_candidate_relation(&task, relation, kwo, &mut scan) {
-                            break;
-                        }
-                    }
-                }
-
-                scan_result_or_wait(scan)
-            };
-
-            loop {
-                if let Some(pid) = check_child(kwo)? {
-                    break Ok(pid);
-                }
-                if kwo.options.contains(WaitOption::WNOHANG) {
-                    break Ok(0);
-                }
-
-                let mut ready: Option<Result<Option<usize>, SystemError>> = None;
-                let mut child_ready = || match check_child(kwo) {
-                    Ok(Some(pid)) => {
-                        ready = Some(Ok(Some(pid)));
-                        true
-                    }
-                    Ok(None) => false,
-                    Err(err) => {
-                        ready = Some(Err(err));
-                        true
-                    }
-                };
-                let wait_res = if uninterruptible_pid {
-                    wait_queue_owner
-                        .child_wait_queue()
-                        .wait_event_uninterruptible(&mut child_ready, None::<fn()>)
-                } else {
-                    wait_queue_owner
-                        .child_wait_queue()
-                        .wait_event_interruptible(&mut child_ready, None::<fn()>)
-                };
-
-                match wait_res {
-                    Ok(()) => {
-                        if let Some(r) = ready.take() {
-                            break r.map(|pid| pid.unwrap_or(0));
-                        }
-                        if !uninterruptible_pid
-                            && ProcessManager::current_pcb().has_pending_signal_fast()
-                        {
-                            break Err(SystemError::ERESTARTSYS);
-                        }
-                        // 伪唤醒，继续等待
-                        continue;
-                    }
-                    Err(e) => break Err(e),
-                }
+                scan_wait_target(pid, None, kwo, &mut scan);
+                scan
             }
+            WaitSelector::Any => scan_wait_group(&signal, &current, kwo, None),
+            WaitSelector::Pgid(Some(pgid)) => scan_wait_group(&signal, &current, kwo, Some(pgid)),
+            WaitSelector::Pgid(None) => return Err(SystemError::ECHILD),
+        };
+        if let Some(pid) = scan_result_or_wait(scan)? {
+            return Ok(pid);
         }
-        WaitSelector::Any => {
-            let current = ProcessManager::current_pcb();
-            let wait_queue_owner = current.process_signal();
-            loop {
-                if kwo.options.contains(WaitOption::WNOHANG) {
-                    let candidates = wait_candidate_children(kwo.options);
-                    let scan = scan_wait_candidates(kwo, &candidates, |_| true);
-                    break scan_result_or_wait(scan).map(|pid| pid.unwrap_or(0));
-                }
-
-                let mut ready: Option<Result<Option<usize>, SystemError>> = None;
-
-                let wait_res = wait_queue_owner
-                    .child_wait_queue()
-                    .wait_event_interruptible(
-                        || {
-                            let candidates = wait_candidate_children(kwo.options);
-                            let scan = scan_wait_candidates(kwo, &candidates, |_| true);
-                            match scan_result_or_wait(scan) {
-                                Ok(Some(pid)) => {
-                                    ready = Some(Ok(Some(pid)));
-                                    true
-                                }
-                                Ok(None) => false,
-                                Err(err) => {
-                                    ready = Some(Err(err));
-                                    true
-                                }
-                            }
-                        },
-                        None::<fn()>,
-                    );
-
-                match wait_res {
-                    Ok(()) => {
-                        if let Some(r) = ready.take() {
-                            break r.map(|pid| pid.unwrap_or(0));
-                        }
-                        if ProcessManager::current_pcb().has_pending_signal_fast() {
-                            break Err(SystemError::ERESTARTSYS);
-                        }
-                        continue;
-                    }
-                    Err(e) => break Err(e),
-                }
-            }
+        if kwo.options.contains(WaitOption::WNOHANG) {
+            return Ok(0);
         }
-        WaitSelector::Pgid(Some(pgid)) => {
-            let current = ProcessManager::current_pcb();
-            let wait_queue_owner = current.process_signal();
-            loop {
-                if kwo.options.contains(WaitOption::WNOHANG) {
-                    let candidates = wait_candidate_children(kwo.options);
-                    let scan = scan_wait_candidates(kwo, &candidates, |pcb| {
-                        let child_pgrp = pcb.task_pgrp();
-                        match &child_pgrp {
-                            Some(cp) => Arc::ptr_eq(cp, &pgid),
-                            None => false,
-                        }
-                    });
-                    break scan_result_or_wait(scan).map(|pid| pid.unwrap_or(0));
-                }
-
-                let mut ready: Option<Result<Option<usize>, SystemError>> = None;
-                let wait_res = wait_queue_owner
-                    .child_wait_queue()
-                    .wait_event_interruptible(
-                        || {
-                            let candidates = wait_candidate_children(kwo.options);
-                            let scan = scan_wait_candidates(kwo, &candidates, |pcb| {
-                                let child_pgrp = pcb.task_pgrp();
-                                match &child_pgrp {
-                                    Some(cp) => Arc::ptr_eq(cp, &pgid),
-                                    None => false,
-                                }
-                            });
-                            match scan_result_or_wait(scan) {
-                                Ok(Some(pid)) => {
-                                    ready = Some(Ok(Some(pid)));
-                                    true
-                                }
-                                Ok(None) => false,
-                                Err(err) => {
-                                    ready = Some(Err(err));
-                                    true
-                                }
-                            }
-                        },
-                        None::<fn()>,
-                    );
-
-                match wait_res {
-                    Ok(()) => {
-                        if let Some(r) = ready.take() {
-                            break r.map(|pid| pid.unwrap_or(0));
-                        }
-                        if ProcessManager::current_pcb().has_pending_signal_fast() {
-                            break Err(SystemError::ERESTARTSYS);
-                        }
-                        continue;
-                    }
-                    Err(e) => break Err(e),
-                }
-            }
+        if let Some(error) = interrupted {
+            return Err(error);
         }
-
-        WaitSelector::Pgid(None) => Err(SystemError::ECHILD),
-    };
-
-    return retval;
+        interrupted = queue.wait_for_change(seen, uninterruptible_pid).err();
+    }
 }
 
 impl ProcessControlBlock {

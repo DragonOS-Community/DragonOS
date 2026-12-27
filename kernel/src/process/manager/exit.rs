@@ -105,11 +105,9 @@ impl ProcessManager {
         // Even the global init leader can exit with live siblings. Reparent
         // its children and publish its zombie state like any other leader.
         {
-            unsafe {
-                current
-                    .adopt_childen()
-                    .unwrap_or_else(|e| panic!("adopte_childen failed: error: {e:?}"))
-            };
+            current
+                .adopt_children()
+                .expect("exit requires a child reaper");
             ProcessManager::exit_ptrace(current);
             let (ptrace_notification, natural_token, autoreap_nonleader) = {
                 // Keep ptrace classification stable until Zombie publication
@@ -710,21 +708,8 @@ impl ProcessManager {
                 // Otherwise a concurrent identity handoff can move the list
                 // entry after this release selected the former parent.
                 let _relation_guard = crate::process::PTRACE_RELATION_LOCK.lock_irqsave();
-                let parent_child_vpid = pcb.real_parent_pcb().and_then(|parent| {
-                    // A concurrently exiting parent may already have unhashed
-                    // its PID before this nonleader is autoreaped. Its children
-                    // list has then been consumed by the adoption transaction,
-                    // so no attached namespace/list entry remains to clean.
-                    let parent_ns = parent
-                        .task_pid_ptr(PidType::PID)
-                        .and_then(|pid| pid.try_ns_of_pid())?;
-                    pcb.task_pid_nr_ns(PidType::PID, Some(parent_ns))
-                        .map(|vpid| (parent, vpid))
-                });
-
-                if let Some((parent, vpid)) = parent_child_vpid {
-                    let mut children = parent.children.write();
-                    children.retain(|&p| p != vpid);
+                if let Some(pid) = pcb.task_pid_ptr(PidType::PID) {
+                    pid.unlink_child_locked();
                 }
             }
 

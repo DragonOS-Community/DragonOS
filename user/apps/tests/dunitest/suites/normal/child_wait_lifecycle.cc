@@ -4,7 +4,9 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -217,9 +219,148 @@ TEST(ChildWaitLifecycle, NotThreadKeepsSiblingChildOwnership) {
     CheckScenario(Selector::Pid, false, true);
 }
 
+// Reap the original parent first so both wait selectors must walk the
+// subreaper's adopted list. A pipe keeps the second child alive across exit.
+int CheckAdoptedChildren() {
+    alarm(8);
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)) return 1;
+    const pid_t root = getpid();
+    int gate[2];
+    if (pipe(gate)) return 2;
+    const pid_t parent = fork();
+    if (parent < 0) return 3;
+    if (!parent) {
+        close(gate[1]);
+        const pid_t zombie = fork();
+        if (zombie < 0) _exit(4);
+        if (!zombie) _exit(41);
+        siginfo_t info{};
+        if (waitid(P_PID, zombie, &info, WEXITED | WNOWAIT)) _exit(5);
+        const pid_t live = fork();
+        if (live < 0) _exit(6);
+        if (!live) {
+            char byte;
+            if (read(gate[0], &byte, 1) != 0 || getppid() != root) _exit(7);
+            _exit(42);
+        }
+        _exit(0);
+    }
+    close(gate[0]);
+    int status;
+    if (waitpid(parent, &status, 0) != parent || status != 0) return 8;
+    siginfo_t peek{};
+    if (waitid(P_ALL, 0, &peek, WEXITED | WNOWAIT) || peek.si_status != 41) return 9;
+    if (waitpid(0, &status, 0) != peek.si_pid || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 41) return 10;
+    if (waitpid(-1, &status, WNOHANG) != 0) return 11;
+    close(gate[1]);
+    if (waitpid(-1, &status, 0) <= 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 42)
+        return 12;
+    return waitpid(0, &status, WNOHANG) == -1 && errno == ECHILD ? 0 : 13;
+}
+
+TEST(ChildWaitLifecycle, SubreaperWaitsForZombieAndLiveChild) {
+    const pid_t process = fork();
+    ASSERT_GE(process, 0);
+    if (!process) _exit(CheckAdoptedChildren());
+    int status;
+    ASSERT_EQ(waitpid(process, &status, 0), process);
+    ASSERT_TRUE(WIFEXITED(status)) << status;
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
+void* ExecToExit(void*) {
+    execl("/proc/self/exe", "child_wait_lifecycle_test", "--exit-success", nullptr);
+    _exit(34);
+}
+
+TEST(ChildWaitLifecycle, WaitByPidSurvivesNonleaderExec) {
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (!child) {
+        pthread_t worker;
+        if (pthread_create(&worker, nullptr, ExecToExit, nullptr)) _exit(35);
+        for (;;) pause();
+    }
+
+    // Keep looking up the same PID while exec replaces its leader.
+    siginfo_t info{};
+    for (;;) {
+        if (waitid(P_PID, child, &info, WEXITED | WNOHANG | WNOWAIT)) {
+            if (errno == EINTR) continue;
+            FAIL() << "waitid errno=" << errno;
+        }
+        if (info.si_pid) break;
+        sched_yield();
+    }
+    EXPECT_EQ(info.si_pid, child);
+    int status;
+    ASSERT_EQ(waitpid(child, &status, 0), child);
+    EXPECT_EQ(status, 0);
+    EXPECT_EQ(waitpid(child, &status, WNOHANG), -1);
+    EXPECT_EQ(errno, ECHILD);
+}
+
+// Either side of de_thread may win. Both thread identities request the
+// same blocked signal, so the new image must observe it in either case.
+void* ExecAtParentExit(void* arg) {
+    const int ready = *static_cast<int*>(arg);
+    if (prctl(PR_SET_PDEATHSIG, SIGUSR1) || write(ready, "x", 1) != 1) _exit(21);
+    execl("/proc/self/exe", "child_wait_lifecycle_test", "--death-signal", nullptr);
+    _exit(22);
+}
+
+int CheckParentExitDuringExec() {
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1)) return 23;
+    pid_t parent = fork();
+    if (parent < 0) return 24;
+    if (!parent) {
+        int ready[2];
+        if (pipe(ready)) _exit(25);
+        pid_t child = fork();
+        if (child < 0) _exit(26);
+        if (!child) {
+            close(ready[0]);
+            sigset_t set;
+            sigemptyset(&set);
+            sigaddset(&set, SIGUSR1);
+            if (sigprocmask(SIG_BLOCK, &set, nullptr) || prctl(PR_SET_PDEATHSIG, SIGUSR1))
+                _exit(27);
+            pthread_t worker;
+            if (pthread_create(&worker, nullptr, ExecAtParentExit, &ready[1])) _exit(28);
+            for (;;) pause();
+        }
+        close(ready[1]);
+        char byte;
+        _exit(read(ready[0], &byte, 1) == 1 ? 0 : 29);
+    }
+    int status;
+    if (waitpid(parent, &status, 0) != parent || status) return 30;
+    if (waitpid(-1, &status, 0) <= 0 || !WIFEXITED(status)) return 31;
+    return WEXITSTATUS(status);
+}
+
+TEST(ChildWaitLifecycle, ParentDeathSignalSurvivesNonleaderExec) {
+    const pid_t process = fork();
+    ASSERT_GE(process, 0);
+    if (!process) _exit(CheckParentExitDuringExec());
+    int status;
+    ASSERT_EQ(waitpid(process, &status, 0), process);
+    ASSERT_TRUE(WIFEXITED(status)) << status;
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--exit-success") return 0;
+    if (argc == 2 && std::string(argv[1]) == "--death-signal") {
+        sigset_t set;
+        sigemptyset(&set);
+        sigaddset(&set, SIGUSR1);
+        timespec timeout{5, 0};
+        return sigtimedwait(&set, nullptr, &timeout) == SIGUSR1 ? 0 : 32;
+    }
     if (argc == 5 && std::string(argv[1]) == "--scenario") {
         auto* scenario = new Scenario{pthread_self(), static_cast<Selector>(std::atoi(argv[2])),
                                       std::atoi(argv[3]) != 0, std::atoi(argv[4]) != 0};

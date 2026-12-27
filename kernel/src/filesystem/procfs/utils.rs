@@ -34,6 +34,17 @@ pub(super) fn proc_read(
     return Ok(src.len());
 }
 
+// A child cursor must distinguish a released PID from its replacement.
+// The position fits pid_max and shares a word with the discriminant.
+#[derive(Debug, Clone)]
+pub(super) enum SeqCursor {
+    Index(usize),
+    Child {
+        position: u32,
+        previous: alloc::sync::Weak<crate::process::pid::Pid>,
+    },
+}
+
 /// State of a seq-style procfs fd (Linux `struct seq_file`).
 ///
 /// The fd keeps the bytes a record source produced but the reader has not
@@ -48,7 +59,7 @@ pub(crate) struct ProcfsSeq {
     /// File offset that `rendered[taken]` maps to.
     offset: usize,
     /// Where the record source resumes; `None` before its first slice.
-    cursor: Option<usize>,
+    cursor: Option<SeqCursor>,
     /// The source reported the end of the record.
     exhausted: bool,
 }
@@ -128,14 +139,14 @@ impl ProcfsSeq {
     /// bytes visible; the source cursor remains at the failed record.
     fn fill<F>(&mut self, budget: usize, source: &mut F) -> Result<(), SystemError>
     where
-        F: FnMut(Option<usize>, usize, &mut Vec<u8>) -> Result<Option<usize>, SystemError>,
+        F: FnMut(Option<&SeqCursor>, usize, &mut Vec<u8>) -> Result<Option<SeqCursor>, SystemError>,
     {
         self.rendered.clear();
         self.taken = 0;
-        match source(self.cursor, budget, &mut self.rendered) {
+        match source(self.cursor.as_ref(), budget, &mut self.rendered) {
             Ok(resume) => {
-                self.cursor = resume;
                 self.exhausted = resume.is_none() || self.rendered.is_empty();
+                self.cursor = resume;
                 Ok(())
             }
             Err(err) => {
@@ -151,7 +162,7 @@ impl ProcfsSeq {
     /// providers naturally render their one complete record.
     fn traverse<F>(&mut self, target: usize, source: &mut F) -> Result<(), SystemError>
     where
-        F: FnMut(Option<usize>, usize, &mut Vec<u8>) -> Result<Option<usize>, SystemError>,
+        F: FnMut(Option<&SeqCursor>, usize, &mut Vec<u8>) -> Result<Option<SeqCursor>, SystemError>,
     {
         self.reset();
         while self.offset < target {
@@ -185,6 +196,24 @@ pub(super) fn proc_seq_operation<F>(
 ) -> Result<usize, SystemError>
 where
     F: FnMut(Option<usize>, usize, &mut Vec<u8>) -> Result<Option<usize>, SystemError>,
+{
+    proc_seq_operation_with_cursor(operation, data, |cursor, budget, out| {
+        let index = match cursor {
+            None => None,
+            Some(SeqCursor::Index(index)) => Some(*index),
+            Some(SeqCursor::Child { .. }) => return Err(SystemError::EINVAL),
+        };
+        source(index, budget, out).map(|next| next.map(SeqCursor::Index))
+    })
+}
+
+pub(super) fn proc_seq_operation_with_cursor<F>(
+    operation: ProcfsSeqOperation<'_>,
+    data: &mut MutexGuard<FilePrivateData>,
+    mut source: F,
+) -> Result<usize, SystemError>
+where
+    F: FnMut(Option<&SeqCursor>, usize, &mut Vec<u8>) -> Result<Option<SeqCursor>, SystemError>,
 {
     let FilePrivateData::Procfs(pdata) = &mut **data else {
         return Err(SystemError::EINVAL);

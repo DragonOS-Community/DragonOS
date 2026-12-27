@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <gtest/gtest.h>
+#include <linux/sched.h>
 #include <memory>
 #include <poll.h>
 #include <pthread.h>
@@ -223,8 +224,21 @@ TEST(ProcfsChildren, ManyChildrenSurviveShortReadsAndSeek) {
   ASSERT_GE(fd, 0);
   char buf[32];
   ASSERT_EQ(read(fd, buf, 1), 1);
+  const pid_t anchor = children[31]->pid;
   children[31]->Reap();
   children[32]->Reap();
+  // Reuse the last buffered PID at the tail. The original suffix must
+  // remain reachable even when the numeric anchor still resolves.
+  struct clone_args args = {};
+  args.exit_signal = SIGCHLD;
+  args.set_tid = reinterpret_cast<uintptr_t>(&anchor);
+  args.set_tid_size = 1;
+  const pid_t replacement = syscall(SYS_clone3, &args, sizeof(args));
+  if (replacement == 0)
+    _exit(0);
+  if (replacement > 0)
+    children[31]->pid = replacement;
+  EXPECT_EQ(replacement, anchor) << strerror(errno);
   std::string rest;
   ssize_t n;
   while ((n = read(fd, buf, sizeof(buf))) > 0)

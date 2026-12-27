@@ -1726,24 +1726,15 @@ impl ProcessControlBlock {
     pub(crate) fn child_pids_range(
         self: &Arc<Self>,
         view: &Arc<PidNamespace>,
-        resume: usize,
+        position: u32,
+        previous: Option<&Pid>,
         out: &mut [RawPid],
-    ) -> (usize, Option<usize>) {
+    ) -> (usize, Option<Arc<Pid>>) {
         let _relations = PTRACE_RELATION_LOCK.lock_irqsave();
-        let Some(ns) = self.try_active_pid_ns() else {
-            return (0, None);
-        };
-        // As in get_children_pid(), losing the anchor during a short read
-        // must not hide the entire remaining suffix. Both fields fit pid_max.
         let owner = self.process_signal();
-        let mut position = resume & u32::MAX as usize;
-        let previous = resume >> 32;
-        let fast = if previous == 0 {
-            None
-        } else {
-            ns.find_pid_in_ns(RawPid::new(previous))
-                .and_then(|pid| owner.next_child_locked(&pid).ok())
-        };
+        // As in get_children_pid(), losing the anchor during a short read
+        // must not hide the entire remaining suffix.
+        let fast = previous.and_then(|pid| owner.next_child_locked(pid).ok());
         let mut cursor = match fast {
             Some(next) => next,
             None => {
@@ -1756,20 +1747,19 @@ impl ProcessControlBlock {
             }
         };
         let mut count = 0;
-        let mut last = 0;
+        let mut last = None;
         for _ in 0..out.len() {
             let Some(pid) = cursor else { break };
             cursor = owner.next_child_locked(&pid).unwrap();
-            position += 1;
-            last = pid.pid_nr_ns(&ns).data();
             if let Some(child) = pid.pid_task(PidType::PID) {
                 if Weak::ptr_eq(&child.parents.read().thread, &self.self_ref) {
                     out[count] = pid.pid_nr_ns(view);
                     count += 1;
                 }
             }
+            last = Some(pid);
         }
-        (count, cursor.map(|_| (last << 32) | position))
+        (count, cursor.and(last))
     }
 
     pub fn fork_parent_pcb(&self) -> Option<Arc<ProcessControlBlock>> {

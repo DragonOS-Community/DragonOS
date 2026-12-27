@@ -47,10 +47,7 @@ fn install_private_pid(task: &ProcessControlBlock, pid: Arc<Pid>, ns: &Arc<PidNa
 
 fn retired(ns: &Arc<PidNamespace>, pid: &Arc<Pid>) -> bool {
     PidType::ALL.iter().all(|ty| !pid.has_task(*ty))
-        && pid
-            .registered
-            .iter()
-            .all(|bit| !bit.load(Ordering::Acquire))
+        && !pid.registered.load(Ordering::Acquire)
         && ns.find_pid_in_ns(pid.pid_nr_ns(ns)).is_none()
 }
 
@@ -125,7 +122,47 @@ fn group_lifetime(leader_first: bool) -> Result<bool, SystemError> {
     Ok(ok)
 }
 
+#[cfg(feature = "mm_selftest")]
+fn heap_denied_pid_lifetime() -> Result<bool, SystemError> {
+    use crate::mm::oom::denial::Scope;
+
+    let ns = PidNamespace::new_root();
+    // Exercise map growth separately: the identity allocation fails earlier.
+    {
+        let _scope = Scope::enter(true);
+        let _transaction = pid_map_lock();
+        if ns.prepare_pid_in_ns(None, pid_max()) != Err(SystemError::ENOMEM) {
+            return Ok(false);
+        }
+    }
+    let init = alloc_pid(&ns)?;
+    let failed = {
+        let _scope = Scope::enter(true);
+        let _args = crate::process::fork::KernelCloneArgs::new();
+        alloc_pid(&ns)
+    };
+    let ok = matches!(failed, Err(SystemError::ENOMEM))
+        && init.is_child_reaper()
+        && ns.pid_allocated() == 1;
+    if let Ok(unexpected) = failed {
+        free_pid(unexpected);
+    }
+    let retry = alloc_pid(&ns);
+    let recovered = retry.is_ok() && ns.pid_allocated() == 2;
+    let _scope = Scope::enter(true);
+    if let Ok(pid) = retry {
+        free_pid(pid);
+    }
+    free_pid(init);
+    Ok(ok && recovered && ns.pid_allocated() == 0)
+}
+
 pub(crate) fn selftest_membership_lifetime() -> Result<bool, SystemError> {
+    #[cfg(feature = "mm_selftest")]
+    if !heap_denied_pid_lifetime()? {
+        return Ok(false);
+    }
+
     let member_first = group_lifetime(false)?;
     let leader_first = group_lifetime(true)?;
 

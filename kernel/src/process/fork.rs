@@ -218,7 +218,7 @@ impl KernelCloneArgs {
             pidfd: null_addr,
             child_tid: null_addr,
             parent_tid: null_addr,
-            set_tid: Vec::with_capacity(MAX_PID_NS_LEVEL),
+            set_tid: Vec::new(),
             exit_signal: Signal::SIGCHLD as i32,
             stack: 0,
             stack_size: 0,

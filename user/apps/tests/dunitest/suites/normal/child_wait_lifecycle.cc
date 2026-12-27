@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
@@ -270,6 +271,38 @@ TEST(ChildWaitLifecycle, SubreaperWaitsForZombieAndLiveChild) {
 
 // Either side of de_thread may win. Both thread identities request the
 // same blocked signal, so the new image must observe it in either case.
+void* ExecToExit(void*) {
+    execl("/proc/self/exe", "child_wait_lifecycle_test", "--exit-success", nullptr);
+    _exit(34);
+}
+
+TEST(ChildWaitLifecycle, WaitByPidSurvivesNonleaderExec) {
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (!child) {
+        pthread_t worker;
+        if (pthread_create(&worker, nullptr, ExecToExit, nullptr)) _exit(35);
+        for (;;) pause();
+    }
+
+    // Keep looking up the same PID while exec replaces its leader.
+    siginfo_t info{};
+    for (;;) {
+        if (waitid(P_PID, child, &info, WEXITED | WNOHANG | WNOWAIT)) {
+            if (errno == EINTR) continue;
+            FAIL() << "waitid errno=" << errno;
+        }
+        if (info.si_pid) break;
+        sched_yield();
+    }
+    EXPECT_EQ(info.si_pid, child);
+    int status;
+    ASSERT_EQ(waitpid(child, &status, 0), child);
+    EXPECT_EQ(status, 0);
+    EXPECT_EQ(waitpid(child, &status, WNOHANG), -1);
+    EXPECT_EQ(errno, ECHILD);
+}
+
 void* ExecAtParentExit(void* arg) {
     const int ready = *static_cast<int*>(arg);
     if (prctl(PR_SET_PDEATHSIG, SIGUSR1) || write(ready, "x", 1) != 1) _exit(21);
@@ -320,6 +353,7 @@ TEST(ChildWaitLifecycle, ParentDeathSignalSurvivesNonleaderExec) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--exit-success") return 0;
     if (argc == 2 && std::string(argv[1]) == "--death-signal") {
         sigset_t set;
         sigemptyset(&set);

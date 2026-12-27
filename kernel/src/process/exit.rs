@@ -422,24 +422,7 @@ fn report_wait_event(
     if !relation_is_eligible(child_pcb, relation, kwo.options) {
         return CandidateDecision::Ineligible;
     }
-    // A TGID lookup can select the old leader immediately before de_thread
-    // publishes exit_signal = -1.  It is no longer the natural-child leader,
-    // but the same PID may already resolve to the promoted exec task.  Retry
-    // instead of turning this transient identity snapshot into ECHILD.
-    if relation == WaitRelation::Natural && !child_pcb.is_thread_group_leader() {
-        return CandidateDecision::Pending { can_change: true };
-    }
     if !child_matches_wait_options(child_pcb, kwo.options, relation) {
-        // de_thread changes the old leader from a SIGCHLD child to a detached
-        // thread while transferring the visible TGID to the exec task.  The
-        // PID lookup and this exit_signal load are not covered by Linux's
-        // tasklist_lock in DragonOS, so a waiter can transiently select the
-        // old leader and then observe its post-handoff exit_signal.  Keep the
-        // candidate retryable until the explicit group-exec transaction is
-        // complete; the next scan will resolve the promoted leader.
-        if relation == WaitRelation::Natural && reap_blocked_by_group_exec(child_pcb) {
-            return CandidateDecision::Pending { can_change: true };
-        }
         return CandidateDecision::Ineligible;
     }
 
@@ -649,6 +632,51 @@ fn report_candidate_relation(
     ready
 }
 
+// Resolve PID and leader status together with respect to de_thread(). A
+// nonleader TID can be waited on only through a ptrace relationship.
+fn scan_wait_target(
+    pid: &Pid,
+    pgid: Option<&Arc<Pid>>,
+    kwo: &mut KernelWaitOption,
+    scan: &mut ScanDecision,
+) -> bool {
+    loop {
+        let (task, leader) = {
+            let _relations = PTRACE_RELATION_LOCK.lock_irqsave();
+            let Some(task) = pid.pid_task(PidType::PID) else {
+                return false;
+            };
+            let leader = task.is_thread_group_leader();
+            (task, leader)
+        };
+        if let Some(group) = pgid {
+            if !task.task_pgrp().is_some_and(|p| Arc::ptr_eq(&p, group)) {
+                return false;
+            }
+        }
+        if task.flags().contains(ProcessFlags::PTRACED)
+            && report_candidate_relation(&task, WaitRelation::Ptraced, kwo, scan)
+        {
+            return true;
+        }
+        if !leader {
+            return false;
+        }
+        if !task.is_thread_group_leader() {
+            continue;
+        }
+        let decision = report_wait_event(&task, WaitRelation::Natural, kwo);
+        // Only de_thread can demote a leader. Its old PCB may already be
+        // dead, but the pinned PID now names the promoted exec task.
+        if !matches!(decision, CandidateDecision::Ready(_)) && !task.is_thread_group_leader() {
+            continue;
+        }
+        let ready = matches!(decision, CandidateDecision::Ready(_));
+        scan.observe(decision);
+        return ready;
+    }
+}
+
 /// Linux do_wait_thread / ptrace_do_wait. The child index is shared across
 /// the group. Eligibility still checks the exact wait parent for __WNOTHREAD.
 fn scan_wait_group(
@@ -672,20 +700,8 @@ fn scan_wait_group(
         // Concurrent appends cannot extend this scan indefinitely.
         for index in 0..count {
             let Some(pid) = cursor else { break };
-            if let Some(child) = pid
-                .pid_task(PidType::PID)
-                .filter(|task| matches_group(task))
-            {
-                // A tracer that is also the parent gets ptrace precedence.
-                // report_wait_event revalidates both kinds of ownership.
-                if child.flags().contains(ProcessFlags::PTRACED)
-                    && report_candidate_relation(&child, WaitRelation::Ptraced, kwo, &mut scan)
-                {
-                    return scan;
-                }
-                if report_candidate_relation(&child, WaitRelation::Natural, kwo, &mut scan) {
-                    return scan;
-                }
+            if scan_wait_target(&pid, pgid, kwo, &mut scan) {
+                return scan;
             }
             if index + 1 == count {
                 break;
@@ -744,39 +760,6 @@ fn scan_result_or_wait(scan: ScanDecision) -> Result<Option<usize>, SystemError>
     Ok(None)
 }
 
-fn scan_wait_pid(
-    current: &Arc<ProcessControlBlock>,
-    kwo: &mut KernelWaitOption,
-    pid: &Pid,
-) -> ScanDecision {
-    // A PID selects at most one TGID leader and one tracee.
-    // Keep both references stable across an exec identity handoff.
-    let natural = pid.thread_group_leader_task();
-    let tracee = pid
-        .pid_task(PidType::PID)
-        .filter(|task| ptrace::is_wait_tracee_of(task, current, kwo.options));
-    let mut targets = [
-        (natural, WaitRelation::Natural),
-        (tracee, WaitRelation::Ptraced),
-    ];
-    // Keep ptrace precedence for a dual relation.
-    if let [(Some(child), _), (Some(traced), _)] = &targets {
-        if Arc::ptr_eq(child, traced) {
-            targets.swap(0, 1);
-        }
-    }
-    let mut scan = ScanDecision::new();
-    for (target, relation) in targets {
-        if let Some(task) = target {
-            if report_candidate_relation(&task, relation, kwo, &mut scan) {
-                break;
-            }
-        }
-    }
-
-    scan
-}
-
 /// As in Linux do_wait, an eligible event wins over a pending signal.
 fn do_wait(kwo: &mut KernelWaitOption, uninterruptible_pid: bool) -> Result<usize, SystemError> {
     kwo.no_task_error = Some(SystemError::ECHILD);
@@ -790,7 +773,11 @@ fn do_wait(kwo: &mut KernelWaitOption, uninterruptible_pid: bool) -> Result<usiz
         // resource waiter across a scan: reporting can itself need resources.
         let seen = queue.generation();
         let scan = match &selector {
-            WaitSelector::Pid(pid) => scan_wait_pid(&current, kwo, pid),
+            WaitSelector::Pid(pid) => {
+                let mut scan = ScanDecision::new();
+                scan_wait_target(pid, None, kwo, &mut scan);
+                scan
+            }
             WaitSelector::Any => scan_wait_group(&signal, &current, kwo, None),
             WaitSelector::Pgid(Some(pgid)) => scan_wait_group(&signal, &current, kwo, Some(pgid)),
             WaitSelector::Pgid(None) => return Err(SystemError::ECHILD),

@@ -194,6 +194,18 @@ impl Pid {
         self.numbers.first().cloned()
     }
 
+    /// The membership lock spans reservation and attach_pid. A private PID
+    /// needs one weak reference; shared groups grow geometrically thereafter.
+    pub(super) fn try_reserve_member(&self, ty: PidType) -> Result<(), SystemError> {
+        let mut members = self.tasks[ty as usize].lock_irqsave();
+        if members.is_empty() {
+            members.try_reserve_exact(1)
+        } else {
+            members.try_reserve(1)
+        }
+        .map_err(|_| SystemError::ENOMEM)
+    }
+
     pub fn tasks_iter(&self, pid_type: PidType) -> PidTaskIterator<'_> {
         let guard = self.tasks[pid_type as usize].lock_irqsave();
         PidTaskIterator { guard, index: 0 }

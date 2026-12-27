@@ -136,12 +136,21 @@ fn heap_denied_pid_lifetime() -> Result<bool, SystemError> {
         }
     }
     let init = alloc_pid(&ns)?;
-    let failed = {
+    let (failed, name, member) = {
         let _scope = Scope::enter(true);
         let _args = crate::process::fork::KernelCloneArgs::new();
-        alloc_pid(&ns)
+        (
+            alloc_pid(&ns),
+            crate::process::fork::try_copy_fork_string("fork-name"),
+            init.try_reserve_member(PidType::PID),
+        )
     };
     let ok = matches!(failed, Err(SystemError::ENOMEM))
+        && matches!(
+            name,
+            Err(crate::mm::allocation::MemoryAllocationError::Physical)
+        )
+        && member == Err(SystemError::ENOMEM)
         && init.is_child_reaper()
         && ns.pid_allocated() == 1;
     if let Ok(unexpected) = failed {

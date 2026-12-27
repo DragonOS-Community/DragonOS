@@ -34,7 +34,7 @@ use crate::{
     smp::cpu::{smp_cpu_manager_initialized, ProcessorId},
     syscall::user_access::{PreparedUserWrite, UserWriteCommitError},
 };
-use alloc::{string::ToString, sync::Arc, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use core::sync::atomic::Ordering;
 use log::warn;
 use system_error::SystemError;
@@ -137,6 +137,16 @@ fn validate_resource_clone_flags(flags: CloneFlags) -> Result<(), SystemError> {
 #[cfg(test)]
 fn validate_semundo_clone_flags_for_test(clone_flags: CloneFlags) -> Result<(), SystemError> {
     validate_semundo_clone_flags(clone_flags)
+}
+
+/// Both sources are existing strings, so their lengths already fit a String.
+/// Report allocation failure only after the source guard goes out of scope.
+pub(super) fn try_copy_fork_string(source: &str) -> Result<String, MemoryAllocationError> {
+    let mut copy = String::new();
+    copy.try_reserve_exact(source.len())
+        .map_err(|_| MemoryAllocationError::Physical)?;
+    copy.push_str(source);
+    Ok(copy)
 }
 
 enum ForkAttemptError {
@@ -395,7 +405,7 @@ impl ProcessManager {
                     args.flags,
                     &creator,
                 )?;
-                let name = { current_pcb.basic().name().to_string() };
+                let name = try_copy_fork_string(current_pcb.basic().name())?;
                 ProcessControlBlock::new(name, Some(&creator), args.kthread, resources)
             })();
             let pcb = match birth {
@@ -829,10 +839,9 @@ impl ProcessManager {
             )
         });
 
-        // 继承 executable_path
-        // 修复：fork时需要复制父进程的可执行文件路径，而不是使用进程名
-        // 这样才能正确支持通过/proc/self/exe重新执行程序
-        pcb.set_execute_path(current_pcb.execute_path());
+        // The executable path is independent of the task's mutable comm.
+        let path = try_copy_fork_string(&current_pcb.executable_path.read())?;
+        pcb.set_execute_path(path);
 
         // 继承 cmdline（/proc/<pid>/cmdline 语义）
         pcb.set_cmdline_snapshot(current_pcb.cmdline_snapshot());
@@ -1157,6 +1166,12 @@ impl ProcessManager {
                     }
                 }
 
+                // No membership writer can consume these slots before commit.
+                // Fail before modifying live counts, SEM_UNDO or PID links.
+                let pid = pcb.pid();
+                if let Err(err) = pid.try_reserve_member(PidType::PID) {
+                    break Err(err);
+                }
                 let result = if clone_flags.contains(CloneFlags::CLONE_THREAD) {
                     let inherited_parent = current_pcb.parent_pcb.read_irqsave().clone();
                     let inherited_real_parent = current_pcb.real_parent_pcb.read_irqsave().clone();
@@ -1171,6 +1186,10 @@ impl ProcessManager {
                     let group_leader = thread_group_leader
                         .as_ref()
                         .expect("CLONE_THREAD publication requires a group leader");
+                    let leader_tgid_pid = group_leader.pid();
+                    if let Err(err) = leader_tgid_pid.try_reserve_member(PidType::TGID) {
+                        break Err(err);
+                    }
                     // PCB construction happens before the membership transaction.
                     // Refresh the per-thread tty here so session_clear_tty() and
                     // thread publication have a single linearization order.
@@ -1192,12 +1211,10 @@ impl ProcessManager {
                         break Err(err);
                     }
 
-                    let leader_tgid_pid = group_leader.pid();
-                    pcb.init_task_pid(PidType::TGID, leader_tgid_pid.clone());
+                    pcb.init_task_pid(PidType::TGID, leader_tgid_pid);
                     pcb.attach_pid(PidType::TGID);
                     Ok(())
                 } else {
-                    attach_sem_undo();
                     if clone_flags.contains(CloneFlags::CLONE_PARENT) {
                         let inherited_parent = current_pcb.parent_pcb.read_irqsave().clone();
                         let inherited_real_parent =
@@ -1232,16 +1249,42 @@ impl ProcessManager {
                         .write_irqsave()
                         .set_personality(current_pcb.basic().personality());
 
-                    let pid = pcb.pid();
-                    if pcb.raw_pid() == RawPid(1) {
-                        pcb.init_task_pid(PidType::TGID, pid.clone());
-                        pcb.init_task_pid(PidType::PGID, pid.clone());
-                        pcb.init_task_pid(PidType::SID, pid.clone());
+                    let (pgid, sid) = if pcb.raw_pid() == RawPid(1) {
+                        (pid.clone(), pid.clone())
                     } else {
-                        pcb.init_task_pid(PidType::TGID, pid.clone());
-                        pcb.init_task_pid(PidType::PGID, current_pcb.task_pgrp().unwrap());
-                        pcb.init_task_pid(PidType::SID, current_pcb.task_session().unwrap());
+                        (
+                            current_pcb.task_pgrp().unwrap(),
+                            current_pcb.task_session().unwrap(),
+                        )
+                    };
+                    if let Err(err) = pid
+                        .try_reserve_member(PidType::TGID)
+                        .and_then(|_| pgid.try_reserve_member(PidType::PGID))
+                        .and_then(|_| sid.try_reserve_member(PidType::SID))
+                    {
+                        break Err(err);
                     }
+                    // The wait parent can differ from the real parent below.
+                    // PTRACE_RELATION_LOCK keeps its children index stable.
+                    let child_owner = if pcb.raw_pid() > RawPid(1) {
+                        let parent = pcb.parent_pcb().unwrap_or_else(|| current_leader.clone());
+                        let owner = parent
+                            .thread
+                            .read_irqsave()
+                            .group_leader()
+                            .unwrap_or_else(|| parent.clone());
+                        if owner.children.write_irqsave().try_reserve(1).is_err() {
+                            break Err(SystemError::ENOMEM);
+                        }
+                        Some(owner)
+                    } else {
+                        None
+                    };
+
+                    attach_sem_undo();
+                    pcb.init_task_pid(PidType::TGID, pid.clone());
+                    pcb.init_task_pid(PidType::PGID, pgid);
+                    pcb.init_task_pid(PidType::SID, sid);
 
                     if pid.is_child_reaper() {
                         pid.ns_of_pid().set_child_reaper(Arc::downgrade(pcb));
@@ -1276,12 +1319,7 @@ impl ProcessManager {
                     // happen inside the same relation-lock critical section as parent
                     // field init and PID attach, to close the window where exit/adopt
                     // sees a parent pointer but the children list is still empty.
-                    if pcb.raw_pid() > RawPid(1) {
-                        let parent = pcb.parent_pcb().unwrap_or_else(|| current_leader.clone());
-                        let parent_leader = {
-                            let ti = parent.thread.read_irqsave();
-                            ti.group_leader().unwrap_or_else(|| parent.clone())
-                        };
+                    if let Some(parent_leader) = child_owner {
                         let mut children = parent_leader.children.write_irqsave();
                         let parent_ns = parent_leader.active_pid_ns();
                         let child_vpid = pcb.task_pid_nr_ns(PidType::PID, Some(parent_ns));

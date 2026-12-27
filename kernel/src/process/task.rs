@@ -944,7 +944,9 @@ impl ProcessControlBlock {
             rlimits,
             itimers,
         } = resources;
-        let basic_info = ProcessBasicInfo::new(ppid, name.clone(), None, fd_table);
+        // Only idle tasks lack a later executable-path inheritance step.
+        let executable_path = if is_idle { name.clone() } else { String::new() };
+        let basic_info = ProcessBasicInfo::new(ppid, name, None, fd_table);
         #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
         let preempt_count = super::preempt::Count::for_stack(if is_idle || is_kthread {
             &kstack
@@ -1053,7 +1055,7 @@ impl ProcessControlBlock {
                 pending_session_keyring: SpinLock::new(None),
                 self_ref: crate::libs::lazy_init::Lazy::new(),
                 restart_block: SpinLock::new(None),
-                executable_path: RwLock::new(name),
+                executable_path: RwLock::new(executable_path),
                 cmdline: RwLock::new(None),
                 rlimits,
                 #[cfg(target_arch = "x86_64")]

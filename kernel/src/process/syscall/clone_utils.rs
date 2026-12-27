@@ -195,6 +195,9 @@ impl KernelCloneArgs {
                 core::mem::size_of::<core::ffi::c_int>() * self.set_tid_size,
                 true,
             )?;
+            self.set_tid
+                .try_reserve_exact(self.set_tid_size)
+                .map_err(|_| SystemError::ENOMEM)?;
             for i in 0..self.set_tid_size {
                 let byte_offset = i * core::mem::size_of::<core::ffi::c_int>();
                 let tid = bufreader.read_one_from_user::<core::ffi::c_int>(byte_offset)?;

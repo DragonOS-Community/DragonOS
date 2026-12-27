@@ -114,7 +114,6 @@ impl PidPrivateData {
 }
 
 pub struct Pid {
-    self_ref: Weak<Pid>,
     pub level: u32,
     dead: AtomicBool,
     /// 使用此PID的任务列表，按PID类型分组
@@ -124,9 +123,9 @@ pub struct Pid {
     /// must disable local IRQs so a callback cannot interrupt a lock owner.
     tasks: [SpinLock<Vec<Weak<ProcessControlBlock>>>; PidType::PIDTYPE_MAX],
     /// PID numbers in each namespace. These remain as identity until final drop.
-    numbers: SpinLock<Vec<Option<UPid>>>,
-    /// Owns namespace map registrations and allocator slots until unregistration.
-    registered: Vec<AtomicBool>,
+    numbers: Vec<UPid>,
+    /// All namespace mappings are committed and retired in one map transaction.
+    registered: AtomicBool,
     /// pidfd poll/epoll waiters. Linux keeps this wakeup edge on struct pid.
     pidfd_epitems: EPollItemList,
 }
@@ -138,32 +137,22 @@ impl Debug for Pid {
 }
 
 impl Pid {
-    fn new(level: u32) -> Arc<Self> {
-        let pid = Arc::new_cyclic(|weak_self| Self {
-            self_ref: weak_self.clone(),
+    fn try_new(numbers: Vec<UPid>) -> Result<Arc<Self>, SystemError> {
+        Arc::try_new(Self {
             dead: AtomicBool::new(false),
-            level,
+            level: numbers.len() as u32 - 1,
             tasks: core::array::from_fn(|_| SpinLock::new(Vec::new())),
-            numbers: SpinLock::new(vec![None; level as usize + 1]),
-            registered: (0..=level).map(|_| AtomicBool::new(false)).collect(),
+            numbers,
+            registered: AtomicBool::new(false),
             pidfd_epitems: EPollItemList::default(),
-        });
-
-        pid
+        })
+        .map_err(|_| SystemError::ENOMEM)
     }
 
     #[cfg(test)]
     pub(crate) fn new_for_test(nr: RawPid, ns: Arc<PidNamespace>) -> Arc<Self> {
-        let pid = Self::new(ns.level());
-        pid.numbers.lock()[ns.level() as usize] = Some(UPid::new(nr, ns));
-        pid
-    }
-
-    #[cfg(test)]
-    pub(crate) fn clear_numbers_for_test(&self) {
-        for number in self.numbers.lock().iter_mut() {
-            number.take();
-        }
+        assert_eq!(ns.level(), 0);
+        Self::try_new(vec![UPid::new(nr, ns)]).unwrap()
     }
 
     pub fn dead(&self) -> bool {
@@ -193,10 +182,7 @@ impl Pid {
     ///
     /// 返回该PID被分配时所在的PID命名空间的引用(Arc封装)
     pub fn try_ns_of_pid(&self) -> Option<Arc<PidNamespace>> {
-        self.numbers
-            .lock()
-            .get(self.level as usize)
-            .and_then(|upid| upid.as_ref().map(|upid| upid.ns.clone()))
+        self.numbers.last().map(|upid| upid.ns.clone())
     }
 
     pub fn ns_of_pid(&self) -> Arc<PidNamespace> {
@@ -205,7 +191,7 @@ impl Pid {
     }
 
     pub fn first_upid(&self) -> Option<UPid> {
-        self.numbers.lock().first().cloned().flatten()
+        self.numbers.first().cloned()
     }
 
     pub fn tasks_iter(&self, pid_type: PidType) -> PidTaskIterator<'_> {
@@ -245,12 +231,7 @@ impl Pid {
     /// 因此这里通过pid号来检查。
     /// 如果当前pid在当前命名空间中的pid号为1，则返回true，否则返回false。
     pub fn is_child_reaper(&self) -> bool {
-        self.numbers.lock()[self.level as usize]
-            .as_ref()
-            .unwrap()
-            .nr
-            .data()
-            == 1
+        self.numbers[self.level as usize].nr.data() == 1
     }
 
     pub fn has_task(&self, pid_type: PidType) -> bool {
@@ -316,49 +297,20 @@ impl Pid {
     ///
     /// 参考 https://code.dragonos.org.cn/xref/linux-6.6.21/kernel/pid.c#475
     pub fn pid_nr_ns(&self, ns: &Arc<PidNamespace>) -> RawPid {
-        if ns.level() <= self.level {
-            let numbers = self.numbers.lock();
-            if let Some(upid) = numbers.get(ns.level() as usize).and_then(|x| x.as_ref()) {
-                if Arc::ptr_eq(&upid.ns, ns) {
-                    return upid.nr;
-                }
-            }
-        }
-
-        // 如果没有找到对应的UPid，返回0
-        RawPid::new(0)
+        self.numbers
+            .get(ns.level() as usize)
+            .filter(|upid| Arc::ptr_eq(&upid.ns, ns))
+            .map_or(RawPid::new(0), |upid| upid.nr)
     }
 }
 
 impl PartialEq for Pid {
     fn eq(&self, other: &Self) -> bool {
-        // 比较 `self_ref` 的指针地址（Weak 比较需要先升级为 Arc）
-        if let (Some(self_arc), Some(other_arc)) =
-            (self.self_ref.upgrade(), other.self_ref.upgrade())
-        {
-            Arc::ptr_eq(&self_arc, &other_arc)
-        } else {
-            false
-        }
+        core::ptr::eq(self, other)
     }
 }
 
 impl Eq for Pid {}
-
-impl Drop for Pid {
-    fn drop(&mut self) {
-        // Do not acquire the map transaction while holding the identity lock.
-        let numbers = core::mem::take(&mut *self.numbers.lock());
-        for (level, upid) in numbers.iter().enumerate() {
-            if self.registered[level].swap(false, Ordering::AcqRel) {
-                let upid = upid
-                    .as_ref()
-                    .expect("registered PID namespace entry must have an identity");
-                upid.ns.release_pid_in_ns(upid.nr);
-            }
-        }
-    }
-}
 
 pub struct PidTaskIterator<'a> {
     guard: SpinLockGuard<'a, Vec<Weak<ProcessControlBlock>>>,
@@ -600,48 +552,47 @@ pub(super) fn alloc_pid_with_tids(
     ns: &Arc<PidNamespace>,
     requested: &[i32],
 ) -> Result<Arc<Pid>, SystemError> {
-    if requested.len() > ns.level() as usize + 1 {
+    let depth = ns.level() as usize + 1;
+    if requested.len() > depth {
         return Err(SystemError::EINVAL);
     }
-    let mut chain = Vec::with_capacity(ns.level() as usize + 1);
+    let mut numbers = Vec::new();
+    numbers
+        .try_reserve_exact(depth)
+        .map_err(|_| SystemError::ENOMEM)?;
     let mut cursor = Some(ns.clone());
-    while let Some(current) = cursor {
+    for _ in 0..depth {
+        let current = cursor.ok_or(SystemError::ENOMEM)?;
         cursor = current.parent();
-        chain.push(current);
+        numbers.push(UPid::new(RawPid::UNASSIGNED, current));
     }
-    if chain.len() != ns.level() as usize + 1 {
-        return Err(SystemError::ENOMEM);
+    numbers.reverse();
+
+    let mut allowed = [false; PidNamespace::MAX_PID_NS_LEVEL as usize + 1];
+    if !requested.is_empty() {
+        let cred = ProcessManager::current_cred();
+        for (index, upid) in numbers.iter().rev().take(requested.len()).enumerate() {
+            let owner = upid.ns.user_ns();
+            allowed[index] =
+                super::cred::cap_capable(&cred, owner, super::cred::CAPFlags::CAP_SYS_ADMIN)
+                    || super::cred::cap_capable(
+                        &cred,
+                        owner,
+                        super::cred::CAPFlags::CAP_CHECKPOINT_RESTORE,
+                    );
+        }
     }
-    let caller = (!requested.is_empty()).then(ProcessManager::current_cred);
-    let allowed: Vec<bool> = chain
-        .iter()
-        .take(requested.len())
-        .map(|namespace| {
-            let cred = caller
-                .as_ref()
-                .expect("requested IDs have caller credentials");
-            super::cred::cap_capable(
-                cred,
-                namespace.user_ns(),
-                super::cred::CAPFlags::CAP_SYS_ADMIN,
-            ) || super::cred::cap_capable(
-                cred,
-                namespace.user_ns(),
-                super::cred::CAPFlags::CAP_CHECKPOINT_RESTORE,
-            )
-        })
-        .collect();
-    let pid = Pid::new(ns.level());
+
+    let mut pid = Pid::try_new(numbers)?;
     let limit = pid_max();
-    let mut reserved = Vec::with_capacity(chain.len());
-    let transaction = pid_map_lock();
+    let _transaction = pid_map_lock();
+    // No other owner can observe or clone this identity until publication.
+    let private = Arc::get_mut(&mut pid).unwrap();
     let result = (|| {
-        for (index, namespace) in chain.iter().enumerate() {
+        for (index, upid) in private.numbers.iter_mut().rev().enumerate() {
             let wanted = requested.get(index).copied();
             if let Some(tid) = wanted {
-                if tid < 1
-                    || tid as usize >= limit
-                    || tid != 1 && namespace.child_reaper().is_none()
+                if tid < 1 || tid as usize >= limit || tid != 1 && upid.ns.child_reaper().is_none()
                 {
                     return Err(SystemError::EINVAL);
                 }
@@ -649,87 +600,56 @@ pub(super) fn alloc_pid_with_tids(
                     return Err(SystemError::EPERM);
                 }
             }
-            let nr = namespace.reserve_pid_in_ns(wanted.map(|tid| RawPid(tid as usize)), limit)?;
-            reserved.push(UPid::new(nr, namespace.clone()));
-        }
-        // Identity is complete before a find/collect can acquire any map owner.
-        {
-            let mut numbers = pid.numbers.lock();
-            for upid in &reserved {
-                numbers[upid.ns.level() as usize] = Some(upid.clone());
-            }
-        }
-        for upid in &reserved {
-            upid.ns.publish_reserved_pid(upid.nr, pid.clone());
-            pid.registered[upid.ns.level() as usize].store(true, Ordering::Release);
+            upid.nr = upid
+                .ns
+                .prepare_pid_in_ns(wanted.map(|tid| RawPid(tid as usize)), limit)?;
         }
         Ok(())
     })();
     if let Err(error) = result {
-        for upid in reserved.iter().rev() {
-            upid.ns.rollback_reserved_pid(upid.nr);
-        }
-        // Linux restores the initial cursor only for a failed first birth
-        // inside alloc_pid, not for a later copy_process/free_pid failure.
+        // Only a failed first birth inside alloc_pid restores the initial cursor.
         ns.reset_fresh_pid_cursor();
-        drop(transaction);
-        drop(reserved);
         return Err(error);
     }
-    drop(transaction);
+    for upid in pid.numbers.iter().rev() {
+        upid.ns.publish_reserved_pid(upid.nr, pid.clone());
+    }
+    pid.registered.store(true, Ordering::Release);
     Ok(pid)
 }
 
-/// 释放pid
-///
-/// 参考 https://code.dragonos.org.cn/xref/linux-6.6.21/kernel/pid.c#129
+/// Like Linux free_pid, unregistration must not depend on a fresh allocation.
 pub(super) fn free_pid(pid: Arc<Pid>) {
-    // 释放PID
     pid.set_dead();
-    let mut retired = Vec::with_capacity(pid.level as usize + 1);
-    let mut reapers = Vec::with_capacity(pid.level as usize + 1);
-    let mut dead_namespaces = Vec::with_capacity(pid.level as usize + 1);
     let transaction = pid_map_lock();
-    // let raw_pid = pid.pid_vnr().data();
-    let mut level = 0;
-    while level <= pid.level {
-        if !pid.registered[level as usize].swap(false, Ordering::AcqRel) {
-            level += 1;
-            continue;
+    if !pid.registered.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    // Wakeups and namespace deletion can take other locks. Keep the same
+    // reapers alive until after dropping the map lock, even during teardown.
+    let mut reapers = [const { None }; PidNamespace::MAX_PID_NS_LEVEL as usize + 1];
+    let mut empty = 0u64;
+    for (level, upid) in pid.numbers.iter().enumerate() {
+        let mut inner = upid.ns.inner();
+        // The caller pins this same Pid throughout, so removing the map's
+        // reference cannot run its destructor under the namespace lock.
+        let retired = inner.do_release_pid_in_ns(upid.nr);
+        debug_assert!(retired.as_ref().is_some_and(|p| Arc::ptr_eq(p, &pid)));
+        match inner.do_pid_allocated() {
+            0 => empty |= 1 << level,
+            1 | 2 => reapers[level] = inner.child_reaper().as_ref().and_then(Weak::upgrade),
+            _ => {}
         }
-        let upid = pid.numbers.lock()[level as usize]
-            .clone()
-            .expect("registered PID namespace entry must have an identity");
-        // log::debug!(
-        //     "Freeing pid: raw:{}, upid.nr:{}, level: {}",
-        //     raw_pid,
-        //     upid.nr.data(),
-        //     level
-        // );
-        let mut ns_guard = upid.ns.inner();
-        let pid_allocated_after_free = ns_guard.do_pid_allocated() - 1;
-        if pid_allocated_after_free == 1 || pid_allocated_after_free == 2 {
-            if let Some(child_reaper) = ns_guard.child_reaper().as_ref().and_then(|x| x.upgrade()) {
-                reapers.push(child_reaper);
-            }
-        }
-        retired.push(ns_guard.do_release_pid_in_ns(upid.nr));
-        let empty = ns_guard.do_pid_allocated() == 0;
-        drop(ns_guard);
-        if empty {
-            // log::debug!("Releasing pid namespace with level {}", level);
-            dead_namespaces.push(upid.ns);
-        }
-        level += 1;
     }
     drop(transaction);
-    for reaper in reapers {
-        ProcessManager::wake_wait_parent(&reaper);
+    for reaper in reapers[..pid.numbers.len()].iter().flatten() {
+        ProcessManager::wake_wait_parent(reaper);
     }
-    for namespace in dead_namespaces {
-        namespace.delete_current_pidns_in_parent();
+    while empty != 0 {
+        let level = empty.trailing_zeros() as usize;
+        empty &= empty - 1;
+        pid.numbers[level].ns.delete_current_pidns_in_parent();
     }
-    drop(retired);
 }
 
 impl ProcessControlBlock {

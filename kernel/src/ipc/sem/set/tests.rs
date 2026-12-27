@@ -141,7 +141,6 @@ fn replay_updates_otime_and_rescans_waiter() {
     }
     drop(manager);
     pcb.clear_pid_identity_for_test();
-    exiting_tgid.clear_numbers_for_test();
 
     assert_eq!(values, [0, 3]);
     assert!(waiter_pid_was_applied);
@@ -195,7 +194,6 @@ fn replay_rescans_and_updates_otime_when_clamp_does_not_change_value() {
     for sem in &mut set.sems {
         sem.pid = None;
     }
-    exiting_tgid.clear_numbers_for_test();
 
     assert_eq!(values, [SEMVMX - 1, SEMVMX]);
     assert!(replay_pid_was_applied);
@@ -243,7 +241,6 @@ fn valid_all_zero_record_still_updates_otime_and_rescans_queue() {
     for sem in &mut set.sems {
         sem.pid = None;
     }
-    exiting_tgid.clear_numbers_for_test();
 
     assert_eq!(values, [0, 5]);
     assert!(untouched_pid);

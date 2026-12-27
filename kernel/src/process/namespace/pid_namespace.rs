@@ -3,7 +3,6 @@ use alloc::sync::Weak;
 use alloc::{sync::Arc, vec::Vec};
 use core::sync::atomic::{AtomicU64, Ordering};
 use hashbrown::HashMap;
-use ida::IdAllocator;
 use system_error::SystemError;
 
 use crate::libs::spinlock::SpinLock;
@@ -43,7 +42,6 @@ pub struct InnerPidNamespace {
     last_pid: RawPid,
     /// Highest successfully published ID, independent of cyclic allocation.
     published_high_water: usize,
-    ida: IdAllocator,
     /// PID到进程的映射表
     pid_map: HashMap<RawPid, Arc<Pid>>,
     /// init进程引用
@@ -84,7 +82,6 @@ impl PidNamespace {
                 last_pid: RawPid(0),
                 published_high_water: 0,
                 child_reaper: None,
-                ida: IdAllocator::new(1, crate::process::pid::PID_MAX_LIMIT).unwrap(),
                 pid_map: HashMap::new(),
                 children: Vec::new(),
             }),
@@ -100,8 +97,10 @@ impl PidNamespace {
         &self.user_ns
     }
 
-    /// Caller owns PID_MAP_LOCK; reserve an invisible ID, not a Pid mapping.
-    pub(in crate::process) fn reserve_pid_in_ns(
+    /// PID_MAP_LOCK excludes other writers until every level is published.
+    /// Each transaction visits a namespace once, so the chosen number can
+    /// stay private in the new Pid without a second occupancy index.
+    pub(in crate::process) fn prepare_pid_in_ns(
         &self,
         requested: Option<RawPid>,
         limit: usize,
@@ -110,42 +109,44 @@ impl PidNamespace {
         if inner.dead {
             return Err(SystemError::ENOMEM);
         }
-        if let Some(nr) = requested {
-            return inner
-                .ida
-                .reserve_specific(nr.data())
+        let nr = if let Some(nr) = requested {
+            if inner.pid_map.contains_key(&nr) {
+                return Err(SystemError::EEXIST);
+            }
+            nr
+        } else {
+            // After reaching RESERVED_PIDS, never recycle the low init range.
+            let last = inner.last_pid.data();
+            let min = if last >= 300 { 300 } else { 1 };
+            let start = (last + 1).min(limit);
+            (start..limit)
+                .chain(min..start)
                 .map(RawPid)
-                .ok_or(SystemError::EEXIST);
+                .find(|nr| !inner.pid_map.contains_key(nr))
+                .ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)?
+        };
+        inner
+            .pid_map
+            .try_reserve(1)
+            .map_err(|_| SystemError::ENOMEM)?;
+        if requested.is_none() {
+            inner.last_pid = nr;
         }
-        // Linux's IDR cursor is the next candidate; this namespace keeps
-        // its last automatic selection for /proc/loadavg instead.
-        let min = if inner.last_pid.data() >= 300 { 300 } else { 1 };
-        let next = inner.last_pid.data().saturating_add(1);
-        let nr = inner
-            .ida
-            .alloc_range_from(next, min, limit)
-            .ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)?;
-        inner.last_pid = RawPid(nr);
-        Ok(RawPid(nr))
+        Ok(nr)
     }
 
     pub(in crate::process) fn publish_reserved_pid(&self, nr: RawPid, pid: Arc<Pid>) {
         let mut inner = self.inner();
-        debug_assert!(!inner.dead && inner.ida.exists(nr.data()));
+        debug_assert!(!inner.dead);
         debug_assert!(!inner.pid_map.contains_key(&nr));
         inner.pid_map.insert(nr, pid);
         inner.published_high_water = inner.published_high_water.max(nr.data());
         self.processes_created.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(in crate::process) fn rollback_reserved_pid(&self, nr: RawPid) {
-        self.inner().ida.free(nr.data());
-    }
-
     pub(in crate::process) fn reset_fresh_pid_cursor(&self) {
         let mut inner = self.inner();
         if inner.pid_map.is_empty() && !inner.dead {
-            inner.ida.reset_cursor();
             inner.last_pid = RawPid(0);
         }
     }
@@ -161,14 +162,6 @@ impl PidNamespace {
 
     pub fn last_pid(&self) -> RawPid {
         self.inner().last_pid
-    }
-
-    pub(in crate::process) fn release_pid_in_ns(&self, nr: RawPid) {
-        let retired = {
-            let _transaction = crate::process::pid::pid_map_lock();
-            self.inner().do_release_pid_in_ns(nr)
-        };
-        drop(retired);
     }
 
     pub fn find_pid_in_ns(&self, raw_pid: RawPid) -> Option<Arc<Pid>> {
@@ -255,7 +248,6 @@ impl PidNamespace {
                 dead: false,
                 last_pid: RawPid(0),
                 published_high_water: 0,
-                ida: IdAllocator::new(1, crate::process::pid::PID_MAX_LIMIT).unwrap(),
                 pid_map: HashMap::new(),
                 children: Vec::new(),
             }),
@@ -406,7 +398,6 @@ impl InnerPidNamespace {
     pub fn do_release_pid_in_ns(&mut self, raw_pid: RawPid) -> Option<Arc<Pid>> {
         // log::debug!("do_release_pid_in_ns: raw_pid={}", raw_pid);
         let retired = self.pid_map.remove(&raw_pid);
-        self.ida.free(raw_pid.data());
         if self.pid_map.is_empty() {
             // 如果当前namespace中没有任何PID了，则标记为dead
             self.dead = true;

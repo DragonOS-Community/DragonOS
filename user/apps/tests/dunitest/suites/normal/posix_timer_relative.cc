@@ -180,7 +180,7 @@ TEST_P(PosixTimerRelative, DefaultNotification) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Clocks, PosixTimerRelative,
-                        testing::Values(CLOCK_REALTIME, CLOCK_MONOTONIC));
+                        testing::Values(CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_BOOTTIME));
 
 class PosixTimerAbsolute : public PosixTimerRelative {
   protected:
@@ -365,21 +365,22 @@ TEST_P(PosixTimerAbsolute, GuestClockStepOnlyMovesAbsoluteRealtime) {
 }
 
 INSTANTIATE_TEST_SUITE_P(Clocks, PosixTimerAbsolute,
-                        testing::Values(CLOCK_REALTIME, CLOCK_MONOTONIC));
+                        testing::Values(CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_BOOTTIME));
 
 TEST(PosixTimerClock, UnsupportedClock) {
     sigevent event = {};
     event.sigev_notify = SIGEV_NONE;
-    int id = -1;
-    errno = 0;
-    const long result = syscall(SYS_timer_create, CLOCK_MONOTONIC_RAW, &event, &id);
-    const int error = errno;
-    // Keep the negative test safe even if an implementation accepts the clock.
-    if (result == 0) {
-        EXPECT_EQ(0, syscall(SYS_timer_delete, id));
+    for (clockid_t clock : {CLOCK_MONOTONIC_RAW, CLOCK_REALTIME_COARSE, CLOCK_MONOTONIC_COARSE}) {
+        SCOPED_TRACE(clock);
+        int id = -1;
+        const long result = syscall(SYS_timer_create, clock, &event, &id);
+        const int error = errno;
+        if (result == 0) {
+            EXPECT_EQ(0, syscall(SYS_timer_delete, id));
+        }
+        EXPECT_EQ(-1, result);
+        EXPECT_EQ(EOPNOTSUPP, error);
     }
-    EXPECT_EQ(-1, result);
-    EXPECT_TRUE(error == EINVAL || error == EOPNOTSUPP) << strerror(error);
 }
 
 }  // namespace

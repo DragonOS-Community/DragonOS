@@ -1,25 +1,17 @@
 //! Wall timers keep their deadlines in the clock domain selected at settime.
 use super::{PosixIntervalTimer, State};
 use crate::time::{
-    absolute_timer::{AbsoluteClock, ExpiredTimer, Rearmable},
+    absolute_timer::{ExpiredTimer, Rearmable},
     jiffies::NSEC_PER_JIFFY,
 };
 use alloc::sync::Arc;
 
 impl State {
-    pub(super) fn wall_now(&self) -> u64 {
-        if self.realtime {
-            AbsoluteClock::Realtime.now_ns()
-        } else {
-            AbsoluteClock::Monotonic.now_ns()
-        }
-    }
-
     pub(super) fn wall_remaining(&mut self, silent: bool) -> u64 {
         let Some(deadline) = self.deadline else {
             return 0;
         };
-        let now = self.wall_now();
+        let now = self.wall_clock.now_ns();
         if deadline > now {
             return deadline - now;
         }
@@ -49,7 +41,7 @@ impl Rearmable for PosixIntervalTimer {
         }
         state.deferred = Some(event);
         let ignored_at = ignored.then(|| {
-            let now = state.wall_now();
+            let now = state.wall_clock.now_ns();
             // Linux throttles ignored sub-tick periods without changing
             // their phase or losing the missed-expiration count.
             if state.interval < NSEC_PER_JIFFY as u64 {

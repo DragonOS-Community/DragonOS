@@ -112,7 +112,7 @@ struct State {
     next_delivery: u64,
     last_overrun: i32,
     expirations: u64,
-    realtime: bool,
+    wall_clock: AbsoluteClock,
     wall_event: Option<AbsoluteTimer>,
     deferred: Option<ExpiredTimer>,
 }
@@ -135,7 +135,17 @@ impl PosixIntervalTimer {
         let (backend, callback) = match clock {
             PosixClockID::Realtime => (Backend::Wall(AbsoluteClock::Realtime), None),
             PosixClockID::Monotonic => (Backend::Wall(AbsoluteClock::Monotonic), None),
-            _ => {
+            PosixClockID::Boottime => (Backend::Wall(AbsoluteClock::Boottime), None),
+            // Raw and coarse clocks have no timer operations. Alarm clocks
+            // also need a wake-capable RTC backend, which is unavailable.
+            PosixClockID::MonotonicRaw
+            | PosixClockID::RealtimeCoarse
+            | PosixClockID::MonotonicCoarse
+            | PosixClockID::RealtimeAlarm
+            | PosixClockID::BoottimeAlarm => return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP),
+            PosixClockID::ProcessCPUTimeID
+            | PosixClockID::ThreadCPUTimeID
+            | PosixClockID::DynamicCpuClock(_) => {
                 let callback = Arc::try_new(Callback {
                     timer: SpinLock::new(Weak::new()),
                 })
@@ -237,8 +247,9 @@ impl PosixIntervalTimer {
         // CLOCK_REALTIME settings count elapsed time, even after clock steps.
         let absolute = flags & 1 != 0;
         let clock = match self.backend {
-            Backend::Wall(clock) if absolute => clock,
-            _ => AbsoluteClock::Monotonic,
+            Backend::Wall(AbsoluteClock::Realtime) if !absolute => AbsoluteClock::Monotonic,
+            Backend::Wall(clock) => clock,
+            Backend::Cpu(_) => AbsoluteClock::Monotonic,
         };
         let now = match &self.backend {
             Backend::Cpu(cpu) => {
@@ -289,7 +300,7 @@ impl PosixIntervalTimer {
             _ => interval,
         };
         state.deadline = deadline;
-        state.realtime = clock == AbsoluteClock::Realtime;
+        state.wall_clock = clock;
         // Only CPU timers reset the running overrun count on settime.
         // A pending signal retains its own coalesced count until dequeue.
         if matches!(self.backend, Backend::Cpu(_)) {
@@ -394,7 +405,7 @@ impl PosixIntervalTimer {
             return;
         }
         if state.interval > 0 && state.deadline.is_some() {
-            let now = now.unwrap_or_else(|| state.wall_now());
+            let now = now.unwrap_or_else(|| state.wall_clock.now_ns());
             Self::advance(&mut state, now);
             // The first expiration produced the signal. Its independently
             // coalesced count belongs only in si_overrun.

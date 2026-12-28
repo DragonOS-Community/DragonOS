@@ -326,6 +326,7 @@ pub(super) fn run() -> Result<bool, SystemError> {
     let node = super::super::inode::FuseNode::new(Weak::new(), connection(), 1, 1, None, None, 0);
     Ok(node.check_writeback_pin()?
         && super::release::check_deferred_release()?
+        && super::super::fs::check_node_teardown()?
         && long_retirement_batch()
         && cancel_domains()?
         && early_reply_last_owner()?

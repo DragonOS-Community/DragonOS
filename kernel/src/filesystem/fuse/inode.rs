@@ -8,8 +8,8 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
+use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use core::{mem::size_of, num::NonZeroUsize};
 use lru::LruCache;
 
 use system_error::SystemError;
@@ -334,6 +334,7 @@ pub struct FuseNode {
     pending_short_read_eof: AtomicU64,
     lookup_count: AtomicU64,
     forget: SpinLock<Option<Arc<PreparedForget>>>,
+    retired_next: SpinLock<Option<Arc<FuseNode>>>,
     /// 最近一次 LOOKUP 回复中的 fuse_attr.flags（用于 announce-submounts）。
     lookup_attr_flags: AtomicU32,
     /// Fixed for this FuseNode incarnation, matching Linux inode S_DAX.
@@ -347,7 +348,7 @@ pub struct FuseNode {
 
 #[derive(Debug)]
 struct FuseLookupCache {
-    entries: LruCache<String, FuseLookupCacheEntry>,
+    entries: Option<LruCache<String, FuseLookupCacheEntry>>,
     // Allocate name coordination only when this inode actually resolves children.
     names: Option<Arc<LookupNames>>,
 }
@@ -400,7 +401,7 @@ impl FuseNode {
             writeback_handles: ResourceMutex::new(Vec::new()),
             directory_request_lock: Mutex::new(()),
             lookup_cache: Mutex::new(FuseLookupCache {
-                entries: LruCache::new(NonZeroUsize::new(Self::LOOKUP_CACHE_MAX_ENTRIES).unwrap()),
+                entries: None,
                 names: None,
             }),
             readdirplus_init: AtomicBool::new(false),
@@ -419,6 +420,7 @@ impl FuseNode {
             pending_short_read_eof: AtomicU64::new(u64::MAX),
             lookup_count: AtomicU64::new(0),
             forget: SpinLock::new(None),
+            retired_next: SpinLock::new(None),
             lookup_attr_flags: AtomicU32::new(0),
             dax_active,
             dax_dontcache: AtomicBool::new(false),
@@ -1267,7 +1269,7 @@ impl FuseNode {
             return;
         }
         let mut guard = self.parent.lock();
-        if guard.is_none() {
+        if guard.is_none() && self.check_not_stale().is_ok() {
             *guard = Some(parent);
         }
     }
@@ -1279,7 +1281,11 @@ impl FuseNode {
         {
             return;
         }
-        *self.parent.lock() = parent;
+        // A late rename reply must not restore a link after teardown.
+        let mut guard = self.parent.lock();
+        if parent.is_none() || self.check_not_stale().is_ok() {
+            *guard = parent;
+        }
     }
 
     pub(crate) fn clear_parent(&self) {
@@ -1698,6 +1704,12 @@ impl FuseNode {
             return Ok(cached);
         }
         self.fetch_attr_with_file_handle(Some(fh))
+    }
+}
+
+impl super::conn::retirement::RetireLink for FuseNode {
+    fn retire_link(&self) -> &SpinLock<Option<Arc<Self>>> {
+        &self.retired_next
     }
 }
 

@@ -68,7 +68,7 @@ mod daemon;
 mod release;
 mod request;
 pub(super) use release::{PreparedForget, PreparedRelease};
-mod retirement;
+pub(super) mod retirement;
 pub(crate) use request::BackgroundReadPagesCtx;
 pub(crate) use request::FuseDaxRequestOutcome;
 use retirement::{remove_requests, Retired};

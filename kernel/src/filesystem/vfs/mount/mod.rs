@@ -2356,7 +2356,9 @@ impl MountFS {
     /// been committed. Running normal propagation detach on those copied
     /// flags would mutate the still-live source group by mistake.
     pub(crate) fn abandon_unpublished_tree(root: &Arc<Self>) {
-        Self::deactivate_tree(root, false);
+        if Self::deactivate_tree(root, false) {
+            Self::schedule_final_shutdown(root.clone());
+        }
     }
 
     pub(crate) fn collect_detached_tree(root: &Arc<Self>) -> Result<Vec<Arc<Self>>, SystemError> {
@@ -3547,6 +3549,14 @@ impl MountFS {
     /// Remove one published mount from superblock activity exactly once.
     /// This performs no filesystem I/O; final shutdown is delegated to workqueue.
     pub(crate) fn deactivate(&self) {
+        if self.deactivate_for_shutdown() {
+            Self::schedule_final_shutdown(self.self_ref());
+        }
+    }
+
+    /// The winner owns final shutdown and must run it outside topology locks.
+    #[must_use]
+    fn deactivate_for_shutdown(&self) -> bool {
         let (should_remove, release_construction, should_leave_propagation) = {
             let mut lifecycle = self.lifecycle.lock();
             let should_leave_propagation = lifecycle.propagation_attached;
@@ -3576,12 +3586,8 @@ impl MountFS {
         if should_leave_propagation {
             detach_mount_propagation(&self.self_ref());
         }
-        if release_construction && self.super_block_state.remove_external_pin() {
-            Self::schedule_final_shutdown(self.self_ref());
-        }
-        if should_remove && self.super_block_state.remove_mount() {
-            Self::schedule_final_shutdown(self.self_ref());
-        }
+        (release_construction && self.super_block_state.remove_external_pin())
+            || (should_remove && self.super_block_state.remove_mount())
     }
 
     /// Record that a prepared batch graph commit already removed this mount's
@@ -3638,10 +3644,15 @@ impl MountFS {
     /// Finish lifecycle teardown for a subtree already disconnected from its
     /// parent topology (propagation and namespace destruction paths).
     pub(crate) fn deactivate_disconnected_subtree(root: &Arc<Self>) {
-        Self::deactivate_tree(root, true);
+        if Self::deactivate_tree(root, true) {
+            Self::schedule_final_shutdown(root.clone());
+        }
     }
 
-    fn deactivate_tree(root: &Arc<Self>, registered: bool) {
+    /// Return the root's final shutdown obligation to the caller. Descendants
+    /// still retire asynchronously in the original children-first order.
+    #[must_use]
+    fn deactivate_tree(root: &Arc<Self>, registered: bool) -> bool {
         // Drain each parent exactly once. Transfer the existing child Arcs
         // into the work list before dropping their mountpoint backlinks.
         let mut pending = Some(root.clone());
@@ -3670,8 +3681,13 @@ impl MountFS {
         while let Some(mount) = retired {
             retired = mount.swap_teardown_link(None);
             mount.set_self_mountpoint(None);
+            if retired.is_none() {
+                debug_assert!(Arc::ptr_eq(&mount, root));
+                return mount.deactivate_for_shutdown();
+            }
             mount.deactivate();
         }
+        unreachable!("a disconnected tree always contains its root")
     }
 
     /// Complete an umount after the root edge has been removed. Lazy detach
@@ -4018,11 +4034,23 @@ impl MountFS {
                     return Err(error);
                 }
             };
-            root.commit_umount_at(&root_mountpoint, lazy)
+            let detached = root
+                .detach_umount_edge(&root_mountpoint)
                 .expect("prepared local umount edge commit cannot fail");
             retired.push(removed);
-            Ok(root.clone())
+            if lazy {
+                Self::finish_disconnected_umount(&detached, true)
+                    .expect("prepared lazy umount cannot fail");
+                return Ok(false);
+            }
+            // Ordinary umount verified a leaf under this same topology lock.
+            // Keep the shutdown obligation on the caller's stack instead of
+            // queueing a worker and immediately sleeping for its completion.
+            Ok(Self::deactivate_tree(&detached, true))
         })();
+        if matches!(result, Ok(true)) {
+            superblock_lifecycle::finish_shutdown(&root.inner_filesystem, &root.super_block_state);
+        }
         // Final filesystem shutdown may sleep and may itself need pathname
         // operations. Wait outside the topology lock on success AND failure:
         // an earlier idle sibling or propagated peer may already be retired.
@@ -4033,7 +4061,7 @@ impl MountFS {
                 }
             }
         }
-        result
+        result.map(|_| root.clone())
     }
 
     /// Detach this mount. Lazy detach skips the external-pin busy check and
@@ -4072,19 +4100,22 @@ impl MountFS {
         mountpoint: &Arc<MountFSInode>,
         lazy: bool,
     ) -> Result<Arc<MountFS>, SystemError> {
-        let parent = mountpoint.mount_fs();
-        let this_mount = self.self_ref();
+        let detached = self.detach_umount_edge(mountpoint)?;
+        Self::finish_disconnected_umount(&detached, lazy)?;
+        Ok(detached)
+    }
 
-        let result = parent.detach_exact(&this_mount);
-
+    fn detach_umount_edge(
+        &self,
+        mountpoint: &Arc<MountFSInode>,
+    ) -> Result<Arc<MountFS>, SystemError> {
+        let result = mountpoint.mount_fs().detach_exact(&self.self_ref());
         if result.is_ok() {
             self.self_mountpoint.write().take();
-            Self::finish_disconnected_umount(&this_mount, lazy)?;
         } else {
             self.lifecycle.lock().state = MountLifecycleState::Live;
         }
-
-        return result;
+        result
     }
 
     /// Corresponds to Linux `sync_inodes_sb()`: write back all dirty page caches under the specified mount.

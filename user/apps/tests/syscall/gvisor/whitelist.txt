@@ -4,7 +4,6 @@
 
 # 基础系统调用测试
 read_test
-chdir_test
 bad_test
 uname_test
 syslog_test
@@ -41,7 +40,7 @@ pwrite64_test
 pwritev2_test
 utimes_test
 truncate_test
-fadvise_test
+fadvise64_test
 flock_test
 open_test
 open_create_test

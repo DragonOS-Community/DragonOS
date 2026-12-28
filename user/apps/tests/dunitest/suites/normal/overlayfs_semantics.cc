@@ -3482,9 +3482,8 @@ TEST(OverlayFsSemantics, LowerMetadataMutationsCopyUpAndKeepStableIdentity) {
     ASSERT_EQ(0, stat(join_path(env.merged, names[2]).c_str(), &st));
     EXPECT_EQ(times[0].tv_sec, st.st_atim.tv_sec);
     EXPECT_EQ(times[1].tv_sec, st.st_mtim.tv_sec);
-    // DragonOS ext4 currently exposes second-resolution timestamps.
-    EXPECT_EQ(0, st.st_atim.tv_nsec);
-    EXPECT_EQ(0, st.st_mtim.tv_nsec);
+    EXPECT_EQ(times[0].tv_nsec, st.st_atim.tv_nsec);
+    EXPECT_EQ(times[1].tv_nsec, st.st_mtim.tv_nsec);
     ASSERT_EQ(0, stat(join_path(env.lower, names[2]).c_str(), &st));
     EXPECT_NE(times[1].tv_sec, st.st_mtim.tv_sec);
     ASSERT_EQ(0, stat(join_path(env.merged, names[3]).c_str(), &st));

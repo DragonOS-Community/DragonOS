@@ -28,7 +28,7 @@ use crate::{
 };
 
 use super::super::{
-    private_data::{FuseFilePrivateData, FuseRelease},
+    private_data::FuseFilePrivateData,
     protocol::{
         fuse_pack_struct, fuse_read_struct, FuseAccessIn, FuseAttrOut, FuseCreateIn, FuseEntryOut,
         FuseFallocateIn, FuseGetxattrIn, FuseGetxattrOut, FuseLinkIn, FuseMkdirIn, FuseMknodIn,
@@ -37,9 +37,8 @@ use super::super::{
         FATTR_UID, FOPEN_DIRECT_IO, FOPEN_NONSEEKABLE, FOPEN_STREAM, FUSE_ACCESS, FUSE_CREATE,
         FUSE_FALLOCATE, FUSE_FSYNC, FUSE_FSYNCDIR, FUSE_GETXATTR, FUSE_HANDLE_KILLPRIV, FUSE_LINK,
         FUSE_LISTXATTR, FUSE_LOOKUP, FUSE_MKDIR, FUSE_MKNOD, FUSE_OPEN, FUSE_OPENDIR, FUSE_READDIR,
-        FUSE_READDIRPLUS, FUSE_READLINK, FUSE_RELEASE, FUSE_RELEASEDIR, FUSE_REMOVEXATTR,
-        FUSE_RENAME, FUSE_RENAME2, FUSE_RMDIR, FUSE_SETATTR, FUSE_SETXATTR, FUSE_SYMLINK,
-        FUSE_UNLINK, FUSE_WRITE, FUSE_WRITEBACK_CACHE,
+        FUSE_READDIRPLUS, FUSE_READLINK, FUSE_REMOVEXATTR, FUSE_RENAME, FUSE_RENAME2, FUSE_RMDIR,
+        FUSE_SETATTR, FUSE_SETXATTR, FUSE_SYMLINK, FUSE_UNLINK, FUSE_WRITE, FUSE_WRITEBACK_CACHE,
     },
 };
 use super::FuseNode;
@@ -790,24 +789,12 @@ impl IndexNode for FuseNode {
                 if let Some(handle) = &p.writeback_handle {
                     self.unregister_writeback_handle(handle);
                 }
-                if p.no_open {
-                    return writeback_result;
-                }
-                let node = self.self_ref.upgrade().ok_or(SystemError::EIO)?;
-                p.lifetime.close_or_defer(FuseRelease::File {
-                    node,
-                    fh: p.fh,
-                    flags: p.open_flags,
-                });
+                p.lifetime.close_or_defer(p.open_flags);
                 writeback_result
             }
             FuseFilePrivateData::Dir(p) => {
-                if p.no_open {
-                    Ok(())
-                } else {
-                    self.release_common(FUSE_RELEASEDIR, p.fh, p.open_flags, 0);
-                    Ok(())
-                }
+                p.lifetime.close_or_defer(p.open_flags);
+                Ok(())
             }
             FuseFilePrivateData::Dev(_) => Ok(()),
         }
@@ -1474,7 +1461,6 @@ impl IndexNode for FuseNode {
         };
         let fh = dir_p.fh;
         let open_flags = dir_p.open_flags;
-        let no_open = dir_p.no_open;
         // Linux issues uncached READDIR with a single PAGE_SIZE output page. DragonOS keeps the
         // existing larger batch when the connection supports it, but must not exceed either the
         // mount's max_read value or the negotiated max_pages descriptor bound.
@@ -1541,10 +1527,7 @@ impl IndexNode for FuseNode {
             Ok(Some(entries))
         })();
 
-        // RELEASEDIR (best-effort)
-        if !no_open {
-            self.release_common(FUSE_RELEASEDIR, fh, open_flags, 0);
-        }
+        dir_p.lifetime.close_or_defer(open_flags);
         result
     }
 
@@ -1596,6 +1579,8 @@ impl IndexNode for FuseNode {
         };
         let payload_in = Self::pack_struct_and_name_payload(&inarg, name);
 
+        let forget = self.conn.prepare_forget()?;
+        let mut release = self.conn.prepare_release(FUSE_OPEN)?;
         let payload = match self.conn().request(FUSE_CREATE, self.nodeid, &payload_in) {
             Ok(v) => v,
             Err(SystemError::ENOSYS) => {
@@ -1606,16 +1591,11 @@ impl IndexNode for FuseNode {
         };
         let (entry, open_out) = Self::parse_create_reply(&payload)?;
         if entry.nodeid != 0 {
-            self.release_common_for_node(
-                FUSE_RELEASE,
-                entry.nodeid,
-                open_out.fh,
-                FileFlags::O_RDONLY.bits(),
-                0,
-            );
+            release.arm(entry.nodeid, open_out.fh, FileFlags::O_RDONLY.bits());
         }
-        self.create_node_from_entry(&entry, Some(name), FileType::File)
-            .map_err(Into::into)
+        let inode = self.consume_create_entry(&entry, name, &release, forget)?;
+        drop(release);
+        Ok(inode)
     }
 
     fn create_and_open(
@@ -1641,6 +1621,8 @@ impl IndexNode for FuseNode {
             open_flags: 0,
         };
         let payload_in = Self::pack_struct_and_name_payload(&inarg, name);
+        let forget = self.conn.prepare_forget()?;
+        let mut release = self.conn.prepare_release(FUSE_OPEN)?;
         let payload = match self.conn().request(FUSE_CREATE, self.nodeid, &payload_in) {
             Ok(payload) => payload,
             Err(SystemError::ENOSYS) => {
@@ -1651,49 +1633,22 @@ impl IndexNode for FuseNode {
         };
         let (entry, open_out) = Self::parse_create_reply(&payload)?;
 
-        let inode = match self.create_node_from_entry(&entry, Some(name), FileType::File) {
-            Ok(inode) => inode,
-            Err(err) => {
-                if entry.nodeid != 0 {
-                    self.release_common_for_node(
-                        FUSE_RELEASE,
-                        entry.nodeid,
-                        open_out.fh,
-                        file_flags,
-                        0,
-                    );
-                }
-                return Err(err.into());
-            }
-        };
-        let fuse_inode = match inode.clone().downcast_arc::<FuseNode>() {
-            Some(inode) => inode,
-            None => {
-                self.release_common_for_node(
-                    FUSE_RELEASE,
-                    entry.nodeid,
-                    open_out.fh,
-                    file_flags,
-                    0,
-                );
-                return Err(SystemError::EIO.into());
-            }
-        };
-
+        if entry.nodeid == 0 {
+            return Err(SystemError::EIO.into());
+        }
+        release.arm(entry.nodeid, open_out.fh, file_flags);
+        let fuse_inode = self.consume_create_entry(&entry, name, &release, forget)?;
         let mut private_data = FilePrivateData::default();
-        if let Err(err) = fuse_inode.set_open_private_data(
+        fuse_inode.set_open_private_data(
             &mut private_data,
             FUSE_OPEN,
             open_out.fh,
             file_flags,
             open_out.open_flags,
-            false,
-        ) {
-            self.release_common_for_node(FUSE_RELEASE, entry.nodeid, open_out.fh, file_flags, 0);
-            return Err(err.into());
-        }
+            Some(release),
+        )?;
 
-        let preopened = PreopenedFile::new(inode, private_data);
+        let preopened = PreopenedFile::new(fuse_inode.clone(), private_data);
         fuse_inode.finish_open_cache_state(FUSE_OPEN, flags, open_out.open_flags)?;
         Ok(preopened)
     }

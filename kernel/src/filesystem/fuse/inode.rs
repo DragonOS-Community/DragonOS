@@ -27,6 +27,7 @@ use crate::{
         mutex::Mutex,
         resource_wait::ResourceMutex,
         rwsem::{RwSem, RwSemReadGuard, RwSemWriteGuard},
+        spinlock::SpinLock,
         wait_queue::WaitQueue,
     },
     mm::{fault::FaultRetryWait, MemoryManagementArch},
@@ -35,7 +36,7 @@ use crate::{
 
 use super::reply::FuseReply;
 use super::{
-    conn::FuseConn,
+    conn::{FuseConn, PreparedForget},
     fs::FuseFS,
     private_data::FuseWritebackHandle,
     protocol::{
@@ -332,6 +333,7 @@ pub struct FuseNode {
     /// is deferred out of the transport completion path.
     pending_short_read_eof: AtomicU64,
     lookup_count: AtomicU64,
+    forget: SpinLock<Option<Arc<PreparedForget>>>,
     /// 最近一次 LOOKUP 回复中的 fuse_attr.flags（用于 announce-submounts）。
     lookup_attr_flags: AtomicU32,
     /// Fixed for this FuseNode incarnation, matching Linux inode S_DAX.
@@ -416,6 +418,7 @@ impl FuseNode {
             short_read_chain_attr_version: AtomicU64::new(0),
             pending_short_read_eof: AtomicU64::new(u64::MAX),
             lookup_count: AtomicU64::new(0),
+            forget: SpinLock::new(None),
             lookup_attr_flags: AtomicU32::new(0),
             dax_active,
             dax_dontcache: AtomicBool::new(false),
@@ -1410,6 +1413,25 @@ impl FuseNode {
         self.lookup_count.fetch_add(count, Ordering::Relaxed);
     }
 
+    // Concurrent first opens can race to prepare a ticket. Keep one per
+    // node and return spare queue credit after releasing the inode lock.
+    fn install_forget(&self, ticket: Arc<PreparedForget>) -> Arc<PreparedForget> {
+        let mut slot = self.forget.lock_irqsave();
+        let shared = slot.get_or_insert_with(|| ticket.clone()).clone();
+        drop(slot);
+        shared
+    }
+
+    pub(super) fn prepare_open_forget(&self) -> Result<Option<Arc<PreparedForget>>, SystemError> {
+        if self.nodeid == FUSE_ROOT_ID || self.lookup_count.load(Ordering::Acquire) == 0 {
+            return Ok(None);
+        }
+        if let Some(ticket) = self.forget.lock_irqsave().clone() {
+            return Ok(Some(ticket));
+        }
+        Ok(Some(self.install_forget(self.conn.prepare_forget()?)))
+    }
+
     pub fn flush_forget(&self) {
         if self.nodeid == FUSE_ROOT_ID {
             return;
@@ -1418,7 +1440,12 @@ impl FuseNode {
         if nlookup == 0 {
             return;
         }
-        let _ = self.conn.queue_forget(self.nodeid, nlookup);
+        let prepared = self.forget.lock_irqsave().take();
+        if let Some(ticket) = prepared {
+            ticket.finish(self.nodeid, nlookup);
+        } else {
+            let _ = self.conn.queue_forget(self.nodeid, nlookup);
+        }
     }
 
     fn now_ticks() -> u64 {

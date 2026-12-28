@@ -65,7 +65,9 @@ impl FaultRetryWait for DaxRangeRetryWait {
 use super::{stats, trace};
 
 mod daemon;
+mod release;
 mod request;
+pub(super) use release::{PreparedForget, PreparedRelease};
 mod retirement;
 pub(crate) use request::BackgroundReadPagesCtx;
 pub(crate) use request::FuseDaxRequestOutcome;
@@ -784,6 +786,9 @@ struct FuseConnInner {
     hiprio_pending: VecDeque<Arc<FuseRequest>>,
     pending: VecDeque<Arc<FuseRequest>>,
     processing: HashMap<u64, Arc<FusePendingState>>,
+    releases: HashMap<u64, release::ReleaseState>,
+    release_reserved: usize,
+    forget_reserved: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -958,6 +963,9 @@ impl FuseConn {
                 hiprio_pending: VecDeque::new(),
                 pending: VecDeque::new(),
                 processing: HashMap::new(),
+                releases: HashMap::new(),
+                release_reserved: 0,
+                forget_reserved: 0,
             }),
             // Use non-zero unique, keep even IDs for "ordinary" requests as Linux does.
             next_unique: AtomicU64::new(2),
@@ -1289,7 +1297,12 @@ impl FuseConn {
     }
 
     pub fn has_processing_request(&self, unique: u64) -> bool {
-        self.lock_inner().processing.contains_key(&unique)
+        let inner = self.lock_inner();
+        inner.processing.contains_key(&unique)
+            || matches!(
+                inner.releases.get(&unique).map(|s| s.phase),
+                Some(release::ReleasePhase::Queued | release::ReleasePhase::Delivered(_))
+            )
     }
 
     pub fn interrupt_target_unique(unique: u64) -> u64 {
@@ -1555,7 +1568,7 @@ impl FuseConn {
     fn disconnect_requests(&self) {
         self.begin_dax_quiesce();
         self.background.disconnect();
-        let (processing, pending, hiprio_pending, pending_noreply_count) = {
+        let (processing, pending, hiprio_pending, aborted, (releases, owners)) = {
             let mut g = self.lock_inner();
             if !g.connected {
                 return;
@@ -1575,12 +1588,13 @@ impl FuseConn {
                 core::mem::take(&mut g.pending),
                 core::mem::take(&mut g.hiprio_pending),
                 pending_noreply_count,
+                g.retire_releases(),
             )
         };
-        stats::on_fuse_requests_aborted(processing.len() + pending_noreply_count);
+        stats::on_fuse_requests_aborted(processing.len() + aborted + releases);
         // Release queued bytes and complete complex DMA/page-cache owners only
         // after releasing the connection lock, without a temporary allocation.
-        drop((pending, hiprio_pending));
+        drop((pending, hiprio_pending, owners));
         for (_, p) in processing {
             p.complete_disconnected(SystemError::ENOTCONN);
         }
@@ -1645,7 +1659,7 @@ impl FuseConn {
         self.begin_dax_quiesce();
         self.background.disconnect();
         let mut retired_requests = Retired::new();
-        let (processing, should_destroy, dropped_pending, queued_reply_count) = {
+        let (processing, should_destroy, dropped_pending, queued_reply_count, (releases, owners)) = {
             let mut g = self.lock_inner();
             if g.teardown_started {
                 return;
@@ -1663,7 +1677,9 @@ impl FuseConn {
                 }
                 if matches!(req.opcode, FUSE_DESTROY | FUSE_INTERRUPT) {
                     dropped_noreply += 1;
-                } else if g.processing.contains_key(&req.unique) {
+                } else if g.processing.contains_key(&req.unique)
+                    || g.releases.contains_key(&req.unique)
+                {
                     queued_reply_count += 1;
                 }
             }
@@ -1678,11 +1694,14 @@ impl FuseConn {
                 should_destroy,
                 dropped_noreply + queued_reply_count,
                 queued_reply_count,
+                g.retire_releases(),
             )
         };
-        drop(retired_requests);
+        drop((retired_requests, owners));
         stats::on_fuse_requests_dropped_umount(dropped_pending);
-        stats::on_fuse_requests_aborted(processing.len().saturating_sub(queued_reply_count));
+        stats::on_fuse_requests_aborted(
+            (processing.len() + releases).saturating_sub(queued_reply_count),
+        );
         for (_, p) in processing {
             p.complete(Err(SystemError::ENOTCONN));
         }

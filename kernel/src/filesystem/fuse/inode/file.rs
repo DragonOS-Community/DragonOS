@@ -170,18 +170,18 @@ fn plan_fuse_readahead(
 }
 
 use super::super::{
-    conn::{BackgroundReadPagesCtx, FuseRequestCred},
+    conn::{BackgroundReadPagesCtx, FuseRequestCred, PreparedRelease},
     private_data::{
         FuseFilePrivateData, FuseOpenContext, FuseOpenIoConfig, FuseOpenLifetime,
         FuseOpenPrivateData, FuseWritebackHandle,
     },
     protocol::{
         fuse_pack_struct, fuse_read_struct, FuseAttrOut, FuseFlushIn, FuseFsyncIn, FuseOpenIn,
-        FuseOpenOut, FuseReadIn, FuseReleaseIn, FuseSetattrIn, FuseWriteIn, FuseWriteOut,
-        FATTR_ATIME, FATTR_CTIME, FATTR_FH, FATTR_GID, FATTR_LOCKOWNER, FATTR_MODE, FATTR_MTIME,
-        FATTR_SIZE, FATTR_UID, FOPEN_KEEP_CACHE, FOPEN_NOFLUSH, FUSE_FLUSH, FUSE_FSYNC,
-        FUSE_FSYNCDIR, FUSE_FSYNC_FDATASYNC, FUSE_HANDLE_KILLPRIV, FUSE_OPEN, FUSE_OPENDIR,
-        FUSE_READ, FUSE_READ_LOCKOWNER, FUSE_SETATTR, FUSE_WRITEBACK_CACHE, FUSE_WRITE_CACHE,
+        FuseOpenOut, FuseReadIn, FuseSetattrIn, FuseWriteIn, FuseWriteOut, FATTR_ATIME,
+        FATTR_CTIME, FATTR_FH, FATTR_GID, FATTR_LOCKOWNER, FATTR_MODE, FATTR_MTIME, FATTR_SIZE,
+        FATTR_UID, FOPEN_KEEP_CACHE, FOPEN_NOFLUSH, FUSE_FLUSH, FUSE_FSYNC, FUSE_FSYNCDIR,
+        FUSE_FSYNC_FDATASYNC, FUSE_HANDLE_KILLPRIV, FUSE_OPEN, FUSE_OPENDIR, FUSE_READ,
+        FUSE_READ_LOCKOWNER, FUSE_SETATTR, FUSE_WRITEBACK_CACHE, FUSE_WRITE_CACHE,
     },
     reply::FuseReadPagesReply,
 };
@@ -892,19 +892,22 @@ impl FuseNode {
         fopen_flags: u32,
         no_open: bool,
         open_context: FuseOpenContext,
-    ) -> Option<Arc<FuseWritebackHandle>> {
+    ) -> Result<Option<Arc<FuseWritebackHandle>>, SystemError> {
         if !Self::open_flags_are_writable(open_flags) {
-            return None;
+            return Ok(None);
         }
-        let handle = Arc::new(FuseWritebackHandle::new(
+        let handle = Arc::try_new(FuseWritebackHandle::new(
             fh,
             open_flags,
             fopen_flags,
             no_open,
             open_context,
-        ));
-        self.writeback_handles.lock().push(handle.clone());
-        Some(handle)
+        ))
+        .map_err(|_| SystemError::ENOMEM)?;
+        let mut handles = self.writeback_handles.lock();
+        handles.try_reserve(1).map_err(|_| SystemError::ENOMEM)?;
+        handles.push(handle.clone());
+        Ok(Some(handle))
     }
 
     pub(super) fn unregister_writeback_handle(&self, handle: &Arc<FuseWritebackHandle>) {
@@ -1080,7 +1083,7 @@ impl FuseNode {
         use core::sync::atomic::AtomicBool;
 
         let mut data = FilePrivateData::Unused;
-        self.set_open_private_data(&mut data, FUSE_OPEN, 1, FileFlags::O_RDWR.bits(), 0, false)?;
+        self.set_open_private_data(&mut data, FUSE_OPEN, 1, FileFlags::O_RDWR.bits(), 0, None)?;
         let FilePrivateData::Fuse(FuseFilePrivateData::File(open)) = data else {
             return Ok(false);
         };
@@ -1236,20 +1239,30 @@ impl FuseNode {
         fh: u64,
         open_flags: u32,
         fopen_flags: u32,
-        no_open: bool,
+        mut release: Option<PreparedRelease>,
     ) -> Result<(), SystemError> {
-        let conn_any: Arc<dyn core::any::Any + Send + Sync> = self.conn.clone();
+        let no_open = release.is_none();
         let node = self.self_ref.upgrade().ok_or(SystemError::EIO)?;
         let open_context = FuseOpenContext {
             request_cred: FuseRequestCred::from_current(),
             lock_owner: crate::filesystem::vfs::vcore::current_file_lock_owner_id(),
             node_generation: self.generation(),
-            wb_errseq: Arc::new(Mutex::new(
+            wb_errseq: Arc::try_new(Mutex::new(
                 self.cached_page_cache()
                     .map(|page_cache| page_cache.sample_writeback_error())
                     .unwrap_or(0),
-            )),
+            ))
+            .map_err(|_| SystemError::ENOMEM)?,
         };
+        if let Some(ticket) = &mut release {
+            ticket.bind(node.clone());
+        }
+        let lifetime =
+            Arc::try_new(FuseOpenLifetime::new(release)).map_err(|_| SystemError::ENOMEM)?;
+        let readahead_state = Arc::try_new(crate::libs::spinlock::SpinLock::new(
+            FileReadaheadState::new(),
+        ))
+        .map_err(|_| SystemError::ENOMEM)?;
         let writeback_handle = if opcode == FUSE_OPEN {
             self.register_writeback_handle(
                 open_flags,
@@ -1257,44 +1270,28 @@ impl FuseNode {
                 fopen_flags,
                 no_open,
                 open_context.clone(),
-            )
+            )?
         } else {
             None
         };
-        let io_config = FuseOpenIoConfig::snapshot(&self.conn);
-        *data = match opcode {
-            FUSE_OPEN => FilePrivateData::Fuse(FuseFilePrivateData::File(FuseOpenPrivateData {
-                conn: conn_any,
-                node: node.clone(),
-                fh,
-                open_flags,
-                fopen_flags,
-                no_open,
-                open_context,
-                writeback_handle,
-                io_config,
-                readahead_state: Arc::new(crate::libs::spinlock::SpinLock::new(
-                    FileReadaheadState::new(),
-                )),
-                lifetime: Arc::new(FuseOpenLifetime::new()),
-            })),
-            FUSE_OPENDIR => FilePrivateData::Fuse(FuseFilePrivateData::Dir(FuseOpenPrivateData {
-                conn: conn_any,
-                node,
-                fh,
-                open_flags,
-                fopen_flags,
-                no_open,
-                open_context,
-                writeback_handle: None,
-                io_config,
-                readahead_state: Arc::new(crate::libs::spinlock::SpinLock::new(
-                    FileReadaheadState::new(),
-                )),
-                lifetime: Arc::new(FuseOpenLifetime::new()),
-            })),
-            _ => return Err(SystemError::EINVAL),
+        let private = FuseOpenPrivateData {
+            conn: self.conn.clone(),
+            node,
+            fh,
+            open_flags,
+            fopen_flags,
+            no_open,
+            open_context,
+            writeback_handle,
+            io_config: FuseOpenIoConfig::snapshot(&self.conn),
+            readahead_state,
+            lifetime,
         };
+        *data = FilePrivateData::Fuse(match opcode {
+            FUSE_OPEN => FuseFilePrivateData::File(private),
+            FUSE_OPENDIR => FuseFilePrivateData::Dir(private),
+            _ => return Err(SystemError::EINVAL),
+        });
         Ok(())
     }
 
@@ -1366,11 +1363,16 @@ impl FuseNode {
             )?;
         }
         let file_flags = flags.bits();
+        let forget = self.prepare_open_forget()?;
         if self.conn.should_skip_open(opcode) {
             self.finish_open_cache_state(opcode, flags, FOPEN_KEEP_CACHE)?;
-            return self.set_open_private_data(data, opcode, 0, file_flags, FOPEN_KEEP_CACHE, true);
+            return self.set_open_private_data(data, opcode, 0, file_flags, FOPEN_KEEP_CACHE, None);
         }
 
+        let mut release = self.conn.prepare_release(opcode)?;
+        if let Some(ticket) = forget {
+            release.retain_lookup(ticket);
+        }
         let fuse_open_flags = self.fuse_open_in_flags(file_flags);
         let open_in = FuseOpenIn {
             flags: fuse_open_flags,
@@ -1390,51 +1392,22 @@ impl FuseNode {
                     0,
                     file_flags,
                     FOPEN_KEEP_CACHE,
-                    true,
+                    None,
                 );
             }
             Err(e) => return Err(e),
         };
         let out: FuseOpenOut = fuse_read_struct(&payload)?;
+        release.arm(self.nodeid, out.fh, file_flags);
         self.finish_open_cache_state(opcode, flags, out.open_flags)?;
-        self.set_open_private_data(data, opcode, out.fh, file_flags, out.open_flags, false)
-    }
-
-    pub(super) fn release_common_for_node(
-        &self,
-        opcode: u32,
-        nodeid: u64,
-        fh: u64,
-        file_flags: u32,
-        lock_owner: u64,
-    ) {
-        let inarg = FuseReleaseIn {
-            fh,
-            flags: file_flags,
-            release_flags: 0,
-            lock_owner,
-        };
-        let conn = self.conn.clone();
-        let payload = fuse_pack_struct(&inarg);
-        if let Err(err) = conn.request_nocreds_background(opcode, nodeid, payload) {
-            log::warn!(
-                "fuse: queue async release failed opcode={} nodeid={} fh={} err={:?}",
-                opcode,
-                nodeid,
-                fh,
-                err
-            );
-        }
-    }
-
-    pub(in crate::filesystem::fuse) fn release_common(
-        &self,
-        opcode: u32,
-        fh: u64,
-        file_flags: u32,
-        lock_owner: u64,
-    ) {
-        self.release_common_for_node(opcode, self.nodeid, fh, file_flags, lock_owner);
+        self.set_open_private_data(
+            data,
+            opcode,
+            out.fh,
+            file_flags,
+            out.open_flags,
+            Some(release),
+        )
     }
 
     pub(super) fn ensure_regular(&self) -> Result<(), SystemError> {

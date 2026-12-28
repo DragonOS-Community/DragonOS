@@ -170,7 +170,14 @@ fn early_reply_last_owner() -> Result<bool, SystemError> {
         error: SystemError::EIO.to_posix_errno(),
         unique,
     };
-    conn.write_reply(fuse_pack_struct(&reply))?;
+    {
+        let _deny = denial::Scope::enter(true);
+        conn.write_reply(fuse_pack_struct(&reply))?;
+        if conn.has_processing_request(unique) || conn.background.inner.lock_irqsave().inflight != 0
+        {
+            return Ok(false);
+        }
+    }
     drop(pending);
     let sole_owner = reservation
         .upgrade()
@@ -318,7 +325,7 @@ fn long_retirement_batch() -> bool {
 pub(super) fn run() -> Result<bool, SystemError> {
     let node = super::super::inode::FuseNode::new(Weak::new(), connection(), 1, 1, None, None, 0);
     Ok(node.check_writeback_pin()?
-        && super::super::private_data::check_deferred_release()
+        && super::release::check_deferred_release()?
         && long_retirement_batch()
         && cancel_domains()?
         && early_reply_last_owner()?

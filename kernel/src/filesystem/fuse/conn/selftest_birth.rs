@@ -61,12 +61,14 @@ fn rejected_birth() -> Result<bool, SystemError> {
         let read_pending = Arc::try_new(FusePendingState::new_with_credit(
             4, FUSE_READ, credit, None,
         ));
-        let background = conn.request_nocreds_background(FUSE_RELEASE, 1, &[]);
+        let background = conn.prepare_release(FUSE_OPEN);
+        let forget = conn.prepare_forget();
         probe
             && matches!(bytes, Err(SystemError::ENOMEM))
             && matches!(pending, Err(SystemError::ENOMEM))
             && read_pending.is_err()
-            && background == Err(SystemError::ENOMEM)
+            && matches!(background, Err(SystemError::ENOMEM))
+            && matches!(forget, Err(SystemError::ENOMEM))
             && credit_owner.inner.lock_irqsave().inflight == 0
             && unpublished(&conn)
             && denial::probe_denied()
@@ -178,7 +180,17 @@ fn interrupt_failure_keeps_original() -> Result<bool, SystemError> {
         error: SystemError::EIO.to_posix_errno(),
         unique,
     };
-    conn.write_reply(fuse_pack_struct(&hdr))?;
+    {
+        // The bridge already consumed the used descriptor. Its only errno
+        // completion must not allocate, nor leave the original waiter behind.
+        let _deny = denial::Scope::enter(true);
+        conn.write_reply(fuse_pack_struct(&hdr))?;
+        if conn.has_processing_request(unique)
+            || conn.write_reply(fuse_pack_struct(&hdr)) != Err(SystemError::ENOENT)
+        {
+            return Ok(false);
+        }
+    }
     let terminal = matches!(
         pending.wait_result_with_kind_uninterruptible(),
         Ok((Err(SystemError::EIO), FuseCompletionKind::DaemonError))

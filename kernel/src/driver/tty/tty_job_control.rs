@@ -377,10 +377,17 @@ impl TtyJobCtrlManager {
 
     /// The caller must hold PID_MEMBERSHIP_LOCK.
     fn session_clear_tty_locked(sid: Arc<Pid>) {
-        let leaders: alloc::vec::Vec<_> = sid.tasks_iter(PidType::SID).collect();
-        for leader in leaders {
-            for task in ProcessManager::thread_group_tasks_snapshot(leader) {
-                TtyJobCtrlManager::proc_clear_tty(&task);
+        // The membership transaction excludes leader transfers and new
+        // members. Clearing the tty only updates the per-task signal slot.
+        for leader in sid.tasks_iter(PidType::SID) {
+            Self::proc_clear_tty(&leader);
+            let threads = leader.threads_read_irqsave();
+            for member in threads
+                .group_tasks()
+                .iter()
+                .filter_map(|task| task.upgrade())
+            {
+                Self::proc_clear_tty(&member);
             }
         }
     }

@@ -3614,7 +3614,10 @@ impl PageCache {
     }
 
     pub fn reclassify_unevictable_pages(&self, old_mapping_unevictable: bool) {
-        const RECLASSIFY_BATCH: usize = 64;
+        // The last detach of a locked SysV segment can run during OOM exit.
+        // Like shmem_unlock_mapping(), pin a bounded batch without allocating
+        // under the mapping lock, then revalidate after taking each page lock.
+        const RECLASSIFY_BATCH: usize = 16;
 
         let _reclassify_guard = self.reclassify_lock.lock();
         let mapping_unevictable = self.mapping_unevictable();
@@ -3622,30 +3625,26 @@ impl PageCache {
             return;
         }
 
-        let mut next_index = 0usize;
-        loop {
-            let entries = {
+        let mut entries = [const { None }; RECLASSIFY_BATCH];
+        let mut next = Some(0usize);
+        while let Some(start) = next {
+            {
                 let guard = self.inner.lock();
-                guard
-                    .page_indices
-                    .range(next_index..)
-                    .take(RECLASSIFY_BATCH)
-                    .filter_map(|index| {
-                        guard.pages.get(index).cloned().map(|entry| (*index, entry))
-                    })
-                    .collect::<Vec<_>>()
-            };
-            if entries.is_empty() {
-                break;
-            }
-            let last_index = entries[entries.len() - 1].0;
-            if last_index == usize::MAX {
-                next_index = usize::MAX;
-            } else {
-                next_index = last_index + 1;
+                let pages = guard.page_indices.range(start..).filter_map(|index| {
+                    guard.pages.get(index).cloned().map(|entry| (*index, entry))
+                });
+                for (slot, page) in entries.iter_mut().zip(pages) {
+                    *slot = Some(page);
+                }
             }
 
-            for (index, entry) in entries {
+            next = entries[RECLASSIFY_BATCH - 1]
+                .as_ref()
+                .and_then(|(last, _)| last.checked_add(1));
+            for slot in &mut entries {
+                let Some((index, entry)) = slot.take() else {
+                    break;
+                };
                 let page = &entry.page;
                 if mapping_unevictable {
                     if !self.mapping_unevictable() {
@@ -3687,9 +3686,6 @@ impl PageCache {
                         page_guard.remove_flags(PageFlags::PG_UNEVICTABLE);
                     }
                 }
-            }
-            if next_index == usize::MAX {
-                break;
             }
         }
     }

@@ -3774,6 +3774,10 @@ fn run_memcg_reclaim_selftest() -> Result<bool, SystemError> {
             .contains(PageFlags::PG_LRU | PageFlags::PG_UNEVICTABLE)
         && a.snapshot().stats[MemoryStat::InactiveFile as usize] == 0;
     for _ in 0..3 {
+        // SHM_LOCK and the final detach of a removed segment must not
+        // allocate a temporary page list to change the mapping's LRU state.
+        #[cfg(feature = "mm_selftest")]
+        let _scope = crate::mm::oom::denial::Scope::enter(true);
         af.cache.set_unevictable(false);
         af.cache.reclassify_unevictable_pages(true);
         ok &= af.linked(index) && !retained.read().flags().contains(PageFlags::PG_UNEVICTABLE);

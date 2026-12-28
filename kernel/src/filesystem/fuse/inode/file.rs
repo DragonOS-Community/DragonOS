@@ -1053,13 +1053,29 @@ impl FuseNode {
     pub(crate) fn pin_writeback_handle(
         &self,
     ) -> Result<super::super::private_data::FuseWritebackHandlePin, SystemError> {
-        let handles = self.writeback_handles.lock().clone();
-        for handle in handles {
-            if let Some(pin) = handle.try_pin() {
-                return Ok(pin);
-            }
-        }
-        Err(SystemError::EIO)
+        // Pin one writable handle under the list lock, like
+        // __fuse_write_file_get(). Unregistration waits only after unlinking.
+        self.writeback_handles
+            .lock()
+            .iter()
+            .find_map(FuseWritebackHandle::try_pin)
+            .ok_or(SystemError::EIO)
+    }
+
+    #[cfg(feature = "mm_selftest")]
+    pub(in crate::filesystem::fuse) fn check_writeback_pin(&self) -> Result<bool, SystemError> {
+        let mut data = FilePrivateData::Unused;
+        self.set_open_private_data(&mut data, FUSE_OPEN, 1, FileFlags::O_RDWR.bits(), 0, false)?;
+        let FilePrivateData::Fuse(FuseFilePrivateData::File(open)) = data else {
+            return Ok(false);
+        };
+        let handle = open.writeback_handle.ok_or(SystemError::EIO)?;
+        let _deny = crate::mm::oom::denial::Scope::enter(true);
+        let pin = self.pin_writeback_handle()?;
+        let matched = core::ptr::eq(pin.handle(), handle.as_ref());
+        drop(pin);
+        self.unregister_writeback_handle(&handle);
+        Ok(matched && matches!(self.pin_writeback_handle(), Err(SystemError::EIO)))
     }
 
     fn writeback_pages_with_handle(
@@ -1346,7 +1362,13 @@ impl FuseNode {
         }
     }
 
-    pub(super) fn release_common(&self, opcode: u32, fh: u64, file_flags: u32, lock_owner: u64) {
+    pub(in crate::filesystem::fuse) fn release_common(
+        &self,
+        opcode: u32,
+        fh: u64,
+        file_flags: u32,
+        lock_owner: u64,
+    ) {
         self.release_common_for_node(opcode, self.nodeid, fh, file_flags, lock_owner);
     }
 

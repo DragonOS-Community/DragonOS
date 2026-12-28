@@ -77,6 +77,10 @@ fn group_lifetime(leader_first: bool) -> Result<bool, SystemError> {
         };
         let _scope = crate::mm::oom::denial::Scope::enter(true);
         let _thread = ThreadInfo::new();
+        unpublished.exit_task_namespaces();
+        if unpublished.try_nsproxy().is_some() {
+            return Ok(false);
+        }
         // Private tasks have no children and are unrelated to the caller.
         leader.adopt_children()?;
         let wait = kernel_waitid(

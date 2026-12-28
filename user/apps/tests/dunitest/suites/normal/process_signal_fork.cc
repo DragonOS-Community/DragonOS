@@ -707,6 +707,37 @@ TEST(ProcessSignalFork, PtraceExitSignalCarriesChildSiginfo) {
     EXPECT_EQ(47, WEXITSTATUS(status));
 }
 
+TEST(ProcessSignalFork, MultithreadedStopContinueFlushesPrivatePending) {
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        pthread_t thread;
+        auto worker = [](void*) -> void* {
+            sigset_t mask, pending;
+            sigemptyset(&mask);
+            sigaddset(&mask, SIGTSTP);
+            if (pthread_sigmask(SIG_BLOCK, &mask, nullptr) || raise(SIGTSTP)) _exit(1);
+            if (sigpending(&pending) || sigismember(&pending, SIGTSTP) != 1) _exit(2);
+            // A process-directed continue must flush this nonleader's private queue.
+            if (raise(SIGSTOP)) _exit(3);
+            if (sigpending(&pending) || sigismember(&pending, SIGTSTP) != 0) _exit(4);
+            return nullptr;
+        };
+        if (pthread_create(&thread, nullptr, worker, nullptr)) _exit(5);
+        _exit(pthread_join(thread, nullptr) ? 6 : 0);
+    }
+
+    ChildProcessGuard guard(child);
+    int status;
+    ASSERT_EQ(child, waitpid(child, &status, WUNTRACED));
+    ASSERT_TRUE(WIFSTOPPED(status)) << status;
+    ASSERT_EQ(SIGSTOP, WSTOPSIG(status));
+    ASSERT_EQ(0, kill(child, SIGCONT));
+    ASSERT_TRUE(WaitForExit(child, &status, 300));
+    guard.Release();
+    EXPECT_EQ(status, 0);
+}
+
 TEST(ProcessSignalFork, StopContinueRaceDoesNotLeaveChildStuck) {
     pid_t child = fork();
     ASSERT_GE(child, 0) << "fork failed: errno=" << errno << " (" << strerror(errno) << ")";

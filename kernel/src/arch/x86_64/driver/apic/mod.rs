@@ -52,6 +52,7 @@ static LOCAL_APIC_ENABLE_TYPE: AtomicLocalApicEnableType =
 /// Best-effort stop broadcast for an already terminal kernel failure.
 /// Never use the normal ICR writer: it waits without a bound and its xAPIC
 /// lookup depends on CPU bootstrap having completed.
+#[cold]
 pub(crate) fn try_fatal_stop_others() {
     if core::arch::x86_64::__cpuid(1).edx & (1 << 9) == 0 {
         return;

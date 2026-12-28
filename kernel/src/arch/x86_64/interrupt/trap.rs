@@ -89,10 +89,12 @@ mod terminal_nmi {
     const STOPPING: u8 = 2;
     static STATE: AtomicU8 = AtomicU8::new(0);
 
+    #[inline]
     pub(in crate::arch::x86_64) fn enable_fatal_nmi() {
         STATE.store(READY, Ordering::Release);
     }
 
+    #[inline]
     pub(in crate::arch::x86_64) fn arm_fatal_nmi() -> bool {
         STATE
             .compare_exchange(READY, STOPPING, Ordering::AcqRel, Ordering::Acquire)

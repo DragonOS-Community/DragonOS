@@ -13,7 +13,7 @@ use crate::{
     filesystem::{
         kernfs::{
             callback::{KernCallbackData, KernFSCallback, KernInodePrivateData},
-            copy_name, KernFSInode,
+            copy_name, KernFSInode, KernFSInodeArgs, KernInodeType,
         },
         sysfs::{SysFSOps, SysFSOpsSupport},
         vfs::{InodeMode, PollStatus},
@@ -131,17 +131,35 @@ impl SysFS {
         attr: &'static dyn Attribute,
         mode: InodeMode,
     ) -> Result<(), SystemError> {
-        let x = parent.private_data_mut();
-        let kobj: Arc<dyn KObject>;
-        if let Some(KernInodePrivateData::SysFS(SysFSKernPrivateData::Dir(dt))) = x.as_ref() {
-            kobj = dt.kobj().unwrap();
-        } else {
-            drop(x);
-            let path = self.kernfs_path(parent);
-            panic!("parent '{path}' is not a dir");
-        }
-        drop(x);
+        let args = Self::attribute_args(parent, attr, mode)?;
+        let r = parent.add_file(
+            copy_name(attr.name())?,
+            args.mode,
+            args.size,
+            args.private_data,
+            args.callback,
+        );
+        if let Err(e) = r {
+            if e == SystemError::EEXIST {
+                self.warn_duplicate(parent, attr.name());
+            }
 
+            return Err(e);
+        }
+        return Ok(());
+    }
+
+    pub(crate) fn attribute_args(
+        parent: &KernFSInode,
+        attr: &'static dyn Attribute,
+        mode: InodeMode,
+    ) -> Result<KernFSInodeArgs, SystemError> {
+        let kobj = match parent.private_data_mut().as_ref() {
+            Some(KernInodePrivateData::SysFS(SysFSKernPrivateData::Dir(dir))) => {
+                dir.kobj().ok_or(SystemError::ENOENT)?
+            }
+            _ => return Err(SystemError::ENOTDIR),
+        };
         let sysfs_ops: &dyn SysFSOps = kobj.kobj_type().unwrap().sysfs_ops().ok_or_else(|| {
             warn!("missing sysfs attribute operations for kobject: {kobj:?}");
             SystemError::EINVAL
@@ -165,22 +183,13 @@ impl SysFS {
         }
 
         let sys_priv = SysFSKernPrivateData::File(SysKernFilePriv::new(&kobj, Some(attr), None));
-        let r = parent.add_file(
-            copy_name(attr.name())?,
-            mode.bitand(InodeMode::S_IRWXUGO),
-            Some(4096),
-            Some(KernInodePrivateData::SysFS(sys_priv)),
-            Some(kern_callback),
-        );
-
-        if let Err(e) = r {
-            if e == SystemError::EEXIST {
-                self.warn_duplicate(parent, attr.name());
-            }
-
-            return Err(e);
-        }
-        return Ok(());
+        Ok(KernFSInodeArgs {
+            inode_type: KernInodeType::File,
+            mode: mode.bitand(InodeMode::S_IRWXUGO),
+            size: Some(4096),
+            private_data: Some(KernInodePrivateData::SysFS(sys_priv)),
+            callback: Some(kern_callback),
+        })
     }
 
     /// 在sysfs中删除某个kobject的属性文件

@@ -321,10 +321,12 @@ pub struct KernFSInode {
     /// Inode类型
     inode_type: KernInodeType,
     /// lazy list
-    lazy_list: Mutex<HashMap<String, fn() -> KernFSInodeArgs>>,
+    lazy_list: Mutex<HashMap<String, LazyFileProvider>>,
     /// Serializes lazy entry materialization without holding entry maps.
     lazy_build_lock: Mutex<()>,
 }
+
+pub type LazyFileProvider = fn(&KernFSInode, &str) -> Result<KernFSInodeArgs, SystemError>;
 
 pub struct KernFSInodeArgs {
     pub mode: InodeMode,
@@ -602,6 +604,9 @@ impl IndexNode for KernFSInode {
             return Err(SystemError::ENOENT);
         }
         children.extend_names(None, &mut keys);
+        // Keep both maps locked in publication order so a concurrent lookup
+        // cannot hide or duplicate a name while moving it between maps.
+        keys.extend(self.lazy_list.lock().keys().cloned());
 
         return Ok(keys);
     }
@@ -985,7 +990,7 @@ impl KernFSInode {
     pub fn add_file_lazy(
         &self,
         name: String,
-        provider: fn() -> KernFSInodeArgs,
+        provider: LazyFileProvider,
     ) -> Result<(), SystemError> {
         if unlikely(self.inode_type != KernInodeType::Dir) {
             return Err(SystemError::ENOTDIR);
@@ -1025,7 +1030,7 @@ impl KernFSInode {
             .copied()
             .ok_or(SystemError::ENOENT)?;
 
-        let args = provider();
+        let args = provider(self, name)?;
         let key_name = copy_name(name)?;
         let inode = self.new_child_inode(copy_name(name)?, args, None)?;
 
@@ -1042,6 +1047,9 @@ impl KernFSInode {
 
         children.reserve_children(None, 1)?;
         lazy_list.remove(name);
+        if lazy_list.is_empty() {
+            *lazy_list = HashMap::new();
+        }
         children.insert(KernFSChildKey::new(key_name, None), inode.clone());
         Ok(inode)
     }

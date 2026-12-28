@@ -309,6 +309,10 @@ static FLUSH_TLB_GLOBAL_LOCK: SpinLock<()> = SpinLock::new(());
 /// full without accessing CPU-local mm state that the caller may be switching.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn service_pending_inbound_flush() {
+    // IRQ-disabled waiters cannot receive the stop IPI. Keep the sender's
+    // stack and any outstanding request intact when a peer has halted.
+    crate::debug::fatal::halt_if_active();
+
     // SpinLock's failed try-lock restores IRQ/preemption state before calling
     // the hook. Pin execution from CPU selection through flush and ack, just
     // as the IPI handler does, including when called with IRQs initially on.

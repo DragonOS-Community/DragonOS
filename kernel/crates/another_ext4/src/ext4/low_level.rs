@@ -299,8 +299,8 @@ pub struct SetAttr {
 }
 
 impl SetAttr {
-    pub(super) fn needs_time_expansion(&self, inode: &Inode) -> bool {
-        inode.needs_time_expansion(self.atime, self.mtime, self.ctime, self.crtime)
+    pub(super) fn required_time_extension(&self, inode: &Inode) -> Option<u16> {
+        inode.required_time_extension(self.atime, self.mtime, self.ctime, self.crtime)
     }
 }
 
@@ -1004,11 +1004,12 @@ impl Ext4 {
         let actual_credits = delalloc_append_journal_credits(projected_metadata_blocks)?;
         let credits =
             validate_delalloc_journal_credit_bound(actual_credits, journal_credits_bound)?;
-        if inode
-            .inode
-            .needs_time_expansion(None, request.mtime, request.ctime, None)
+        if let Some(required) =
+            inode
+                .inode
+                .required_time_extension(None, request.mtime, request.ctime, None)
         {
-            self.expand_time_xattrs_locked(&mut inode, None)?;
+            self.expand_time_xattrs_locked(&mut inode, required, None)?;
         }
         let mut transaction = self.transaction_start(credits)?;
         let (allocation, mut data_consumption) = match self.transaction_alloc_delalloc_range(
@@ -1461,13 +1462,13 @@ impl Ext4 {
         let last_publication = publications
             .last()
             .ok_or_else(|| Ext4Error::new(ErrCode::EINVAL))?;
-        if inode.inode.needs_time_expansion(
+        if let Some(required) = inode.inode.required_time_extension(
             None,
             last_publication.mtime,
             last_publication.ctime,
             None,
         ) {
-            self.expand_time_xattrs_locked(&mut inode, None)?;
+            self.expand_time_xattrs_locked(&mut inode, required, None)?;
         }
         let mut transaction = self.transaction_start(credits)?;
         let mut data_consumptions = Vec::new();
@@ -2559,8 +2560,8 @@ impl Ext4 {
         {
             return self.fail_mapped_delalloc_writeback(receipt, Ext4Error::new(ErrCode::EIO));
         }
-        if inode.inode.needs_time_expansion(None, mtime, None, None) {
-            if let Err(error) = self.expand_time_xattrs_locked(&mut inode, None) {
+        if let Some(required) = inode.inode.required_time_extension(None, mtime, None, None) {
+            if let Err(error) = self.expand_time_xattrs_locked(&mut inode, required, None) {
                 return self.fail_mapped_delalloc_writeback(receipt, error);
             }
         }
@@ -3120,10 +3121,10 @@ impl Ext4 {
         if inode.inode.mode().bits() == 0 {
             return_error!(ErrCode::EINVAL, "Invalid inode {}", id);
         }
-        if attr.needs_time_expansion(&inode.inode)
-            && self.expand_time_xattrs_locked(&mut inode, Some(&attr))?
-        {
-            return Ok(());
+        if let Some(required) = attr.required_time_extension(&inode.inode) {
+            if self.expand_time_xattrs_locked(&mut inode, required, Some(&attr))? {
+                return Ok(());
+            }
         }
         Self::apply_setattr_fields(&mut inode, &attr);
         let mut transaction = self.transaction_start(1)?;
@@ -3380,7 +3381,10 @@ impl Ext4 {
         if size.is_some() {
             self.reject_external_linked_tail_mutation(&inode)?;
         }
-        if inode.inode.needs_time_expansion(atime, mtime, ctime, None) {
+        if let Some(required) = inode
+            .inode
+            .required_time_extension(atime, mtime, ctime, None)
+        {
             let attr = SetAttr {
                 size: size.filter(|&size| size > inode.inode.size()),
                 atime,
@@ -3388,7 +3392,7 @@ impl Ext4 {
                 ctime,
                 ..Default::default()
             };
-            if self.expand_time_xattrs_locked(&mut inode, Some(&attr))? {
+            if self.expand_time_xattrs_locked(&mut inode, required, Some(&attr))? {
                 return Ok(());
             }
         }

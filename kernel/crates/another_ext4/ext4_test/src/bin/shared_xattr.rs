@@ -746,6 +746,12 @@ fn timestamp_expansion(journal: bool, full: bool) {
     debugfs(path, "sif /fit extra_isize 12");
     debugfs(path, &format!("ea_set /fit user.fixture {packed}"));
     assert_eq!(acl_block(path, "fit"), 0);
+    // The attribute leaves exactly twelve bytes for ctime and mtime.
+    let tight = "t".repeat(84);
+    debugfs(path, "write /dev/null /tight");
+    debugfs(path, "sif /tight extra_isize 4");
+    debugfs(path, &format!("ea_set /tight user.fixture {tight}"));
+    assert_eq!(acl_block(path, "tight"), 0);
     debugfs(path, "symlink /link d");
     let fixture = "a".repeat(88);
     let shared = acl_block(path, "a");
@@ -780,6 +786,8 @@ fn timestamp_expansion(journal: bool, full: bool) {
     let fs = Ext4::load_writable(Arc::new(BlockFile::new(path))).unwrap();
     let fit = fs.lookup(EXT4_ROOT_INO, "fit").unwrap();
     fs.setattr(fit, attr).unwrap();
+    let narrow = fs.lookup(EXT4_ROOT_INO, "tight").unwrap();
+    fs.setattr(narrow, attr).unwrap();
     let a = fs.lookup(EXT4_ROOT_INO, "a").unwrap();
     fs.commit_inode_metadata(a, None, None, Some(123.into()), None)
         .unwrap();
@@ -788,6 +796,8 @@ fn timestamp_expansion(journal: bool, full: bool) {
     assert_eq!(acl_block(path, "fit"), 0);
     assert_eq!(acl_block(path, "a"), shared);
     assert_eq!(value(path, "fit", "user.fixture"), packed.as_bytes());
+    assert_eq!(acl_block(path, "tight"), 0);
+    assert_eq!(value(path, "tight", "user.fixture"), tight.as_bytes());
     if !full {
         // A device error must never be treated as a lack of layout space.
         let device = Arc::new(block_file::CrashBlockFile::new(path));
@@ -802,6 +812,7 @@ fn timestamp_expansion(journal: bool, full: bool) {
     let a = fs.lookup(EXT4_ROOT_INO, "a").unwrap();
     let d = fs.lookup(EXT4_ROOT_INO, "d").unwrap();
     assert_eq!(fs.getattr(fit).unwrap().mtime, time);
+    assert_eq!(fs.getattr(narrow).unwrap().mtime, time);
     assert_eq!(fs.getattr(a).unwrap().mtime, 123.into());
     let link = fs.lookup(EXT4_ROOT_INO, "link").unwrap();
     let mut target = [0; 8];
@@ -871,12 +882,14 @@ fn main() {
         boundary_cases(true);
         boundary_cases(false);
         for journal in [false, true] {
-            acl_timestamp_expansion(journal);
+            // Eight bytes fit ctime exactly. Four bytes require migration.
+            acl_timestamp_expansion(journal, 88);
+            acl_timestamp_expansion(journal, 92);
         }
     }
 }
 
-fn acl_timestamp_expansion(journal: bool) {
+fn acl_timestamp_expansion(journal: bool, value_len: usize) {
     use another_ext4::InodeTime;
     use block_file::CrashBlockFile;
     let path = "short-acl.img";
@@ -891,7 +904,7 @@ fn acl_timestamp_expansion(journal: bool) {
         .status()
         .unwrap()
         .success());
-    let fixture = "v".repeat(88);
+    let fixture = "v".repeat(value_len);
     for file in ["mode", "acl", "chmod", "remove"] {
         debugfs(path, &format!("write /dev/null /{file}"));
         debugfs(path, &format!("sif /{file} extra_isize 4"));
@@ -958,7 +971,7 @@ fn acl_timestamp_expansion(journal: bool) {
     for file in ["acl", "mode", "chmod", "remove"] {
         let id = fs.lookup(EXT4_ROOT_INO, file).unwrap();
         let attr = fs.getattr(id).unwrap();
-        let expected_time = if file == "remove" && !journal {
+        let expected_time = if file == "remove" && !journal && value_len == 92 {
             123.into()
         } else {
             time

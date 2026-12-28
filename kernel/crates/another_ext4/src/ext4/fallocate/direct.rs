@@ -420,11 +420,12 @@ impl Ext4 {
         } else {
             None
         };
-        if inode
-            .inode
-            .needs_time_expansion(times.atime, times.mtime, times.ctime, None)
+        if let Some(required) =
+            inode
+                .inode
+                .required_time_extension(times.atime, times.mtime, times.ctime, None)
         {
-            self.expand_time_xattrs_locked(&mut inode, None)?;
+            self.expand_time_xattrs_locked(&mut inode, required, None)?;
         }
         let mut trace = may_edit_leaf.then(ExtentEditTrace::new).transpose()?;
         let mut retire = reserved(if may_edit_leaf { pages.len() } else { 0 })?;

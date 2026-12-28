@@ -384,34 +384,42 @@ impl Inode {
         offset + size_of::<u32>() <= 128 + usize::from(self.extra_isize)
     }
 
-    const EXTRA_ISIZE: u16 = 32;
+    pub(crate) const EXTRA_ISIZE: u16 = 32;
 
     // The three legacy base words always exist. Creation time is different:
     // even a whole second needs its base word in the extended inode.
-    fn needs_time_word(&self, offset: usize, time: InodeTime) -> bool {
-        !self.stores_word(offset)
-            && (time.extra != 0
-                || (offset == offset_of!(Self, crtime_extra)
-                    && !self.stores_word(offset_of!(Self, crtime))))
+    fn time_expansion(&self, offset: usize, time: InodeTime) -> Option<u16> {
+        let word = if time.extra != 0 {
+            offset
+        } else if offset == offset_of!(Self, crtime_extra) {
+            offset_of!(Self, crtime)
+        } else {
+            return None;
+        };
+        (!self.stores_word(word)).then_some((word + size_of::<u32>() - 128) as u16)
     }
 
-    pub(crate) fn needs_time_expansion(
+    pub(crate) fn required_time_extension(
         &self,
         atime: Option<InodeTime>,
         mtime: Option<InodeTime>,
         ctime: Option<InodeTime>,
         crtime: Option<InodeTime>,
-    ) -> bool {
-        self.short_time_fields()
-            && (atime.is_some_and(|t| self.needs_time_word(offset_of!(Self, atime_extra), t))
-                || mtime.is_some_and(|t| self.needs_time_word(offset_of!(Self, mtime_extra), t))
-                || ctime.is_some_and(|t| self.needs_time_word(offset_of!(Self, ctime_extra), t))
-                || crtime.is_some_and(|t| self.needs_time_word(offset_of!(Self, crtime_extra), t)))
+    ) -> Option<u16> {
+        if !self.short_time_fields() {
+            return None;
+        }
+        // Test the furthest field first so one expansion covers the update.
+        crtime
+            .and_then(|t| self.time_expansion(offset_of!(Self, crtime_extra), t))
+            .or_else(|| atime.and_then(|t| self.time_expansion(offset_of!(Self, atime_extra), t)))
+            .or_else(|| mtime.and_then(|t| self.time_expansion(offset_of!(Self, mtime_extra), t)))
+            .or_else(|| ctime.and_then(|t| self.time_expansion(offset_of!(Self, ctime_extra), t)))
     }
 
     fn prepare_time_fields(&mut self, offset: usize, time: InodeTime) {
-        if self.needs_time_word(offset, time) {
-            let _ = self.try_expand_extra_isize(None);
+        if let Some(required) = self.time_expansion(offset, time) {
+            let _ = self.try_expand_extra_isize(required, None);
         }
     }
 
@@ -420,6 +428,7 @@ impl Inode {
     #[cold]
     pub(crate) fn try_expand_extra_isize(
         &mut self,
+        required: u16,
         overflow: Option<&mut XattrBlock>,
     ) -> Result<()> {
         let old = usize::from(self.extra_isize);
@@ -434,10 +443,11 @@ impl Inode {
         }
         // Build and validate the entire replacement before touching the inode.
         let mut candidate = [0; 128];
-        let dest = &mut candidate[usize::from(Self::EXTRA_ISIZE)..];
+        // Do not evict inline attributes to reserve unused future fields.
+        let dest = &mut candidate[usize::from(required)..];
         XattrEntries::from_inode_body(body)?.repack_body(None, dest, overflow)?;
         self.replace_xattr_body(&candidate[old..])?;
-        self.extra_isize = Self::EXTRA_ISIZE;
+        self.extra_isize = required;
         Ok(())
     }
 
@@ -950,12 +960,12 @@ mod tests {
             let epoch = Some(InodeTime::new(0x8000_0000, 0));
             let whole = Some(InodeTime::new(-1, 0));
             assert_eq!(
-                inode.inode.needs_time_expansion(None, epoch, None, None),
-                extra < 12
+                inode.inode.required_time_extension(None, epoch, None, None),
+                (extra < 12).then_some(12)
             );
             assert_eq!(
-                inode.inode.needs_time_expansion(None, None, None, whole),
-                extra < 20
+                inode.inode.required_time_extension(None, None, None, whole),
+                (extra < 20).then_some(20)
             );
             let body = vec![0x5a; 128 - usize::from(extra)];
             inode.inode.replace_xattr_body(&body).unwrap();

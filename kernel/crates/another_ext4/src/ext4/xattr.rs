@@ -419,7 +419,7 @@ impl Ext4 {
                     ..Default::default()
                 },
             };
-            if attr.needs_time_expansion(&inode.inode) {
+            if attr.required_time_extension(&inode.inode).is_some() {
                 let pending = if let Some(block) = &external {
                     let copy = Block::new(block.image.id, try_copy_bytes(&block.image.data)?);
                     Some((XattrBlock::new(copy), block.shared))
@@ -471,12 +471,13 @@ impl Ext4 {
     pub(super) fn expand_time_xattrs_locked(
         &self,
         inode: &mut InodeRef,
+        required: u16,
         attr: Option<&SetAttr>,
     ) -> Result<bool> {
         // First try packing inside the inode, without touching any external
-        // block. The normal setter handles this case in its original commit.
-        let mut expanded = inode.inode.as_ref().clone();
-        match expanded.try_expand_extra_isize(None) {
+        // block. The inode is a private copy and repacking only installs a
+        // complete image. Publish it with the caller's original transaction.
+        match inode.inode.try_expand_extra_isize(required, None) {
             Ok(()) => return Ok(false),
             Err(error) if error.code() == ErrCode::ENOTSUP => return Ok(false),
             Err(error) if error.code() == ErrCode::ENOSPC => {}
@@ -489,6 +490,7 @@ impl Ext4 {
             Err(error) if error.code() == ErrCode::ENOSPC => return Ok(false),
             Err(error) => return Err(error),
         };
+        let expanded = inode.inode.as_ref().clone();
         self.commit_expanded_time_image(transaction, inode, expanded, attr, None)
     }
 
@@ -518,7 +520,7 @@ impl Ext4 {
                 block.validate_inline()?;
                 (block, header.refcount() > 1)
             };
-            expanded.try_expand_extra_isize(Some(&mut block))?;
+            expanded.try_expand_extra_isize(Inode::EXTRA_ISIZE, Some(&mut block))?;
             self.prepare_xattr_image(&mut transaction, inode, block, shared, true)
         })();
         let image = match prepare {

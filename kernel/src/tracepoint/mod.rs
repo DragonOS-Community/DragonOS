@@ -21,9 +21,7 @@ pub use point::{
     TracePointFunc,
 };
 use system_error::SystemError;
-pub use trace_pipe::{
-    TraceCmdLineCache, TraceCmdLineCacheSnapshot, TracePipeRaw, TracePipeSnapshot,
-};
+pub use trace_pipe::{TraceCmdLineCache, TracePipeRaw, TracePipeSnapshot};
 
 pub(crate) use trace_pipe::{TraceEntryParser, TraceStamp};
 

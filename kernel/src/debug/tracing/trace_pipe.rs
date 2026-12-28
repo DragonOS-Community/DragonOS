@@ -312,12 +312,26 @@ impl KernFSCallback for SavedCmdlinesSizeCallBack {
         buf: &[u8],
         _offset: usize,
     ) -> Result<usize, SystemError> {
-        let max_record_str = String::from_utf8_lossy(buf);
-        let max_record: usize = max_record_str
-            .trim()
-            .parse()
-            .map_err(|_| SystemError::EINVAL)?;
-        super::TRACE_CMDLINE_CACHE.lock().set_max_record(max_record);
+        // Linux bounds saved_cmdlines_size by PID_MAX_DEFAULT.
+        const MAX_ENTRIES: usize = 32_768;
+        // Match kstrtoul_from_user's bounded input and optional final newline.
+        let input = &buf[..buf.len().min(usize::BITS as usize + 2)];
+        let input = input.split(|&b| b == 0).next().unwrap_or_default();
+        let input = input.strip_suffix(b"\n").unwrap_or(input);
+        let max_record = core::str::from_utf8(input)
+            .map_err(|_| SystemError::EINVAL)?
+            .parse::<usize>()
+            .map_err(|err| match err.kind() {
+                core::num::IntErrorKind::PosOverflow => SystemError::ERANGE,
+                _ => SystemError::EINVAL,
+            })?;
+        if !(1..=MAX_ENTRIES).contains(&max_record) {
+            return Err(SystemError::EINVAL);
+        }
+        // Swap under the lock and release the previous storage after unlocking.
+        let replacement = TraceCmdLineCache::new(max_record);
+        let old = core::mem::replace(&mut *super::TRACE_CMDLINE_CACHE.lock(), replacement);
+        drop(old);
         Ok(buf.len())
     }
 
@@ -341,42 +355,25 @@ pub struct SavedCmdlinesSnapshotCallBack;
 
 impl KernFSCallback for SavedCmdlinesSnapshotCallBack {
     fn open(&self, mut data: KernCallbackData) -> Result<(), SystemError> {
-        let pri_data = data.file_private_data_mut();
-        let snapshot = super::TRACE_CMDLINE_CACHE.lock().snapshot();
-        pri_data.replace(KernFilePrivateData::TraceSavedCmdlines(snapshot));
+        let text = TraceCmdLineCache::try_copy(&super::TRACE_CMDLINE_CACHE)?.format_text()?;
+        data.file_private_data_mut()
+            .replace(KernFilePrivateData::DebugTextSnapshot(text));
         Ok(())
     }
 
     fn read(
         &self,
-        mut data: KernCallbackData,
+        data: KernCallbackData,
         buf: &mut [u8],
-        _offset: usize,
+        offset: usize,
     ) -> Result<usize, SystemError> {
-        let pri_data = data.file_private_data_mut().as_mut().unwrap();
-        let snapshot = pri_data.trace_saved_cmdlines().unwrap();
-
-        let mut copy_len = 0;
-        let mut peek_flag = false;
-        loop {
-            if let Some((pid, cmdline)) = snapshot.peek() {
-                let record_str = format!("{} {}\n", pid, String::from_utf8_lossy(cmdline));
-                if copy_len + record_str.len() > buf.len() {
-                    break;
-                }
-                let len = record_str.len();
-                buf[copy_len..copy_len + len].copy_from_slice(record_str.as_bytes());
-                copy_len += len;
-                peek_flag = true;
-            }
-            if peek_flag {
-                snapshot.pop(); // Remove the record after reading
-                peek_flag = false;
-            } else {
-                break; // No more records to read
-            }
-        }
-        Ok(copy_len)
+        let Some(KernFilePrivateData::DebugTextSnapshot(text)) = data.file_private_data() else {
+            return Err(SystemError::EINVAL);
+        };
+        let remaining = text.as_bytes().get(offset..).unwrap_or_default();
+        let len = buf.len().min(remaining.len());
+        buf[..len].copy_from_slice(&remaining[..len]);
+        Ok(len)
     }
 
     fn write(

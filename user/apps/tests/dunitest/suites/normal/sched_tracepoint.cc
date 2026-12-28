@@ -22,6 +22,7 @@
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/ioctl.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -248,6 +249,71 @@ void* sibling_exec_thread(void* arg) {
 }
 
 }  // namespace
+
+TEST(SyscallTracepoint, SavedCmdlinesKeepsLatestNameAcrossShortReads) {
+    char root[128] = {};
+    snprintf(root, sizeof(root), "/tmp/saved_comm_%d", getpid());
+    ASSERT_EQ(0, mkdir(root, 0755));
+    DebugfsMount guard(root);
+    ASSERT_TRUE(mount_debugfs(root));
+    guard.mark_mounted();
+    const std::string tracing = std::string(root) + "/tracing/";
+    const std::string enable = tracing + "events/syscalls/sys_enter_openat/enable";
+    ASSERT_TRUE(write_file(enable.c_str(), "1"));
+    guard.arm_enable(enable.c_str());
+
+    // Use a child so the test runner keeps its own comm.
+    pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        for (const char* name : {"old", "new name/path"}) {
+            if (prctl(PR_SET_NAME, name, 0, 0, 0) != 0) _exit(1);
+            int fd = open("/dev/null", O_RDONLY);
+            if (fd < 0) _exit(2);
+            close(fd);
+        }
+        _exit(0);
+    }
+    int status;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(0, WEXITSTATUS(status));
+    ASSERT_TRUE(write_file(enable.c_str(), "0"));
+
+    const std::string path = tracing + "saved_cmdlines";
+    const std::string names = read_all(path.c_str(), 1);
+    EXPECT_EQ(names, read_all(path.c_str()));
+    EXPECT_EQ(std::string::npos, names.find('\0'));
+    const std::string pid = std::to_string(child);
+    const std::string lines = "\n" + names;
+    const std::string key = "\n" + pid + " ";
+    const size_t pos = lines.find(key);
+    ASSERT_NE(std::string::npos, pos);
+    EXPECT_EQ(pos, lines.find(key + "new name/path\n"));
+    EXPECT_EQ(std::string::npos, lines.find(key, pos + 1));
+
+    const std::string trace = read_all((tracing + "trace").c_str());
+    EXPECT_NE(std::string::npos, trace.find("new name/path-" + pid + " "));
+
+    const std::string size = tracing + "saved_cmdlines_size";
+    const std::string original = read_all(size.c_str());
+    ASSERT_FALSE(original.empty());
+    const struct {
+        const char* input;
+        int error;
+    } invalid[] = {{"0", EINVAL}, {"32769", EINVAL}, {" 1", EINVAL},
+                   {"1\n\n", EINVAL}, {"18446744073709551616", ERANGE}};
+    for (const auto& entry : invalid) {
+        int fd = open(size.c_str(), O_WRONLY);
+        ASSERT_GE(fd, 0);
+        EXPECT_EQ(-1, write(fd, entry.input, strlen(entry.input)));
+        EXPECT_EQ(entry.error, errno);
+        close(fd);
+    }
+    EXPECT_EQ(names, read_all(path.c_str()));
+    EXPECT_TRUE(write_file(size.c_str(), original.c_str()));
+    EXPECT_TRUE(read_all(path.c_str()).empty());
+}
 
 TEST(SyscallTracepoint, OpenatRecordsItsOwnCalls) {
     char root[128] = {};

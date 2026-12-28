@@ -61,13 +61,23 @@ pub(crate) fn try_fatal_stop_others() {
         return;
     }
     let vector = crate::arch::interrupt::ipi::IPI_NUM_STOP_CPU.data() as u8;
-    // Fixed, physical, edge-triggered, all excluding self. No target mask or
-    // CPU registry is needed, and completion/acknowledgement is never awaited.
-    let low = u32::from(vector) | (1 << 14) | (3 << 18);
-    if base & (1 << 10) != 0 {
-        unsafe { try_wrmsr(x86::msr::IA32_X2APIC_ICR, u64::from(low)) };
-    } else {
-        xapic::try_fatal_broadcast(low);
+    let broadcast = |delivery| {
+        // Physical, edge-triggered, all excluding self.
+        let low = delivery | (1u32 << 14) | (3u32 << 18);
+        if base & (1 << 10) != 0 {
+            unsafe { try_wrmsr(x86::msr::IA32_X2APIC_ICR, u64::from(low)) };
+        } else {
+            xapic::try_fatal_broadcast(low);
+        }
+    };
+    broadcast(u32::from(vector));
+
+    // A peer may never re-enable interrupts. Arm the stackless receiver
+    // only after attempting STOP, then escalate without waiting on a clock
+    // or on acknowledgements from potentially stalled CPUs.
+    #[cfg(not(feature = "pvm"))]
+    if crate::arch::interrupt::trap::arm_fatal_nmi() {
+        broadcast((DeliveryMode::NMI as u32) << 8);
     }
 }
 

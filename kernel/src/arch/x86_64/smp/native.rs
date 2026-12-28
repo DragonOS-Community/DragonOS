@@ -114,6 +114,18 @@ impl X86_64SMPArch {
         // AP startup loads this CR3 directly. Do not rely on active_cpus or
         // loaded-mm tracking, and never wait for remote CPUs under MM locks.
         gather.finish();
+
+        // An all-but-self NMI must not reach an AP still installing its IDT
+        // or TSS. Failed bringup keeps the fixed-vector-only fallback.
+        let manager = smp_cpu_manager();
+        if manager.present_cpus_count() > 1
+            && manager
+                .present_cpus()
+                .iter_cpu()
+                .all(|cpu| manager.is_online_cpu(cpu))
+        {
+            crate::arch::interrupt::trap::enable_fatal_nmi();
+        }
         return Ok(());
     }
 

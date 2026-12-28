@@ -15,6 +15,25 @@ impl ProcessManager {
         loop {
             #[cfg(all(feature = "panic_selftest", not(feature = "pvm")))]
             if crate::debug::panic::PANIC_IN_IDLE.load(core::sync::atomic::Ordering::Acquire) {
+                // One idle peer cannot take a maskable STOP or poll a TLB request.
+                // The other idle CPUs still race to publish the terminal panic.
+                use core::sync::atomic::{AtomicBool, Ordering};
+                static PARKED: AtomicBool = AtomicBool::new(false);
+                // Leave room for both the init thread and a panic initiator.
+                let manager = crate::smp::cpu::smp_cpu_manager();
+                if manager.present_cpus_count() > 2
+                    && manager
+                        .present_cpus()
+                        .iter_cpu()
+                        .all(|cpu| manager.is_online_cpu(cpu))
+                {
+                    let _irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
+                    if !PARKED.swap(true, Ordering::AcqRel) {
+                        loop {
+                            spin_loop();
+                        }
+                    }
+                }
                 panic!("idle panic selftest");
             }
             if !CurrentIrqArch::is_irq_enabled() {

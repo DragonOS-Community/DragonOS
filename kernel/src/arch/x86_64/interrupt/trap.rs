@@ -81,12 +81,52 @@ bitflags! {
     }
 }
 
+#[cfg(not(feature = "pvm"))]
+mod terminal_nmi {
+    use core::sync::atomic::{AtomicU8, Ordering};
+
+    const READY: u8 = 1;
+    const STOPPING: u8 = 2;
+    static STATE: AtomicU8 = AtomicU8::new(0);
+
+    pub(in crate::arch::x86_64) fn enable_fatal_nmi() {
+        STATE.store(READY, Ordering::Release);
+    }
+
+    pub(in crate::arch::x86_64) fn arm_fatal_nmi() -> bool {
+        STATE
+            .compare_exchange(READY, STOPPING, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    // The interrupt gate has cleared IF. After hardware frame delivery, avoid
+    // any further stack use, GS access, RCU entry or logging on terminal NMIs.
+    #[unsafe(naked)]
+    pub(super) unsafe extern "C" fn entry() -> ! {
+        core::arch::naked_asm!(
+            "cmp byte ptr [rip + {state}], {stopping}",
+            "jne {normal}",
+            "2: hlt",
+            "jmp 2b",
+            state = sym STATE,
+            stopping = const STOPPING,
+            normal = sym super::trap_nmi,
+        );
+    }
+}
+
+#[cfg(not(feature = "pvm"))]
+pub(in crate::arch::x86_64) use terminal_nmi::{arm_fatal_nmi, enable_fatal_nmi};
+
 #[inline(never)]
 pub fn arch_trap_init() -> Result<(), SystemError> {
     unsafe {
         set_intr_gate(0, 0, VirtAddr::new(trap_divide_error as usize));
         set_intr_gate(1, 0, VirtAddr::new(trap_debug as usize));
+        #[cfg(feature = "pvm")]
         set_intr_gate(2, 0, VirtAddr::new(trap_nmi as usize));
+        #[cfg(not(feature = "pvm"))]
+        set_intr_gate(2, 0, VirtAddr::new(terminal_nmi::entry as usize));
         // #BP must enter with maskable interrupts disabled. Uprobe teardown
         // uses a synchronous IPI as the grace point between restoring the
         // opcode and removing its hit-table entry; a trap gate could

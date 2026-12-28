@@ -99,6 +99,7 @@ impl IrqFlagsGuard {
 }
 
 impl Drop for IrqFlagsGuard {
+    #[inline]
     fn drop(&mut self) {
         compiler_fence(Ordering::SeqCst);
         // A nested caller may have explicitly enabled IRQs. Restore both states.

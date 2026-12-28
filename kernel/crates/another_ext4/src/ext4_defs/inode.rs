@@ -7,10 +7,11 @@
 
 use super::crc::*;
 use super::AsBytes;
-use super::{ExtentNode, ExtentNodeMut, MetadataChecksumSeed};
+use super::{ExtentNode, ExtentNodeMut, MetadataChecksumSeed, XattrEntries, XattrHeader};
 use crate::constants::*;
 use crate::prelude::*;
 use crate::FileType;
+use core::mem::offset_of;
 use core::num::NonZeroU64;
 
 bitflags! {
@@ -92,6 +93,58 @@ pub struct Linux2 {
     l_checksum_lo: u16,
     /// Reserved.
     l_reserved: u16,
+}
+
+/// The two words of an ext4 timestamp. Keep the epoch and fraction together
+/// even when the value is pending in an inode cache or writeback request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InodeTime {
+    base: u32,
+    extra: u32,
+}
+
+impl InodeTime {
+    const MIN: i64 = i32::MIN as i64;
+    const MAX: i64 = (3i64 << 32) + i32::MAX as i64;
+
+    /// Encode a normalized timestamp, applying Linux timestamp_truncate at
+    /// both limits. Disk reads bypass this truncation.
+    pub fn new(seconds: i64, nanos: u32) -> Self {
+        let seconds = seconds.clamp(Self::MIN, Self::MAX);
+        let nanos = if seconds == Self::MIN || seconds == Self::MAX {
+            0
+        } else {
+            nanos
+        };
+        let epoch = (seconds - seconds as i32 as i64) >> 32;
+        Self {
+            base: seconds as u32,
+            extra: (nanos << 2) | epoch as u32,
+        }
+    }
+
+    pub fn seconds(self) -> i64 {
+        self.base as i32 as i64 + (i64::from(self.extra & 3) << 32)
+    }
+
+    pub fn nanos(self) -> u32 {
+        self.extra >> 2
+    }
+
+    fn write(self, base: &mut u32, extra: &mut u32, extended: bool) {
+        if extended {
+            *base = self.base;
+            *extra = self.extra;
+        } else {
+            *base = self.seconds().clamp(i32::MIN as i64, i32::MAX as i64) as u32;
+        }
+    }
+}
+
+impl From<u32> for InodeTime {
+    fn from(seconds: u32) -> Self {
+        Self::new(seconds.into(), 0)
+    }
 }
 
 /// The I-node Structure.
@@ -199,7 +252,7 @@ impl Default for Inode {
             },
             // extra_isize = bytes of extended inode fields beyond the 128-byte base.
             // Our defined fields end at projid (offset 160), so 160 - 128 = 32.
-            extra_isize: 32,
+            extra_isize: Self::EXTRA_ISIZE,
             checksum_hi: 0,
             ctime_extra: 0,
             mtime_extra: 0,
@@ -325,28 +378,99 @@ impl Inode {
         self.size_hi = (size >> 32) as u32;
     }
 
-    pub fn atime(&self) -> u32 {
-        self.atime
+    fn stores_word(&self, offset: usize) -> bool {
+        offset + size_of::<u32>() <= 128 + usize::from(self.extra_isize)
     }
 
-    pub fn set_atime(&mut self, atime: u32) {
-        self.atime = atime;
+    const EXTRA_ISIZE: u16 = 32;
+
+    fn prepare_time_fields(&mut self) {
+        if self.extra_isize < Self::EXTRA_ISIZE {
+            self.try_expand_extra_isize();
+        }
     }
 
-    pub fn ctime(&self) -> u32 {
-        self.ctime
+    // Match ext4_try_to_expand_extra_isize for unused space and inline
+    // attributes. Never allocate an external block from a timestamp setter.
+    #[cold]
+    fn try_expand_extra_isize(&mut self) {
+        let old = usize::from(self.extra_isize);
+        // The high checksum word can be stale when the extra size is zero.
+        if self.to_bytes()[128 + old.max(4)..].iter().all(|&b| b == 0) {
+            self.extra_isize = Self::EXTRA_ISIZE;
+            return;
+        }
+        let Ok(body) = self.xattr_body() else { return };
+        if !body.starts_with(&XattrHeader::XATTR_MAGIC.to_le_bytes()) {
+            return;
+        }
+        // Build and validate the entire replacement before touching the inode.
+        let mut candidate = [0; 128];
+        let dest = &mut candidate[usize::from(Self::EXTRA_ISIZE)..];
+        if XattrEntries::from_inode_body(body)
+            .and_then(|entries| entries.repack_body(None, dest))
+            .is_ok()
+            && self.replace_xattr_body(&candidate[old..]).is_ok()
+        {
+            self.extra_isize = Self::EXTRA_ISIZE;
+        }
     }
 
-    pub fn set_ctime(&mut self, ctime: u32) {
-        self.ctime = ctime;
+    fn read_time(&self, base: u32, extra: u32, offset: usize) -> InodeTime {
+        InodeTime {
+            base,
+            extra: if self.stores_word(offset) { extra } else { 0 },
+        }
     }
 
-    pub fn mtime(&self) -> u32 {
-        self.mtime
+    pub fn atime(&self) -> InodeTime {
+        self.read_time(self.atime, self.atime_extra, offset_of!(Self, atime_extra))
     }
 
-    pub fn set_mtime(&mut self, mtime: u32) {
-        self.mtime = mtime;
+    pub fn set_atime(&mut self, time: InodeTime) {
+        self.prepare_time_fields();
+        let extended = self.stores_word(offset_of!(Self, atime_extra));
+        time.write(&mut self.atime, &mut self.atime_extra, extended);
+    }
+
+    pub fn ctime(&self) -> InodeTime {
+        self.read_time(self.ctime, self.ctime_extra, offset_of!(Self, ctime_extra))
+    }
+
+    pub fn set_ctime(&mut self, time: InodeTime) {
+        self.prepare_time_fields();
+        let extended = self.stores_word(offset_of!(Self, ctime_extra));
+        time.write(&mut self.ctime, &mut self.ctime_extra, extended);
+    }
+
+    pub fn mtime(&self) -> InodeTime {
+        self.read_time(self.mtime, self.mtime_extra, offset_of!(Self, mtime_extra))
+    }
+
+    pub fn set_mtime(&mut self, time: InodeTime) {
+        self.prepare_time_fields();
+        let extended = self.stores_word(offset_of!(Self, mtime_extra));
+        time.write(&mut self.mtime, &mut self.mtime_extra, extended);
+    }
+
+    pub fn crtime(&self) -> InodeTime {
+        if !self.stores_word(offset_of!(Self, crtime)) {
+            return InodeTime::default();
+        }
+        self.read_time(
+            self.crtime,
+            self.crtime_extra,
+            offset_of!(Self, crtime_extra),
+        )
+    }
+
+    pub fn set_crtime(&mut self, time: InodeTime) {
+        self.prepare_time_fields();
+        if !self.stores_word(offset_of!(Self, crtime)) {
+            return;
+        }
+        let extended = self.stores_word(offset_of!(Self, crtime_extra));
+        time.write(&mut self.crtime, &mut self.crtime_extra, extended);
     }
 
     pub fn dtime(&self) -> u32 {
@@ -370,26 +494,6 @@ impl Inode {
     /// checksum before persisting the inode.
     pub fn set_next_orphan(&mut self, next: InodeId) {
         self.dtime = next;
-    }
-
-    // On older inode layouts the same bytes may hold an xattr header.
-    fn stores_crtime(&self) -> bool {
-        core::mem::offset_of!(Self, crtime) + size_of::<u32>()
-            <= 128 + usize::from(self.extra_isize)
-    }
-
-    pub fn crtime(&self) -> u32 {
-        if self.stores_crtime() {
-            self.crtime
-        } else {
-            0
-        }
-    }
-
-    pub fn set_crtime(&mut self, crtime: u32) {
-        if self.stores_crtime() {
-            self.crtime = crtime;
-        }
     }
 
     /// Get the number of 512-byte blocks (`INODE_BLOCK_SIZE`) used by the inode.
@@ -600,6 +704,21 @@ impl InodeRef {
         Self { id, inode }
     }
 
+    /// Verify the original checksum before a timestamp write may move
+    /// inline attributes or activate the high checksum word.
+    pub(crate) fn validate_extra_fields(
+        &self,
+        seed: impl FnOnce() -> Option<MetadataChecksumSeed>,
+    ) -> Result<()> {
+        self.inode.xattr_body()?;
+        if self.inode.extra_isize < Inode::EXTRA_ISIZE
+            && seed().is_some_and(|seed| !self.verify_checksum(seed))
+        {
+            return Err(Ext4Error::new(ErrCode::EIO));
+        }
+        Ok(())
+    }
+
     pub fn set_checksum(&mut self, seed: MetadataChecksumSeed) {
         let checksum = self.calculated_checksum(seed);
         self.inode.osd2.l_checksum_lo = checksum as u16;
@@ -647,10 +766,10 @@ impl InodeRef {
 pub struct FileAttr {
     pub ino: InodeId,
     pub size: u64,
-    pub atime: u32,
-    pub mtime: u32,
-    pub ctime: u32,
-    pub crtime: u32,
+    pub atime: InodeTime,
+    pub mtime: InodeTime,
+    pub ctime: InodeTime,
+    pub crtime: InodeTime,
     pub blocks: u64,
     pub ftype: FileType,
     pub perm: InodeMode,
@@ -720,6 +839,109 @@ mod tests {
         assert_eq!(handle.mount_id.get(), 7);
         assert_eq!(handle.inode_id, 37);
         assert_eq!(handle.generation, 91);
+    }
+
+    #[test]
+    fn inode_times_match_linux_epoch_words() {
+        let mut inode = Inode::default();
+        for (seconds, nanos, base, extra) in [
+            (-1, 123_456_789, u32::MAX, 0x1d6f_3454),
+            (0x7fff_ffff, 999_999_999, 0x7fff_ffff, 0xee6b_27fc),
+            (0x8000_0000, 1, 0x8000_0000, 5),
+            (0x1_8000_0000, 0, 0x8000_0000, 2),
+            (0x2_8000_0000, 0, 0x8000_0000, 3),
+        ] {
+            inode.set_mtime(InodeTime::new(seconds, nanos));
+            assert_eq!((inode.mtime, inode.mtime_extra), (base, extra));
+            assert_eq!(
+                (inode.mtime().seconds(), inode.mtime().nanos()),
+                (seconds, nanos)
+            );
+        }
+        inode.set_mtime(123.into());
+        assert_eq!(inode.mtime_extra, 0);
+        for (input, seconds) in [
+            (i64::MIN, -0x8000_0000),
+            (-0x8000_0000, -0x8000_0000),
+            (0x3_7fff_ffff, 0x3_7fff_ffff),
+            (i64::MAX, 0x3_7fff_ffff),
+        ] {
+            let time = InodeTime::new(input, 1);
+            assert_eq!((time.seconds(), time.nanos()), (seconds, 0));
+        }
+        inode.mtime = 0x8000_0000;
+        inode.mtime_extra = 4;
+        assert_eq!(inode.mtime().nanos(), 1);
+    }
+
+    #[test]
+    fn activating_unused_time_fields_preserves_checksum_rules() {
+        let seed = MetadataChecksumSeed::from_uuid(b"0123456789abcdef");
+        let mut inode = InodeRef::new(
+            42,
+            Box::new(Inode {
+                extra_isize: 0,
+                checksum_hi: 0x1234,
+                ..Inode::default()
+            }),
+        );
+        inode.set_checksum(seed);
+        inode.inode.mtime = 1;
+        assert!(inode.validate_extra_fields(|| Some(seed)).is_err());
+        inode.inode.mtime = 0;
+        inode.validate_extra_fields(|| Some(seed)).unwrap();
+        assert_eq!(inode.inode.extra_isize, 0);
+        let time = InodeTime::new(-1, 123);
+        inode.inode.set_mtime(time);
+        inode.set_checksum(seed);
+        assert_eq!(inode.inode.mtime(), time);
+        assert!(inode.verify_checksum(seed));
+    }
+
+    #[test]
+    fn timestamp_fields_stop_before_inline_xattrs() {
+        let seed = MetadataChecksumSeed::from_uuid(b"0123456789abcdef");
+        let time = InodeTime::new(0x8000_0000, 999_999_999);
+        let mut empty = Inode {
+            extra_isize: 4,
+            ..Inode::default()
+        };
+        empty.set_mtime(time);
+        assert_eq!(empty.mtime(), time);
+        for extra in [4, 8, 12, 16, 20, 24] {
+            let mut inode = InodeRef::new(
+                42,
+                Box::new(Inode {
+                    extra_isize: extra,
+                    ..Inode::default()
+                }),
+            );
+            let body = vec![0x5a; 128 - usize::from(extra)];
+            inode.inode.replace_xattr_body(&body).unwrap();
+            inode.inode.set_atime(time);
+            inode.inode.set_mtime(time);
+            inode.inode.set_ctime(time);
+            inode.inode.set_crtime(time);
+            let whole = InodeTime::new(i32::MAX.into(), 0);
+            for (value, end) in [
+                (inode.inode.ctime(), 8),
+                (inode.inode.mtime(), 12),
+                (inode.inode.atime(), 16),
+            ] {
+                assert_eq!(value, if extra >= end { time } else { whole });
+            }
+            assert_eq!(
+                inode.inode.crtime(),
+                match extra {
+                    24 => time,
+                    20 => whole,
+                    _ => InodeTime::default(),
+                }
+            );
+            inode.set_checksum(seed);
+            assert!(inode.verify_checksum(seed));
+            assert_eq!(inode.inode.xattr_body().unwrap(), body);
+        }
     }
 
     #[test]
@@ -1067,10 +1289,10 @@ mod tests {
             let attr = FileAttr {
                 ino: 123,
                 size: 0,
-                atime: 0,
-                mtime: 0,
-                ctime: 0,
-                crtime: 0,
+                atime: InodeTime::default(),
+                mtime: InodeTime::default(),
+                ctime: InodeTime::default(),
+                crtime: InodeTime::default(),
                 blocks: 0,
                 ftype: FileType::CharacterDev,
                 perm: InodeMode::ALL_RW,
@@ -1089,10 +1311,10 @@ mod tests {
             let attr = FileAttr {
                 ino: 456,
                 size: 1024,
-                atime: 0,
-                mtime: 0,
-                ctime: 0,
-                crtime: 0,
+                atime: InodeTime::default(),
+                mtime: InodeTime::default(),
+                ctime: InodeTime::default(),
+                crtime: InodeTime::default(),
                 blocks: 2,
                 ftype: FileType::RegularFile,
                 perm: InodeMode::ALL_RW,

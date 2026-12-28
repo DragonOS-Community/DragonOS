@@ -1235,6 +1235,43 @@ TEST(Ext4InodeIdentity, DeletedFdSupportsTruncateAndFallocate) {
     ASSERT_NO_FATAL_FAILURE(fs.Unmount());
 }
 
+TEST(Ext4InodeIdentity, SubsecondUpdateSurvivesReadOnlyRemount) {
+    LoopExt4 fs;
+    ASSERT_NO_FATAL_FAILURE(fs.SetUp());
+    ASSERT_NO_FATAL_FAILURE(fs.Mount());
+
+    const std::string path = fs.mount_point() + "/subsecond";
+    int fd = open(path.c_str(), O_CREAT | O_EXCL | O_RDWR, 0644);
+    ASSERT_GE(fd, 0) << strerror(errno);
+    EXPECT_EQ(1, write(fd, "x", 1)) << strerror(errno);
+
+    // Exercise signed seconds and the first extended epoch in the same inode.
+    const timespec initial[2] = {{-1, 123456789}, {2147483648LL, 1}};
+    const timespec update[2] = {{0, UTIME_OMIT}, {initial[1].tv_sec, 987654321}};
+    EXPECT_EQ(0, utimensat(AT_FDCWD, path.c_str(), initial, 0)) << strerror(errno);
+    EXPECT_EQ(0, utimensat(AT_FDCWD, path.c_str(), update, 0)) << strerror(errno);
+
+    auto check_times = [&](const struct stat& st) {
+        EXPECT_EQ(initial[0].tv_sec, st.st_atim.tv_sec);
+        EXPECT_EQ(initial[0].tv_nsec, st.st_atim.tv_nsec);
+        EXPECT_EQ(update[1].tv_sec, st.st_mtim.tv_sec);
+        EXPECT_EQ(update[1].tv_nsec, st.st_mtim.tv_nsec);
+    };
+    struct stat cached {};
+    EXPECT_EQ(0, fstat(fd, &cached)) << strerror(errno);
+    check_times(cached);
+    EXPECT_EQ(0, fsync(fd)) << strerror(errno);
+    ASSERT_EQ(0, close(fd)) << strerror(errno);
+
+    ASSERT_NO_FATAL_FAILURE(fs.Unmount());
+    ASSERT_NO_FATAL_FAILURE(fs.Rebind());
+    ASSERT_NO_FATAL_FAILURE(fs.Mount(MS_RDONLY));
+    struct stat persisted {};
+    ASSERT_EQ(0, stat(path.c_str(), &persisted)) << strerror(errno);
+    check_times(persisted);
+    ASSERT_NO_FATAL_FAILURE(fs.Unmount());
+}
+
 TEST(Ext4InodeIdentity, ReadAtimeIsImmediatelyVisibleAndPersistsAfterFsync) {
     LoopExt4 fs;
     ASSERT_NO_FATAL_FAILURE(fs.SetUp());

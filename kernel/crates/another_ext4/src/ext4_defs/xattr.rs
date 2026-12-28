@@ -288,6 +288,15 @@ impl<'a> XattrEntries<'a> {
         value: Option<&[u8]>,
         body: &mut [u8],
     ) -> Result<()> {
+        self.repack_body(Some((name, value)), body)
+    }
+
+    /// Repack into a zeroed candidate, optionally changing one entry.
+    pub(crate) fn repack_body(
+        &self,
+        change: Option<(&[u8], Option<&[u8]>)>,
+        body: &mut [u8],
+    ) -> Result<()> {
         self.check_repackable()?;
         let (magic, data) = body
             .split_at_mut_checked(4)
@@ -315,7 +324,9 @@ impl<'a> XattrEntries<'a> {
         let mut pos = self.first;
         while let Some(mut entry) = XattrEntry::read_at(self.data, pos)? {
             pos += entry.used_size();
-            let bytes = if entry.compare_name(name).is_eq() {
+            let bytes = if let Some((_, value)) =
+                change.filter(|(name, _)| entry.compare_name(name).is_eq())
+            {
                 found = true;
                 let Some(value) = value else { continue };
                 entry.hash = 0;
@@ -328,7 +339,7 @@ impl<'a> XattrEntries<'a> {
             };
             write_entry(entry, bytes)?;
         }
-        if let Some(value) = value.filter(|_| !found) {
+        if let Some((name, Some(value))) = change.filter(|_| !found) {
             write_entry(XattrEntry::new(name, value.len(), 0), value)?;
         }
         if next != 0 {

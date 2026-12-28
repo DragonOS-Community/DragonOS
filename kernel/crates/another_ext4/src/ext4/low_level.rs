@@ -62,8 +62,8 @@ pub struct DelallocAppendBlockWriteback<'a> {
     pub offset: usize,
     pub payload: &'a [u8],
     pub durable_eof: u64,
-    pub mtime: Option<u32>,
-    pub ctime: Option<u32>,
+    pub mtime: Option<InodeTime>,
+    pub ctime: Option<InodeTime>,
 }
 
 /// Data and inode metadata which a production append capability publishes.
@@ -74,8 +74,8 @@ pub struct DelallocAppendBlockWriteback<'a> {
 pub struct DelallocAppendBlockPublication<'a> {
     pub payload: &'a [u8],
     pub durable_eof: u64,
-    pub mtime: Option<u32>,
-    pub ctime: Option<u32>,
+    pub mtime: Option<InodeTime>,
+    pub ctime: Option<InodeTime>,
 }
 
 #[derive(Clone, Copy)]
@@ -270,14 +270,14 @@ pub struct SetAttr {
     pub gid: Option<u32>,
     /// 64-bit file size
     pub size: Option<u64>,
-    /// 32-bit access time in seconds
-    pub atime: Option<u32>,
-    /// 32-bit modify time in seconds
-    pub mtime: Option<u32>,
-    /// 32-bit change time in seconds
-    pub ctime: Option<u32>,
-    /// 32-bit create time in seconds
-    pub crtime: Option<u32>,
+    /// Inode access time
+    pub atime: Option<InodeTime>,
+    /// Inode modify time
+    pub mtime: Option<InodeTime>,
+    /// Inode change time
+    pub ctime: Option<InodeTime>,
+    /// Inode create time
+    pub crtime: Option<InodeTime>,
 }
 
 #[derive(Clone, Copy)]
@@ -1760,7 +1760,7 @@ impl Ext4 {
         reservation: &mut DelallocAppendBlockReservation,
         payload: &[u8],
         durable_eof: u64,
-        mtime: Option<u32>,
+        mtime: Option<InodeTime>,
     ) -> DelallocAppendBlockSubmitOutcome {
         self.submit_delalloc_append_block_authorized_with_times(
             authority,
@@ -1780,8 +1780,8 @@ impl Ext4 {
         reservation: &mut DelallocAppendBlockReservation,
         payload: &[u8],
         durable_eof: u64,
-        mtime: Option<u32>,
-        ctime: Option<u32>,
+        mtime: Option<InodeTime>,
+        ctime: Option<InodeTime>,
     ) -> DelallocAppendBlockSubmitOutcome {
         self.submit_delalloc_append_block_authorized_with_pool(
             authority,
@@ -1849,7 +1849,7 @@ impl Ext4 {
         reservation: &mut DelallocAppendBlockReservation,
         payload: &[u8],
         durable_eof: u64,
-        mtime: Option<u32>,
+        mtime: Option<InodeTime>,
     ) -> DelallocAppendBlockSubmitOutcome {
         let payload = reservation
             .lease
@@ -2477,7 +2477,7 @@ impl Ext4 {
         &self,
         receipt: &mut DelallocMappedWriteback,
         data: &[u8],
-        mtime: Option<u32>,
+        mtime: Option<InodeTime>,
     ) -> Result<()> {
         if !receipt.active || data.len() != BLOCK_SIZE {
             return Err(Ext4Error::new(ErrCode::EINVAL));
@@ -2915,8 +2915,9 @@ impl Ext4 {
     /// reservations. Publication and its exact lease debit share this view.
     pub fn getattr_for_stat(&self, id: InodeId) -> Result<FileAttr> {
         let _view = self.metadata_mutation_barrier.try_read_view()?;
-        let (attr, generation) = self.read_attr_snapshot(id)?;
-        Self::stat_file_attr(attr, generation, &self.alloc_lock.lock())
+        let (mut attr, generation) = self.read_attr_snapshot(id)?;
+        Self::add_reserved_blocks(&mut attr, generation, &self.alloc_lock.lock())?;
+        Ok(attr)
     }
 
     /// Attributes for operations that do not report delayed allocation
@@ -2957,14 +2958,15 @@ impl Ext4 {
     /// Cache-only precise stat. Keep the read view through reservation lookup.
     pub fn getattr_for_stat_cached(&self, id: InodeId) -> Result<Option<FileAttr>> {
         let _view = self.metadata_mutation_barrier.try_read_view()?;
-        let Some((attr, generation)) = self.try_cached_attr_snapshot(id)? else {
+        let Some((mut attr, generation)) = self.try_cached_attr_snapshot(id)? else {
             return Ok(None);
         };
         let allocation = self
             .alloc_lock
             .try_lock()
             .ok_or_else(|| Ext4Error::new(ErrCode::EAGAIN))?;
-        Self::stat_file_attr(attr, generation, &allocation).map(Some)
+        Self::add_reserved_blocks(&mut attr, generation, &allocation)?;
+        Ok(Some(attr))
     }
 
     // The caller holds the metadata read view. Misses never fill the cache.
@@ -2996,17 +2998,17 @@ impl Ext4 {
         Ok((Self::file_attr_at(id, inode), inode.generation()))
     }
 
-    fn stat_file_attr(
-        mut attr: FileAttr,
+    fn add_reserved_blocks(
+        attr: &mut FileAttr,
         generation: u32,
         allocation: &super::AllocationState,
-    ) -> Result<FileAttr> {
+    ) -> Result<()> {
         let data_blocks = allocation.inode_reserved_data_blocks(attr.ino, generation)?;
         attr.blocks = data_blocks
             .checked_mul((BLOCK_SIZE / INODE_BLOCK_SIZE) as u64)
             .and_then(|sectors| attr.blocks.checked_add(sectors))
             .ok_or_else(|| Ext4Error::new(ErrCode::ERANGE))?;
-        Ok(attr)
+        Ok(())
     }
 
     fn file_attr(inode: &InodeRef) -> FileAttr {
@@ -3331,9 +3333,9 @@ impl Ext4 {
         &self,
         id: InodeId,
         size: Option<u64>,
-        atime: Option<u32>,
-        mtime: Option<u32>,
-        ctime: Option<u32>,
+        atime: Option<InodeTime>,
+        mtime: Option<InodeTime>,
+        ctime: Option<InodeTime>,
     ) -> Result<()> {
         self.ensure_mutable()?;
         let _metadata_guard = self.lock_transactional_metadata_mutation()?;
@@ -3371,7 +3373,12 @@ impl Ext4 {
     /// **without** allocating any blocks.
     ///
     /// Call this after successful page-cache write to finalise the new file size.
-    pub fn commit_inode_size(&self, id: InodeId, size: u64, mtime: Option<u32>) -> Result<()> {
+    pub fn commit_inode_size(
+        &self,
+        id: InodeId,
+        size: u64,
+        mtime: Option<InodeTime>,
+    ) -> Result<()> {
         self.commit_inode_metadata(id, Some(size), None, mtime, None)
     }
 
@@ -5004,10 +5011,10 @@ mod tests {
         inode.set_gid(0x23456);
         inode.set_size(0x1_0000_0020);
         inode.set_block_count(17);
-        inode.set_atime(11);
-        inode.set_mtime(12);
-        inode.set_ctime(13);
-        inode.set_crtime(14);
+        inode.set_atime(11.into());
+        inode.set_mtime(12.into());
+        inode.set_ctime(13.into());
+        inode.set_crtime(14.into());
         inode.set_link_count(2);
         inode.set_device(259, 0x1_0002);
         let inode = InodeRef::new(42, inode);
@@ -5023,7 +5030,7 @@ mod tests {
         assert_eq!(attr.blocks, 17);
         assert_eq!(
             (attr.atime, attr.mtime, attr.ctime, attr.crtime),
-            (11, 12, 13, 14)
+            (11.into(), 12.into(), 13.into(), 14.into())
         );
         assert_eq!(attr.links, 2);
         assert_eq!(attr.rdev, (259, 0x1_0002));
@@ -6393,16 +6400,16 @@ mod tests {
                 None,
                 old_size + count as u64 * BLOCK_SIZE as u64,
                 crate::InodeTimeUpdate {
-                    atime: Some(50 + written as u32),
-                    mtime: Some(100 + written as u32),
-                    ctime: Some(200 + written as u32),
+                    atime: Some((50 + written as u32).into()),
+                    mtime: Some((100 + written as u32).into()),
+                    ctime: Some((200 + written as u32).into()),
                 },
             )
             .unwrap();
             let updated = fs.read_inode(2).unwrap();
-            assert_eq!(updated.inode.atime(), 50 + written as u32);
-            assert_eq!(updated.inode.mtime(), 100 + written as u32);
-            assert_eq!(updated.inode.ctime(), 200 + written as u32);
+            assert_eq!(updated.inode.atime(), (50 + written as u32).into());
+            assert_eq!(updated.inode.mtime(), (100 + written as u32).into());
+            assert_eq!(updated.inode.ctime(), (200 + written as u32).into());
             written += count;
             let root = updated.inode.extent_root();
             let header = root.header();

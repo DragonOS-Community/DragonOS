@@ -21,9 +21,9 @@ const PHASE_CREDITS: usize = (DATA_BATCH + 2 * TREE_BATCH) * 4 + 1;
 /// Timestamp updates carried by an existing inode image publication.
 #[derive(Clone, Copy, Default)]
 pub struct InodeTimeUpdate {
-    pub atime: Option<u32>,
-    pub mtime: Option<u32>,
-    pub ctime: Option<u32>,
+    pub atime: Option<InodeTime>,
+    pub mtime: Option<InodeTime>,
+    pub ctime: Option<InodeTime>,
 }
 
 /// One promised nojournal hole, including space for a private leaf when needed.

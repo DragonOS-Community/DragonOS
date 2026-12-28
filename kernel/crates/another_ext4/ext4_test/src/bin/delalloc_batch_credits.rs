@@ -5,7 +5,7 @@ mod block_file;
 
 use another_ext4::{
     DelallocAppendBlockPublication, DelallocAppendBlockSubmitOutcome as Outcome, ErrCode, Ext4,
-    InodeMode, EXT4_ROOT_INO,
+    InodeMode, InodeTime, EXT4_ROOT_INO,
 };
 use block_file::{CrashBlockFile, CrashDeviceOperation, SimulatedPowerLoss};
 use std::{fs::File, process::Command, sync::Arc};
@@ -96,8 +96,8 @@ fn append(
         .map(|i| DelallocAppendBlockPublication {
             payload: &PAYLOAD,
             durable_eof: (start + (i + 1) * PAGE) as u64,
-            mtime: Some(111),
-            ctime: Some(112),
+            mtime: Some(InodeTime::new(111, (start / PAGE + i + 1) as u32)),
+            ctime: Some(InodeTime::new(112, 123_456_789)),
         })
         .collect::<Vec<_>>();
     if retry {
@@ -129,7 +129,13 @@ fn append(
 
 fn verify(path: &str, inode: u32, prefix: usize, appended: Option<usize>) {
     let fs = Ext4::load_writable(Arc::new(CrashBlockFile::new(path))).unwrap();
-    let size = fs.getattr(inode).unwrap().size as usize;
+    let attr = fs.getattr(inode).unwrap();
+    let size = attr.size as usize;
+    if size > prefix * PAGE {
+        // Recovery must preserve the last publication, even in the same second.
+        assert_eq!(attr.mtime, InodeTime::new(111, (size / PAGE) as u32));
+        assert_eq!(attr.ctime, InodeTime::new(112, 123_456_789));
+    }
     if let Some(pages) = appended {
         assert_eq!(size, (prefix + pages) * PAGE);
     } else {

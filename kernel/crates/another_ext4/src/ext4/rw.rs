@@ -155,7 +155,8 @@ impl<'fs, 'tx, 'core> MetadataIo<'fs, 'tx, 'core> {
         }
     }
 
-    pub(super) fn read_inode(&self, id: InodeId) -> Result<InodeRef> {
+    // A free slot has no live inode layout or checksum to validate.
+    pub(super) fn read_inode_slot(&self, id: InodeId) -> Result<InodeRef> {
         // Geometry is immutable while mounted. The inode image, unlike its
         // position, must come from the current operation and bypass value cache.
         let (block, offset) = self.fs.inode_disk_pos(id)?;
@@ -365,6 +366,17 @@ impl Ext4 {
 
     /// Read the authoritative inode-table entry without consulting the value cache.
     pub(super) fn read_inode_uncached(&self, inode_id: InodeId) -> Result<InodeRef> {
+        let inode = self.read_inode_slot(inode_id)?;
+        inode.validate_extra_fields(|| {
+            let sb = self.read_super_block_cached();
+            sb.has_read_only_compatible_feature(SuperBlock::FEATURE_RO_COMPAT_METADATA_CSUM)
+                .then(|| sb.metadata_checksum_seed())
+        })?;
+        Ok(inode)
+    }
+
+    // Rollback may need the generation from an uninitialized slot.
+    pub(super) fn read_inode_slot(&self, inode_id: InodeId) -> Result<InodeRef> {
         let (block_id, offset) = self.inode_disk_pos(inode_id)?;
         let block = self.read_block(block_id)?;
         self.prepare_stats.record_inode_io();

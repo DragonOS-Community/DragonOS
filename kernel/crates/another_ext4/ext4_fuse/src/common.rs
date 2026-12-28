@@ -1,4 +1,6 @@
-use another_ext4::{FileAttr as Ext4FileAttr, FileType as Ext4FileType, INODE_BLOCK_SIZE};
+use another_ext4::{
+    FileAttr as Ext4FileAttr, FileType as Ext4FileType, InodeTime, INODE_BLOCK_SIZE,
+};
 use fuser::{FileAttr, FileType, TimeOrNow};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -20,10 +22,10 @@ pub fn translate_attr(attr: Ext4FileAttr) -> FileAttr {
         ino: attr.ino as u64,
         size: attr.size,
         blocks: attr.blocks,
-        atime: second2sys_time(attr.atime),
-        mtime: second2sys_time(attr.mtime),
-        ctime: second2sys_time(attr.ctime),
-        crtime: second2sys_time(attr.crtime),
+        atime: system_time(attr.atime),
+        mtime: system_time(attr.mtime),
+        ctime: system_time(attr.ctime),
+        crtime: system_time(attr.crtime),
         kind: translate_ftype(attr.ftype),
         perm: attr.perm.bits(),
         nlink: attr.links as u32,
@@ -35,17 +37,32 @@ pub fn translate_attr(attr: Ext4FileAttr) -> FileAttr {
     }
 }
 
-pub fn sys_time2second(time: SystemTime) -> u32 {
-    time.duration_since(UNIX_EPOCH).unwrap().as_secs() as u32
+pub fn inode_time(time: SystemTime) -> InodeTime {
+    let nanos = match time.duration_since(UNIX_EPOCH) {
+        Ok(delta) => delta.as_nanos() as i128,
+        Err(before) => -(before.duration().as_nanos() as i128),
+    };
+    InodeTime::new(
+        nanos
+            .div_euclid(1_000_000_000)
+            .clamp(i64::MIN as i128, i64::MAX as i128) as i64,
+        nanos.rem_euclid(1_000_000_000) as u32,
+    )
 }
 
-pub fn second2sys_time(time: u32) -> SystemTime {
-    SystemTime::UNIX_EPOCH + Duration::from_secs(time as u64)
+fn system_time(time: InodeTime) -> SystemTime {
+    let delta = Duration::from_secs(time.seconds().unsigned_abs());
+    let base = if time.seconds() < 0 {
+        UNIX_EPOCH - delta
+    } else {
+        UNIX_EPOCH + delta
+    };
+    base + Duration::from_nanos(time.nanos().into())
 }
 
-pub fn time_or_now2second(time_or_now: TimeOrNow) -> u32 {
-    match time_or_now {
-        fuser::TimeOrNow::Now => sys_time2second(SystemTime::now()),
-        fuser::TimeOrNow::SpecificTime(time) => sys_time2second(time),
-    }
+pub fn time_or_now(time: TimeOrNow, now: SystemTime) -> InodeTime {
+    inode_time(match time {
+        TimeOrNow::Now => now,
+        TimeOrNow::SpecificTime(value) => value,
+    })
 }

@@ -95,8 +95,8 @@ fn run(background_error: bool, single: bool, partial: bool) {
     let publication = DelallocAppendBlockPublication {
         payload: &bytes,
         durable_eof: new_eof,
-        mtime: Some(111),
-        ctime: Some(112),
+        mtime: Some(111.into()),
+        ctime: Some(112.into()),
     };
     device.reset_operation_log();
     device.arm_io_error_at(0);
@@ -121,8 +121,8 @@ fn run(background_error: bool, single: bool, partial: bool) {
     let publication = DelallocAppendBlockPublication {
         payload: &bytes,
         durable_eof: new_eof,
-        mtime: Some(111),
-        ctime: Some(112),
+        mtime: Some(111.into()),
+        ctime: Some(112.into()),
     };
     let sequence = match submit(
         &fs,

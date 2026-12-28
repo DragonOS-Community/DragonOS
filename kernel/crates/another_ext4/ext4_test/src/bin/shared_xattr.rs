@@ -215,7 +215,7 @@ fn inherited_acl_creation(fs: &Ext4) {
     fs.setxattr(packed, b"user.packed", &payload).unwrap();
     let blocks = fs.getattr(packed).unwrap().blocks;
     let small = disk_acl(1);
-    fs.set_acl(packed, false, Some(&small), Some(mode), 100)
+    fs.set_acl(packed, false, Some(&small), Some(mode), 100.into())
         .unwrap();
     assert_eq!(fs.getattr(packed).unwrap().blocks, blocks);
     assert_eq!(get(fs, packed, b"user.packed").unwrap(), payload);
@@ -354,25 +354,33 @@ fn mixed_layout(metadata_csum: bool, journal: bool) {
         )
         .unwrap();
     let mode = InodeMode::from_bits_retain(0o755);
-    assert!(fs.set_acl(acl_inode, false, None, Some(mode), 101).unwrap());
-    assert!(!fs.set_acl(acl_inode, false, None, Some(mode), 102).unwrap());
+    assert!(fs
+        .set_acl(acl_inode, false, None, Some(mode), 101.into())
+        .unwrap());
+    assert!(!fs
+        .set_acl(acl_inode, false, None, Some(mode), 102.into())
+        .unwrap());
     let attr = fs.getattr(acl_inode).unwrap();
-    assert_eq!(attr.ctime, 101);
+    assert_eq!(attr.ctime, 101.into());
     assert_eq!(attr.perm, mode);
     assert_eq!(
         get(&fs, acl_inode, b"system.posix_acl_access"),
         Err(ErrCode::ENODATA)
     );
 
-    assert_eq!(fs.getattr(a).unwrap().crtime, 0);
+    assert_eq!(fs.getattr(a).unwrap().crtime, 0.into());
     fs.setattr(
         a,
         another_ext4::SetAttr {
-            crtime: Some(123),
+            crtime: Some(another_ext4::InodeTime::new(123, 456)),
             ..Default::default()
         },
     )
     .unwrap();
+    assert_eq!(
+        fs.getattr(a).unwrap().crtime,
+        another_ext4::InodeTime::new(123, 456)
+    );
     assert_eq!(get(&fs, a, b"user.local").unwrap(), b"inline-value");
     let size = fs.listxattr(a, &mut []).unwrap();
     let mut short = vec![0xa5; size - 1];

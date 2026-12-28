@@ -5,7 +5,10 @@ use crate::prelude::*;
 
 #[derive(Clone, Copy)]
 enum AclMetadata {
-    Set { perm: Option<InodeMode>, ctime: u32 },
+    Set {
+        perm: Option<InodeMode>,
+        ctime: InodeTime,
+    },
     Chmod(SetAttr),
 }
 
@@ -210,7 +213,7 @@ impl Ext4 {
         default: bool,
         value: Option<&[u8]>,
         perm: Option<InodeMode>,
-        ctime: u32,
+        ctime: InodeTime,
     ) -> Result<bool> {
         self.ensure_mutable()?;
         let name: &[u8] = if default {

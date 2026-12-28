@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check native x86 SMP shutdown after PID 1 exits in a disposable QEMU guest.
+"""Check native x86 SMP shutdown after PID 1 exits or idle panics in a disposable QEMU guest.
 
 Run with python3 tools/testing/check_fatal_stop.py bin/kernel/kernel.elf.
 PVM uses a spin loop instead of HLT and is outside this test.
@@ -13,7 +13,7 @@ import tempfile
 import time
 
 
-def check(kernel, directory):
+def check(kernel, directory, diagnostic):
     log = directory / 'serial'
     log.write_bytes(b'')
     command = [
@@ -29,11 +29,9 @@ def check(kernel, directory):
             command, stdin=subprocess.PIPE, stdout=monitor) as vm:
         try:
             deadline = time.monotonic() + 30
-            diagnostic = (b'[emergency-stop] Kernel Panic Occurred. '
-                          b'Attempted to kill init! exitcode=0x00002a00')
             while diagnostic not in log.read_bytes():
                 if vm.poll() is not None or time.monotonic() >= deadline:
-                    raise RuntimeError('missing PID 1 exit diagnostic')
+                    raise RuntimeError('missing terminal diagnostic')
                 time.sleep(0.05)
             # Allow pending IPIs and IRQ-disabled TLB waiters to observe the stop.
             time.sleep(0.3)
@@ -48,7 +46,7 @@ def check(kernel, directory):
                 vm.kill()
 
     if log.read_bytes().count(diagnostic) != 1:
-        raise RuntimeError('expected one PID 1 exit diagnostic')
+        raise RuntimeError('expected one terminal diagnostic')
     cpus = re.findall(rb'RIP=(\w+) RFL=(\w+).*HLT=(\d)', output)
     if len(cpus) != 8 or any(int(flags, 16) & 0x200 or halt != b'1'
                              for _, flags, halt in cpus[-4:]):
@@ -58,7 +56,12 @@ def check(kernel, directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kernel', type=Path)
+    parser.add_argument('--idle-panic', action='store_true',
+                        help='use a kernel built with KERNEL_FEATURES=panic_selftest')
     args = parser.parse_args()
+    diagnostic = (b'[emergency-stop] Kernel Panic Occurred at src/arch/x86_64/process/idle.rs:'
+                  if args.idle_panic else
+                  b'[emergency-stop] Kernel Panic Occurred. Attempted to kill init! exitcode=0x00002a00')
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         root = directory / 'root'
@@ -69,10 +72,10 @@ def main():
                        check=True)
         subprocess.run(['mkfs.ext4', '-q', '-F', '-d', root, directory / 'root.img',
                         '64M'], check=True)
-        # The exit must overlap a remote shootdown to exercise the polling path.
+        # Repeat to vary overlap with remote shootdowns.
         for _ in range(8):
-            check(args.kernel, directory)
-        print('PASS: all four CPUs halted after init exit in eight boots')
+            check(args.kernel, directory, diagnostic)
+        print('PASS: all four CPUs halted in eight boots')
 
 
 if __name__ == '__main__':

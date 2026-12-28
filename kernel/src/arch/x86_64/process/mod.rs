@@ -13,7 +13,7 @@ use core::{
 use alloc::sync::{Arc, Weak};
 
 use kdepends::memoffset::offset_of;
-use log::{error, warn};
+use log::warn;
 use system_error::SystemError;
 use x86::segmentation::SegmentSelector;
 
@@ -623,21 +623,26 @@ impl ProcessControlBlock {
     /// Both task stacks are bound before the task can run. The pointer
     /// belongs to the executing stack and must not escape its lifetime.
     #[inline(always)]
-    fn arch_current_pcb_ptr() -> *const Self {
+    fn stack_pcb_slot() -> *const Self {
         let stack = x86::current::registers::rsp() as usize & !(KernelStack::ALIGN - 1);
         // SAFETY: KernelStack::set_pcb reserves the first word of each
         // active stack. Only stack destruction clears the binding.
-        let pcb = unsafe { *(stack as *const *const Self) };
+        unsafe { *(stack as *const *const Self) }
+    }
+
+    #[inline(always)]
+    fn arch_current_pcb_ptr() -> *const Self {
+        let pcb = Self::stack_pcb_slot();
         if unlikely(pcb.is_null()) {
-            Self::missing_current_pcb(stack);
+            Self::missing_current_pcb();
         }
         pcb
     }
 
     #[cold]
     #[inline(never)]
-    fn missing_current_pcb(stack: usize) -> ! {
-        error!("p={:p}", stack as *const *const Self);
+    fn missing_current_pcb() -> ! {
+        // Logging here would take a lock and look up the missing PCB again.
         panic!("current_pcb is null");
     }
 
@@ -653,16 +658,25 @@ impl ProcessControlBlock {
         f(unsafe { &*Self::arch_current_pcb_ptr() });
     }
 
-    pub fn arch_current_pcb() -> Arc<Self> {
-        let pcb = Self::arch_current_pcb_ptr();
-        unsafe {
-            // 为了防止内核栈的pcb weak 指针被释放，这里需要将其包装一下
-            let weak_wrapper: ManuallyDrop<Weak<ProcessControlBlock>> =
-                ManuallyDrop::new(Weak::from_raw(pcb));
+    /// The stack owns a weak reference. Leave it in place when upgrading.
+    unsafe fn upgrade_stack_pcb(pcb: *const Self) -> Option<Arc<Self>> {
+        let weak = ManuallyDrop::new(unsafe { Weak::from_raw(pcb) });
+        weak.upgrade()
+    }
 
-            let new_arc: Arc<ProcessControlBlock> = weak_wrapper.upgrade().unwrap();
-            return new_arc;
+    pub fn arch_current_pcb() -> Arc<Self> {
+        unsafe { Self::upgrade_stack_pcb(Self::arch_current_pcb_ptr()) }.unwrap()
+    }
+
+    /// Panic diagnostics must not recursively panic on a missing binding.
+    #[cfg(all(target_os = "none", not(feature = "pvm")))]
+    pub(crate) fn panic_task() -> Option<Arc<Self>> {
+        let pcb = Self::stack_pcb_slot();
+        if pcb.is_null() {
+            return None;
         }
+        // SAFETY: The panic handler excluded non-task stacks with IRQs off.
+        unsafe { Self::upgrade_stack_pcb(pcb) }
     }
 }
 

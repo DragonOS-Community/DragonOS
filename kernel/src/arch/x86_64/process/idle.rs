@@ -13,6 +13,10 @@ use crate::{
 impl ProcessManager {
     pub fn arch_idle_func() -> ! {
         loop {
+            #[cfg(all(feature = "panic_selftest", not(feature = "pvm")))]
+            if crate::debug::panic::PANIC_IN_IDLE.load(core::sync::atomic::Ordering::Acquire) {
+                panic!("idle panic selftest");
+            }
             if !CurrentIrqArch::is_irq_enabled() {
                 error!("Idle process should not be scheduled with IRQs disabled.");
                 spin_loop();

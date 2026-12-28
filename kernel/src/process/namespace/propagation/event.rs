@@ -18,7 +18,7 @@ use super::group::{
     apply_prepared_peer_groups, get_peers, prepare_peer_registrations, PreparedPeerGroupState,
     PropagationGroup,
 };
-use super::state::{register_slave_with_master, PropagationType};
+use super::state::{PropagationType, SlaveList};
 
 #[derive(Clone, Copy)]
 enum PropagationTargetKind {
@@ -208,7 +208,7 @@ impl CorrespondingPresence {
 
 pub(crate) struct PreparedRegistrations {
     peer_groups: Vec<PreparedPeerGroupState>,
-    slaves: Vec<Arc<MountFS>>,
+    slaves: Vec<(Arc<MountFS>, SlaveList)>,
 }
 
 impl PreparedRegistrations {
@@ -230,7 +230,7 @@ impl PreparedRegistrations {
         Self::prepare_iter_with(mounts.iter(), before_reserve)
     }
 
-    fn prepare_iter_with<'a>(
+    pub(super) fn prepare_iter_with<'a>(
         mounts: impl Iterator<Item = &'a Arc<MountFS>> + Clone,
         mut before_reserve: impl FnMut() -> Result<(), SystemError>,
     ) -> Result<Self, SystemError> {
@@ -267,36 +267,9 @@ impl PreparedRegistrations {
             // Live source mounts in a move already occupy their master's
             // reverse list. Detached source/clone mounts need publication.
             if !mount.is_live() && mount.propagation().master().is_some() {
-                slaves.push(mount.clone());
+                let link = SlaveList::prepare([Arc::downgrade(mount)], &mut before_reserve)?;
+                slaves.push((mount.clone(), link));
             }
-        }
-
-        let mut masters = Vec::new();
-        if !slaves.is_empty() {
-            before_reserve()?;
-            masters
-                .try_reserve(slaves.len())
-                .map_err(|_| SystemError::ENOMEM)?;
-        }
-        for slave in &slaves {
-            let master = slave
-                .propagation()
-                .master()
-                .expect("prepared slave retained its master");
-            masters.push((master.mount_id().data(), master));
-        }
-        masters.sort_unstable_by_key(|(mount_id, _)| *mount_id);
-        let mut index = 0;
-        while index < masters.len() {
-            let start = index;
-            let master_id = masters[index].0;
-            while index < masters.len() && masters[index].0 == master_id {
-                index += 1;
-            }
-            masters[start]
-                .1
-                .propagation()
-                .try_reserve_slaves(index - start)?;
         }
         Ok(Self {
             peer_groups,
@@ -306,8 +279,10 @@ impl PreparedRegistrations {
 
     pub(crate) fn commit(self) {
         apply_prepared_peer_groups(self.peer_groups);
-        for mount in self.slaves {
-            register_slave_with_master(&mount);
+        for (mount, link) in self.slaves {
+            if let Some(master) = mount.propagation().master() {
+                master.propagation().register_slave(&mount, link);
+            }
         }
     }
 }

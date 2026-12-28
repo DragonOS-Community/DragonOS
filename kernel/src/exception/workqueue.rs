@@ -28,11 +28,49 @@ pub(crate) fn heap_denied_workqueue_selftest() -> Result<bool, SystemError> {
     selftest::run()
 }
 
+/// An owner can embed one queue node when the final handoff must not
+/// allocate. The same link must be returned for the owner's entire lifetime.
+pub(crate) trait EmbeddedWork: Send + Sync {
+    fn link(&self) -> &WorkLink;
+    fn execute(self: Arc<Self>);
+}
+
+pub(crate) struct WorkLink {
+    next: SpinLock<Option<Arc<dyn EmbeddedWork>>>,
+    pending: AtomicBool,
+}
+
+impl WorkLink {
+    pub(crate) const fn new() -> Self {
+        Self {
+            next: SpinLock::new(None),
+            pending: AtomicBool::new(false),
+        }
+    }
+}
+
+impl fmt::Debug for WorkLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkLink")
+            .field("pending", &self.pending.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
+}
+
 /// Represents a work item to be executed in a workqueue.
 pub struct Work {
     func: Box<dyn Fn() + Send + Sync>,
-    next: SpinLock<Option<Arc<Work>>>,
-    pending: AtomicBool,
+    link: WorkLink,
+}
+
+impl EmbeddedWork for Work {
+    fn link(&self) -> &WorkLink {
+        &self.link
+    }
+
+    fn execute(self: Arc<Self>) {
+        self.run();
+    }
 }
 
 impl Work {
@@ -43,8 +81,7 @@ impl Work {
     {
         Arc::new(Self {
             func: Box::new(f),
-            next: SpinLock::new(None),
-            pending: AtomicBool::new(false),
+            link: WorkLink::new(),
         })
     }
 
@@ -56,8 +93,7 @@ impl Work {
         let func: Box<dyn Fn() + Send + Sync> = Box::try_new(f).map_err(|_| SystemError::ENOMEM)?;
         Arc::try_new(Self {
             func,
-            next: SpinLock::new(None),
-            pending: AtomicBool::new(false),
+            link: WorkLink::new(),
         })
         .map_err(|_| SystemError::ENOMEM)
     }
@@ -71,15 +107,15 @@ impl Work {
 impl fmt::Debug for Work {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Work")
-            .field("pending", &self.pending.load(Ordering::Relaxed))
+            .field("link", &self.link)
             .finish_non_exhaustive()
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct WorkList {
-    head: Option<Arc<Work>>,
-    tail: Option<Weak<Work>>,
+    head: Option<Arc<dyn EmbeddedWork>>,
+    tail: Option<Weak<dyn EmbeddedWork>>,
 }
 
 /// A workqueue that manages a list of works and a worker thread.
@@ -150,15 +186,19 @@ impl WorkQueue {
 
     /// Enqueue a work item to the workqueue.
     pub fn enqueue(&self, work: Arc<Work>) {
+        self.enqueue_embedded(work);
+    }
+
+    pub(crate) fn enqueue_embedded(&self, work: Arc<dyn EmbeddedWork>) {
         let mut queue = self.queue.lock();
-        if work.pending.swap(true, Ordering::AcqRel) {
+        if work.link().pending.swap(true, Ordering::AcqRel) {
             return;
         }
 
-        debug_assert!(work.next.lock().is_none());
+        debug_assert!(work.link().next.lock().is_none());
         let new_tail = Arc::downgrade(&work);
         if let Some(tail) = queue.tail.take().and_then(|tail| tail.upgrade()) {
-            *tail.next.lock() = Some(work);
+            *tail.link().next.lock() = Some(work);
         } else {
             debug_assert!(queue.head.is_none());
             queue.head = Some(work);
@@ -168,16 +208,16 @@ impl WorkQueue {
         self.notify_worker();
     }
 
-    fn pop(&self) -> Option<Arc<Work>> {
+    fn pop(&self) -> Option<Arc<dyn EmbeddedWork>> {
         let mut queue = self.queue.lock();
         let work = queue.head.take()?;
-        queue.head = work.next.lock().take();
+        queue.head = work.link().next.lock().take();
         if queue.head.is_none() {
             queue.tail = None;
         }
         // Clear PENDING while holding the queue lock. The work may enqueue
         // itself once run() starts without racing this dequeue operation.
-        work.pending.store(false, Ordering::Release);
+        work.link().pending.store(false, Ordering::Release);
         Some(work)
     }
 
@@ -214,7 +254,7 @@ fn owned_worker_loop(queue: Weak<WorkQueue>, wake_token: Arc<AtomicBool>) -> i32
         // terminate an idle worker. All owner retirement stays outside wait.
         drop(owner);
         if let Some(work) = work {
-            work.run();
+            work.execute();
             continue;
         }
         wait_for_work(&wake_token, false).expect("owned workqueue wait failed");
@@ -225,7 +265,7 @@ fn owned_worker_loop(queue: Weak<WorkQueue>, wake_token: Arc<AtomicBool>) -> i32
 fn worker_loop(wq: Arc<WorkQueue>) -> i32 {
     loop {
         while let Some(work) = wq.pop() {
-            work.run();
+            work.execute();
         }
         // Preserve the ordinary worker's interruptible wait. A notification
         // remembered between the empty check and registration avoids lost work.
@@ -241,6 +281,10 @@ lazy_static! {
 /// Schedule a work item to the system default workqueue.
 pub fn schedule_work(work: Arc<Work>) {
     SYSTEM_WQ.enqueue(work);
+}
+
+pub(crate) fn schedule_embedded(work: Arc<dyn EmbeddedWork>) {
+    SYSTEM_WQ.enqueue_embedded(work);
 }
 
 /// Initialize the workqueue subsystem.

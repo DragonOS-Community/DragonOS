@@ -23,7 +23,7 @@ pub mod write_access;
 mod write_buffer;
 pub mod writeback;
 
-use alloc::{boxed::Box, string::String, sync::Arc, vec::Vec};
+use alloc::{string::String, sync::Arc, vec::Vec};
 use core::{
     any::Any,
     fmt::{Debug, Display, Write},
@@ -3689,10 +3689,6 @@ impl WritebackControl {
     }
 }
 
-/// Lifetime-only request that lets a filesystem promptly submit metadata
-/// required by a bounded data-writeback wait. Dropping it ends the request.
-pub trait FileSystemSyncGuard: Send {}
-
 /// A filesystem writeback error and whether its source already updated the
 /// superblock's writeback error sequence.
 #[derive(Clone, Debug)]
@@ -3726,8 +3722,11 @@ pub trait FileSystem: Any + Sync + Send + Debug {
     /// Called before a synchronous PageCache wait, not after it. Backends
     /// with accepted asynchronous metadata use this to push the relevant
     /// batches; the PageCache range still defines the finite completion target.
-    fn begin_sync_writeback(&self) -> Option<Box<dyn FileSystemSyncGuard>> {
-        None
+    fn with_sync_writeback(
+        &self,
+        run: &mut dyn FnMut() -> Result<(), SystemError>,
+    ) -> Result<(), SystemError> {
+        run()
     }
 
     /// Return the stable writeback/shutdown domain for file-backed mappings.

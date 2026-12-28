@@ -392,6 +392,36 @@ pub fn get_peers(group_id: PropagationGroupId, exclude: &Arc<MountFS>) -> Vec<Ar
     PEER_GROUP_REGISTRY.get_peers_excluding(group_id, exclude)
 }
 
+/// Match Linux next_peer() order, preferring the first exact root dentry.
+/// Hold only one fallback reference instead of materializing the whole ring.
+pub(super) fn choose_slave_master(
+    group_id: PropagationGroupId,
+    source: &Arc<MountFS>,
+) -> Option<Arc<MountFS>> {
+    let registry = PEER_GROUP_REGISTRY.inner.read();
+    let members = registry.get(&group_id.data())?;
+    let start = members
+        .iter()
+        .position(|w| core::ptr::eq(w.as_ptr(), Arc::as_ptr(source)))
+        .map_or(0, |index| index + 1);
+    let root = source.root_dentry();
+    let mut fallback = None;
+    for peer in members[start..]
+        .iter()
+        .chain(&members[..start])
+        .filter_map(Weak::upgrade)
+    {
+        if Arc::ptr_eq(&peer, source) || !PeerGroupRegistry::is_current_member(&peer, group_id) {
+            continue;
+        }
+        if Arc::ptr_eq(&peer.root_dentry(), &root) {
+            return Some(peer);
+        }
+        fallback.get_or_insert(peer);
+    }
+    fallback
+}
+
 pub(super) fn try_snapshot_peer_group<R>(
     group_id: PropagationGroupId,
     before_reserve: &mut R,

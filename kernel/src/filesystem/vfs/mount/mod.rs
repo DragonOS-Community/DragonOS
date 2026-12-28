@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     driver::base::device::device_number::{DeviceNumber, Major},
-    exception::workqueue::{schedule_work, Work},
+    exception::workqueue::{schedule_embedded, EmbeddedWork, WorkLink},
     filesystem::{
         fsnotify::{
             self, FsNotifyObjectId, FsNotifyObjectState, FsNotifyTarget, MountedFsNotifyPresence,
@@ -19,7 +19,8 @@ use crate::{
         casting::DowncastArc,
         errseq::{ErrSeq, ErrSeqValue},
         mutex::{Mutex, MutexGuard},
-        rwsem::{RwSem, RwSemReadGuard, RwSemWriteGuard},
+        resource_wait::{ResourceMutex, ResourceMutexGuard},
+        rwsem::{ResourceRwSem, RwSem, RwSemReadGuard, RwSemWriteGuard},
         spinlock::SpinLock,
         wait_queue::WaitQueue,
     },
@@ -77,7 +78,7 @@ pub(crate) use selftest::{run_cached_lookup_debug_selftest, run_forced_readonly_
 /// dentry topology snapshot -> parent mountpoints -> peer registry -> one
 /// mount's propagation state -> propagation group allocator.
 /// A lower layer must never acquire the lifecycle/topology layers in reverse.
-pub(crate) static MOUNT_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static MOUNT_LIFECYCLE_LOCK: ResourceMutex<()> = ResourceMutex::new(());
 static NEXT_SUPERBLOCK_FSNOTIFY_ID: AtomicUsize = AtomicUsize::new(1);
 /// Changes only for committed dentry/mount topology writes. Scoped pathname
 /// walks compare snapshots while holding both topology locks; ordinary lookup
@@ -121,7 +122,7 @@ lazy_static! {
 /// outer mount-lifecycle mutex.
 pub struct MountTopologyGuard {
     _dentries: RwSemReadGuard<'static, ()>,
-    _mounts: MutexGuard<'static, ()>,
+    _mounts: ResourceMutexGuard<'static, ()>,
 }
 
 /// First stage of a mount-topology transaction.
@@ -129,7 +130,7 @@ pub struct MountTopologyGuard {
 /// Edge commits which also need dentry mount gates use this capability to
 /// acquire those gates before completing the dentry topology snapshot.
 pub(crate) struct MountLifecycleGuard {
-    mounts: MutexGuard<'static, ()>,
+    mounts: ResourceMutexGuard<'static, ()>,
 }
 
 /// Proof that every dentry gate used by one mount-edge commit is held.
@@ -600,6 +601,18 @@ enum LookupLockPolicy {
 }
 
 impl LookupLockPolicy {
+    fn lock_resource<'a, T>(
+        &self,
+        lock: &'a ResourceMutex<T>,
+    ) -> Result<ResourceMutexGuard<'a, T>, SystemError> {
+        match self {
+            Self::Wait => Ok(lock.lock()),
+            Self::Cached => lock
+                .try_lock()
+                .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK),
+        }
+    }
+
     fn lock<'a, T>(&self, lock: &'a Mutex<T>) -> Result<MutexGuard<'a, T>, SystemError> {
         match self {
             Self::Wait => Ok(lock.lock()),
@@ -652,7 +665,7 @@ pub struct MountFS {
     wrapper_cache: Mutex<MountWrapperCache>,
     /// Ordered shadow stack for every exact `(parent mount, dentry)` edge.
     /// The last element is the visible/top mount.
-    mountpoints: Mutex<HashMap<DentryId, Vec<Arc<MountFS>>>>,
+    mountpoints: ResourceMutex<HashMap<DentryId, Vec<Arc<MountFS>>>>,
     /// Marks a covered topper reparented onto a propagated underlay root.
     /// The edge role is copied with the mount object.
     tucked_under: AtomicBool,
@@ -661,11 +674,11 @@ pub struct MountFS {
     /// Set before publication and retained by mount clones.
     shrinkable: AtomicBool,
     /// The inode of the mount point where this filesystem is mounted
-    self_mountpoint: RwSem<Option<Arc<MountFSInode>>>,
+    self_mountpoint: ResourceRwSem<Option<Arc<MountFSInode>>>,
     /// Weak reference to this MountFS
     self_ref: Weak<MountFS>,
 
-    namespace: RwSem<MountNamespaceMembership>,
+    namespace: ResourceRwSem<MountNamespaceMembership>,
     propagation: Arc<MountPropagation>,
     mount_id: MountId,
 
@@ -679,7 +692,7 @@ pub struct MountFS {
     mount_source: RwSem<Option<String>>,
     /// Internal `MNT_LOCK_*` state; never exposed as userspace `MS_*` bits.
     mount_locks: AtomicU32,
-    lifecycle: Mutex<MountLifecycle>,
+    lifecycle: ResourceMutex<MountLifecycle>,
 }
 
 #[derive(Debug, Default)]
@@ -761,32 +774,35 @@ struct MountLifecycle {
 }
 
 #[derive(Debug)]
-struct DetachedMountComponent {
+pub(crate) struct DetachedMountComponent {
     root: Weak<MountFS>,
-    members: Vec<Weak<MountFS>>,
     pins: AtomicUsize,
+    work: WorkLink,
 }
 
 impl DetachedMountComponent {
     const INITIALIZING: usize = 1usize << (usize::BITS - 1);
 
-    fn new(root: &Arc<MountFS>, members: &[Arc<MountFS>]) -> Arc<Self> {
-        Arc::new(Self {
+    pub(crate) fn new(root: &Arc<MountFS>) -> Self {
+        Self {
             root: Arc::downgrade(root),
-            members: members.iter().map(Arc::downgrade).collect(),
             pins: AtomicUsize::new(Self::INITIALIZING),
-        })
-    }
-
-    fn add_initial_pins(&self, pins: usize) {
-        self.pins.fetch_add(pins, Ordering::Relaxed);
-    }
-
-    fn finish_initialization(self: &Arc<Self>) {
-        let previous = self.pins.fetch_and(!Self::INITIALIZING, Ordering::AcqRel);
-        if previous == Self::INITIALIZING {
-            self.schedule_cleanup();
+            work: WorkLink::new(),
         }
+    }
+
+    fn attach(self: &Arc<Self>, member: &MountFS) {
+        let mut lifecycle = member.lifecycle.lock();
+        self.pins
+            .fetch_add(lifecycle.external_pins, Ordering::Relaxed);
+        lifecycle.state = MountLifecycleState::DetachedConnected;
+        lifecycle.detached_component = Some(self.clone());
+    }
+
+    /// Transfer cleanup to the last pin, or keep it with the caller if
+    /// every pin was already released during the handoff.
+    fn finish_initialization(&self) -> bool {
+        self.pins.fetch_and(!Self::INITIALIZING, Ordering::AcqRel) == Self::INITIALIZING
     }
 
     fn try_pin(&self) -> bool {
@@ -811,28 +827,23 @@ impl DetachedMountComponent {
         let previous = self.pins.fetch_sub(1, Ordering::AcqRel);
         debug_assert_ne!(previous & !Self::INITIALIZING, 0);
         if previous == 1 {
-            self.schedule_cleanup();
+            schedule_embedded(self.clone());
         }
     }
+}
 
-    fn schedule_cleanup(self: &Arc<Self>) {
-        let component = self.clone();
-        schedule_work(Work::new(move || component.cleanup()));
+impl EmbeddedWork for DetachedMountComponent {
+    fn link(&self) -> &WorkLink {
+        &self.work
     }
 
-    fn cleanup(&self) {
+    fn execute(self: Arc<Self>) {
         let _topology = MOUNT_LIFECYCLE_LOCK.lock();
-        if self.pins.load(Ordering::Acquire) != 0 {
-            return;
+        // A zero count closes admission. Leave the component installed
+        // until deactivate() changes each mount's state under its lock.
+        if let Some(root) = self.root.upgrade() {
+            MountFS::deactivate_disconnected_subtree(&root);
         }
-        let Some(root) = self.root.upgrade() else {
-            return;
-        };
-        for member in self.members.iter().filter_map(Weak::upgrade) {
-            let mut lifecycle = member.lifecycle.lock();
-            lifecycle.detached_component = None;
-        }
-        MountFS::deactivate_disconnected_subtree(&root);
     }
 }
 
@@ -904,7 +915,7 @@ pub struct SuperBlockState {
     /// Monotonic identity used by fsnotify; unlike an Arc address it cannot be
     /// confused after allocator address reuse.
     fsnotify_id: usize,
-    fsnotify_object_locks: Mutex<FsNotifyObjectLocks>,
+    fsnotify_object_locks: ResourceMutex<FsNotifyObjectLocks>,
     fsnotify_object_epoch: AtomicUsize,
     fsnotify_presence: Arc<MountedFsNotifyPresence>,
     /// Fixed, allocation-free mutation epochs. They are used only by the cold
@@ -923,13 +934,16 @@ pub struct SuperBlockState {
     writer_wait: WaitQueue,
     pending_removals: AtomicUsize,
     wb_error: ErrSeq,
-    umount_lock: RwSem<()>,
+    umount_lock: ResourceRwSem<()>,
     unnamed_dev_minor: AtomicU32,
     /// Shared by all mounts of this superblock, including bind mounts.
     dentry_namespace_lock: RwSem<()>,
     dentry_registry: Mutex<BTreeMap<DentryRegistryKey, Weak<VfsDentry>>>,
-    lifecycle: Mutex<SuperBlockLifecycle>,
-    shutdown_wait: WaitQueue,
+    lifecycle: SpinLock<SuperBlockLifecycle>,
+    shutdown_wait: crate::libs::resource_wait::ResourceWaitQueue,
+    shutdown_work: WorkLink,
+    #[cfg(feature = "mm_selftest")]
+    deny_shutdown_heap: core::sync::atomic::AtomicBool,
 }
 
 type FsNotifyObjectLocks = HashMap<(InodeId, u64), Weak<FsNotifyObjectState>>;
@@ -946,6 +960,7 @@ struct SuperBlockLifecycle {
     active_mounts: usize,
     external_pins: usize,
     state: SuperBlockLifecycleState,
+    shutdown_owner: Option<superblock_lifecycle::ShutdownOwner>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -1274,7 +1289,7 @@ impl SuperBlockState {
         let flags = flags & MountFlags::SB_SETTABLE_MASK;
         Self {
             fsnotify_id: NEXT_SUPERBLOCK_FSNOTIFY_ID.fetch_add(1, Ordering::Relaxed),
-            fsnotify_object_locks: Mutex::new(HashMap::new()),
+            fsnotify_object_locks: ResourceMutex::new(HashMap::new()),
             fsnotify_object_epoch: AtomicUsize::new(0),
             fsnotify_presence: Arc::new(MountedFsNotifyPresence::default()),
             fsnotify_link_epochs: core::array::from_fn(|_| AtomicUsize::new(0)),
@@ -1286,16 +1301,20 @@ impl SuperBlockState {
             writer_wait: WaitQueue::default(),
             pending_removals: AtomicUsize::new(0),
             wb_error: ErrSeq::new(),
-            umount_lock: RwSem::new(()),
+            umount_lock: RwSem::new_resource(()),
             unnamed_dev_minor: AtomicU32::new(0),
             dentry_namespace_lock: RwSem::new(()),
             dentry_registry: Mutex::new(BTreeMap::new()),
-            lifecycle: Mutex::new(SuperBlockLifecycle {
+            lifecycle: SpinLock::new(SuperBlockLifecycle {
                 active_mounts: 0,
                 external_pins: 0,
                 state: SuperBlockLifecycleState::Active,
+                shutdown_owner: None,
             }),
-            shutdown_wait: WaitQueue::default(),
+            shutdown_wait: crate::libs::resource_wait::ResourceWaitQueue::new(),
+            shutdown_work: WorkLink::new(),
+            #[cfg(feature = "mm_selftest")]
+            deny_shutdown_heap: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1526,7 +1545,7 @@ impl SuperBlockState {
     }
 
     fn activate_mount(&self, construction_reserved: bool) -> Result<(), SystemError> {
-        let mut lifecycle = self.lifecycle.lock();
+        let mut lifecycle = self.lifecycle.lock_irqsave();
         if lifecycle.state != SuperBlockLifecycleState::Active {
             return Err(SystemError::ESTALE);
         }
@@ -1539,7 +1558,7 @@ impl SuperBlockState {
     }
 
     fn try_add_external_pin(&self) -> bool {
-        let mut lifecycle = self.lifecycle.lock();
+        let mut lifecycle = self.lifecycle.lock_irqsave();
         if lifecycle.state != SuperBlockLifecycleState::Active {
             return false;
         }
@@ -1548,14 +1567,14 @@ impl SuperBlockState {
     }
 
     fn remove_external_pin(&self) -> bool {
-        let mut lifecycle = self.lifecycle.lock();
+        let mut lifecycle = self.lifecycle.lock_irqsave();
         debug_assert!(lifecycle.external_pins > 0);
         lifecycle.external_pins -= 1;
         Self::try_begin_shutdown(&mut lifecycle)
     }
 
     fn remove_mount(&self) -> bool {
-        let mut lifecycle = self.lifecycle.lock();
+        let mut lifecycle = self.lifecycle.lock_irqsave();
         debug_assert!(lifecycle.active_mounts > 0);
         lifecycle.active_mounts -= 1;
         Self::try_begin_shutdown(&mut lifecycle)
@@ -1574,26 +1593,28 @@ impl SuperBlockState {
     }
 
     fn finish_shutdown(&self) {
-        let mut lifecycle = self.lifecycle.lock();
+        let mut lifecycle = self.lifecycle.lock_irqsave();
         debug_assert_eq!(lifecycle.state, SuperBlockLifecycleState::Dying);
         lifecycle.state = SuperBlockLifecycleState::Dead;
         drop(lifecycle);
-        self.shutdown_wait.wake_all();
+        self.shutdown_wait.notify_all();
     }
 
     /// A fresh mount must not revive a superblock whose final teardown won
     /// the construction-pin race. Dead instances may be replaced by a factory.
     pub(crate) fn shutdown_started(&self) -> bool {
-        self.lifecycle.lock().state != SuperBlockLifecycleState::Active
+        self.lifecycle.lock_irqsave().state != SuperBlockLifecycleState::Active
     }
 
     /// Wait only when this unmount started the final superblock shutdown.
     /// A still-active shared superblock needs no shutdown completion wait.
     pub(crate) fn wait_for_shutdown_if_started(&self) {
-        self.shutdown_wait.wait_until(|| {
-            let state = self.lifecycle.lock().state;
-            (state != SuperBlockLifecycleState::Dying).then_some(())
-        });
+        self.shutdown_wait
+            .wait_uninterruptible(|| {
+                let state = self.lifecycle.lock_irqsave().state;
+                (state != SuperBlockLifecycleState::Dying).then_some(())
+            })
+            .expect("an exiting task cannot wait for shutdown");
     }
 
     fn get_or_create_dentry(
@@ -1690,7 +1711,7 @@ impl SuperBlockState {
         // new alias inherits that shared lifecycle fact.
         let checked_epoch = self.fsnotify_object_epoch.load(Ordering::Acquire);
         let object_state = policy
-            .lock(&self.fsnotify_object_locks)?
+            .lock_resource(&self.fsnotify_object_locks)?
             .get(&(child, child_generation))
             .and_then(Weak::upgrade);
         let mut registry = policy.lock(&self.dentry_registry)?;
@@ -1921,15 +1942,15 @@ impl SuperBlockState {
         self.wb_error.set(error);
     }
 
-    pub fn umount_read(&self) -> crate::libs::rwsem::RwSemReadGuard<'_, ()> {
+    pub fn umount_read(&self) -> crate::libs::rwsem::ResourceReadGuard<'_, ()> {
         self.umount_lock.read()
     }
 
-    pub fn try_umount_read(&self) -> Option<crate::libs::rwsem::RwSemReadGuard<'_, ()>> {
+    pub fn try_umount_read(&self) -> Option<crate::libs::rwsem::ResourceReadGuard<'_, ()>> {
         self.umount_lock.try_read()
     }
 
-    pub fn umount_write(&self) -> crate::libs::rwsem::RwSemWriteGuard<'_, ()> {
+    pub fn umount_write(&self) -> crate::libs::rwsem::ResourceWriteGuard<'_, ()> {
         self.umount_lock.write()
     }
 
@@ -2174,12 +2195,12 @@ impl MountFS {
             root_dentry,
             root_inode: Mutex::new(Weak::new()),
             wrapper_cache: Mutex::new(MountWrapperCache::default()),
-            mountpoints: Mutex::new(HashMap::new()),
+            mountpoints: ResourceMutex::new(HashMap::new()),
             tucked_under: AtomicBool::new(false),
             shrinkable: AtomicBool::new(false),
-            self_mountpoint: RwSem::new(self_mountpoint),
+            self_mountpoint: RwSem::new_resource(self_mountpoint),
             self_ref: self_ref.clone(),
-            namespace: RwSem::new(MountNamespaceMembership::default()),
+            namespace: RwSem::new_resource(MountNamespaceMembership::default()),
             propagation,
             mount_id: MountId::alloc(),
             mount_flags: RwSem::new(mount_flags),
@@ -2189,7 +2210,7 @@ impl MountFS {
             super_block_state: state_init.super_block_state,
             mount_source: RwSem::new(state_init.mount_source),
             mount_locks: AtomicU32::new(0),
-            lifecycle: Mutex::new(MountLifecycle {
+            lifecycle: ResourceMutex::new(MountLifecycle {
                 state: MountLifecycleState::Constructing,
                 external_pins: 0,
                 construction_reserved: state_init.construction_reserved,
@@ -2239,12 +2260,12 @@ impl MountFS {
             root_dentry,
             root_inode: Mutex::new(Weak::new()),
             wrapper_cache: Mutex::new(MountWrapperCache::default()),
-            mountpoints: Mutex::new(HashMap::new()),
+            mountpoints: ResourceMutex::new(HashMap::new()),
             tucked_under: AtomicBool::new(self.tucked_under.load(Ordering::Acquire)),
             shrinkable: AtomicBool::new(self.shrinkable.load(Ordering::Acquire)),
-            self_mountpoint: RwSem::new(self_mountpoint),
+            self_mountpoint: RwSem::new_resource(self_mountpoint),
             self_ref: self_ref.clone(),
-            namespace: RwSem::new(MountNamespaceMembership::default()),
+            namespace: RwSem::new_resource(MountNamespaceMembership::default()),
             propagation: new_propagation,
             mount_id: MountId::alloc(),
             mount_flags: RwSem::new(self.mount_flags()),
@@ -2256,7 +2277,7 @@ impl MountFS {
             super_block_state: self.super_block_state.clone(),
             mount_source: RwSem::new(mount_source),
             mount_locks: AtomicU32::new(self.mount_locks.load(Ordering::Acquire)),
-            lifecycle: Mutex::new(MountLifecycle {
+            lifecycle: ResourceMutex::new(MountLifecycle {
                 state: MountLifecycleState::Constructing,
                 external_pins: 0,
                 construction_reserved: true,
@@ -2335,10 +2356,9 @@ impl MountFS {
     /// been committed. Running normal propagation detach on those copied
     /// flags would mutate the still-live source group by mistake.
     pub(crate) fn abandon_unpublished_tree(root: &Arc<Self>) {
-        for mount in Self::collect_tree(root) {
-            mount.mark_propagation_detached();
+        if Self::deactivate_tree(root, false) {
+            Self::schedule_final_shutdown(root.clone());
         }
-        Self::deactivate_disconnected_subtree(root);
     }
 
     pub(crate) fn collect_detached_tree(root: &Arc<Self>) -> Result<Vec<Arc<Self>>, SystemError> {
@@ -3067,7 +3087,7 @@ impl MountFS {
         Ok(children)
     }
 
-    pub fn mountpoints(&self) -> MutexGuard<'_, HashMap<DentryId, Vec<Arc<MountFS>>>> {
+    pub fn mountpoints(&self) -> ResourceMutexGuard<'_, HashMap<DentryId, Vec<Arc<MountFS>>>> {
         self.mountpoints.lock()
     }
 
@@ -3502,32 +3522,41 @@ impl MountFS {
         Ok(())
     }
 
-    /// Drop an anonymous namespace's complete tree while retaining connected
-    /// descendants for existing path/file pins. The caller holds the mount
-    /// lifecycle lock and has already removed namespace accounting.
-    pub(crate) fn release_anonymous_tree_locked(root: &Arc<Self>, members: &[Arc<Self>]) {
-        if members.len() == 1 || members.iter().all(|mount| !mount.has_external_pins()) {
-            Self::deactivate_disconnected_subtree(root);
-            return;
-        }
-        // The anonymous namespace is gone. A pinned lazy component must no
-        // longer remain discoverable as a peer/slave propagation target.
-        for mount in members {
+    /// Like dissolve_on_fput(UMOUNT_CONNECTED), preserve all descendant
+    /// edges while a path still pins the detached tree. The anonymous
+    /// namespace reserved this component before publishing a recursive tree.
+    pub(crate) fn release_anonymous_tree_locked(
+        root: &Arc<Self>,
+        component: &Arc<DetachedMountComponent>,
+    ) {
+        // The lifecycle lock protects topology. Reuse the released namespace
+        // accounting links as a stack without consuming the actual edges.
+        let mut pending = Some(root.clone());
+        while let Some(mount) = pending {
+            pending = mount.swap_teardown_link(None);
+            for child in mount.mountpoints.lock().values().flatten() {
+                assert!(child.swap_teardown_link(pending).is_none());
+                pending = Some(child.clone());
+            }
             mount.detach_propagation_once();
+            component.attach(&mount);
         }
-        let component = DetachedMountComponent::new(root, members);
-        for mount in members {
-            let mut lifecycle = mount.lifecycle.lock();
-            component.add_initial_pins(lifecycle.external_pins);
-            lifecycle.state = MountLifecycleState::DetachedConnected;
-            lifecycle.detached_component = Some(component.clone());
+        if component.finish_initialization() {
+            Self::deactivate_disconnected_subtree(root);
         }
-        component.finish_initialization();
     }
 
     /// Remove one published mount from superblock activity exactly once.
     /// This performs no filesystem I/O; final shutdown is delegated to workqueue.
     pub(crate) fn deactivate(&self) {
+        if self.deactivate_for_shutdown() {
+            Self::schedule_final_shutdown(self.self_ref());
+        }
+    }
+
+    /// The winner owns final shutdown and must run it outside topology locks.
+    #[must_use]
+    fn deactivate_for_shutdown(&self) -> bool {
         let (should_remove, release_construction, should_leave_propagation) = {
             let mut lifecycle = self.lifecycle.lock();
             let should_leave_propagation = lifecycle.propagation_attached;
@@ -3557,12 +3586,8 @@ impl MountFS {
         if should_leave_propagation {
             detach_mount_propagation(&self.self_ref());
         }
-        if release_construction && self.super_block_state.remove_external_pin() {
-            Self::schedule_final_shutdown(self.self_ref());
-        }
-        if should_remove && self.super_block_state.remove_mount() {
-            Self::schedule_final_shutdown(self.self_ref());
-        }
+        (release_construction && self.super_block_state.remove_external_pin())
+            || (should_remove && self.super_block_state.remove_mount())
     }
 
     /// Record that a prepared batch graph commit already removed this mount's
@@ -3587,7 +3612,10 @@ impl MountFS {
 
     #[cfg(test)]
     pub(crate) fn superblock_external_pin_count(&self) -> usize {
-        self.super_block_state.lifecycle.lock().external_pins
+        self.super_block_state
+            .lifecycle
+            .lock_irqsave()
+            .external_pins
     }
 
     pub(crate) fn is_live(&self) -> bool {
@@ -3616,11 +3644,23 @@ impl MountFS {
     /// Finish lifecycle teardown for a subtree already disconnected from its
     /// parent topology (propagation and namespace destruction paths).
     pub(crate) fn deactivate_disconnected_subtree(root: &Arc<Self>) {
+        if Self::deactivate_tree(root, true) {
+            Self::schedule_final_shutdown(root.clone());
+        }
+    }
+
+    /// Return the root's final shutdown obligation to the caller. Descendants
+    /// still retire asynchronously in the original children-first order.
+    #[must_use]
+    fn deactivate_tree(root: &Arc<Self>, registered: bool) -> bool {
         // Drain each parent exactly once. Transfer the existing child Arcs
         // into the work list before dropping their mountpoint backlinks.
         let mut pending = Some(root.clone());
         let mut retired = None;
         while let Some(mount) = pending {
+            if !registered {
+                mount.mark_propagation_detached();
+            }
             pending = mount.swap_teardown_link(retired);
             let edges = core::mem::take(&mut *mount.mountpoints.lock());
             for child in edges.into_values().flatten() {
@@ -3641,8 +3681,13 @@ impl MountFS {
         while let Some(mount) = retired {
             retired = mount.swap_teardown_link(None);
             mount.set_self_mountpoint(None);
+            if retired.is_none() {
+                debug_assert!(Arc::ptr_eq(&mount, root));
+                return mount.deactivate_for_shutdown();
+            }
             mount.deactivate();
         }
+        unreachable!("a disconnected tree always contains its root")
     }
 
     /// Complete an umount after the root edge has been removed. Lazy detach
@@ -3704,14 +3749,13 @@ impl MountFS {
                 component_root.deactivate();
                 continue;
             }
-            let component = DetachedMountComponent::new(&component_root, &members);
+            let component = Arc::new(DetachedMountComponent::new(&component_root));
             for member in &members {
-                let mut lifecycle = member.lifecycle.lock();
-                component.add_initial_pins(lifecycle.external_pins);
-                lifecycle.state = MountLifecycleState::DetachedConnected;
-                lifecycle.detached_component = Some(component.clone());
+                component.attach(member);
             }
-            component.finish_initialization();
+            if component.finish_initialization() {
+                schedule_embedded(component);
+            }
         }
         Ok(())
     }
@@ -3804,11 +3848,8 @@ impl MountFS {
     }
 
     fn schedule_final_shutdown(mount: Arc<Self>) {
-        schedule_work(Work::new(move || mount.finish_final_shutdown()));
-    }
-
-    fn finish_final_shutdown(&self) {
-        superblock_lifecycle::finish_shutdown(&self.inner_filesystem, &self.super_block_state);
+        let state = mount.super_block_state.clone();
+        state.queue_shutdown(superblock_lifecycle::ShutdownOwner::Mount(mount));
     }
 
     /// Unmount the filesystem.
@@ -3993,11 +4034,23 @@ impl MountFS {
                     return Err(error);
                 }
             };
-            root.commit_umount_at(&root_mountpoint, lazy)
+            let detached = root
+                .detach_umount_edge(&root_mountpoint)
                 .expect("prepared local umount edge commit cannot fail");
             retired.push(removed);
-            Ok(root.clone())
+            if lazy {
+                Self::finish_disconnected_umount(&detached, true)
+                    .expect("prepared lazy umount cannot fail");
+                return Ok(false);
+            }
+            // Ordinary umount verified a leaf under this same topology lock.
+            // Keep the shutdown obligation on the caller's stack instead of
+            // queueing a worker and immediately sleeping for its completion.
+            Ok(Self::deactivate_tree(&detached, true))
         })();
+        if matches!(result, Ok(true)) {
+            superblock_lifecycle::finish_shutdown(&root.inner_filesystem, &root.super_block_state);
+        }
         // Final filesystem shutdown may sleep and may itself need pathname
         // operations. Wait outside the topology lock on success AND failure:
         // an earlier idle sibling or propagated peer may already be retired.
@@ -4008,7 +4061,7 @@ impl MountFS {
                 }
             }
         }
-        result
+        result.map(|_| root.clone())
     }
 
     /// Detach this mount. Lazy detach skips the external-pin busy check and
@@ -4047,19 +4100,22 @@ impl MountFS {
         mountpoint: &Arc<MountFSInode>,
         lazy: bool,
     ) -> Result<Arc<MountFS>, SystemError> {
-        let parent = mountpoint.mount_fs();
-        let this_mount = self.self_ref();
+        let detached = self.detach_umount_edge(mountpoint)?;
+        Self::finish_disconnected_umount(&detached, lazy)?;
+        Ok(detached)
+    }
 
-        let result = parent.detach_exact(&this_mount);
-
+    fn detach_umount_edge(
+        &self,
+        mountpoint: &Arc<MountFSInode>,
+    ) -> Result<Arc<MountFS>, SystemError> {
+        let result = mountpoint.mount_fs().detach_exact(&self.self_ref());
         if result.is_ok() {
             self.self_mountpoint.write().take();
-            Self::finish_disconnected_umount(&this_mount, lazy)?;
         } else {
             self.lifecycle.lock().state = MountLifecycleState::Live;
         }
-
-        return result;
+        result
     }
 
     /// Corresponds to Linux `sync_inodes_sb()`: write back all dirty page caches under the specified mount.
@@ -7903,8 +7959,11 @@ impl FileSystem for MountFS {
     fn mount_owner_user_ns(&self) -> Option<Arc<UserNamespace>> {
         Some(self.super_block_state.owner_user_ns().clone())
     }
-    fn begin_sync_writeback(&self) -> Option<alloc::boxed::Box<dyn super::FileSystemSyncGuard>> {
-        self.inner_filesystem.begin_sync_writeback()
+    fn with_sync_writeback(
+        &self,
+        run: &mut dyn FnMut() -> Result<(), SystemError>,
+    ) -> Result<(), SystemError> {
+        self.inner_filesystem.with_sync_writeback(run)
     }
 
     fn page_cache_writeback_domain(

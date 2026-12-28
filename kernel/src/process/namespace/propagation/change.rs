@@ -10,13 +10,13 @@ use crate::filesystem::vfs::{
     mount::{MountFlags, MountId, MOUNT_LIFECYCLE_LOCK},
     MountFS,
 };
-use crate::libs::mutex::MutexGuard;
+use crate::libs::resource_wait::ResourceMutexGuard;
 
 use super::group::{
     apply_prepared_peer_groups, count_new_peer_group_keys, try_reserve_peer_group_keys,
     try_snapshot_peer_group, PreparedPeerGroupState, PropagationGroup, PropagationGroupId,
 };
-use super::state::{PreparedMountPropagationState, PropagationFlags, PropagationType};
+use super::state::{PreparedMountPropagationState, PropagationFlags, PropagationType, SlaveList};
 
 type GraphMountId = MountId;
 
@@ -96,7 +96,7 @@ pub(super) struct PreparedPropagationRemoval {
 }
 
 pub(super) struct PropagationChangeTransaction {
-    _topology_guard: MutexGuard<'static, ()>,
+    _topology_guard: ResourceMutexGuard<'static, ()>,
     prepared: PreparedPropagationChange,
 }
 
@@ -157,7 +157,7 @@ impl PropagationGraph {
     }
 
     /// Capture the complete master/slave component reachable from `seed`.
-    /// Rebuilding reverse slave vectors is safe only when every existing edge
+    /// Rebuilding reverse slave lists is safe only when every existing edge
     /// incident on a replaced master is represented by its forward master edge.
     fn capture_component<R>(
         &mut self,
@@ -524,13 +524,12 @@ impl PreparedPropagationRemoval {
         reserve_map(&mut mount_states, graph.nodes.len(), &mut before_reserve)?;
         for id in &graph.order {
             let node = graph.nodes.get(id).unwrap();
-            let mut slaves = Vec::new();
-            reserve_vec(&mut slaves, node.slaves.len(), &mut before_reserve)?;
-            slaves.extend(
+            let slaves = SlaveList::prepare(
                 node.slaves
                     .iter()
                     .map(|slave| Arc::downgrade(&graph.nodes.get(slave).unwrap().mount)),
-            );
+                &mut before_reserve,
+            )?;
             let master = node
                 .master
                 .map(|master| Arc::downgrade(&graph.nodes.get(&master).unwrap().mount));
@@ -710,13 +709,12 @@ impl PreparedPropagationChange {
         reserve_map(&mut mount_states, graph.nodes.len(), &mut before_reserve)?;
         for id in &graph.order {
             let node = graph.nodes.get(id).unwrap();
-            let mut slaves = Vec::new();
-            reserve_vec(&mut slaves, node.slaves.len(), &mut before_reserve)?;
-            slaves.extend(
+            let slaves = SlaveList::prepare(
                 node.slaves
                     .iter()
                     .map(|slave| Arc::downgrade(&graph.nodes.get(slave).unwrap().mount)),
-            );
+                &mut before_reserve,
+            )?;
             let master = node
                 .master
                 .map(|master| Arc::downgrade(&graph.nodes.get(&master).unwrap().mount));

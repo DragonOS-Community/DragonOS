@@ -368,7 +368,11 @@ pub(super) fn run_async_writeback_budget_retry_selftest() -> bool {
             .expect("drop selftest must create its ticket");
     AsyncWritebackPermit::register_retry(drop_ticket.clone());
     drop(drop_page);
-    drop(drop_cache);
+    {
+        #[cfg(feature = "mm_selftest")]
+        let _deny = crate::mm::oom::denial::Scope::enter(true);
+        drop(drop_cache);
+    }
     let cache_drop_cancelled =
         drop_ticket.cancelled.load(Ordering::Acquire) && executor.budget().retries.is_empty();
 
@@ -1468,20 +1472,20 @@ impl Drop for PageCache {
     fn drop(&mut self) {
         // Detach before taking writeback locks, including the no-retry path.
         super::unregister_page_cache(self);
-        let tickets = {
+        // Publish all cancellations before touching the executor. Move the
+        // existing table out so the last reference never allocates a batch.
+        let retries = {
             let mut pending = self.tagged_writeback_budget_retries.lock();
-            pending
-                .drain()
-                .map(|(_, retry)| {
-                    retry.ticket.cancelled.store(true, Ordering::Release);
-                    retry.ticket
-                })
-                .collect::<Vec<_>>()
+            if pending.is_empty() {
+                return;
+            }
+            for retry in pending.values() {
+                retry.ticket.cancelled.store(true, Ordering::Release);
+            }
+            core::mem::take(&mut *pending)
         };
-        if tickets.is_empty() {
-            return;
-        }
-        for ticket in tickets {
+        for retry in retries.into_values() {
+            let ticket = retry.ticket;
             if let Some(executor) = ticket.executor.upgrade() {
                 executor.cancel_retry(&ticket);
             }

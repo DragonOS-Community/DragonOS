@@ -9,7 +9,7 @@ use alloc::{sync::Arc, vec::Vec};
 use system_error::SystemError;
 
 use crate::{
-    libs::mutex::MutexGuard,
+    libs::resource_wait::ResourceMutexGuard,
     process::{
         cred::{ns_capable, CAPFlags},
         namespace::propagation::{
@@ -44,7 +44,7 @@ struct PreparedMountUpdate {
 struct PreparedMountAttributes {
     updates: Vec<PreparedMountUpdate>,
     propagation: Option<PreparedPropagationChange>,
-    _topology_guard: MutexGuard<'static, ()>,
+    _topology_guard: ResourceMutexGuard<'static, ()>,
 }
 
 fn check_idmap_eligibility(

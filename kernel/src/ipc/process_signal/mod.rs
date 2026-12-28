@@ -77,6 +77,9 @@ struct ProcessSignalStateData {
     /// Monotonic observation of established GROUP_EXIT. Scheduler readers
     /// cannot nest the authoritative inner lock underneath rq.
     group_exit_started: AtomicBool,
+    /// Written once under inner, published by group_exit_started. Readers
+    /// include the terminal init exit path, which cannot wait for inner.
+    group_exit_code: AtomicUsize,
     /// Linux signal_struct::live belongs to the group, even across leader changes.
     live: AtomicUsize,
     group_exec_wait_queue: WaitQueue,
@@ -100,9 +103,6 @@ pub struct InnerProcessSignalState {
     /// 进程级信号投递的轮转游标，对应 Linux `signal_struct::curr_target`。
     pub curr_target: Option<Weak<ProcessControlBlock>>,
     pub flags: SignalFlags,
-    /// 线程组退出码（仿照 Linux 的 signal_struct::group_exit_code）
-    /// 仅当 flags 中包含 GROUP_EXIT 时才有效
-    pub group_exit_code: usize,
     /// 最近一次 job-control stop 的信号号，用于 wait(WSTOPPED) 填充 WSTOPSIG。
     pub stop_signal: Signal,
     /// Identity of the current thread-group stop transaction. Zero is reserved
@@ -144,6 +144,7 @@ impl ProcessSignalState {
         let body = storage.init(ProcessSignalStateData {
             inner: RwLock::new(inner),
             group_exit_started: AtomicBool::new(false),
+            group_exit_code: AtomicUsize::new(0),
             live: AtomicUsize::new(1),
             group_exec_wait_queue: WaitQueue::default(),
             child_wait_queue: ChildWaitQueue::new(),
@@ -362,7 +363,6 @@ impl InnerProcessSignalState {
     fn try_default() -> Result<Self, SystemError> {
         Ok(Self {
             pids: core::array::from_fn(|_| None),
-            group_exit_code: 0,
             stop_signal: Signal::SIGSTOP,
             group_stop_generation: 0,
             group_stop_pending_ptraced: 0,

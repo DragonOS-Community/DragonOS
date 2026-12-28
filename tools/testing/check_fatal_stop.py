@@ -29,7 +29,9 @@ def check(kernel, directory):
             command, stdin=subprocess.PIPE, stdout=monitor) as vm:
         try:
             deadline = time.monotonic() + 30
-            while b'Attempted to kill init! exitcode=0x00002a00' not in log.read_bytes():
+            diagnostic = (b'[emergency-stop] Kernel Panic Occurred. '
+                          b'Attempted to kill init! exitcode=0x00002a00')
+            while diagnostic not in log.read_bytes():
                 if vm.poll() is not None or time.monotonic() >= deadline:
                     raise RuntimeError('missing PID 1 exit diagnostic')
                 time.sleep(0.05)
@@ -45,6 +47,8 @@ def check(kernel, directory):
             if vm.poll() is None:
                 vm.kill()
 
+    if log.read_bytes().count(diagnostic) != 1:
+        raise RuntimeError('expected one PID 1 exit diagnostic')
     cpus = re.findall(rb'RIP=(\w+) RFL=(\w+).*HLT=(\d)', output)
     if len(cpus) != 8 or any(int(flags, 16) & 0x200 or halt != b'1'
                              for _, flags, halt in cpus[-4:]):

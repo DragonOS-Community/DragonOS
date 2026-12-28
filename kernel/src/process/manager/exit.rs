@@ -471,19 +471,20 @@ impl ProcessManager {
                     let _membership_guard = crate::process::pid::pid_membership_lock();
                     pcb.mark_exiting();
                     let group_leader = Self::thread_group_leader_of(&pcb);
-                    let group_dead = pcb.process_signal().exit_thread_is_last();
+                    let signal = pcb.process_signal();
+                    let group_dead = signal.exit_thread_is_last();
                     // Like Linux do_exit(), only the last thread of global init
                     // is fatal. A namespace-local PID 1 still needs normal teardown.
                     if group_dead && pcb.raw_tgid() == RawPid(1) {
+                        // Only x86 has a bounded emergency console. Other
+                        // architectures still need their normal console path.
+                        #[cfg(not(target_arch = "x86_64"))]
                         drop(_membership_guard);
-                        let status = pcb
-                            .process_signal()
+                        let status = signal
                             .group_exit_code_if_set()
                             .filter(|&code| code != 0)
                             .unwrap_or(exit_code);
-                        crate::debug::fatal::kernel_panic(format_args!(
-                            "Attempted to kill init! exitcode=0x{status:08x}"
-                        ));
+                        crate::debug::fatal::init_exit(status);
                     }
                     let namespace_shutdown = pcb.prepare_pid_namespace_exit(group_dead);
                     (group_leader, group_dead, namespace_shutdown)

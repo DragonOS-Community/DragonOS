@@ -56,7 +56,7 @@ SECTIONS
 	{
 		_data = .;
 		*(.data)
-		*(.data.*)
+		*(SORT_BY_ALIGNMENT(.data.*))
 
 		. = ALIGN(0x100);
 		__relocate_kernel_start = .;

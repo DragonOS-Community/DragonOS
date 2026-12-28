@@ -165,7 +165,7 @@ pub fn init_events(root: Arc<KernFSInode>) -> Result<(), SystemError> {
             // add enable file for the event
             let _enable_inode = event_inode.add_file(
                 "enable".to_string(),
-                InodeMode::from_bits_truncate(0o644),
+                super::TRACE_MODE_WRITE,
                 None,
                 Some(KernInodePrivateData::DebugFS(event_info.clone())),
                 Some(&EnableCallBack),
@@ -173,7 +173,7 @@ pub fn init_events(root: Arc<KernFSInode>) -> Result<(), SystemError> {
             // add format file for the event
             let _format_inode = event_inode.add_file(
                 "format".to_string(),
-                InodeMode::from_bits_truncate(0o644),
+                super::TRACE_MODE_READ,
                 None,
                 Some(KernInodePrivateData::DebugFS(event_info.clone())),
                 Some(&FormatCallBack),
@@ -181,7 +181,7 @@ pub fn init_events(root: Arc<KernFSInode>) -> Result<(), SystemError> {
             // add id file for the event
             let _id_inode = event_inode.add_file(
                 "id".to_string(),
-                InodeMode::from_bits_truncate(0o644),
+                super::TRACE_MODE_READ,
                 None,
                 Some(KernInodePrivateData::DebugFS(event_info)),
                 Some(&IDCallBack),

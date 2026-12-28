@@ -17,6 +17,10 @@ use system_error::SystemError;
 
 pub use events::tracing_events_manager;
 
+// Match tracefs defaults for both eager and lazy kernfs nodes.
+const TRACE_MODE_READ: InodeMode = InodeMode::from_bits_truncate(0o440);
+const TRACE_MODE_WRITE: InodeMode = InodeMode::from_bits_truncate(0o640);
+
 static mut TRACING_ROOT_INODE: Option<Arc<KernFSInode>> = None;
 
 static TRACE_RAW_PIPE: SpinLock<crate::tracepoint::TracePipeRaw> =
@@ -104,7 +108,7 @@ pub fn init_debugfs_tracing() -> Result<(), SystemError> {
     let root_dir = debugfs.inode().ok_or(SystemError::ENOENT)?;
     let tracing_root = root_dir.add_dir(
         "tracing".to_string(),
-        InodeMode::from_bits_truncate(0o555),
+        InodeMode::S_IRWXU,
         None,
         Some(&TracingDirCallBack),
     )?;
@@ -121,7 +125,7 @@ pub fn init_debugfs_tracing() -> Result<(), SystemError> {
 
     tracing_root.add_file(
         "trace_pipe".to_string(),
-        InodeMode::S_IRUGO,
+        TRACE_MODE_READ,
         Some(4096),
         None,
         Some(&trace_pipe::TracePipeCallBack),
@@ -131,7 +135,7 @@ pub fn init_debugfs_tracing() -> Result<(), SystemError> {
     })?;
     tracing_root.add_file(
         "saved_cmdlines_size".to_string(),
-        InodeMode::S_IRUGO,
+        TRACE_MODE_WRITE,
         None,
         None,
         Some(&trace_pipe::SavedCmdlinesSizeCallBack),

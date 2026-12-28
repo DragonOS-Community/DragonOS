@@ -6,6 +6,7 @@ use core::{marker::PhantomData, mem};
 
 const WORD_BYTES: usize = mem::size_of::<usize>();
 const FANOUT: usize = 4096 / WORD_BYTES;
+const _: () = assert!(FANOUT.is_power_of_two());
 const SPAN_WORDS: usize = 64;
 const MAX_LEVELS: usize = usize::BITS as usize / 6 + 1;
 const _: () = assert!(3 + BUDDY_ORDER_COUNT * 3 <= SPAN_WORDS);
@@ -79,12 +80,18 @@ impl<A: MemoryManagementArch> WordStore<A> {
         })
     }
 
+    // Each directory level consumes one radix digit. The checked capacity
+    // calculation in new() bounds every shift below the width of usize.
+    fn child_index(page: usize, level: usize) -> usize {
+        (page >> (level * FANOUT.ilog2() as usize)) & (FANOUT - 1)
+    }
+
     fn physical(&self, word: usize) -> PhysAddr {
         assert!(word < self.words, "free index word outside storage");
         let page = word / FANOUT;
         let mut address = self.root;
         for level in (0..self.height).rev() {
-            let child = (page / FANOUT.pow(level as u32)) % FANOUT;
+            let child = Self::child_index(page, level);
             address = unsafe { A::read(A::phys_2_virt(address + child * WORD_BYTES).unwrap()) };
             assert!(!address.is_null(), "missing free index storage page");
         }
@@ -649,6 +656,11 @@ pub(super) fn selftest_checks() -> alloc::vec::Vec<(&'static str, bool)> {
     let Some(index) = FreeIndex::<MMArch>::fixture(&areas) else {
         return alloc::vec![("free_index_backing", false)];
     };
+    // Cover multiple directory levels without allocating a large fixture.
+    let directory_page = FANOUT * FANOUT + (FANOUT - 1) * FANOUT + 2;
+    let radix = WordStore::<MMArch>::child_index(directory_page, 0) == 2
+        && WordStore::<MMArch>::child_index(directory_page, 1) == FANOUT - 1
+        && WordStore::<MMArch>::child_index(directory_page, 2) == 1;
     let heads = [
         (low, MIN_ORDER as u8),
         (low + 2 * page, (MIN_ORDER + 1) as u8),
@@ -737,6 +749,7 @@ pub(super) fn selftest_checks() -> alloc::vec::Vec<(&'static str, bool)> {
         )])
         .is_none();
     alloc::vec![
+        ("free_index_radix", radix),
         ("free_index_sparse_orders", sparse),
         ("free_index_relocation", relocated),
         ("free_index_budget_readonly", bounded),

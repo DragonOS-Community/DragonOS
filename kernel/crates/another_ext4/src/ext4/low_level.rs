@@ -3778,9 +3778,10 @@ impl Ext4 {
             return Ok(0);
         }
 
-        // fast symlink: content stored inline in inode.i_block
+        // A fast symlink can own an external xattr block but no data blocks.
         let inline = inode_ref.inode.inline_block();
-        if size <= inline.len() && inode_ref.inode.fs_block_count() == 0 {
+        let ea_blocks = u64::from(inode_ref.inode.xattr_block() != 0);
+        if size <= inline.len() && inode_ref.inode.fs_block_count() == ea_blocks {
             let n = core::cmp::min(buf.len(), size - offset);
             buf[..n].copy_from_slice(&inline[offset..offset + n]);
             return Ok(n);

@@ -739,13 +739,14 @@ fn timestamp_expansion(journal: bool, full: bool) {
             .success());
     }
     debugfs(path, "write /dev/null /d");
+    debugfs(path, "symlink /link d");
     let fixture = "a".repeat(88);
     let shared = acl_block(path, "a");
     // Attach the shared block after seeding the short inode body. debugfs
     // would otherwise unshare it while adding the inline fixture.
     debugfs(path, "sif /a file_acl 0");
     debugfs(path, "sif /a blocks 0");
-    for name in ["a", "d"] {
+    for name in ["a", "d", "link"] {
         debugfs(path, &format!("sif /{name} extra_isize 4"));
         debugfs(path, &format!("ea_set /{name} user.fixture {fixture}"));
     }
@@ -780,13 +781,21 @@ fn timestamp_expansion(journal: bool, full: bool) {
     let fs = Ext4::load_writable(Arc::new(BlockFile::new(path))).unwrap();
     let a = fs.lookup(EXT4_ROOT_INO, "a").unwrap();
     let d = fs.lookup(EXT4_ROOT_INO, "d").unwrap();
+    let link = fs.lookup(EXT4_ROOT_INO, "link").unwrap();
+    let mut target = [0; 8];
+    assert_eq!(fs.readlink(link, 0, &mut target).unwrap(), 1);
+    fs.setattr(link, attr).unwrap();
     fs.setattr(a, attr).unwrap();
     fs.commit_inode_metadata(d, None, None, Some(time), None)
         .unwrap();
     fs.shutdown_writable().unwrap();
     drop(fs);
     let fs = Ext4::load_writable(Arc::new(BlockFile::new(path))).unwrap();
-    for name in ["a", "d"] {
+    // Moving attributes out of the inode must not change the link layout.
+    target.fill(0);
+    assert_eq!(fs.readlink(link, 0, &mut target).unwrap(), 1);
+    assert_eq!(target[0], b'd');
+    for name in ["a", "d", "link"] {
         let id = fs.lookup(EXT4_ROOT_INO, name).unwrap();
         assert_eq!(
             fs.getattr(id).unwrap().mtime,
@@ -800,7 +809,7 @@ fn timestamp_expansion(journal: bool, full: bool) {
     for name in ["a", "b", "c"] {
         assert_eq!(value(path, name, "user.alpha"), vec![b'a'; 1000]);
     }
-    for name in ["a", "d"] {
+    for name in ["a", "d", "link"] {
         if full {
             assert_eq!(acl_block(path, name), if name == "a" { shared } else { 0 });
         } else {

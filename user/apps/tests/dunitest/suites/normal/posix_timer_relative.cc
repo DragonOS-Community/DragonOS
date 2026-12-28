@@ -368,6 +368,16 @@ TEST_P(PosixTimerAbsolute, GuestClockStepOnlyMovesAbsoluteRealtime) {
 INSTANTIATE_TEST_SUITE_P(Clocks, PosixTimerAbsolute,
                         testing::Values(CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_BOOTTIME));
 
+TEST(PosixTimerClock, GettimeChecksTimerBeforeOutput) {
+    int id = -1;
+    ASSERT_EQ(0, syscall(SYS_timer_create, CLOCK_MONOTONIC, nullptr, &id));
+    EXPECT_EQ(-1, syscall(SYS_timer_gettime, id, nullptr));
+    EXPECT_EQ(EFAULT, errno);
+    ASSERT_EQ(0, syscall(SYS_timer_delete, id));
+    EXPECT_EQ(-1, syscall(SYS_timer_gettime, id, nullptr));
+    EXPECT_EQ(EINVAL, errno);
+}
+
 TEST(PosixTimerClock, CreateValidatesInputBeforeClockAndOutput) {
     void* unreadable = mmap(nullptr, sizeof(sigevent), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     ASSERT_NE(MAP_FAILED, unreadable);

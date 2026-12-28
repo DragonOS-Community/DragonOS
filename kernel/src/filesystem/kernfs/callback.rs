@@ -5,7 +5,7 @@ use crate::filesystem::vfs::{
 };
 use crate::filesystem::{sysfs::SysFSKernPrivateData, vfs::PollStatus};
 use crate::libs::mutex::MutexGuard;
-use crate::tracepoint::{TraceCmdLineCacheSnapshot, TracePipeSnapshot, TracePointInfo};
+use crate::tracepoint::{TracePipeSnapshot, TracePointInfo};
 use alloc::{string::String, sync::Arc};
 use core::fmt::Debug;
 use system_error::SystemError;
@@ -142,7 +142,6 @@ pub enum KernFilePrivateData {
         reader: Arc<crate::debug::tracing::trace_pipe::TraceReader>,
         flags: FileFlags,
     },
-    TraceSavedCmdlines(TraceCmdLineCacheSnapshot),
     RcuSelftestReport(String),
     ErrSeqSelftestReport(String),
     DebugTextSnapshot(String),

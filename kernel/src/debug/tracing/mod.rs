@@ -3,14 +3,12 @@ pub mod trace_pipe;
 
 use crate::debug::sysfs::debugfs_kobj;
 use crate::driver::base::kobject::KObject;
-use crate::filesystem::kernfs::callback::{
-    KernCallbackData, KernFSCallback, KernFilePrivateData, KernInodePrivateData,
-};
+use crate::filesystem::kernfs::callback::{KernCallbackData, KernFSCallback, KernInodePrivateData};
 use crate::filesystem::kernfs::KernFSInode;
 use crate::filesystem::vfs::InodeMode;
 use crate::filesystem::vfs::PollStatus;
 use crate::libs::spinlock::SpinLock;
-use crate::tracepoint::{TraceCmdLineCacheSnapshot, TracePointInfo, TraceStamp};
+use crate::tracepoint::{TraceCmdLineCache, TracePointInfo, TraceStamp};
 use alloc::string::ToString;
 use alloc::sync::Arc;
 use system_error::SystemError;
@@ -26,22 +24,13 @@ static mut TRACING_ROOT_INODE: Option<Arc<KernFSInode>> = None;
 static TRACE_RAW_PIPE: SpinLock<crate::tracepoint::TracePipeRaw> =
     SpinLock::new(crate::tracepoint::TracePipeRaw::new(4096));
 
-static TRACE_CMDLINE_CACHE: SpinLock<crate::tracepoint::TraceCmdLineCache> =
-    SpinLock::new(crate::tracepoint::TraceCmdLineCache::new(128));
+static TRACE_CMDLINE_CACHE: SpinLock<TraceCmdLineCache> =
+    SpinLock::new(TraceCmdLineCache::new(128));
 
 pub(crate) fn trace_pipe_record(pid: u32, payload: &[u8], stamp: TraceStamp) {
     let process = crate::process::ProcessManager::current_pcb();
-    let binding = process.basic();
-    let pname = binding
-        .name()
-        .split(' ')
-        .next()
-        .unwrap_or("unknown")
-        .split('/')
-        .next_back()
-        .unwrap_or("unknown");
-    TRACE_CMDLINE_CACHE.lock().insert(pid, pname.to_string());
-    drop(binding);
+    let comm = TraceCmdLineCache::comm(process.basic().name());
+    TRACE_CMDLINE_CACHE.lock().insert(pid, comm);
 
     let payload = payload.to_vec();
     TRACE_RAW_PIPE.lock().push_event(payload, stamp);
@@ -88,15 +77,6 @@ impl KernInodePrivateData {
     pub fn debugfs_tracepoint(&self) -> Option<&Arc<TracePointInfo>> {
         return match self {
             KernInodePrivateData::DebugFS(tracepoint) => Some(tracepoint),
-            _ => None,
-        };
-    }
-}
-
-impl KernFilePrivateData {
-    pub fn trace_saved_cmdlines(&mut self) -> Option<&mut TraceCmdLineCacheSnapshot> {
-        return match self {
-            KernFilePrivateData::TraceSavedCmdlines(cache) => Some(cache),
             _ => None,
         };
     }

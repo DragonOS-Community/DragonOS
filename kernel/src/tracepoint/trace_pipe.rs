@@ -6,6 +6,7 @@ use crate::{
     tracepoint::{TraceEntry, TracePointMap},
 };
 use alloc::{collections::VecDeque, format, string::String, vec::Vec};
+use hashbrown::HashMap;
 use system_error::SystemError;
 
 #[derive(Debug, Clone)]
@@ -115,7 +116,7 @@ impl TracePipeSnapshot {
     pub(crate) fn format_text(
         &self,
         tracepoints: &TracePointMap,
-        cmdlines: &TraceCmdLineCache,
+        cmdlines: &TraceCmdLineCacheSnapshot,
     ) -> Result<String, SystemError> {
         let mut text = self.default_fmt_str();
         for record in &self.records {
@@ -129,41 +130,58 @@ impl TracePipeSnapshot {
     }
 }
 
-/// A cache for storing command line arguments for each trace point.
-///
-/// See https://www.kernel.org/doc/Documentation/trace/ftrace.txt
+/// Keep one comm per PID. Renames do not change the FIFO eviction order.
 pub struct TraceCmdLineCache {
-    cmdline: Vec<(u32, [u8; 16])>,
+    names: HashMap<u32, [u8; 16]>,
+    order: VecDeque<u32>,
     max_record: usize,
 }
 
 impl TraceCmdLineCache {
     pub const fn new(max_record: usize) -> Self {
         Self {
-            cmdline: Vec::new(),
+            names: HashMap::with_hasher(hashbrown::hash_map::DefaultHashBuilder::new()),
+            order: VecDeque::new(),
             max_record,
         }
     }
 
-    /// Insert a command line argument for a trace point.
-    ///
-    /// If the command line exceeds 16 bytes, it will be truncated.
-    /// If the cache exceeds the maximum record limit, the oldest entry will be removed.
-    pub fn insert(&mut self, id: u32, cmdline: String) {
-        if self.max_record == 0 {
-            return;
-        }
-        if self.cmdline.len() >= self.max_record {
-            // Remove the oldest entry if we exceed the max record limit
-            self.cmdline.remove(0);
-        }
-        let mut cmdline_bytes = [0u8; 16];
-        let mut len = cmdline.len().min(15);
-        while len > 0 && !cmdline.is_char_boundary(len) {
+    pub(crate) fn comm(name: &str) -> [u8; 16] {
+        let mut bytes = [0u8; 16];
+        let mut len = name.len().min(15);
+        while len > 0 && !name.is_char_boundary(len) {
             len -= 1;
         }
-        cmdline_bytes[..len].copy_from_slice(&cmdline.as_bytes()[..len]);
-        self.cmdline.push((id, cmdline_bytes));
+        bytes[..len].copy_from_slice(&name.as_bytes()[..len]);
+        bytes
+    }
+
+    pub(crate) fn insert(&mut self, id: u32, comm: [u8; 16]) {
+        if self.max_record == 0 || id == 0 {
+            return;
+        }
+        if let Some(name) = self.names.get_mut(&id) {
+            *name = comm;
+            return;
+        }
+        // Keep the old mapping if we cannot cache this name. The trace
+        // event itself can still be delivered.
+        if self.names.try_reserve(1).is_err() {
+            return;
+        }
+        if self.order.len() == self.max_record {
+            self.evict_oldest();
+        } else if self.order.try_reserve(1).is_err() {
+            return;
+        }
+        self.names.insert(id, comm);
+        self.order.push_back(id);
+    }
+
+    fn evict_oldest(&mut self) {
+        if let Some(pid) = self.order.pop_front() {
+            self.names.remove(&pid);
+        }
     }
 
     #[cfg(test)]
@@ -172,10 +190,7 @@ impl TraceCmdLineCache {
     }
 
     pub(crate) fn lookup(&self, id: u32) -> Option<&[u8; 16]> {
-        self.cmdline
-            .iter()
-            .find(|(key, _)| *key == id)
-            .map(|(_, value)| value)
+        self.names.get(&id)
     }
 
     fn name(bytes: &[u8; 16]) -> Option<&str> {
@@ -186,79 +201,80 @@ impl TraceCmdLineCache {
         core::str::from_utf8(&bytes[..len]).ok()
     }
 
-    /// Set the maximum length for command line arguments.
-    pub fn set_max_record(&mut self, max_len: usize) {
-        self.max_record = max_len;
-        if self.cmdline.len() > max_len {
-            let remove = self.cmdline.len() - max_len;
-            self.cmdline.drain(..remove);
-        }
-    }
-
     /// Get the maximum number of records in the cache.
     pub fn max_record(&self) -> usize {
         self.max_record
     }
 
-    /// Create a snapshot of the current state of the command line cache.
-    pub fn snapshot(&self) -> TraceCmdLineCacheSnapshot {
-        TraceCmdLineCacheSnapshot::new(self.cmdline.clone())
-    }
-
-    /// Copy the names for a text reader. Grow the copy with the source unlocked.
-    pub(crate) fn try_copy(cache: &SpinLock<Self>) -> Result<Self, SystemError> {
-        let mut cmdline = Vec::new();
+    /// Avoid allocating or sorting while holding the producer lock.
+    pub(crate) fn try_copy(
+        cache: &SpinLock<Self>,
+    ) -> Result<TraceCmdLineCacheSnapshot, SystemError> {
+        let mut entries = Vec::new();
         loop {
             let source = cache.lock();
-            let len = source.cmdline.len();
-            if cmdline.capacity() >= len {
-                cmdline.extend_from_slice(&source.cmdline);
-                return Ok(Self {
-                    cmdline,
-                    max_record: source.max_record,
-                });
+            let len = source.names.len();
+            if entries.capacity() >= len {
+                entries.extend(source.names.iter().map(|(&pid, &name)| (pid, name)));
+                break;
             }
             drop(source);
-            cmdline.try_reserve(len).map_err(|_| SystemError::ENOMEM)?;
+            entries.try_reserve(len).map_err(|_| SystemError::ENOMEM)?;
         }
+        entries.sort_unstable_by_key(|entry| entry.0);
+        Ok(TraceCmdLineCacheSnapshot(entries))
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct TraceCmdLineCacheSnapshot(Vec<(u32, [u8; 16])>);
+pub(crate) struct TraceCmdLineCacheSnapshot(Vec<(u32, [u8; 16])>);
+
 impl TraceCmdLineCacheSnapshot {
-    pub fn new(cmdline: Vec<(u32, [u8; 16])>) -> Self {
-        Self(cmdline)
+    fn lookup(&self, pid: u32) -> Option<&[u8; 16]> {
+        let i = self.0.binary_search_by_key(&pid, |entry| entry.0).ok()?;
+        Some(&self.0[i].1)
     }
 
-    /// Return the first command line entry in the cache.
-    pub fn peek(&self) -> Option<&(u32, [u8; 16])> {
-        self.0.first()
-    }
+    pub(crate) fn format_text(&self) -> Result<String, SystemError> {
+        use core::fmt::Write;
 
-    /// Remove and return the first command line entry in the cache.
-    pub fn pop(&mut self) -> Option<(u32, [u8; 16])> {
-        if self.0.is_empty() {
-            None
-        } else {
-            Some(self.0.remove(0))
+        let mut text = String::new();
+        for (pid, bytes) in &self.0 {
+            let name = TraceCmdLineCache::name(bytes).unwrap_or("<...>");
+            // At most ten decimal digits, a space and a newline.
+            text.try_reserve(12 + name.len())
+                .map_err(|_| SystemError::ENOMEM)?;
+            writeln!(text, "{pid} {name}").unwrap();
         }
+        Ok(text)
     }
 }
 
 #[cfg(test)]
 mod cmdline_cache_tests {
     use super::TraceCmdLineCache;
-    use alloc::string::ToString;
 
     #[test]
     fn truncates_at_utf8_boundary_and_keeps_nul_space() {
         let mut cache = TraceCmdLineCache::new(4);
-        cache.insert(1, "abcdefghijklmnop".to_string());
+        cache.insert(1, TraceCmdLineCache::comm("abcdefghijklmnop"));
         assert_eq!(cache.get(1), Some("abcdefghijklmno"));
 
-        cache.insert(2, "abcdefghijklmn界".to_string());
+        cache.insert(2, TraceCmdLineCache::comm("abcdefghijklmn界"));
         assert_eq!(cache.get(2), Some("abcdefghijklmn"));
+    }
+
+    #[test]
+    fn rename_reuses_the_slot_without_evicting_another_pid() {
+        let mut cache = TraceCmdLineCache::new(2);
+        cache.insert(1, TraceCmdLineCache::comm("old"));
+        cache.insert(2, TraceCmdLineCache::comm("second"));
+        cache.insert(1, TraceCmdLineCache::comm("new"));
+        assert_eq!(cache.get(1), Some("new"));
+        assert_eq!(cache.get(2), Some("second"));
+        cache.insert(3, TraceCmdLineCache::comm("third"));
+        assert_eq!(cache.get(1), None);
+        assert_eq!(cache.get(2), Some("second"));
+        assert_eq!(cache.get(3), Some("third"));
     }
 
     #[test]
@@ -266,25 +282,19 @@ mod cmdline_cache_tests {
         let mut cache = TraceCmdLineCache::new(1);
         let mut invalid = [0u8; 16];
         invalid[0] = 0xff;
-        cache.cmdline.push((1, invalid));
+        cache.insert(1, invalid);
         assert_eq!(cache.get(1), None);
     }
 
     #[test]
-    fn zero_capacity_and_shrink_keep_cache_invariants() {
+    fn idle_tasks_and_disabled_caches_do_not_create_entries() {
         let mut disabled = TraceCmdLineCache::new(0);
-        disabled.insert(1, "ignored".to_string());
+        disabled.insert(1, TraceCmdLineCache::comm("ignored"));
         assert_eq!(disabled.get(1), None);
 
         let mut cache = TraceCmdLineCache::new(4);
-        for id in 1..=4 {
-            cache.insert(id, id.to_string());
-        }
-        cache.set_max_record(2);
-        assert_eq!(cache.get(1), None);
-        assert_eq!(cache.get(2), None);
-        assert_eq!(cache.get(3), Some("3"));
-        assert_eq!(cache.get(4), Some("4"));
+        cache.insert(0, TraceCmdLineCache::comm("idle"));
+        assert_eq!(cache.get(0), None);
     }
 }
 

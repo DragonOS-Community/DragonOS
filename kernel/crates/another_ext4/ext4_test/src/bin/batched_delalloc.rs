@@ -165,17 +165,21 @@ fn run(background_error: bool, single: bool, partial: bool) {
             mtime: None,
             ctime: None,
         };
-        assert!(matches!(
-            submit(
-                &fs,
-                &authority,
-                &mut reservation,
-                publication,
-                &mut pool,
-                single
-            ),
-            Outcome::Terminal(_)
-        ));
+        let outcome = submit(
+            &fs,
+            &authority,
+            &mut reservation,
+            publication,
+            &mut pool,
+            single,
+        );
+        // The single-block mapper checks the consumed lease first. The
+        // batch mapper checks journal authority before individual leases.
+        if single {
+            assert_eq!(outcome, Outcome::Terminal(ErrCode::EINVAL));
+        } else {
+            assert_eq!(outcome, Outcome::JournalAborted);
+        }
         device.crash();
     } else {
         assert_eq!(commit.unwrap(), Some(sequence));

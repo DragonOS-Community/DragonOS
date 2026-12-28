@@ -513,7 +513,39 @@ where
     }
 }
 
+/// A GP may finish on a different CPU. Local scheduler clocks still drive
+/// escalation independently of the CPU that advances global jiffies.
+#[derive(Clone, Copy, Default)]
+struct GpTimestamp {
+    ticks: u64,
+    mono_ns: Option<u64>,
+}
+
+impl GpTimestamp {
+    fn now() -> Self {
+        Self {
+            ticks: crate::time::timer::clock(),
+            mono_ns: crate::time::timekeeping::monotonic_snapshot_ns(),
+        }
+    }
+
+    fn elapsed_ns(self, end: Self) -> u64 {
+        // Never mix epochs when a clocksource update overlaps either sample.
+        if let (Some(start), Some(finish)) = (self.mono_ns, end.mono_ns) {
+            if let Some(delta) = finish.checked_sub(start) {
+                return delta;
+            }
+        }
+        end.ticks
+            .wrapping_sub(self.ticks)
+            .wrapping_mul(1_000_000_000 / crate::time::clocksource::HZ)
+    }
+}
+
 struct RcuStateInner {
+    gp_start: GpTimestamp,
+    gp_total_ns: u64,
+    gp_max_ns: u64,
     gp: GracePeriodState,
     progress: Option<ActiveGpProgress>,
     /// Fixed-size diagnostic handoff from timer IRQ to the RCU worker.
@@ -523,19 +555,24 @@ struct RcuStateInner {
     participating_cpus: RcuCpuMask,
 }
 
-struct GracePeriodPumpHooks<W, C, P, CC, PC, NS, NC> {
+struct GracePeriodPumpHooks<W, C, P, CC, PC, T> {
     waiting_snapshot: W,
     credit_context: C,
     publish_active: P,
     complete_callbacks: CC,
     prepare_callbacks: PC,
-    note_gp_start: NS,
-    note_gp_complete: NC,
+    timestamp: T,
 }
 
 impl RcuStateInner {
     const fn new() -> Self {
         Self {
+            gp_start: GpTimestamp {
+                ticks: 0,
+                mono_ns: None,
+            },
+            gp_total_ns: 0,
+            gp_max_ns: 0,
             gp: GracePeriodState::new(),
             progress: None,
             pending_stall: None,
@@ -545,10 +582,6 @@ impl RcuStateInner {
 }
 
 struct RcuStats {
-    gp_started: AtomicU64,
-    gp_completed: AtomicU64,
-    gp_total_ns: AtomicU64,
-    gp_max_ns: AtomicU64,
     soft_requests: AtomicU64,
     ipi_attempted: AtomicU64,
     ipi_submitted: AtomicU64,
@@ -563,10 +596,6 @@ struct RcuStats {
 impl RcuStats {
     const fn new() -> Self {
         Self {
-            gp_started: AtomicU64::new(0),
-            gp_completed: AtomicU64::new(0),
-            gp_total_ns: AtomicU64::new(0),
-            gp_max_ns: AtomicU64::new(0),
             soft_requests: AtomicU64::new(0),
             ipi_attempted: AtomicU64::new(0),
             ipi_submitted: AtomicU64::new(0),
@@ -702,26 +731,11 @@ impl RcuState {
                 publish_active: publish_gp_active,
                 complete_callbacks: |completed| RCU_STATE.complete_callback_gp(completed),
                 prepare_callbacks: |starting| RCU_STATE.prepare_callback_gp_start(starting),
-                note_gp_start: |_| {
-                    RCU_STATE.stats.gp_started.fetch_add(1, Ordering::Relaxed);
-                },
-                note_gp_complete: |completed_progress| {
-                    RCU_STATE.record_gp_completion(completed_progress, now)
-                },
+                timestamp: GpTimestamp::now,
             },
         );
         RCU_STATE.publish_progress_deadline_locked(inner, now);
         ready_changed
-    }
-
-    fn record_gp_completion(&self, progress: ActiveGpProgress, now: u64) {
-        let elapsed = now.wrapping_sub(progress.started_at());
-        self.stats.gp_completed.fetch_add(1, Ordering::Relaxed);
-        self.stats.gp_total_ns.fetch_add(elapsed, Ordering::Relaxed);
-        self.stats.gp_max_ns.fetch_max(elapsed, Ordering::Relaxed);
-        for context in &self.contexts {
-            context.clear_urgent_qs();
-        }
     }
 
     fn publish_progress_deadline_locked(&self, inner: &RcuStateInner, now: u64) {
@@ -733,10 +747,10 @@ impl RcuState {
         self.next_progress_at.store(deadline, Ordering::Release);
     }
 
-    fn pump_grace_periods_with<W, C, P, CC, PC, NS, NC>(
+    fn pump_grace_periods_with<W, C, P, CC, PC, T>(
         inner: &mut RcuStateInner,
         now: u64,
-        hooks: GracePeriodPumpHooks<W, C, P, CC, PC, NS, NC>,
+        hooks: GracePeriodPumpHooks<W, C, P, CC, PC, T>,
     ) -> bool
     where
         W: FnMut(&RcuCpuMask) -> (RcuCpuMask, [u64; PerCpu::MAX_CPU_NUM as usize]),
@@ -744,8 +758,7 @@ impl RcuState {
         P: FnMut(bool),
         CC: FnMut(RcuSequence) -> bool,
         PC: FnMut(RcuSequence),
-        NS: FnMut(RcuSequence),
-        NC: FnMut(ActiveGpProgress),
+        T: FnMut() -> GpTimestamp,
     {
         let GracePeriodPumpHooks {
             mut waiting_snapshot,
@@ -753,8 +766,7 @@ impl RcuState {
             mut publish_active,
             mut complete_callbacks,
             mut prepare_callbacks,
-            mut note_gp_start,
-            mut note_gp_complete,
+            mut timestamp,
         } = hooks;
         let mut ready_changed = false;
         loop {
@@ -774,7 +786,9 @@ impl RcuState {
                     .expect("ready RCU GP has no progress metadata");
                 let completed = inner.gp.complete_ready();
                 debug_assert_eq!(progress.seq(), completed);
-                note_gp_complete(progress);
+                let elapsed = inner.gp_start.elapsed_ns(timestamp());
+                inner.gp_total_ns = inner.gp_total_ns.wrapping_add(elapsed);
+                inner.gp_max_ns = inner.gp_max_ns.max(elapsed);
                 ready_changed |= complete_callbacks(completed);
                 continue;
             }
@@ -797,7 +811,7 @@ impl RcuState {
             let started = inner.gp.start_requested(waiting_cpus, context_generations);
             debug_assert_eq!(started, starting);
             inner.progress = Some(ActiveGpProgress::new(started, now));
-            note_gp_start(started);
+            inner.gp_start = timestamp();
         }
 
         publish_active(inner.gp.is_active());
@@ -807,6 +821,9 @@ impl RcuState {
     }
 
     fn complete_callback_gp(&self, completed: RcuSequence) -> bool {
+        for context in &self.contexts {
+            context.clear_urgent_qs();
+        }
         let _ownership = self.callback_ownership.lock_irqsave();
         let mut became_ready = false;
         for callbacks in &self.cpu_callbacks {
@@ -1052,8 +1069,8 @@ impl RcuState {
             "RCU stall snapshot: gp={} report={} age_ms={} no_progress_ms={}",
             candidate.seq.raw(),
             candidate.report_number,
-            now.wrapping_sub(candidate.started_at) / 1_000_000,
-            now.wrapping_sub(candidate.last_progress_at) / 1_000_000,
+            progress_age_ms(now, candidate.started_at),
+            progress_age_ms(now, candidate.last_progress_at),
         );
         for cpu in candidate.holdouts.iter_cpu() {
             let context = &self.contexts[cpu.data() as usize];
@@ -1316,6 +1333,16 @@ fn rcu_enabled() -> bool {
 #[inline]
 fn rcu_now() -> u64 {
     SchedClock::local_clock()
+}
+
+// Live progress reports use the scheduler clock that drives escalation.
+// A remote CPU can lag the timestamp of a recent progress update.
+fn progress_age_ms(now: u64, origin: u64) -> u64 {
+    if progress::deadline_reached(now, origin) {
+        now.wrapping_sub(origin) / 1_000_000
+    } else {
+        0
+    }
 }
 
 fn publish_gp_active(active: bool) {
@@ -2295,8 +2322,8 @@ pub(crate) fn state_debug_report() -> String {
             report,
             "gp_seq={} age_ms={} no_progress_ms={}",
             seq,
-            now.wrapping_sub(started) / 1_000_000,
-            now.wrapping_sub(last_progress) / 1_000_000,
+            progress_age_ms(now, started),
+            progress_age_ms(now, last_progress),
         )
         .expect("writing RCU progress snapshot failed");
     }
@@ -2320,9 +2347,15 @@ pub(crate) fn state_debug_report() -> String {
 
 pub(crate) fn stats_debug_report() -> String {
     let stats = &RCU_STATE.stats;
-    let started = stats.gp_started.load(Ordering::Relaxed);
-    let completed = stats.gp_completed.load(Ordering::Relaxed);
-    let total_ns = stats.gp_total_ns.load(Ordering::Relaxed);
+    let (started, completed, total_ns, max_ns) = {
+        let inner = RCU_STATE.inner.lock_irqsave();
+        (
+            inner.gp.current().raw(),
+            inner.gp.completed().raw(),
+            inner.gp_total_ns,
+            inner.gp_max_ns,
+        )
+    };
     let mut report = String::new();
     writeln!(report, "gp_started={started}").unwrap();
     writeln!(report, "gp_completed={completed}").unwrap();
@@ -2332,12 +2365,7 @@ pub(crate) fn stats_debug_report() -> String {
         total_ns.checked_div(completed).unwrap_or(0)
     )
     .unwrap();
-    writeln!(
-        report,
-        "gp_max_ns={}",
-        stats.gp_max_ns.load(Ordering::Relaxed)
-    )
-    .unwrap();
+    writeln!(report, "gp_max_ns={max_ns}").unwrap();
     writeln!(
         report,
         "soft_requests={}",

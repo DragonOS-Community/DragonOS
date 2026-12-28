@@ -1374,8 +1374,7 @@ fn pump_cpu_lifecycle_model(inner: &mut RcuStateInner) -> bool {
             publish_active: |_| {},
             complete_callbacks: |_| false,
             prepare_callbacks: |_| {},
-            note_gp_start: |_| {},
-            note_gp_complete: |_| {},
+            timestamp: GpTimestamp::default,
         },
     )
 }
@@ -1383,8 +1382,7 @@ fn pump_cpu_lifecycle_model(inner: &mut RcuStateInner) -> bool {
 fn run_immediate_gp_accounting_selftest() -> Result<(), &'static str> {
     let mut inner = RcuStateInner::new();
     inner.gp.request_future();
-    let mut starts = 0usize;
-    let mut completions = 0usize;
+    let mut samples = 0;
     RcuState::pump_grace_periods_with(
         &mut inner,
         42,
@@ -1396,12 +1394,37 @@ fn run_immediate_gp_accounting_selftest() -> Result<(), &'static str> {
             publish_active: |_| {},
             complete_callbacks: |_| false,
             prepare_callbacks: |_| {},
-            note_gp_start: |_| starts += 1,
-            note_gp_complete: |_| completions += 1,
+            timestamp: || {
+                samples += 1;
+                GpTimestamp {
+                    ticks: 0,
+                    mono_ns: Some(samples),
+                }
+            },
         },
     );
-    if starts != 1 || completions != 1 || inner.gp.is_active() || inner.progress.is_some() {
+    if samples != 2
+        || inner.gp.current().raw() != 1
+        || inner.gp.completed().raw() != 1
+        || inner.gp_total_ns != 1
+        || inner.gp_max_ns != 1
+        || inner.gp.is_active()
+        || inner.progress.is_some()
+    {
         return Err("immediately completed RCU GP was not accounted exactly once");
+    }
+    if progress_age_ms(1, 2) != 0 || progress_age_ms(999_999, u64::MAX) != 1 {
+        return Err("RCU progress age mishandled clock skew or wraparound");
+    }
+    let start = GpTimestamp {
+        ticks: u64::MAX,
+        mono_ns: Some(100),
+    };
+    for mono_ns in [None, Some(99)] {
+        let end = GpTimestamp { ticks: 0, mono_ns };
+        if start.elapsed_ns(end) != 1_000_000_000 / crate::time::clocksource::HZ {
+            return Err("RCU GP duration mixed clock domains");
+        }
     }
     Ok(())
 }

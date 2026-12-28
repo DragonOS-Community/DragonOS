@@ -41,6 +41,7 @@ pub(crate) fn trace_pipe_record(pid: u32, payload: &[u8], stamp: TraceStamp) {
 
     let payload = payload.to_vec();
     TRACE_RAW_PIPE.lock().push_event(payload, stamp);
+    trace_pipe::notify_readers();
 }
 
 #[allow(unused)]

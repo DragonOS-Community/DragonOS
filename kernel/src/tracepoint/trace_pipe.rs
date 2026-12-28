@@ -30,17 +30,6 @@ pub(crate) struct TraceRecord {
     stamp: TraceStamp,
 }
 
-pub(crate) trait TracePipeOps {
-    /// Returns the first event in the trace pipe buffer without removing it.
-    fn peek(&self) -> Option<&TraceRecord>;
-
-    /// Remove and return the first event in the trace pipe buffer.
-    fn pop(&mut self) -> Option<TraceRecord>;
-
-    /// Whether the trace pipe buffer is empty.
-    fn is_empty(&self) -> bool;
-}
-
 /// The live text trace buffer, with source metadata kept outside each event payload.
 pub struct TracePipeRaw {
     max_record: usize,
@@ -81,18 +70,12 @@ impl TracePipeRaw {
             overruns: self.overruns,
         }
     }
-}
 
-impl TracePipeOps for TracePipeRaw {
-    fn peek(&self) -> Option<&TraceRecord> {
-        self.event_buf.front()
-    }
-
-    fn pop(&mut self) -> Option<TraceRecord> {
+    pub(crate) fn pop(&mut self) -> Option<TraceRecord> {
         self.event_buf.pop_front()
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.event_buf.is_empty()
     }
 }
@@ -136,7 +119,8 @@ impl TracePipeSnapshot {
     ) -> Result<String, SystemError> {
         let mut text = self.default_fmt_str();
         for record in &self.records {
-            let line = TraceEntryParser::parse(tracepoints, cmdlines, record);
+            let line =
+                TraceEntryParser::parse(tracepoints, |pid| cmdlines.lookup(pid).copied(), record);
             text.try_reserve(line.len())
                 .map_err(|_| SystemError::ENOMEM)?;
             text.push_str(&line);
@@ -182,19 +166,24 @@ impl TraceCmdLineCache {
         self.cmdline.push((id, cmdline_bytes));
     }
 
-    /// Get the command line argument for a trace point.
-    pub fn get(&self, id: u32) -> Option<&str> {
-        self.cmdline.iter().find_map(|(key, value)| {
-            if *key == id {
-                let len = value
-                    .iter()
-                    .position(|byte| *byte == 0)
-                    .unwrap_or(value.len());
-                core::str::from_utf8(&value[..len]).ok()
-            } else {
-                None
-            }
-        })
+    #[cfg(test)]
+    fn get(&self, id: u32) -> Option<&str> {
+        self.lookup(id).and_then(Self::name)
+    }
+
+    pub(crate) fn lookup(&self, id: u32) -> Option<&[u8; 16]> {
+        self.cmdline
+            .iter()
+            .find(|(key, _)| *key == id)
+            .map(|(_, value)| value)
+    }
+
+    fn name(bytes: &[u8; 16]) -> Option<&str> {
+        let len = bytes
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(bytes.len());
+        core::str::from_utf8(&bytes[..len]).ok()
     }
 
     /// Set the maximum length for command line arguments.
@@ -305,7 +294,7 @@ impl TraceEntryParser {
     /// Parse the trace entry and return a formatted string.
     pub(crate) fn parse(
         tracepoint_map: &TracePointMap,
-        cmdline_cache: &TraceCmdLineCache,
+        lookup: impl FnOnce(u32) -> Option<[u8; 16]>,
         record: &TraceRecord,
     ) -> String {
         let entry = &record.payload;
@@ -318,7 +307,11 @@ impl TraceEntryParser {
 
         // Copy the packed field to a local variable to avoid unaligned reference
         let pid = trace_entry.pid;
-        let pname = cmdline_cache.get(pid as u32).unwrap_or("<...>");
+        let name = lookup(pid as u32);
+        let pname = name
+            .as_ref()
+            .and_then(TraceCmdLineCache::name)
+            .unwrap_or("<...>");
 
         let secs = record.stamp.micros / 1_000_000;
         let usec_rem = record.stamp.micros % 1_000_000;

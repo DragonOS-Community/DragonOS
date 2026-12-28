@@ -25,7 +25,7 @@ pub use trace_pipe::{
     TraceCmdLineCache, TraceCmdLineCacheSnapshot, TracePipeRaw, TracePipeSnapshot,
 };
 
-pub(crate) use trace_pipe::{TraceEntryParser, TracePipeOps, TraceStamp};
+pub(crate) use trace_pipe::{TraceEntryParser, TraceStamp};
 
 use crate::libs::spinlock::SpinLock;
 

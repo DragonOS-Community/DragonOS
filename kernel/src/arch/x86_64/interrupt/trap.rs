@@ -21,6 +21,7 @@ use system_error::SystemError;
 extern "C" {
     fn trap_divide_error();
     fn trap_debug();
+    #[cfg(feature = "pvm")]
     fn trap_nmi();
     fn trap_int3();
     fn trap_overflow();
@@ -83,42 +84,65 @@ bitflags! {
 
 #[cfg(not(feature = "pvm"))]
 mod terminal_nmi {
-    use core::sync::atomic::{AtomicU8, Ordering};
+    use crate::{debug::fatal, mm::percpu::PerCpu};
 
-    const READY: u8 = 1;
-    const STOPPING: u8 = 2;
-    static STATE: AtomicU8 = AtomicU8::new(0);
+    // Hardware pushes five words on IST2. The entry saves two more and
+    // never calls Rust on this stack. NMI delivery stays blocked until IRET.
+    #[repr(C, align(16))]
+    struct Stack<const N: usize>([u8; N]);
 
-    #[inline]
-    pub(in crate::arch::x86_64) fn enable_fatal_nmi() {
-        STATE.store(READY, Ordering::Release);
+    static mut FRAMES: [Stack<64>; PerCpu::MAX_CPU_NUM as usize] =
+        [const { Stack([0; 64]) }; PerCpu::MAX_CPU_NUM as usize];
+    static mut REPORT_STACK: Stack<4096> = Stack([0; 4096]);
+
+    pub(in crate::arch::x86_64) fn nmi_stack_top(cpu: u32) -> u64 {
+        assert!(cpu < PerCpu::MAX_CPU_NUM);
+        unsafe {
+            core::ptr::addr_of!(FRAMES)
+                .cast::<Stack<64>>()
+                .add(cpu as usize + 1) as u64
+        }
     }
 
-    #[inline]
-    pub(in crate::arch::x86_64) fn arm_fatal_nmi() -> bool {
-        STATE
-            .compare_exchange(READY, STOPPING, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    }
-
-    // The interrupt gate has cleared IF. After hardware frame delivery, avoid
-    // any further stack use, GS access, RCU entry or logging on terminal NMIs.
+    // Native unhandled NMIs are fatal. Never enter ordinary exception
+    // accounting, switch GS, or look up a task on an interrupted stack.
     #[unsafe(naked)]
     pub(super) unsafe extern "C" fn entry() -> ! {
         core::arch::naked_asm!(
-            "cmp byte ptr [rip + {state}], {stopping}",
-            "jne {normal}",
+            "push rax",
+            "push rdx",
+            "str dx",
+            "shl edx, 16",
+            "or edx, {reason}",
+            "xor eax, eax",
+            "lock cmpxchg dword ptr [rip + {state}], edx",
+            "je 3f",
+            // TR uniquely identifies the owner even in a SWAPGS window.
+            "xor eax, edx",
+            "shr eax, 16",
+            "jz 4f",
             "2: hlt",
             "jmp 2b",
-            state = sym STATE,
-            stopping = const STOPPING,
-            normal = sym super::trap_nmi,
+            // Only the winner touches the shared, non-returning stack.
+            "3: cld",
+            "mov rdi, [rsp + 16]",
+            "lea rsp, [rip + {stack} + {size}]",
+            "call {report}",
+            // An independent NMI interrupted this CPU's terminal path.
+            "4: pop rdx",
+            "pop rax",
+            "iretq",
+            reason = const fatal::NMI_REASON,
+            state = sym fatal::FATAL_REASON,
+            stack = sym REPORT_STACK,
+            size = const core::mem::size_of::<Stack<4096>>(),
+            report = sym fatal::terminal_nmi,
         );
     }
 }
 
 #[cfg(not(feature = "pvm"))]
-pub(in crate::arch::x86_64) use terminal_nmi::{arm_fatal_nmi, enable_fatal_nmi};
+pub(in crate::arch::x86_64) use terminal_nmi::nmi_stack_top;
 
 #[inline(never)]
 pub fn arch_trap_init() -> Result<(), SystemError> {

@@ -133,5 +133,7 @@ fn set_current_core_tss(stack_start: usize) {
     // TSS 的 IST 数组下标 0 对应描述符里的 IST1；#DF 门使用 ist=1。
     if ist_top != 0 {
         current_tss.set_ist(0, ist_top);
+        #[cfg(not(feature = "pvm"))]
+        current_tss.set_ist(1, crate::arch::interrupt::trap::nmi_stack_top(cpu));
     }
 }

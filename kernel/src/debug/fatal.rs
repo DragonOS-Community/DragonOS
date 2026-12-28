@@ -3,13 +3,15 @@
 use core::{
     alloc::Layout,
     fmt::Write,
-    sync::atomic::{AtomicU8, Ordering},
+    sync::atomic::{AtomicU32, Ordering},
 };
 
 use crate::{arch::CurrentIrqArch, exception::InterruptArch};
 
 // The first failure remains inspectable even if the diagnostic UART is absent.
-static FATAL_REASON: AtomicU8 = AtomicU8::new(0);
+// Native x86 publishes the TR selector in the high word with the reason.
+// An NMI interrupting the owner must let it finish the stop broadcast.
+pub(crate) static FATAL_REASON: AtomicU32 = AtomicU32::new(0);
 
 #[repr(u8)]
 enum Reason {
@@ -19,6 +21,8 @@ enum Reason {
     KernelPanic = 3,
     #[cfg(target_arch = "x86_64")]
     DoubleFault = 4,
+    #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+    Nmi = 5,
 }
 
 /// Honor a terminal stop before touching task state, locks or pending requests.
@@ -34,8 +38,11 @@ pub(crate) fn halt_if_active() {
 #[cold]
 fn begin_fatal(reason: Reason) {
     unsafe { CurrentIrqArch::interrupt_disable() };
+    let state = reason as u32;
+    #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+    let state = state | (u32::from(unsafe { x86::task::tr() }.bits()) << 16);
     if FATAL_REASON
-        .compare_exchange(0, reason as u8, Ordering::AcqRel, Ordering::Acquire)
+        .compare_exchange(0, state, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
         halt_current_cpu();
@@ -56,6 +63,20 @@ pub(crate) fn terminal_panic(info: &core::panic::PanicInfo<'_>) -> ! {
         report_bytes(record.as_bytes());
     }
     report_bytes(b"\n");
+    halt_current_cpu()
+}
+
+#[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+pub(crate) const NMI_REASON: u32 = Reason::Nmi as u32;
+
+/// Only the CPU that won the native NMI entry election can use this stack.
+#[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+#[cold]
+pub(crate) extern "C" fn terminal_nmi(rip: u64) -> ! {
+    crate::arch::driver::apic::try_fatal_stop_others();
+    report_bytes(b"[emergency-stop] NMI rip=");
+    crate::libs::printk::emergency_print_hex_noalloc(rip);
+    report_bytes(b" -- halted\n");
     halt_current_cpu()
 }
 

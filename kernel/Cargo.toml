@@ -42,6 +42,8 @@ mm_subblock_reporting = []
 sched_selftest = []
 # Destructive native x86 boot test. Catch repeated task panics, then stop in idle.
 panic_selftest = []
+# Destructive native x86 boot test for a local APIC NMI.
+nmi_selftest = []
 # Destructive native x86 boot test for the double-fault IST and peer stop.
 double_fault_selftest = []
 # Controlled credential scope regression, enabled only by test kernels.

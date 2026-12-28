@@ -49,6 +49,14 @@ pub enum LocalApicEnableType {
 static LOCAL_APIC_ENABLE_TYPE: AtomicLocalApicEnableType =
     AtomicLocalApicEnableType::new(LocalApicEnableType::XApic);
 
+#[cfg(not(feature = "pvm"))]
+static FATAL_NMI_READY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(feature = "pvm"))]
+pub(in crate::arch::x86_64) fn enable_fatal_nmi() {
+    FATAL_NMI_READY.store(true, Ordering::Release);
+}
+
 /// Best-effort stop broadcast for an already terminal kernel failure.
 /// Never use the normal ICR writer: it waits without a bound and its xAPIC
 /// lookup depends on CPU bootstrap having completed.
@@ -74,11 +82,9 @@ pub(crate) fn try_fatal_stop_others() {
     };
     broadcast(u32::from(vector));
 
-    // A peer may never re-enable interrupts. Arm the stackless receiver
-    // only after attempting STOP, then escalate without waiting on a clock
-    // or on acknowledgements from potentially stalled CPUs.
+    // Escalate only after every AP has installed its NMI gate and IST.
     #[cfg(not(feature = "pvm"))]
-    if crate::arch::interrupt::trap::arm_fatal_nmi() {
+    if FATAL_NMI_READY.load(Ordering::Acquire) {
         broadcast((DeliveryMode::NMI as u32) << 8);
     }
 }

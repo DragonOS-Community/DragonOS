@@ -88,6 +88,8 @@ unsafe extern "C" fn smp_ap_start_stage1() -> ! {
     );
     if let Some(ist_top) = crate::arch::x86_64::interrupt::ist::double_fault_stack_top(id.data()) {
         tss.set_ist(0, ist_top);
+        #[cfg(not(feature = "pvm"))]
+        tss.set_ist(1, crate::arch::interrupt::trap::nmi_stack_top(id.data()));
     }
     TSSManager::load_tr();
 
@@ -118,13 +120,15 @@ impl X86_64SMPArch {
         // An all-but-self NMI must not reach an AP still installing its IDT
         // or TSS. Failed bringup keeps the fixed-vector-only fallback.
         let manager = smp_cpu_manager();
-        if manager.present_cpus_count() > 1
-            && manager
-                .present_cpus()
-                .iter_cpu()
-                .all(|cpu| manager.is_online_cpu(cpu))
+        if manager
+            .present_cpus()
+            .iter_cpu()
+            .all(|cpu| manager.is_online_cpu(cpu))
         {
-            crate::arch::interrupt::trap::enable_fatal_nmi();
+            crate::arch::interrupt::entry::enable_nmi_ist();
+            if manager.present_cpus_count() > 1 {
+                crate::arch::driver::apic::enable_fatal_nmi();
+            }
         }
         return Ok(());
     }

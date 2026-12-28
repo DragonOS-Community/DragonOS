@@ -10,9 +10,12 @@ use crate::{arch::CurrentIrqArch, exception::InterruptArch};
 
 static FATAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Consulted by the early stop-IPI entry before any task or IRQ bookkeeping.
-pub(crate) fn is_active() -> bool {
-    FATAL_ACTIVE.load(Ordering::Acquire)
+/// Honor a terminal stop before touching task state, locks or pending requests.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn halt_if_active() {
+    if FATAL_ACTIVE.load(Ordering::Acquire) {
+        halt_current_cpu();
+    }
 }
 
 /// Disable interrupts and let only the first CPU request a peer stop.
@@ -64,7 +67,7 @@ pub(crate) fn allocation_failure(layout: Layout) -> ! {
 /// No scheduler state transition, locks, allocation, or normal stop handler.
 /// IRQs remain disabled permanently; this CPU never resumes the failed task.
 #[cold]
-pub(crate) fn halt_current_cpu() -> ! {
+fn halt_current_cpu() -> ! {
     unsafe { CurrentIrqArch::interrupt_disable() };
     loop {
         #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]

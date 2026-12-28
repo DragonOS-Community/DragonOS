@@ -609,7 +609,14 @@ impl TracePoint {
             return;
         }
         // SAFETY: snapshot reclamation waits for this SRCU guard.
-        for (_, callback) in unsafe { &*snapshot }.raw_callbacks.iter() {
+        let callbacks = unsafe { &(*snapshot).raw_callbacks };
+        if callbacks.is_empty() {
+            return;
+        }
+        // SRCU protects the list, not CPU affinity. All non-sleepable raw
+        // programs for one event must see the same CPU and per-CPU maps.
+        let _pin = crate::process::preempt::PreemptGuard::new();
+        for (_, callback) in callbacks {
             f(callback.as_ref());
         }
     }

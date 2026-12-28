@@ -414,12 +414,12 @@ pub fn perf_event_open(
     group_fd: i32,
     flags: usize,
 ) -> Result<usize> {
-    // Linux validates perfmon capability before dereferencing dynamic probe
-    // names. Besides matching errno precedence, this prevents an unauthorized
-    // caller from forcing an arbitrary user-memory scan through config1.
-    if (attr.type_ == PERF_TYPE_KPROBE || attr.type_ == PERF_TYPE_UPROBE)
-        && !crate::process::cred::perfmon_capable()
-    {
+    // Every tracepoint fd can attach a raw callback, even when the initial
+    // sample mask is empty. Apply Linux's default tracepoint policy before
+    // resolving targets or copying dynamic probe names.
+    let tracing = attr.type_ == perf_type_id::PERF_TYPE_TRACEPOINT as u32
+        || matches!(attr.type_, PERF_TYPE_KPROBE | PERF_TYPE_UPROBE);
+    if tracing && !crate::process::cred::perfmon_capable() {
         return Err(SystemError::EACCES);
     }
     let args = PerfProbeArgs::try_from(attr, pid, cpu, group_fd, flags)?;
@@ -427,7 +427,7 @@ pub fn perf_event_open(
     if args.type_ == PERF_TYPE_UPROBE {
         uprobe::validate_perf_event_attr(attr)?;
     }
-    if args.type_ == PERF_TYPE_KPROBE || args.type_ == PERF_TYPE_UPROBE {
+    if tracing {
         let unsupported = PerfEventOpenFlags::PERF_FLAG_FD_NO_GROUP
             | PerfEventOpenFlags::PERF_FLAG_FD_OUTPUT
             | PerfEventOpenFlags::PERF_FLAG_PID_CGROUP;

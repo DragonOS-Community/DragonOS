@@ -2,12 +2,13 @@ use super::Result;
 use crate::filesystem::page_cache::PageCache;
 use crate::libs::mutex::{Mutex, MutexGuard};
 use crate::perf::util::PerfProbeConfig;
+use crate::process::{ProcessControlBlock, ProcessManager, RawPid};
 use crate::tracepoint::{TracePoint, TracePointCallBackFunc};
 use crate::{
     filesystem::vfs::{FilePrivateData, FileSystem, IndexNode},
     perf::{util::PerfProbeArgs, PerfEventOps},
 };
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::{string::String, vec::Vec};
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -20,9 +21,45 @@ use {
     core::sync::atomic::AtomicUsize,
 };
 
+/// Capture the opening task's view of the target. A weak identity cannot
+/// match a later task that happens to reuse the same numeric TID.
+pub(super) struct Subscription {
+    task: Option<Weak<ProcessControlBlock>>,
+    cpu: i32,
+    closed: AtomicBool,
+}
+
+impl Subscription {
+    fn new(args: &PerfProbeArgs) -> Result<Arc<Self>> {
+        let task = match args.pid {
+            -1 => None,
+            0 => Some(ProcessManager::current_pcb()),
+            pid => Some(
+                ProcessManager::find_task_by_vpid(RawPid::from(pid as usize))
+                    .ok_or(SystemError::ESRCH)?,
+            ),
+        };
+        Arc::try_new(Self {
+            task: task.as_ref().map(Arc::downgrade),
+            cpu: args.cpu,
+            closed: AtomicBool::new(false),
+        })
+        .map_err(|_| SystemError::ENOMEM)
+    }
+
+    #[cfg(feature = "ebpf")]
+    pub(super) fn matches_current(&self) -> bool {
+        !self.closed.load(Ordering::Acquire)
+            && (self.cpu < 0 || crate::smp::core::smp_get_processor_id().data() == self.cpu as u32)
+            && self
+                .task
+                .as_ref()
+                .is_none_or(|task| task.as_ptr() == Arc::as_ptr(&ProcessManager::current_pcb()))
+    }
+}
+
 pub struct TracepointPerfEvent {
-    #[cfg(all(target_arch = "x86_64", feature = "ebpf"))]
-    pub(super) subscription: Option<Arc<super::entry_probe::Subscription>>,
+    subscription: Arc<Subscription>,
     args: PerfProbeArgs,
     tp: &'static TracePoint,
     state: Mutex<PerfTracepointState>,
@@ -44,11 +81,10 @@ impl core::fmt::Debug for TracepointPerfEvent {
 }
 
 impl TracepointPerfEvent {
-    pub fn new(args: PerfProbeArgs, tp: &'static TracePoint) -> TracepointPerfEvent {
-        let enabled = args.type_ == super::PERF_TYPE_KPROBE && !args.disabled;
-        TracepointPerfEvent {
-            #[cfg(all(target_arch = "x86_64", feature = "ebpf"))]
-            subscription: None,
+    pub(super) fn new(args: PerfProbeArgs, tp: &'static TracePoint) -> Result<Self> {
+        let enabled = !args.disabled;
+        Ok(Self {
+            subscription: Subscription::new(&args)?,
             args,
             tp,
             state: Mutex::new(PerfTracepointState {
@@ -56,7 +92,7 @@ impl TracepointPerfEvent {
                 callbacks: Vec::new(),
             }),
             enable_ref_held: AtomicBool::new(false),
-        }
+        })
     }
 }
 
@@ -107,11 +143,14 @@ impl IndexNode for TracepointPerfEvent {
 }
 
 #[cfg(feature = "ebpf")]
-pub struct TracePointPerfCallBack(BasicPerfEbpfCallBack);
+struct TracePointPerfCallBack(Arc<Subscription>, BasicPerfEbpfCallBack);
 
 #[cfg(feature = "ebpf")]
 impl TracePointPerfCallBack {
     fn call(&self, entry: &[u8]) {
+        if !self.0.matches_current() {
+            return;
+        }
         // rbpf passes an empty context slice as a NULL pointer to the JIT'd
         // program; any ctx dereference then panics the kernel with a fault on
         // a low address. Linux never gives a tracing program an empty ctx, so
@@ -122,8 +161,12 @@ impl TracePointPerfCallBack {
         }
         // rbpf requires an exclusive context. Never manufacture `&mut` from the
         // shared canonical record: each BPF program gets an isolated copy.
-        let mut private_entry = entry.to_vec();
-        self.0.call(&mut private_entry);
+        let mut private_entry = Vec::new();
+        if private_entry.try_reserve_exact(entry.len()).is_err() {
+            return;
+        }
+        private_entry.extend_from_slice(entry);
+        self.1.call(&mut private_entry);
     }
 }
 
@@ -135,11 +178,8 @@ impl TracePointCallBackFunc for TracePointPerfCallBack {
 }
 
 impl PerfEventOps for TracepointPerfEvent {
-    #[cfg(all(target_arch = "x86_64", feature = "ebpf"))]
     fn begin_release(&self) {
-        if let Some(subscription) = &self.subscription {
-            subscription.close();
-        }
+        self.subscription.closed.store(true, Ordering::Release);
     }
 
     #[cfg(feature = "ebpf")]
@@ -153,9 +193,8 @@ impl PerfEventOps for TracepointPerfEvent {
                 if !state.callbacks.is_empty() {
                     return Err(SystemError::EEXIST.into());
                 }
-                let subscription = self.subscription.as_ref().ok_or(SystemError::EINVAL)?;
                 let program = BasicPerfEbpfCallBack::new(&bpf_prog, TraceEventKind::Kprobe)?;
-                subscription.callback(program)?
+                self.subscription.callback(program)?
             }
             _ => {
                 let program = BasicPerfEbpfCallBack::new(
@@ -164,7 +203,7 @@ impl PerfEventOps for TracepointPerfEvent {
                         record_size: self.tp.fixed_size(),
                     },
                 )?;
-                Arc::try_new(TracePointPerfCallBack(program))
+                Arc::try_new(TracePointPerfCallBack(self.subscription.clone(), program))
                     .map_err(|_| MemoryAllocationError::Physical)?
             }
         };
@@ -176,7 +215,7 @@ impl PerfEventOps for TracepointPerfEvent {
         if self.enable_ref_held.load(Ordering::Acquire) {
             self.tp.register_raw_callback(id, callback.clone())?;
         } else if state.enabled {
-            // An initially enabled function entry has no work until SET_BPF.
+            // An initially enabled event has no work until SET_BPF.
             self.tp.enable_raw_callbacks(&[(id, callback.clone())])?;
             self.enable_ref_held.store(true, Ordering::Release);
         }
@@ -203,8 +242,7 @@ impl PerfEventOps for TracepointPerfEvent {
         if state.enabled {
             return Ok(());
         }
-        #[cfg(all(target_arch = "x86_64", feature = "ebpf"))]
-        if self.subscription.is_some() && state.callbacks.is_empty() {
+        if state.callbacks.is_empty() {
             state.enabled = true;
             return Ok(());
         }
@@ -242,6 +280,7 @@ impl Drop for TracepointPerfEvent {
 
 /// Creates a new `TracepointPerfEvent` for the given tracepoint ID.
 pub fn perf_event_open_tracepoint(args: PerfProbeArgs) -> Result<TracepointPerfEvent> {
+    args.validate_probe_scope()?;
     let tp_id = match args.config {
         PerfProbeConfig::Raw(tp_id) => tp_id as u32,
         _ => {
@@ -251,5 +290,5 @@ pub fn perf_event_open_tracepoint(args: PerfProbeArgs) -> Result<TracepointPerfE
     let tp_manager = crate::debug::tracing::tracing_events_manager();
     let tp_map = tp_manager.tracepoint_map();
     let tp = tp_map.get(&tp_id).ok_or(SystemError::ENOENT)?;
-    Ok(TracepointPerfEvent::new(args, tp))
+    TracepointPerfEvent::new(args, tp)
 }

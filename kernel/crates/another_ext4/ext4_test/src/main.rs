@@ -71,7 +71,7 @@ fn nojournal_seeded_image_test() {
         .expect("write failed");
     ext4.rename(dir, "payload", dir, "renamed")
         .expect("rename failed");
-    ext4.commit_inode_metadata(file, None, None, Some(12_345), Some(12_346))
+    ext4.commit_inode_metadata(file, None, None, Some(12_345.into()), Some(12_346.into()))
         .expect("nojournal cached timestamp commit failed");
     ext4.shutdown_writable().expect("shutdown failed");
     drop(ext4);
@@ -81,8 +81,8 @@ fn nojournal_seeded_image_test() {
     let attr = ext4
         .getattr(file)
         .expect("nojournal timestamp verification getattr failed");
-    assert_eq!(attr.mtime, 12_345);
-    assert_eq!(attr.ctime, 12_346);
+    assert_eq!(attr.mtime, 12_345.into());
+    assert_eq!(attr.ctime, 12_346.into());
     ext4.generic_remove(dir, "renamed").expect("unlink failed");
     ext4.shutdown_writable().expect("second shutdown failed");
     drop(ext4);
@@ -1006,7 +1006,7 @@ fn reserved_delalloc_block_mapper_test() {
         .expect("blocked mapper lease was not restored after abort");
 
     let payload = [0xa7; BLOCK];
-    ext4.test_writeback_delalloc_mapped_block(&mut receipt, &payload, Some(123))
+    ext4.test_writeback_delalloc_mapped_block(&mut receipt, &payload, Some(123.into()))
         .expect("submit delayed mapped block failed");
     let attr = ext4
         .getattr(inode)
@@ -1100,7 +1100,7 @@ fn reserved_delalloc_mapper_capability_boundary_test() {
     );
     ext4.release_delalloc_lease_batch(&mut [&mut follower_lease])
         .expect("second-inode blocked lease was not releasable");
-    ext4.test_writeback_delalloc_mapped_block(&mut receipt, &[0x33; BLOCK], Some(456))
+    ext4.test_writeback_delalloc_mapped_block(&mut receipt, &[0x33; BLOCK], Some(456.into()))
         .expect("linked-tail owner could not complete after rejected interference");
     ext4.shutdown_writable()
         .expect("clean shutdown after linked-tail owner boundary test failed");

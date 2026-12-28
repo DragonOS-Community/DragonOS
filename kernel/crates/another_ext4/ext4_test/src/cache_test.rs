@@ -132,7 +132,7 @@ pub fn inode_cache_write_read_test(ext4: &Ext4) {
             uid: Some(1000),
             gid: Some(2000),
             size: None,
-            atime: Some(1234567890),
+            atime: Some(1234567890.into()),
             mtime: None,
             ctime: None,
             crtime: None,
@@ -147,7 +147,7 @@ pub fn inode_cache_write_read_test(ext4: &Ext4) {
         .expect("getattr warmed the inode cache");
     assert_eq!(attr3.uid, 1000, "uid should be updated");
     assert_eq!(attr3.gid, 2000, "gid should be updated");
-    assert_eq!(attr3.atime, 1234567890, "atime should be updated");
+    assert_eq!(attr3.atime, 1234567890.into(), "atime should be updated");
     // size should still be 25000
     assert_eq!(attr3.size, 25000, "size should be preserved after setattr");
     assert_eq!(cached_attr3.uid, attr3.uid);
@@ -423,9 +423,9 @@ pub fn metadata_consistency_after_lookup_test(ext4: &Ext4) {
             uid: Some(42),
             gid: Some(99),
             size: None,
-            atime: Some(1000000),
-            mtime: Some(2000000),
-            ctime: Some(3000000),
+            atime: Some(1000000.into()),
+            mtime: Some(2000000.into()),
+            ctime: Some(3000000.into()),
             crtime: None,
         },
     )
@@ -443,8 +443,8 @@ pub fn metadata_consistency_after_lookup_test(ext4: &Ext4) {
         .expect("getattr after lookup failed");
     assert_eq!(attr.uid, 42, "uid mismatch after lookup");
     assert_eq!(attr.gid, 99, "gid mismatch after lookup");
-    assert_eq!(attr.atime, 1000000, "atime mismatch after lookup");
-    assert_eq!(attr.mtime, 2000000, "mtime mismatch after lookup");
+    assert_eq!(attr.atime, 1000000.into(), "atime mismatch after lookup");
+    assert_eq!(attr.mtime, 2000000.into(), "mtime mismatch after lookup");
 
     // Cleanup
     let handle = ext4

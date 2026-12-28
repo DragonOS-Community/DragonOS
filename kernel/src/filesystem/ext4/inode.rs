@@ -53,8 +53,7 @@ use core::{
     fmt::Debug,
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
-use kdepends::another_ext4::{self, FileType};
-use num::ToPrimitive;
+use kdepends::another_ext4::{self, FileType, InodeTime};
 use system_error::SystemError;
 
 use super::filesystem::Ext4FileSystem;
@@ -83,6 +82,18 @@ bitflags! {
             | Self::MTIME_DIRTY.bits()
             | Self::ATIME_DIRTY.bits()
             | Self::CTIME_DIRTY.bits();
+    }
+}
+
+impl From<PosixTimeSpec> for InodeTime {
+    fn from(time: PosixTimeSpec) -> Self {
+        Self::new(time.tv_sec, time.tv_nsec as u32)
+    }
+}
+
+impl From<InodeTime> for PosixTimeSpec {
+    fn from(time: InodeTime) -> Self {
+        Self::new(time.seconds(), time.nanos().into())
     }
 }
 
@@ -563,9 +574,9 @@ type PrivateData<'a> = crate::libs::mutex::MutexGuard<'a, vfs::FilePrivateData>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Ext4InodeTimes {
-    pub(super) atime: u32,
-    pub(super) mtime: u32,
-    pub(super) ctime: u32,
+    pub(super) atime: InodeTime,
+    pub(super) mtime: InodeTime,
+    pub(super) ctime: InodeTime,
 }
 
 impl From<&another_ext4::FileAttr> for Ext4InodeTimes {
@@ -742,8 +753,8 @@ struct ProductionDelallocPending {
     durable_eof: u64,
     /// An inline growth edge from the prior visible EOF to durable_eof.
     inline_growth_from: Option<u64>,
-    mtime: u32,
-    ctime: u32,
+    mtime: InodeTime,
+    ctime: InodeTime,
     mtime_version: u64,
     ctime_version: u64,
 }
@@ -2788,14 +2799,14 @@ impl LockedExt4Inode {
             guard.vfs_inode_id,
             guard.cached_file_size,
             guard.cached_times,
-            attr,
+            &attr,
         );
         let victim = Self::metadata_from_attr(
             &fs,
             guard.vfs_inode_id,
             None,
             guard.cached_times,
-            target_attr,
+            &target_attr,
         );
         vfs::permission::check_inode_delete_with_acl(&parent, &victim, false, context, || {
             guard.access_acl()
@@ -2859,14 +2870,14 @@ impl LockedExt4Inode {
             guard.vfs_inode_id,
             guard.cached_file_size,
             guard.cached_times,
-            attr,
+            &attr,
         );
         let victim = Self::metadata_from_attr(
             &fs,
             guard.vfs_inode_id,
             None,
             guard.cached_times,
-            target_attr,
+            &target_attr,
         );
         vfs::permission::check_inode_delete_with_acl(&parent, &victim, true, context, || {
             guard.access_acl()
@@ -3867,14 +3878,14 @@ impl IndexNode for LockedExt4Inode {
             guard.vfs_inode_id,
             guard.cached_file_size,
             guard.cached_times,
-            my_attr,
+            &my_attr,
         );
         let source = Self::metadata_from_attr(
             &fs,
             guard.vfs_inode_id,
             None,
             guard.cached_times,
-            other_attr,
+            &other_attr,
         );
         vfs::permission::check_parent_create_with_acl(&parent, context, false, || {
             guard.access_acl()
@@ -3961,7 +3972,7 @@ impl IndexNode for LockedExt4Inode {
             vfs_inode_id,
             cached_size,
             cached_times,
-            attr,
+            &attr,
         ))
     }
 
@@ -4101,9 +4112,6 @@ impl IndexNode for LockedExt4Inode {
         self.drain_delalloc_before_eager()?;
         let mode = metadata.mode.union(InodeMode::from(metadata.file_type));
 
-        let to_ext4_time =
-            |time: &PosixTimeSpec| -> u32 { time.tv_sec.max(0).min(u32::MAX as i64) as u32 };
-
         let (fs, inode_num, before_atime_version, before_mtime_version, before_ctime_version) = {
             let guard = self.inner.lock();
             (
@@ -4142,7 +4150,7 @@ impl IndexNode for LockedExt4Inode {
                                 fs,
                                 id,
                                 another_ext4::SetAttr {
-                                    crtime: Some(to_ext4_time(&metadata.btime)),
+                                    crtime: Some(InodeTime::from(metadata.btime)),
                                     ..*prepared
                                 },
                             )
@@ -4160,6 +4168,10 @@ impl IndexNode for LockedExt4Inode {
         let next_ctime_version = before_ctime_version
             .checked_add(1)
             .ok_or(SystemError::EOVERFLOW)?;
+        let atime = InodeTime::from(metadata.atime);
+        let mtime = InodeTime::from(metadata.mtime);
+        let ctime = InodeTime::from(metadata.ctime);
+        let btime = InodeTime::from(metadata.btime);
         self.commit_size_mutation(
             &size_change,
             &fs,
@@ -4179,10 +4191,10 @@ impl IndexNode for LockedExt4Inode {
                             uid: Some(metadata.uid as u32),
                             gid: Some(metadata.gid as u32),
                             size: Some(requested_size as u64),
-                            atime: Some(to_ext4_time(&metadata.atime)),
-                            mtime: Some(to_ext4_time(&metadata.mtime)),
-                            ctime: Some(to_ext4_time(&metadata.ctime)),
-                            crtime: Some(to_ext4_time(&metadata.btime)),
+                            atime: Some(atime),
+                            mtime: Some(mtime),
+                            ctime: Some(ctime),
+                            crtime: Some(btime),
                         },
                     )
                 })?;
@@ -4191,19 +4203,19 @@ impl IndexNode for LockedExt4Inode {
                     guard.cached_file_size = Some(requested_size as u64);
                     guard.dirty_state.remove(InodeDirtyState::SIZE_DIRTY);
                     if guard.cached_atime_version == before_atime_version {
-                        guard.cached_times.atime = to_ext4_time(&metadata.atime);
+                        guard.cached_times.atime = atime;
                         guard.cached_atime_version = next_atime_version;
                         guard.durable_atime_version = guard.cached_atime_version;
                         guard.dirty_state.remove(InodeDirtyState::ATIME_DIRTY);
                     }
                     if guard.cached_mtime_version == before_mtime_version {
-                        guard.cached_times.mtime = to_ext4_time(&metadata.mtime);
+                        guard.cached_times.mtime = mtime;
                         guard.cached_mtime_version = next_mtime_version;
                         guard.durable_mtime_version = guard.cached_mtime_version;
                         guard.dirty_state.remove(InodeDirtyState::MTIME_DIRTY);
                     }
                     if guard.cached_ctime_version == before_ctime_version {
-                        guard.cached_times.ctime = to_ext4_time(&metadata.ctime);
+                        guard.cached_times.ctime = ctime;
                         guard.cached_ctime_version = next_ctime_version;
                         guard.durable_ctime_version = guard.cached_ctime_version;
                         guard.dirty_state.remove(InodeDirtyState::CTIME_DIRTY);
@@ -4256,16 +4268,15 @@ impl IndexNode for LockedExt4Inode {
     }
 
     fn update_atime(&self, now: PosixTimeSpec, relatime: bool) -> Result<(), SystemError> {
-        let atime = now.tv_sec.max(0).min(u32::MAX as i64) as u32;
-        let now = PosixTimeSpec::new(atime.into(), 0);
+        let atime = InodeTime::from(now);
         let self_arc = {
             let guard = self.inner.lock();
             let times = guard.cached_times;
             if !vfs::should_update_atime(
-                PosixTimeSpec::new(times.atime.into(), 0),
-                PosixTimeSpec::new(times.mtime.into(), 0),
-                PosixTimeSpec::new(times.ctime.into(), 0),
-                now,
+                times.atime.into(),
+                times.mtime.into(),
+                times.ctime.into(),
+                atime.into(),
                 relatime,
             ) {
                 return Ok(());
@@ -4572,7 +4583,7 @@ impl IndexNode for LockedExt4Inode {
             guard.vfs_inode_id,
             guard.cached_file_size,
             guard.cached_times,
-            attr,
+            &attr,
         );
         // size_change_lock serializes mode, ownership and ACL changes. A
         // permission callback may consult this inode's cached access ACL.
@@ -4616,7 +4627,7 @@ impl IndexNode for LockedExt4Inode {
                 .filter(|_| keep)
                 .map(super::acl::to_disk)
                 .transpose()?;
-            let ctime = PosixTimeSpec::now().tv_sec.clamp(0, u32::MAX as i64) as u32;
+            let ctime = InodeTime::from(PosixTimeSpec::now());
             let mut guard = self.inner.lock();
             let version = guard
                 .cached_ctime_version
@@ -5736,10 +5747,7 @@ impl LockedExt4Inode {
         (owner, creator): (&Arc<MemoryAccount>, &Arc<ObjectAccount>),
         prepare: impl FnOnce() -> Result<usize, SystemError>,
     ) -> Result<usize, MemoryAllocationError> {
-        let time = PosixTimeSpec::now().tv_sec.to_u32().unwrap_or_else(|| {
-            log::warn!("Failed to get current time, using 0");
-            0
-        });
+        let time = InodeTime::from(PosixTimeSpec::now());
         // `io_lock` serializes every mtime/ctime publisher in this inode.
         // Exhaustion must be rejected before lower metadata or PageCache
         // data becomes visible; a post-publication EOVERFLOW cannot be
@@ -5826,10 +5834,7 @@ impl LockedExt4Inode {
             .self_ref
             .upgrade()
             .ok_or(SystemError::ENOENT)?;
-        Ext4FileSystem::mark_inode_modified(
-            &inode,
-            PosixTimeSpec::now().tv_sec.to_u32().unwrap_or(0),
-        )
+        Ext4FileSystem::mark_inode_modified(&inode, InodeTime::from(PosixTimeSpec::now()))
     }
 
     /// Publish already copied primary data. Never called by background replay.
@@ -6007,8 +6012,6 @@ impl LockedExt4Inode {
         if mask.contains(SetMetadataMask::KILL_PRIV) {
             self.kill_security_privileges_locked()?;
         }
-        let to_ext4_time =
-            |time: &PosixTimeSpec| -> u32 { time.tv_sec.max(0).min(u32::MAX as i64) as u32 };
         let (fs, inode_num, before_atime_version, before_mtime_version, before_ctime_version) = {
             let guard = self.inner.lock();
             (
@@ -6022,13 +6025,13 @@ impl LockedExt4Inode {
         let mode = metadata.mode.union(InodeMode::from(metadata.file_type));
         let atime = mask
             .contains(SetMetadataMask::ATIME)
-            .then(|| to_ext4_time(&metadata.atime));
+            .then(|| InodeTime::from(metadata.atime));
         let mtime = mask
             .contains(SetMetadataMask::MTIME)
-            .then(|| to_ext4_time(&metadata.mtime));
+            .then(|| InodeTime::from(metadata.mtime));
         let ctime = mask
             .contains(SetMetadataMask::CTIME)
-            .then(|| to_ext4_time(&metadata.ctime));
+            .then(|| InodeTime::from(metadata.ctime));
         let next_atime_version = atime
             .map(|_| {
                 before_atime_version
@@ -6417,7 +6420,7 @@ impl LockedExt4Inode {
         }
         let page_start = offset & !(MMArch::PAGE_SIZE - 1);
         let write_end = offset.checked_add(buf.len()).ok_or(SystemError::EFBIG)? as u64;
-        let write_time = PosixTimeSpec::now().tv_sec.to_u32().unwrap_or(0);
+        let write_time = InodeTime::from(PosixTimeSpec::now());
         let _invalidate = page_cache.invalidate_write();
         let _size = self.size_lock.read();
         let _io = self.io_lock.lock();
@@ -6584,7 +6587,7 @@ impl LockedExt4Inode {
         let mut operation = Some(self.begin_operation()?);
         let page_start = offset & !(MMArch::PAGE_SIZE - 1);
         let new_eof = offset.checked_add(buf.len()).ok_or(SystemError::EFBIG)? as u64;
-        let write_time = PosixTimeSpec::now().tv_sec.to_u32().unwrap_or(0);
+        let write_time = InodeTime::from(PosixTimeSpec::now());
         let mut drained_for_capacity = false;
         'admission: loop {
             let _invalidate = page_cache.invalidate_write();
@@ -7806,13 +7809,7 @@ impl LockedExt4Inode {
             )
         };
         let attr = fs
-            .retry_metadata_read_contention(|| {
-                if for_stat {
-                    fs.fs.getattr_for_stat(inode_num)
-                } else {
-                    fs.fs.getattr_for_operation(inode_num)
-                }
-            })
+            .retry_metadata_read_contention(|| fs.fs.getattr_for_vfs(inode_num, for_stat))
             .map_err(|error| {
                 if error == SystemError::ERANGE {
                     SystemError::EOVERFLOW
@@ -7827,16 +7824,16 @@ impl LockedExt4Inode {
             vfs_inode_id,
             cached_size,
             cached_times,
-            attr,
+            &attr,
         ))
     }
 
-    fn metadata_from_attr(
+    fn metadata_from_attr<T>(
         fs: &Ext4FileSystem,
         vfs_inode_id: InodeId,
         cached_size: Option<u64>,
         cached_times: Ext4InodeTimes,
-        attr: another_ext4::FileAttr,
+        attr: &another_ext4::FileAttr<T>,
     ) -> vfs::Metadata {
         let raw_dev = if matches!(attr.ftype, FileType::CharacterDev | FileType::BlockDev) {
             let (major, minor) = attr.rdev;
@@ -7849,10 +7846,10 @@ impl LockedExt4Inode {
             size: cached_size.unwrap_or(attr.size) as i64,
             blk_size: another_ext4::BLOCK_SIZE,
             blocks: attr.blocks as usize,
-            atime: PosixTimeSpec::new(cached_times.atime.into(), 0),
-            btime: PosixTimeSpec::new(attr.atime.into(), 0),
-            mtime: PosixTimeSpec::new(cached_times.mtime.into(), 0),
-            ctime: PosixTimeSpec::new(cached_times.ctime.into(), 0),
+            atime: cached_times.atime.into(),
+            btime: attr.crtime.into(),
+            mtime: cached_times.mtime.into(),
+            ctime: cached_times.ctime.into(),
             file_type: Self::file_type(attr.ftype),
             mode: InodeMode::from_bits_truncate(attr.perm.bits() as u32),
             flags: InodeFlags::empty(),
@@ -8362,7 +8359,7 @@ impl LockedExt4Inode {
         } else {
             None
         };
-        let time = PosixTimeSpec::now().tv_sec.to_u32().unwrap_or(0);
+        let time = InodeTime::from(PosixTimeSpec::now());
         if let Err(error) = fs.try_mark_mmap_modified(&inode, time) {
             return if error == SystemError::EAGAIN_OR_EWOULDBLOCK {
                 Ext4InlineMmapWait::Page {
@@ -8427,8 +8424,8 @@ impl LockedExt4Inode {
                             durable_eof: file_size,
                             inline_growth_from: None,
                             // Direct writeback takes the inode timestamp snapshot at submission.
-                            mtime: 0,
-                            ctime: 0,
+                            mtime: InodeTime::default(),
+                            ctime: InodeTime::default(),
                             mtime_version: 0,
                             ctime_version: 0,
                         }),
@@ -8598,7 +8595,7 @@ impl LockedExt4Inode {
         if let Some(error) = fs.fs.metadata_mutation_rejection() {
             return Err(error.into());
         }
-        let time = PosixTimeSpec::now().tv_sec.to_u32().unwrap_or(0);
+        let time = InodeTime::from(PosixTimeSpec::now());
         fs.try_mark_mmap_modified(&preparation.inode, time)?;
         // Page-cache handoff can require a retry while an existing writeback
         // needs io_lock. Only the size protection is needed hereafter.

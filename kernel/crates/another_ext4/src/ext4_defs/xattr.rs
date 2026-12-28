@@ -288,6 +288,16 @@ impl<'a> XattrEntries<'a> {
         value: Option<&[u8]>,
         body: &mut [u8],
     ) -> Result<()> {
+        self.repack_body(Some((name, value)), body, None)
+    }
+
+    /// Repack into a zeroed candidate, optionally changing one entry.
+    pub(crate) fn repack_body(
+        &self,
+        change: Option<(&[u8], Option<&[u8]>)>,
+        body: &mut [u8],
+        mut overflow: Option<&mut XattrBlock>,
+    ) -> Result<()> {
         self.check_repackable()?;
         let (magic, data) = body
             .split_at_mut_checked(4)
@@ -298,12 +308,13 @@ impl<'a> XattrEntries<'a> {
         let mut write_entry = |mut entry: XattrEntry, bytes: &[u8]| -> Result<()> {
             let storage = xattr_value_storage_size(bytes.len())
                 .ok_or_else(|| Ext4Error::new(ErrCode::ENOSPC))?;
-            tail = tail
-                .checked_sub(storage)
-                .ok_or_else(|| Ext4Error::new(ErrCode::ENOSPC))?;
-            if next + entry.used_size() + 4 > tail {
-                return Err(Ext4Error::new(ErrCode::ENOSPC));
+            if next + entry.used_size() + 4 + storage > tail {
+                let block = overflow
+                    .as_deref_mut()
+                    .ok_or_else(|| Ext4Error::new(ErrCode::ENOSPC))?;
+                return block.insert_inline_entry(&entry, bytes);
             }
+            tail -= storage;
             entry.value_size = bytes.len() as u32;
             entry.value_offset = if bytes.is_empty() { 0 } else { tail as u16 };
             data[tail..tail + bytes.len()].copy_from_slice(bytes);
@@ -315,7 +326,9 @@ impl<'a> XattrEntries<'a> {
         let mut pos = self.first;
         while let Some(mut entry) = XattrEntry::read_at(self.data, pos)? {
             pos += entry.used_size();
-            let bytes = if entry.compare_name(name).is_eq() {
+            let bytes = if let Some((_, value)) =
+                change.filter(|(name, _)| entry.compare_name(name).is_eq())
+            {
                 found = true;
                 let Some(value) = value else { continue };
                 entry.hash = 0;
@@ -328,7 +341,7 @@ impl<'a> XattrEntries<'a> {
             };
             write_entry(entry, bytes)?;
         }
-        if let Some(value) = value.filter(|_| !found) {
+        if let Some((name, Some(value))) = change.filter(|_| !found) {
             write_entry(XattrEntry::new(name, value.len(), 0), value)?;
         }
         if next != 0 {
@@ -688,6 +701,24 @@ impl XattrBlock {
     pub(crate) fn list_after(&self, body: &XattrEntries<'_>, buf: &mut [u8]) -> Result<usize> {
         self.validate()?;
         self.entries().list_except(buf, Some(body))
+    }
+
+    // Move only recognized namespaces. In particular, system.data must
+    // never be moved out of the inode. Keep non-UTF8 suffixes byte-exact.
+    fn insert_inline_entry(&mut self, entry: &XattrEntry, value: &[u8]) -> Result<()> {
+        let prefix = entry
+            .prefix()
+            .ok_or_else(|| Ext4Error::new(ErrCode::ENOTSUP))?;
+        let mut name = [0u8; 255];
+        let name = name
+            .get_mut(..prefix.len() + usize::from(entry.name_len))
+            .ok_or_else(|| Ext4Error::new(ErrCode::ENOTSUP))?;
+        name[..prefix.len()].copy_from_slice(prefix);
+        name[prefix.len()..].copy_from_slice(&entry.name[..usize::from(entry.name_len)]);
+        if self.get(name)?.is_some() || !self.insert(name, value) {
+            return Err(Ext4Error::new(ErrCode::ENOSPC));
+        }
+        Ok(())
     }
 
     /// Insert a sorted entry, allocating its value from the free area's end.

@@ -189,8 +189,8 @@ fn run_production_projected_steps(
             |(step, payload)| another_ext4::DelallocAppendBlockPublication {
                 payload,
                 durable_eof: step.durable_eof_after,
-                mtime: Some(96),
-                ctime: Some(96),
+                mtime: Some(96.into()),
+                ctime: Some(96.into()),
             },
         )
         .collect();
@@ -1841,8 +1841,12 @@ fn run_reserved_delalloc_lifecycle(ext4: &Ext4, inode: u32, offset: usize, paylo
         .test_map_delalloc_reserved_block_append(inode, offset, manually_drop_mut(&mut lease))
         .expect("map delayed mapper block failed");
     let mut receipt = ManuallyDrop::new(receipt);
-    ext4.test_writeback_delalloc_mapped_block(manually_drop_mut(&mut receipt), payload, Some(77))
-        .expect("submit delayed mapper block failed");
+    ext4.test_writeback_delalloc_mapped_block(
+        manually_drop_mut(&mut receipt),
+        payload,
+        Some(77.into()),
+    )
+    .expect("submit delayed mapper block failed");
     // Both capabilities are now terminal. Drop them explicitly in the normal
     // path so their fail-stop guards remain exercised outside simulated crash.
     unsafe {
@@ -1986,13 +1990,13 @@ fn run_reserved_delalloc_payload_retry_test(persistence: PersistenceModel) {
     device.reset_operation_log();
     device.arm_io_error_at(0);
     assert_eq!(
-        ext4.test_writeback_delalloc_mapped_block(&mut receipt, &DELALLOC_PAYLOAD, Some(88))
+        ext4.test_writeback_delalloc_mapped_block(&mut receipt, &DELALLOC_PAYLOAD, Some(88.into()))
             .expect_err("armed payload I/O error completed the receipt")
             .code(),
         another_ext4::ErrCode::EIO
     );
     device.disarm_io_error();
-    ext4.test_writeback_delalloc_mapped_block(&mut receipt, &DELALLOC_PAYLOAD, Some(88))
+    ext4.test_writeback_delalloc_mapped_block(&mut receipt, &DELALLOC_PAYLOAD, Some(88.into()))
         .expect("payload receipt was not retryable after device failure");
     ext4.shutdown_writable()
         .expect("payload retry clean shutdown failed");
@@ -2096,7 +2100,7 @@ fn run_production_delalloc_append_block_test(persistence: PersistenceModel) {
             &mut strict,
             &DELALLOC_PAYLOAD,
             DELALLOC_BLOCK_LEN as u64,
-            Some(90),
+            Some(90.into()),
         ),
         another_ext4::DelallocAppendBlockSubmitOutcome::RetryableNotPublished(
             another_ext4::ErrCode::EIO
@@ -2109,7 +2113,7 @@ fn run_production_delalloc_append_block_test(persistence: PersistenceModel) {
             &mut strict,
             &DELALLOC_PAYLOAD,
             DELALLOC_BLOCK_LEN as u64,
-            Some(90),
+            Some(90.into()),
         ),
         another_ext4::DelallocAppendBlockSubmitOutcome::Completed
     );
@@ -2133,8 +2137,12 @@ fn run_production_delalloc_append_block_test(persistence: PersistenceModel) {
     // reservation for retry.
     device.reset_operation_log();
     device.arm_io_error_at(0);
-    let outcome =
-        ext4.submit_delalloc_append_block_capability(&mut first, &DELALLOC_PAYLOAD, 17, Some(91));
+    let outcome = ext4.submit_delalloc_append_block_capability(
+        &mut first,
+        &DELALLOC_PAYLOAD,
+        17,
+        Some(91.into()),
+    );
     assert_eq!(
         outcome,
         another_ext4::DelallocAppendBlockSubmitOutcome::RetryableNotPublished(
@@ -2143,7 +2151,12 @@ fn run_production_delalloc_append_block_test(persistence: PersistenceModel) {
     );
     device.disarm_io_error();
     assert_eq!(
-        ext4.submit_delalloc_append_block_capability(&mut first, &DELALLOC_PAYLOAD, 17, Some(91),),
+        ext4.submit_delalloc_append_block_capability(
+            &mut first,
+            &DELALLOC_PAYLOAD,
+            17,
+            Some(91.into()),
+        ),
         another_ext4::DelallocAppendBlockSubmitOutcome::Completed
     );
 
@@ -2159,7 +2172,7 @@ fn run_production_delalloc_append_block_test(persistence: PersistenceModel) {
             offset: DELALLOC_BLOCK_LEN,
             payload: &second_payload,
             durable_eof: (2 * DELALLOC_BLOCK_LEN) as u64,
-            mtime: Some(92),
+            mtime: Some(92.into()),
             ctime: None,
         },
         &mut second,
@@ -2229,7 +2242,7 @@ fn run_production_delalloc_extent_split_test(persistence: PersistenceModel) {
                     offset: root_offset,
                     payload: &root_payload,
                     durable_eof: (root_offset + DELALLOC_BLOCK_LEN) as u64,
-                    mtime: Some(94),
+                    mtime: Some(94.into()),
                     ctime: None,
                 },
                 &mut root_lease,
@@ -2246,7 +2259,7 @@ fn run_production_delalloc_extent_split_test(persistence: PersistenceModel) {
                 offset: root_offset,
                 payload: &root_payload,
                 durable_eof: (root_offset + DELALLOC_BLOCK_LEN) as u64,
-                mtime: Some(94),
+                mtime: Some(94.into()),
                 ctime: None,
             },
             &mut root_lease,
@@ -2292,7 +2305,7 @@ fn run_production_delalloc_extent_split_test(persistence: PersistenceModel) {
                 offset: leaf_offset,
                 payload: &leaf_payload,
                 durable_eof: (leaf_offset + DELALLOC_BLOCK_LEN) as u64,
-                mtime: Some(95),
+                mtime: Some(95.into()),
                 ctime: None,
             },
             &mut leaf_lease,
@@ -2360,7 +2373,7 @@ fn run_production_delalloc_partial_eof_test(persistence: PersistenceModel) {
             offset: DELALLOC_BLOCK_LEN,
             payload: &payload,
             durable_eof: (2 * DELALLOC_BLOCK_LEN) as u64,
-            mtime: Some(96),
+            mtime: Some(96.into()),
             ctime: None,
         },
         &mut lease,
@@ -2397,7 +2410,7 @@ fn run_production_delalloc_partial_eof_test(persistence: PersistenceModel) {
                 offset: 2 * DELALLOC_BLOCK_LEN,
                 payload: &payload,
                 durable_eof: (3 * DELALLOC_BLOCK_LEN) as u64,
-                mtime: Some(97),
+                mtime: Some(97.into()),
                 ctime: None,
             },
             &mut stale,
@@ -2457,7 +2470,7 @@ fn run_production_delalloc_before_commit_fail_stop_test(persistence: Persistence
             &mut reservation,
             &DELALLOC_PAYLOAD,
             17,
-            Some(98),
+            Some(98.into()),
         ),
         another_ext4::DelallocAppendBlockSubmitOutcome::Terminal(another_ext4::ErrCode::EIO),
         "before-commit fail-stop must terminalise the typed capability"
@@ -2535,7 +2548,7 @@ fn run_production_delalloc_preexisting_fail_stop_test(persistence: PersistenceMo
             &mut reservation,
             &DELALLOC_PAYLOAD,
             17,
-            Some(99),
+            Some(99.into()),
         ),
         another_ext4::DelallocAppendBlockSubmitOutcome::Terminal(another_ext4::ErrCode::EIO),
         "an already fail-stopped mount must not return a live retryable lease"
@@ -2549,7 +2562,7 @@ fn run_production_delalloc_preexisting_fail_stop_test(persistence: PersistenceMo
             &mut foreign_reservation,
             &DELALLOC_PAYLOAD,
             17,
-            Some(100),
+            Some(100.into()),
         ),
         another_ext4::DelallocAppendBlockSubmitOutcome::RetryableNotPublished(
             another_ext4::ErrCode::EINVAL
@@ -2564,7 +2577,7 @@ fn run_production_delalloc_preexisting_fail_stop_test(persistence: PersistenceMo
             &mut foreign_reservation,
             &DELALLOC_PAYLOAD,
             17,
-            Some(101),
+            Some(101.into()),
         ),
         another_ext4::DelallocAppendBlockSubmitOutcome::Terminal(another_ext4::ErrCode::EINVAL),
         "an inactive foreign lease must not be reported as retryable"
@@ -2598,7 +2611,7 @@ fn production_delalloc_append_block(
             offset,
             payload: &DELALLOC_PAYLOAD,
             durable_eof,
-            mtime: Some(93),
+            mtime: Some(93.into()),
             ctime: None,
         },
         lease,
@@ -3120,8 +3133,8 @@ fn run_production_delalloc_contract_failure_test(persistence: PersistenceModel) 
             another_ext4::DelallocAppendBlockPublication {
                 payload: &DELALLOC_PAYLOAD,
                 durable_eof: DELALLOC_BLOCK_LEN as u64,
-                mtime: Some(101),
-                ctime: Some(102),
+                mtime: Some(101.into()),
+                ctime: Some(102.into()),
             },
             Some(&mut pool),
         ),

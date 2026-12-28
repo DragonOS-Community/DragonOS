@@ -45,7 +45,7 @@ use core::{
     fmt::Write,
     sync::atomic::{AtomicBool, Ordering},
 };
-use kdepends::another_ext4;
+use kdepends::another_ext4::{self, InodeTime};
 use lazy_static::lazy_static;
 use linkme::distributed_slice;
 use system_error::SystemError;
@@ -1216,7 +1216,7 @@ impl Ext4FileSystem {
     /// alignment errors. Background data replay must not call this.
     pub(super) fn mark_inode_modified(
         inode: &Arc<LockedExt4Inode>,
-        time: u32,
+        time: InodeTime,
     ) -> Result<(), SystemError> {
         Self::mark_inode_dirty_if(
             inode,
@@ -1245,7 +1245,7 @@ impl Ext4FileSystem {
     pub(super) fn try_mark_mmap_modified(
         &self,
         inode: &Arc<LockedExt4Inode>,
-        time: u32,
+        time: InodeTime,
     ) -> Result<(), SystemError> {
         let mut dirty_inodes = self
             .dirty_inodes
@@ -1287,19 +1287,19 @@ impl Ext4FileSystem {
 
     pub(super) fn mark_inode_atime_dirty(
         inode: &Arc<LockedExt4Inode>,
-        atime: u32,
+        atime: InodeTime,
         relatime: bool,
     ) -> Result<(), SystemError> {
-        let now = crate::time::PosixTimeSpec::new(atime.into(), 0);
+        let now = atime.into();
         Self::mark_inode_dirty_if(
             inode,
             InodeDirtyState::ATIME_DIRTY,
             |guard| {
                 let times = guard.cached_times;
                 vfs::should_update_atime(
-                    crate::time::PosixTimeSpec::new(times.atime.into(), 0),
-                    crate::time::PosixTimeSpec::new(times.mtime.into(), 0),
-                    crate::time::PosixTimeSpec::new(times.ctime.into(), 0),
+                    times.atime.into(),
+                    times.mtime.into(),
+                    times.ctime.into(),
                     now,
                     relatime,
                 )

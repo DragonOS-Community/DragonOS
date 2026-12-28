@@ -15,7 +15,7 @@
 //! can save and restore checkpoint states like `RefFS`, and thus support
 //! Metis model check.
 
-use super::common::{sys_time2second, time_or_now2second, translate_attr, translate_ftype};
+use super::common::{inode_time, time_or_now, translate_attr, translate_ftype};
 use crate::block_dev::StateBlockDevice;
 use another_ext4::{ErrCode, Ext4, Ext4Error, InodeMode, InodeReclaimHandle, SetAttr};
 use fuser::{
@@ -343,15 +343,16 @@ impl<T: 'static> Filesystem for StateExt4FuseFs<T> {
         if let Some(fh) = fh {
             fuse_result!(reply, self.check_handle(&self.open_handles, fh, ino));
         }
+        let now = std::time::SystemTime::now();
         let attr = SetAttr {
             mode: mode.map(|m| InodeMode::from_bits_truncate(m as u16)),
             uid,
             gid,
             size,
-            atime: atime.map(|t| time_or_now2second(t)),
-            mtime: mtime.map(|t| time_or_now2second(t)),
-            ctime: ctime.map(|t| sys_time2second(t)),
-            crtime: crtime.map(|t| sys_time2second(t)),
+            atime: atime.map(|t| time_or_now(t, now)),
+            mtime: mtime.map(|t| time_or_now(t, now)),
+            ctime: ctime.map(inode_time),
+            crtime: crtime.map(inode_time),
         };
         match self.fs.setattr(inode, attr) {
             Ok(_) => reply.attr(&get_ttl(), &self.get_attr(inode).unwrap()),

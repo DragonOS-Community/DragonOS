@@ -122,6 +122,9 @@ impl Ext4 {
         } else {
             cache_cleanup
         };
+        if let Some(required) = attr.required_time_extension(&inode.inode) {
+            self.expand_time_xattrs_locked(&mut inode, required, None)?;
+        }
         let remove_orphan = disk_cleanup && inode.inode.link_count() != 0;
         let enroll = remove_orphan && membership == LegacyOrphanMembership::Absent;
         if !cache_cleanup {

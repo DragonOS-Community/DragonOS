@@ -1972,7 +1972,7 @@ impl Ext4 {
         let initialized = (|| {
             // Read through the operation so a reused table slot never obtains
             // its generation from an older durable image or value cache.
-            let previous = metadata.read_inode(id)?.inode.generation();
+            let previous = metadata.read_inode_slot(id)?.inode.generation();
             let next = previous.wrapping_add(1);
             let mut inode = Box::new(Inode::default());
             inode.set_generation(if next == 0 { 1 } else { next });
@@ -2061,7 +2061,7 @@ impl Ext4 {
         // The inode-table slot is the authoritative lifetime identity. It may
         // still contain the previous generation, or the newly initialized
         // generation if the write completed before reporting an error.
-        let generation = self.read_inode_uncached(inode_id)?.inode.generation();
+        let generation = self.read_inode_slot(inode_id)?.inode.generation();
         let mut inode = Box::new(Inode::default());
         inode.set_generation(generation);
         inode.set_mode(if is_dir {

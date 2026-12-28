@@ -38,5 +38,5 @@ pub use ext4::DelallocAppendBlockWriteback;
 pub use ext4::DelallocMappedWriteback;
 pub use ext4_defs::{
     Block, BlockDevice, DirEntry, FileAttr, FileType, Inode, InodeMode, InodeReclaimError,
-    InodeReclaimHandle, InodeRef,
+    InodeReclaimHandle, InodeRef, InodeTime,
 };

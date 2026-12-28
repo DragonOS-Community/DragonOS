@@ -5,8 +5,18 @@ use crate::prelude::*;
 
 #[derive(Clone, Copy)]
 enum AclMetadata {
-    Set { perm: Option<InodeMode>, ctime: u32 },
+    Set {
+        perm: Option<InodeMode>,
+        ctime: InodeTime,
+    },
     Chmod(SetAttr),
+}
+
+struct PendingXattrBlock {
+    image: Block,
+    shared: bool,
+    empty: bool,
+    inode_changed: bool,
 }
 
 impl Ext4 {
@@ -210,7 +220,7 @@ impl Ext4 {
         default: bool,
         value: Option<&[u8]>,
         perm: Option<InodeMode>,
-        ctime: u32,
+        ctime: InodeTime,
     ) -> Result<bool> {
         self.ensure_mutable()?;
         let name: &[u8] = if default {
@@ -306,7 +316,7 @@ impl Ext4 {
             return Err(Ext4Error::new(ErrCode::EIO));
         }
         // At most: inode table, old/new xattr, bitmap, GDT and superblock.
-        let mut transaction = self.transaction_start(6)?;
+        let transaction = self.transaction_start(6)?;
         // Validate the on-disk inode before changing any checksummed fields.
         let body = self.inode_xattr_body(&inode)?;
         let raw_body = inode.inode.xattr_body()?;
@@ -332,9 +342,7 @@ impl Ext4 {
                 {
                     return Ok(false);
                 }
-                apply_acl_metadata(&mut inode, acl);
-                self.transaction_stage_inode_with_csum(&mut transaction, &mut inode)?;
-                return self.commit_xattr(transaction).map(|()| true);
+                return self.finish_xattr_update(transaction, &mut inode, acl, None);
             }
         }
         if create && (in_body || in_block) {
@@ -350,9 +358,7 @@ impl Ext4 {
                 match body.rewrite_body(name, value, new_body) {
                     Ok(()) => {
                         inode.inode.replace_xattr_body(new_body)?;
-                        apply_acl_metadata(&mut inode, acl);
-                        self.transaction_stage_inode_with_csum(&mut transaction, &mut inode)?;
-                        return self.commit_xattr(transaction).map(|()| true);
+                        return self.finish_xattr_update(transaction, &mut inode, acl, None);
                     }
                     Err(error) if error.code() == ErrCode::ENOSPC => {}
                     // An unrelated EA inode prevents repacking the body, but
@@ -367,7 +373,6 @@ impl Ext4 {
                 inode.inode.replace_xattr_body(new_body)?;
             }
         }
-        apply_acl_metadata(&mut inode, acl);
         let mut candidate = if let Some(block) = external {
             block.validate_inline()?;
             block
@@ -384,46 +389,174 @@ impl Ext4 {
                 return Err(Ext4Error::new(ErrCode::ENOSPC));
             }
         }
-        let empty = value.is_none() && candidate.is_empty()?;
-        if !self.uses_journal() {
-            if empty {
-                transaction.abort();
-                return self.direct_detach_xattr_locked(&mut inode).map(|()| true);
-            }
-            return self
-                .update_xattr_direct(
+        let pending = PendingXattrBlock {
+            empty: value.is_none() && candidate.is_empty()?,
+            image: candidate.block(),
+            shared,
+            inode_changed: in_body || acl.is_some(),
+        };
+        self.finish_xattr_update(transaction, &mut inode, acl, Some(pending))
+    }
+
+    // Called only after the no-op check and construction of the final ACL.
+    fn finish_xattr_update<'a>(
+        &'a self,
+        mut transaction: Transaction<'a>,
+        inode: &mut InodeRef,
+        acl: Option<AclMetadata>,
+        external: Option<PendingXattrBlock>,
+    ) -> Result<bool> {
+        apply_acl_metadata(inode, acl);
+        // The setters have already tried in-place growth. If the layout
+        // remains short, merge displaced entries into the pending ACL block.
+        // Retain the original image for best-effort fallback on a full disk,
+        // in particular when removing the last external ACL.
+        if let Some(update) = acl.filter(|_| inode.inode.short_time_fields()) {
+            let attr = match update {
+                AclMetadata::Chmod(attr) => attr,
+                AclMetadata::Set { ctime, .. } => SetAttr {
+                    ctime: Some(ctime),
+                    ..Default::default()
+                },
+            };
+            if attr.required_time_extension(&inode.inode).is_some() {
+                let pending = if let Some(block) = &external {
+                    let copy = Block::new(block.image.id, try_copy_bytes(&block.image.data)?);
+                    Some((XattrBlock::new(copy), block.shared))
+                } else {
+                    None
+                };
+                let expanded = inode.inode.as_ref().clone();
+                if self.commit_expanded_time_image(
                     transaction,
                     inode,
-                    candidate,
-                    shared || in_body || acl.is_some(),
-                )
-                .map(|()| true);
+                    expanded,
+                    Some(&attr),
+                    pending,
+                )? {
+                    return Ok(true);
+                }
+                transaction = self.transaction_start(6)?;
+            }
         }
-        if empty {
-            if let Some(home) = self.transaction_release_xattr(&mut transaction, &mut inode)? {
+        let Some(block) = external else {
+            self.transaction_stage_inode_with_csum(&mut transaction, inode)?;
+            return self.commit_xattr(transaction).map(|()| true);
+        };
+        if block.empty {
+            if !self.uses_journal() {
+                transaction.abort();
+                return self.direct_detach_xattr_locked(inode).map(|()| true);
+            }
+            if let Some(home) = self.transaction_release_xattr(&mut transaction, inode)? {
                 self.transaction_dealloc_block_range(&mut transaction, home, 1)?;
             }
             return self.commit_xattr(transaction).map(|()| true);
         }
-        let home = if old_home == 0 || shared {
-            let home = self.transaction_alloc_metadata_block(&mut transaction, inode_id, None)?;
-            if shared {
-                self.transaction_release_xattr(&mut transaction, &mut inode)?;
+        let image = self.prepare_xattr_image(
+            &mut transaction,
+            inode,
+            XattrBlock::new(block.image),
+            block.shared,
+            block.inode_changed,
+        )?;
+        self.publish_xattr_image(transaction, inode, image, block.inode_changed)?;
+        Ok(true)
+    }
+
+    // The caller holds the transactional metadata gate and inode shard.
+    // A simple setattr can share this commit. Compound operations prepare
+    // the layout before taking their own credits or consuming reservations.
+    #[cold]
+    pub(super) fn expand_time_xattrs_locked(
+        &self,
+        inode: &mut InodeRef,
+        required: u16,
+        attr: Option<&SetAttr>,
+    ) -> Result<bool> {
+        // First try packing inside the inode, without touching any external
+        // block. The inode is a private copy and repacking only installs a
+        // complete image. Publish it with the caller's original transaction.
+        match inode.inode.try_expand_extra_isize(required, None) {
+            Ok(()) => return Ok(false),
+            Err(error) if error.code() == ErrCode::ENOTSUP => return Ok(false),
+            Err(error) if error.code() == ErrCode::ENOSPC => {}
+            Err(error) => return Err(error),
+        }
+        // Like ext4_try_to_expand_extra_isize, retain the old layout when
+        // credits or space are unavailable. Never retry after publication.
+        let transaction = match self.transaction_start(6) {
+            Ok(transaction) => transaction,
+            Err(error) if error.code() == ErrCode::ENOSPC => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let expanded = inode.inode.as_ref().clone();
+        self.commit_expanded_time_image(transaction, inode, expanded, attr, None)
+    }
+
+    #[cold]
+    fn commit_expanded_time_image(
+        &self,
+        mut transaction: Transaction<'_>,
+        inode: &mut InodeRef,
+        mut expanded: Inode,
+        attr: Option<&SetAttr>,
+        external: Option<(XattrBlock, bool)>,
+    ) -> Result<bool> {
+        let old = inode.inode.xattr_block();
+        let prepare = (|| {
+            let (mut block, shared) = if let Some(pending) = external {
+                pending
+            } else if old == 0 {
+                let mut block = XattrBlock::new(Block::new(0, try_filled_bytes(0)?));
+                block.init();
+                (block, false)
+            } else {
+                if inode.inode.fs_block_count() == 0 {
+                    return Err(Ext4Error::new(ErrCode::EIO));
+                }
+                let (header, image) = self.transaction_read_xattr_block(&transaction, old)?;
+                let block = XattrBlock::new(image);
+                block.validate_inline()?;
+                (block, header.refcount() > 1)
+            };
+            expanded.try_expand_extra_isize(Inode::EXTRA_ISIZE, Some(&mut block))?;
+            self.prepare_xattr_image(&mut transaction, inode, block, shared, true)
+        })();
+        let image = match prepare {
+            Ok(image) => image,
+            Err(error) if matches!(error.code(), ErrCode::ENOSPC | ErrCode::ENOTSUP) => {
+                return Ok(false)
             }
-            let blocks = inode
-                .inode
-                .fs_block_count()
-                .checked_add(1)
-                .ok_or_else(|| Ext4Error::new(ErrCode::EFBIG))?;
-            inode.inode.set_fs_block_count(blocks);
-            inode.inode.set_xattr_block(home);
-            self.transaction_stage_inode_with_csum(&mut transaction, &mut inode)?;
-            home
+            Err(error) => return Err(error),
+        };
+        *inode.inode = expanded;
+        if let Some(attr) = attr {
+            Self::apply_setattr_fields(inode, attr);
+        }
+        self.publish_xattr_image(transaction, inode, image, true)?;
+        Ok(true)
+    }
+
+    // Reserve ownership before changing the live inode. Direct must copy
+    // even a private block when its contents change together with the inode.
+    fn prepare_xattr_image(
+        &self,
+        transaction: &mut Transaction<'_>,
+        inode: &InodeRef,
+        candidate: XattrBlock,
+        shared: bool,
+        inode_changed: bool,
+    ) -> Result<Block> {
+        let old = inode.inode.xattr_block();
+        let allocate = old == 0 || shared || (inode_changed && !self.uses_journal());
+        let home = if allocate {
+            if !self.uses_journal() && !self.block_device.supports_reliable_flush() {
+                return Err(Ext4Error::new(ErrCode::ENOTSUP));
+            }
+            self.transaction_alloc_metadata_block(transaction, inode.id, None)?
         } else {
-            if in_body || acl.is_some() {
-                self.transaction_stage_inode_with_csum(&mut transaction, &mut inode)?;
-            }
-            old_home
+            old
         };
         let mut image = candidate.block();
         image.id = home;
@@ -432,8 +565,44 @@ impl Ext4 {
         image.data[..core::mem::size_of::<XattrHeader>()].copy_from_slice(header.to_bytes());
         let mut candidate = XattrBlock::new(image);
         self.update_xattr_block_checksum(home, &mut candidate)?;
-        transaction.stage(home, candidate.block().data)?;
-        self.commit_xattr(transaction).map(|()| true)
+        Ok(candidate.block())
+    }
+
+    fn publish_xattr_image(
+        &self,
+        mut transaction: Transaction<'_>,
+        inode: &mut InodeRef,
+        image: Block,
+        inode_changed: bool,
+    ) -> Result<()> {
+        let old = inode.inode.xattr_block();
+        if old != image.id {
+            if old == 0 {
+                let blocks = inode
+                    .inode
+                    .fs_block_count()
+                    .checked_add(1)
+                    .ok_or_else(|| Ext4Error::new(ErrCode::EFBIG))?;
+                inode.inode.set_fs_block_count(blocks);
+            } else if self.uses_journal() {
+                // Journal replacement of an existing home is only for COW.
+                if self
+                    .transaction_release_xattr_block(&mut transaction, old)?
+                    .is_some()
+                {
+                    return Err(Ext4Error::new(ErrCode::EIO));
+                }
+            }
+            inode.inode.set_xattr_block(image.id);
+        }
+        if inode_changed || old != image.id {
+            self.transaction_stage_inode_with_csum(&mut transaction, inode)?;
+        }
+        if !self.uses_journal() && old != image.id {
+            return self.update_xattr_direct(transaction, inode.id, image, old);
+        }
+        transaction.stage(image.id, image.data)?;
+        self.commit_xattr(transaction)
     }
 
     fn commit_xattr(&self, transaction: Transaction<'_>) -> Result<()> {
@@ -452,48 +621,12 @@ impl Ext4 {
     fn update_xattr_direct(
         &self,
         mut ownership: Transaction<'_>,
-        mut inode: InodeRef,
-        candidate: XattrBlock,
-        replace_home: bool,
+        inode_id: InodeId,
+        candidate: Block,
+        old_home: PBlockId,
     ) -> Result<()> {
-        let old_home = inode.inode.xattr_block();
-        let needs_home = old_home == 0 || replace_home;
-        if needs_home && !self.block_device.supports_reliable_flush() {
-            return Err(Ext4Error::new(ErrCode::ENOTSUP));
-        }
-        let blocks = if old_home == 0 {
-            inode
-                .inode
-                .fs_block_count()
-                .checked_add(1)
-                .ok_or_else(|| Ext4Error::new(ErrCode::EFBIG))?
-        } else {
-            inode.inode.fs_block_count()
-        };
-        let home = if needs_home {
-            self.transaction_alloc_metadata_block(&mut ownership, inode.id, None)?
-        } else {
-            old_home
-        };
-        let mut image = candidate.block();
-        image.id = home;
-        let mut header = XattrHeader::from_bytes(&image.data[..]);
-        header.set_refcount(1);
-        image.data[..core::mem::size_of::<XattrHeader>()].copy_from_slice(header.to_bytes());
-        let mut candidate = XattrBlock::new(image);
-        self.update_xattr_block_checksum(home, &mut candidate)?;
-        let candidate = candidate.block();
-        if !needs_home {
-            ownership.stage(home, candidate.data)?;
-            return self.commit_xattr(ownership);
-        }
-
-        // Prepare the complete new inode image before committing any claims.
-        // The exclusive gate also protects other inodes in this table block.
-        inode.inode.set_xattr_block(home);
-        inode.inode.set_fs_block_count(blocks);
-        self.transaction_stage_inode_with_csum(&mut ownership, &mut inode)?;
-        let inode_home = self.inode_disk_pos(inode.id)?.0;
+        let home = candidate.id;
+        let inode_home = self.inode_disk_pos(inode_id)?.0;
         let inode_image = ownership
             .take_direct_image(inode_home)?
             .ok_or_else(|| Ext4Error::new(ErrCode::EIO))?;

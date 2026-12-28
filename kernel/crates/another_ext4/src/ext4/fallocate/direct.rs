@@ -21,9 +21,9 @@ const PHASE_CREDITS: usize = (DATA_BATCH + 2 * TREE_BATCH) * 4 + 1;
 /// Timestamp updates carried by an existing inode image publication.
 #[derive(Clone, Copy, Default)]
 pub struct InodeTimeUpdate {
-    pub atime: Option<u32>,
-    pub mtime: Option<u32>,
-    pub ctime: Option<u32>,
+    pub atime: Option<InodeTime>,
+    pub mtime: Option<InodeTime>,
+    pub ctime: Option<InodeTime>,
 }
 
 /// One promised nojournal hole, including space for a private leaf when needed.
@@ -420,6 +420,13 @@ impl Ext4 {
         } else {
             None
         };
+        if let Some(required) =
+            inode
+                .inode
+                .required_time_extension(times.atime, times.mtime, times.ctime, None)
+        {
+            self.expand_time_xattrs_locked(&mut inode, required, None)?;
+        }
         let mut trace = may_edit_leaf.then(ExtentEditTrace::new).transpose()?;
         let mut retire = reserved(if may_edit_leaf { pages.len() } else { 0 })?;
         let mut metadata_debits = reserved(if may_edit_leaf { pages.len() } else { 0 })?;

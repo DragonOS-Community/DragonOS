@@ -27,7 +27,10 @@ use crate::{
 use self::callback::{KernCallbackData, KernFSCallback, KernInodePrivateData};
 
 use super::vfs::{
-    file::FileFlags, merge_metadata_masked, utils::DName, vcore::generate_inode_id,
+    file::{FileFlags, FileMode},
+    merge_metadata_masked,
+    utils::DName,
+    vcore::generate_inode_id,
     FilePrivateData, FileSystem, FileType, FsInfo, IndexNode, InodeFlags, InodeId, InodeMode,
     Magic, Metadata, OpenFileBehavior, PostWriteSyncPolicy, SetMetadataMask, SuperBlock,
 };
@@ -356,6 +359,17 @@ pub struct InnerKernFSInode {
 impl IndexNode for KernFSInode {
     fn configure_open_file(&self, _data: &FilePrivateData, behavior: &mut OpenFileBehavior) {
         behavior.post_write_sync = PostWriteSyncPolicy::NotApplicable;
+        if self.as_pollable_inode().is_ok() {
+            // Apply the stream contract to the final open description,
+            // including opens through a mount wrapper.
+            behavior.mode.insert(FileMode::FMODE_STREAM);
+            behavior.mode.remove(
+                FileMode::FMODE_LSEEK
+                    | FileMode::FMODE_PREAD
+                    | FileMode::FMODE_PWRITE
+                    | FileMode::FMODE_ATOMIC_POS,
+            );
+        }
         if self.uses_kernfs_write_policy() {
             behavior.data_file_write_checks = false;
         }
@@ -365,16 +379,23 @@ impl IndexNode for KernFSInode {
         self
     }
 
+    fn as_pollable_inode(&self) -> Result<&dyn super::vfs::PollableInode, SystemError> {
+        self.callback
+            .and_then(|cb| cb.pollable_stream())
+            .ok_or(SystemError::ENOSYS)
+    }
+
     fn open(
         &self,
         data: MutexGuard<FilePrivateData>,
-        _flags: &FileFlags,
+        flags: &FileFlags,
     ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
         let result: core::result::Result<_, system_error::SystemError> = (|| {
             self.check_active()?;
             if let Some(callback) = self.callback {
-                let callback_data =
+                let mut callback_data =
                     KernCallbackData::new(self.self_arc().unwrap(), self.private_data.lock(), data);
+                callback_data.open_flags = *flags;
                 return callback.open(callback_data);
             }
 

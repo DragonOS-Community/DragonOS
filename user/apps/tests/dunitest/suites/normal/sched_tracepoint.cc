@@ -13,7 +13,9 @@
 #include <linux/bpf.h>
 #include <linux/capability.h>
 #include <linux/perf_event.h>
+#include <poll.h>
 #include <pthread.h>
+#include <sys/epoll.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -433,6 +435,90 @@ TEST(SyscallTracepoint, TextRecordsKeepSourceCpuAndTime) {
     EXPECT_EQ(first, matching_lines(std::string(buf, static_cast<size_t>(size))));
 }
 
+struct Fd {
+    int value;
+    ~Fd() { if (value >= 0) close(value); }
+};
+
+TEST(SyscallTracepoint, TracePipePreservesPartialRecordsAcrossDup) {
+    char root[128] = {};
+    snprintf(root, sizeof(root), "/tmp/trace_stream_%d", getpid());
+    ASSERT_EQ(0, mkdir(root, 0755));
+    DebugfsMount guard(root);
+    ASSERT_TRUE(mount_debugfs(root));
+    guard.mark_mounted();
+    const std::string tracing = std::string(root) + "/tracing";
+    const std::string enable = tracing + "/events/syscalls/sys_enter_openat/enable";
+    const std::string path = tracing + "/trace_pipe";
+    guard.arm_enable(enable.c_str());
+    Fd source{open(enable.c_str(), O_WRONLY)};
+    Fd stream{open(path.c_str(), O_RDONLY | O_NONBLOCK)};
+    Fd copy{dup(stream.value)};
+    Fd other{open(path.c_str(), O_RDONLY)};
+    ASSERT_GE(source.value, 0);
+    ASSERT_GE(stream.value, 0);
+    ASSERT_GE(copy.value, 0);
+    ASSERT_GE(other.value, 0);
+    ASSERT_TRUE(write_file((tracing + "/trace").c_str(), "0"));
+
+    EXPECT_EQ(-1, lseek(stream.value, 0, SEEK_SET));
+    EXPECT_EQ(ESPIPE, errno);
+    pollfd pfd{stream.value, POLLIN, 0};
+    ASSERT_EQ(0, poll(&pfd, 1, 0));
+    char buf[7];
+    ASSERT_EQ(-1, read(stream.value, buf, sizeof(buf)));
+    EXPECT_EQ(EAGAIN, errno);
+    ASSERT_EQ(0, fcntl(other.value, F_SETFL, O_NONBLOCK));
+
+    Fd ep{epoll_create1(EPOLL_CLOEXEC)};
+    ASSERT_GE(ep.value, 0);
+    epoll_event event{};
+    event.events = EPOLLIN;
+    ASSERT_EQ(0, epoll_ctl(ep.value, EPOLL_CTL_ADD, stream.value, &event));
+    EXPECT_EQ(0, epoll_wait(ep.value, &event, 1, 0));
+
+    ASSERT_EQ(1, write(source.value, "1", 1));
+    const int fd = syscall(SYS_openat, 12345, "/dev/null", O_RDONLY, 0);
+    ASSERT_EQ(1, write(source.value, "0", 1));
+    ASSERT_GE(fd, 0);
+    close(fd);
+    ASSERT_EQ(1, epoll_wait(ep.value, &event, 1, 2000));
+    EXPECT_NE(0u, event.events & EPOLLIN);
+    ASSERT_EQ(1, read(stream.value, buf, 1));
+    std::string line(buf, 1);
+    ASSERT_EQ(-1, read(other.value, buf, sizeof(buf)));
+    EXPECT_EQ(EAGAIN, errno);
+    ASSERT_EQ(1, poll(&pfd, 1, 0));
+    while (line.back() != '\n') {
+        const ssize_t n = read(copy.value, buf, sizeof(buf));
+        ASSERT_GT(n, 0);
+        line.append(buf, n);
+    }
+    EXPECT_NE(std::string::npos, line.find("sys_enter_openat(")) << line;
+    EXPECT_EQ(0, poll(&pfd, 1, 0));
+    EXPECT_EQ(0, epoll_wait(ep.value, &event, 1, 0));
+
+    // Exercise a blocking reader without any epoll subscriber. A timeout
+    // must terminate the child, not interrupt a read and mask a lost wake.
+    ASSERT_EQ(0, epoll_ctl(ep.value, EPOLL_CTL_DEL, stream.value, nullptr));
+    ASSERT_EQ(0, fcntl(copy.value, F_SETFL, 0));
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        alarm(5);
+        _exit(read(stream.value, buf, sizeof(buf)) > 0 ? 0 : 1);
+    }
+    usleep(20000);
+    EXPECT_EQ(1, write(source.value, "1", 1));
+    Fd trigger{open("/dev/null", O_RDONLY)};
+    EXPECT_EQ(1, write(source.value, "0", 1));
+    EXPECT_GE(trigger.value, 0);
+    int status = 0;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(0, WEXITSTATUS(status));
+}
+
 TEST(SyscallTracepoint, OverflowKeepsNewestRecordsAndReportsLoss) {
     char root[128] = {};
     snprintf(root, sizeof(root), "/tmp/openat_wrap_trace_%d", getpid());
@@ -677,10 +763,6 @@ TEST_F(PerfTracepoint, CountsOnlySelectedTaskAndCpu) {
     ASSERT_GE(cpu, 0);
     ASSERT_EQ(0, pin(cpu));
 
-    struct Fd {
-        int value;
-        ~Fd() { if (value >= 0) close(value); }
-    };
     Fd event{Open(0, cpu)};
     ASSERT_GE(event.value, 0) << strerror(errno);
 

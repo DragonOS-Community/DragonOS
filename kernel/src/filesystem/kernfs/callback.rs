@@ -1,5 +1,8 @@
 use super::KernFSInode;
-use crate::filesystem::vfs::file::FilePrivateData;
+use crate::filesystem::vfs::{
+    file::{FileFlags, FilePrivateData},
+    PollableInode,
+};
 use crate::filesystem::{sysfs::SysFSKernPrivateData, vfs::PollStatus};
 use crate::libs::mutex::MutexGuard;
 use crate::tracepoint::{TraceCmdLineCacheSnapshot, TracePipeSnapshot, TracePointInfo};
@@ -16,6 +19,10 @@ pub trait KernFSCallback: Send + Sync + Debug {
     /// Other shared-inode users retain their existing callback write contract.
     fn uses_kernfs_write_policy(&self) -> bool {
         false
+    }
+
+    fn pollable_stream(&self) -> Option<&dyn PollableInode> {
+        None
     }
 
     fn open(&self, data: KernCallbackData) -> Result<(), SystemError>;
@@ -40,6 +47,7 @@ pub trait KernFSCallback: Send + Sync + Debug {
 /// KernFS文件的回调数据
 #[derive(Debug)]
 pub struct KernCallbackData<'a> {
+    pub(crate) open_flags: FileFlags,
     kern_inode: Arc<KernFSInode>,
     inode_private_data: MutexGuard<'a, Option<KernInodePrivateData>>,
     file_private_data: MutexGuard<'a, FilePrivateData>,
@@ -56,6 +64,7 @@ impl<'a> KernCallbackData<'a> {
             *file_private_data = FilePrivateData::Kernfs(None);
         }
         Self {
+            open_flags: FileFlags::empty(),
             kern_inode,
             inode_private_data,
             file_private_data,
@@ -129,6 +138,10 @@ pub enum KernInodePrivateData {
 #[derive(Debug, Clone)]
 pub enum KernFilePrivateData {
     TracePipe(TracePipeSnapshot),
+    TraceStream {
+        reader: Arc<crate::debug::tracing::trace_pipe::TraceReader>,
+        flags: FileFlags,
+    },
     TraceSavedCmdlines(TraceCmdLineCacheSnapshot),
     RcuSelftestReport(String),
     ErrSeqSelftestReport(String),

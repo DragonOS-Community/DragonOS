@@ -542,7 +542,11 @@ impl FilePrivateData {
             FilePrivateData::Overlayfs(pdata) => {
                 pdata.set_flags(flags)?;
             }
-            FilePrivateData::TimerFd(current)
+            FilePrivateData::Kernfs(Some(KernFilePrivateData::TraceStream {
+                flags: current,
+                ..
+            }))
+            | FilePrivateData::TimerFd(current)
             | FilePrivateData::SignalFd(current)
             | FilePrivateData::Kmsg(current)
             | FilePrivateData::Random(current) => *current = flags,

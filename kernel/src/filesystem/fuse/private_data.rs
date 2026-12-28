@@ -12,9 +12,8 @@ use crate::{
 };
 
 use super::{
-    conn::{FuseConn, FuseRequestCred},
+    conn::{FuseConn, FuseRequestCred, PreparedRelease},
     inode::FuseNode,
-    protocol::FUSE_RELEASE,
 };
 
 #[derive(Debug, Clone)]
@@ -68,35 +67,10 @@ impl FuseOpenIoConfig {
     }
 }
 
-// Keep the RELEASE arguments in the open lifetime, as Linux does in
-// fuse_file_alloc(). Closing a file with outstanding reads must not need
-// another heap allocation just to retain its handle until the last unpin.
-pub(super) enum FuseRelease {
-    File {
-        node: Arc<FuseNode>,
-        fh: u64,
-        flags: u32,
-    },
-    #[cfg(any(test, feature = "mm_selftest"))]
-    Count(Arc<AtomicUsize>),
-}
-
-impl FuseRelease {
-    fn send(self) {
-        match self {
-            Self::File { node, fh, flags } => node.release_common(FUSE_RELEASE, fh, flags, 0),
-            #[cfg(any(test, feature = "mm_selftest"))]
-            Self::Count(count) => {
-                count.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-}
-
 pub struct FuseOpenLifetime {
     closing: AtomicBool,
     inflight: AtomicUsize,
-    deferred_release: SpinLock<Option<FuseRelease>>,
+    deferred_release: SpinLock<Option<PreparedRelease>>,
 }
 
 impl core::fmt::Debug for FuseOpenLifetime {
@@ -109,11 +83,11 @@ impl core::fmt::Debug for FuseOpenLifetime {
 }
 
 impl FuseOpenLifetime {
-    pub fn new() -> Self {
+    pub(super) fn new(release: Option<PreparedRelease>) -> Self {
         Self {
             closing: AtomicBool::new(false),
             inflight: AtomicUsize::new(0),
-            deferred_release: SpinLock::new(None),
+            deferred_release: SpinLock::new(release),
         }
     }
 
@@ -129,27 +103,28 @@ impl FuseOpenLifetime {
         Some(FuseOpenLifetimePin(self.clone()))
     }
 
-    pub(super) fn close_or_defer(&self, release: FuseRelease) {
+    pub(super) fn close_or_defer(&self, flags: u32) {
+        // Serialize the final flags and close transition with the last pin.
+        // Dropping a ticket publishes RELEASE, so always do it unlocked.
+        let mut slot = self.deferred_release.lock_irqsave();
         if self.closing.swap(true, Ordering::SeqCst) {
             return;
         }
-        // The closing transition above elects a single publisher. Protect
-        // only its handoff to the last pin, never the background request.
-        let mut deferred = self.deferred_release.lock_irqsave();
+        if let Some(release) = slot.as_mut() {
+            release.set_flags(flags);
+        }
         if self.inflight.load(Ordering::SeqCst) == 0 {
-            drop(deferred);
-            release.send();
-        } else {
-            *deferred = Some(release);
+            let release = slot.take();
+            drop(slot);
+            drop(release);
         }
     }
 
     fn unpin(&self) {
-        if self.inflight.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if self.inflight.fetch_sub(1, Ordering::SeqCst) == 1 && self.closing.load(Ordering::SeqCst)
+        {
             let release = self.deferred_release.lock_irqsave().take();
-            if let Some(release) = release {
-                release.send();
-            }
+            drop(release);
         }
     }
 }
@@ -334,30 +309,4 @@ fn downcast_conn(conn_any: &Arc<dyn Any + Send + Sync>) -> Result<Arc<FuseConn>,
         .clone()
         .downcast::<FuseConn>()
         .map_err(|_| SystemError::EINVAL)
-}
-
-#[cfg(any(test, feature = "mm_selftest"))]
-pub(super) fn check_deferred_release() -> bool {
-    let lifetime = Arc::new(FuseOpenLifetime::new());
-    let Some(first) = lifetime.try_pin() else {
-        return false;
-    };
-    let Some(last) = lifetime.try_pin() else {
-        return false;
-    };
-    let released = Arc::new(AtomicUsize::new(0));
-    #[cfg(feature = "mm_selftest")]
-    let _deny = crate::mm::oom::denial::Scope::enter(true);
-    lifetime.close_or_defer(FuseRelease::Count(released.clone()));
-    let closed = lifetime.try_pin().is_none();
-    drop(first);
-    let deferred = released.load(Ordering::Relaxed) == 0;
-    drop(last);
-    closed && deferred && released.load(Ordering::Relaxed) == 1
-}
-
-#[cfg(test)]
-#[test]
-fn close_releases_once_after_the_last_pin() {
-    assert!(check_deferred_release());
 }

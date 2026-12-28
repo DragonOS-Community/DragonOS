@@ -156,9 +156,7 @@ impl FuseConn {
         if !g.connected {
             return Err(SystemError::ENOTCONN);
         }
-        g.pending
-            .pop_front()
-            .ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)
+        g.pop_ordinary().ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)
     }
 
     fn pop_ordinary_pending_blocking(&self) -> Result<Arc<FuseRequest>, SystemError> {
@@ -167,7 +165,7 @@ impl FuseConn {
             if !g.connected {
                 return Err(SystemError::ENOTCONN);
             }
-            if let Some(req) = g.pending.pop_front() {
+            if let Some(req) = g.pop_ordinary() {
                 return Ok(Some(req));
             }
             Ok(None)
@@ -193,7 +191,7 @@ impl FuseConn {
     }
 
     fn pop_pending_locked(g: &mut FuseConnInner) -> Option<Arc<FuseRequest>> {
-        Self::pop_high_priority_pending_locked(g).or_else(|| g.pending.pop_front())
+        Self::pop_high_priority_pending_locked(g).or_else(|| g.pop_ordinary())
     }
 
     fn complete_dequeued_request(
@@ -238,10 +236,12 @@ impl FuseConn {
                     &pending,
                     req.unique,
                     SystemError::EIO,
-                    -SystemError::EIO.to_posix_errno(),
+                    SystemError::EIO.to_posix_errno(),
                     0,
                 );
-            } else if matches!(req.reply_contract, FuseReplyContract::NoReply) {
+            } else if matches!(req.reply_contract, FuseReplyContract::Reply { .. }) {
+                self.complete_release(req.unique, SystemError::EIO.to_posix_errno(), 0);
+            } else {
                 stats::on_fuse_requests_aborted(1);
             }
             return Err(error);
@@ -441,11 +441,11 @@ impl FuseConn {
         };
 
         if let Some(pending) = pending {
-            let error = -err.to_posix_errno();
+            let error = err.to_posix_errno();
             stats::on_fuse_reply_complete(req.opcode, error, 0);
             trace::trace_fuse_reply_complete(req.unique, req.opcode, error, 0);
             pending.complete(Err(err));
-        } else {
+        } else if !self.complete_release(req.unique, err.to_posix_errno(), 0) {
             stats::on_fuse_requests_aborted(1);
         }
     }
@@ -510,7 +510,63 @@ impl FuseConn {
             return Err(SystemError::EINVAL);
         }
         stats::on_dev_fuse_input_copy(data.len() - core::mem::size_of::<FuseOutHeader>());
-        self.write_owned_reply(FuseReply::from_bytes(data.to_vec()))
+        // The virtiofs bridge may have consumed its used descriptor. It
+        // cannot retry a failed allocation to deliver a terminal errno.
+        if out_hdr.unique != 0 && out_hdr.error != 0 {
+            return self.write_error_reply(&out_hdr);
+        }
+        if data.len() == size_of::<FuseOutHeader>()
+            && self.complete_release(out_hdr.unique, out_hdr.error, 0)
+        {
+            return Ok(data.len());
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(data.len())
+            .map_err(|_| SystemError::ENOMEM)?;
+        bytes.extend_from_slice(data);
+        self.write_owned_reply(FuseReply::from_bytes(bytes))
+    }
+
+    fn write_error_reply(&self, out_hdr: &FuseOutHeader) -> Result<usize, SystemError> {
+        let len = size_of::<FuseOutHeader>();
+        if out_hdr.len as usize != len || !(-511..=-1).contains(&out_hdr.error) {
+            return Err(SystemError::EINVAL);
+        }
+        if out_hdr.unique & Self::FUSE_INT_REQ_BIT != 0 {
+            return self.write_interrupt_reply(out_hdr, len);
+        }
+        let pending = self.lock_inner().processing.get(&out_hdr.unique).cloned();
+        let Some(pending) = pending else {
+            return self
+                .complete_release(out_hdr.unique, out_hdr.error, 0)
+                .then_some(len)
+                .ok_or(SystemError::ENOENT);
+        };
+        // Negative errno from userspace.
+        let errno = -out_hdr.error;
+        let e = SystemError::from_i32(errno).unwrap_or(SystemError::EIO);
+        if Self::is_expected_reply_error(pending.opcode, errno) {
+            log::trace!(
+                "fuse: reply error opcode={} unique={} errno={}",
+                pending.opcode,
+                out_hdr.unique,
+                errno
+            );
+        } else {
+            log::warn!(
+                "fuse: reply error opcode={} unique={} errno={}",
+                pending.opcode,
+                out_hdr.unique,
+                errno
+            );
+        }
+        self.claim_pending_reply(out_hdr.unique, &pending, |_| {})?;
+        Self::complete_claimed_daemon_error(&pending, out_hdr.unique, e, out_hdr.error, 0);
+        if matches!(pending.opcode, FUSE_INIT | FUSE_DESTROY) {
+            self.abort();
+        }
+        Ok(len)
     }
 
     pub(crate) fn write_owned_reply(&self, data: FuseReply) -> Result<usize, SystemError> {
@@ -530,15 +586,11 @@ impl FuseConn {
             return Ok(data.len());
         }
 
+        if out_hdr.error != 0 {
+            return self.write_error_reply(&out_hdr);
+        }
         if (out_hdr.unique & Self::FUSE_INT_REQ_BIT) != 0 {
             return self.write_interrupt_reply(&out_hdr, data.len());
-        }
-
-        if out_hdr.error <= -512 || out_hdr.error > 0 {
-            return Err(SystemError::EINVAL);
-        }
-        if out_hdr.error != 0 && data.len() != core::mem::size_of::<FuseOutHeader>() {
-            return Err(SystemError::EINVAL);
         }
 
         let (pending, negotiated_minor) = {
@@ -546,50 +598,24 @@ impl FuseConn {
             if !g.connected {
                 return Err(SystemError::ENOENT);
             }
-            let pending = g
-                .processing
-                .get(&out_hdr.unique)
-                .cloned()
-                .ok_or(SystemError::ENOENT)?;
+            let Some(pending) = g.processing.get(&out_hdr.unique).cloned() else {
+                drop(g);
+                let payload = data.len() - size_of::<FuseOutHeader>();
+                return self
+                    .complete_release(out_hdr.unique, out_hdr.error, payload)
+                    .then_some(data.len())
+                    .ok_or(SystemError::ENOENT);
+            };
             (pending, g.init.minor)
         };
 
         let payload = &data[core::mem::size_of::<FuseOutHeader>()..];
         let payload_len = payload.len();
-        let error = out_hdr.error;
-
-        if error != 0 {
-            // Negative errno from userspace.
-            let errno = -error;
-            let e = SystemError::from_i32(errno).unwrap_or(SystemError::EIO);
-            if Self::is_expected_reply_error(pending.opcode, errno) {
-                log::trace!(
-                    "fuse: reply error opcode={} unique={} errno={}",
-                    pending.opcode,
-                    out_hdr.unique,
-                    errno
-                );
-            } else {
-                log::warn!(
-                    "fuse: reply error opcode={} unique={} errno={}",
-                    pending.opcode,
-                    out_hdr.unique,
-                    errno
-                );
-            }
-            self.claim_pending_reply(out_hdr.unique, &pending, |_| {})?;
-            Self::complete_claimed_daemon_error(&pending, out_hdr.unique, e, error, payload_len);
-            if matches!(pending.opcode, FUSE_INIT | FUSE_DESTROY) {
-                self.abort();
-            }
-            return Ok(data.len());
-        }
-
         if pending.opcode == FUSE_INIT {
             let init_out: FuseInitOut = match Self::parse_init_reply(payload) {
                 Ok(v) => v,
                 Err(e) => {
-                    let error = -e.to_posix_errno();
+                    let error = e.to_posix_errno();
                     self.claim_pending_reply(out_hdr.unique, &pending, |_| {})?;
                     Self::complete_claimed_reply_with_error(
                         &pending,
@@ -604,7 +630,7 @@ impl FuseConn {
             };
 
             if init_out.major != FUSE_KERNEL_VERSION {
-                let error = -SystemError::EINVAL.to_posix_errno();
+                let error = SystemError::EINVAL.to_posix_errno();
                 self.claim_pending_reply(out_hdr.unique, &pending, |_| {})?;
                 Self::complete_claimed_reply_with_error(
                     &pending,
@@ -624,7 +650,7 @@ impl FuseConn {
             let requested_flags = self.lock_inner().init_flags;
             let enabled_flags = negotiated_flags & requested_flags;
             if !Self::dax_map_alignment_valid(enabled_flags, init_out.map_alignment) {
-                let error = -SystemError::EINVAL.to_posix_errno();
+                let error = SystemError::EINVAL.to_posix_errno();
                 self.claim_pending_reply(out_hdr.unique, &pending, |_| {})?;
                 Self::complete_claimed_reply_with_error(
                     &pending,
@@ -738,7 +764,7 @@ impl FuseConn {
             match Self::normalize_compat_reply(negotiated_minor, pending.opcode, payload) {
                 Ok(payload) => payload,
                 Err(e) => {
-                    let error = -e.to_posix_errno();
+                    let error = e.to_posix_errno();
                     Self::complete_claimed_reply_with_error(
                         &pending,
                         out_hdr.unique,
@@ -759,7 +785,7 @@ impl FuseConn {
         let payload_reply = match data.narrow(core::mem::size_of::<FuseOutHeader>()..data_len) {
             Ok(reply) => reply,
             Err(e) => {
-                let error = -e.to_posix_errno();
+                let error = e.to_posix_errno();
                 Self::complete_claimed_reply_with_error(
                     &pending,
                     out_hdr.unique,
@@ -777,7 +803,7 @@ impl FuseConn {
             match payload_reply.into_compat_bytes(normalized) {
                 Ok(reply) => reply,
                 Err(e) => {
-                    let error = -e.to_posix_errno();
+                    let error = e.to_posix_errno();
                     Self::complete_claimed_reply_with_error(
                         &pending,
                         out_hdr.unique,

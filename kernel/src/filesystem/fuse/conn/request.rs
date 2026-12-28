@@ -92,12 +92,14 @@ impl FuseConn {
         unique: u64,
         error: SystemError,
     ) -> Result<(), SystemError> {
-        let pending = self
-            .lock_inner()
-            .processing
-            .remove(&unique)
-            .ok_or(SystemError::ENOENT)?;
         let reply_error = error.to_posix_errno();
+        let pending = self.lock_inner().processing.remove(&unique);
+        let Some(pending) = pending else {
+            return self
+                .complete_release(unique, reply_error, 0)
+                .then_some(())
+                .ok_or(SystemError::ENOENT);
+        };
         if pending.complete_never_submitted(error) {
             stats::on_fuse_reply_complete(pending.opcode, reply_error, 0);
             trace::trace_fuse_reply_complete(unique, pending.opcode, reply_error, 0);
@@ -167,7 +169,7 @@ impl FuseConn {
         matches!(opcode, FUSE_FORGET | FUSE_INTERRUPT)
     }
 
-    fn alloc_unique(&self) -> u64 {
+    pub(super) fn alloc_unique(&self) -> u64 {
         self.next_unique.fetch_add(2, Ordering::Relaxed)
     }
     /// Queue a FORGET message (no reply expected).
@@ -376,44 +378,6 @@ impl FuseConn {
                     FuseReadPagesReply::Direct { bytes }
                 }
             })
-    }
-
-    pub fn request_nocreds_background(
-        self: &Arc<Self>,
-        opcode: u32,
-        nodeid: u64,
-        payload: &[u8],
-    ) -> Result<(), SystemError> {
-        if opcode != FUSE_INIT {
-            self.wait_initialized()?;
-        }
-        let (req, pending) =
-            self.prepare_request(opcode, nodeid, payload, FuseRequestCred::nocreds())?;
-        let unique = pending.unique();
-        let published_pending = pending.clone();
-        let conn = self.clone();
-        let work = Work::try_new(move || {
-            if let Err(err) = conn.wait_request_complete(opcode, pending.clone()) {
-                if matches!(err, SystemError::ENOTCONN | SystemError::ENOENT) {
-                    log::debug!(
-                        "fuse: background request aborted opcode={} nodeid={} err={:?}",
-                        opcode,
-                        nodeid,
-                        err
-                    );
-                } else {
-                    log::warn!(
-                        "fuse: background request failed opcode={} nodeid={} err={:?}",
-                        opcode,
-                        nodeid,
-                        err
-                    );
-                }
-            }
-        })?;
-        self.push_request(req, Some(published_pending), unique)?;
-        schedule_work(work);
-        Ok(())
     }
 
     fn wait_request_complete(
@@ -792,13 +756,7 @@ impl FuseConn {
             }
             // Reserve every fallible container before publishing either owner.
             // An error may retain spare capacity, but never a visible request.
-            if hiprio {
-                g.hiprio_pending
-                    .try_reserve(1)
-                    .map_err(|_| SystemError::ENOMEM)?;
-            } else {
-                g.pending.try_reserve(1).map_err(|_| SystemError::ENOMEM)?;
-            }
+            g.reserve_request(hiprio, self.request_transport)?;
             if pending_state.is_some() {
                 g.processing
                     .try_reserve(1)
@@ -819,6 +777,18 @@ impl FuseConn {
             }
         }
 
+        self.notify_request(unique, opcode, req_len, no_reply, wait_after_publish);
+        Ok(())
+    }
+
+    pub(super) fn notify_request(
+        &self,
+        unique: u64,
+        opcode: u32,
+        req_len: usize,
+        no_reply: bool,
+        wait_after_publish: bool,
+    ) {
         trace::trace_fuse_request_queue(unique, opcode, req_len as u64, no_reply as u8);
         match self.request_transport {
             FuseRequestTransport::Device => {
@@ -836,7 +806,6 @@ impl FuseConn {
                 );
             }
         }
-        Ok(())
     }
 }
 #[cfg(test)]

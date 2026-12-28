@@ -494,48 +494,77 @@ impl FuseNode {
         name: Option<&str>,
         expected_type: FileType,
     ) -> Result<Arc<dyn IndexNode>, SystemError> {
-        let mut consumed = false;
-        let result = (|| {
-            self.check_not_stale()?;
-            let md = Self::metadata_from_valid_entry(entry, SystemError::EIO, Some(expected_type))?;
-            if entry.nodeid == self.nodeid {
-                return Err(SystemError::EIO);
-            }
-            let fs = self.fs.upgrade().ok_or(SystemError::ENOENT)?;
-            let parent = self.self_ref.upgrade().ok_or(SystemError::ENOENT)?;
-            let child = fs.get_or_create_node_with_generation(
-                entry.nodeid,
-                Some(parent),
-                Some(md.clone()),
-                Some(entry.generation),
-                1,
-                entry.attr.flags,
-            )?;
-            child.set_lookup_attr_flags(entry.attr.flags);
-            if let Some(name) = name {
-                child.set_dname(name);
-                self.cache_lookup_child(
-                    name,
-                    &child,
-                    entry.generation,
-                    entry.entry_valid,
-                    entry.entry_valid_nsec,
-                );
-            }
-            consumed = true;
-            child.merge_cached_metadata_from_daemon(
-                md,
-                entry.attr_valid,
-                entry.attr_valid_nsec,
-                self.conn.sample_attr_epoch(),
-                entry.attr.flags,
-            );
-            Ok(child as Arc<dyn IndexNode>)
-        })();
-        if result.is_err() && entry.nodeid != 0 && !consumed {
+        let result = self.consume_entry(entry, name, expected_type);
+        if result.is_err() && entry.nodeid != 0 {
             let _ = self.conn.queue_forget(entry.nodeid, 1);
         }
-        result
+        result.map(|child| child as Arc<dyn IndexNode>)
+    }
+
+    // CREATE owns a handle even on local failure. Its lookup must be
+    // returned only after RELEASE, including when entry validation fails.
+    pub(super) fn consume_create_entry(
+        &self,
+        entry: &FuseEntryOut,
+        name: &str,
+        release: &super::super::conn::PreparedRelease,
+        ticket: Arc<super::PreparedForget>,
+    ) -> Result<Arc<FuseNode>, SystemError> {
+        match self.consume_entry(entry, Some(name), FileType::File) {
+            Ok(node) => {
+                release.retain_lookup(node.install_forget(ticket));
+                Ok(node)
+            }
+            Err(error) => {
+                if entry.nodeid != 0 {
+                    ticket.finish(entry.nodeid, 1);
+                    release.retain_lookup(ticket);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn consume_entry(
+        &self,
+        entry: &FuseEntryOut,
+        name: Option<&str>,
+        expected_type: FileType,
+    ) -> Result<Arc<FuseNode>, SystemError> {
+        self.check_not_stale()?;
+        let md = Self::metadata_from_valid_entry(entry, SystemError::EIO, Some(expected_type))?;
+        if entry.nodeid == self.nodeid {
+            return Err(SystemError::EIO);
+        }
+        let fs = self.fs.upgrade().ok_or(SystemError::ENOENT)?;
+        let parent = self.self_ref.upgrade().ok_or(SystemError::ENOENT)?;
+        let child = fs.get_or_create_node_with_generation(
+            entry.nodeid,
+            Some(parent),
+            Some(md.clone()),
+            Some(entry.generation),
+            1,
+            entry.attr.flags,
+        )?;
+        child.set_lookup_attr_flags(entry.attr.flags);
+        if let Some(name) = name {
+            child.set_dname(name);
+            self.cache_lookup_child(
+                name,
+                &child,
+                entry.generation,
+                entry.entry_valid,
+                entry.entry_valid_nsec,
+            );
+        }
+        child.merge_cached_metadata_from_daemon(
+            md,
+            entry.attr_valid,
+            entry.attr_valid_nsec,
+            self.conn.sample_attr_epoch(),
+            entry.attr.flags,
+        );
+        Ok(child)
     }
 }
 

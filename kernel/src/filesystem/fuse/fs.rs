@@ -105,14 +105,27 @@ impl FileSystemMakerData for FuseMountData {
     }
 }
 
+#[derive(Debug, Default)]
+struct NodeRegistry {
+    active: BTreeMap<u64, Weak<FuseNode>>,
+    retired: Vec<Weak<FuseNode>>,
+}
+
+impl NodeRegistry {
+    fn retire(&mut self, node: &Arc<FuseNode>) {
+        node.mark_stale();
+        self.retired.push(Arc::downgrade(node));
+        self.active.remove(&node.nodeid());
+    }
+}
+
 #[derive(Debug)]
 pub struct FuseFS {
     writeback_domain: Arc<PageCacheWritebackDomain>,
     root: Arc<FuseNode>,
     super_block: SuperBlock,
     conn: Arc<FuseConn>,
-    nodes: Mutex<BTreeMap<u64, Weak<FuseNode>>>,
-    retired_nodes: Mutex<Vec<Weak<FuseNode>>>,
+    nodes: Mutex<NodeRegistry>,
     state: AtomicU8,
     notify_barrier: RwSem<()>,
     default_permissions: bool,
@@ -131,7 +144,11 @@ impl FuseFS {
         if self.root.nodeid() == nodeid {
             return Some(self.root.clone());
         }
-        self.nodes.lock().get(&nodeid).and_then(Weak::upgrade)
+        self.nodes
+            .lock()
+            .active
+            .get(&nodeid)
+            .and_then(Weak::upgrade)
     }
 
     pub(crate) fn notify_node<F>(&self, nodeid: u64, notify: F) -> Option<Result<(), SystemError>>
@@ -146,11 +163,13 @@ impl FuseFS {
         let mut parents = vec![self.root.clone()];
         {
             let nodes = self.nodes.lock();
-            parents.extend(nodes.values().filter_map(Weak::upgrade));
-        }
-        {
-            let retired = self.retired_nodes.lock();
-            parents.extend(retired.iter().filter_map(Weak::upgrade));
+            parents.extend(
+                nodes
+                    .active
+                    .values()
+                    .chain(nodes.retired.iter())
+                    .filter_map(Weak::upgrade),
+            );
         }
         for parent in parents {
             parent.purge_lookup_alias(child);
@@ -176,8 +195,7 @@ impl FuseFS {
         false
     }
 
-    fn retire_stale_node(&self, node: Arc<FuseNode>) {
-        self.retired_nodes.lock().push(Arc::downgrade(&node));
+    fn retire_stale_node(node: Arc<FuseNode>) {
         node.clear_lookup_cache_tree();
         node.clear_parent();
     }
@@ -301,11 +319,10 @@ impl FuseFS {
             if self.state.load(Ordering::Acquire) != Self::STATE_ACTIVE {
                 return Err(SystemError::ESHUTDOWN);
             }
-            if let Some(n) = nodes.get(&nodeid).and_then(|node| node.upgrade()) {
+            if let Some(n) = nodes.active.get(&nodeid).and_then(Weak::upgrade) {
                 if let Some(gen) = generation {
                     if Self::should_retire_node(&n, Some(gen), cached.as_ref()) {
-                        n.mark_stale();
-                        nodes.remove(&nodeid);
+                        nodes.retire(&n);
                         stale_node = Some(n);
                     } else {
                         n.set_generation(gen);
@@ -326,7 +343,7 @@ impl FuseFS {
                     return Ok(n);
                 }
             } else {
-                nodes.remove(&nodeid);
+                nodes.active.remove(&nodeid);
             }
 
             let n = FuseNode::new(
@@ -342,11 +359,11 @@ impl FuseFS {
                 n.set_generation(gen);
             }
             n.inc_lookup(lookup_refs);
-            nodes.insert(nodeid, Arc::downgrade(&n));
+            nodes.active.insert(nodeid, Arc::downgrade(&n));
             n
         };
         if let Some(stale_node) = stale_node {
-            self.retire_stale_node(stale_node);
+            Self::retire_stale_node(stale_node);
         }
         Ok(node)
     }
@@ -377,11 +394,10 @@ impl FuseFS {
             if self.state.load(Ordering::Acquire) != Self::STATE_ACTIVE {
                 return Err(SystemError::ESHUTDOWN);
             }
-            if let Some(n) = nodes.get(&nodeid).and_then(|node| node.upgrade()) {
+            if let Some(n) = nodes.active.get(&nodeid).and_then(Weak::upgrade) {
                 if let Some(gen) = generation {
                     if Self::should_retire_node(&n, Some(gen), cached.as_ref()) {
-                        n.mark_stale();
-                        nodes.remove(&nodeid);
+                        nodes.retire(&n);
                         stale_node = Some(n);
                     } else {
                         n.set_generation(gen);
@@ -397,7 +413,7 @@ impl FuseFS {
                     return Ok(n);
                 }
             } else {
-                nodes.remove(&nodeid);
+                nodes.active.remove(&nodeid);
             }
 
             let n = FuseNode::new(
@@ -413,11 +429,11 @@ impl FuseFS {
                 n.set_generation(gen);
             }
             n.inc_lookup(lookup_refs);
-            nodes.insert(nodeid, Arc::downgrade(&n));
+            nodes.active.insert(nodeid, Arc::downgrade(&n));
             n
         };
         if let Some(stale_node) = stale_node {
-            self.retire_stale_node(stale_node);
+            Self::retire_stale_node(stale_node);
         }
         Ok(node)
     }
@@ -445,8 +461,7 @@ impl FuseFS {
             ),
             super_block: parent.super_block.clone(),
             conn,
-            nodes: Mutex::new(BTreeMap::new()),
-            retired_nodes: Mutex::new(Vec::new()),
+            nodes: Mutex::new(NodeRegistry::default()),
             state: AtomicU8::new(Self::STATE_ACTIVE),
             notify_barrier: RwSem::new(()),
             default_permissions: parent.default_permissions,
@@ -454,6 +469,7 @@ impl FuseFS {
         });
         fs.nodes
             .lock()
+            .active
             .insert(root_nodeid, Arc::downgrade(&fs.root));
         fs.conn.register_filesystem(Arc::downgrade(&fs));
         fs
@@ -474,38 +490,18 @@ impl FuseFS {
             return;
         }
 
-        let live_nodes: Vec<Arc<FuseNode>> = {
-            let mut nodes = self.nodes.lock();
-            let mut live = Vec::new();
-            live.push(self.root.clone());
-            nodes.retain(|_, node| {
-                if let Some(node) = node.upgrade() {
-                    live.push(node);
-                    true
-                } else {
-                    false
-                }
-            });
-            live
-        };
-        let retired_nodes: Vec<Arc<FuseNode>> = {
-            let mut retired = self.retired_nodes.lock();
-            let mut live = Vec::new();
-            retired.retain(|node| {
-                if let Some(node) = node.upgrade() {
-                    live.push(node);
-                    true
-                } else {
-                    false
-                }
-            });
-            live
-        };
-
-        for node in live_nodes.iter().chain(retired_nodes.iter()) {
-            node.mark_stale();
+        // Each incarnation belongs to exactly one registry. Pin every live
+        // inode before breaking parent/cache cycles, without allocating a
+        // snapshot or invoking callbacks under the registry lock.
+        let NodeRegistry { active, retired } = core::mem::take(&mut *self.nodes.lock());
+        let mut pinned = super::conn::retirement::Retired::new();
+        for weak in active.into_values().chain(retired) {
+            if let Some(node) = weak.upgrade() {
+                node.mark_stale();
+                pinned.push(node);
+            }
         }
-        for node in live_nodes.iter().chain(retired_nodes.iter()) {
+        for node in pinned.iter() {
             if let Err(error) = node.dax_teardown() {
                 log::warn!(
                     "fuse: failed to tear down DAX mappings for node {}: {:?}",
@@ -514,20 +510,73 @@ impl FuseFS {
                 );
             }
         }
-        for node in live_nodes.iter().chain(retired_nodes.iter()) {
-            node.clear_lookup_cache_tree();
+        for node in pinned.iter() {
+            node.drain_lookup_cache();
         }
-        for node in live_nodes.iter().chain(retired_nodes.iter()) {
+        for node in pinned.iter() {
             node.flush_forget();
         }
-        for node in live_nodes.iter().chain(retired_nodes.iter()) {
+        for node in pinned.iter() {
             node.clear_parent();
         }
 
-        self.nodes.lock().clear();
-        self.retired_nodes.lock().clear();
         self.state.store(Self::STATE_DEAD, Ordering::Release);
     }
+}
+
+#[cfg(feature = "mm_selftest")]
+pub(super) fn check_node_teardown() -> Result<bool, SystemError> {
+    use crate::mm::oom::denial;
+
+    // The retired inode has a prepared FORGET. The nested cache needs no RPCs.
+    let mount = FuseFS::make_fs(Some(&FuseMountData {
+        conn: FuseConn::new(),
+        rootmode: 0o40755,
+        user_id: 0,
+        group_id: 0,
+        max_read: 8192,
+        allow_other: false,
+        default_permissions: false,
+    }))?;
+    let fs = mount
+        .as_any_ref()
+        .downcast_ref::<FuseFS>()
+        .ok_or(SystemError::EINVAL)?;
+    let root = fs.root_node();
+    let owner = root.fuse_fs().ok_or(SystemError::EINVAL)?;
+    let old =
+        owner.get_or_create_node_with_generation(2, Some(root.clone()), None, Some(1), 1, 0)?;
+    let ticket = Arc::downgrade(&old.prepare_open_forget()?.ok_or(SystemError::EINVAL)?);
+    let current =
+        owner.get_or_create_node_with_generation(2, Some(root.clone()), None, Some(2), 0, 0)?;
+    if !root.check_lookup_limit(&current) {
+        return Ok(false);
+    }
+    let mut parent = current.clone();
+    for id in 3..35 {
+        let child = owner.get_or_create_node(id, Some(parent.clone()), None)?;
+        parent.cache_lookup_child("nested", &child, 0, 60, 0);
+        parent = child;
+    }
+    let leaf = Arc::downgrade(&parent);
+    drop(parent);
+    if leaf.upgrade().is_none() || old.check_not_stale().is_ok() || ticket.upgrade().is_none() {
+        return Ok(false);
+    }
+    let passed = {
+        let _deny = denial::Scope::enter(true);
+        let denied = denial::probe_denied();
+        fs.teardown_nodes();
+        fs.teardown_nodes();
+        denied
+            && denial::probe_denied()
+            && leaf.upgrade().is_none()
+            && ticket.upgrade().is_none()
+            && root.check_not_stale().is_err()
+            && current.check_not_stale().is_err()
+    };
+    fs.conn.abort();
+    Ok(passed)
 }
 
 /// DragonOS currently mounts announced FUSE submounts eagerly at lookup time.
@@ -677,8 +726,7 @@ impl MountableFileSystem for FuseFS {
             ),
             super_block,
             conn: conn.clone(),
-            nodes: Mutex::new(BTreeMap::new()),
-            retired_nodes: Mutex::new(Vec::new()),
+            nodes: Mutex::new(NodeRegistry::default()),
             state: AtomicU8::new(Self::STATE_ACTIVE),
             notify_barrier: RwSem::new(()),
             default_permissions: mount_data.default_permissions,
@@ -686,6 +734,7 @@ impl MountableFileSystem for FuseFS {
         });
         fs.nodes
             .lock()
+            .active
             .insert(FUSE_ROOT_ID, Arc::downgrade(&fs.root));
         conn.register_filesystem(Arc::downgrade(&fs));
 

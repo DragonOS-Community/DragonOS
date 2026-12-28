@@ -1,8 +1,8 @@
-//! Connection-private ownership transfer. No allocation or complex final Drop
-//! occurs while selecting requests under the connection lock.
+//! Transfer ownership out of FUSE registries without allocating a second
+//! collection or running final destructors under a registry lock.
 use super::{Arc, FusePendingState, FuseRequest, SpinLock, VecDeque};
 
-pub(super) trait RetireLink: Sized {
+pub(in crate::filesystem::fuse) trait RetireLink: Sized {
     fn retire_link(&self) -> &SpinLock<Option<Arc<Self>>>;
 }
 
@@ -18,23 +18,27 @@ impl RetireLink for FusePendingState {
     }
 }
 
-pub(super) struct Retired<T: RetireLink> {
+pub(in crate::filesystem::fuse) struct Retired<T: RetireLink> {
     head: Option<Arc<T>>,
 }
 
 impl<T: RetireLink> Retired<T> {
-    pub(super) fn new() -> Self {
+    pub(in crate::filesystem::fuse) fn new() -> Self {
         Self { head: None }
     }
 
-    /// The caller exclusively removes this owner from its connection container.
+    /// The caller exclusively removes this owner from its registry.
     /// No object may be present in two retirement batches at once.
-    pub(super) fn push(&mut self, owner: Arc<T>) {
+    pub(in crate::filesystem::fuse) fn push(&mut self, owner: Arc<T>) {
         let mut next = owner.retire_link().lock();
         debug_assert!(next.is_none());
         *next = self.head.take();
         drop(next);
         self.head = Some(owner);
+    }
+
+    pub(in crate::filesystem::fuse) fn iter(&self) -> impl Iterator<Item = Arc<T>> + '_ {
+        core::iter::successors(self.head.clone(), |node| node.retire_link().lock().clone())
     }
 
     pub(super) fn pop(&mut self) -> Option<Arc<T>> {

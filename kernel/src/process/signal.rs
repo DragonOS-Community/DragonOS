@@ -35,10 +35,7 @@ impl ProcessControlBlock {
             // removed slot reference until all RCU readers have finished.
             unsafe { self.process_signal.swap(new) }
         });
-        if let Err(old) = crate::rcu::try_rcu_defer_drop_arc(old) {
-            crate::rcu::synchronize_rcu_noalloc();
-            drop(old);
-        }
+        crate::rcu::retire_task_arc(old);
     }
 
     pub fn with_task_lock_irqsave<R>(&self, f: impl FnOnce() -> R) -> R {
@@ -71,10 +68,7 @@ impl ProcessControlBlock {
             // Callback allocation/queueing and either fallback may run
             // arbitrary allocator/destructor code. Keep all of them outside
             // the irq-disabled task writer critical section.
-            if let Err(old) = crate::rcu::try_rcu_defer_drop_arc(old) {
-                crate::rcu::synchronize_rcu_noalloc();
-                drop(old);
-            }
+            crate::rcu::retire_task_arc(old);
         }
     }
 }

@@ -213,6 +213,32 @@ impl Pid {
         PidTaskIterator { guard, index: 0 }
     }
 
+    /// Visit each physical PGID link once, including across nonleader exec.
+    /// As in kill_pgrp(), keep membership stable until all targets are pinned.
+    /// Never hold the PID index lock across delivery, which can enter ptrace.
+    pub(crate) fn for_each_pgrp_target(&self, mut visit: impl FnMut(Arc<ProcessControlBlock>)) {
+        let membership = pid_membership_lock();
+        let mut offset = 0;
+        loop {
+            let mut batch = [const { None }; 8];
+            let done = {
+                let members = self.tasks[PidType::PGID as usize].lock_irqsave();
+                let count = batch.len().min(members.len() - offset);
+                for (slot, task) in batch.iter_mut().zip(&members[offset..]) {
+                    *slot = task.upgrade();
+                }
+                offset += count;
+                offset == members.len()
+            };
+            if done {
+                drop(membership);
+                batch.into_iter().flatten().for_each(visit);
+                return;
+            }
+            batch.into_iter().flatten().for_each(&mut visit);
+        }
+    }
+
     /// Snapshot stable task references without allocating or notifying tasks
     /// under the PID membership spinlock. Membership can grow while reserving.
     pub(crate) fn try_tasks_snapshot(

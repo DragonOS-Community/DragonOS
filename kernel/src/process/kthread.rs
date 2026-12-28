@@ -809,6 +809,21 @@ pub(crate) fn run_debug_selftests() -> Result<String, SystemError> {
         super::pid::selftest_membership_lifetime().unwrap_or(false),
         &mut failures,
     );
+    #[cfg(feature = "mm_selftest")]
+    append_kthread_selftest_case(
+        &mut report,
+        "signal_payload_denial",
+        crate::ipc::signal_quota::selftest_payload_denial().unwrap_or(false),
+        &mut failures,
+    );
+
+    #[cfg(feature = "mm_selftest")]
+    append_kthread_selftest_case(
+        &mut report,
+        "private_mount_drop",
+        crate::process::namespace::mnt::selftest_private_mount_drop().unwrap_or(false),
+        &mut failures,
+    );
 
     let (destroyed, reaped, remaining_owners, entity_destroyed, entity_owners) =
         selftest_task_destruction();

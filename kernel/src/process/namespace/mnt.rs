@@ -340,7 +340,7 @@ impl MntNamespace {
         );
         inner_guard
             .root_mountfs
-            .mark_namespace_accounted_weak(&self.self_ref);
+            .mark_namespace_accounted_weak(&self.self_ref, self.committed_mounts());
         drop(inner_guard);
 
         assert!(
@@ -1183,6 +1183,43 @@ impl ProcessManager {
     }
 }
 
+/// Keep the source superblock live so the test isolates namespace teardown
+/// from the separate last-superblock shutdown worker.
+#[cfg(any(test, feature = "mm_selftest"))]
+pub(crate) fn selftest_private_mount_drop() -> Result<bool, SystemError> {
+    let source = MntNamespace::new_root();
+    let root = source.root_mntfs();
+    {
+        let _topology = MOUNT_LIFECYCLE_LOCK.lock();
+        let attach = |parent: &Arc<MountFS>| {
+            let point = parent.mountpoint_root_inode();
+            let child = root.deepcopy(Some(point.clone()))?;
+            if let Err(err) = source.add_mount(Some(parent), Some(&point), child.clone()) {
+                child.deactivate();
+                return Err(err);
+            }
+            Ok(child)
+        };
+        // Exercise both a shadow stack and a nested mount beneath it.
+        let lower = attach(&root)?;
+        attach(&lower)?;
+        attach(&root)?;
+    }
+    let copy = source.copy_mnt_ns(&CloneFlags::CLONE_NEWNS, source.user_ns().clone())?;
+    let count = copy.committed_mounts();
+    let mounts = copy.inner.read().copy_sources.clone();
+    {
+        #[cfg(feature = "mm_selftest")]
+        let _scope = crate::mm::oom::denial::Scope::enter(true);
+        drop(copy);
+    }
+    Ok(mounts.len() == 4
+        && count.load(Ordering::Acquire) == 0
+        && mounts.iter().all(|(original, copied)| {
+            copied.upgrade().is_none() && original.upgrade().is_some_and(|mount| mount.is_live())
+        }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1203,6 +1240,11 @@ mod tests {
             None,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn namespace_drop_releases_shadowed_and_nested_mounts() {
+        assert!(selftest_private_mount_drop().unwrap());
     }
 
     #[test]
@@ -1464,7 +1506,14 @@ impl Drop for MntNamespace {
         // superblock worker when the last mount/path reference is gone.
         let _topology = MOUNT_LIFECYCLE_LOCK.lock();
         let root = self.inner.read().root_mountfs.clone();
-        if self.anonymous && self.inner.read()._dead {
+        if !self.anonymous {
+            MountFS::deactivate_disconnected_subtree(&root);
+            let inner = self.inner.read();
+            assert_eq!(inner.mount_count.pending_mounts, 0);
+            assert_eq!(inner.mount_count.committed(), 0);
+            return;
+        }
+        if self.inner.read()._dead {
             debug_assert_eq!(self.inner.read().mount_count.committed(), 0);
             return;
         }
@@ -1478,9 +1527,7 @@ impl Drop for MntNamespace {
                     .checked_add(1)
                     .expect("namespace teardown mount count overflow");
             }
-            if self.anonymous {
-                members.push(mount);
-            }
+            members.push(mount);
         }
         {
             let inner = self.inner.write();
@@ -1495,14 +1542,10 @@ impl Drop for MntNamespace {
             );
             inner.mount_count.mounts.store(0, Ordering::Release);
         }
-        if self.anonymous {
-            for member in &members {
-                member.clear_namespace();
-            }
-            MountFS::release_anonymous_tree_locked(&root, &members);
-            return;
+        for member in &members {
+            member.clear_namespace();
         }
-        MountFS::deactivate_disconnected_subtree(&root);
+        MountFS::release_anonymous_tree_locked(&root, &members);
     }
 }
 

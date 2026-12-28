@@ -28,7 +28,7 @@ use crate::{
 };
 
 use super::super::{
-    private_data::FuseFilePrivateData,
+    private_data::{FuseFilePrivateData, FuseRelease},
     protocol::{
         fuse_pack_struct, fuse_read_struct, FuseAccessIn, FuseAttrOut, FuseCreateIn, FuseEntryOut,
         FuseFallocateIn, FuseGetxattrIn, FuseGetxattrOut, FuseLinkIn, FuseMkdirIn, FuseMknodIn,
@@ -794,8 +794,10 @@ impl IndexNode for FuseNode {
                     return writeback_result;
                 }
                 let node = self.self_ref.upgrade().ok_or(SystemError::EIO)?;
-                p.lifetime.close_or_defer(move || {
-                    node.release_common(FUSE_RELEASE, p.fh, p.open_flags, 0);
+                p.lifetime.close_or_defer(FuseRelease::File {
+                    node,
+                    fh: p.fh,
+                    flags: p.open_flags,
                 });
                 writeback_result
             }

@@ -608,6 +608,14 @@ impl<T> ResourceMutex<T> {
         }
     }
 
+    pub(crate) fn lock(&self) -> ResourceMutexGuard<'_, T> {
+        ResourceMutexGuard::lock(self)
+    }
+
+    pub(crate) fn try_lock(&self) -> Result<ResourceMutexGuard<'_, T>, SystemError> {
+        ResourceMutexGuard::try_lock(self).ok_or(SystemError::EBUSY)
+    }
+
     fn key(&self) -> usize {
         &self.state as *const MutexState as usize
     }

@@ -47,7 +47,7 @@ use crate::{
         ProcessFlags, ProcessItimers, ProcessManager, ProcessSchedulerInfo, ProcessSignalInfo,
         ProcessState, RawPid, ThreadInfo, PTRACE_RELATION_LOCK,
     },
-    rcu::{rcu_defer_drop, PreparedRcuArcRetire, RcuArcSlot, RcuOptionArcSlot},
+    rcu::{PreparedRcuArcRetire, RcuArcSlot, RcuOptionArcSlot},
 };
 
 use crate::cgroup::memory::owned::OwnedBox;
@@ -2432,11 +2432,13 @@ impl ProcessControlBlock {
         let old = {
             let _task_guard = self.task_lock.lock_irqsave();
             // SAFETY: the slot-owned reference is transferred to an RCU
-            // deferred drop after releasing task_lock.
+            // retirement after releasing task_lock.
             unsafe { self.nsproxy.swap(None) }
         };
         if let Some(old) = old {
-            rcu_defer_drop(old);
+            // Exit can still schedule here. Keep the removed slot alive for
+            // pre-existing readers even if the callback cannot be allocated.
+            crate::rcu::retire_task_arc(old);
         }
     }
 

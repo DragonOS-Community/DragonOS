@@ -214,7 +214,7 @@ fn early_reply_last_owner() -> Result<bool, SystemError> {
     Ok(sole_owner && passed && ordered_ok)
 }
 
-fn poll(mut condition: impl FnMut() -> bool) -> bool {
+pub(in crate::filesystem::fuse) fn poll(mut condition: impl FnMut() -> bool) -> bool {
     let began = clock();
     for step in 0..20_000_000 {
         if condition() {
@@ -316,7 +316,10 @@ fn long_retirement_batch() -> bool {
 }
 
 pub(super) fn run() -> Result<bool, SystemError> {
-    Ok(long_retirement_batch()
+    let node = super::super::inode::FuseNode::new(Weak::new(), connection(), 1, 1, None, None, 0);
+    Ok(node.check_writeback_pin()?
+        && super::super::private_data::check_deferred_release()
+        && long_retirement_batch()
         && cancel_domains()?
         && early_reply_last_owner()?
         && last_owner_cache_contention()?)

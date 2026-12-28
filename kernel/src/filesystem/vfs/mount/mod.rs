@@ -685,10 +685,34 @@ pub struct MountFS {
 #[derive(Debug, Default)]
 struct MountNamespaceMembership {
     owner: Option<Weak<MntNamespace>>,
-    /// The count must remain reachable after the last strong owner reference
-    /// vanishes but before its Drop acquires the mount lifecycle lock.
-    committed_mounts: Option<Arc<AtomicU32>>,
-    accounted: bool,
+    link: MountNamespaceLink,
+}
+
+/// A disconnected tree no longer needs its namespace count. Reuse that
+/// slot to link mounts during teardown, just as Linux reuses mnt_list.
+#[derive(Debug, Default)]
+enum MountNamespaceLink {
+    #[default]
+    Unaccounted,
+    Accounted(Arc<AtomicU32>),
+    Next(Arc<MountFS>),
+}
+
+impl MountNamespaceMembership {
+    fn accounted(&self) -> bool {
+        matches!(self.link, MountNamespaceLink::Accounted(_))
+    }
+
+    fn release(&mut self) {
+        if let MountNamespaceLink::Accounted(count) = &self.link {
+            count
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                    count.checked_sub(1)
+                })
+                .expect("mount teardown exceeds committed count");
+            self.link = MountNamespaceLink::Unaccounted;
+        }
+    }
 }
 
 /// Capacity reserved for one future mount edge. Creating an empty map entry is
@@ -3093,10 +3117,9 @@ impl MountFS {
         let owner = namespace
             .upgrade()
             .expect("mount ownership is assigned to a live namespace");
-        let committed_mounts = owner.committed_mounts();
         let mut membership = self.namespace.write();
         assert!(
-            !membership.accounted,
+            !membership.accounted(),
             "an accounted mount cannot change namespace ownership"
         );
         if let Some(owner) = membership.owner.as_ref() {
@@ -3106,7 +3129,6 @@ impl MountFS {
             );
         }
         membership.owner = Some(namespace);
-        membership.committed_mounts = Some(committed_mounts);
         drop(membership);
         drop(owner);
     }
@@ -3118,11 +3140,10 @@ impl MountFS {
     pub fn clear_namespace(&self) {
         let mut membership = self.namespace.write();
         assert!(
-            !membership.accounted,
+            !membership.accounted(),
             "namespace accounting must be released before clearing ownership"
         );
         membership.owner = None;
-        membership.committed_mounts = None;
     }
 
     /// Temporarily transfer an anonymous tree member while both namespaces
@@ -3135,7 +3156,7 @@ impl MountFS {
     ) {
         let mut membership = self.namespace.write();
         assert!(
-            membership.accounted
+            membership.accounted()
                 && membership
                     .owner
                     .as_ref()
@@ -3143,8 +3164,7 @@ impl MountFS {
             "anonymous tree member must be accounted in its source namespace"
         );
         membership.owner = Some(Arc::downgrade(to));
-        membership.committed_mounts = Some(to.committed_mounts());
-        membership.accounted = false;
+        membership.link = MountNamespaceLink::Unaccounted;
     }
 
     pub(crate) fn restore_anonymous_namespace(
@@ -3154,7 +3174,7 @@ impl MountFS {
     ) {
         let mut membership = self.namespace.write();
         assert!(
-            !membership.accounted
+            !membership.accounted()
                 && membership
                     .owner
                     .as_ref()
@@ -3162,14 +3182,13 @@ impl MountFS {
             "failed anonymous transfer must restore exactly its source owner"
         );
         membership.owner = Some(Arc::downgrade(from));
-        membership.committed_mounts = Some(from.committed_mounts());
-        membership.accounted = true;
+        membership.link = MountNamespaceLink::Accounted(from.committed_mounts());
     }
 
     pub(crate) fn can_mark_namespace_accounted(&self, namespace: &Arc<MntNamespace>) -> bool {
         let expected = Arc::downgrade(namespace);
         let membership = self.namespace.read();
-        !membership.accounted
+        !membership.accounted()
             && membership
                 .owner
                 .as_ref()
@@ -3177,20 +3196,27 @@ impl MountFS {
     }
 
     pub(crate) fn mark_namespace_accounted(&self, namespace: &Arc<MntNamespace>) {
-        self.mark_namespace_accounted_weak(&Arc::downgrade(namespace));
+        self.mark_namespace_accounted_weak(
+            &Arc::downgrade(namespace),
+            namespace.committed_mounts(),
+        );
     }
 
-    pub(crate) fn mark_namespace_accounted_weak(&self, namespace: &Weak<MntNamespace>) {
+    pub(crate) fn mark_namespace_accounted_weak(
+        &self,
+        namespace: &Weak<MntNamespace>,
+        count: Arc<AtomicU32>,
+    ) {
         let mut membership = self.namespace.write();
         assert!(
-            !membership.accounted
+            !membership.accounted()
                 && membership
                     .owner
                     .as_ref()
                     .is_some_and(|owner| Weak::ptr_eq(owner, namespace)),
             "mount accounting must match its namespace owner"
         );
-        membership.accounted = true;
+        membership.link = MountNamespaceLink::Accounted(count);
     }
 
     pub(crate) fn take_namespace_accounted(&self, namespace: &Weak<MntNamespace>) -> bool {
@@ -3200,13 +3226,13 @@ impl MountFS {
             .as_ref()
             .is_some_and(|owner| Weak::ptr_eq(owner, namespace));
         assert!(
-            !membership.accounted || owner_matches,
+            !membership.accounted() || owner_matches,
             "an accounted mount cannot be released by another namespace"
         );
-        if !owner_matches || !membership.accounted {
+        if !owner_matches || !membership.accounted() {
             return false;
         }
-        membership.accounted = false;
+        membership.link = MountNamespaceLink::Unaccounted;
         true
     }
 
@@ -3214,20 +3240,20 @@ impl MountFS {
     /// reference to upgrade. Its Drop may already be waiting for the same
     /// mount lifecycle lock held by the unmount transaction.
     pub(crate) fn release_namespace_accounted(&self) {
+        self.namespace.write().release();
+    }
+
+    /// Called only for an already disconnected subtree. Replace a temporary
+    /// list link, releasing the old namespace charge on the first visit.
+    fn swap_teardown_link(&self, next: Option<Arc<Self>>) -> Option<Arc<Self>> {
         let mut membership = self.namespace.write();
-        if !membership.accounted {
-            return;
+        membership.release();
+        membership.owner = None;
+        let link = next.map_or(MountNamespaceLink::Unaccounted, MountNamespaceLink::Next);
+        match core::mem::replace(&mut membership.link, link) {
+            MountNamespaceLink::Next(next) => Some(next),
+            _ => None,
         }
-        let count = membership
-            .committed_mounts
-            .as_ref()
-            .expect("accounted mount retains its namespace count");
-        count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                count.checked_sub(1)
-            })
-            .expect("mount teardown exceeds committed count");
-        membership.accounted = false;
     }
 
     /// check_mnt(): Check whether the current MountFS belongs to the specified mount namespace.
@@ -3590,36 +3616,31 @@ impl MountFS {
     /// Finish lifecycle teardown for a subtree already disconnected from its
     /// parent topology (propagation and namespace destruction paths).
     pub(crate) fn deactivate_disconnected_subtree(root: &Arc<Self>) {
-        let mut mounts = Vec::new();
-        let mut pending = vec![root.clone()];
-        while let Some(mount) = pending.pop() {
-            pending.extend(mount.mount_children());
-            mounts.push(mount);
-        }
-
-        // Drain parent edges before clearing any child's backlink.  Doing this
-        // children-first would lose the dentry needed to balance mount_edges.
-        for mount in &mounts {
-            let edges: Vec<Arc<MountFS>> = mount
-                .mountpoints
-                .lock()
-                .drain()
-                .flat_map(|(_, stack)| stack)
-                .collect();
-            for child in edges {
+        // Drain each parent exactly once. Transfer the existing child Arcs
+        // into the work list before dropping their mountpoint backlinks.
+        let mut pending = Some(root.clone());
+        let mut retired = None;
+        while let Some(mount) = pending {
+            pending = mount.swap_teardown_link(retired);
+            let edges = core::mem::take(&mut *mount.mountpoints.lock());
+            for child in edges.into_values().flatten() {
                 if let Some(mountpoint) = child.self_mountpoint() {
                     mountpoint
                         .dentry
                         .mount_edges
                         .fetch_sub(1, Ordering::Release);
                 }
+                assert!(child.swap_teardown_link(pending).is_none());
+                pending = Some(child);
             }
+            retired = Some(mount);
         }
 
-        for mount in mounts.into_iter().rev() {
-            mount.release_namespace_accounted();
+        // This list is the reverse of the parent-first walk. Unlink before
+        // deactivation so even deep trees never recurse through Arc::drop.
+        while let Some(mount) = retired {
+            retired = mount.swap_teardown_link(None);
             mount.set_self_mountpoint(None);
-            mount.clear_namespace();
             mount.deactivate();
         }
     }

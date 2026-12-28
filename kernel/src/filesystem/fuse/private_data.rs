@@ -1,17 +1,20 @@
-use alloc::{boxed::Box, sync::Arc};
+use alloc::sync::Arc;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use system_error::SystemError;
 
 use crate::{
     filesystem::vfs::file::FileFlags,
-    libs::{errseq::ErrSeqValue, mutex::Mutex, spinlock::SpinLock, wait_queue::WaitQueue},
+    libs::{
+        errseq::ErrSeqValue, mutex::Mutex, resource_wait::ResourceWaitQueue, spinlock::SpinLock,
+    },
     mm::readahead::FileReadaheadState,
 };
 
 use super::{
     conn::{FuseConn, FuseRequestCred},
     inode::FuseNode,
+    protocol::FUSE_RELEASE,
 };
 
 #[derive(Debug, Clone)]
@@ -65,10 +68,35 @@ impl FuseOpenIoConfig {
     }
 }
 
+// Keep the RELEASE arguments in the open lifetime, as Linux does in
+// fuse_file_alloc(). Closing a file with outstanding reads must not need
+// another heap allocation just to retain its handle until the last unpin.
+pub(super) enum FuseRelease {
+    File {
+        node: Arc<FuseNode>,
+        fh: u64,
+        flags: u32,
+    },
+    #[cfg(any(test, feature = "mm_selftest"))]
+    Count(Arc<AtomicUsize>),
+}
+
+impl FuseRelease {
+    fn send(self) {
+        match self {
+            Self::File { node, fh, flags } => node.release_common(FUSE_RELEASE, fh, flags, 0),
+            #[cfg(any(test, feature = "mm_selftest"))]
+            Self::Count(count) => {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 pub struct FuseOpenLifetime {
     closing: AtomicBool,
     inflight: AtomicUsize,
-    deferred_release: Mutex<Option<Box<dyn FnOnce() + Send + 'static>>>,
+    deferred_release: SpinLock<Option<FuseRelease>>,
 }
 
 impl core::fmt::Debug for FuseOpenLifetime {
@@ -85,7 +113,7 @@ impl FuseOpenLifetime {
         Self {
             closing: AtomicBool::new(false),
             inflight: AtomicUsize::new(0),
-            deferred_release: Mutex::new(None),
+            deferred_release: SpinLock::new(None),
         }
     }
 
@@ -101,24 +129,26 @@ impl FuseOpenLifetime {
         Some(FuseOpenLifetimePin(self.clone()))
     }
 
-    pub fn close_or_defer(&self, release: impl FnOnce() + Send + 'static) {
+    pub(super) fn close_or_defer(&self, release: FuseRelease) {
         if self.closing.swap(true, Ordering::SeqCst) {
             return;
         }
-        let mut deferred = self.deferred_release.lock();
+        // The closing transition above elects a single publisher. Protect
+        // only its handoff to the last pin, never the background request.
+        let mut deferred = self.deferred_release.lock_irqsave();
         if self.inflight.load(Ordering::SeqCst) == 0 {
             drop(deferred);
-            release();
+            release.send();
         } else {
-            *deferred = Some(Box::new(release));
+            *deferred = Some(release);
         }
     }
 
     fn unpin(&self) {
         if self.inflight.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let release = self.deferred_release.lock().take();
+            let release = self.deferred_release.lock_irqsave().take();
             if let Some(release) = release {
-                release();
+                release.send();
             }
         }
     }
@@ -153,7 +183,7 @@ pub struct FuseWritebackHandle {
     pub open_context: FuseOpenContext,
     closing: AtomicBool,
     inflight: AtomicUsize,
-    wait_queue: WaitQueue,
+    wait_queue: ResourceWaitQueue,
 }
 
 impl FuseOpenPrivateData {
@@ -213,7 +243,7 @@ impl FuseWritebackHandle {
             open_context,
             closing: AtomicBool::new(false),
             inflight: AtomicUsize::new(0),
-            wait_queue: WaitQueue::default(),
+            wait_queue: ResourceWaitQueue::new(),
         }
     }
 
@@ -240,18 +270,23 @@ impl FuseWritebackHandle {
     }
 
     pub fn wait_inflight_zero(&self) {
-        self.wait_queue.wait_until(|| {
-            if self.inflight.load(Ordering::Acquire) == 0 {
-                Some(())
-            } else {
-                None
-            }
-        });
+        // Most closes have no outstanding writeback. Register the task's
+        // embedded waiter only when the last pin still has to drain.
+        if self.inflight.load(Ordering::Acquire) != 0 {
+            self.wait_queue
+                .wait_uninterruptible(|| (self.inflight.load(Ordering::Acquire) == 0).then_some(()))
+                .expect("FUSE close must be able to wait for writeback");
+        }
+    }
+
+    #[cfg(feature = "mm_selftest")]
+    pub(super) fn wait_key_for_test(&self) -> usize {
+        self.wait_queue.key()
     }
 
     fn unpin_inflight(&self) {
         if self.inflight.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.wait_queue.wake_all();
+            self.wait_queue.notify_all();
         }
     }
 
@@ -301,24 +336,28 @@ fn downcast_conn(conn_any: &Arc<dyn Any + Send + Sync>) -> Result<Arc<FuseConn>,
         .map_err(|_| SystemError::EINVAL)
 }
 
-#[cfg(test)]
-mod open_lifetime_tests {
-    use super::*;
+#[cfg(any(test, feature = "mm_selftest"))]
+pub(super) fn check_deferred_release() -> bool {
+    let lifetime = Arc::new(FuseOpenLifetime::new());
+    let Some(first) = lifetime.try_pin() else {
+        return false;
+    };
+    let Some(last) = lifetime.try_pin() else {
+        return false;
+    };
+    let released = Arc::new(AtomicUsize::new(0));
+    #[cfg(feature = "mm_selftest")]
+    let _deny = crate::mm::oom::denial::Scope::enter(true);
+    lifetime.close_or_defer(FuseRelease::Count(released.clone()));
+    let closed = lifetime.try_pin().is_none();
+    drop(first);
+    let deferred = released.load(Ordering::Relaxed) == 0;
+    drop(last);
+    closed && deferred && released.load(Ordering::Relaxed) == 1
+}
 
-    #[test]
-    fn close_releases_once_after_the_last_pin() {
-        let lifetime = Arc::new(FuseOpenLifetime::new());
-        let first = lifetime.try_pin().unwrap();
-        let last = lifetime.try_pin().unwrap();
-        let released = Arc::new(AtomicUsize::new(0));
-        let count = released.clone();
-        lifetime.close_or_defer(move || {
-            count.fetch_add(1, Ordering::Relaxed);
-        });
-        assert!(lifetime.try_pin().is_none());
-        drop(first);
-        assert_eq!(released.load(Ordering::Relaxed), 0);
-        drop(last);
-        assert_eq!(released.load(Ordering::Relaxed), 1);
-    }
+#[cfg(test)]
+#[test]
+fn close_releases_once_after_the_last_pin() {
+    assert!(check_deferred_release());
 }

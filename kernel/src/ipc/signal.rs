@@ -614,29 +614,8 @@ impl Signal {
             .curr_target()
             .unwrap_or_else(|| leader.clone());
         let threads = leader.threads_read_irqsave();
-        let tasks = threads.group_tasks();
-        let start_index = tasks
-            .iter()
-            .position(|task| Weak::ptr_eq(task, &Arc::downgrade(&start)))
-            .map(|index| index + 1)
-            .unwrap_or(0);
-        let count = tasks.len() + 1;
-        let mut selected = None;
-        for offset in 0..count {
-            let idx = (start_index + offset) % count;
-            let task = if idx == 0 {
-                Some(leader.clone())
-            } else {
-                tasks[idx - 1].upgrade()
-            };
-            let Some(task) = task else {
-                continue;
-            };
-            if self.wants_signal(task.clone()) {
-                selected = Some(task);
-                break;
-            }
-        }
+        let selected = group_signal_targets(&leader, threads.group_tasks(), &start)
+            .find(|task| self.wants_signal(task.clone()));
         drop(threads);
         if let Some(task) = &selected {
             suggested.process_signal().set_curr_target(task);
@@ -774,17 +753,8 @@ impl Signal {
             return *self == Signal::SIGKILL;
         }
 
-        let flush: SigSet;
         if !(self.into_sigset() & SIG_KERNEL_STOP_MASK).is_empty() {
-            flush = Signal::SIGCONT.into_sigset();
-            // Stop 类信号：清理 SIGCONT（共享 + 各线程私有 pending）
-            thread_group_leader
-                .process_signal()
-                .shared_pending_flush_by_mask(&flush);
-            ProcessManager::for_each_thread_in_group(thread_group_leader.clone(), |t| {
-                t.sig_info_mut().sig_pending_mut().flush_by_mask(&flush);
-                true
-            });
+            flush_group_signals(&thread_group_leader, Signal::SIGCONT.into_sigset());
             // For a ptrace-attached tracee, stop signals are not eagerly group-stopped at the
             // sender; instead they are enqueued so the delivery-side ptrace_signal turns them
             // into a signal-delivery-stop; otherwise the tracee enters group-stop (not ptrace-stop)
@@ -803,16 +773,7 @@ impl Signal {
                 return false;
             }
         } else if *self == Signal::SIGCONT {
-            flush = SIG_KERNEL_STOP_MASK;
-            assert!(!flush.is_empty());
-            // 清理 STOP 类挂起信号
-            thread_group_leader
-                .process_signal()
-                .shared_pending_flush_by_mask(&flush);
-            ProcessManager::for_each_thread_in_group(thread_group_leader.clone(), |t| {
-                t.sig_info_mut().sig_pending_mut().flush_by_mask(&flush);
-                true
-            });
+            flush_group_signals(&thread_group_leader, SIG_KERNEL_STOP_MASK);
 
             // Cancellation and seized re-trap publication are one relation
             // transaction. Otherwise a tracer exit followed by a re-seize in
@@ -825,21 +786,33 @@ impl Signal {
                     let _ = crate::ipc::kill::send_signal_to_pcb(parent.clone(), Signal::SIGCHLD);
                     parent.wake_all_waiters();
                 }
-                // 唤醒等待在该子进程上的等待者
-                thread_group_leader.wake_all_waiters();
-                ProcessManager::for_each_thread_in_group(thread_group_leader.clone(), |t| {
-                    t.wake_all_waiters();
-                    true
-                });
             }
 
-            // Only the kick/wake side effect remains outside the relation
-            // transaction. It cannot manufacture or redirect a stop.
             if continue_committed {
-                ProcessManager::for_each_thread_in_group(thread_group_leader.clone(), |t| {
-                    t.ptrace_activate_after_group_continue();
-                    true
+                // A nonleader exec may have taken over since publication.
+                let thread_group_leader =
+                    ProcessManager::thread_group_leader_of(&thread_group_leader);
+                // Activation acquires the relation lock, which precedes the
+                // thread list lock. Pin one task and drop the guard first.
+                // Unlink only shifts later slots down, so walking backwards
+                // cannot skip a survivor. Rechecking a wake is harmless.
+                let count = thread_group_leader
+                    .threads_read_irqsave()
+                    .group_tasks()
+                    .len();
+                let siblings = (0..count).rev().filter_map(|slot| {
+                    thread_group_leader
+                        .threads_read_irqsave()
+                        .group_tasks()
+                        .get(slot)?
+                        .upgrade()
                 });
+                for task in core::iter::once(thread_group_leader.clone()).chain(siblings) {
+                    if was_stopped {
+                        task.wake_all_waiters();
+                    }
+                    task.ptrace_activate_after_group_continue();
+                }
             }
             // 如果未处于 stopped，则不生成 CLD_CONTINUED/不通知父进程。
             // SIGCONT 需要完成“继续运行”的语义，但若其在当前 handler 语义下会被忽略（默认忽略且未被阻塞），
@@ -849,6 +822,43 @@ impl Signal {
 
         //TODO 仿照 linux 中的prepare signal完善逻辑，linux 中还会根据例如当前进程状态(Existing)进行判断，现在的信号能否发出就只是根据 ignored 来判断
         return !self.sig_ignored(&pcb, _force);
+    }
+}
+
+// Start with the current signal target, wrapping once through the leader.
+// Borrow the membership list under its read guard instead of copying it.
+fn group_signal_targets<'a>(
+    leader: &'a Arc<ProcessControlBlock>,
+    siblings: &'a [Weak<ProcessControlBlock>],
+    start: &Arc<ProcessControlBlock>,
+) -> impl Iterator<Item = Arc<ProcessControlBlock>> + 'a {
+    let first = if Arc::ptr_eq(start, leader) {
+        0
+    } else {
+        siblings
+            .iter()
+            .position(|task| task.as_ptr() == Arc::as_ptr(start))
+            .map_or(0, |index| index + 1)
+    };
+    (first..=siblings.len())
+        .chain(0..first)
+        .filter_map(move |index| {
+            if index == 0 {
+                Some(leader.clone())
+            } else {
+                siblings[index - 1].upgrade()
+            }
+        })
+}
+
+// Like prepare_signal(), discard opposite pending signals even when the
+// incoming signal will be ignored. Only the private queues need membership.
+fn flush_group_signals(leader: &Arc<ProcessControlBlock>, mask: SigSet) {
+    leader.process_signal().shared_pending_flush_by_mask(&mask);
+    let leader = ProcessManager::thread_group_leader_of(leader);
+    let threads = leader.threads_read_irqsave();
+    for task in group_signal_targets(&leader, threads.group_tasks(), &leader) {
+        task.sig_info_mut().sig_pending_mut().flush_by_mask(&mask);
     }
 }
 
@@ -1115,19 +1125,13 @@ fn retarget_shared_pending(pcb: Arc<ProcessControlBlock>, which: SigSet) {
         return;
     }
 
-    let tasks = ProcessManager::thread_group_tasks_snapshot(pcb.clone());
-    if tasks.len() <= 1 {
-        return;
-    }
-
-    let start_index = tasks
-        .iter()
-        .position(|task| Arc::ptr_eq(task, &pcb))
-        .unwrap_or(0);
-
-    for offset in 1..tasks.len() {
-        let idx = (start_index + offset) % tasks.len();
-        let task = tasks[idx].clone();
+    let leader = ProcessManager::thread_group_leader_of(&pcb);
+    let threads = leader.threads_read_irqsave();
+    // As in Linux retarget_shared_pending(), begin after the caller.
+    for task in group_signal_targets(&leader, threads.group_tasks(), &pcb) {
+        if Arc::ptr_eq(&task, &pcb) {
+            continue;
+        }
         if task.flags().contains(ProcessFlags::EXITING) {
             continue;
         }

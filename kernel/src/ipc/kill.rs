@@ -4,7 +4,6 @@ use crate::process::pid::{Pid, PidType};
 use crate::process::{ProcessControlBlock, ProcessManager, RawPid};
 use crate::{arch::ipc::signal::Signal, ipc::signal_types::SigCode};
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::compiler_fence;
 use system_error::SystemError;
 
@@ -17,19 +16,7 @@ pub fn send_signal_to_pid(pid: RawPid, sig: Signal) -> Result<usize, SystemError
     // 检查权限（传入信号以处理 SIGCONT 特殊情况）
     check_signal_permission_pcb_with_sig(&target, Some(sig))?;
 
-    // 初始化signal info
-    let current_pcb = ProcessManager::current_pcb();
-    let sender_pid = current_pcb.raw_pid();
-    let sender_uid = ProcessManager::current_cred().uid.data() as u32;
-    let mut info = SigInfo::new(
-        sig,
-        0,
-        SigCode::User,
-        SigType::Kill {
-            pid: sender_pid,
-            uid: sender_uid,
-        },
-    );
+    let mut info = user_kill_info(sig);
     compiler_fence(core::sync::atomic::Ordering::SeqCst);
 
     // kill() 发送进程级信号，使用 PidType::TGID
@@ -48,32 +35,28 @@ pub fn send_signal_to_pcb(
     pcb: Arc<ProcessControlBlock>,
     sig: Signal,
 ) -> Result<usize, SystemError> {
-    // 初始化signal info
-    let current_pcb = ProcessManager::current_pcb();
-    let sender_pid = current_pcb.raw_pid();
-    let sender_uid = ProcessManager::current_cred().uid.data() as u32;
-    let mut info = SigInfo::new(
-        sig,
-        0,
-        SigCode::User,
-        SigType::Kill {
-            pid: sender_pid,
-            uid: sender_uid,
-        },
-    );
-
+    let mut info = user_kill_info(sig);
     // 发送进程级信号，使用 PidType::TGID
     return sig
         .send_signal_info_to_pcb(Some(&mut info), pcb, PidType::TGID)
         .map(|x| x as usize);
 }
 
+fn user_kill_info(sig: Signal) -> SigInfo {
+    SigInfo::new(
+        sig,
+        0,
+        SigCode::User,
+        SigType::Kill {
+            pid: ProcessManager::current_pcb().raw_pid(),
+            uid: ProcessManager::current_cred().uid.data() as u32,
+        },
+    )
+}
+
 /// Deliver a kernel-originated notification to a process group.
 pub(crate) fn send_kernel_signal_to_pgid(pgid: &Pid, sig: Signal) {
-    let Ok(tasks) = pgid.try_tasks_snapshot(PidType::PGID) else {
-        return;
-    };
-    for task in tasks {
+    pgid.for_each_pgrp_target(|task| {
         let mut info = SigInfo::new(
             sig,
             0,
@@ -84,7 +67,7 @@ pub(crate) fn send_kernel_signal_to_pgid(pgid: &Pid, sig: Signal) {
             },
         );
         let _ = sig.send_signal_info_to_pcb(Some(&mut info), task, PidType::TGID);
-    }
+    });
 }
 
 /// ### 向一个进程组发送信号
@@ -92,63 +75,22 @@ pub(crate) fn send_kernel_signal_to_pgid(pgid: &Pid, sig: Signal) {
 /// 参考 https://code.dragonos.org.cn/xref/linux-6.6.21/kernel/signal.c?fi=kill_pgrp#1921
 #[inline(never)]
 pub fn send_signal_to_pgid(pgid: &Arc<Pid>, sig: Signal) -> Result<usize, SystemError> {
-    // As in Linux, PIDTYPE_PGID contains one physical link per thread group.
-    // CLONE_THREAD preserves the shared logical PGID without adding a link,
-    // while de_thread() transfers the old leader's link to the promoted leader.
-    let tasks: Vec<Arc<ProcessControlBlock>> = {
-        let _membership_guard = crate::process::pid::pid_membership_lock();
-        pgid.tasks_iter(PidType::PGID).collect()
-    };
-
-    // 如果进程组中没有任何进程，返回 ESRCH
-    if tasks.is_empty() {
-        return Err(SystemError::ESRCH);
-    }
-
-    let mut success = false;
-    let mut last_err = None;
-
-    for pcb in tasks {
-        // 检查权限（传入信号以处理 SIGCONT 特殊情况）
-        if let Err(e) = check_signal_permission_pcb_with_sig(&pcb, Some(sig)) {
-            if !success {
-                last_err = Some(e);
-            }
-            continue;
+    // Linux reports success if at least one group member accepted the
+    // signal. Check credentials separately for every process.
+    let sender = user_kill_info(sig);
+    let mut result = Err(SystemError::ESRCH);
+    pgid.for_each_pgrp_target(|task| {
+        let sent = check_signal_permission_pcb_with_sig(&task, Some(sig)).and_then(|()| {
+            // Namespace translation can clear the PID for just this target.
+            let mut info = sender;
+            sig.send_signal_info_to_pcb(Some(&mut info), task, PidType::TGID)
+                .map(|_| 0)
+        });
+        if result.is_err() {
+            result = sent;
         }
-
-        // 初始化signal info
-        let current_pcb = ProcessManager::current_pcb();
-        let sender_pid = current_pcb.raw_pid();
-        let sender_uid = ProcessManager::current_cred().uid.data() as u32;
-        let mut info = SigInfo::new(
-            sig,
-            0,
-            SigCode::User,
-            SigType::Kill {
-                pid: sender_pid,
-                uid: sender_uid,
-            },
-        );
-
-        // 进程组信号使用 PidType::TGID
-        if let Err(e) = sig.send_signal_info_to_pcb(Some(&mut info), pcb, PidType::TGID) {
-            if !success {
-                last_err = Some(e);
-            }
-        } else {
-            // 至少有一个成功
-            success = true;
-        }
-    }
-
-    // 只要有一个成功，就返回成功
-    if success {
-        return Ok(0);
-    }
-
-    // 所有进程都失败，返回最后的错误
-    Err(last_err.unwrap_or(SystemError::ESRCH))
+    });
+    result
 }
 
 /// ### 向所有进程发送信号

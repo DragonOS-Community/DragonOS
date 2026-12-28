@@ -156,6 +156,61 @@ impl Drop for SignalCharge {
     }
 }
 
+/// Exercise actual queue growth failure, independently of RLIMIT exhaustion.
+#[cfg(feature = "mm_selftest")]
+pub(crate) fn selftest_payload_denial() -> Result<bool, SystemError> {
+    use crate::{
+        arch::ipc::signal::Signal,
+        ipc::signal_types::{PosixSigval, SigCode, SigInfo, SigPending, SigType},
+        mm::oom::denial,
+        process::{namespace::user_namespace::INIT_USER_NAMESPACE, RawPid},
+    };
+
+    // Keep the one-slot budget independent of live tasks and timer charges.
+    let account = Arc::try_new(SignalAccount {
+        namespace: INIT_USER_NAMESPACE.clone(),
+        uid: 0,
+        pending: AtomicU64::new(0),
+    })
+    .map_err(|_| SystemError::ENOMEM)?;
+    let mut pending = SigPending::default();
+    let pid = RawPid::new(1);
+    let sig = Signal::SIGUSR1;
+    let death = SigInfo::new(sig, 0, SigCode::User, SigType::Kill { pid, uid: 0 });
+    let rt = Signal::SIGRTMIN;
+    let queued = SigInfo::new(
+        rt,
+        0,
+        SigCode::Queue,
+        SigType::Rt {
+            pid,
+            uid: 0,
+            sigval: PosixSigval::zero(),
+        },
+    );
+    {
+        let _scope = denial::Scope::enter(true);
+        // A parent-death notification survives without sender metadata.
+        if !pending.enqueue(sig, death, Some(&account), 1)?
+            || !pending.signal().contains(sig.into())
+            || pending.queue().find(sig).0.is_some()
+        {
+            return Ok(false);
+        }
+        pending.collect_signal(sig);
+        // An explicit real-time payload must instead fail atomically.
+        if pending.enqueue(rt, queued, Some(&account), 1) != Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
+            || pending.has_pending()
+            || account.pending.load(Ordering::Acquire) != 0
+        {
+            return Ok(false);
+        }
+    }
+    Ok(pending.enqueue(rt, queued, Some(&account), 1)?
+        && pending.collect_signal(rt).sig_code() == SigCode::Queue
+        && account.pending.load(Ordering::Acquire) == 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

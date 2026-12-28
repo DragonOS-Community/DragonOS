@@ -22,8 +22,7 @@ use super::vfs::{
 use crate::exception::workqueue::{schedule_work, Work, WorkQueue};
 use crate::libs::errseq::{ErrSeq, ErrSeqValue};
 use crate::libs::lazy_init::Lazy;
-use crate::libs::mutex::MutexGuard;
-use crate::libs::resource_wait;
+use crate::libs::resource_wait::{self, ResourceMutex, ResourceMutexGuard};
 use crate::libs::rwsem::{ResourceRwSem, RwSem, RwSemReadGuard, RwSemWriteGuard};
 use crate::libs::spinlock::SpinLock;
 use crate::libs::wait_queue::WaitQueue;
@@ -1098,7 +1097,8 @@ pub struct PageCache {
     /// delayed-writeback capability.
     instance_id: u64,
     writeback_cursor: AtomicUsize,
-    inner: Mutex<InnerPageCache>,
+    // Final SHM detach may need both locks with no heap available for waiters.
+    inner: ResourceMutex<InnerPageCache>,
     inode: Lazy<Weak<dyn IndexNode>>,
     backend: Lazy<Arc<dyn PageCacheBackend>>,
     writeback_domain: Option<Weak<PageCacheWritebackDomain>>,
@@ -1110,7 +1110,7 @@ pub struct PageCache {
     terminal_writeback_error_recorded: SpinLock<bool>,
     unevictable: AtomicBool,
     kind: PageCacheKind,
-    reclassify_lock: Mutex<()>,
+    reclassify_lock: ResourceMutex<()>,
     /// Serialize range-freeze tag scans while allowing each bounded chunk to
     /// release `invalidate_write`. Without this separate scanner lock, two
     /// epochs could interleave between chunks and a later epoch could take
@@ -3251,7 +3251,7 @@ impl PageCache {
             id,
             instance_id,
             writeback_cursor: AtomicUsize::new(0),
-            inner: Mutex::new(InnerPageCache::new(
+            inner: ResourceMutex::new(InnerPageCache::new(
                 weak.clone(),
                 instance_id,
                 kind,
@@ -3284,7 +3284,7 @@ impl PageCache {
             terminal_writeback_error_recorded: SpinLock::new(false),
             unevictable: AtomicBool::new(false),
             kind,
-            reclassify_lock: Mutex::new(()),
+            reclassify_lock: ResourceMutex::new(()),
             writeback_tag_scan_lock: Mutex::new(()),
             tagged_writeback_lock: Mutex::new(()),
             tagged_writeback_progress: AtomicU64::new(0),
@@ -3460,7 +3460,7 @@ impl PageCache {
         self.backend.try_get().cloned()
     }
 
-    pub fn lock(&self) -> MutexGuard<'_, InnerPageCache> {
+    pub fn lock(&self) -> ResourceMutexGuard<'_, InnerPageCache> {
         self.inner.lock()
     }
 
@@ -3614,7 +3614,10 @@ impl PageCache {
     }
 
     pub fn reclassify_unevictable_pages(&self, old_mapping_unevictable: bool) {
-        const RECLASSIFY_BATCH: usize = 64;
+        // The last detach of a locked SysV segment can run during OOM exit.
+        // Like shmem_unlock_mapping(), pin a bounded batch without allocating
+        // under the mapping lock, then revalidate after taking each page lock.
+        const RECLASSIFY_BATCH: usize = 16;
 
         let _reclassify_guard = self.reclassify_lock.lock();
         let mapping_unevictable = self.mapping_unevictable();
@@ -3622,30 +3625,26 @@ impl PageCache {
             return;
         }
 
-        let mut next_index = 0usize;
-        loop {
-            let entries = {
+        let mut entries = [const { None }; RECLASSIFY_BATCH];
+        let mut next = Some(0usize);
+        while let Some(start) = next {
+            {
                 let guard = self.inner.lock();
-                guard
-                    .page_indices
-                    .range(next_index..)
-                    .take(RECLASSIFY_BATCH)
-                    .filter_map(|index| {
-                        guard.pages.get(index).cloned().map(|entry| (*index, entry))
-                    })
-                    .collect::<Vec<_>>()
-            };
-            if entries.is_empty() {
-                break;
-            }
-            let last_index = entries[entries.len() - 1].0;
-            if last_index == usize::MAX {
-                next_index = usize::MAX;
-            } else {
-                next_index = last_index + 1;
+                let pages = guard.page_indices.range(start..).filter_map(|index| {
+                    guard.pages.get(index).cloned().map(|entry| (*index, entry))
+                });
+                for (slot, page) in entries.iter_mut().zip(pages) {
+                    *slot = Some(page);
+                }
             }
 
-            for (index, entry) in entries {
+            next = entries[RECLASSIFY_BATCH - 1]
+                .as_ref()
+                .and_then(|(last, _)| last.checked_add(1));
+            for slot in &mut entries {
+                let Some((index, entry)) = slot.take() else {
+                    break;
+                };
                 let page = &entry.page;
                 if mapping_unevictable {
                     if !self.mapping_unevictable() {
@@ -3687,9 +3686,6 @@ impl PageCache {
                         page_guard.remove_flags(PageFlags::PG_UNEVICTABLE);
                     }
                 }
-            }
-            if next_index == usize::MAX {
-                break;
             }
         }
     }

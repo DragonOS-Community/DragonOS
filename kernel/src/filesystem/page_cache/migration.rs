@@ -3,7 +3,7 @@
 //! The entry itself never changes identity: dirty certificates, range tags,
 //! subpage state and accounting all survive the replacement of its data Page.
 
-use super::{Arc, InnerPageCache, MutexGuard, Page, PageCache, PageState};
+use super::{Arc, InnerPageCache, Page, PageCache, PageState, ResourceMutexGuard};
 
 /// Excludes both cache membership changes and every external entry owner.
 ///
@@ -11,7 +11,7 @@ use super::{Arc, InnerPageCache, MutexGuard, Page, PageCache, PageState};
 /// locks. It must restore this slot before releasing the guard on rollback;
 /// taking this guard alone does not authorize moving or freeing either frame.
 pub(crate) struct PageCacheMigrationGuard<'a> {
-    inner: MutexGuard<'a, InnerPageCache>,
+    inner: ResourceMutexGuard<'a, InnerPageCache>,
     index: usize,
 }
 

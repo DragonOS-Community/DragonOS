@@ -1813,6 +1813,16 @@ where
     Ok(())
 }
 
+/// Retire a removed task slot from sleepable context, outside task locks.
+/// The common path is asynchronous. Under memory pressure, keep the old
+/// owner on the caller's stack until all prior readers have left.
+pub(crate) fn retire_task_arc<T: Send + Sync + 'static>(old: Arc<T>) {
+    if let Err(old) = try_rcu_defer_drop_arc(old) {
+        synchronize_rcu_noalloc();
+        drop(old);
+    }
+}
+
 /// Waits for a GP that starts after this call.
 ///
 /// This function may sleep and must not be called from an RCU read-side

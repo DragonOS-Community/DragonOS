@@ -1,8 +1,8 @@
 use crate::{
     filesystem::vfs::{
         mount::{
-            lock_mount_lifecycle, DetachedMountTree, MountFSInode, MountFlags, MountId,
-            MountTopologyGuard, MOUNT_LIFECYCLE_LOCK,
+            lock_mount_lifecycle, DetachedMountComponent, DetachedMountTree, MountFSInode,
+            MountFlags, MountId, MountTopologyGuard, MOUNT_LIFECYCLE_LOCK,
         },
         FileSystem, IndexNode, MountFS,
     },
@@ -143,11 +143,17 @@ pub fn root_mnt_namespace() -> Arc<MntNamespace> {
     }
 }
 
+enum MountNamespaceKind {
+    Regular,
+    // Single-mount trees need no connected-component handoff.
+    Anonymous(Option<Arc<DetachedMountComponent>>),
+}
+
 pub struct MntNamespace {
     ns_common: NsCommon,
     self_ref: Weak<MntNamespace>,
     _user_ns: Arc<UserNamespace>,
-    anonymous: bool,
+    kind: MountNamespaceKind,
     /// Mount membership can outlive the last strong namespace reference while
     /// Drop waits for MOUNT_LIFECYCLE_LOCK. Keep its committed count alive too.
     committed_mounts: Arc<AtomicU32>,
@@ -257,7 +263,7 @@ impl MntNamespace {
             ns_common: NsCommon::new(0, NamespaceType::Mount),
             self_ref: self_ref.clone(),
             _user_ns: super::user_namespace::INIT_USER_NAMESPACE.clone(),
-            anonymous: false,
+            kind: MountNamespaceKind::Regular,
             committed_mounts: committed_mounts.clone(),
             inner: RwSem::new(InnerMntNamespace {
                 root_mountfs: ramfs.clone(),
@@ -287,12 +293,22 @@ impl MntNamespace {
         user_ns: Arc<UserNamespace>,
     ) -> Result<Arc<Self>, SystemError> {
         let count = u32::try_from(members.len()).map_err(|_| SystemError::ENOSPC)?;
+        // Propagation skips anonymous targets. Only recursive trees can
+        // need a connected component when the last namespace owner exits.
+        let component = if count > 1 {
+            Some(
+                Arc::try_new(DetachedMountComponent::new(&root))
+                    .map_err(|_| SystemError::ENOMEM)?,
+            )
+        } else {
+            None
+        };
         let committed_mounts = Arc::new(AtomicU32::new(count));
         let namespace = Arc::new_cyclic(|self_ref| Self {
             ns_common: NsCommon::new(0, NamespaceType::Mount),
             self_ref: self_ref.clone(),
             _user_ns: user_ns,
-            anonymous: true,
+            kind: MountNamespaceKind::Anonymous(component),
             committed_mounts: committed_mounts.clone(),
             inner: RwSem::new(InnerMntNamespace {
                 root_mountfs: root,
@@ -314,7 +330,7 @@ impl MntNamespace {
     }
 
     pub(crate) fn is_anonymous(&self) -> bool {
-        self.anonymous
+        matches!(self.kind, MountNamespaceKind::Anonymous(_))
     }
 
     pub(crate) fn committed_mounts(&self) -> Arc<AtomicU32> {
@@ -748,7 +764,7 @@ impl MntNamespace {
     }
 
     fn validate_anonymous_members(&self, count: usize) -> Result<(), SystemError> {
-        if !self.anonymous {
+        if !self.is_anonymous() {
             return Err(SystemError::EINVAL);
         }
         let inner = self.inner.read();
@@ -764,7 +780,7 @@ impl MntNamespace {
 
     fn disarm_anonymous_members(&self, count: usize) {
         let mut inner = self.inner.write();
-        assert!(self.anonymous && !inner._dead);
+        assert!(self.is_anonymous() && !inner._dead);
         assert_eq!(inner.mount_count.pending_mounts, 0);
         assert_eq!(inner.mount_count.committed() as usize, count);
         inner.mount_count.mounts.store(0, Ordering::Release);
@@ -899,7 +915,7 @@ impl MntNamespace {
             ns_common: NsCommon::new(self.ns_common.level() + 1, NamespaceType::Mount),
             self_ref: self_ref.clone(),
             _user_ns: user_ns,
-            anonymous: false,
+            kind: MountNamespaceKind::Regular,
             committed_mounts: committed_mounts.clone(),
             inner: RwSem::new(InnerMntNamespace {
                 _dead: false,
@@ -1220,6 +1236,68 @@ pub(crate) fn selftest_private_mount_drop() -> Result<bool, SystemError> {
         }))
 }
 
+/// Keep an anonymous child reachable from a path pin after the fd's
+/// namespace disappears, then retire the whole tree on the last unpin.
+#[cfg(feature = "mm_selftest")]
+pub(crate) fn selftest_anonymous_mount_drop() -> Result<bool, SystemError> {
+    use crate::{
+        exception::workqueue::{schedule_work, Work},
+        mm::oom::denial,
+        sched::completion::Completion,
+        time::clocksource::HZ,
+    };
+
+    let source = MntNamespace::new_root();
+    let root = source.root_mntfs().deepcopy(None)?;
+    let (namespace, child) = {
+        let _topology = MOUNT_LIFECYCLE_LOCK.lock();
+        let prepared = (|| {
+            let point = root.mountpoint_root_inode();
+            let child = root.deepcopy(Some(point.clone()))?;
+            if let Err(error) = root.attach_top(&point, child.clone()) {
+                child.deactivate();
+                return Err(error);
+            }
+            root.activate()?;
+            child.activate()?;
+            let namespace = MntNamespace::new_anonymous(
+                root.clone(),
+                vec![root.clone(), child.clone()],
+                source.user_ns().clone(),
+            )?;
+            Ok((namespace, child))
+        })();
+        if prepared.is_err() {
+            MountFS::abandon_unpublished_tree(&root);
+        }
+        prepared?
+    };
+    let count = namespace.committed_mounts();
+    let pin = root.try_pin_external()?;
+    let connected = {
+        let _scope = denial::Scope::enter(true);
+        drop(namespace);
+        let child_pin = child.try_pin_external()?;
+        drop(pin);
+        let connected = child.parent_mount().is_some_and(|p| Arc::ptr_eq(&p, &root))
+            && count.load(Ordering::Acquire) == 0;
+        drop(child_pin);
+        connected
+    };
+    // A marker on the same serial queue observes the actual cleanup.
+    let done = Arc::new(Completion::new());
+    let marker = done.clone();
+    schedule_work(Work::try_new(move || marker.complete())?);
+    if done.wait_for_completion_timeout(5 * HZ as i64)? == 0 {
+        return Ok(false);
+    }
+    let disconnected = root.mountpoints().is_empty();
+    Ok(connected
+        && disconnected
+        && child.parent_mount().is_none()
+        && matches!(root.try_pin_external(), Err(SystemError::ESTALE)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1505,47 +1583,20 @@ impl Drop for MntNamespace {
         // Deactivation only updates explicit counters and schedules the final
         // superblock worker when the last mount/path reference is gone.
         let _topology = MOUNT_LIFECYCLE_LOCK.lock();
-        let root = self.inner.read().root_mountfs.clone();
-        if !self.anonymous {
-            MountFS::deactivate_disconnected_subtree(&root);
-            let inner = self.inner.read();
-            assert_eq!(inner.mount_count.pending_mounts, 0);
-            assert_eq!(inner.mount_count.committed(), 0);
-            return;
-        }
-        if self.inner.read()._dead {
-            debug_assert_eq!(self.inner.read().mount_count.committed(), 0);
-            return;
-        }
-        let mut pending = vec![root.clone()];
-        let mut members = Vec::new();
-        let mut released = 0u32;
-        while let Some(mount) = pending.pop() {
-            pending.extend(mount.mount_children());
-            if mount.take_namespace_accounted(&self.self_ref) {
-                released = released
-                    .checked_add(1)
-                    .expect("namespace teardown mount count overflow");
+        let inner = self.inner.read();
+        assert_eq!(inner.mount_count.pending_mounts, 0);
+        if !inner._dead {
+            let root = inner.root_mountfs.clone();
+            let connected = inner.mount_count.committed() > 1;
+            drop(inner);
+            match &self.kind {
+                MountNamespaceKind::Anonymous(Some(component)) if connected => {
+                    MountFS::release_anonymous_tree_locked(&root, component);
+                }
+                _ => MountFS::deactivate_disconnected_subtree(&root),
             }
-            members.push(mount);
         }
-        {
-            let inner = self.inner.write();
-            assert_eq!(
-                inner.mount_count.pending_mounts, 0,
-                "a mount namespace cannot drop with pending reservations"
-            );
-            assert_eq!(
-                inner.mount_count.committed(),
-                released,
-                "namespace teardown must consume every committed mount exactly once"
-            );
-            inner.mount_count.mounts.store(0, Ordering::Release);
-        }
-        for member in &members {
-            member.clear_namespace();
-        }
-        MountFS::release_anonymous_tree_locked(&root, &members);
+        assert_eq!(self.committed_mounts.load(Ordering::Acquire), 0);
     }
 }
 

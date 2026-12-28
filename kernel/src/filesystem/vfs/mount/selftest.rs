@@ -29,7 +29,18 @@ pub(crate) fn run_forced_readonly_debug_selftest() -> Result<String, SystemError
         drop(held);
         Ok::<_, SystemError>((preserved_flags, rejected))
     })();
-    mount.deactivate();
+    let sb = mount.super_block_state();
+    sb.deny_shutdown_heap
+        .store(true, core::sync::atomic::Ordering::Relaxed);
+    {
+        let _deny = crate::mm::oom::denial::Scope::enter(true);
+        mount.deactivate();
+        sb.wait_for_shutdown_if_started();
+    }
+    if sb.lifecycle.lock_irqsave().state != SuperBlockLifecycleState::Dead {
+        return Err(SystemError::EIO);
+    }
+    superblock_lifecycle::check_last_context_drop()?;
     let (held_writer, new_writer) = writer_check?;
 
     // This is the actual production transition token, prepared before the

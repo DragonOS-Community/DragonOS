@@ -165,8 +165,6 @@ pub(super) struct Ext4JournalSyncRequest {
     journal: Arc<Ext4Journal>,
 }
 
-impl crate::filesystem::vfs::FileSystemSyncGuard for Ext4JournalSyncRequest {}
-
 impl Drop for Ext4JournalSyncRequest {
     fn drop(&mut self) {
         let mut state = self.journal.state.lock();

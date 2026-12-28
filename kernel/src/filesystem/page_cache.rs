@@ -441,12 +441,13 @@ pub(crate) struct DirtyPressure {
 /// may scan and allocate, while I/O admission and completion require a short,
 /// non-allocating spin critical section.
 pub struct PageCacheWritebackDomain {
-    registry: Mutex<Vec<Weak<dyn PageCacheDomainMember>>>,
+    registry: ResourceMutex<Vec<Weak<dyn PageCacheDomainMember>>>,
     state: SpinLock<PageCacheWritebackDomainState>,
     drained: Completion,
     writeback_executor: Mutex<Option<Arc<WritebackExecutor>>>,
     prepare_writeback_on_bind: bool,
     sync_passes: AtomicUsize,
+    closing: core::sync::atomic::AtomicBool,
     pressure: Option<Arc<DirtyPressure>>,
 }
 
@@ -467,20 +468,52 @@ impl core::fmt::Debug for PageCacheWritebackDomain {
     }
 }
 
-pub(crate) struct DomainSyncPass<'a>(&'a AtomicUsize);
+/// Registrations may append during a pass, but compaction must not shift
+/// its remaining slots. Pin only the next live mapping, outside I/O locks.
+pub(crate) struct DomainSyncPass<'a> {
+    domain: &'a PageCacheWritebackDomain,
+    members: SyncMembers,
+}
+
+enum SyncMembers {
+    Snapshot(alloc::vec::IntoIter<Arc<dyn PageCacheDomainMember>>),
+    Shutdown(core::ops::Range<usize>),
+}
+
+impl Iterator for DomainSyncPass<'_> {
+    type Item = Arc<dyn PageCacheDomainMember>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.members {
+            SyncMembers::Snapshot(members) => members.next(),
+            SyncMembers::Shutdown(slots) => {
+                let registry = self.domain.registry.lock();
+                slots.find_map(|slot| registry[slot].upgrade())
+            }
+        }
+    }
+}
 
 impl Drop for DomainSyncPass<'_> {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.domain.sync_passes.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 impl PageCacheWritebackDomain {
-    // A scheduling hint only. Concurrent sync callers still take independent
-    // snapshots and the normal I/O admission rules remain authoritative.
-    pub(crate) fn begin_sync_pass(&self) -> DomainSyncPass<'_> {
+    pub(crate) fn begin_sync_pass(&self, shutdown: bool) -> DomainSyncPass<'_> {
         self.sync_passes.fetch_add(1, Ordering::Relaxed);
-        DomainSyncPass(&self.sync_passes)
+        let members = if shutdown {
+            let registry = self.registry.lock();
+            self.closing.store(true, Ordering::Relaxed);
+            SyncMembers::Shutdown(0..registry.len())
+        } else {
+            SyncMembers::Snapshot(self.snapshot().into_iter())
+        };
+        DomainSyncPass {
+            domain: self,
+            members,
+        }
     }
 
     fn syncing(&self) -> bool {
@@ -500,7 +533,7 @@ impl PageCacheWritebackDomain {
 
     fn with_writeback_preparation(prepare_writeback_on_bind: bool) -> Arc<Self> {
         Arc::new(Self {
-            registry: Mutex::new(Vec::new()),
+            registry: ResourceMutex::new(Vec::new()),
             state: SpinLock::new(PageCacheWritebackDomainState {
                 binding: None,
                 admission: DomainAdmission::Active,
@@ -512,6 +545,7 @@ impl PageCacheWritebackDomain {
             writeback_executor: Mutex::new(None),
             prepare_writeback_on_bind,
             sync_passes: AtomicUsize::new(0),
+            closing: core::sync::atomic::AtomicBool::new(false),
             pressure: prepare_writeback_on_bind.then(Arc::default),
         })
     }
@@ -608,9 +642,15 @@ impl PageCacheWritebackDomain {
         {
             let mut registry = self.registry.lock();
             if registry.len() == registry.capacity() {
-                registry.retain(|entry| entry.strong_count() != 0);
+                if !self.closing.load(Ordering::Relaxed) {
+                    registry.retain(|entry| entry.strong_count() != 0);
+                }
                 let slack = core::cmp::max(8, registry.len() / 4);
-                registry.reserve(slack);
+                if registry.try_reserve(slack).is_err() {
+                    drop(registry);
+                    self.finish_registration();
+                    return Err(SystemError::ENOMEM);
+                }
             }
             let member: Arc<dyn PageCacheDomainMember> = cache.clone();
             registry.push(Arc::downgrade(&member));
@@ -638,12 +678,13 @@ impl PageCacheWritebackDomain {
     pub(crate) fn snapshot(&self) -> Vec<Arc<dyn PageCacheDomainMember>> {
         let mut registry = self.registry.lock();
         let mut result = Vec::new();
+        let keep_slots = self.closing.load(Ordering::Relaxed);
         registry.retain(|entry| {
             if let Some(cache) = entry.upgrade() {
                 result.push(cache);
                 true
             } else {
-                false
+                keep_slots
             }
         });
         result

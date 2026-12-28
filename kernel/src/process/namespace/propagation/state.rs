@@ -1,5 +1,6 @@
 //! Per-mount propagation state and master/slave relationship maintenance.
 
+use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
@@ -8,25 +9,119 @@ use system_error::SystemError;
 use crate::filesystem::vfs::MountFS;
 use crate::libs::spinlock::SpinLock;
 
-use super::group::{get_peers, unregister_peer, PropagationGroup, PropagationGroupId};
+use super::group::{choose_slave_master, unregister_peer, PropagationGroup, PropagationGroupId};
 
-fn leave_peer_group(mount: &Arc<MountFS>) {
-    let propagation = mount.propagation();
-    let group_id = propagation.peer_group_id();
-    if !propagation.is_shared() || !group_id.is_valid() {
-        return;
-    }
-    unregister_peer(group_id, mount);
-    propagation.clear_shared();
-    propagation.clear_group_id();
+/// Each reverse edge owns its link, not the slave. Keeping the link alive
+/// independently of the weak target lets us prune expired entries without
+/// losing their successors. Prepare links before publishing a topology change.
+#[derive(Default)]
+pub(super) struct SlaveList(Option<Box<SlaveLink>>);
+
+struct SlaveLink {
+    mount: Weak<MountFS>,
+    next: Option<Box<SlaveLink>>,
 }
 
-/// Remove one mount from every propagation relationship before its lifecycle
-/// leaves live topology. Callers serialize this with `MOUNT_LIFECYCLE_LOCK`.
+impl SlaveList {
+    pub(super) fn prepare(
+        mounts: impl IntoIterator<Item = Weak<MountFS>>,
+        before_reserve: &mut impl FnMut() -> Result<(), SystemError>,
+    ) -> Result<Self, SystemError> {
+        let mut list = Self::default();
+        let mut tail = &mut list.0;
+        for mount in mounts {
+            before_reserve()?;
+            let link =
+                Box::try_new(SlaveLink { mount, next: None }).map_err(|_| SystemError::ENOMEM)?;
+            tail = &mut tail.insert(link).next;
+        }
+        Ok(list)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Weak<MountFS>> {
+        core::iter::successors(self.0.as_deref(), |link| link.next.as_deref())
+            .map(|link| &link.mount)
+    }
+
+    // Retain order and return the insertion point in the same pass.
+    fn retain(
+        &mut self,
+        mut keep: impl FnMut(&Weak<MountFS>) -> bool,
+    ) -> &mut Option<Box<SlaveLink>> {
+        let mut slot = &mut self.0;
+        while let Some(link) = slot.as_ref() {
+            if keep(&link.mount) {
+                slot = &mut slot.as_mut().unwrap().next;
+            } else {
+                *slot = slot.take().unwrap().next.take();
+            }
+        }
+        slot
+    }
+}
+
+impl Drop for SlaveList {
+    fn drop(&mut self) {
+        // Never recurse on the kernel stack, including failed preparations.
+        while let Some(mut link) = self.0.take() {
+            self.0 = link.next.take();
+        }
+    }
+}
+
+/// Linux change_mnt_propagation(MS_PRIVATE) first reparents the slaves
+/// through do_make_slave(), then removes the retiring mount. Skip publishing
+/// its transient slave edge. MOUNT_LIFECYCLE_LOCK serializes topology writers.
 pub(crate) fn detach_mount_propagation(mount: &Arc<MountFS>) {
-    do_make_slave(mount);
-    detach_from_master(mount);
-    mount.propagation().set_private();
+    let propagation = mount.propagation();
+    // Take all edges in one critical section. Keep the group ID owned
+    // until its registry entry has been removed outside the mount lock.
+    let (group, old_master, mut slaves) = {
+        let mut inner = propagation.inner.lock();
+        inner.flags = PropagationFlags::empty();
+        (
+            inner.peer_group.take(),
+            inner.master.take().and_then(|master| master.upgrade()),
+            core::mem::take(&mut inner.slaves),
+        )
+    };
+    let peer = group.and_then(|group| {
+        let peer = slaves
+            .0
+            .as_ref()
+            .and_then(|_| choose_slave_master(group.id(), mount));
+        unregister_peer(group.id(), mount);
+        peer
+    });
+    if let Some(master) = &old_master {
+        master.propagation().remove_slave(&Arc::downgrade(mount));
+    }
+    if slaves.0.is_none() {
+        return;
+    }
+    let master = peer.or(old_master);
+    // Update forward edges without nesting the master and slave locks.
+    slaves.retain(|entry| {
+        let Some(slave) = entry.upgrade() else {
+            return false;
+        };
+        let propagation = slave.propagation();
+        let mut inner = propagation.inner.lock();
+        if !inner
+            .master
+            .as_ref()
+            .is_some_and(|old| core::ptr::eq(old.as_ptr(), Arc::as_ptr(mount)))
+        {
+            return false;
+        }
+        inner.master = master.as_ref().map(Arc::downgrade);
+        true
+    });
+    if let Some(master) = master {
+        let propagation = master.propagation();
+        let mut inner = propagation.inner.lock();
+        *inner.slaves.retain(|entry| entry.strong_count() != 0) = slaves.0.take();
+    }
 }
 
 bitflags! {
@@ -74,7 +169,7 @@ struct MountPropagationInner {
     /// Reference to the master mount for slave mounts
     master: Option<Weak<MountFS>>,
     /// List of slave mounts that receive events from this mount
-    slaves: Vec<Weak<MountFS>>,
+    slaves: SlaveList,
 }
 
 /// Fallible graph-capture snapshot. Strong references are acquired while the
@@ -92,7 +187,7 @@ pub(super) struct PreparedMountPropagationState {
     pub(super) flags: PropagationFlags,
     pub(super) peer_group: Option<Arc<PropagationGroup>>,
     pub(super) master: Option<Weak<MountFS>>,
-    pub(super) slaves: Vec<Weak<MountFS>>,
+    pub(super) slaves: SlaveList,
 }
 
 impl MountPropagation {
@@ -103,7 +198,7 @@ impl MountPropagation {
                 flags: PropagationFlags::empty(),
                 peer_group: None,
                 master: None,
-                slaves: Vec::new(),
+                slaves: SlaveList::default(),
             }),
         })
     }
@@ -115,7 +210,7 @@ impl MountPropagation {
                 flags: PropagationFlags::SHARED,
                 peer_group: Some(PropagationGroup::alloc()?),
                 master: None,
-                slaves: Vec::new(),
+                slaves: SlaveList::default(),
             }),
         }))
     }
@@ -128,7 +223,7 @@ impl MountPropagation {
                 flags: PropagationFlags::SHARED,
                 peer_group: Some(group),
                 master: None,
-                slaves: Vec::new(),
+                slaves: SlaveList::default(),
             }),
         })
     }
@@ -140,7 +235,7 @@ impl MountPropagation {
                 flags: PropagationFlags::empty(),
                 peer_group: None,
                 master: Some(master),
-                slaves: Vec::new(),
+                slaves: SlaveList::default(),
             }),
         })
     }
@@ -152,7 +247,7 @@ impl MountPropagation {
                 flags: PropagationFlags::UNBINDABLE,
                 peer_group: None,
                 master: None,
-                slaves: Vec::new(),
+                slaves: SlaveList::default(),
             }),
         })
     }
@@ -167,10 +262,11 @@ impl MountPropagation {
         let inner = self.inner.lock();
         let master = inner.master.as_ref().and_then(Weak::upgrade);
         let mut candidate_slaves = Vec::new();
-        if !inner.slaves.is_empty() {
+        let count = inner.slaves.iter().count();
+        if count != 0 {
             before_reserve()?;
             candidate_slaves
-                .try_reserve(inner.slaves.len())
+                .try_reserve(count)
                 .map_err(|_| SystemError::ENOMEM)?;
         }
         candidate_slaves.extend(inner.slaves.iter().filter_map(Weak::upgrade));
@@ -329,57 +425,34 @@ impl MountPropagation {
         inner.master = None;
     }
 
-    /// Add a slave mount
-    pub fn add_slave(&self, slave: Weak<MountFS>) {
+    pub(super) fn register_slave(&self, slave: &Arc<MountFS>, mut link: SlaveList) {
         let mut inner = self.inner.lock();
-        inner.slaves.retain(|s| {
-            if s.upgrade().is_some() {
-                !Weak::ptr_eq(s, &slave)
-            } else {
-                false
-            }
+        let tail = inner.slaves.retain(|entry| {
+            entry.strong_count() != 0 && !core::ptr::eq(entry.as_ptr(), Arc::as_ptr(slave))
         });
-        inner.slaves.push(slave);
+        *tail = link.0.take();
     }
 
-    /// Reserve reverse slave-list storage before publishing topology edges.
-    /// `MOUNT_LIFECYCLE_LOCK` keeps topology writers from consuming this
-    /// capacity before the prepared event commits.
-    pub(crate) fn try_reserve_slaves(&self, additional: usize) -> Result<(), SystemError> {
+    #[cfg(test)]
+    pub fn add_slave(&self, slave: Weak<MountFS>) {
+        if let Some(mount) = slave.upgrade() {
+            let link = SlaveList::prepare([slave], &mut || Ok(())).unwrap();
+            self.register_slave(&mount, link);
+        }
+    }
+
+    pub fn remove_slave(&self, slave: &Weak<MountFS>) {
         self.inner
             .lock()
             .slaves
-            .try_reserve(additional)
-            .map_err(|_| SystemError::ENOMEM)
+            .retain(|entry| entry.strong_count() != 0 && !Weak::ptr_eq(entry, slave));
     }
 
-    /// Remove a slave mount
-    pub fn remove_slave(&self, slave: &Weak<MountFS>) {
-        let mut inner = self.inner.lock();
-        inner
-            .slaves
-            .retain(|s| s.upgrade().is_some() && !Weak::ptr_eq(s, slave));
-    }
-
-    /// Get all valid slave mounts
     pub fn slaves(&self) -> Vec<Arc<MountFS>> {
         let mut inner = self.inner.lock();
-        inner.slaves.retain(|s| s.upgrade().is_some());
-        inner.slaves.iter().filter_map(|s| s.upgrade()).collect()
-    }
-
-    /// Clean up stale (dropped) slave references
-    pub fn cleanup_stale_slaves(&self) {
-        let mut inner = self.inner.lock();
-        inner.slaves.retain(|s| s.upgrade().is_some());
-    }
-
-    /// Take all currently registered slaves, leaving the slave list empty.
-    pub fn take_slaves(&self) -> Vec<Arc<MountFS>> {
-        let mut inner = self.inner.lock();
-        let slaves = inner.slaves.iter().filter_map(|s| s.upgrade()).collect();
-        inner.slaves.clear();
-        slaves
+        inner.slaves.retain(|entry| entry.strong_count() != 0);
+        let live = inner.slaves.iter().filter_map(Weak::upgrade).collect();
+        live
     }
 
     /// Clone the propagation state for a new mount copy.
@@ -393,7 +466,7 @@ impl MountPropagation {
                 flags: inner.flags,
                 peer_group: inner.peer_group.clone(),
                 master: inner.master.clone(),
-                slaves: Vec::new(), // New copy starts with no slaves
+                slaves: SlaveList::default(), // New copy starts with no slaves
             }),
         })
     }
@@ -443,101 +516,6 @@ fn dominating_peer_group_id(immediate_master: &Arc<MountFS>) -> Option<usize> {
         current = master.propagation().master();
     }
     dominating
-}
-
-impl Clone for MountPropagation {
-    fn clone(&self) -> Self {
-        let inner = self.inner.lock();
-        Self {
-            inner: SpinLock::new(MountPropagationInner {
-                flags: inner.flags,
-                peer_group: inner.peer_group.clone(),
-                master: inner.master.clone(),
-                slaves: inner.slaves.clone(),
-            }),
-        }
-    }
-}
-
-/// Convert a mount to Linux slave semantics.
-///
-/// This mirrors Linux `do_make_slave()`:
-/// - if the mount has peers, remove it from the peer group and choose one peer
-///   as the new master;
-/// - if it has no peers but already has a master, keep that master;
-/// - if it has neither peers nor master, orphan its existing slaves and leave
-///   it private;
-/// - otherwise reparent its existing slaves to the new master and make the
-///   mount itself a slave of that master.
-fn do_make_slave(mount: &Arc<MountFS>) {
-    let propagation = mount.propagation();
-    let old_group_id = propagation.peer_group_id();
-    let was_shared = propagation.is_shared();
-    let peers = if was_shared {
-        get_peers(old_group_id, mount)
-    } else {
-        Vec::new()
-    };
-
-    if was_shared {
-        leave_peer_group(mount);
-    }
-
-    let master = if peers.is_empty() {
-        propagation.master()
-    } else {
-        choose_slave_master(mount, peers)
-    };
-
-    let Some(master) = master else {
-        for slave in propagation.take_slaves() {
-            slave.propagation().set_master(None);
-        }
-        propagation.set_master(None);
-        return;
-    };
-
-    let mount_weak = Arc::downgrade(mount);
-    if let Some(old_master) = propagation.master() {
-        if !Arc::ptr_eq(&old_master, &master) {
-            old_master.propagation().remove_slave(&mount_weak);
-        }
-    }
-
-    for slave in propagation.take_slaves() {
-        slave
-            .propagation()
-            .set_master(Some(Arc::downgrade(&master)));
-        master.propagation().add_slave(Arc::downgrade(&slave));
-    }
-
-    propagation.set_master(Some(Arc::downgrade(&master)));
-    master.propagation().add_slave(mount_weak);
-}
-
-fn choose_slave_master(mount: &Arc<MountFS>, peers: Vec<Arc<MountFS>>) -> Option<Arc<MountFS>> {
-    let mount_root = mount.root_dentry();
-    let fallback = peers.first().cloned();
-    peers
-        .into_iter()
-        .find(|peer| Arc::ptr_eq(&peer.root_dentry(), &mount_root))
-        .or(fallback)
-}
-
-fn detach_from_master(mount: &Arc<MountFS>) {
-    let propagation = mount.propagation();
-    if let Some(master) = propagation.master() {
-        master.propagation().remove_slave(&Arc::downgrade(mount));
-    }
-    propagation.set_master(None);
-}
-
-/// Register a copied mount in its master's slave list when it already carries
-/// a master pointer cloned from another mount.
-pub fn register_slave_with_master(mount: &Arc<MountFS>) {
-    if let Some(master) = mount.propagation().master() {
-        master.propagation().add_slave(Arc::downgrade(mount));
-    }
 }
 
 /// Apply Linux bind-clone propagation inheritance before the clone is

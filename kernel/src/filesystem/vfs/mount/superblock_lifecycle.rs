@@ -1,11 +1,11 @@
 //! Shared superblock active references and the single final shutdown path.
 //! An fs_context owns a root before it owns a mount entry (Linux s_active).
 
-use alloc::{sync::Arc, vec::Vec};
+use alloc::sync::Arc;
 use system_error::SystemError;
 
 use super::{FileSystem, MountFlags, SuperBlockState, UserNamespace};
-use crate::exception::workqueue::{schedule_work, Work};
+use crate::exception::workqueue::{schedule_embedded, EmbeddedWork, WorkLink};
 use crate::filesystem::vfs::WritebackError;
 
 /// A root held by a creation context participates in SB lifetime without
@@ -42,13 +42,78 @@ impl SuperBlockActiveGuard {
     }
 }
 
+#[cfg(feature = "mm_selftest")]
+pub(super) fn check_last_context_drop() -> Result<(), SystemError> {
+    let state = Arc::new(SuperBlockState::new(MountFlags::empty()));
+    if !state.try_add_external_pin() {
+        return Err(SystemError::EIO);
+    }
+    let context = SuperBlockActiveGuard {
+        fs: crate::filesystem::ramfs::RamFS::new(),
+        state: state.clone(),
+    };
+    state
+        .deny_shutdown_heap
+        .store(true, core::sync::atomic::Ordering::Relaxed);
+    let _deny = crate::mm::oom::denial::Scope::enter(true);
+    drop(context);
+    state.wait_for_shutdown_if_started();
+    if state.lifecycle.lock_irqsave().state != super::SuperBlockLifecycleState::Dead {
+        return Err(SystemError::EIO);
+    }
+    Ok(())
+}
+
 impl Drop for SuperBlockActiveGuard {
     fn drop(&mut self) {
         if self.state.remove_external_pin() {
-            let fs = self.fs.clone();
-            let state = self.state.clone();
-            schedule_work(Work::new(move || finish_shutdown(&fs, &state)));
+            self.state
+                .queue_shutdown(ShutdownOwner::Context(self.fs.clone()));
         }
+    }
+}
+
+/// Hold exactly the object that won the last-reference transition. A
+/// mount must survive its callback even when no other mount pins remain.
+#[derive(Debug)]
+pub(super) enum ShutdownOwner {
+    Mount(Arc<super::MountFS>),
+    Context(Arc<dyn FileSystem>),
+}
+
+impl SuperBlockState {
+    pub(super) fn queue_shutdown(self: &Arc<Self>, owner: ShutdownOwner) {
+        // Only the Active -> Dying winner can enqueue this superblock.
+        let mut lifecycle = self.lifecycle.lock_irqsave();
+        debug_assert!(lifecycle.shutdown_owner.is_none());
+        lifecycle.shutdown_owner = Some(owner);
+        drop(lifecycle);
+        schedule_embedded(self.clone());
+    }
+}
+
+impl EmbeddedWork for SuperBlockState {
+    fn link(&self) -> &WorkLink {
+        &self.shutdown_work
+    }
+
+    fn execute(self: Arc<Self>) {
+        let owner = self
+            .lifecycle
+            .lock_irqsave()
+            .shutdown_owner
+            .take()
+            .expect("shutdown work must retain its owner");
+        let fs = match &owner {
+            ShutdownOwner::Mount(mount) => &mount.inner_filesystem,
+            ShutdownOwner::Context(fs) => fs,
+        };
+        #[cfg(feature = "mm_selftest")]
+        let _deny = crate::mm::oom::denial::Scope::enter(
+            self.deny_shutdown_heap
+                .load(core::sync::atomic::Ordering::Relaxed),
+        );
+        finish_shutdown(fs, &self);
     }
 }
 
@@ -67,7 +132,7 @@ pub(super) fn finish_shutdown(fs: &Arc<dyn FileSystem>, sb_state: &Arc<SuperBloc
             log::warn!("final page-cache I/O drain failed: {:?}", err);
             sb_state.record_wb_error(err);
         }
-        for cache in domain.snapshot() {
+        for cache in domain.begin_sync_pass(true) {
             if let Err(err) = cache.retire_for_domain() {
                 log::warn!("final page-cache retirement failed: {:?}", err);
                 sb_state.record_wb_error(err);
@@ -99,24 +164,18 @@ pub(super) fn sync_inodes(
         return Ok(());
     };
     let mut last_err = Ok(());
-    let _pass = domain.begin_sync_pass();
     let mut members = domain
-        .snapshot()
-        .into_iter()
+        .begin_sync_pass(sb_state.shutdown_started())
         .filter_map(|cache| cache.start_sync_for_domain().transpose());
-    let mut pending = Vec::new();
-    pending
-        .try_reserve_exact(crate::filesystem::page_cache::DOMAIN_WRITEBACK_WINDOW)
-        .map_err(|_| SystemError::ENOMEM)?;
+    // Keep the same cross-mapping submission window without allocating a
+    // vector at the last unmount. Finish each window before starting another.
+    let mut pending = [const { None }; crate::filesystem::page_cache::DOMAIN_WRITEBACK_WINDOW];
     loop {
         let mut count = 0;
-        for started in members
-            .by_ref()
-            .take(crate::filesystem::page_cache::DOMAIN_WRITEBACK_WINDOW)
-        {
+        for (slot, started) in pending.iter_mut().zip(&mut members) {
             count += 1;
             match started {
-                Ok(writeback) => pending.push(writeback),
+                Ok(writeback) => *slot = Some(writeback),
                 Err(error) => {
                     sb_state.record_wb_error(error.clone());
                     last_err = Err(error);
@@ -126,15 +185,15 @@ pub(super) fn sync_inodes(
         if count == 0 {
             break;
         }
-        // Submit across mappings before forcing durable completion. An
-        // outer guard would seal each small file before the next starts.
-        let _sync_request = fs.begin_sync_writeback();
-        for writeback in pending.drain(..) {
-            if let Err(error) = writeback.finish() {
-                log::warn!("sync_inodes_of_mount: page cache sync failed: {:?}", error);
-                last_err = Err(error);
+        fs.with_sync_writeback(&mut || {
+            for writeback in pending[..count].iter_mut().filter_map(Option::take) {
+                if let Err(error) = writeback.finish() {
+                    log::warn!("sync_inodes_of_mount: page cache sync failed: {:?}", error);
+                    last_err = Err(error);
+                }
             }
-        }
+            Ok(())
+        })?;
     }
     last_err
 }

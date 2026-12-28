@@ -248,6 +248,25 @@ fn run_writeback_domain_lifecycle_selftest() -> bool {
     if domain.register(&cache).is_err() || domain.snapshot().len() != 1 {
         return false;
     }
+    let live = PageCache::new_unowned(None, None);
+    let late = PageCache::new_unowned(None, None);
+    if domain.register(&live).is_err() {
+        return false;
+    }
+    let pass = domain.begin_sync_pass(true);
+    drop(cache);
+    if domain.register(&late).is_err() || domain.snapshot().len() != 2 {
+        return false;
+    }
+    {
+        #[cfg(feature = "mm_selftest")]
+        let _deny = crate::mm::oom::denial::Scope::enter(true);
+        if pass.count() != 1 || domain.begin_sync_pass(true).count() != 2 {
+            return false;
+        }
+    }
+    drop(late);
+    let cache = live;
     domain.close_background_admission();
     if domain.wait_drained().is_err()
         || domain.try_acquire_io().is_ok()
@@ -266,8 +285,8 @@ fn run_writeback_domain_lifecycle_selftest() -> bool {
         crate::filesystem::vfs::mount::MountFlags::empty(),
     ));
     let active = PageCacheWritebackDomain::new();
-    let first = active.begin_sync_pass();
-    let second = active.begin_sync_pass();
+    let first = active.begin_sync_pass(false);
+    let second = active.begin_sync_pass(false);
     drop(first);
     if !active.syncing() {
         return false;

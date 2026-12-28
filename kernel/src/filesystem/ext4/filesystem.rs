@@ -356,10 +356,12 @@ impl FileSystem for Ext4FileSystem {
         inode.cached_find(name)
     }
 
-    fn begin_sync_writeback(&self) -> Option<alloc::boxed::Box<dyn vfs::FileSystemSyncGuard>> {
-        self.begin_journal_sync().map(|guard| {
-            alloc::boxed::Box::new(guard) as alloc::boxed::Box<dyn vfs::FileSystemSyncGuard>
-        })
+    fn with_sync_writeback(
+        &self,
+        run: &mut dyn FnMut() -> Result<(), SystemError>,
+    ) -> Result<(), SystemError> {
+        let _request = self.begin_journal_sync();
+        run()
     }
 
     fn shared_mount_superblock_state(&self, flags: MountFlags) -> Option<Arc<SuperBlockState>> {

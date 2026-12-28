@@ -431,6 +431,43 @@ TEST(SyscallTracepoint, TextRecordsKeepSourceCpuAndTime) {
     EXPECT_EQ(first, matching_lines(std::string(buf, static_cast<size_t>(size))));
 }
 
+TEST(SyscallTracepoint, OverflowKeepsNewestRecordsAndReportsLoss) {
+    char root[128] = {};
+    snprintf(root, sizeof(root), "/tmp/openat_wrap_trace_%d", getpid());
+    ASSERT_EQ(0, mkdir(root, 0755)) << strerror(errno);
+    DebugfsMount guard(root);
+    ASSERT_TRUE(mount_debugfs(root));
+    guard.mark_mounted();
+    const std::string tracing = std::string(root) + "/tracing";
+    const std::string trace = tracing + "/trace";
+    const std::string enable = tracing + "/events/syscalls/sys_enter_openat/enable";
+    ASSERT_TRUE(write_file(trace.c_str(), "0"));
+    guard.arm_enable(enable.c_str());
+    ASSERT_TRUE(write_file(enable.c_str(), "1"));
+
+    // An absolute path ignores dirfd. Use it as an event sequence number.
+    for (int i = 0; i < 4100; ++i) {
+        const long fd = syscall(SYS_openat, 10000 + i, "/dev/null", O_RDONLY, 0);
+        ASSERT_GE(fd, 0);
+        ASSERT_EQ(0, close(static_cast<int>(fd)));
+    }
+    ASSERT_TRUE(write_file(enable.c_str(), "0"));
+    const auto text = read_all(trace.c_str());
+    const auto header = text.find("entries-in-buffer/entries-written: ");
+    ASSERT_NE(std::string::npos, header);
+    size_t kept = 0, total = 0;
+    ASSERT_EQ(2, sscanf(text.c_str() + header, "entries-in-buffer/entries-written: %zu/%zu",
+                        &kept, &total));
+    EXPECT_EQ(4096u, kept);
+    EXPECT_GE(total, 4100u);
+    EXPECT_EQ(std::string::npos, text.find("sys_enter_openat(dfd: 10000,"));
+    const auto last = text.find("sys_enter_openat(dfd: 14099,");
+    ASSERT_NE(std::string::npos, last);
+    EXPECT_LT(text.find("sys_enter_openat(dfd: 14098,"), last);
+    ASSERT_TRUE(write_file(trace.c_str(), "0"));
+    EXPECT_NE(std::string::npos, read_all(trace.c_str()).find("entries-in-buffer/entries-written: 0/0"));
+}
+
 TEST(SyscallTracepoint, SnapshotSupportsArbitraryReadSizesAndOffsets) {
     char root[128] = {};
     snprintf(root, sizeof(root), "/tmp/openat_snapshot_trace_%d", getpid());

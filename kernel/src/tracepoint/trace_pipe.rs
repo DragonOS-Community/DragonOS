@@ -5,7 +5,7 @@ use crate::{
     time::Instant,
     tracepoint::{TraceEntry, TracePointMap},
 };
-use alloc::{format, string::String, vec::Vec};
+use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 use system_error::SystemError;
 
 #[derive(Debug, Clone)]
@@ -44,58 +44,52 @@ pub(crate) trait TracePipeOps {
 /// The live text trace buffer, with source metadata kept outside each event payload.
 pub struct TracePipeRaw {
     max_record: usize,
-    event_buf: Vec<TraceRecord>,
+    event_buf: VecDeque<TraceRecord>,
+    overruns: usize,
 }
 
 impl TracePipeRaw {
     pub const fn new(max_record: usize) -> Self {
         Self {
             max_record,
-            event_buf: Vec::new(),
-        }
-    }
-
-    /// Set the maximum number of records to keep in the trace pipe buffer.
-    ///
-    /// If the current number of records exceeds this limit, the oldest records will be removed.
-    #[allow(unused)]
-    pub fn set_max_record(&mut self, max_record: usize) {
-        self.max_record = max_record;
-        if self.event_buf.len() > max_record {
-            self.event_buf.truncate(max_record); // Keep only the latest records
+            event_buf: VecDeque::new(),
+            overruns: 0,
         }
     }
 
     /// Push a new event into the trace pipe buffer.
     pub(crate) fn push_event(&mut self, payload: Vec<u8>, stamp: TraceStamp) {
-        if self.event_buf.len() >= self.max_record {
-            self.event_buf.remove(0); // Remove the oldest record
+        if self.event_buf.len() == self.max_record {
+            self.overruns = self.overruns.saturating_add(1);
+            if self.event_buf.pop_front().is_none() {
+                return;
+            }
         }
-        self.event_buf.push(TraceRecord { payload, stamp });
+        self.event_buf.push_back(TraceRecord { payload, stamp });
     }
 
     /// Clear the trace pipe buffer.
     pub fn clear(&mut self) {
         self.event_buf.clear();
+        self.overruns = 0;
     }
 
     /// Create a snapshot of the current state of the trace pipe buffer.
     pub fn snapshot(&self) -> TracePipeSnapshot {
-        TracePipeSnapshot::new(self.event_buf.clone())
+        TracePipeSnapshot {
+            records: self.event_buf.clone(),
+            overruns: self.overruns,
+        }
     }
 }
 
 impl TracePipeOps for TracePipeRaw {
     fn peek(&self) -> Option<&TraceRecord> {
-        self.event_buf.first()
+        self.event_buf.front()
     }
 
     fn pop(&mut self) -> Option<TraceRecord> {
-        if self.event_buf.is_empty() {
-            None
-        } else {
-            Some(self.event_buf.remove(0))
-        }
+        self.event_buf.pop_front()
     }
 
     fn is_empty(&self) -> bool {
@@ -104,13 +98,12 @@ impl TracePipeOps for TracePipeRaw {
 }
 
 #[derive(Debug, Clone)]
-pub struct TracePipeSnapshot(Vec<TraceRecord>);
+pub struct TracePipeSnapshot {
+    records: VecDeque<TraceRecord>,
+    overruns: usize,
+}
 
 impl TracePipeSnapshot {
-    fn new(event_buf: Vec<TraceRecord>) -> Self {
-        Self(event_buf)
-    }
-
     /// The formatted string representation to be used as a header for the trace pipe output.
     fn default_fmt_str(&self) -> String {
         let show = "#
@@ -125,9 +118,14 @@ impl TracePipeSnapshot {
 #              | |         |   |||||     |         |
 ";
         format!(
-            "# tracer: nop\n#\n# entries-in-buffer/entries-written: {}/{}   #P:32\n{}",
-            self.0.len(),
-            self.0.len(),
+            "# tracer: nop\n#\n# entries-in-buffer/entries-written: {}/{}   #P:{}\n{}",
+            self.records.len(),
+            // Linux get_total_entries_cpu counts unread events plus overwrites.
+            self.records.len().saturating_add(self.overruns),
+            crate::smp::cpu::smp_cpu_manager()
+                .online_cpus()
+                .iter_cpu()
+                .count(),
             show
         )
     }
@@ -137,7 +135,7 @@ impl TracePipeSnapshot {
         cmdlines: &TraceCmdLineCache,
     ) -> Result<String, SystemError> {
         let mut text = self.default_fmt_str();
-        for record in &self.0 {
+        for record in &self.records {
             let line = TraceEntryParser::parse(tracepoints, cmdlines, record);
             text.try_reserve(line.len())
                 .map_err(|_| SystemError::ENOMEM)?;

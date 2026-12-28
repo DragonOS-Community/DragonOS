@@ -134,11 +134,11 @@ impl InodeTime {
     }
 
     fn write(self, base: &mut u32, extra: &mut u32, extended: bool) {
+        // Linux ext4 narrows seconds to s32 before comparing the legacy
+        // limits. Without the extra word only the low 32 bits survive.
+        *base = self.base;
         if extended {
-            *base = self.base;
             *extra = self.extra;
-        } else {
-            *base = self.seconds().clamp(i32::MIN as i64, i32::MAX as i64) as u32;
         }
     }
 }
@@ -973,7 +973,7 @@ mod tests {
             inode.inode.set_mtime(time);
             inode.inode.set_ctime(time);
             inode.inode.set_crtime(time);
-            let whole = InodeTime::new(i32::MAX.into(), 0);
+            let whole = InodeTime::new(i32::MIN.into(), 0);
             for (value, end) in [
                 (inode.inode.ctime(), 8),
                 (inode.inode.mtime(), 12),

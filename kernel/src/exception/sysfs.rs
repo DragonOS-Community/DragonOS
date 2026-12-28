@@ -9,7 +9,7 @@ use crate::{
     },
     filesystem::{
         sysfs::{
-            file::sysfs_emit_str, Attribute, AttributeGroup, SysFSOps, SysFSOpsSupport,
+            file::sysfs_emit_str, Attribute, AttributeGroup, SysFS, SysFSOps, SysFSOpsSupport,
             SYSFS_ATTR_MODE_RO,
         },
         vfs::InodeMode,
@@ -44,7 +44,7 @@ impl KObjType for IrqKObjType {
     }
 
     fn attribute_groups(&self) -> Option<&'static [&'static dyn AttributeGroup]> {
-        Some(&[&IrqAttrGroup])
+        None
     }
 
     fn release(&self, _kobj: Arc<dyn KObject>) {
@@ -53,38 +53,16 @@ impl KObjType for IrqKObjType {
     }
 }
 
-#[derive(Debug)]
-struct IrqAttrGroup;
-
-impl AttributeGroup for IrqAttrGroup {
-    fn name(&self) -> Option<&str> {
-        None
-    }
-
-    /// 所有的属性
-    ///
-    /// 参考 https://code.dragonos.org.cn/xref/linux-6.1.9/kernel/irq/irqdesc.c#268
-    fn attrs(&self) -> &[&'static dyn Attribute] {
-        // 每个irq的属性
-        // todo: 添加per_cpu_count属性
-        &[
-            &AttrChipName,
-            &AttrHardwareIrq,
-            &AttrType,
-            &AttrWakeup,
-            &AttrName,
-            &AttrActions,
-        ]
-    }
-
-    fn is_visible(
-        &self,
-        _kobj: Arc<dyn KObject>,
-        attr: &'static dyn Attribute,
-    ) -> Option<InodeMode> {
-        Some(attr.mode())
-    }
-}
+// IRQ descriptors live for the entire boot. Keep all names visible even
+// before an action is registered, but allocate file inodes only on lookup.
+static IRQ_ATTRS: &[&dyn Attribute] = &[
+    &AttrChipName,
+    &AttrHardwareIrq,
+    &AttrType,
+    &AttrWakeup,
+    &AttrName,
+    &AttrActions,
+];
 
 /// 初始化irq模块在sysfs中的目录
 ///
@@ -116,9 +94,25 @@ fn irq_sysfs_add(irq: IrqNumber, desc: &Arc<IrqDesc>) {
 
     let kobj = sys_kernel_irq_kobj();
     desc.set_parent(Some(Arc::downgrade(&(kobj as Arc<dyn KObject>))));
-    KObjectManager::add_kobj(desc.clone() as Arc<dyn KObject>).unwrap_or_else(|e| {
+    if let Err(e) = register_irq_files(desc) {
         warn!("Failed to add irq({irq:?}) kobject to sysfs: {:?}", e);
-    });
+    }
+}
+
+fn register_irq_files(desc: &Arc<IrqDesc>) -> Result<(), SystemError> {
+    KObjectManager::add_kobj(desc.clone())?;
+    let dir = desc.inode().ok_or(SystemError::ENOENT)?;
+    for attr in IRQ_ATTRS {
+        dir.add_file_lazy(attr.name().to_string(), |parent, name| {
+            let attr = IRQ_ATTRS
+                .iter()
+                .copied()
+                .find(|a| a.name() == name)
+                .ok_or(SystemError::ENOENT)?;
+            SysFS::attribute_args(parent, attr, attr.mode())
+        })?;
+    }
+    Ok(())
 }
 #[derive(Debug)]
 struct AttrChipName;

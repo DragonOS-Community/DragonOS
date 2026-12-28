@@ -4,8 +4,8 @@ use hashbrown::HashMap;
 use system_error::SystemError;
 
 use super::{
-    KernFS, KernFSChildKey, KernFSChildKeyRef, KernFSChildren, KernFSInode, KernFSInodeArgs,
-    KernFSNamespaceTag, KernInodeType,
+    KernFS, KernFSChildKey, KernFSChildKeyRef, KernFSChildren, KernFSInode, KernFSNamespaceTag,
+    KernInodeType, LazyFileProvider,
 };
 
 /// One inode re-key requested as part of a kernfs rename.
@@ -78,7 +78,7 @@ impl PreparedRenameEntry {
     fn validate(
         &self,
         children: &KernFSChildren,
-        lazy: &HashMap<String, fn() -> KernFSInodeArgs>,
+        lazy: &HashMap<String, LazyFileProvider>,
     ) -> Result<(), SystemError> {
         let current = children
             .get(&KernFSChildKeyRef::new(

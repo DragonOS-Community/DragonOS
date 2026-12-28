@@ -114,7 +114,9 @@ pub fn init_debugfs_tracing() -> Result<(), SystemError> {
         Some(&TracingDirCallBack),
     )?;
 
-    tracing_root.add_file_lazy("trace".to_string(), trace_pipe::kernel_inode_provider_trace)?;
+    tracing_root.add_file_lazy("trace".to_string(), |_, _| {
+        Ok(trace_pipe::kernel_inode_provider_trace())
+    })?;
 
     tracing_root.add_file(
         "trace_pipe".to_string(),
@@ -123,10 +125,9 @@ pub fn init_debugfs_tracing() -> Result<(), SystemError> {
         None,
         Some(&trace_pipe::TracePipeCallBack),
     )?;
-    tracing_root.add_file_lazy(
-        "saved_cmdlines".to_string(),
-        trace_pipe::kernel_inode_provider_saved_cmdlines,
-    )?;
+    tracing_root.add_file_lazy("saved_cmdlines".to_string(), |_, _| {
+        Ok(trace_pipe::kernel_inode_provider_saved_cmdlines())
+    })?;
     tracing_root.add_file(
         "saved_cmdlines_size".to_string(),
         InodeMode::S_IRUGO,

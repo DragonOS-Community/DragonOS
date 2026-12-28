@@ -21,6 +21,24 @@ const DIRECT_RANGE_MIN_BLOCKS: usize = 4;
 pub(super) const DIRECT_RANGE_MAX_BLOCKS: usize = 256;
 const DIRECT_RANGE_ZERO_CHUNK_BLOCKS: usize = 8;
 
+// The VFS keeps the live access, modification and change times on its
+// inode. A snapshot for that caller only needs the on-disk creation time.
+trait AttrTime: Sized {
+    fn read(inode: &Inode) -> [Self; 3];
+}
+
+impl AttrTime for InodeTime {
+    fn read(inode: &Inode) -> [Self; 3] {
+        [inode.atime(), inode.mtime(), inode.ctime()]
+    }
+}
+
+impl AttrTime for () {
+    fn read(_: &Inode) -> [Self; 3] {
+        [(); 3]
+    }
+}
+
 enum TransactionalRangePrepare {
     Handled,
     Unsupported,
@@ -2936,17 +2954,27 @@ impl Ext4 {
     /// in stat, without changing the on-disk i_blocks or exposing metadata
     /// reservations. Publication and its exact lease debit share this view.
     pub fn getattr_for_stat(&self, id: InodeId) -> Result<FileAttr> {
-        let _view = self.metadata_mutation_barrier.try_read_view()?;
-        let (mut attr, generation) = self.read_attr_snapshot(id)?;
-        Self::add_reserved_blocks(&mut attr, generation, &self.alloc_lock.lock())?;
-        Ok(attr)
+        self.getattr_view(id, true)
     }
 
     /// Attributes for operations that do not report delayed allocation
     /// sectors. A contended Direct read may use a published inode slot.
     pub fn getattr_for_operation(&self, id: InodeId) -> Result<FileAttr> {
-        if !matches!(self.metadata_mode, super::MetadataMutationMode::Direct(_)) {
-            return self.getattr_for_stat(id);
+        self.getattr_view(id, false)
+    }
+
+    /// Read attributes for a VFS inode that supplies its own atime, mtime
+    /// and ctime. Preserve the same reservation and contention semantics.
+    pub fn getattr_for_vfs(&self, id: InodeId, for_stat: bool) -> Result<FileAttr<()>> {
+        self.getattr_view(id, for_stat)
+    }
+
+    fn getattr_view<T: AttrTime>(&self, id: InodeId, for_stat: bool) -> Result<FileAttr<T>> {
+        if for_stat || !matches!(self.metadata_mode, super::MetadataMutationMode::Direct(_)) {
+            let _view = self.metadata_mutation_barrier.try_read_view()?;
+            let (mut attr, generation) = self.read_attr_snapshot(id)?;
+            Self::add_reserved_blocks(&mut attr, generation, &self.alloc_lock.lock())?;
+            return Ok(attr);
         }
         match self.metadata_mutation_barrier.try_read_view() {
             Ok(_view) => self.read_attr_snapshot(id).map(|(attr, _)| attr),
@@ -3000,7 +3028,7 @@ impl Ext4 {
         cache.get(id).map(Self::attr_snapshot).transpose()
     }
 
-    fn read_attr_snapshot(&self, id: InodeId) -> Result<(FileAttr, u32)> {
+    fn read_attr_snapshot<T: AttrTime>(&self, id: InodeId) -> Result<(FileAttr<T>, u32)> {
         if let Some(snapshot) = self.inode_cache.lock().get(id).map(Self::attr_snapshot) {
             return snapshot;
         }
@@ -3009,19 +3037,19 @@ impl Ext4 {
 
     // Extract owned fields before releasing the cache lock. The caller's
     // metadata view spans this snapshot and any subsequent reservation lookup.
-    fn attr_snapshot(inode: &InodeRef) -> Result<(FileAttr, u32)> {
+    fn attr_snapshot<T: AttrTime>(inode: &InodeRef) -> Result<(FileAttr<T>, u32)> {
         Self::attr_snapshot_at(inode.id, &inode.inode)
     }
 
-    fn attr_snapshot_at(id: InodeId, inode: &Inode) -> Result<(FileAttr, u32)> {
+    fn attr_snapshot_at<T: AttrTime>(id: InodeId, inode: &Inode) -> Result<(FileAttr<T>, u32)> {
         if inode.mode().bits() == 0 {
             return Err(Ext4Error::new(ErrCode::EINVAL));
         }
         Ok((Self::file_attr_at(id, inode), inode.generation()))
     }
 
-    fn add_reserved_blocks(
-        attr: &mut FileAttr,
+    fn add_reserved_blocks<T>(
+        attr: &mut FileAttr<T>,
         generation: u32,
         allocation: &super::AllocationState,
     ) -> Result<()> {
@@ -3037,9 +3065,10 @@ impl Ext4 {
         Self::file_attr_at(inode.id, &inode.inode)
     }
 
-    fn file_attr_at(id: InodeId, inode: &Inode) -> FileAttr {
-        // Get device number for device nodes
-        let rdev = if inode.is_device() {
+    fn file_attr_at<T: AttrTime>(id: InodeId, inode: &Inode) -> FileAttr<T> {
+        let [atime, mtime, ctime] = T::read(inode);
+        let ftype = inode.file_type();
+        let rdev = if matches!(ftype, FileType::CharacterDev | FileType::BlockDev) {
             inode.device()
         } else {
             (0, 0)
@@ -3049,11 +3078,11 @@ impl Ext4 {
             ino: id,
             size: inode.size(),
             blocks: inode.block_count(),
-            atime: inode.atime(),
-            mtime: inode.mtime(),
-            ctime: inode.ctime(),
+            atime,
+            mtime,
+            ctime,
             crtime: inode.crtime(),
-            ftype: inode.file_type(),
+            ftype,
             perm: inode.perm(),
             links: inode.link_count(),
             uid: inode.uid(),
@@ -5051,6 +5080,15 @@ mod tests {
         );
         assert_eq!(attr.links, 2);
         assert_eq!(attr.rdev, (259, 0x1_0002));
+
+        let fs = make_test_fs(16);
+        fs.inode_cache.lock().insert(inode);
+        for for_stat in [false, true] {
+            let view = fs.getattr_for_vfs(42, for_stat).unwrap();
+            assert_eq!(view.crtime, attr.crtime);
+            assert_eq!(view.rdev, attr.rdev);
+            assert_eq!(view.blocks, attr.blocks);
+        }
     }
 
     #[test]

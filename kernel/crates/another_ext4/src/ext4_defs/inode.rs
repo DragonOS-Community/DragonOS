@@ -769,12 +769,12 @@ impl InodeRef {
 }
 
 #[derive(Debug, Clone)]
-pub struct FileAttr {
+pub struct FileAttr<T = InodeTime> {
     pub ino: InodeId,
     pub size: u64,
-    pub atime: InodeTime,
-    pub mtime: InodeTime,
-    pub ctime: InodeTime,
+    pub atime: T,
+    pub mtime: T,
+    pub ctime: T,
     pub crtime: InodeTime,
     pub blocks: u64,
     pub ftype: FileType,

@@ -7809,13 +7809,7 @@ impl LockedExt4Inode {
             )
         };
         let attr = fs
-            .retry_metadata_read_contention(|| {
-                if for_stat {
-                    fs.fs.getattr_for_stat(inode_num)
-                } else {
-                    fs.fs.getattr_for_operation(inode_num)
-                }
-            })
+            .retry_metadata_read_contention(|| fs.fs.getattr_for_vfs(inode_num, for_stat))
             .map_err(|error| {
                 if error == SystemError::ERANGE {
                     SystemError::EOVERFLOW
@@ -7834,12 +7828,12 @@ impl LockedExt4Inode {
         ))
     }
 
-    fn metadata_from_attr(
+    fn metadata_from_attr<T>(
         fs: &Ext4FileSystem,
         vfs_inode_id: InodeId,
         cached_size: Option<u64>,
         cached_times: Ext4InodeTimes,
-        attr: &another_ext4::FileAttr,
+        attr: &another_ext4::FileAttr<T>,
     ) -> vfs::Metadata {
         let raw_dev = if matches!(attr.ftype, FileType::CharacterDev | FileType::BlockDev) {
             let (major, minor) = attr.rdev;

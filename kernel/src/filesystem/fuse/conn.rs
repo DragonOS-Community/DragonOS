@@ -151,6 +151,36 @@ impl FuseBridgeWake {
     }
 }
 
+/// Device FORGET messages have no reply owner. Keep just their fields
+/// in FIFO order until the daemon reads them.
+#[derive(Debug)]
+enum QueueEntry {
+    Request(Arc<FuseRequest>),
+    Forget(DeviceForget),
+}
+
+#[derive(Debug)]
+struct DeviceForget {
+    unique: u64,
+    nodeid: u64,
+    nlookup: core::num::NonZeroU64,
+}
+
+impl Drop for DeviceForget {
+    fn drop(&mut self) {
+        stats::on_fuse_queue_owner_released();
+    }
+}
+
+impl QueueEntry {
+    fn request(&self) -> Option<&Arc<FuseRequest>> {
+        match self {
+            Self::Request(req) => Some(req),
+            Self::Forget(_) => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct FuseRequest {
     bytes: Vec<u8>,
@@ -784,7 +814,7 @@ struct FuseConnInner {
     max_pages_limit: usize,
     teardown_started: bool,
     hiprio_pending: VecDeque<Arc<FuseRequest>>,
-    pending: VecDeque<Arc<FuseRequest>>,
+    pending: VecDeque<QueueEntry>,
     processing: HashMap<u64, Arc<FusePendingState>>,
     releases: HashMap<u64, release::ReleaseState>,
     release_reserved: usize,
@@ -1580,9 +1610,13 @@ impl FuseConn {
             let pending_noreply_count = g
                 .pending
                 .iter()
-                .chain(g.hiprio_pending.iter())
-                .filter(|req| matches!(req.opcode, FUSE_FORGET | FUSE_INTERRUPT))
-                .count();
+                .filter(|entry| {
+                    entry
+                        .request()
+                        .is_none_or(|req| matches!(req.opcode, FUSE_FORGET | FUSE_INTERRUPT))
+                })
+                .count()
+                + g.hiprio_pending.len();
             (
                 core::mem::take(&mut g.processing),
                 core::mem::take(&mut g.pending),
@@ -1671,7 +1705,11 @@ impl FuseConn {
             // capacity changes before the later DESTROY publication.
             let mut dropped_noreply = 0usize;
             let mut queued_reply_count = 0usize;
-            for req in g.hiprio_pending.iter().chain(g.pending.iter()) {
+            for req in g
+                .hiprio_pending
+                .iter()
+                .chain(g.pending.iter().filter_map(QueueEntry::request))
+            {
                 if req.opcode == FUSE_FORGET {
                     continue;
                 }
@@ -1686,7 +1724,7 @@ impl FuseConn {
             remove_requests(&mut g.hiprio_pending, &mut retired_requests, |req| {
                 req.opcode != FUSE_FORGET
             });
-            remove_requests(&mut g.pending, &mut retired_requests, |req| {
+            retirement::remove_ordinary(&mut g.pending, &mut retired_requests, |req| {
                 req.opcode != FUSE_FORGET
             });
             (
@@ -1752,7 +1790,7 @@ impl FuseConn {
                     .is_some_and(|pending| pending.belongs_to_page_cache_domain(domain))
             };
             let queued_count = remove_requests(hiprio_pending, &mut retired_requests, belongs)
-                + remove_requests(pending, &mut retired_requests, belongs);
+                + retirement::remove_ordinary(pending, &mut retired_requests, belongs);
             let mut cancelled_count = 0usize;
             processing.retain(|_, pending| {
                 if pending.belongs_to_page_cache_domain(domain) {
@@ -1935,6 +1973,7 @@ pub(crate) fn heap_denied_fuse_wait_selftest() -> Result<bool, SystemError> {
 
 #[cfg(test)]
 mod tests {
+    use super::QueueEntry;
     use alloc::vec;
     use core::{mem::size_of, sync::atomic::Ordering};
 
@@ -2200,6 +2239,7 @@ mod tests {
             assert_eq!(
                 g.pending
                     .iter()
+                    .filter_map(QueueEntry::request)
                     .filter(|req| req.opcode == FUSE_DESTROY)
                     .count(),
                 1

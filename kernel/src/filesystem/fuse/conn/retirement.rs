@@ -77,3 +77,20 @@ pub(super) fn remove_requests(
     }
     count
 }
+
+// Inline FORGETs survive both unmount and page-cache cancellation.
+pub(super) fn remove_ordinary(
+    queue: &mut VecDeque<super::QueueEntry>,
+    retired: &mut Retired<FuseRequest>,
+    mut remove: impl FnMut(&FuseRequest) -> bool,
+) -> usize {
+    let before = queue.len();
+    for _ in 0..before {
+        let entry = queue.pop_front().expect("initial queue length");
+        match entry {
+            super::QueueEntry::Request(req) if remove(&req) => retired.push(req),
+            keep => queue.push_back(keep),
+        }
+    }
+    before - queue.len()
+}

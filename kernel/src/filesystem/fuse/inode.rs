@@ -54,6 +54,21 @@ use super::{
     },
 };
 
+/// The reference transferred by a daemon entry, if any.
+pub(super) enum LookupRef<'a> {
+    None,
+    Unprepared,
+    Prepared(&'a mut Option<PreparedForget>),
+}
+
+// An unopened inode is the sole owner. Only a RELEASE needs to keep
+// the reservation alive after the last inode reference is gone.
+#[derive(Debug)]
+enum ForgetOwner {
+    Private(PreparedForget),
+    Shared(Arc<PreparedForget>),
+}
+
 static NEXT_NODE_INCARNATION: AtomicU64 = AtomicU64::new(1);
 
 fn getattr_request_input(fh: Option<u64>) -> FuseGetattrIn {
@@ -333,7 +348,7 @@ pub struct FuseNode {
     /// is deferred out of the transport completion path.
     pending_short_read_eof: AtomicU64,
     lookup_count: AtomicU64,
-    forget: SpinLock<Option<Arc<PreparedForget>>>,
+    forget: SpinLock<Option<ForgetOwner>>,
     retired_next: SpinLock<Option<Arc<FuseNode>>>,
     /// 最近一次 LOOKUP 回复中的 fuse_attr.flags（用于 announce-submounts）。
     lookup_attr_flags: AtomicU32,
@@ -1247,7 +1262,14 @@ impl FuseNode {
     }
 
     pub(crate) fn set_dname(&self, name: &str) {
-        *self.name.lock() = Some(name.to_string());
+        // Aliases share an inode. Reuse its name buffer across lookups.
+        let mut dname = self.name.lock();
+        if let Some(current) = dname.as_mut() {
+            current.clear();
+            current.push_str(name);
+        } else {
+            *dname = Some(name.to_string());
+        }
     }
 
     pub(crate) fn clear_dname_if(&self, name: &str) {
@@ -1419,23 +1441,62 @@ impl FuseNode {
         self.lookup_count.fetch_add(count, Ordering::Relaxed);
     }
 
-    // Concurrent first opens can race to prepare a ticket. Keep one per
-    // node and return spare queue credit after releasing the inode lock.
+    // Publish the ticket and the count under the registry lock so teardown
+    // cannot flush a reference before its return path is installed.
+    pub(super) fn record_lookup(&self, lookup: LookupRef<'_>) {
+        match lookup {
+            LookupRef::None => return,
+            LookupRef::Unprepared => {}
+            LookupRef::Prepared(ticket) => {
+                self.forget.lock_irqsave().get_or_insert_with(|| {
+                    ForgetOwner::Private(ticket.take().expect("lookup transfers its credit once"))
+                });
+            }
+        }
+        self.inc_lookup(1);
+    }
+
+    // A racing CREATE may already have prepared a shared ticket. Return
+    // any unused reservation only after releasing the inode lock.
     fn install_forget(&self, ticket: Arc<PreparedForget>) -> Arc<PreparedForget> {
         let mut slot = self.forget.lock_irqsave();
-        let shared = slot.get_or_insert_with(|| ticket.clone()).clone();
+        if let Some(ForgetOwner::Shared(shared)) = slot.as_ref() {
+            return shared.clone();
+        }
+        let old = slot.replace(ForgetOwner::Shared(ticket.clone()));
         drop(slot);
-        shared
+        drop(old);
+        ticket
     }
 
     pub(super) fn prepare_open_forget(&self) -> Result<Option<Arc<PreparedForget>>, SystemError> {
         if self.nodeid == FUSE_ROOT_ID || self.lookup_count.load(Ordering::Acquire) == 0 {
             return Ok(None);
         }
-        if let Some(ticket) = self.forget.lock_irqsave().clone() {
-            return Ok(Some(ticket));
+        {
+            let slot = self.forget.lock_irqsave();
+            match slot.as_ref() {
+                Some(ForgetOwner::Shared(ticket)) => return Ok(Some(ticket.clone())),
+                None => {
+                    drop(slot);
+                    return Ok(Some(self.install_forget(self.conn.prepare_forget()?)));
+                }
+                Some(ForgetOwner::Private(_)) => {}
+            }
         }
-        Ok(Some(self.install_forget(self.conn.prepare_forget()?)))
+        // Allocate the shared owner before moving the live reservation.
+        let mut shared =
+            Arc::try_new(PreparedForget::default()).map_err(|_| SystemError::ENOMEM)?;
+        let mut slot = self.forget.lock_irqsave();
+        match slot.as_mut() {
+            Some(ForgetOwner::Shared(ticket)) => return Ok(Some(ticket.clone())),
+            None => return Err(SystemError::ENOTCONN),
+            Some(ForgetOwner::Private(ticket)) => {
+                core::mem::swap(Arc::get_mut(&mut shared).unwrap(), ticket);
+            }
+        }
+        *slot = Some(ForgetOwner::Shared(shared.clone()));
+        Ok(Some(shared))
     }
 
     pub fn flush_forget(&self) {
@@ -1447,10 +1508,12 @@ impl FuseNode {
             return;
         }
         let prepared = self.forget.lock_irqsave().take();
-        if let Some(ticket) = prepared {
-            ticket.finish(self.nodeid, nlookup);
-        } else {
-            let _ = self.conn.queue_forget(self.nodeid, nlookup);
+        match prepared {
+            Some(ForgetOwner::Private(ticket)) => ticket.finish(self.nodeid, nlookup),
+            Some(ForgetOwner::Shared(ticket)) => ticket.finish(self.nodeid, nlookup),
+            None => {
+                let _ = self.conn.queue_forget(self.nodeid, nlookup);
+            }
         }
     }
 

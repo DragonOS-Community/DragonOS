@@ -24,7 +24,7 @@ use super::super::protocol::{
 };
 use super::{
     stats, trace, wait_with_recheck, FuseConn, FuseConnInner, FuseInitNegotiated,
-    FuseReplyContract, FuseRequest,
+    FuseReplyContract, FuseRequest, QueueEntry,
 };
 use crate::filesystem::fuse::reply::FuseReply;
 use crate::syscall::user_buffer::UserBuffer;
@@ -130,7 +130,7 @@ impl FuseConn {
         Self::calc_min_read_buffer(g.init.max_write as usize)
     }
 
-    fn pop_pending_nonblock(&self) -> Result<Arc<FuseRequest>, SystemError> {
+    fn pop_pending_nonblock(&self) -> Result<QueueEntry, SystemError> {
         let mut g = self.lock_inner();
         if !g.connected {
             return Err(SystemError::ENOTCONN);
@@ -138,7 +138,7 @@ impl FuseConn {
         Self::pop_pending_locked(&mut g).ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)
     }
 
-    fn pop_pending_blocking(&self) -> Result<Arc<FuseRequest>, SystemError> {
+    fn pop_pending_blocking(&self) -> Result<QueueEntry, SystemError> {
         wait_with_recheck(&self.read_wait, || {
             let mut g = self.lock_inner();
             if !g.connected {
@@ -151,7 +151,7 @@ impl FuseConn {
         })
     }
 
-    fn pop_ordinary_pending_nonblock(&self) -> Result<Arc<FuseRequest>, SystemError> {
+    fn pop_ordinary_pending_nonblock(&self) -> Result<QueueEntry, SystemError> {
         let mut g = self.lock_inner();
         if !g.connected {
             return Err(SystemError::ENOTCONN);
@@ -159,7 +159,7 @@ impl FuseConn {
         g.pop_ordinary().ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)
     }
 
-    fn pop_ordinary_pending_blocking(&self) -> Result<Arc<FuseRequest>, SystemError> {
+    fn pop_ordinary_pending_blocking(&self) -> Result<QueueEntry, SystemError> {
         wait_with_recheck(&self.read_wait, || {
             let mut g = self.lock_inner();
             if !g.connected {
@@ -190,8 +190,10 @@ impl FuseConn {
         }
     }
 
-    fn pop_pending_locked(g: &mut FuseConnInner) -> Option<Arc<FuseRequest>> {
-        Self::pop_high_priority_pending_locked(g).or_else(|| g.pop_ordinary())
+    fn pop_pending_locked(g: &mut FuseConnInner) -> Option<QueueEntry> {
+        Self::pop_high_priority_pending_locked(g)
+            .map(QueueEntry::Request)
+            .or_else(|| g.pop_ordinary())
     }
 
     fn complete_dequeued_request(
@@ -286,7 +288,14 @@ impl FuseConn {
         &self,
         max_message_size: usize,
     ) -> Result<Arc<FuseRequest>, SystemError> {
-        self.dequeue_for_kernel_transport(max_message_size, || self.pop_ordinary_pending_nonblock())
+        self.dequeue_for_kernel_transport(max_message_size, || {
+            match self.pop_ordinary_pending_nonblock()? {
+                QueueEntry::Request(req) => Ok(req),
+                QueueEntry::Forget(_) => {
+                    unreachable!("virtiofs uses the high priority queue for FORGET")
+                }
+            }
+        })
     }
 
     pub(crate) fn dequeue_virtiofs_high_priority_request(
@@ -302,6 +311,42 @@ impl FuseConn {
         })
     }
 
+    fn copy_forget(
+        &self,
+        forget: super::DeviceForget,
+        copy: impl FnOnce(&[u8]) -> Result<(), SystemError>,
+    ) -> Result<usize, SystemError> {
+        use super::super::protocol::{fuse_pack_struct, FuseForgetIn, FUSE_FORGET};
+        const LEN: usize = size_of::<FuseInHeader>() + size_of::<FuseForgetIn>();
+        const _: () = assert!(LEN <= FUSE_MIN_READ_BUFFER);
+        let header = FuseInHeader {
+            len: LEN as u32,
+            opcode: FUSE_FORGET,
+            unique: forget.unique,
+            nodeid: forget.nodeid,
+            uid: 0,
+            gid: 0,
+            pid: 0,
+            total_extlen: 0,
+            padding: 0,
+        };
+        let mut wire = [0; LEN];
+        wire[..size_of::<FuseInHeader>()].copy_from_slice(fuse_pack_struct(&header));
+        wire[size_of::<FuseInHeader>()..].copy_from_slice(fuse_pack_struct(&FuseForgetIn {
+            nlookup: forget.nlookup.get(),
+        }));
+        let result = copy(&wire);
+        if !self.lock_inner().connected {
+            // Disconnect cannot count this message once it left the FIFO.
+            stats::on_fuse_requests_aborted(1);
+            return Err(SystemError::ENOTCONN);
+        }
+        result.inspect_err(|_| stats::on_fuse_requests_aborted(1))?;
+        stats::on_fuse_request_dequeued(LEN);
+        trace::trace_fuse_request_dequeue(forget.unique, FUSE_FORGET, LEN as u64);
+        Ok(LEN)
+    }
+
     fn read_dequeued_request<F, C>(
         &self,
         nonblock: bool,
@@ -311,7 +356,7 @@ impl FuseConn {
         copy: C,
     ) -> Result<usize, SystemError>
     where
-        F: FnMut() -> Result<Arc<FuseRequest>, SystemError>,
+        F: FnMut() -> Result<QueueEntry, SystemError>,
         C: FnOnce(&[u8]) -> Result<(), SystemError>,
     {
         let min_read = self.min_read_buffer();
@@ -327,7 +372,10 @@ impl FuseConn {
         }
 
         let req = loop {
-            let req = pop_request()?;
+            let req = match pop_request()? {
+                QueueEntry::Request(req) => req,
+                QueueEntry::Forget(forget) => return self.copy_forget(forget, copy),
+            };
 
             if out_len >= req.bytes.len() {
                 break req;
@@ -419,6 +467,7 @@ impl FuseConn {
                     return Err(SystemError::ENOTCONN);
                 }
                 Self::pop_high_priority_pending_locked(&mut g)
+                    .map(QueueEntry::Request)
                     .ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)
             },
             |bytes| {
@@ -1055,6 +1104,47 @@ impl FuseConn {
         )
     }
 }
+
+#[cfg(feature = "mm_selftest")]
+pub(super) fn check_device_forget_copy() -> Result<bool, SystemError> {
+    let conn = FuseConn::new();
+    {
+        let mut inner = conn.lock_inner();
+        inner.mounted = true;
+        inner.initialized = true;
+    }
+    for disconnect in [false, true] {
+        conn.prepare_forget()?.finish(42, 1);
+        let aborted = stats::fuse_snapshot().requests_aborted_total;
+        let result = conn.read_dequeued_request(
+            true,
+            FUSE_MIN_READ_BUFFER,
+            "request",
+            || conn.pop_pending_nonblock(),
+            |_| {
+                if disconnect {
+                    conn.disconnect_requests();
+                    Ok(())
+                } else {
+                    Err(SystemError::EFAULT)
+                }
+            },
+        );
+        let expected = if disconnect {
+            SystemError::ENOTCONN
+        } else {
+            SystemError::EFAULT
+        };
+        if result != Err(expected)
+            || conn.has_pending_requests()
+            || stats::fuse_snapshot().requests_aborted_total <= aborted
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 pub(super) fn normalize_compat_reply_for_test(
     minor: u32,

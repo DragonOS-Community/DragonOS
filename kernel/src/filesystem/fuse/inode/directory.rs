@@ -390,7 +390,7 @@ impl FuseNode {
                 Some(parent),
                 Some(md.clone()),
                 Some(entry.generation),
-                1,
+                super::LookupRef::Unprepared,
                 entry.attr.flags,
             )?;
             consumed = true;
@@ -586,7 +586,7 @@ impl FuseNode {
             Some(parent),
             Some(md.clone()),
             Some(entry.generation),
-            1,
+            super::LookupRef::Unprepared,
             entry.attr.flags,
         )?;
         child.set_lookup_attr_flags(entry.attr.flags);

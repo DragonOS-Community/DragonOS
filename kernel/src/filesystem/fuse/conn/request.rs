@@ -440,11 +440,11 @@ impl FuseConn {
             {
                 return;
             }
-            let Some(position) = inner
-                .pending
-                .iter()
-                .position(|req| req.unique == expected.unique())
-            else {
+            let Some(position) = inner.pending.iter().position(|entry| {
+                entry
+                    .request()
+                    .is_some_and(|req| req.unique == expected.unique())
+            }) else {
                 // Dequeue transfers ownership to the transport, including
                 // virtiofs QueueFull retries before descriptor submission.
                 // Like Linux FR_PENDING, connection-side cancellation ends
@@ -676,7 +676,10 @@ impl FuseConn {
                 (false, Some(destination))
             }
         };
-        let request_len = size_of::<FuseInHeader>()
+        // LOOKUP carries only a name. Terminate it in the final wire buffer
+        // instead of allocating a second copy for each cache miss.
+        let terminate = opcode == FUSE_LOOKUP && !payload.ends_with(&[0]);
+        let request_len = (size_of::<FuseInHeader>() + usize::from(terminate))
             .checked_add(payload.len())
             .ok_or(SystemError::EOVERFLOW)?;
         let request_len = u32::try_from(request_len).map_err(|_| SystemError::EOVERFLOW)?;
@@ -705,6 +708,9 @@ impl FuseConn {
             .map_err(|_| SystemError::ENOMEM)?;
         bytes.extend_from_slice(fuse_pack_struct(&hdr));
         bytes.extend_from_slice(payload);
+        if terminate {
+            bytes.push(0);
+        }
         let track_direct_read_stats = read_pages_destination
             .as_ref()
             .is_some_and(|target| target.tracks_direct_read_stats());
@@ -769,7 +775,7 @@ impl FuseConn {
             if hiprio {
                 g.hiprio_pending.push_back(req);
             } else {
-                g.pending.push_back(req);
+                g.pending.push_back(super::QueueEntry::Request(req));
             }
             if let Some(pending) = pending_state {
                 pending.mark_processing_owner();

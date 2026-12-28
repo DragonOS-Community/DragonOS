@@ -89,8 +89,11 @@ impl FuseNode {
         name: &[u8],
         utf8_name: Option<&str>,
     ) -> Result<Option<Arc<dyn IndexNode>>, SystemError> {
+        // A positive LOOKUP creates a reference even if local installation
+        // fails. Reserve its return path before the daemon acquires it.
+        let mut forget = Some(self.conn.reserve_forget()?);
         let request_epoch = self.conn.sample_attr_epoch();
-        let reply = self.directory_request(FUSE_LOOKUP, &Self::name_payload(name));
+        let reply = self.directory_request(FUSE_LOOKUP, name);
         let payload = match reply {
             Ok(payload) => payload,
             Err(err) => {
@@ -107,18 +110,11 @@ impl FuseNode {
         if entry.nodeid == 0 {
             return Ok(None);
         }
-        let md = Self::metadata_from_valid_entry(&entry, SystemError::ENOENT, None).inspect_err(
-            |_| {
-                let _ = self.conn.queue_forget(entry.nodeid, 1);
-            },
-        )?;
-        if entry.nodeid == self.nodeid {
-            let _ = self.conn.queue_forget(entry.nodeid, 1);
-            return Err(SystemError::EIO);
-        }
-
-        let mut consumed = false;
-        let result = (|| {
+        let (child, md) = (|| {
+            let md = Self::metadata_from_valid_entry(&entry, SystemError::ENOENT, None)?;
+            if entry.nodeid == self.nodeid {
+                return Err(SystemError::EIO);
+            }
             let fs = self.fs.upgrade().ok_or(SystemError::ENOENT)?;
             let parent = self.self_ref.upgrade().ok_or(SystemError::ENOENT)?;
             let child = fs.get_or_create_node_with_generation(
@@ -126,21 +122,17 @@ impl FuseNode {
                 Some(parent),
                 Some(md.clone()),
                 Some(entry.generation),
-                1,
+                super::LookupRef::Prepared(&mut forget),
                 entry.attr.flags,
             )?;
-            consumed = true;
-            Ok(child)
-        })();
-        let child = match result {
-            Ok(child) => child,
-            Err(err) => {
-                if entry.nodeid != 0 && !consumed {
-                    let _ = self.conn.queue_forget(entry.nodeid, 1);
-                }
-                return Err(err);
+            Ok((child, md))
+        })()
+        .inspect_err(|_| {
+            if let Some(ticket) = &forget {
+                ticket.finish(entry.nodeid, 1);
             }
-        };
+        })?;
+        drop(forget);
         if let Some(name) = utf8_name {
             child.set_dname(name);
         }

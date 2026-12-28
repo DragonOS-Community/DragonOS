@@ -2249,7 +2249,7 @@ mod tests {
 
 #[cfg(feature = "mm_selftest")]
 #[path = "conn/selftest_retirement.rs"]
-mod selftest_retirement;
+pub(super) mod selftest_retirement;
 
 #[cfg(feature = "mm_selftest")]
 pub(crate) fn heap_denied_fuse_birth_selftest() -> Result<bool, SystemError> {

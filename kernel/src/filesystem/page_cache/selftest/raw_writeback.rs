@@ -1,5 +1,6 @@
 //! Deterministic stacked Legacy writeback on the shared unowned executor.
 use super::*;
+use crate::libs::mutex::MutexGuard;
 
 const TIMEOUT: Duration = Duration::from_secs(2);
 

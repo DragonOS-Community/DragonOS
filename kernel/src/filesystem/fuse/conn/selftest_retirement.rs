@@ -214,7 +214,7 @@ fn early_reply_last_owner() -> Result<bool, SystemError> {
     Ok(sole_owner && passed && ordered_ok)
 }
 
-fn poll(mut condition: impl FnMut() -> bool) -> bool {
+pub(in crate::filesystem::fuse) fn poll(mut condition: impl FnMut() -> bool) -> bool {
     let began = clock();
     for step in 0..20_000_000 {
         if condition() {

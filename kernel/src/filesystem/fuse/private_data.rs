@@ -5,7 +5,9 @@ use system_error::SystemError;
 
 use crate::{
     filesystem::vfs::file::FileFlags,
-    libs::{errseq::ErrSeqValue, mutex::Mutex, spinlock::SpinLock, wait_queue::WaitQueue},
+    libs::{
+        errseq::ErrSeqValue, mutex::Mutex, resource_wait::ResourceWaitQueue, spinlock::SpinLock,
+    },
     mm::readahead::FileReadaheadState,
 };
 
@@ -181,7 +183,7 @@ pub struct FuseWritebackHandle {
     pub open_context: FuseOpenContext,
     closing: AtomicBool,
     inflight: AtomicUsize,
-    wait_queue: WaitQueue,
+    wait_queue: ResourceWaitQueue,
 }
 
 impl FuseOpenPrivateData {
@@ -241,7 +243,7 @@ impl FuseWritebackHandle {
             open_context,
             closing: AtomicBool::new(false),
             inflight: AtomicUsize::new(0),
-            wait_queue: WaitQueue::default(),
+            wait_queue: ResourceWaitQueue::new(),
         }
     }
 
@@ -268,18 +270,23 @@ impl FuseWritebackHandle {
     }
 
     pub fn wait_inflight_zero(&self) {
-        self.wait_queue.wait_until(|| {
-            if self.inflight.load(Ordering::Acquire) == 0 {
-                Some(())
-            } else {
-                None
-            }
-        });
+        // Most closes have no outstanding writeback. Register the task's
+        // embedded waiter only when the last pin still has to drain.
+        if self.inflight.load(Ordering::Acquire) != 0 {
+            self.wait_queue
+                .wait_uninterruptible(|| (self.inflight.load(Ordering::Acquire) == 0).then_some(()))
+                .expect("FUSE close must be able to wait for writeback");
+        }
+    }
+
+    #[cfg(feature = "mm_selftest")]
+    pub(super) fn wait_key_for_test(&self) -> usize {
+        self.wait_queue.key()
     }
 
     fn unpin_inflight(&self) {
         if self.inflight.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.wait_queue.wake_all();
+            self.wait_queue.notify_all();
         }
     }
 

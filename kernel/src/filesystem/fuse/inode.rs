@@ -296,7 +296,7 @@ pub struct FuseNode {
     page_cache: Mutex<Option<Arc<PageCache>>>,
     /// Serializes DMA page preparation up to publishing the Loading entries.
     read_dma_prepare: ResourceMutex<()>,
-    writeback_handles: Mutex<Vec<Arc<FuseWritebackHandle>>>,
+    writeback_handles: ResourceMutex<Vec<Arc<FuseWritebackHandle>>>,
     /// Serializes directory RPCs when the daemon requires ordered directory operations.
     directory_request_lock: Mutex<()>,
     lookup_cache: Mutex<FuseLookupCache>,
@@ -395,7 +395,7 @@ impl FuseNode {
             cached_metadata: Mutex::new(cached),
             page_cache: Mutex::new(None),
             read_dma_prepare: ResourceMutex::new(()),
-            writeback_handles: Mutex::new(Vec::new()),
+            writeback_handles: ResourceMutex::new(Vec::new()),
             directory_request_lock: Mutex::new(()),
             lookup_cache: Mutex::new(FuseLookupCache {
                 entries: LruCache::new(NonZeroUsize::new(Self::LOOKUP_CACHE_MAX_ENTRIES).unwrap()),

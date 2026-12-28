@@ -1063,19 +1063,84 @@ impl FuseNode {
     }
 
     #[cfg(feature = "mm_selftest")]
-    pub(in crate::filesystem::fuse) fn check_writeback_pin(&self) -> Result<bool, SystemError> {
+    pub(in crate::filesystem::fuse) fn check_writeback_pin(
+        self: &Arc<Self>,
+    ) -> Result<bool, SystemError> {
+        use crate::{
+            filesystem::fuse::conn::selftest_retirement::poll,
+            libs::resource_wait::is_waiting_for_resource_for_test,
+            mm::oom::denial,
+            process::{
+                kthread::{KernelThreadClosure, KernelThreadMechanism},
+                ProcessManager,
+            },
+            smp::cpu::smp_cpu_manager,
+        };
+        use alloc::{boxed::Box, string::ToString};
+        use core::sync::atomic::AtomicBool;
+
         let mut data = FilePrivateData::Unused;
         self.set_open_private_data(&mut data, FUSE_OPEN, 1, FileFlags::O_RDWR.bits(), 0, false)?;
         let FilePrivateData::Fuse(FuseFilePrivateData::File(open)) = data else {
             return Ok(false);
         };
         let handle = open.writeback_handle.ok_or(SystemError::EIO)?;
-        let _deny = crate::mm::oom::denial::Scope::enter(true);
-        let pin = self.pin_writeback_handle()?;
+        let pin = {
+            let _deny = denial::Scope::enter(true);
+            self.pin_writeback_handle()?
+        };
         let matched = core::ptr::eq(pin.handle(), handle.as_ref());
+        let done = Arc::new(AtomicBool::new(false));
+        let worker_done = done.clone();
+        let node = self.clone();
+        let wait_key = handle.wait_key_for_test();
+        let cpu = smp_cpu_manager()
+            .present_cpus()
+            .iter_cpu()
+            .find(|cpu| smp_cpu_manager().is_online_cpu(*cpu))
+            .ok_or(SystemError::ENODEV)?;
+        let worker = KernelThreadMechanism::create_on_cpu(
+            KernelThreadClosure::EmptyClosure((
+                Box::new(move || {
+                    let _deny = denial::Scope::enter(true);
+                    node.unregister_writeback_handle(&handle);
+                    worker_done.store(denial::probe_denied(), Ordering::Release);
+                    0
+                }),
+                (),
+            )),
+            "fuse-writeback-close".to_string(),
+            cpu,
+        )
+        .ok_or(SystemError::ENOMEM)?;
+
+        // Hold each obstacle until close has registered on the corresponding
+        // resource. Dropping the final pin must wake close after unlink.
+        let blocked = |key| {
+            poll(|| {
+                is_waiting_for_resource_for_test(&worker, key)
+                    && worker.sched_info().state().is_blocked()
+                    && !worker.sched_info().is_running()
+            })
+        };
+        let handles = self.writeback_handles.lock();
+        let contended =
+            ProcessManager::wakeup(&worker).is_ok() && blocked(handles.resource_key_for_test());
+        drop(handles);
+        let draining = contended
+            && blocked(wait_key)
+            && matches!(self.pin_writeback_handle(), Err(SystemError::EIO));
         drop(pin);
-        self.unregister_writeback_handle(&handle);
-        Ok(matched && matches!(self.pin_writeback_handle(), Err(SystemError::EIO)))
+        let finished = poll(|| done.load(Ordering::Acquire));
+        if !finished {
+            let _ = ProcessManager::wakeup(&worker);
+            if !poll(|| done.load(Ordering::Acquire)) {
+                let _ = KernelThreadMechanism::request_stop(&worker);
+                return Ok(false);
+            }
+        }
+        let joined = matches!(KernelThreadMechanism::stop(&worker), Ok(0));
+        Ok(matched && draining && finished && joined)
     }
 
     fn writeback_pages_with_handle(

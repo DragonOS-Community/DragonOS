@@ -821,11 +821,7 @@ impl IndexNode for LockedDevFSInode {
             }
             name => {
                 // 在子目录项中查找
-                return Ok(inode
-                    .children
-                    .get(name)
-                    .ok_or(SystemError::ENOENT)?
-                    .clone());
+                return Ok(inode.children.get(name).ok_or(SystemError::ENOENT)?.clone());
             }
         }
     }

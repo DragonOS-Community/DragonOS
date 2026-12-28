@@ -1,7 +1,9 @@
 use crate::{
     arch::{interrupt::TrapFrame, syscall::nr::SYS_TIMER_CREATE},
-    process::posix_timer::PosixSigevent,
-    process::ProcessManager,
+    process::{
+        posix_timer::{PosixSigevent, ProcessPosixTimers},
+        ProcessManager,
+    },
     syscall::{
         table::{FormattedSyscallParam, Syscall},
         user_access::{UserBufferReader, UserBufferWriter},
@@ -33,35 +35,20 @@ impl Syscall for SysTimerCreateHandle {
     }
 
     fn handle(&self, args: &[usize], _frame: &mut TrapFrame) -> Result<usize, SystemError> {
-        let clockid = Self::clockid(args)?;
+        // Linux copies the optional event before interpreting the clock ID.
         let sevp = Self::sevp(args);
-        let timeridp = Self::timeridp(args);
-
-        if timeridp.is_null() {
-            return Err(SystemError::EINVAL);
-        }
-
-        let pcb = ProcessManager::current_pcb();
-
         let sev = if sevp.is_null() {
             None
         } else {
             let reader = UserBufferReader::new(sevp, size_of::<PosixSigevent>(), true)?;
-            // 用异常表保护版本读取
-            Some(reader.buffer_protected(0)?.read_one::<PosixSigevent>(0)?)
+            Some(reader.read_one_from_user::<PosixSigevent>(0)?)
         };
-
-        let id = crate::process::posix_timer::ProcessPosixTimers::create(&pcb, clockid, sev)?;
-        let copyout = (|| {
-            let mut writer = UserBufferWriter::new(timeridp, size_of::<i32>(), true)?;
-            writer.buffer_protected(0)?.write_one::<i32>(0, &id)
-        })();
-        if let Err(error) = copyout {
-            let group = pcb.process_signal();
-            let timer = group.posix_timers().lock_irqsave().remove(id)?;
-            timer.delete();
-            return Err(error);
-        }
+        let clockid = Self::clockid(args)?;
+        let pcb = ProcessManager::current_pcb();
+        ProcessPosixTimers::create(&pcb, clockid, sev, |id| {
+            let mut writer = UserBufferWriter::new(Self::timeridp(args), size_of::<i32>(), true)?;
+            writer.copy_one_to_user(&id, 0)
+        })?;
         Ok(0)
     }
 

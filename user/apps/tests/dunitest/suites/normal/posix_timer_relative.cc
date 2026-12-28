@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/utsname.h>
 #include <time.h>
@@ -366,6 +367,22 @@ TEST_P(PosixTimerAbsolute, GuestClockStepOnlyMovesAbsoluteRealtime) {
 
 INSTANTIATE_TEST_SUITE_P(Clocks, PosixTimerAbsolute,
                         testing::Values(CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_BOOTTIME));
+
+TEST(PosixTimerClock, CreateValidatesInputBeforeClockAndOutput) {
+    void* unreadable = mmap(nullptr, sizeof(sigevent), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(MAP_FAILED, unreadable);
+    int id = -1;
+    EXPECT_EQ(-1, syscall(SYS_timer_create, INT32_MAX, unreadable, &id));
+    EXPECT_EQ(EFAULT, errno);
+    ASSERT_EQ(0, munmap(unreadable, sizeof(sigevent)));
+
+    sigevent event = {};
+    event.sigev_notify = -1;
+    EXPECT_EQ(-1, syscall(SYS_timer_create, CLOCK_MONOTONIC, &event, nullptr));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(-1, syscall(SYS_timer_create, CLOCK_MONOTONIC_RAW, &event, nullptr));
+    EXPECT_EQ(EOPNOTSUPP, errno);
+}
 
 TEST(PosixTimerClock, UnsupportedClock) {
     sigevent event = {};

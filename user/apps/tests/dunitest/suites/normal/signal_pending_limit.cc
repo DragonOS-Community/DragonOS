@@ -658,6 +658,23 @@ TEST(SignalPendingLimit, OrdinaryThreadExitPreservesSharedPending) {
     });
 }
 
+TEST(SignalPendingLimit, TimerCreateBadOutputReleasesReservation) {
+    Isolated([] {
+        Limit(1);
+        EXPECT_EQ(-1, syscall(SYS_timer_create, CLOCK_MONOTONIC, nullptr, nullptr));
+        EXPECT_EQ(EFAULT, errno);
+        CheckSigQ(0, 1);
+
+        // The failed copy must leave the only slot available to a real timer.
+        int id = -1;
+        ASSERT_EQ(0, syscall(SYS_timer_create, CLOCK_MONOTONIC, nullptr, &id));
+        EXPECT_EQ(-1, syscall(SYS_timer_create, CLOCK_MONOTONIC, nullptr, nullptr));
+        EXPECT_EQ(EAGAIN, errno);
+        ASSERT_EQ(0, syscall(SYS_timer_delete, id));
+        CheckSigQ(0, 1);
+    });
+}
+
 TEST(SignalPendingLimit, TimerReservationDeletedWithoutExpiry) {
     Isolated([] {
         Block(SIGRTMIN);

@@ -67,16 +67,29 @@ impl ProcessPosixTimers {
     pub fn take_all(&mut self) -> HashMap<i32, Arc<PosixIntervalTimer>> {
         core::mem::take(&mut self.timers)
     }
-    /// Timer allocation and pending admission are outside the registry lock;
-    /// the fallible map reservation and publication use one short critical section.
+    /// Only the ID reservation and final publication take the registry lock.
+    /// A copied ID cannot be used until clock-specific initialization succeeds.
     pub fn create(
         pcb: &Arc<ProcessControlBlock>,
         clock: PosixClockID,
         event: Option<PosixSigevent>,
-    ) -> Result<i32, SystemError> {
+        write_id: impl FnOnce(i32) -> Result<(), SystemError>,
+    ) -> Result<(), SystemError> {
+        // Linux rejects clocks without timer operations before quota admission.
+        if matches!(
+            clock,
+            PosixClockID::MonotonicRaw
+                | PosixClockID::RealtimeCoarse
+                | PosixClockID::MonotonicCoarse
+        ) {
+            return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
+        }
         let group = pcb.process_signal();
         let (id, serial) = group.posix_timers().lock_irqsave().allocate()?;
-        let timer = PosixIntervalTimer::create(pcb, id, serial, clock, event)?;
+        let notify = Notification::create(pcb, id, event)?;
+        // A failed copy drops the unpublished notification and its signal charge.
+        write_id(id)?;
+        let timer = PosixIntervalTimer::create(pcb, id, serial, clock, notify)?;
         let mut registry = group.posix_timers().lock_irqsave();
         if registry.timers.try_reserve(1).is_err() {
             drop(registry);
@@ -84,7 +97,7 @@ impl ProcessPosixTimers {
             return Err(SystemError::ENOMEM);
         }
         registry.timers.insert(id, timer);
-        Ok(id)
+        Ok(())
     }
 }
 
@@ -130,19 +143,12 @@ impl PosixIntervalTimer {
         id: i32,
         serial: u64,
         clock: PosixClockID,
-        event: Option<PosixSigevent>,
+        notify: Notification,
     ) -> Result<Arc<Self>, SystemError> {
         let (backend, callback) = match clock {
             PosixClockID::Realtime => (Backend::Wall(AbsoluteClock::Realtime), None),
             PosixClockID::Monotonic => (Backend::Wall(AbsoluteClock::Monotonic), None),
             PosixClockID::Boottime => (Backend::Wall(AbsoluteClock::Boottime), None),
-            // Raw and coarse clocks have no timer operations. Alarm clocks
-            // also need a wake-capable RTC backend, which is unavailable.
-            PosixClockID::MonotonicRaw
-            | PosixClockID::RealtimeCoarse
-            | PosixClockID::MonotonicCoarse
-            | PosixClockID::RealtimeAlarm
-            | PosixClockID::BoottimeAlarm => return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP),
             PosixClockID::ProcessCPUTimeID
             | PosixClockID::ThreadCPUTimeID
             | PosixClockID::DynamicCpuClock(_) => {
@@ -155,8 +161,9 @@ impl PosixIntervalTimer {
                     Some(callback),
                 )
             }
+            // Alarm clocks require a wake-capable RTC at this stage.
+            _ => return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP),
         };
-        let notify = Notification::create(pcb, id, event)?;
         let timer = Arc::try_new(Self {
             id,
             incarnation: serial,

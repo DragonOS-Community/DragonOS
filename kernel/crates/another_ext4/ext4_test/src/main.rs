@@ -552,8 +552,13 @@ fn prepare_buffered_write_does_not_commit_size_test() {
     assert_eq!(attr.size, 0, "prepare must not commit visible size");
     assert!(attr.blocks > 0, "prepare must allocate the written range");
 
-    ext4.write_data_only(ino, write_offset, &data)
-        .expect("write_data_only after prepare failed");
+    // Allocation alone does not authorize a data-only write past EOF.
+    assert_eq!(
+        ext4.write_data_only(ino, write_offset, &data)
+            .unwrap_err()
+            .code(),
+        ErrCode::EINVAL
+    );
     let mut hidden = vec![0u8; data.len()];
     assert_eq!(
         ext4.read(ino, write_offset, &mut hidden)
@@ -562,8 +567,13 @@ fn prepare_buffered_write_does_not_commit_size_test() {
         "uncommitted size must keep prepared data outside EOF hidden"
     );
 
-    ext4.commit_inode_size(ino, (write_offset + data.len()) as u64, None)
-        .expect("commit prepared size failed");
+    // Eager writeback publishes only the bytes it completed.
+    let completed_end = (write_offset + data.len()) as u64;
+    let written = ext4
+        .write_data_only_with_completed_end(ino, write_offset, &data, completed_end)
+        .expect("write prepared range failed");
+    assert_eq!(written, data.len());
+    assert_eq!(ext4.getattr(ino).unwrap().size, completed_end);
     let mut read_back = vec![0u8; data.len()];
     let n = ext4
         .read(ino, write_offset, &mut read_back)

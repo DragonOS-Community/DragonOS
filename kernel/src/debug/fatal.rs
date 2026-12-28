@@ -17,6 +17,8 @@ enum Reason {
     InitExit = 2,
     #[cfg(all(target_arch = "x86_64", not(feature = "pvm"), target_os = "none"))]
     KernelPanic = 3,
+    #[cfg(target_arch = "x86_64")]
+    DoubleFault = 4,
 }
 
 /// Honor a terminal stop before touching task state, locks or pending requests.
@@ -54,6 +56,21 @@ pub(crate) fn terminal_panic(info: &core::panic::PanicInfo<'_>) -> ! {
         report_bytes(record.as_bytes());
     }
     report_bytes(b"\n");
+    halt_current_cpu()
+}
+
+/// The double-fault IST has no task binding. Publish the stop before any
+/// output, even if the interrupted context owned the console or RCU lock.
+#[cfg(target_arch = "x86_64")]
+#[cold]
+pub(crate) fn double_fault(error: u64, cr2: u64, rsp: u64, rip: u64) -> ! {
+    begin_fatal(Reason::DoubleFault);
+    let mut record = crate::libs::printk::BoundedLogRecord::new();
+    let _ = writeln!(
+        record,
+        "[emergency-stop] [#DF] double fault (IST): err={error:#018x} cr2={cr2:#018x} rsp={rsp:#018x} rip={rip:#018x} -- halted"
+    );
+    report_bytes(record.as_bytes());
     halt_current_cpu()
 }
 

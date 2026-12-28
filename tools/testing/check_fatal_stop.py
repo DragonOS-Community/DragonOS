@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check native x86 SMP shutdown after PID 1 exits or idle panics in a disposable QEMU guest.
+"""Check native x86 SMP shutdown after a terminal failure in a disposable QEMU guest.
 
 Run with python3 tools/testing/check_fatal_stop.py bin/kernel/kernel.elf.
 PVM uses a spin loop instead of HLT and is outside this test.
@@ -29,7 +29,7 @@ def check(kernel, directory, diagnostic):
             command, stdin=subprocess.PIPE, stdout=monitor) as vm:
         try:
             deadline = time.monotonic() + 30
-            while diagnostic not in log.read_bytes():
+            while not diagnostic.search(log.read_bytes()):
                 if vm.poll() is not None or time.monotonic() >= deadline:
                     raise RuntimeError('missing terminal diagnostic')
                 time.sleep(0.05)
@@ -45,7 +45,7 @@ def check(kernel, directory, diagnostic):
             if vm.poll() is None:
                 vm.kill()
 
-    if log.read_bytes().count(diagnostic) != 1:
+    if len(diagnostic.findall(log.read_bytes())) != 1:
         raise RuntimeError('expected one terminal diagnostic')
     cpus = re.findall(rb'RIP=(\w+) RFL=(\w+).*HLT=(\d)', output)
     if len(cpus) != 8 or any(int(flags, 16) & 0x200 or halt != b'1'
@@ -56,12 +56,22 @@ def check(kernel, directory, diagnostic):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kernel', type=Path)
-    parser.add_argument('--idle-panic', action='store_true',
-                        help='use a kernel built with KERNEL_FEATURES=panic_selftest')
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--idle-panic', action='store_true',
+                      help='use a kernel built with KERNEL_FEATURES=panic_selftest')
+    mode.add_argument('--double-fault', action='store_true',
+                      help='use a kernel built with KERNEL_FEATURES=double_fault_selftest')
     args = parser.parse_args()
-    diagnostic = (b'[emergency-stop] Kernel Panic Occurred at src/arch/x86_64/process/idle.rs:'
-                  if args.idle_panic else
-                  b'[emergency-stop] Kernel Panic Occurred. Attempted to kill init! exitcode=0x00002a00')
+    if args.double_fault:
+        diagnostic = re.compile(
+            rb'\[emergency-stop\] \[#DF\] double fault \(IST\): err=0x0{16} '
+            rb'cr2=0x[0-9a-f]{16} rsp=0x0{16} rip=0x(?!0{16})[0-9a-f]{16} -- halted\n')
+    elif args.idle_panic:
+        diagnostic = re.compile(re.escape(
+            b'[emergency-stop] Kernel Panic Occurred at src/arch/x86_64/process/idle.rs:'))
+    else:
+        diagnostic = re.compile(re.escape(
+            b'[emergency-stop] Kernel Panic Occurred. Attempted to kill init! exitcode=0x00002a00'))
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         root = directory / 'root'

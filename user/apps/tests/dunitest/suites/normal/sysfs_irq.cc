@@ -2,6 +2,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -31,14 +32,13 @@ TEST(SysfsIrq, AttributesSurviveConcurrentFirstLookup) {
     const auto irqs = ListNames(root);
     ASSERT_FALSE(irqs.empty());
     const auto dir = root + "/" + irqs.front();
-    const auto before = ListNames(dir);
-    for (const char* name : {"actions", "chip_name", "hwirq", "name", "type", "wakeup"}) {
-        EXPECT_EQ(1, std::count(before.begin(), before.end(), name)) << name;
-    }
-
+    // Reading the attribute directory would instantiate the files first.
+    pthread_barrier_t start;
+    ASSERT_EQ(0, pthread_barrier_init(&start, nullptr, 2));
     const auto path = dir + "/type";
     struct stat first {}, second {};
     auto lookup = [&](struct stat* result) {
+        pthread_barrier_wait(&start);
         int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
         ASSERT_GE(fd, 0);
         EXPECT_EQ(0, fstat(fd, result));
@@ -49,8 +49,14 @@ TEST(SysfsIrq, AttributesSurviveConcurrentFirstLookup) {
     std::thread reader(lookup, &first);
     lookup(&second);
     reader.join();
+    EXPECT_EQ(0, pthread_barrier_destroy(&start));
     EXPECT_EQ(first.st_ino, second.st_ino);
-    EXPECT_EQ(before, ListNames(dir));
+    const auto names = ListNames(dir);
+    for (const char* name : {"actions", "chip_name", "hwirq", "name", "type", "wakeup"}) {
+        EXPECT_EQ(1, std::count(names.begin(), names.end(), name)) << name;
+    }
+
+    EXPECT_EQ(names, ListNames(dir));
 }
 }  // namespace
 

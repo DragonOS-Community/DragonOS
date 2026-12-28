@@ -10,6 +10,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/bpf.h>
+#include <linux/capability.h>
 #include <linux/perf_event.h>
 #include <pthread.h>
 #include <sched.h>
@@ -593,6 +595,151 @@ TEST(SchedProcessExecTp, EventFilesExist) {
     EXPECT_GE(idval, 0) << "invalid id: " << id;
 
     // 清理由 RAII guard 析构完成（umount + rmdir；本测例未 enable，无需 disable）。
+}
+
+class PerfTracepoint : public testing::Test {
+ protected:
+    std::string root = "/tmp/perf_trace_" + std::to_string(getpid());
+    DebugfsMount mount{root.c_str()};
+    perf_event_attr attr{};
+
+    void SetUp() override {
+        ASSERT_EQ(0, mkdir(root.c_str(), 0755));
+        ASSERT_TRUE(mount_debugfs(root.c_str()));
+        mount.mark_mounted();
+        const auto path = root + "/tracing/events/syscalls/sys_enter_openat/id";
+        const auto id = read_all(path.c_str());
+        ASSERT_FALSE(id.empty());
+        attr.size = sizeof(attr);
+        attr.type = PERF_TYPE_TRACEPOINT;
+        attr.config = strtoul(id.c_str(), nullptr, 10);
+        attr.disabled = 1;
+    }
+
+    int Open(int pid, int cpu) {
+        return syscall(SYS_perf_event_open, &attr, pid, cpu, -1, 0);
+    }
+};
+
+TEST_F(PerfTracepoint, ScopeAndCredentials) {
+    const int own = Open(syscall(SYS_gettid), -1);
+    ASSERT_GE(own, 0) << strerror(errno);
+    close(own);
+    auto open_error = [&](int pid, int cpu) {
+        const int fd = Open(pid, cpu);
+        if (fd < 0) return errno;
+        close(fd);
+        return 0;
+    };
+    EXPECT_EQ(EINVAL, open_error(-1, -1));
+    EXPECT_EQ(ESRCH, open_error(INT32_MAX, -1));
+
+    // Only change the effective capabilities of a disposable test child.
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        __user_cap_header_struct header{};
+        header.version = _LINUX_CAPABILITY_VERSION_3;
+        __user_cap_data_struct data[2]{};
+        if (syscall(SYS_capget, &header, data)) _exit(1);
+        for (auto& word : data) word.effective = 0;
+        if (syscall(SYS_capset, &header, data)) _exit(2);
+        if (open_error(0, -1) != EACCES) _exit(3);
+        for (const int cap : {CAP_PERFMON, CAP_SYS_ADMIN}) {
+            const unsigned mask = 1U << (cap % 32);
+            if (!(data[cap / 32].permitted & mask)) continue;
+            data[cap / 32].effective = mask;
+            if (syscall(SYS_capset, &header, data)) _exit(4);
+            int fd = Open(0, -1);
+            if (fd < 0) _exit(5);
+            close(fd);
+            data[cap / 32].effective = 0;
+        }
+        _exit(0);
+    }
+    int status;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(0, WEXITSTATUS(status));
+}
+
+TEST_F(PerfTracepoint, CountsOnlySelectedTaskAndCpu) {
+    cpu_set_t available;
+    ASSERT_EQ(0, sched_getaffinity(0, sizeof(available), &available));
+    ScopedAffinity restore(available);
+    auto pin = [](int cpu) {
+        cpu_set_t mask;
+        CPU_ZERO(&mask);
+        CPU_SET(cpu, &mask);
+        return sched_setaffinity(0, sizeof(mask), &mask);
+    };
+    const int cpu = sched_getcpu();
+    ASSERT_GE(cpu, 0);
+    ASSERT_EQ(0, pin(cpu));
+
+    struct Fd {
+        int value;
+        ~Fd() { if (value >= 0) close(value); }
+    };
+    Fd event{Open(0, cpu)};
+    ASSERT_GE(event.value, 0) << strerror(errno);
+
+    // A private counter needs no access to the contents of the event.
+    union bpf_attr create{};
+    create.map_type = BPF_MAP_TYPE_ARRAY;
+    create.key_size = sizeof(uint32_t);
+    create.value_size = sizeof(uint64_t);
+    create.max_entries = 1;
+    Fd map{static_cast<int>(syscall(SYS_bpf, BPF_MAP_CREATE, &create, sizeof(create)))};
+    ASSERT_GE(map.value, 0);
+    const bpf_insn code[] = {
+        {BPF_ST | BPF_DW | BPF_MEM, 10, 0, -8, 0},
+        {BPF_LD | BPF_DW | BPF_IMM, 1, BPF_PSEUDO_MAP_FD, 0, map.value},
+        {},
+        {BPF_ALU64 | BPF_MOV | BPF_X, 2, 10, 0, 0},
+        {BPF_ALU64 | BPF_ADD | BPF_K, 2, 0, 0, -8},
+        {BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_map_lookup_elem},
+        {BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 3, 0},
+        {BPF_LDX | BPF_DW | BPF_MEM, 1, 0, 0, 0},
+        {BPF_ALU64 | BPF_ADD | BPF_K, 1, 0, 0, 1},
+        {BPF_STX | BPF_DW | BPF_MEM, 0, 1, 0, 0},
+        {BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0},
+        {BPF_JMP | BPF_EXIT, 0, 0, 0, 0},
+    };
+    union bpf_attr load{};
+    load.prog_type = BPF_PROG_TYPE_TRACEPOINT;
+    load.insns = reinterpret_cast<uintptr_t>(code);
+    load.insn_cnt = sizeof(code) / sizeof(code[0]);
+    load.license = reinterpret_cast<uintptr_t>("GPL");
+    Fd prog{static_cast<int>(syscall(SYS_bpf, BPF_PROG_LOAD, &load, sizeof(load)))};
+    ASSERT_GE(prog.value, 0) << strerror(errno);
+    ASSERT_EQ(0, ioctl(event.value, PERF_EVENT_IOC_SET_BPF, prog.value));
+    ASSERT_EQ(0, ioctl(event.value, PERF_EVENT_IOC_ENABLE, 0));
+
+    auto emit = [] { return close(syscall(SYS_openat, AT_FDCWD, "/dev/null", O_RDONLY, 0)); };
+    ASSERT_EQ(0, emit());
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) _exit(emit() == 0 ? 0 : 1);
+    int status;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    for (int other = 0; other < CPU_SETSIZE; ++other) {
+        if (other == cpu || !CPU_ISSET(other, &available)) continue;
+        ASSERT_EQ(0, pin(other));
+        ASSERT_EQ(other, sched_getcpu());
+        ASSERT_EQ(0, emit());
+        break;
+    }
+    ASSERT_EQ(0, ioctl(event.value, PERF_EVENT_IOC_DISABLE, 0));
+    uint32_t key = 0;
+    uint64_t count = 0;
+    union bpf_attr lookup{};
+    lookup.map_fd = map.value;
+    lookup.key = reinterpret_cast<uintptr_t>(&key);
+    lookup.value = reinterpret_cast<uintptr_t>(&count);
+    ASSERT_EQ(0, syscall(SYS_bpf, BPF_MAP_LOOKUP_ELEM, &lookup, sizeof(lookup)));
+    EXPECT_EQ(1U, count);
 }
 
 TEST(SchedProcessExecTp, PerfCloseQueuesDeferredRelease) {

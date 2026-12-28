@@ -21,26 +21,17 @@ pub(super) fn open(args: PerfProbeArgs) -> Result<TracepointPerfEvent, SystemErr
 
 #[cfg(feature = "ebpf")]
 pub(crate) use enabled::syscall_entry;
-#[cfg(feature = "ebpf")]
-pub(super) use enabled::Subscription;
 
 #[cfg(feature = "ebpf")]
 mod enabled {
     use super::*;
     use crate::{
         arch::kprobe::KProbeContext,
-        perf::{util::PerfProbeConfig, BasicPerfEbpfCallBack},
-        process::{ProcessControlBlock, ProcessManager},
+        perf::{tracepoint::Subscription, util::PerfProbeConfig, BasicPerfEbpfCallBack},
         tracepoint::{TracePoint, TracePointCallBackFunc},
     };
-    use alloc::{
-        string::String,
-        sync::{Arc, Weak},
-    };
-    use core::{
-        mem::{offset_of, size_of},
-        sync::atomic::{AtomicBool, Ordering},
-    };
+    use alloc::{string::String, sync::Arc};
+    use core::mem::{offset_of, size_of};
 
     // SAFETY: Syscall::handle runs in task context, never from NMI or MCE.
     crate::unsafe_define_maskable_static_key_false!(SYSCALL_KEY);
@@ -79,10 +70,6 @@ mod enabled {
         ] {
             record[offset..offset + 8].copy_from_slice(&value.to_ne_bytes());
         }
-        // SRCU protects the callback list, not CPU affinity. Pin once for
-        // the whole event so all subscribers see the same CPU and keep
-        // their per-CPU map accesses local until execution completes.
-        let _pin = crate::process::preempt::PreemptGuard::new();
         ENTRY.for_each_raw_callback(|cb| cb.call(&record));
     }
 
@@ -96,28 +83,10 @@ mod enabled {
             return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
         }
         ENTRY.init_raw_callbacks()?;
-        let subscription = Arc::try_new(Subscription {
-            task: (args.pid == 0).then(|| Arc::downgrade(&ProcessManager::current_pcb())),
-            cpu: args.cpu,
-            closed: AtomicBool::new(false),
-        })
-        .map_err(|_| SystemError::ENOMEM)?;
-        let mut event = TracepointPerfEvent::new(args, &ENTRY);
-        event.subscription = Some(subscription);
-        Ok(event)
-    }
-
-    pub(in crate::perf) struct Subscription {
-        task: Option<Weak<ProcessControlBlock>>,
-        cpu: i32,
-        closed: AtomicBool,
+        TracepointPerfEvent::new(args, &ENTRY)
     }
 
     impl Subscription {
-        pub(in crate::perf) fn close(&self) {
-            self.closed.store(true, Ordering::Release);
-        }
-
         pub(in crate::perf) fn callback(
             self: &Arc<Self>,
             program: BasicPerfEbpfCallBack,
@@ -129,14 +98,7 @@ mod enabled {
     struct Callback(Arc<Subscription>, BasicPerfEbpfCallBack);
     impl TracePointCallBackFunc for Callback {
         fn call(&self, entry: &[u8]) {
-            let scope = &self.0;
-            if scope.closed.load(Ordering::Acquire)
-                || (scope.cpu >= 0
-                    && crate::smp::core::smp_get_processor_id().data() != scope.cpu as u32)
-                || scope.task.as_ref().is_some_and(|task| {
-                    task.as_ptr() != Arc::as_ptr(&ProcessManager::current_pcb())
-                })
-            {
+            if !self.0.matches_current() {
                 return;
             }
             let mut private = [0; size_of::<KProbeContext>()];

@@ -86,7 +86,6 @@ pub enum PerfProbeConfig {
 }
 
 impl PerfProbeArgs {
-    #[cfg(target_arch = "x86_64")]
     pub(super) fn validate_probe_scope(&self) -> Result<(), SystemError> {
         use crate::smp::cpu::{smp_cpu_manager, ProcessorId};
         // Linux perf accepts task events with cpu=-1 or a concrete CPU, and CPU

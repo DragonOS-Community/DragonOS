@@ -191,8 +191,7 @@ pub struct ProcessControlBlockData {
 
     pub(super) basic: RwLock<ProcessBasicInfo>,
     pub(super) exec_update_lock: RwSem<()>,
-    // Release any stack key before either stack can return to the allocator.
-    preempt_count: super::preempt::Count,
+    pub(super) preempt_count: AtomicUsize,
     /// Nesting count for no-fault user access sections.
     pub(super) pagefault_disabled: AtomicUsize,
     /// RCU read-side nesting depth of the current process.
@@ -927,13 +926,6 @@ impl ProcessControlBlock {
         // Only idle tasks lack a later executable-path inheritance step.
         let executable_path = if is_idle { name.clone() } else { String::new() };
         let basic_info = ProcessBasicInfo::new(name, None, fd_table);
-        #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
-        let preempt_count = super::preempt::Count::for_stack(if is_idle || is_kthread {
-            &kstack
-        } else {
-            &syscall_stack
-        });
-        #[cfg(not(all(target_arch = "x86_64", not(feature = "pvm"))))]
         let preempt_count = AtomicUsize::new(0);
         let pagefault_disabled = AtomicUsize::new(0);
         let rcu_read_depth = AtomicUsize::new(0);

@@ -239,6 +239,18 @@ pub(crate) fn run_rwlock_selftests() -> (usize, usize, String) {
     let irq_enabled = CurrentIrqArch::is_irq_enabled();
     let spin = crate::libs::spinlock::SpinLock::new(());
     let rw = RwLock::new(());
+    // Explicit pins and lock admission must update the same task counter.
+    let mixed = {
+        let pin = crate::process::preempt::PreemptGuard::new();
+        let pinned = task.preempt_count() == initial + 1;
+        let guard = spin.lock();
+        let nested = task.preempt_count() == initial + 2;
+        drop(pin);
+        let locked = task.preempt_count() == initial + 1;
+        drop(guard);
+        pinned && nested && locked && task.preempt_count() == initial
+    };
+    report.case("mixed_preempt_balance", mixed);
     let ordinary = {
         let _outer = spin.lock();
         let ok = spin.try_lock().is_err() && task.preempt_count() == initial + 1;

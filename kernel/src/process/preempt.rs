@@ -5,13 +5,6 @@ use core::{intrinsics::likely, ops::Deref};
 
 use crate::process::{ProcessControlBlock, ProcessManager, __PROCESS_MANAGEMENT_INIT_DONE};
 
-#[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
-mod slots;
-#[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
-pub(super) use slots::Count;
-#[cfg(not(all(target_arch = "x86_64", not(feature = "pvm"))))]
-pub(super) type Count = core::sync::atomic::AtomicUsize;
-
 /// One preemption disable, released by the task that acquired it.
 #[must_use]
 pub struct PreemptGuard(());
@@ -111,13 +104,25 @@ impl ProcessManager {
         Self::disable_preemption::<true>();
     }
 
+    #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+    #[inline(always)]
+    fn with_current_preempt_count(update: impl FnOnce(&core::sync::atomic::AtomicUsize)) {
+        // SAFETY: Both callers check process initialization. The run queue
+        // owns the running task. During a switch, SwitchOwner holds both
+        // tasks until switch_finish_hook runs on the incoming stack. A
+        // suspended update resumes on the same task stack after migration.
+        unsafe {
+            ProcessControlBlock::arch_with_current_pcb(|task| update(&task.preempt_count));
+        }
+    }
+
     #[inline(always)]
     fn disable_preemption<const LOCK_ENTRY: bool>() {
         if likely(unsafe { __PROCESS_MANAGEMENT_INIT_DONE }) {
             #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
-            if slots::try_with_current(|count| {
+            Self::with_current_preempt_count(|count| {
                 if LOCK_ENTRY {
-                    // Only the running task writes its slot. An interrupt
+                    // Only the running task writes its depth. An interrupt
                     // between the load and store restores the original depth
                     // before returning. Preemption at depth zero resumes on
                     // the same task stack even after migration. The lock RMW
@@ -128,9 +133,8 @@ impl ProcessManager {
                 } else {
                     count.fetch_add(1, Ordering::SeqCst);
                 }
-            }) {
-                return;
-            }
+            });
+            #[cfg(not(all(target_arch = "x86_64", not(feature = "pvm"))))]
             Self::preempt_disable_current();
         }
     }
@@ -140,11 +144,10 @@ impl ProcessManager {
     pub fn preempt_enable() {
         if likely(unsafe { __PROCESS_MANAGEMENT_INIT_DONE }) {
             #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
-            if slots::try_with_current(|count| {
+            Self::with_current_preempt_count(|count| {
                 count.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
-            }) {
-                return;
-            }
+            });
+            #[cfg(not(all(target_arch = "x86_64", not(feature = "pvm"))))]
             ProcessManager::preempt_enable_current();
         }
     }

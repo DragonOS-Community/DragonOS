@@ -620,23 +620,45 @@ impl ArchPCBInfo {
 }
 
 impl ProcessControlBlock {
-    /// 获取当前进程的pcb
-    pub fn arch_current_pcb() -> Arc<Self> {
-        // 获取栈指针
-        let ptr = VirtAddr::new(x86::current::registers::rsp() as usize);
-
-        let stack_base = VirtAddr::new(ptr.data() & (!(KernelStack::ALIGN - 1)));
-
-        // 从内核栈的最低地址处取出pcb的地址
-        let p = stack_base.data() as *const *const ProcessControlBlock;
-        if unlikely((unsafe { *p }).is_null()) {
-            error!("p={:p}", p);
-            panic!("current_pcb is null");
+    /// Both task stacks are bound before the task can run. The pointer
+    /// belongs to the executing stack and must not escape its lifetime.
+    #[inline(always)]
+    fn arch_current_pcb_ptr() -> *const Self {
+        let stack = x86::current::registers::rsp() as usize & !(KernelStack::ALIGN - 1);
+        // SAFETY: KernelStack::set_pcb reserves the first word of each
+        // active stack. Only stack destruction clears the binding.
+        let pcb = unsafe { *(stack as *const *const Self) };
+        if unlikely(pcb.is_null()) {
+            Self::missing_current_pcb(stack);
         }
+        pcb
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn missing_current_pcb(stack: usize) -> ! {
+        error!("p={:p}", stack as *const *const Self);
+        panic!("current_pcb is null");
+    }
+
+    /// Borrow the executing task without transferring ownership.
+    ///
+    /// # Safety
+    /// Only call on a bound task stack after process initialization. The
+    /// running task or the switch handoff must own a strong reference.
+    #[cfg(not(feature = "pvm"))]
+    #[inline(always)]
+    pub(crate) unsafe fn arch_with_current_pcb(f: impl FnOnce(&Self)) {
+        // SAFETY: The caller guarantees the stack binding and task lifetime.
+        f(unsafe { &*Self::arch_current_pcb_ptr() });
+    }
+
+    pub fn arch_current_pcb() -> Arc<Self> {
+        let pcb = Self::arch_current_pcb_ptr();
         unsafe {
             // 为了防止内核栈的pcb weak 指针被释放，这里需要将其包装一下
             let weak_wrapper: ManuallyDrop<Weak<ProcessControlBlock>> =
-                ManuallyDrop::new(Weak::from_raw(*p));
+                ManuallyDrop::new(Weak::from_raw(pcb));
 
             let new_arc: Arc<ProcessControlBlock> = weak_wrapper.upgrade().unwrap();
             return new_arc;

@@ -220,12 +220,8 @@ impl ProcessSignalState {
 
     /// 若当前线程组已经处于 group-exit 状态，则返回统一的退出码；否则返回 None
     pub fn group_exit_code_if_set(&self) -> Option<usize> {
-        let g = self.inner();
-        if g.flags.contains(SignalFlags::GROUP_EXIT) {
-            Some(g.group_exit_code)
-        } else {
-            None
-        }
+        self.group_exiting()
+            .then(|| self.body.group_exit_code.load(Ordering::Relaxed))
     }
 
     /// 启动线程组退出，返回（最终退出码，是否首次转换）：
@@ -234,14 +230,16 @@ impl ProcessSignalState {
     pub fn start_group_exit(&self, exit_code: usize) -> (usize, bool) {
         let mut g = self.inner_mut();
         if g.flags.contains(SignalFlags::GROUP_EXIT) {
-            (g.group_exit_code, false)
+            (self.body.group_exit_code.load(Ordering::Relaxed), false)
         } else {
             // Linux do_group_exit() replaces signal->flags with
             // SIGNAL_GROUP_EXIT, discarding all job-control wait state.
             g.cancel_group_stop();
             g.flags.remove(SignalFlags::STOP_MASK);
             g.flags.insert(SignalFlags::GROUP_EXIT);
-            g.group_exit_code = exit_code;
+            self.body
+                .group_exit_code
+                .store(exit_code, Ordering::Relaxed);
             self.body
                 .group_exit_started
                 .store(true, core::sync::atomic::Ordering::Release);
@@ -261,19 +259,7 @@ impl ProcessSignalState {
     /// Returns true only for the caller that actually transitions the group
     /// into GROUP_EXIT.
     pub fn start_group_exit_for_fatal_signal(&self, exit_code: usize) -> bool {
-        let mut g = self.inner_mut();
-        if g.flags.contains(SignalFlags::GROUP_EXIT) {
-            false
-        } else {
-            g.cancel_group_stop();
-            g.flags.remove(SignalFlags::STOP_MASK);
-            g.flags.insert(SignalFlags::GROUP_EXIT);
-            g.group_exit_code = exit_code;
-            self.body
-                .group_exit_started
-                .store(true, core::sync::atomic::Ordering::Release);
-            true
-        }
+        self.start_group_exit(exit_code).1
     }
 }
 

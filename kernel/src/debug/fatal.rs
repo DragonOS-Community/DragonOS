@@ -3,64 +3,78 @@
 use core::{
     alloc::Layout,
     fmt::Write,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicU8, Ordering},
 };
 
 use crate::{arch::CurrentIrqArch, exception::InterruptArch};
 
-static FATAL_ACTIVE: AtomicBool = AtomicBool::new(false);
+// The first failure remains inspectable even if the diagnostic UART is absent.
+static FATAL_REASON: AtomicU8 = AtomicU8::new(0);
+
+#[repr(u8)]
+enum Reason {
+    Allocation = 1,
+    InitExit = 2,
+}
 
 /// Honor a terminal stop before touching task state, locks or pending requests.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn halt_if_active() {
-    if FATAL_ACTIVE.load(Ordering::Acquire) {
+    if FATAL_REASON.load(Ordering::Acquire) != 0 {
         halt_current_cpu();
     }
 }
 
-/// Disable interrupts and let only the first CPU request a peer stop.
+/// Publish before attempting any output. Only the first CPU requests a peer
+/// stop and emits a diagnostic. Other CPUs cannot replace its reason.
 #[cold]
-fn begin_fatal() -> bool {
+fn begin_fatal(reason: Reason) {
     unsafe { CurrentIrqArch::interrupt_disable() };
-    if FATAL_ACTIVE.swap(true, Ordering::AcqRel) {
-        return false;
+    if FATAL_REASON
+        .compare_exchange(0, reason as u8, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        halt_current_cpu();
     }
     #[cfg(target_arch = "x86_64")]
     crate::arch::driver::apic::try_fatal_stop_others();
-    true
 }
 
-/// Unlike a recoverable Rust panic, a kernel panic cannot return through
-/// catch_unwind. Print before stopping peers that may own console locks.
+/// Only the last thread of global init reaches this point. On x86 the
+/// membership lock is still held, so only the emergency UART may be used.
 #[cold]
-pub(crate) fn kernel_panic(message: core::fmt::Arguments<'_>) -> ! {
+pub(crate) fn init_exit(status: usize) -> ! {
+    #[cfg(target_arch = "x86_64")]
+    begin_fatal(Reason::InitExit);
     let mut record = crate::libs::printk::BoundedLogRecord::new();
-    let _ = writeln!(record, "Kernel Panic Occurred. {message}");
-    print!("{}", record.as_str());
-    // Asynchronous consoles may still have pending output when CPUs halt.
-    if begin_fatal() {
-        report_bytes(record.as_bytes());
+    let _ = writeln!(
+        record,
+        "[emergency-stop] Kernel Panic Occurred. Attempted to kill init! exitcode=0x{status:08x}"
+    );
+    #[cfg(target_arch = "x86_64")]
+    report_bytes(record.as_bytes());
+    // Preserve console output on platforms without a bounded raw sink.
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        print!("{}", record.as_str());
+        begin_fatal(Reason::InitExit);
     }
     halt_current_cpu()
 }
 
 /// The caller may hold arbitrary locks. Do not reclaim, unwind, schedule, or
 /// enter the normal logging, clock, console, or shutdown infrastructure here.
-/// Only the first CPU attempts a bounded diagnostic and peer-stop request.
 #[cold]
 pub(crate) fn allocation_failure(layout: Layout) -> ! {
-    if begin_fatal() {
-        // Only static text and integer formatting: arbitrary Display code is
-        // intentionally excluded from this emergency reporting contract.
-        let mut record = crate::libs::printk::BoundedLogRecord::new();
-        let _ = writeln!(
-            record,
-            "[fatal-alloc] infallible allocation failed: size={} align={}; kernel terminating",
-            layout.size(),
-            layout.align()
-        );
-        report_bytes(record.as_bytes());
-    }
+    begin_fatal(Reason::Allocation);
+    let mut record = crate::libs::printk::BoundedLogRecord::new();
+    let _ = writeln!(
+        record,
+        "[emergency-stop] [fatal-alloc] infallible allocation failed: size={} align={}; kernel terminating",
+        layout.size(),
+        layout.align()
+    );
+    report_bytes(record.as_bytes());
     halt_current_cpu()
 }
 
@@ -87,7 +101,11 @@ fn report_bytes(bytes: &[u8]) {
     for &byte in bytes {
         let mut ready = false;
         for _ in 0..1024 {
-            if unsafe { x86::io::inb(0x3fd) } & 0x20 != 0 {
+            let status = unsafe { x86::io::inb(0x3fd) };
+            if status == 0xff {
+                return;
+            }
+            if status & 0x20 != 0 {
                 ready = true;
                 break;
             }

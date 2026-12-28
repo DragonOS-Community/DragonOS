@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <algorithm>
 #include <fcntl.h>
+#include <linux/futex.h>
 #include <new>
 #include <memory>
 #include <poll.h>
@@ -1245,6 +1246,43 @@ TEST(WaitRusage, ThreadGroupLeaderWaitDelayedUntilSubthreadsExit) {
   ASSERT_EQ(child, wait4(child, &status, 0, nullptr)) << strerror(errno);
   ASSERT_TRUE(WIFEXITED(status));
   EXPECT_EQ(0, WEXITSTATUS(status));
+}
+
+TEST(WaitRusage, ZeroGroupExitOverridesLeaderStatus) {
+  pid_t child = fork();
+  ASSERT_GE(child, 0) << strerror(errno);
+  if (child == 0) {
+    // Wait for the leader's clear_child_tid before publishing a group exit.
+    static int leader_tid;
+    leader_tid = syscall(SYS_set_tid_address, &leader_tid);
+    if (leader_tid <= 0) _exit(1);
+    pthread_t sibling;
+    auto finish = [](void*) -> void* {
+      int tid;
+      while ((tid = __atomic_load_n(&leader_tid, __ATOMIC_ACQUIRE)) != 0) {
+        if (syscall(SYS_futex, &leader_tid, FUTEX_WAIT, tid, nullptr) != 0 &&
+            errno != EAGAIN && errno != EINTR) {
+          _exit(2);
+        }
+      }
+      ExitGroup(0);
+      return nullptr;
+    };
+    if (pthread_create(&sibling, nullptr, finish, nullptr) != 0) _exit(3);
+    syscall(SYS_exit, 23);
+    _exit(4);
+  }
+
+  int status = 0;
+  int wait_errno = 0;
+  pid_t result = WaitPidWithTimeout(child, &status, 3000000, &wait_errno);
+  if (result == 0) {
+    kill(child, SIGKILL);
+    waitpid(child, nullptr, 0);
+    FAIL() << "group exit timed out";
+  }
+  ASSERT_EQ(child, result) << strerror(wait_errno);
+  EXPECT_EQ(0, status);
 }
 
 TEST(WaitRusage, ThreadForkedTracemeIsWaitableByForkingThreadWithWclone) {

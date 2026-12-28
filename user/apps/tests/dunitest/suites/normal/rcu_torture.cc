@@ -92,6 +92,8 @@ void RunSeed(uint64_t seed) {
     EXPECT_GT(Field(report, "reads"), 0u) << report;
     EXPECT_GT(Field(report, "synchronize_calls"), 0u) << report;
     EXPECT_GT(Field(report, "barrier_calls"), 0u) << report;
+    EXPECT_LT(Field(report, "gp_max_ns"), UINT64_C(1) << 63) << report;
+    EXPECT_LT(Field(report, "elapsed_ns"), UINT64_C(1) << 63) << report;
 
     const uint64_t admitted = Field(report, "callbacks_admitted");
     const uint64_t invoked = Field(report, "callbacks_invoked");

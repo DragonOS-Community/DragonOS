@@ -697,6 +697,22 @@ pub fn realtime_now_with_clock_set_seq() -> (PosixTimeSpec, u64) {
     (ns_to_timespec(tk.realtime_ns()), tk.clock_was_set_seq)
 }
 
+/// Try a coherent cross-CPU timestamp without falling back to the timekeeper
+/// lock. Callers that cannot wait for a writer must handle a missing sample.
+#[inline]
+pub(crate) fn monotonic_snapshot_ns() -> Option<u64> {
+    #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+    {
+        // The timekeeper is installed once and lives for the rest of boot.
+        let tk = unsafe { __TIMEKEEPER.as_ref()? };
+        tk.snapshot
+            .read_sample(crate::driver::clocksource::kvm_clock::snapshot_read)
+            .map(|(reading, _)| reading.monotonic)
+    }
+    #[cfg(not(all(target_arch = "x86_64", not(feature = "pvm"))))]
+    None
+}
+
 pub(super) fn monotonic_ns() -> u64 {
     timekeeper().read().monotonic
 }

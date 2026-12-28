@@ -2,6 +2,8 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
+#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -103,8 +105,15 @@ TEST(RcuSelftest, ProgressStateSnapshotIsPresent) {
 TEST(RcuSelftest, ProgressStatisticsArePresent) {
     const std::string report = ReadAll(kRcuStatsPath);
     ASSERT_FALSE(report.empty());
-    EXPECT_NE(std::string::npos, report.find("gp_started=")) << report;
-    EXPECT_NE(std::string::npos, report.find("gp_completed=")) << report;
+    uint64_t started, completed, average, maximum;
+    ASSERT_EQ(4, sscanf(report.c_str(),
+                        "gp_started=%" SCNu64 "\ngp_completed=%" SCNu64
+                        "\ngp_average_ns=%" SCNu64 "\ngp_max_ns=%" SCNu64,
+                        &started, &completed, &average, &maximum)) << report;
+    EXPECT_LE(started - completed, 1u) << report;
+    EXPECT_LE(average, maximum) << report;
+    // A backwards sample must not become a near-UINT64_MAX duration.
+    EXPECT_LT(maximum, UINT64_C(1) << 63) << report;
     EXPECT_NE(std::string::npos, report.find("ipi_attempted=")) << report;
     EXPECT_NE(std::string::npos, report.find("callback_time_budget_hits=")) << report;
     EXPECT_NE(std::string::npos, report.find("slow_callbacks=")) << report;

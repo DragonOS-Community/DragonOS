@@ -436,9 +436,9 @@ fn run_publisher(
             unsafe { old.as_ref() }
                 .reclaim_mode
                 .store(RECLAIM_SYNC, Ordering::SeqCst);
-            let started = rcu_now();
+            let started = GpTimestamp::now();
             synchronize_rcu();
-            let elapsed = rcu_now().wrapping_sub(started);
+            let elapsed = started.elapsed_ns(GpTimestamp::now());
             shared.synchronize_calls.fetch_add(1, Ordering::Relaxed);
             shared.gp_total_ns.fetch_add(elapsed, Ordering::Relaxed);
             shared.gp_max_ns.fetch_max(elapsed, Ordering::Relaxed);
@@ -748,7 +748,7 @@ pub(crate) fn run_torture(config: RcuTortureConfig) -> Result<RcuTortureResult, 
     shared
         .published
         .store(NonNull::from(&registry[0]).as_ptr(), Ordering::Release);
-    let started_at = rcu_now();
+    let started_at = GpTimestamp::now();
     shared.start.complete_all();
 
     if let Some(error) = workers.wait_done() {
@@ -774,7 +774,7 @@ pub(crate) fn run_torture(config: RcuTortureConfig) -> Result<RcuTortureResult, 
     }
     rcu_barrier();
     shared.sample_queue_depth();
-    let elapsed_ns = rcu_now().wrapping_sub(started_at);
+    let elapsed_ns = started_at.elapsed_ns(GpTimestamp::now());
 
     let mut every_object_reclaimed = true;
     let mut every_async_callback_completed = true;

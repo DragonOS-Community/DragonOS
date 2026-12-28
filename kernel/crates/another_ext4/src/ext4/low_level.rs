@@ -299,11 +299,8 @@ pub struct SetAttr {
 }
 
 impl SetAttr {
-    pub(super) fn changes_time(&self) -> bool {
-        self.atime.is_some()
-            || self.mtime.is_some()
-            || self.ctime.is_some()
-            || self.crtime.is_some()
+    pub(super) fn needs_time_expansion(&self, inode: &Inode) -> bool {
+        inode.needs_time_expansion(self.atime, self.mtime, self.ctime, self.crtime)
     }
 }
 
@@ -1007,7 +1004,10 @@ impl Ext4 {
         let actual_credits = delalloc_append_journal_credits(projected_metadata_blocks)?;
         let credits =
             validate_delalloc_journal_credit_bound(actual_credits, journal_credits_bound)?;
-        if inode.inode.short_time_fields() && (request.mtime.is_some() || request.ctime.is_some()) {
+        if inode
+            .inode
+            .needs_time_expansion(None, request.mtime, request.ctime, None)
+        {
             self.expand_time_xattrs_locked(&mut inode, None)?;
         }
         let mut transaction = self.transaction_start(credits)?;
@@ -1461,9 +1461,12 @@ impl Ext4 {
         let last_publication = publications
             .last()
             .ok_or_else(|| Ext4Error::new(ErrCode::EINVAL))?;
-        if inode.inode.short_time_fields()
-            && (last_publication.mtime.is_some() || last_publication.ctime.is_some())
-        {
+        if inode.inode.needs_time_expansion(
+            None,
+            last_publication.mtime,
+            last_publication.ctime,
+            None,
+        ) {
             self.expand_time_xattrs_locked(&mut inode, None)?;
         }
         let mut transaction = self.transaction_start(credits)?;
@@ -2556,7 +2559,7 @@ impl Ext4 {
         {
             return self.fail_mapped_delalloc_writeback(receipt, Ext4Error::new(ErrCode::EIO));
         }
-        if inode.inode.short_time_fields() && mtime.is_some() {
+        if inode.inode.needs_time_expansion(None, mtime, None, None) {
             if let Err(error) = self.expand_time_xattrs_locked(&mut inode, None) {
                 return self.fail_mapped_delalloc_writeback(receipt, error);
             }
@@ -3117,8 +3120,7 @@ impl Ext4 {
         if inode.inode.mode().bits() == 0 {
             return_error!(ErrCode::EINVAL, "Invalid inode {}", id);
         }
-        if inode.inode.short_time_fields()
-            && attr.changes_time()
+        if attr.needs_time_expansion(&inode.inode)
             && self.expand_time_xattrs_locked(&mut inode, Some(&attr))?
         {
             return Ok(());
@@ -3378,9 +3380,7 @@ impl Ext4 {
         if size.is_some() {
             self.reject_external_linked_tail_mutation(&inode)?;
         }
-        if inode.inode.short_time_fields()
-            && (atime.is_some() || mtime.is_some() || ctime.is_some())
-        {
+        if inode.inode.needs_time_expansion(atime, mtime, ctime, None) {
             let attr = SetAttr {
                 size: size.filter(|&size| size > inode.inode.size()),
                 atime,

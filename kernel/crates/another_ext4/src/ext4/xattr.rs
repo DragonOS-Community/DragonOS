@@ -419,7 +419,7 @@ impl Ext4 {
                     ..Default::default()
                 },
             };
-            if attr.changes_time() {
+            if attr.needs_time_expansion(&inode.inode) {
                 let pending = if let Some(block) = &external {
                     let copy = Block::new(block.image.id, try_copy_bytes(&block.image.data)?);
                     Some((XattrBlock::new(copy), block.shared))

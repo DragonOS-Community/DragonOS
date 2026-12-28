@@ -420,8 +420,9 @@ impl Ext4 {
         } else {
             None
         };
-        if inode.inode.short_time_fields()
-            && (times.atime.is_some() || times.mtime.is_some() || times.ctime.is_some())
+        if inode
+            .inode
+            .needs_time_expansion(times.atime, times.mtime, times.ctime, None)
         {
             self.expand_time_xattrs_locked(&mut inode, None)?;
         }

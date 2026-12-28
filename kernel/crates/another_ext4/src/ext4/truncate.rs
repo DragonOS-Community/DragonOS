@@ -122,7 +122,7 @@ impl Ext4 {
         } else {
             cache_cleanup
         };
-        if inode.inode.short_time_fields() && attr.changes_time() {
+        if attr.needs_time_expansion(&inode.inode) {
             self.expand_time_xattrs_locked(&mut inode, None)?;
         }
         let remove_orphan = disk_cleanup && inode.inode.link_count() != 0;

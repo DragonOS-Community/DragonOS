@@ -739,6 +739,13 @@ fn timestamp_expansion(journal: bool, full: bool) {
             .success());
     }
     debugfs(path, "write /dev/null /d");
+    // Twelve bytes cover ctime and mtime, but leave no room for a full
+    // 32-byte extension alongside this attribute.
+    let packed = "p".repeat(80);
+    debugfs(path, "write /dev/null /fit");
+    debugfs(path, "sif /fit extra_isize 12");
+    debugfs(path, &format!("ea_set /fit user.fixture {packed}"));
+    assert_eq!(acl_block(path, "fit"), 0);
     debugfs(path, "symlink /link d");
     let fixture = "a".repeat(88);
     let shared = acl_block(path, "a");
@@ -768,6 +775,19 @@ fn timestamp_expansion(journal: bool, full: bool) {
         mtime: Some(time),
         ..Default::default()
     };
+    // Neither a representable extended mtime nor a whole second in the
+    // base word should require a new block or detach a shared one.
+    let fs = Ext4::load_writable(Arc::new(BlockFile::new(path))).unwrap();
+    let fit = fs.lookup(EXT4_ROOT_INO, "fit").unwrap();
+    fs.setattr(fit, attr).unwrap();
+    let a = fs.lookup(EXT4_ROOT_INO, "a").unwrap();
+    fs.commit_inode_metadata(a, None, None, Some(123.into()), None)
+        .unwrap();
+    fs.shutdown_writable().unwrap();
+    drop(fs);
+    assert_eq!(acl_block(path, "fit"), 0);
+    assert_eq!(acl_block(path, "a"), shared);
+    assert_eq!(value(path, "fit", "user.fixture"), packed.as_bytes());
     if !full {
         // A device error must never be treated as a lack of layout space.
         let device = Arc::new(block_file::CrashBlockFile::new(path));
@@ -781,6 +801,8 @@ fn timestamp_expansion(journal: bool, full: bool) {
     let fs = Ext4::load_writable(Arc::new(BlockFile::new(path))).unwrap();
     let a = fs.lookup(EXT4_ROOT_INO, "a").unwrap();
     let d = fs.lookup(EXT4_ROOT_INO, "d").unwrap();
+    assert_eq!(fs.getattr(fit).unwrap().mtime, time);
+    assert_eq!(fs.getattr(a).unwrap().mtime, 123.into());
     let link = fs.lookup(EXT4_ROOT_INO, "link").unwrap();
     let mut target = [0; 8];
     assert_eq!(fs.readlink(link, 0, &mut target).unwrap(), 1);

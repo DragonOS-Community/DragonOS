@@ -386,8 +386,31 @@ impl Inode {
 
     const EXTRA_ISIZE: u16 = 32;
 
-    fn prepare_time_fields(&mut self) {
-        if self.extra_isize < Self::EXTRA_ISIZE {
+    // The three legacy base words always exist. Creation time is different:
+    // even a whole second needs its base word in the extended inode.
+    fn needs_time_word(&self, offset: usize, time: InodeTime) -> bool {
+        !self.stores_word(offset)
+            && (time.extra != 0
+                || (offset == offset_of!(Self, crtime_extra)
+                    && !self.stores_word(offset_of!(Self, crtime))))
+    }
+
+    pub(crate) fn needs_time_expansion(
+        &self,
+        atime: Option<InodeTime>,
+        mtime: Option<InodeTime>,
+        ctime: Option<InodeTime>,
+        crtime: Option<InodeTime>,
+    ) -> bool {
+        self.short_time_fields()
+            && (atime.is_some_and(|t| self.needs_time_word(offset_of!(Self, atime_extra), t))
+                || mtime.is_some_and(|t| self.needs_time_word(offset_of!(Self, mtime_extra), t))
+                || ctime.is_some_and(|t| self.needs_time_word(offset_of!(Self, ctime_extra), t))
+                || crtime.is_some_and(|t| self.needs_time_word(offset_of!(Self, crtime_extra), t)))
+    }
+
+    fn prepare_time_fields(&mut self, offset: usize, time: InodeTime) {
+        if self.needs_time_word(offset, time) {
             let _ = self.try_expand_extra_isize(None);
         }
     }
@@ -434,7 +457,7 @@ impl Inode {
     }
 
     pub fn set_atime(&mut self, time: InodeTime) {
-        self.prepare_time_fields();
+        self.prepare_time_fields(offset_of!(Self, atime_extra), time);
         let extended = self.stores_word(offset_of!(Self, atime_extra));
         time.write(&mut self.atime, &mut self.atime_extra, extended);
     }
@@ -444,7 +467,7 @@ impl Inode {
     }
 
     pub fn set_ctime(&mut self, time: InodeTime) {
-        self.prepare_time_fields();
+        self.prepare_time_fields(offset_of!(Self, ctime_extra), time);
         let extended = self.stores_word(offset_of!(Self, ctime_extra));
         time.write(&mut self.ctime, &mut self.ctime_extra, extended);
     }
@@ -454,7 +477,7 @@ impl Inode {
     }
 
     pub fn set_mtime(&mut self, time: InodeTime) {
-        self.prepare_time_fields();
+        self.prepare_time_fields(offset_of!(Self, mtime_extra), time);
         let extended = self.stores_word(offset_of!(Self, mtime_extra));
         time.write(&mut self.mtime, &mut self.mtime_extra, extended);
     }
@@ -471,7 +494,7 @@ impl Inode {
     }
 
     pub fn set_crtime(&mut self, time: InodeTime) {
-        self.prepare_time_fields();
+        self.prepare_time_fields(offset_of!(Self, crtime_extra), time);
         if !self.stores_word(offset_of!(Self, crtime)) {
             return;
         }
@@ -921,6 +944,18 @@ mod tests {
                     extra_isize: extra,
                     ..Inode::default()
                 }),
+            );
+            // A whole second can still need an epoch, and crtime has no
+            // legacy base word. Neither case depends on a nonzero fraction.
+            let epoch = Some(InodeTime::new(0x8000_0000, 0));
+            let whole = Some(InodeTime::new(-1, 0));
+            assert_eq!(
+                inode.inode.needs_time_expansion(None, epoch, None, None),
+                extra < 12
+            );
+            assert_eq!(
+                inode.inode.needs_time_expansion(None, None, None, whole),
+                extra < 20
             );
             let body = vec![0x5a; 128 - usize::from(extra)];
             inode.inode.replace_xattr_body(&body).unwrap();

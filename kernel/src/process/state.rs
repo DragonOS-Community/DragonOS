@@ -282,6 +282,9 @@ bitflags! {
         const RECLAIM_RESERVE = 1 << 31;
         const OOM_EXIT_RESERVE = 1 << 32;
         const WRITEBACK_RESERVE = 1 << 33;
+        /// Native x86 panic diagnostics or unwinding are active on this task.
+        #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+        const PANICKING = 1 << 35;
         /// Selftest-only ordinary heap denial; never inherited by fork.
         #[cfg(feature = "mm_selftest")]
         const OOM_HEAP_DENIED = 1 << 29;
@@ -372,6 +375,16 @@ impl AtomicProcessFlags {
     #[inline]
     pub fn contains(&self, flags: ProcessFlags) -> bool {
         (self.bits.load(Ordering::Relaxed) & flags.bits()) == flags.bits()
+    }
+
+    /// Once task exit has committed, unwinding to a syscall would resume a
+    /// partially dismantled task. A second panic cannot safely unwind either.
+    #[cfg(all(target_arch = "x86_64", not(feature = "pvm"), target_os = "none"))]
+    pub(crate) fn try_begin_panic(&self) -> bool {
+        let old = self
+            .bits
+            .fetch_or(ProcessFlags::PANICKING.bits(), Ordering::Relaxed);
+        old & (ProcessFlags::PANICKING | ProcessFlags::EXITING).bits() == 0
     }
 
     #[inline]

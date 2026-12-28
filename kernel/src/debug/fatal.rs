@@ -15,6 +15,8 @@ static FATAL_REASON: AtomicU8 = AtomicU8::new(0);
 enum Reason {
     Allocation = 1,
     InitExit = 2,
+    #[cfg(all(target_arch = "x86_64", not(feature = "pvm"), target_os = "none"))]
+    KernelPanic = 3,
 }
 
 /// Honor a terminal stop before touching task state, locks or pending requests.
@@ -38,6 +40,21 @@ fn begin_fatal(reason: Reason) {
     }
     #[cfg(target_arch = "x86_64")]
     crate::arch::driver::apic::try_fatal_stop_others();
+}
+
+#[cfg(all(target_arch = "x86_64", not(feature = "pvm"), target_os = "none"))]
+#[cold]
+pub(crate) fn terminal_panic(info: &core::panic::PanicInfo<'_>) -> ! {
+    begin_fatal(Reason::KernelPanic);
+    // Panic arguments can invoke arbitrary Display implementations.
+    report_bytes(b"[emergency-stop] Kernel Panic Occurred");
+    if let Some(location) = info.location() {
+        let mut record = crate::libs::printk::BoundedLogRecord::new();
+        let _ = write!(record, " at {}:{}", location.file(), location.line());
+        report_bytes(record.as_bytes());
+    }
+    report_bytes(b"\n");
+    halt_current_cpu()
 }
 
 /// Only the last thread of global init reaches this point. On x86 the

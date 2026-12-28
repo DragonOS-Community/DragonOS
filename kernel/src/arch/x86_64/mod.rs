@@ -65,5 +65,28 @@ pub use crate::arch::vm::kvm_host::KvmVcpuStat as VirtCpuStat;
 #[cfg(not(feature = "pvm"))]
 pub use crate::arch::kexec as KexecArch;
 
+/// Check non-task contexts without reading the PCB slot on an unknown stack.
+#[cfg(all(target_os = "none", not(feature = "pvm")))]
+pub(crate) fn panic_requires_stop() -> bool {
+    use crate::process::ProcessManager;
+
+    if !ProcessManager::initialized() {
+        return true;
+    }
+    // An AP can start on a temporary stack before loading its task register.
+    let Some(cpu) = process::table::TSSManager::current_cpu_from_tr() else {
+        return true;
+    };
+    let rsp = x86::current::registers::rsp() as usize;
+    if interrupt::ist::on_double_fault_stack(rsp)
+        || crate::exception::interrupt_context::in_interrupt()
+    {
+        return true;
+    }
+    // The idle stacks are permanent and published before process initialization.
+    let stack = ProcessManager::idle_pcb()[cpu.data() as usize].kernel_stack();
+    (stack.start_address().data()..stack.stack_max_address().data()).contains(&rsp)
+}
+
 pub fn panic_pre_work() {}
 pub fn panic_post_work() {}

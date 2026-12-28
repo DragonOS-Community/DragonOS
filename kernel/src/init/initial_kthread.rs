@@ -102,6 +102,17 @@ fn kenrel_init_freeable() -> Result<(), SystemError> {
         panic!("Failed to initialize subsystems: {:?}", err);
     });
     smp_init();
+    #[cfg(all(
+        feature = "panic_selftest",
+        target_arch = "x86_64",
+        not(feature = "pvm")
+    ))]
+    {
+        for _ in 0..3 {
+            crate::debug::panic::test_unwind();
+        }
+        crate::debug::panic::PANIC_IN_IDLE.store(true, core::sync::atomic::Ordering::Release);
+    }
     crate::exception::softirq::start_workers()?;
     #[cfg(target_arch = "x86_64")]
     {

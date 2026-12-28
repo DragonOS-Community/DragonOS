@@ -43,6 +43,12 @@ pub mod ist {
     static mut DOUBLE_FAULT_STACKS: [IstStack; PerCpu::MAX_CPU_NUM as usize] =
         [const { IstStack([0; DOUBLE_FAULT_STACK_SIZE]) }; PerCpu::MAX_CPU_NUM as usize];
 
+    #[cfg(all(target_os = "none", not(feature = "pvm")))]
+    pub(crate) fn on_double_fault_stack(rsp: usize) -> bool {
+        let base = core::ptr::addr_of!(DOUBLE_FAULT_STACKS) as usize;
+        rsp.wrapping_sub(base) < DOUBLE_FAULT_STACK_SIZE * PerCpu::MAX_CPU_NUM as usize
+    }
+
     /// 返回该 CPU 双重错误 IST 栈的栈顶（16 字节对齐）。
     pub fn double_fault_stack_top(cpu: u32) -> Option<u64> {
         let cpu = usize::try_from(cpu).ok()?;

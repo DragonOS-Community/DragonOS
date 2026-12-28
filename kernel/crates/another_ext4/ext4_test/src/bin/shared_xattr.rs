@@ -848,5 +848,109 @@ fn main() {
         assert_eq!(failures, 0, "shared xattr regression failures");
         boundary_cases(true);
         boundary_cases(false);
+        for journal in [false, true] {
+            acl_timestamp_expansion(journal);
+        }
     }
+}
+
+fn acl_timestamp_expansion(journal: bool) {
+    use another_ext4::InodeTime;
+    use block_file::CrashBlockFile;
+    let path = "short-acl.img";
+    fs::File::create(path).unwrap().set_len(32 << 20).unwrap();
+    let features = if journal {
+        "^orphan_file"
+    } else {
+        "^orphan_file,^has_journal"
+    };
+    assert!(Command::new("mkfs.ext4")
+        .args(["-q", "-F", "-b", "4096", "-I", "256", "-O", features, path])
+        .status()
+        .unwrap()
+        .success());
+    let fixture = "v".repeat(88);
+    for file in ["mode", "acl", "chmod", "remove"] {
+        debugfs(path, &format!("write /dev/null /{file}"));
+        debugfs(path, &format!("sif /{file} extra_isize 4"));
+        debugfs(path, &format!("ea_set /{file} user.fixture {fixture}"));
+        assert_eq!(acl_block(path, file), 0);
+    }
+    let device = Arc::new(CrashBlockFile::new(path));
+    let fs = Ext4::load_writable(device.clone()).unwrap();
+    let mode = InodeMode::from_bits_retain(0o750);
+    let time = InodeTime::new(123, 987_654_321);
+    let acl = disk_acl(1);
+    for file in ["acl", "mode"] {
+        let id = fs.lookup(EXT4_ROOT_INO, file).unwrap();
+        let old = fs.getattr(id).unwrap();
+        device.reset_operation_log();
+        assert!(!fs.set_acl(id, false, None, Some(old.perm), time).unwrap());
+        assert!(device.operations().is_empty());
+        assert_eq!(fs.getattr(id).unwrap().ctime, old.ctime);
+        let value = (file == "acl").then_some(acl.as_slice());
+        assert!(fs.set_acl(id, false, value, Some(mode), time).unwrap());
+        device.reset_operation_log();
+        assert!(!fs
+            .set_acl(id, false, value, Some(mode), 456.into())
+            .unwrap());
+        assert!(device.operations().is_empty());
+    }
+    let key = b"system.posix_acl_access";
+    let chmod = fs.lookup(EXT4_ROOT_INO, "chmod").unwrap();
+    let remove = fs.lookup(EXT4_ROOT_INO, "remove").unwrap();
+    for id in [chmod, remove] {
+        fs.setxattr(id, key, &disk_acl(2)).unwrap();
+    }
+    fs.shutdown_writable().unwrap();
+    drop(fs);
+    // Direct must not spend the last free block on an intermediate image.
+    debugfs(path, "write /dev/null /fill");
+    debugfs(
+        path,
+        &format!("fallocate /fill 0 {}", free_blocks(path) - 2),
+    );
+    assert_eq!(free_blocks(path), 1);
+    let fs = Ext4::load_writable(Arc::new(BlockFile::new(path))).unwrap();
+    fs.setattr_with_access_acl(
+        chmod,
+        another_ext4::SetAttr {
+            mode: Some(InodeMode::FILE | mode),
+            ctime: Some(time),
+            ..Default::default()
+        },
+        Some(&acl),
+    )
+    .unwrap();
+    fs.shutdown_writable().unwrap();
+    drop(fs);
+    // Even without space for COW, deleting the last ACL must still work.
+    debugfs(path, "write /dev/null /tail");
+    debugfs(path, "fallocate /tail 0 0");
+    assert_eq!(free_blocks(path), 0);
+    let fs = Ext4::load_writable(Arc::new(BlockFile::new(path))).unwrap();
+    assert!(fs.set_acl(remove, false, None, Some(mode), time).unwrap());
+    fs.shutdown_writable().unwrap();
+    drop(fs);
+    let fs = Ext4::load_writable(Arc::new(BlockFile::new(path))).unwrap();
+    for file in ["acl", "mode", "chmod", "remove"] {
+        let id = fs.lookup(EXT4_ROOT_INO, file).unwrap();
+        let attr = fs.getattr(id).unwrap();
+        let expected_time = if file == "remove" && !journal {
+            123.into()
+        } else {
+            time
+        };
+        assert_eq!(attr.ctime, expected_time, "{file}");
+        assert_eq!(attr.perm, mode);
+        assert_eq!(get(&fs, id, b"user.fixture").unwrap(), fixture.as_bytes());
+        match file {
+            "acl" | "chmod" => assert_eq!(get(&fs, id, key).unwrap(), acl),
+            _ => assert_eq!(get(&fs, id, key), Err(ErrCode::ENODATA)),
+        }
+    }
+    fs.shutdown_writable().unwrap();
+    drop(fs);
+    assert!(fsck(path));
+    fs::remove_file(path).unwrap();
 }

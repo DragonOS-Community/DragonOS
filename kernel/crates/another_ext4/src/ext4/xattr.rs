@@ -12,6 +12,13 @@ enum AclMetadata {
     Chmod(SetAttr),
 }
 
+struct PendingXattrBlock {
+    image: Block,
+    shared: bool,
+    empty: bool,
+    inode_changed: bool,
+}
+
 impl Ext4 {
     /// Keep the inode's external block alive through its complete read. Direct
     /// final detach uses the exclusive side of this same gate; a per-inode
@@ -304,19 +311,12 @@ impl Ext4 {
         let _metadata = self.lock_transactional_metadata_mutation()?;
         let _inode = self.inode_mutation_locks[self.inode_mutation_lock_index(inode_id)].lock();
         let mut inode = self.read_inode(inode_id)?;
-        // A pure ACL operation may be a no-op. Only preflight a combined
-        // setattr here, before opening the ACL transaction.
-        if inode.inode.short_time_fields()
-            && matches!(acl, Some(AclMetadata::Chmod(attr)) if attr.changes_time())
-        {
-            self.expand_time_xattrs_locked(&mut inode, None)?;
-        }
         let old_home = inode.inode.xattr_block();
         if old_home != 0 && inode.inode.fs_block_count() == 0 {
             return Err(Ext4Error::new(ErrCode::EIO));
         }
         // At most: inode table, old/new xattr, bitmap, GDT and superblock.
-        let mut transaction = self.transaction_start(6)?;
+        let transaction = self.transaction_start(6)?;
         // Validate the on-disk inode before changing any checksummed fields.
         let body = self.inode_xattr_body(&inode)?;
         let raw_body = inode.inode.xattr_body()?;
@@ -342,9 +342,7 @@ impl Ext4 {
                 {
                     return Ok(false);
                 }
-                apply_acl_metadata(&mut inode, acl);
-                self.transaction_stage_inode_with_csum(&mut transaction, &mut inode)?;
-                return self.commit_xattr(transaction).map(|()| true);
+                return self.finish_xattr_update(transaction, &mut inode, acl, None);
             }
         }
         if create && (in_body || in_block) {
@@ -360,9 +358,7 @@ impl Ext4 {
                 match body.rewrite_body(name, value, new_body) {
                     Ok(()) => {
                         inode.inode.replace_xattr_body(new_body)?;
-                        apply_acl_metadata(&mut inode, acl);
-                        self.transaction_stage_inode_with_csum(&mut transaction, &mut inode)?;
-                        return self.commit_xattr(transaction).map(|()| true);
+                        return self.finish_xattr_update(transaction, &mut inode, acl, None);
                     }
                     Err(error) if error.code() == ErrCode::ENOSPC => {}
                     // An unrelated EA inode prevents repacking the body, but
@@ -377,7 +373,6 @@ impl Ext4 {
                 inode.inode.replace_xattr_body(new_body)?;
             }
         }
-        apply_acl_metadata(&mut inode, acl);
         let mut candidate = if let Some(block) = external {
             block.validate_inline()?;
             block
@@ -394,21 +389,78 @@ impl Ext4 {
                 return Err(Ext4Error::new(ErrCode::ENOSPC));
             }
         }
-        let empty = value.is_none() && candidate.is_empty()?;
-        if empty {
+        let pending = PendingXattrBlock {
+            empty: value.is_none() && candidate.is_empty()?,
+            image: candidate.block(),
+            shared,
+            inode_changed: in_body || acl.is_some(),
+        };
+        self.finish_xattr_update(transaction, &mut inode, acl, Some(pending))
+    }
+
+    // Called only after the no-op check and construction of the final ACL.
+    fn finish_xattr_update<'a>(
+        &'a self,
+        mut transaction: Transaction<'a>,
+        inode: &mut InodeRef,
+        acl: Option<AclMetadata>,
+        external: Option<PendingXattrBlock>,
+    ) -> Result<bool> {
+        apply_acl_metadata(inode, acl);
+        // The setters have already tried in-place growth. If the layout
+        // remains short, merge displaced entries into the pending ACL block.
+        // Retain the original image for best-effort fallback on a full disk,
+        // in particular when removing the last external ACL.
+        if let Some(update) = acl.filter(|_| inode.inode.short_time_fields()) {
+            let attr = match update {
+                AclMetadata::Chmod(attr) => attr,
+                AclMetadata::Set { ctime, .. } => SetAttr {
+                    ctime: Some(ctime),
+                    ..Default::default()
+                },
+            };
+            if attr.changes_time() {
+                let pending = if let Some(block) = &external {
+                    let copy = Block::new(block.image.id, try_copy_bytes(&block.image.data)?);
+                    Some((XattrBlock::new(copy), block.shared))
+                } else {
+                    None
+                };
+                let expanded = inode.inode.as_ref().clone();
+                if self.commit_expanded_time_image(
+                    transaction,
+                    inode,
+                    expanded,
+                    Some(&attr),
+                    pending,
+                )? {
+                    return Ok(true);
+                }
+                transaction = self.transaction_start(6)?;
+            }
+        }
+        let Some(block) = external else {
+            self.transaction_stage_inode_with_csum(&mut transaction, inode)?;
+            return self.commit_xattr(transaction).map(|()| true);
+        };
+        if block.empty {
             if !self.uses_journal() {
                 transaction.abort();
-                return self.direct_detach_xattr_locked(&mut inode).map(|()| true);
+                return self.direct_detach_xattr_locked(inode).map(|()| true);
             }
-            if let Some(home) = self.transaction_release_xattr(&mut transaction, &mut inode)? {
+            if let Some(home) = self.transaction_release_xattr(&mut transaction, inode)? {
                 self.transaction_dealloc_block_range(&mut transaction, home, 1)?;
             }
             return self.commit_xattr(transaction).map(|()| true);
         }
-        let changed = in_body || acl.is_some();
-        let image =
-            self.prepare_xattr_image(&mut transaction, &inode, candidate, shared, changed)?;
-        self.publish_xattr_image(transaction, &mut inode, image, changed)?;
+        let image = self.prepare_xattr_image(
+            &mut transaction,
+            inode,
+            XattrBlock::new(block.image),
+            block.shared,
+            block.inode_changed,
+        )?;
+        self.publish_xattr_image(transaction, inode, image, block.inode_changed)?;
         Ok(true)
     }
 
@@ -432,14 +484,28 @@ impl Ext4 {
         }
         // Like ext4_try_to_expand_extra_isize, retain the old layout when
         // credits or space are unavailable. Never retry after publication.
-        let mut transaction = match self.transaction_start(6) {
+        let transaction = match self.transaction_start(6) {
             Ok(transaction) => transaction,
             Err(error) if error.code() == ErrCode::ENOSPC => return Ok(false),
             Err(error) => return Err(error),
         };
+        self.commit_expanded_time_image(transaction, inode, expanded, attr, None)
+    }
+
+    #[cold]
+    fn commit_expanded_time_image(
+        &self,
+        mut transaction: Transaction<'_>,
+        inode: &mut InodeRef,
+        mut expanded: Inode,
+        attr: Option<&SetAttr>,
+        external: Option<(XattrBlock, bool)>,
+    ) -> Result<bool> {
         let old = inode.inode.xattr_block();
         let prepare = (|| {
-            let (mut block, shared) = if old == 0 {
+            let (mut block, shared) = if let Some(pending) = external {
+                pending
+            } else if old == 0 {
                 let mut block = XattrBlock::new(Block::new(0, try_filled_bytes(0)?));
                 block.init();
                 (block, false)

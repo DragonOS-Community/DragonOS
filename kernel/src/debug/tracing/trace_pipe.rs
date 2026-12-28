@@ -5,7 +5,6 @@ use crate::filesystem::epoll::{
 };
 use crate::filesystem::kernfs::callback::{KernCallbackData, KernFSCallback, KernFilePrivateData};
 use crate::filesystem::kernfs::{KernFSInodeArgs, KernInodeType};
-use crate::filesystem::vfs::InodeMode;
 use crate::filesystem::vfs::PollStatus;
 use crate::filesystem::vfs::{
     file::{FileFlags, FilePrivateData},
@@ -81,7 +80,7 @@ impl KernFSCallback for TraceCallBack {
 
 pub fn kernel_inode_provider_trace() -> KernFSInodeArgs {
     KernFSInodeArgs {
-        mode: InodeMode::S_IRUGO,
+        mode: super::TRACE_MODE_WRITE,
         callback: Some(&TraceCallBack),
         inode_type: KernInodeType::File,
         size: Some(4096),
@@ -329,7 +328,7 @@ impl KernFSCallback for SavedCmdlinesSizeCallBack {
 
 pub fn kernel_inode_provider_saved_cmdlines() -> KernFSInodeArgs {
     KernFSInodeArgs {
-        mode: InodeMode::S_IRUGO,
+        mode: super::TRACE_MODE_READ,
         callback: Some(&SavedCmdlinesSnapshotCallBack),
         inode_type: KernInodeType::File,
         size: Some(4096),

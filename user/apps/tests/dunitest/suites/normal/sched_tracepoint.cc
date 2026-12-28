@@ -645,11 +645,21 @@ TEST(SchedProcessExecTp, EventFilesExist) {
     EXPECT_TRUE(S_ISDIR(st.st_mode));
 
     char file[320] = {};
-    for (const char* leaf : {"enable", "format", "id"}) {
-        snprintf(file, sizeof(file), "%s/%s", base, leaf);
-        ASSERT_EQ(0, stat(file, &st))
-            << "missing " << file << ": " << strerror(errno);
-    }
+    const auto check_mode = [&](const char* dir, const char* name, mode_t expected) {
+        snprintf(file, sizeof(file), "%s/%s", dir, name);
+        ASSERT_EQ(0, stat(file, &st)) << file << ": " << strerror(errno);
+        EXPECT_EQ(0u, st.st_uid) << file;
+        EXPECT_EQ(0u, st.st_gid) << file;
+        EXPECT_EQ(expected, st.st_mode & 0777) << file;
+    };
+    check_mode(root, "tracing", 0700);
+    check_mode(root, "tracing/trace", 0640);
+    check_mode(root, "tracing/trace_pipe", 0440);
+    check_mode(root, "tracing/saved_cmdlines", 0440);
+    check_mode(root, "tracing/saved_cmdlines_size", 0640);
+    check_mode(base, "enable", 0640);
+    check_mode(base, "format", 0440);
+    check_mode(base, "id", 0440);
 
     // format 文件应含事件名与全部字段。
     snprintf(file, sizeof(file), "%s/format", base);

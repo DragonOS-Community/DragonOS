@@ -59,19 +59,12 @@ pub(crate) fn terminal_panic(info: &core::panic::PanicInfo<'_>) -> ! {
     halt_current_cpu()
 }
 
-/// The double-fault IST has no task binding. Publish the stop before any
-/// output, even if the interrupted context owned the console or RCU lock.
+/// The double-fault IST handler owns the hardware frame and raw diagnostics.
+/// Stop peers first, without unwinding or consulting the current task.
 #[cfg(target_arch = "x86_64")]
 #[cold]
-pub(crate) fn double_fault(error: u64, cr2: u64, rsp: u64, rip: u64) -> ! {
+pub(crate) fn begin_double_fault() {
     begin_fatal(Reason::DoubleFault);
-    let mut record = crate::libs::printk::BoundedLogRecord::new();
-    let _ = writeln!(
-        record,
-        "[emergency-stop] [#DF] double fault (IST): err={error:#018x} cr2={cr2:#018x} rsp={rsp:#018x} rip={rip:#018x} -- halted"
-    );
-    report_bytes(record.as_bytes());
-    halt_current_cpu()
 }
 
 /// Only the last thread of global init reaches this point. On x86 the

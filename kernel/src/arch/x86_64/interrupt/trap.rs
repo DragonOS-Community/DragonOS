@@ -434,7 +434,8 @@ unsafe extern "C" fn do_double_fault(regs: &DoubleFaultFrame) -> ! {
     // 在只可能来自“压栈失败”的场景里，这个值就是缺失的栈页地址。
     let cr2: u64;
     core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
-    emergency_print_noalloc("\n[#DF] double fault (IST): err=");
+    crate::debug::fatal::begin_double_fault();
+    emergency_print_noalloc("\n[emergency-stop] [#DF] double fault (IST): err=");
     emergency_print_hex_noalloc(regs.error_code);
     emergency_print_noalloc(" cr2=");
     emergency_print_hex_noalloc(cr2);

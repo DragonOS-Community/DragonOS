@@ -17,6 +17,8 @@ enum Reason {
     InitExit = 2,
     #[cfg(all(target_arch = "x86_64", not(feature = "pvm"), target_os = "none"))]
     KernelPanic = 3,
+    #[cfg(target_arch = "x86_64")]
+    DoubleFault = 4,
 }
 
 /// Honor a terminal stop before touching task state, locks or pending requests.
@@ -55,6 +57,14 @@ pub(crate) fn terminal_panic(info: &core::panic::PanicInfo<'_>) -> ! {
     }
     report_bytes(b"\n");
     halt_current_cpu()
+}
+
+/// The double-fault IST handler owns the hardware frame and raw diagnostics.
+/// Stop peers first, without unwinding or consulting the current task.
+#[cfg(target_arch = "x86_64")]
+#[cold]
+pub(crate) fn begin_double_fault() {
+    begin_fatal(Reason::DoubleFault);
 }
 
 /// Only the last thread of global init reaches this point. On x86 the

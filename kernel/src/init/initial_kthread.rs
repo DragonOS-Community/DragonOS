@@ -103,6 +103,19 @@ fn kenrel_init_freeable() -> Result<(), SystemError> {
     });
     smp_init();
     #[cfg(all(
+        feature = "double_fault_selftest",
+        target_arch = "x86_64",
+        not(feature = "pvm")
+    ))]
+    {
+        // Fault while delivering an exception on an unusable stack. The CPU
+        // must switch to IST1 and enter the real double-fault handler.
+        fn trigger_double_fault() {
+            unsafe { core::arch::asm!("cli", "xor rsp, rsp", "ud2", options(noreturn)) }
+        }
+        trigger_double_fault();
+    }
+    #[cfg(all(
         feature = "panic_selftest",
         target_arch = "x86_64",
         not(feature = "pvm")

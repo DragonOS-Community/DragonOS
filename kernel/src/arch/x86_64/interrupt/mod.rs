@@ -34,7 +34,11 @@ use super::{
 pub mod ist {
     use crate::mm::percpu::PerCpu;
 
-    /// 每个 CPU 的双重错误栈大小（Linux 用 4 页，这里取 16 KiB）。
+    // Match Linux x86_64 EXCEPTION_STKSZ without KASAN. Native #DF only
+    // broadcasts a stop and writes a bounded diagnostic on this stack.
+    #[cfg(not(feature = "pvm"))]
+    const DOUBLE_FAULT_STACK_SIZE: usize = 0x2000;
+    #[cfg(feature = "pvm")]
     const DOUBLE_FAULT_STACK_SIZE: usize = 0x4000;
 
     #[repr(C, align(16))]

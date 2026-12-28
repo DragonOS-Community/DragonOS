@@ -13,6 +13,13 @@ use super::{hw_irq::ApicId, LVTRegister, LocalAPIC, LVT};
 #[derive(Debug)]
 pub struct X2Apic;
 
+// A non-serializing x2APIC WRMSR must not overtake publication of IPI state.
+// MFENCE orders memory operations and LFENCE orders the following WRMSR.
+#[inline(always)]
+pub(super) fn icr_write_fence() {
+    unsafe { core::arch::asm!("mfence", "lfence", options(nostack, preserves_flags)) };
+}
+
 impl LocalAPIC for X2Apic {
     /// @brief 判断处理器是否支持x2APIC
     fn support() -> bool {
@@ -125,10 +132,8 @@ impl LocalAPIC for X2Apic {
     }
 
     fn write_icr(&self, icr: x86::apic::Icr) {
+        icr_write_fence();
         unsafe {
-            // The x2APIC MSR write can be non-serializing. Publish state before
-            // sending the IPI. The x2APIC ICR has no Delivery Status bit.
-            core::arch::asm!("mfence", "lfence", options(nostack, preserves_flags));
             wrmsr(
                 IA32_X2APIC_ICR,
                 ((icr.upper() as u64) << 32) | icr.lower() as u64,

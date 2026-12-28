@@ -65,6 +65,7 @@ pub(crate) fn try_fatal_stop_others() {
         // Physical, edge-triggered, all excluding self.
         let low = delivery | (1u32 << 14) | (3u32 << 18);
         if base & (1 << 10) != 0 {
+            x2apic::icr_write_fence();
             unsafe { try_wrmsr(x86::msr::IA32_X2APIC_ICR, u64::from(low)) };
         } else {
             xapic::try_fatal_broadcast(low);

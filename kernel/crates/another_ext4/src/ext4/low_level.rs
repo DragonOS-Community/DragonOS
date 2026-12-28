@@ -280,6 +280,15 @@ pub struct SetAttr {
     pub crtime: Option<InodeTime>,
 }
 
+impl SetAttr {
+    pub(super) fn changes_time(&self) -> bool {
+        self.atime.is_some()
+            || self.mtime.is_some()
+            || self.ctime.is_some()
+            || self.crtime.is_some()
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct InodeOwner {
     pub uid: u32,
@@ -980,6 +989,9 @@ impl Ext4 {
         let actual_credits = delalloc_append_journal_credits(projected_metadata_blocks)?;
         let credits =
             validate_delalloc_journal_credit_bound(actual_credits, journal_credits_bound)?;
+        if inode.inode.short_time_fields() && (request.mtime.is_some() || request.ctime.is_some()) {
+            self.expand_time_xattrs_locked(&mut inode, None)?;
+        }
         let mut transaction = self.transaction_start(credits)?;
         let (allocation, mut data_consumption) = match self.transaction_alloc_delalloc_range(
             &mut transaction,
@@ -1428,6 +1440,14 @@ impl Ext4 {
             return Err(Ext4Error::new(ErrCode::EINVAL));
         }
         let on_disk_eof = inode.inode.size();
+        let last_publication = publications
+            .last()
+            .ok_or_else(|| Ext4Error::new(ErrCode::EINVAL))?;
+        if inode.inode.short_time_fields()
+            && (last_publication.mtime.is_some() || last_publication.ctime.is_some())
+        {
+            self.expand_time_xattrs_locked(&mut inode, None)?;
+        }
         let mut transaction = self.transaction_start(credits)?;
         let mut data_consumptions = Vec::new();
         let mut metadata_consumptions = Vec::new();
@@ -1532,9 +1552,6 @@ impl Ext4 {
                 self.block_device.flush()?;
             }
 
-            let last_publication = publications
-                .last()
-                .ok_or_else(|| Ext4Error::new(ErrCode::EINVAL))?;
             inode.inode.set_size(last_publication.durable_eof);
             if let Some(mtime) = last_publication.mtime {
                 inode.inode.set_mtime(mtime);
@@ -2521,6 +2538,11 @@ impl Ext4 {
         {
             return self.fail_mapped_delalloc_writeback(receipt, Ext4Error::new(ErrCode::EIO));
         }
+        if inode.inode.short_time_fields() && mtime.is_some() {
+            if let Err(error) = self.expand_time_xattrs_locked(&mut inode, None) {
+                return self.fail_mapped_delalloc_writeback(receipt, error);
+            }
+        }
         inode.inode.set_size(receipt.end);
         if let Some(mtime) = mtime {
             inode.inode.set_mtime(mtime);
@@ -3066,33 +3088,13 @@ impl Ext4 {
         if inode.inode.mode().bits() == 0 {
             return_error!(ErrCode::EINVAL, "Invalid inode {}", id);
         }
-        if attr.size.is_some() {
-            self.reject_external_linked_tail_mutation(&inode)?;
+        if inode.inode.short_time_fields()
+            && attr.changes_time()
+            && self.expand_time_xattrs_locked(&mut inode, Some(&attr))?
+        {
+            return Ok(());
         }
-        if let Some(mode) = attr.mode {
-            inode.inode.set_mode(mode);
-        }
-        if let Some(uid) = attr.uid {
-            inode.inode.set_uid(uid);
-        }
-        if let Some(gid) = attr.gid {
-            inode.inode.set_gid(gid);
-        }
-        if let Some(size) = attr.size {
-            inode.inode.set_size(size);
-        }
-        if let Some(atime) = attr.atime {
-            inode.inode.set_atime(atime);
-        }
-        if let Some(mtime) = attr.mtime {
-            inode.inode.set_mtime(mtime);
-        }
-        if let Some(ctime) = attr.ctime {
-            inode.inode.set_ctime(ctime);
-        }
-        if let Some(crtime) = attr.crtime {
-            inode.inode.set_crtime(crtime);
-        }
+        Self::apply_setattr_fields(&mut inode, &attr);
         let mut transaction = self.transaction_start(1)?;
         self.transaction_stage_inode_with_csum(&mut transaction, &mut inode)?;
         self.commit_metadata_operation(transaction)
@@ -3347,6 +3349,20 @@ impl Ext4 {
         if size.is_some() {
             self.reject_external_linked_tail_mutation(&inode)?;
         }
+        if inode.inode.short_time_fields()
+            && (atime.is_some() || mtime.is_some() || ctime.is_some())
+        {
+            let attr = SetAttr {
+                size: size.filter(|&size| size > inode.inode.size()),
+                atime,
+                mtime,
+                ctime,
+                ..Default::default()
+            };
+            if self.expand_time_xattrs_locked(&mut inode, Some(&attr))? {
+                return Ok(());
+            }
+        }
         if let Some(size) = size {
             if size > inode.inode.size() {
                 inode.inode.set_size(size);
@@ -3370,7 +3386,7 @@ impl Ext4 {
     }
 
     /// Commit the file size (`i_size`) and optionally `mtime` to disk,
-    /// **without** allocating any blocks.
+    /// **without** allocating data blocks.
     ///
     /// Call this after successful page-cache write to finalise the new file size.
     pub fn commit_inode_size(

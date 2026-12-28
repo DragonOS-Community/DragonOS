@@ -727,6 +727,92 @@ fn boundary_cases(metadata_csum: bool) {
     fs::remove_file(path).unwrap();
     println!("shared-xattr metadata_csum={metadata_csum} samevalue/empty/private/firstattach/remove-last/unlink-lifetime/reuse: PASS");
 }
+
+fn timestamp_expansion(journal: bool, full: bool) {
+    let path = "timestamp-expansion.img";
+    seed(path, true, true);
+    if journal {
+        assert!(Command::new("tune2fs")
+            .args(["-j", path])
+            .status()
+            .unwrap()
+            .success());
+    }
+    debugfs(path, "write /dev/null /d");
+    let fixture = "a".repeat(88);
+    let shared = acl_block(path, "a");
+    // Attach the shared block after seeding the short inode body. debugfs
+    // would otherwise unshare it while adding the inline fixture.
+    debugfs(path, "sif /a file_acl 0");
+    debugfs(path, "sif /a blocks 0");
+    for name in ["a", "d"] {
+        debugfs(path, &format!("sif /{name} extra_isize 4"));
+        debugfs(path, &format!("ea_set /{name} user.fixture {fixture}"));
+    }
+    assert_eq!(acl_block(path, "a"), 0);
+    assert_eq!(acl_block(path, "d"), 0);
+    debugfs(path, &format!("sif /a file_acl {shared}"));
+    debugfs(path, "sif /a blocks 8");
+    if full {
+        debugfs(path, "write /dev/null /fill");
+        debugfs(
+            path,
+            &format!("fallocate /fill 0 {}", free_blocks(path) - 1),
+        );
+        assert_eq!(free_blocks(path), 0);
+    }
+    assert!(fsck(path));
+    let time = another_ext4::InodeTime::new(if full { 123 } else { 2_147_483_648 }, 987_654_321);
+    let attr = another_ext4::SetAttr {
+        mtime: Some(time),
+        ..Default::default()
+    };
+    if !full {
+        // A device error must never be treated as a lack of layout space.
+        let device = Arc::new(block_file::CrashBlockFile::new(path));
+        let fs = Ext4::load_writable(device.clone()).unwrap();
+        let id = fs.lookup(EXT4_ROOT_INO, "a").unwrap();
+        device.reset_operation_log();
+        device.arm_io_error_at(0);
+        assert_eq!(fs.setattr(id, attr).unwrap_err().code(), ErrCode::EIO);
+        device.crash();
+    }
+    let fs = Ext4::load_writable(Arc::new(BlockFile::new(path))).unwrap();
+    let a = fs.lookup(EXT4_ROOT_INO, "a").unwrap();
+    let d = fs.lookup(EXT4_ROOT_INO, "d").unwrap();
+    fs.setattr(a, attr).unwrap();
+    fs.commit_inode_metadata(d, None, None, Some(time), None)
+        .unwrap();
+    fs.shutdown_writable().unwrap();
+    drop(fs);
+    let fs = Ext4::load_writable(Arc::new(BlockFile::new(path))).unwrap();
+    for name in ["a", "d"] {
+        let id = fs.lookup(EXT4_ROOT_INO, name).unwrap();
+        assert_eq!(
+            fs.getattr(id).unwrap().mtime,
+            if full { 123.into() } else { time }
+        );
+        assert_eq!(get(&fs, id, b"user.fixture").unwrap(), fixture.as_bytes());
+    }
+    fs.shutdown_writable().unwrap();
+    drop(fs);
+    assert_eq!(refcount(path, shared), if full { 3 } else { 2 });
+    for name in ["a", "b", "c"] {
+        assert_eq!(value(path, name, "user.alpha"), vec![b'a'; 1000]);
+    }
+    for name in ["a", "d"] {
+        if full {
+            assert_eq!(acl_block(path, name), if name == "a" { shared } else { 0 });
+        } else {
+            assert_ne!(acl_block(path, name), 0);
+            assert_ne!(acl_block(path, name), shared);
+        }
+        assert_eq!(value(path, name, "user.fixture"), fixture.as_bytes());
+    }
+    assert!(fsck(path));
+    fs::remove_file(path).unwrap();
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     if args.len() >= 3 && args[1] == "--seed" {
@@ -740,6 +826,10 @@ fn main() {
         );
     } else {
         assert_eq!(args.len(), 1);
+        for journal in [false, true] {
+            timestamp_expansion(journal, false);
+            timestamp_expansion(journal, true);
+        }
         for csum in [true, false] {
             for journal in [false, true] {
                 mixed_layout(csum, journal);

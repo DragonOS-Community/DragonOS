@@ -420,6 +420,11 @@ impl Ext4 {
         } else {
             None
         };
+        if inode.inode.short_time_fields()
+            && (times.atime.is_some() || times.mtime.is_some() || times.ctime.is_some())
+        {
+            self.expand_time_xattrs_locked(&mut inode, None)?;
+        }
         let mut trace = may_edit_leaf.then(ExtentEditTrace::new).transpose()?;
         let mut retire = reserved(if may_edit_leaf { pages.len() } else { 0 })?;
         let mut metadata_debits = reserved(if may_edit_leaf { pages.len() } else { 0 })?;

@@ -7,7 +7,9 @@
 
 use super::crc::*;
 use super::AsBytes;
-use super::{ExtentNode, ExtentNodeMut, MetadataChecksumSeed, XattrEntries, XattrHeader};
+use super::{
+    ExtentNode, ExtentNodeMut, MetadataChecksumSeed, XattrBlock, XattrEntries, XattrHeader,
+};
 use crate::constants::*;
 use crate::prelude::*;
 use crate::FileType;
@@ -386,34 +388,38 @@ impl Inode {
 
     fn prepare_time_fields(&mut self) {
         if self.extra_isize < Self::EXTRA_ISIZE {
-            self.try_expand_extra_isize();
+            let _ = self.try_expand_extra_isize(None);
         }
     }
 
     // Match ext4_try_to_expand_extra_isize for unused space and inline
     // attributes. Never allocate an external block from a timestamp setter.
     #[cold]
-    fn try_expand_extra_isize(&mut self) {
+    pub(crate) fn try_expand_extra_isize(
+        &mut self,
+        overflow: Option<&mut XattrBlock>,
+    ) -> Result<()> {
         let old = usize::from(self.extra_isize);
         // The high checksum word can be stale when the extra size is zero.
         if self.to_bytes()[128 + old.max(4)..].iter().all(|&b| b == 0) {
             self.extra_isize = Self::EXTRA_ISIZE;
-            return;
+            return Ok(());
         }
-        let Ok(body) = self.xattr_body() else { return };
+        let body = self.xattr_body()?;
         if !body.starts_with(&XattrHeader::XATTR_MAGIC.to_le_bytes()) {
-            return;
+            return Err(Ext4Error::new(ErrCode::ENOTSUP));
         }
         // Build and validate the entire replacement before touching the inode.
         let mut candidate = [0; 128];
         let dest = &mut candidate[usize::from(Self::EXTRA_ISIZE)..];
-        if XattrEntries::from_inode_body(body)
-            .and_then(|entries| entries.repack_body(None, dest))
-            .is_ok()
-            && self.replace_xattr_body(&candidate[old..]).is_ok()
-        {
-            self.extra_isize = Self::EXTRA_ISIZE;
-        }
+        XattrEntries::from_inode_body(body)?.repack_body(None, dest, overflow)?;
+        self.replace_xattr_body(&candidate[old..])?;
+        self.extra_isize = Self::EXTRA_ISIZE;
+        Ok(())
+    }
+
+    pub(crate) fn short_time_fields(&self) -> bool {
+        !self.stores_word(offset_of!(Self, crtime_extra))
     }
 
     fn read_time(&self, base: u32, extra: u32, offset: usize) -> InodeTime {

@@ -385,8 +385,9 @@ fn update_driver(base: &AbsoluteBase, heads: &TimerHeads) -> DriverUpdate {
     DriverUpdate::Ready
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum AbsoluteClock {
+    #[default]
     Monotonic,
     Boottime,
     Realtime,

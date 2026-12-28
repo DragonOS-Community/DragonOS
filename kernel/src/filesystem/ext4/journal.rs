@@ -71,8 +71,12 @@ impl JournalWake {
 }
 impl kdepends::another_ext4::MetadataMutationWaker for JournalWake {
     fn wake_all(&self) {
-        self.metadata.wait_queue.wake_all();
+        self.wake_retries();
         self.notify();
+    }
+
+    fn wake_retries(&self) {
+        self.metadata.wait_queue.wake_all();
     }
 }
 

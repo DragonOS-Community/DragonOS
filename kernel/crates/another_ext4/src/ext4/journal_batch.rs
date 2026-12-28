@@ -250,8 +250,16 @@ impl JournalBatchCore {
     }
 
     fn wake(&self) {
+        self.notify_progress(true);
+    }
+
+    fn notify_progress(&self, notify_disk: bool) {
         if let Some(waker) = self.waker.get() {
-            waker.wake_all();
+            if notify_disk {
+                waker.wake_all();
+            } else {
+                waker.wake_retries();
+            }
         }
     }
 
@@ -362,8 +370,10 @@ impl JournalBatchCore {
         state.active = false;
         state.reserved = 0;
         state.generation = state.generation.wrapping_add(1);
+        // A pending seal cannot run until this writer exits, even on abort.
+        let seal_ready = state.seal_requested;
         drop(state);
-        self.wake();
+        self.notify_progress(seal_ready);
     }
 
     /// The caller owns the operation token and its existing inode/namespace
@@ -439,8 +449,11 @@ impl JournalBatchCore {
         {
             state.seal_requested = true;
         }
+        // Only the first publication starts a deadline. A seal instead
+        // becomes runnable when release_operation drops the writer token.
+        let start_deadline = state.operations == 1 && !state.seal_requested;
         drop(state);
-        self.wake();
+        self.notify_progress(start_deadline);
         Ok(sequence)
     }
 

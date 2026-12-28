@@ -16,6 +16,12 @@ pub trait MetadataMutationWaker: Send + Sync {
     /// the filesystem first enters fail-stop. It must not block or call back
     /// into this filesystem.
     fn wake_all(&self);
+
+    /// Notify foreground metadata waiters when the disk worker has no new work.
+    /// Wakers with a single wait queue can use the same notification for both.
+    fn wake_retries(&self) {
+        self.wake_all();
+    }
 }
 
 pub(super) struct MetadataMutationGate {

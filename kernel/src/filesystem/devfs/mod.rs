@@ -823,7 +823,7 @@ impl IndexNode for LockedDevFSInode {
                 // 在子目录项中查找
                 return Ok(inode
                     .children
-                    .get(&DName::from(name))
+                    .get(name)
                     .ok_or(SystemError::ENOENT)?
                     .clone());
             }

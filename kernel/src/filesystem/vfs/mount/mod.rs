@@ -7676,10 +7676,13 @@ impl IndexNode for MountFSInode {
     }
 
     #[inline]
-    fn list_entries(&self) -> Result<Option<Vec<DirectoryEntry>>, SystemError> {
+    fn list_entries(
+        &self,
+        file: Option<&File>,
+    ) -> Result<Option<Vec<DirectoryEntry>>, SystemError> {
         self.mount_fs
             .inner_filesystem
-            .list_entries_in_view(&self.dentry.inode)
+            .list_entries_in_view(&self.dentry.inode, file)
     }
 
     fn mount(

@@ -610,7 +610,7 @@ pub(in crate::filesystem::fuse) fn unopened_lookup(
                 ) {
                     return 1;
                 }
-                let Ok(Some(entries)) = dir.list_entries() else {
+                let Ok(Some(entries)) = dir.list_entries(None) else {
                     return 1;
                 };
                 i32::from(

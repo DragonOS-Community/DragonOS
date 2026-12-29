@@ -1433,35 +1433,29 @@ impl IndexNode for FuseNode {
     }
 
     fn list(&self) -> Result<Vec<String>, SystemError> {
-        self.list_entries()?
+        self.list_entries(None)?
             .expect("FUSE provides native directory entries")
             .into_iter()
             .map(|entry| String::from_utf8(entry.name).map_err(|_| SystemError::EIO))
             .collect()
     }
 
-    fn list_entries(&self) -> Result<Option<Vec<DirectoryEntry>>, SystemError> {
+    fn list_entries(
+        &self,
+        file: Option<&File>,
+    ) -> Result<Option<Vec<DirectoryEntry>>, SystemError> {
         self.check_not_stale()?;
         self.ensure_dir()?;
 
-        // OPENDIR
-        let mut pdata = FilePrivateData::Unused;
-        let flags = FileFlags::O_RDONLY;
-        self.open_common(FUSE_OPENDIR, &mut pdata, &flags)?;
-        let FilePrivateData::Fuse(FuseFilePrivateData::Dir(dir_p)) = &pdata else {
-            return Err(SystemError::EINVAL);
-        };
-        let fh = dir_p.fh;
-        let open_flags = dir_p.open_flags;
-        let (max_read, max_pages, auto) = self.conn.directory_limits();
-        let readdir_size = Self::readdir_request_size_for_limits(max_read, max_pages);
+        let read = |fh, open_flags| {
+            let (max_read, max_pages, auto) = self.conn.directory_limits();
+            let readdir_size = Self::readdir_request_size_for_limits(max_read, max_pages);
 
-        let mut entries: Vec<DirectoryEntry> = Vec::new();
-        let mut first_cookie = 0;
-        let mut later_cookies = HashSet::new();
-        let mut offset: u64 = 0;
+            let mut entries: Vec<DirectoryEntry> = Vec::new();
+            let mut first_cookie = 0;
+            let mut later_cookies = HashSet::new();
+            let mut offset: u64 = 0;
 
-        let result = (|| {
             loop {
                 let plus = self.use_readdirplus(offset, auto);
                 let returns = plus
@@ -1524,9 +1518,29 @@ impl IndexNode for FuseNode {
                 offset = last_off;
             }
             Ok(Some(entries))
-        })();
+        };
 
-        dir_p.lifetime.close_or_defer(open_flags);
+        if let Some(file) = file {
+            // The file keeps the handle live. Never hold its private data lock
+            // while waiting for the daemon to complete a directory request.
+            let (fh, flags) = {
+                let data = file.private_data.lock();
+                let FilePrivateData::Fuse(FuseFilePrivateData::Dir(dir)) = &*data else {
+                    return Err(SystemError::EBADF);
+                };
+                (dir.fh, dir.open_flags)
+            };
+            return read(fh, flags);
+        }
+
+        // Inode-only enumeration owns a temporary handle, including on error.
+        let mut data = FilePrivateData::Unused;
+        self.open_common(FUSE_OPENDIR, &mut data, &FileFlags::O_RDONLY)?;
+        let FilePrivateData::Fuse(FuseFilePrivateData::Dir(dir)) = &data else {
+            return Err(SystemError::EINVAL);
+        };
+        let result = read(dir.fh, dir.open_flags);
+        dir.lifetime.close_or_defer(dir.open_flags);
         result
     }
 

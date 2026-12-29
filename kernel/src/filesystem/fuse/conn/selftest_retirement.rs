@@ -109,6 +109,7 @@ fn cancel_domains() -> Result<bool, SystemError> {
                 && inner
                     .pending
                     .front()
+                    .and_then(super::QueueEntry::request)
                     .is_some_and(|r| r.unique == other_read.unique())
                 && inner.processing.len() == 1
                 && inner.processing.contains_key(&other_read.unique())
@@ -213,6 +214,7 @@ fn early_reply_last_owner() -> Result<bool, SystemError> {
             && inner
                 .pending
                 .iter()
+                .filter_map(super::QueueEntry::request)
                 .filter(|r| r.opcode == FUSE_DESTROY)
                 .count()
                 == 1
@@ -326,9 +328,109 @@ pub(super) fn run() -> Result<bool, SystemError> {
     let node = super::super::inode::FuseNode::new(Weak::new(), connection(), 1, 1, None, None, 0);
     Ok(node.check_writeback_pin()?
         && super::release::check_deferred_release()?
+        && super::daemon::check_device_forget_copy()?
         && super::super::fs::check_node_teardown()?
         && long_retirement_batch()
         && cancel_domains()?
         && early_reply_last_owner()?
         && last_owner_cache_contention()?)
+}
+
+// Two uncached aliases acquire two references to one unopened inode.
+// Eviction must return both even when the evicting task cannot allocate.
+pub(in crate::filesystem::fuse) fn unopened_lookup(
+    root: &Arc<super::super::inode::FuseNode>,
+) -> Result<bool, SystemError> {
+    use super::super::protocol::{
+        fuse_read_struct, FuseEntryOut, FuseForgetIn, FuseInHeader, FuseInitOut, FUSE_FORGET,
+        FUSE_INIT, FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION, FUSE_LOOKUP,
+        FUSE_MIN_READ_BUFFER,
+    };
+    let conn = root.conn();
+    let mut buf = alloc::vec![0; FUSE_MIN_READ_BUFFER];
+    let mut respond = |opcode, name: &[u8], payload: &[u8]| -> Result<(), SystemError> {
+        if !poll(|| conn.has_pending_requests()) {
+            return Err(SystemError::ETIMEDOUT);
+        }
+        let len = conn.read_request(true, &mut buf)?;
+        let input: FuseInHeader = fuse_read_struct(&buf[..len])?;
+        if input.opcode != opcode
+            || input.len as usize != len
+            || (opcode == FUSE_LOOKUP && &buf[size_of::<FuseInHeader>()..len] != name)
+        {
+            return Err(SystemError::EIO);
+        }
+        let len = size_of::<FuseOutHeader>() + payload.len();
+        let header = FuseOutHeader {
+            len: len as u32,
+            error: 0,
+            unique: input.unique,
+        };
+        buf[..size_of::<FuseOutHeader>()].copy_from_slice(fuse_pack_struct(&header));
+        buf[size_of::<FuseOutHeader>()..len].copy_from_slice(payload);
+        conn.write_reply(&buf[..len])?;
+        Ok(())
+    };
+    let mut init: FuseInitOut = fuse_read_struct(&[0; size_of::<FuseInitOut>()])?;
+    init.major = FUSE_KERNEL_VERSION;
+    init.minor = FUSE_KERNEL_MINOR_VERSION;
+    respond(FUSE_INIT, &[], fuse_pack_struct(&init))?;
+    let mut entry: FuseEntryOut = fuse_read_struct(&[0; size_of::<FuseEntryOut>()])?;
+    entry.nodeid = 42;
+    entry.attr.ino = 42;
+    entry.attr.mode = 0o100644;
+    entry.attr.nlink = 2;
+    entry.entry_valid = 60;
+    let dir = root.clone();
+    let worker = KernelThreadMechanism::create_and_run(
+        KernelThreadClosure::EmptyClosure((
+            Box::new(move || {
+                if !matches!(dir.lookup_name(b"missing"), Ok(None)) {
+                    return 1;
+                }
+                for name in [b"first".as_slice(), b"second"] {
+                    if !matches!(dir.lookup_name(name), Ok(Some(_))) {
+                        return 1;
+                    }
+                }
+                0
+            }),
+            (),
+        )),
+        "fuse-lookup".to_string(),
+    )
+    .ok_or(SystemError::ENOMEM)?;
+    let replies = (|| {
+        respond(FUSE_LOOKUP, b"missing\0", &[0; size_of::<FuseEntryOut>()])?;
+        respond(FUSE_LOOKUP, b"first\0", fuse_pack_struct(&entry))?;
+        respond(FUSE_LOOKUP, b"second\0", fuse_pack_struct(&entry))
+    })();
+    if replies.is_err() {
+        conn.abort();
+    }
+    let joined = KernelThreadMechanism::stop(&worker)?;
+    replies?;
+    if joined != 0 || conn.has_pending_requests() {
+        return Ok(false);
+    }
+    {
+        let _deny = denial::Scope::enter(true);
+        if !denial::probe_denied() {
+            return Ok(false);
+        }
+        root.drain_lookup_cache();
+        root.drain_lookup_cache();
+    }
+    if !conn.has_pending_requests() {
+        log::error!("No FORGET after evicting two unopened aliases");
+        return Ok(false);
+    }
+    let len = conn.read_request(true, &mut buf)?;
+    let header: FuseInHeader = fuse_read_struct(&buf[..len])?;
+    let debt: FuseForgetIn = fuse_read_struct(&buf[size_of::<FuseInHeader>()..len])?;
+    Ok(header.opcode == FUSE_FORGET
+        && header.nodeid == 42
+        && debt.nlookup == 2
+        && !conn.has_pending_requests()
+        && conn.lock_inner().forget_reserved == 0)
 }

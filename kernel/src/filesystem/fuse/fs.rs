@@ -28,7 +28,7 @@ use linkme::distributed_slice;
 
 use super::{
     conn::FuseConn,
-    inode::FuseNode,
+    inode::{FuseNode, LookupRef},
     private_data::{FuseFilePrivateData, FuseOpenLifetime},
     protocol::{fuse_read_struct, FuseStatfsOut, FUSE_ATTR_SUBMOUNT, FUSE_ROOT_ID, FUSE_STATFS},
     stats,
@@ -290,20 +290,20 @@ impl FuseFS {
         parent: Option<Arc<FuseNode>>,
         cached: Option<Metadata>,
     ) -> Result<Arc<FuseNode>, SystemError> {
-        self.get_or_create_node_with_generation(nodeid, parent, cached, None, 0, 0)
+        self.get_or_create_node_with_generation(nodeid, parent, cached, None, LookupRef::None, 0)
     }
 
-    pub fn get_or_create_node_with_generation(
+    pub(super) fn get_or_create_node_with_generation(
         self: &Arc<Self>,
         nodeid: u64,
         parent: Option<Arc<FuseNode>>,
         cached: Option<Metadata>,
         generation: Option<u64>,
-        lookup_refs: u64,
+        lookup: LookupRef<'_>,
         attr_flags: u32,
     ) -> Result<Arc<FuseNode>, SystemError> {
         if nodeid == self.root.nodeid() {
-            if parent.is_some() || lookup_refs != 0 {
+            if parent.is_some() || !matches!(lookup, LookupRef::None) {
                 return Err(SystemError::EIO);
             }
             return Ok(self.root.clone());
@@ -333,32 +333,31 @@ impl FuseFS {
                         // merge path.  Installing `cached` here would roll
                         // back locally authoritative writeback-cache fields
                         // before the caller gets a chance to preserve them.
-                        n.inc_lookup(lookup_refs);
+                        n.record_lookup(lookup);
                         return Ok(n);
                     }
                 } else {
                     n.set_parent_nodeid(parent_nodeid);
                     n.set_parent_if_absent(parent);
-                    n.inc_lookup(lookup_refs);
+                    n.record_lookup(lookup);
                     return Ok(n);
                 }
             } else {
                 nodes.active.remove(&nodeid);
             }
 
-            let n = FuseNode::new(
+            let n = FuseNode::new_with_lookup(
                 Arc::downgrade(self),
                 self.conn.clone(),
                 nodeid,
-                parent_nodeid,
-                parent,
+                (parent_nodeid, parent),
                 cached,
                 attr_flags,
+                lookup,
             );
             if let Some(gen) = generation {
                 n.set_generation(gen);
             }
-            n.inc_lookup(lookup_refs);
             nodes.active.insert(nodeid, Arc::downgrade(&n));
             n
         };
@@ -544,11 +543,26 @@ pub(super) fn check_node_teardown() -> Result<bool, SystemError> {
         .ok_or(SystemError::EINVAL)?;
     let root = fs.root_node();
     let owner = root.fuse_fs().ok_or(SystemError::EINVAL)?;
-    let old =
-        owner.get_or_create_node_with_generation(2, Some(root.clone()), None, Some(1), 1, 0)?;
+    if !super::conn::selftest_retirement::unopened_lookup(&root)? {
+        return Ok(false);
+    }
+    let old = owner.get_or_create_node_with_generation(
+        2,
+        Some(root.clone()),
+        None,
+        Some(1),
+        LookupRef::Unprepared,
+        0,
+    )?;
     let ticket = Arc::downgrade(&old.prepare_open_forget()?.ok_or(SystemError::EINVAL)?);
-    let current =
-        owner.get_or_create_node_with_generation(2, Some(root.clone()), None, Some(2), 0, 0)?;
+    let current = owner.get_or_create_node_with_generation(
+        2,
+        Some(root.clone()),
+        None,
+        Some(2),
+        LookupRef::None,
+        0,
+    )?;
     if !root.check_lookup_limit(&current) {
         return Ok(false);
     }

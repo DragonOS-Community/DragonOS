@@ -11,13 +11,14 @@ use system_error::SystemError;
 use crate::{
     arch::MMArch,
     filesystem::vfs::{DirectoryEntry, FileType, IndexNode},
+    libs::mutex::MutexGuard,
     mm::MemoryManagementArch,
 };
 
 use super::super::protocol::{
     fuse_read_struct, FuseDirent, FuseDirentPlus, FuseEntryOut, FuseOpenOut, FUSE_PARALLEL_DIROPS,
 };
-use super::{FuseLookupCacheEntry, FuseNode};
+use super::{FuseLookupCache, FuseLookupCacheEntry, FuseNode};
 
 impl FuseNode {
     const FUSE_NAME_MAX: usize = 1024;
@@ -106,10 +107,8 @@ impl FuseNode {
             return;
         }
         let deadline_ticks = Self::cache_deadline(valid, valid_nsec);
-        self.prune_expired_lookup_cache_lru();
-
         let removed = {
-            let mut cache = self.lookup_cache.lock();
+            let mut cache = self.lock_pruned_lookup_cache();
             if self.check_not_stale().is_err() || child.check_not_stale().is_err() {
                 return;
             }
@@ -195,36 +194,24 @@ impl FuseNode {
     }
 
     pub(super) fn lookup_cached_child(&self, name: &str) -> Option<Arc<FuseNode>> {
-        self.prune_expired_lookup_cache_lru();
-        let entry = self
-            .lookup_cache
-            .lock()
-            .entries
-            .as_mut()?
-            .get(name)
-            .cloned()?;
-        let now = Self::now_ticks();
-        if !Self::lookup_cache_entry_expired_or_stale(&entry, now) {
-            if entry.child.consume_readdirplus_init() {
-                self.advise_readdirplus();
-            }
-            return Some(entry.child);
+        let mut cache = self.lock_pruned_lookup_cache();
+        let entries = cache.entries.as_mut()?;
+        let entry = entries.get(name)?;
+        if Self::lookup_cache_entry_expired_or_stale(entry, Self::now_ticks()) {
+            // Remove the exact entry we checked. Descendants can only be
+            // drained after releasing the parent directory lock.
+            let removed = entries.pop(name)?;
+            drop(cache);
+            removed.child.clear_lookup_cache_tree();
+            return None;
         }
 
-        let removed = {
-            let mut cache = self.lookup_cache.lock();
-            let entries = cache.entries.as_mut()?;
-            let same_entry = entries.peek(name).is_some_and(|current| {
-                Arc::ptr_eq(&current.child, &entry.child)
-                    && current.generation == entry.generation
-                    && current.deadline_ticks == entry.deadline_ticks
-            });
-            same_entry.then(|| entries.pop(name)).flatten()
-        };
-        if let Some(removed) = removed {
-            Self::clear_removed_lookup_entries(vec![removed]);
+        let child = entry.child.clone();
+        drop(cache);
+        if child.consume_readdirplus_init() {
+            self.advise_readdirplus();
         }
-        None
+        Some(child)
     }
 
     pub(crate) fn purge_lookup_alias(&self, child: &Arc<FuseNode>) {
@@ -260,28 +247,31 @@ impl FuseNode {
     /// Reclaim expired entries from the LRU edge without scanning the cache or
     /// promoting live entries. A live oldest entry stops the best-effort pass;
     /// every named lookup still validates its target lazily.
-    fn prune_expired_lookup_cache_lru(&self) {
+    fn lock_pruned_lookup_cache(&self) -> MutexGuard<'_, FuseLookupCache> {
         let now = Self::now_ticks();
-        let removed = {
-            let mut cache = self.lookup_cache.lock();
-            let Some(entries) = cache.entries.as_mut() else {
-                return;
-            };
-            let mut removed = Vec::new();
-            for _ in 0..Self::LOOKUP_CACHE_PRUNE_BUDGET {
-                let Some((_name, entry)) = entries.peek_lru() else {
-                    break;
-                };
-                if !Self::lookup_cache_entry_expired_or_stale(entry, now) {
-                    break;
-                }
-                if let Some((_name, entry)) = entries.pop_lru() {
-                    removed.push(entry);
-                }
-            }
-            removed
+        let mut cache = self.lookup_cache.lock();
+        let Some(entries) = cache.entries.as_mut() else {
+            return cache;
         };
+        let mut removed = Vec::new();
+        for _ in 0..Self::LOOKUP_CACHE_PRUNE_BUDGET {
+            let Some((_name, entry)) = entries.peek_lru() else {
+                break;
+            };
+            if !Self::lookup_cache_entry_expired_or_stale(entry, now) {
+                break;
+            }
+            if let Some((_name, entry)) = entries.pop_lru() {
+                removed.push(entry);
+            }
+        }
+        // Only subtree cleanup requires dropping the parent lock.
+        if removed.is_empty() {
+            return cache;
+        }
+        drop(cache);
         Self::clear_removed_lookup_entries(removed);
+        self.lookup_cache.lock()
     }
 
     #[cfg(feature = "mm_selftest")]
@@ -390,7 +380,7 @@ impl FuseNode {
                 Some(parent),
                 Some(md.clone()),
                 Some(entry.generation),
-                1,
+                super::LookupRef::Unprepared,
                 entry.attr.flags,
             )?;
             consumed = true;
@@ -586,7 +576,7 @@ impl FuseNode {
             Some(parent),
             Some(md.clone()),
             Some(entry.generation),
-            1,
+            super::LookupRef::Unprepared,
             entry.attr.flags,
         )?;
         child.set_lookup_attr_flags(entry.attr.flags);

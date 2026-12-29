@@ -6,6 +6,7 @@ use alloc::sync::{Arc, Weak};
 use core::mem::{offset_of, size_of};
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use hashbrown::hash_map::Entry;
 use system_error::SystemError;
 
 use super::super::{
@@ -33,10 +34,10 @@ pub(super) enum ReleasePhase {
     Delivered(u32),
 }
 
-/// One ticket per opened inode. A daemon reply may run on the transport
+/// One ticket per inode with prepared lookup debt. A daemon reply may run on the transport
 /// thread, so retain only lookup debt there. Holding the inode would keep
 /// the connection alive and could run blocking DAX cleanup on that thread.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(in crate::filesystem::fuse) struct PreparedForget {
     conn: Weak<FuseConn>,
     request: Option<Arc<FuseRequest>>,
@@ -53,40 +54,51 @@ impl PreparedForget {
 
 impl Drop for PreparedForget {
     fn drop(&mut self) {
-        let Some(mut request) = self.request.take() else {
-            return;
-        };
         let Some(conn) = self.conn.upgrade() else {
             return;
         };
         let nlookup = self.nlookup.load(Ordering::Acquire);
         let nodeid = self.nodeid.load(Ordering::Relaxed);
-        let unique = request.unique;
-        let bytes = &mut Arc::get_mut(&mut request).unwrap().bytes;
-        let len = bytes.len();
-        let offset = offset_of!(FuseInHeader, nodeid);
-        bytes[offset..offset + size_of::<u64>()].copy_from_slice(&nodeid.to_ne_bytes());
-        bytes[size_of::<FuseInHeader>()..]
-            .copy_from_slice(fuse_pack_struct(&FuseForgetIn { nlookup }));
+        let len = size_of::<FuseInHeader>() + size_of::<FuseForgetIn>();
+        let unique;
         {
             let mut inner = conn.lock_inner();
             if !inner.connected || inner.teardown_started {
                 return;
             }
             inner.forget_reserved -= 1;
-            // Failed CREATE and concurrent preparation can leave unused tickets.
-            if nlookup == 0 || !inner.mounted || !inner.initialized {
+            let Some(nlookup) = core::num::NonZeroU64::new(nlookup) else {
+                return;
+            };
+            if !inner.mounted || !inner.initialized {
                 return;
             }
-            let queue = if conn.request_transport == FuseRequestTransport::VirtioFs {
-                &mut inner.hiprio_pending
+            if let Some(mut request) = self.request.take() {
+                unique = request.unique;
+                let bytes = &mut Arc::get_mut(&mut request).unwrap().bytes;
+                let offset = offset_of!(FuseInHeader, nodeid);
+                bytes[offset..offset + size_of::<u64>()].copy_from_slice(&nodeid.to_ne_bytes());
+                bytes[size_of::<FuseInHeader>()..].copy_from_slice(fuse_pack_struct(
+                    &FuseForgetIn {
+                        nlookup: nlookup.get(),
+                    },
+                ));
+                request.stats_mark_queued();
+                debug_assert!(inner.hiprio_pending.len() < inner.hiprio_pending.capacity());
+                inner.hiprio_pending.push_back(request);
             } else {
-                &mut inner.pending
-            };
-            request.stats_mark_queued();
+                debug_assert!(inner.pending.len() < inner.pending.capacity());
+                unique = conn.alloc_unique();
+                stats::on_fuse_queue_owner_acquired();
+                inner
+                    .pending
+                    .push_back(super::QueueEntry::Forget(super::DeviceForget {
+                        unique,
+                        nodeid,
+                        nlookup,
+                    }));
+            }
             stats::on_fuse_request_queued(len, true);
-            debug_assert!(queue.len() < queue.capacity());
-            queue.push_back(request);
         }
         conn.notify_request(unique, FUSE_FORGET, len, true, false);
     }
@@ -178,13 +190,14 @@ impl Drop for PreparedRelease {
             stats::on_fuse_request_queued(len, false);
             stats::on_fuse_processing_begin();
             debug_assert!(inner.pending.len() < inner.pending.capacity());
-            inner.pending.push_back(req);
+            inner.pending.push_back(super::QueueEntry::Request(req));
         }
         conn.notify_request(unique, opcode, len, false, false);
     }
 }
 
 impl FuseConnInner {
+    #[inline]
     pub(super) fn reserve_request(
         &mut self,
         hiprio: bool,
@@ -194,24 +207,26 @@ impl FuseConnInner {
         if hiprio == (transport == FuseRequestTransport::VirtioFs) {
             reserved += self.forget_reserved;
         }
-        let queue = if hiprio {
-            &mut self.hiprio_pending
+        if hiprio {
+            self.hiprio_pending.try_reserve(reserved + 1)
         } else {
-            &mut self.pending
-        };
-        queue
-            .try_reserve(reserved + 1)
-            .map_err(|_| SystemError::ENOMEM)
+            self.pending.try_reserve(reserved + 1)
+        }
+        .map_err(|_| SystemError::ENOMEM)
     }
 
-    pub(super) fn pop_ordinary(&mut self) -> Option<Arc<FuseRequest>> {
-        let request = self.pending.pop_front()?;
+    #[inline]
+    pub(super) fn pop_ordinary(&mut self) -> Option<super::QueueEntry> {
+        let entry = self.pending.pop_front()?;
+        let Some(request) = entry.request() else {
+            return Some(entry);
+        };
         if matches!(request.opcode, FUSE_RELEASE | FUSE_RELEASEDIR) {
             if let Some(state) = self.releases.get_mut(&request.unique) {
                 state.phase = ReleasePhase::Delivered(request.opcode);
             }
         }
-        Some(request)
+        Some(entry)
     }
 
     pub(super) fn retire_releases(&mut self) -> (usize, super::HashMap<u64, ReleaseState>) {
@@ -229,21 +244,25 @@ impl FuseConn {
     pub(in crate::filesystem::fuse) fn prepare_forget(
         self: &Arc<Self>,
     ) -> Result<Arc<PreparedForget>, SystemError> {
-        let request = self.build_request(
-            self.alloc_unique(),
-            FUSE_FORGET,
-            0,
-            &[0; size_of::<FuseForgetIn>()],
-            FuseRequestCred::nocreds(),
-            FuseReplyRouting::NoReply,
-        )?;
-        let mut ticket = Arc::try_new(PreparedForget {
-            conn: Arc::downgrade(self),
-            request: None,
-            nodeid: AtomicU64::new(0),
-            nlookup: AtomicU64::new(0),
-        })
-        .map_err(|_| SystemError::ENOMEM)?;
+        Arc::try_new(self.reserve_forget()?).map_err(|_| SystemError::ENOMEM)
+    }
+
+    pub(in crate::filesystem::fuse) fn reserve_forget(
+        self: &Arc<Self>,
+    ) -> Result<PreparedForget, SystemError> {
+        // Only virtiofs needs an asynchronously owned wire buffer.
+        let request = if self.request_transport == FuseRequestTransport::VirtioFs {
+            Some(self.build_request(
+                self.alloc_unique(),
+                FUSE_FORGET,
+                0,
+                &[0; size_of::<FuseForgetIn>()],
+                FuseRequestCred::nocreds(),
+                FuseReplyRouting::NoReply,
+            )?)
+        } else {
+            None
+        };
         let mut inner = self.lock_inner();
         if !inner.connected || inner.teardown_started {
             return Err(SystemError::ENOTCONN);
@@ -253,13 +272,18 @@ impl FuseConn {
             self.request_transport,
         )?;
         inner.forget_reserved += 1;
-        Arc::get_mut(&mut ticket).unwrap().request = Some(request);
-        Ok(ticket)
+        Ok(PreparedForget {
+            conn: Arc::downgrade(self),
+            request,
+            nodeid: AtomicU64::new(0),
+            nlookup: AtomicU64::new(0),
+        })
     }
 
     pub(in crate::filesystem::fuse) fn prepare_release(
         self: &Arc<Self>,
         open: u32,
+        forget: Option<Arc<PreparedForget>>,
     ) -> Result<PreparedRelease, SystemError> {
         let opcode = match open {
             FUSE_OPEN => FUSE_RELEASE,
@@ -288,7 +312,7 @@ impl FuseConn {
             unique,
             ReleaseState {
                 phase: ReleasePhase::Reserved,
-                forget: None,
+                forget,
             },
         );
         inner.release_reserved += 1;
@@ -302,12 +326,13 @@ impl FuseConn {
     pub(super) fn complete_release(&self, unique: u64, error: i32, payload: usize) -> bool {
         let (opcode, state) = {
             let mut inner = self.lock_inner();
-            let Some(ReleasePhase::Delivered(opcode)) =
-                inner.releases.get(&unique).map(|s| s.phase)
-            else {
+            let Entry::Occupied(entry) = inner.releases.entry(unique) else {
                 return false;
             };
-            (opcode, inner.releases.remove(&unique))
+            let ReleasePhase::Delivered(opcode) = entry.get().phase else {
+                return false;
+            };
+            (opcode, entry.remove())
         };
         let error = if payload == 0 {
             error
@@ -345,19 +370,30 @@ pub(super) fn check_deferred_release() -> Result<bool, SystemError> {
         inner.initialized = true;
     }
     let node = FuseNode::new(Weak::new(), conn.clone(), 11, 1, None, None, 0);
-    node.inc_lookup(1);
+    node.record_lookup(super::super::inode::LookupRef::Prepared(&mut Some(
+        conn.reserve_forget()?,
+    )));
+    #[cfg(feature = "mm_selftest")]
+    {
+        // Failed promotion must leave the private reservation retryable.
+        let _deny = crate::mm::oom::denial::Scope::enter(true);
+        if !matches!(node.prepare_open_forget(), Err(SystemError::ENOMEM)) {
+            return Ok(false);
+        }
+    }
+    if conn.lock_inner().forget_reserved != 1 {
+        return Ok(false);
+    }
     // An OPEN failure must not create a wire request or keep queue credit.
-    drop(conn.prepare_release(FUSE_OPEN)?);
+    drop(conn.prepare_release(FUSE_OPEN, None)?);
     if !conn.lock_inner().releases.is_empty() || conn.has_pending_requests() {
         return Ok(false);
     }
 
-    let mut ticket = conn.prepare_release(FUSE_OPEN)?;
-    ticket.retain_lookup(node.prepare_open_forget()?.ok_or(SystemError::EIO)?);
+    let mut ticket = conn.prepare_release(FUSE_OPEN, node.prepare_open_forget()?)?;
     ticket.arm(11, 41, 1);
     ticket.bind(node.clone());
-    let mut other = conn.prepare_release(FUSE_OPEN)?;
-    other.retain_lookup(node.prepare_open_forget()?.ok_or(SystemError::EIO)?);
+    let mut other = conn.prepare_release(FUSE_OPEN, node.prepare_open_forget()?)?;
     other.arm(11, 44, 1);
     node.inc_lookup(2);
     other.bind(node);
@@ -391,15 +427,15 @@ pub(super) fn check_deferred_release() -> Result<bool, SystemError> {
     let lifetime = Arc::new(FuseOpenLifetime::new(Some(ticket)));
     let first = lifetime.try_pin().ok_or(SystemError::EIO)?;
     let last = lifetime.try_pin().ok_or(SystemError::EIO)?;
-    let mut directory = conn.prepare_release(FUSE_OPENDIR)?;
+    let mut directory = conn.prepare_release(FUSE_OPENDIR, None)?;
     directory.arm(12, 42, 0);
-    let mut aborted = conn.prepare_release(FUSE_OPEN)?;
+    let mut aborted = conn.prepare_release(FUSE_OPEN, None)?;
     let orphan = FuseNode::new(Weak::new(), conn.clone(), 13, 1, None, None, 0);
     orphan.inc_lookup(1);
     aborted.retain_lookup(orphan.prepare_open_forget()?.ok_or(SystemError::EIO)?);
     aborted.arm(13, 43, 0);
     aborted.bind(orphan);
-    let mut late = conn.prepare_release(FUSE_OPEN)?;
+    let mut late = conn.prepare_release(FUSE_OPEN, None)?;
     late.arm(14, 45, 0);
 
     #[cfg(feature = "mm_selftest")]

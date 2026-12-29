@@ -4,9 +4,15 @@
 //! restricts recovery while a stacked caller may still hold FS/MM resources.
 
 use alloc::sync::Arc;
-use core::marker::PhantomData;
+use core::{
+    marker::PhantomData,
+    sync::atomic::{AtomicU8, Ordering},
+};
 
-use crate::process::{ProcessControlBlock, ProcessManager};
+use crate::{
+    libs::spinlock::SpinLock,
+    process::{ProcessControlBlock, ProcessManager},
+};
 
 use super::{object::ObjectAccount, MemoryAccount};
 
@@ -96,25 +102,40 @@ impl MemoryIoSource {
     }
 }
 
-#[derive(Clone, Debug)]
+const INACTIVE: u8 = 0;
+const ACTIVE: u8 = 1;
+const NOIO: u8 = 2;
+
+#[derive(Debug)]
 pub(crate) struct MemoryIoContext {
-    source: MemoryIoSource,
-    noio: bool,
+    source: SpinLock<Option<MemoryIoSource>>,
+    mode: AtomicU8,
+}
+
+impl MemoryIoContext {
+    pub(crate) fn new() -> Self {
+        Self {
+            source: SpinLock::new(None),
+            mode: AtomicU8::new(INACTIVE),
+        }
+    }
 }
 
 pub(super) fn source_for_task(task: &ProcessControlBlock) -> Option<MemoryIoSource> {
-    task.memory_io_context
-        .lock_irqsave()
-        .as_ref()
-        .map(|context| context.source.clone())
+    let context = &task.memory_io_context;
+    if context.mode.load(Ordering::Acquire) == INACTIVE {
+        return None;
+    }
+    // A remote task may have changed or retired its source since the load.
+    context.source.lock_irqsave().clone()
 }
 
 pub(crate) fn noio_active() -> bool {
     ProcessManager::current_pcb()
         .memory_io_context
-        .lock_irqsave()
-        .as_ref()
-        .is_some_and(|context| context.noio)
+        .mode
+        .load(Ordering::Acquire)
+        == NOIO
 }
 
 /// Scoped task-local state must retire on the entering task, in nesting order.
@@ -122,7 +143,8 @@ pub(crate) fn noio_active() -> bool {
 #[must_use]
 pub(crate) struct MemoryIoScope {
     task: Arc<ProcessControlBlock>,
-    previous: Option<MemoryIoContext>,
+    previous: Option<MemoryIoSource>,
+    previous_mode: u8,
     _task_local: PhantomData<*mut ()>,
 }
 
@@ -133,14 +155,23 @@ impl MemoryIoScope {
 
     fn install(source: MemoryIoSource, noio: bool) -> Self {
         let task = ProcessManager::current_pcb();
-        let previous = {
-            let mut slot = task.memory_io_context.lock_irqsave();
-            let noio = noio || slot.as_ref().is_some_and(|context| context.noio);
-            slot.replace(MemoryIoContext { source, noio })
+        let context = &task.memory_io_context;
+        let (previous, previous_mode) = {
+            let mut slot = context.source.lock_irqsave();
+            let previous_mode = context.mode.load(Ordering::Relaxed);
+            let previous = slot.replace(source);
+            let mode = if noio || previous_mode == NOIO {
+                NOIO
+            } else {
+                ACTIVE
+            };
+            context.mode.store(mode, Ordering::Release);
+            (previous, previous_mode)
         };
         Self {
             task,
             previous,
+            previous_mode,
             _task_local: PhantomData,
         }
     }
@@ -149,8 +180,11 @@ impl MemoryIoScope {
 impl Drop for MemoryIoScope {
     fn drop(&mut self) {
         let retired = {
-            let mut slot = self.task.memory_io_context.lock_irqsave();
-            core::mem::replace(&mut *slot, self.previous.take())
+            let context = &self.task.memory_io_context;
+            let mut slot = context.source.lock_irqsave();
+            let retired = core::mem::replace(&mut *slot, self.previous.take());
+            context.mode.store(self.previous_mode, Ordering::Release);
+            retired
         };
         // Last owner destruction must not occur under the task state lock.
         drop(retired);

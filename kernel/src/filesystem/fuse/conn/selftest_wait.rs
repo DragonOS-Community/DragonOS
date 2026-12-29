@@ -17,6 +17,9 @@ use alloc::{boxed::Box, string::ToString};
 
 #[derive(Clone, Copy)]
 enum Case {
+    DeviceRead,
+    DeviceDisconnected,
+    DeviceInterrupted,
     Ready,
     Error,
     Disconnected,
@@ -35,6 +38,13 @@ enum Case {
 }
 
 impl Case {
+    fn device(self) -> bool {
+        matches!(
+            self,
+            Self::DeviceRead | Self::DeviceDisconnected | Self::DeviceInterrupted
+        )
+    }
+
     fn request(self) -> bool {
         matches!(
             self,
@@ -64,6 +74,7 @@ impl Case {
         matches!(
             self,
             Self::Interrupted
+                | Self::DeviceInterrupted
                 | Self::CreditInterrupted
                 | Self::CreditOrdinarySignal
                 | Self::InitOrdinarySignal
@@ -110,7 +121,18 @@ fn case(
     let background = FuseBackgroundState::new();
     background.configure(1, 1);
     let mut credit = background.acquire(false)?;
-    let conn = FuseConn::new_for_virtiofs(8192, 8192);
+    use super::super::protocol::{fuse_read_struct, FuseInHeader, FUSE_MIN_READ_BUFFER};
+    let conn = if kind.device() {
+        let conn = FuseConn::new();
+        {
+            let mut inner = conn.lock_inner();
+            inner.mounted = true;
+            inner.initialized = true;
+        }
+        conn
+    } else {
+        FuseConn::new_for_virtiofs(8192, 8192)
+    };
     // Use the same initially valid root attributes as a newly mounted FUSE fs.
     let directory = matches!(kind, Case::InitDirectoryLookup).then(|| {
         use crate::filesystem::{
@@ -208,13 +230,22 @@ fn case(
                     .sig_block_mut()
                     .remove(Signal::SIGUSR1.into_sigset());
                 current.recalc_sigpending();
+                let mut buf = kind.device().then(|| alloc::vec![0; FUSE_MIN_READ_BUFFER]);
                 let ok = {
                     // Protocol interruption constructs an INTERRUPT packet;
                     // raw waits below separately verify heap-denied sleeping.
                     let allow_allocations = kind.request() || matches!(kind, Case::InitOrdinarySignal | Case::InitDirectoryLookup);
                     let _scope = denial::Scope::enter(!allow_allocations);
                     let before = allow_allocations || denial::probe_denied();
-                    let outcome = if let Some(dir) = &worker_directory {
+                    let outcome = if let Some(buf) = buf.as_mut() {
+                        match (kind, worker_conn.read_request(false, buf)) {
+                            (Case::DeviceRead, Ok(n)) => fuse_read_struct::<FuseInHeader>(&buf[..n])
+                                .is_ok_and(|h| h.opcode == FUSE_FORGET && h.nodeid == 42),
+                            (Case::DeviceDisconnected, Err(SystemError::ENOTCONN))
+                            | (Case::DeviceInterrupted, Err(SystemError::ERESTARTSYS)) => true,
+                            _ => false,
+                        }
+                    } else if let Some(dir) = &worker_directory {
                         matches!(dir.lookup_name(b"cold"), Err(SystemError::ENOTCONN))
                     } else if matches!(kind, Case::InitOrdinarySignal) {
                         worker_conn.wait_initialized().is_ok()
@@ -315,6 +346,12 @@ fn case(
                 let slept = poll(|| {
                     (if matches!(kind, Case::InitOrdinarySignal | Case::InitDirectoryLookup) {
                         !publisher_conn.init_wait.is_empty()
+                    } else if kind.device() {
+                        publisher_conn
+                            .lock_inner()
+                            .reader
+                            .as_ref()
+                            .is_some_and(|r| Arc::ptr_eq(r, &target))
                     } else {
                         resource_wait::is_waiting_for_resource_for_test(&target, key)
                     }) && target.sched_info().state().is_blocked()
@@ -322,6 +359,25 @@ fn case(
                 });
                 publisher_observed.store(slept, Ordering::Release);
                 match kind {
+                    Case::DeviceRead => match publisher_conn.reserve_forget() {
+                        Ok(forget) => forget.finish(42, 1),
+                        Err(_) => {
+                            publisher_rescued.store(true, Ordering::Release);
+                            publisher_conn.disconnect_requests();
+                        }
+                    },
+                    Case::DeviceDisconnected => {
+                        // Join the first reader so disconnect must wake both
+                        // the connection slot and the overflow queue.
+                        let mut buf = alloc::vec![0; FUSE_MIN_READ_BUFFER];
+                        let _scope = denial::Scope::enter(true);
+                        if !matches!(
+                            publisher_conn.read_request(false, &mut buf),
+                            Err(SystemError::ENOTCONN)
+                        ) {
+                            publisher_rescued.store(true, Ordering::Release);
+                        }
+                    }
                     Case::Ready => {
                         publisher_pending.complete_read_pages_direct(17);
                     }
@@ -412,7 +468,8 @@ fn case(
                             }
                         }
                     }
-                    Case::Interrupted
+                    Case::DeviceInterrupted
+                    | Case::Interrupted
                     | Case::CreditInterrupted
                     | Case::CreditOrdinarySignal
                     | Case::Uninterruptible => {
@@ -466,6 +523,24 @@ fn case(
     };
     let woke =
         ProcessManager::wakeup(&publisher).is_ok() && ProcessManager::wakeup(&waiter).is_ok();
+    if matches!(kind, Case::DeviceDisconnected) {
+        if !woke
+            || !poll(|| {
+                resource_wait::is_waiting_for_resource_for_test(&publisher, conn.read_wait.key())
+                    && publisher.sched_info().state().is_blocked()
+                    && !publisher.sched_info().is_running()
+            })
+        {
+            rescued.store(true, Ordering::Release);
+        }
+        conn.disconnect_requests();
+        if !poll(|| {
+            !resource_wait::is_waiting_for_resource_for_test(&publisher, conn.read_wait.key())
+        }) {
+            rescued.store(true, Ordering::Release);
+            let _ = ProcessManager::wakeup(&publisher);
+        }
+    }
     let completed = woke
         && completion
             .wait_for_completion_timeout((15 * HZ) as i64)
@@ -568,6 +643,9 @@ pub(super) fn run() -> Result<bool, SystemError> {
         return Ok(false);
     };
     for kind in [
+        Case::DeviceRead,
+        Case::DeviceDisconnected,
+        Case::DeviceInterrupted,
         Case::Ready,
         Case::Error,
         Case::Disconnected,

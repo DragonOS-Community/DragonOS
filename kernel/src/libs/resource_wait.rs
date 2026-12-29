@@ -573,10 +573,15 @@ impl ResourceWaitQueue {
         self.wait(WaitMode::Uninterruptible, condition)
     }
 
+    /// Advisory only. Registration can race the observation.
+    pub(crate) fn has_waiters(&self) -> bool {
+        self.waiters.load(Ordering::Acquire) != 0
+    }
+
     fn notify(&self, all: bool) {
         // Pair state release -> count with registration -> barrier -> predicate.
         fence(Ordering::SeqCst);
-        if self.waiters.load(Ordering::Acquire) != 0 {
+        if self.has_waiters() {
             notify_registered(self.key(), all);
         }
     }

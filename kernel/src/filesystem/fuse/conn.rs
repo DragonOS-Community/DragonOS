@@ -22,10 +22,10 @@ use crate::{
         mutex::Mutex,
         resource_wait::{self, ResourceWaitQueue, WaitMode},
         spinlock::SpinLock,
-        wait_queue::{WaitQueue, Waiter},
+        wait_queue::WaitQueue,
     },
     mm::MemoryManagementArch,
-    process::ProcessManager,
+    process::{ProcessControlBlock, ProcessManager},
 };
 
 use super::virtiofs::dax::{
@@ -72,30 +72,6 @@ pub(super) mod retirement;
 pub(crate) use request::BackgroundReadPagesCtx;
 pub(crate) use request::FuseDaxRequestOutcome;
 use retirement::{remove_requests, Retired};
-
-fn wait_with_recheck<T, F>(waitq: &WaitQueue, mut check: F) -> Result<T, SystemError>
-where
-    F: FnMut() -> Result<Option<T>, SystemError>,
-{
-    if let Some(v) = check()? {
-        return Ok(v);
-    }
-
-    loop {
-        let (waiter, waker) = Waiter::new_pair();
-        waitq.register_waker(waker.clone())?;
-
-        if let Some(v) = check()? {
-            waitq.remove_waker(&waker);
-            return Ok(v);
-        }
-
-        if let Err(e) = waiter.wait(true) {
-            waitq.remove_waker(&waker);
-            return Err(e);
-        }
-    }
-}
 
 #[derive(Debug)]
 struct FuseBridgeWake {
@@ -807,6 +783,8 @@ impl Default for FuseInitNegotiated {
 
 #[derive(Debug)]
 struct FuseConnInner {
+    // Keep the first sleeping device reader beside the FIFO it waits for.
+    reader: Option<Arc<ProcessControlBlock>>,
     connected: bool,
     mounted: bool,
     initialized: bool,
@@ -870,7 +848,7 @@ pub struct FuseConn {
     next_unique: AtomicU64,
     attr_epoch: AtomicU64,
     dev_count: AtomicUsize,
-    read_wait: WaitQueue,
+    read_wait: ResourceWaitQueue,
     init_wait: WaitQueue,
     bridge_wake: FuseBridgeWake,
     epitems: EPollItemList,
@@ -985,6 +963,7 @@ impl FuseConn {
         Arc::new(Self {
             request_transport,
             inner: resource_wait::ResourceMutex::new(FuseConnInner {
+                reader: None,
                 connected: true,
                 mounted: false,
                 initialized: false,
@@ -1022,7 +1001,7 @@ impl FuseConn {
             next_unique: AtomicU64::new(2),
             attr_epoch: AtomicU64::new(1),
             dev_count: AtomicUsize::new(1),
-            read_wait: WaitQueue::default(),
+            read_wait: ResourceWaitQueue::new(),
             init_wait: WaitQueue::default(),
             bridge_wake: FuseBridgeWake::new(),
             epitems: EPollItemList::default(),
@@ -1634,7 +1613,7 @@ impl FuseConn {
     fn disconnect_requests(&self) {
         self.begin_dax_quiesce();
         self.background.disconnect();
-        let (processing, pending, hiprio_pending, aborted, unused, (releases, owners)) = {
+        let (processing, pending, hiprio_pending, aborted, unused, (releases, owners), reader) = {
             let mut g = self.lock_inner();
             if !g.connected {
                 return;
@@ -1660,6 +1639,7 @@ impl FuseConn {
                 pending_noreply_count,
                 g.unused_dir_forget.take(),
                 g.retire_releases(),
+                g.reader.take(),
             )
         };
         stats::on_fuse_requests_aborted(processing.len() + aborted + releases);
@@ -1669,7 +1649,10 @@ impl FuseConn {
         for (_, p) in processing {
             p.complete_disconnected(SystemError::ENOTCONN);
         }
-        self.read_wait.wakeup(None);
+        if let Some(reader) = reader {
+            let _ = ProcessManager::wakeup(&reader);
+        }
+        self.read_wait.notify_all();
         self.wake_bridge(stats::VirtioFsBridgeWakeSource::Disconnect);
         self.init_wait.wakeup(None);
         let _ = EventPoll::wakeup_epoll(

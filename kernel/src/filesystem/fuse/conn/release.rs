@@ -225,9 +225,10 @@ impl Drop for DirectoryForgets<'_> {
             inner.pending.push_back(super::QueueEntry::Request(req));
         }
         stats::on_fuse_request_queued(len, true);
+        let reader = inner.reader.take();
         drop(inner);
         self.conn
-            .notify_request(unique, FUSE_BATCH_FORGET, len, true, false);
+            .notify_request(reader, unique, FUSE_BATCH_FORGET, len, true, false);
     }
 }
 
@@ -247,7 +248,7 @@ impl Drop for PreparedForget {
         let nodeid = self.nodeid.load(Ordering::Relaxed);
         let len = size_of::<FuseInHeader>() + size_of::<FuseForgetIn>();
         let unique;
-        {
+        let reader = {
             let mut inner = conn.lock_inner();
             if !inner.connected || inner.teardown_started {
                 return;
@@ -285,8 +286,9 @@ impl Drop for PreparedForget {
                     }));
             }
             stats::on_fuse_request_queued(len, true);
-        }
-        conn.notify_request(unique, FUSE_FORGET, len, true, false);
+            inner.reader.take()
+        };
+        conn.notify_request(reader, unique, FUSE_FORGET, len, true, false);
     }
 }
 
@@ -358,7 +360,7 @@ impl Drop for PreparedRelease {
         };
         let req = self.request.take().unwrap();
         let (unique, opcode, len) = (req.unique, req.opcode, req.bytes.len());
-        {
+        let reader = {
             let mut inner = conn.lock_inner();
             // Disconnect and unmount retire the entire table atomically.
             if !inner.connected || inner.teardown_started {
@@ -377,8 +379,9 @@ impl Drop for PreparedRelease {
             stats::on_fuse_processing_begin();
             debug_assert!(inner.pending.len() < inner.pending.capacity());
             inner.pending.push_back(super::QueueEntry::Request(req));
-        }
-        conn.notify_request(unique, opcode, len, false, false);
+            inner.reader.take()
+        };
+        conn.notify_request(reader, unique, opcode, len, false, false);
     }
 }
 

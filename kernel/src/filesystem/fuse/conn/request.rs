@@ -769,7 +769,7 @@ impl FuseConn {
             no_reply,
             pending_state.is_none() && opcode != FUSE_INTERRUPT
         );
-        {
+        let reader = {
             let mut g = self.lock_inner();
             if !g.connected {
                 return Err(SystemError::ENOTCONN);
@@ -798,14 +798,23 @@ impl FuseConn {
                 pending.mark_processing_owner();
                 g.processing.insert(unique, pending);
             }
-        }
+            g.reader.take()
+        };
 
-        self.notify_request(unique, opcode, req_len, no_reply, wait_after_publish);
+        self.notify_request(
+            reader,
+            unique,
+            opcode,
+            req_len,
+            no_reply,
+            wait_after_publish,
+        );
         Ok(())
     }
 
     pub(super) fn notify_request(
         &self,
+        reader: Option<Arc<super::ProcessControlBlock>>,
         unique: u64,
         opcode: u32,
         req_len: usize,
@@ -815,7 +824,7 @@ impl FuseConn {
         trace::trace_fuse_request_queue(unique, opcode, req_len as u64, no_reply as u8);
         match self.request_transport {
             FuseRequestTransport::Device => {
-                self.read_wait.wakeup(None);
+                self.wake_device_reader(reader);
                 let _ = EventPoll::wakeup_epoll(
                     &self.epitems,
                     EPollEventType::EPOLLIN | EPollEventType::EPOLLRDNORM,

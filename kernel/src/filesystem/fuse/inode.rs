@@ -59,6 +59,8 @@ pub(super) enum LookupRef<'a> {
     None,
     Unprepared,
     Prepared(&'a mut Option<PreparedForget>),
+    /// LINK adds a name without changing an existing inode's parent.
+    HardLink(&'a mut Option<PreparedForget>),
 }
 
 // An unopened inode is the sole owner. Only a RELEASE needs to keep
@@ -415,7 +417,7 @@ impl FuseNode {
         let (count, forget) = match lookup {
             LookupRef::None => (0, None),
             LookupRef::Unprepared => (1, None),
-            LookupRef::Prepared(ticket) => (
+            LookupRef::Prepared(ticket) | LookupRef::HardLink(ticket) => (
                 1,
                 Some(ForgetOwner::Private(
                     ticket.take().expect("lookup transfers its credit once"),
@@ -1477,7 +1479,7 @@ impl FuseNode {
         match lookup {
             LookupRef::None => return,
             LookupRef::Unprepared => {}
-            LookupRef::Prepared(ticket) => {
+            LookupRef::Prepared(ticket) | LookupRef::HardLink(ticket) => {
                 self.forget.lock_irqsave().get_or_insert_with(|| {
                     ForgetOwner::Private(ticket.take().expect("lookup transfers its credit once"))
                 });

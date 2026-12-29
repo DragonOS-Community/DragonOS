@@ -7,7 +7,7 @@ use crate::{
         ramfs::RamFS,
         vfs::{
             mount::{MountFlags, SuperBlockState},
-            FileSystem,
+            FileSystem, IndexNode,
         },
     },
     mm::oom::denial,
@@ -344,7 +344,7 @@ pub(in crate::filesystem::fuse) fn unopened_lookup(
     use super::super::protocol::{
         fuse_read_struct, FuseEntryOut, FuseForgetIn, FuseInHeader, FuseInitOut, FUSE_FORGET,
         FUSE_INIT, FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION, FUSE_LOOKUP,
-        FUSE_MIN_READ_BUFFER,
+        FUSE_MIN_READ_BUFFER, FUSE_SYMLINK,
     };
     let conn = root.conn();
     let mut buf = alloc::vec![0; FUSE_MIN_READ_BUFFER];
@@ -393,7 +393,16 @@ pub(in crate::filesystem::fuse) fn unopened_lookup(
                         return 1;
                     }
                 }
-                0
+                if dir.symlink("third", "first").is_err() {
+                    return 1;
+                }
+                // A reply of the wrong type must not produce a FORGET.
+                i32::from(!matches!(
+                    dir.symlink("invalid", "first"),
+                    Err(crate::mm::allocation::MemoryAllocationError::System(
+                        SystemError::EIO
+                    ))
+                ))
             }),
             (),
         )),
@@ -403,7 +412,16 @@ pub(in crate::filesystem::fuse) fn unopened_lookup(
     let replies = (|| {
         respond(FUSE_LOOKUP, b"missing\0", &[0; size_of::<FuseEntryOut>()])?;
         respond(FUSE_LOOKUP, b"first\0", fuse_pack_struct(&entry))?;
-        respond(FUSE_LOOKUP, b"second\0", fuse_pack_struct(&entry))
+        respond(FUSE_LOOKUP, b"second\0", fuse_pack_struct(&entry))?;
+        entry.nodeid = 43;
+        entry.attr.ino = 43;
+        entry.attr.mode = 0o120777;
+        entry.attr.nlink = 1;
+        respond(FUSE_SYMLINK, &[], fuse_pack_struct(&entry))?;
+        entry.nodeid = 44;
+        entry.attr.ino = 44;
+        entry.attr.mode = 0o100644;
+        respond(FUSE_SYMLINK, &[], fuse_pack_struct(&entry))
     })();
     if replies.is_err() {
         conn.abort();
@@ -421,16 +439,22 @@ pub(in crate::filesystem::fuse) fn unopened_lookup(
         root.drain_lookup_cache();
         root.drain_lookup_cache();
     }
-    if !conn.has_pending_requests() {
-        log::error!("No FORGET after evicting two unopened aliases");
-        return Ok(false);
+    // Cache iteration order is unspecified. The aliases share a single
+    // return request, while the unopened symlink has its own reference.
+    let mut seen = [false; 2];
+    for _ in 0..2 {
+        if !conn.has_pending_requests() {
+            log::error!("Missing unopened FUSE reference return: {seen:?}");
+            return Ok(false);
+        }
+        let len = conn.read_request(true, &mut buf)?;
+        let header: FuseInHeader = fuse_read_struct(&buf[..len])?;
+        let debt: FuseForgetIn = fuse_read_struct(&buf[size_of::<FuseInHeader>()..len])?;
+        match (header.opcode, header.nodeid, debt.nlookup) {
+            (FUSE_FORGET, 42, 2) => seen[0] = true,
+            (FUSE_FORGET, 43, 1) => seen[1] = true,
+            _ => return Ok(false),
+        }
     }
-    let len = conn.read_request(true, &mut buf)?;
-    let header: FuseInHeader = fuse_read_struct(&buf[..len])?;
-    let debt: FuseForgetIn = fuse_read_struct(&buf[size_of::<FuseInHeader>()..len])?;
-    Ok(header.opcode == FUSE_FORGET
-        && header.nodeid == 42
-        && debt.nlookup == 2
-        && !conn.has_pending_requests()
-        && conn.lock_inner().forget_reserved == 0)
+    Ok(seen == [true; 2] && !conn.has_pending_requests() && conn.lock_inner().forget_reserved == 0)
 }

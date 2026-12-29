@@ -320,25 +320,20 @@ impl FuseFS {
                 return Err(SystemError::ESHUTDOWN);
             }
             if let Some(n) = nodes.active.get(&nodeid).and_then(Weak::upgrade) {
-                if let Some(gen) = generation {
-                    if Self::should_retire_node(&n, Some(gen), cached.as_ref()) {
-                        nodes.retire(&n);
-                        stale_node = Some(n);
-                    } else {
-                        n.set_generation(gen);
-                        n.set_parent_nodeid(parent_nodeid);
-                        n.set_parent_if_absent(parent);
-                        // Attribute replies for an existing inode must be
-                        // installed by the caller through its daemon-attribute
-                        // merge path.  Installing `cached` here would roll
-                        // back locally authoritative writeback-cache fields
-                        // before the caller gets a chance to preserve them.
-                        n.record_lookup(lookup);
-                        return Ok(n);
-                    }
+                if generation.is_some() && Self::should_retire_node(&n, generation, cached.as_ref())
+                {
+                    nodes.retire(&n);
+                    stale_node = Some(n);
                 } else {
-                    n.set_parent_nodeid(parent_nodeid);
+                    if let Some(gen) = generation {
+                        n.set_generation(gen);
+                    }
+                    if !matches!(lookup, LookupRef::HardLink(_)) {
+                        n.set_parent_nodeid(parent_nodeid);
+                    }
                     n.set_parent_if_absent(parent);
+                    // The caller merges daemon attributes without replacing
+                    // locally authoritative writeback-cache fields.
                     n.record_lookup(lookup);
                     return Ok(n);
                 }
@@ -358,76 +353,6 @@ impl FuseFS {
             if let Some(gen) = generation {
                 n.set_generation(gen);
             }
-            nodes.active.insert(nodeid, Arc::downgrade(&n));
-            n
-        };
-        if let Some(stale_node) = stale_node {
-            Self::retire_stale_node(stale_node);
-        }
-        Ok(node)
-    }
-
-    pub(crate) fn get_or_create_node_for_link(
-        self: &Arc<Self>,
-        nodeid: u64,
-        parent: Option<Arc<FuseNode>>,
-        cached: Option<Metadata>,
-        generation: Option<u64>,
-        lookup_refs: u64,
-        attr_flags: u32,
-    ) -> Result<Arc<FuseNode>, SystemError> {
-        if nodeid == self.root.nodeid() {
-            if parent.is_some() || lookup_refs != 0 {
-                return Err(SystemError::EIO);
-            }
-            return Ok(self.root.clone());
-        }
-        let parent_nodeid = parent
-            .as_ref()
-            .map(|node| node.nodeid())
-            .unwrap_or(FUSE_ROOT_ID);
-
-        let mut stale_node = None;
-        let node = {
-            let mut nodes = self.nodes.lock();
-            if self.state.load(Ordering::Acquire) != Self::STATE_ACTIVE {
-                return Err(SystemError::ESHUTDOWN);
-            }
-            if let Some(n) = nodes.active.get(&nodeid).and_then(Weak::upgrade) {
-                if let Some(gen) = generation {
-                    if Self::should_retire_node(&n, Some(gen), cached.as_ref()) {
-                        nodes.retire(&n);
-                        stale_node = Some(n);
-                    } else {
-                        n.set_generation(gen);
-                        n.set_parent_if_absent(parent);
-                        // See get_or_create_node_with_generation(): callers own
-                        // daemon-attribute merging for reused inode identities.
-                        n.inc_lookup(lookup_refs);
-                        return Ok(n);
-                    }
-                } else {
-                    n.set_parent_if_absent(parent);
-                    n.inc_lookup(lookup_refs);
-                    return Ok(n);
-                }
-            } else {
-                nodes.active.remove(&nodeid);
-            }
-
-            let n = FuseNode::new(
-                Arc::downgrade(self),
-                self.conn.clone(),
-                nodeid,
-                parent_nodeid,
-                parent,
-                cached,
-                attr_flags,
-            );
-            if let Some(gen) = generation {
-                n.set_generation(gen);
-            }
-            n.inc_lookup(lookup_refs);
             nodes.active.insert(nodeid, Arc::downgrade(&n));
             n
         };
@@ -500,13 +425,17 @@ impl FuseFS {
                 pinned.push(node);
             }
         }
-        for node in pinned.iter() {
-            if let Err(error) = node.dax_teardown() {
-                log::warn!(
-                    "fuse: failed to tear down DAX mappings for node {}: {:?}",
-                    node.nodeid(),
-                    error
-                );
+        // The mount mode is immutable. A non-DAX connection cannot
+        // own mappings, even if a live node has already been retired.
+        if self.conn.dax_mode() != super::virtiofs::dax::DaxMountMode::Never {
+            for node in pinned.iter() {
+                if let Err(error) = node.dax_teardown() {
+                    log::warn!(
+                        "fuse: failed to tear down DAX mappings for node {}: {:?}",
+                        node.nodeid(),
+                        error
+                    );
+                }
             }
         }
         for node in pinned.iter() {

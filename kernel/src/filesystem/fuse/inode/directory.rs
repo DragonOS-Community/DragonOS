@@ -10,7 +10,7 @@ use system_error::SystemError;
 
 use crate::{
     arch::MMArch,
-    filesystem::vfs::{DirectoryEntry, FileType, IndexNode},
+    filesystem::vfs::{DirectoryEntry, FileType, IndexNode, Metadata},
     libs::mutex::MutexGuard,
     mm::MemoryManagementArch,
 };
@@ -500,9 +500,18 @@ impl FuseNode {
         Ok(last_off)
     }
 
+    // Directory operations and LINK only need the type. Avoid copying the
+    // whole inode on a valid cache hit, but keep the mount access check.
+    pub(super) fn entry_type(&self) -> Result<FileType, SystemError> {
+        self.conn.check_allow_current_process()?;
+        if let Some(kind) = self.with_valid_cached_metadata(|md| md.file_type) {
+            return Ok(kind);
+        }
+        Ok(self.fetch_attr()?.file_type)
+    }
+
     pub(super) fn ensure_dir(&self) -> Result<(), SystemError> {
-        let md = self.cached_or_fetch_metadata()?;
-        if md.file_type != FileType::Dir {
+        if self.entry_type()? != FileType::Dir {
             return Err(SystemError::ENOTDIR);
         }
         Ok(())
@@ -521,15 +530,36 @@ impl FuseNode {
         Ok((entry, open_out))
     }
 
-    pub(super) fn create_node_from_entry(
-        &self,
+    // As in Linux create_new_entry, a malformed reply transfers no lookup.
+    // Only failure to install an otherwise valid entry requires rollback.
+    pub(super) fn new_entry_metadata(
         entry: &FuseEntryOut,
-        name: Option<&str>,
+        expected_type: FileType,
+    ) -> Result<Metadata, SystemError> {
+        if entry.nodeid == super::FUSE_ROOT_ID {
+            return Err(SystemError::EIO);
+        }
+        Self::metadata_from_valid_entry(entry, SystemError::EIO, Some(expected_type))
+    }
+
+    // These operations return one lookup without an open handle. Reserve
+    // its return before the daemon can commit a namespace change.
+    pub(super) fn request_new_entry(
+        &self,
+        opcode: u32,
+        payload: &[u8],
+        name: &str,
         expected_type: FileType,
     ) -> Result<Arc<dyn IndexNode>, SystemError> {
-        let result = self.consume_entry(entry, name, expected_type);
-        if result.is_err() && entry.nodeid != 0 {
-            let _ = self.conn.queue_forget(entry.nodeid, 1);
+        let mut forget = Some(self.conn.reserve_forget()?);
+        let reply = self.conn.request(opcode, self.nodeid, payload)?;
+        let entry: FuseEntryOut = fuse_read_struct(&reply)?;
+        let md = Self::new_entry_metadata(&entry, expected_type)?;
+        let result = self.consume_entry(&entry, name, md, super::LookupRef::Prepared(&mut forget));
+        if result.is_err() {
+            if let Some(ticket) = forget {
+                ticket.finish(entry.nodeid, 1);
+            }
         }
         result.map(|child| child as Arc<dyn IndexNode>)
     }
@@ -543,7 +573,9 @@ impl FuseNode {
         release: &super::super::conn::PreparedRelease,
         ticket: Arc<super::PreparedForget>,
     ) -> Result<Arc<FuseNode>, SystemError> {
-        match self.consume_entry(entry, Some(name), FileType::File) {
+        let result = Self::metadata_from_valid_entry(entry, SystemError::EIO, Some(FileType::File))
+            .and_then(|md| self.consume_entry(entry, name, md, super::LookupRef::Unprepared));
+        match result {
             Ok(node) => {
                 release.retain_lookup(node.install_forget(ticket));
                 Ok(node)
@@ -561,11 +593,11 @@ impl FuseNode {
     fn consume_entry(
         &self,
         entry: &FuseEntryOut,
-        name: Option<&str>,
-        expected_type: FileType,
+        name: &str,
+        md: Metadata,
+        lookup: super::LookupRef<'_>,
     ) -> Result<Arc<FuseNode>, SystemError> {
         self.check_not_stale()?;
-        let md = Self::metadata_from_valid_entry(entry, SystemError::EIO, Some(expected_type))?;
         if entry.nodeid == self.nodeid {
             return Err(SystemError::EIO);
         }
@@ -576,20 +608,18 @@ impl FuseNode {
             Some(parent),
             Some(md.clone()),
             Some(entry.generation),
-            super::LookupRef::Unprepared,
+            lookup,
             entry.attr.flags,
         )?;
         child.set_lookup_attr_flags(entry.attr.flags);
-        if let Some(name) = name {
-            child.set_dname(name);
-            self.cache_lookup_child(
-                name,
-                &child,
-                entry.generation,
-                entry.entry_valid,
-                entry.entry_valid_nsec,
-            );
-        }
+        child.set_dname(name);
+        self.cache_lookup_child(
+            name,
+            &child,
+            entry.generation,
+            entry.entry_valid,
+            entry.entry_valid_nsec,
+        );
         child.merge_cached_metadata_from_daemon(
             md,
             entry.attr_valid,

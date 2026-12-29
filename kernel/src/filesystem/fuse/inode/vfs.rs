@@ -1662,9 +1662,7 @@ impl IndexNode for FuseNode {
                     umask: 0,
                 };
                 let payload_in = Self::pack_struct_and_name_payload(&inarg, name);
-                let payload = self.conn().request(FUSE_MKDIR, self.nodeid, &payload_in)?;
-                let entry: FuseEntryOut = fuse_read_struct(&payload)?;
-                self.create_node_from_entry(&entry, Some(name), FileType::Dir)
+                self.request_new_entry(FUSE_MKDIR, &payload_in, name, FileType::Dir)
                     .map_err(Into::into)
             }
             FileType::File => {
@@ -1675,9 +1673,7 @@ impl IndexNode for FuseNode {
                     padding: 0,
                 };
                 let payload_in = Self::pack_struct_and_name_payload(&inarg, name);
-                let payload = self.conn().request(FUSE_MKNOD, self.nodeid, &payload_in)?;
-                let entry: FuseEntryOut = fuse_read_struct(&payload)?;
-                self.create_node_from_entry(&entry, Some(name), FileType::File)
+                self.request_new_entry(FUSE_MKNOD, &payload_in, name, FileType::File)
                     .map_err(Into::into)
             }
             FileType::SymLink => {
@@ -1685,11 +1681,7 @@ impl IndexNode for FuseNode {
                 payload_in.push(0);
                 payload_in.extend_from_slice(name.as_bytes());
                 payload_in.push(0);
-                let payload = self
-                    .conn()
-                    .request(FUSE_SYMLINK, self.nodeid, &payload_in)?;
-                let entry: FuseEntryOut = fuse_read_struct(&payload)?;
-                self.create_node_from_entry(&entry, Some(name), FileType::SymLink)
+                self.request_new_entry(FUSE_SYMLINK, &payload_in, name, FileType::SymLink)
                     .map_err(Into::into)
             }
             _ => Err(SystemError::ENOSYS.into()),
@@ -1704,11 +1696,7 @@ impl IndexNode for FuseNode {
         self.check_not_stale()?;
         self.ensure_dir()?;
         let payload_in = Self::pack_two_names_payload(target, name);
-        let payload = self
-            .conn()
-            .request(FUSE_SYMLINK, self.nodeid, &payload_in)?;
-        let entry: FuseEntryOut = fuse_read_struct(&payload)?;
-        self.create_node_from_entry(&entry, Some(name), FileType::SymLink)
+        self.request_new_entry(FUSE_SYMLINK, &payload_in, name, FileType::SymLink)
             .map_err(Into::into)
     }
 
@@ -1723,29 +1711,27 @@ impl IndexNode for FuseNode {
             .as_any_ref()
             .downcast_ref::<FuseNode>()
             .ok_or(SystemError::EXDEV)?;
-        let expected_type = target.cached_or_fetch_metadata()?.file_type;
+        let expected_type = target.entry_type()?;
         let inarg = FuseLinkIn {
             oldnodeid: target.nodeid,
         };
         let payload_in = Self::pack_struct_and_name_payload(&inarg, name);
+        let mut forget = Some(self.conn.reserve_forget()?);
         let request_epoch = self.conn.sample_attr_epoch();
         let payload = self.conn().request(FUSE_LINK, self.nodeid, &payload_in)?;
         let entry: FuseEntryOut = fuse_read_struct(&payload)?;
-        let mut consumed = false;
+        let md = Self::new_entry_metadata(&entry, expected_type)?;
         let result = (|| {
-            let md =
-                Self::metadata_from_valid_entry(&entry, SystemError::EIO, Some(expected_type))?;
             let fs = self.fs.upgrade().ok_or(SystemError::ENOENT)?;
             let parent = self.self_ref.upgrade().ok_or(SystemError::ENOENT)?;
-            let child = fs.get_or_create_node_for_link(
+            let child = fs.get_or_create_node_with_generation(
                 entry.nodeid,
                 Some(parent),
                 Some(md.clone()),
                 Some(entry.generation),
-                1,
+                super::LookupRef::HardLink(&mut forget),
                 entry.attr.flags,
             )?;
-            consumed = true;
             child.set_lookup_attr_flags(entry.attr.flags);
             child.merge_cached_metadata_from_daemon(
                 md,
@@ -1756,11 +1742,10 @@ impl IndexNode for FuseNode {
             );
             Ok(())
         })();
-        if result.is_err() && entry.nodeid != 0 && !consumed {
-            let _ = self.conn.queue_forget(entry.nodeid, 1);
-        }
         if result.is_ok() {
             self.invalidate_lookup_cache(name);
+        } else if let Some(ticket) = forget {
+            ticket.finish(entry.nodeid, 1);
         }
         result
     }

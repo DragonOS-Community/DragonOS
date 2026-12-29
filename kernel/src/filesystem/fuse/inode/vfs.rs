@@ -1496,6 +1496,7 @@ impl IndexNode for FuseNode {
                     if payload.len() > readdir_size as usize {
                         return Err(SystemError::EIO);
                     }
+                    let payload = batch.prepare_reply(payload)?;
                     last_off = self.parse_readdirplus_payload(
                         &mut batch,
                         &payload,

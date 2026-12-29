@@ -317,43 +317,30 @@ impl FuseNode {
             .map(|len| len & !(Self::FUSE_DIRENT_ALIGN - 1))
     }
 
-    fn visit_readdirplus_lookups(payload: &[u8], mut pos: usize, mut visit: impl FnMut(u64)) {
-        while pos
-            .checked_add(size_of::<FuseDirentPlus>())
-            .is_some_and(|end| end <= payload.len())
-        {
-            let Ok(plus) = fuse_read_struct::<FuseDirentPlus>(&payload[pos..]) else {
-                break;
-            };
-            let name_start = pos + size_of::<FuseDirentPlus>();
-            let Some(name_end) = name_start.checked_add(plus.dirent.namelen as usize) else {
-                break;
-            };
-            if name_end > payload.len() {
-                break;
+    pub(in crate::filesystem::fuse) fn next_readdirplus_lookup(
+        payload: &[u8],
+        pos: &mut usize,
+    ) -> Option<u64> {
+        while *pos < payload.len() {
+            let record = &payload[*pos..];
+            let plus = fuse_read_struct::<FuseDirentPlus>(record).ok()?;
+            let header = size_of::<FuseDirentPlus>();
+            let name_len = plus.dirent.namelen as usize;
+            let name = record.get(header..header.checked_add(name_len)?)?;
+            // A complete name grants a lookup even if the final padding is missing.
+            let len = Self::checked_dirent_record_len(header, name_len)?;
+            *pos += len.min(record.len());
+            if name != b"." && name != b".." && plus.entry_out.nodeid != 0 {
+                return Some(plus.entry_out.nodeid);
             }
-            let name = &payload[name_start..name_end];
-            let is_dot = name == b"." || name == b"..";
-            if !is_dot && plus.entry_out.nodeid != 0 {
-                visit(plus.entry_out.nodeid);
-            }
-            let Some(rec_len) = Self::checked_dirent_record_len(
-                size_of::<FuseDirentPlus>(),
-                plus.dirent.namelen as usize,
-            ) else {
-                break;
-            };
-            if rec_len > payload.len() - pos {
-                break;
-            }
-            pos += rec_len;
         }
+        None
     }
 
-    fn forget_readdirplus_from(returns: &mut DirectoryForgets<'_>, payload: &[u8], pos: usize) {
-        Self::visit_readdirplus_lookups(payload, pos, |nodeid| {
+    fn forget_readdirplus_from(returns: &mut DirectoryForgets<'_>, payload: &[u8], mut pos: usize) {
+        while let Some(nodeid) = Self::next_readdirplus_lookup(payload, &mut pos) {
             returns.forget(nodeid);
-        });
+        }
     }
 
     fn cache_child_from_entry(
@@ -498,10 +485,19 @@ impl FuseNode {
                 .copy_from_slice(super::super::protocol::fuse_pack_struct(&plus));
             record[size_of::<FuseDirentPlus>()] = b'x';
         }
+        let mut bytes = alloc::vec![0; size_of::<super::super::protocol::FuseOutHeader>()];
+        let start = bytes.len();
+        bytes.extend_from_slice(&payload);
+        let end = bytes.len();
+        let reply = super::FuseReply::from_bytes(bytes).narrow(start..end)?;
         let mut entries = Vec::with_capacity(capacity);
         let _deny = denial::Scope::enter(true);
+        let reply = match returns.prepare_reply(reply) {
+            Ok(reply) => reply,
+            Err(err) => return Ok(err == SystemError::ENOMEM),
+        };
         Ok(
-            self.parse_readdirplus_payload(returns, &payload, &mut entries, 0, 0, false)
+            self.parse_readdirplus_payload(returns, &reply, &mut entries, 0, 0, false)
                 == Err(SystemError::ENOMEM)
                 && entries.is_empty(),
         )
@@ -812,8 +808,11 @@ mod tests {
                 > payload.len()
         );
 
-        let mut nodeids = Vec::new();
-        FuseNode::visit_readdirplus_lookups(&payload, 0, |nodeid| nodeids.push(nodeid));
-        assert_eq!(nodeids, [42]);
+        let mut pos = 0;
+        assert_eq!(
+            FuseNode::next_readdirplus_lookup(&payload, &mut pos),
+            Some(42)
+        );
+        assert_eq!(FuseNode::next_readdirplus_lookup(&payload, &mut pos), None);
     }
 }

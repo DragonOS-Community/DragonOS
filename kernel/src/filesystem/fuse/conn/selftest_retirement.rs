@@ -326,7 +326,7 @@ fn long_retirement_batch() -> bool {
 
 // Fill the device FIFO with outstanding credits so no inline FORGET
 // can grow it under denial. The rollback message already owns one slot.
-fn device_rollback() -> Result<bool, SystemError> {
+fn device_rollback(warm: bool) -> Result<bool, SystemError> {
     use super::super::protocol::{fuse_read_struct, FuseInHeader, FUSE_BATCH_FORGET};
     let conn = FuseConn::new();
     {
@@ -335,7 +335,14 @@ fn device_rollback() -> Result<bool, SystemError> {
         inner.initialized = true;
     }
     // An unused rollback message can serve the next read without a new allocation.
-    drop(conn.reserve_directory_forgets(4096)?);
+    {
+        let mut first = conn.reserve_directory_forgets(4096)?;
+        // A warm batch reaches per-entry fallback. A cold batch must
+        // compact the reply itself when its first allocation fails.
+        if warm {
+            first.prepare_reply(FuseReply::from_bytes(alloc::vec![0; 4096]))?;
+        }
+    }
     let mut returns = {
         let _deny = denial::Scope::enter(true);
         conn.reserve_directory_forgets(4096)?
@@ -345,10 +352,12 @@ fn device_rollback() -> Result<bool, SystemError> {
     for _ in 1..capacity {
         credits.push(conn.reserve_forget()?);
     }
+    let root = super::super::inode::FuseNode::new(Weak::new(), conn.clone(), 1, 1, None, None, 0);
+    if !root.check_readdirplus_rollback(&mut returns, 0)? {
+        return Ok(false);
+    }
     {
         let _deny = denial::Scope::enter(true);
-        returns.forget(11);
-        returns.forget(22);
         drop(returns);
     }
     drop(credits);
@@ -357,6 +366,8 @@ fn device_rollback() -> Result<bool, SystemError> {
     let hdr: FuseInHeader = fuse_read_struct(&out)?;
     Ok(hdr.opcode == FUSE_BATCH_FORGET
         && hdr.len as usize == len
+        && len == size_of::<FuseInHeader>() + 40
+        && fuse_read_struct::<u32>(&out[size_of::<FuseInHeader>()..len])? == 2
         && fuse_read_struct::<[u64; 4]>(&out[size_of::<FuseInHeader>() + 8..len])?
             == [11, 1, 22, 1]
         && !conn.has_pending_requests()
@@ -396,7 +407,8 @@ fn directory_rollback(capacity: usize) -> Result<bool, SystemError> {
 pub(super) fn run() -> Result<bool, SystemError> {
     let node = super::super::inode::FuseNode::new(Weak::new(), connection(), 1, 1, None, None, 0);
     Ok(node.check_writeback_pin()?
-        && device_rollback()?
+        && device_rollback(false)?
+        && device_rollback(true)?
         && directory_rollback(0)?
         && directory_rollback(2)?
         && super::release::check_deferred_release()?

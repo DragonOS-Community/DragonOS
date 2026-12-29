@@ -60,8 +60,6 @@ impl FuseConn {
         self: &Arc<Self>,
         size: u32,
     ) -> Result<DirectoryForgets<'_>, SystemError> {
-        // Include malformed records with an empty name and no padding.
-        let slots = size as usize / size_of::<FuseDirentPlus>();
         let hiprio = self.request_transport == FuseRequestTransport::VirtioFs;
 
         let batch = {
@@ -90,16 +88,58 @@ impl FuseConn {
                 FuseReplyRouting::NoReply,
             )?);
         }
-        Arc::get_mut(returns.batch.as_mut().unwrap())
-            .unwrap()
-            .bytes
-            .try_reserve_exact(slots * size_of::<FuseForgetOne>())
-            .map_err(|_| SystemError::ENOMEM)?;
+        // Transport-owned replies cannot be repurposed on allocation failure.
+        if hiprio {
+            returns.reserve_records(size as usize)?;
+        }
         Ok(returns)
     }
 }
 
 impl DirectoryForgets<'_> {
+    fn reserve_records(&mut self, size: usize) -> Result<(), SystemError> {
+        // Include malformed records with an empty name and no padding.
+        let slots = size / size_of::<FuseDirentPlus>();
+        Arc::get_mut(self.batch.as_mut().unwrap())
+            .unwrap()
+            .bytes
+            .try_reserve_exact(slots * size_of::<FuseForgetOne>())
+            .map_err(|_| SystemError::ENOMEM)
+    }
+
+    pub(in crate::filesystem::fuse) fn prepare_reply(
+        &mut self,
+        reply: super::super::reply::FuseReply,
+    ) -> Result<super::super::reply::FuseReply, SystemError> {
+        if self.conn.request_transport == FuseRequestTransport::VirtioFs
+            || self.reserve_records(reply.len()).is_ok()
+        {
+            return Ok(reply);
+        }
+
+        // No entry has been published. Compact the owned device reply in
+        // place, consuming a complete record before overwriting its prefix.
+        let (mut bytes, range) = reply.into_device_bytes()?;
+        let req = Arc::get_mut(self.batch.as_mut().unwrap()).unwrap();
+        const _: () = assert!(
+            size_of::<FuseInHeader>() + size_of::<FuseBatchForgetIn>() + size_of::<FuseForgetOne>()
+                <= size_of::<FuseDirentPlus>()
+        );
+        let mut end = req.bytes.len();
+        let mut pos = range.start;
+        while let Some(nodeid) = FuseNode::next_readdirplus_lookup(&bytes[..range.end], &mut pos) {
+            let item = FuseForgetOne { nodeid, nlookup: 1 };
+            bytes[end..end + size_of::<FuseForgetOne>()].copy_from_slice(fuse_pack_struct(&item));
+            end += size_of::<FuseForgetOne>();
+        }
+        if end > req.bytes.len() {
+            bytes[..req.bytes.len()].copy_from_slice(&req.bytes);
+            bytes.truncate(end);
+            req.bytes = bytes;
+        }
+        Err(SystemError::ENOMEM)
+    }
+
     // A cache hit on an existing owner does not consume a ticket. Keep
     // that credit for the next entry instead of cycling the queue lock.
     pub(in crate::filesystem::fuse) fn ticket(

@@ -8,7 +8,7 @@ use crate::{
     filesystem::vfs::{
         mount::MountFSInode,
         permission::PermissionMask,
-        utils::{user_resolved_path_at, ResolvedPath},
+        utils::{user_resolved_start_at, ResolvedPath},
         FileType, IndexNode, MAX_PATHLEN, VFS_MAX_FOLLOW_SYMLINK_TIMES,
     },
     libs::casting::DowncastArc,
@@ -101,7 +101,7 @@ fn resolve_pivot_root_targets(
 
     let current_pcb = ProcessManager::current_pcb();
     let current_mntns = ProcessManager::current_mntns();
-    let (new_root_begin, new_root_rest) = user_resolved_path_at(
+    let new_root_begin = user_resolved_start_at(
         &current_pcb,
         crate::filesystem::vfs::fcntl::AtFlags::AT_FDCWD.bits(),
         &new_root_path,
@@ -109,13 +109,13 @@ fn resolve_pivot_root_targets(
     let new_root = crate::filesystem::vfs::file::File::recover_io(|| {
         new_root_begin.inode().lookup_follow_symlink_owned(
             &new_root_begin,
-            &new_root_rest,
+            &new_root_path,
             VFS_MAX_FOLLOW_SYMLINK_TIMES,
             true,
         )
     })?;
 
-    let (put_old_begin, put_old_rest) = user_resolved_path_at(
+    let put_old_begin = user_resolved_start_at(
         &current_pcb,
         crate::filesystem::vfs::fcntl::AtFlags::AT_FDCWD.bits(),
         &put_old_path,
@@ -123,7 +123,7 @@ fn resolve_pivot_root_targets(
     let put_old = crate::filesystem::vfs::file::File::recover_io(|| {
         put_old_begin.inode().lookup_follow_symlink_owned(
             &put_old_begin,
-            &put_old_rest,
+            &put_old_path,
             VFS_MAX_FOLLOW_SYMLINK_TIMES,
             true,
         )

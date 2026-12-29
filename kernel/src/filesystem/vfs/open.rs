@@ -9,7 +9,7 @@ use super::{
     permission::PermissionMask,
     syscall::OpenHow,
     utils::{
-        should_remove_sgid_on_chown, user_path_at, user_resolved_path_at, OpenHowResolve,
+        should_remove_sgid_on_chown, user_path_at, user_resolved_start_at, OpenHowResolve,
         OwnedLookupOutcome, ResolvedPath,
     },
     vcore::{check_parent_dir_permission_inode, prepare_open_truncate, vfs_open_truncate},
@@ -141,11 +141,11 @@ pub fn do_fchmodat(
                 .resolved_path()?
         }
     } else {
-        let (start, rest) = user_resolved_path_at(&current, dirfd, path)?;
+        let start = user_resolved_start_at(&current, dirfd, path)?;
         File::recover_io(|| {
             start.inode().lookup_follow_symlink_owned(
                 &start,
-                &rest,
+                path,
                 VFS_MAX_FOLLOW_SYMLINK_TIMES,
                 flags & AtFlags::AT_SYMLINK_NOFOLLOW.bits() as u32 == 0,
             )
@@ -430,20 +430,15 @@ pub(crate) fn do_sys_openat2(dirfd: i32, path: &str, how: OpenHow) -> Result<usi
         // Linux makes O_CREAT|O_EXCL imply O_NOFOLLOW for the final component.
         let follow_symlink = !(how.o_flags.contains(FileFlags::O_NOFOLLOW)
             || how.o_flags.contains(FileFlags::O_CREAT) && how.o_flags.contains(FileFlags::O_EXCL));
-        // Check for an empty path
-        if path.is_empty() {
-            return Err(SystemError::ENOENT);
-        }
-        // Check for a trailing slash on the path: if it ends with a slash, the target must be a directory
         let path_ends_with_slash = path.ends_with('/');
 
         // IN_ROOT must select and validate dirfd even for an absolute pathname.
-        let (start_path, path) = if how.resolve.contains(OpenHowResolve::RESOLVE_IN_ROOT) {
-            let (start, _) = user_resolved_path_at(&ProcessManager::current_pcb(), dirfd, ".")?;
-            (start, String::from(path))
+        let start_name = if how.resolve.contains(OpenHowResolve::RESOLVE_IN_ROOT) {
+            "."
         } else {
-            user_resolved_path_at(&ProcessManager::current_pcb(), dirfd, path)?
+            path
         };
+        let start_path = user_resolved_start_at(&current, dirfd, start_name)?;
         let scope_root = if how
             .resolve
             .intersects(OpenHowResolve::RESOLVE_BENEATH | OpenHowResolve::RESOLVE_IN_ROOT)
@@ -459,7 +454,7 @@ pub(crate) fn do_sys_openat2(dirfd: i32, path: &str, how: OpenHow) -> Result<usi
             if let Some(options) = &walk_options {
                 inode_begin.lookup_openat2_owned(
                     &start_path,
-                    &path,
+                    path,
                     VFS_MAX_FOLLOW_SYMLINK_TIMES,
                     follow_symlink,
                     options,
@@ -467,7 +462,7 @@ pub(crate) fn do_sys_openat2(dirfd: i32, path: &str, how: OpenHow) -> Result<usi
             } else {
                 inode_begin.lookup_follow_symlink_or_missing_owned(
                     &start_path,
-                    &path,
+                    path,
                     VFS_MAX_FOLLOW_SYMLINK_TIMES,
                     follow_symlink,
                 )

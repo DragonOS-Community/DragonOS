@@ -2,7 +2,7 @@ use crate::arch::interrupt::TrapFrame;
 use crate::arch::syscall::nr::SYS_STATFS;
 use crate::filesystem::vfs::fcntl::AtFlags;
 use crate::filesystem::vfs::syscall::PosixStatfs;
-use crate::filesystem::vfs::utils::user_resolved_path_at;
+use crate::filesystem::vfs::utils::user_resolved_start_at;
 use crate::filesystem::vfs::MAX_PATHLEN;
 use crate::filesystem::vfs::VFS_MAX_FOLLOW_SYMLINK_TIMES;
 use crate::process::ProcessManager;
@@ -31,13 +31,12 @@ impl Syscall for SysStatfsHandle {
             return Err(SystemError::ENOENT);
         }
         let pcb = ProcessManager::current_pcb();
-        let (start_path, remain_path) =
-            user_resolved_path_at(&pcb, AtFlags::AT_FDCWD.bits(), &path)?;
+        let start_path = user_resolved_start_at(&pcb, AtFlags::AT_FDCWD.bits(), &path)?;
         let inode_begin = start_path.inode();
         let resolved = crate::filesystem::vfs::file::File::recover_io(|| {
             inode_begin.lookup_follow_symlink_owned(
                 &start_path,
-                &remain_path,
+                &path,
                 VFS_MAX_FOLLOW_SYMLINK_TIMES,
                 true,
             )

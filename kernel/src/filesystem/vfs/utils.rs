@@ -294,17 +294,16 @@ pub(super) fn user_path_start(
 }
 
 /// Resolve the starting point while retaining its mount for the complete path walk.
-pub fn user_resolved_path_at(
+pub fn user_resolved_start_at(
     pcb: &Arc<ProcessControlBlock>,
     dirfd: i32,
     path: &str,
-) -> Result<(ResolvedPath, String), SystemError> {
-    let ret_path = String::from(path);
+) -> Result<ResolvedPath, SystemError> {
     if path.is_empty() {
-        return Ok((pcb.fs_struct().pwd_resolved()?, ret_path));
+        return pcb.fs_struct().pwd_resolved();
     }
-    if path.as_bytes()[0] == b'/' {
-        return Ok((pcb.fs_struct().root_resolved()?, ret_path));
+    if path.starts_with('/') {
+        return pcb.fs_struct().root_resolved();
     }
     if dirfd != AtFlags::AT_FDCWD.bits() {
         let binding = pcb.fd_table();
@@ -313,9 +312,9 @@ pub fn user_resolved_path_at(
         if file.file_type() != FileType::Dir {
             return Err(SystemError::ENOTDIR);
         }
-        return Ok((file.resolved_path()?, ret_path));
+        return file.resolved_path();
     }
-    Ok((pcb.fs_struct().pwd_resolved()?, ret_path))
+    pcb.fs_struct().pwd_resolved()
 }
 
 pub fn is_ancestor(ancestor: &Arc<dyn IndexNode>, node: &Arc<dyn IndexNode>) -> bool {

@@ -7,7 +7,7 @@ use crate::filesystem::vfs::mount::{MountFS, MountFSInode};
 use crate::filesystem::vfs::{
     self,
     fcntl::AtFlags,
-    utils::{user_resolved_path_at, ResolvedPath},
+    utils::{user_resolved_start_at, ResolvedPath},
     vcore::generate_inode_id,
     FileSystem, FileSystemMakerData, FileType, FsCreationContext, FsInfo, FsReconfigureRequest,
     FsconfigPreparedData, IndexNode, InodeId, LinkMutationCoordinator, MountableFileSystem,
@@ -45,10 +45,10 @@ fn resolve_fsconfig_layer(
     name: &str,
 ) -> Result<Arc<ResolvedPath>, crate::mm::allocation::MemoryAllocationError> {
     let pcb = ProcessManager::current_pcb();
-    let (start, rest) = user_resolved_path_at(&pcb, AtFlags::AT_FDCWD.bits(), name)?;
+    let start = user_resolved_start_at(&pcb, AtFlags::AT_FDCWD.bits(), name)?;
     let path = start.inode().lookup_follow_symlink_owned(
         &start,
-        &rest,
+        name,
         VFS_MAX_FOLLOW_SYMLINK_TIMES,
         true,
     )?;

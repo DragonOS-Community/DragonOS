@@ -226,6 +226,19 @@ TEST_F(OpenAt2Test, BeneathAndInRoot) {
     ExpectFailure(-9, "/inside", in_root, EBADF);
 }
 
+TEST_F(OpenAt2Test, AbsoluteSymlinkReusesSelectedRoot) {
+    ASSERT_EQ(0, unlinkat(dirfd_, "absolute", 0));
+    ASSERT_EQ(0, symlinkat("/inside", dirfd_, "absolute"));
+    const int fd = OpenAt2(dirfd_, "/absolute", OpenHow{0, 0, kInRoot});
+    ASSERT_GE(fd, 0) << strerror(errno);
+    struct stat actual = {}, expected = {};
+    EXPECT_EQ(0, fstat(fd, &actual));
+    EXPECT_EQ(0, close(fd));
+    ASSERT_EQ(0, fstatat(dirfd_, "inside", &expected, 0));
+    EXPECT_EQ(expected.st_dev, actual.st_dev);
+    EXPECT_EQ(expected.st_ino, actual.st_ino);
+}
+
 TEST_F(OpenAt2Test, SymbolicAndMagicLinks) {
     ExpectFailure(dirfd_, "relative", OpenHow{0, 0, kNoSymlinks}, ELOOP);
     int fd = OpenAt2(dirfd_, "relative", OpenHow{O_PATH | O_NOFOLLOW, 0, kNoSymlinks});

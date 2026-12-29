@@ -14,7 +14,7 @@ use super::Result;
 use crate::filesystem::page_cache::PageCache;
 use crate::filesystem::vfs::{
     fcntl::AtFlags,
-    utils::{user_resolved_path_at, ResolvedPath},
+    utils::{user_resolved_start_at, ResolvedPath},
     FilePrivateData, FileSystem, IndexNode, VFS_MAX_FOLLOW_SYMLINK_TIMES,
 };
 use crate::include::bindings::linux_bpf::perf_event_attr;
@@ -357,14 +357,11 @@ pub fn perf_event_open_uprobe(args: PerfProbeArgs) -> Result<UprobePerfEvent> {
 
     // Keep the resolved path while the definition holds the mapped inode.
     let caller = ProcessManager::current_pcb();
-    let (start, remaining) = user_resolved_path_at(&caller, AtFlags::AT_FDCWD.bits(), &path)?;
+    let start = user_resolved_start_at(&caller, AtFlags::AT_FDCWD.bits(), &path)?;
     let resolved = crate::filesystem::vfs::file::File::recover_io(|| {
-        start.inode().lookup_follow_symlink_owned(
-            &start,
-            &remaining,
-            VFS_MAX_FOLLOW_SYMLINK_TIMES,
-            true,
-        )
+        start
+            .inode()
+            .lookup_follow_symlink_owned(&start, &path, VFS_MAX_FOLLOW_SYMLINK_TIMES, true)
     })
     .map_err(|e| {
         log::warn!("uprobe: failed to look up path {path}: {:?}", e);

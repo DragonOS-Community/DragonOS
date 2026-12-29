@@ -18,7 +18,7 @@ use crate::{
             configure_fs_context, create_mount_from_fs_context, open_fs_context, pick_fs_context,
             FsConfigCommand,
         },
-        utils::{user_resolved_path_at, OpenHowResolve, PathWalkOptions, ResolvedPath},
+        utils::{user_resolved_start_at, OpenHowResolve, PathWalkOptions, ResolvedPath},
         FileType, IndexNode, MAX_PATHLEN, VFS_MAX_FOLLOW_SYMLINK_TIMES,
     },
     libs::casting::DowncastArc,
@@ -107,14 +107,14 @@ pub(super) fn resolve_mount_path(
             .ok_or(SystemError::EBADF)?
             .resolved_path();
     }
-    let (start, rest) = user_resolved_path_at(&current, dfd, pathname)?;
+    let start = user_resolved_start_at(&current, dfd, pathname)?;
     if no_automount {
         let mut options = PathWalkOptions::new(OpenHowResolve::empty(), None);
         options.no_automount = true;
         return crate::filesystem::vfs::file::File::recover_io(|| {
             start.inode().lookup_follow_symlink_with_options_owned(
                 &start,
-                &rest,
+                pathname,
                 VFS_MAX_FOLLOW_SYMLINK_TIMES,
                 follow_final,
                 &options,
@@ -124,7 +124,7 @@ pub(super) fn resolve_mount_path(
     crate::filesystem::vfs::file::File::recover_io(|| {
         start.inode().lookup_follow_symlink_owned(
             &start,
-            &rest,
+            pathname,
             VFS_MAX_FOLLOW_SYMLINK_TIMES,
             follow_final,
         )

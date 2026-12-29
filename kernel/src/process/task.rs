@@ -163,7 +163,7 @@ pub struct ProcessControlBlockData {
     pub(crate) memory_high_debt: AtomicU64,
     pub(crate) memory_high_wait: SpinLock<Option<Arc<crate::cgroup::memory::high::HighWait>>>,
     /// Temporary stacked-I/O allocation ownership, not cgroup membership.
-    pub(crate) memory_io_context: SpinLock<Option<crate::cgroup::memory::io::MemoryIoContext>>,
+    pub(crate) memory_io_context: crate::cgroup::memory::io::MemoryIoContext,
     pub(crate) freezer: crate::cgroup::freezer::TaskState,
     /// Generation-bound job-control ticket, written under the group signal lock.
     pub(crate) pending_group_stop_generation: AtomicU64,
@@ -963,7 +963,7 @@ impl ProcessControlBlock {
                 task_cgroup: RwLock::new(task_cgroup),
                 cpu_accounting: SpinLock::new(cpu_accounting),
                 memory_high_debt: AtomicU64::new(0),
-                memory_io_context: SpinLock::new(None),
+                memory_io_context: crate::cgroup::memory::io::MemoryIoContext::new(),
                 freezer: crate::cgroup::freezer::TaskState::default(),
                 pending_group_stop_generation: AtomicU64::new(0),
                 pending_group_stop_counted: AtomicBool::new(false),

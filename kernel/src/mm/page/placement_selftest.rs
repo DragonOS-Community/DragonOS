@@ -274,13 +274,39 @@ fn registry_growth() -> Result<bool, SystemError> {
     Ok(ok && account.current_pages() == 0)
 }
 
-pub(crate) fn checks() -> [(&'static str, bool); 10] {
+fn nested_io() -> Result<bool, SystemError> {
+    use crate::cgroup::memory::io::{noio_active, MemoryIoScope, MemoryIoSource};
+
+    let outer = MemoryIoSource::current();
+    let _outer = outer.enter();
+    let original = MemoryIoSource::current_allocation_owners();
+    let account = account()?;
+    let objects = ObjectAccount::new(&account)?;
+    let source = MemoryIoSource::from_owners(&account, &objects);
+    let has_owners = |pages, objects| {
+        let current = MemoryIoSource::current_allocation_owners();
+        Arc::ptr_eq(&current.0, pages) && Arc::ptr_eq(&current.1, objects)
+    };
+    let mut ok = !noio_active();
+    {
+        let _noio = MemoryIoScope::enter_noio();
+        {
+            let _nested = source.enter();
+            ok &= noio_active() && has_owners(&account, &objects);
+        }
+        ok &= noio_active() && has_owners(&original.0, &original.1);
+    }
+    Ok(ok && !noio_active() && has_owners(&original.0, &original.1))
+}
+
+pub(crate) fn checks() -> [(&'static str, bool); 11] {
     let _serial = TEST_LOCK.lock();
     [
         ("registry_growth", registry_growth().unwrap_or(false)),
         ("normal_cow", normal_and_cow().unwrap_or(false)),
         ("file_cache", cache(false, false).unwrap_or(false)),
         ("tmpfs_cache", cache(true, false).unwrap_or(false)),
+        ("nested_io", nested_io().unwrap_or(false)),
         ("file_reclaim_io", cache(false, true).unwrap_or(false)),
         ("intrinsic_single", intrinsic_single().unwrap_or(false)),
         (

@@ -388,6 +388,10 @@ impl ProcessSchedulerInfo {
         self.pi_lock.lock_irqsave()
     }
 
+    pub(crate) fn try_pi_lock_irqsave(&self) -> Option<SpinLockGuard<'_, PiProtected>> {
+        self.pi_lock.try_lock_irqsave().ok()
+    }
+
     /// # Safety
     /// Keep local interrupts masked across all retries and until unlock.
     #[inline]

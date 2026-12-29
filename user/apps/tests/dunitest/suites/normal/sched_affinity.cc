@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <climits>
+#include <cstdio>
 #include <errno.h>
 #include <pthread.h>
 #include <sched.h>
@@ -399,6 +400,70 @@ TEST_F(SchedAffinityFixture, CurrentRunningThreadCanBeMigratedByAnotherThread) {
     void* result = nullptr;
     ASSERT_EQ(0, pthread_join(thread, &result));
     EXPECT_EQ(nullptr, result);
+}
+
+struct CpuTicks {
+    long long busy;
+    long long idle;
+};
+
+CpuTicks ReadCpuTicks(int cpu) {
+    FILE* stats = fopen("/proc/stat", "r");
+    if (!stats) return {};
+    char line[256];
+    const auto target = "cpu" + std::to_string(cpu);
+    CpuTicks ticks{};
+    while (fgets(line, sizeof(line), stats)) {
+        char name[32];
+        long long user, nice, system, idle;
+        if (sscanf(line, "%31s %lld %lld %lld %lld", name, &user, &nice, &system, &idle) == 5 &&
+            name == target) {
+            ticks = {user + nice + system, idle};
+            break;
+        }
+    }
+    fclose(stats);
+    return ticks;
+}
+
+TEST_F(SchedAffinityFixture, RunnableThreadCanUseAnIdleCpuAfterWideningAffinity) {
+    const int first = FirstCpu(original_);
+    const int second = NextCpu(original_, first);
+    if (second < 0) GTEST_SKIP() << "Requires two CPUs";
+    ASSERT_EQ(0, SetOneCpu(0, first));
+
+    // Both tasks start on the same CPU. Keep the peer pinned and runnable
+    // so only the calling thread can relieve the overloaded runqueue.
+    std::atomic<int> state{0};
+    pthread_t peer;
+    ASSERT_EQ(0, pthread_create(&peer, nullptr, [](void* arg) -> void* {
+        auto& state = *static_cast<std::atomic<int>*>(arg);
+        int initial = 0;
+        state.compare_exchange_strong(initial, 1);
+        while (state.load(std::memory_order_acquire) == 1) {}
+        return nullptr;
+    }, &state));
+    const bool ready = WaitUntil(state, 1, 100000);
+    const auto before = ReadCpuTicks(second);
+    cpu_set_t pair = SingleCpuMask(first);
+    CPU_SET(second, &pair);
+    const int rc = sched_setaffinity(0, sizeof(pair), &pair);
+    int cpu = first;
+    // Do not sleep or yield: those would exercise wakeup placement.
+    for (int i = 0; ready && rc == 0 && i < 32768 && cpu == first; ++i) {
+        for (int j = 0; j < 65536; ++j) std::atomic_signal_fence(std::memory_order_seq_cst);
+        cpu = CurrentCpu();
+    }
+    const auto after = cpu == first ? ReadCpuTicks(second) : CpuTicks{};
+    state.store(2, std::memory_order_release);
+    ASSERT_EQ(0, pthread_join(peer, nullptr));
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(0, rc);
+    // A tickless idle CPU may leave all counters unchanged.
+    if (cpu == first && after.busy > before.busy && after.idle == before.idle) {
+        GTEST_SKIP() << "Second CPU was busy with no observed idle time";
+    }
+    EXPECT_EQ(second, cpu);
 }
 
 TEST_F(SchedAffinityFixture, CurrentThreadCanMigrateItself) {

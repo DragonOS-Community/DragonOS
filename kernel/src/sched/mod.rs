@@ -1258,9 +1258,9 @@ pub(crate) fn scheduler_tick(
     let cpu_idx = cpu.data() as usize;
 
     // 获取当前CPU的请求队列
-    let rq = cpu_rq(cpu_idx);
+    let source = cpu_rq(cpu_idx);
 
-    let mut guard = rq.lock_irq_disabled();
+    let mut guard = source.lock_irq_disabled();
     let rq = &mut guard.locked();
 
     // Task switches publish rq.state.current with local interrupts masked.
@@ -1280,11 +1280,69 @@ pub(crate) fn scheduler_tick(
 
     rq.calculate_global_load_tick();
 
+    // Only an overloaded CPU has work to spare. Recheck under the
+    // source lock after selecting a destination.
+    let balance = rq.state.overload && current_class == SchedClass::Fair;
     drop(guard);
     // Expired Weak payloads can free their control block; never do this under
     // the runqueue lock. PeltNode Drop iteratively destroys the owned chain.
     drop(retired_pelt);
-    // TODO:处理负载均衡
+    if unlikely(balance) && !IDLE_CPUS.is_empty() {
+        balance_current(&source, current);
+    }
+}
+
+// Local IRQs still pin the interrupted task. Never wait for pi_lock or
+// acquire it under the rq lock. An affinity change takes precedence.
+#[cold]
+fn balance_current(source: &CpuRunQueue, current: &Arc<ProcessControlBlock>) {
+    if !smp_cpu_manager_initialized() || current.flags().contains(ProcessFlags::KTHREAD) {
+        return;
+    }
+    let info = current.sched_info();
+    let Some(pi) = info.try_pi_lock_irqsave() else {
+        return;
+    };
+    if pi.nr_cpus_allowed < 2
+        || info.migrate_to().is_some()
+        || info.sched_class() != SchedClass::Fair
+        || info.on_rq() != OnRq::Queued
+    {
+        return;
+    }
+
+    let group = info.cpu_group();
+    for dest in pi.cpus_allowed.iter_cpu() {
+        if dest == source.cpu || !IDLE_CPUS.get(dest) || !cpu_is_online(dest) {
+            continue;
+        }
+        let target = cpu_rq(dest.data() as usize);
+        if target.nr_running() != 0 {
+            continue;
+        }
+        if let Some(group) = &group {
+            // An idle CPU may still have a throttled group hierarchy.
+            // Never wait on a remote rq from the clock interrupt.
+            let Some(mut guard) = target.try_lock() else {
+                continue;
+            };
+            let remote = guard.locked();
+            if group.cfs_rq(dest).read(remote.key).throttled_count != 0 {
+                continue;
+            }
+        }
+        // The remote guard is gone. Local IRQs pin current and pi
+        // serializes affinity changes. Never wait for a busy source.
+        let Some(mut guard) = source.try_lock() else {
+            return;
+        };
+        let rq = guard.locked();
+        debug_assert!(rq.is_current(current));
+        if rq.state.overload && !CompletelyFairScheduler::task_throttled(&rq, current) {
+            mark_current_for_migration(current, dest);
+        }
+        return;
+    }
 }
 
 /// ## 执行调度
@@ -1675,6 +1733,13 @@ pub(crate) fn enqueue_task_on_cpu(
     }
 }
 
+// The caller holds the current task's PI lock and source runqueue lock.
+fn mark_current_for_migration(pcb: &ProcessControlBlock, dest_cpu: ProcessorId) {
+    pcb.sched_info().set_migrate_to(Some(dest_cpu));
+    pcb.flags()
+        .insert(ProcessFlags::NEED_MIGRATE | ProcessFlags::NEED_SCHEDULE);
+}
+
 pub(crate) fn request_task_migration(
     pcb: &Arc<ProcessControlBlock>,
     dest_cpu: ProcessorId,
@@ -1698,9 +1763,7 @@ pub(crate) fn request_task_migration(
     rq.update_rq_clock();
 
     if rq.is_current(pcb) {
-        pcb.sched_info().set_migrate_to(Some(dest_cpu));
-        pcb.flags()
-            .insert(ProcessFlags::NEED_MIGRATE | ProcessFlags::NEED_SCHEDULE);
+        mark_current_for_migration(pcb, dest_cpu);
 
         if src_cpu != smp_get_processor_id() {
             send_resched_ipi(src_cpu);

@@ -46,6 +46,13 @@ impl CpuRunQueue {
         }
     }
 
+    pub(super) fn try_lock(&self) -> Option<RunQueueGuard<'_>> {
+        Some(RunQueueGuard {
+            queue: self,
+            state: self.lock.try_lock_irqsave().ok()?,
+        })
+    }
+
     pub(super) fn lock_irq_disabled(&self) -> RunQueueGuard<'_> {
         debug_assert!(!CurrentIrqArch::is_irq_enabled());
         // SAFETY: Scheduler transactions release the rq before restoring IRQs.

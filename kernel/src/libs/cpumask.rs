@@ -247,6 +247,13 @@ impl AtomicCpuMask {
         (self.words[word].load(Ordering::Relaxed) & bit) != 0
     }
 
+    /// A transient hint for work that can be retried on the next tick.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.words
+            .iter()
+            .all(|word| word.load(Ordering::Relaxed) == 0)
+    }
+
     /// Iterate set CPUs without allocating a dynamic bitmap.
     ///
     /// Concurrent writers may be observed between individual bits. Callers

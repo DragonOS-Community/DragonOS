@@ -330,6 +330,7 @@ pub(super) fn run() -> Result<bool, SystemError> {
         && super::release::check_deferred_release()?
         && super::daemon::check_device_forget_copy()?
         && super::super::fs::check_node_teardown()?
+        && super::super::inode::check_empty_dax_teardown()?
         && long_retirement_batch()
         && cancel_domains()?
         && early_reply_last_owner()?

@@ -146,16 +146,8 @@ TEST_F(OpenAt2Test, ExclusiveCreateConsumesCreationFlags) {
     EXPECT_EQ(0, close(fd));
 }
 
-TEST_F(OpenAt2Test, CachedAndPathOpenKeepTheirStatusFlags) {
-    int warm = openat(dirfd_, "inside", O_RDONLY);
-    ASSERT_GE(warm, 0);
-    int fd = OpenAt2(dirfd_, "inside", OpenHow{O_RDONLY | O_NOCTTY | O_NONBLOCK, 0, kCached});
-    ASSERT_GE(fd, 0) << strerror(errno);
-    EXPECT_EQ(0, fcntl(fd, F_GETFL) & (O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC));
-    EXPECT_NE(0, fcntl(fd, F_GETFL) & O_NONBLOCK);
-    EXPECT_EQ(0, close(fd));
-    EXPECT_EQ(0, close(warm));
-    fd = openat(dirfd_, "inside", O_PATH | O_NOFOLLOW | O_TRUNC | O_CLOEXEC);
+TEST_F(OpenAt2Test, PathOpenKeepsItsStatusFlags) {
+    int fd = openat(dirfd_, "inside", O_PATH | O_NOFOLLOW | O_TRUNC | O_CLOEXEC);
     ASSERT_GE(fd, 0) << strerror(errno);
     EXPECT_EQ(O_PATH | O_NOFOLLOW, fcntl(fd, F_GETFL));
     EXPECT_EQ(FD_CLOEXEC, fcntl(fd, F_GETFD));
@@ -278,6 +270,13 @@ TEST_F(OpenAt2Test, CachedLookupOnTmpfs) {
     int created = openat(parent, "first", O_CREAT | O_WRONLY, 0600);
     ASSERT_GE(created, 0) << strerror(errno);
     EXPECT_EQ(0, close(created));
+    // Holding a warm ext4 fd cannot guarantee a cache-only lookup. Check
+    // status flags on the same in-memory entry as the cached O_PATH case.
+    fd = OpenAt2(parent, "first", OpenHow{O_RDONLY | O_NOCTTY | O_NONBLOCK, 0, kCached});
+    ASSERT_GE(fd, 0) << strerror(errno);
+    EXPECT_EQ(0, fcntl(fd, F_GETFL) & (O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC));
+    EXPECT_NE(0, fcntl(fd, F_GETFL) & O_NONBLOCK);
+    EXPECT_EQ(0, close(fd));
     fd = OpenAt2(parent, "first", cached);
     ASSERT_GE(fd, 0) << strerror(errno);
     EXPECT_EQ(0, close(fd));

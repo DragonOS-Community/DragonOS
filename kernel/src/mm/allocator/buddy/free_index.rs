@@ -19,7 +19,7 @@ struct Bitmap {
     offset: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct Span {
     first: usize,
     end: usize,
@@ -107,6 +107,21 @@ impl<A: MemoryManagementArch> WordStore<A> {
         unsafe { A::write(A::phys_2_virt(self.physical(word)).unwrap(), value) }
     }
 
+    fn span(&self, index: usize) -> Span {
+        let descriptor = index * SPAN_WORDS;
+        // A descriptor is aligned to 512 bytes and never crosses a data page.
+        let physical = self.physical(descriptor);
+        let virtual_address = unsafe { A::phys_2_virt(physical).unwrap() };
+        unsafe {
+            Span {
+                first: A::read(virtual_address),
+                end: A::read(virtual_address + WORD_BYTES),
+                slots: A::read(virtual_address + 2 * WORD_BYTES),
+                bitmaps: virtual_address + 3 * WORD_BYTES,
+            }
+        }
+    }
+
     fn cost(&self) -> usize {
         self.height + 1
     }
@@ -116,6 +131,9 @@ impl<A: MemoryManagementArch> WordStore<A> {
 pub(super) struct FreeIndex<A> {
     store: WordStore<A>,
     spans: usize,
+    // The first comparison of every point lookup uses the same immutable
+    // descriptor. Its bitmap address points into the store owned above.
+    root_span: Span,
     max_bitmap_words: [usize; BUDDY_ORDER_COUNT],
 }
 
@@ -197,34 +215,21 @@ impl<A: MemoryManagementArch> FreeIndex<A> {
             }
         }
         assert_eq!(cursor, words);
+        let root_span = store.span(areas.len() / 2);
         Some(Self {
             store,
             spans: areas.len(),
+            root_span,
             max_bitmap_words,
         })
-    }
-
-    fn span(&self, index: usize) -> Span {
-        let descriptor = index * SPAN_WORDS;
-        // A descriptor is aligned to 512 bytes and never crosses a data page.
-        let physical = self.store.physical(descriptor);
-        let virtual_address = unsafe { A::phys_2_virt(physical).unwrap() };
-        unsafe {
-            Span {
-                first: A::read(virtual_address),
-                end: A::read(virtual_address + WORD_BYTES),
-                slots: A::read(virtual_address + 2 * WORD_BYTES),
-                bitmaps: virtual_address + 3 * WORD_BYTES,
-            }
-        }
     }
 
     fn locate(&self, pfn: usize) -> Option<Span> {
         let mut low = 0;
         let mut high = self.spans;
-        while low < high {
-            let middle = low + (high - low) / 2;
-            let span = self.span(middle);
+        let mut middle = high / 2;
+        let mut span = self.root_span;
+        loop {
             if pfn < span.first {
                 high = middle;
             } else if pfn >= span.end {
@@ -232,8 +237,12 @@ impl<A: MemoryManagementArch> FreeIndex<A> {
             } else {
                 return Some(span);
             }
+            if low == high {
+                return None;
+            }
+            middle = low + (high - low) / 2;
+            span = self.store.span(middle);
         }
-        None
     }
 
     fn bitmap(&self, span: Span, order: u8) -> Bitmap {
@@ -406,7 +415,7 @@ impl<A: MemoryManagementArch> FreeIndex<A> {
         while low < high {
             let mid = low + (high - low) / 2;
             Self::charge(remaining, self.store.cost())?;
-            if self.span(mid).end <= start_pfn {
+            if self.store.span(mid).end <= start_pfn {
                 low = mid + 1;
             } else {
                 high = mid;
@@ -414,7 +423,7 @@ impl<A: MemoryManagementArch> FreeIndex<A> {
         }
         for index in low..self.spans {
             Self::charge(remaining, self.store.cost())?;
-            let span = self.span(index);
+            let span = self.store.span(index);
             if span.first >= end_pfn {
                 break;
             }
@@ -464,7 +473,7 @@ impl<A: MemoryManagementArch> FreeIndex<A> {
         while low < high {
             let middle = low + (high - low) / 2;
             Self::charge(remaining, self.store.cost())?;
-            if self.span(middle).end <= start_pfn {
+            if self.store.span(middle).end <= start_pfn {
                 low = middle + 1;
             } else {
                 high = middle;
@@ -473,7 +482,7 @@ impl<A: MemoryManagementArch> FreeIndex<A> {
         let mut found = 0usize;
         for index in low..self.spans {
             Self::charge(remaining, self.store.cost())?;
-            let span = self.span(index);
+            let span = self.store.span(index);
             if span.first >= end_pfn {
                 break;
             }
@@ -537,7 +546,7 @@ impl<A: MemoryManagementArch> FreeIndex<A> {
         while low < high {
             let middle = low + (high - low) / 2;
             work = work.checked_add(cost)?;
-            if self.span(middle).end <= first_pfn {
+            if self.store.span(middle).end <= first_pfn {
                 low = middle + 1;
             } else {
                 high = middle;
@@ -547,7 +556,7 @@ impl<A: MemoryManagementArch> FreeIndex<A> {
         let mut touched = [0usize; BUDDY_ORDER_COUNT];
         for span_index in low..self.spans {
             work = work.checked_add(cost)?;
-            let span = self.span(span_index);
+            let span = self.store.span(span_index);
             if span.first >= last_pfn {
                 break;
             }
@@ -675,12 +684,18 @@ pub(super) fn selftest_checks() -> alloc::vec::Vec<(&'static str, bool)> {
         (low + 4095 * page, MIN_ORDER as u8),
         (high, MIN_ORDER as u8),
         (high + 1024 * page, (MIN_ORDER + 8) as u8),
+        (areas[areas.len() / 2].base, MIN_ORDER as u8),
+        (areas[0].base, MIN_ORDER as u8),
     ];
     for (ordinal, &(base, order)) in heads.iter().enumerate() {
         index.insert(base, PhysAddr::new(0x1000 + ordinal * WORD_BYTES), order);
     }
     let mut budget = 16384;
-    let sparse = index.lookup(low + page).is_none()
+    let middle = areas[areas.len() / 2].base;
+    let sparse = index.lookup(middle).is_some()
+        && index.lookup(areas[0].base).is_some()
+        && index.locate((middle.data() >> MIN_ORDER) + 1).is_none()
+        && index.lookup(low + page).is_none()
         && index.lookup(PhysAddr::new(1usize << 32)).is_none()
         && index.next_head(MIN_ORDER as u8, low + page, high, &mut budget)
             == Ok(Some(low + 4095 * page))

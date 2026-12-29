@@ -250,12 +250,12 @@ impl InnerAddressSpace {
                             // Parent and child cover the same base-page span.
                             // Allocate only at the first present PTE. The new
                             // mm is exclusively locked and has never run.
-                            if child_table.is_none() {
-                                child_table = unsafe {
-                                    new_mapper.try_ensure_leaf_table(current, Some(creator))
-                                }?;
-                            }
-                            let child = child_table.as_ref().ok_or(SystemError::ENOMEM)?;
+                            let child = match &child_table {
+                                Some(child) => child,
+                                None => child_table.insert(unsafe {
+                                    new_mapper.try_fork_leaf_table(current, creator)?
+                                }),
+                            };
                             unsafe { child.install_leaf(index, phys, child_flags) };
                             if let PresentPfn::Managed(page) = pfn {
                                 page.write()

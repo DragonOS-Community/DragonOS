@@ -834,6 +834,11 @@ impl FuseNode {
                 drop(layout);
                 continue;
             }
+            // Only the revalidated layout excludes a racing fault. An empty
+            // range needs neither a window-wide scan nor reclaim storage.
+            if mappings.is_empty() {
+                return Ok(layout);
+            }
             let allocator = self
                 .conn
                 .dax_allocator()
@@ -1846,6 +1851,37 @@ impl Drop for FuseNode {
         self.flush_forget();
         self.clear_parent();
     }
+}
+
+#[cfg(feature = "mm_selftest")]
+pub(super) fn check_empty_dax_teardown() -> Result<bool, SystemError> {
+    use super::virtiofs::dax::DaxMountMode;
+    use crate::mm::oom::denial;
+
+    let conn = FuseConn::try_new_for_virtiofs_with_dax(
+        8192,
+        8192,
+        Some(DAX_RANGE_SIZE),
+        DaxMountMode::Always,
+    )?;
+    let allocator = conn.dax_allocator().ok_or(SystemError::EINVAL)?;
+    let before = allocator.snapshot();
+    // Model a DAX inode looked up but never faulted. The fixture has a
+    // real allocator but no PCI window, so only exercise the empty tree.
+    // The unpublished node has a weak self-reference but no other owners.
+    let node = FuseNode::new(Weak::new(), conn.clone(), 2, 1, None, None, 0);
+    let mut node = Arc::try_unwrap(node).map_err(|_| SystemError::EINVAL)?;
+    node.dax_active = true;
+
+    let _deny = denial::Scope::enter(true);
+    let denied = denial::probe_denied();
+    node.dax_teardown()?;
+    drop(node);
+    Ok(denied
+        && denial::probe_denied()
+        && !conn.has_pending_requests()
+        && before.free == 1
+        && allocator.snapshot() == before)
 }
 
 #[cfg(test)]

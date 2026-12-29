@@ -610,6 +610,8 @@ static bool direct_drain_trace_valid(uint32_t count, const volatile uint64_t *of
 
 static int ext_test_p2_ops(bool preflush_direct_tail = false) {
     const char *mp = "/tmp/test_fuse_p2_ops";
+    constexpr char payload[] = "p2-data";
+    constexpr ssize_t payload_size = sizeof(payload) - 1;
     int f = -1;
     int dfd = -1;
     int direct_fd = -1;
@@ -711,6 +713,7 @@ static int ext_test_p2_ops(bool preflush_direct_tail = false) {
     args.init_out_flags_override = FUSE_INIT_EXT | FUSE_MAX_PAGES | FUSE_WRITEBACK_CACHE;
     args.init_out_max_write_override = 8192;
     args.link_reuse_old_nodeid = 1;
+    args.link_reply_stale_zero_size = 1;
     args.access_deny_mask = 2;
 
     pthread_t th;
@@ -758,28 +761,31 @@ static int ext_test_p2_ops(bool preflush_direct_tail = false) {
         printf("[FAIL] open(O_CREAT): %s (errno=%d)\n", strerror(errno), errno);
         goto fail;
     }
-    if (fuseg_write_all_fd(f, "p2-data") != 0) {
+    if (fuseg_write_all_fd(f, payload) != 0) {
         printf("[FAIL] write created file: %s (errno=%d)\n", strerror(errno), errno);
         goto fail;
     }
-    // LINK returns an attribute snapshot for the same inode.  With
-    // writeback-cache negotiated, that daemon-side size is stale until fsync;
-    // processing the LINK reply must not roll back the local dirty size.
+    // LINK reports the pre-write size even if background writeback has
+    // already reached the daemon. The local file must remain intact.
     snprintf(hard_path, sizeof(hard_path), "%s/p2_hard.txt", mp);
     if (link(created, hard_path) != 0) {
         printf("[FAIL] link dirty writeback file: %s (errno=%d)\n", strerror(errno), errno);
         goto fail;
     }
-    if (write_count != 0) {
-        printf("[FAIL] writeback-cache write reached daemon before fsync: writes=%u\n",
-               write_count);
-        goto fail;
+    {
+        struct stat linked;
+        if (fstat(f, &linked) != 0 || linked.st_size != payload_size ||
+            pread(f, rbuf, sizeof(rbuf), 0) != payload_size ||
+            memcmp(rbuf, payload, payload_size) != 0) {
+            printf("[FAIL] LINK did not preserve the cached file size and data\n");
+            goto fail;
+        }
     }
     if (fsync(f) != 0) {
         printf("[FAIL] fsync(file): %s (errno=%d)\n", strerror(errno), errno);
         goto fail;
     }
-    if (write_count_at_fsync == 0 || last_write_size != strlen("p2-data") ||
+    if (write_count_at_fsync == 0 || last_write_size != payload_size ||
         (last_write_flags_at_fsync & FUSE_WRITE_CACHE) == 0) {
         printf("[FAIL] fsync did not drain full cached write first: writes=%u size=%u flags=0x%x\n",
                write_count_at_fsync, last_write_size, last_write_flags_at_fsync);

@@ -857,6 +857,7 @@ struct fuse_daemon_args {
     const char *readdirplus_invalid_attr_name;
     uint64_t readdirplus_invalid_attr_size;
     int link_reuse_old_nodeid;
+    int link_reply_stale_zero_size;
     int lookup_self_alias;
     int allow_rename_replace;
     int has_hello_open_fh_override;
@@ -924,6 +925,9 @@ static inline int simplefs_fill_entry_reply(struct fuse_daemon_args *a, const st
     out.entry_valid = a->entry_valid_sec;
     out.attr_valid = a->attr_valid_sec;
     simplefs_fill_attr(node, &out.attr);
+    if (h->opcode == FUSE_LINK && a->link_reply_stale_zero_size) {
+        out.attr.size = 0;
+    }
     return fuse_write_reply(a->fd, h->unique, 0, &out, sizeof(out));
 }
 

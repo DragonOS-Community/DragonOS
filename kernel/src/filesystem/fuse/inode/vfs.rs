@@ -1453,10 +1453,8 @@ impl IndexNode for FuseNode {
         };
         let fh = dir_p.fh;
         let open_flags = dir_p.open_flags;
-        // Linux issues uncached READDIR with a single PAGE_SIZE output page. DragonOS keeps the
-        // existing larger batch when the connection supports it, but must not exceed either the
-        // mount's max_read value or the negotiated max_pages descriptor bound.
         let readdir_size = self.readdir_request_size();
+        let auto = self.conn.readdirplus_auto();
 
         let mut entries: Vec<DirectoryEntry> = Vec::new();
         let mut requested_offsets = HashSet::new();
@@ -1467,7 +1465,10 @@ impl IndexNode for FuseNode {
                 if !requested_offsets.insert(offset) {
                     break;
                 }
-                let mut use_readdirplus = self.use_readdirplus(offset);
+                let plus = self.use_readdirplus(offset, auto);
+                let returns = plus
+                    .then(|| self.conn.reserve_directory_forgets(readdir_size))
+                    .transpose()?;
                 let read_in = FuseReadIn {
                     fh,
                     offset,
@@ -1477,19 +1478,14 @@ impl IndexNode for FuseNode {
                     flags: open_flags,
                     padding: 0,
                 };
-                let opcode = if use_readdirplus {
-                    FUSE_READDIRPLUS
-                } else {
-                    FUSE_READDIR
-                };
+                let opcode = if plus { FUSE_READDIRPLUS } else { FUSE_READDIR };
                 let request_epoch = self.conn.sample_attr_epoch();
                 let reply = self.directory_request(opcode, fuse_pack_struct(&read_in));
                 let payload = match reply {
                     Ok(v) => v,
-                    Err(SystemError::ENOSYS) if use_readdirplus => {
+                    Err(SystemError::ENOSYS) if plus => {
                         self.conn.disable_readdirplus();
                         requested_offsets.remove(&offset);
-                        use_readdirplus = false;
                         continue;
                     }
                     Err(e) => return Err(e),
@@ -1499,12 +1495,17 @@ impl IndexNode for FuseNode {
                 }
 
                 let mut last_off: u64 = offset;
-                if use_readdirplus {
+                if let Some(mut batch) = returns {
+                    if payload.len() > readdir_size as usize {
+                        return Err(SystemError::EIO);
+                    }
                     last_off = self.parse_readdirplus_payload(
+                        &mut batch,
                         &payload,
                         &mut entries,
                         last_off,
                         request_epoch,
+                        auto,
                     )?;
                 } else {
                     last_off = Self::parse_readdir_payload(&payload, &mut entries, last_off)?;

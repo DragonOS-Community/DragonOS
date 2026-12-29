@@ -324,9 +324,81 @@ fn long_retirement_batch() -> bool {
     probe && last.upgrade().is_none() && denial::probe_denied()
 }
 
+// Fill the device FIFO with outstanding credits so no inline FORGET
+// can grow it under denial. The rollback message already owns one slot.
+fn device_rollback() -> Result<bool, SystemError> {
+    use super::super::protocol::{fuse_read_struct, FuseInHeader, FUSE_BATCH_FORGET};
+    let conn = FuseConn::new();
+    {
+        let mut inner = conn.lock_inner();
+        inner.mounted = true;
+        inner.initialized = true;
+    }
+    // An unused rollback message can serve the next read without a new allocation.
+    drop(conn.reserve_directory_forgets(4096)?);
+    let mut returns = {
+        let _deny = denial::Scope::enter(true);
+        conn.reserve_directory_forgets(4096)?
+    };
+    let capacity = conn.lock_inner().pending.capacity();
+    let mut credits = Vec::new();
+    for _ in 1..capacity {
+        credits.push(conn.reserve_forget()?);
+    }
+    {
+        let _deny = denial::Scope::enter(true);
+        returns.forget(11);
+        returns.forget(22);
+        drop(returns);
+    }
+    drop(credits);
+    let mut out = alloc::vec![0; super::super::protocol::FUSE_MIN_READ_BUFFER];
+    let len = conn.read_request(true, &mut out)?;
+    let hdr: FuseInHeader = fuse_read_struct(&out)?;
+    Ok(hdr.opcode == FUSE_BATCH_FORGET
+        && hdr.len as usize == len
+        && fuse_read_struct::<[u64; 4]>(&out[size_of::<FuseInHeader>() + 8..len])?
+            == [11, 1, 22, 1]
+        && !conn.has_pending_requests()
+        && conn.lock_inner().forget_reserved == 0)
+}
+
+// With no output capacity the entry vector fails. With space for both
+// records the first name allocation fails. Return both lookups either way.
+fn directory_rollback(capacity: usize) -> Result<bool, SystemError> {
+    use super::super::protocol::{fuse_read_struct, FuseInHeader, FUSE_BATCH_FORGET};
+    let conn = connection();
+    let root = super::super::inode::FuseNode::new(Weak::new(), conn.clone(), 1, 1, None, None, 0);
+    let mut returns = conn.reserve_directory_forgets(4096)?;
+    if !root.check_readdirplus_rollback(&mut returns, capacity)? {
+        return Ok(false);
+    }
+    {
+        let _deny = denial::Scope::enter(true);
+        if !matches!(returns.ticket(), Err(SystemError::ENOMEM)) {
+            return Ok(false);
+        }
+        drop(returns);
+    }
+    let req = conn.dequeue_virtiofs_high_priority_request(8192)?;
+    let inner = conn.lock_inner();
+    let header: FuseInHeader = fuse_read_struct(&req.bytes)?;
+    let payload = &req.bytes[size_of::<FuseInHeader>()..];
+    Ok(header.opcode == FUSE_BATCH_FORGET
+        && header.len as usize == req.bytes.len()
+        && payload.len() == 40
+        && fuse_read_struct::<u32>(payload)? == 2
+        && fuse_read_struct::<[u64; 4]>(&payload[8..])? == [11, 1, 22, 1]
+        && inner.forget_reserved == 0
+        && inner.hiprio_pending.is_empty())
+}
+
 pub(super) fn run() -> Result<bool, SystemError> {
     let node = super::super::inode::FuseNode::new(Weak::new(), connection(), 1, 1, None, None, 0);
     Ok(node.check_writeback_pin()?
+        && device_rollback()?
+        && directory_rollback(0)?
+        && directory_rollback(2)?
         && super::release::check_deferred_release()?
         && super::daemon::check_device_forget_copy()?
         && super::super::fs::check_node_teardown()?
@@ -343,9 +415,10 @@ pub(in crate::filesystem::fuse) fn unopened_lookup(
     root: &Arc<super::super::inode::FuseNode>,
 ) -> Result<bool, SystemError> {
     use super::super::protocol::{
-        fuse_read_struct, FuseEntryOut, FuseForgetIn, FuseInHeader, FuseInitOut, FUSE_FORGET,
-        FUSE_INIT, FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION, FUSE_LOOKUP,
-        FUSE_MIN_READ_BUFFER, FUSE_SYMLINK,
+        fuse_read_struct, FuseDirentPlus, FuseEntryOut, FuseForgetIn, FuseInHeader, FuseInitOut,
+        FuseOpenOut, FUSE_DO_READDIRPLUS, FUSE_FORGET, FUSE_INIT, FUSE_KERNEL_MINOR_VERSION,
+        FUSE_KERNEL_VERSION, FUSE_LOOKUP, FUSE_MIN_READ_BUFFER, FUSE_OPENDIR, FUSE_READDIRPLUS,
+        FUSE_RELEASEDIR, FUSE_SYMLINK,
     };
     let conn = root.conn();
     let mut buf = alloc::vec![0; FUSE_MIN_READ_BUFFER];
@@ -375,6 +448,7 @@ pub(in crate::filesystem::fuse) fn unopened_lookup(
     let mut init: FuseInitOut = fuse_read_struct(&[0; size_of::<FuseInitOut>()])?;
     init.major = FUSE_KERNEL_VERSION;
     init.minor = FUSE_KERNEL_MINOR_VERSION;
+    init.flags = FUSE_DO_READDIRPLUS as u32;
     respond(FUSE_INIT, &[], fuse_pack_struct(&init))?;
     let mut entry: FuseEntryOut = fuse_read_struct(&[0; size_of::<FuseEntryOut>()])?;
     entry.nodeid = 42;
@@ -398,12 +472,20 @@ pub(in crate::filesystem::fuse) fn unopened_lookup(
                     return 1;
                 }
                 // A reply of the wrong type must not produce a FORGET.
-                i32::from(!matches!(
+                if !matches!(
                     dir.symlink("invalid", "first"),
                     Err(crate::mm::allocation::MemoryAllocationError::System(
                         SystemError::EIO
                     ))
-                ))
+                ) {
+                    return 1;
+                }
+                let Ok(Some(entries)) = dir.list_entries() else {
+                    return 1;
+                };
+                i32::from(
+                    entries.len() != 3 || entries[0].name != b"a" || entries[2].next_cookie != 3,
+                )
             }),
             (),
         )),
@@ -422,7 +504,24 @@ pub(in crate::filesystem::fuse) fn unopened_lookup(
         entry.nodeid = 44;
         entry.attr.ino = 44;
         entry.attr.mode = 0o100644;
-        respond(FUSE_SYMLINK, &[], fuse_pack_struct(&entry))
+        respond(FUSE_SYMLINK, &[], fuse_pack_struct(&entry))?;
+        respond(FUSE_OPENDIR, &[], &[0; size_of::<FuseOpenOut>()])?;
+        // Mix an existing LOOKUP owner with two aliases first seen in READDIRPLUS.
+        let mut payload = Vec::new();
+        for (cookie, nodeid, name) in [(1, 42, b'a'), (2, 45, b'b'), (3, 45, b'c')] {
+            let mut plus: FuseDirentPlus = fuse_read_struct(&[0; size_of::<FuseDirentPlus>()])?;
+            plus.entry_out = entry;
+            plus.entry_out.nodeid = nodeid;
+            plus.entry_out.attr.ino = nodeid;
+            plus.dirent.ino = nodeid;
+            plus.dirent.off = cookie;
+            plus.dirent.namelen = 1;
+            payload.extend_from_slice(fuse_pack_struct(&plus));
+            payload.extend_from_slice(&[name, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        respond(FUSE_READDIRPLUS, &[], &payload)?;
+        respond(FUSE_READDIRPLUS, &[], &[])?;
+        respond(FUSE_RELEASEDIR, &[], &[])
     })();
     if replies.is_err() {
         conn.abort();
@@ -442,8 +541,8 @@ pub(in crate::filesystem::fuse) fn unopened_lookup(
     }
     // Cache iteration order is unspecified. The aliases share a single
     // return request, while the unopened symlink has its own reference.
-    let mut seen = [false; 2];
-    for _ in 0..2 {
+    let mut seen = [false; 3];
+    for _ in 0..3 {
         if !conn.has_pending_requests() {
             log::error!("Missing unopened FUSE reference return: {seen:?}");
             return Ok(false);
@@ -452,10 +551,11 @@ pub(in crate::filesystem::fuse) fn unopened_lookup(
         let header: FuseInHeader = fuse_read_struct(&buf[..len])?;
         let debt: FuseForgetIn = fuse_read_struct(&buf[size_of::<FuseInHeader>()..len])?;
         match (header.opcode, header.nodeid, debt.nlookup) {
-            (FUSE_FORGET, 42, 2) => seen[0] = true,
+            (FUSE_FORGET, 45, 2) => seen[2] = true,
+            (FUSE_FORGET, 42, 3) => seen[0] = true,
             (FUSE_FORGET, 43, 1) => seen[1] = true,
             _ => return Ok(false),
         }
     }
-    Ok(seen == [true; 2] && !conn.has_pending_requests() && conn.lock_inner().forget_reserved == 0)
+    Ok(seen == [true; 3] && !conn.has_pending_requests() && conn.lock_inner().forget_reserved == 0)
 }

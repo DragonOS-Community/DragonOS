@@ -15,6 +15,7 @@ use crate::{
     mm::MemoryManagementArch,
 };
 
+use super::super::conn::DirectoryForgets;
 use super::super::protocol::{
     fuse_read_struct, FuseDirent, FuseDirentPlus, FuseEntryOut, FuseOpenOut, FUSE_PARALLEL_DIROPS,
 };
@@ -42,11 +43,11 @@ impl FuseNode {
         self.directory_request_lock.try_lock().is_ok()
     }
 
-    pub(super) fn use_readdirplus(&self, offset: u64) -> bool {
+    pub(super) fn use_readdirplus(&self, offset: u64, auto: bool) -> bool {
         if !self.conn().use_readdirplus() {
             return false;
         }
-        if !self.conn().readdirplus_auto() {
+        if !auto {
             return true;
         }
         if self
@@ -61,13 +62,6 @@ impl FuseNode {
     pub(super) fn advise_readdirplus(&self) {
         if self.conn().readdirplus_auto() {
             self.readdirplus_advised
-                .store(true, core::sync::atomic::Ordering::Release);
-        }
-    }
-
-    fn mark_readdirplus_init(&self) {
-        if self.conn().readdirplus_auto() {
-            self.readdirplus_init
                 .store(true, core::sync::atomic::Ordering::Release);
         }
     }
@@ -360,14 +354,20 @@ impl FuseNode {
         }
     }
 
-    fn forget_readdirplus_from(&self, payload: &[u8], pos: usize) {
+    fn forget_readdirplus_from(returns: &mut DirectoryForgets<'_>, payload: &[u8], pos: usize) {
         Self::visit_readdirplus_lookups(payload, pos, |nodeid| {
-            let _ = self.conn.queue_forget(nodeid, 1);
+            returns.forget(nodeid);
         });
     }
 
-    fn cache_child_from_entry(&self, entry: &FuseEntryOut, name: &str, request_epoch: u64) {
-        let mut consumed = false;
+    fn cache_child_from_entry(
+        &self,
+        entry: &FuseEntryOut,
+        name: &str,
+        request_epoch: u64,
+        auto: bool,
+        returns: &mut DirectoryForgets<'_>,
+    ) {
         let result = (|| {
             let md = Self::metadata_from_valid_entry(entry, SystemError::EIO, None)?;
             if entry.nodeid == self.nodeid {
@@ -380,13 +380,16 @@ impl FuseNode {
                 Some(parent),
                 Some(md.clone()),
                 Some(entry.generation),
-                super::LookupRef::Unprepared,
+                super::LookupRef::Prepared(returns.ticket()?),
                 entry.attr.flags,
             )?;
-            consumed = true;
             child.set_dname(name);
             child.set_lookup_attr_flags(entry.attr.flags);
-            child.mark_readdirplus_init();
+            if auto {
+                child
+                    .readdirplus_init
+                    .store(true, core::sync::atomic::Ordering::Release);
+            }
             child.merge_cached_metadata_from_daemon(
                 md,
                 entry.attr_valid,
@@ -403,18 +406,27 @@ impl FuseNode {
             );
             Ok::<(), SystemError>(())
         })();
-        if result.is_err() && entry.nodeid != 0 && !consumed {
-            let _ = self.conn.queue_forget(entry.nodeid, 1);
+        if result.is_err() {
+            returns.forget(entry.nodeid);
         }
     }
 
     pub(super) fn parse_readdirplus_payload(
         &self,
+        returns: &mut DirectoryForgets<'_>,
         payload: &[u8],
         entries: &mut Vec<DirectoryEntry>,
         mut last_off: u64,
         request_epoch: u64,
+        auto: bool,
     ) -> Result<u64, SystemError> {
+        // Each emitted record has at least one aligned name word. Reserve
+        // once per reply so growing the output cannot strand later lookups.
+        let max_entries = payload.len() / (size_of::<FuseDirentPlus>() + Self::FUSE_DIRENT_ALIGN);
+        if entries.try_reserve(max_entries).is_err() {
+            Self::forget_readdirplus_from(returns, payload, 0);
+            return Err(SystemError::ENOMEM);
+        }
         let mut pos: usize = 0;
         while pos + size_of::<FuseDirentPlus>() <= payload.len() {
             let plus: FuseDirentPlus = fuse_read_struct(&payload[pos..])?;
@@ -424,11 +436,11 @@ impl FuseNode {
                 size_of::<FuseDirentPlus>(),
                 dirent.namelen as usize,
             ) else {
-                self.forget_readdirplus_from(payload, pos);
+                Self::forget_readdirplus_from(returns, payload, pos);
                 break;
             };
             if rec_len > payload.len() - pos {
-                self.forget_readdirplus_from(payload, pos);
+                Self::forget_readdirplus_from(returns, payload, pos);
                 break;
             }
             let name_end = name_start + dirent.namelen as usize;
@@ -438,20 +450,32 @@ impl FuseNode {
                 || name_bytes.len() > Self::FUSE_NAME_MAX
                 || name_bytes.contains(&b'/')
             {
-                self.forget_readdirplus_from(payload, pos);
+                Self::forget_readdirplus_from(returns, payload, pos);
                 return Err(SystemError::EIO);
             }
+            let mut name = Vec::new();
+            if name.try_reserve_exact(name_bytes.len()).is_err() {
+                Self::forget_readdirplus_from(returns, payload, pos);
+                return Err(SystemError::ENOMEM);
+            }
+            name.extend_from_slice(name_bytes);
             entries.push(DirectoryEntry {
-                name: name_bytes.to_vec(),
+                name,
                 ino: dirent.ino,
                 d_type: dirent.typ as u8,
                 next_cookie: dirent.off,
             });
-            if name_bytes != b"." && name_bytes != b".." {
+            if plus.entry_out.nodeid != 0 && name_bytes != b"." && name_bytes != b".." {
                 if let Ok(name) = core::str::from_utf8(name_bytes) {
-                    self.cache_child_from_entry(&plus.entry_out, name, request_epoch);
-                } else if plus.entry_out.nodeid != 0 {
-                    let _ = self.conn.queue_forget(plus.entry_out.nodeid, 1);
+                    self.cache_child_from_entry(
+                        &plus.entry_out,
+                        name,
+                        request_epoch,
+                        auto,
+                        returns,
+                    );
+                } else {
+                    returns.forget(plus.entry_out.nodeid);
                 }
             }
 
@@ -459,6 +483,32 @@ impl FuseNode {
             pos += rec_len;
         }
         Ok(last_off)
+    }
+
+    #[cfg(feature = "mm_selftest")]
+    pub(in crate::filesystem::fuse) fn check_readdirplus_rollback(
+        &self,
+        returns: &mut DirectoryForgets<'_>,
+        capacity: usize,
+    ) -> Result<bool, SystemError> {
+        use crate::mm::oom::denial;
+        const RECORD: usize = size_of::<FuseDirentPlus>() + FuseNode::FUSE_DIRENT_ALIGN;
+        let mut payload = [0u8; 2 * RECORD];
+        for (record, nodeid) in payload.chunks_exact_mut(RECORD).zip([11, 22]) {
+            let mut plus: FuseDirentPlus = fuse_read_struct(record)?;
+            plus.entry_out.nodeid = nodeid;
+            plus.dirent.namelen = 1;
+            record[..size_of::<FuseDirentPlus>()]
+                .copy_from_slice(super::super::protocol::fuse_pack_struct(&plus));
+            record[size_of::<FuseDirentPlus>()] = b'x';
+        }
+        let mut entries = Vec::with_capacity(capacity);
+        let _deny = denial::Scope::enter(true);
+        Ok(
+            self.parse_readdirplus_payload(returns, &payload, &mut entries, 0, 0, false)
+                == Err(SystemError::ENOMEM)
+                && entries.is_empty(),
+        )
     }
 
     pub(super) fn parse_readdir_payload(

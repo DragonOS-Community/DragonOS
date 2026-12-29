@@ -30,8 +30,8 @@ use crate::{
 use super::super::{
     conn::{FuseConn, FuseReplyCapacitySource, FuseReplyContract, FuseRequest},
     protocol::{
-        fuse_pack_struct, fuse_read_struct, FuseInHeader, FuseOutHeader, FuseWriteIn, FUSE_DESTROY,
-        FUSE_FORGET, FUSE_INTERRUPT, FUSE_READ, FUSE_WRITE,
+        fuse_pack_struct, fuse_read_struct, FuseInHeader, FuseOutHeader, FuseWriteIn,
+        FUSE_BATCH_FORGET, FUSE_DESTROY, FUSE_FORGET, FUSE_INTERRUPT, FUSE_READ, FUSE_WRITE,
     },
     stats, trace,
 };
@@ -866,7 +866,10 @@ impl VirtioFsBridgeContext {
             let opcode = req.opcode();
             let unique = req.unique();
             let noreply = matches!(req.reply_contract(), FuseReplyContract::NoReply);
-            debug_assert!(!matches!(opcode, FUSE_FORGET | FUSE_INTERRUPT));
+            debug_assert!(!matches!(
+                opcode,
+                FUSE_FORGET | FUSE_BATCH_FORGET | FUSE_INTERRUPT
+            ));
             self.push_pending_back(PendingReq {
                 req,
                 unique,
@@ -895,7 +898,10 @@ impl VirtioFsBridgeContext {
             let opcode = req.opcode();
             let unique = req.unique();
             let noreply = matches!(req.reply_contract(), FuseReplyContract::NoReply);
-            debug_assert!(matches!(opcode, FUSE_FORGET | FUSE_INTERRUPT));
+            debug_assert!(matches!(
+                opcode,
+                FUSE_FORGET | FUSE_BATCH_FORGET | FUSE_INTERRUPT
+            ));
             self.push_pending_back(PendingReq {
                 req,
                 unique,

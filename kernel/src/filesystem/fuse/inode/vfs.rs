@@ -1457,14 +1457,12 @@ impl IndexNode for FuseNode {
         let auto = self.conn.readdirplus_auto();
 
         let mut entries: Vec<DirectoryEntry> = Vec::new();
-        let mut requested_offsets = HashSet::new();
+        let mut first_cookie = 0;
+        let mut later_cookies = HashSet::new();
         let mut offset: u64 = 0;
 
         let result = (|| {
             loop {
-                if !requested_offsets.insert(offset) {
-                    break;
-                }
                 let plus = self.use_readdirplus(offset, auto);
                 let returns = plus
                     .then(|| self.conn.reserve_directory_forgets(readdir_size))
@@ -1485,7 +1483,6 @@ impl IndexNode for FuseNode {
                     Ok(v) => v,
                     Err(SystemError::ENOSYS) if plus => {
                         self.conn.disable_readdirplus();
-                        requested_offsets.remove(&offset);
                         continue;
                     }
                     Err(e) => return Err(e),
@@ -1511,9 +1508,20 @@ impl IndexNode for FuseNode {
                     last_off = Self::parse_readdir_payload(&payload, &mut entries, last_off)?;
                 }
 
-                if last_off == offset {
-                    // Avoid infinite loop if userspace doesn't advance offsets.
+                // Cookies are opaque and may cycle. Keep zero and the first
+                // continuation inline so a single batch plus EOF needs no table.
+                if last_off == 0 || last_off == offset || last_off == first_cookie {
                     break;
+                }
+                if offset == 0 {
+                    first_cookie = last_off;
+                } else {
+                    later_cookies
+                        .try_reserve(1)
+                        .map_err(|_| SystemError::ENOMEM)?;
+                    if !later_cookies.insert(last_off) {
+                        break;
+                    }
                 }
                 offset = last_off;
             }

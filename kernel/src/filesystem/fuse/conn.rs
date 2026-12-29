@@ -526,6 +526,8 @@ impl FuseBackgroundState {
 #[derive(Debug)]
 enum PendingCompletion {
     Waiting,
+    // Reuse the completion storage until a directory reply is claimed.
+    WaitingDirectory(usize),
     Completing,
     Ready(Result<FusePendingResult, SystemError>, FuseCompletionKind),
     Consumed,
@@ -652,7 +654,10 @@ impl FusePendingState {
         mut kind: FuseCompletionKind,
     ) -> bool {
         let mut guard = self.response.lock_irqsave();
-        if !matches!(*guard, PendingCompletion::Waiting) {
+        if !matches!(
+            *guard,
+            PendingCompletion::Waiting | PendingCompletion::WaitingDirectory(_)
+        ) {
             // Duplicate replies are ignored (Linux does similarly).
             return false;
         }

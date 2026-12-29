@@ -19,8 +19,8 @@ use super::super::protocol::{
     FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION, FUSE_LINK, FUSE_LISTXATTR, FUSE_LOOKUP,
     FUSE_MAP_ALIGNMENT, FUSE_MAX_PAGES, FUSE_MIN_READ_BUFFER, FUSE_MKDIR, FUSE_MKNOD,
     FUSE_NOTIFY_DELETE, FUSE_NOTIFY_INVAL_ENTRY, FUSE_NOTIFY_INVAL_INODE, FUSE_NOTIFY_POLL,
-    FUSE_NOTIFY_RETRIEVE, FUSE_NOTIFY_STORE, FUSE_READ, FUSE_REMOVEXATTR, FUSE_SETATTR,
-    FUSE_SETXATTR, FUSE_STATFS, FUSE_SYMLINK, FUSE_WRITEBACK_CACHE,
+    FUSE_NOTIFY_RETRIEVE, FUSE_NOTIFY_STORE, FUSE_READ, FUSE_READDIR, FUSE_READDIRPLUS,
+    FUSE_REMOVEXATTR, FUSE_SETATTR, FUSE_SETXATTR, FUSE_STATFS, FUSE_SYMLINK, FUSE_WRITEBACK_CACHE,
 };
 use super::{
     stats, trace, wait_with_recheck, FuseConn, FuseConnInner, FuseInitNegotiated,
@@ -805,6 +805,22 @@ impl FuseConn {
             self.init_wait.wakeup(None);
         } else {
             self.claim_pending_reply(out_hdr.unique, &pending, |_| {})?;
+        }
+
+        // Match Linux copy_out_args: reject the write before acknowledging
+        // any lookup references, and complete the claimed request with EIO.
+        if matches!(pending.opcode, FUSE_READDIR | FUSE_READDIRPLUS)
+            && matches!(*pending.response.lock_irqsave(),
+                super::PendingCompletion::WaitingDirectory(limit) if data.len() > limit)
+        {
+            Self::complete_claimed_reply_with_error(
+                &pending,
+                out_hdr.unique,
+                SystemError::EIO,
+                SystemError::EIO.to_posix_errno(),
+                payload_len,
+            );
+            return Err(SystemError::EINVAL);
         }
 
         let normalized_payload = if pending.opcode == FUSE_INIT {

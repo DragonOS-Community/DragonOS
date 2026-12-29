@@ -522,8 +522,6 @@ impl FuseConn {
         req_cred: FuseRequestCred,
     ) -> Result<(Arc<FuseRequest>, Arc<FusePendingState>), SystemError> {
         let unique = self.alloc_unique();
-        let pending_state =
-            Arc::try_new(FusePendingState::new(unique, opcode)).map_err(|_| SystemError::ENOMEM)?;
         let req = self.build_request(
             unique,
             opcode,
@@ -532,6 +530,18 @@ impl FuseConn {
             req_cred,
             FuseReplyRouting::Normal,
         )?;
+        let mut pending = FusePendingState::new(unique, opcode);
+        if matches!(opcode, FUSE_READDIR | FUSE_READDIRPLUS) {
+            let FuseReplyContract::Reply {
+                capacity: Some(limit),
+            } = req.reply_contract
+            else {
+                return Err(SystemError::EINVAL);
+            };
+            pending.response =
+                super::SpinLock::new(super::PendingCompletion::WaitingDirectory(limit.bytes));
+        }
+        let pending_state = Arc::try_new(pending).map_err(|_| SystemError::ENOMEM)?;
         Ok((req, pending_state))
     }
 

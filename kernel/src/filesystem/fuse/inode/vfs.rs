@@ -1493,9 +1493,6 @@ impl IndexNode for FuseNode {
 
                 let mut last_off: u64 = offset;
                 if let Some(mut batch) = returns {
-                    if payload.len() > readdir_size as usize {
-                        return Err(SystemError::EIO);
-                    }
                     let payload = batch.prepare_reply(payload)?;
                     last_off = self.parse_readdirplus_payload(
                         &mut batch,

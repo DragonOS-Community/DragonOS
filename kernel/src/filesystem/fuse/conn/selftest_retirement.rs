@@ -404,9 +404,67 @@ fn directory_rollback(capacity: usize) -> Result<bool, SystemError> {
         && inner.hiprio_pending.is_empty())
 }
 
+fn directory_reply_limits() -> Result<bool, SystemError> {
+    use super::super::protocol::{FUSE_MIN_READ_BUFFER, FUSE_READDIR, FUSE_READDIRPLUS};
+    let conn = FuseConn::new();
+    {
+        let mut inner = conn.lock_inner();
+        inner.mounted = true;
+        inner.initialized = true;
+        inner.init.max_pages = 1;
+    }
+    let input = FuseReadIn {
+        fh: 0,
+        offset: 0,
+        size: 2048,
+        read_flags: 0,
+        lock_owner: 0,
+        flags: 0,
+        padding: 0,
+    };
+    let mut buf = alloc::vec![0; FUSE_MIN_READ_BUFFER];
+    for opcode in [FUSE_READDIR, FUSE_READDIRPLUS] {
+        for extra in [0, 1] {
+            let pending = conn.enqueue_request_with_cred(
+                opcode,
+                1,
+                fuse_pack_struct(&input),
+                FuseRequestCred::nocreds(),
+            )?;
+            conn.read_request(true, &mut buf)?;
+            let len = size_of::<FuseOutHeader>() + input.size as usize + extra;
+            let reply = FuseOutHeader {
+                len: len as u32,
+                error: 0,
+                unique: pending.unique(),
+            };
+            buf[..size_of::<FuseOutHeader>()].copy_from_slice(fuse_pack_struct(&reply));
+            let written = conn.write_reply(&buf[..len]);
+            if extra == 0 {
+                if written != Ok(len)
+                    || !matches!(pending.wait_result_with_kind_uninterruptible()?,
+                (Ok(FusePendingResult::Reply(reply)), _) if reply.len() == input.size as usize)
+                {
+                    return Ok(false);
+                }
+            } else if written != Err(SystemError::EINVAL)
+                || !matches!(
+                    pending.wait_result_with_kind_uninterruptible()?,
+                    (Err(SystemError::EIO), _)
+                )
+                || conn.write_reply(&buf[..len]) != Err(SystemError::ENOENT)
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(!conn.has_pending_requests())
+}
+
 pub(super) fn run() -> Result<bool, SystemError> {
     let node = super::super::inode::FuseNode::new(Weak::new(), connection(), 1, 1, None, None, 0);
     Ok(node.check_writeback_pin()?
+        && directory_reply_limits()?
         && device_rollback(false)?
         && device_rollback(true)?
         && directory_rollback(0)?

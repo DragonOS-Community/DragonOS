@@ -313,6 +313,11 @@ impl PrimaryWriteSource<'_, '_> {
                         Err(SystemError::EFAULT) if !buffer.bytes().is_empty() => break,
                         Err(error) => return Err(error.into()),
                     };
+                    // A complete first batch or a short first copy already holds
+                    // the entire publishable prefix. Keep its charge through publish.
+                    if buffer.bytes().is_empty() && (copied == len || copied < want) {
+                        return publish(&scratch.bytes()[..copied]);
+                    }
                     // No data has been published yet. Allocation failure must
                     // propagate, not masquerade as a committed short write.
                     buffer.try_reserve(

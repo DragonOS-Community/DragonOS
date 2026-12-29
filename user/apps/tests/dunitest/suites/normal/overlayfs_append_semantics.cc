@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -282,6 +283,27 @@ TEST(OverlayFsAppend, ZeroLengthWriteAfterReopenReturns) {
         return close(append_fd) == 0 && ok;
     }));
     EXPECT_EQ("data!", read_file(path));
+}
+
+TEST(OverlayFsAppend, VectorFaultAppendsOnlyTheReadablePrefix) {
+    OverlayAppendEnv env("overlay_append_prefix");
+    ASSERT_TRUE(env.setup()) << strerror(errno);
+    const std::string path = join_path(env.merged, "file");
+    int fd = open(path.c_str(), O_CREAT | O_RDWR | O_APPEND, 0644);
+    ASSERT_GE(fd, 0) << strerror(errno);
+
+    char prefix[] = "abc";
+    const size_t page = sysconf(_SC_PAGESIZE);
+    void* hole = mmap(nullptr, page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(MAP_FAILED, hole);
+    iovec parts[] = {{prefix, sizeof(prefix) - 1}, {hole, page}};
+    EXPECT_EQ(3, writev(fd, parts, 2));
+    EXPECT_EQ(3, lseek(fd, 0, SEEK_CUR));
+    char contents[4] = {};
+    EXPECT_EQ(3, pread(fd, contents, sizeof(contents), 0));
+    EXPECT_EQ(0, memcmp(prefix, contents, sizeof(contents)));
+    EXPECT_EQ(0, munmap(hole, page));
+    EXPECT_EQ(0, close(fd));
 }
 
 TEST(OverlayFsAppend, PwriteStillAppendsWithoutChangingFilePosition) {

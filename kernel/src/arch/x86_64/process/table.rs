@@ -141,6 +141,7 @@ pub(in crate::arch::x86_64) unsafe fn load_task_register(selector: SegmentSelect
 struct TssSlot(usize);
 
 impl TssSlot {
+    #[cfg(any(test, not(feature = "pvm")))]
     fn from_selector(selector: u16) -> Option<Self> {
         const FIRST: usize = TSS_GDT_BASE_INDEX * size_of::<u64>();
         const STRIDE: usize = TSS_GDT_ENTRY_STRIDE * size_of::<u64>();
@@ -164,6 +165,7 @@ impl TssSlot {
 }
 
 impl TSSManager {
+    #[cfg(not(feature = "pvm"))]
     /// Returns the logical CPU encoded by a DragonOS-owned task register.
     ///
     /// The descriptor identity check rejects selectors left by firmware or a

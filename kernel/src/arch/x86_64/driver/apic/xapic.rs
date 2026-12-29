@@ -43,6 +43,10 @@ pub(super) fn current_xapic_instance() -> Option<&'static XApic> {
 
 /// Terminal, bounded ICR write. The caller has disabled local interrupts.
 pub(super) fn try_fatal_broadcast(low: u32) {
+    // PVM binds the logical CPU ID in vCPU-local storage, without a native GDT.
+    #[cfg(feature = "pvm")]
+    let cpu = smp_get_processor_id();
+    #[cfg(not(feature = "pvm"))]
     let Some(cpu) = crate::arch::process::table::TSSManager::current_cpu_from_tr() else {
         return;
     };

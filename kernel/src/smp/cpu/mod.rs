@@ -13,6 +13,7 @@ use crate::{
     mm::percpu::{PerCpu, PerCpuVar},
     process::{ProcessControlBlock, ProcessManager},
     rcu,
+    sched::{idle, IDLE_CPUS},
 };
 
 use super::{core::smp_get_processor_id, SMPArch};
@@ -398,6 +399,8 @@ impl SmpCpuManager {
             return Err(e);
         }
 
+        // Publish the initial hint before Online permits remote placement.
+        idle::prepare_cpu_online(cpu_id);
         if cpu_state
             .state
             .compare_exchange(
@@ -408,6 +411,7 @@ impl SmpCpuManager {
             )
             .is_err()
         {
+            IDLE_CPUS.clear(cpu_id);
             unsafe { cpu_state.configure_bringup(prev_state, false) };
             return Err(SystemError::EBUSY);
         }
@@ -508,6 +512,7 @@ impl SmpCpuManager {
             }
         }
 
+        IDLE_CPUS.clear(cpu_id);
         rcu::cpu_dying(cpu_id);
     }
 

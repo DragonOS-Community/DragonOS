@@ -70,7 +70,6 @@ impl ProcessManager {
 
             rq.set_current(&idle_pcb);
             rq.set_idle(Arc::downgrade(&idle_pcb));
-            IDLE_CPUS.set(ProcessorId::new(i));
 
             idle_pcb.sched_info().set_on_rq(OnRq::Queued);
 
@@ -91,6 +90,8 @@ impl ProcessManager {
             v.push(idle_pcb);
         }
 
+        // Allocating idle tasks for reserved slots does not bring CPUs online.
+        IDLE_CPUS.set(boot_cpu);
         unsafe {
             __IDLE_PCB = Some(v);
         }

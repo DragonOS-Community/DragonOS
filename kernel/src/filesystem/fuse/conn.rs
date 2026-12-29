@@ -44,7 +44,8 @@ use super::protocol::{
     FUSE_HANDLE_KILLPRIV, FUSE_HAS_EXPIRE_ONLY, FUSE_HAS_INODE_DAX, FUSE_INIT_EXT, FUSE_INTERRUPT,
     FUSE_LISTXATTR, FUSE_MAP_ALIGNMENT, FUSE_MAX_PAGES, FUSE_NO_OPENDIR_SUPPORT,
     FUSE_NO_OPEN_SUPPORT, FUSE_PARALLEL_DIROPS, FUSE_POSIX_ACL, FUSE_POSIX_LOCKS,
-    FUSE_READDIRPLUS_AUTO, FUSE_REMOVEXATTR, FUSE_SETXATTR, FUSE_SUBMOUNTS, FUSE_WRITEBACK_CACHE,
+    FUSE_READDIRPLUS_AUTO, FUSE_RELEASE, FUSE_RELEASEDIR, FUSE_REMOVEXATTR, FUSE_SETXATTR,
+    FUSE_SUBMOUNTS, FUSE_WRITEBACK_CACHE,
 };
 #[cfg(any(test, feature = "mm_selftest"))]
 use super::reply::FuseReadPagesReply;
@@ -1728,8 +1729,15 @@ impl FuseConn {
             g.teardown_started = true;
             let should_destroy = g.connected && g.initialized;
             g.mounted = false;
-            // Keep FORGET in the original queues: neither order nor reserved
-            // capacity changes before the later DESTROY publication.
+            // The virtiofs bridge drains both queues and all in-flight requests
+            // before submitting DESTROY. Keep published closes and their reply
+            // slots alive until completion or disconnect.
+            let drain_releases =
+                should_destroy && self.request_transport == FuseRequestTransport::VirtioFs;
+            let keep = |opcode| {
+                matches!(opcode, FUSE_FORGET | FUSE_BATCH_FORGET)
+                    || (drain_releases && matches!(opcode, FUSE_RELEASE | FUSE_RELEASEDIR))
+            };
             let mut dropped_noreply = 0usize;
             let mut queued_reply_count = 0usize;
             for req in g
@@ -1737,7 +1745,7 @@ impl FuseConn {
                 .iter()
                 .chain(g.pending.iter().filter_map(QueueEntry::request))
             {
-                if matches!(req.opcode, FUSE_FORGET | FUSE_BATCH_FORGET) {
+                if keep(req.opcode) {
                     continue;
                 }
                 if matches!(req.opcode, FUSE_DESTROY | FUSE_INTERRUPT) {
@@ -1749,10 +1757,10 @@ impl FuseConn {
                 }
             }
             remove_requests(&mut g.hiprio_pending, &mut retired_requests, |req| {
-                !matches!(req.opcode, FUSE_FORGET | FUSE_BATCH_FORGET)
+                !keep(req.opcode)
             });
             retirement::remove_ordinary(&mut g.pending, &mut retired_requests, |req| {
-                !matches!(req.opcode, FUSE_FORGET | FUSE_BATCH_FORGET)
+                !keep(req.opcode)
             });
             (
                 core::mem::take(&mut g.processing),
@@ -1760,7 +1768,11 @@ impl FuseConn {
                 dropped_noreply + queued_reply_count,
                 queued_reply_count,
                 g.unused_dir_forget.take(),
-                g.retire_releases(),
+                if drain_releases {
+                    (0, HashMap::new())
+                } else {
+                    g.retire_releases()
+                },
             )
         };
         drop((retired_requests, unused, owners));

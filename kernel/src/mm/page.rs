@@ -2819,6 +2819,23 @@ impl<Arch: MemoryManagementArch> PageTable<Arch> {
         })
     }
 
+    /// # Safety
+    /// The caller owns the leaf slot, validates alignment and handles any
+    /// necessary TLB invalidation before releasing the table.
+    #[inline]
+    pub(crate) unsafe fn install_leaf(
+        &self,
+        index: usize,
+        phys: PhysAddr,
+        flags: EntryFlags<Arch>,
+    ) {
+        debug_assert_eq!(self.level(), 0);
+        compiler_fence(Ordering::SeqCst);
+        self.set_entry(index, PageEntry::new(phys, flags))
+            .expect("validated leaf slot");
+        compiler_fence(Ordering::SeqCst);
+    }
+
     /// Clear only the write bit, preserving concurrent hardware A/D updates.
     ///
     /// # Safety
@@ -3874,54 +3891,55 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
             return Ok(None);
         }
 
+        let Some(table) = self.try_ensure_leaf_table(virt, account)? else {
+            return Ok(None);
+        };
+        let virt = VirtAddr::new(virt.data() & !Arch::PAGE_NEGATIVE_MASK);
+        let Some(index) = table.index_of(virt) else {
+            return Ok(None);
+        };
+        table.install_leaf(index, phys, flags);
+        Ok(Some(PageFlush::new(virt)))
+    }
+
+    /// Return the base-page table, allocating missing levels on demand.
+    ///
+    /// # Safety
+    /// The caller must validate the address, exclude huge leaves and pin the
+    /// hierarchy against concurrent edits until the last use of the table.
+    // Keep the common single-page mapping walk in its caller.
+    #[inline(always)]
+    pub(crate) unsafe fn try_ensure_leaf_table(
+        &mut self,
+        virt: VirtAddr,
+        account: Option<&Arc<ObjectAccount>>,
+    ) -> Result<Option<PageTable<Arch>>, ChargeFailure> {
         #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
         if self.supervisor_root.is_some() && !virt.check_user() {
             return Ok(None);
         }
         let virt = VirtAddr::new(virt.data() & (!Arch::PAGE_NEGATIVE_MASK));
 
-        // TODO： 验证flags是否合法
-
-        // 创建页表项
-        let entry = PageEntry::new(phys, flags);
         let mut table = self.table();
-        loop {
-            let Some(i) = table.index_of(virt) else {
+        while table.level() != 0 {
+            let Some(index) = table.index_of(virt) else {
                 return Ok(None);
             };
-
-            assert!(i < Arch::PAGE_ENTRY_NUM);
-            if table.level() == 0 {
-                compiler_fence(Ordering::SeqCst);
-
-                table.set_entry(i, entry);
-                compiler_fence(Ordering::SeqCst);
-                return Ok(Some(PageFlush::new(virt)));
-            } else {
-                let next_table = table.next_level_table(i);
-                if let Some(next_table) = next_table {
-                    table = next_table;
-                    // debug!("Mapping {:?} to next level table...", virt);
-                } else {
-                    // 分配下一级页表
-                    let Some(frame) = self.allocate_owned_table(account)? else {
-                        return Ok(None);
-                    };
-                    // 设置页表项的flags
-                    let flags: EntryFlags<Arch> =
-                        EntryFlags::new_page_table(virt.kind() == PageTableKind::User);
-
-                    // 把新分配的页表映射到当前页表
-                    self.set_mapping_entry(&table, i, PageEntry::new(frame, flags));
-
-                    // 获取新分配的页表
-                    let Some(child) = table.next_level_table(i) else {
-                        return Ok(None);
-                    };
-                    table = child;
-                }
+            if let Some(next) = table.next_level_table(index) {
+                table = next;
+                continue;
             }
+            let Some(frame) = self.allocate_owned_table(account)? else {
+                return Ok(None);
+            };
+            let flags = EntryFlags::new_page_table(virt.kind() == PageTableKind::User);
+            self.set_mapping_entry(&table, index, PageEntry::new(frame, flags));
+            let Some(child) = table.next_level_table(index) else {
+                return Ok(None);
+            };
+            table = child;
         }
+        Ok(Some(table))
     }
 
     /// Prepare a permanent shared kernel subtree before any user roots are copied.

@@ -209,6 +209,7 @@ impl InnerAddressSpace {
                         let first_index = table.index_of(first).ok_or(SystemError::EFAULT)?;
                         let last = VirtAddr::new(chunk_end - MMArch::PAGE_SIZE);
                         let last_index = table.index_of(last).ok_or(SystemError::EFAULT)?;
+                        let mut child_table = None;
                         for index in first_index..=last_index {
                             let entry = unsafe { table.entry(index) }.ok_or(SystemError::EFAULT)?;
                             let Ok(phys) = entry.address() else {
@@ -246,15 +247,16 @@ impl InnerAddressSpace {
                                 }
                             };
 
-                            let Some(flush) = (unsafe {
-                                new_mapper.try_map_phys(current, phys, child_flags, Some(creator))
-                            })?
-                            else {
-                                return Err(SystemError::ENOMEM.into());
-                            };
-                            // The new child page table has never been loaded.
-                            // A local flush here would invalidate the current mm.
-                            unsafe { flush.ignore() };
+                            // Parent and child cover the same base-page span.
+                            // Allocate only at the first present PTE. The new
+                            // mm is exclusively locked and has never run.
+                            if child_table.is_none() {
+                                child_table = unsafe {
+                                    new_mapper.try_ensure_leaf_table(current, Some(creator))
+                                }?;
+                            }
+                            let child = child_table.as_ref().ok_or(SystemError::ENOMEM)?;
+                            unsafe { child.install_leaf(index, phys, child_flags) };
                             if let PresentPfn::Managed(page) = pfn {
                                 page.write()
                                     .insert_vma(new_vma.clone(), current, new_vma_mlocked);

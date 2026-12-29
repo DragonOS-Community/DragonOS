@@ -341,7 +341,12 @@ fn device_rollback(warm: bool) -> Result<bool, SystemError> {
         // compact the reply itself when its first allocation fails.
         if warm {
             first.prepare_reply(FuseReply::from_bytes(alloc::vec![0; 4096]))?;
+            // A cache hit leaves the last ticket with the batch.
+            first.ticket()?;
         }
+    }
+    if conn.has_pending_requests() || conn.lock_inner().forget_reserved != 0 {
+        return Ok(false);
     }
     let mut returns = {
         let _deny = denial::Scope::enter(true);

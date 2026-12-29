@@ -584,10 +584,23 @@ impl FusePendingState {
         background_credit: Option<FuseBackgroundCredit>,
         read_completion: Option<FuseReadCompletion>,
     ) -> Self {
+        Self::new_waiting(unique, opcode, background_credit, read_completion, None)
+    }
+
+    fn new_waiting(
+        unique: u64,
+        opcode: u32,
+        background_credit: Option<FuseBackgroundCredit>,
+        read_completion: Option<FuseReadCompletion>,
+        directory_limit: Option<usize>,
+    ) -> Self {
         Self {
             unique,
             opcode,
-            response: SpinLock::new(PendingCompletion::Waiting),
+            response: SpinLock::new(match directory_limit {
+                Some(limit) => PendingCompletion::WaitingDirectory(limit),
+                None => PendingCompletion::Waiting,
+            }),
             response_wait: ResourceWaitQueue::new(),
             background_credit: SpinLock::new(background_credit),
             read_completion,
@@ -661,16 +674,17 @@ impl FusePendingState {
             // Duplicate replies are ignored (Linux does similarly).
             return false;
         }
-        *guard = PendingCompletion::Completing;
-        drop(guard);
         if let Some(completion) = &self.read_completion {
+            // Only page-cache completion needs to run outside the response lock.
+            *guard = PendingCompletion::Completing;
+            drop(guard);
             if let Err(error) = completion.finish(&v) {
                 v = Err(error);
                 kind = FuseCompletionKind::OutcomeUnknown;
             }
             completion.release_io_ownership();
+            guard = self.response.lock_irqsave();
         }
-        let mut guard = self.response.lock_irqsave();
         *guard = PendingCompletion::Ready(v, kind);
         drop(guard);
         if self.processing_owner.swap(false, Ordering::AcqRel) {

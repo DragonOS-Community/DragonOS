@@ -99,11 +99,15 @@ impl FuseConn {
 impl DirectoryForgets<'_> {
     fn reserve_records(&mut self, size: usize) -> Result<(), SystemError> {
         // Include malformed records with an empty name and no padding.
-        let slots = size / size_of::<FuseDirentPlus>();
-        Arc::get_mut(self.batch.as_mut().unwrap())
+        let additional = size / size_of::<FuseDirentPlus>() * size_of::<FuseForgetOne>();
+        let batch = self.batch.as_mut().unwrap();
+        if batch.bytes.capacity() - batch.bytes.len() >= additional {
+            return Ok(());
+        }
+        Arc::get_mut(batch)
             .unwrap()
             .bytes
-            .try_reserve_exact(slots * size_of::<FuseForgetOne>())
+            .try_reserve_exact(additional)
             .map_err(|_| SystemError::ENOMEM)
     }
 
@@ -194,6 +198,13 @@ impl Drop for DirectoryForgets<'_> {
             return;
         }
         inner.forget_reserved -= 1;
+        if let Some(spare) = self.spare.as_mut() {
+            // An unused ticket has no lookup debt. Return its queue credit
+            // under the same lock and leave buffer disposal to field drop.
+            debug_assert_eq!(*spare.nlookup.get_mut(), 0);
+            spare.conn = Weak::new();
+            inner.forget_reserved -= 1;
+        }
         if !inner.mounted || !inner.initialized {
             return;
         }

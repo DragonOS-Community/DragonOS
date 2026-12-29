@@ -570,3 +570,40 @@ pub(crate) fn run_legacy_writev_completion() -> Result<bool, MemoryAllocationErr
     }
     Ok(valid)
 }
+
+#[cfg(feature = "mm_selftest")]
+pub(crate) fn typed_directory_snapshot() -> Result<bool, SystemError> {
+    use super::{DirectoryEntry, ReaddirSnapshot};
+    use crate::mm::{oom::denial, MemoryManagementArch};
+
+    let entries = || {
+        alloc::vec![DirectoryEntry {
+            name: alloc::vec![b'a'],
+            ino: 7,
+            d_type: 8,
+            next_cookie: 41,
+        }]
+    };
+    let per_page = crate::arch::MMArch::PAGE_SIZE / core::mem::size_of::<DirectoryEntry>();
+    let mut batch = entries();
+    batch.reserve_exact(per_page + 1);
+    {
+        let _deny = denial::Scope::enter(true);
+        if !matches!(ReaddirSnapshot::try_typed(batch), Err(SystemError::ENOMEM)) {
+            return Ok(false);
+        }
+    }
+    let mut batch = entries();
+    batch.reserve_exact(per_page.saturating_sub(1));
+    let original = batch.as_ptr();
+    let snapshot = ReaddirSnapshot::try_typed(batch)?;
+    let ReaddirSnapshot::Typed(shared) = snapshot.clone() else {
+        return Ok(false);
+    };
+    let mut spare = entries();
+    spare.reserve_exact(per_page + 1);
+    let compact = ReaddirSnapshot::try_typed(spare)?;
+    Ok(shared.as_ptr() == original
+        && compact.cookie_after(0) == Some(41)
+        && matches!(compact, ReaddirSnapshot::Typed(entries) if entries.capacity() == entries.len()))
+}

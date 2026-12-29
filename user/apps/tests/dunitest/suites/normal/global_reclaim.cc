@@ -18,6 +18,8 @@
 #include <fstream>
 #include <string>
 
+#include "rseq_test_support.h"
+
 namespace {
 constexpr size_t kMiB = 1024 * 1024;
 
@@ -36,6 +38,11 @@ uint64_t MemTotalKiB() {
 int ExerciseReclaim(int fd, bool dirty, bool syscall_io, bool small_guest) {
   const size_t file_bytes = (syscall_io ? 128 : small_guest ? 160 : 192) * kMiB;
   const size_t anonymous_bytes = (small_guest ? 320 : 700) * kMiB;
+#if defined(__x86_64__)
+  // Use a dedicated COW page even on libc builds without automatic rseq.
+  const volatile RseqAbi* rseq = small_guest ? RegisterPrivateRseq() : nullptr;
+  if (small_guest && !rseq) return 40;
+#endif
   if (ftruncate(fd, file_bytes) != 0) return 10;
   if (syscall_io) {
     // Materialize extents before pressure so this regression measures cache
@@ -143,6 +150,9 @@ int ExerciseReclaim(int fd, bool dirty, bool syscall_io, bool small_guest) {
     // reclaim misses allocations proportional to the number of COW PTEs.
     const pid_t child = fork();
     if (child == 0) {
+#if defined(__x86_64__)
+      if (rseq && rseq->cpu_id == UINT32_MAX) _exit(41);
+#endif
       bytes[0] = 91;
       _exit(bytes[0] == 91 ? 0 : 35);
     }

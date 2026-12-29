@@ -15,7 +15,7 @@ use crate::{
     driver::pci::pci::PciBarSubresourceGuard,
     exception::{irqdesc::IrqReturn, IrqNumber},
     filesystem::fuse::{conn::FuseConn, stats},
-    libs::{spinlock::SpinLock, wait_queue::WaitQueue},
+    libs::{resource_wait::ResourceWaitQueue, spinlock::SpinLock},
     mm::{
         device_linear::DeviceLinearMapping, memblock::mem_block_manager, page::EntryFlags,
         MemoryManagementArch,
@@ -170,7 +170,7 @@ pub struct VirtioFsInstance {
     irq_ack: Option<PciInterruptAck>,
     cache_window: Option<Arc<VirtioFsCacheWindow>>,
     state: SpinLock<VirtioFsInstanceState>,
-    session_wait: WaitQueue,
+    session_wait: ResourceWaitQueue,
 }
 
 impl VirtioFsInstance {
@@ -198,7 +198,7 @@ impl VirtioFsInstance {
                 next_session_id: 1,
                 active_bridge: None,
             }),
-            session_wait: WaitQueue::default(),
+            session_wait: ResourceWaitQueue::new(),
         }
     }
 
@@ -332,7 +332,7 @@ impl VirtioFsInstance {
         }
         // Completion satisfies every waiter for this generation, including
         // both a factory retry and an orphan-filesystem cleanup worker.
-        self.session_wait.wake_all();
+        self.session_wait.notify_all();
     }
 
     /// Publish logical session completion while keeping an unsafe transport quarantined.
@@ -359,7 +359,7 @@ impl VirtioFsInstance {
         }
         // Completion satisfies every waiter for this generation, including
         // both a factory retry and an orphan-filesystem cleanup worker.
-        self.session_wait.wake_all();
+        self.session_wait.notify_all();
         true
     }
 
@@ -371,15 +371,37 @@ impl VirtioFsInstance {
         state.session_active.then_some(state.active_session_id)
     }
 
-    pub fn wait_session_released(&self, session_id: u64) {
-        self.session_wait.wait_until(|| {
-            let state = self.state.lock_irqsave();
-            if state.is_session_released(session_id) {
-                Some(())
-            } else {
-                None
-            }
+    #[cfg(feature = "mm_selftest")]
+    pub(crate) fn session_for_test(id: u64) -> (Arc<Self>, usize) {
+        let instance = Arc::new(Self {
+            tag: String::new(),
+            num_request_queues: 1,
+            dev_id: DeviceId::new(Some("virtiofs-wait-test"), None).unwrap(),
+            irq_wake_enabled: false,
+            irq_is_msix: false,
+            irq_ack: None,
+            cache_window: None,
+            state: SpinLock::new(VirtioFsInstanceState {
+                released_session_id: id - 1,
+                ..active_state(id)
+            }),
+            session_wait: ResourceWaitQueue::new(),
         });
+        let key = instance.session_wait.key();
+        (instance, key)
+    }
+
+    pub fn wait_session_released(&self, session_id: u64) {
+        // The factory and teardown worker may wait for the same generation.
+        // Use their embedded wait nodes even when the heap is exhausted.
+        self.session_wait
+            .wait_uninterruptible(|| {
+                self.state
+                    .lock_irqsave()
+                    .is_session_released(session_id)
+                    .then_some(())
+            })
+            .expect("virtiofs session release requires a sleepable caller");
     }
 
     fn wake_bridge_from_irq(&self) -> IrqReturn {
@@ -578,20 +600,21 @@ pub fn virtio_fs(
     );
 }
 
+#[cfg(any(test, feature = "mm_selftest"))]
+fn active_state(session_id: u64) -> VirtioFsInstanceState {
+    VirtioFsInstanceState {
+        transport: None,
+        session_active: true,
+        active_session_id: session_id,
+        released_session_id: 0,
+        next_session_id: session_id + 1,
+        active_bridge: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn active_state(session_id: u64) -> VirtioFsInstanceState {
-        VirtioFsInstanceState {
-            transport: None,
-            session_active: true,
-            active_session_id: session_id,
-            released_session_id: 0,
-            next_session_id: session_id + 1,
-            active_bridge: None,
-        }
-    }
 
     #[test]
     fn reset_timeout_releases_session_without_transport() {

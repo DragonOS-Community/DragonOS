@@ -466,9 +466,64 @@ fn directory_reply_limits() -> Result<bool, SystemError> {
     Ok(!conn.has_pending_requests())
 }
 
+fn session_release_broadcast() -> Result<bool, SystemError> {
+    use crate::{
+        driver::virtio::virtio_fs::VirtioFsInstance,
+        libs::resource_wait::is_waiting_for_resource_for_test,
+    };
+    use core::sync::atomic::AtomicUsize;
+
+    let (instance, key) = VirtioFsInstance::session_for_test(2);
+    let progress = Arc::new(AtomicUsize::new(0));
+    let spawn = || {
+        let device = instance.clone();
+        let stages = progress.clone();
+        KernelThreadMechanism::create_and_run(
+            KernelThreadClosure::EmptyClosure((
+                Box::new(move || {
+                    let _deny = denial::Scope::enter(true);
+                    device.wait_session_released(1);
+                    stages.fetch_add(1, Ordering::Release);
+                    device.wait_session_released(2);
+                    stages.fetch_add(1, Ordering::Release);
+                    i32::from(!denial::probe_denied())
+                }),
+                (),
+            )),
+            "virtiofs-release".to_string(),
+        )
+    };
+    let first = spawn().ok_or(SystemError::ENOMEM)?;
+    let Some(second) = spawn() else {
+        instance.release_session_without_transport(2);
+        let _ = KernelThreadMechanism::stop(&first);
+        return Err(SystemError::ENOMEM);
+    };
+    let parked = poll(|| {
+        [&first, &second].iter().all(|task| {
+            is_waiting_for_resource_for_test(task, key)
+                && task.sched_info().state().is_blocked()
+                && !task.sched_info().is_running()
+        })
+    });
+    let stale = instance.release_session_without_transport(1);
+    // Both passed generation one, neither passed generation two.
+    let pending = progress.load(Ordering::Acquire) == 2;
+    let released = {
+        let _deny = denial::Scope::enter(true);
+        instance.release_session_without_transport(2) && denial::probe_denied()
+    };
+    // Check both completions before stop can wake either task.
+    let broadcast = poll(|| progress.load(Ordering::Acquire) == 4);
+    let a = KernelThreadMechanism::stop(&first);
+    let b = KernelThreadMechanism::stop(&second);
+    Ok(parked && !stale && pending && released && broadcast && a == Ok(0) && b == Ok(0))
+}
+
 pub(super) fn run() -> Result<bool, SystemError> {
     let node = super::super::inode::FuseNode::new(Weak::new(), connection(), 1, 1, None, None, 0);
     Ok(node.check_writeback_pin()?
+        && session_release_broadcast()?
         && directory_reply_limits()?
         && device_rollback(false)?
         && device_rollback(true)?

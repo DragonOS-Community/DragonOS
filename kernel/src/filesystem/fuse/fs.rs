@@ -425,13 +425,17 @@ impl FuseFS {
                 pinned.push(node);
             }
         }
-        for node in pinned.iter() {
-            if let Err(error) = node.dax_teardown() {
-                log::warn!(
-                    "fuse: failed to tear down DAX mappings for node {}: {:?}",
-                    node.nodeid(),
-                    error
-                );
+        // The mount mode is immutable. A non-DAX connection cannot
+        // own mappings, even if a live node has already been retired.
+        if self.conn.dax_mode() != super::virtiofs::dax::DaxMountMode::Never {
+            for node in pinned.iter() {
+                if let Err(error) = node.dax_teardown() {
+                    log::warn!(
+                        "fuse: failed to tear down DAX mappings for node {}: {:?}",
+                        node.nodeid(),
+                        error
+                    );
+                }
             }
         }
         for node in pinned.iter() {

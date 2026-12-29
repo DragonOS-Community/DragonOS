@@ -895,12 +895,26 @@ pub struct FileData {
 
 #[derive(Debug, Clone)]
 enum ReaddirSnapshot {
-    Typed(Arc<[DirectoryEntry]>),
+    Typed(Arc<Vec<DirectoryEntry>>),
     Names(Arc<[String]>),
     Hinted(Arc<super::DirectoryHints>),
 }
 
 impl ReaddirSnapshot {
+    fn try_typed(mut entries: Vec<DirectoryEntry>) -> Result<Self, SystemError> {
+        // Avoid copying a whole directory for sub-page savings. If a smaller
+        // buffer cannot be allocated, the original entries are still valid.
+        let pages = |count: usize| {
+            (count * core::mem::size_of::<DirectoryEntry>()).div_ceil(MMArch::PAGE_SIZE)
+        };
+        if pages(entries.capacity()) > pages(entries.len()) {
+            let _ = entries.try_shrink_to_fit();
+        }
+        Arc::try_new(entries)
+            .map(Self::Typed)
+            .map_err(|_| SystemError::ENOMEM)
+    }
+
     fn len(&self) -> usize {
         match self {
             Self::Typed(entries) => entries.len(),
@@ -3536,7 +3550,7 @@ impl File {
         let current_cookie = self.offset.load(Ordering::SeqCst) as u64;
         if state.snapshot.is_none() {
             state.snapshot = Some(match inode.list_entries()? {
-                Some(entries) => ReaddirSnapshot::Typed(Arc::from(entries)),
+                Some(entries) => ReaddirSnapshot::try_typed(entries)?,
                 None => match inode.directory_hints()? {
                     Some(hints) => ReaddirSnapshot::Hinted(
                         Arc::try_new(hints).map_err(|_| SystemError::ENOMEM)?,

@@ -2,6 +2,7 @@
 #![no_std]
 #![feature(alloc_error_handler)]
 #![feature(allocator_api)]
+#![feature(vec_fallible_shrink)]
 #![feature(arbitrary_self_types)]
 #![feature(const_for)]
 #![feature(const_trait_impl)]

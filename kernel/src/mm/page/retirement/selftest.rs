@@ -1277,6 +1277,10 @@ pub(crate) fn report() -> String {
             crate::rcu::heap_denied_slot_drop_selftest,
         ),
         (
+            "typed_directory_snapshot",
+            crate::filesystem::vfs::file::selftest::typed_directory_snapshot,
+        ),
+        (
             "heap_denied_fuse_birth",
             crate::filesystem::fuse::conn::heap_denied_fuse_birth_selftest,
         ),

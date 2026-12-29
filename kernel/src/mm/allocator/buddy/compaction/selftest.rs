@@ -235,7 +235,8 @@ fn many_metadata_slots(backing: PhysAddr) -> bool {
             return false;
         }
         let index = (offset - 128) / 2;
-        if seen[index] {
+        // A drained slot must no longer resolve, including after head recycling.
+        if seen[index] || allocator.free_index.lookup(physical).is_some() {
             return false;
         }
         seen[index] = true;

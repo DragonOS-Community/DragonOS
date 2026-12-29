@@ -989,8 +989,7 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
             } else {
                 (source, head)
             };
-            let list: PageList<A> = Self::read_page(head);
-            let base = self.remove_entry(zone, source, class, head, list.entry_num - 1);
+            let base = self.take_entry(zone, source, class, head, None);
             self.classify_allocation(base, source, order, placement);
             self.record_placement_fallback(base, placement);
             let mut current = source;
@@ -1015,29 +1014,6 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
         self.dma32_free_pages + self.normal_free_pages < count.data()
     }
 
-    fn recycle_empty_metadata(
-        &mut self,
-        zone: BuddyZone,
-        order: u8,
-        class: FramePlacement,
-        page_addr: PhysAddr,
-        next_nonempty: PhysAddr,
-    ) {
-        debug_assert_eq!(self.class_area(zone, order, class), page_addr);
-        self.set_class_area(zone, order, class, next_nonempty);
-        let empty_head = self.empty_area(zone, order);
-        let mut header: PageList<A> = Self::read_page(page_addr);
-        header.entry_num = 0;
-        header.order = order;
-        header.next_page = empty_head;
-        header.report_scan = 0;
-        Self::write_page(page_addr, header);
-        self.set_empty_area(zone, order, page_addr);
-    }
-
-    /// Remove one entry from the non-empty chain head.  If the head becomes
-    /// empty it is unlinked immediately and moved to the reusable metadata
-    /// chain, so allocation never walks historical empty pages.
     fn remove_entry(
         &mut self,
         zone: BuddyZone,
@@ -1046,69 +1022,67 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
         target_page_addr: PhysAddr,
         target_index: usize,
     ) -> PhysAddr {
-        let mut target_page: PageList<A> = Self::read_page(target_page_addr);
-        assert!(target_index < target_page.entry_num);
-        let removed: PhysAddr =
-            unsafe { A::read(Self::entry_virt_addr(target_page_addr, target_index)) };
-        let first_addr = self.class_area(zone, order, class);
-        assert!(!first_addr.is_null());
-        let mut first: PageList<A> = Self::read_page(first_addr);
+        self.take_entry(
+            zone,
+            order,
+            class,
+            self.class_area(zone, order, class),
+            Some((target_page_addr, target_index)),
+        )
+    }
+
+    /// Pop the last slot of the selected head, or move it into a requested
+    /// slot. Only the head loses an entry, even for cross-page replacement.
+    fn take_entry(
+        &mut self,
+        zone: BuddyZone,
+        order: u8,
+        class: FramePlacement,
+        head: PhysAddr,
+        target: Option<(PhysAddr, usize)>,
+    ) -> PhysAddr {
+        debug_assert_eq!(self.class_area(zone, order, class), head);
+        assert!(!head.is_null());
+        let mut first: PageList<A> = Self::read_page(head);
         assert!(first.entry_num > 0);
         let last_index = first.entry_num - 1;
-        let last: PhysAddr = unsafe { A::read(Self::entry_virt_addr(first_addr, last_index)) };
-        self.free_index.remove(
-            Self::decode_entry(removed),
-            Self::entry_addr(target_page_addr, target_index),
-            order,
-        );
-        if target_page_addr != first_addr || target_index != last_index {
-            self.free_index.relocate(
+        let last_slot = Self::entry_virt_addr(head, last_index);
+        let last: PhysAddr = unsafe { A::read(last_slot) };
+        let (page, index) = target.unwrap_or((head, last_index));
+        let removed = if page == head && index == last_index {
+            self.free_index.remove(
                 Self::decode_entry(last),
-                Self::entry_addr(target_page_addr, target_index),
+                Self::entry_addr(head, last_index),
+                order,
             );
-        }
-
-        if target_page_addr == first_addr {
-            if target_index != last_index {
-                unsafe {
-                    A::write(Self::entry_virt_addr(first_addr, target_index), last);
-                }
-            }
-            first.entry_num -= 1;
-            first.report_scan = 0;
-            unsafe {
-                A::write(
-                    Self::entry_virt_addr(first_addr, first.entry_num),
-                    PhysAddr::new(0),
-                );
-            }
-            let next_nonempty = first.next_page;
-            Self::write_page(first_addr, first);
-            if last_index == 0 {
-                self.recycle_empty_metadata(zone, order, class, first_addr, next_nonempty);
-            }
+            last
         } else {
-            unsafe {
-                A::write(Self::entry_virt_addr(target_page_addr, target_index), last);
-                A::write(
-                    Self::entry_virt_addr(first_addr, last_index),
-                    PhysAddr::new(0),
-                );
+            let other = (page != head).then(|| Self::read_page::<PageList<A>>(page));
+            assert!(index < other.as_ref().unwrap_or(&first).entry_num);
+            let slot = Self::entry_virt_addr(page, index);
+            let removed: PhysAddr = unsafe { A::read(slot) };
+            let entry = Self::entry_addr(page, index);
+            self.free_index
+                .remove(Self::decode_entry(removed), entry, order);
+            self.free_index.relocate(Self::decode_entry(last), entry);
+            // Preserve the reported bit of the moved block.
+            unsafe { A::write(slot, last) };
+            if let Some(mut header) = other {
+                header.report_scan = 0;
+                Self::write_page(page, header);
             }
-            first.entry_num -= 1;
-            first.report_scan = 0;
-            let next_nonempty = first.next_page;
-            Self::write_page(first_addr, first);
-            if last_index == 0 {
-                self.recycle_empty_metadata(zone, order, class, first_addr, next_nonempty);
-            }
-            // The target page remains non-empty because the removed slot was
-            // replaced from the first non-empty page.
-            target_page = Self::read_page(target_page_addr);
-            target_page.report_scan = 0;
-            Self::write_page(target_page_addr, target_page.clone());
-            debug_assert!(target_page.entry_num > 0);
+            removed
+        };
+
+        unsafe { A::write(last_slot, PhysAddr::new(0)) };
+        first.entry_num = last_index;
+        first.report_scan = 0;
+        if last_index == 0 {
+            self.set_class_area(zone, order, class, first.next_page);
+            first.next_page = self.empty_area(zone, order);
+            self.set_empty_area(zone, order, head);
         }
+        Self::write_page(head, first);
 
         self.adjust_free_pages(zone, 1usize << (order as usize - MIN_ORDER), false);
         self.diagnostics.zones[zone.index()].free_blocks[Self::order2index(order)] -= 1;
@@ -1164,8 +1138,7 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
                 // An already full same-class head proves this exact source
                 // exists. Preserve the incoming outside sibling as a whole;
                 // do not call the general allocator or search higher orders.
-                let head: PageList<A> = Self::read_page(first_addr);
-                let source = self.remove_entry(zone, order, class, first_addr, head.entry_num - 1);
+                let source = self.take_entry(zone, order, class, first_addr, None);
                 self.prepare_metadata_page(source, order, class);
                 for lower in (MIN_ORDER..order as usize).rev() {
                     self.insert_without_merge(source + (1usize << lower), lower as u8);

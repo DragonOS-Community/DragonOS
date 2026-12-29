@@ -1369,10 +1369,7 @@ impl FuseNode {
             return self.set_open_private_data(data, opcode, 0, file_flags, FOPEN_KEEP_CACHE, None);
         }
 
-        let mut release = self.conn.prepare_release(opcode)?;
-        if let Some(ticket) = forget {
-            release.retain_lookup(ticket);
-        }
+        let mut release = self.conn.prepare_release(opcode, forget)?;
         let fuse_open_flags = self.fuse_open_in_flags(file_flags);
         let open_in = FuseOpenIn {
             flags: fuse_open_flags,

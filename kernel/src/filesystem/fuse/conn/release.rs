@@ -6,6 +6,7 @@ use alloc::sync::{Arc, Weak};
 use core::mem::{offset_of, size_of};
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use hashbrown::hash_map::Entry;
 use system_error::SystemError;
 
 use super::super::{
@@ -196,6 +197,7 @@ impl Drop for PreparedRelease {
 }
 
 impl FuseConnInner {
+    #[inline]
     pub(super) fn reserve_request(
         &mut self,
         hiprio: bool,
@@ -213,6 +215,7 @@ impl FuseConnInner {
         .map_err(|_| SystemError::ENOMEM)
     }
 
+    #[inline]
     pub(super) fn pop_ordinary(&mut self) -> Option<super::QueueEntry> {
         let entry = self.pending.pop_front()?;
         let Some(request) = entry.request() else {
@@ -280,6 +283,7 @@ impl FuseConn {
     pub(in crate::filesystem::fuse) fn prepare_release(
         self: &Arc<Self>,
         open: u32,
+        forget: Option<Arc<PreparedForget>>,
     ) -> Result<PreparedRelease, SystemError> {
         let opcode = match open {
             FUSE_OPEN => FUSE_RELEASE,
@@ -308,7 +312,7 @@ impl FuseConn {
             unique,
             ReleaseState {
                 phase: ReleasePhase::Reserved,
-                forget: None,
+                forget,
             },
         );
         inner.release_reserved += 1;
@@ -322,12 +326,13 @@ impl FuseConn {
     pub(super) fn complete_release(&self, unique: u64, error: i32, payload: usize) -> bool {
         let (opcode, state) = {
             let mut inner = self.lock_inner();
-            let Some(ReleasePhase::Delivered(opcode)) =
-                inner.releases.get(&unique).map(|s| s.phase)
-            else {
+            let Entry::Occupied(entry) = inner.releases.entry(unique) else {
                 return false;
             };
-            (opcode, inner.releases.remove(&unique))
+            let ReleasePhase::Delivered(opcode) = entry.get().phase else {
+                return false;
+            };
+            (opcode, entry.remove())
         };
         let error = if payload == 0 {
             error
@@ -380,17 +385,15 @@ pub(super) fn check_deferred_release() -> Result<bool, SystemError> {
         return Ok(false);
     }
     // An OPEN failure must not create a wire request or keep queue credit.
-    drop(conn.prepare_release(FUSE_OPEN)?);
+    drop(conn.prepare_release(FUSE_OPEN, None)?);
     if !conn.lock_inner().releases.is_empty() || conn.has_pending_requests() {
         return Ok(false);
     }
 
-    let mut ticket = conn.prepare_release(FUSE_OPEN)?;
-    ticket.retain_lookup(node.prepare_open_forget()?.ok_or(SystemError::EIO)?);
+    let mut ticket = conn.prepare_release(FUSE_OPEN, node.prepare_open_forget()?)?;
     ticket.arm(11, 41, 1);
     ticket.bind(node.clone());
-    let mut other = conn.prepare_release(FUSE_OPEN)?;
-    other.retain_lookup(node.prepare_open_forget()?.ok_or(SystemError::EIO)?);
+    let mut other = conn.prepare_release(FUSE_OPEN, node.prepare_open_forget()?)?;
     other.arm(11, 44, 1);
     node.inc_lookup(2);
     other.bind(node);
@@ -424,15 +427,15 @@ pub(super) fn check_deferred_release() -> Result<bool, SystemError> {
     let lifetime = Arc::new(FuseOpenLifetime::new(Some(ticket)));
     let first = lifetime.try_pin().ok_or(SystemError::EIO)?;
     let last = lifetime.try_pin().ok_or(SystemError::EIO)?;
-    let mut directory = conn.prepare_release(FUSE_OPENDIR)?;
+    let mut directory = conn.prepare_release(FUSE_OPENDIR, None)?;
     directory.arm(12, 42, 0);
-    let mut aborted = conn.prepare_release(FUSE_OPEN)?;
+    let mut aborted = conn.prepare_release(FUSE_OPEN, None)?;
     let orphan = FuseNode::new(Weak::new(), conn.clone(), 13, 1, None, None, 0);
     orphan.inc_lookup(1);
     aborted.retain_lookup(orphan.prepare_open_forget()?.ok_or(SystemError::EIO)?);
     aborted.arm(13, 43, 0);
     aborted.bind(orphan);
-    let mut late = conn.prepare_release(FUSE_OPEN)?;
+    let mut late = conn.prepare_release(FUSE_OPEN, None)?;
     late.arm(14, 45, 0);
 
     #[cfg(feature = "mm_selftest")]

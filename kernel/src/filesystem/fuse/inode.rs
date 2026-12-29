@@ -368,7 +368,7 @@ struct FuseLookupCache {
     names: Option<Arc<LookupNames>>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct FuseLookupCacheEntry {
     child: Arc<FuseNode>,
     generation: u64,
@@ -392,6 +392,38 @@ impl FuseNode {
         cached: Option<Metadata>,
         attr_flags: u32,
     ) -> Arc<Self> {
+        Self::new_with_lookup(
+            fs,
+            conn,
+            nodeid,
+            parent_nodeid,
+            parent,
+            cached,
+            attr_flags,
+            LookupRef::None,
+        )
+    }
+
+    pub(super) fn new_with_lookup(
+        fs: Weak<FuseFS>,
+        conn: Arc<FuseConn>,
+        nodeid: u64,
+        parent_nodeid: u64,
+        parent: Option<Arc<FuseNode>>,
+        cached: Option<Metadata>,
+        attr_flags: u32,
+        lookup: LookupRef<'_>,
+    ) -> Arc<Self> {
+        let (count, forget) = match lookup {
+            LookupRef::None => (0, None),
+            LookupRef::Unprepared => (1, None),
+            LookupRef::Prepared(ticket) => (
+                1,
+                Some(ForgetOwner::Private(
+                    ticket.take().expect("lookup transfers its credit once"),
+                )),
+            ),
+        };
         let regular = cached
             .as_ref()
             .is_some_and(|md| md.file_type == FileType::File);
@@ -433,8 +465,8 @@ impl FuseNode {
             short_read_source_attr_version: AtomicU64::new(0),
             short_read_chain_attr_version: AtomicU64::new(0),
             pending_short_read_eof: AtomicU64::new(u64::MAX),
-            lookup_count: AtomicU64::new(0),
-            forget: SpinLock::new(None),
+            lookup_count: AtomicU64::new(count),
+            forget: SpinLock::new(forget),
             retired_next: SpinLock::new(None),
             lookup_attr_flags: AtomicU32::new(0),
             dax_active,

@@ -1572,7 +1572,7 @@ impl IndexNode for FuseNode {
         let payload_in = Self::pack_struct_and_name_payload(&inarg, name);
 
         let forget = self.conn.prepare_forget()?;
-        let mut release = self.conn.prepare_release(FUSE_OPEN)?;
+        let mut release = self.conn.prepare_release(FUSE_OPEN, None)?;
         let payload = match self.conn().request(FUSE_CREATE, self.nodeid, &payload_in) {
             Ok(v) => v,
             Err(SystemError::ENOSYS) => {
@@ -1614,7 +1614,7 @@ impl IndexNode for FuseNode {
         };
         let payload_in = Self::pack_struct_and_name_payload(&inarg, name);
         let forget = self.conn.prepare_forget()?;
-        let mut release = self.conn.prepare_release(FUSE_OPEN)?;
+        let mut release = self.conn.prepare_release(FUSE_OPEN, None)?;
         let payload = match self.conn().request(FUSE_CREATE, self.nodeid, &payload_in) {
             Ok(payload) => payload,
             Err(SystemError::ENOSYS) => {

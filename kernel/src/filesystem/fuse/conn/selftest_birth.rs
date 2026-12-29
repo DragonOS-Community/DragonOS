@@ -61,7 +61,7 @@ fn rejected_birth() -> Result<bool, SystemError> {
         let read_pending = Arc::try_new(FusePendingState::new_with_credit(
             4, FUSE_READ, credit, None,
         ));
-        let background = conn.prepare_release(FUSE_OPEN);
+        let background = conn.prepare_release(FUSE_OPEN, None);
         let forget = conn.prepare_forget();
         probe
             && matches!(bytes, Err(SystemError::ENOMEM))

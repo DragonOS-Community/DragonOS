@@ -346,7 +346,7 @@ impl FuseFS {
                 nodes.active.remove(&nodeid);
             }
 
-            let n = FuseNode::new(
+            let n = FuseNode::new_with_lookup(
                 Arc::downgrade(self),
                 self.conn.clone(),
                 nodeid,
@@ -354,11 +354,11 @@ impl FuseFS {
                 parent,
                 cached,
                 attr_flags,
+                lookup,
             );
             if let Some(gen) = generation {
                 n.set_generation(gen);
             }
-            n.record_lookup(lookup);
             nodes.active.insert(nodeid, Arc::downgrade(&n));
             n
         };

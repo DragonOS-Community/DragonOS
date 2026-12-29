@@ -221,7 +221,28 @@ void CheckReclaim(bool dirty, bool protect_low = false, bool syscall_io = false)
   if (child == 0) {
     if (protect_low && !WriteText(group + "/cgroup.procs", std::to_string(getpid())))
       _exit(19);
-    _exit(ExerciseReclaim(fd, dirty, syscall_io));
+    const int result = ExerciseReclaim(fd, dirty, syscall_io);
+    if (result != 0) _exit(result);
+
+    // Check the first fork in the process that released the pressure.
+    // Retrying or starting a fresh test process could hide a recovery failure.
+    const pid_t probe = fork();
+    if (probe < 0) {
+      perror("fork after reclaim");
+      _exit(32);
+    }
+    if (probe == 0) _exit(42);
+
+    int status = 0;
+    pid_t waited;
+    do {
+      waited = waitpid(probe, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited != probe) {
+      perror("waitpid after reclaim");
+      _exit(33);
+    }
+    _exit(WIFEXITED(status) && WEXITSTATUS(status) == 42 ? 0 : 34);
   }
   if (child < 0) {
     close(fd);

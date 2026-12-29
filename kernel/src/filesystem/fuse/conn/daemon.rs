@@ -6,9 +6,12 @@ use num_traits::FromPrimitive;
 use system_error::SystemError;
 
 use crate::{
-    arch::MMArch,
+    arch::{CurrentIrqArch, MMArch},
+    exception::InterruptArch,
     filesystem::epoll::{EPollEventType, EPollItem},
     mm::MemoryManagementArch,
+    process::{ProcessManager, ProcessState},
+    sched::PreparedSleep,
 };
 
 use super::super::protocol::{
@@ -19,12 +22,12 @@ use super::super::protocol::{
     FUSE_KERNEL_MINOR_VERSION, FUSE_KERNEL_VERSION, FUSE_LINK, FUSE_LISTXATTR, FUSE_LOOKUP,
     FUSE_MAP_ALIGNMENT, FUSE_MAX_PAGES, FUSE_MIN_READ_BUFFER, FUSE_MKDIR, FUSE_MKNOD,
     FUSE_NOTIFY_DELETE, FUSE_NOTIFY_INVAL_ENTRY, FUSE_NOTIFY_INVAL_INODE, FUSE_NOTIFY_POLL,
-    FUSE_NOTIFY_RETRIEVE, FUSE_NOTIFY_STORE, FUSE_READ, FUSE_REMOVEXATTR, FUSE_SETATTR,
-    FUSE_SETXATTR, FUSE_STATFS, FUSE_SYMLINK, FUSE_WRITEBACK_CACHE,
+    FUSE_NOTIFY_RETRIEVE, FUSE_NOTIFY_STORE, FUSE_READ, FUSE_READDIR, FUSE_READDIRPLUS,
+    FUSE_REMOVEXATTR, FUSE_SETATTR, FUSE_SETXATTR, FUSE_STATFS, FUSE_SYMLINK, FUSE_WRITEBACK_CACHE,
 };
 use super::{
-    stats, trace, wait_with_recheck, FuseConn, FuseConnInner, FuseInitNegotiated,
-    FuseReplyContract, FuseRequest, QueueEntry,
+    stats, trace, FuseConn, FuseConnInner, FuseInitNegotiated, FuseReplyContract, FuseRequest,
+    QueueEntry, WaitMode,
 };
 use crate::filesystem::fuse::reply::FuseReply;
 use crate::syscall::user_buffer::UserBuffer;
@@ -130,46 +133,81 @@ impl FuseConn {
         Self::calc_min_read_buffer(g.init.max_write as usize)
     }
 
-    fn pop_pending_nonblock(&self) -> Result<QueueEntry, SystemError> {
-        let mut g = self.lock_inner();
-        if !g.connected {
-            return Err(SystemError::ENOTCONN);
+    pub(super) fn wake_device_reader(&self, reader: Option<Arc<super::ProcessControlBlock>>) {
+        if let Some(reader) = reader {
+            let _ = ProcessManager::wakeup(&reader);
+        } else {
+            self.read_wait.notify_one();
         }
-        Self::pop_pending_locked(&mut g).ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)
     }
 
-    fn pop_pending_blocking(&self) -> Result<QueueEntry, SystemError> {
-        wait_with_recheck(&self.read_wait, || {
-            let mut g = self.lock_inner();
+    fn pop_pending(&self, nonblock: bool, ordinary_only: bool) -> Result<QueueEntry, SystemError> {
+        let mut wake = Ok(());
+        let mut g = self.lock_inner();
+        loop {
             if !g.connected {
                 return Err(SystemError::ENOTCONN);
             }
-            if let Some(req) = Self::pop_pending_locked(&mut g) {
-                return Ok(Some(req));
+            let entry = if ordinary_only {
+                g.pop_ordinary()
+            } else {
+                Self::pop_pending_locked(&mut g)
+            };
+            if let Some(entry) = entry {
+                // Concurrent publications can select the same sleeping reader.
+                // Pass the wake on after consuming one item from a burst.
+                let more = !nonblock && !g.pending.is_empty();
+                if more {
+                    let reader = g.reader.take();
+                    drop(g);
+                    self.wake_device_reader(reader);
+                }
+                return Ok(entry);
             }
-            Ok(None)
-        })
-    }
+            if nonblock {
+                return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
+            }
+            // Like wait_event_interruptible_exclusive, prefer a ready request
+            // or disconnect over a signal observed during the wait.
+            if let Err(error) = wake {
+                return Err(error);
+            }
+            // Prefer queued readers when another waiter is visible.
+            if g.reader.is_none() && !self.read_wait.has_waiters() {
+                // Publish sleep and the reader under the same lock as enqueue.
+                // SAFETY: PreparedSleep restores IRQs on every exit.
+                let irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
+                let sleep = PreparedSleep::new(irq, ProcessState::Blocked(true))?;
+                if WaitMode::Interruptible.interrupted(sleep.current()) {
+                    sleep.cancel();
+                    return Err(SystemError::ERESTARTSYS);
+                }
+                let task = sleep.current().clone();
+                g.reader = Some(task.clone());
+                drop(g);
+                sleep.schedule(false);
 
-    fn pop_ordinary_pending_nonblock(&self) -> Result<QueueEntry, SystemError> {
-        let mut g = self.lock_inner();
-        if !g.connected {
-            return Err(SystemError::ENOTCONN);
+                // Signals and spurious wakes need not have consumed our slot.
+                g = self.lock_inner();
+                if g.reader.as_ref().is_some_and(|r| Arc::ptr_eq(r, &task)) {
+                    g.reader = None;
+                }
+                continue;
+            }
+            drop(g);
+            wake = self.read_wait.wait(WaitMode::Interruptible, || {
+                // The PCB cannot wait on the connection mutex while registered
+                // here. On contention, leave this wait and take it in the loop.
+                let Ok(g) = self.inner.try_lock() else {
+                    return Some(());
+                };
+                (!g.connected
+                    || !g.pending.is_empty()
+                    || (!ordinary_only && !g.hiprio_pending.is_empty()))
+                .then_some(())
+            });
+            g = self.lock_inner();
         }
-        g.pop_ordinary().ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)
-    }
-
-    fn pop_ordinary_pending_blocking(&self) -> Result<QueueEntry, SystemError> {
-        wait_with_recheck(&self.read_wait, || {
-            let mut g = self.lock_inner();
-            if !g.connected {
-                return Err(SystemError::ENOTCONN);
-            }
-            if let Some(req) = g.pop_ordinary() {
-                return Ok(Some(req));
-            }
-            Ok(None)
-        })
     }
 
     fn is_stale_interrupt_locked(req: &FuseRequest, g: &FuseConnInner) -> bool {
@@ -289,7 +327,7 @@ impl FuseConn {
         max_message_size: usize,
     ) -> Result<Arc<FuseRequest>, SystemError> {
         self.dequeue_for_kernel_transport(max_message_size, || {
-            match self.pop_ordinary_pending_nonblock()? {
+            match self.pop_pending(true, true)? {
                 QueueEntry::Request(req) => Ok(req),
                 QueueEntry::Forget(_) => {
                     unreachable!("virtiofs uses the high priority queue for FORGET")
@@ -398,13 +436,7 @@ impl FuseConn {
             nonblock,
             out.len(),
             "request",
-            || {
-                if nonblock {
-                    self.pop_pending_nonblock()
-                } else {
-                    self.pop_pending_blocking()
-                }
-            },
+            || self.pop_pending(nonblock, false),
             |bytes| {
                 out[..bytes.len()].copy_from_slice(bytes);
                 Ok(())
@@ -422,13 +454,7 @@ impl FuseConn {
             nonblock,
             len.min(out.len()),
             "request",
-            || {
-                if nonblock {
-                    self.pop_pending_nonblock()
-                } else {
-                    self.pop_pending_blocking()
-                }
-            },
+            || self.pop_pending(nonblock, false),
             |bytes| out.write_to_user(0, bytes).map(|_| ()),
         )
     }
@@ -442,13 +468,7 @@ impl FuseConn {
             nonblock,
             out.len(),
             "ordinary request",
-            || {
-                if nonblock {
-                    self.pop_ordinary_pending_nonblock()
-                } else {
-                    self.pop_ordinary_pending_blocking()
-                }
-            },
+            || self.pop_pending(nonblock, true),
             |bytes| {
                 out[..bytes.len()].copy_from_slice(bytes);
                 Ok(())
@@ -807,6 +827,22 @@ impl FuseConn {
             self.claim_pending_reply(out_hdr.unique, &pending, |_| {})?;
         }
 
+        // Match Linux copy_out_args: reject the write before acknowledging
+        // any lookup references, and complete the claimed request with EIO.
+        if matches!(pending.opcode, FUSE_READDIR | FUSE_READDIRPLUS)
+            && matches!(*pending.response.lock_irqsave(),
+                super::PendingCompletion::WaitingDirectory(limit) if data.len() > limit)
+        {
+            Self::complete_claimed_reply_with_error(
+                &pending,
+                out_hdr.unique,
+                SystemError::EIO,
+                SystemError::EIO.to_posix_errno(),
+                payload_len,
+            );
+            return Err(SystemError::EINVAL);
+        }
+
         let normalized_payload = if pending.opcode == FUSE_INIT {
             None
         } else {
@@ -1120,7 +1156,7 @@ pub(super) fn check_device_forget_copy() -> Result<bool, SystemError> {
             true,
             FUSE_MIN_READ_BUFFER,
             "request",
-            || conn.pop_pending_nonblock(),
+            || conn.pop_pending(true, false),
             |_| {
                 if disconnect {
                     conn.disconnect_requests();
@@ -1286,7 +1322,7 @@ mod tests {
             true,
             conn.min_read_buffer(),
             "request",
-            || conn.pop_pending_nonblock(),
+            || conn.pop_pending(true, false),
             |_| Err(SystemError::EFAULT),
         );
         assert!(matches!(result, Err(SystemError::EFAULT)));
@@ -1308,7 +1344,7 @@ mod tests {
                 true,
                 conn.min_read_buffer(),
                 "request",
-                || conn.pop_pending_nonblock(),
+                || conn.pop_pending(true, false),
                 |_| Err(SystemError::EFAULT),
             ),
             Err(SystemError::EFAULT)
@@ -1327,7 +1363,7 @@ mod tests {
             true,
             conn.min_read_buffer(),
             "request",
-            || conn.pop_pending_nonblock(),
+            || conn.pop_pending(true, false),
             |_| {
                 conn.claim_pending_reply(unique, &pending, |_| {}).unwrap();
                 assert!(pending.complete_daemon_error(SystemError::EACCES));
@@ -1347,7 +1383,7 @@ mod tests {
             true,
             conn.min_read_buffer(),
             "request",
-            || conn.pop_pending_nonblock(),
+            || conn.pop_pending(true, false),
             |_| {
                 conn.abort();
                 Err(SystemError::EFAULT)

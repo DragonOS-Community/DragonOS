@@ -92,6 +92,13 @@ impl FuseReply {
         }
     }
 
+    pub(super) fn into_device_bytes(self) -> Result<(Vec<u8>, Range<usize>), SystemError> {
+        match self.storage {
+            FuseReplyStorage::Bytes(bytes) => Ok((bytes, self.range)),
+            FuseReplyStorage::VirtioFs(_) => Err(SystemError::EIO),
+        }
+    }
+
     fn storage_slice(&self) -> &[u8] {
         match &self.storage {
             FuseReplyStorage::Bytes(bytes) => bytes,

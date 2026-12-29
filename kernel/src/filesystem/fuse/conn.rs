@@ -22,10 +22,10 @@ use crate::{
         mutex::Mutex,
         resource_wait::{self, ResourceWaitQueue, WaitMode},
         spinlock::SpinLock,
-        wait_queue::{WaitQueue, Waiter},
+        wait_queue::WaitQueue,
     },
     mm::MemoryManagementArch,
-    process::ProcessManager,
+    process::{ProcessControlBlock, ProcessManager},
 };
 
 use super::virtiofs::dax::{
@@ -38,7 +38,7 @@ use crate::process::cred::CAPFlags;
 
 use super::protocol::{
     FuseInHeader, FuseWriteIn, FUSE_ABORT_ERROR, FUSE_ASYNC_DIO, FUSE_ASYNC_READ,
-    FUSE_ATOMIC_O_TRUNC, FUSE_AUTO_INVAL_DATA, FUSE_BIG_WRITES, FUSE_DESTROY,
+    FUSE_ATOMIC_O_TRUNC, FUSE_AUTO_INVAL_DATA, FUSE_BATCH_FORGET, FUSE_BIG_WRITES, FUSE_DESTROY,
     FUSE_DIRECT_IO_ALLOW_MMAP, FUSE_DONT_MASK, FUSE_DO_READDIRPLUS, FUSE_EXPLICIT_INVAL_DATA,
     FUSE_EXPORT_SUPPORT, FUSE_FORGET, FUSE_FSYNC, FUSE_FSYNCDIR, FUSE_GETXATTR,
     FUSE_HANDLE_KILLPRIV, FUSE_HAS_EXPIRE_ONLY, FUSE_HAS_INODE_DAX, FUSE_INIT_EXT, FUSE_INTERRUPT,
@@ -67,35 +67,11 @@ use super::{stats, trace};
 mod daemon;
 mod release;
 mod request;
-pub(super) use release::{PreparedForget, PreparedRelease};
+pub(super) use release::{DirectoryForgets, PreparedForget, PreparedRelease};
 pub(super) mod retirement;
 pub(crate) use request::BackgroundReadPagesCtx;
 pub(crate) use request::FuseDaxRequestOutcome;
 use retirement::{remove_requests, Retired};
-
-fn wait_with_recheck<T, F>(waitq: &WaitQueue, mut check: F) -> Result<T, SystemError>
-where
-    F: FnMut() -> Result<Option<T>, SystemError>,
-{
-    if let Some(v) = check()? {
-        return Ok(v);
-    }
-
-    loop {
-        let (waiter, waker) = Waiter::new_pair();
-        waitq.register_waker(waker.clone())?;
-
-        if let Some(v) = check()? {
-            waitq.remove_waker(&waker);
-            return Ok(v);
-        }
-
-        if let Err(e) = waiter.wait(true) {
-            waitq.remove_waker(&waker);
-            return Err(e);
-        }
-    }
-}
 
 #[derive(Debug)]
 struct FuseBridgeWake {
@@ -526,6 +502,8 @@ impl FuseBackgroundState {
 #[derive(Debug)]
 enum PendingCompletion {
     Waiting,
+    // Reuse the completion storage until a directory reply is claimed.
+    WaitingDirectory(usize),
     Completing,
     Ready(Result<FusePendingResult, SystemError>, FuseCompletionKind),
     Consumed,
@@ -582,10 +560,23 @@ impl FusePendingState {
         background_credit: Option<FuseBackgroundCredit>,
         read_completion: Option<FuseReadCompletion>,
     ) -> Self {
+        Self::new_waiting(unique, opcode, background_credit, read_completion, None)
+    }
+
+    fn new_waiting(
+        unique: u64,
+        opcode: u32,
+        background_credit: Option<FuseBackgroundCredit>,
+        read_completion: Option<FuseReadCompletion>,
+        directory_limit: Option<usize>,
+    ) -> Self {
         Self {
             unique,
             opcode,
-            response: SpinLock::new(PendingCompletion::Waiting),
+            response: SpinLock::new(match directory_limit {
+                Some(limit) => PendingCompletion::WaitingDirectory(limit),
+                None => PendingCompletion::Waiting,
+            }),
             response_wait: ResourceWaitQueue::new(),
             background_credit: SpinLock::new(background_credit),
             read_completion,
@@ -652,20 +643,24 @@ impl FusePendingState {
         mut kind: FuseCompletionKind,
     ) -> bool {
         let mut guard = self.response.lock_irqsave();
-        if !matches!(*guard, PendingCompletion::Waiting) {
+        if !matches!(
+            *guard,
+            PendingCompletion::Waiting | PendingCompletion::WaitingDirectory(_)
+        ) {
             // Duplicate replies are ignored (Linux does similarly).
             return false;
         }
-        *guard = PendingCompletion::Completing;
-        drop(guard);
         if let Some(completion) = &self.read_completion {
+            // Only page-cache completion needs to run outside the response lock.
+            *guard = PendingCompletion::Completing;
+            drop(guard);
             if let Err(error) = completion.finish(&v) {
                 v = Err(error);
                 kind = FuseCompletionKind::OutcomeUnknown;
             }
             completion.release_io_ownership();
+            guard = self.response.lock_irqsave();
         }
-        let mut guard = self.response.lock_irqsave();
         *guard = PendingCompletion::Ready(v, kind);
         drop(guard);
         if self.processing_owner.swap(false, Ordering::AcqRel) {
@@ -788,6 +783,8 @@ impl Default for FuseInitNegotiated {
 
 #[derive(Debug)]
 struct FuseConnInner {
+    // Keep the first sleeping device reader beside the FIFO it waits for.
+    reader: Option<Arc<ProcessControlBlock>>,
     connected: bool,
     mounted: bool,
     initialized: bool,
@@ -819,6 +816,7 @@ struct FuseConnInner {
     releases: HashMap<u64, release::ReleaseState>,
     release_reserved: usize,
     forget_reserved: usize,
+    unused_dir_forget: Option<Arc<FuseRequest>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -850,7 +848,7 @@ pub struct FuseConn {
     next_unique: AtomicU64,
     attr_epoch: AtomicU64,
     dev_count: AtomicUsize,
-    read_wait: WaitQueue,
+    read_wait: ResourceWaitQueue,
     init_wait: WaitQueue,
     bridge_wake: FuseBridgeWake,
     epitems: EPollItemList,
@@ -965,6 +963,7 @@ impl FuseConn {
         Arc::new(Self {
             request_transport,
             inner: resource_wait::ResourceMutex::new(FuseConnInner {
+                reader: None,
                 connected: true,
                 mounted: false,
                 initialized: false,
@@ -996,12 +995,13 @@ impl FuseConn {
                 releases: HashMap::new(),
                 release_reserved: 0,
                 forget_reserved: 0,
+                unused_dir_forget: None,
             }),
             // Use non-zero unique, keep even IDs for "ordinary" requests as Linux does.
             next_unique: AtomicU64::new(2),
             attr_epoch: AtomicU64::new(1),
             dev_count: AtomicUsize::new(1),
-            read_wait: WaitQueue::default(),
+            read_wait: ResourceWaitQueue::new(),
             init_wait: WaitQueue::default(),
             bridge_wake: FuseBridgeWake::new(),
             epitems: EPollItemList::default(),
@@ -1452,8 +1452,20 @@ impl FuseConn {
         !g.no_readdirplus && (g.init.flags & FUSE_DO_READDIRPLUS) != 0
     }
 
-    pub fn readdirplus_auto(&self) -> bool {
+    pub(in crate::filesystem::fuse) fn directory_limits(&self) -> (usize, usize, bool) {
         let g = self.lock_inner();
+        (
+            core::cmp::max(Self::MIN_MAX_WRITE, g.max_read as usize),
+            g.init.max_pages as usize,
+            Self::auto_enabled(&g),
+        )
+    }
+
+    pub fn readdirplus_auto(&self) -> bool {
+        Self::auto_enabled(&self.lock_inner())
+    }
+
+    fn auto_enabled(g: &FuseConnInner) -> bool {
         !g.no_readdirplus
             && (g.init.flags & (FUSE_DO_READDIRPLUS | FUSE_READDIRPLUS_AUTO))
                 == (FUSE_DO_READDIRPLUS | FUSE_READDIRPLUS_AUTO)
@@ -1462,6 +1474,9 @@ impl FuseConn {
     pub fn disable_readdirplus(&self) {
         let mut g = self.lock_inner();
         g.no_readdirplus = true;
+        let unused = g.unused_dir_forget.take();
+        drop(g);
+        drop(unused);
     }
 
     pub fn no_fallocate(&self) -> bool {
@@ -1598,7 +1613,7 @@ impl FuseConn {
     fn disconnect_requests(&self) {
         self.begin_dax_quiesce();
         self.background.disconnect();
-        let (processing, pending, hiprio_pending, aborted, (releases, owners)) = {
+        let (processing, pending, hiprio_pending, aborted, unused, (releases, owners), reader) = {
             let mut g = self.lock_inner();
             if !g.connected {
                 return;
@@ -1611,9 +1626,9 @@ impl FuseConn {
                 .pending
                 .iter()
                 .filter(|entry| {
-                    entry
-                        .request()
-                        .is_none_or(|req| matches!(req.opcode, FUSE_FORGET | FUSE_INTERRUPT))
+                    entry.request().is_none_or(|req| {
+                        matches!(req.opcode, FUSE_FORGET | FUSE_BATCH_FORGET | FUSE_INTERRUPT)
+                    })
                 })
                 .count()
                 + g.hiprio_pending.len();
@@ -1622,17 +1637,22 @@ impl FuseConn {
                 core::mem::take(&mut g.pending),
                 core::mem::take(&mut g.hiprio_pending),
                 pending_noreply_count,
+                g.unused_dir_forget.take(),
                 g.retire_releases(),
+                g.reader.take(),
             )
         };
         stats::on_fuse_requests_aborted(processing.len() + aborted + releases);
         // Release queued bytes and complete complex DMA/page-cache owners only
         // after releasing the connection lock, without a temporary allocation.
-        drop((pending, hiprio_pending, owners));
+        drop((pending, hiprio_pending, unused, owners));
         for (_, p) in processing {
             p.complete_disconnected(SystemError::ENOTCONN);
         }
-        self.read_wait.wakeup(None);
+        if let Some(reader) = reader {
+            let _ = ProcessManager::wakeup(&reader);
+        }
+        self.read_wait.notify_all();
         self.wake_bridge(stats::VirtioFsBridgeWakeSource::Disconnect);
         self.init_wait.wakeup(None);
         let _ = EventPoll::wakeup_epoll(
@@ -1693,7 +1713,14 @@ impl FuseConn {
         self.begin_dax_quiesce();
         self.background.disconnect();
         let mut retired_requests = Retired::new();
-        let (processing, should_destroy, dropped_pending, queued_reply_count, (releases, owners)) = {
+        let (
+            processing,
+            should_destroy,
+            dropped_pending,
+            queued_reply_count,
+            unused,
+            (releases, owners),
+        ) = {
             let mut g = self.lock_inner();
             if g.teardown_started {
                 return;
@@ -1710,7 +1737,7 @@ impl FuseConn {
                 .iter()
                 .chain(g.pending.iter().filter_map(QueueEntry::request))
             {
-                if req.opcode == FUSE_FORGET {
+                if matches!(req.opcode, FUSE_FORGET | FUSE_BATCH_FORGET) {
                     continue;
                 }
                 if matches!(req.opcode, FUSE_DESTROY | FUSE_INTERRUPT) {
@@ -1722,20 +1749,21 @@ impl FuseConn {
                 }
             }
             remove_requests(&mut g.hiprio_pending, &mut retired_requests, |req| {
-                req.opcode != FUSE_FORGET
+                !matches!(req.opcode, FUSE_FORGET | FUSE_BATCH_FORGET)
             });
             retirement::remove_ordinary(&mut g.pending, &mut retired_requests, |req| {
-                req.opcode != FUSE_FORGET
+                !matches!(req.opcode, FUSE_FORGET | FUSE_BATCH_FORGET)
             });
             (
                 core::mem::take(&mut g.processing),
                 should_destroy,
                 dropped_noreply + queued_reply_count,
                 queued_reply_count,
+                g.unused_dir_forget.take(),
                 g.retire_releases(),
             )
         };
-        drop((retired_requests, owners));
+        drop((retired_requests, unused, owners));
         stats::on_fuse_requests_dropped_umount(dropped_pending);
         stats::on_fuse_requests_aborted(
             (processing.len() + releases).saturating_sub(queued_reply_count),

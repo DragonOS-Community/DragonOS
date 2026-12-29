@@ -48,6 +48,7 @@ pub const FUSE_CREATE: u32 = 35;
 pub const FUSE_INTERRUPT: u32 = 36;
 pub const FUSE_DESTROY: u32 = 38; // no reply
 pub const FUSE_FALLOCATE: u32 = 43;
+pub const FUSE_BATCH_FORGET: u32 = 42;
 pub const FUSE_READDIRPLUS: u32 = 44;
 pub const FUSE_RENAME2: u32 = 45;
 pub const FUSE_SETUPMAPPING: u32 = 48;
@@ -278,6 +279,20 @@ pub struct FuseEntryOut {
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct FuseForgetIn {
+    pub nlookup: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FuseBatchForgetIn {
+    pub count: u32,
+    pub dummy: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FuseForgetOne {
+    pub nodeid: u64,
     pub nlookup: u64,
 }
 

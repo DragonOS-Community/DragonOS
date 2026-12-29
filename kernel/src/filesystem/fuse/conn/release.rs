@@ -12,8 +12,9 @@ use system_error::SystemError;
 use super::super::{
     inode::FuseNode,
     protocol::{
-        fuse_pack_struct, FuseForgetIn, FuseInHeader, FuseReleaseIn, FUSE_FORGET, FUSE_OPEN,
-        FUSE_OPENDIR, FUSE_RELEASE, FUSE_RELEASEDIR,
+        fuse_pack_struct, FuseBatchForgetIn, FuseDirentPlus, FuseForgetIn, FuseForgetOne,
+        FuseInHeader, FuseReleaseIn, FUSE_BATCH_FORGET, FUSE_FORGET, FUSE_OPEN, FUSE_OPENDIR,
+        FUSE_RELEASE, FUSE_RELEASEDIR,
     },
 };
 use super::{
@@ -45,6 +46,192 @@ pub(in crate::filesystem::fuse) struct PreparedForget {
     nlookup: AtomicU64,
 }
 
+// A READDIRPLUS reply may grant multiple lookups. Reserve one bounded
+// rollback message before asking the daemon, then prepare individual
+// returns only for entries that we actually try to cache.
+pub(in crate::filesystem::fuse) struct DirectoryForgets<'a> {
+    conn: &'a Arc<FuseConn>,
+    batch: Option<Arc<FuseRequest>>,
+    spare: Option<PreparedForget>,
+}
+
+impl FuseConn {
+    pub(in crate::filesystem::fuse) fn reserve_directory_forgets(
+        self: &Arc<Self>,
+        size: u32,
+    ) -> Result<DirectoryForgets<'_>, SystemError> {
+        let hiprio = self.request_transport == FuseRequestTransport::VirtioFs;
+
+        let batch = {
+            let mut inner = self.lock_inner();
+            if !inner.connected || inner.teardown_started {
+                return Err(SystemError::ENOTCONN);
+            }
+            inner.reserve_request(hiprio, self.request_transport)?;
+            inner.forget_reserved += 1;
+            inner.unused_dir_forget.take()
+        };
+        let mut returns = DirectoryForgets {
+            conn: self,
+            batch,
+            spare: None,
+        };
+        // Only untouched, unpublished requests can be reused. Their
+        // unique IDs have never been visible to the daemon.
+        if returns.batch.is_none() {
+            returns.batch = Some(self.build_request(
+                self.alloc_unique(),
+                FUSE_BATCH_FORGET,
+                0,
+                &[0; size_of::<FuseBatchForgetIn>()],
+                FuseRequestCred::nocreds(),
+                FuseReplyRouting::NoReply,
+            )?);
+        }
+        // Transport-owned replies cannot be repurposed on allocation failure.
+        if hiprio {
+            returns.reserve_records(size as usize)?;
+        }
+        Ok(returns)
+    }
+}
+
+impl DirectoryForgets<'_> {
+    fn reserve_records(&mut self, size: usize) -> Result<(), SystemError> {
+        // Include malformed records with an empty name and no padding.
+        let additional = size / size_of::<FuseDirentPlus>() * size_of::<FuseForgetOne>();
+        let batch = self.batch.as_mut().unwrap();
+        if batch.bytes.capacity() - batch.bytes.len() >= additional {
+            return Ok(());
+        }
+        Arc::get_mut(batch)
+            .unwrap()
+            .bytes
+            .try_reserve_exact(additional)
+            .map_err(|_| SystemError::ENOMEM)
+    }
+
+    pub(in crate::filesystem::fuse) fn prepare_reply(
+        &mut self,
+        reply: super::super::reply::FuseReply,
+    ) -> Result<super::super::reply::FuseReply, SystemError> {
+        if self.conn.request_transport == FuseRequestTransport::VirtioFs
+            || self.reserve_records(reply.len()).is_ok()
+        {
+            return Ok(reply);
+        }
+
+        // No entry has been published. Compact the owned device reply in
+        // place, consuming a complete record before overwriting its prefix.
+        let (mut bytes, range) = reply.into_device_bytes()?;
+        let req = Arc::get_mut(self.batch.as_mut().unwrap()).unwrap();
+        const _: () = assert!(
+            size_of::<FuseInHeader>() + size_of::<FuseBatchForgetIn>() + size_of::<FuseForgetOne>()
+                <= size_of::<FuseDirentPlus>()
+        );
+        let mut end = req.bytes.len();
+        let mut pos = range.start;
+        while let Some(nodeid) = FuseNode::next_readdirplus_lookup(&bytes[..range.end], &mut pos) {
+            let item = FuseForgetOne { nodeid, nlookup: 1 };
+            bytes[end..end + size_of::<FuseForgetOne>()].copy_from_slice(fuse_pack_struct(&item));
+            end += size_of::<FuseForgetOne>();
+        }
+        if end > req.bytes.len() {
+            bytes[..req.bytes.len()].copy_from_slice(&req.bytes);
+            bytes.truncate(end);
+            req.bytes = bytes;
+        }
+        Err(SystemError::ENOMEM)
+    }
+
+    // A cache hit on an existing owner does not consume a ticket. Keep
+    // that credit for the next entry instead of cycling the queue lock.
+    pub(in crate::filesystem::fuse) fn ticket(
+        &mut self,
+    ) -> Result<&mut Option<PreparedForget>, SystemError> {
+        if self.spare.is_none() {
+            self.spare = Some(self.conn.reserve_forget()?);
+        }
+        Ok(&mut self.spare)
+    }
+
+    pub(in crate::filesystem::fuse) fn forget(&mut self, nodeid: u64) {
+        // Keep ordinary device returns inline whenever space is available.
+        if let Some(ticket) = self.spare.take().or_else(|| {
+            if self.conn.request_transport == FuseRequestTransport::Device {
+                self.conn.reserve_forget().ok()
+            } else {
+                None
+            }
+        }) {
+            ticket.finish(nodeid, 1);
+            return;
+        }
+        let req = self.batch.as_mut().unwrap();
+        Arc::get_mut(req)
+            .unwrap()
+            .bytes
+            .extend_from_slice(fuse_pack_struct(&FuseForgetOne { nodeid, nlookup: 1 }));
+    }
+}
+
+impl Drop for DirectoryForgets<'_> {
+    fn drop(&mut self) {
+        let mut batch = self.batch.take();
+        let header = size_of::<FuseInHeader>();
+        let count = batch.as_ref().map_or(0, |req| {
+            (req.bytes.len() - header - size_of::<FuseBatchForgetIn>()) / size_of::<FuseForgetOne>()
+        });
+        if count != 0 {
+            let bytes = &mut Arc::get_mut(batch.as_mut().unwrap()).unwrap().bytes;
+            let len = bytes.len() as u32;
+            bytes[..4].copy_from_slice(&len.to_ne_bytes());
+            bytes[header..header + size_of::<FuseBatchForgetIn>()].copy_from_slice(
+                fuse_pack_struct(&FuseBatchForgetIn {
+                    count: count as u32,
+                    dummy: 0,
+                }),
+            );
+        }
+        let mut inner = self.conn.lock_inner();
+        if !inner.connected || inner.teardown_started {
+            return;
+        }
+        inner.forget_reserved -= 1;
+        if let Some(spare) = self.spare.as_mut() {
+            // An unused ticket has no lookup debt. Return its queue credit
+            // under the same lock and leave buffer disposal to field drop.
+            debug_assert_eq!(*spare.nlookup.get_mut(), 0);
+            spare.conn = Weak::new();
+            inner.forget_reserved -= 1;
+        }
+        if !inner.mounted || !inner.initialized {
+            return;
+        }
+        if count == 0 {
+            // Keep at most one rollback buffer per active connection.
+            if !inner.no_readdirplus && inner.unused_dir_forget.is_none() {
+                inner.unused_dir_forget = batch;
+            }
+            return;
+        }
+        let req = batch.unwrap();
+        let unique = req.unique;
+        let len = req.bytes.len();
+        req.stats_mark_queued();
+        if self.conn.request_transport == FuseRequestTransport::VirtioFs {
+            inner.hiprio_pending.push_back(req);
+        } else {
+            inner.pending.push_back(super::QueueEntry::Request(req));
+        }
+        stats::on_fuse_request_queued(len, true);
+        let reader = inner.reader.take();
+        drop(inner);
+        self.conn
+            .notify_request(reader, unique, FUSE_BATCH_FORGET, len, true, false);
+    }
+}
+
 impl PreparedForget {
     pub(in crate::filesystem::fuse) fn finish(&self, nodeid: u64, nlookup: u64) {
         self.nodeid.store(nodeid, Ordering::Relaxed);
@@ -61,7 +248,7 @@ impl Drop for PreparedForget {
         let nodeid = self.nodeid.load(Ordering::Relaxed);
         let len = size_of::<FuseInHeader>() + size_of::<FuseForgetIn>();
         let unique;
-        {
+        let reader = {
             let mut inner = conn.lock_inner();
             if !inner.connected || inner.teardown_started {
                 return;
@@ -99,8 +286,9 @@ impl Drop for PreparedForget {
                     }));
             }
             stats::on_fuse_request_queued(len, true);
-        }
-        conn.notify_request(unique, FUSE_FORGET, len, true, false);
+            inner.reader.take()
+        };
+        conn.notify_request(reader, unique, FUSE_FORGET, len, true, false);
     }
 }
 
@@ -172,7 +360,7 @@ impl Drop for PreparedRelease {
         };
         let req = self.request.take().unwrap();
         let (unique, opcode, len) = (req.unique, req.opcode, req.bytes.len());
-        {
+        let reader = {
             let mut inner = conn.lock_inner();
             // Disconnect and unmount retire the entire table atomically.
             if !inner.connected || inner.teardown_started {
@@ -191,8 +379,9 @@ impl Drop for PreparedRelease {
             stats::on_fuse_processing_begin();
             debug_assert!(inner.pending.len() < inner.pending.capacity());
             inner.pending.push_back(super::QueueEntry::Request(req));
-        }
-        conn.notify_request(unique, opcode, len, false, false);
+            inner.reader.take()
+        };
+        conn.notify_request(reader, unique, opcode, len, false, false);
     }
 }
 

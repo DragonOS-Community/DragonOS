@@ -222,24 +222,49 @@ impl UserRseqAccess {
         Ok(u64::from_ne_bytes(bytes))
     }
 
-    /// 写入 u32 值
-    unsafe fn write_u32(&self, offset: usize, value: u32) -> Result<(), RseqError> {
-        crate::syscall::user_access::copy_to_user_protected(
-            self.base + offset,
-            &value.to_ne_bytes(),
-        )
-        .map_err(|_| RseqError::UserAccessFault)?;
-        Ok(())
+    unsafe fn write_scalar<const N: usize>(
+        &self,
+        offset: usize,
+        bytes: [u8; N],
+    ) -> Result<(), RseqError> {
+        let address = self.base + offset;
+        crate::syscall::user_access::copy_to_user_protected(address, &bytes)
+            .map(|_| ())
+            .or_else(|_| Self::retry_write(address, &bytes))
     }
 
-    /// 写入 u64 值
+    // The first store after fork can need a COW page. Exception fixup loses
+    // the fault reason, so revalidate the mapping and fault it in outside
+    // the registration lock. Only replay an idempotent scalar store.
+    #[cold]
+    fn retry_write<const N: usize>(address: VirtAddr, bytes: &[u8; N]) -> Result<(), RseqError> {
+        use crate::arch::ipc::signal::Signal;
+        use crate::mm::ucontext::AddressSpace;
+        use crate::syscall::user_access::{PreparedUserWrite, UserWriteCommitError};
+
+        let mm = AddressSpace::current().map_err(|_| RseqError::UserAccessFault)?;
+        loop {
+            let write =
+                PreparedUserWrite::prepare(&mm, address).map_err(|_| RseqError::UserAccessFault)?;
+            match write.write(bytes) {
+                Ok(()) => return Ok(()),
+                Err(UserWriteCommitError::System(_)) => return Err(RseqError::UserAccessFault),
+                // A concurrent fork can write-protect the leaf again.
+                Err(UserWriteCommitError::RefaultRequired) => drop(write),
+            }
+            if Signal::oom_fatal_signal_pending(&crate::process::ProcessManager::current_pcb()) {
+                return Err(RseqError::UserAccessFault);
+            }
+            crate::sched::cond_resched();
+        }
+    }
+
+    unsafe fn write_u32(&self, offset: usize, value: u32) -> Result<(), RseqError> {
+        self.write_scalar(offset, value.to_ne_bytes())
+    }
+
     unsafe fn write_u64(&self, offset: usize, value: u64) -> Result<(), RseqError> {
-        crate::syscall::user_access::copy_to_user_protected(
-            self.base + offset,
-            &value.to_ne_bytes(),
-        )
-        .map_err(|_| RseqError::UserAccessFault)?;
-        Ok(())
+        self.write_scalar(offset, value.to_ne_bytes())
     }
 
     /// 读取 rseq_cs 指针并获取描述符

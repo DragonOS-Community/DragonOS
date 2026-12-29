@@ -87,7 +87,7 @@ fn prefault_user_range_mode(
         };
         let mut current = start_page;
         let mut retried = false;
-        let mut charge_recovery = crate::mm::allocation::AllocationRecoveryState::new();
+        let mut recovery = crate::mm::allocation::AllocationRecoveryState::new();
         let mut retry_context = crate::mm::fault::FaultRetryContext::default();
         'retry: loop {
             let creator = crate::cgroup::memory::object_for_task(
@@ -147,13 +147,24 @@ fn prefault_user_range_mode(
                         drop(space_guard);
                         crate::mm::fault::recover_fault_charge(
                             failure,
-                            &mut charge_recovery,
+                            &mut recovery,
                             &data_account,
                             fault_flags,
                         )?;
                         continue 'retry;
                     }
                     if fault.reason.contains(VmFaultReason::VM_FAULT_OOM) {
+                        // Explicit write preparation runs before the caller's
+                        // transaction. Reclaim only after releasing the MM lock
+                        // and revalidate the VMA and leaf on every retry.
+                        if prepared.is_some()
+                            && !fault.reason.contains(VmFaultReason::VM_FAULT_OOM_INJECTED)
+                        {
+                            drop(space_guard);
+                            crate::mm::allocation::MemoryAllocationError::Physical
+                                .recover(&mut recovery)?;
+                            continue 'retry;
+                        }
                         return Err(SystemError::ENOMEM);
                     }
                     if fault.reason.contains(VmFaultReason::VM_FAULT_RETRY) {
@@ -167,7 +178,7 @@ fn prefault_user_range_mode(
                                 )) => {
                                     crate::mm::fault::recover_fault_charge(
                                         failure,
-                                        &mut charge_recovery,
+                                        &mut recovery,
                                         &data_account,
                                         fault_flags,
                                     )?;
@@ -176,7 +187,7 @@ fn prefault_user_range_mode(
                                 Err(
                                     error @ crate::mm::allocation::MemoryAllocationError::Physical,
                                 ) => {
-                                    if let Err(error) = error.recover(&mut charge_recovery) {
+                                    if let Err(error) = error.recover(&mut recovery) {
                                         crate::mm::fault::account_fault_recovery_failure(
                                             &data_account,
                                             fault_flags,

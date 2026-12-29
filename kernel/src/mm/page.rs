@@ -2819,6 +2819,18 @@ impl<Arch: MemoryManagementArch> PageTable<Arch> {
         })
     }
 
+    /// Clear only the write bit, preserving concurrent hardware A/D updates.
+    ///
+    /// # Safety
+    /// The caller must pin a writable base-page leaf, exclude other software
+    /// edits, and flush the mapping before releasing the mm write lock.
+    #[inline]
+    pub(crate) unsafe fn write_protect_leaf(&self, index: usize) -> Option<()> {
+        let slot = self.entry_virt(index)?.as_ptr::<AtomicUsize>();
+        unsafe { &*slot }.fetch_and(!Arch::ENTRY_FLAG_WRITEABLE, Ordering::Relaxed);
+        Some(())
+    }
+
     /// 设置当前页表的第i个页表项
     pub unsafe fn set_entry(&self, i: usize, entry: PageEntry<Arch>) -> Option<()> {
         let entry_virt = self.entry_virt(i)?;

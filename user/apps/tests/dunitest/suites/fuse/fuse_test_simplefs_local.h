@@ -753,6 +753,7 @@ struct fuse_daemon_args {
     volatile uint32_t *rename2_count;
     volatile uint32_t *open_count;
     volatile uint32_t *opendir_count;
+    uint64_t *last_readdir_fh;
     volatile uint32_t *setattr_count;
     volatile uint32_t *fallocate_count;
     // Optional immutable key selected before the daemon thread starts.
@@ -1325,7 +1326,9 @@ static inline int fuse_handle_one(struct fuse_daemon_args *a, const unsigned cha
             return -1;
         }
         const struct fuse_read_in *in = (const struct fuse_read_in *)payload;
-        (void)in;
+        if (a->last_readdir_fh) {
+            *a->last_readdir_fh = in->fh;
+        }
         int is_plus = (h->opcode == FUSE_READDIRPLUS);
         if (is_plus && a->readdirplus_count) {
             (*a->readdirplus_count)++;
@@ -1486,9 +1489,6 @@ static inline int fuse_handle_one(struct fuse_daemon_args *a, const unsigned cha
         return fuse_write_reply(a->fd, h->unique, 0, NULL, 0);
     }
     case FUSE_RELEASEDIR:
-        if (a->releasedir_count) {
-            (*a->releasedir_count)++;
-        }
         if (a->last_releasedir_uid) {
             *a->last_releasedir_uid = h->uid;
         }
@@ -1497,6 +1497,9 @@ static inline int fuse_handle_one(struct fuse_daemon_args *a, const unsigned cha
         }
         if (a->last_releasedir_pid) {
             *a->last_releasedir_pid = h->pid;
+        }
+        if (a->releasedir_count) {
+            __atomic_fetch_add(a->releasedir_count, 1, __ATOMIC_RELEASE);
         }
         return fuse_write_reply(a->fd, h->unique, 0, NULL, 0);
     case FUSE_INTERRUPT: {

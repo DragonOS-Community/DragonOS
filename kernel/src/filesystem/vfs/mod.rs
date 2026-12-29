@@ -2336,17 +2336,21 @@ pub trait IndexNode: Any + Sync + Send + Debug + CastFromSync {
         Err(SystemError::ENOTDIR)
     }
 
-    /// Return directory records already typed by the filesystem. `None` keeps
+    /// Use the open file for getdents. Inode-only callers such as overlay
+    /// merging have no file to pass. Returning `None` keeps
     /// legacy filesystems on the lazy name lookup path so a small getdents
     /// buffer does not force metadata lookup for the entire directory.
-    fn list_entries(&self) -> Result<Option<Vec<DirectoryEntry>>, SystemError> {
+    fn list_entries(
+        &self,
+        _file: Option<&File>,
+    ) -> Result<Option<Vec<DirectoryEntry>>, SystemError> {
         Ok(None)
     }
 
     /// Materialize typed records for callers, such as overlay merging, that
     /// necessarily need metadata for the complete directory.
     fn materialize_list_entries(&self) -> Result<Vec<DirectoryEntry>, SystemError> {
-        if let Some(entries) = self.list_entries()? {
+        if let Some(entries) = self.list_entries(None)? {
             return Ok(entries);
         }
         let names = self.list()?;
@@ -3812,8 +3816,9 @@ pub trait FileSystem: Any + Sync + Send + Debug {
     fn list_entries_in_view(
         &self,
         inode: &Arc<dyn IndexNode>,
+        file: Option<&File>,
     ) -> Result<Option<Vec<DirectoryEntry>>, SystemError> {
-        inode.list_entries()
+        inode.list_entries(file)
     }
 
     /// @brief 获取当前文件系统的信息

@@ -1090,7 +1090,10 @@ impl IndexNode for OvlInode {
         readdir::list(self)
     }
 
-    fn list_entries(&self) -> Result<Option<Vec<DirectoryEntry>>, SystemError> {
+    fn list_entries(
+        &self,
+        _file: Option<&File>,
+    ) -> Result<Option<Vec<DirectoryEntry>>, SystemError> {
         readdir::list_entries(self).map(Some)
     }
 

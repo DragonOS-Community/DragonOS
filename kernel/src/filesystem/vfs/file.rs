@@ -3549,7 +3549,7 @@ impl File {
         // 文件偏移被 seek 到 0 之前复用该缓存。
         let current_cookie = self.offset.load(Ordering::SeqCst) as u64;
         if state.snapshot.is_none() {
-            state.snapshot = Some(match inode.list_entries()? {
+            state.snapshot = Some(match inode.list_entries(Some(self))? {
                 Some(entries) => ReaddirSnapshot::try_typed(entries)?,
                 None => match inode.directory_hints()? {
                     Some(hints) => ReaddirSnapshot::Hinted(

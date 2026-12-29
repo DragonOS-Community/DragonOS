@@ -306,6 +306,7 @@ impl FileSystem for SysFS {
     fn list_entries_in_view(
         &self,
         _inode: &Arc<dyn IndexNode>,
+        _file: Option<&super::vfs::file::File>,
     ) -> Result<Option<Vec<DirectoryEntry>>, SystemError> {
         // Kernfs supplies names lazily; MountFS resolves their metadata through
         // this same view, so no raw list_entries path can bypass filtering.

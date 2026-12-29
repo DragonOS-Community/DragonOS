@@ -2992,7 +2992,7 @@ fail_no_umount:
 
 // A FORGET has no reply. Observing the daemon's completion counters is
 // what makes the corresponding request details available to these tests.
-static bool wait_for_create_cleanup(volatile uint32_t *releases, uint32_t expected,
+static bool wait_for_fuse_cleanup(volatile uint32_t *releases, uint32_t expected,
                                     volatile uint32_t *forgets) {
     for (int i = 0;; ++i) {
         if (__atomic_load_n(releases, __ATOMIC_ACQUIRE) >= expected &&
@@ -3074,7 +3074,7 @@ static int ext_test_create_reuses_fuse_handle(bool exclusive) {
     if (write(f, "x", 1) != 1 || pread(f, &data, 1, 0) != 1 || data != 'x') goto fail;
     close(f);
     f = -1;
-    if (!wait_for_create_cleanup(&release_count, 1, nullptr)) goto fail;
+    if (!wait_for_fuse_cleanup(&release_count, 1, nullptr)) goto fail;
     {
         const auto releases = __atomic_load_n(&release_count, __ATOMIC_ACQUIRE);
         const auto creates = __atomic_load_n(&create_count, __ATOMIC_RELAXED);
@@ -3152,7 +3152,7 @@ static int ext_test_create_enosys_falls_back_and_caches() {
         if (f < 0) goto fail;
         close(f);
     }
-    if (!wait_for_create_cleanup(&release_count, 2, nullptr)) goto fail;
+    if (!wait_for_fuse_cleanup(&release_count, 2, nullptr)) goto fail;
     {
         const auto releases = __atomic_load_n(&release_count, __ATOMIC_ACQUIRE);
         const auto creates = __atomic_load_n(&create_count, __ATOMIC_RELAXED);
@@ -3227,7 +3227,7 @@ static int ext_test_invalid_create_reply_cleans_resources() {
     }
     if (errno != EIO) goto fail;
     {
-        const bool completed = wait_for_create_cleanup(&release_count, 1, &forget_count);
+        const bool completed = wait_for_fuse_cleanup(&release_count, 1, &forget_count);
         const auto releases = __atomic_load_n(&release_count, __ATOMIC_ACQUIRE);
         const auto forgets = __atomic_load_n(&forget_count, __ATOMIC_ACQUIRE);
         const auto creates = __atomic_load_n(&create_count, __ATOMIC_RELAXED);
@@ -4189,6 +4189,9 @@ fail_no_umount:
 
 static int ext_test_fopen_nonseekable_dir_mode(uint32_t open_out_flags, const char *mp) {
     int f = -1;
+    uint64_t last_readdir_fh = 0;
+    unsigned char entries[512];
+    volatile uint32_t opendir_count = 0;
     if (ensure_dir(mp) != 0) {
         printf("[FAIL] ensure_dir(%s): %s (errno=%d)\n", mp, strerror(errno), errno);
         return -1;
@@ -4215,6 +4218,8 @@ static int ext_test_fopen_nonseekable_dir_mode(uint32_t open_out_flags, const ch
     args.init_done = &init_done;
     args.stop_on_destroy = 1;
     args.root_open_out_flags = open_out_flags;
+    args.last_readdir_fh = &last_readdir_fh;
+    args.opendir_count = &opendir_count;
     args.releasedir_count = &releasedir_count;
     args.last_releasedir_uid = &last_releasedir_uid;
     args.last_releasedir_gid = &last_releasedir_gid;
@@ -4255,14 +4260,15 @@ static int ext_test_fopen_nonseekable_dir_mode(uint32_t open_out_flags, const ch
         goto fail;
     }
 
+    // Iteration must use the existing directory handle, even without seek support.
+    if (syscall(SYS_getdents64, f, entries, sizeof(entries)) <= 0) {
+        perror("getdents64");
+        goto fail;
+    }
     close(f);
     f = -1;
-    usleep(100 * 1000);
-
-    if (releasedir_count != 1 || last_releasedir_uid != 0 || last_releasedir_gid != 0 ||
-        last_releasedir_pid != 0) {
-        printf("[FAIL] releasedir nocreds count=%u uid=%u gid=%u pid=%u\n", releasedir_count,
-               last_releasedir_uid, last_releasedir_gid, last_releasedir_pid);
+    if (!wait_for_fuse_cleanup(&releasedir_count, 1, nullptr)) {
+        printf("[FAIL] timed out waiting for RELEASEDIR\n");
         goto fail;
     }
 
@@ -4274,6 +4280,21 @@ static int ext_test_fopen_nonseekable_dir_mode(uint32_t open_out_flags, const ch
     close(fd);
     pthread_join(th, NULL);
     rmdir(mp);
+    if (releasedir_count != 1 || last_releasedir_uid != 0 || last_releasedir_gid != 0 ||
+        last_releasedir_pid != 0) {
+        printf("[FAIL] releasedir nocreds count=%u uid=%u gid=%u pid=%u\n", releasedir_count,
+               last_releasedir_uid, last_releasedir_gid, last_releasedir_pid);
+        return -1;
+    }
+
+    if (last_readdir_fh != args.fs.nodes[0].open_fh) {
+        printf("[FAIL] READDIR did not use the root directory handle\n");
+        return -1;
+    }
+    if (opendir_count != 1) {
+        printf("[FAIL] expected one OPENDIR, got %u\n", opendir_count);
+        return -1;
+    }
     return 0;
 
 fail:

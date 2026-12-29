@@ -1454,8 +1454,20 @@ impl FuseConn {
         !g.no_readdirplus && (g.init.flags & FUSE_DO_READDIRPLUS) != 0
     }
 
-    pub fn readdirplus_auto(&self) -> bool {
+    pub(in crate::filesystem::fuse) fn directory_limits(&self) -> (usize, usize, bool) {
         let g = self.lock_inner();
+        (
+            core::cmp::max(Self::MIN_MAX_WRITE, g.max_read as usize),
+            g.init.max_pages as usize,
+            Self::auto_enabled(&g),
+        )
+    }
+
+    pub fn readdirplus_auto(&self) -> bool {
+        Self::auto_enabled(&self.lock_inner())
+    }
+
+    fn auto_enabled(g: &FuseConnInner) -> bool {
         !g.no_readdirplus
             && (g.init.flags & (FUSE_DO_READDIRPLUS | FUSE_READDIRPLUS_AUTO))
                 == (FUSE_DO_READDIRPLUS | FUSE_READDIRPLUS_AUTO)

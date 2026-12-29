@@ -1453,8 +1453,8 @@ impl IndexNode for FuseNode {
         };
         let fh = dir_p.fh;
         let open_flags = dir_p.open_flags;
-        let readdir_size = self.readdir_request_size();
-        let auto = self.conn.readdirplus_auto();
+        let (max_read, max_pages, auto) = self.conn.directory_limits();
+        let readdir_size = Self::readdir_request_size_for_limits(max_read, max_pages);
 
         let mut entries: Vec<DirectoryEntry> = Vec::new();
         let mut first_cookie = 0;

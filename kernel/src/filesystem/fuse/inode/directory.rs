@@ -71,7 +71,7 @@ impl FuseNode {
             .swap(false, core::sync::atomic::Ordering::AcqRel)
     }
 
-    fn readdir_request_size_for_limits(max_read: usize, max_pages: usize) -> u32 {
+    pub(super) fn readdir_request_size_for_limits(max_read: usize, max_pages: usize) -> u32 {
         let max_pages_bytes = core::cmp::max(1, max_pages).saturating_mul(MMArch::PAGE_SIZE);
         let size = core::cmp::min(
             Self::READDIR_BUFFER_SIZE,
@@ -79,10 +79,6 @@ impl FuseNode {
         );
         debug_assert!(size <= u32::MAX as usize);
         size as u32
-    }
-
-    pub(super) fn readdir_request_size(&self) -> u32 {
-        Self::readdir_request_size_for_limits(self.conn().max_read(), self.conn().max_pages())
     }
 
     pub(in crate::filesystem::fuse) fn cache_lookup_child(

@@ -120,12 +120,18 @@ pub(crate) struct DaxReclaimTombstone {
     token: ReclaimToken,
 }
 
+/// Per-inode state shared with DAX access and invalidation guards.
+/// The mapping tree is revoked by the inode before its reference is released.
+///
 /// Blocks host-invalidated DAX contents from being consumed while keeping
 /// daemon requests outside the bounded active section.  A notification can
 /// therefore drain actual window users without waiting for a SETUPMAPPING
 /// request whose reply depends on that same notification returning.
 #[derive(Debug)]
-struct DaxHostInvalidationGate {
+struct DaxInodeState {
+    reclaim_serial: Mutex<()>,
+    mappings: RwSem<DaxMappingTree>,
+    pte_epoch: AtomicU64,
     blockers: AtomicUsize,
     active: AtomicUsize,
     wait: WaitQueue,
@@ -133,22 +139,25 @@ struct DaxHostInvalidationGate {
 
 #[derive(Debug)]
 pub(crate) struct DaxHostAccessGuard {
-    gate: Arc<DaxHostInvalidationGate>,
+    gate: Arc<DaxInodeState>,
 }
 
 #[derive(Debug)]
 pub(crate) struct DaxHostInvalidationBlocker {
-    gate: Arc<DaxHostInvalidationGate>,
+    gate: Arc<DaxInodeState>,
 }
 
 #[derive(Debug)]
 struct DaxHostInvalidationRetryWait {
-    gate: Arc<DaxHostInvalidationGate>,
+    gate: Arc<DaxInodeState>,
 }
 
-impl DaxHostInvalidationGate {
+impl DaxInodeState {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            reclaim_serial: Mutex::new(()),
+            mappings: RwSem::new(DaxMappingTree::default()),
+            pte_epoch: AtomicU64::new(0),
             blockers: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
             wait: WaitQueue::default(),
@@ -329,10 +338,7 @@ pub struct FuseNode {
     /// The layout semaphore is intentionally dropped between the two zaps, so
     /// it cannot by itself prevent another layout breaker from observing and
     /// passing a half-finished tombstone.
-    dax_reclaim_serial: Mutex<()>,
-    dax_mappings: RwSem<DaxMappingTree>,
-    dax_host_invalidation: Arc<DaxHostInvalidationGate>,
-    dax_pte_epoch: AtomicU64,
+    dax: Option<Arc<DaxInodeState>>,
     cached_metadata_deadline_ticks: AtomicU64,
     attr_version: AtomicU64,
     /// Inode write transaction gate: serializes complete primary writes with
@@ -355,7 +361,6 @@ pub struct FuseNode {
     /// 最近一次 LOOKUP 回复中的 fuse_attr.flags（用于 announce-submounts）。
     lookup_attr_flags: AtomicU32,
     /// Fixed for this FuseNode incarnation, matching Linux inode S_DAX.
-    dax_active: bool,
     /// Linux d_mark_dontcache equivalent for a per-inode DAX attribute change.
     dax_dontcache: AtomicBool,
     /// LOOKUP 返回的 generation，用于检测 virtiofsd 复用 nodeid。
@@ -454,10 +459,7 @@ impl FuseNode {
             readdirplus_init: AtomicBool::new(false),
             readdirplus_advised: AtomicBool::new(false),
             writeback_barrier: RwSem::new(()),
-            dax_reclaim_serial: Mutex::new(()),
-            dax_mappings: RwSem::new(DaxMappingTree::default()),
-            dax_host_invalidation: DaxHostInvalidationGate::new(),
-            dax_pte_epoch: AtomicU64::new(0),
+            dax: dax_active.then(DaxInodeState::new),
             cached_metadata_deadline_ticks: AtomicU64::new(if has_cached { u64::MAX } else { 0 }),
             attr_version: AtomicU64::new(initial_attr_epoch),
             setattr_lock: Mutex::new(()),
@@ -469,12 +471,11 @@ impl FuseNode {
             forget: SpinLock::new(forget),
             retired_next: SpinLock::new(None),
             lookup_attr_flags: AtomicU32::new(0),
-            dax_active,
             dax_dontcache: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             stale: AtomicBool::new(false),
         });
-        if node.dax_active {
+        if node.dax_active() {
             node.conn.register_dax_node(&node);
         }
         node
@@ -498,7 +499,11 @@ impl FuseNode {
     }
 
     pub(crate) fn dax_active(&self) -> bool {
-        self.dax_active
+        self.dax.is_some()
+    }
+
+    fn dax_state(&self) -> &Arc<DaxInodeState> {
+        self.dax.as_ref().expect("DAX operation on a non-DAX inode")
     }
 
     pub(crate) fn dax_dontcache(&self) -> bool {
@@ -523,7 +528,7 @@ impl FuseNode {
 
     fn note_dax_attr_change(&self, attr_flags: u32) {
         if !self.conn.dax_mode().attr_change_requires_dontcache(
-            self.dax_active,
+            self.dax_active(),
             (attr_flags & super::protocol::FUSE_ATTR_DAX) != 0,
         ) || self
             .dax_dontcache
@@ -553,35 +558,36 @@ impl FuseNode {
     }
 
     pub(crate) fn dax_try_host_access(&self) -> Result<DaxHostAccessGuard, SystemError> {
-        self.dax_host_invalidation.try_enter()
+        self.dax_state().try_enter()
     }
 
     pub(crate) fn dax_begin_host_invalidation(
         &self,
     ) -> Result<DaxHostInvalidationBlocker, SystemError> {
-        self.dax_host_invalidation.begin()
+        self.dax_state().begin()
     }
 
     pub(crate) fn dax_host_invalidation_blocked(&self) -> bool {
-        self.dax_host_invalidation.blocked()
+        self.dax_state().blocked()
     }
 
     pub(crate) fn dax_wait_host_invalidation_interruptible(&self) -> Result<(), SystemError> {
-        self.dax_host_invalidation.wait_unblocked_interruptible()
+        self.dax_state().wait_unblocked_interruptible()
     }
 
     pub(crate) fn dax_host_invalidation_retry_wait(&self) -> Arc<dyn FaultRetryWait> {
         Arc::new(DaxHostInvalidationRetryWait {
-            gate: self.dax_host_invalidation.clone(),
+            gate: self.dax_state().clone(),
         })
     }
 
     pub(crate) fn dax_pte_epoch(&self) -> u64 {
-        self.dax_pte_epoch.load(Ordering::Acquire)
+        self.dax_state().pte_epoch.load(Ordering::Acquire)
     }
 
     pub(crate) fn dax_note_pte_published(&self) -> Result<u64, SystemError> {
-        self.dax_pte_epoch
+        self.dax_state()
+            .pte_epoch
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |epoch| {
                 epoch.checked_add(1)
             })
@@ -611,7 +617,7 @@ impl FuseNode {
         offset: usize,
     ) -> Result<DaxUserWriteSnapshot, SystemError> {
         let window = self.conn.dax_window()?;
-        let mapping = self.dax_mappings.try_read().and_then(|tree| {
+        let mapping = self.dax_state().mappings.try_read().and_then(|tree| {
             tree.mappings
                 .get(&Self::dax_aligned_offset(offset as u64))
                 .cloned()
@@ -650,7 +656,7 @@ impl FuseNode {
 
         loop {
             let mapping = {
-                let tree = self.dax_mappings.read();
+                let tree = self.dax_state().mappings.read();
                 if tree.tombstones.contains_key(&file_offset) {
                     return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
                 }
@@ -673,7 +679,7 @@ impl FuseNode {
                     });
                 }
 
-                let mut tree = self.dax_mappings.write();
+                let mut tree = self.dax_state().mappings.write();
                 let current = tree.mappings.get(&file_offset).cloned();
                 if !current
                     .as_ref()
@@ -706,7 +712,7 @@ impl FuseNode {
                 });
             }
 
-            let mut tree = self.dax_mappings.write();
+            let mut tree = self.dax_state().mappings.write();
             if tree.tombstones.contains_key(&file_offset) {
                 return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
             }
@@ -759,7 +765,7 @@ impl FuseNode {
             .conn
             .dax_allocator()
             .ok_or(SystemError::EOPNOTSUPP_OR_ENOTSUP)?;
-        let mut tree = self.dax_mappings.write();
+        let mut tree = self.dax_state().mappings.write();
         let Some((file_offset, mapping)) = tree
             .mappings
             .iter()
@@ -804,11 +810,11 @@ impl FuseNode {
         if !self.dax_active() {
             return Ok(self.dax_layout_write());
         }
-        let _reclaim_serial = self.dax_reclaim_serial.lock();
+        let _reclaim_serial = self.dax_state().reclaim_serial.lock();
         'retry: loop {
             let page_cache = self.cached_page_cache();
             let (sequence, mappings) = {
-                let tree = self.dax_mappings.read();
+                let tree = self.dax_state().mappings.read();
                 let mut mappings = Vec::new();
                 for mapping in tree.mappings.values() {
                     if Self::dax_mapping_intersects(mapping, start, end_exclusive)? {
@@ -830,7 +836,9 @@ impl FuseNode {
                 }
             }
             let layout = self.dax_layout_write();
-            if self.dax_pte_epoch() != epoch || self.dax_mappings.read().sequence != sequence {
+            if self.dax_pte_epoch() != epoch
+                || self.dax_state().mappings.read().sequence != sequence
+            {
                 drop(layout);
                 continue;
             }
@@ -957,7 +965,8 @@ impl FuseNode {
     pub(crate) fn dax_disconnect_revoke(&self) -> Result<(), SystemError> {
         let page_cache = self.cached_page_cache();
         let mappings = self
-            .dax_mappings
+            .dax_state()
+            .mappings
             .read()
             .mappings
             .values()
@@ -979,7 +988,7 @@ impl FuseNode {
         }
         {
             let _layout = self.dax_layout_write();
-            let mut tree = self.dax_mappings.write();
+            let mut tree = self.dax_state().mappings.write();
             tree.mappings.clear();
             tree.tombstones.clear();
             tree.bump_sequence()?;
@@ -992,7 +1001,8 @@ impl FuseNode {
 
     fn dax_abandon_mappings(&self) -> Result<(), SystemError> {
         let mappings = self
-            .dax_mappings
+            .dax_state()
+            .mappings
             .read()
             .mappings
             .values()
@@ -1025,7 +1035,7 @@ impl FuseNode {
             .conn
             .dax_allocator()
             .ok_or(SystemError::EOPNOTSUPP_OR_ENOTSUP)?;
-        let mut tree = self.dax_mappings.write();
+        let mut tree = self.dax_state().mappings.write();
         if !tree
             .tombstones
             .get(&tombstone.file_offset)
@@ -1065,7 +1075,7 @@ impl FuseNode {
             .ok_or(SystemError::EOPNOTSUPP_OR_ENOTSUP)?;
         let restore =
             restore_on_failure && result.is_err() && allocator.is_owned(&tombstone.mapping.token);
-        let mut tree = self.dax_mappings.write();
+        let mut tree = self.dax_state().mappings.write();
         if tree
             .tombstones
             .get(&tombstone.file_offset)
@@ -1097,9 +1107,10 @@ impl FuseNode {
         &self,
         candidate: &ReclaimCandidate,
     ) -> Result<(), SystemError> {
-        let _reclaim_serial = self.dax_reclaim_serial.lock();
+        let _reclaim_serial = self.dax_state().reclaim_serial.lock();
         let mapping = self
-            .dax_mappings
+            .dax_state()
+            .mappings
             .read()
             .mappings
             .values()
@@ -1362,7 +1373,7 @@ impl FuseNode {
         valid_nsec: u32,
         attr_flags: u32,
     ) {
-        let md = Self::metadata_with_inode_flags(md, self.dax_active);
+        let md = Self::metadata_with_inode_flags(md, self.dax_active());
         let mut metadata = self.cached_metadata.lock();
         *metadata = Some(md);
         self.bump_attr_version();
@@ -1383,7 +1394,7 @@ impl FuseNode {
         request_epoch: u64,
         attr_flags: u32,
     ) -> Metadata {
-        md = Self::metadata_with_inode_flags(md, self.dax_active);
+        md = Self::metadata_with_inode_flags(md, self.dax_active());
         let mut metadata = self.cached_metadata.lock();
         let stale_reply = self.attr_version() > request_epoch;
         if stale_reply {
@@ -1871,7 +1882,10 @@ pub(super) fn check_empty_dax_teardown() -> Result<bool, SystemError> {
     // The unpublished node has a weak self-reference but no other owners.
     let node = FuseNode::new(Weak::new(), conn.clone(), 2, 1, None, None, 0);
     let mut node = Arc::try_unwrap(node).map_err(|_| SystemError::EINVAL)?;
-    node.dax_active = true;
+    if node.dax_active() {
+        return Ok(false);
+    }
+    node.dax = Some(DaxInodeState::new());
 
     let _deny = denial::Scope::enter(true);
     let denied = denial::probe_denied();
@@ -1923,7 +1937,7 @@ mod tests {
 
     #[test]
     fn dax_host_invalidation_gate_blocks_until_last_notification_finishes() {
-        let gate = DaxHostInvalidationGate::new();
+        let gate = DaxInodeState::new();
         let access = gate.try_enter().unwrap();
         assert_eq!(gate.active.load(Ordering::Acquire), 1);
         drop(access);

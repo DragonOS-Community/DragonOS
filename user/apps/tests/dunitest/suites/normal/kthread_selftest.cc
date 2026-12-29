@@ -63,6 +63,7 @@ TEST(KthreadSelftest, CreateRunStopAndReapHandshakes) {
     // Ordinary kernels explicitly skip the private scheduler fixture; a
     // sched_selftest build must pass its real pick/cleanup contract.
     if (report.find("group_switch=skip_sched_disabled\n") == std::string::npos) {
+        EXPECT_NE(std::string::npos, report.find("idle_cpu_membership=ok\n")) << report;
         EXPECT_NE(std::string::npos, report.find("group_switch=ok\n")) << report;
         EXPECT_NE(std::string::npos, report.find("group_switch_setup=true ")) << report;
         EXPECT_NE(std::string::npos, report.find(" cleanup=true ")) << report;

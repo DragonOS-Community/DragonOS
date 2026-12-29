@@ -776,6 +776,16 @@ pub(crate) fn run_debug_selftests() -> Result<String, SystemError> {
         }
         None => report.push_str("affinity_placement=skip_unavailable\n"),
     }
+    // After boot, workload changes can toggle idle bits only on online CPUs.
+    #[cfg(feature = "sched_selftest")]
+    append_kthread_selftest_case(
+        &mut report,
+        "idle_cpu_membership",
+        crate::sched::IDLE_CPUS
+            .iter_cpu()
+            .all(crate::sched::cpu_is_online),
+        &mut failures,
+    );
     #[cfg(feature = "sched_selftest")]
     match crate::sched::fair::run_group_switch_selftest() {
         Ok(result) => {

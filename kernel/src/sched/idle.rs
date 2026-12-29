@@ -1,4 +1,17 @@
-use super::{LockedRunQueue, Scheduler};
+use super::{LockedRunQueue, Scheduler, IDLE_CPUS};
+use crate::smp::cpu::ProcessorId;
+
+/// Sample the acknowledged AP under the same lock as the first enqueue.
+/// Subsequent queue changes maintain the hint even before Online is visible.
+pub(crate) fn prepare_cpu_online(cpu: ProcessorId) {
+    let queue = super::cpu_rq(cpu.data() as usize);
+    let mut guard = queue.self_lock();
+    if super::rq_is_idle_cpu(&guard.locked()) {
+        IDLE_CPUS.set(cpu);
+    } else {
+        IDLE_CPUS.clear(cpu);
+    }
+}
 
 /// Fold load and snapshot the next RT budget check under the same rq lock.
 /// Release it before taking the clockevent lock, as the scheduler can arm timers.

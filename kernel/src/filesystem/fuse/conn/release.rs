@@ -362,7 +362,7 @@ impl Drop for PreparedRelease {
         let (unique, opcode, len) = (req.unique, req.opcode, req.bytes.len());
         let reader = {
             let mut inner = conn.lock_inner();
-            // Disconnect and unmount retire the entire table atomically.
+            // Teardown closes admission. Disconnect retires any remaining reservations.
             if !inner.connected || inner.teardown_started {
                 return;
             }
@@ -392,7 +392,13 @@ impl FuseConnInner {
         hiprio: bool,
         transport: FuseRequestTransport,
     ) -> Result<(), SystemError> {
-        let mut reserved = if hiprio { 0 } else { self.release_reserved };
+        // Once teardown starts only DESTROY can still be queued. Unpublished
+        // closes retain their accounting until disconnect but need no FIFO space.
+        let mut reserved = if hiprio || self.teardown_started {
+            0
+        } else {
+            self.release_reserved
+        };
         if hiprio == (transport == FuseRequestTransport::VirtioFs) {
             reserved += self.forget_reserved;
         }

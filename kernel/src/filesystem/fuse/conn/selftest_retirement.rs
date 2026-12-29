@@ -520,6 +520,42 @@ fn session_release_broadcast() -> Result<bool, SystemError> {
     Ok(parked && !stale && pending && released && broadcast && a == Ok(0) && b == Ok(0))
 }
 
+fn virtiofs_release_drain() -> Result<bool, SystemError> {
+    use super::super::protocol::{FUSE_OPEN, FUSE_OPENDIR, FUSE_RELEASE, FUSE_RELEASEDIR};
+
+    let conn = connection();
+    let mut file = conn.prepare_release(FUSE_OPEN, None)?;
+    file.arm(11, 41, 0);
+    drop(file);
+    let sent = conn.dequeue_virtiofs_ordinary_request(8192)?;
+    let mut dir = conn.prepare_release(FUSE_OPENDIR, None)?;
+    dir.arm(12, 42, 0);
+    drop(dir);
+    let reserved = conn.prepare_release(FUSE_OPEN, None)?;
+    conn.on_umount();
+    drop(reserved);
+
+    let queued = conn.dequeue_virtiofs_ordinary_request(8192)?;
+    if sent.opcode != FUSE_RELEASE || queued.opcode != FUSE_RELEASEDIR {
+        return Ok(false);
+    }
+    for unique in [sent.unique, queued.unique] {
+        let reply = FuseOutHeader {
+            unique,
+            len: size_of::<FuseOutHeader>() as u32,
+            error: 0,
+        };
+        conn.write_reply(fuse_pack_struct(&reply))?;
+    }
+    let destroy = conn.dequeue_virtiofs_ordinary_request(8192)?;
+    if destroy.opcode != FUSE_DESTROY || conn.has_pending_requests() {
+        return Ok(false);
+    }
+    conn.complete_destroy_without_reply(destroy.unique)?;
+    let inner = conn.lock_inner();
+    Ok(!inner.connected && inner.releases.is_empty() && inner.release_reserved == 0)
+}
+
 pub(super) fn run() -> Result<bool, SystemError> {
     let node = super::super::inode::FuseNode::new(Weak::new(), connection(), 1, 1, None, None, 0);
     Ok(node.check_writeback_pin()?
@@ -530,6 +566,7 @@ pub(super) fn run() -> Result<bool, SystemError> {
         && directory_rollback(0)?
         && directory_rollback(2)?
         && super::release::check_deferred_release()?
+        && virtiofs_release_drain()?
         && super::daemon::check_device_forget_copy()?
         && super::super::fs::check_node_teardown()?
         && super::super::inode::check_empty_dax_teardown()?

@@ -1,7 +1,7 @@
 //! Sparse physical-head lookup and order bitmaps. Every address refers to
 //! allocator metadata; free-page payload is never used as an index node.
 use super::{BUDDY_ORDER_COUNT, MIN_ORDER};
-use crate::mm::{MemoryManagementArch, PhysAddr, PhysMemoryArea};
+use crate::mm::{MemoryManagementArch, PhysAddr, PhysMemoryArea, VirtAddr};
 use core::{marker::PhantomData, mem};
 
 const WORD_BYTES: usize = mem::size_of::<usize>();
@@ -9,6 +9,7 @@ const FANOUT: usize = 4096 / WORD_BYTES;
 const _: () = assert!(FANOUT.is_power_of_two());
 const SPAN_WORDS: usize = 64;
 const MAX_LEVELS: usize = usize::BITS as usize / 6 + 1;
+const _: () = assert!(FANOUT.is_multiple_of(SPAN_WORDS));
 const _: () = assert!(3 + BUDDY_ORDER_COUNT * 3 <= SPAN_WORDS);
 
 #[derive(Clone, Copy)]
@@ -23,7 +24,7 @@ struct Span {
     first: usize,
     end: usize,
     slots: usize,
-    descriptor: usize,
+    bitmaps: VirtAddr,
 }
 
 #[derive(Debug)]
@@ -213,7 +214,7 @@ impl<A: MemoryManagementArch> FreeIndex<A> {
                 first: A::read(virtual_address),
                 end: A::read(virtual_address + WORD_BYTES),
                 slots: A::read(virtual_address + 2 * WORD_BYTES),
-                descriptor,
+                bitmaps: virtual_address + 3 * WORD_BYTES,
             }
         }
     }
@@ -238,8 +239,8 @@ impl<A: MemoryManagementArch> FreeIndex<A> {
     fn bitmap(&self, span: Span, order: u8) -> Bitmap {
         let relative = order as usize - MIN_ORDER;
         assert!(relative < BUDDY_ORDER_COUNT);
-        let physical = self.store.physical(span.descriptor + 3 + relative * 3);
-        let virtual_address = unsafe { A::phys_2_virt(physical).unwrap() };
+        // The entire descriptor is in the page already resolved by span().
+        let virtual_address = span.bitmaps + relative * 3 * WORD_BYTES;
         unsafe {
             Bitmap {
                 first: A::read(virtual_address),
@@ -649,10 +650,16 @@ pub(super) fn selftest_checks() -> alloc::vec::Vec<(&'static str, bool)> {
     let page = 1usize << MIN_ORDER;
     let low = PhysAddr::new(0x0200_0000);
     let high = PhysAddr::new((1usize << 32) + 0x0300_0000);
-    let areas = [
-        PhysMemoryArea::new(low, 8192 * page, MemoryAreaAttr::empty()),
-        PhysMemoryArea::new(high, 4096 * page, MemoryAreaAttr::empty()),
-    ];
+    // Exercise the last descriptor on one page and the first on the next.
+    const PER_PAGE: usize = FANOUT / SPAN_WORDS;
+    let areas: [_; PER_PAGE + 1] = core::array::from_fn(|i| {
+        let (base, pages) = match i {
+            PER_PAGE => (high, 4096),
+            i if i + 1 == PER_PAGE => (low, 8192),
+            _ => (PhysAddr::new((2 * i + 1) * page), 1),
+        };
+        PhysMemoryArea::new(base, pages * page, MemoryAreaAttr::empty())
+    });
     let Some(index) = FreeIndex::<MMArch>::fixture(&areas) else {
         return alloc::vec![("free_index_backing", false)];
     };

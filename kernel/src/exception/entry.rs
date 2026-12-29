@@ -2,7 +2,7 @@ use crate::{
     arch::{interrupt::TrapFrame, CurrentIrqArch, CurrentSignalArch},
     exception::InterruptArch,
     ipc::signal_types::SignalArch,
-    process::{rseq::Rseq, ProcessFlags, ProcessManager},
+    process::{rseq::Rseq, CurrentTask, ProcessFlags, ProcessManager},
     sched::{schedule, SchedMode},
 };
 
@@ -96,13 +96,12 @@ unsafe fn exit_to_user_mode_loop(frame: &mut TrapFrame, mut process_flags_work: 
             if process_flags_work.contains(ProcessFlags::NEED_RSEQ) {
                 // Consume before enabling IRQs: preemption/migration while
                 // touching user memory must leave a new notification pending.
-                ProcessManager::current_pcb()
-                    .flags()
-                    .remove(ProcessFlags::NEED_RSEQ);
+                let current = CurrentTask::capture();
+                current.pcb().flags().remove(ProcessFlags::NEED_RSEQ);
                 CurrentIrqArch::interrupt_enable();
-                let _ = Rseq::handle_notify_resume(Some(frame));
+                let _ = Rseq::handle_notify_resume(&current, Some(frame));
                 CurrentIrqArch::interrupt_disable();
-                process_flags_work = ProcessManager::current_pcb().flags().load();
+                process_flags_work = current.pcb().flags().load();
             }
 
             // Check for a signal or a ptrace trap

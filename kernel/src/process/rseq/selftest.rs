@@ -8,7 +8,7 @@ use system_error::SystemError;
 use crate::{
     arch::{interrupt::TrapFrame, CurrentIrqArch},
     exception::InterruptArch,
-    process::{ProcessControlBlock, ProcessFlags, ProcessManager},
+    process::{CurrentTask, ProcessControlBlock, ProcessFlags},
 };
 
 use super::Rseq;
@@ -34,7 +34,8 @@ pub(super) fn after_cpu_id_capture(pcb: &Arc<ProcessControlBlock>) {
 }
 
 pub(crate) fn run() -> Result<String, SystemError> {
-    let pcb = ProcessManager::current_pcb();
+    let current = CurrentTask::capture();
+    let pcb = current.pcb();
     if !pcb.rseq_state().is_registered() {
         return Err(SystemError::EINVAL);
     }
@@ -55,12 +56,12 @@ pub(crate) fn run() -> Result<String, SystemError> {
     let irq_guard = unsafe { CurrentIrqArch::save_and_disable_irq() };
     pcb.flags().remove(ProcessFlags::NEED_RSEQ);
     unsafe { CurrentIrqArch::interrupt_enable() };
-    let first = Rseq::handle_notify_resume::<TrapFrame>(None);
+    let first = Rseq::handle_notify_resume::<TrapFrame>(&current, None);
     unsafe { CurrentIrqArch::interrupt_disable() };
     let injected = !ARMED.load(Ordering::Acquire);
     let preserved = pcb.flags().test_and_clear(ProcessFlags::NEED_RSEQ);
     unsafe { CurrentIrqArch::interrupt_enable() };
-    let second = Rseq::handle_notify_resume::<TrapFrame>(None);
+    let second = Rseq::handle_notify_resume::<TrapFrame>(&current, None);
     unsafe { CurrentIrqArch::interrupt_disable() };
     drop(irq_guard);
 

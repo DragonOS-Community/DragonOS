@@ -22,7 +22,7 @@ use system_error::SystemError;
 use crate::{
     libs::rwlock::RwLock,
     mm::VirtAddr,
-    process::{ProcessControlBlock, ProcessFlags, ProcessManager},
+    process::{CurrentTask, ProcessControlBlock, ProcessFlags, ProcessManager},
     smp::core::smp_get_processor_id,
 };
 
@@ -565,10 +565,13 @@ impl Rseq {
     /// The user-return caller consumes NEED_RSEQ before calling with IRQs
     /// enabled. Never clear it here: a preemption/migration during user access
     /// requires another pass, including when called from signal delivery.
-    pub fn handle_notify_resume<F: RseqTrapFrame>(frame: Option<&mut F>) -> Result<(), ()> {
+    pub(crate) fn handle_notify_resume<F: RseqTrapFrame>(
+        current: &CurrentTask,
+        frame: Option<&mut F>,
+    ) -> Result<(), ()> {
         use crate::{arch::MMArch, mm::MemoryManagementArch};
 
-        let pcb = ProcessManager::current_pcb();
+        let pcb = current.pcb();
 
         // 如果进程正在退出，直接返回
         if pcb.flags().contains(ProcessFlags::EXITING) {
@@ -590,7 +593,7 @@ impl Rseq {
 
         // 如果有 frame，执行 IP 修正
         if let Some(frame) = frame {
-            if let Err(e) = Self::ip_fixup(frame, &access, sig, user_end, &pcb) {
+            if let Err(e) = Self::ip_fixup(frame, &access, sig, user_end, pcb) {
                 log::debug!("rseq ip_fixup failed: {:?}", e);
                 let _ = crate::ipc::signal::force_kernel_signal_to_current(
                     crate::arch::ipc::signal::Signal::SIGSEGV,
@@ -602,7 +605,7 @@ impl Rseq {
         // 更新 cpu_id 等字段
         let cpu_id = smp_get_processor_id().data() as u32;
         #[cfg(feature = "sched_selftest")]
-        selftest::after_cpu_id_capture(&pcb);
+        selftest::after_cpu_id_capture(pcb);
         if let Err(_e) = unsafe { access.update_cpu_node_id(cpu_id, 0, 0) } {
             // log::debug!("rseq update_cpu_node_id failed: {:?}", e);
             let _ = crate::ipc::signal::force_kernel_signal_to_current(
@@ -710,9 +713,9 @@ impl Rseq {
 
     /// 在信号递送时调用
     pub fn on_signal<F: RseqTrapFrame>(frame: &mut F) -> Result<(), ()> {
-        let pcb = ProcessManager::current_pcb();
-        if pcb.rseq_state().record(RseqEventMask::SIGNAL) {
-            return Self::handle_notify_resume(Some(frame));
+        let current = CurrentTask::capture();
+        if current.pcb().rseq_state().record(RseqEventMask::SIGNAL) {
+            return Self::handle_notify_resume(&current, Some(frame));
         }
         Ok(())
     }

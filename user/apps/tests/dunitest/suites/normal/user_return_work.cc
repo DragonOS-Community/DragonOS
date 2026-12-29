@@ -1,7 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
+
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/rseq.h>
 #include <linux/sched.h>
 #include <sched.h>
 #include <signal.h>
@@ -203,6 +206,34 @@ TEST(UserReturnWork, RseqResumeUsesOnlyTheLiveRegistration) {
         if (second.cpu_id == UINT32_MAX) _exit(38);
         if (syscall(SYS_rseq, &second, sizeof(second), 1, kRseqSignature) != 0) _exit(39);
         _exit(0);
+    }
+    ExpectChildSuccess(worker);
+}
+
+TEST(UserReturnWork, SignalHandlerSeesClearedRseqSection) {
+    pid_t worker = fork();
+    ASSERT_GE(worker, 0) << strerror(errno);
+    if (worker == 0) {
+        alarm(10);
+        static std::atomic<RseqAbi*> active{nullptr};
+        static_assert(decltype(active)::is_always_lock_free);
+        RseqAbi* area = RegisterPrivateRseq();
+        if (area == nullptr) _exit(40);
+        active.store(area);
+        auto handler = [](int) {
+            const volatile RseqAbi* rseq = active.load();
+            _exit(rseq->rseq_cs == 0 ? 0 : 41);
+        };
+        if (signal(SIGUSR1, handler) == SIG_ERR) _exit(42);
+
+        // Model a completed section whose descriptor is still published.
+        // The interrupted IP is outside it, so no abort target is entered.
+        static const uint32_t site[] = {0, kRseqSignature, 0};
+        static const struct rseq_cs section = {
+            0, 0, reinterpret_cast<uintptr_t>(site), 1, reinterpret_cast<uintptr_t>(site + 2)};
+        area->rseq_cs = reinterpret_cast<uintptr_t>(&section);
+        raise(SIGUSR1);
+        _exit(43);
     }
     ExpectChildSuccess(worker);
 }

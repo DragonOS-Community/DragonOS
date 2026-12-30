@@ -211,7 +211,7 @@ impl ElfLoader {
                 Self::elf_brk_prot_flags(prot_flags),
                 MapFlags::MAP_ANONYMOUS | MapFlags::MAP_FIXED_NOREPLACE,
                 false,
-                true,
+                false,
             )
             .map_err(ExecError::SystemError)?;
         }
@@ -485,7 +485,7 @@ impl ElfLoader {
                 bss_prot,
                 MapFlags::MAP_ANONYMOUS | MapFlags::MAP_FIXED_NOREPLACE,
                 false,
-                true,
+                false,
             )
             .map_err(ExecError::SystemError)?;
         }

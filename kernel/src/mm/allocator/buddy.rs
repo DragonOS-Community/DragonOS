@@ -1520,21 +1520,22 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
             // 伙伴块的地址是base ^ (1 << order)
             let buddy_addr = PhysAddr::new(base.data() ^ (1 << order));
 
-            let class = self.free_block_class(base, order);
             let buddy = if order != MAX_ORDER - 1 {
-                self.free_entry(buddy_addr).filter(|(buddy_order, _, _)| {
-                    *buddy_order as usize == order
-                        && (order >= BLOCK_ORDER || self.placement.get::<A>(buddy_addr) == class)
-                })
+                self.free_entry(buddy_addr)
+                    .filter(|(buddy_order, _, _)| *buddy_order as usize == order)
             } else {
                 None
             };
             if let Some((_, metadata, slot)) = buddy {
+                // Below BLOCK_ORDER the buddy bit stays inside the same
+                // pageblock. Larger blocks already use the neutral list.
+                let class = self.free_block_class(buddy_addr, order);
                 let removed = self.remove_entry(zone, order as u8, class, metadata, slot);
                 debug_assert_eq!(removed, buddy_addr);
             } else {
                 self.insert_without_merge(base, order as u8);
                 if reported && order == original_order {
+                    let class = self.free_block_class(base, order);
                     let head = self.class_area(zone, order as u8, class);
                     let page: PageList<A> = Self::read_page(head);
                     debug_assert_eq!(Self::read_entry(head, page.entry_num - 1), base);

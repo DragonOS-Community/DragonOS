@@ -44,8 +44,7 @@ impl SchedClockData {
     fn reanchor(&self, raw: u64, global: u64) {
         // Publish only the final value. A lagging global tick must not
         // discard local progress accumulated while CPU0 was not ticking.
-        let local = local_clock_candidate(self, raw);
-        let anchor = advance_clock(self, later_clock(global, local));
+        let anchor = update_local_clock(self, raw, Some(global));
         self.tick_raw.store(raw, Ordering::Relaxed);
         self.tick_clock.store(anchor, Ordering::Release);
     }
@@ -216,7 +215,7 @@ impl SchedClock {
             if !local_data.initialize(raw, global_tick_clock, source) {
                 return local_data.clock.load(Ordering::Acquire);
             }
-            let local = update_local_clock(local_data, raw);
+            let local = update_local_clock(local_data, raw, None);
             if cpu == current_cpu {
                 return local;
             }
@@ -241,7 +240,12 @@ impl SchedClock {
 
 #[cfg(target_arch = "x86_64")]
 fn advance_clock(data: &SchedClockData, candidate: u64) -> u64 {
-    let mut old = data.clock.load(Ordering::Acquire);
+    advance_clock_from(data, data.clock.load(Ordering::Acquire), candidate)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn advance_clock_from(data: &SchedClockData, mut old: u64, candidate: u64) -> u64 {
     while clock_after(candidate, old) {
         match data
             .clock
@@ -256,16 +260,13 @@ fn advance_clock(data: &SchedClockData, candidate: u64) -> u64 {
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn local_clock_candidate(data: &SchedClockData, raw: u64) -> u64 {
+fn update_local_clock(data: &SchedClockData, raw: u64, global: Option<u64>) -> u64 {
     let tick_clock = data.tick_clock.load(Ordering::Acquire);
     let tick_raw = data.tick_raw.load(Ordering::Relaxed);
     let old = data.clock.load(Ordering::Acquire);
-    corrected_clock_value(raw, tick_raw, tick_clock, old)
-}
-
-#[cfg(target_arch = "x86_64")]
-fn update_local_clock(data: &SchedClockData, raw: u64) -> u64 {
-    advance_clock(data, local_clock_candidate(data, raw))
+    let local = corrected_clock_value(raw, tick_raw, tick_clock, old);
+    let candidate = global.map_or(local, |tick| later_clock(tick, local));
+    advance_clock_from(data, old, candidate)
 }
 
 pub(crate) fn run_sched_clock_selftests() -> Result<(), &'static str> {
@@ -284,16 +285,16 @@ pub(crate) fn run_sched_clock_selftests() -> Result<(), &'static str> {
         let ticks = SchedClockData::new();
         ticks.initialize(1_000_000, || global, SOURCE_TSC);
         ticks.reanchor(2_020_000, global + 10_000);
-        if update_local_clock(&ticks, 2_030_000) != advanced + 10_000 {
+        if update_local_clock(&ticks, 2_030_000, None) != advanced + 10_000 {
             return Err("sched clock froze after a lagging global tick resumed");
         }
         ticks.reanchor(2_040_000, global + 2_000_000);
-        if update_local_clock(&ticks, 2_040_010) != global + 2_000_010 {
+        if update_local_clock(&ticks, 2_040_010, None) != global + 2_000_010 {
             return Err("sched clock missed a leading global tick");
         }
         advance_clock(&ticks, global + 3_000_000);
         ticks.reanchor(2_040_020, global + 2_500_000);
-        if update_local_clock(&ticks, 2_040_030) != global + 3_000_010 {
+        if update_local_clock(&ticks, 2_040_030, None) != global + 3_000_010 {
             return Err("sched clock lost remote progress at a tick");
         }
         if corrected_clock_value(999_000, 1_000_000, global, cpu0) != cpu0 {
@@ -307,16 +308,16 @@ pub(crate) fn run_sched_clock_selftests() -> Result<(), &'static str> {
         if !data.initialize(9_000_000_000, || global, SOURCE_TSC) {
             return Err("sched clock could not initialize a raw source");
         }
-        let before = update_local_clock(&data, 9_000_020_000);
+        let before = update_local_clock(&data, 9_000_020_000, None);
         if !data.initialize(100, || global, SOURCE_PVCLOCK)
-            || update_local_clock(&data, 120) != before + 20
+            || update_local_clock(&data, 120, None) != before + 20
         {
             return Err("sched clock mixed TSC and pvclock epochs");
         }
         let forward = SchedClockData::new();
         forward.initialize(100, || global, SOURCE_TSC);
         if !forward.initialize(9_000_000_000, || global, SOURCE_PVCLOCK)
-            || update_local_clock(&forward, 9_000_000_020) != global + 20
+            || update_local_clock(&forward, 9_000_000_020, None) != global + 20
         {
             return Err("sched clock charged a forward source-epoch handoff");
         }

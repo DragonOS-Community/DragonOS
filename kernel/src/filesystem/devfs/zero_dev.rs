@@ -157,6 +157,17 @@ impl IndexNode for LockedZeroInode {
         result.map_err(Into::into)
     }
 
+    // Like Linux write_null() and write_iter_null(), consume the count without reading the payload.
+    fn write_user_buffer_at(
+        &self,
+        _offset: usize,
+        len: usize,
+        _source: &crate::syscall::user_buffer::UserBuffer<'_>,
+        _data: MutexGuard<FilePrivateData>,
+    ) -> Result<Option<usize>, crate::mm::allocation::MemoryAllocationError> {
+        Ok(Some(len))
+    }
+
     /// 写设备 - 应该调用设备的函数读写，而不是通过文件系统读写
     fn write_at(
         &self,

@@ -10,6 +10,7 @@
 #include <linux/perf_event.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
+#include <sys/mman.h>
 #include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/timerfd.h>
@@ -208,6 +209,32 @@ TEST_F(WriteCapabilityAdmission, ProcDirectMissingMethodDiffersFromGlobalWrapper
         else Error(writev(fd, &empty, 1), item.ordinary_error);
         Error(writev(fd, &data, 1), item.ordinary_error);
         Error(pwritev(fd, &empty, 1, 0), item.positional_error);
+    }
+}
+
+TEST(WriteDiscard, NullAndZeroLeaveSourcePagesNonresident) {
+    const size_t page = getpagesize();
+    for (const char* path : {"/dev/null", "/dev/zero"}) {
+        SCOPED_TRACE(path);
+        const int fd = open(path, O_WRONLY | O_CLOEXEC);
+        ASSERT_GE(fd, 0) << strerror(errno);
+        auto* data = static_cast<char*>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE,
+                                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        if (data == MAP_FAILED) {
+            close(fd);
+            FAIL() << "mmap failed";
+        }
+        unsigned char resident[2] = {};
+        EXPECT_EQ(0, mincore(data, 2 * page, resident));
+        EXPECT_EQ(0, (resident[0] | resident[1]) & 1);
+        EXPECT_EQ(1, write(fd, data, 1));
+        iovec vec[] = {{data + page, 1}, {data + page + 1, 1}};
+        EXPECT_EQ(2, writev(fd, vec, 2));
+        EXPECT_EQ(0, mincore(data, 2 * page, resident));
+        EXPECT_EQ(0, resident[0] & 1) << "write touched its source";
+        EXPECT_EQ(0, resident[1] & 1) << "writev touched its source";
+        EXPECT_EQ(0, munmap(data, 2 * page));
+        EXPECT_EQ(0, close(fd));
     }
 }
 

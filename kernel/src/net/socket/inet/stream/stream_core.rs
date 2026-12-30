@@ -383,7 +383,7 @@ impl TcpSocket {
                     ));
                     // Install the protocol once, after the charged body is in place.
                     *body.inner.get_mut() =
-                        Some(inner::Inner::Init(inner::Init::Unbound((protocol, ver))));
+                        Some(inner::Inner::Init(inner::Init::new_unbound(protocol, ver)));
                     socket.data.init(body);
                     return Ok(socket);
                 }

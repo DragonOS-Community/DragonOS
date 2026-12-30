@@ -1,4 +1,4 @@
-#include <gtest/gtest.h>
+#include "rtnetlink_route_test_support.h"
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -119,6 +119,41 @@ TEST_P(TcpRelisten, QueuedChildrenRetainKeepaliveAcrossListenerUpdates) {
     }
 }
 
+TEST_P(TcpRelisten, ShutdownReleasesAutomaticPortBeforeNextListen) {
+    ASSERT_EQ(listen(listener, 1), 0);
+    sockaddr_storage original{};
+    socklen_t size = sizeof(original);
+    ASSERT_EQ(getsockname(listener, reinterpret_cast<sockaddr*>(&original), &size), 0);
+    ASSERT_EQ(shutdown(listener, SHUT_RDWR), 0);
+
+    auto expect_name = [&](bool same_port) {
+        sockaddr_storage actual{};
+        socklen_t actual_size = sizeof(actual);
+        ASSERT_EQ(getsockname(listener, reinterpret_cast<sockaddr*>(&actual), &actual_size), 0);
+        ASSERT_EQ(actual.ss_family, original.ss_family);
+        if (original.ss_family == AF_INET6) {
+            const auto& expected = reinterpret_cast<const sockaddr_in6&>(original);
+            const auto& observed = reinterpret_cast<const sockaddr_in6&>(actual);
+            EXPECT_TRUE(IN6_ARE_ADDR_EQUAL(&expected.sin6_addr, &observed.sin6_addr));
+            EXPECT_EQ(observed.sin6_port == expected.sin6_port, same_port);
+        } else {
+            const auto& expected = reinterpret_cast<const sockaddr_in&>(original);
+            const auto& observed = reinterpret_cast<const sockaddr_in&>(actual);
+            EXPECT_EQ(observed.sin_addr.s_addr, expected.sin_addr.s_addr);
+            EXPECT_EQ(observed.sin_port == expected.sin_port, same_port);
+        }
+    };
+    expect_name(true);
+
+    // Hold the old port so re-listen must choose another one.
+    int replacement = Socket();
+    ASSERT_GE(replacement, 0);
+    ASSERT_EQ(bind(replacement, reinterpret_cast<sockaddr*>(&original), size), 0) << strerror(errno);
+    ASSERT_EQ(listen(replacement, 1), 0);
+    ASSERT_EQ(listen(listener, 1), 0);
+    expect_name(false);
+}
+
 TEST_P(TcpRelisten, ShutdownRestoresListenerKeepaliveBeforeReuse) {
     ASSERT_EQ(0, listen(listener, 0));
     ASSERT_GE(Connect(), 0);
@@ -143,6 +178,51 @@ TEST_P(TcpRelisten, ShutdownRestoresListenerKeepaliveBeforeReuse) {
     socklen_t size = sizeof(value);
     ASSERT_EQ(0, getsockopt(child, SOL_SOCKET, SO_KEEPALIVE, &value, &size));
     EXPECT_EQ(enabled, value);
+}
+
+TEST_P(TcpRelisten, StoppingListenerResetsUnacceptedPeers) {
+    if (GetParam() & 2) {
+        // Exercise an explicit port for the wildcard listeners as well.
+        sockaddr_storage local{};
+        socklen_t size = sizeof(local);
+        ASSERT_EQ(0, getsockname(listener, reinterpret_cast<sockaddr*>(&local), &size));
+        ASSERT_EQ(0, close(listener));
+        fds.back() = -1;
+        listener = Socket(true);
+        ASSERT_GE(listener, 0);
+        ASSERT_EQ(0, bind(listener, reinterpret_cast<sockaddr*>(&local), size));
+    }
+    // Reuse the descriptor immediately after shutdown. Its next listener must
+    // not take ownership of a notification owed to the previous peer.
+    for (bool relisten : {true, false}) {
+        ASSERT_EQ(0, listen(listener, 2));
+        ASSERT_EQ(0, getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length));
+        if (GetParam() & 1)
+            reinterpret_cast<sockaddr_in6*>(&address)->sin6_addr = in6addr_loopback;
+        else
+            reinterpret_cast<sockaddr_in*>(&address)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        const int peers[] = {Connect(), Connect()};
+        // The idle peer must receive an active notification without sending a
+        // retransmission. The other peer leaves a byte queued at the receiver.
+        ASSERT_EQ(1, send(peers[1], "x", 1, MSG_NOSIGNAL));
+        pollfd ready{listener, POLLIN, 0};
+        ASSERT_EQ(1, poll(&ready, 1, 2000));
+        ASSERT_NE(0, ready.revents & POLLIN);
+        if (relisten) {
+            ASSERT_EQ(0, shutdown(listener, SHUT_RD));
+            ASSERT_EQ(0, listen(listener, 2));
+        } else {
+            ASSERT_EQ(0, close(listener));
+            for (int& fd : fds) if (fd == listener) fd = -1;
+        }
+        for (int peer : peers) {
+            pollfd closed{peer, POLLIN, 0};
+            ASSERT_EQ(1, poll(&closed, 1, 2000));
+            char byte;
+            ASSERT_EQ(-1, recv(peer, &byte, 1, 0));
+            ASSERT_EQ(ECONNRESET, errno);
+        }
+    }
 }
 
 TEST_P(TcpRelisten, RepeatedListenPreservesPendingConnection) {
@@ -305,6 +385,53 @@ TEST_P(TcpRelisten, ShrinkAfterLastPendingResetKeepsListening) {
         fds.push_back(child);
     }
     AcceptAndExchange(Connect());
+}
+
+TEST(TcpStoppedListener, ConnectUsesRetainedIpv6SourceForRouteLookup) {
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        auto check = [] {
+            ASSERT_EQ(0, unshare(CLONE_NEWNET));
+            FdGuard route(OpenRouteSocket());
+            ASSERT_GE(route.Get(), 0);
+            const unsigned lo = if_nametoindex("lo");
+            ASSERT_NE(0u, lo);
+            ASSERT_EQ(0, SetLinkUp(route.Get(), lo, true, 1));
+            constexpr auto add = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
+            constexpr char source[] = "fd00:3411::1";
+            ASSERT_EQ(0, SendIpv6AddrRequest(route.Get(), RTM_NEWADDR, add, lo, source, 64, 2));
+            const Ipv6SourcePrefix prefix{"fd00:3411::", 64};
+            ASSERT_EQ(0, SendIpv6RouteRequest(route.Get(), RTM_NEWROUTE, add, "2001:db8:3411::",
+                                             64, lo, RT_SCOPE_UNIVERSE, 3, nullptr, 0, nullptr, prefix));
+            sockaddr_in6 remote{};
+            remote.sin6_family = AF_INET6;
+            remote.sin6_port = htons(4040);
+            ASSERT_EQ(1, inet_pton(AF_INET6, "2001:db8:3411::10", &remote.sin6_addr));
+            for (bool matches : {false, true}) {
+                const char* addr = matches ? source : "::1";
+                SCOPED_TRACE(addr);
+                FdGuard sock(socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0));
+                ASSERT_GE(sock.Get(), 0);
+                sockaddr_in6 local{};
+                local.sin6_family = AF_INET6;
+                ASSERT_EQ(1, inet_pton(AF_INET6, addr, &local.sin6_addr));
+                ASSERT_EQ(0, bind(sock.Get(), reinterpret_cast<sockaddr*>(&local), sizeof(local)));
+                ASSERT_EQ(0, listen(sock.Get(), 1));
+                ASSERT_EQ(0, shutdown(sock.Get(), SHUT_RD));
+                // The ephemeral port was released, but the bound source still
+                // decides whether the source-specific route can start a SYN.
+                ASSERT_EQ(-1, connect(sock.Get(), reinterpret_cast<sockaddr*>(&remote), sizeof(remote)));
+                EXPECT_EQ(matches ? EINPROGRESS : ENETUNREACH, errno);
+            }
+        };
+        check();
+        _exit(testing::Test::HasFailure() ? 1 : 0);
+    }
+    int status = 0;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(0, WEXITSTATUS(status));
 }
 
 std::string DomainName(const testing::TestParamInfo<int>& info) {

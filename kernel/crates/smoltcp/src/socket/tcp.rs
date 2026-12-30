@@ -2105,6 +2105,22 @@ impl<'a> Socket<'a> {
         self.notify_lifecycle();
     }
 
+    /// Release an aborted passive connection's payload buffers. Keep its
+    /// sequence space intact until ordinary dispatch emits the pending RST.
+    pub fn take_aborted_buffers(&mut self) -> (SocketBuffer<'a>, SocketBuffer<'a>) {
+        assert_eq!(self.state, State::Closed);
+        self.remote_seq_no += self.rx_buffer.len();
+        // The retired transport can acknowledge received bytes but no longer
+        // admits data into its previously advertised receive window.
+        self.remote_last_ack = None;
+        self.remote_last_win = 0;
+        let mut rx = mem::replace(&mut self.rx_buffer, SocketBuffer::new(&mut [][..]));
+        let mut tx = mem::replace(&mut self.tx_buffer, SocketBuffer::new(&mut [][..]));
+        rx.clear();
+        tx.clear();
+        (rx, tx)
+    }
+
     /// Shut down the receive half of the connection.
     ///
     /// This mirrors the transport effect of Linux `sk_shutdown & RCV_SHUTDOWN`.
@@ -4762,6 +4778,19 @@ mod test {
 
     fn socket_established() -> TestSocket {
         socket_established_with_buffer_sizes(64, 64)
+    }
+
+    #[test]
+    fn retiring_aborted_buffers_releases_the_receive_window() {
+        let mut s = socket_established();
+        s.rx_admission_limit = s.rx_buffer.capacity();
+        assert!(s.promised_receive_window() > 0);
+        let next_ack = s.remote_seq_no + s.rx_buffer.len();
+        s.abort();
+        let _buffers = s.take_aborted_buffers();
+        assert_eq!(s.remote_seq_no, next_ack);
+        assert_eq!(s.receive_storage_min_capacity(), 0);
+        assert_eq!(s.scaled_window(), 0);
     }
 
     #[cfg(all(feature = "alloc", feature = "medium-ip"))]

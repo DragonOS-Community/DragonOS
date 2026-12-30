@@ -31,6 +31,7 @@ pub enum DeferredTcpCloseReason {
     PostCloseData,
     OrphanTimeout,
     ConnectingClose,
+    UnacceptedChild,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -95,8 +96,17 @@ impl TcpCloseDefer {
     }
 
     #[inline]
-    pub fn defer_tcp_close(&self, now: smoltcp::time::Instant, request: DeferredTcpCloseRequest) {
+    pub fn defer_tcp_close(
+        &self,
+        now: smoltcp::time::Instant,
+        request: DeferredTcpCloseRequest,
+    ) -> bool {
         let mut guard = self.closing.lock();
+        if request.reason == DeferredTcpCloseReason::UnacceptedChild
+            && guard.try_reserve(1).is_err()
+        {
+            return false;
+        }
         guard.push(ClosingTcpSocket {
             handle: request.handle,
             _local_port: request.local_port,
@@ -122,6 +132,7 @@ impl TcpCloseDefer {
             DeferredTcpCloseReason::ZeroLinger => stats.zero_linger_abort += 1,
             _ => {}
         }
+        true
     }
 
     #[inline]
@@ -244,7 +255,11 @@ impl TcpCloseDefer {
                         .remote_endpoint()
                         .is_some();
                 let is_reset_close = closing[i]._kind == DeferredTcpCloseKind::Reset;
-                if rst_pending && !is_reset_close && !orphan_timed_out {
+                if rst_pending
+                    && (!is_reset_close
+                        || closing[i]._reason == DeferredTcpCloseReason::UnacceptedChild)
+                    && !orphan_timed_out
+                {
                     next_deadline = Some(next_deadline.map_or(orphan_deadline, |deadline| {
                         core::cmp::min(deadline, orphan_deadline)
                     }));

@@ -233,12 +233,20 @@ impl TcpSocket {
 
     /// Keep on-wire IPv4 addresses internally, and preserve AF_INET6 at the
     /// sockaddr ABI boundary for mapped connections accepted by dual-stack TCP.
-    fn name_endpoint(&self, mut endpoint: smoltcp::wire::IpEndpoint) -> Endpoint {
+    fn family_endpoint(
+        &self,
+        mut endpoint: smoltcp::wire::IpEndpoint,
+    ) -> smoltcp::wire::IpEndpoint {
         if self.ip_version == smoltcp::wire::IpVersion::Ipv6 {
             if let smoltcp::wire::IpAddress::Ipv4(addr) = endpoint.addr {
                 endpoint.addr = smoltcp::wire::IpAddress::Ipv6(addr.to_ipv6_mapped());
             }
         }
+        endpoint
+    }
+
+    fn name_endpoint(&self, endpoint: smoltcp::wire::IpEndpoint) -> Endpoint {
+        let endpoint = self.family_endpoint(endpoint);
         Endpoint::ip(
             crate::net::socket::endpoint::InetEndpoint::from(endpoint)
                 .with_scope(self.device_binding.ifindex() as u32),

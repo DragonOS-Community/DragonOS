@@ -120,7 +120,10 @@ pub(crate) fn ephemeral_bind_target(
     netns: &Arc<NetNamespace>,
     device: Option<Arc<dyn Iface>>,
 ) -> Result<EphemeralBindTarget, SystemError> {
-    tcp_connect_target(&remote, netns, device)
+    match device {
+        Some(iface) => ephemeral_bind_target_on_iface(netns, iface, &remote),
+        None => get_ephemeral_bind_target(&remote, netns.clone()),
+    }
 }
 
 /// Returns whether a concrete bind address has a unique local-delivery owner.
@@ -352,17 +355,34 @@ fn loopback_iface_contains_v6(iface: &Arc<dyn Iface>, v6_addr: smoltcp::wire::Ip
     })
 }
 
-/// Get a suitable iface to deal with sendto/connect request if the socket is not bound to an iface.
-/// Linux-like behavior: for implicit bind on connect/sendto, the stack must be able to select a
-/// valid local source address for the given remote destination.
+/// Resolve the TCP source address and route cookie for the same flow.
 pub(crate) fn tcp_connect_target(
-    remote: &smoltcp::wire::IpAddress,
+    remote: smoltcp::wire::IpAddress,
     netns: &Arc<NetNamespace>,
     device: Option<Arc<dyn Iface>>,
-) -> Result<EphemeralBindTarget, SystemError> {
-    match device {
-        Some(iface) => ephemeral_bind_target_on_iface(netns, iface, remote),
-        None => get_ephemeral_bind_target(remote, netns.clone()),
+    local: smoltcp::wire::IpAddress,
+) -> Result<(smoltcp::wire::IpAddress, RouteCookie), SystemError> {
+    if local.is_unspecified() {
+        let target = ephemeral_bind_target(remote, netns, device)?;
+        return Ok((target.local_addr, target.route_cookie));
+    }
+
+    let oif = device.as_ref().map(|iface| iface.nic_id() as u32);
+    match remote {
+        smoltcp::wire::IpAddress::Ipv6(_) => {
+            let route = crate::net::route::resolve_ipv6_socket_route(
+                netns,
+                remote,
+                oif,
+                Some(local),
+                crate::net::route::Ipv6RouteIntent::Connect,
+            )?;
+            Ok((route.source.into(), route.route_cookie))
+        }
+        smoltcp::wire::IpAddress::Ipv4(_) => {
+            let route = crate::net::route::resolve_ipv4_route(netns, remote, oif, Some(local))?;
+            Ok((route.source, EMPTY_ROUTE_COOKIE))
+        }
     }
 }
 

@@ -1,4 +1,5 @@
 use crate::net::socket::common::ShutdownBit;
+use crate::net::socket::endpoint::InetEndpoint;
 use crate::net::socket::inet::InetSocket;
 use crate::net::tcp_close_defer::{
     DeferredTcpCloseKind, DeferredTcpCloseReason, DeferredTcpCloseRequest,
@@ -214,14 +215,7 @@ impl TcpSocket {
         }
     }
 
-    pub fn do_bind(&self, local_endpoint: smoltcp::wire::IpEndpoint) -> Result<(), SystemError> {
-        self.do_bind_scoped(local_endpoint.into())
-    }
-
-    pub(super) fn do_bind_scoped(
-        &self,
-        address: crate::net::socket::endpoint::InetEndpoint,
-    ) -> Result<(), SystemError> {
+    pub(super) fn do_bind_scoped(&self, address: InetEndpoint) -> Result<(), SystemError> {
         let local_endpoint = address.wire();
         if local_endpoint.addr.version() != self.ip_version {
             return Err(SystemError::EAFNOSUPPORT);
@@ -244,24 +238,24 @@ impl TcpSocket {
         // Reject invalid mapped/v6-only input before fallible capacity work;
         // bind_once repeats this while holding inner against option changes.
         self.normalize_endpoint(local_endpoint, false)?;
-        self.with_new_handle_capacity(|| self.bind_once(local_endpoint, address.scope_id))
+        self.with_new_handle_capacity(|| self.bind_once(Some(address)))
     }
 
-    fn bind_once(
-        &self,
-        local_endpoint: smoltcp::wire::IpEndpoint,
-        scope: u32,
-    ) -> Result<(), SystemError> {
+    fn bind_once(&self, requested: Option<InetEndpoint>) -> Result<(), SystemError> {
         let mut writer = self.inner.write();
-        if !matches!(
-            writer.as_ref(),
-            Some(inner::Inner::Init(inner::Init::Unbound(_)))
-        ) {
+        let Some(inner::Inner::Init(inner::Init::Unbound((_, name)))) = writer.as_ref() else {
             return Err(SystemError::EINVAL);
-        }
+        };
+        // listen() allocates a port for the current local address. Read it
+        // under the same guard that will publish the reservation.
+        let address = requested.unwrap_or_else(|| {
+            self.family_endpoint(smoltcp::wire::IpEndpoint::new(name.addr, 0))
+                .into()
+        });
+        let local_endpoint = address.wire();
         let local_endpoint = self.normalize_endpoint(local_endpoint, false)?;
         if crate::net::socket::endpoint::needs_scope_id(local_endpoint.addr) {
-            let mut update = self.device_binding.prepare_scope_bind(scope)?;
+            let mut update = self.device_binding.prepare_scope_bind(address.scope_id)?;
             update.commit();
             let device = core::num::NonZeroU32::new(self.device_binding.ifindex() as u32);
             writer
@@ -290,6 +284,7 @@ impl TcpSocket {
                 local_endpoint,
                 self.netns(),
                 v6_only,
+                requested.map(|_| self.ip_version),
                 self.device_binding.clone(),
                 &self.port_owner,
             ) {
@@ -327,15 +322,7 @@ impl TcpSocket {
                 Some(inner::Inner::Init(inner::Init::Unbound(_)))
             );
             if unbound {
-                let unspecified = match self.ip_version {
-                    smoltcp::wire::IpVersion::Ipv4 => {
-                        smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::UNSPECIFIED)
-                    }
-                    smoltcp::wire::IpVersion::Ipv6 => {
-                        smoltcp::wire::IpAddress::Ipv6(smoltcp::wire::Ipv6Address::UNSPECIFIED)
-                    }
-                };
-                if let Err(error) = self.do_bind(smoltcp::wire::IpEndpoint::new(unspecified, 0)) {
+                if let Err(error) = self.with_new_handle_capacity(|| self.bind_once(None)) {
                     if !matches!(
                         self.inner.read().as_ref(),
                         Some(inner::Inner::Init(inner::Init::Bound(_)))
@@ -809,6 +796,31 @@ impl TcpSocket {
             cork_buf = self.cork_buf.lock();
             writer = self.inner.write();
         }
+        let mut growth_failed = false;
+        let shutdown_slot = loop {
+            match writer.as_ref() {
+                Some(inner::Inner::Listening(listener))
+                    if how.contains(ShutdownBit::SHUT_RD) && flush_error.is_none() =>
+                {
+                    if let Ok(slot) = listener.shutdown_slot(growth_failed) {
+                        break slot;
+                    }
+                }
+                _ => break None,
+            }
+            drop(writer);
+            drop(cork_buf);
+            let creator = crate::cgroup::memory::object_for_task(
+                &crate::process::ProcessManager::current_pcb(),
+            );
+            growth_failed = self
+                .netns()
+                .tcp_stack()
+                .prepare_socket_capacity(&creator)
+                .is_err();
+            cork_buf = self.cork_buf.lock();
+            writer = self.inner.write();
+        };
         use smoltcp::socket::tcp::State;
         let closed_open = match writer.as_mut() {
             Some(inner::Inner::Established(es)) => match es.with(|socket| socket.state()) {
@@ -863,10 +875,11 @@ impl TcpSocket {
                 if how.contains(ShutdownBit::SHUT_RD) {
                     // Another accept can win the new slot before we reacquire
                     // the guards. Leave the listener registered for a retry.
-                    let Some(keep) = listening.inners.pop() else {
+                    let Some((index, spare)) = shutdown_slot else {
                         writer.replace(inner::Inner::Listening(listening));
                         return Err(SystemError::ENOBUFS);
                     };
+                    let keep = listening.inners.swap_remove(index);
                     let local = listening.get_name();
                     let reservation_id = listening.reservation.as_ref().unwrap().id;
 
@@ -874,35 +887,22 @@ impl TcpSocket {
                     stack.unregister_tcp_listener(reservation_id);
                     stack.unbind_socket(self.self_ref.upgrade().unwrap());
 
-                    keep.with_mut::<smoltcp::socket::tcp::Socket, _, _>(|socket| {
-                        socket.abort();
-                        // The retained slot may have belonged to a completed
-                        // child with different options before shutdown.
-                        self.options.apply_child_defaults(socket);
-                        socket.set_listen_keep_alive(listening.keepalive);
+                    listening.stop_children();
+                    post_poll = Some(PostPoll::Listener(stack));
+
+                    let mut init = inner::Inner::Init(inner::Init::after_listener_shutdown(
+                        keep,
+                        local,
+                        listening.reservation.take().unwrap(),
+                        spare,
+                    ));
+                    init.for_each_socket_mut(|socket| {
+                        listening.restore_transport_options(socket, &self.options)
                     });
-                    for bound in &listening.inners {
-                        bound.with_mut::<smoltcp::socket::tcp::Socket, _, _>(|socket| {
-                            socket.abort();
-                        });
-                    }
-                    for bound in listening.inners.drain(..) {
-                        bound.release();
-                    }
-
-                    post_poll = Some(PostPoll::Listener(keep.stack().clone()));
-
                     // Linux: shutdown(SHUT_RD) on a listening socket stops listening.
                     // Do not record SHUT_RD bit here because recv() on an unconnected
                     // stream socket should not become EOF just due to this operation.
-                    (
-                        inner::Inner::Init(inner::Init::Bound((
-                            keep,
-                            local,
-                            listening.reservation.take().unwrap(),
-                        ))),
-                        ShutdownBit::from_bits_truncate(0),
-                    )
+                    (init, ShutdownBit::from_bits_truncate(0))
                 } else {
                     (
                         inner::Inner::Listening(listening),
@@ -1061,16 +1061,7 @@ impl TcpSocket {
                 let stack = self.netns().tcp_stack().clone();
                 stack.unregister_tcp_listener(reservation_id);
                 stack.unbind_socket(self.self_ref.upgrade().unwrap());
-                ls.close();
-                // IMPORTANT:
-                // `ls.release()` 会把 Listening::inners 里的 handle 从 SocketSet 中 remove。
-                // 由于 poll 路径可能已经快照了该 TcpSocket 的 Arc，并在 close_socket() 之后仍调用一次 notify，
-                // 如果我们仍把 inner 维持在 Listening 状态，则 update_events() 会遍历 inners 并访问已失效 handle，
-                // 导致 smoltcp panic: "handle does not refer to a valid socket"。
-                //
-                // 因此这里必须在 release 后把状态切到显式 Closed，确保后续 update_events 不再触达 SocketSet，
-                // 同时语义上也更“优雅”。
-                ls.release();
+                ls.stop_children();
                 let ver = match ls.get_name().addr {
                     smoltcp::wire::IpAddress::Ipv6(_) => smoltcp::wire::IpVersion::Ipv6,
                     _ => smoltcp::wire::IpVersion::Ipv4,

@@ -45,7 +45,11 @@ impl ProcessManager {
             let _irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
             let idle = CurrentTask::capture();
             let reschedule = || idle.pcb().flags().contains(ProcessFlags::NEED_SCHEDULE);
-            if reschedule() {
+            let scheduling = reschedule();
+            // Retiring a borrowed root can post deferred work. Do this
+            // before prepare_idle drains local pending notifications.
+            unsafe { crate::mm::tlb::retire_idle_mm(scheduling) };
+            if scheduling {
                 __schedule_with_current(SchedMode::SM_NONE, idle.into_pcb());
                 continue;
             }
@@ -76,10 +80,6 @@ impl ProcessManager {
             }
             crate::rcu::idle_exit_for(rcu_idle, &idle);
             deadline::exit_idle(crate::smp::core::smp_get_processor_id());
-            #[cfg(not(feature = "pvm"))]
-            unsafe {
-                crate::mm::tlb::finish_idle_shootdown(reschedule());
-            }
         }
     }
 }

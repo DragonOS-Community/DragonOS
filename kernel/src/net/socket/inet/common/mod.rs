@@ -355,9 +355,7 @@ fn loopback_iface_contains_v6(iface: &Arc<dyn Iface>, v6_addr: smoltcp::wire::Ip
     })
 }
 
-/// Get a suitable iface to deal with sendto/connect request if the socket is not bound to an iface.
-/// Linux-like behavior: for implicit bind on connect/sendto, the stack must be able to select a
-/// valid local source address for the given remote destination.
+/// Resolve the TCP source address and route cookie for the same flow.
 pub(crate) fn tcp_connect_target(
     remote: smoltcp::wire::IpAddress,
     netns: &Arc<NetNamespace>,

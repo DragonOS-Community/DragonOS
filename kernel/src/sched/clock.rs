@@ -40,6 +40,16 @@ impl SchedClockData {
         }
     }
 
+    #[inline]
+    fn reanchor(&self, raw: u64, global: u64) {
+        // Publish only the final value. A lagging global tick must not
+        // discard local progress accumulated while CPU0 was not ticking.
+        let local = local_clock_candidate(self, raw);
+        let anchor = advance_clock(self, later_clock(global, local));
+        self.tick_raw.store(raw, Ordering::Relaxed);
+        self.tick_clock.store(anchor, Ordering::Release);
+    }
+
     fn initialize(&self, raw: u64, global: impl FnOnce() -> u64, source: u8) -> bool {
         let state = self.state.load(Ordering::Acquire);
         if state == CLOCK_INITIALIZING {
@@ -147,17 +157,7 @@ impl SchedClock {
             if !data.initialize(raw, || global, source) {
                 return;
             }
-            let local = update_local_clock(data, raw);
-            let anchor = if clock_after(global, local) {
-                advance_clock(data, global)
-            } else {
-                local
-            };
-            // Never re-anchor to a lagging global tick. This preserves the
-            // progress accumulated from the local counter while CPU0 was not
-            // ticking.
-            data.tick_raw.store(raw, Ordering::Relaxed);
-            data.tick_clock.store(anchor, Ordering::Release);
+            data.reanchor(raw, global);
         }
 
         #[cfg(not(target_arch = "x86_64"))]
@@ -255,11 +255,17 @@ fn advance_clock(data: &SchedClockData, candidate: u64) -> u64 {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn update_local_clock(data: &SchedClockData, raw: u64) -> u64 {
+#[inline]
+fn local_clock_candidate(data: &SchedClockData, raw: u64) -> u64 {
     let tick_clock = data.tick_clock.load(Ordering::Acquire);
     let tick_raw = data.tick_raw.load(Ordering::Relaxed);
     let old = data.clock.load(Ordering::Acquire);
-    advance_clock(data, corrected_clock_value(raw, tick_raw, tick_clock, old))
+    corrected_clock_value(raw, tick_raw, tick_clock, old)
+}
+
+#[cfg(target_arch = "x86_64")]
+fn update_local_clock(data: &SchedClockData, raw: u64) -> u64 {
+    advance_clock(data, local_clock_candidate(data, raw))
 }
 
 pub(crate) fn run_sched_clock_selftests() -> Result<(), &'static str> {
@@ -275,14 +281,20 @@ pub(crate) fn run_sched_clock_selftests() -> Result<(), &'static str> {
             return Err("sched clock stopped without a newer global tick anchor");
         }
         let advanced = global + 1_020_000;
-        if later_clock(global + 10_000, advanced) != advanced {
-            return Err("sched clock reset discarded monotonic progress");
-        }
-        let resumed_anchor = later_clock(global + 10_000, advanced);
-        if corrected_clock_value(2_030_000, 2_020_000, resumed_anchor, advanced)
-            != advanced + 10_000
-        {
+        let ticks = SchedClockData::new();
+        ticks.initialize(1_000_000, || global, SOURCE_TSC);
+        ticks.reanchor(2_020_000, global + 10_000);
+        if update_local_clock(&ticks, 2_030_000) != advanced + 10_000 {
             return Err("sched clock froze after a lagging global tick resumed");
+        }
+        ticks.reanchor(2_040_000, global + 2_000_000);
+        if update_local_clock(&ticks, 2_040_010) != global + 2_000_010 {
+            return Err("sched clock missed a leading global tick");
+        }
+        advance_clock(&ticks, global + 3_000_000);
+        ticks.reanchor(2_040_020, global + 2_500_000);
+        if update_local_clock(&ticks, 2_040_030) != global + 3_000_010 {
+            return Err("sched clock lost remote progress at a tick");
         }
         if corrected_clock_value(999_000, 1_000_000, global, cpu0) != cpu0 {
             return Err("sched clock accepted backward local-counter motion");

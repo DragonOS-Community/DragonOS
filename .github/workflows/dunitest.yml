@@ -233,6 +233,22 @@ jobs:
           DRAGONOS_QEMU_SNAPSHOT: "1"
           DUNITEST_GTEST_FILTER: "${{ env.ICEBP_TEST }}"
 
+      - name: Run fork and exec recovery in a 512 MiB guest
+        shell: bash -ileo pipefail {0}
+        env:
+          DRAGONOS_QEMU_ACCEL: kvm
+          DRAGONOS_QEMU_MEMORY: 512M
+          DRAGONOS_QEMU_SNAPSHOT: "1"
+          DUNITEST_GTEST_FILTER: GlobalReclaim.CleanCacheRemainsReclaimableWhenPreparationCannotAllocate
+        run: |
+          scratch=$(mktemp)
+          trap 'rm -f -- "$scratch"' EXIT
+          truncate -s 256M "$scratch"
+          mkfs.ext4 -qF "$scratch"
+          DUNITEST_EXT4_SCRATCH_IMAGE="$scratch" make run-dunit DUNITEST_PATTERN=global_reclaim
+          mv serial_opt.txt serial_reclaim.txt
+          grep -aF "[       OK ] $DUNITEST_GTEST_FILTER (" serial_reclaim.txt
+
       - name: Run SMT and multi-socket topology regression
         shell: bash -ileo pipefail {0}
         env:
@@ -250,5 +266,6 @@ jobs:
           name: dunitest-focused-serial-x86_64-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             serial_icebp.txt
+            serial_reclaim.txt
             serial_opt.txt
           if-no-files-found: error

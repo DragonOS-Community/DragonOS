@@ -16,10 +16,12 @@
 # - DUNITEST_GTEST_FILTER: GoogleTest case filter for dunitest guests
 # - DUNITEST_EXPECT_CPU_TOPOLOGY: expected sockets x cores x threads (e.g. 2x2x2)
 # - DRAGONOS_QEMU_CPU_MODEL: override the x86 QEMU CPU model
+# - DRAGONOS_QEMU_MEMORY: guest RAM size (QEMU -m syntax, default 2G)
 # - DRAGONOS_QEMU_SMP: 覆盖 vCPU 拓扑，例如 1,cores=1,threads=1,sockets=1
 # - DRAGONOS_QEMU_SERIAL_SOCKET: nographic 模式下使用独立 Unix socket 承载 guest virtconsole
 # - DRAGONOS_QEMU_CONSOLE_TERM: x86_64 nographic 控制台使用的 guest terminfo 名称
 # - DRAGONOS_QEMU_ARGV_FILE: 以 JSON 数组记录实际执行的 QEMU argv（目标必须不存在）
+# - DUNITEST_EXT4_SCRATCH_IMAGE: use a dedicated ext4 disk for dunitest memory workloads
 # - DRAGONOS_QEMU_DISK_IMAGE: 覆盖主磁盘镜像路径
 # - DRAGONOS_QEMU_SNAPSHOT: 设为1时以 QEMU snapshot 模式运行，避免修改基线镜像
 # - DRAGONOS_QEMU_TRACE: 覆盖传给 QEMU -d 的日志项；性能测试应设为 none
@@ -128,9 +130,9 @@ FAT_DISK_NAME="fat.img"
 
 QEMU=$(which qemu-system-${ARCH})
 QEMU_DISK_IMAGE="${DRAGONOS_QEMU_DISK_IMAGE:-../bin/${DISK_NAME}}"
-QEMU_EXT4_DISK_IMAGE="../bin/${EXT4_DISK_NAME}"
+QEMU_EXT4_DISK_IMAGE="${DUNITEST_EXT4_SCRATCH_IMAGE:-../bin/${EXT4_DISK_NAME}}"
 QEMU_FAT_DISK_IMAGE="../bin/${FAT_DISK_NAME}"
-QEMU_MEMORY="2G"
+QEMU_MEMORY="${DRAGONOS_QEMU_MEMORY:-2G}"
 PMEM_IMAGE_PATH="${PMEM_IMAGE_PATH:-}"
 PMEM_SIZE="${PMEM_SIZE:-}"
 QEMU_ENABLE_PMEM="${QEMU_ENABLE_PMEM:-false}"
@@ -612,6 +614,13 @@ setup_kernel_init_program() {
                 exit 1
             fi
             KERNEL_CMDLINE+=" DUNITEST_GTEST_FILTER=${DUNITEST_GTEST_FILTER} "
+        fi
+        if [ "${AUTO_TEST}" = dunit ] && [ -n "${DUNITEST_EXT4_SCRATCH_IMAGE:-}" ]; then
+            if [ ! -f "${QEMU_EXT4_DISK_IMAGE}" ]; then
+                echo "Missing dunitest ext4 scratch disk: ${QEMU_EXT4_DISK_IMAGE}" >&2
+                exit 1
+            fi
+            KERNEL_CMDLINE+=" DUNITEST_USE_EXT4_SCRATCH=1 "
         fi
         if [ "${AUTO_TEST}" = dunit ] && [ -n "${DUNITEST_EXPECT_CPU_TOPOLOGY:-}" ]; then
             KERNEL_CMDLINE+=" DUNITEST_EXPECT_CPU_TOPOLOGY=${DUNITEST_EXPECT_CPU_TOPOLOGY} "

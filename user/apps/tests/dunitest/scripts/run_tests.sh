@@ -19,6 +19,17 @@ NO_SKIP="$BASE_DIR/no_skip.txt"
 # without /var/tmp. The test verifies its filesystem rather than skipping.
 export DUNITEST_MEMORY_FILE_DIR="${DUNITEST_MEMORY_FILE_DIR:-$BASE_DIR}"
 
+if [ "${DUNITEST_USE_EXT4_SCRATCH:-0}" = 1 ]; then
+    # The launcher attaches the scratch disk immediately after the root disk.
+    scratch=$(/bin/busybox mktemp -d) || exit 1
+    if ! /bin/busybox mount -t ext4 /dev/vdb "$scratch"; then
+        /bin/busybox rmdir "$scratch"
+        exit 1
+    fi
+    trap '/bin/busybox umount "$scratch" && /bin/busybox rmdir "$scratch"' EXIT
+    export DUNITEST_MEMORY_FILE_DIR="$scratch"
+fi
+
 if [ -n "${DUNITEST_GTEST_FILTER:-}" ]; then
     export GTEST_FILTER="$DUNITEST_GTEST_FILTER"
 fi

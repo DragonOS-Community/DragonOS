@@ -1054,7 +1054,28 @@ void heap_denial_retry() {
     }
     page[0] = 0xa5;
     page[kPageSize - 1] = 0x6c;
-    _exit(page[0] == 0xa5 && page[kPageSize - 1] == 0x6c ? 0 : 4);
+    if (page[0] != 0xa5 || page[kPageSize - 1] != 0x6c) {
+        _exit(4);
+    }
+
+    // Run in the task that triggered heap denial. Check its first
+    // fork after recovery without retrying or switching to the test driver.
+    const pid_t child = fork();
+    if (child < 0) {
+        _exit(5);
+    }
+    if (child == 0) {
+        _exit(42);
+    }
+    int status = 0;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (waited != child || !WIFEXITED(status) || WEXITSTATUS(status) != 42) {
+        _exit(6);
+    }
+    _exit(waitpid(child, nullptr, WNOHANG) == -1 && errno == ECHILD ? 0 : 7);
 }
 
 }  // namespace

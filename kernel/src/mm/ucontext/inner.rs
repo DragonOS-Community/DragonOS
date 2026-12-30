@@ -133,7 +133,6 @@ impl InnerAddressSpace {
             new_guard.signal_trampoline = self.signal_trampoline;
         }
 
-        let mut parent_cow_remaps: Vec<(VirtAddr, EntryFlags<MMArch>)> = Vec::new();
         let mut child_present_pages = 0usize;
 
         let clone_result = (|| -> Result<(), crate::mm::allocation::MemoryAllocationError> {
@@ -192,7 +191,7 @@ impl InnerAddressSpace {
                     let old_mapper = &mut self.user_mapper.utable;
                     let new_mapper = &mut new_guard.user_mapper.utable;
                     let new_vma_mlocked = new_vma.lock().vm_flags().contains(VmFlags::VM_LOCKED);
-                    // COW 写保护标志与具体页无关，VMA 级一次计算。
+                    // The child inherits the VMA protection without write access.
                     let cow_flags = page_flags.set_write(false);
                     // One parent walk per base-page table, including empty
                     // spans. User large leaves require a separate copy path.
@@ -210,6 +209,7 @@ impl InnerAddressSpace {
                         let first_index = table.index_of(first).ok_or(SystemError::EFAULT)?;
                         let last = VirtAddr::new(chunk_end - MMArch::PAGE_SIZE);
                         let last_index = table.index_of(last).ok_or(SystemError::EFAULT)?;
+                        let mut child_table = None;
                         for index in first_index..=last_index {
                             let entry = unsafe { table.entry(index) }.ok_or(SystemError::EFAULT)?;
                             let Ok(phys) = entry.address() else {
@@ -237,27 +237,26 @@ impl InnerAddressSpace {
                                 PresentPfn::External if is_shared => old_flags,
                                 _ => {
                                     if old_flags.has_write() {
-                                        if let Some(flush) =
-                                            unsafe { old_mapper.remap(current, cow_flags) }
-                                        {
-                                            unsafe { flush.ignore() };
-                                            parent_tlb.accumulate_range(current);
-                                            parent_cow_remaps.push((current, old_flags));
-                                        }
+                                        // The parent mm and page-table edit guards pin
+                                        // this writable leaf until we record its flush.
+                                        unsafe { table.write_protect_leaf(index) }
+                                            .ok_or(SystemError::EFAULT)?;
+                                        parent_tlb.accumulate_range(current);
                                     }
                                     cow_flags
                                 }
                             };
 
-                            let Some(flush) = (unsafe {
-                                new_mapper.try_map_phys(current, phys, child_flags, Some(creator))
-                            })?
-                            else {
-                                return Err(SystemError::ENOMEM.into());
+                            // Parent and child cover the same base-page span.
+                            // Allocate only at the first present PTE. The new
+                            // mm is exclusively locked and has never run.
+                            let child = match &child_table {
+                                Some(child) => child,
+                                None => child_table.insert(unsafe {
+                                    new_mapper.try_user_leaf_table(current, creator)?
+                                }),
                             };
-                            // The new child page table has never been loaded.
-                            // A local flush here would invalidate the current mm.
-                            unsafe { flush.ignore() };
+                            unsafe { child.install_leaf(index, phys, child_flags) };
                             if let PresentPfn::Managed(page) = pfn {
                                 page.write()
                                     .insert_vma(new_vma.clone(), current, new_vma_mlocked);
@@ -297,34 +296,13 @@ impl InnerAddressSpace {
         // failure its normal teardown must account for the same entries.
         new_addr_space.account_present_pages_add(child_present_pages);
 
-        if let Err(err) = clone_result {
-            {
-                let _parent_pt_edit = parent_mm.page_table_edit();
-                let old_mapper = &mut self.user_mapper.utable;
-                for (page, flags) in parent_cow_remaps.into_iter().rev() {
-                    if let Some(flush) = unsafe { old_mapper.remap(page, flags) } {
-                        unsafe { flush.ignore() };
-                        parent_tlb.accumulate_range(page);
-                    } else {
-                        warn!("fork rollback lost expected parent PTE at {:?}", page);
-                    }
-                }
-            }
-            drop(new_guard);
-            parent_tlb.finish();
-            return Err(err);
-        }
-
+        // As in Linux dup_mmap(), keep the parent's COW protections even
+        // on failure. Child teardown drops its mappings and a later write
+        // fault can reuse an exclusive page. Flush on both paths before
+        // releasing the parent mm lock.
         drop(new_guard);
-        // Complete the parent mm's mm-aware shootdown: INV-3 requires TLB completion before continuing with subsequent logic;
-        // since no pages enter pending_pages here, this actually only triggers flush_tlb_mm_range.
         parent_tlb.finish();
-
-        // The inherited breakpoint bytes were restored before publishing the
-        // child mm above. Replay currently enabled, permitted consumers after
-        // releasing the child lock; concurrent registry scans are idempotent
-        // under the same mm.write() serialization domain.
-        return Ok(());
+        clone_result
     }
 
     /// Check if the stack can be extended

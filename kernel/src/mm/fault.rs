@@ -815,70 +815,26 @@ impl PageFaultHandler {
     /// - VmFaultReason: 页面错误处理信息标志
     pub unsafe fn handle_normal_fault(pfm: &mut PageFaultMessage) -> VmFaultReason {
         let address = pfm.address_aligned_down();
-        let vma = pfm.vma();
-        let mm = pfm.mm().clone();
-        {
+        let entry = {
+            let mm = pfm.mm().clone();
             let _pt_edit = mm.page_table_edit();
-            let mapper = &mut pfm.mapper;
-            if mapper
-                .get_entry(address, MMArch::PAGE_LEVELS.saturating_sub(1))
-                .is_none()
-            {
-                match mapper.try_allocate_table(
-                    address,
-                    MMArch::PAGE_LEVELS.saturating_sub(2),
-                    Some(&pfm.creator_object),
-                ) {
-                    Ok(Some(_)) => {}
-                    Ok(None) => return VmFaultReason::VM_FAULT_OOM,
-                    Err(failure) => return pfm.fail_charge(failure),
-                }
-            }
-        }
-        let page_flags = vma.lock().flags();
+            let table = match pfm.mapper.try_user_leaf_table(address, &pfm.creator_object) {
+                Ok(table) => table,
+                Err(error) => return pfm.allocation_failure(error),
+            };
+            let Some(index) = table.index_of(address) else {
+                return VmFaultReason::VM_FAULT_SIGBUS;
+            };
+            table.entry(index).filter(|entry| !entry.empty())
+        };
 
-        for level in (1..MMArch::PAGE_LEVELS.saturating_sub(1)).rev() {
-            {
-                let _pt_edit = mm.page_table_edit();
-                let mapper = &mut pfm.mapper;
-                if mapper.get_entry(address, level).is_none() {
-                    if vma.is_hugepage() {
-                        if vma.is_anonymous() {
-                            mapper.map_huge_page(address, page_flags);
-                        }
-                    } else {
-                        match mapper.try_allocate_table(
-                            address,
-                            level - 1,
-                            Some(&pfm.creator_object),
-                        ) {
-                            Ok(Some(_)) => {}
-                            Ok(None) => return VmFaultReason::VM_FAULT_OOM,
-                            Err(failure) => return pfm.fail_charge(failure),
-                        }
-                    }
-                }
-            }
-        }
-
-        Self::handle_pte_fault(pfm)
-    }
-
-    /// 处理页表项异常
-    /// ## 参数
-    ///
-    /// - `pfm`: 缺页异常信息
-    /// - `mapper`: 页表映射器
-    ///
-    /// ## 返回值
-    /// - VmFaultReason: 页面错误处理信息标志
-    pub unsafe fn handle_pte_fault(pfm: &mut PageFaultMessage) -> VmFaultReason {
-        let address = pfm.address_aligned_down();
+        // Dispatch using a snapshot. Each installer revalidates the mapping
+        // under its own edit guard before publishing a replacement.
         let flags = pfm.flags;
         let vma = pfm.vma.clone();
         let mut ret = VmFaultReason::VM_FAULT_COMPLETED;
         // pte存在
-        if let Some(mut entry) = pfm.mapper.get_entry(address, 0) {
+        if let Some(mut entry) = entry {
             if !entry.present() {
                 ret = Self::do_swap_page(pfm);
             }

@@ -18,6 +18,8 @@
 #include <fstream>
 #include <string>
 
+#include "rseq_test_support.h"
+
 namespace {
 constexpr size_t kMiB = 1024 * 1024;
 
@@ -33,9 +35,14 @@ uint64_t MemTotalKiB() {
 
 // Keep this capacity workload unchanged between baseline and fixed kernels.
 // Dirty mode additionally exercises writeback progress before physical retry.
-int ExerciseReclaim(int fd, bool dirty, bool syscall_io) {
-  const size_t file_bytes = (syscall_io ? 128 : 192) * kMiB;
-  constexpr size_t anonymous_bytes = 700 * kMiB;
+int ExerciseReclaim(int fd, bool dirty, bool syscall_io, bool small_guest) {
+  const size_t file_bytes = (syscall_io ? 128 : small_guest ? 160 : 192) * kMiB;
+  const size_t anonymous_bytes = (small_guest ? 320 : 700) * kMiB;
+#if defined(__x86_64__)
+  // Use a dedicated COW page even on libc builds without automatic rseq.
+  const volatile RseqAbi* rseq = small_guest ? RegisterPrivateRseq() : nullptr;
+  if (small_guest && !rseq) return 40;
+#endif
   if (ftruncate(fd, file_bytes) != 0) return 10;
   if (syscall_io) {
     // Materialize extents before pressure so this regression measures cache
@@ -138,6 +145,32 @@ int ExerciseReclaim(int fd, bool dirty, bool syscall_io) {
   for (size_t offset = 0; offset < anonymous_bytes; offset += 4096) {
     if (bytes[offset] != 37) return 15;
   }
+  if (!dirty) {
+    // Fork before unmapping the writable working set. Forking only after
+    // reclaim misses allocations proportional to the number of COW PTEs.
+    const pid_t child = fork();
+    if (child == 0) {
+#if defined(__x86_64__)
+      if (rseq && rseq->cpu_id == UINT32_MAX) _exit(41);
+#endif
+      bytes[0] = 91;
+      _exit(bytes[0] == 91 ? 0 : 35);
+    }
+    if (child < 0) {
+      // The 320 MiB fixture leaves enough reclaimable cache for this fork.
+      // The larger working set may exhaust resources before publication.
+      if (small_guest || errno != ENOMEM) return 36;
+    } else {
+      int status;
+      if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+          WEXITSTATUS(status) != 0)
+        return 37;
+    }
+    // The parent must retain its data and be writable after either outcome.
+    if (bytes[0] != 37) return 38;
+    bytes[0] = 53;
+    if (bytes[0] != 53) return 39;
+  }
   if (munmap(anonymous, anonymous_bytes) != 0) return 16;
   if (dirty) {
     if (fsync(fd) != 0) return 17;
@@ -170,12 +203,14 @@ bool WriteText(const std::string& path, const std::string& value) {
 }
 
 void CheckReclaim(bool dirty, bool protect_low = false, bool syscall_io = false) {
-  // A capacity regression, run in the dedicated 1 GiB guest. Larger guests
+  // Run only at the calibrated capacities. Larger guests
   // would pass without entering physical reclaim and provide false coverage.
   const uint64_t total = MemTotalKiB();
   ASSERT_NE(total, 0u);
-  if (total < 960 * 1024 || total > 1024 * 1024)
-    GTEST_SKIP() << "requires a 1 GiB guest";
+  const bool small_guest = !dirty && !protect_low && !syscall_io &&
+                           total >= 448 * 1024 && total <= 512 * 1024;
+  if (!small_guest && (total < 960 * 1024 || total > 1024 * 1024))
+    GTEST_SKIP() << "requires a 1 GiB guest or 512 MiB for clean cache";
   const char* directory = getenv("DUNITEST_MEMORY_FILE_DIR");
   if (directory == nullptr || directory[0] == '\0') directory = "/var/tmp";
   std::string path = std::string(directory) + "/global-reclaim-XXXXXX";
@@ -221,7 +256,7 @@ void CheckReclaim(bool dirty, bool protect_low = false, bool syscall_io = false)
   if (child == 0) {
     if (protect_low && !WriteText(group + "/cgroup.procs", std::to_string(getpid())))
       _exit(19);
-    const int result = ExerciseReclaim(fd, dirty, syscall_io);
+    const int result = ExerciseReclaim(fd, dirty, syscall_io, small_guest);
     if (result != 0) _exit(result);
 
     // Check the first fork in the process that released the pressure.

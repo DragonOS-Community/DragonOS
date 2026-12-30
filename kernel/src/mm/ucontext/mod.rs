@@ -15,7 +15,7 @@ use alloc::{
 };
 use defer::defer;
 use hashbrown::HashSet;
-use log::{error, warn};
+use log::error;
 use system_error::SystemError;
 
 use crate::mm::allocation::MemoryAllocationError;

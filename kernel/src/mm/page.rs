@@ -2819,6 +2819,35 @@ impl<Arch: MemoryManagementArch> PageTable<Arch> {
         })
     }
 
+    /// # Safety
+    /// The caller owns the leaf slot, validates alignment and handles any
+    /// necessary TLB invalidation before releasing the table.
+    #[inline]
+    pub(crate) unsafe fn install_leaf(
+        &self,
+        index: usize,
+        phys: PhysAddr,
+        flags: EntryFlags<Arch>,
+    ) {
+        debug_assert_eq!(self.level(), 0);
+        compiler_fence(Ordering::SeqCst);
+        self.set_entry(index, PageEntry::new(phys, flags))
+            .expect("validated leaf slot");
+        compiler_fence(Ordering::SeqCst);
+    }
+
+    /// Clear only the write bit, preserving concurrent hardware A/D updates.
+    ///
+    /// # Safety
+    /// The caller must pin a writable base-page leaf, exclude other software
+    /// edits, and flush the mapping before releasing the mm write lock.
+    #[inline]
+    pub(crate) unsafe fn write_protect_leaf(&self, index: usize) -> Option<()> {
+        let slot = self.entry_virt(index)?.as_ptr::<AtomicUsize>();
+        unsafe { &*slot }.fetch_and(!Arch::ENTRY_FLAG_WRITEABLE, Ordering::Relaxed);
+        Some(())
+    }
+
     /// 设置当前页表的第i个页表项
     pub unsafe fn set_entry(&self, i: usize, entry: PageEntry<Arch>) -> Option<()> {
         let entry_virt = self.entry_virt(i)?;
@@ -4244,19 +4273,63 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
         if self.supervisor_root.is_some() && !virt.check_user() {
             return Ok(None);
         }
-        let Some(table) = self.get_table(virt, level + 1) else {
+        let Some(parent) = self.get_table(virt, level + 1) else {
             return Ok(None);
         };
+        self.try_child_table_with(&parent, virt, |mapper| mapper.allocate_owned_table(account))
+    }
+
+    /// Walk once from the owned user root, charging only missing tables.
+    /// Preserve physical allocation failures for recovery outside the mm lock.
+    ///
+    /// # Safety
+    /// The caller must exclude table edits until it is done with the leaf table.
+    pub(crate) unsafe fn try_user_leaf_table(
+        &mut self,
+        virt: VirtAddr,
+        creator: &Arc<ObjectAccount>,
+    ) -> Result<PageTable<Arch>, MemoryAllocationError> {
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        if self.supervisor_root.is_some() && !virt.check_user() {
+            return Err(SystemError::EFAULT.into());
+        }
+        let mut table = self.table();
+        while table.level() != 0 {
+            table = self
+                .try_child_table_with(&table, virt, |mapper| {
+                    mapper
+                        .try_allocate_owned_table(Some(creator), |a| a.allocate_table_frame())
+                        .map(Some)
+                })?
+                .ok_or(SystemError::EFAULT)?;
+        }
+        Ok(table)
+    }
+
+    unsafe fn try_child_table_with<E>(
+        &mut self,
+        table: &PageTable<Arch>,
+        virt: VirtAddr,
+        allocate: impl FnOnce(&mut Self) -> Result<Option<PhysAddr>, E>,
+    ) -> Result<Option<PageTable<Arch>>, E> {
         let Some(i) = table.index_of(virt) else {
             return Ok(None);
         };
-        if let Some(existing) = table.next_level_table(i) {
-            return Ok(Some(existing));
+        let Some(entry) = table.entry(i) else {
+            return Ok(None);
+        };
+        if let Ok(phys) = entry.address() {
+            if Arch::entry_is_leaf(table.level(), entry.flags().data()) {
+                return Ok(None);
+            }
+            return Ok(table
+                .entry_base(i)
+                .map(|base| PageTable::new(base, phys, table.level() - 1)));
         }
-        if !table.entry(i).is_some_and(|entry| entry.empty()) {
+        if !entry.empty() {
             return Ok(None);
         }
-        let Some(frame) = self.allocate_owned_table(account)? else {
+        let Some(frame) = allocate(self)? else {
             return Ok(None);
         };
 
@@ -4264,7 +4337,7 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
         let flags: EntryFlags<Arch> =
             EntryFlags::new_page_table(virt.kind() == PageTableKind::User);
 
-        self.set_mapping_entry(&table, i, PageEntry::new(frame, flags));
+        self.set_mapping_entry(table, i, PageEntry::new(frame, flags));
         Ok(table.next_level_table(i))
     }
 

@@ -307,9 +307,6 @@ pub struct ProcessControlBlockData {
     pub(super) exited_thread_group_rusage: SpinLock<RUsage>,
     /// Leader-owned RSS peak (in pages) retained from detached address spaces.
     pub(super) historical_maxrss_pages: AtomicUsize,
-    /// Resource accumulation for children successfully reaped by the wait family;
-    /// aligns with getrusage(RUSAGE_CHILDREN).
-    pub(super) children_rusage: SpinLock<RUsage>,
 
     /// Process robust lock list.
     pub(super) robust_list: RwLock<Option<RobustListHead>>,
@@ -1017,7 +1014,6 @@ impl ProcessControlBlock {
                 exited_thread_group_cputime_ns: SpinLock::new(Default::default()),
                 exited_thread_group_rusage: SpinLock::new(RUsage::default()),
                 historical_maxrss_pages: AtomicUsize::new(0),
-                children_rusage: SpinLock::new(RUsage::default()),
                 robust_list: RwLock::new(None),
                 rseq_state: rseq::RseqState::new(),
                 cred: RcuArcSlot::new(cred),

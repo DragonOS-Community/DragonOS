@@ -249,6 +249,9 @@ impl<T: Socket + 'static> IndexNode for T {
         mask: SetMetadataMask,
     ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
         self.inode_metadata().set_metadata_masked(metadata, mask);
+        if mask.contains(SetMetadataMask::UID) {
+            self.inode_owner_changed();
+        }
         Ok(())
     }
 
@@ -256,9 +259,11 @@ impl<T: Socket + 'static> IndexNode for T {
         &self,
         update: &mut MetadataUpdate<'_>,
     ) -> Result<SetMetadataMask, crate::mm::allocation::MemoryAllocationError> {
-        self.inode_metadata()
-            .update_metadata_masked(update)
-            .map_err(Into::into)
+        let mask = self.inode_metadata().update_metadata_masked(update)?;
+        if mask.contains(SetMetadataMask::UID) {
+            self.inode_owner_changed();
+        }
+        Ok(mask)
     }
 
     /// 这里应该实现 通用 Socket 作为 IndexNode 的 ioctl 选项

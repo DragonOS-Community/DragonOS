@@ -174,6 +174,10 @@ pub(super) struct PreparedAcceptedSocket {
 }
 
 impl PreparedAcceptedSocket {
+    pub(super) fn inode_uid(&self) -> usize {
+        self.socket.inode_metadata.uid()
+    }
+
     pub(super) fn memory(&self) -> &crate::net::socket::buffer::SocketMemory {
         &self.socket.memory
     }
@@ -304,12 +308,16 @@ impl TcpSocket {
         memory: crate::net::socket::buffer::SocketMemory,
         prepared_owner: Option<(TcpPortOwner, Arc<SocketDeviceBinding>)>,
     ) -> TcpSocketData {
+        let inode_id = generate_inode_id();
+        let inode_metadata = SocketInodeMetadata::new(inode_id);
         let (port_owner, device_binding) = prepared_owner.unwrap_or_else(|| {
             let device = Arc::new(SocketDeviceBinding::from_ifindex(0));
-            (netns.tcp_ports().new_owner(device.clone()), device)
+            let owner = netns
+                .tcp_ports()
+                .new_owner_with_uid(device.clone(), inode_metadata.uid());
+            (owner, device)
         });
         let options = TcpSocketOptions::new(protocol);
-        let inode_id = generate_inode_id();
         TcpSocketData {
             memory,
             inner: RwSem::new(None),
@@ -318,7 +326,7 @@ impl TcpSocket {
             nonblock: AtomicBool::new(nonblock),
             wait_queue: WaitQueue::default(),
             inode_id,
-            inode_metadata: SocketInodeMetadata::new(inode_id),
+            inode_metadata,
             open_files: AtomicUsize::new(0),
             fsnotify_watches: AtomicUsize::new(0),
             self_ref: me.clone(),

@@ -219,6 +219,56 @@ TEST_P(TcpPortLifetime, PeerResetWithLiveFdReleasesAutomaticallySelectedPort) {
 }
 TEST_P(TcpPortLifetime, PeerResetWithLiveFdRetainsExplicitNonzeroPort) { PeerReset(2); }
 
+TEST_P(TcpPortLifetime, ReusePortListenerLeavesAndPortCanBeRebound) {
+    Fd first, remaining;
+    int one = 1;
+    Address server = Loopback();
+    for (Fd* member : {&first, &remaining}) {
+        ASSERT_NO_FATAL_FAILURE(Socket(*member, 0));
+        ASSERT_EQ(setsockopt(member->get(), SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)), 0);
+        ASSERT_EQ(bind(member->get(), server.ptr(), server.length), 0) << strerror(errno);
+        ASSERT_NO_FATAL_FAILURE(BoundAddress(*member, server));
+        ASSERT_EQ(listen(member->get(), 4), 0);
+    }
+
+    first.reset();
+    Fd client, accepted;
+    ASSERT_NO_FATAL_FAILURE(Socket(client, 0));
+    ASSERT_EQ(connect(client.get(), server.ptr(), server.length), 0) << strerror(errno);
+    ASSERT_NO_FATAL_FAILURE(Accept(remaining, accepted));
+    remaining.reset();
+    ASSERT_NO_FATAL_FAILURE(Exchange(client, accepted));
+
+    // Let the client close actively, so TIME_WAIT does not occupy the server port.
+    char byte;
+    ASSERT_EQ(shutdown(client.get(), SHUT_WR), 0);
+    ASSERT_EQ(recv(accepted.get(), &byte, 1, 0), 0);
+    accepted.reset();
+    ASSERT_EQ(recv(client.get(), &byte, 1, 0), 0);
+
+    Fd rebound;
+    ASSERT_NO_FATAL_FAILURE(Socket(rebound, 0));
+    ASSERT_EQ(bind(rebound.get(), server.ptr(), server.length), 0) << strerror(errno);
+    EXPECT_EQ(listen(rebound.get(), 4), 0);
+}
+
+TEST_P(TcpPortLifetime, DisablingReusePortAfterBindDefersConflictUntilListen) {
+    Fd first, second;
+    ASSERT_NO_FATAL_FAILURE(Socket(first, 0));
+    ASSERT_NO_FATAL_FAILURE(Socket(second, 0));
+    int enabled = 1, disabled = 0;
+    ASSERT_EQ(setsockopt(first.get(), SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)), 0);
+    Address addr = Loopback();
+    ASSERT_EQ(bind(first.get(), addr.ptr(), addr.length), 0);
+    ASSERT_EQ(getsockname(first.get(), addr.ptr(), &addr.length), 0);
+    ASSERT_EQ(setsockopt(first.get(), SOL_SOCKET, SO_REUSEPORT, &disabled, sizeof(disabled)), 0);
+    ASSERT_EQ(setsockopt(second.get(), SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)), 0);
+    ASSERT_EQ(bind(second.get(), addr.ptr(), addr.length), 0) << strerror(errno);
+    ASSERT_EQ(listen(first.get(), 4), -1);
+    ASSERT_EQ(errno, EADDRINUSE);
+    EXPECT_EQ(listen(second.get(), 4), 0) << strerror(errno);
+}
+
 TEST_P(TcpPortLifetime, SharedBindListenConflictAndRetry) {
     Fd first, second;
     ASSERT_NO_FATAL_FAILURE(Socket(first, 1));

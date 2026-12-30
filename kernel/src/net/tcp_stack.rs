@@ -494,8 +494,23 @@ impl TcpStack {
         }
     }
 
-    pub fn register_tcp_listener(&self, id: u64, domain: TcpBindDomain, port: u16, device: u32) {
-        self.listeners.register(id, domain, port, device);
+    pub fn register_tcp_listener(
+        &self,
+        id: u64,
+        domain: TcpBindDomain,
+        port: u16,
+        device: u32,
+        options: crate::net::tcp_listener::TcpListenerOptions,
+    ) {
+        self.listeners.register(id, domain, port, device, options);
+    }
+
+    pub fn update_listener_owner(&self, id: u64, uid: usize) {
+        self.listeners.update_owner(id, uid);
+    }
+
+    pub fn set_listener_reuseport(&self, id: u64, enabled: bool) {
+        self.listeners.set_reuseport(id, enabled);
     }
 
     pub fn unregister_tcp_listener(&self, id: u64) {

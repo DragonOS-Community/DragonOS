@@ -423,7 +423,7 @@ impl super::TcpSocket {
                     .and_then(|iface| core::num::NonZeroU32::new(iface.nic_id() as u32));
                 match inner.as_mut().expect("TCP state is present") {
                     inner::Inner::Listening(listener) => {
-                        listener.set_bound_device(device);
+                        listener.set_bound_device(device, self.listener_options());
                         update.commit();
                     }
                     inner::Inner::Closed(_) => update.commit(),
@@ -515,6 +515,17 @@ impl super::TcpSocket {
             PSO::REUSEADDR => {
                 self.port_owner
                     .set_reuse_addr(byte_parser::read_i32(val)? != 0);
+                Ok(())
+            }
+            PSO::REUSEPORT => {
+                let value = byte_parser::read_i32(val)? != 0;
+                let inner = self.inner.write();
+                self.port_owner.set_reuse_port(value);
+                if matches!(inner.as_ref(), Some(super::inner::Inner::Listening(_))) {
+                    self.netns
+                        .tcp_stack()
+                        .set_listener_reuseport(self.port_owner.poll_id(), value);
+                }
                 Ok(())
             }
             PSO::BROADCAST => Self::set_bool_option(self.so_broadcast(), val, |_| Ok(())),
@@ -804,6 +815,7 @@ impl super::TcpSocket {
             }
             PSO::KEEPALIVE => Self::write_bool_opt_i32(value, self.so_keepalive_enabled()),
             PSO::REUSEADDR => Self::write_i32_opt(value, i32::from(self.port_owner.reuse_addr())),
+            PSO::REUSEPORT => Self::write_i32_opt(value, i32::from(self.port_owner.reuse_port())),
             PSO::BROADCAST => Self::write_bool_opt_i32(value, self.so_broadcast()),
             PSO::PASSCRED => Self::write_bool_opt_i32(value, self.so_passcred()),
             PSO::NO_CHECK => Self::write_bool_opt_i32(value, self.so_no_check()),

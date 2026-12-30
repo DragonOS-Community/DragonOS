@@ -45,6 +45,18 @@ mod stream_core;
 pub use stream_core::TcpSocket;
 
 impl TcpSocket {
+    fn listener_options(&self) -> crate::net::tcp_listener::TcpListenerOptions {
+        crate::net::tcp_listener::TcpListenerOptions {
+            family: self.ip_version,
+            v6_only: self
+                .options
+                .ipv6_only
+                .load(core::sync::atomic::Ordering::Relaxed),
+            uid: self.inode_metadata.uid(),
+            reuseport: self.port_owner.reuse_port(),
+        }
+    }
+
     fn recv_with_target(
         &self,
         target: &mut TcpReceiveTarget<'_, '_>,
@@ -434,6 +446,19 @@ impl Socket for TcpSocket {
 
     fn inode_metadata(&self) -> &SocketInodeMetadata {
         &self.inode_metadata
+    }
+
+    fn inode_owner_changed(&self) {
+        // Serialize publication with listen and option changes. A racing chown
+        // may have completed first, so read the current UID under this guard.
+        let inner = self.inner.write();
+        let uid = self.inode_metadata.uid();
+        self.port_owner.set_inode_uid(uid);
+        if matches!(inner.as_ref(), Some(inner::Inner::Listening(_))) {
+            self.netns
+                .tcp_stack()
+                .update_listener_owner(self.port_owner.poll_id(), uid);
+        }
     }
 
     fn do_close(&self) -> Result<(), SystemError> {

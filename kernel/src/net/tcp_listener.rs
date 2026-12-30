@@ -1,66 +1,207 @@
-//! Logical TCP listeners outlive the individual smoltcp accept slots.
-//!
-//! Consulted after TCP validation and ordinary socket demultiplexing: an
-//! unmatched new SYN for a live listener means capacity pressure, not a closed
-//! port. No transport-state prediction belongs in this registry.
+//! Logical TCP listeners outlive their individual smoltcp accept slots.
 
 use alloc::vec::Vec;
-use smoltcp::wire::IpEndpoint;
+use core::{
+    hash::BuildHasher,
+    ops::Range,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+use hashbrown::hash_map::DefaultHashBuilder;
+use smoltcp::{
+    phy::PacketMeta,
+    wire::{IpEndpoint, IpVersion},
+};
 
-use crate::libs::rwsem::RwSem;
-use crate::net::socket::inet::common::port::TcpBindDomain;
+use crate::{libs::rwsem::RwSem, net::socket::inet::common::port::TcpBindDomain};
+
+#[derive(Debug, Clone, Copy)]
+pub struct TcpListenerOptions {
+    pub family: IpVersion,
+    pub v6_only: bool,
+    pub uid: usize,
+    pub reuseport: bool,
+}
 
 #[derive(Debug)]
 struct Listener {
     id: u64,
+    group: u64,
     domain: TcpBindDomain,
     port: u16,
     device: u32,
+    options: TcpListenerOptions,
 }
 
-/// Namespace TCP listener facts, with no owning socket or interface references.
+impl Listener {
+    fn accepts(&self, local: IpEndpoint, device: u32) -> bool {
+        self.domain.matches(local.addr) && (self.device == 0 || self.device == device)
+    }
+
+    fn lookup_score(&self) -> (bool, u8) {
+        // Linux tries the exact-address bucket before the wildcard bucket.
+        // Within one bucket, a matching bound device and native IPv4 each
+        // contribute one point. A tie retains hash-list order.
+        (
+            !self.domain.addr.is_unspecified(),
+            u8::from(self.device != 0) + u8::from(self.options.family == IpVersion::Ipv4),
+        )
+    }
+}
+
+/// Entries for one port are adjacent and retain Linux listener lookup order.
+/// The receive path never takes a socket, interface or port-allocator lock.
 #[derive(Debug)]
 pub struct TcpListenerRegistry {
     listeners: RwSem<Vec<Listener>>,
+    shared_port_count: AtomicUsize,
+    flow_hasher: DefaultHashBuilder,
 }
 
 impl TcpListenerRegistry {
     pub fn new() -> Self {
         Self {
             listeners: RwSem::new(Vec::new()),
+            shared_port_count: AtomicUsize::new(0),
+            flow_hasher: DefaultHashBuilder::default(),
         }
     }
 
-    pub fn register(&self, id: u64, domain: TcpBindDomain, port: u16, device: u32) {
+    fn port_range(listeners: &[Listener], port: u16) -> Range<usize> {
+        let start = listeners.partition_point(|entry| entry.port < port);
+        let count = listeners[start..].partition_point(|entry| entry.port == port);
+        start..start + count
+    }
+
+    pub fn register(
+        &self,
+        id: u64,
+        domain: TcpBindDomain,
+        port: u16,
+        device: u32,
+        options: TcpListenerOptions,
+    ) {
         let mut listeners = self.listeners.write();
+        let range = Self::port_range(&listeners, port);
+        let peers = &mut listeners[range.clone()];
+        if let Some(existing) = peers.iter_mut().find(|peer| peer.id == id) {
+            // Updating a listening socket's bound interface does not re-listen.
+            existing.device = device;
+            existing.domain = domain;
+            existing.options = options;
+            return;
+        }
+        // A solo listener is its own group. Enabling reuse after listen allows
+        // later listeners to join it without rebuilding a membership table.
+        let group = if options.reuseport {
+            peers
+                .iter()
+                .find(|peer| {
+                    peer.options.reuseport
+                        && peer.domain == domain
+                        && peer.options.family == options.family
+                        && peer.options.v6_only == options.v6_only
+                        && peer.device == device
+                        && peer.options.uid == options.uid
+                })
+                .map_or(id, |peer| peer.group)
+        } else {
+            id
+        };
         let entry = Listener {
             id,
+            group,
             domain,
             port,
             device,
+            options,
         };
-        if let Some(existing) = listeners.iter_mut().find(|listener| listener.id == id) {
-            *existing = entry;
+        let count = range.len();
+        let index = if options.family == IpVersion::Ipv6 && options.reuseport {
+            range.end
         } else {
-            listeners.push(entry);
+            range.start
+        };
+        listeners.insert(index, entry);
+        if count == 1 {
+            self.shared_port_count.fetch_add(1, Ordering::Release);
         }
     }
 
     pub fn unregister(&self, id: u64) {
         let mut listeners = self.listeners.write();
-        if let Some(index) = listeners.iter().position(|listener| listener.id == id) {
-            listeners.swap_remove(index);
+        if let Some(index) = listeners.iter().position(|entry| entry.id == id) {
+            let port = listeners[index].port;
+            listeners.remove(index);
+            if Self::port_range(&listeners, port).len() == 1 {
+                self.shared_port_count.fetch_sub(1, Ordering::Release);
+            }
+        }
+    }
+
+    pub fn set_reuseport(&self, id: u64, value: bool) {
+        if let Some(entry) = self
+            .listeners
+            .write()
+            .iter_mut()
+            .find(|entry| entry.id == id)
+        {
+            // Established membership survives a change to SO_REUSEPORT.
+            entry.options.reuseport = value;
+        }
+    }
+
+    pub fn update_owner(&self, id: u64, uid: usize) {
+        if let Some(entry) = self
+            .listeners
+            .write()
+            .iter_mut()
+            .find(|entry| entry.id == id)
+        {
+            entry.options.uid = uid;
         }
     }
 }
 
 impl smoltcp::iface::TcpListenRegistry for TcpListenerRegistry {
-    fn is_listening(&self, local_endpoint: IpEndpoint, meta: smoltcp::phy::PacketMeta) -> bool {
-        // Called with SocketSet locked: never acquire socket/iface locks here.
-        self.listeners.read().iter().any(|listener| {
-            listener.port == local_endpoint.port
-                && listener.domain.matches(local_endpoint.addr)
-                && (listener.device == 0 || listener.device == meta.id)
-        })
+    fn select_listener(
+        &self,
+        local: IpEndpoint,
+        remote: IpEndpoint,
+        meta: PacketMeta,
+    ) -> Option<u64> {
+        if self.shared_port_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let listeners = self.listeners.read();
+        let peers = &listeners[Self::port_range(&listeners, local.port)];
+        if peers.len() < 2 {
+            return None;
+        }
+        // max_by_key retains the last maximum; reverse to keep the first tie.
+        let primary = peers
+            .iter()
+            .rev()
+            .filter(|peer| peer.accepts(local, meta.id))
+            .max_by_key(|peer| peer.lookup_score())?;
+        if primary.options.reuseport {
+            let mut members = peers
+                .iter()
+                .filter(|peer| peer.group == primary.group && peer.accepts(local, meta.id));
+            let count = members.clone().count();
+            if count > 1 {
+                let hash = self.flow_hasher.hash_one((local, remote));
+                return members
+                    .nth((hash % count as u64) as usize)
+                    .map(|peer| peer.id);
+            }
+        }
+        Some(primary.id)
+    }
+
+    fn is_listening(&self, local: IpEndpoint, meta: PacketMeta) -> bool {
+        let listeners = self.listeners.read();
+        listeners[Self::port_range(&listeners, local.port)]
+            .iter()
+            .any(|entry| entry.accepts(local, meta.id))
     }
 }

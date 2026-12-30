@@ -81,9 +81,12 @@ impl InterfaceInner {
             if listening && meta.ipv6_anycast {
                 return None;
             }
-            if let Some((_, socket)) =
-                sockets.find_tcp_socket_mut(self, meta, ip_repr, tcp_repr, listening, |_| true)
-            {
+            let matched = if listening {
+                sockets.find_tcp_listener_mut(self, meta, ip_repr, tcp_repr, |_| true)
+            } else {
+                sockets.find_tcp_socket_mut(self, meta, ip_repr, tcp_repr, false, |_| true)
+            };
+            if let Some((_, socket)) = matched {
                 let tx_meta = socket.egress_meta();
                 return socket
                     .process_with_meta(self, meta, ip_repr, tcp_repr)

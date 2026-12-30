@@ -290,6 +290,7 @@ impl TcpSocket {
                 local_endpoint,
                 self.netns(),
                 v6_only,
+                self.ip_version,
                 self.device_binding.clone(),
                 &self.port_owner,
             ) {
@@ -322,20 +323,13 @@ impl TcpSocket {
         let mut recovery = crate::mm::allocation::AllocationRecoveryState::new();
         let stack = self.netns.tcp_stack();
         'prepare: loop {
-            let unbound = matches!(
-                self.inner.read().as_ref(),
-                Some(inner::Inner::Init(inner::Init::Unbound(_)))
-            );
-            if unbound {
-                let unspecified = match self.ip_version {
-                    smoltcp::wire::IpVersion::Ipv4 => {
-                        smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::UNSPECIFIED)
-                    }
-                    smoltcp::wire::IpVersion::Ipv6 => {
-                        smoltcp::wire::IpAddress::Ipv6(smoltcp::wire::Ipv6Address::UNSPECIFIED)
-                    }
-                };
-                if let Err(error) = self.do_bind(smoltcp::wire::IpEndpoint::new(unspecified, 0)) {
+            let unbound = match self.inner.read().as_ref() {
+                Some(inner::Inner::Init(inner::Init::Unbound((_, name)))) => Some(name.addr),
+                _ => None,
+            };
+            if let Some(addr) = unbound {
+                let endpoint = self.family_endpoint(smoltcp::wire::IpEndpoint::new(addr, 0));
+                if let Err(error) = self.do_bind(endpoint) {
                     if !matches!(
                         self.inner.read().as_ref(),
                         Some(inner::Inner::Init(inner::Init::Bound(_)))
@@ -896,11 +890,11 @@ impl TcpSocket {
                     // Do not record SHUT_RD bit here because recv() on an unconnected
                     // stream socket should not become EOF just due to this operation.
                     (
-                        inner::Inner::Init(inner::Init::Bound((
+                        inner::Inner::Init(inner::Init::after_listener_shutdown(
                             keep,
                             local,
                             listening.reservation.take().unwrap(),
-                        ))),
+                        )),
                         ShutdownBit::from_bits_truncate(0),
                     )
                 } else {

@@ -247,7 +247,7 @@ pub enum Init {
     Unbound(
         (
             smoltcp::socket::tcp::Socket<'static>,
-            smoltcp::wire::IpVersion,
+            smoltcp::wire::IpEndpoint,
         ),
     ),
     Bound(
@@ -260,6 +260,43 @@ pub enum Init {
 }
 
 impl Init {
+    fn unspecified(version: smoltcp::wire::IpVersion) -> smoltcp::wire::IpAddress {
+        use smoltcp::wire::{IpAddress, IpVersion, Ipv4Address, Ipv6Address};
+        match version {
+            IpVersion::Ipv4 => IpAddress::Ipv4(Ipv4Address::UNSPECIFIED),
+            IpVersion::Ipv6 => IpAddress::Ipv6(Ipv6Address::UNSPECIFIED),
+        }
+    }
+
+    pub(super) fn new_unbound(
+        socket: smoltcp::socket::tcp::Socket<'static>,
+        version: smoltcp::wire::IpVersion,
+    ) -> Self {
+        Self::Unbound((
+            socket,
+            smoltcp::wire::IpEndpoint::new(Self::unspecified(version), 0),
+        ))
+    }
+
+    pub(super) fn after_listener_shutdown(
+        inner: super::bound::TcpBound,
+        local: smoltcp::wire::IpEndpoint,
+        reservation: TcpPortReservation,
+    ) -> Self {
+        if reservation.locked_bind_domain.is_some() {
+            reservation.stop_listening();
+            return Self::Bound((inner, local, reservation));
+        }
+        drop(reservation);
+        let smoltcp::socket::Socket::Tcp(mut socket) = inner.into_socket() else {
+            unreachable!("TCP listener contains TCP");
+        };
+        socket.set_lifecycle_observer(None);
+        // inet_sport can remain visible through getsockname after inet_num
+        // has been released. The next listen must obtain a fresh reservation.
+        Self::Unbound((socket, local))
+    }
+
     fn after_failed_connect(
         inner: super::bound::TcpBound,
         mut reservation: TcpPortReservation,
@@ -270,11 +307,17 @@ impl Init {
             let local = smoltcp::wire::IpEndpoint::new(domain.addr, reservation.port);
             return Self::Bound((inner, local, reservation));
         }
+        let addr = if reservation.address_locked {
+            reservation.domain.addr
+        } else {
+            Self::unspecified(ver)
+        };
+        let name = smoltcp::wire::IpEndpoint::new(addr, reservation.port);
         drop(reservation);
         let smoltcp::socket::Socket::Tcp(socket) = inner.into_socket() else {
             unreachable!("TCP binding contains TCP");
         };
-        Self::Unbound((socket, ver))
+        Self::Unbound((socket, name))
     }
 
     #[expect(
@@ -286,11 +329,12 @@ impl Init {
         local_endpoint: smoltcp::wire::IpEndpoint,
         netns: Arc<NetNamespace>,
         v6_only: bool,
+        version: smoltcp::wire::IpVersion,
         device_binding: Arc<SocketDeviceBinding>,
         owner: &TcpPortOwner,
     ) -> Result<Self, (Self, SystemError)> {
         match self {
-            Init::Unbound((mut socket, ver)) => {
+            Init::Unbound((mut socket, previous_name)) => {
                 socket.set_bound_device(NonZeroU32::new(device_binding.ifindex() as u32));
                 let bound = match super::bound::TcpBound::bind_recoverable(
                     socket,
@@ -298,7 +342,9 @@ impl Init {
                     netns.clone(),
                 ) {
                     Ok(bound) => bound,
-                    Err((socket, err)) => return Err((Init::Unbound((socket, ver)), err)),
+                    Err((socket, err)) => {
+                        return Err((Init::Unbound((socket, previous_name)), err))
+                    }
                 };
 
                 let reservation = match owner.reserve(
@@ -311,7 +357,11 @@ impl Init {
                         let smoltcp::socket::Socket::Tcp(socket) = bound.into_socket() else {
                             unreachable!("TCP BoundInner should contain a TCP socket");
                         };
-                        return Err((Init::Unbound((socket, ver)), err));
+                        let reset_name = smoltcp::wire::IpEndpoint::new(
+                            Self::unspecified(version),
+                            previous_name.port,
+                        );
+                        return Err((Init::Unbound((socket, reset_name)), err));
                     }
                 };
 
@@ -339,6 +389,15 @@ impl Init {
     ) -> Result<Connecting, (Self, SystemError)> {
         let netns = &owner.netns;
         let device_binding = &owner.device_binding;
+        let previous_name = match &self {
+            Init::Unbound((_, name)) | Init::Bound((_, name, _)) => *name,
+        };
+        if let Err(err) = socket::inet::common::ensure_bound_dual_stack_remote_compatible(
+            previous_name.addr,
+            remote_endpoint.addr,
+        ) {
+            return Err((self, err));
+        }
         let mut scan =
             matches!(self, Init::Unbound(_)).then(|| PortScan::new(netns.local_port_range()));
         let mut pending = self;
@@ -347,10 +406,10 @@ impl Init {
                 Init::Bound((inner, local, reservation)) => {
                     (inner, local, reservation, EMPTY_ROUTE_COOKIE)
                 }
-                Init::Unbound((mut socket, ver)) => {
+                Init::Unbound((mut socket, previous_name)) => {
                     let device = match device_binding.resolve_iface(netns) {
                         Ok(device) => device,
-                        Err(err) => return Err((Self::Unbound((socket, ver)), err)),
+                        Err(err) => return Err((Self::Unbound((socket, previous_name)), err)),
                     };
                     socket.set_bound_device(NonZeroU32::new(device_binding.ifindex() as u32));
                     let target = match socket::inet::common::tcp_connect_target(
@@ -359,14 +418,21 @@ impl Init {
                         device,
                     ) {
                         Ok(target) => target,
-                        Err(err) => return Err((Self::Unbound((socket, ver)), err)),
+                        Err(err) => return Err((Self::Unbound((socket, previous_name)), err)),
+                    };
+                    let source = if previous_name.addr.is_unspecified() {
+                        target.local_addr
+                    } else {
+                        previous_name.addr
                     };
                     let bound = match super::bound::TcpBound::new(socket, netns.clone()) {
                         Ok(bound) => bound,
-                        Err((socket, err)) => return Err((Self::Unbound((socket, ver)), err)),
+                        Err((socket, err)) => {
+                            return Err((Self::Unbound((socket, previous_name)), err))
+                        }
                     };
-                    let reservation = match owner.port_owner.reserve_connect(
-                        TcpBindDomain::new(target.local_addr, false),
+                    let mut reservation = match owner.port_owner.reserve_connect(
+                        TcpBindDomain::new(source, false),
                         remote_endpoint,
                         scan.as_mut().expect("unbound connect has a port scan"),
                     ) {
@@ -375,10 +441,11 @@ impl Init {
                             let smoltcp::socket::Socket::Tcp(socket) = bound.into_socket() else {
                                 unreachable!("TCP connection candidate");
                             };
-                            return Err((Self::Unbound((socket, ver)), err));
+                            return Err((Self::Unbound((socket, previous_name)), err));
                         }
                     };
-                    let local = smoltcp::wire::IpEndpoint::new(target.local_addr, reservation.port);
+                    reservation.address_locked = !previous_name.addr.is_unspecified();
+                    let local = smoltcp::wire::IpEndpoint::new(source, reservation.port);
                     (bound, local, reservation, target.route_cookie)
                 }
             };
@@ -413,7 +480,7 @@ impl Init {
                     };
                     socket.set_lifecycle_observer(None);
                     drop(reservation);
-                    pending = Init::Unbound((socket, owner.ip_version));
+                    pending = Init::Unbound((socket, previous_name));
                     if scan.as_ref().is_some_and(PortScan::exhausted) {
                         return Err((pending, SystemError::EADDRNOTAVAIL));
                     }
@@ -436,10 +503,6 @@ impl Init {
     ) -> Result<smoltcp::wire::IpEndpoint, SystemError> {
         let netns = &owner.netns;
         let device_binding = &owner.device_binding;
-        socket::inet::common::ensure_bound_dual_stack_remote_compatible(
-            local.addr,
-            remote_endpoint.addr,
-        )?;
         if local.addr.is_unspecified() {
             let device = device_binding.resolve_iface(netns)?;
             let target =
@@ -607,7 +670,7 @@ impl Init {
 
     pub(super) fn close(self) -> Closed {
         match self {
-            Init::Unbound((_, version)) => Closed::new(version),
+            Init::Unbound((_, name)) => Closed::new(name.addr.version()),
             Init::Bound((inner, endpoint, reservation)) => {
                 Self::close_bound(inner, endpoint.addr, reservation)
             }
@@ -2008,16 +2071,7 @@ impl Inner {
     pub fn local_endpoint(&self) -> smoltcp::wire::IpEndpoint {
         match self {
             Inner::Init(init) => match init {
-                Init::Unbound((_, ver)) => match ver {
-                    smoltcp::wire::IpVersion::Ipv4 => smoltcp::wire::IpEndpoint::new(
-                        smoltcp::wire::IpAddress::Ipv4(smoltcp::wire::Ipv4Address::UNSPECIFIED),
-                        0,
-                    ),
-                    smoltcp::wire::IpVersion::Ipv6 => smoltcp::wire::IpEndpoint::new(
-                        smoltcp::wire::IpAddress::Ipv6(smoltcp::wire::Ipv6Address::UNSPECIFIED),
-                        0,
-                    ),
-                },
+                Init::Unbound((_, name)) => *name,
                 Init::Bound((_, local, _)) => *local,
             },
             Inner::Connecting(conn) => conn.get_name(),

@@ -119,6 +119,41 @@ TEST_P(TcpRelisten, QueuedChildrenRetainKeepaliveAcrossListenerUpdates) {
     }
 }
 
+TEST_P(TcpRelisten, ShutdownReleasesAutomaticPortBeforeNextListen) {
+    ASSERT_EQ(listen(listener, 1), 0);
+    sockaddr_storage original{};
+    socklen_t size = sizeof(original);
+    ASSERT_EQ(getsockname(listener, reinterpret_cast<sockaddr*>(&original), &size), 0);
+    ASSERT_EQ(shutdown(listener, SHUT_RDWR), 0);
+
+    auto expect_name = [&](bool same_port) {
+        sockaddr_storage actual{};
+        socklen_t actual_size = sizeof(actual);
+        ASSERT_EQ(getsockname(listener, reinterpret_cast<sockaddr*>(&actual), &actual_size), 0);
+        ASSERT_EQ(actual.ss_family, original.ss_family);
+        if (original.ss_family == AF_INET6) {
+            const auto& expected = reinterpret_cast<const sockaddr_in6&>(original);
+            const auto& observed = reinterpret_cast<const sockaddr_in6&>(actual);
+            EXPECT_TRUE(IN6_ARE_ADDR_EQUAL(&expected.sin6_addr, &observed.sin6_addr));
+            EXPECT_EQ(observed.sin6_port == expected.sin6_port, same_port);
+        } else {
+            const auto& expected = reinterpret_cast<const sockaddr_in&>(original);
+            const auto& observed = reinterpret_cast<const sockaddr_in&>(actual);
+            EXPECT_EQ(observed.sin_addr.s_addr, expected.sin_addr.s_addr);
+            EXPECT_EQ(observed.sin_port == expected.sin_port, same_port);
+        }
+    };
+    expect_name(true);
+
+    // Hold the old port so re-listen must choose another one.
+    int replacement = Socket();
+    ASSERT_GE(replacement, 0);
+    ASSERT_EQ(bind(replacement, reinterpret_cast<sockaddr*>(&original), size), 0) << strerror(errno);
+    ASSERT_EQ(listen(replacement, 1), 0);
+    ASSERT_EQ(listen(listener, 1), 0);
+    expect_name(false);
+}
+
 TEST_P(TcpRelisten, ShutdownRestoresListenerKeepaliveBeforeReuse) {
     ASSERT_EQ(0, listen(listener, 0));
     ASSERT_GE(Connect(), 0);

@@ -64,6 +64,7 @@ struct Binding {
     reuse: bool,
     fd_bound: bool,
     port_locked: bool,
+    address_locked: bool,
     listening: bool,
     parent: Option<u64>,
     protocol: Option<State>,
@@ -470,6 +471,7 @@ pub struct TcpPortReservation {
     pub port: u16,
     pub domain: TcpBindDomain,
     pub(crate) locked_bind_domain: Option<TcpBindDomain>,
+    pub(crate) address_locked: bool,
 }
 
 impl Drop for TcpPortReservation {
@@ -508,6 +510,17 @@ impl TcpPortReservation {
         device: Arc<SocketDeviceBinding>,
     ) -> Result<Arc<dyn LifecycleObserver>, SystemError> {
         self.owner().prepare_child(self.port, device)
+    }
+
+    pub(crate) fn stop_listening(&self) {
+        self.identity
+            .manager
+            .bindings
+            .lock()
+            .owners
+            .get_mut(&self.id)
+            .unwrap()
+            .listening = false;
     }
 
     pub fn promote_listener(&self) -> Result<ListenPromotion, SystemError> {
@@ -703,11 +716,15 @@ impl LifecycleObserver for PortObserver {
             && matches!(state, State::Established | State::CloseWait)
         {
             if let Some(parent) = mine.parent {
-                let inherited = table.owners.get(&parent).map(|p| (p.reuse, p.port_locked));
+                let inherited = table
+                    .owners
+                    .get(&parent)
+                    .map(|p| (p.reuse, p.port_locked, p.address_locked));
                 mine = table.owners.get_mut(&self.identity.id).unwrap();
-                if let Some((reuse, port_locked)) = inherited {
+                if let Some((reuse, port_locked, address_locked)) = inherited {
                     mine.reuse = reuse;
                     mine.port_locked = port_locked;
+                    mine.address_locked = address_locked;
                 }
             }
         }
@@ -805,6 +822,7 @@ impl PortManager {
                 port: entry.port,
                 domain: entry.domain.unwrap(),
                 locked_bind_domain: entry.port_locked.then_some(entry.domain.unwrap()),
+                address_locked: entry.address_locked,
             },
             retired_device,
         ))
@@ -829,6 +847,7 @@ impl PortManager {
                 reuse: false,
                 fd_bound: false,
                 port_locked: false,
+                address_locked: false,
                 listening: false,
                 parent: None,
                 protocol: None,
@@ -861,6 +880,7 @@ impl PortManager {
             port: entry.port,
             domain: entry.domain.unwrap(),
             locked_bind_domain: entry.port_locked.then_some(entry.domain.unwrap()),
+            address_locked: entry.address_locked,
         })
     }
 
@@ -919,6 +939,7 @@ impl PortManager {
                 binding.domain = Some(domain);
                 binding.fd_bound = true;
                 binding.port_locked = port != 0 && connect_remote.is_none();
+                binding.address_locked = connect_remote.is_none() && !domain.addr.is_unspecified();
                 if port == 0 {
                     bindings.next_ephemeral = candidate.checked_add(2).unwrap_or(0);
                 }
@@ -929,6 +950,7 @@ impl PortManager {
                     port: candidate,
                     domain,
                     locked_bind_domain: (port != 0 && connect_remote.is_none()).then_some(domain),
+                    address_locked: connect_remote.is_none() && !domain.addr.is_unspecified(),
                 });
             }
         }

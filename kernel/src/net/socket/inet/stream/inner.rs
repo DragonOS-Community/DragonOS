@@ -225,6 +225,20 @@ impl PreparedBuffers {
         })
     }
 
+    pub(super) fn from_existing(
+        rx: tcp::SocketBuffer<'static>,
+        tx: tcp::SocketBuffer<'static>,
+        rx_limit: usize,
+        tx_limit: usize,
+    ) -> Self {
+        Self {
+            rx,
+            tx,
+            rx_limit,
+            tx_limit,
+        }
+    }
+
     pub(super) fn into_socket(self) -> tcp::Socket<'static> {
         let mut socket = tcp::Socket::new(self.rx, self.tx);
         socket.set_time_wait_duration(smoltcp::time::Duration::from_secs(60));
@@ -282,19 +296,17 @@ impl Init {
         inner: super::bound::TcpBound,
         local: smoltcp::wire::IpEndpoint,
         reservation: TcpPortReservation,
+        spare: Option<smoltcp::iface::SocketHandle>,
     ) -> Self {
         if reservation.locked_bind_domain.is_some() {
+            inner.stop_bound(spare);
             reservation.stop_listening();
             return Self::Bound((inner, local, reservation));
         }
         drop(reservation);
-        let smoltcp::socket::Socket::Tcp(mut socket) = inner.into_socket() else {
-            unreachable!("TCP listener contains TCP");
-        };
-        socket.set_lifecycle_observer(None);
         // inet_sport can remain visible through getsockname after inet_num
         // has been released. The next listen must obtain a fresh reservation.
-        Self::Unbound((socket, local))
+        Self::Unbound((inner.stop_unbound(), local))
     }
 
     fn name_after_port_conflict(
@@ -1531,18 +1543,70 @@ impl Listening {
         self.local
     }
 
-    pub fn close(&mut self) {
-        // log::debug!("Close Listening Socket");
-        for inner in self.inners.iter() {
-            inner.with_mut::<smoltcp::socket::tcp::Socket, _, _>(|socket| socket.close());
+    pub(super) fn restore_transport_options(
+        &self,
+        socket: &mut tcp::Socket<'_>,
+        options: &TcpSocketOptions,
+    ) {
+        options.apply_child_defaults(socket);
+        socket.set_listen_keep_alive(self.keepalive);
+        let family = usize::from(self.local.addr.version() == smoltcp::wire::IpVersion::Ipv6);
+        socket
+            .set_pmtu_discover(self.pmtu_policies[family])
+            .expect("validated listener policy");
+        socket.set_bound_device(NonZeroU32::new(self.device_binding.ifindex() as u32));
+        for (index, family) in [
+            smoltcp::wire::IpVersion::Ipv4,
+            smoltcp::wire::IpVersion::Ipv6,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            socket.set_recv_error_policy(family, self.recv_error_policies[index]);
         }
-        self.reservation.take();
     }
 
-    pub fn release(&mut self) {
-        // log::debug!("Release Listening Socket");
-        for inner in self.inners.drain(..) {
-            inner.release();
+    /// Choose a retained transport. A full, explicitly bound listener needs
+    /// one spare protocol handle. A free passive slot can be reused in place.
+    pub(super) fn shutdown_slot(
+        &self,
+        growth_failed: bool,
+    ) -> Result<Option<(usize, Option<smoltcp::iface::SocketHandle>)>, ()> {
+        let Some(last) = self.inners.len().checked_sub(1) else {
+            return Ok(None);
+        };
+        if self
+            .reservation
+            .as_ref()
+            .unwrap()
+            .locked_bind_domain
+            .is_none()
+        {
+            return Ok(Some((last, None)));
+        }
+        let mut sockets = self.stack.sockets().lock();
+        if let Some(index) = self.inners.iter().rposition(|bound| {
+            sockets
+                .get::<tcp::Socket>(bound.handle())
+                .remote_endpoint()
+                .is_none()
+        }) {
+            // Prevent a new passive open between selection and unregister.
+            sockets
+                .get_mut::<tcp::Socket>(self.inners[index].handle())
+                .abort();
+            return Ok(Some((index, None)));
+        }
+        let spare = sockets.reserve_slot_no_grow();
+        if spare.is_none() && !growth_failed {
+            return Err(());
+        }
+        Ok(Some((last, spare)))
+    }
+
+    pub(super) fn stop_children(&mut self) {
+        for child in self.inners.drain(..) {
+            child.stop_listener();
         }
     }
 }

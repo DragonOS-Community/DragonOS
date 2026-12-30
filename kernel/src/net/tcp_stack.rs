@@ -502,6 +502,27 @@ impl TcpStack {
         self.listeners.unregister(id);
     }
 
+    pub(crate) fn retire_listener(
+        &self,
+        handle: smoltcp::iface::SocketHandle,
+        local_port: u16,
+    ) -> bool {
+        use crate::net::tcp_close_defer::{DeferredTcpCloseKind, DeferredTcpCloseReason};
+        self.close_defer.defer_tcp_close(
+            crate::time::Instant::now().into(),
+            DeferredTcpCloseRequest {
+                handle,
+                local_port,
+                sock: Weak::<crate::net::socket::inet::stream::TcpSocket>::new(),
+                initial_state: smoltcp::socket::tcp::State::Closed,
+                kind: DeferredTcpCloseKind::Reset,
+                reason: DeferredTcpCloseReason::UnacceptedChild,
+                abort_on_post_close_data: false,
+                pending_cork: None,
+            },
+        )
+    }
+
     pub fn defer_tcp_close(&self, request: DeferredTcpCloseRequest) {
         self.close_defer
             .defer_tcp_close(crate::time::Instant::now().into(), request);

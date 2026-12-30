@@ -2105,6 +2105,18 @@ impl<'a> Socket<'a> {
         self.notify_lifecycle();
     }
 
+    /// Release an aborted passive connection's payload buffers. Keep its
+    /// sequence space intact until ordinary dispatch emits the pending RST.
+    pub fn take_aborted_buffers(&mut self) -> (SocketBuffer<'a>, SocketBuffer<'a>) {
+        assert_eq!(self.state, State::Closed);
+        self.remote_seq_no += self.rx_buffer.len();
+        let mut rx = mem::replace(&mut self.rx_buffer, SocketBuffer::new(&mut [][..]));
+        let mut tx = mem::replace(&mut self.tx_buffer, SocketBuffer::new(&mut [][..]));
+        rx.clear();
+        tx.clear();
+        (rx, tx)
+    }
+
     /// Shut down the receive half of the connection.
     ///
     /// This mirrors the transport effect of Linux `sk_shutdown & RCV_SHUTDOWN`.

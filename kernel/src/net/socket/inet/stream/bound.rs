@@ -102,6 +102,73 @@ impl TcpBound {
         self.netns.clone()
     }
 
+    /// Unaccepted children have no descriptor that can observe their handle.
+    /// Keep their transport until normal egress sends the reset or it expires.
+    pub(super) fn stop_listener(mut self) {
+        let stack = self.stack().clone();
+        let mut sockets = stack.sockets().lock();
+        let socket = sockets.get_mut::<tcp::Socket>(self.handle);
+        socket.abort();
+        self.poll_on_drop = false;
+        if socket
+            .local_endpoint()
+            .is_some_and(|local| stack.retire_listener(self.handle, local.port))
+        {
+            drop(socket.take_aborted_buffers());
+        } else {
+            sockets.remove(self.handle);
+        }
+    }
+
+    fn fresh_transport(socket: &mut tcp::Socket<'static>) -> tcp::Socket<'static> {
+        let rx_limit = socket.receive_buffer_limit();
+        let tx_limit = socket.send_buffer_limit();
+        let (rx, tx) = socket.take_aborted_buffers();
+        super::inner::PreparedBuffers::from_existing(rx, tx, rx_limit, tx_limit).into_socket()
+    }
+
+    /// An automatic binding returns the rings directly to the unbound file.
+    #[inline(never)]
+    pub(super) fn stop_unbound(mut self) -> tcp::Socket<'static> {
+        let stack = self.stack().clone();
+        let mut sockets = stack.sockets().lock();
+        let socket = sockets.get_mut::<tcp::Socket>(self.handle);
+        socket.abort();
+        self.poll_on_drop = false;
+        if socket
+            .local_endpoint()
+            .is_some_and(|local| stack.retire_listener(self.handle, local.port))
+        {
+            return Self::fresh_transport(socket);
+        }
+        let smoltcp::socket::Socket::Tcp(mut socket) = sockets.remove(self.handle) else {
+            unreachable!("TCP listener contains TCP")
+        };
+        socket.set_lifecycle_observer(None);
+        socket
+    }
+
+    /// Explicit bindings keep an attached handle for subsequent connect/listen.
+    #[inline(never)]
+    pub(super) fn stop_bound(&self, spare: Option<SocketHandle>) {
+        let stack = self.stack().clone();
+        let mut sockets = stack.sockets().lock();
+        let socket = sockets.get_mut::<tcp::Socket>(self.handle);
+        socket.abort();
+        if let Some(spare) = spare {
+            if socket
+                .local_endpoint()
+                .is_some_and(|local| stack.retire_listener(spare, local.port))
+            {
+                let clean = Self::fresh_transport(socket);
+                let pending = core::mem::replace(socket, clean);
+                sockets.add_reserved(spare, pending);
+            } else {
+                sockets.cancel_reserved(spare);
+            }
+        }
+    }
+
     pub fn handle(&self) -> SocketHandle {
         self.handle
     }

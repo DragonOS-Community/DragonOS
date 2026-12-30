@@ -180,6 +180,49 @@ TEST_P(TcpRelisten, ShutdownRestoresListenerKeepaliveBeforeReuse) {
     EXPECT_EQ(enabled, value);
 }
 
+TEST_P(TcpRelisten, StoppingListenerResetsUnacceptedPeers) {
+    if (GetParam() & 2) {
+        // Exercise an explicit port for the wildcard listeners as well.
+        sockaddr_storage local{};
+        socklen_t size = sizeof(local);
+        ASSERT_EQ(0, getsockname(listener, reinterpret_cast<sockaddr*>(&local), &size));
+        ASSERT_EQ(0, close(listener));
+        fds.back() = -1;
+        listener = Socket(true);
+        ASSERT_GE(listener, 0);
+        ASSERT_EQ(0, bind(listener, reinterpret_cast<sockaddr*>(&local), size));
+    }
+    // Reuse the descriptor immediately after shutdown. Its next listener must
+    // not take ownership of a notification owed to the previous peer.
+    for (bool relisten : {true, false}) {
+        ASSERT_EQ(0, listen(listener, 2));
+        ASSERT_EQ(0, getsockname(listener, reinterpret_cast<sockaddr*>(&address), &length));
+        if (GetParam() & 1)
+            reinterpret_cast<sockaddr_in6*>(&address)->sin6_addr = in6addr_loopback;
+        else
+            reinterpret_cast<sockaddr_in*>(&address)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        const int peers[] = {Connect(), Connect()};
+        for (int peer : peers) ASSERT_EQ(1, send(peer, "x", 1, MSG_NOSIGNAL));
+        pollfd ready{listener, POLLIN, 0};
+        ASSERT_EQ(1, poll(&ready, 1, 2000));
+        ASSERT_NE(0, ready.revents & POLLIN);
+        if (relisten) {
+            ASSERT_EQ(0, shutdown(listener, SHUT_RD));
+            ASSERT_EQ(0, listen(listener, 2));
+        } else {
+            ASSERT_EQ(0, close(listener));
+            for (int& fd : fds) if (fd == listener) fd = -1;
+        }
+        for (int peer : peers) {
+            pollfd closed{peer, POLLIN, 0};
+            ASSERT_EQ(1, poll(&closed, 1, 2000));
+            char byte;
+            ASSERT_EQ(-1, recv(peer, &byte, 1, 0));
+            ASSERT_EQ(ECONNRESET, errno);
+        }
+    }
+}
+
 TEST_P(TcpRelisten, RepeatedListenPreservesPendingConnection) {
     ASSERT_EQ(0, listen(listener, 4));
     int peer = Connect();

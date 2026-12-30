@@ -193,3 +193,7 @@ debug = true # Controls whether the compiler passes `-g`
 [profile.release]
 debug = false
 # debug = true
+
+# Optimize the guest kernel as one unit without serializing its dependencies.
+[profile.release.package.dragonos_kernel]
+codegen-units = 1

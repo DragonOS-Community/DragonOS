@@ -2877,6 +2877,19 @@ impl<Arch: MemoryManagementArch> PageTable<Arch> {
         compiler_fence(Ordering::SeqCst);
     }
 
+    /// Clear one base-page mapping without unlinking the table.
+    ///
+    /// # Safety
+    /// The caller pins this leaf table, owns the slot and must invalidate
+    /// the removed translation before releasing its page.
+    #[inline]
+    pub(crate) unsafe fn clear_leaf(&self, index: usize) -> Option<(PhysAddr, EntryFlags<Arch>)> {
+        debug_assert_eq!(self.level(), 0);
+        let entry = self.entry(index)?;
+        self.set_entry(index, PageEntry::from_usize(0))?;
+        Some((entry.address().ok()?, entry.flags()))
+    }
+
     /// Clear only the write bit, preserving concurrent hardware A/D updates.
     ///
     /// # Safety
@@ -4909,9 +4922,7 @@ unsafe fn unmap_phys_inner<Arch: MemoryManagementArch>(
 
     // 如果当前是最后一级页表，直接取消页面映射
     if table.level() == 0 {
-        let entry = table.entry(i)?;
-        table.set_entry(i, PageEntry::from_usize(0));
-        return Some((entry.address().ok()?, entry.flags()));
+        return table.clear_leaf(i);
     }
 
     let subtable = table.next_level_table(i)?;

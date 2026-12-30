@@ -53,6 +53,7 @@ enum StackStorage {
         guard: VirtAddr,
         frames: PhysAddr,
         count: usize,
+        restored: bool,
     },
     Static(VirtAddr),
     Dynamic(PhysicalBox<StackBytes>),
@@ -60,7 +61,7 @@ enum StackStorage {
 
 // Why is this lock needed?
 // When alloc_from_kernel_space allocates a kernel stack, if the function is
-// interrupted and the switched task calls dealloc_from_kernel_space to free a
+// interrupted and the switched task calls restore_guard_mappings to free a
 // kernel stack, acquiring a mutable reference to KernelMapper would fail,
 // causing an error.
 static KSTACK_LOCK: SpinLock<()> = SpinLock::new(());
@@ -174,41 +175,72 @@ unsafe fn alloc_from_kernel_space() -> Result<(VirtAddr, PhysAddr, usize), Syste
     Ok((guard_vaddr, paddr, count.data()))
 }
 
-unsafe fn dealloc_from_kernel_space(vaddr: VirtAddr, paddr: PhysAddr, count: usize) {
-    use crate::arch::MMArch;
-    use crate::mm::allocator::page_frame::{deallocate_page_frames, PageFrameCount, PhysPageFrame};
-    use crate::mm::kernel_mapper::KernelMapper;
-    use crate::mm::MemoryManagementArch;
+fn flush_guard_pair(first: VirtAddr, second: VirtAddr) {
+    if crate::smp::cpu::smp_cpu_manager_initialized() {
+        crate::mm::tlb::flush_tlb_kernel_range_pair(
+            (first, first + KernelStack::SIZE),
+            (second, second + KernelStack::SIZE),
+        );
+    } else {
+        flush_guard_translation(first);
+        flush_guard_translation(second);
+    }
+}
 
-    let page_num = PageFrameCount::new(count);
-
-    // log::info!(
-    //     "[kernel stack dealloc]: virt: {:#x}, phy: {:#x}",
-    //     vaddr.data(),
-    //     paddr.data()
-    // );
+/// # Safety
+/// Each address must be the guard of a retired stack whose frames remain
+/// exclusively owned by the caller until the shootdown completes.
+unsafe fn restore_guard_mappings(first: VirtAddr, second: Option<VirtAddr>) {
+    use crate::{arch::MMArch, mm::kernel_mapper::KernelMapper, mm::MemoryManagementArch};
 
     {
         let _guard = KSTACK_LOCK.lock_irqsave();
         let mut mapper_guard = KernelMapper::lock();
-        let kernel_mapper = mapper_guard.as_mut().unwrap();
-
-        // restore the guard page flags
-        for i in 0..KernelStack::SIZE / MMArch::PAGE_SIZE {
-            let guard_page_vaddr = vaddr + i * MMArch::PAGE_SIZE;
-            let flusher = kernel_mapper
-                .remap(guard_page_vaddr, stack_ram_flags(vaddr))
-                .unwrap();
-            flusher.ignore();
+        let mapper = mapper_guard.as_mut().unwrap();
+        for start in [Some(first), second].into_iter().flatten() {
+            for offset in (0..KernelStack::SIZE).step_by(MMArch::PAGE_SIZE) {
+                let addr = start + offset;
+                // SAFETY: Only the owned guard leaves are touched. The mapper
+                // is locked and both ranges are flushed after releasing it.
+                unsafe { mapper.remap(addr, stack_ram_flags(addr)).unwrap().ignore() };
+            }
         }
     }
-    flush_guard_translation(vaddr);
 
-    // release the physical page
-    unsafe { deallocate_page_frames(PhysPageFrame::new(paddr), page_num) };
+    if let Some(second) = second {
+        flush_guard_pair(first, second);
+    } else {
+        flush_guard_translation(first);
+    }
 }
 
 impl KernelStack {
+    /// The last PCB owner can restore both guards with one shootdown.
+    /// Both stacks retain their frames and charges until their own Drop.
+    ///
+    /// # Safety
+    /// Neither stack may be used for execution again.
+    pub(super) unsafe fn restore_task_guards(kernel: &mut Self, syscall: &mut Self) {
+        if let (
+            StackStorage::Guarded {
+                guard: first,
+                restored: kernel_restored,
+                ..
+            },
+            StackStorage::Guarded {
+                guard: second,
+                restored: syscall_restored,
+                ..
+            },
+        ) = (&mut kernel.storage, &mut syscall.storage)
+        {
+            // SAFETY: The final PCB owner holds both retired stacks.
+            unsafe { restore_guard_mappings(*first, Some(*second)) };
+            *kernel_restored = true;
+            *syscall_restored = true;
+        }
+    }
+
     fn storage_ptr(&self) -> *mut u8 {
         match &self.storage {
             StackStorage::Guarded { guard, .. } => (*guard + Self::SIZE).data() as *mut u8,
@@ -247,15 +279,7 @@ impl KernelStack {
         if let (Some(first), Some(second)) =
             (kernel.guard_page_address(), syscall.guard_page_address())
         {
-            if crate::smp::cpu::smp_cpu_manager_initialized() {
-                crate::mm::tlb::flush_tlb_kernel_range_pair(
-                    (first, first + Self::SIZE),
-                    (second, second + Self::SIZE),
-                );
-            } else {
-                flush_guard_translation(first);
-                flush_guard_translation(second);
-            }
+            flush_guard_pair(first, second);
         }
 
         Ok((kernel, syscall))
@@ -289,6 +313,7 @@ impl KernelStack {
                         guard: kstack_vaddr,
                         frames: kstack_paddr,
                         count,
+                        restored: false,
                     },
                     _charge: charge,
                 })
@@ -415,9 +440,22 @@ impl Drop for KernelStack {
             guard,
             frames,
             count,
+            restored,
         } = self.storage
         {
-            unsafe { dealloc_from_kernel_space(guard, frames, count) };
+            use crate::mm::allocator::page_frame::{
+                deallocate_page_frames, PageFrameCount, PhysPageFrame,
+            };
+
+            // Standalone stacks and failed task creation have no paired teardown.
+            if !restored {
+                // SAFETY: Drop owns this retired stack until the free below.
+                unsafe { restore_guard_mappings(guard, None) };
+            }
+            // SAFETY: The guard mapping has been restored on every CPU.
+            unsafe {
+                deallocate_page_frames(PhysPageFrame::new(frames), PageFrameCount::new(count))
+            };
         }
     }
 }

@@ -815,37 +815,17 @@ impl FdTableState {
         }
     }
 
-    /// Only used for a private, unpublished clone. Public mutations prepare
-    /// these allocations outside the table guard and revalidate generation.
-    fn ensure_fds_materialized(
+    // An unpublished table can commit each allocation directly. Later
+    // paths see all existing ancestors and a failed clone drops the table.
+    fn materialize_private_slot(
         &mut self,
-        fds: &[usize],
+        fd: usize,
         creator: &Arc<ObjectAccount>,
     ) -> Result<(), MemoryAllocationError> {
-        let required = fds
-            .iter()
-            .copied()
-            .max()
-            .and_then(|fd| fd.checked_add(1))
-            .unwrap_or(INLINE_FDS);
-        let target_capacity = self.planned_capacity(required)?;
-        let mut needs = Vec::new();
-        needs
-            .try_reserve_exact(fds.len())
-            .map_err(|_| SystemError::ENOMEM)?;
-        needs.resize(fds.len(), None);
-        self.collect_path_needs(fds, &mut needs);
-        let mut paths = Vec::new();
-        paths
-            .try_reserve_exact(fds.len())
-            .map_err(|_| SystemError::ENOMEM)?;
-        for need in needs.into_iter().flatten() {
-            paths.push(Some(PreparedPath::try_new(need, creator)?));
-        }
-        self.commit_paths(&mut paths);
-        if target_capacity != self.logical_capacity {
-            self.logical_capacity = target_capacity;
-            self.rebuild_summaries();
+        if fd >= INLINE_FDS && self.chunk(fd).is_none() {
+            let need = self.path_need(fd, false, false, false);
+            let path = PreparedPath::try_new(need, creator)?;
+            self.commit_paths(&mut [Some(path)]);
         }
         Ok(())
     }
@@ -927,10 +907,17 @@ impl FdTableState {
     }
 
     fn find_next_installed(&self, start: usize, end: usize) -> Option<usize> {
+        self.find_next_file(start, end, false)
+    }
+
+    fn find_next_file(&self, start: usize, end: usize, cloexec_only: bool) -> Option<usize> {
         let mut fd = start;
         while fd < end.min(self.logical_capacity) {
             if fd < INLINE_FDS {
-                let available = self.inline_open & (usize::MAX << fd);
+                let mut available = self.inline_open & (usize::MAX << fd);
+                if cloexec_only {
+                    available &= self.inline_cloexec;
+                }
                 if available != 0 {
                     let candidate = available.trailing_zeros() as usize;
                     if candidate < end && self.inline_slots[candidate].is_some() {
@@ -984,6 +971,9 @@ impl FdTableState {
                 let word_index = cursor / BITS_PER_WORD;
                 let lower = cursor % BITS_PER_WORD;
                 let mut candidates = chunk.open_fds.data[word_index] & (usize::MAX << lower);
+                if cloexec_only {
+                    candidates &= chunk.close_on_exec.data[word_index];
+                }
                 while candidates != 0 {
                     let slot = word_index * BITS_PER_WORD + candidates.trailing_zeros() as usize;
                     if slot >= chunk_end - chunk_base {
@@ -1264,89 +1254,88 @@ impl FdTableState {
     }
 
     fn take_next_cloexec(&mut self, start: usize) -> Option<(usize, DroppedFd)> {
-        let mut cursor = start;
-        while let Some(fd) = self.find_next_installed(cursor, self.logical_capacity) {
-            if self.get_cloexec_raw(fd) {
-                let dropped = self.drop_fd(fd as i32).ok()?;
-                return Some((fd + 1, dropped));
-            }
-            cursor = fd + 1;
-        }
-        None
+        // Range operations may also flag reserved slots. The installed
+        // file check in the walker is still required before dropping an fd.
+        let fd = self.find_next_file(start, self.logical_capacity, true)?;
+        Some((fd + 1, self.drop_fd(fd as i32).ok()?))
     }
 
-    fn clone_chunk_count(&self, punch_hole: Option<(u32, u32)>) -> usize {
-        let mut count = 0;
-        let mut last = None;
+    // Visit only the first surviving file of each chunk. A reservation
+    // has an open bit but no file, so it must not extend the child's table.
+    fn clone_chunks(&self, punch_hole: Option<(u32, u32)>) -> impl Iterator<Item = usize> + '_ {
         let mut cursor = INLINE_FDS;
-        while let Some(fd) = self.find_next_installed(cursor, self.logical_capacity) {
-            cursor = fd + 1;
-            if punch_hole.is_some_and(|(first, end)| fd >= first as usize && fd <= end as usize) {
-                continue;
-            }
-            let chunk = Self::chunk_number(fd);
-            if last != Some(chunk) {
-                count += 1;
-                last = Some(chunk);
-            }
-        }
-        count
-    }
-
-    fn collect_clone_chunks(
-        &self,
-        punch_hole: Option<(u32, u32)>,
-        chunk_numbers: &mut Vec<usize>,
-    ) -> usize {
-        let mut highest = None;
-        let mut cursor = 0;
-        while let Some(fd) = self.find_next_installed(cursor, self.logical_capacity) {
-            cursor = fd + 1;
-            if punch_hole.is_some_and(|(first, last)| fd >= first as usize && fd <= last as usize) {
-                continue;
-            }
-            highest = Some(fd);
-            if fd >= INLINE_FDS {
-                let chunk_number = Self::chunk_number(fd);
-                if chunk_numbers.last().copied() != Some(chunk_number) {
-                    assert!(chunk_numbers.len() < chunk_numbers.capacity());
-                    chunk_numbers.push(chunk_number);
+        core::iter::from_fn(move || loop {
+            let fd = self.find_next_installed(cursor, self.logical_capacity)?;
+            if let Some((first, last)) = punch_hole {
+                if (first..=last).contains(&(fd as u32)) {
+                    cursor = (last as usize).checked_add(1)?;
+                    continue;
                 }
             }
-        }
-        highest.map_or(INLINE_FDS, |fd| fd + 1)
+            let chunk = Self::chunk_number(fd);
+            cursor = Self::chunk_base(chunk + 1);
+            return Some(chunk);
+        })
     }
 
-    fn prepare_clone_layout(
-        &mut self,
-        plan: &FdClonePlan,
-        creator: &Arc<ObjectAccount>,
-    ) -> Result<(), MemoryAllocationError> {
-        let mut fds = Vec::new();
-        fds.try_reserve_exact(plan.chunk_numbers.len())
-            .map_err(|_| SystemError::ENOMEM)?;
-        for &chunk_number in &plan.chunk_numbers {
-            fds.push(Self::chunk_base(chunk_number));
-        }
-        self.ensure_fds_materialized(&fds, creator)?;
-        self.logical_capacity = plan.logical_capacity;
-        self.rebuild_summaries();
-        Ok(())
+    fn clone_capacity_required(&self, chunks: &[usize], punch_hole: Option<(u32, u32)>) -> usize {
+        let Some(&last) = chunks.last() else {
+            return INLINE_FDS;
+        };
+        let base = Self::chunk_base(last);
+        let chunk = self.chunk(base).expect("planned source chunk");
+        let highest = chunk
+            .slots
+            .iter()
+            .enumerate()
+            .rfind(|(slot, file)| {
+                file.is_some() && !Self::excluded_from_clone(base + *slot, punch_hole)
+            })
+            .expect("planned chunk has an installed file")
+            .0;
+        base + highest + 1
     }
 
-    fn populate_clone(&self, target: &mut Self, punch_hole: Option<(u32, u32)>) {
+    fn excluded_from_clone(fd: usize, hole: Option<(u32, u32)>) -> bool {
+        hole.is_some_and(|(first, last)| (first..=last).contains(&(fd as u32)))
+    }
+
+    fn populate_clone(&self, target: &mut Self, chunks: &[usize], punch_hole: Option<(u32, u32)>) {
         let mut cursor = 0;
-        while let Some(fd) = self.find_next_installed(cursor, self.logical_capacity) {
+        while let Some(fd) = self.find_next_installed(cursor, INLINE_FDS) {
             cursor = fd + 1;
-            if punch_hole.is_some_and(|(first, last)| fd >= first as usize && fd <= last as usize) {
-                continue;
+            if !Self::excluded_from_clone(fd, punch_hole) {
+                target.set_slot(
+                    fd,
+                    self.inline_slots[fd].clone(),
+                    true,
+                    self.get_cloexec_raw(fd),
+                );
             }
-            let file = self.file_ref(fd).unwrap().clone();
-            target.set_slot(fd, Some(file), true, self.get_cloexec_raw(fd));
         }
-        target.next_fd = target
-            .find_next_free(0, target.logical_capacity)
-            .unwrap_or(target.logical_capacity);
+        for &number in chunks {
+            let base = Self::chunk_base(number);
+            let src = self.chunk(base).expect("planned source chunk");
+            let dst = target.chunk_mut(base).expect("prepared target chunk");
+            for (word, &bits) in src.open_fds.data.iter().enumerate() {
+                let mut remaining = bits;
+                let mut installed = 0;
+                while remaining != 0 {
+                    let bit = remaining.trailing_zeros() as usize;
+                    remaining &= remaining - 1;
+                    let slot = word * BITS_PER_WORD + bit;
+                    if Self::excluded_from_clone(base + slot, punch_hole) {
+                        continue;
+                    }
+                    if let Some(file) = &src.slots[slot] {
+                        dst.slots[slot] = Some(file.clone());
+                        installed |= 1usize << bit;
+                    }
+                }
+                dst.open_fds.data[word] = installed;
+                dst.close_on_exec.data[word] = installed & src.close_on_exec.data[word];
+            }
+        }
     }
 
     pub fn iter(&self) -> FileDescriptorIterator<'_> {
@@ -1369,12 +1358,6 @@ impl Drop for FdTableState {
             }
         }
     }
-}
-
-struct FdClonePlan {
-    generation: u64,
-    logical_capacity: usize,
-    chunk_numbers: Vec<usize>,
 }
 
 #[derive(Debug)]
@@ -1696,44 +1679,47 @@ impl FileDescriptorTable {
         creator: &Arc<ObjectAccount>,
     ) -> Result<Arc<Self>, MemoryAllocationError> {
         loop {
-            let (generation, chunk_count) = {
-                let guard = source.inner.read();
-                (
-                    guard.content_generation,
-                    guard.clone_chunk_count(punch_hole),
-                )
-            };
-            let mut chunks = Vec::new();
-            chunks
-                .try_reserve_exact(chunk_count)
+            // Allocate before taking the source lock. The private destination
+            // needs no write guard and cannot run close callbacks on retry
+            // because all fallible work precedes copying file references.
+            let mut target = Arc::try_new(Self::try_new(FdTableState::new(), creator)?)
                 .map_err(|_| SystemError::ENOMEM)?;
-            let required = {
-                let guard = source.inner.read();
+            let dest = Arc::get_mut(&mut target).unwrap().body.inner.get_mut();
+            let mut chunks = Vec::new();
+            let mut guard = source.inner.read();
+            let count = guard.clone_chunks(punch_hole).count();
+            if count != 0 {
+                let generation = guard.content_generation;
+                drop(guard);
+                chunks
+                    .try_reserve_exact(count)
+                    .map_err(|_| SystemError::ENOMEM)?;
+                guard = source.inner.read();
                 if guard.content_generation != generation {
-                    drop(guard);
-                    drop(chunks);
                     continue;
                 }
-                guard.collect_clone_chunks(punch_hole, &mut chunks)
-            };
-            let plan = FdClonePlan {
-                generation,
-                logical_capacity: FdTableState::planned_capacity_from_inline(required)?,
-                chunk_numbers: chunks,
-            };
-            let mut target_state = FdTableState::new();
-            target_state.prepare_clone_layout(&plan, creator)?;
-            let target = Arc::try_new(Self::try_new(target_state, creator)?)
-                .map_err(|_| SystemError::ENOMEM)?;
+                for number in guard.clone_chunks(punch_hole) {
+                    assert!(chunks.len() < chunks.capacity());
+                    chunks.push(number);
+                }
+                let required = guard.clone_capacity_required(&chunks, punch_hole);
+                drop(guard);
 
-            let source_guard = source.inner.read();
-            if source_guard.content_generation != plan.generation {
-                drop(source_guard);
-                drop(target);
-                continue;
+                dest.logical_capacity = FdTableState::planned_capacity_from_inline(required)?;
+                for &number in &chunks {
+                    dest.materialize_private_slot(FdTableState::chunk_base(number), creator)?;
+                }
+                guard = source.inner.read();
+                if guard.content_generation != generation {
+                    continue;
+                }
             }
-            source_guard.populate_clone(&mut target.inner.write(), punch_hole);
-            drop(source_guard);
+            guard.populate_clone(dest, &chunks, punch_hole);
+            drop(guard);
+            dest.rebuild_summaries();
+            dest.next_fd = dest
+                .find_next_free(0, dest.logical_capacity)
+                .unwrap_or(dest.logical_capacity);
             return Ok(target);
         }
     }
@@ -2049,9 +2035,13 @@ mod tests {
         let owner = crate::cgroup::memory::MemoryAccount::new(1, None).unwrap();
         let creator = ObjectAccount::new(&owner).unwrap();
         let fds = state.select_reservation::<N>(limit, min, cloexec).unwrap();
-        state
-            .ensure_fds_materialized(&fds.map(|fd| fd as usize), &creator)
-            .unwrap();
+        for fd in fds {
+            state
+                .materialize_private_slot(fd as usize, &creator)
+                .unwrap();
+            state.logical_capacity = state.planned_capacity(fd as usize + 1).unwrap();
+        }
+        state.rebuild_summaries();
         state.commit_reservation(fds, cloexec);
         fds
     }
@@ -2116,5 +2106,8 @@ mod tests {
         assert!(!state.get_cloexec(fd));
         state.set_cloexec_range(0, u32::MAX);
         assert!(state.get_cloexec(fd));
+        assert!(state.clone_chunks(None).next().is_none());
+        assert!(state.take_next_cloexec(0).is_none());
+        assert!(state.is_open(fd as usize));
     }
 }

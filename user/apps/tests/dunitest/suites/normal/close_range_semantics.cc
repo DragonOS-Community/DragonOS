@@ -252,6 +252,42 @@ int SparseNextFdProcess() {
   return WEXITSTATUS(status);
 }
 
+constexpr int kBoundaryFds[] = {63, 64, 575, 576, 999, 1000};
+
+bool BoundaryFlagsMatch() {
+  for (int fd : kBoundaryFds) {
+    if (fcntl(fd, F_GETFD) != (fd % 2 == 0 ? FD_CLOEXEC : 0)) return false;
+  }
+  return true;
+}
+
+TEST(CloseRangeSemantics, ForkAndExecPreserveChunkBoundaryFlags) {
+  pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) {
+    FdGuard base = OpenNull();
+    if (base.get() < 0) _exit(41);
+    for (int fd : kBoundaryFds) {
+      if (dup3(base.get(), fd, fd % 2 == 0 ? O_CLOEXEC : 0) != fd) _exit(42);
+    }
+    pid_t nested = fork();
+    if (nested < 0) _exit(43);
+    if (nested == 0) {
+      if (!BoundaryFlagsMatch()) _exit(48);
+      execl("/proc/self/exe", "close_range_semantics", "--check-boundaries", nullptr);
+      _exit(44);
+    }
+    int status = 0;
+    if (waitpid(nested, &status, 0) != nested || status != 0) _exit(45);
+    if (!BoundaryFlagsMatch()) _exit(46);
+    _exit(0);
+  }
+  int status = 0;
+  ASSERT_EQ(child, waitpid(child, &status, 0));
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(0, WEXITSTATUS(status));
+}
+
 TEST(CloseRangeSemantics, SparseHighFdAndNextFd) {
   FdGuard base = OpenNull();
   ASSERT_GE(base.get(), 0);
@@ -338,6 +374,12 @@ TEST(CloseRangeSemantics, UnshareOnPrivateTablePreservesPosixLockOwner) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 2 && strcmp(argv[1], "--check-boundaries") == 0) {
+    for (int fd : kBoundaryFds) {
+      if (IsOpen(fd) != (fd % 2 != 0)) return 47;
+    }
+    return 0;
+  }
   if (argc == 3 && strcmp(argv[1], "--check-exec-closed") == 0) {
     char* end = nullptr;
     long fd = strtol(argv[2], &end, 10);

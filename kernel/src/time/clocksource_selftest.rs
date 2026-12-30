@@ -93,6 +93,26 @@ pub(crate) fn run_clocksource_selftests() -> (usize, usize, String) {
         failed: 0,
     };
 
+    // Use private, unregistered sources so the live clock is never changed.
+    fn flags_follow_watchdog(source: &dyn Clocksource) -> bool {
+        let before = source.current_flags();
+        before == source.clocksource_data().flags
+            && source
+                .update_clocksource_data(ClocksourceUpdate::MarkUnstable)
+                .is_ok()
+            && source.current_flags() == (before | ClocksourceFlags::CLOCK_SOURCE_UNSTABLE)
+    }
+    report.case(
+        "live_flags",
+        flags_follow_watchdog(crate::time::jiffies::ClocksourceJiffies::new().as_ref())
+            && flags_follow_watchdog(crate::driver::clocksource::acpi_pm::Acpipm::new().as_ref()),
+    );
+    #[cfg(target_arch = "x86_64")]
+    report.case(
+        "tsc_live_flags",
+        flags_follow_watchdog(crate::driver::clocksource::tsc::TscClocksource::new().as_ref()),
+    );
+
     let work = WatchdogWork::new();
     let early = work.request();
     let worker = ProcessManager::current_pcb();

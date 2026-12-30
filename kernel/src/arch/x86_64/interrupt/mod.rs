@@ -34,29 +34,47 @@ use super::{
 pub mod ist {
     use crate::mm::percpu::PerCpu;
 
-    /// 每个 CPU 的双重错误栈大小（Linux 用 4 页，这里取 16 KiB）。
-    const DOUBLE_FAULT_STACK_SIZE: usize = 0x4000;
+    // Match Linux x86_64 EXCEPTION_STKSZ without KASAN. Native #DF only
+    // broadcasts a stop and writes a bounded diagnostic on this stack.
+    #[cfg(not(feature = "pvm"))]
+    pub(super) const EXCEPTION_STACK_SIZE: usize = 0x2000;
+    #[cfg(feature = "pvm")]
+    const EXCEPTION_STACK_SIZE: usize = 0x4000;
 
     #[repr(C, align(16))]
-    struct IstStack([u8; DOUBLE_FAULT_STACK_SIZE]);
+    pub(super) struct IstStack([u8; EXCEPTION_STACK_SIZE]);
 
     static mut DOUBLE_FAULT_STACKS: [IstStack; PerCpu::MAX_CPU_NUM as usize] =
-        [const { IstStack([0; DOUBLE_FAULT_STACK_SIZE]) }; PerCpu::MAX_CPU_NUM as usize];
+        [const { IstStack([0; EXCEPTION_STACK_SIZE]) }; PerCpu::MAX_CPU_NUM as usize];
+
+    #[cfg(not(feature = "pvm"))]
+    pub(super) static mut NMI_STACKS: [IstStack; PerCpu::MAX_CPU_NUM as usize] =
+        [const { IstStack([0; EXCEPTION_STACK_SIZE]) }; PerCpu::MAX_CPU_NUM as usize];
 
     #[cfg(all(target_os = "none", not(feature = "pvm")))]
-    pub(crate) fn on_double_fault_stack(rsp: usize) -> bool {
-        let base = core::ptr::addr_of!(DOUBLE_FAULT_STACKS) as usize;
-        rsp.wrapping_sub(base) < DOUBLE_FAULT_STACK_SIZE * PerCpu::MAX_CPU_NUM as usize
+    pub(crate) fn on_exception_stack(rsp: usize) -> bool {
+        let size = EXCEPTION_STACK_SIZE * PerCpu::MAX_CPU_NUM as usize;
+        rsp.wrapping_sub(core::ptr::addr_of!(DOUBLE_FAULT_STACKS) as usize) < size
+            || rsp.wrapping_sub(core::ptr::addr_of!(NMI_STACKS) as usize) < size
     }
 
-    /// 返回该 CPU 双重错误 IST 栈的栈顶（16 字节对齐）。
-    pub fn double_fault_stack_top(cpu: u32) -> Option<u64> {
-        let cpu = usize::try_from(cpu).ok()?;
+    /// Install the exception stacks together before this CPU loads its TSS.
+    pub(in crate::arch::x86_64) fn install(
+        tss: &mut crate::arch::process::table::DragonOsTss,
+        cpu: u32,
+    ) {
+        let cpu = cpu as usize;
         if cpu >= PerCpu::MAX_CPU_NUM as usize {
-            return None;
+            return;
         }
-        let base = unsafe { core::ptr::addr_of!(DOUBLE_FAULT_STACKS[cpu]) } as usize;
-        Some(((base + DOUBLE_FAULT_STACK_SIZE) & !0xf) as u64)
+        // Hardware IST numbers start at one, while TSS slots start at zero.
+        let df = unsafe { core::ptr::addr_of!(DOUBLE_FAULT_STACKS[cpu]) };
+        tss.set_ist(0, df as u64 + EXCEPTION_STACK_SIZE as u64);
+        #[cfg(not(feature = "pvm"))]
+        {
+            let nmi = unsafe { core::ptr::addr_of!(NMI_STACKS[cpu]) };
+            tss.set_ist(1, nmi as u64 + EXCEPTION_STACK_SIZE as u64);
+        }
     }
 }
 

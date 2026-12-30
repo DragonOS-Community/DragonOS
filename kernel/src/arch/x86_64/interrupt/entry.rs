@@ -54,6 +54,15 @@ pub unsafe fn set_system_intr_gate(irq: u32, ist: u8, vaddr: VirtAddr) {
     set_gate(idt_entry, 0xEE, ist, vaddr);
 }
 
+/// APs load the shared IDT before LTR. Keep the same handler on the
+/// bootstrap stack until every present CPU has an IST2 stack. Only the
+/// IST byte changes, so a concurrent delivery can use either stack.
+#[cfg(not(feature = "pvm"))]
+pub(in crate::arch::x86_64) fn enable_nmi_ist() {
+    let idt = native_bsp::idt_vaddr().data() as *mut u8;
+    unsafe { idt.add(2 * 16 + 4).write_volatile(2) };
+}
+
 unsafe fn get_idt_entry(irq: u32) -> &'static mut [u64] {
     assert!(irq < 256);
     let mut idt_vaddr = native_bsp::idt_vaddr();

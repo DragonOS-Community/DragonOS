@@ -102,6 +102,8 @@ fn kenrel_init_freeable() -> Result<(), SystemError> {
         panic!("Failed to initialize subsystems: {:?}", err);
     });
     smp_init();
+    #[cfg(all(feature = "nmi_selftest", target_arch = "x86_64", not(feature = "pvm")))]
+    crate::arch::interrupt::ipi::nmi_selftest();
     #[cfg(all(
         feature = "double_fault_selftest",
         target_arch = "x86_64",

@@ -78,7 +78,7 @@ pub(crate) fn panic_requires_stop() -> bool {
         return true;
     };
     let rsp = x86::current::registers::rsp() as usize;
-    if interrupt::ist::on_double_fault_stack(rsp)
+    if interrupt::ist::on_exception_stack(rsp)
         || crate::exception::interrupt_context::in_interrupt()
     {
         return true;

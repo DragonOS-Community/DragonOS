@@ -21,6 +21,7 @@ use system_error::SystemError;
 extern "C" {
     fn trap_divide_error();
     fn trap_debug();
+    #[cfg(feature = "pvm")]
     fn trap_nmi();
     fn trap_int3();
     fn trap_overflow();
@@ -83,42 +84,55 @@ bitflags! {
 
 #[cfg(not(feature = "pvm"))]
 mod terminal_nmi {
-    use core::sync::atomic::{AtomicU8, Ordering};
+    use super::super::ist::{EXCEPTION_STACK_SIZE, NMI_STACKS};
+    use crate::{debug::fatal, mm::percpu::PerCpu};
 
-    const READY: u8 = 1;
-    const STOPPING: u8 = 2;
-    static STATE: AtomicU8 = AtomicU8::new(0);
-
-    #[inline]
-    pub(in crate::arch::x86_64) fn enable_fatal_nmi() {
-        STATE.store(READY, Ordering::Release);
-    }
-
-    #[inline]
-    pub(in crate::arch::x86_64) fn arm_fatal_nmi() -> bool {
-        STATE
-            .compare_exchange(READY, STOPPING, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    }
-
-    // The interrupt gate has cleared IF. After hardware frame delivery, avoid
-    // any further stack use, GS access, RCU entry or logging on terminal NMIs.
+    // Native unhandled NMIs are fatal. Never enter ordinary exception
+    // accounting, switch GS, or look up a task on an interrupted stack.
     #[unsafe(naked)]
     pub(super) unsafe extern "C" fn entry() -> ! {
         core::arch::naked_asm!(
-            "cmp byte ptr [rip + {state}], {stopping}",
-            "jne {normal}",
+            "push rax",
+            "push rdx",
+            "str dx",
+            "shl edx, 16",
+            "or edx, {reason}",
+            "xor eax, eax",
+            "lock cmpxchg dword ptr [rip + {state}], edx",
+            "je 3f",
+            // TR uniquely identifies the owner even in a SWAPGS window.
+            "xor eax, edx",
+            "shr eax, 16",
+            "jz 4f",
             "2: hlt",
             "jmp 2b",
-            state = sym STATE,
-            stopping = const STOPPING,
-            normal = sym super::trap_nmi,
+            "3: cld",
+            "mov rdi, [rsp + 16]",
+            // IST2 is enabled only after all APs have loaded their TSS.
+            // An earlier owner cannot call Rust on a temporary AP stack.
+            // Use the lower half of the first NMI stack in that case.
+            // Any subsequent delivery only saves a frame near the top.
+            "lea rax, [rip + {stacks}]",
+            "mov rdx, rsp",
+            "sub rdx, rax",
+            "cmp rdx, {span}",
+            "jb 5f",
+            "lea rsp, [rax + {bootstrap}]",
+            "5: and rsp, -16",
+            "call {report}",
+            // An independent NMI interrupted this CPU's terminal path.
+            "4: pop rdx",
+            "pop rax",
+            "iretq",
+            reason = const fatal::NMI_REASON,
+            state = sym fatal::FATAL_REASON,
+            stacks = sym NMI_STACKS,
+            span = const EXCEPTION_STACK_SIZE * PerCpu::MAX_CPU_NUM as usize,
+            bootstrap = const EXCEPTION_STACK_SIZE / 2,
+            report = sym fatal::terminal_nmi,
         );
     }
 }
-
-#[cfg(not(feature = "pvm"))]
-pub(in crate::arch::x86_64) use terminal_nmi::{arm_fatal_nmi, enable_fatal_nmi};
 
 #[inline(never)]
 pub fn arch_trap_init() -> Result<(), SystemError> {

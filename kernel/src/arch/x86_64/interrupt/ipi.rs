@@ -310,3 +310,34 @@ pub(crate) fn dispatch_ipi(irq: IrqNumber, context: &IrqContext) {
         }
     }
 }
+
+/// Exercise real NMI delivery while ordinary interrupts are masked.
+#[cfg(all(feature = "nmi_selftest", not(feature = "pvm")))]
+pub(crate) fn nmi_selftest() {
+    use crate::{arch::CurrentIrqArch, exception::InterruptArch};
+    use x86::apic::{
+        DeliveryMode, DeliveryStatus, DestinationMode, DestinationShorthand, Icr, Level,
+        TriggerMode,
+    };
+
+    let _irq = unsafe { CurrentIrqArch::save_and_disable_irq() };
+    let cpu = crate::smp::core::smp_get_processor_id();
+    let icr = if CurrentApic.x2apic_enabled() {
+        Icr::for_x2apic
+    } else {
+        Icr::for_xapic
+    };
+    CurrentApic.write_icr(icr(
+        0,
+        ArchIpiTarget::cpu_id_to_apic_id(cpu),
+        DestinationShorthand::NoShorthand,
+        DeliveryMode::NMI,
+        DestinationMode::Physical,
+        DeliveryStatus::Idle,
+        Level::Assert,
+        TriggerMode::Edge,
+    ));
+    loop {
+        core::hint::spin_loop();
+    }
+}

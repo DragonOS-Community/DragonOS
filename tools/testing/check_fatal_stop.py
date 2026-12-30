@@ -61,11 +61,16 @@ def main():
                       help='use a kernel built with KERNEL_FEATURES=panic_selftest')
     mode.add_argument('--double-fault', action='store_true',
                       help='use a kernel built with KERNEL_FEATURES=double_fault_selftest')
+    mode.add_argument('--nmi', action='store_true',
+                      help='use a kernel built with KERNEL_FEATURES=nmi_selftest')
     args = parser.parse_args()
     if args.double_fault:
         diagnostic = re.compile(
             rb'\[emergency-stop\] \[#DF\] double fault \(IST\): err=0x0{16} '
             rb'cr2=0x[0-9a-f]{16} rsp=0x0{16} rip=0x(?!0{16})[0-9a-f]{16} -- halted\n')
+    elif args.nmi:
+        diagnostic = re.compile(
+            rb'\[emergency-stop\] NMI rip=0x(?!0{16})[0-9a-f]{16} -- halted\n')
     elif args.idle_panic:
         diagnostic = re.compile(re.escape(
             b'[emergency-stop] Kernel Panic Occurred at src/arch/x86_64/process/idle.rs:'))

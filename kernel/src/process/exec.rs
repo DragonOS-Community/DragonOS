@@ -946,12 +946,24 @@ impl ProcInitInfo {
     ) -> Result<(), SystemError> {
         // Lengths were validated together before push_at made any stack write.
         // No allocation or admission recovery runs under the exec-update lock.
-        for (index, range) in (0..strings.len()).rev().zip(strings.ranges().rev()) {
-            for part in strings.chunks(range).rev() {
-                self.push_slice(ustack, part)?;
-            }
-            pointers[index] = ustack.sp();
+        // The packed bytes include each terminator. Copy each storage chunk
+        // once, then recover the string addresses relative to the final SP.
+        for part in strings.chunks(0..strings.byte_len()).rev() {
+            self.push_slice(ustack, part)?;
         }
+        let mut next = pointers.iter_mut();
+        let mut start = ustack.sp();
+        let mut chunk_base = start;
+        for part in strings.chunks(0..strings.byte_len()) {
+            for (index, &byte) in part.iter().enumerate() {
+                if byte == 0 {
+                    *next.next().expect("validated string count") = start;
+                    start = chunk_base + (index + 1);
+                }
+            }
+            chunk_base += part.len();
+        }
+        debug_assert!(next.next().is_none());
         Ok(())
     }
 

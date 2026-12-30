@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cerrno>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -68,6 +69,22 @@ protected:
     std::string dir_;
     int dirfd_ = -1;
 };
+
+TEST_F(OpenAt2Test, RejectsUnterminatedPathWithinLimit) {
+    // A truncated prefix of slashes still names the root directory.
+    const std::string path(PATH_MAX, '/');
+    ExpectFailure(dirfd_, path.c_str(), {}, ENAMETOOLONG);
+    EXPECT_EQ(-1, openat(dirfd_, path.c_str(), O_RDONLY));
+    EXPECT_EQ(ENAMETOOLONG, errno);
+#ifdef SYS_open
+    EXPECT_EQ(-1, syscall(SYS_open, path.c_str(), O_RDONLY, 0));
+    EXPECT_EQ(ENAMETOOLONG, errno);
+#endif
+#ifdef SYS_creat
+    EXPECT_EQ(-1, syscall(SYS_creat, path.c_str(), 0600));
+    EXPECT_EQ(ENAMETOOLONG, errno);
+#endif
+}
 
 TEST_F(OpenAt2Test, LegacyOpenIgnoresUnknownFlagsButOpenat2RejectsThem) {
     for (uint32_t unknown : {1U << 23, 1U << 30, 1U << 31}) {

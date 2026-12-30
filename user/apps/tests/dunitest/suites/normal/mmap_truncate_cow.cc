@@ -196,6 +196,51 @@ TEST(MmapTruncateCow, LastPrivateFileCowMappingSurvivesParentUnmap) {
     EXPECT_EQ(0, byte);  // Neither private write may change the backing file.
 }
 
+TEST(MmapTruncateCow, PrivateCopiesRemainIsolatedAcrossRepeatedForks) {
+    TempFile file;
+    ASSERT_TRUE(file.valid());
+    const size_t ps = PageSize();
+    ASSERT_EQ(0, ftruncate(file.fd(), 2 * ps));
+    auto* p = static_cast<unsigned char*>(
+        mmap(nullptr, 2 * ps, PROT_READ | PROT_WRITE, MAP_PRIVATE, file.fd(), 0));
+    ASSERT_NE(MAP_FAILED, p);
+    p[0] = 1;
+    p[ps] = 1;
+    for (unsigned char value = 1; value <= 3; ++value) {
+        int gate[2];
+        ASSERT_EQ(0, pipe(gate));
+        const pid_t child = fork();
+        ASSERT_GE(child, 0);
+        if (child == 0) {
+            close(gate[1]);
+            char token;
+            if (read(gate[0], &token, 1) != 1) _exit(1);
+            if (p[0] != value || p[ps] != value) _exit(2);
+            p[ps] = 99;
+            _exit(0);
+        }
+        close(gate[0]);
+        // The second page still has a live reader in the child.
+        p[ps] = value + 1;
+        EXPECT_EQ(1, write(gate[1], "x", 1));
+        close(gate[1]);
+        int status = 0;
+        ASSERT_EQ(child, waitpid(child, &status, 0));
+        ASSERT_TRUE(WIFEXITED(status));
+        ASSERT_EQ(0, WEXITSTATUS(status));
+        EXPECT_EQ(value + 1, p[ps]);
+        // The first page is write-protected but now belongs only to us.
+        p[0] = value + 1;
+    }
+    EXPECT_EQ(4, p[0]);
+    EXPECT_EQ(0, munmap(p, 2 * ps));
+    for (off_t offset : {off_t{0}, static_cast<off_t>(ps)}) {
+        unsigned char byte = 1;
+        ASSERT_EQ(1, pread(file.fd(), &byte, 1, offset));
+        EXPECT_EQ(0, byte);
+    }
+}
+
 TEST(MmapTruncateCow, SparseProtectionSplitKeepsResidentSidePages) {
     const size_t ps = PageSize();
     const size_t stride = 3 * 1024 * 1024;

@@ -517,16 +517,18 @@ pub(crate) fn copy_registered_normal_page(
     source: &Arc<Page>,
     charge: MemoryCharge,
 ) -> Result<Arc<Page>, SystemError> {
-    copy_registered_normal_page_typed(source, charge).map_err(MemoryAllocationError::into_errno)
+    copy_registered_normal_page_typed(source, charge, PageFlags::empty())
+        .map_err(MemoryAllocationError::into_errno)
 }
 
 pub(crate) fn copy_registered_normal_page_typed(
     source: &Arc<Page>,
     charge: MemoryCharge,
+    flags: PageFlags,
 ) -> Result<Arc<Page>, MemoryAllocationError> {
     allocate_registered_data_page_initialized_typed(
         PageType::Normal,
-        PageFlags::empty(),
+        flags,
         Some(charge),
         #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
         crate::mm::allocator::frame_stats::Source::Cow,
@@ -965,6 +967,35 @@ impl PageManager {
     #[allow(dead_code)]
     pub fn contains(&self, paddr: &PhysAddr) -> bool {
         self.phys2page.contains(paddr)
+    }
+
+    /// The caller holds the page-table edit lock and must retain this
+    /// registry guard through the PTE update. Pins and pending TLB gathers
+    /// own additional references, so a single rmap alone is insufficient.
+    pub(crate) fn exclusive_cow_copy(
+        &self,
+        phys: PhysAddr,
+        vma: &Arc<LockedVMA>,
+        addr: VirtAddr,
+    ) -> bool {
+        let Some(registered) = self.phys2page.get(&phys) else {
+            return false;
+        };
+        let page = &registered.0;
+        if !Arc::is_unique(page) || page.access_state.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        let Some(data) = page.try_read() else {
+            return false;
+        };
+        let unique = matches!(data.page_type(), PageType::Normal)
+            && data.flags.contains(PageFlags::PG_COW_COPY)
+            && data.backing_lifetime_pins == 0
+            && data.map_count() == 1
+            && data
+                .mappings()
+                .any(|m| Arc::ptr_eq(&m.vma, vma) && m.page_address() == addr);
+        unique
     }
 
     /// Unlike get(), this does not lock or promote the LRU under pressure.
@@ -2174,6 +2205,8 @@ bitflags! {
         const PG_SWAPBACKED = 1 << 19;
         const PG_UNEVICTABLE = 1 << 20;
         const PG_READAHEAD = 1 << 21;
+        /// Private anonymous copy created by the write-fault path.
+        const PG_COW_COPY = 1 << 22;
     }
 }
 

@@ -459,7 +459,7 @@ impl<'a> PageFaultMessage<'a> {
         account: &Arc<MemoryAccount>,
     ) -> Result<Arc<Page>, crate::mm::allocation::MemoryAllocationError> {
         let charge = account.try_charge(MemoryKind::Anon, 1)?;
-        crate::mm::page::copy_registered_normal_page_typed(source, charge)
+        crate::mm::page::copy_registered_normal_page_typed(source, charge, PageFlags::PG_COW_COPY)
     }
 
     /// Return the currently installed raw PFN at the fault address.
@@ -1300,7 +1300,13 @@ impl PageFaultHandler {
             };
         }
         let old_page = old_page.unwrap();
-        let map_count = old_page.read().map_count();
+        let (map_count, cow_copy) = {
+            let page = old_page.read();
+            (
+                page.map_count(),
+                page.flags().contains(PageFlags::PG_COW_COPY),
+            )
+        };
         drop(page_manager);
 
         let shared = vma.lock().vm_flags().contains(VmFlags::VM_SHARED);
@@ -1351,7 +1357,8 @@ impl PageFaultHandler {
         if entry.address() != Ok(old_paddr) {
             return VmFaultReason::VM_FAULT_NOPAGE;
         }
-        let vma_writable = vma.lock().vm_flags().contains(VmFlags::VM_WRITE);
+        let vm_flags = *vma.lock().vm_flags();
+        let vma_writable = vm_flags.contains(VmFlags::VM_WRITE);
         let new_flags = entry.flags().set_write(vma_writable).set_dirty(true);
 
         // 统一为 do_wp_page 所有分支做 mm-aware shootdown：
@@ -1415,7 +1422,34 @@ impl PageFaultHandler {
                 VmFaultReason::VM_FAULT_COMPLETED
             }
         } else {
-            // 私有文件映射，必须拷贝页面
+            // A file VMA may already map a private anonymous copy after
+            // fork. Reuse only a fault-created copy with no other owners.
+            let old_page = if cow_copy
+                && map_count == 1
+                && vma_writable
+                && !pfm.remote_forced_cow
+                && pfm.flags.contains(FaultFlags::FAULT_FLAG_WRITE)
+                && !pfm.flags.contains(FaultFlags::FAULT_FLAG_UNSHARE)
+                && !vm_flags.intersects(
+                    VmFlags::VM_MIXEDMAP | VmFlags::VM_IO | VmFlags::VM_EXEC | VmFlags::VM_UFFD_WP,
+                ) {
+                let manager = page_manager_lock();
+                drop(old_page);
+                if manager.exclusive_cow_copy(old_paddr, &vma, address) {
+                    let table = mapper.get_table(address, 0).unwrap();
+                    let i = table.index_of(address).unwrap();
+                    entry.set_flags(new_flags);
+                    table.set_entry(i, entry);
+                    drop(manager);
+                    mm.flush_tlb_range(address, end, MMArch::PAGE_SHIFT as u8, false);
+                    return VmFaultReason::VM_FAULT_COMPLETED;
+                }
+                manager
+                    .get_registered(&old_paddr)
+                    .expect("mapped private page")
+            } else {
+                old_page
+            };
             let new_page = match PageFaultMessage::copy_anonymous_page(&old_page, &data_account) {
                 Ok(page) => page,
                 Err(error) => return pfm.allocation_failure(error),

@@ -1,5 +1,5 @@
 use alloc::sync::Arc;
-#[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+#[cfg(target_arch = "x86_64")]
 use core::sync::atomic::{compiler_fence, Ordering};
 use core::{intrinsics::likely, ops::Deref};
 
@@ -104,7 +104,7 @@ impl ProcessManager {
         Self::disable_preemption::<true>();
     }
 
-    #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+    #[cfg(target_arch = "x86_64")]
     #[inline(always)]
     fn with_current_preempt_count(update: impl FnOnce(&core::sync::atomic::AtomicUsize)) {
         // SAFETY: Both callers check process initialization. The run queue
@@ -119,9 +119,9 @@ impl ProcessManager {
     #[inline(always)]
     fn disable_preemption<const LOCK_ENTRY: bool>() {
         if likely(unsafe { __PROCESS_MANAGEMENT_INIT_DONE }) {
-            #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+            #[cfg(target_arch = "x86_64")]
             Self::with_current_preempt_count(|count| {
-                if LOCK_ENTRY {
+                if LOCK_ENTRY && !cfg!(feature = "pvm") {
                     // Only the running task writes its depth. An interrupt
                     // between the load and store restores the original depth
                     // before returning. Preemption at depth zero resumes on
@@ -134,7 +134,7 @@ impl ProcessManager {
                     count.fetch_add(1, Ordering::SeqCst);
                 }
             });
-            #[cfg(not(all(target_arch = "x86_64", not(feature = "pvm"))))]
+            #[cfg(not(target_arch = "x86_64"))]
             Self::preempt_disable_current();
         }
     }
@@ -143,11 +143,11 @@ impl ProcessManager {
     #[inline(always)]
     pub fn preempt_enable() {
         if likely(unsafe { __PROCESS_MANAGEMENT_INIT_DONE }) {
-            #[cfg(all(target_arch = "x86_64", not(feature = "pvm")))]
+            #[cfg(target_arch = "x86_64")]
             Self::with_current_preempt_count(|count| {
                 count.fetch_sub(1, core::sync::atomic::Ordering::SeqCst);
             });
-            #[cfg(not(all(target_arch = "x86_64", not(feature = "pvm"))))]
+            #[cfg(not(target_arch = "x86_64"))]
             ProcessManager::preempt_enable_current();
         }
     }

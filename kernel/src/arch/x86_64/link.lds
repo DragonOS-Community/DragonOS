@@ -122,7 +122,9 @@ SECTIONS
 	{
 		_bss = .;
 		*(.bss)
-		*(.bss.*)
+		*(SORT_BY_ALIGNMENT(.bss.*))
+		/* Keep the following unwind records naturally aligned. */
+		. = ALIGN(8);
 		_ebss = .;
 	}
 

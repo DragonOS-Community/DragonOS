@@ -1929,14 +1929,9 @@ impl VirtioFsBridgeContext {
             }
             stats::on_virtiofs_loop_iteration(progressed);
 
-            if !self.conn.is_mounted()
-                && !self.conn.has_pending_requests()
-                && !self.has_internal_pending()
-                && !self.has_inflight()
-            {
-                break;
-            }
-
+            // Unmount clears the mount flag before queuing DESTROY. Empty
+            // queues in that interval do not end the session. DESTROY completion
+            // or an explicit abort disconnects the bridge and wakes this wait.
             if !progressed {
                 self.wait_for_event();
             }

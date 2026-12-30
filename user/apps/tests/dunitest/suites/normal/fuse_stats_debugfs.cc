@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -291,6 +292,69 @@ TEST(FuseStatsDebugFs, StatsFileExistsAndSupportsOffsetReads) {
               parse_counter(after_fuse, "reply_payload_transfer_count_total"));
     EXPECT_EQ(parse_counter(whole, "virtiofs_compat_copy_count_total"),
               parse_counter(after_fuse, "virtiofs_compat_copy_count_total"));
+}
+
+// Run on a dedicated tag without another mount holding the session open.
+TEST(FuseStatsDebugFs, LastVirtiofsUnmountSubmitsDestroy) {
+    const char* required = getenv("DUNITEST_REQUIRE_VIRTIOFS");
+    if (!required || strcmp(required, "1") != 0) {
+        GTEST_SKIP() << "requires a dedicated virtiofs export";
+    }
+    const char* tag = getenv("DUNITEST_VIRTIOFS_TAG");
+    if (!tag || !*tag) tag = "hostshare";
+
+    struct MountPoint {
+        char path[64] = "/tmp/fuse_destroy_XXXXXX";
+        bool created = mkdtemp(path) != nullptr;
+        bool mounted = false;
+
+        ~MountPoint() {
+            if (mounted) EXPECT_EQ(0, umount2(path, MNT_DETACH));
+            if (created) EXPECT_EQ(0, rmdir(path));
+        }
+    } view, debug;
+    ASSERT_TRUE(view.created && debug.created);
+    ASSERT_EQ(0, mount("none", debug.path, "debugfs", 0, nullptr));
+    debug.mounted = true;
+    const std::string mode = std::string(debug.path) + "/fuse/stats_mode";
+    const std::string stats = std::string(debug.path) + "/fuse/stats";
+    const auto saved = read_all_with_chunk(mode.c_str(), 64);
+    ASSERT_FALSE(saved.empty());
+    write_control(mode.c_str(), "detailed\n");
+    const auto before = read_all_with_chunk(stats.c_str(), 64);
+
+    // Leave directory references for the high-priority queue to drain while
+    // the last mount is publishing DESTROY on the ordinary request queue.
+    constexpr int sessions = 8;
+    for (int i = 0; i < sessions; ++i) {
+        if (mount(tag, view.path, "virtiofs", 0, "dax=never") != 0) {
+            ADD_FAILURE() << strerror(errno);
+            break;
+        }
+        view.mounted = true;
+        DIR* dir = opendir(view.path);
+        EXPECT_NE(nullptr, dir);
+        if (dir) {
+            errno = 0;
+            while (readdir(dir)) {
+                errno = 0;
+            }
+            EXPECT_EQ(0, errno) << strerror(errno);
+            EXPECT_EQ(0, closedir(dir));
+        }
+        if (umount(view.path) != 0) {
+            ADD_FAILURE() << strerror(errno);
+            break;
+        }
+        view.mounted = false;
+    }
+    const auto after = read_all_with_chunk(stats.c_str(), 64);
+    write_control(mode.c_str(), saved.c_str());
+    ASSERT_EQ(0, umount(debug.path));
+    debug.mounted = false;
+    const char* destroy = "opcode_38_requests_total";
+    ASSERT_GE(parse_counter(before, destroy), 0);
+    EXPECT_EQ(parse_counter(before, destroy) + sessions, parse_counter(after, destroy));
 }
 
 int main(int argc, char** argv) {

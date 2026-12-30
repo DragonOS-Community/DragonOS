@@ -2,6 +2,7 @@
 //!
 //! 字段与 raw ABI 对齐 Linux 6.6 `include/trace/events/sched.h`。
 
+use super::ProcessControlBlock;
 use crate::unsafe_define_event_trace;
 
 // SAFETY: sched_process_exec is emitted from the process exec path and is not
@@ -30,13 +31,15 @@ unsafe_define_event_trace!(
     TP_print_fmt("\"filename=%s pid=%d old_pid=%d\", __get_str(filename), REC->pid, REC->old_pid")
 );
 
-/// Copy a comm string into a fixed 16-byte field, NUL-terminated like
-/// Linux `TASK_COMM_LEN` handling (truncation at 15 chars).
-fn comm_to_array(comm: &[u8]) -> [u8; 16] {
-    let mut buf = [0u8; 16];
-    let len = comm.len().min(15);
-    buf[..len].copy_from_slice(&comm[..len]);
-    buf
+// Keep the IRQ-disabling basic guard local to the name snapshot. Trace
+// callbacks run after the guard drops and may fault on user memory.
+fn exit_comm(task: &ProcessControlBlock) -> [u8; 16] {
+    let basic = task.basic();
+    let name = basic.name().as_bytes();
+    let mut comm = [0u8; 16];
+    let len = name.len().min(comm.len() - 1);
+    comm[..len].copy_from_slice(&name[..len]);
+    comm
 }
 
 // SAFETY: sched_process_exit is emitted from the process exit path
@@ -45,16 +48,16 @@ fn comm_to_array(comm: &[u8]) -> [u8; 16] {
 unsafe_define_event_trace!(
     sched_process_exit,
     TP_system(sched),
-    TP_PROTO(comm: &[u8], pid: i32, prio: i32),
+    TP_PROTO(task: &ProcessControlBlock),
     TP_STRUCT__entry {
         comm: [u8; 16],
         pid: i32,
         prio: i32,
     },
     TP_fast_assign {
-        comm: comm_to_array(comm),
-        pid: pid,
-        prio: prio,
+        comm: exit_comm(task),
+        pid: task.raw_pid().data() as i32,
+        prio: task.sched_info().prio(),
     },
     TP_ident(__entry),
     TP_printk({

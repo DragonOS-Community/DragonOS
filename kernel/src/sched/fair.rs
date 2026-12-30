@@ -323,6 +323,20 @@ impl FairSchedEntity {
         }
     }
 
+    // Express this task's PELT load in the root queue's units. At each
+    // level the group entity contributes only its share of the child load.
+    pub(super) fn hierarchical_load(&self, key: QueueKey<'_>) -> usize {
+        let mut load = self.avg.borrow().load_avg;
+        let mut parent = self.parent();
+        while let Some(group) = parent {
+            let child = group.my_cfs_rq.as_ref().unwrap().read(key);
+            load = (load as u128 * group.avg.borrow().load_avg as u128
+                / (child.avg.load_avg as u128 + 1)) as usize;
+            parent = group.parent();
+        }
+        load
+    }
+
     pub fn runnable(&self) -> u64 {
         if self.is_task() {
             return self.on_rq() as u64;

@@ -983,7 +983,10 @@ impl ProcessManager {
                 let mut child_pi = pcb.sched_info().pi_lock_irqsave();
                 child_pi.user_cpus_allowed = parent_pi.user_cpus_allowed.clone();
                 if !clone_args.kthread {
-                    child_pi.set_cpus_allowed(parent_pi.cpus_allowed.clone());
+                    pcb.sched_info().set_cpus_allowed_locked(
+                        &mut child_pi,
+                        current_pcb.sched_info().cpus_allowed_locked(&parent_pi),
+                    );
                 }
             }
             let reserved_cgroup = if pcb.raw_pid() > RawPid(0) {

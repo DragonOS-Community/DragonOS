@@ -143,10 +143,11 @@ fn cancel_after_registration(
             return false;
         }
         let pi = target.sched_info().pi_lock_irqsave();
+        let allowed = target.sched_info().cpus_allowed_locked(&pi);
         target.sched_info().is_running()
             && target.sched_info().on_cpu() == Some(ProcessorId::new(1))
-            && pi.cpus_allowed.iter_cpu().count() == 1
-            && pi.cpus_allowed.get(ProcessorId::new(0)).unwrap_or(false)
+            && allowed.iter_cpu().count() == 1
+            && allowed.get(ProcessorId::new(0)).unwrap_or(false)
             && target.sched_info().migrate_to() == Some(ProcessorId::new(0))
             && target.flags().contains(ProcessFlags::NEED_MIGRATE)
     }) {

@@ -126,10 +126,15 @@ impl ProcessManager {
         // same saved stack/context.
         pcb.sched_info().wait_until_not_running();
 
-        // pi_lock pins the borrowed affinity mask through enqueue.
+        // pi_lock keeps the sampled affinity valid through enqueue.
         let mut flags = WakeupFlags::WF_TTWU;
         flags.set(WakeupFlags::WF_SYNC, sync);
-        let target_cpu = select_task_rq(pcb, prev_cpu, flags, &pi_guard.cpus_allowed);
+        let target_cpu = select_task_rq(
+            pcb,
+            prev_cpu,
+            flags,
+            &pcb.sched_info().cpus_allowed_locked(&pi_guard),
+        );
 
         if contributed_to_load || pcb.flags().contains(ProcessFlags::IN_IOWAIT) {
             let prev_rq = cpu_rq(prev_cpu.data() as usize);
@@ -159,7 +164,7 @@ impl ProcessManager {
 
         let target_cpu = pcb.sched_info().consume_new_task_target_cpu(
             smp_get_processor_id(),
-            &pi_guard.cpus_allowed,
+            &pcb.sched_info().cpus_allowed_locked(&pi_guard),
             |allowed| {
                 let cpu =
                     select_task_rq(pcb, smp_get_processor_id(), WakeupFlags::WF_FORK, allowed);
@@ -663,8 +668,9 @@ impl ProcessManager {
             crate::sched::notify_cpu_placement(pcb);
         });
         let mut pi_guard = pcb.sched_info().pi_lock_irqsave();
-        pi_guard.set_cpus_allowed(mask);
-        let mask = &pi_guard.cpus_allowed;
+        pcb.sched_info()
+            .set_cpus_allowed_locked(&mut pi_guard, mask);
+        let mask = &pcb.sched_info().cpus_allowed_locked(&pi_guard);
 
         if pcb.sched_info().is_new_task() {
             return Ok(());
@@ -762,8 +768,12 @@ impl ProcessManager {
             // placement while it slept. Select again under pi_lock exactly
             // like ordinary ttwu.
             pcb.sched_info().wait_until_not_running();
-            let target_cpu =
-                select_task_rq(pcb, prev_cpu, WakeupFlags::WF_TTWU, &pi_guard.cpus_allowed);
+            let target_cpu = select_task_rq(
+                pcb,
+                prev_cpu,
+                WakeupFlags::WF_TTWU,
+                &pcb.sched_info().cpus_allowed_locked(&pi_guard),
+            );
             enqueue_task_on_cpu(pcb, target_cpu, WakeupFlags::empty(), &pi_guard);
         }
 

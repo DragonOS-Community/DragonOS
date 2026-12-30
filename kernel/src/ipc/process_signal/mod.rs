@@ -23,6 +23,7 @@ use crate::{
     mm::{allocation::MemoryAllocationError, ucontext::AddressSpace},
     process::{
         pid::{Pid, PidType},
+        resource::RUsage,
         ProcessControlBlock, RawPid,
     },
 };
@@ -87,6 +88,8 @@ struct ProcessSignalStateData {
     /// Unlike the per-task trapping queue, this survives a leader's exit.
     child_wait_queue: ChildWaitQueue,
     children: SpinLock<crate::process::children::Children>,
+    /// Reaped child usage follows the thread group across leader changes.
+    children_rusage: SpinLock<RUsage>,
     pending: SpinLock<SigPending>,
     posix_timers: SpinLock<crate::process::posix_timer::ProcessPosixTimers>,
     cpu_events: Arc<crate::time::cpu_events::CpuEventDomain>,
@@ -149,12 +152,24 @@ impl ProcessSignalState {
             group_exec_wait_queue: WaitQueue::default(),
             child_wait_queue: ChildWaitQueue::new(),
             children: SpinLock::new(Default::default()),
+            children_rusage: SpinLock::new(RUsage::default()),
             pending: SpinLock::new(SigPending::default()),
             posix_timers: SpinLock::new(crate::process::posix_timer::ProcessPosixTimers::default()),
             cpu_events: crate::time::cpu_events::CpuEventDomain::try_new_for(creator)?,
             cpu_time_adjustment: SpinLock::new(crate::sched::cputime::AdjustedCpuTime::default()),
         });
         Ok(Arc::try_new(Self { body }).map_err(|_| SystemError::ENOMEM)?)
+    }
+
+    pub(crate) fn add_child_rusage(&self, usage: &RUsage) {
+        self.body
+            .children_rusage
+            .lock()
+            .add_assign_saturating(usage);
+    }
+
+    pub(crate) fn children_rusage(&self) -> RUsage {
+        *self.body.children_rusage.lock()
     }
 
     pub(crate) fn cpu_time_adjustment(&self) -> &SpinLock<crate::sched::cputime::AdjustedCpuTime> {

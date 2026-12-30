@@ -294,8 +294,7 @@ impl ProcessControlBlock {
     }
 
     pub fn add_child_rusage(&self, rusage: &RUsage) {
-        let leader = self.leader_for_rusage();
-        leader.children_rusage.lock().add_assign_saturating(rusage);
+        self.process_signal().add_child_rusage(rusage);
     }
 
     /// Preserve signal_struct-like group statistics across a non-leader exec
@@ -309,9 +308,6 @@ impl ProcessControlBlock {
         self.exited_thread_group_rusage
             .lock()
             .add_assign_saturating(&exited);
-
-        let children = *old_leader.children_rusage.lock();
-        self.children_rusage.lock().add_assign_saturating(&children);
     }
 
     /// Preserve the old mm's peak before exec/exit drops its user reference.
@@ -338,17 +334,11 @@ impl ProcessControlBlock {
             RUsageWho::RUsageSelf => self.thread_group_rusage(),
             RUsageWho::RUsageBoth => {
                 let mut rusage = self.thread_group_rusage();
-                let leader = self.leader_for_rusage();
-                let children = *leader.children_rusage.lock();
-                rusage.add_assign_saturating(&children);
+                rusage.add_assign_saturating(&self.process_signal().children_rusage());
                 rusage
             }
             RUsageWho::RusageThread => self.task_rusage(),
-            RUsageWho::RUsageChildren => {
-                let leader = self.leader_for_rusage();
-                let rusage = *leader.children_rusage.lock();
-                return Some(rusage);
-            }
+            RUsageWho::RUsageChildren => return Some(self.process_signal().children_rusage()),
         };
         usage.ru_maxrss = usage.ru_maxrss.max(self.maxrss_kib());
         Some(usage)

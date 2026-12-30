@@ -14,6 +14,7 @@
 #include <signal.h>
 #include <sys/epoll.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
@@ -2261,6 +2262,35 @@ TEST(WaitRusage, MaxRssSurvivesNonLeaderExecHandoff) {
   RunRssExecTest("--maxrss-thread-exec");
 }
 
+TEST(WaitRusage, ReapedChildUsageSurvivesNonLeaderExecExactlyOnce) {
+  const pid_t supervisor = fork();
+  if (supervisor == 0) {
+    const pid_t child = fork();
+    if (child < 0) _exit(10);
+    if (child == 0) BusyForUsec(50000);
+    int status = 0;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+        WEXITSTATUS(status) != 0) _exit(11);
+
+    struct rusage usage {};
+    if (getrusage(RUSAGE_CHILDREN, &usage) != 0 || !RusageCpuUsec(usage))
+      _exit(12);
+    char expected[32];
+    snprintf(expected, sizeof(expected), "%llu",
+             static_cast<unsigned long long>(RusageCpuUsec(usage)));
+    auto exec_worker = [](void* arg) -> void* {
+      execl("/proc/self/exe", "wait_rusage_test", "--child-usage-probe",
+            static_cast<char*>(arg), static_cast<char*>(nullptr));
+      _exit(13);
+    };
+    pthread_t worker {};
+    if (pthread_create(&worker, nullptr, exec_worker, expected) != 0) _exit(14);
+    pthread_join(worker, nullptr);
+    _exit(15);
+  }
+  ExpectRssChild(supervisor);
+}
+
 TEST(WaitRusage, MaxRssChildrenUsesMaximumIncludingGrandchildren) {
   const pid_t supervisor = fork();
   if (supervisor == 0) {
@@ -2300,6 +2330,13 @@ TEST(WaitRusage, MaxRssChildrenUsesMaximumIncludingGrandchildren) {
 }
 
 int main(int argc, char** argv) {
+  if (argc == 3 && strcmp(argv[1], "--child-usage-probe") == 0) {
+    struct rusage usage {};
+    return getrusage(RUSAGE_CHILDREN, &usage) == 0 &&
+                   RusageCpuUsec(usage) == strtoull(argv[2], nullptr, 10)
+               ? 0
+               : 94;
+  }
   if (argc == 2 && strcmp(argv[1], "--maxrss-probe") == 0) {
     struct rusage usage {};
     return getrusage(RUSAGE_SELF, &usage) == 0 &&

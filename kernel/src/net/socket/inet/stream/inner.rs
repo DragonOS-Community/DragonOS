@@ -297,6 +297,18 @@ impl Init {
         Self::Unbound((socket, local))
     }
 
+    fn name_after_port_conflict(
+        previous: smoltcp::wire::IpEndpoint,
+        explicit_bind_family: Option<smoltcp::wire::IpVersion>,
+    ) -> smoltcp::wire::IpEndpoint {
+        // __inet_bind clears the address on get_port failure.
+        // inet_csk_listen_start keeps the previous binding.
+        smoltcp::wire::IpEndpoint::new(
+            explicit_bind_family.map_or(previous.addr, Self::unspecified),
+            previous.port,
+        )
+    }
+
     fn after_failed_connect(
         inner: super::bound::TcpBound,
         mut reservation: TcpPortReservation,
@@ -329,7 +341,7 @@ impl Init {
         local_endpoint: smoltcp::wire::IpEndpoint,
         netns: Arc<NetNamespace>,
         v6_only: bool,
-        version: smoltcp::wire::IpVersion,
+        explicit_bind_family: Option<smoltcp::wire::IpVersion>,
         device_binding: Arc<SocketDeviceBinding>,
         owner: &TcpPortOwner,
     ) -> Result<Self, (Self, SystemError)> {
@@ -357,10 +369,8 @@ impl Init {
                         let smoltcp::socket::Socket::Tcp(socket) = bound.into_socket() else {
                             unreachable!("TCP BoundInner should contain a TCP socket");
                         };
-                        let reset_name = smoltcp::wire::IpEndpoint::new(
-                            Self::unspecified(version),
-                            previous_name.port,
-                        );
+                        let reset_name =
+                            Self::name_after_port_conflict(previous_name, explicit_bind_family);
                         return Err((Init::Unbound((socket, reset_name)), err));
                     }
                 };
@@ -2123,5 +2133,22 @@ impl Inner {
             Inner::Established(est) => est.with(|socket| peer(socket, est.peer)),
             Inner::Init(_) | Inner::Listening(_) | Inner::Closed(_) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod bind_name_tests {
+    use super::Init;
+    use smoltcp::wire::{IpAddress, IpEndpoint, IpVersion, Ipv4Address};
+
+    #[test]
+    fn port_conflict_preserves_a_listeners_local_name() {
+        let previous = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::LOCALHOST), 41000);
+        assert_eq!(Init::name_after_port_conflict(previous, None), previous);
+        let cleared = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::UNSPECIFIED), previous.port);
+        assert_eq!(
+            Init::name_after_port_conflict(previous, Some(IpVersion::Ipv4)),
+            cleared
+        );
     }
 }

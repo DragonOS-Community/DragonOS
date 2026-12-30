@@ -1,4 +1,5 @@
 use crate::net::socket::common::ShutdownBit;
+use crate::net::socket::endpoint::InetEndpoint;
 use crate::net::socket::inet::InetSocket;
 use crate::net::tcp_close_defer::{
     DeferredTcpCloseKind, DeferredTcpCloseReason, DeferredTcpCloseRequest,
@@ -214,14 +215,7 @@ impl TcpSocket {
         }
     }
 
-    pub fn do_bind(&self, local_endpoint: smoltcp::wire::IpEndpoint) -> Result<(), SystemError> {
-        self.do_bind_scoped(local_endpoint.into())
-    }
-
-    pub(super) fn do_bind_scoped(
-        &self,
-        address: crate::net::socket::endpoint::InetEndpoint,
-    ) -> Result<(), SystemError> {
+    pub(super) fn do_bind_scoped(&self, address: InetEndpoint) -> Result<(), SystemError> {
         let local_endpoint = address.wire();
         if local_endpoint.addr.version() != self.ip_version {
             return Err(SystemError::EAFNOSUPPORT);
@@ -244,24 +238,24 @@ impl TcpSocket {
         // Reject invalid mapped/v6-only input before fallible capacity work;
         // bind_once repeats this while holding inner against option changes.
         self.normalize_endpoint(local_endpoint, false)?;
-        self.with_new_handle_capacity(|| self.bind_once(local_endpoint, address.scope_id))
+        self.with_new_handle_capacity(|| self.bind_once(Some(address)))
     }
 
-    fn bind_once(
-        &self,
-        local_endpoint: smoltcp::wire::IpEndpoint,
-        scope: u32,
-    ) -> Result<(), SystemError> {
+    fn bind_once(&self, requested: Option<InetEndpoint>) -> Result<(), SystemError> {
         let mut writer = self.inner.write();
-        if !matches!(
-            writer.as_ref(),
-            Some(inner::Inner::Init(inner::Init::Unbound(_)))
-        ) {
+        let Some(inner::Inner::Init(inner::Init::Unbound((_, name)))) = writer.as_ref() else {
             return Err(SystemError::EINVAL);
-        }
+        };
+        // listen() allocates a port for the current local address. Read it
+        // under the same guard that will publish the reservation.
+        let address = requested.unwrap_or_else(|| {
+            self.family_endpoint(smoltcp::wire::IpEndpoint::new(name.addr, 0))
+                .into()
+        });
+        let local_endpoint = address.wire();
         let local_endpoint = self.normalize_endpoint(local_endpoint, false)?;
         if crate::net::socket::endpoint::needs_scope_id(local_endpoint.addr) {
-            let mut update = self.device_binding.prepare_scope_bind(scope)?;
+            let mut update = self.device_binding.prepare_scope_bind(address.scope_id)?;
             update.commit();
             let device = core::num::NonZeroU32::new(self.device_binding.ifindex() as u32);
             writer
@@ -290,7 +284,7 @@ impl TcpSocket {
                 local_endpoint,
                 self.netns(),
                 v6_only,
-                self.ip_version,
+                requested.map(|_| self.ip_version),
                 self.device_binding.clone(),
                 &self.port_owner,
             ) {
@@ -323,13 +317,12 @@ impl TcpSocket {
         let mut recovery = crate::mm::allocation::AllocationRecoveryState::new();
         let stack = self.netns.tcp_stack();
         'prepare: loop {
-            let unbound = match self.inner.read().as_ref() {
-                Some(inner::Inner::Init(inner::Init::Unbound((_, name)))) => Some(name.addr),
-                _ => None,
-            };
-            if let Some(addr) = unbound {
-                let endpoint = self.family_endpoint(smoltcp::wire::IpEndpoint::new(addr, 0));
-                if let Err(error) = self.do_bind(endpoint) {
+            let unbound = matches!(
+                self.inner.read().as_ref(),
+                Some(inner::Inner::Init(inner::Init::Unbound(_)))
+            );
+            if unbound {
+                if let Err(error) = self.with_new_handle_capacity(|| self.bind_once(None)) {
                     if !matches!(
                         self.inner.read().as_ref(),
                         Some(inner::Inner::Init(inner::Init::Bound(_)))

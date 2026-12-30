@@ -89,7 +89,7 @@ unsafe extern "C" fn smp_ap_start_stage1() -> ! {
     if let Some(ist_top) = crate::arch::x86_64::interrupt::ist::double_fault_stack_top(id.data()) {
         tss.set_ist(0, ist_top);
         #[cfg(not(feature = "pvm"))]
-        tss.set_ist(1, crate::arch::interrupt::trap::nmi_stack_top(id.data()));
+        tss.set_ist(1, crate::arch::interrupt::ist::nmi_stack_top(id.data()));
     }
     TSSManager::load_tr();
 

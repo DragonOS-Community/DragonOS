@@ -134,6 +134,6 @@ fn set_current_core_tss(stack_start: usize) {
     if ist_top != 0 {
         current_tss.set_ist(0, ist_top);
         #[cfg(not(feature = "pvm"))]
-        current_tss.set_ist(1, crate::arch::interrupt::trap::nmi_stack_top(cpu));
+        current_tss.set_ist(1, crate::arch::interrupt::ist::nmi_stack_top(cpu));
     }
 }

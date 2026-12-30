@@ -84,25 +84,8 @@ bitflags! {
 
 #[cfg(not(feature = "pvm"))]
 mod terminal_nmi {
+    use super::super::ist::{EXCEPTION_STACK_SIZE, NMI_STACKS};
     use crate::{debug::fatal, mm::percpu::PerCpu};
-
-    // Hardware pushes five words on IST2. The entry saves two more and
-    // never calls Rust on this stack. NMI delivery stays blocked until IRET.
-    #[repr(C, align(16))]
-    struct Stack<const N: usize>([u8; N]);
-
-    static mut FRAMES: [Stack<64>; PerCpu::MAX_CPU_NUM as usize] =
-        [const { Stack([0; 64]) }; PerCpu::MAX_CPU_NUM as usize];
-    static mut REPORT_STACK: Stack<4096> = Stack([0; 4096]);
-
-    pub(in crate::arch::x86_64) fn nmi_stack_top(cpu: u32) -> u64 {
-        assert!(cpu < PerCpu::MAX_CPU_NUM);
-        unsafe {
-            core::ptr::addr_of!(FRAMES)
-                .cast::<Stack<64>>()
-                .add(cpu as usize + 1) as u64
-        }
-    }
 
     // Native unhandled NMIs are fatal. Never enter ordinary exception
     // accounting, switch GS, or look up a task on an interrupted stack.
@@ -123,10 +106,19 @@ mod terminal_nmi {
             "jz 4f",
             "2: hlt",
             "jmp 2b",
-            // Only the winner touches the shared, non-returning stack.
             "3: cld",
             "mov rdi, [rsp + 16]",
-            "lea rsp, [rip + {stack} + {size}]",
+            // IST2 is enabled only after all APs have loaded their TSS.
+            // An earlier owner cannot call Rust on a temporary AP stack.
+            // Use the lower half of the first NMI stack in that case.
+            // Any subsequent delivery only saves a frame near the top.
+            "lea rax, [rip + {stacks}]",
+            "mov rdx, rsp",
+            "sub rdx, rax",
+            "cmp rdx, {span}",
+            "jb 5f",
+            "lea rsp, [rax + {bootstrap}]",
+            "5: and rsp, -16",
             "call {report}",
             // An independent NMI interrupted this CPU's terminal path.
             "4: pop rdx",
@@ -134,15 +126,13 @@ mod terminal_nmi {
             "iretq",
             reason = const fatal::NMI_REASON,
             state = sym fatal::FATAL_REASON,
-            stack = sym REPORT_STACK,
-            size = const core::mem::size_of::<Stack<4096>>(),
+            stacks = sym NMI_STACKS,
+            span = const EXCEPTION_STACK_SIZE * PerCpu::MAX_CPU_NUM as usize,
+            bootstrap = const EXCEPTION_STACK_SIZE / 2,
             report = sym fatal::terminal_nmi,
         );
     }
 }
-
-#[cfg(not(feature = "pvm"))]
-pub(in crate::arch::x86_64) use terminal_nmi::nmi_stack_top;
 
 #[inline(never)]
 pub fn arch_trap_init() -> Result<(), SystemError> {

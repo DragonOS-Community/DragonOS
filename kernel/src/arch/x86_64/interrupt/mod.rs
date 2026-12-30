@@ -37,20 +37,31 @@ pub mod ist {
     // Match Linux x86_64 EXCEPTION_STKSZ without KASAN. Native #DF only
     // broadcasts a stop and writes a bounded diagnostic on this stack.
     #[cfg(not(feature = "pvm"))]
-    const DOUBLE_FAULT_STACK_SIZE: usize = 0x2000;
+    pub(super) const EXCEPTION_STACK_SIZE: usize = 0x2000;
     #[cfg(feature = "pvm")]
-    const DOUBLE_FAULT_STACK_SIZE: usize = 0x4000;
+    const EXCEPTION_STACK_SIZE: usize = 0x4000;
 
     #[repr(C, align(16))]
-    struct IstStack([u8; DOUBLE_FAULT_STACK_SIZE]);
+    pub(super) struct IstStack([u8; EXCEPTION_STACK_SIZE]);
 
     static mut DOUBLE_FAULT_STACKS: [IstStack; PerCpu::MAX_CPU_NUM as usize] =
-        [const { IstStack([0; DOUBLE_FAULT_STACK_SIZE]) }; PerCpu::MAX_CPU_NUM as usize];
+        [const { IstStack([0; EXCEPTION_STACK_SIZE]) }; PerCpu::MAX_CPU_NUM as usize];
+
+    #[cfg(not(feature = "pvm"))]
+    pub(super) static mut NMI_STACKS: [IstStack; PerCpu::MAX_CPU_NUM as usize] =
+        [const { IstStack([0; EXCEPTION_STACK_SIZE]) }; PerCpu::MAX_CPU_NUM as usize];
+
+    #[cfg(not(feature = "pvm"))]
+    pub(in crate::arch::x86_64) fn nmi_stack_top(cpu: u32) -> u64 {
+        let base = unsafe { core::ptr::addr_of!(NMI_STACKS[cpu as usize]) };
+        base as u64 + EXCEPTION_STACK_SIZE as u64
+    }
 
     #[cfg(all(target_os = "none", not(feature = "pvm")))]
-    pub(crate) fn on_double_fault_stack(rsp: usize) -> bool {
-        let base = core::ptr::addr_of!(DOUBLE_FAULT_STACKS) as usize;
-        rsp.wrapping_sub(base) < DOUBLE_FAULT_STACK_SIZE * PerCpu::MAX_CPU_NUM as usize
+    pub(crate) fn on_exception_stack(rsp: usize) -> bool {
+        let size = EXCEPTION_STACK_SIZE * PerCpu::MAX_CPU_NUM as usize;
+        rsp.wrapping_sub(core::ptr::addr_of!(DOUBLE_FAULT_STACKS) as usize) < size
+            || rsp.wrapping_sub(core::ptr::addr_of!(NMI_STACKS) as usize) < size
     }
 
     /// 返回该 CPU 双重错误 IST 栈的栈顶（16 字节对齐）。
@@ -60,7 +71,7 @@ pub mod ist {
             return None;
         }
         let base = unsafe { core::ptr::addr_of!(DOUBLE_FAULT_STACKS[cpu]) } as usize;
-        Some(((base + DOUBLE_FAULT_STACK_SIZE) & !0xf) as u64)
+        Some(((base + EXCEPTION_STACK_SIZE) & !0xf) as u64)
     }
 }
 

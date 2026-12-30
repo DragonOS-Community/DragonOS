@@ -2422,20 +2422,16 @@ impl File {
         if count > isize::MAX as usize {
             return Err(SystemError::EINVAL);
         }
-        // Linux rw_verify_area(): unsigned-offset owners may cross the signed
-        // boundary, but a high-bit position must not reach or wrap through zero.
-        // Explicit negative pread/pwrite arguments are rejected separately by
-        // syscall admission, before this per-file capability check.
-        let unsigned = self.mode.read().contains(FileMode::FMODE_UNSIGNED_OFFSET);
-        if offset > isize::MAX as usize {
-            if !unsigned {
-                return Err(SystemError::EINVAL);
-            }
-            if count >= offset.wrapping_neg() {
-                return Err(SystemError::EOVERFLOW);
-            }
-        } else if !unsigned && count > isize::MAX as usize - offset {
+        // Linux rw_verify_area only needs the unsigned-offset capability
+        // for a high-bit position or a range crossing the signed boundary.
+        if offset <= isize::MAX as usize - count {
+            return Ok(());
+        }
+        if !self.mode().contains(FileMode::FMODE_UNSIGNED_OFFSET) {
             return Err(SystemError::EINVAL);
+        }
+        if offset > isize::MAX as usize && count >= offset.wrapping_neg() {
+            return Err(SystemError::EOVERFLOW);
         }
         Ok(())
     }
@@ -3313,8 +3309,9 @@ impl File {
             self.offset.load(Ordering::SeqCst)
         };
 
-        // Verify the original scalar count before MAX_RW_COUNT admission.
-        self.verify_read_range(input.len())?;
+        // Validate the original count against the position used below.
+        // For streams the zero offset leaves only the signed count check.
+        self.verify_pread_range(offset, input.len())?;
         self.do_write_user(offset, len, input, !stream, false, WriteSyncIntent::None)
     }
 

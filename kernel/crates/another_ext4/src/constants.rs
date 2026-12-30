@@ -32,8 +32,10 @@ pub const INODE_BLOCK_SIZE: usize = 512;
 /// CRC32 initial value
 pub const CRC32_INIT: u32 = 0xFFFFFFFF;
 
-/// The value of super block `inode_size` field.
-/// We implement the larger version of inode size for simplicity.
+/// Legacy disk records have no extended fields and are read-only.
+pub const LEGACY_INODE_SIZE: usize = 128;
+
+/// Inode size supported by the writer and journal replay.
 pub const SB_GOOD_INODE_SIZE: usize = 256;
 
 /// The value of super block `desc_size` field.

@@ -156,9 +156,8 @@ impl From<u32> for InodeTime {
 /// 128 bytes. By default, ext4 inode records are 256 bytes, and (as of
 /// October 2013) the inode structure is 156 bytes (i_extra_isize = 28).
 ///
-/// We only implement the larger version for simplicity. Guarantee that
-/// `sb.inode_size` equals to 256. This value will be checked when
-/// loading the filesystem.
+/// Legacy read-only records are zero-extended in memory. Their checksum
+/// still covers only the original disk record.
 #[repr(C)]
 #[derive(Debug, Clone)]
 pub struct Inode {
@@ -271,6 +270,14 @@ impl Default for Inode {
 unsafe impl AsBytes for Inode {}
 
 impl Inode {
+    pub(crate) fn from_legacy_record(record: &[u8]) -> Self {
+        const _: () = assert!(offset_of!(Inode, extra_isize) == LEGACY_INODE_SIZE);
+        let mut bytes = [0u8; SB_GOOD_INODE_SIZE];
+        bytes[..LEGACY_INODE_SIZE].copy_from_slice(record);
+        // SAFETY: Inode consists entirely of integer fields and byte arrays.
+        unsafe { core::mem::transmute::<[u8; SB_GOOD_INODE_SIZE], Self>(bytes) }
+    }
+
     /// Attribute storage follows the extended inode fields in the disk record.
     pub(crate) fn xattr_body(&self) -> Result<&[u8]> {
         let extra = usize::from(self.extra_isize);
@@ -747,11 +754,12 @@ impl InodeRef {
     /// inline attributes or activate the high checksum word.
     pub(crate) fn validate_extra_fields(
         &self,
+        record_size: usize,
         seed: impl FnOnce() -> Option<MetadataChecksumSeed>,
     ) -> Result<()> {
         self.inode.xattr_body()?;
         if self.inode.extra_isize < Inode::EXTRA_ISIZE
-            && seed().is_some_and(|seed| !self.verify_checksum(seed))
+            && seed().is_some_and(|seed| !self.verify_record_checksum(seed, record_size))
         {
             return Err(Ext4Error::new(ErrCode::EIO));
         }
@@ -778,6 +786,10 @@ impl InodeRef {
 
     /// Compute the Linux ext4 inode checksum without modifying the inode.
     pub fn calculated_checksum(&self, seed: MetadataChecksumSeed) -> u32 {
+        self.record_checksum(seed, SB_GOOD_INODE_SIZE)
+    }
+
+    fn record_checksum(&self, seed: MetadataChecksumSeed, record_size: usize) -> u32 {
         // Linux treats both checksum fields as zero while calculating CRC32C.
         let mut inode = self.inode.as_ref().clone();
         inode.osd2.l_checksum_lo = 0;
@@ -786,12 +798,20 @@ impl InodeRef {
         }
         let mut checksum = seed.crc32c(&self.id.to_le_bytes());
         checksum = crc32(checksum, &inode.generation.to_le_bytes());
-        crc32(checksum, inode.to_bytes())
+        crc32(checksum, &inode.to_bytes()[..record_size])
     }
 
     /// Verify the stored checksum against the inode identity and filesystem UUID.
     pub fn verify_checksum(&self, seed: MetadataChecksumSeed) -> bool {
-        let expected = self.calculated_checksum(seed);
+        self.verify_record_checksum(seed, SB_GOOD_INODE_SIZE)
+    }
+
+    pub(crate) fn verify_record_checksum(
+        &self,
+        seed: MetadataChecksumSeed,
+        record_size: usize,
+    ) -> bool {
+        let expected = self.record_checksum(seed, record_size);
         self.checksum()
             == if self.inode.extra_isize >= 4 {
                 expected
@@ -926,9 +946,19 @@ mod tests {
         );
         inode.set_checksum(seed);
         inode.inode.mtime = 1;
-        assert!(inode.validate_extra_fields(|| Some(seed)).is_err());
+        assert!(inode
+            .validate_extra_fields(SB_GOOD_INODE_SIZE, || Some(seed))
+            .is_err());
         inode.inode.mtime = 0;
-        inode.validate_extra_fields(|| Some(seed)).unwrap();
+        // A zero extra_isize does not shorten a 256-byte disk record.
+        *inode.inode._padding.last_mut().unwrap() ^= 1;
+        assert!(inode
+            .validate_extra_fields(SB_GOOD_INODE_SIZE, || Some(seed))
+            .is_err());
+        *inode.inode._padding.last_mut().unwrap() ^= 1;
+        inode
+            .validate_extra_fields(SB_GOOD_INODE_SIZE, || Some(seed))
+            .unwrap();
         assert_eq!(inode.inode.extra_isize, 0);
         let time = InodeTime::new(-1, 123);
         inode.inode.set_mtime(time);

@@ -131,7 +131,7 @@ fn corruption() -> Ext4Error {
 
 pub(super) fn inode_checksum_valid(sb: &SuperBlock, inode: &InodeRef) -> bool {
     !sb.has_read_only_compatible_feature(SuperBlock::FEATURE_RO_COMPAT_METADATA_CSUM)
-        || inode.verify_checksum(sb.metadata_checksum_seed())
+        || inode.verify_record_checksum(sb.metadata_checksum_seed(), sb.inode_size())
 }
 
 fn unsupported_orphan_format(sb: &SuperBlock) -> bool {

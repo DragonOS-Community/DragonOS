@@ -426,8 +426,11 @@ impl Ext4 {
             let recovered_block0 = self.block_device.read_block(0)?;
             let recovered_sb: SuperBlock =
                 recovered_block0.read_offset_as(crate::constants::BASE_OFFSET);
-            let recovered_groups =
-                Self::read_validated_block_groups(self.block_device.as_ref(), &recovered_sb)?;
+            let recovered_groups = Self::read_validated_block_groups(
+                self.block_device.as_ref(),
+                &recovered_sb,
+                false,
+            )?;
             let recovered_system_ranges =
                 Self::build_system_metadata_ranges(&recovered_sb, &recovered_groups)?;
             if mapping

@@ -772,7 +772,7 @@ impl Ext4 {
             || (metadata_csum && (!sb.has_supported_checksum_type() || !sb.verify_checksum()))
             || sb.block_size() != BLOCK_SIZE as u64
             || sb.first_data_block() != 0
-            || sb.inode_size() != SB_GOOD_INODE_SIZE
+            || !matches!(sb.inode_size(), LEGACY_INODE_SIZE | SB_GOOD_INODE_SIZE)
             || sb.desc_size() != SB_GOOD_DESC_SIZE
             || sb.incompatible_features() & !SUPPORTED_INCOMPAT != 0
             || sb.read_only_compatible_features() & !SUPPORTED_RO_COMPAT != 0
@@ -817,8 +817,12 @@ impl Ext4 {
     fn read_validated_block_groups(
         device: &dyn BlockDevice,
         sb: &SuperBlock,
+        allow_legacy: bool,
     ) -> Result<Vec<ShortSpinLock<BlockGroupDesc>>> {
         Self::validate_super_block(sb)?;
+        if !allow_legacy && sb.inode_size() != SB_GOOD_INODE_SIZE {
+            return_error!(ErrCode::EIO, "Unsupported inode size for writable metadata");
+        }
         let bg_count = sb.block_group_count();
         let desc_per_block = BLOCK_SIZE as u32 / sb.desc_size() as u32;
         let metadata_csum =
@@ -879,6 +883,10 @@ impl Ext4 {
 
     /// Opens and loads an Ext4 from the `block_device`.
     pub fn load(block_device: Arc<dyn BlockDevice>) -> Result<Self> {
+        Self::load_inner(block_device, false)
+    }
+
+    fn load_inner(block_device: Arc<dyn BlockDevice>, allow_legacy: bool) -> Result<Self> {
         // Load the superblock
         // TODO: if the main superblock is corrupted, should we load the backup?
         let block = block_device.read_block(0)?;
@@ -891,7 +899,8 @@ impl Ext4 {
         let cached_super_block =
             Box::try_new(ShortSpinLock::new(sb)).map_err(|_| Ext4Error::new(ErrCode::ENOMEM))?;
         log::debug!("Load Ext4 Superblock: {:?}", sb);
-        let cached_block_groups = Self::read_validated_block_groups(block_device.as_ref(), &sb)?;
+        let cached_block_groups =
+            Self::read_validated_block_groups(block_device.as_ref(), &sb, allow_legacy)?;
         let system_metadata_ranges = Self::build_system_metadata_ranges(&sb, &cached_block_groups)?;
 
         // Create Ext4 instance
@@ -930,7 +939,7 @@ impl Ext4 {
     }
 
     pub fn load_read_only_checked(block_device: Arc<dyn BlockDevice>) -> Result<Self> {
-        let fs = Self::load(block_device)?;
+        let fs = Self::load_inner(block_device, true)?;
         let sb = fs.read_super_block_cached();
         if sb.last_orphan() != 0
             || sb.has_read_only_compatible_feature(SuperBlock::FEATURE_RO_COMPAT_ORPHAN_PRESENT)
@@ -972,6 +981,7 @@ impl Ext4 {
 
     /// Initializes the root directory.
     pub fn init(&mut self) -> Result<()> {
+        self.ensure_mutable()?;
         // Create root directory
         self.create_root_inode().map(|_| ())
     }

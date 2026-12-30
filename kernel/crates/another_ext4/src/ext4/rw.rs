@@ -366,9 +366,9 @@ impl Ext4 {
 
     /// Read the authoritative inode-table entry without consulting the value cache.
     pub(super) fn read_inode_uncached(&self, inode_id: InodeId) -> Result<InodeRef> {
-        let inode = self.read_inode_slot(inode_id)?;
-        inode.validate_extra_fields(|| {
-            let sb = self.read_super_block_cached();
+        let sb = self.read_super_block_cached();
+        let inode = self.read_inode_slot_with(inode_id, &sb)?;
+        inode.validate_extra_fields(sb.inode_size(), || {
             sb.has_read_only_compatible_feature(SuperBlock::FEATURE_RO_COMPAT_METADATA_CSUM)
                 .then(|| sb.metadata_checksum_seed())
         })?;
@@ -377,13 +377,19 @@ impl Ext4 {
 
     // Rollback may need the generation from an uninitialized slot.
     pub(super) fn read_inode_slot(&self, inode_id: InodeId) -> Result<InodeRef> {
-        let (block_id, offset) = self.inode_disk_pos(inode_id)?;
+        self.read_inode_slot_with(inode_id, &self.read_super_block_cached())
+    }
+
+    fn read_inode_slot_with(&self, inode_id: InodeId, sb: &SuperBlock) -> Result<InodeRef> {
+        let (block_id, offset) = self.inode_disk_pos_in(sb, inode_id)?;
         let block = self.read_block(block_id)?;
         self.prepare_stats.record_inode_io();
-        Ok(InodeRef::new(
-            inode_id,
-            Box::new(block.read_offset_as(offset)),
-        ))
+        let inode = if sb.inode_size() == LEGACY_INODE_SIZE {
+            Inode::from_legacy_record(block.read_offset(offset, LEGACY_INODE_SIZE))
+        } else {
+            block.read_offset_as(offset)
+        };
+        Ok(InodeRef::new(inode_id, Box::new(inode)))
     }
 
     /// Read the root inode from block device
@@ -462,7 +468,11 @@ impl Ext4 {
     /// To get the byte address within the inode table, use
     /// `offset = index * sb.inode_size`.
     pub(super) fn inode_disk_pos(&self, inode_id: InodeId) -> Result<(PBlockId, usize)> {
-        Self::inode_disk_pos_with(&self.read_super_block_cached(), inode_id, |group| {
+        self.inode_disk_pos_in(&self.read_super_block_cached(), inode_id)
+    }
+
+    fn inode_disk_pos_in(&self, sb: &SuperBlock, inode_id: InodeId) -> Result<(PBlockId, usize)> {
+        Self::inode_disk_pos_with(sb, inode_id, |group| {
             Ok(self.read_block_group(group)?.desc.inode_table_first_block())
         })
     }

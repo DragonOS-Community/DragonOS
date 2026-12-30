@@ -158,6 +158,22 @@ pub(crate) fn budget_selftest() -> bool {
         && state.round_remaining.is_none()
 }
 
+/// Allow a private exec write to retry after another scanner wins the
+/// workspace or a concurrent allocation consumes the released frames.
+pub(crate) fn retry_private_write(attempts: &mut u8) -> Result<(), SystemError> {
+    if interrupted() {
+        return Err(SystemError::EINTR);
+    }
+    if *attempts >= MAX_NO_PROGRESS {
+        return Err(SystemError::ENOMEM);
+    }
+    *attempts += 1;
+    if PageReclaimer::try_shrink_global_noio().is_none_or(|p| p.reclaimed == 0) {
+        crate::sched::sched_yield();
+    }
+    Ok(())
+}
+
 fn interrupted() -> bool {
     let task = ProcessManager::current_pcb();
     Signal::oom_fatal_signal_pending(&task) || task.flags().contains(ProcessFlags::EXITING)

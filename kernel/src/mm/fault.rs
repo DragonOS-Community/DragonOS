@@ -404,8 +404,12 @@ impl<'a> PageFaultMessage<'a> {
             crate::mm::allocation::MemoryAllocationError::Charge(failure) => {
                 self.fail_charge(failure)
             }
-            crate::mm::allocation::MemoryAllocationError::System(SystemError::ENOMEM)
-            | crate::mm::allocation::MemoryAllocationError::Physical => VmFaultReason::VM_FAULT_OOM,
+            crate::mm::allocation::MemoryAllocationError::System(SystemError::ENOMEM) => {
+                VmFaultReason::VM_FAULT_OOM
+            }
+            crate::mm::allocation::MemoryAllocationError::Physical => {
+                VmFaultReason::VM_FAULT_OOM | VmFaultReason::VM_FAULT_OOM_PHYSICAL
+            }
             crate::mm::allocation::MemoryAllocationError::System(_) => {
                 VmFaultReason::VM_FAULT_SIGBUS
             }
@@ -455,9 +459,7 @@ impl<'a> PageFaultMessage<'a> {
         account: &Arc<MemoryAccount>,
     ) -> Result<Arc<Page>, crate::mm::allocation::MemoryAllocationError> {
         let charge = account.try_charge(MemoryKind::Anon, 1)?;
-        Ok(crate::mm::page::copy_registered_normal_page(
-            source, charge,
-        )?)
+        crate::mm::page::copy_registered_normal_page_typed(source, charge)
     }
 
     /// Return the currently installed raw PFN at the fault address.
@@ -582,7 +584,7 @@ impl<'a> PageFaultMessage<'a> {
             Ok(charge) => charge,
             Err(failure) => return self.fail_charge(failure),
         };
-        let page = match crate::mm::page::allocate_registered_data_page_initialized(
+        let page = match crate::mm::page::allocate_registered_data_page_initialized_typed(
             PageType::Normal,
             PageFlags::empty(),
             Some(charge),
@@ -596,7 +598,7 @@ impl<'a> PageFaultMessage<'a> {
             },
         ) {
             Ok(page) => page,
-            Err(error) => return self.allocation_failure(error.into()),
+            Err(error) => return self.allocation_failure(error),
         };
 
         let address = self.address_aligned_down();

@@ -31,7 +31,7 @@ use crate::{
         exec::{BinaryLoader, BinaryLoaderResult, ExecError, ExecLoadMode, ExecParam},
         ProcessFlags, ProcessManager,
     },
-    syscall::user_access::{clear_user_protected, copy_to_user_protected},
+    syscall::user_access::{clear_exec_bytes, copy_to_user_protected},
 };
 
 // 存放跟架构相关的Elf属性，
@@ -211,7 +211,7 @@ impl ElfLoader {
                 Self::elf_brk_prot_flags(prot_flags),
                 MapFlags::MAP_ANONYMOUS | MapFlags::MAP_FIXED_NOREPLACE,
                 false,
-                true,
+                false,
             )
             .map_err(ExecError::SystemError)?;
         }
@@ -485,7 +485,7 @@ impl ElfLoader {
                 bss_prot,
                 MapFlags::MAP_ANONYMOUS | MapFlags::MAP_FIXED_NOREPLACE,
                 false,
-                true,
+                false,
             )
             .map_err(ExecError::SystemError)?;
         }
@@ -568,7 +568,7 @@ impl ElfLoader {
         let nbyte = Self::elf_page_offset(elf_bss);
         if nbyte > 0 {
             let nbyte = CurrentElfArch::ELF_PAGE_SIZE - nbyte;
-            unsafe { clear_user_protected(elf_bss, nbyte).map_err(|_| SystemError::EFAULT) }?;
+            unsafe { clear_exec_bytes(elf_bss, nbyte).map_err(|_| SystemError::EFAULT) }?;
         }
         return Ok(());
     }
@@ -899,7 +899,7 @@ impl BinaryLoader for ElfLoader {
                     drop(user_vm);
                     unsafe {
                         // 这里清零理论上不应失败：BSS 所属段应为可写；失败时忽略以兼容 Linux 行为
-                        clear_user_protected(elf_bss + load_bias, nbyte).ok();
+                        clear_exec_bytes(elf_bss + load_bias, nbyte).ok();
                     }
                     user_vm = binding.write();
                 }

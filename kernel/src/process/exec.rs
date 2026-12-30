@@ -19,7 +19,7 @@ use crate::{
         ucontext::{AddressSpace, UserStack},
         VirtAddr,
     },
-    syscall::user_access::copy_to_user_protected,
+    syscall::user_access::copy_exec_bytes,
 };
 
 // Keep unsupported architectures on their existing fallible heap path; this
@@ -977,7 +977,7 @@ impl ProcInitInfo {
         // through an unprotected kernel fault. Exec's existing error path
         // retires the failed image after these owners have unwound normally.
         let bytes = unsafe { core::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), len) };
-        unsafe { copy_to_user_protected(sp, bytes)? };
+        unsafe { copy_exec_bytes(sp, bytes)? };
         unsafe {
             ustack.set_sp(sp);
         }

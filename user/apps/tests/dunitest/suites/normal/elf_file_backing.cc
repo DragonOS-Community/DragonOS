@@ -160,6 +160,14 @@ int run_child(const char* mode) {
         return munmap(data, kPageSize) == 0 && ok ? 0 : 41;
     }
     if (strcmp(mode, "bss") == 0) {
+#if defined(__x86_64__)
+        // An untouched interior BSS page is demand-zero on faulting hosts.
+        unsigned char resident = 0;
+        if (mincore(const_cast<unsigned char*>(g_bss + kPageSize), kPageSize,
+                    &resident) != 0 || (resident & 1)) {
+            return 52;
+        }
+#endif
         if (!check_bytes(g_bss, sizeof(g_bss), 0)) {
             return 50;
         }

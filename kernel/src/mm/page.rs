@@ -517,7 +517,14 @@ pub(crate) fn copy_registered_normal_page(
     source: &Arc<Page>,
     charge: MemoryCharge,
 ) -> Result<Arc<Page>, SystemError> {
-    allocate_registered_data_page_initialized(
+    copy_registered_normal_page_typed(source, charge).map_err(MemoryAllocationError::into_errno)
+}
+
+pub(crate) fn copy_registered_normal_page_typed(
+    source: &Arc<Page>,
+    charge: MemoryCharge,
+) -> Result<Arc<Page>, MemoryAllocationError> {
+    allocate_registered_data_page_initialized_typed(
         PageType::Normal,
         PageFlags::empty(),
         Some(charge),
@@ -545,13 +552,31 @@ pub(crate) fn allocate_registered_data_page_initialized(
     source: crate::mm::allocator::frame_stats::Source,
     initialize: impl FnOnce(PhysAddr) -> Result<(), SystemError>,
 ) -> Result<Arc<Page>, SystemError> {
+    allocate_registered_data_page_initialized_typed(
+        page_type,
+        flags,
+        charge,
+        #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+        source,
+        initialize,
+    )
+    .map_err(MemoryAllocationError::into_errno)
+}
+
+pub(crate) fn allocate_registered_data_page_initialized_typed(
+    page_type: PageType,
+    flags: PageFlags,
+    charge: Option<MemoryCharge>,
+    #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
+    source: crate::mm::allocator::frame_stats::Source,
+    initialize: impl FnOnce(PhysAddr) -> Result<(), SystemError>,
+) -> Result<Arc<Page>, MemoryAllocationError> {
     let request = data_frame_request(PageFrameCount::ONE, charge.as_ref());
     #[cfg(all(feature = "mm_frame_stats", target_arch = "x86_64"))]
     let request = request.with_source(source);
     allocate_registered_data_page_initialized_with_request(
         page_type, flags, charge, initialize, request,
     )
-    .map_err(MemoryAllocationError::into_errno)
 }
 
 fn reclaim_io_backing(
@@ -1416,6 +1441,22 @@ impl PageReclaimer {
                 ReclaimFilter::all(),
             )
         })
+    }
+
+    /// Reclaim a single batch of clean, unmapped pages without waiting for
+    /// writeback or acquiring other address spaces. Use the existing scan
+    /// workspace and respect memory protection even under physical pressure.
+    pub(crate) fn try_shrink_global_noio() -> Option<ReclaimProgress> {
+        let root = crate::cgroup::cgroup_root_node().memory_account();
+        let mut lease = crate::cgroup::memory::protection::try_global_snapshot(&root)?;
+        Some(Self::shrink_with_protection(
+            lease.get_mut(),
+            PageFrameCount::new(64),
+            true,
+            true,
+            4096,
+            ReclaimFilter::all(),
+        ))
     }
 
     /// Global physical pressure uses a shared visited-candidate budget across
@@ -3845,7 +3886,7 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
         source: crate::mm::allocator::frame_stats::Source,
     ) -> Result<Option<(Arc<Page>, PageFlush<Arch>)>, crate::mm::allocation::MemoryAllocationError>
     {
-        let page = allocate_registered_data_page_initialized(
+        let page = allocate_registered_data_page_initialized_typed(
             PageType::Normal,
             PageFlags::empty(),
             charge,

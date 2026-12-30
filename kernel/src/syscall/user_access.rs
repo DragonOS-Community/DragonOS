@@ -568,6 +568,45 @@ pub unsafe fn clear_user_cow_protected(dest: VirtAddr, len: usize) -> Result<usi
     }
 }
 
+/// Copy into a private page of the new executable image. Only these x86
+/// stores may reclaim clean cache while the exec-update transaction is held.
+pub(crate) unsafe fn copy_exec_bytes(dest: VirtAddr, src: &[u8]) -> Result<usize, SystemError> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        check_user_access_range(dest, src.len(), true)?;
+        let left = crate::arch::mm::exec_write::exec_copy_bytes(
+            dest.data() as *mut u8,
+            src.as_ptr(),
+            src.len(),
+        );
+        if left == 0 {
+            Ok(src.len())
+        } else {
+            Err(SystemError::EFAULT)
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    copy_to_user_protected(dest, src)
+}
+
+/// Clear the final partial file page in a private ELF mapping.
+pub(crate) unsafe fn clear_exec_bytes(dest: VirtAddr, len: usize) -> Result<usize, SystemError> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if user_accessible_len(dest, len, true) < len {
+            return Err(SystemError::EFAULT);
+        }
+        let left = crate::arch::mm::exec_write::exec_fill_bytes(dest.data() as *mut u8, 0, len);
+        if left == 0 {
+            Ok(len)
+        } else {
+            Err(SystemError::EFAULT)
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    clear_user_protected(dest, len)
+}
+
 /// Check and copy a C string from user space.
 ///
 /// Returns an error when encountering an invalid address.

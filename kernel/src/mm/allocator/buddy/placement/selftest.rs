@@ -39,6 +39,23 @@ unsafe fn boundaries(backing: PhysAddr) -> Option<bool> {
     // fallback must use it without retagging its existing live owner.
     let (fallback, _) = buddy.allocate_admitted(request, ReserveLevel::Reclaim)?;
     valid &= buddy.placement.get::<MMArch>(fallback) == FramePlacement::Movable;
+    // A bounded fallback must split the next pair without moving the
+    // unused sibling to the requested class. Freeing it restores the pair.
+    let zone = BuddyAllocator::<MMArch>::zone_for(arena, MIN_ORDER);
+    let third = arena + 2 * MMArch::PAGE_SIZE;
+    let bounded = super::super::super::page_frame::FrameAllocationRequest::kernel(
+        PageFrameCount::ONE,
+        third + (MMArch::PAGE_SIZE - 1),
+    );
+    let (page, _) = buddy.allocate_admitted(bounded, ReserveLevel::Reclaim)?;
+    valid &= page == third && buddy.placement_of(page) == FramePlacement::Movable;
+    valid &= buddy.placement_statistics().1[FramePlacement::Unmovable as usize] == 2;
+    valid &= buddy.movable_blocks[zone.index()][0] == 1 && counts_match(&buddy);
+    buddy.free(page, PageFrameCount::ONE);
+    valid &= buddy
+        .free_entry(third)
+        .is_some_and(|(order, _, _)| order as usize == MIN_ORDER + 1);
+    valid &= buddy.movable_blocks[zone.index()][1] == 1 && counts_match(&buddy);
     let before = buddy.diagnostic_snapshot().free_pages;
     let mut no_budget = 0;
     valid &= matches!(
@@ -68,7 +85,6 @@ unsafe fn boundaries(backing: PhysAddr) -> Option<bool> {
     valid &= buddy
         .allocate_admitted(outside, ReserveLevel::Reclaim)
         .is_none();
-    let zone = BuddyAllocator::<MMArch>::zone_for(arena, MIN_ORDER);
     buddy.watermarks[zone.index()].min = BLOCK_PAGES + 1;
     valid &= buddy
         .allocate_admitted(movable, ReserveLevel::Kernel)

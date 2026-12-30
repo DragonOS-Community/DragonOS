@@ -265,8 +265,7 @@ fn do_execve_internal(
                 .inode()
                 .absolute_path()
                 .unwrap_or_else(|_| param.filename().to_string_lossy().into_owned());
-            pcb.basic_mut()
-                .set_name(ProcessControlBlock::generate_name(&executable_path));
+            pcb.set_name(executable_path.rsplit('/').next().unwrap_or_default());
             pcb.set_execute_path(executable_path);
             pcb.set_cmdline_snapshot(Some(param.init_info().args.clone()));
 

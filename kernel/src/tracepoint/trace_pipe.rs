@@ -146,13 +146,14 @@ impl TraceCmdLineCache {
         }
     }
 
-    pub(crate) fn comm(name: &str) -> [u8; 16] {
+    pub(crate) fn comm(name: impl AsRef<[u8]>) -> [u8; 16] {
+        let name = name.as_ref();
         let mut bytes = [0u8; 16];
         let mut len = name.len().min(15);
-        while len > 0 && !name.is_char_boundary(len) {
+        while len > 0 && len < name.len() && name[len] & 0xc0 == 0x80 {
             len -= 1;
         }
-        bytes[..len].copy_from_slice(&name.as_bytes()[..len]);
+        bytes[..len].copy_from_slice(&name[..len]);
         bytes
     }
 
@@ -186,19 +187,20 @@ impl TraceCmdLineCache {
 
     #[cfg(test)]
     fn get(&self, id: u32) -> Option<&str> {
-        self.lookup(id).and_then(Self::name)
+        self.lookup(id)
+            .and_then(|bytes| core::str::from_utf8(Self::name(bytes)).ok())
     }
 
     pub(crate) fn lookup(&self, id: u32) -> Option<&[u8; 16]> {
         self.names.get(&id)
     }
 
-    fn name(bytes: &[u8; 16]) -> Option<&str> {
+    fn name(bytes: &[u8; 16]) -> &[u8] {
         let len = bytes
             .iter()
             .position(|byte| *byte == 0)
             .unwrap_or(bytes.len());
-        core::str::from_utf8(&bytes[..len]).ok()
+        &bytes[..len]
     }
 
     /// Get the maximum number of records in the cache.
@@ -239,11 +241,21 @@ impl TraceCmdLineCacheSnapshot {
 
         let mut text = String::new();
         for (pid, bytes) in &self.0 {
-            let name = TraceCmdLineCache::name(bytes).unwrap_or("<...>");
-            // At most ten decimal digits, a space and a newline.
-            text.try_reserve(12 + name.len())
-                .map_err(|_| SystemError::ENOMEM)?;
-            writeln!(text, "{pid} {name}").unwrap();
+            let bytes = TraceCmdLineCache::name(bytes);
+            // At most ten decimal digits, a space and a newline. Only invalid
+            // names may expand when displayed as UTF-8.
+            match core::str::from_utf8(bytes) {
+                Ok(name) => {
+                    text.try_reserve(12 + name.len())
+                        .map_err(|_| SystemError::ENOMEM)?;
+                    writeln!(text, "{pid} {name}").unwrap();
+                }
+                Err(_) => {
+                    text.try_reserve(12 + 3 * bytes.len())
+                        .map_err(|_| SystemError::ENOMEM)?;
+                    writeln!(text, "{pid} {}", core::bstr::ByteStr::new(bytes)).unwrap();
+                }
+            }
         }
         Ok(text)
     }
@@ -320,8 +332,9 @@ impl TraceEntryParser {
         let name = lookup(pid as u32);
         let pname = name
             .as_ref()
-            .and_then(TraceCmdLineCache::name)
-            .unwrap_or("<...>");
+            .map(TraceCmdLineCache::name)
+            .unwrap_or(b"<...>");
+        let pname = core::bstr::ByteStr::new(pname);
 
         let secs = record.stamp.micros / 1_000_000;
         let usec_rem = record.stamp.micros % 1_000_000;

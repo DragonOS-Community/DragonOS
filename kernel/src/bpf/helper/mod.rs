@@ -349,15 +349,9 @@ unsafe fn raw_get_current_comm(buf: *mut c_void, size: u64) -> i64 {
     let dst = core::slice::from_raw_parts_mut(buf as *mut u8, size as usize);
     dst.fill(0);
     let basic = pcb.basic();
-    let name = basic.name().as_bytes();
-    // Linux comm is the basename of argv[0], truncated to TASK_COMM_LEN-1;
-    // DragonOS stores the full argv[0] here.
-    let basename = match name.iter().rposition(|b| *b == b'/') {
-        Some(pos) => &name[pos + 1..],
-        None => name,
-    };
-    let copy_len = basename.len().min((size as usize - 1).min(15));
-    dst[..copy_len].copy_from_slice(&basename[..copy_len]);
+    let name = basic.name_bytes();
+    let copy_len = name.len().min((size as usize - 1).min(15));
+    dst[..copy_len].copy_from_slice(&name[..copy_len]);
     dst[copy_len] = 0;
     0
 }

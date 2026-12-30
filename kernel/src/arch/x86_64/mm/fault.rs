@@ -56,11 +56,8 @@ impl X86_64MMArch {
         let mut name = BoundedLogRecord::new();
         if let Some(basic) = pcb.try_basic() {
             let source = basic.name();
-            let mut end = source.len().min(64);
-            while !source.is_char_boundary(end) {
-                end -= 1;
-            }
-            let _ = name.write_str(&source[..end]);
+            let end = source.len().min(64);
+            let _ = write!(name, "{}", core::bstr::ByteStr::new(&source[..end]));
         } else {
             let _ = name.write_str("<unavailable>");
         }

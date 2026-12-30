@@ -1,8 +1,7 @@
-use alloc::string::ToString;
-use core::{cmp, ffi::c_int, mem};
+use core::{ffi::c_int, mem};
 use num_traits::FromPrimitive;
 
-use alloc::{borrow::ToOwned, string::String, vec::Vec};
+use alloc::vec::Vec;
 use system_error::SystemError;
 
 use crate::process::cred::{CAPFlags, Cred, CAP_LAST_CAP};
@@ -16,7 +15,7 @@ use crate::{
     },
 };
 
-const TASK_COMM_LEN: usize = 16;
+use crate::process::info::TASK_COMM_LEN;
 
 /// 将 capability 索引转换为 CAPFlags
 ///
@@ -150,8 +149,7 @@ impl Syscall for SysPrctl {
                     return Err(SystemError::EFAULT);
                 }
                 let comm = read_comm_buffer(name_ptr, from_user)?;
-                let name = comm_buffer_to_string(&comm);
-                current.set_name(name);
+                current.basic_mut().set_comm(&comm);
                 Ok(0)
             }
             PrctlOption::GetName => {
@@ -159,8 +157,15 @@ impl Syscall for SysPrctl {
                 if dest.is_null() {
                     return Err(SystemError::EFAULT);
                 }
-                let name = current.basic().name().to_string();
-                write_comm_buffer(dest, from_user, name.as_bytes())?;
+                let mut comm = [0u8; TASK_COMM_LEN];
+                {
+                    let basic = current.basic();
+                    let name = basic.name_bytes();
+                    let len = name.len().min(TASK_COMM_LEN - 1);
+                    comm[..len].copy_from_slice(&name[..len]);
+                }
+                let mut writer = UserBufferWriter::new(dest, TASK_COMM_LEN, from_user)?;
+                writer.copy_to_user_protected(&comm, 0)?;
                 Ok(0)
             }
 
@@ -299,27 +304,6 @@ fn read_comm_buffer(
     reader.copy_from_user_protected(&mut comm, 0)?;
     comm[TASK_COMM_LEN - 1] = 0;
     Ok(comm)
-}
-
-fn comm_buffer_to_string(buffer: &[u8; TASK_COMM_LEN]) -> String {
-    let len = buffer
-        .iter()
-        .position(|&b| b == 0)
-        .unwrap_or(TASK_COMM_LEN - 1);
-    let slice = &buffer[..len];
-    match core::str::from_utf8(slice) {
-        Ok(s) => s.to_owned(),
-        Err(_) => String::from_utf8_lossy(slice).into_owned(),
-    }
-}
-
-fn write_comm_buffer(dest: *mut u8, from_user: bool, name_bytes: &[u8]) -> Result<(), SystemError> {
-    let mut comm = [0u8; TASK_COMM_LEN];
-    let copy_len = cmp::min(name_bytes.len(), TASK_COMM_LEN - 1);
-    comm[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
-    let mut writer = UserBufferWriter::new(dest, TASK_COMM_LEN, from_user)?;
-    writer.copy_to_user_protected(&comm, 0)?;
-    Ok(())
 }
 
 syscall_table_macros::declare_syscall!(SYS_PRCTL, SysPrctl);

@@ -1228,6 +1228,41 @@ TEST(ProcfsTaskSemantics, TidDirectoryResolvesForEveryThread) {
     EXPECT_TRUE(Contains(tids, std::to_string(pid)));
 }
 
+TEST(ProcfsTaskSemantics, CommRenamesOnlyTheAddressedThread) {
+    CommGuard leader("comm-leader");
+    Worker worker;
+    ASSERT_TRUE(worker.Start());
+
+    const std::string path = TaskStatusPath(getpid(), worker.tid(), "comm");
+    UniqueFd fd(open(path.c_str(), O_WRONLY));
+    ASSERT_TRUE(fd.valid()) << path << ": " << strerror(errno);
+    // The 15-byte limit cuts through the last UTF-8 character.
+    constexpr char name[] = "abcdefghijklmn\xc3\xa9";
+    ASSERT_EQ(static_cast<ssize_t>(sizeof(name) - 1),
+              write(fd.get(), name, sizeof(name) - 1));
+
+    std::string text;
+    int err = 0;
+    ASSERT_TRUE(ReadWholePath(TidPath(worker.tid(), "comm"), &text, &err)) << strerror(err);
+    EXPECT_EQ(std::string(name, 15) + "\n", text);
+    text.clear();
+    ASSERT_TRUE(ReadWholePath(StatusPath(getpid(), "comm"), &text, &err)) << strerror(err);
+    EXPECT_EQ("comm-leader\n", text);
+}
+
+TEST(ProcfsTaskSemantics, CommWriteRejectsAnotherProcess) {
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        for (;;) pause();
+    }
+    ReapedChild reap(child);
+    UniqueFd fd(open(StatusPath(child, "comm").c_str(), O_WRONLY));
+    ASSERT_TRUE(fd.valid()) << strerror(errno);
+    ASSERT_EQ(-1, write(fd.get(), "x", 1));
+    EXPECT_EQ(EINVAL, errno);
+}
+
 // /proc *lists* group leaders only, even after a non-leader tid has been named
 // through /proc/<tid>. Linux lists through next_tgid() (PIDTYPE_TGID); the
 // per-entry cache must not leak a directory that lookup created from the PID

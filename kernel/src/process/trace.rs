@@ -35,7 +35,7 @@ unsafe_define_event_trace!(
 // callbacks run after the guard drops and may fault on user memory.
 fn exit_comm(task: &ProcessControlBlock) -> [u8; 16] {
     let basic = task.basic();
-    let name = basic.name().as_bytes();
+    let name = basic.name_bytes();
     let mut comm = [0u8; 16];
     let len = name.len().min(comm.len() - 1);
     comm[..len].copy_from_slice(&name[..len]);

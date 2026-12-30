@@ -194,6 +194,27 @@ pub trait FileOps: Sync + Send + Sized + Debug {
         )
     }
 
+    fn write_primary(
+        &self,
+        offset: usize,
+        len: usize,
+        source: PrimaryWriteSource<'_, '_>,
+        data: MutexGuard<FilePrivateData>,
+    ) -> Result<PrimaryWriteResult, crate::mm::allocation::MemoryAllocationError> {
+        // Admit the callback before staging any userspace payload.
+        let callback = self.write_callback().ok_or(SystemError::EIO)?;
+        source.with_buffer(len, |buffer| {
+            callback(self, offset, len.min(buffer.len()), buffer, data).map_err(Into::into)
+        })
+    }
+
+    fn allows_dac_access(
+        &self,
+        _mask: crate::filesystem::vfs::permission::PermissionMask,
+    ) -> Result<bool, SystemError> {
+        Ok(false)
+    }
+
     /// Return the real proc handler before any userspace payload staging.
     /// An absent callback still leaves the wrapper's CAN_WRITE capability set,
     /// matching Linux proc_reg_write(), which returns EIO without reading buf.
@@ -366,6 +387,23 @@ impl<F: FileOps + 'static> IndexNode for ProcFile<F> {
         self.common.set_metadata(metadata).map_err(Into::into)
     }
 
+    fn check_dac_permission(
+        &self,
+        metadata: &Metadata,
+        mask: crate::filesystem::vfs::permission::PermissionMask,
+        context: Option<&crate::filesystem::vfs::permission::InodeOpContext>,
+    ) -> Result<(), SystemError> {
+        if self.inner.allows_dac_access(mask)? {
+            return Ok(());
+        }
+        crate::process::ProcessManager::current_cred().inode_permission_with_acl(
+            metadata,
+            mask.bits(),
+            context,
+            || self.access_acl(),
+        )
+    }
+
     fn metadata(&self) -> Result<Metadata, SystemError> {
         let mut metadata = self.common.metadata()?;
         let owner = self.inner.owner();
@@ -434,12 +472,7 @@ impl<F: FileOps + 'static> IndexNode for ProcFile<F> {
         data: MutexGuard<FilePrivateData>,
         _stage: &mut WritePrivilegeStage<'_>,
     ) -> Result<PrimaryWriteResult, crate::mm::allocation::MemoryAllocationError> {
-        // Callback admission precedes allocation and protected payload access.
-        // Numeric range and iovec metadata checks remain syscall-owned.
-        let callback = self.inner.write_callback().ok_or(SystemError::EIO)?;
-        source.with_buffer(len, |buffer| {
-            callback(&self.inner, offset, len.min(buffer.len()), buffer, data).map_err(Into::into)
-        })
+        self.inner.write_primary(offset, len, source, data)
     }
 
     fn list(&self) -> Result<Vec<String>, SystemError> {

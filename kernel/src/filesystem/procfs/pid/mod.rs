@@ -23,6 +23,7 @@ use system_error::SystemError;
 mod cgroup;
 mod children;
 mod cmdline;
+mod comm;
 mod exe;
 mod fd;
 mod fdinfo;
@@ -363,6 +364,9 @@ impl PidDirOps {
                     .build()
                     .unwrap()
             }
+        }),
+        ("comm", |ops, parent| {
+            comm::CommFileOps::new_inode(ops.target.clone(), parent, false)
         }),
     ];
 }

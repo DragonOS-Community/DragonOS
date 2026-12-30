@@ -19,16 +19,13 @@ pub(crate) fn dump_all_tasks() -> Result<(), SystemError> {
         let mut comm = [0u8; 16];
         let len = {
             let basic = pcb.basic();
-            let name = basic.name();
-            let mut len = name.len().min(comm.len());
-            while !name.is_char_boundary(len) {
-                len -= 1;
-            }
-            comm[..len].copy_from_slice(&name.as_bytes()[..len]);
+            let name = basic.name_bytes();
+            let len = name.len().min(comm.len());
+            comm[..len].copy_from_slice(&name[..len]);
             len
         };
         let state = pcb.sched_info().state();
-        let name = core::str::from_utf8(&comm[..len]).expect("task name UTF-8 boundary");
+        let name = core::bstr::ByteStr::new(&comm[..len]);
         // No task lock is held during formatting, logging, or allocation.
         Logger.try_log_fmt(
             LogLevel::INFO,

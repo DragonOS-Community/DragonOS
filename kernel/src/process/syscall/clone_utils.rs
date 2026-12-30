@@ -64,14 +64,15 @@ pub fn do_clone(
     let flags = clone_args.flags;
     let parent_tid = clone_args.parent_tid;
 
-    let vfork = Arc::new(Completion::new());
-
     if flags.contains(CloneFlags::CLONE_PIDFD)
         && flags.intersects(CloneFlags::CLONE_PARENT_SETTID | CloneFlags::CLONE_THREAD)
     {
         return Err(SystemError::EINVAL);
     }
 
+    let vfork = flags
+        .contains(CloneFlags::CLONE_VFORK)
+        .then(|| Arc::new(Completion::new()));
     let current_pcb = ProcessManager::current_pcb();
     let (pcb, ptrace_fork_session) =
         ProcessManager::prepare_unpublished_child(&current_pcb, &clone_args, frame)?;
@@ -90,8 +91,8 @@ pub fn do_clone(
     // 新的 ProcFS 是动态的，进程目录会在访问时按需创建
     // 不再需要显式注册进程
 
-    if flags.contains(CloneFlags::CLONE_VFORK) {
-        pcb.thread.write_irqsave().vfork_done = Some(vfork.clone());
+    if let Some(completion) = &vfork {
+        pcb.thread.write_irqsave().vfork_done = Some(completion.clone());
     }
 
     ProcessManager::wake_up_new_task(&pcb).unwrap_or_else(|e| {
@@ -104,7 +105,7 @@ pub fn do_clone(
     // Report the ptrace event only after wake_up_new_task.
     ProcessManager::ptrace_report_fork_event(&current_pcb, &pcb, ptrace_fork_session.as_ref());
 
-    if flags.contains(CloneFlags::CLONE_VFORK) {
+    if let Some(vfork) = vfork {
         // Wait for the child to exit or exec
         // Only a fatal signal can interrupt this wait
         crate::cgroup::freezer::begin_safe_wait(&current_pcb);

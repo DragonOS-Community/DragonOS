@@ -426,9 +426,15 @@ impl LockedVMA {
             let mut used = 0;
             {
                 let mut page_manager_guard = page_manager_lock();
-                for &(virt, _) in batch {
+                for (index, &(virt, _)) in batch.iter().enumerate() {
+                    // A later present entry in the same leaf table keeps the
+                    // entire path nonempty. Always check at a batch boundary.
+                    let leaf_span = MMArch::PAGE_SIZE * MMArch::PAGE_ENTRY_NUM;
+                    let check_parents = batch
+                        .get(index + 1)
+                        .is_none_or(|(next, _)| next.data() / leaf_span != virt.data() / leaf_span);
                     let (paddr, old_flags, flush) =
-                        unsafe { mapper.unmap_phys_gather(virt, true, tlb) }
+                        unsafe { mapper.unmap_phys_gather(virt, check_parents, tlb) }
                             .expect("Failed to unmap, beacuse of some page is not mapped");
 
                     // Remove the current VMA from anon_vma

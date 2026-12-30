@@ -55,6 +55,35 @@ TEST(AnonymousMapping, WriteAlternatePages) { ExerciseMapping(true, 2); }
 
 TEST(AnonymousMapping, WriteEveryPage) { ExerciseMapping(true, 1); }
 
+TEST(AnonymousMapping, UnmapSparseProtectedRangeKeepsNeighbors) {
+    const long size = sysconf(_SC_PAGESIZE);
+    ASSERT_GT(size, 0);
+    const size_t page = size;
+    // Span several leaf tables on 4 KiB, 512-entry page table architectures.
+    for (size_t count : {31, 32, 33, 127, 128, 129, 513}) {
+        SCOPED_TRACE(count);
+        const size_t length = (3 * count - 2) * page;
+        const size_t total = length + 2 * page;
+        void* addr = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        ASSERT_NE(MAP_FAILED, addr);
+        auto* range = static_cast<unsigned char*>(addr) + page;
+        range[-1] = 61;
+        range[length] = 62;
+        for (size_t offset = 0; offset < length; offset += 3 * page) range[offset] = 73;
+        ASSERT_EQ(0, mprotect(range, length, PROT_NONE));
+        ASSERT_EQ(0, munmap(range, length));
+        EXPECT_EQ(61, range[-1]);
+        EXPECT_EQ(62, range[length]);
+
+        void* fresh = mmap(range, length, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        ASSERT_EQ(range, fresh);
+        auto* bytes = static_cast<volatile unsigned char*>(fresh);
+        for (size_t offset = 0; offset < length; offset += 3 * page) EXPECT_EQ(0, bytes[offset]);
+        EXPECT_EQ(0, munmap(addr, total));
+    }
+}
+
 class AnonymousFirstRead : public testing::Test {
   protected:
     void SetUp() override {

@@ -2,7 +2,7 @@ use system_error::SystemError;
 
 use crate::{
     filesystem::vfs::{fcntl::AtFlags, file::FileFlags, open::do_sys_open, MAX_PATHLEN},
-    syscall::user_access::check_and_clone_cstr,
+    syscall::user_access::vfs_check_and_clone_cstr,
 };
 
 use super::InodeMode;
@@ -18,7 +18,7 @@ use super::InodeMode;
 /// # Returns
 /// File descriptor on success, or error code on failure.
 pub(super) fn do_open(path: *const u8, o_flags: u32, mode: u32) -> Result<usize, SystemError> {
-    let path = check_and_clone_cstr(path, Some(MAX_PATHLEN))?
+    let path = vfs_check_and_clone_cstr(path, Some(MAX_PATHLEN))?
         .into_string()
         .map_err(|_| SystemError::EINVAL)?;
 

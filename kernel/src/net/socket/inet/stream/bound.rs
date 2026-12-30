@@ -114,9 +114,13 @@ impl TcpBound {
             .local_endpoint()
             .is_some_and(|local| stack.retire_listener(self.handle, local.port))
         {
-            drop(socket.take_aborted_buffers());
+            let buffers = socket.take_aborted_buffers();
+            drop(sockets);
+            drop(buffers);
         } else {
-            sockets.remove(self.handle);
+            let retired = sockets.remove(self.handle);
+            drop(sockets);
+            drop(retired);
         }
     }
 

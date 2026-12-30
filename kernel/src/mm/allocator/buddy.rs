@@ -490,10 +490,42 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
         0
     }
 
-    fn record_placement_fallback(&mut self, base: PhysAddr, class: FramePlacement) {
-        if self.placement.get::<A>(base) != class {
-            let counter = &mut self.diagnostics.placement_fallback[class as usize];
+    fn finish_split(
+        &mut self,
+        zone: BuddyZone,
+        base: PhysAddr,
+        source: u8,
+        requested: u8,
+        placement: FramePlacement,
+        split_class: FramePlacement,
+    ) {
+        self.classify_allocation(base, source, requested, placement);
+        debug_assert_eq!(self.placement.get::<A>(base), split_class);
+        if split_class != placement {
+            let counter = &mut self.diagnostics.placement_fallback[placement as usize];
             *counter = counter.saturating_add(1);
+        }
+
+        self.split_remainder(zone, base, source, requested, split_class);
+    }
+
+    fn split_remainder(
+        &mut self,
+        zone: BuddyZone,
+        base: PhysAddr,
+        source: u8,
+        requested: u8,
+        split_class: FramePlacement,
+    ) {
+        // Only the leading pageblock is split below BLOCK_ORDER. Its label
+        // comes from the source chain or the new whole-block assignment.
+        for order in (requested..source).rev() {
+            let class = if (order as usize) < BLOCK_ORDER {
+                split_class
+            } else {
+                FramePlacement::Unmovable
+            };
+            unsafe { self.insert_classified(base + (1usize << order), order, zone, class) };
         }
     }
 
@@ -990,15 +1022,7 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
                 (source, head)
             };
             let base = self.take_entry(zone, source, class, head, None);
-            self.classify_allocation(base, source, order, placement);
-            self.record_placement_fallback(base, placement);
-            let mut current = source;
-            while current > order {
-                current -= 1;
-                unsafe {
-                    self.insert_without_merge(base + (1usize << current), current);
-                }
-            }
+            self.finish_split(zone, base, source, order, placement, split_class);
             return Ok(base);
         }
         self.diagnostics.zones[zone.index()].misses[index] =
@@ -1092,9 +1116,8 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
         Self::decode_entry(removed)
     }
 
-    /// Insert a block whose buddy is known to be allocated.  This is used for
-    /// halves produced by an allocation split, avoiding a pointless linear
-    /// buddy search on the IRQ-off allocation path.
+    /// A metadata page keeps a partial block's class. Whole-block sources
+    /// come from the neutral list and get an unmovable leading pageblock.
     unsafe fn prepare_metadata_page(&mut self, base: PhysAddr, order: u8, class: FramePlacement) {
         if order as usize >= BLOCK_ORDER {
             self.placement
@@ -1111,10 +1134,22 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
 
     unsafe fn insert_without_merge(&mut self, base: PhysAddr, order: u8) {
         let zone = Self::zone_for(base, order as usize);
+        let class = self.free_block_class(base, order as usize);
+        self.insert_classified(base, order, zone, class);
+    }
+
+    unsafe fn insert_classified(
+        &mut self,
+        base: PhysAddr,
+        order: u8,
+        zone: BuddyZone,
+        class: FramePlacement,
+    ) {
+        debug_assert_eq!(zone, Self::zone_for(base, order as usize));
+        debug_assert_eq!(class, self.free_block_class(base, order as usize));
         if zone == BuddyZone::Normal {
             self.has_normal_memory = true;
         }
-        let class = self.free_block_class(base, order as usize);
         let mut first_addr = self.class_area(zone, order, class);
         let needs_metadata = first_addr.is_null()
             || Self::read_page::<PageList<A>>(first_addr).entry_num == Self::BUDDY_ENTRIES;
@@ -1140,9 +1175,7 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
                 // do not call the general allocator or search higher orders.
                 let source = self.take_entry(zone, order, class, first_addr, None);
                 self.prepare_metadata_page(source, order, class);
-                for lower in (MIN_ORDER..order as usize).rev() {
-                    self.insert_without_merge(source + (1usize << lower), lower as u8);
-                }
+                self.split_remainder(zone, source, order, MIN_ORDER as u8, class);
                 first_addr = self.class_area(zone, order, class);
                 source
             } else {
@@ -1155,9 +1188,7 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
                 header.report_next = report_next;
                 Self::write_page(base, header);
                 self.set_empty_area(zone, order, base);
-                for lower in (MIN_ORDER..order as usize).rev() {
-                    self.insert_without_merge(base + (1usize << lower), lower as u8);
-                }
+                self.split_remainder(zone, base, order, MIN_ORDER as u8, class);
                 return;
             };
             let report_next = if reused && self.reporting_metadata_linked(zone, order, metadata) {
@@ -1422,6 +1453,11 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
                             continue;
                         }
 
+                        let split_class = if current_order >= BLOCK_ORDER {
+                            placement
+                        } else {
+                            class
+                        };
                         if !self.admits(
                             zone,
                             count.data(),
@@ -1429,11 +1465,7 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
                                 zone,
                                 requested_order,
                                 current_order as u8,
-                                if current_order >= BLOCK_ORDER {
-                                    placement
-                                } else {
-                                    class
-                                },
+                                split_class,
                             ),
                             level,
                         ) {
@@ -1443,23 +1475,14 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
 
                         let base =
                             self.remove_entry(zone, current_order as u8, class, list_addr, index);
-                        self.classify_allocation(
+                        self.finish_split(
+                            zone,
                             base,
                             current_order as u8,
                             requested_order,
                             placement,
+                            split_class,
                         );
-                        self.record_placement_fallback(base, placement);
-                        let mut split_order = current_order;
-                        while split_order > requested_order as usize {
-                            split_order -= 1;
-                            unsafe {
-                                self.insert_without_merge(
-                                    base + (1 << split_order),
-                                    split_order as u8,
-                                )
-                            };
-                        }
                         return Ok(self.finish_admitted(base, count, level));
                     }
                     if list.next_page.is_null() {

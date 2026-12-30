@@ -398,10 +398,7 @@ impl ProcessControlBlock {
         crate::cgroup::freezer::leave_stopped(self);
         if let Some(strong) = self.self_ref.upgrade() {
             release.apply(&strong);
-        }
-
-        // Recompute signal pending after wakeup (the tracer may have injected a signal).
-        if let Some(strong) = self.self_ref.upgrade() {
+            // Recheck pending signals after the tracer may have injected one.
             strong.recalc_sigpending_tsk();
         }
 
@@ -530,7 +527,7 @@ impl ProcessControlBlock {
         let exit_code = (event as usize) << EXITCODE_EVENT_SHIFT | Signal::SIGTRAP as usize;
         // Bind the option decision to the session that made it. Tracer exit
         // followed by re-seize must not redirect this event to the new owner.
-        match Self::ptrace_notify_with_message_bound(
+        match ProcessManager::current_pcb().ptrace_notify_with_message_bound(
             exit_code,
             exit_code as i32,
             message,
@@ -551,7 +548,7 @@ impl ProcessControlBlock {
         session_generation: u64,
     ) {
         let exit_code = (event as usize) << EXITCODE_EVENT_SHIFT | Signal::SIGTRAP as usize;
-        let _ = Self::ptrace_notify_with_message_bound(
+        let _ = ProcessManager::current_pcb().ptrace_notify_with_message_bound(
             exit_code,
             exit_code as i32,
             message,
@@ -679,25 +676,26 @@ impl ProcessControlBlock {
     /// `si_code` is written into siginfo (e.g. TRAP_BRKPT/TRAP_TRACE/TRAP_HWBKPT, or an EVENT_STOP encoding).
     /// Generic trap entry with no event message.
     pub fn ptrace_notify(exit_code: usize, si_code: i32) -> Result<usize, SystemError> {
-        Self::ptrace_notify_with_message(exit_code, si_code, 0)
+        ProcessManager::current_pcb().ptrace_notify_with_message(exit_code, si_code, 0)
     }
 
     fn ptrace_notify_with_message(
+        &self,
         exit_code: usize,
         si_code: i32,
         event_message: usize,
     ) -> Result<usize, SystemError> {
-        Self::ptrace_notify_with_message_bound(exit_code, si_code, event_message, None)
+        self.ptrace_notify_with_message_bound(exit_code, si_code, event_message, None)
             .map(PtraceStopOutcome::signal_result)
     }
 
     fn ptrace_notify_with_message_bound(
+        &self,
         exit_code: usize,
         si_code: i32,
         event_message: usize,
         expected_session: Option<u64>,
     ) -> Result<PtraceStopOutcome, SystemError> {
-        let current = ProcessManager::current_pcb();
         if (exit_code & (0x7f | !0xffff)) != Signal::SIGTRAP as usize {
             return Err(SystemError::EINVAL);
         }
@@ -706,11 +704,11 @@ impl ProcessControlBlock {
             0,
             SigCode::Raw(si_code),
             SigType::Kill {
-                pid: current.raw_pid(),
+                pid: self.raw_pid(),
                 uid: 0,
             },
         );
-        let outcome = current.ptrace_stop(
+        let outcome = self.ptrace_stop(
             exit_code,
             SigChildCode::Trapped,
             event_message,
@@ -871,33 +869,26 @@ impl ProcessControlBlock {
         }
         Ok(0)
     }
-    /// ptrace-stop at syscall entry/exit (hot path).
-    /// Returns true to indicate the syscall execution should be skipped (only meaningful for SYSEMU entry stops); false in all other cases.
+
+    /// The tracer updates the saved register frame. Only SYSEMU skips dispatch.
     #[inline]
-    pub fn ptrace_report_syscall(&self, is_entry: bool, nr: u64, args: &[usize; 6]) -> bool {
-        let f = self.flags().load();
-        let traced = if is_entry {
-            f.contains(ProcessFlags::TRACE_SYSCALL) || f.contains(ProcessFlags::TRACE_SYSEMU)
-        } else {
-            f.contains(ProcessFlags::TRACE_SYSCALL) || f.contains(ProcessFlags::TRACE_SINGLESTEP)
-        };
-        if !traced {
-            return false;
-        }
-        self.ptrace_report_syscall_slow(is_entry, nr, args, f)
+    pub(crate) fn ptrace_report_syscall_entry(&self) -> bool {
+        let flags = self.flags().load();
+        flags.intersects(ProcessFlags::TRACE_SYSCALL | ProcessFlags::TRACE_SYSEMU)
+            && self.ptrace_report_syscall_slow(true, flags)
     }
 
-    /// Slow path of ptrace_report_syscall: the tracee has syscall-trace / single-step enabled,
-    /// so a ptrace-stop must be constructed and synchronized with the tracer. Only called when the hot-path early return misses.
+    /// Sample exit work separately because the trace mode can change at a stop.
+    #[inline]
+    pub(crate) fn ptrace_report_syscall_exit(flags: ProcessFlags) {
+        if flags.intersects(ProcessFlags::TRACE_SYSCALL | ProcessFlags::TRACE_SINGLESTEP) {
+            ProcessManager::current_pcb().ptrace_report_syscall_slow(false, flags);
+        }
+    }
+
     #[cold]
     #[inline(never)]
-    fn ptrace_report_syscall_slow(
-        &self,
-        is_entry: bool,
-        _nr: u64,
-        _args: &[usize; 6],
-        flags: ProcessFlags,
-    ) -> bool {
+    fn ptrace_report_syscall_slow(&self, is_entry: bool, flags: ProcessFlags) -> bool {
         let is_single_step = flags.contains(ProcessFlags::TRACE_SINGLESTEP);
         let msg = if is_entry {
             PTRACE_EVENTMSG_SYSCALL_ENTRY
@@ -913,7 +904,9 @@ impl ProcessControlBlock {
         let sysemu_skip = is_entry && flags.contains(ProcessFlags::TRACE_SYSEMU);
         // Single-stepping across the syscall exit: report a single-step trap
         if !is_entry && is_single_step {
-            if let Ok(signr) = Self::ptrace_notify(Signal::SIGTRAP as usize, TRAP_TRACE) {
+            if let Ok(signr) =
+                self.ptrace_notify_with_message(Signal::SIGTRAP as usize, TRAP_TRACE, 0)
+            {
                 Self::reinject_ptrace_signal(signr);
             }
         } else {
@@ -923,7 +916,7 @@ impl ProcessControlBlock {
             } else {
                 Signal::SIGTRAP as usize
             };
-            if let Ok(signr) = Self::ptrace_notify_with_message(exit_code, exit_code as i32, msg) {
+            if let Ok(signr) = self.ptrace_notify_with_message(exit_code, exit_code as i32, msg) {
                 Self::reinject_ptrace_signal(signr);
             }
         }

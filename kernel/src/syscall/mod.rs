@@ -2,7 +2,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::{
     arch::syscall::nr::*,
-    process::{ProcessFlags, ProcessManager},
+    process::{ProcessControlBlock, ProcessFlags, ProcessManager},
     sched::{schedule, SchedMode},
     syscall::user_access::check_and_clone_cstr,
 };
@@ -60,23 +60,39 @@ impl Syscall {
         let res = kernel_catch_unwind(|| Self::handle(syscall_num, args, frame))?;
         res
     }
+
+    /// Called only on the active task's syscall stack.
+    #[inline]
+    fn current_flags() -> ProcessFlags {
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut flags = ProcessFlags::empty();
+            // SAFETY: Syscalls run on a bound stack after process init. The
+            // run queue or switch handoff owns the task even across migration.
+            // Only the flag word escapes this borrow.
+            unsafe {
+                ProcessControlBlock::arch_with_current_pcb(|task| flags = task.flags().load());
+            }
+            flags
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        ProcessManager::current_pcb().flags().load()
+    }
+
     /// @brief 系统调用分发器，用于分发系统调用。
     ///
     /// 这个函数内，需要根据系统调用号，调用对应的系统调用处理函数。
     /// 并且，对于用户态传入的指针参数，需要在本函数内进行越界检查，防止访问到内核空间。
     #[inline(never)]
     pub fn handle(
-        syscall_num: usize,
-        args: &[usize],
+        _syscall_num: usize,
+        _args: &[usize],
         frame: &mut TrapFrame,
     ) -> Result<usize, SystemError> {
         #[cfg(all(target_arch = "x86_64", feature = "ebpf"))]
-        crate::perf::syscall_entry(syscall_num, args.len());
-        let mut seccomp_args = [args[0], args[1], args[2], args[3], args[4], args[5]];
+        crate::perf::syscall_entry(_syscall_num, _args.len());
         let current_pcb = ProcessManager::current_pcb();
-        let nr = syscall_num as u64;
-        let skip = current_pcb.ptrace_report_syscall(true, nr, &seccomp_args);
-        if skip {
+        if current_pcb.ptrace_report_syscall_entry() {
             // SYSEMU: skip the real syscall, return the current return register.
             return Ok(frame.get_syscall_return());
         }
@@ -85,19 +101,18 @@ impl Syscall {
         if nr_raw == -1 {
             // Emit a matching exit-stop to pair with the entry-stop that already
             // happened, then skip execution.
-            let _ = current_pcb.ptrace_report_syscall(false, nr_raw as u64, &seccomp_args);
+            ProcessControlBlock::ptrace_report_syscall_exit(current_pcb.flags().load());
             return Ok(frame.get_syscall_return());
         }
         let mut dispatch_nr = nr_raw as usize;
         let mut dispatch_args = crate::process::seccomp::frame_syscall_args(frame);
-        seccomp_args = dispatch_args;
         let mut seccomp_skipped = false;
         // Transfer ownership so a fatal filter action can drop the last local
         // reference before exiting without unwinding this stack.
         match crate::process::seccomp::secure_computing(
             current_pcb,
             dispatch_nr,
-            &seccomp_args,
+            &dispatch_args,
             frame,
         ) {
             Ok(crate::process::seccomp::SeccompDecision::Allow) => {}
@@ -113,7 +128,6 @@ impl Syscall {
                 );
                 dispatch_nr = nr_after_trace as usize;
                 dispatch_args = crate::process::seccomp::frame_syscall_args(frame);
-                seccomp_args = dispatch_args;
             }
             Ok(crate::process::seccomp::SeccompDecision::Skip(ret)) => {
                 frame.set_return_value(ret);
@@ -126,10 +140,7 @@ impl Syscall {
         }
 
         defer::defer!({
-            if ProcessManager::current_pcb()
-                .flags()
-                .contains(ProcessFlags::NEED_SCHEDULE)
-            {
+            if Self::current_flags().contains(ProcessFlags::NEED_SCHEDULE) {
                 schedule(SchedMode::SM_PREEMPT);
             }
         });
@@ -233,8 +244,7 @@ impl Syscall {
         }
 
         // Unified ptrace syscall-exit-stop: every path must go through exit-stop.
-        let current_pcb = ProcessManager::current_pcb();
-        let _ = current_pcb.ptrace_report_syscall(false, dispatch_nr as u64, &seccomp_args);
+        ProcessControlBlock::ptrace_report_syscall_exit(Self::current_flags());
 
         // Return the return-value register (ptrace may have rewritten it via POKEUSER);
         return Ok(frame.get_syscall_return());

@@ -2551,5 +2551,11 @@ impl Drop for ProcessControlBlock {
         self.sighand().detach_task_ref();
         // release() already unlinked a published child using its parent's PID namespace.
         drop(irq_guard);
+
+        let data = &mut *self.data;
+        // SAFETY: The final strong reference outlives the last context switch.
+        unsafe {
+            KernelStack::restore_task_guards(&mut data.kernel_stack, &mut data.syscall_stack)
+        };
     }
 }

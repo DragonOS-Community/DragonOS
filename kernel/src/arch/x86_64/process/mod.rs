@@ -651,7 +651,6 @@ impl ProcessControlBlock {
     /// # Safety
     /// Only call on a bound task stack after process initialization. The
     /// running task or the switch handoff must own a strong reference.
-    #[cfg(not(feature = "pvm"))]
     #[inline(always)]
     pub(crate) unsafe fn arch_with_current_pcb(f: impl FnOnce(&Self)) {
         // SAFETY: The caller guarantees the stack binding and task lifetime.

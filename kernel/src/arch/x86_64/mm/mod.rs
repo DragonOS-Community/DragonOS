@@ -3,6 +3,7 @@
 pub mod barrier;
 pub mod bump;
 pub(crate) mod cache;
+pub(crate) mod exec_write;
 pub mod fault;
 pub mod pkru;
 

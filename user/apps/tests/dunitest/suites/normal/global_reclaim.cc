@@ -22,6 +22,7 @@
 
 namespace {
 constexpr size_t kMiB = 1024 * 1024;
+constexpr size_t kExecArgBytes = 96 * 1024;
 
 uint64_t MemTotalKiB() {
   std::ifstream input("/proc/meminfo");
@@ -148,23 +149,39 @@ int ExerciseReclaim(int fd, bool dirty, bool syscall_io, bool small_guest) {
   if (!dirty) {
     // Fork before unmapping the writable working set. Forking only after
     // reclaim misses allocations proportional to the number of COW PTEs.
+    // Reuse the resident mapping for an argument spanning multiple stack pages.
+    char* arg = static_cast<char*>(anonymous) + 1;
+    if (small_guest) {
+      memset(arg, 'x', kExecArgBytes);
+      arg[kExecArgBytes] = '\0';
+    }
     const pid_t child = fork();
     if (child == 0) {
 #if defined(__x86_64__)
       if (rseq && rseq->cpu_id == UINT32_MAX) _exit(41);
 #endif
       bytes[0] = 91;
-      _exit(bytes[0] == 91 ? 0 : 35);
+      if (bytes[0] != 91) _exit(35);
+      if (small_guest) {
+        // Keep the parent resident through ELF tail COW and lazy stack faults.
+        execl("/proc/self/exe", "global_reclaim_test", "--check-exec-arg",
+              arg, arg, arg, nullptr);
+        perror("exec under pressure");
+        _exit(42);
+      }
+      _exit(0);
     }
     if (child < 0) {
       // The 320 MiB fixture leaves enough reclaimable cache for this fork.
       // The larger working set may exhaust resources before publication.
       if (small_guest || errno != ENOMEM) return 36;
     } else {
-      int status;
+      int status = 0;
       if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
-          WEXITSTATUS(status) != 0)
+          WEXITSTATUS(status) != 0) {
+        fprintf(stderr, "child under pressure failed: status=%d\n", status);
         return 37;
+      }
     }
     // The parent must retain its data and be writable after either outcome.
     if (bytes[0] != 37) return 38;
@@ -476,6 +493,14 @@ TEST(GlobalReclaim, Ext4JournalRemainsWritableAfterPressure) {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc >= 2 && strcmp(argv[1], "--check-exec-arg") == 0) {
+    if (argc != 5) return 43;
+    for (int i = 2; i < argc; ++i) {
+      if (strlen(argv[i]) != kExecArgBytes || strspn(argv[i], "x") != kExecArgBytes)
+        return 44;
+    }
+    return 0;
+  }
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }

@@ -428,6 +428,7 @@ impl X86_64MMArch {
             }
         };
 
+        let mut image_attempts = 0;
         let mut global_recovery = crate::mm::fault_recovery::GlobalFaultRecoveryState::new();
         let mut charge_recovery = crate::mm::allocation::AllocationRecoveryState::new();
         let mut retry_context = crate::mm::fault::FaultRetryContext::default();
@@ -650,8 +651,32 @@ impl X86_64MMArch {
                 let outcome = PageFaultHandler::handle_mm_fault(message);
                 fault = outcome.reason;
 
-                if let Some(failure) = outcome.charge_failure {
+                // Only the dedicated, sleepable exec stores may reclaim under
+                // exec_update. The leaf is revalidated on every fault attempt.
+                let is_image_write = || {
+                    !fault_from_user
+                        && error_code.contains(X86PfErrorCode::X86_PF_WRITE)
+                        && super::exec_write::is_image_write(regs.rip as usize)
+                        && {
+                            let vm_flags = *vma.lock().vm_flags();
+                            vm_flags.contains(VmFlags::VM_WRITE)
+                                && !vm_flags.contains(VmFlags::VM_SHARED)
+                        }
+                };
+                if fault.contains(VmFaultReason::VM_FAULT_OOM_PHYSICAL) && is_image_write() {
                     drop(space_guard);
+                    if crate::mm::fault_recovery::retry_private_write(&mut image_attempts).is_ok() {
+                        continue 'fault_retry;
+                    }
+                    handle_kernel_access_failed(regs);
+                    return;
+                }
+
+                if let Some(failure) = outcome.charge_failure {
+                    let image_write = is_image_write();
+                    drop(space_guard);
+                    let _noio =
+                        image_write.then(crate::cgroup::memory::io::MemoryIoScope::enter_noio);
                     match crate::mm::allocation::MemoryAllocationError::Charge(failure)
                         .recover(&mut charge_recovery)
                     {
@@ -689,8 +714,11 @@ impl X86_64MMArch {
                 if unlikely(fault.contains(VmFaultReason::VM_FAULT_RETRY)) {
                     flags |= FaultFlags::FAULT_FLAG_TRIED;
                     let wait = outcome.retry_wait;
+                    let image_write = is_image_write();
                     drop(space_guard);
                     if let Some(wait) = wait {
+                        let _noio =
+                            image_write.then(crate::cgroup::memory::io::MemoryIoScope::enter_noio);
                         match retry_context.wait(address, wait) {
                             Ok(()) => {}
                             Err(crate::mm::allocation::MemoryAllocationError::Charge(failure)) => {
@@ -725,6 +753,24 @@ impl X86_64MMArch {
                                 }
                                 // Let irqentry_exit deliver user signals after the
                                 // fault handler's address-space/VMA owners drop.
+                                return;
+                            }
+                            Err(crate::mm::allocation::MemoryAllocationError::Physical)
+                                if image_write =>
+                            {
+                                crate::mm::fault::account_fault_result(
+                                    &data_account,
+                                    flags,
+                                    VmFaultReason::VM_FAULT_OOM,
+                                );
+                                if crate::mm::fault_recovery::retry_private_write(
+                                    &mut image_attempts,
+                                )
+                                .is_ok()
+                                {
+                                    continue 'fault_retry;
+                                }
+                                handle_kernel_access_failed(regs);
                                 return;
                             }
                             Err(crate::mm::allocation::MemoryAllocationError::System(

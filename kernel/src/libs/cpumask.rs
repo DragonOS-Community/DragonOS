@@ -83,6 +83,11 @@ impl CpuMask {
         self.bmp.get(cpu.data() as usize)
     }
 
+    /// Count the set CPUs. All bits past the last possible CPU are zero.
+    pub(crate) fn weight(&self) -> u32 {
+        self.bmp.data.iter().map(|word| word.count_ones()).sum()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.bmp.is_empty()
     }
@@ -210,6 +215,7 @@ impl core::fmt::Debug for CpuMask {
 const BITS_PER_WORD: usize = u64::BITS as usize;
 const ATOMIC_CPUMASK_WORDS: usize = (PerCpu::MAX_CPU_NUM as usize).div_ceil(BITS_PER_WORD);
 
+#[derive(Debug)]
 pub struct AtomicCpuMask {
     words: [AtomicU64; ATOMIC_CPUMASK_WORDS],
 }
@@ -247,11 +253,26 @@ impl AtomicCpuMask {
         (self.words[word].load(Ordering::Relaxed) & bit) != 0
     }
 
-    /// A transient hint for work that can be retried on the next tick.
-    pub(crate) fn is_empty(&self) -> bool {
+    /// Each native word is atomic. Callers serialize writers for a coherent mask.
+    pub(crate) fn store(&self, mask: &CpuMask) {
+        for (dst, src) in self.words.iter().zip(&mask.bmp.data) {
+            dst.store(*src as u64, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> CpuMask {
+        let mut mask = CpuMask::new();
+        for (dst, src) in mask.bmp.data.iter_mut().zip(&self.words) {
+            *dst = src.load(Ordering::Relaxed) as usize;
+        }
+        mask
+    }
+
+    pub(crate) fn intersects(&self, mask: &CpuMask) -> bool {
         self.words
             .iter()
-            .all(|word| word.load(Ordering::Relaxed) == 0)
+            .zip(&mask.bmp.data)
+            .any(|(word, bits)| word.load(Ordering::Relaxed) & *bits as u64 != 0)
     }
 
     /// Iterate set CPUs without allocating a dynamic bitmap.
@@ -293,6 +314,13 @@ mod tests {
         assert_eq!(zeros.next(), None);
         assert_eq!(zeros.next(), None);
         let intersection = &mask & &single;
+        let published = AtomicCpuMask::new();
+        published.store(&mask);
+        assert_eq!(published.snapshot().weight(), PerCpu::MAX_CPU_NUM);
+        published.store(&single);
+        assert_eq!(published.snapshot().as_bytes(), single.as_bytes());
+        assert!(published.intersects(&single));
+        assert!(!published.intersects(&CpuMask::new()));
         assert_eq!(mask.iter_cpu().count(), PerCpu::MAX_CPU_NUM as usize);
         let mut cpus = intersection.iter_cpu();
         assert_eq!(cpus.next(), Some(last));

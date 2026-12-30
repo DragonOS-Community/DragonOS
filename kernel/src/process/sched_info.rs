@@ -6,7 +6,7 @@ use system_error::SystemError;
 use crate::{
     arch::cpu::current_cpu_id,
     libs::{
-        cpumask::CpuMask,
+        cpumask::{AtomicCpuMask, CpuMask},
         spinlock::{SpinLock, SpinLockGuard},
     },
     process::{ProcessControlBlock, ProcessState},
@@ -39,6 +39,8 @@ pub struct ProcessSchedulerInfo {
     /// processor core number.
     migrate_to: AtomicProcessorId,
     state_atomic: AtomicU32,
+    // Updated under pi_lock. A lockless reader may only skip a balance attempt.
+    cpus_allowed: AtomicCpuMask,
     pi_lock: SpinLock<PiProtected>,
     /// Scheduler priority of the process.
     // priority: SchedPriority,
@@ -81,8 +83,6 @@ pub(crate) struct NewTaskPlacement {
 /// Fields protected by pi_lock.
 #[derive(Debug)]
 pub struct PiProtected {
-    pub cpus_allowed: CpuMask,
-    pub nr_cpus_allowed: usize,
     /// Original userspace affinity request, separate from cpuset placement.
     pub(crate) user_cpus_allowed: Option<CpuMask>,
     sched_reset_on_fork: bool,
@@ -92,20 +92,12 @@ pub struct PiProtected {
 }
 
 impl PiProtected {
-    fn new(cpus_allowed: CpuMask) -> Self {
-        let nr_cpus_allowed = cpus_allowed.iter_cpu().count();
+    fn new() -> Self {
         Self {
-            cpus_allowed,
-            nr_cpus_allowed,
             user_cpus_allowed: None,
             sched_reset_on_fork: false,
             inherited_priority: None,
         }
-    }
-
-    pub fn set_cpus_allowed(&mut self, new_mask: CpuMask) {
-        self.cpus_allowed = new_mask;
-        self.nr_cpus_allowed = self.cpus_allowed.iter_cpu().count();
     }
 
     #[inline]
@@ -155,7 +147,8 @@ impl ProcessSchedulerInfo {
         initial_class: SchedClass,
     ) -> Result<Self, SystemError> {
         let cpu_id = on_cpu.unwrap_or(ProcessorId::INVALID);
-        let cpus_allowed = Self::default_cpus_allowed();
+        let cpus_allowed = AtomicCpuMask::new();
+        cpus_allowed.store(&Self::default_cpus_allowed());
         let sched_entity = FairSchedEntity::try_new().map_err(|_| SystemError::ENOMEM)?;
         let rt_node =
             crate::sched::realtime::RtQueueNode::try_new().map_err(|_| SystemError::ENOMEM)?;
@@ -164,7 +157,8 @@ impl ProcessSchedulerInfo {
             running: AtomicBool::new(false),
             migrate_to: AtomicProcessorId::new(ProcessorId::INVALID),
             state_atomic: AtomicU32::new(ProcessState::Blocked(false).to_u32()),
-            pi_lock: SpinLock::new(PiProtected::new(cpus_allowed)),
+            cpus_allowed,
+            pi_lock: SpinLock::new(PiProtected::new()),
             // virtual_runtime: AtomicIsize::new(0),
             rr_time_slice_remaining: AtomicU32::new(crate::sched::realtime::RR_TIMESLICE_TICKS),
             // priority: SchedPriority::new(100).unwrap(),
@@ -302,7 +296,7 @@ impl ProcessSchedulerInfo {
     }
 
     /// # Parameters
-    /// - `allowed`: Borrow cpus_allowed from the caller's held pi_lock. This
+    /// - `allowed`: Use the mask sampled under the caller's pi_lock. This
     ///   avoids both re-entering pi_lock and allocating a mask on the wake path.
     pub fn consume_new_task_target_cpu(
         &self,
@@ -553,15 +547,34 @@ impl ProcessSchedulerInfo {
     }
 
     pub fn cpus_allowed(&self) -> CpuMask {
-        self.pi_lock.lock_irqsave().cpus_allowed.clone()
+        self.cpus_allowed_locked(&self.pi_lock_irqsave())
+    }
+
+    pub(crate) fn cpus_allowed_locked(&self, pi: &SpinLockGuard<'_, PiProtected>) -> CpuMask {
+        debug_assert!(pi.holds(&self.pi_lock));
+        self.cpus_allowed.snapshot()
+    }
+
+    /// A stale hint may defer balancing, but must never authorize a migration.
+    pub(crate) fn balance_mask_hint(&self) -> CpuMask {
+        self.cpus_allowed.snapshot()
     }
 
     pub fn nr_cpus_allowed(&self) -> usize {
-        self.pi_lock.lock_irqsave().nr_cpus_allowed
+        self.cpus_allowed().weight() as usize
     }
 
     pub fn set_cpus_allowed(&self, cpus_allowed: CpuMask) {
-        self.pi_lock.lock_irqsave().set_cpus_allowed(cpus_allowed);
+        self.set_cpus_allowed_locked(&mut self.pi_lock_irqsave(), cpus_allowed);
+    }
+
+    pub(super) fn set_cpus_allowed_locked(
+        &self,
+        pi: &mut SpinLockGuard<'_, PiProtected>,
+        mask: CpuMask,
+    ) {
+        debug_assert!(pi.holds(&self.pi_lock));
+        self.cpus_allowed.store(&mask);
     }
 }
 

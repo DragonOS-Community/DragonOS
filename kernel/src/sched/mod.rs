@@ -1,5 +1,6 @@
 #[cfg(feature = "sched_selftest")]
 pub(crate) mod affinity_selftest;
+mod balance;
 pub(crate) mod cfs_bandwidth;
 pub mod clock;
 pub mod completion;
@@ -77,13 +78,14 @@ pub const SCHED_CAPACITY_SCALE: u64 = 1 << SCHED_CAPACITY_SHIFT;
 
 #[inline]
 pub fn cpu_rq(cpu: usize) -> Arc<CpuRunQueue> {
+    cpu_rq_ref(ProcessorId::new(cpu as u32)).clone()
+}
+
+// The per-CPU table owns the queues for the lifetime of the kernel.
+#[inline]
+fn cpu_rq_ref(cpu: ProcessorId) -> &'static Arc<CpuRunQueue> {
     CPU_RUNQUEUE.ensure();
-    unsafe {
-        CPU_RUNQUEUE
-            .get()
-            .force_get(ProcessorId::new(cpu as u32))
-            .clone()
-    }
+    unsafe { CPU_RUNQUEUE.get().force_get(cpu) }
 }
 
 #[inline]
@@ -531,6 +533,7 @@ struct RunQueueState {
 
     /// 过载
     overload: bool,
+    next_busy_balance: u64,
 
     /// 被阻塞的任务数量
     nr_uninterruptible: usize,
@@ -578,6 +581,7 @@ impl CpuRunQueue {
                 prev_steal_time_rq: 0,
                 clock_updata_flags: ClockUpdataFlag::empty(),
                 overload: false,
+                next_busy_balance: 0,
                 nr_uninterruptible: 0,
                 calc_load_update: clock() + (5 * HZ + 1),
                 calc_load_active: 0,
@@ -1255,10 +1259,7 @@ pub(crate) fn scheduler_tick(
 ) {
     cputime::account_tick(charge);
     fence(Ordering::SeqCst);
-    let cpu_idx = cpu.data() as usize;
-
-    // 获取当前CPU的请求队列
-    let source = cpu_rq(cpu_idx);
+    let source = cpu_rq_ref(cpu);
 
     let mut guard = source.lock_irq_disabled();
     let rq = &mut guard.locked();
@@ -1276,72 +1277,36 @@ pub(crate) fn scheduler_tick(
         SchedClass::Stop => {}
         SchedClass::Idle => IdleScheduler::tick(rq, current, false),
     }
-    let retired_pelt = CompletelyFairScheduler::update_blocked_averages(rq);
+    // The fair tick just updated the whole current chain, including the
+    // root. With no other queues there is no blocked work to propagate,
+    // and a runnable root cannot be retired.
+    let retired_pelt = if current_class == SchedClass::Fair
+        && rq.state.cfs_pelt_queues.contains_only(&rq.cfs)
+        && rq.cfs.read(rq.key).h_nr_running != 0
+    {
+        None
+    } else {
+        CompletelyFairScheduler::update_blocked_averages(rq)
+    };
 
     rq.calculate_global_load_tick();
 
     // Only an overloaded CPU has work to spare. Recheck under the
     // source lock after selecting a destination.
-    let balance = rq.state.overload && current_class == SchedClass::Fair;
+    let limits = if unlikely(rq.state.overload && current_class == SchedClass::Fair)
+        && smp_cpu_manager_initialized()
+        && smp_cpu_manager().present_cpus_count() > 1
+    {
+        balance::plan(rq, current)
+    } else {
+        None
+    };
     drop(guard);
     // Expired Weak payloads can free their control block; never do this under
     // the runqueue lock. PeltNode Drop iteratively destroys the owned chain.
     drop(retired_pelt);
-    if unlikely(balance) && !IDLE_CPUS.is_empty() {
-        balance_current(&source, current);
-    }
-}
-
-// Local IRQs still pin the interrupted task. Never wait for pi_lock or
-// acquire it under the rq lock. An affinity change takes precedence.
-#[cold]
-fn balance_current(source: &CpuRunQueue, current: &Arc<ProcessControlBlock>) {
-    if !smp_cpu_manager_initialized() || current.flags().contains(ProcessFlags::KTHREAD) {
-        return;
-    }
-    let info = current.sched_info();
-    let Some(pi) = info.try_pi_lock_irqsave() else {
-        return;
-    };
-    if pi.nr_cpus_allowed < 2
-        || info.migrate_to().is_some()
-        || info.sched_class() != SchedClass::Fair
-        || info.on_rq() != OnRq::Queued
-    {
-        return;
-    }
-
-    let group = info.cpu_group();
-    for dest in pi.cpus_allowed.iter_cpu() {
-        if dest == source.cpu || !IDLE_CPUS.get(dest) || !cpu_is_online(dest) {
-            continue;
-        }
-        let target = cpu_rq(dest.data() as usize);
-        if target.nr_running() != 0 {
-            continue;
-        }
-        if let Some(group) = &group {
-            // An idle CPU may still have a throttled group hierarchy.
-            // Never wait on a remote rq from the clock interrupt.
-            let Some(mut guard) = target.try_lock() else {
-                continue;
-            };
-            let remote = guard.locked();
-            if group.cfs_rq(dest).read(remote.key).throttled_count != 0 {
-                continue;
-            }
-        }
-        // The remote guard is gone. Local IRQs pin current and pi
-        // serializes affinity changes. Never wait for a busy source.
-        let Some(mut guard) = source.try_lock() else {
-            return;
-        };
-        let rq = guard.locked();
-        debug_assert!(rq.is_current(current));
-        if rq.state.overload && !CompletelyFairScheduler::task_throttled(&rq, current) {
-            mark_current_for_migration(current, dest);
-        }
-        return;
+    if let Some(limits) = limits {
+        balance::balance_current(source, current, limits);
     }
 }
 
@@ -1814,10 +1779,12 @@ pub(crate) fn wait_cpu_placement(pcb: &Arc<ProcessControlBlock>) {
         if on_rq == OnRq::Migrating {
             return None;
         }
-        let legal = pcb
-            .sched_info()
-            .on_cpu()
-            .is_none_or(|cpu| pi.cpus_allowed.get(cpu).unwrap_or(false));
+        let legal = pcb.sched_info().on_cpu().is_none_or(|cpu| {
+            pcb.sched_info()
+                .cpus_allowed_locked(&pi)
+                .get(cpu)
+                .unwrap_or(false)
+        });
         if legal || (!pcb.sched_info().is_running() && on_rq == OnRq::None) {
             pcb.sched_info().set_migrate_to(None);
             pcb.flags().remove(ProcessFlags::NEED_MIGRATE);

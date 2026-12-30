@@ -466,6 +466,42 @@ TEST_F(SchedAffinityFixture, RunnableThreadCanUseAnIdleCpuAfterWideningAffinity)
     EXPECT_EQ(second, cpu);
 }
 
+TEST_F(SchedAffinityFixture, RunnableThreadCanRelieveAnOverloadedCpuWhileAllCpusAreBusy) {
+    const int src = FirstCpu(original_);
+    const int cpus = CPU_COUNT(&original_);
+    if (cpus < 2) GTEST_SKIP() << "Requires two CPUs";
+    ASSERT_EQ(0, SetOneCpu(0, src));
+
+    // Pin one peer to every allowed CPU and one more to the source. Only
+    // the caller can move, and no destination is idle when it widens its mask.
+    std::vector<BusyWorkerState> peers(cpus + 1);
+    std::vector<pthread_t> workers(peers.size());
+    size_t started = 0;
+    int target = src;
+    for (; started < peers.size(); ++started) {
+        peers[started].src_cpu = target;
+        if (pthread_create(&workers[started], nullptr, BusyWorker, &peers[started]) != 0) break;
+        if (started != 0) target = NextCpu(original_, target);
+    }
+    bool ready = started == peers.size();
+    for (size_t i = 0; ready && i < started; ++i) {
+        ready = WaitUntil(peers[i].ready, 1, 100000);
+    }
+    const int rc = sched_setaffinity(0, sizeof(original_), &original_);
+    int cpu = src;
+    for (int i = 0; ready && rc == 0 && i < 32768 && cpu == src; ++i) {
+        for (int j = 0; j < 65536; ++j) std::atomic_signal_fence(std::memory_order_seq_cst);
+        cpu = CurrentCpu();
+    }
+    for (size_t i = 0; i < started; ++i) peers[i].done.store(1, std::memory_order_release);
+    for (size_t i = 0; i < started; ++i) EXPECT_EQ(0, pthread_join(workers[i], nullptr));
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(0, rc);
+    ASSERT_GE(cpu, 0);
+    EXPECT_TRUE(CPU_ISSET(cpu, &original_));
+    EXPECT_NE(src, cpu);
+}
+
 TEST_F(SchedAffinityFixture, CurrentThreadCanMigrateItself) {
     const int src_cpu = FirstCpu(original_);
     ASSERT_GE(src_cpu, 0);

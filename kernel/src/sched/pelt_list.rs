@@ -42,6 +42,12 @@ pub(super) enum PeltDisposition {
 }
 
 impl PeltList {
+    pub(super) fn contains_only(&self, queue: &Arc<CfsRunQueue>) -> bool {
+        self.head
+            .as_ref()
+            .is_some_and(|node| node.next.is_none() && node.queue.as_ptr() == Arc::as_ptr(queue))
+    }
+
     /// Splice the missing branch in postorder, immediately before its first
     /// listed ancestor. A branch reaching the root goes at the end.
     pub(super) fn register(&mut self, leaf: &Arc<CfsRunQueue>, key: super::QueueKey<'_>) {

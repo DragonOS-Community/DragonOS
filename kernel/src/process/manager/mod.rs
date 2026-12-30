@@ -653,7 +653,7 @@ impl ProcessManager {
                     &prev_pcb,
                     dest_cpu,
                     WakeupFlags::WF_MIGRATED,
-                    &pi_guard.cpus_allowed,
+                    &prev_pcb.sched_info().cpus_allowed_locked(&pi_guard),
                 );
                 // Keep Migrating through activate_task() so the destination
                 // class receives ENQUEUE_MIGRATED and publishes Queued only

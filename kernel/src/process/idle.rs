@@ -61,7 +61,9 @@ impl ProcessManager {
             let rq = &mut rq_guard.locked();
 
             // 在双锁保护下设置 cpus_allowed 和 task_cpu
-            pi_guard.set_cpus_allowed(CpuMask::from_cpu(ProcessorId::new(i)));
+            idle_pcb
+                .sched_info()
+                .set_cpus_allowed_locked(&mut pi_guard, CpuMask::from_cpu(ProcessorId::new(i)));
             idle_pcb.sched_info().set_on_cpu(Some(ProcessorId::new(i)));
             assert!(
                 idle_pcb.sched_info().try_mark_running(),

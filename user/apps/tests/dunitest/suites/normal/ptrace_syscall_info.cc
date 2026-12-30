@@ -29,6 +29,9 @@
 #ifndef PTRACE_SYSCALL
 #define PTRACE_SYSCALL 24
 #endif
+#ifndef PTRACE_SYSEMU
+#define PTRACE_SYSEMU 31
+#endif
 #ifndef PTRACE_SETOPTIONS
 #define PTRACE_SETOPTIONS 0x4200
 #endif
@@ -351,6 +354,46 @@ void VerifySyscallRewrite(unsigned long rewritten_nr,
     ASSERT_TRUE(WIFEXITED(status));
     EXPECT_EQ(0, WEXITSTATUS(status));
     guard.Release();
+}
+
+TEST(PtraceSyscallInfo, SysemuSkipsGetpidAfterContinue) {
+#if !defined(__x86_64__)
+    GTEST_SKIP() << "PTRACE_SYSEMU is x86-specific";
+#else
+    constexpr long kEmulatedPid = 0x12345678;
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        if (ptrace_call(PTRACE_TRACEME, 0, 0, 0) != 0) {
+            _exit(74);
+        }
+        // Avoid a libc signal-mask restore syscall between the stop and getpid.
+        syscall(SYS_kill, getpid(), SIGSTOP);
+        _exit(syscall(SYS_getpid) == kEmulatedPid ? 0 : 75);
+    }
+    ChildGuard guard(child);
+    int status = 0;
+    ASSERT_TRUE(WaitPidUntil(child, &status));
+    ASSERT_TRUE(WIFSTOPPED(status));
+    ASSERT_EQ(SIGSTOP, WSTOPSIG(status));
+    ASSERT_EQ(0, ptrace_call(PTRACE_SYSEMU, child, 0, 0));
+    ASSERT_TRUE(WaitPidUntil(child, &status));
+    ASSERT_TRUE(WIFSTOPPED(status));
+    ASSERT_EQ(SIGTRAP, WSTOPSIG(status));
+
+    user_regs_struct regs = {};
+    ASSERT_EQ(0, ptrace_call(PTRACE_GETREGS, child, 0,
+                             reinterpret_cast<unsigned long>(&regs)));
+    ASSERT_EQ(SYS_getpid, regs.orig_rax);
+    regs.rax = kEmulatedPid;
+    ASSERT_EQ(0, ptrace_call(PTRACE_SETREGS, child, 0,
+                             reinterpret_cast<unsigned long>(&regs)));
+    ASSERT_EQ(0, ptrace_call(PTRACE_CONT, child, 0, 0));
+    ASSERT_TRUE(WaitPidUntil(child, &status));
+    ASSERT_TRUE(WIFEXITED(status));
+    guard.Release();
+    EXPECT_EQ(0, WEXITSTATUS(status));
+#endif
 }
 
 TEST(PtraceSyscallInfo, MinusOneSentinelPreservesTracerResult) {

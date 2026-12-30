@@ -250,6 +250,34 @@ void* sibling_exec_thread(void* arg) {
 
 }  // namespace
 
+TEST(SchedProcessExitTp, RecordsFinalTaskNameAndPid) {
+    const auto root = "/tmp/exit_trace_" + std::to_string(getpid());
+    ASSERT_EQ(0, mkdir(root.c_str(), 0755));
+    DebugfsMount guard(root.c_str());
+    ASSERT_TRUE(mount_debugfs(root.c_str()));
+    guard.mark_mounted();
+    const auto trace = root + "/tracing/trace";
+    const auto enable = root + "/tracing/events/sched/sched_process_exit/enable";
+    ASSERT_TRUE(write_file(trace.c_str(), "0"));
+    ASSERT_TRUE(write_file(enable.c_str(), "1"));
+    guard.arm_enable(enable.c_str());
+
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        _exit(prctl(PR_SET_NAME, "exit comm check", 0, 0, 0) == 0 ? 0 : 1);
+    }
+    int status;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(0, WEXITSTATUS(status));
+    ASSERT_TRUE(write_file(enable.c_str(), "0"));
+
+    const auto records = read_all(trace.c_str());
+    const auto fields = "comm=exit comm check pid=" + std::to_string(child) + " prio=";
+    EXPECT_NE(std::string::npos, records.find(fields)) << records;
+}
+
 TEST(SyscallTracepoint, SavedCmdlinesKeepsLatestNameAcrossShortReads) {
     char root[128] = {};
     snprintf(root, sizeof(root), "/tmp/saved_comm_%d", getpid());

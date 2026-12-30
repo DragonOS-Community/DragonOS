@@ -19,6 +19,29 @@ pub use events::tracing_events_manager;
 const TRACE_MODE_READ: InodeMode = InodeMode::from_bits_truncate(0o440);
 const TRACE_MODE_WRITE: InodeMode = InodeMode::from_bits_truncate(0o640);
 
+/// Match decimal kstrtoul_from_user: sign, binary-width digits and newline.
+fn parse_trace_ulong(buf: &[u8]) -> Result<usize, SystemError> {
+    let input = &buf[..buf.len().min(usize::BITS as usize + 2)];
+    let input = input.split(|&b| b == 0).next().unwrap_or_default();
+    let input = input.strip_suffix(b"\n").unwrap_or(input);
+    let digits = input.strip_prefix(b"+").unwrap_or(input);
+    if digits.is_empty() {
+        return Err(SystemError::EINVAL);
+    }
+
+    let mut value = 0usize;
+    for &byte in digits {
+        if !byte.is_ascii_digit() {
+            return Err(SystemError::EINVAL);
+        }
+        value = value
+            .checked_mul(10)
+            .and_then(|n| n.checked_add((byte - b'0') as usize))
+            .ok_or(SystemError::ERANGE)?;
+    }
+    Ok(value)
+}
+
 static mut TRACING_ROOT_INODE: Option<Arc<KernFSInode>> = None;
 
 static TRACE_RAW_PIPE: SpinLock<crate::tracepoint::TracePipeRaw> =

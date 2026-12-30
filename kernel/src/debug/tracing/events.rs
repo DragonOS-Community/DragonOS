@@ -42,10 +42,12 @@ impl KernFSCallback for EnableCallBack {
     ) -> Result<usize, SystemError> {
         let pri_data = data.private_data().as_ref().unwrap();
         let tracepoint = pri_data.debugfs_tracepoint().unwrap();
-        if buf.is_empty() {
-            return Err(SystemError::EINVAL);
-        }
-        tracepoint.enable_file().write(buf[0] as _)?;
+        let enabled = match super::parse_trace_ulong(buf)? {
+            0 => false,
+            1 => true,
+            _ => return Err(SystemError::EINVAL),
+        };
+        tracepoint.enable_file().write(enabled)?;
         Ok(buf.len())
     }
 

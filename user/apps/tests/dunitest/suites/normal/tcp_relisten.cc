@@ -202,7 +202,9 @@ TEST_P(TcpRelisten, StoppingListenerResetsUnacceptedPeers) {
         else
             reinterpret_cast<sockaddr_in*>(&address)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         const int peers[] = {Connect(), Connect()};
-        for (int peer : peers) ASSERT_EQ(1, send(peer, "x", 1, MSG_NOSIGNAL));
+        // The idle peer must receive an active notification without sending a
+        // retransmission. The other peer leaves a byte queued at the receiver.
+        ASSERT_EQ(1, send(peers[1], "x", 1, MSG_NOSIGNAL));
         pollfd ready{listener, POLLIN, 0};
         ASSERT_EQ(1, poll(&ready, 1, 2000));
         ASSERT_NE(0, ready.revents & POLLIN);

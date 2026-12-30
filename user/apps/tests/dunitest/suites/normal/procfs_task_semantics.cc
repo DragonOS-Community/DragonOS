@@ -245,10 +245,8 @@ bool Contains(const std::vector<std::string>& v, const std::string& needle) {
     return std::find(v.begin(), v.end(), needle) != v.end();
 }
 
-// RAII wrapper around PR_SET_NAME. The comm shows up verbatim in the first line
-// of /proc/<pid>/status and in /proc/<pid>/stat, so changing it between two
-// reads is a deterministic way to make a record grow without depending on
-// timing.
+// RAII wrapper around PR_SET_NAME. The comm appears in both status and stat,
+// so a rename between reads can grow the record independently of timing.
 class CommGuard {
 public:
     explicit CommGuard(const char* name) {
@@ -1248,6 +1246,20 @@ TEST(ProcfsTaskSemantics, CommRenamesOnlyTheAddressedThread) {
     text.clear();
     ASSERT_TRUE(ReadWholePath(StatusPath(getpid(), "comm"), &text, &err)) << strerror(err);
     EXPECT_EQ("comm-leader\n", text);
+}
+
+TEST(ProcfsTaskSemantics, StatusEscapesAndStatPreservesTaskNameBytes) {
+    constexpr char name[16] = "raw)\\\n\xff\tZ";
+    CommGuard guard(name);
+    std::string text;
+    int err = 0;
+    ASSERT_TRUE(ReadWholePath("/proc/self/status", &text, &err)) << strerror(err);
+    EXPECT_EQ("Name:\traw)\\\\\\n\xff\tZ\n", text.substr(0, text.find('\n') + 1));
+
+    text.clear();
+    ASSERT_TRUE(ReadWholePath("/proc/self/stat", &text, &err)) << strerror(err);
+    const std::string prefix = std::to_string(getpid()) + " (" + name + ") ";
+    EXPECT_EQ(prefix, text.substr(0, prefix.size()));
 }
 
 TEST(ProcfsTaskSemantics, CommWriteRejectsAnotherProcess) {

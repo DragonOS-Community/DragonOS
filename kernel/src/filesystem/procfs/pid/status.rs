@@ -56,11 +56,14 @@ impl StatusFileOps {
     fn generate_status_content(&self, user_ns: &UserNamespace) -> Result<Vec<u8>, SystemError> {
         let pcb = self.target.task().ok_or(SystemError::ESRCH)?;
         let view_pid_ns = self.target.view_pid_ns();
-        let mut pdata = Vec::new();
+        let mut name_buf = [0; super::PROC_KTHREAD_NAME_MAX];
 
         let (name, fd_table) = {
             let basic = pcb.basic();
-            (basic.name().to_string(), basic.try_fd_table())
+            (
+                super::snapshot_task_name(&pcb, &basic, &mut name_buf),
+                basic.try_fd_table(),
+            )
         };
 
         let sched_info_guard = pcb.sched_info();
@@ -85,8 +88,16 @@ impl StatusFileOps {
         let start_time = pcb.sched_info().sched_entity.exec_start();
         let tty = { pcb.sig_info_irqsave().tty() };
 
-        // Name
-        pdata.append(&mut format!("Name:\t{}", name).as_bytes().to_owned());
+        // Linux escapes only newline and backslash in the status Name field.
+        let mut pdata = Vec::with_capacity(b"Name:\t".len() + 2 * name.len());
+        pdata.extend_from_slice(b"Name:\t");
+        for &byte in name {
+            match byte {
+                b'\n' => pdata.extend_from_slice(b"\\n"),
+                b'\\' => pdata.extend_from_slice(b"\\\\"),
+                other => pdata.push(other),
+            }
+        }
 
         pdata.extend_from_slice(b"\nState:\t");
         pdata.extend_from_slice(super::linux_task_state(state).as_bytes());

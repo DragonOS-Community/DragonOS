@@ -102,12 +102,7 @@ impl FileOps for CommFileOps {
     ) -> Result<usize, SystemError> {
         proc_snapshot_operation(operation, data, || {
             let task = self.target.task().ok_or(SystemError::ESRCH)?;
-            // proc_task_name() permits longer diagnostic names for kernel threads.
-            let limit = if task.is_kthread() {
-                63
-            } else {
-                TASK_COMM_LEN - 1
-            };
+            let limit = super::proc_task_name_limit(&task);
             let mut record = Vec::new();
             record
                 .try_reserve_exact(limit + 1)

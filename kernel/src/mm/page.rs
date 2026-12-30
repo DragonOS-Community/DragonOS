@@ -4269,24 +4269,34 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
         level: usize,
         account: Option<&Arc<ObjectAccount>>,
     ) -> Result<Option<PageTable<Arch>>, ChargeFailure> {
-        self.try_allocate_table_with(virt, level, |mapper| mapper.allocate_owned_table(account))
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        if self.supervisor_root.is_some() && !virt.check_user() {
+            return Ok(None);
+        }
+        let Some(parent) = self.get_table(virt, level + 1) else {
+            return Ok(None);
+        };
+        self.try_child_table_with(&parent, virt, |mapper| mapper.allocate_owned_table(account))
     }
 
-    /// Look up or create the child table without erasing physical allocation
-    /// failures. Fork can reclaim only after dropping the unpublished mm.
+    /// Walk once from the owned user root, charging only missing tables.
+    /// Preserve physical allocation failures for recovery outside the mm lock.
     ///
     /// # Safety
-    /// The caller exclusively owns the child hierarchy and has excluded
-    /// large leaves in the range being copied.
-    pub(crate) unsafe fn try_fork_leaf_table(
+    /// The caller must exclude table edits until it is done with the leaf table.
+    pub(crate) unsafe fn try_user_leaf_table(
         &mut self,
         virt: VirtAddr,
         creator: &Arc<ObjectAccount>,
     ) -> Result<PageTable<Arch>, MemoryAllocationError> {
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        if self.supervisor_root.is_some() && !virt.check_user() {
+            return Err(SystemError::EFAULT.into());
+        }
         let mut table = self.table();
         while table.level() != 0 {
             table = self
-                .try_allocate_table_with(virt, table.level() - 1, |mapper| {
+                .try_child_table_with(&table, virt, |mapper| {
                     mapper
                         .try_allocate_owned_table(Some(creator), |a| a.allocate_table_frame())
                         .map(Some)
@@ -4296,26 +4306,27 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
         Ok(table)
     }
 
-    unsafe fn try_allocate_table_with<E>(
+    unsafe fn try_child_table_with<E>(
         &mut self,
+        table: &PageTable<Arch>,
         virt: VirtAddr,
-        level: usize,
         allocate: impl FnOnce(&mut Self) -> Result<Option<PhysAddr>, E>,
     ) -> Result<Option<PageTable<Arch>>, E> {
-        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
-        if self.supervisor_root.is_some() && !virt.check_user() {
-            return Ok(None);
-        }
-        let Some(table) = self.get_table(virt, level + 1) else {
-            return Ok(None);
-        };
         let Some(i) = table.index_of(virt) else {
             return Ok(None);
         };
-        if let Some(existing) = table.next_level_table(i) {
-            return Ok(Some(existing));
+        let Some(entry) = table.entry(i) else {
+            return Ok(None);
+        };
+        if let Ok(phys) = entry.address() {
+            if Arch::entry_is_leaf(table.level(), entry.flags().data()) {
+                return Ok(None);
+            }
+            return Ok(table
+                .entry_base(i)
+                .map(|base| PageTable::new(base, phys, table.level() - 1)));
         }
-        if !table.entry(i).is_some_and(|entry| entry.empty()) {
+        if !entry.empty() {
             return Ok(None);
         }
         let Some(frame) = allocate(self)? else {
@@ -4326,7 +4337,7 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
         let flags: EntryFlags<Arch> =
             EntryFlags::new_page_table(virt.kind() == PageTableKind::User);
 
-        self.set_mapping_entry(&table, i, PageEntry::new(frame, flags));
+        self.set_mapping_entry(table, i, PageEntry::new(frame, flags));
         Ok(table.next_level_table(i))
     }
 

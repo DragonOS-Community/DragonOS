@@ -253,7 +253,7 @@ impl InnerAddressSpace {
                             let child = match &child_table {
                                 Some(child) => child,
                                 None => child_table.insert(unsafe {
-                                    new_mapper.try_fork_leaf_table(current, creator)?
+                                    new_mapper.try_user_leaf_table(current, creator)?
                                 }),
                             };
                             unsafe { child.install_leaf(index, phys, child_flags) };

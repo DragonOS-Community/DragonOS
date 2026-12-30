@@ -1,4 +1,4 @@
-#include <gtest/gtest.h>
+#include "rtnetlink_route_test_support.h"
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -385,6 +385,53 @@ TEST_P(TcpRelisten, ShrinkAfterLastPendingResetKeepsListening) {
         fds.push_back(child);
     }
     AcceptAndExchange(Connect());
+}
+
+TEST(TcpStoppedListener, ConnectUsesRetainedIpv6SourceForRouteLookup) {
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        auto check = [] {
+            ASSERT_EQ(0, unshare(CLONE_NEWNET));
+            FdGuard route(OpenRouteSocket());
+            ASSERT_GE(route.Get(), 0);
+            const unsigned lo = if_nametoindex("lo");
+            ASSERT_NE(0u, lo);
+            ASSERT_EQ(0, SetLinkUp(route.Get(), lo, true, 1));
+            constexpr auto add = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
+            constexpr char source[] = "fd00:3411::1";
+            ASSERT_EQ(0, SendIpv6AddrRequest(route.Get(), RTM_NEWADDR, add, lo, source, 64, 2));
+            const Ipv6SourcePrefix prefix{"fd00:3411::", 64};
+            ASSERT_EQ(0, SendIpv6RouteRequest(route.Get(), RTM_NEWROUTE, add, "2001:db8:3411::",
+                                             64, lo, RT_SCOPE_UNIVERSE, 3, nullptr, 0, nullptr, prefix));
+            sockaddr_in6 remote{};
+            remote.sin6_family = AF_INET6;
+            remote.sin6_port = htons(4040);
+            ASSERT_EQ(1, inet_pton(AF_INET6, "2001:db8:3411::10", &remote.sin6_addr));
+            for (bool matches : {false, true}) {
+                const char* addr = matches ? source : "::1";
+                SCOPED_TRACE(addr);
+                FdGuard sock(socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0));
+                ASSERT_GE(sock.Get(), 0);
+                sockaddr_in6 local{};
+                local.sin6_family = AF_INET6;
+                ASSERT_EQ(1, inet_pton(AF_INET6, addr, &local.sin6_addr));
+                ASSERT_EQ(0, bind(sock.Get(), reinterpret_cast<sockaddr*>(&local), sizeof(local)));
+                ASSERT_EQ(0, listen(sock.Get(), 1));
+                ASSERT_EQ(0, shutdown(sock.Get(), SHUT_RD));
+                // The ephemeral port was released, but the bound source still
+                // decides whether the source-specific route can start a SYN.
+                ASSERT_EQ(-1, connect(sock.Get(), reinterpret_cast<sockaddr*>(&remote), sizeof(remote)));
+                EXPECT_EQ(matches ? EINPROGRESS : ENETUNREACH, errno);
+            }
+        };
+        check();
+        _exit(testing::Test::HasFailure() ? 1 : 0);
+    }
+    int status = 0;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(0, WEXITSTATUS(status));
 }
 
 std::string DomainName(const testing::TestParamInfo<int>& info) {

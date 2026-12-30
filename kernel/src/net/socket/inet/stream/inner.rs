@@ -434,18 +434,14 @@ impl Init {
                         Err(err) => return Err((Self::Unbound((socket, previous_name)), err)),
                     };
                     socket.set_bound_device(NonZeroU32::new(device_binding.ifindex() as u32));
-                    let target = match socket::inet::common::tcp_connect_target(
-                        &remote_endpoint.addr,
+                    let (source, cookie) = match socket::inet::common::tcp_connect_target(
+                        remote_endpoint.addr,
                         netns,
                         device,
+                        previous_name.addr,
                     ) {
                         Ok(target) => target,
                         Err(err) => return Err((Self::Unbound((socket, previous_name)), err)),
-                    };
-                    let source = if previous_name.addr.is_unspecified() {
-                        target.local_addr
-                    } else {
-                        previous_name.addr
                     };
                     let bound = match super::bound::TcpBound::new(socket, netns.clone()) {
                         Ok(bound) => bound,
@@ -468,7 +464,7 @@ impl Init {
                     };
                     reservation.address_locked = !previous_name.addr.is_unspecified();
                     let local = smoltcp::wire::IpEndpoint::new(source, reservation.port);
-                    (bound, local, reservation, target.route_cookie)
+                    (bound, local, reservation, cookie)
                 }
             };
             match Self::connect_bound(
@@ -527,10 +523,12 @@ impl Init {
         let device_binding = &owner.device_binding;
         if local.addr.is_unspecified() {
             let device = device_binding.resolve_iface(netns)?;
-            let target =
-                socket::inet::common::tcp_connect_target(&remote_endpoint.addr, netns, device)?;
-            local.addr = target.local_addr;
-            route_cookie = target.route_cookie;
+            (local.addr, route_cookie) = socket::inet::common::tcp_connect_target(
+                remote_endpoint.addr,
+                netns,
+                device,
+                local.addr,
+            )?;
         }
         // The notification slot is already published. Keep the port
         // observer and the first visible SYN in the same transaction.

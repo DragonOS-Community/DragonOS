@@ -241,7 +241,11 @@ jobs:
           DRAGONOS_QEMU_SNAPSHOT: "1"
           DUNITEST_GTEST_FILTER: GlobalReclaim.CleanCacheRemainsReclaimableWhenPreparationCannotAllocate
         run: |
-          make run-dunit DUNITEST_PATTERN=global_reclaim
+          scratch=$(mktemp)
+          trap 'rm -f -- "$scratch"' EXIT
+          truncate -s 256M "$scratch"
+          mkfs.ext4 -qF "$scratch"
+          DUNITEST_EXT4_SCRATCH_IMAGE="$scratch" make run-dunit DUNITEST_PATTERN=global_reclaim
           mv serial_opt.txt serial_reclaim.txt
           grep -aF "[       OK ] $DUNITEST_GTEST_FILTER (" serial_reclaim.txt
 

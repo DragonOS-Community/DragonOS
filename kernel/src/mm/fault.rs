@@ -662,6 +662,47 @@ impl<'a> PageFaultMessage<'a> {
     }
 }
 
+const FAULT_AROUND_PAGES: usize = 16;
+
+// PVM pays a hypercall per invalidation. Stage only fresh entries in one
+// existing leaf under the page-table edit lock. Keep each cache page pinned
+// from rmap attachment through publication, including across cache misses.
+#[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+struct FaultWindow {
+    table: super::page::PageTable<MMArch>,
+    first: usize,
+    pending: [Option<(PhysAddr, PageCachePagePin)>; FAULT_AROUND_PAGES],
+    count: usize,
+}
+
+#[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+impl FaultWindow {
+    // All slots are known empty and stable under the caller's edit lock.
+    // Nothing after attaching an rmap can fail or require a new page table.
+    unsafe fn publish(&self, mm: &Arc<AddressSpace>, addr: VirtAddr, flags: EntryFlags<MMArch>) {
+        use crate::{arch::CurrentIrqArch, exception::InterruptArch};
+
+        // Stay on this CPU between checking the installed roots and flushing.
+        // Cache lookups, rmap locks and pin drops stay outside this section.
+        let irq = CurrentIrqArch::save_and_disable_irq();
+        let pair = self.count > 1
+            && crate::mm::tlb::tlb_state_local_mut().loaded_is(mm)
+            && mm.has_installed_root_pair();
+        for (offset, slot) in self.pending.iter().enumerate() {
+            let Some((phys, _)) = slot else { continue };
+            self.table.install_leaf(self.first + offset, *phys, flags);
+            if !pair {
+                MMArch::invalidate_page(addr + (offset << MMArch::PAGE_SHIFT));
+            }
+        }
+        if pair {
+            MMArch::invalidate_current_pair();
+        }
+        drop(irq);
+        mm.account_present_pages_add(self.count);
+    }
+}
+
 /// 缺页中断处理结构体
 pub struct PageFaultHandler;
 
@@ -1424,11 +1465,9 @@ impl PageFaultHandler {
 
         let vma_pages_count = (vma_region.end() - vma_region.start()) >> MMArch::PAGE_SHIFT;
 
-        let fault_around_page_number = 16;
-
         // 开始位置不能超出当前pte和vma头部
         let from_pte = max(
-            align_down(pte_pgoff, fault_around_page_number),
+            align_down(pte_pgoff, FAULT_AROUND_PAGES),
             pte_pgoff - min(vm_pgoff, pte_pgoff),
         );
 
@@ -1437,7 +1476,7 @@ impl PageFaultHandler {
         // 2.最大pte(512)
         // 3.vma结束位置(pte_pgoff + (vma_pages_count - vm_pgoff)计算出vma结束页号对当前pte开头的偏移)
         let to_pte = min(
-            from_pte + fault_around_page_number,
+            from_pte + FAULT_AROUND_PAGES,
             min(
                 MMArch::PAGE_ENTRY_NUM,
                 pte_pgoff + (vma_pages_count - vm_pgoff),
@@ -1513,11 +1552,54 @@ impl PageFaultHandler {
         let addr = region_start + ((start_pgoff - backing_page_offset) << MMArch::PAGE_SHIFT);
         drop(vma_guard);
 
+        let mut flags = entry_flags;
+        if is_private_file_vma || vma_flags.contains(VmFlags::VM_SHARED | VmFlags::VM_WRITE) {
+            flags = flags.set_write(false);
+        }
+
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        let mut window = {
+            let len = end_pgoff - start_pgoff;
+            if (2..=FAULT_AROUND_PAGES).contains(&len)
+                && addr.check_aligned(MMArch::PAGE_SIZE)
+                && addr.check_user()
+                && flags.has_user()
+                && !flags.has_flag(MMArch::ENTRY_FLAG_GLOBAL)
+            {
+                let last = addr + ((len - 1) << MMArch::PAGE_SHIFT);
+                match mapper.base_page_table(addr) {
+                    Ok(Some(table)) if last.check_user() && table.index_of(last).is_some() => {
+                        Some(FaultWindow {
+                            first: table.index_of(addr).expect("validated leaf"),
+                            table,
+                            pending: [const { None }; FAULT_AROUND_PAGES],
+                            count: 0,
+                        })
+                    }
+                    // Fault-around never splits a large mapping.
+                    Err(_) => return VmFaultReason::empty(),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        };
         for pgoff in start_pgoff..end_pgoff {
             let address =
                 VirtAddr::new(addr.data() + ((pgoff - start_pgoff) << MMArch::PAGE_SHIFT));
             // Fault-around must leave every nonempty PTE to its own fault path.
-            if mapper.get_entry(address, 0).is_some() {
+            #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+            let occupied = match &window {
+                Some(batch) => !batch
+                    .table
+                    .entry(batch.first + (pgoff - start_pgoff))
+                    .expect("validated window")
+                    .empty(),
+                None => mapper.get_entry(address, 0).is_some(),
+            };
+            #[cfg(not(all(target_arch = "x86_64", feature = "pvm")))]
+            let occupied = mapper.get_entry(address, 0).is_some();
+            if occupied {
                 continue;
             }
             if let Some(page_pin) = page_cache.manager().peek_page_pinned(pgoff) {
@@ -1529,12 +1611,13 @@ impl PageFaultHandler {
                 let phys = page.phys_address();
                 drop(page_guard);
 
-                let mut flags = entry_flags;
-                if is_private_file_vma || vma_flags.contains(VmFlags::VM_SHARED | VmFlags::VM_WRITE)
-                {
-                    flags = flags.set_write(false);
-                }
                 Self::attach_fault_mapped_page(&page, &vma, address, mlocked);
+                #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+                if let Some(batch) = &mut window {
+                    batch.pending[pgoff - start_pgoff] = Some((phys, page_pin));
+                    batch.count += 1;
+                    continue;
+                }
                 match mapper.try_map_phys(address, phys, flags, Some(&pfm.creator_object)) {
                     Ok(Some(flush)) => {
                         flush.flush();
@@ -1548,6 +1631,11 @@ impl PageFaultHandler {
                     }
                 }
             }
+        }
+
+        #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+        if let Some(batch) = window.as_ref().filter(|batch| batch.count != 0) {
+            batch.publish(&mm, addr, flags);
         }
         VmFaultReason::empty()
     }

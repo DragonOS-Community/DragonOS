@@ -107,6 +107,10 @@ impl Clocksource for Acpipm {
         return CycleNum::new(acpi_pm_read());
     }
 
+    fn current_flags(&self) -> ClocksourceFlags {
+        self.0.lock_irqsave().data.flags
+    }
+
     fn clocksource_data(&self) -> ClocksourceData {
         let inner = self.0.lock_irqsave();
         return inner.data.clone();

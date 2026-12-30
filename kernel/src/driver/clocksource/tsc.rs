@@ -62,6 +62,10 @@ impl Clocksource for TscClocksource {
         CycleNum::new(CurrentTimeArch::get_cycles() as u64)
     }
 
+    fn current_flags(&self) -> ClocksourceFlags {
+        self.0.lock_irqsave().data.flags
+    }
+
     fn clocksource_data(&self) -> ClocksourceData {
         let inner = self.0.lock_irqsave();
         inner.data.clone()

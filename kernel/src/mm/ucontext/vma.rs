@@ -40,7 +40,15 @@ fn collect_unmap_batch<'a>(
 /// registry/Page guards have gone. No allocation is needed for the batch.
 struct UnmappedPage {
     page: Arc<Page>,
-    retired: Option<crate::mm::page::retirement::RetiredPageOwners>,
+    retired: Retirement,
+}
+
+enum Retirement {
+    StillMapped,
+    Detached {
+        _owners: crate::mm::page::retirement::RetiredPageOwners,
+    },
+    Retry,
 }
 
 /// Classification of a present user PTE in a VMA.
@@ -376,9 +384,21 @@ impl LockedVMA {
                 && old_flags.has_flag(MMArch::ENTRY_FLAG_ACCESSED)
                 && matches!(guard.page_type(), PageType::File(_));
             guard.remove_vma(self);
-            let retired = crate::mm::page::retirement::try_detach_unmapped_page_with_manager(
-                &page, &mut guard, manager,
-            );
+            // The final rmap remover owns retirement. Keep our own TLB pin
+            // even if another CPU removes that mapping immediately.
+            let retired = if matches!(guard.page_type(), PageType::Normal)
+                && guard.map_count() != 0
+                && !guard.flags().contains(PageFlags::PG_UNEVICTABLE)
+            {
+                Retirement::StillMapped
+            } else {
+                match crate::mm::page::retirement::try_detach_unmapped_page_with_manager(
+                    &page, &mut guard, manager,
+                ) {
+                    Some(owners) => Retirement::Detached { _owners: owners },
+                    None => Retirement::Retry,
+                }
+            };
             (accessed_file, retired)
         };
         // The caller holds PageManager. Drop the Page guard before acquiring
@@ -426,36 +446,43 @@ impl LockedVMA {
             let mut used = 0;
             {
                 let mut page_manager_guard = page_manager_lock();
-                for (index, &(virt, _)) in batch.iter().enumerate() {
-                    // A later present entry in the same leaf table keeps the
-                    // entire path nonempty. Always check at a batch boundary.
-                    let leaf_span = MMArch::PAGE_SIZE * MMArch::PAGE_ENTRY_NUM;
-                    let check_parents = batch
-                        .get(index + 1)
-                        .is_none_or(|(next, _)| next.data() / leaf_span != virt.data() / leaf_span);
-                    let (paddr, old_flags, flush) =
-                        unsafe { mapper.unmap_phys_gather(virt, check_parents, tlb) }
-                            .expect("Failed to unmap, beacuse of some page is not mapped");
-
-                    // Remove the current VMA from anon_vma
-                    let PresentPfn::Managed(page_arc) =
-                        Self::classify_present_pfn(&page_manager_guard, paddr, vm_flags)
-                    else {
-                        unsafe { flush.ignore() };
+                let span = MMArch::PAGE_SIZE * MMArch::PAGE_ENTRY_NUM;
+                for group in batch.chunk_by(|a, b| a.0.data() / span == b.0.data() / span) {
+                    // The last mapping pins this leaf until we return to the
+                    // normal teardown path for that entry.
+                    let mut leaf = None;
+                    for (pos, &(virt, _)) in group.iter().enumerate() {
+                        let (paddr, old_flags) = if pos + 1 == group.len() {
+                            let (phys, flags, flush) =
+                                unsafe { mapper.unmap_phys_gather(virt, true, tlb) }
+                                    .expect("collected mapping");
+                            unsafe { flush.ignore() };
+                            (phys, flags)
+                        } else {
+                            let table = leaf.get_or_insert_with(|| unsafe {
+                                mapper
+                                    .base_page_table(virt)
+                                    .expect("base mapping")
+                                    .expect("pinned table")
+                            });
+                            let index = table.index_of(virt).expect("address in leaf");
+                            unsafe { table.clear_leaf(index) }.expect("collected mapping")
+                        };
                         tlb.accumulate_range(virt);
-                        continue;
-                    };
-                    pending[used] = Some(self.unmap_managed_page(
-                        page_arc,
-                        old_flags,
-                        allow_recency,
-                        &mut page_manager_guard,
-                    ));
-                    used += 1;
-
-                    // Local PTE cleared; no immediate invlpg. Final TLB invalidation is performed uniformly by MmuGather.
-                    unsafe { flush.ignore() };
-                    tlb.accumulate_range(virt);
+                        // Remove the current VMA from anon_vma
+                        let PresentPfn::Managed(page_arc) =
+                            Self::classify_present_pfn(&page_manager_guard, paddr, vm_flags)
+                        else {
+                            continue;
+                        };
+                        pending[used] = Some(self.unmap_managed_page(
+                            page_arc,
+                            old_flags,
+                            allow_recency,
+                            &mut page_manager_guard,
+                        ));
+                        used += 1;
+                    }
                 }
             }
             Self::retire_unmapped_batch(&mut pending[..used], mm.as_ref(), tlb);
@@ -574,7 +601,7 @@ impl LockedVMA {
         tlb: &mut MmuGather<'_>,
     ) {
         for entry in pages.iter().flatten() {
-            if entry.retired.is_none() {
+            if matches!(entry.retired, Retirement::Retry) {
                 InnerAddressSpace::remove_page_unevictable_if_unneeded(&entry.page);
             }
         }
@@ -583,7 +610,7 @@ impl LockedVMA {
         }
         for slot in pages {
             let UnmappedPage { page, retired } = slot.take().expect("filled unmap batch slot");
-            if retired.is_none() {
+            if matches!(retired, Retirement::Retry) {
                 crate::mm::page::retire_unmapped_page(&page);
             }
             // This transaction keeps its own pin even if another MM removes

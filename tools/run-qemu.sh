@@ -16,6 +16,7 @@
 # - DUNITEST_GTEST_FILTER: GoogleTest case filter for dunitest guests
 # - DUNITEST_EXPECT_CPU_TOPOLOGY: expected sockets x cores x threads (e.g. 2x2x2)
 # - DRAGONOS_QEMU_CPU_MODEL: override the x86 QEMU CPU model
+# - DRAGONOS_QEMU_MEMORY: guest RAM size (QEMU -m syntax, default 2G)
 # - DRAGONOS_QEMU_SMP: 覆盖 vCPU 拓扑，例如 1,cores=1,threads=1,sockets=1
 # - DRAGONOS_QEMU_SERIAL_SOCKET: nographic 模式下使用独立 Unix socket 承载 guest virtconsole
 # - DRAGONOS_QEMU_CONSOLE_TERM: x86_64 nographic 控制台使用的 guest terminfo 名称
@@ -130,7 +131,7 @@ QEMU=$(which qemu-system-${ARCH})
 QEMU_DISK_IMAGE="${DRAGONOS_QEMU_DISK_IMAGE:-../bin/${DISK_NAME}}"
 QEMU_EXT4_DISK_IMAGE="../bin/${EXT4_DISK_NAME}"
 QEMU_FAT_DISK_IMAGE="../bin/${FAT_DISK_NAME}"
-QEMU_MEMORY="2G"
+QEMU_MEMORY="${DRAGONOS_QEMU_MEMORY:-2G}"
 PMEM_IMAGE_PATH="${PMEM_IMAGE_PATH:-}"
 PMEM_SIZE="${PMEM_SIZE:-}"
 QEMU_ENABLE_PMEM="${QEMU_ENABLE_PMEM:-false}"

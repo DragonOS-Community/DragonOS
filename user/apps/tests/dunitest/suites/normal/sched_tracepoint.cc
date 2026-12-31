@@ -811,6 +811,23 @@ class PerfTracepoint : public testing::Test {
     }
 };
 
+TEST_F(PerfTracepoint, EnableValidatesTheWholeValue) {
+    const auto path = root + "/tracing/events/sched/sched_process_exec/enable";
+    mount.arm_enable(path.c_str());
+    const int fd = open(path.c_str(), O_WRONLY);
+    ASSERT_GE(fd, 0);
+    EXPECT_EQ(-1, write(fd, "10", 2));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ("0\n", read_all(path.c_str()));
+    EXPECT_EQ(4, write(fd, "+01\n", 4));
+    EXPECT_EQ(-1, write(fd, "0x", 2));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(-1, write(fd, "18446744073709551616", 20));
+    EXPECT_EQ(ERANGE, errno);
+    EXPECT_EQ("1\n", read_all(path.c_str()));
+    close(fd);
+}
+
 TEST_F(PerfTracepoint, ScopeAndCredentials) {
     const int own = Open(syscall(SYS_gettid), -1);
     ASSERT_GE(own, 0) << strerror(errno);

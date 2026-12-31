@@ -314,17 +314,7 @@ impl KernFSCallback for SavedCmdlinesSizeCallBack {
     ) -> Result<usize, SystemError> {
         // Linux bounds saved_cmdlines_size by PID_MAX_DEFAULT.
         const MAX_ENTRIES: usize = 32_768;
-        // Match kstrtoul_from_user's bounded input and optional final newline.
-        let input = &buf[..buf.len().min(usize::BITS as usize + 2)];
-        let input = input.split(|&b| b == 0).next().unwrap_or_default();
-        let input = input.strip_suffix(b"\n").unwrap_or(input);
-        let max_record = core::str::from_utf8(input)
-            .map_err(|_| SystemError::EINVAL)?
-            .parse::<usize>()
-            .map_err(|err| match err.kind() {
-                core::num::IntErrorKind::PosOverflow => SystemError::ERANGE,
-                _ => SystemError::EINVAL,
-            })?;
+        let max_record = super::parse_trace_ulong(buf)?;
         if !(1..=MAX_ENTRIES).contains(&max_record) {
             return Err(SystemError::EINVAL);
         }

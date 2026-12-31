@@ -91,9 +91,9 @@ The principal current consumer of text patching is the tracepoint static key. Mu
 ```mermaid
 stateDiagram-v2
     [*] --> Disabled
-    Disabled --> Enabled: first consumer enables; transaction succeeds
+    Disabled --> Enabled: first consumer enables#59; transaction succeeds
     Enabled --> Enabled: add a consumer or remove a non-final consumer
-    Enabled --> Disabled: final consumer releases; transaction succeeds
+    Enabled --> Disabled: final consumer releases#59; transaction succeeds
 ```
 
 Reference state changes only after text patching succeeds. If the switch fails, the prior consumer, callback, and instruction states remain intact.

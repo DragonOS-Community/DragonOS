@@ -2885,12 +2885,30 @@ impl<Arch: MemoryManagementArch> PageTable<Arch> {
         return Some(PageEntry::from_usize(Arch::read::<usize>(entry_virt)));
     }
 
-    unsafe fn has_present_entries(&self) -> bool {
+    unsafe fn has_present_entries(&self, cleared: usize) -> bool {
+        // Unmaps usually walk a contiguous range. An adjacent mapping proves
+        // the table is still live without scanning its entire empty prefix.
+        if self.entry(cleared + 1).is_some_and(|entry| entry.present())
+            || (cleared != 0 && self.entry(cleared - 1).is_some_and(|entry| entry.present()))
+        {
+            return true;
+        }
+
         let address = self.virt();
-        (0..Arch::PAGE_ENTRY_NUM).any(|index| {
+        let present = |index: usize| {
             let entry = Arch::read::<usize>(address.add(index * Arch::PAGE_ENTRY_SIZE));
             PageEntry::<Arch>::from_usize(entry).present()
-        })
+        };
+        // Empty tables need a full scan. Test several independent entries per
+        // branch without combining architecture-specific flag encodings.
+        let mut i = 0;
+        while i + 4 <= Arch::PAGE_ENTRY_NUM {
+            if present(i) | present(i + 1) | present(i + 2) | present(i + 3) {
+                return true;
+            }
+            i += 4;
+        }
+        (i..Arch::PAGE_ENTRY_NUM).any(present)
     }
 
     /// # Safety
@@ -4831,7 +4849,7 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
             #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
             None,
         )
-        .map(|(paddr, flags)| {
+        .map(|((paddr, flags), _)| {
             (
                 paddr,
                 flags,
@@ -4858,7 +4876,7 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
             user_tables: self.user_tables.as_mut(),
             detached: DetachedUserTables::new(),
         };
-        let (phys, flags) = unmap_phys_inner(
+        let ((phys, flags), _) = unmap_phys_inner(
             virt,
             &table,
             unmap_parents,
@@ -4968,6 +4986,7 @@ struct UnmapTableCleanup<'a> {
 /// ## 返回值
 ///
 /// 如果取消成功，返回被取消映射的页表项的：【物理地址】和【flags】，否则返回None
+/// Return the removed leaf and the slot cleared in this table, if any.
 unsafe fn unmap_phys_inner<Arch: MemoryManagementArch>(
     vaddr: VirtAddr,
     table: &PageTable<Arch>,
@@ -4975,18 +4994,18 @@ unsafe fn unmap_phys_inner<Arch: MemoryManagementArch>(
     allocator: &mut impl FrameAllocator,
     cleanup: &mut UnmapTableCleanup<'_>,
     #[cfg(all(target_arch = "x86_64", feature = "pvm"))] root_mirror: Option<PhysAddr>,
-) -> Option<(PhysAddr, EntryFlags<Arch>)> {
+) -> Option<((PhysAddr, EntryFlags<Arch>), Option<usize>)> {
     // 获取页表项的索引
     let i = table.index_of(vaddr)?;
 
     // 如果当前是最后一级页表，直接取消页面映射
     if table.level() == 0 {
-        return table.clear_leaf(i);
+        return table.clear_leaf(i).map(|leaf| (leaf, Some(i)));
     }
 
     let subtable = table.next_level_table(i)?;
     // 递归地取消映射
-    let result = unmap_phys_inner(
+    let (result, cleared) = unmap_phys_inner(
         vaddr,
         &subtable,
         unmap_parents,
@@ -4996,34 +5015,31 @@ unsafe fn unmap_phys_inner<Arch: MemoryManagementArch>(
         None,
     )?;
 
-    // TODO: This is a bad idea for architectures where the kernel mappings are done in the process tables,
-    // as these mappings may become out of sync
-    if unmap_parents {
-        // 如果子页表已经没有映射的页面了，就取消子页表的映射
-
-        // 检查子页表中是否还有映射的页面
-        if !subtable.has_present_entries() {
-            #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
-            if let Some(supervisor) = root_mirror {
-                set_pvm_supervisor_slot::<Arch>(supervisor, i, 0);
-            }
-            // 如果没有，就取消子页表的映射
-            table.set_entry(i, PageEntry::from_usize(0));
-            // 释放子页表
-            if let Some(tables) = cleanup.user_tables.as_deref_mut() {
-                let receipt = tables
-                    .remove(&subtable.phys())
-                    .expect("owned user table missing unique frame receipt");
-                cleanup.detached.push(receipt);
-            } else {
-                allocator.free_one(subtable.phys());
-            }
-            // Mark: intermediate page-table pages were freed; upper layer needs a heavier shootdown for this mm (`freed_tables`).
-            cleanup.freed_tables = true;
-        }
+    // A retained child is itself a live entry in every ancestor.
+    let Some(slot) = cleared else {
+        return Some((result, None));
+    };
+    if !unmap_parents || subtable.has_present_entries(slot) {
+        return Some((result, None));
     }
-
-    return Some(result);
+    #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
+    if let Some(supervisor) = root_mirror {
+        set_pvm_supervisor_slot::<Arch>(supervisor, i, 0);
+    }
+    // Unlink the empty table before releasing its frame.
+    table.set_entry(i, PageEntry::from_usize(0));
+    // User table frames stay pinned until the gather completes.
+    if let Some(tables) = cleanup.user_tables.as_deref_mut() {
+        let receipt = tables
+            .remove(&subtable.phys())
+            .expect("owned user table missing unique frame receipt");
+        cleanup.detached.push(receipt);
+    } else {
+        allocator.free_one(subtable.phys());
+    }
+    // Mark: intermediate page-table pages were freed; upper layer needs a heavier shootdown for this mm (`freed_tables`).
+    cleanup.freed_tables = true;
+    Some((result, Some(i)))
 }
 
 impl<Arch, F: Debug> Debug for PageMapper<Arch, F> {

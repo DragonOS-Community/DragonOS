@@ -60,6 +60,99 @@ fn listener_fallback_ipv4() {
 
 #[test]
 #[cfg(feature = "proto-ipv4")]
+fn shared_listener_selects_the_logical_owner() {
+    #[derive(Debug)]
+    struct Group(AtomicUsize);
+    impl TcpListenRegistry for Group {
+        fn select_listener(
+            &self,
+            local: IpEndpoint,
+            remote: IpEndpoint,
+            _: PacketMeta,
+        ) -> Option<u64> {
+            assert_eq!(local.port, 4243);
+            assert_ne!(local.addr, remote.addr);
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Some(2)
+        }
+
+        fn is_listening(&self, local: IpEndpoint, _: PacketMeta) -> bool {
+            local.port == 4243
+        }
+    }
+    #[derive(Debug)]
+    struct Slot(u64);
+    impl tcp::LifecycleObserver for Slot {
+        fn identity(&self) -> u64 {
+            100 + self.0
+        }
+        fn listener_identity(&self) -> u64 {
+            self.0
+        }
+        fn prepare_open(&self, _: IpEndpoint, _: IpEndpoint, _: u32, _: Option<u64>) -> bool {
+            true
+        }
+        fn on_state_change(
+            &self,
+            _: tcp::State,
+            _: Option<IpEndpoint>,
+            _: Option<IpEndpoint>,
+            _: u32,
+        ) {
+        }
+    }
+
+    let (mut iface, mut sockets, _) = setup(Medium::Ip);
+    let ip = IpRepr::Ipv4(Ipv4Repr {
+        src_addr: Ipv4Address::new(192, 168, 1, 2),
+        dst_addr: Ipv4Address::new(192, 168, 1, 1),
+        next_header: IpProtocol::Tcp,
+        payload_len: 20,
+        hop_limit: 64,
+    });
+    let group = Arc::new(Group(AtomicUsize::new(0)));
+    sockets.set_tcp_listen_registry(Some(group.clone()));
+    let [other, selected] = [1, 2].map(|id| {
+        let mut slot = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0; 128]),
+            tcp::SocketBuffer::new(vec![0; 128]),
+        );
+        slot.set_lifecycle_observer(Some(Arc::new(Slot(id))));
+        slot.listen(4243).unwrap();
+        sockets.add(slot)
+    });
+    let mut new_connection = syn();
+    let first = emit(&ip, &new_connection);
+    iface
+        .inner
+        .process_tcp(&mut sockets, PacketMeta::default(), ip.clone(), &first);
+    assert_eq!(
+        sockets.get::<tcp::Socket>(selected).state(),
+        tcp::State::SynReceived
+    );
+    // Retransmission finds the existing connection before selecting a listener.
+    iface
+        .inner
+        .process_tcp(&mut sockets, PacketMeta::default(), ip.clone(), &first);
+    assert_eq!(group.0.load(Ordering::Relaxed), 1);
+
+    // A different flow selected the full member. Its peer can retry without
+    // moving the connection to the other listener's empty queue.
+    new_connection.src_port += 1;
+    let second = emit(&ip, &new_connection);
+    assert!(iface
+        .inner
+        .process_tcp(&mut sockets, PacketMeta::default(), ip, &second)
+        .is_none());
+    assert_eq!(group.0.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        sockets.get::<tcp::Socket>(other).state(),
+        tcp::State::Listen
+    );
+}
+
+#[test]
+#[cfg(feature = "proto-ipv4")]
 fn tcp_same_tuple_loopback_connect() {
     let (mut iface, mut sockets, _) = setup(Medium::Ip);
     let mut device = crate::phy::Loopback::new(Medium::Ip);

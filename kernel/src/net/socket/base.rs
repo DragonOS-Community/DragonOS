@@ -326,6 +326,8 @@ pub trait Socket: PollableInode + IndexNode {
 
     /// Mutable sockfs inode attributes owned by this socket instance.
     fn inode_metadata(&self) -> &super::inode::SocketInodeMetadata;
+    /// Refresh protocol state derived from the sockfs owner after a UID update.
+    fn inode_owner_changed(&self) {}
 
     /// 验证 sendto/sendmsg 的目标地址
     ///

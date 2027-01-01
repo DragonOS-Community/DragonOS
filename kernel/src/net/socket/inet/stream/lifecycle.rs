@@ -423,6 +423,7 @@ impl TcpSocket {
                                 listening.domain,
                                 port,
                                 self.device_binding.ifindex() as u32,
+                                self.listener_options(),
                             );
                             let (slot, socket) = reserved.take().expect("prepared listener slot");
                             published = slot.publish(socket).is_some();
@@ -498,12 +499,16 @@ impl TcpSocket {
                     continue;
                 }
             };
+            let inode_uid = prepared.inode_uid();
             let result = {
                 let mut writer = self.inner.write();
                 match writer.as_mut() {
-                    Some(inner::Inner::Listening(listening)) => {
-                        listening.accept_prepared(handle, &binding, &prepared.memory().sock)
-                    }
+                    Some(inner::Inner::Listening(listening)) => listening.accept_prepared(
+                        handle,
+                        &binding,
+                        inode_uid,
+                        &prepared.memory().sock,
+                    ),
                     _ => Err(SystemError::EINVAL.into()),
                 }
             };

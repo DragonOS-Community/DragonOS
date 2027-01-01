@@ -280,8 +280,8 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
             #[cfg(not(feature = "proto-ipv6"))]
             let can_listen = true;
             if can_listen && action == TimeWaitAction::Reopen && tcp.max_seg_size != Some(0) {
-                let listener = self
-                    .find_tcp_socket_mut(cx, meta, ip, tcp, true, |s| state.can_reopen_on(tcp, s));
+                let listener =
+                    self.find_tcp_listener_mut(cx, meta, ip, tcp, |s| state.can_reopen_on(tcp, s));
                 if let Some((_, listener)) = listener {
                     listener.process_with_reuse(cx, meta, ip, tcp, Some((&state, identity)));
                     if listener.state() == State::SynReceived {

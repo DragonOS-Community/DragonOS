@@ -44,6 +44,11 @@ pub enum TimeWaitReuse {
 #[cfg(feature = "alloc")]
 pub trait LifecycleObserver: fmt::Debug + Send + Sync {
     fn identity(&self) -> u64;
+    /// Logical listener owning this passive-open slot. The connection itself
+    /// retains its independent identity after the handshake.
+    fn listener_identity(&self) -> u64 {
+        self.identity()
+    }
     /// Called before mutable access. Must not block or reenter the socket set.
     fn invalidate_poll_idle(&self) {}
 

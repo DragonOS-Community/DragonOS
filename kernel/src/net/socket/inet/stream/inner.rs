@@ -1233,7 +1233,11 @@ impl Listening {
 
     /// Update idle slots and the overflow lookup under the same SocketSet lock.
     /// Handshake/accepted snapshots remain owned by each TCP socket.
-    pub(super) fn set_bound_device(&mut self, device: Option<NonZeroU32>) {
+    pub(super) fn set_bound_device(
+        &mut self,
+        device: Option<NonZeroU32>,
+        options: crate::net::tcp_listener::TcpListenerOptions,
+    ) {
         {
             let mut sockets = self.stack.sockets().lock();
             for slot in &self.inners {
@@ -1247,6 +1251,7 @@ impl Listening {
                     self.domain,
                     self.local.port,
                     device.map_or(0, NonZeroU32::get),
+                    options,
                 );
             }
         }
@@ -1433,6 +1438,7 @@ impl Listening {
         &mut self,
         handle: smoltcp::iface::SocketHandle,
         binding: &crate::net::socket::inet::common::port::PreparedTcpAcceptBinding,
+        inode_uid: usize,
         target: &Arc<crate::cgroup::memory::socket::SockAccount>,
     ) -> Result<
         (
@@ -1468,12 +1474,15 @@ impl Listening {
                 .and_then(socket::buffer::byte_charge)
                 .ok_or(SystemError::EINVAL)?;
             let (reservation, retired) =
-                bound.netns().tcp_ports().claim_fd_prepared(binding, || {
-                    crate::cgroup::memory::socket::SockAccount::transfer_birth_receipts(
-                        &mut [rx, tx],
-                        target,
-                    )
-                })?;
+                bound
+                    .netns()
+                    .tcp_ports()
+                    .claim_fd_prepared(binding, inode_uid, || {
+                        crate::cgroup::memory::socket::SockAccount::transfer_birth_receipts(
+                            &mut [rx, tx],
+                            target,
+                        )
+                    })?;
             (reservation, local, remote, retired)
         };
         self.empty_at = u64::MAX;

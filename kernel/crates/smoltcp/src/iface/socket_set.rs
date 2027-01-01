@@ -123,13 +123,24 @@ pub trait UdpIngressHandler: fmt::Debug + Send + Sync {
 
 /// Optional registry of logical TCP listeners whose socket slots may be exhausted.
 ///
-/// Queried only for a validated new SYN that no TCP socket accepts. Returning true
-/// suppresses the closed-port reset so that the peer can retry when a slot is free.
-/// Implementations must reflect listener removal and must not reenter the socket
-/// set or acquire locks held by its caller.
+/// Consulted during passive open, after checking established sockets and
+/// TIME_WAIT. Implementations must reflect listener removal and must not reenter
+/// the socket set or acquire locks held by its caller.
 #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
 pub trait TcpListenRegistry: fmt::Debug + Send + Sync {
-    /// Match the local endpoint and the ingress device in packet metadata.
+    /// Select the logical owner of a new connection when listeners share a port.
+    /// Returning None preserves ordinary socket lookup. A selected owner with
+    /// no free slot must not redirect the connection to a different owner.
+    fn select_listener(
+        &self,
+        _local: IpEndpoint,
+        _remote: IpEndpoint,
+        _meta: crate::phy::PacketMeta,
+    ) -> Option<u64> {
+        None
+    }
+
+    /// A live listener without a free slot suppresses the closed-port reset.
     fn is_listening(&self, local_endpoint: IpEndpoint, meta: crate::phy::PacketMeta) -> bool;
 }
 
@@ -577,6 +588,38 @@ impl<'storage, 'a: 'storage> SocketSet<'storage, 'a> {
             let socket = crate::socket::tcp::Socket::downcast(&slot.inner.as_ref()?.socket)?;
             Some((SocketHandle(index), socket))
         })
+    }
+
+    #[cfg(feature = "socket-tcp")]
+    pub(super) fn find_tcp_listener_mut(
+        &mut self,
+        cx: &mut crate::iface::Context,
+        meta: crate::phy::PacketMeta,
+        ip: &crate::wire::IpRepr,
+        tcp: &crate::wire::TcpRepr<'_>,
+        eligible: impl Fn(&crate::socket::tcp::Socket<'a>) -> bool,
+    ) -> Option<(SocketHandle, &mut crate::socket::tcp::Socket<'a>)> {
+        #[cfg(feature = "alloc")]
+        let selected = if tcp.control == crate::wire::TcpControl::Syn && tcp.ack_number.is_none() {
+            self.tcp_listen_registry.as_ref().and_then(|registry| {
+                registry.select_listener(
+                    IpEndpoint::new(ip.dst_addr(), tcp.dst_port),
+                    IpEndpoint::new(ip.src_addr(), tcp.src_port),
+                    meta,
+                )
+            })
+        } else {
+            None
+        };
+        #[cfg(feature = "alloc")]
+        let eligible = |socket: &crate::socket::tcp::Socket<'a>| {
+            selected.map_or(true, |id| {
+                socket
+                    .lifecycle_observer()
+                    .is_some_and(|observer| observer.listener_identity() == id)
+            }) && eligible(socket)
+        };
+        self.find_tcp_socket_mut(cx, meta, ip, tcp, true, eligible)
     }
 
     #[cfg(feature = "socket-tcp")]

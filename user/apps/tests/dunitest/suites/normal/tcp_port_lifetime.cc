@@ -176,6 +176,14 @@ class TcpPortLifetime : public testing::TestWithParam<int> {
         listener.reset();
         Probe(server, 1, inherited != 0);
     }
+    void ResetPeer(Fd& child, Fd& client) {
+        linger reset{1, 0};
+        ASSERT_EQ(setsockopt(child.get(), SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)), 0);
+        child.reset();
+        char byte;
+        ASSERT_EQ(recv(client.get(), &byte, 1, 0), -1);
+        ASSERT_EQ(errno, ECONNRESET);
+    }
     void PeerReset(int binding) {
         Fd listener, client, child, chooser;
         Address remote, local = Loopback();
@@ -194,12 +202,7 @@ class TcpPortLifetime : public testing::TestWithParam<int> {
         ASSERT_NO_FATAL_FAILURE(Accept(listener, child));
         ASSERT_NO_FATAL_FAILURE(BoundAddress(client, local));
         ASSERT_NO_FATAL_FAILURE(Exchange(client, child));
-        linger reset{1, 0};
-        ASSERT_EQ(setsockopt(child.get(), SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)), 0);
-        child.reset();
-        char byte;
-        ASSERT_EQ(recv(client.get(), &byte, 1, 0), -1);
-        ASSERT_EQ(errno, ECONNRESET);
+        ASSERT_NO_FATAL_FAILURE(ResetPeer(child, client));
         // The original descriptor deliberately remains alive. Protocol CLOSE
         // releases auto-selected ports, but not a nonzero user bind lock.
         Probe(local, 0, binding != 2);
@@ -218,6 +221,186 @@ TEST_P(TcpPortLifetime, PeerResetWithLiveFdReleasesAutomaticallySelectedPort) {
     ASSERT_NO_FATAL_FAILURE(PeerReset(1));
 }
 TEST_P(TcpPortLifetime, PeerResetWithLiveFdRetainsExplicitNonzeroPort) { PeerReset(2); }
+
+TEST_P(TcpPortLifetime, ReusePortListenerLeavesAndPortCanBeRebound) {
+    Fd first, remaining;
+    int one = 1;
+    Address server = Loopback();
+    for (Fd* member : {&first, &remaining}) {
+        ASSERT_NO_FATAL_FAILURE(Socket(*member, 0));
+        ASSERT_EQ(setsockopt(member->get(), SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)), 0);
+        ASSERT_EQ(bind(member->get(), server.ptr(), server.length), 0) << strerror(errno);
+        ASSERT_NO_FATAL_FAILURE(BoundAddress(*member, server));
+        ASSERT_EQ(listen(member->get(), 4), 0);
+    }
+
+    first.reset();
+    Fd client, accepted;
+    ASSERT_NO_FATAL_FAILURE(Socket(client, 0));
+    ASSERT_EQ(connect(client.get(), server.ptr(), server.length), 0) << strerror(errno);
+    ASSERT_NO_FATAL_FAILURE(Accept(remaining, accepted));
+    remaining.reset();
+    ASSERT_NO_FATAL_FAILURE(Exchange(client, accepted));
+
+    // EOF on the client can precede the final ACK at the server. Observe
+    // a reset to finish the child before checking listener port ownership.
+    ASSERT_NO_FATAL_FAILURE(ResetPeer(accepted, client));
+
+    Fd rebound;
+    ASSERT_NO_FATAL_FAILURE(Socket(rebound, 0));
+    ASSERT_EQ(bind(rebound.get(), server.ptr(), server.length), 0) << strerror(errno);
+    EXPECT_EQ(listen(rebound.get(), 4), 0);
+}
+
+template <class F>
+void InChild(F check) {
+    const pid_t pid = fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        check();
+        fflush(nullptr);
+        _exit(testing::Test::HasFailure() ? 1 : 0);
+    }
+    int status = 0;
+    ASSERT_EQ(waitpid(pid, &status, 0), pid);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
+TEST_P(TcpPortLifetime, PassiveChildAllowsSameOwnerListener) {
+    InChild([&] {
+        const bool can_change_uid = geteuid() == 0;
+        if (can_change_uid) {
+            ASSERT_EQ(seteuid(1000), 0);
+        }
+        Address addr = Loopback();
+        auto join = [&](Fd& listener, bool loopback_only = false) {
+            ASSERT_NO_FATAL_FAILURE(Socket(listener, 0));
+            int enabled = 1;
+            ASSERT_EQ(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)), 0);
+            if (loopback_only) {
+                ASSERT_EQ(setsockopt(listener.get(), SOL_SOCKET, SO_BINDTODEVICE, "lo", 3), 0);
+            }
+            ASSERT_EQ(bind(listener.get(), addr.ptr(), addr.length), 0) << strerror(errno);
+            ASSERT_EQ(listen(listener.get(), 4), 0);
+        };
+        Fd first, client, pending, loopback, accepted, after;
+        ASSERT_NO_FATAL_FAILURE(join(first));
+        ASSERT_NO_FATAL_FAILURE(BoundAddress(first, addr));
+        ASSERT_NO_FATAL_FAILURE(Socket(client, 0));
+        ASSERT_EQ(connect(client.get(), addr.ptr(), addr.length), 0);
+        pollfd ready = {first.get(), POLLIN, 0};
+        ASSERT_EQ(poll(&ready, 1, 3000), 1);
+        ASSERT_TRUE(ready.revents & POLLIN);
+        ASSERT_NO_FATAL_FAILURE(join(pending));
+        // A device-specific listener shares the same admission bucket.
+        ASSERT_NO_FATAL_FAILURE(join(loopback, true));
+        if (can_change_uid) {
+            ASSERT_EQ(seteuid(0), 0);
+            ASSERT_EQ(seteuid(1001), 0);
+            ASSERT_NO_FATAL_FAILURE(Accept(first, accepted));
+            ASSERT_EQ(seteuid(0), 0);
+            ASSERT_EQ(seteuid(1000), 0);
+            ASSERT_NO_FATAL_FAILURE(join(after));
+        }
+    });
+}
+
+TEST_P(TcpPortLifetime, ListenerOwnerChangePreservesBucketAdmission) {
+    if (geteuid() != 0) {
+        GTEST_SKIP() << "Changing socket ownership requires privilege";
+    }
+    InChild([&] {
+        ASSERT_EQ(seteuid(1000), 0);
+        Fd first, second;
+        Address addr = Loopback();
+        int enabled = 1;
+        for (Fd* listener : {&first, &second}) {
+            ASSERT_NO_FATAL_FAILURE(Socket(*listener, 0));
+            ASSERT_EQ(setsockopt(listener->get(), SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)), 0);
+            ASSERT_EQ(bind(listener->get(), addr.ptr(), addr.length), 0) << strerror(errno);
+            ASSERT_EQ(listen(listener->get(), 4), 0);
+            if (listener == &first) {
+                ASSERT_NO_FATAL_FAILURE(BoundAddress(first, addr));
+                ASSERT_EQ(seteuid(0), 0);
+                ASSERT_EQ(fchown(first.get(), 1001, -1), 0);
+                ASSERT_EQ(seteuid(1000), 0);
+            }
+        }
+    });
+}
+
+TEST(TcpPortLifetimeNamespace, FirstIpv4ReuseGroupWinsWithinWildcardBucket) {
+    InChild([] {
+        ASSERT_NO_FATAL_FAILURE(IsolateLoopback());
+        Fd device, any, client;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        socklen_t len = sizeof(addr);
+        int enabled = 1;
+        for (Fd* listener : {&device, &any}) {
+            listener->reset(socket(AF_INET, SOCK_STREAM, 0));
+            ASSERT_GE(listener->get(), 0);
+            ASSERT_EQ(setsockopt(listener->get(), SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)), 0);
+            if (listener == &device) {
+                ASSERT_EQ(setsockopt(device.get(), SOL_SOCKET, SO_BINDTODEVICE, "lo", 3), 0);
+            }
+            ASSERT_EQ(bind(listener->get(), reinterpret_cast<sockaddr*>(&addr), len), 0);
+            ASSERT_EQ(getsockname(listener->get(), reinterpret_cast<sockaddr*>(&addr), &len), 0);
+            ASSERT_EQ(listen(listener->get(), 4), 0);
+        }
+        client.reset(socket(AF_INET, SOCK_STREAM, 0));
+        ASSERT_GE(client.get(), 0);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        ASSERT_EQ(connect(client.get(), reinterpret_cast<sockaddr*>(&addr), len), 0);
+        pollfd ready[] = {{device.get(), POLLIN, 0}, {any.get(), POLLIN, 0}};
+        ASSERT_EQ(poll(ready, 2, 3000), 1);
+        EXPECT_TRUE(ready[1].revents & POLLIN);
+    });
+}
+
+TEST_P(TcpPortLifetime, AutomaticBindDoesNotJoinListenerGroup) {
+    InChild([&] {
+        ASSERT_NO_FATAL_FAILURE(IsolateLoopback());
+        Fd range;
+        range.reset(open("/proc/sys/net/ipv4/ip_local_port_range", O_WRONLY));
+        ASSERT_GE(range.get(), 0);
+        constexpr char ports[] = "48000 48001\n";
+        ASSERT_EQ(write(range.get(), ports, sizeof(ports) - 1), sizeof(ports) - 1);
+        Fd sockets[3];
+        for (int i = 0; i < 3; ++i) {
+            ASSERT_NO_FATAL_FAILURE(Socket(sockets[i], 0));
+            int enabled = 1;
+            int fd = sockets[i].get();
+            ASSERT_EQ(setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)), 0);
+            Address addr = Loopback();
+            if (i < 2) {
+                ASSERT_EQ(bind(fd, addr.ptr(), addr.length), 0);
+                ASSERT_EQ(listen(fd, 4), 0);
+            } else {
+                ASSERT_EQ(bind(fd, addr.ptr(), addr.length), -1);
+                EXPECT_EQ(errno, EADDRINUSE);
+            }
+        }
+    });
+}
+
+TEST_P(TcpPortLifetime, DisablingReusePortAfterBindDefersConflictUntilListen) {
+    Fd first, second;
+    ASSERT_NO_FATAL_FAILURE(Socket(first, 0));
+    ASSERT_NO_FATAL_FAILURE(Socket(second, 0));
+    int enabled = 1, disabled = 0;
+    ASSERT_EQ(setsockopt(first.get(), SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)), 0);
+    Address addr = Loopback();
+    ASSERT_EQ(bind(first.get(), addr.ptr(), addr.length), 0);
+    ASSERT_EQ(getsockname(first.get(), addr.ptr(), &addr.length), 0);
+    ASSERT_EQ(setsockopt(first.get(), SOL_SOCKET, SO_REUSEPORT, &disabled, sizeof(disabled)), 0);
+    ASSERT_EQ(setsockopt(second.get(), SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)), 0);
+    ASSERT_EQ(bind(second.get(), addr.ptr(), addr.length), 0) << strerror(errno);
+    ASSERT_EQ(listen(first.get(), 4), -1);
+    ASSERT_EQ(errno, EADDRINUSE);
+    EXPECT_EQ(listen(second.get(), 4), 0) << strerror(errno);
+}
 
 TEST_P(TcpPortLifetime, SharedBindListenConflictAndRetry) {
     Fd first, second;
@@ -485,18 +668,7 @@ void CheckAutomaticReuseWithoutOtherTraffic() {
 }
 
 TEST(TcpPortLifetimeNamespace, AutomaticReuseAdvancesWithoutOtherTraffic) {
-    const pid_t child = fork();
-    ASSERT_GE(child, 0);
-    if (child == 0) {
-        CheckAutomaticReuseWithoutOtherTraffic();
-        const bool failed = testing::Test::HasFailure();
-        fflush(nullptr);
-        _exit(failed ? 1 : 0);
-    }
-    int status = 0;
-    ASSERT_EQ(waitpid(child, &status, 0), child);
-    ASSERT_TRUE(WIFEXITED(status));
-    ASSERT_EQ(WEXITSTATUS(status), 0);
+    InChild(CheckAutomaticReuseWithoutOtherTraffic);
 }
 
 INSTANTIATE_TEST_SUITE_P(Loopback, TcpPortLifetime, testing::Values(AF_INET, AF_INET6),

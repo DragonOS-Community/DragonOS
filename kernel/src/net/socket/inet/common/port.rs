@@ -1,4 +1,5 @@
 use alloc::{
+    boxed::Box,
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -53,15 +54,21 @@ impl TcpBindDomain {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct TcpReuse {
+    addr: bool,
+    port: bool,
+}
+
 #[derive(Debug)]
 struct Binding {
     identity: Weak<Identity>,
     observer: Weak<PortObserver>,
-    observer_generation: u64,
     port: u16,
     domain: Option<TcpBindDomain>,
     device: Arc<SocketDeviceBinding>,
-    reuse: bool,
+    reuse: TcpReuse,
+    uid: usize,
     fd_bound: bool,
     port_locked: bool,
     address_locked: bool,
@@ -70,7 +77,7 @@ struct Binding {
     protocol: Option<State>,
     tuple: Option<(IpEndpoint, IpEndpoint)>,
     protocol_device: u32,
-    time_wait_reuse: Option<bool>,
+    time_wait_reuse: Option<TcpReuse>,
 }
 
 impl Binding {
@@ -107,11 +114,84 @@ impl<T> OwnerBucket<T> {
 
 type TupleIndex = HashMap<(IpEndpoint, IpEndpoint), OwnerBucket<Vec<u64>>>;
 
+/// Bind-bucket state shared by bind and listen. Linux updates this admission
+/// history on successful port acquisition, not on a later setsockopt.
+/// Ordinary interface bindings affect conflict checks and packet delivery,
+/// but do not partition the bind bucket within this network namespace.
+#[derive(Debug, Clone, Copy)]
+struct ReusePortAdmission {
+    uid: usize,
+    domain: TcpBindDomain,
+    enabled: bool,
+    any_address: bool,
+}
+
+impl ReusePortAdmission {
+    fn matches(&self, candidate: &Self) -> bool {
+        self.enabled
+            && candidate.enabled
+            && self.uid == candidate.uid
+            && (self.any_address
+                || self.domain.addr == candidate.domain.addr
+                || (self.domain.addr.is_unspecified() && self.domain.overlaps(candidate.domain)))
+    }
+}
+
+#[derive(Debug)]
+struct PendingAdmission {
+    policy: ReusePortAdmission,
+    storage: Option<Box<ReusePortAdmission>>,
+}
+
+#[derive(Debug)]
+struct PortBucket {
+    owners: OwnerBucket<HashSet<u64>>,
+    // Ordinary TCP ports allocate no admission history.
+    reuseport: Option<Box<ReusePortAdmission>>,
+}
+
+impl PortBucket {
+    fn admits(&self, candidate: &ReusePortAdmission) -> bool {
+        self.reuseport
+            .as_ref()
+            .is_some_and(|cached| cached.matches(candidate))
+    }
+
+    fn prepare_admission(
+        bucket: Option<&Self>,
+        candidate: ReusePortAdmission,
+    ) -> Result<Option<PendingAdmission>, SystemError> {
+        let has_storage = bucket.is_some_and(|bucket| bucket.reuseport.is_some());
+        if !candidate.enabled && !has_storage {
+            return Ok(None);
+        }
+        let storage = if !has_storage {
+            Some(Box::try_new(candidate).map_err(|_| SystemError::ENOMEM)?)
+        } else {
+            None
+        };
+        Ok(Some(PendingAdmission {
+            policy: candidate,
+            storage,
+        }))
+    }
+
+    fn record_admission(&mut self, pending: PendingAdmission) {
+        if let Some(current) = self.reuseport.as_mut() {
+            if !current.matches(&pending.policy) {
+                **current = pending.policy;
+            }
+        } else {
+            self.reuseport = pending.storage;
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Bindings {
     next_ephemeral: u16,
     owners: HashMap<u64, Binding>,
-    ports: HashMap<u16, OwnerBucket<HashSet<u64>>>,
+    ports: HashMap<u16, PortBucket>,
     tuples: TupleIndex,
 }
 
@@ -119,16 +199,19 @@ impl Bindings {
     fn add_port(&mut self, port: u16, id: u64) -> Result<(), SystemError> {
         match self.ports.entry(port) {
             Entry::Vacant(entry) => {
-                entry.insert(OwnerBucket::One(id));
+                entry.insert(PortBucket {
+                    owners: OwnerBucket::One(id),
+                    reuseport: None,
+                });
             }
-            Entry::Occupied(mut entry) => match entry.get_mut() {
+            Entry::Occupied(mut entry) => match &mut entry.get_mut().owners {
                 OwnerBucket::One(old) => {
                     if *old != id {
                         let mut ids = HashSet::new();
                         ids.try_reserve(2).map_err(|_| SystemError::ENOMEM)?;
                         ids.insert(*old);
                         ids.insert(id);
-                        entry.insert(OwnerBucket::Many(ids));
+                        entry.get_mut().owners = OwnerBucket::Many(ids);
                     }
                 }
                 OwnerBucket::Many(ids) => {
@@ -144,7 +227,7 @@ impl Bindings {
         let Entry::Occupied(mut entry) = self.ports.entry(port) else {
             return;
         };
-        let empty = match entry.get_mut() {
+        let empty = match &mut entry.get_mut().owners {
             OwnerBucket::One(old) => *old == id,
             OwnerBucket::Many(ids) => {
                 // Keep the set while a listener cycles through children.
@@ -340,10 +423,9 @@ impl Identity {
         if let Some(observer) = binding.observer.upgrade() {
             return observer;
         }
-        binding.observer_generation = binding.observer_generation.wrapping_add(1);
         let observer = Arc::new(PortObserver {
             identity: self.clone(),
-            generation: binding.observer_generation,
+            listener_id: binding.parent.unwrap_or(self.id),
         });
         binding.observer = Arc::downgrade(&observer);
         observer
@@ -418,7 +500,7 @@ impl TcpPortOwner {
             .clone()
     }
     pub fn reuse_addr(&self) -> bool {
-        self.0.manager.bindings.lock().owners[&self.0.id].reuse
+        self.0.manager.bindings.lock().owners[&self.0.id].reuse.addr
     }
 
     pub fn set_reuse_addr(&self, reuse: bool) {
@@ -429,7 +511,35 @@ impl TcpPortOwner {
             .owners
             .get_mut(&self.0.id)
             .unwrap()
-            .reuse = reuse;
+            .reuse
+            .addr = reuse;
+    }
+
+    pub fn reuse_port(&self) -> bool {
+        self.0.manager.bindings.lock().owners[&self.0.id].reuse.port
+    }
+
+    pub fn set_reuse_port(&self, value: bool) {
+        self.0
+            .manager
+            .bindings
+            .lock()
+            .owners
+            .get_mut(&self.0.id)
+            .unwrap()
+            .reuse
+            .port = value;
+    }
+
+    pub fn set_inode_uid(&self, uid: usize) {
+        self.0
+            .manager
+            .bindings
+            .lock()
+            .owners
+            .get_mut(&self.0.id)
+            .unwrap()
+            .uid = uid;
     }
 
     pub fn reserve(
@@ -526,24 +636,35 @@ impl TcpPortReservation {
     pub fn promote_listener(&self) -> Result<ListenPromotion, SystemError> {
         let mut table = self.identity.manager.bindings.lock();
         let mine = &table.owners[&self.id];
-        if let Some(ids) = table.ports.get(&self.port) {
-            if ids.any(|id| {
+        let admission = ReusePortAdmission {
+            uid: mine.uid,
+            domain: mine.domain.unwrap(),
+            enabled: mine.reuse.port,
+            any_address: false,
+        };
+        let bucket = table.ports.get(&self.port).ok_or(SystemError::EINVAL)?;
+        if !bucket.admits(&admission)
+            && bucket.owners.any(|id| {
                 *id != self.id
                     && bind_conflicts(
-                        mine.domain.unwrap(),
+                        admission.domain,
                         mine.fd_device(),
                         mine.reuse,
+                        mine.uid,
                         &table.owners[id],
                     )
-            }) {
-                return Err(SystemError::EADDRINUSE);
-            }
+            })
+        {
+            return Err(SystemError::EADDRINUSE);
         }
+        let prepared = PortBucket::prepare_admission(Some(bucket), admission)?;
         let previous = table.owners.get_mut(&self.id).unwrap().listening;
         table.owners.get_mut(&self.id).unwrap().listening = true;
         Ok(ListenPromotion {
             identity: self.identity.clone(),
             previous,
+            port: self.port,
+            prepared,
             committed: false,
         })
     }
@@ -553,11 +674,23 @@ impl TcpPortReservation {
 pub struct ListenPromotion {
     identity: Arc<Identity>,
     previous: bool,
+    port: u16,
+    prepared: Option<PendingAdmission>,
     committed: bool,
 }
 
 impl ListenPromotion {
     pub fn commit(mut self) {
+        if let Some(prepared) = self.prepared.take() {
+            self.identity
+                .manager
+                .bindings
+                .lock()
+                .ports
+                .get_mut(&self.port)
+                .unwrap()
+                .record_admission(prepared);
+        }
         self.committed = true;
     }
 }
@@ -581,11 +714,18 @@ fn devices_overlap(a: u32, b: u32) -> bool {
     a == 0 || b == 0 || a == b
 }
 
-fn bind_conflicts(domain: TcpBindDomain, device: u32, reuse: bool, existing: &Binding) -> bool {
+fn bind_conflicts(
+    domain: TcpBindDomain,
+    device: u32,
+    reuse: TcpReuse,
+    uid: usize,
+    existing: &Binding,
+) -> bool {
     if existing.fd_bound
         && devices_overlap(device, existing.fd_device())
         && domain.overlaps(existing.domain.unwrap())
-        && !(reuse && existing.reuse && !existing.listening)
+        && !(reuse.addr && existing.reuse.addr && !existing.listening)
+        && !(reuse.port && uid == existing.uid && existing.reuse.port)
     {
         return true;
     }
@@ -605,7 +745,11 @@ fn bind_conflicts(domain: TcpBindDomain, device: u32, reuse: bool, existing: &Bi
             let old_reuse = existing.time_wait_reuse.unwrap_or(existing.reuse);
             return devices_overlap(device, existing.protocol_device)
                 && domain.matches(local.addr)
-                && !(reuse && old_reuse);
+                && !(reuse.addr && old_reuse.addr)
+                && !(reuse.port
+                    && old_reuse.port
+                    && (existing.protocol == Some(State::TimeWait)
+                        || uid == if existing.fd_bound { existing.uid } else { 0 }));
         }
     }
     false
@@ -614,14 +758,16 @@ fn bind_conflicts(domain: TcpBindDomain, device: u32, reuse: bool, existing: &Bi
 #[derive(Debug)]
 struct PortObserver {
     identity: Arc<Identity>,
-    generation: u64,
+    listener_id: u64,
 }
 
 impl Drop for PortObserver {
     fn drop(&mut self) {
         let table = &mut *self.identity.manager.bindings.lock();
         if let Some(binding) = table.owners.get_mut(&self.identity.id) {
-            if binding.observer_generation != self.generation {
+            // The weak reference keeps the allocation address unique while an
+            // old destructor races with publication of a successor.
+            if !core::ptr::eq(binding.observer.as_ptr(), self) {
                 return;
             }
             binding.protocol = None;
@@ -638,6 +784,10 @@ impl LifecycleObserver for PortObserver {
 
     fn identity(&self) -> u64 {
         self.identity.id
+    }
+
+    fn listener_identity(&self) -> u64 {
+        self.listener_id
     }
 
     fn prepare_open(
@@ -786,6 +936,7 @@ impl PortManager {
     pub(crate) fn claim_fd_prepared<F>(
         &self,
         prepared: &PreparedTcpAcceptBinding,
+        inode_uid: usize,
         transfer_stock: F,
     ) -> Result<
         (TcpPortReservation, Arc<SocketDeviceBinding>),
@@ -815,6 +966,7 @@ impl PortManager {
         transfer_stock()?;
         let retired_device = core::mem::replace(&mut entry.device, prepared.device.clone());
         entry.fd_bound = true;
+        entry.uid = inode_uid;
         Ok((
             TcpPortReservation {
                 identity: prepared.owner.0.clone(),
@@ -829,6 +981,14 @@ impl PortManager {
     }
 
     pub fn new_owner(self: &Arc<Self>, device: Arc<SocketDeviceBinding>) -> TcpPortOwner {
+        self.new_owner_with_uid(device, 0)
+    }
+
+    pub fn new_owner_with_uid(
+        self: &Arc<Self>,
+        device: Arc<SocketDeviceBinding>,
+        uid: usize,
+    ) -> TcpPortOwner {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let identity = Arc::new(Identity {
             poll_slot: AtomicUsize::new(usize::MAX),
@@ -840,11 +1000,11 @@ impl PortManager {
             Binding {
                 identity: Arc::downgrade(&identity),
                 observer: Weak::new(),
-                observer_generation: 0,
                 port: 0,
                 domain: None,
                 device,
-                reuse: false,
+                reuse: TcpReuse::default(),
+                uid,
                 fd_bound: false,
                 port_locked: false,
                 address_locked: false,
@@ -898,13 +1058,33 @@ impl PortManager {
         if mine.fd_bound || mine.tuple.is_some() {
             return Err(SystemError::EINVAL);
         }
-        let reuse = mine.reuse;
+        // Linux scans ephemeral ports with reuseport_ok=false. Publish
+        // the real socket option only after selecting a free port.
+        let reuse = TcpReuse {
+            port: port != 0 && mine.reuse.port,
+            ..mine.reuse
+        };
+        let advertise_reuseport = mine.reuse.port && connect_remote.is_none();
+        let uid = mine.uid;
         let device = mine.fd_device();
         let old_port = mine.port;
         scan.start(bindings.next_ephemeral, connect_remote.is_some());
         for candidate in scan.by_ref() {
-            if !bindings.ports.get(&candidate).is_some_and(|ids| {
-                ids.any(|id| {
+            let bucket = bindings.ports.get(&candidate);
+            let admission = ReusePortAdmission {
+                uid,
+                domain,
+                enabled: advertise_reuseport,
+                any_address: bucket.is_none(),
+            };
+            if !bucket.is_some_and(|bucket| {
+                // Linux checks the bind bucket before walking its owners.
+                // Accepted sockets and later inode ownership changes do not
+                // override a successful admission for the original UID.
+                if reuse.port && bucket.admits(&admission) {
+                    return false;
+                }
+                bucket.owners.any(|id| {
                     if *id == owner.0.id {
                         return false;
                     }
@@ -925,12 +1105,20 @@ impl PortManager {
                         }
                         false
                     } else {
-                        bind_conflicts(domain, device, reuse, other)
+                        bind_conflicts(domain, device, reuse, uid, other)
                     }
                 })
             }) {
                 let id = owner.0.id;
+                let prepared = PortBucket::prepare_admission(bucket, admission)?;
                 bindings.add_port(candidate, id)?;
+                if let Some(prepared) = prepared {
+                    bindings
+                        .ports
+                        .get_mut(&candidate)
+                        .unwrap()
+                        .record_admission(prepared);
+                }
                 if old_port != 0 && old_port != candidate {
                     bindings.remove_port(old_port, id);
                 }
@@ -972,7 +1160,7 @@ mod tests {
         table.add_port(80, 1).unwrap();
         table.add_port(80, 1).unwrap();
         table.remove_port(80, 2);
-        assert!(matches!(table.ports[&80], OwnerBucket::One(1)));
+        assert!(matches!(table.ports[&80].owners, OwnerBucket::One(1)));
         for id in 2..=32 {
             table.add_port(80, id).unwrap();
         }
@@ -980,7 +1168,7 @@ mod tests {
             table.remove_port(80, id);
         }
         assert!(
-            matches!(&table.ports[&80], OwnerBucket::Many(ids) if ids.len() == 1 && ids.contains(&1))
+            matches!(&table.ports[&80].owners, OwnerBucket::Many(ids) if ids.len() == 1 && ids.contains(&1))
         );
         table.remove_port(80, 1);
         assert!(table.ports.is_empty());
@@ -1061,6 +1249,8 @@ mod tests {
         let child = listener
             .prepare_child(Arc::new(SocketDeviceBinding::default()))
             .unwrap();
+        assert_eq!(child.listener_identity(), listener.id);
+        assert_ne!(child.identity(), listener.id);
         assert!(child.prepare_open(local(40000), local(41000), 2, None));
         parent.set_reuse_addr(true);
         child.on_state_change(
@@ -1133,7 +1323,7 @@ mod tests {
             ..Default::default()
         });
         assert!(manager
-            .claim_fd_prepared(&prepared, || {
+            .claim_fd_prepared(&prepared, 0, || {
                 SockAccount::transfer_birth_receipts(&mut [&mut receipt], &target)
             })
             .is_err());
@@ -1147,7 +1337,7 @@ mod tests {
         assert_eq!(root.snapshot().sock, 1);
         target_account.set_policy(MemoryPolicy::default());
         let (accepted, retired_device) = manager
-            .claim_fd_prepared(&prepared, || {
+            .claim_fd_prepared(&prepared, 0, || {
                 SockAccount::transfer_birth_receipts(&mut [&mut receipt], &target)
             })
             .unwrap();
@@ -1226,9 +1416,9 @@ mod tests {
         let table = manager.bindings.lock();
         let entry = &table.owners[&observer.identity()];
         assert_eq!(entry.device.ifindex(), 2);
-        assert!(!bind_conflicts(domain(), 2, false, entry));
-        assert!(bind_conflicts(domain(), 3, false, entry));
-        assert!(bind_conflicts(domain(), 0, false, entry));
+        assert!(!bind_conflicts(domain(), 2, TcpReuse::default(), 0, entry));
+        assert!(bind_conflicts(domain(), 3, TcpReuse::default(), 0, entry));
+        assert!(bind_conflicts(domain(), 0, TcpReuse::default(), 0, entry));
     }
 
     #[test]

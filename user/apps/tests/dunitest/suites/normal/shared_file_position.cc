@@ -532,6 +532,8 @@ TEST(DirectoryRecords, CountCheckedWhenEmitting) {
         EXPECT_EQ(EINVAL, errno);
         EXPECT_EQ(-1, syscall(nr, dir, buffer, 0x80000000u));
         EXPECT_EQ(EINVAL, errno);
+        EXPECT_EQ(-1, syscall(nr, dir, nullptr, sizeof(buffer)));
+        EXPECT_EQ(EFAULT, errno);
         // One entry fits. The next call must still return the other entry.
         EXPECT_EQ(24, syscall(nr, dir, buffer, 24));
         EXPECT_EQ(24, syscall(nr, dir, buffer, sizeof(buffer)));

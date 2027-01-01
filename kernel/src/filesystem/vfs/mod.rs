@@ -4563,7 +4563,8 @@ impl FilldirContext {
 
         // SAFETY: the helper validates and protects exactly this record.
         // Only a complete copy advances the cursor or consumes capacity.
-        unsafe { copy_to_user_protected(self.user_buf + self.current_pos, record)? };
+        unsafe { copy_to_user_protected(self.user_buf + self.current_pos, record) }
+            .map_err(|_| SystemError::EFAULT)?;
         self.current_pos += reclen;
         self.remain_size -= reclen;
 

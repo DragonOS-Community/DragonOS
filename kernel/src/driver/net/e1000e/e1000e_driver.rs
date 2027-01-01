@@ -389,6 +389,9 @@ impl phy::Device for E1000EDriver {
 }
 
 impl E1000EInterface {
+    // Keep protocol construction temporaries off the boot stack while other
+    // devices are probed and release them before netdevice registration.
+    #[inline(never)]
     pub fn new(mut driver: E1000EDriver) -> Arc<Self> {
         let iface_id = generate_iface_id();
         let mut iface_config = smoltcp::iface::Config::new(HardwareAddress::Ethernet(

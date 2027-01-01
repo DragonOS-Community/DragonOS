@@ -12,6 +12,25 @@
 
 namespace {
 
+#if __SIZEOF_LONG__ == 8
+TEST(ReadlinkatEmptyPath, BufferSizeUsesSignedIntAbi) {
+    // Linux consumes only the low signed int of the syscall argument.
+    constexpr unsigned long size = (1UL << 32) | 1;
+    char buf[] = "!!";
+    EXPECT_EQ(1, syscall(SYS_readlinkat, AT_FDCWD, "/proc/thread-self", buf, size));
+    EXPECT_NE('!', buf[0]);
+    EXPECT_EQ('!', buf[1]);
+#ifdef SYS_readlink
+    buf[0] = '!';
+    EXPECT_EQ(1, syscall(SYS_readlink, "/proc/thread-self", buf, size));
+    EXPECT_NE('!', buf[0]);
+    EXPECT_EQ('!', buf[1]);
+#endif
+    EXPECT_EQ(-1, syscall(SYS_readlinkat, AT_FDCWD, "/proc/thread-self", buf, 0x80000000UL));
+    EXPECT_EQ(EINVAL, errno);
+}
+#endif
+
 TEST(ReadlinkatEmptyPath, ProcThreadSelfViaPathFd) {
     const int fd = open("/proc/thread-self", O_PATH | O_NOFOLLOW | O_CLOEXEC);
     ASSERT_GE(fd, 0) << std::strerror(errno);

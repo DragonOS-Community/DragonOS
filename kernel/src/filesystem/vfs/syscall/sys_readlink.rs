@@ -40,8 +40,8 @@ impl SysReadlinkHandle {
     fn user_buf(args: &[usize]) -> *mut u8 {
         args[1] as *mut u8
     }
-    fn buf_size(args: &[usize]) -> usize {
-        args[2]
+    fn buf_size(args: &[usize]) -> i32 {
+        args[2] as i32
     }
 }
 

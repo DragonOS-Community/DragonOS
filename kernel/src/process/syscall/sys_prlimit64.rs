@@ -2,11 +2,12 @@ use crate::arch::syscall::nr::SYS_PRLIMIT64;
 use crate::syscall::table::FormattedSyscallParam;
 use crate::syscall::table::Syscall;
 use crate::{
+    mm::VirtAddr,
     process::{
         resource::{RLimit64, RLimitID},
         ProcessManager, RawPid,
     },
-    syscall::user_buffer::UserBuffer,
+    syscall::user_access::{read_one_from_user_protected, write_one_to_user_protected},
 };
 use alloc::vec::Vec;
 use system_error::SystemError;
@@ -80,9 +81,14 @@ pub(super) fn do_prlimit64(
 ) -> Result<usize, SystemError> {
     // Linux copies the input before looking up the task or validating the resource.
     let new_value = if let Some(ptr) = new_limit {
-        let reader =
-            UserBuffer::new_protected(ptr.cast_mut(), core::mem::size_of::<RLimit64>(), true)?;
-        Some(reader.read_one::<RLimit64>(0)?)
+        let mut value = RLimit64 {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: RLimit64 is two consecutive u64 fields with no invalid bit
+        // patterns. The helper checks the range and protects the entire copy.
+        unsafe { read_one_from_user_protected(VirtAddr::new(ptr as usize), &mut value)? };
+        Some(value)
     } else {
         None
     };
@@ -102,8 +108,9 @@ pub(super) fn do_prlimit64(
 
     // Even a range error on copyout must leave the serialized update in place.
     if let Some(ptr) = old_limit {
-        let mut writer = UserBuffer::new_protected(ptr, core::mem::size_of::<RLimit64>(), true)?;
-        writer.write_one(0, &old_value)?;
+        // SAFETY: both fields are initialized and the C layout has no padding.
+        // The protected helper checks the user range before writing.
+        unsafe { write_one_to_user_protected(VirtAddr::new(ptr as usize), &old_value)? };
     }
 
     Ok(0)

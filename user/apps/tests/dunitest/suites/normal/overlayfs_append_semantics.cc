@@ -292,16 +292,27 @@ TEST(OverlayFsAppend, VectorFaultAppendsOnlyTheReadablePrefix) {
     int fd = open(path.c_str(), O_CREAT | O_RDWR | O_APPEND, 0644);
     ASSERT_GE(fd, 0) << strerror(errno);
 
-    char prefix[] = "abc";
     const size_t page = sysconf(_SC_PAGESIZE);
     void* hole = mmap(nullptr, page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     ASSERT_NE(MAP_FAILED, hole);
-    iovec parts[] = {{prefix, sizeof(prefix) - 1}, {hole, page}};
-    EXPECT_EQ(3, writev(fd, parts, 2));
-    EXPECT_EQ(3, lseek(fd, 0, SEEK_CUR));
-    char contents[4] = {};
-    EXPECT_EQ(3, pread(fd, contents, sizeof(contents), 0));
-    EXPECT_EQ(0, memcmp(prefix, contents, sizeof(contents)));
+    EXPECT_EQ(-1, write(fd, hole, page));
+    EXPECT_EQ(EFAULT, errno);
+    EXPECT_EQ(0, lseek(fd, 0, SEEK_CUR));
+
+    // Fault within the first batch, at the next batch, and after one more byte.
+    off_t offset = 0;
+    for (size_t len : {3u, 65536u, 65537u}) {
+        SCOPED_TRACE(len);
+        std::string prefix(len, 'a');
+        prefix.back() = 'z';
+        iovec parts[] = {{prefix.data(), len}, {hole, page}};
+        EXPECT_EQ(static_cast<ssize_t>(len), writev(fd, parts, 2));
+        EXPECT_EQ(offset + static_cast<off_t>(len), lseek(fd, 0, SEEK_CUR));
+        std::string contents(len + 1, '\0');
+        EXPECT_EQ(static_cast<ssize_t>(len), pread(fd, contents.data(), contents.size(), offset));
+        EXPECT_EQ(0, memcmp(prefix.data(), contents.data(), len));
+        offset += len;
+    }
     EXPECT_EQ(0, munmap(hole, page));
     EXPECT_EQ(0, close(fd));
 }

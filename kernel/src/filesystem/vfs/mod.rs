@@ -291,51 +291,15 @@ impl PrimaryWriteSource<'_, '_> {
         len: usize,
         publish: impl FnOnce(&[u8]) -> Result<T, crate::mm::allocation::MemoryAllocationError>,
     ) -> Result<T, crate::mm::allocation::MemoryAllocationError> {
-        match self {
-            Self::Kernel(buffer) => publish(buffer),
+        let owned;
+        let bytes = match self {
+            Self::Kernel(buffer) => buffer,
             Self::User(reader, creator) => {
-                let mut buffer = write_buffer::WriteBuffer::new();
-                // A scratch batch bounds speculative allocation; it is not a
-                // write limit. Grow the legacy contiguous staging buffer only
-                // for bytes actually copied from userspace.
-                const COPY_BATCH: usize = 64 * 1024;
-                let mut scratch = write_buffer::WriteBuffer::new();
-                let scratch_len = len.min(COPY_BATCH);
-                scratch.try_reserve(creator, scratch_len)?;
-                scratch.resize(scratch_len);
-                while buffer.bytes().len() < len {
-                    let want = scratch.bytes().len().min(len - buffer.bytes().len());
-                    let copied = match reader.read_prefix_from_user(
-                        buffer.bytes().len(),
-                        &mut scratch.bytes_mut()[..want],
-                    ) {
-                        Ok(copied) => copied,
-                        Err(SystemError::EFAULT) if !buffer.bytes().is_empty() => break,
-                        Err(error) => return Err(error.into()),
-                    };
-                    // A complete first batch or a short first copy already holds
-                    // the entire publishable prefix. Keep its charge through publish.
-                    if buffer.bytes().is_empty() && (copied == len || copied < want) {
-                        return publish(&scratch.bytes()[..copied]);
-                    }
-                    // No data has been published yet. Allocation failure must
-                    // propagate, not masquerade as a committed short write.
-                    buffer.try_reserve(
-                        creator,
-                        buffer
-                            .bytes()
-                            .len()
-                            .checked_add(copied)
-                            .ok_or(SystemError::ENOMEM)?,
-                    )?;
-                    buffer.extend(&scratch.bytes()[..copied]);
-                    if copied < want {
-                        break;
-                    }
-                }
-                publish(buffer.bytes())
+                owned = write_buffer::WriteBuffer::from_user_prefix(reader, creator, len)?;
+                owned.bytes()
             }
-        }
+        };
+        publish(bytes)
     }
 
     /// Materialize a complete owner-selected control command before invoking

@@ -4,6 +4,7 @@ use crate::{
     filesystem::epoll::{event_poll::EventPoll, EPollEvent, EPollEventType},
     ipc::signal::{restore_saved_sigmask_unless, RestartBlock, RestartBlockData, RestartFn},
     libs::wait_queue::{WaitDeadline, WaitTimeout, Waiter},
+    mm::VirtAddr,
     process::ProcessManager,
     syscall::user_access::UserBufferWriter,
     syscall::user_buffer::UserBuffer,
@@ -28,7 +29,35 @@ fn pollfd_revents_offset() -> usize {
     core::mem::offset_of!(PollFd, revents)
 }
 
-pub(crate) fn read_pollfds_from_user(
+// Shared by poll, ppoll and restarted poll. The caller owns signal-mask
+// restoration and restart policy, including when user access fails.
+pub(super) fn poll_user_fds(
+    ptr: VirtAddr,
+    nfds: u32,
+    deadline: Option<PosixTimeSpec>,
+) -> Result<usize, SystemError> {
+    let count = nfds as usize;
+    if count == 0 {
+        return do_sys_poll(&mut [], deadline);
+    }
+    if count > ProcessManager::current_pcb().nofile_soft_limit() {
+        return Err(SystemError::EINVAL);
+    }
+    if ptr.data() == 0 {
+        return Err(SystemError::EFAULT);
+    }
+    let len = count
+        .checked_mul(size_of::<PollFd>())
+        .ok_or(SystemError::EINVAL)?;
+    let mut writer = UserBufferWriter::new(ptr.as_ptr::<PollFd>(), len, true)?;
+    let mut buf = writer.buffer_protected(0)?;
+    let mut fds = read_pollfds_from_user(&mut buf, count)?;
+    let result = do_sys_poll(&mut fds, deadline);
+    write_pollfds_revents_to_user(&mut buf, &fds)?;
+    result
+}
+
+fn read_pollfds_from_user(
     user_buf: &mut UserBuffer<'_>,
     nfds: usize,
 ) -> Result<Vec<PollFd>, SystemError> {
@@ -55,7 +84,7 @@ pub(crate) fn read_pollfds_from_user(
     Ok(poll_fds)
 }
 
-pub(crate) fn write_pollfds_revents_to_user(
+fn write_pollfds_revents_to_user(
     user_buf: &mut UserBuffer<'_>,
     poll_fds: &[PollFd],
 ) -> Result<(), SystemError> {
@@ -534,16 +563,7 @@ impl RestartFn for RestartFnPoll {
     // 参考 https://code.dragonos.org.cn/xref/linux-6.6.21/fs/select.c#1047
     fn call(&self, data: &mut RestartBlockData) -> Result<usize, SystemError> {
         if let RestartBlockData::Poll(d) = data {
-            let len = d.nfds as usize * core::mem::size_of::<PollFd>();
-
-            let mut poll_fds_writer =
-                UserBufferWriter::new(d.pollfd_ptr.as_ptr::<PollFd>(), len, true)?;
-            let mut user_buf = poll_fds_writer.buffer_protected(0)?;
-            let mut poll_fds = read_pollfds_from_user(&mut user_buf, d.nfds as usize)?;
-            let mut r = do_sys_poll(&mut poll_fds, d.deadline);
-            if let Err(e) = write_pollfds_revents_to_user(&mut user_buf, &poll_fds) {
-                r = Err(e);
-            }
+            let mut r = poll_user_fds(d.pollfd_ptr, d.nfds, d.deadline);
             if let Err(SystemError::ERESTARTNOHAND) = r {
                 let restart_block = RestartBlock::new(&RestartFnPoll, data.clone());
                 r = ProcessManager::current_pcb().set_restart_fn(Some(restart_block));

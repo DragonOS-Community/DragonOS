@@ -2,13 +2,10 @@ use crate::arch::interrupt::TrapFrame;
 use crate::arch::ipc::signal::SigSet;
 use crate::arch::syscall::nr::SYS_PPOLL;
 use crate::filesystem::poll::{
-    do_sys_poll, poll_select_deadline, poll_select_finish, read_pollfds_from_user,
-    write_pollfds_revents_to_user, PollFd, PollTimeType,
+    poll_select_deadline, poll_select_finish, poll_user_fds, PollTimeType,
 };
 use crate::ipc::signal::set_user_sigmask;
 use crate::mm::VirtAddr;
-use crate::process::resource::RLimitID;
-use crate::process::ProcessManager;
 use crate::syscall::table::FormattedSyscallParam;
 use crate::syscall::table::Syscall;
 use crate::syscall::user_access::UserBufferReader;
@@ -125,39 +122,7 @@ pub fn do_ppoll(
     sigmask_ptr: usize,
     sigsetsize: usize,
 ) -> Result<usize, SystemError> {
-    // 检查 nfds 是否超过 RLIMIT_NOFILE
-    let rlimit_nofile = ProcessManager::current_pcb()
-        .get_rlimit(RLimitID::Nofile)
-        .rlim_cur as u32;
-    if nfds > rlimit_nofile {
-        return Err(SystemError::EINVAL);
-    }
-
-    // 检查长度溢出
-    let pollfds_len = (nfds as usize)
-        .checked_mul(core::mem::size_of::<PollFd>())
-        .ok_or(SystemError::EINVAL)?;
-
-    // 当 nfds > 0 但 pollfd_ptr 为空指针时，返回 EFAULT
-    if nfds > 0 && pollfd_ptr == 0 {
-        return Err(SystemError::EFAULT);
-    }
-
     let mut deadline = None;
-    let mut sigmask: Option<SigSet> = None;
-    let pollfd_ptr = VirtAddr::new(pollfd_ptr);
-
-    // 验证 sigsetsize 参数（符合 Linux 6.6 标准）
-    if sigmask_ptr != 0 && sigsetsize != size_of::<SigSet>() {
-        return Err(SystemError::EINVAL);
-    }
-
-    if sigmask_ptr != 0 {
-        let sigmask_reader =
-            UserBufferReader::new(sigmask_ptr as *const SigSet, size_of::<SigSet>(), true)?;
-        sigmask = Some(sigmask_reader.buffer_protected(0)?.read_one::<SigSet>(0)?);
-    }
-
     if timespec_ptr != 0 {
         let tsreader = UserBufferReader::new(
             timespec_ptr as *const PosixTimeSpec,
@@ -172,25 +137,17 @@ pub fn do_ppoll(
         deadline = Some(poll_select_deadline(ts));
     }
 
-    if let Some(mut sigmask) = sigmask {
-        set_user_sigmask(&mut sigmask);
+    if sigmask_ptr != 0 {
+        if sigsetsize != size_of::<SigSet>() {
+            return Err(SystemError::EINVAL);
+        }
+        let mut mask =
+            UserBufferReader::new(sigmask_ptr as *const SigSet, size_of::<SigSet>(), true)?
+                .read_one_from_user::<SigSet>(0)?;
+        set_user_sigmask(&mut mask);
     }
 
-    // nfds == 0 时，直接进入等待逻辑，不需要用户缓冲区
-    let r: Result<usize, SystemError> = if nfds == 0 {
-        do_sys_poll(&mut [], deadline)
-    } else {
-        use crate::syscall::user_access::UserBufferWriter;
-        let mut poll_fds_writer =
-            UserBufferWriter::new(pollfd_ptr.as_ptr::<PollFd>(), pollfds_len, true)?;
-        let mut user_buf = poll_fds_writer.buffer_protected(0)?;
-        let mut poll_fds = read_pollfds_from_user(&mut user_buf, nfds as usize)?;
-        let mut r = do_sys_poll(&mut poll_fds, deadline);
-        if let Err(e) = write_pollfds_revents_to_user(&mut user_buf, &poll_fds) {
-            r = Err(e);
-        }
-        r
-    };
-
-    return poll_select_finish(deadline, timespec_ptr, PollTimeType::TimeSpec, r);
+    // After installing a temporary mask every result must pass through finish.
+    let result = poll_user_fds(VirtAddr::new(pollfd_ptr), nfds, deadline);
+    poll_select_finish(deadline, timespec_ptr, PollTimeType::TimeSpec, result)
 }

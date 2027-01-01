@@ -176,6 +176,29 @@ TEST(SelectBitmaps, UsesKernelSignalSetSize) {
     EXPECT_EQ(0, syscall(SYS_pselect6, 0, nullptr, nullptr, nullptr, &zero, &arg));
 }
 
+TEST(PollTimeoutSemantics, PpollValidatesTimeoutAndMaskBeforeDescriptors) {
+    timespec invalid{-1, 0};
+    EXPECT_EQ(-1, syscall(SYS_ppoll, nullptr, 1, &invalid, nullptr, 0));
+    EXPECT_EQ(EINVAL, errno);
+
+    uint64_t mask = 0;
+    timespec zero{};
+    EXPECT_EQ(-1, syscall(SYS_ppoll, nullptr, 1, &zero, &mask, 1));
+    EXPECT_EQ(EINVAL, errno);
+
+    SignalStateGuard guard(SIGUSR1, IgnoreSignal);
+    ASSERT_TRUE(guard.Ready());
+    sigset_t blocked;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGUSR1);
+    ASSERT_EQ(0, sigprocmask(SIG_BLOCK, &blocked, nullptr));
+    EXPECT_EQ(-1, syscall(SYS_ppoll, nullptr, 1, &zero, &mask, sizeof(mask)));
+    EXPECT_EQ(EFAULT, errno);
+    sigset_t after;
+    ASSERT_EQ(0, sigprocmask(SIG_SETMASK, nullptr, &after));
+    EXPECT_EQ(1, sigismember(&after, SIGUSR1));
+}
+
 TEST(PollTimeoutSemantics, NegativeDescriptorsStillWaitForTimeout) {
     std::array<struct pollfd, 3> fds {{{-1, POLLIN, static_cast<short>(-1)},
                                       {-2, POLLOUT, static_cast<short>(-1)},

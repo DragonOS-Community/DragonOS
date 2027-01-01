@@ -1028,18 +1028,20 @@ pub unsafe fn copy_to_user_prefix_protected(
 ///
 /// # Safety
 /// `dest` must designate userspace; accesses are exception-table protected.
+/// The source must remain readable for `len` bytes without faulting.
+/// It may be shared with userspace and must not be borrowed as a slice.
 pub(crate) unsafe fn copy_to_user_prefix_nofault(
     dest: VirtAddr,
-    src: &[u8],
+    src: *const u8,
+    len: usize,
 ) -> Result<usize, SystemError> {
-    if src.is_empty() {
+    if len == 0 {
         return Ok(0);
     }
-    access_ok(dest, src.len()).map_err(|_| SystemError::EFAULT)?;
+    access_ok(dest, len).map_err(|_| SystemError::EFAULT)?;
     let _no_fault = crate::process::preempt::PageFaultDisabledGuard::new();
-    let remaining =
-        MMArch::copy_with_exception_table(dest.data() as *mut u8, src.as_ptr(), src.len());
-    let copied = src.len().saturating_sub(remaining);
+    let remaining = MMArch::copy_with_exception_table(dest.data() as *mut u8, src, len);
+    let copied = len.saturating_sub(remaining);
     if copied == 0 {
         Err(SystemError::EFAULT)
     } else {

@@ -2699,6 +2699,26 @@ impl InnerPage {
         self.phys_addr
     }
 
+    /// Only the address escapes. The page guard must remain live while
+    /// accessing the bytes, which may also be mapped by userspace.
+    pub(crate) fn shared_range(&self, offset: usize, len: usize) -> *mut u8 {
+        assert!(offset <= MMArch::PAGE_SIZE && len <= MMArch::PAGE_SIZE - offset);
+        let base = unsafe { MMArch::phys_2_virt(self.phys_addr) }.unwrap();
+        (base.data() + offset) as *mut u8
+    }
+
+    pub(crate) fn read_shared(&self, offset: usize, dst: &mut [u8]) {
+        let src = self.shared_range(offset, dst.len());
+        // SAFETY: the locked page owns this direct mapping for the transfer.
+        unsafe { super::shared_bytes::read(src, dst) };
+    }
+
+    pub(crate) fn write_shared(&mut self, offset: usize, src: &[u8]) {
+        let dst = self.shared_range(offset, src.len());
+        // SAFETY: the locked page owns this direct mapping for the transfer.
+        unsafe { super::shared_bytes::write(dst, src) };
+    }
+
     pub unsafe fn as_slice(&self) -> &[u8] {
         core::slice::from_raw_parts(
             MMArch::phys_2_virt(self.phys_addr).unwrap().data() as *const u8,

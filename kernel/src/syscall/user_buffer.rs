@@ -298,8 +298,8 @@ impl<'a> UserBuffer<'a> {
     /// - `Ok(len)`: 成功写入的字节数
     /// - `Err(SystemError)`: 写入失败（如地址不在VMA中）
     pub fn write_to_user(&mut self, offset: usize, src: &[u8]) -> Result<usize, SystemError> {
-        self.write_output(offset, src, false, |address, bytes| unsafe {
-            crate::syscall::user_access::copy_to_user_protected(address, bytes)
+        self.write_output(offset, src.len(), false, |address, range| unsafe {
+            crate::syscall::user_access::copy_to_user_protected(address, &src[range])
         })
     }
 
@@ -311,40 +311,51 @@ impl<'a> UserBuffer<'a> {
         offset: usize,
         src: &[u8],
     ) -> Result<usize, SystemError> {
-        self.write_output(offset, src, true, |address, bytes| unsafe {
-            crate::syscall::user_access::copy_to_user_prefix_protected(address, bytes)
+        self.write_output(offset, src.len(), true, |address, range| unsafe {
+            crate::syscall::user_access::copy_to_user_prefix_protected(address, &src[range])
         })
     }
 
     /// Write a prefix without resolving user faults or taking MM locks.
     /// Callers must release source locks before retrying an uncopied remainder
     /// through `write_prefix_to_user`.
-    pub(crate) fn write_prefix_to_user_nofault(
+    pub(crate) fn write_page_prefix_nofault(
         &mut self,
         offset: usize,
-        src: &[u8],
+        page: &crate::mm::page::InnerPage,
+        page_offset: usize,
+        len: usize,
     ) -> Result<usize, SystemError> {
-        self.write_output(offset, src, true, |address, bytes| unsafe {
-            crate::syscall::user_access::copy_to_user_prefix_nofault(address, bytes)
+        let src = page.shared_range(page_offset, len);
+        self.write_output(offset, len, true, |address, range| {
+            // SAFETY: the caller holds the page for the whole operation.
+            // The source may have writable aliases, including the user iovec.
+            unsafe {
+                crate::syscall::user_access::copy_to_user_prefix_nofault(
+                    address,
+                    src.add(range.start),
+                    range.len(),
+                )
+            }
         })
     }
 
     fn write_output(
         &mut self,
         offset: usize,
-        src: &[u8],
+        len: usize,
         allow_partial: bool,
-        copy: impl Fn(VirtAddr, &[u8]) -> Result<usize, SystemError>,
+        copy: impl Fn(VirtAddr, core::ops::Range<usize>) -> Result<usize, SystemError>,
     ) -> Result<usize, SystemError> {
         if offset > self.len {
             return Err(SystemError::EINVAL);
         }
-        let copy_len = src.len().min(self.len - offset);
+        let copy_len = len.min(self.len - offset);
         if copy_len == 0 {
             return Ok(0);
         }
         match &self.backing {
-            UserBufferBacking::Contiguous(addr) => copy(*addr + offset, &src[..copy_len]),
+            UserBufferBacking::Contiguous(addr) => copy(*addr + offset, 0..copy_len),
             UserBufferBacking::Vectored(segments) => {
                 let mut skip = offset;
                 let mut copied = 0;
@@ -356,7 +367,7 @@ impl<'a> UserBuffer<'a> {
                     let want = (segment.iov_len - skip).min(copy_len - copied);
                     let n = match copy(
                         VirtAddr::new(segment.iov_base) + skip,
-                        &src[copied..copied + want],
+                        copied..copied + want,
                     ) {
                         Ok(n) => n,
                         Err(_) if allow_partial && copied != 0 => return Ok(copied),

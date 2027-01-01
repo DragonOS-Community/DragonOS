@@ -866,51 +866,6 @@ impl InnerAddressSpace {
         }
     }
 
-    pub(super) fn mincore(
-        &self,
-        mm: &AddressSpace,
-        start_page: VirtPageFrame,
-        page_count: PageFrameCount,
-        vec: &mut [u8],
-    ) -> Result<(), SystemError> {
-        let mapper = &self.user_mapper.utable;
-
-        if self.mappings.contains(start_page.virt_address()).is_none() {
-            return Err(SystemError::ENOMEM);
-        }
-
-        let mut last_vaddr = start_page.virt_address();
-        let region = VirtRegion::new(start_page.virt_address(), page_count.bytes());
-        let mut vmas = self.mappings.conflicts(region);
-        // To ensure correct address contiguity checks, iterate in ascending order of start address
-        vmas.sort_by_key(|v| v.lock().region().start().data());
-        let mut offset = 0;
-        for v in vmas {
-            let region = *v.lock().region();
-            // Ensure adjacent VMAs are contiguous
-            if region.start() != last_vaddr && last_vaddr != start_page.virt_address() {
-                return Err(SystemError::ENOMEM);
-            }
-            let start_vaddr = last_vaddr;
-            let end_vaddr =
-                core::cmp::min(region.end(), start_page.virt_address() + page_count.bytes());
-            let page_count_this_vma = (end_vaddr - start_vaddr) >> MMArch::PAGE_SHIFT;
-            let result = vec
-                .get_mut(offset..offset + page_count_this_vma)
-                .ok_or(SystemError::EINVAL)?;
-            v.do_mincore(mm, mapper, start_vaddr, result);
-            offset += page_count_this_vma;
-            last_vaddr = end_vaddr;
-        }
-
-        // Verify coverage completeness: if the tail end does not cover the requested range, return ENOMEM
-        if last_vaddr != region.end() {
-            return Err(SystemError::ENOMEM);
-        }
-
-        return Ok(());
-    }
-
     pub fn count_unlocked_pages_for_mlock(
         &self,
         start: VirtAddr,

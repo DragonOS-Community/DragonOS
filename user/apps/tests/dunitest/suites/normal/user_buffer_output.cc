@@ -64,6 +64,61 @@ TEST(UserBufferOutput, MincoreSparseAcrossTableAndBatchBoundaries) {
     EXPECT_EQ(0, munmap(base, 3 * span));
 }
 
+TEST(UserBufferOutput, MincorePublishesMappedPrefixBeforeHole) {
+    const size_t page = sysconf(_SC_PAGESIZE);
+    auto* base = static_cast<unsigned char*>(
+        mmap(nullptr, 3 * page, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0));
+    ASSERT_NE(MAP_FAILED, base);
+    base[0] = 1;
+    ASSERT_EQ(0, munmap(base + page, page));
+    unsigned char out[] = {0xa5, 0xa5, 0xa5};
+    EXPECT_EQ(-1, mincore(base, 3 * page, out));
+    EXPECT_EQ(ENOMEM, errno);
+    EXPECT_EQ(1, out[0]);
+    EXPECT_EQ(0xa5, out[1]);
+    EXPECT_EQ(0xa5, out[2]);
+
+    // A missing input mapping fails before attempting the first output copy.
+    ASSERT_EQ(0, mprotect(base + 2 * page, page, PROT_NONE));
+    EXPECT_EQ(-1, mincore(base + page, page, base + 2 * page));
+    EXPECT_EQ(ENOMEM, errno);
+    EXPECT_EQ(0, munmap(base, 3 * page));
+}
+
+TEST(UserBufferOutput, MincoreOutputFaultUpdatesNextMappingResidency) {
+    const size_t page = sysconf(_SC_PAGESIZE);
+    auto* base = static_cast<unsigned char*>(
+        mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0));
+    ASSERT_NE(MAP_FAILED, base);
+    base[0] = 1;
+    ASSERT_EQ(0, mprotect(base, page, PROT_READ));
+
+    // Publishing the first VMA's result brings the second page into memory.
+    ASSERT_EQ(0, mincore(base, 2 * page, base + page));
+    EXPECT_EQ(1, base[page]);
+    EXPECT_EQ(1, base[page + 1]);
+    EXPECT_EQ(0, munmap(base, 2 * page));
+}
+
+TEST(UserBufferOutput, MincoreDefersOverlappingOutputWithinOneVma) {
+    const size_t page = sysconf(_SC_PAGESIZE);
+    constexpr size_t pages = 258;
+    auto* base = static_cast<unsigned char*>(
+        mmap(nullptr, pages * page, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0));
+    ASSERT_NE(MAP_FAILED, base);
+    base[0] = 1;
+    ASSERT_EQ(0, mprotect(base, page, PROT_READ));
+
+    // The first result faults in the penultimate page. The final page must
+    // be sampled before the second VMA's output crosses the page boundary.
+    auto* out = base + (pages - 1) * page - 256;
+    ASSERT_EQ(0, mincore(base, pages * page, out));
+    EXPECT_EQ(1, out[0]);
+    EXPECT_EQ(1, out[pages - 2]);
+    EXPECT_EQ(0, out[pages - 1]);
+    EXPECT_EQ(0, munmap(base, pages * page));
+}
+
 TEST(UserBufferOutput, MincoreFileOffsetAndTruncation) {
     const size_t page = sysconf(_SC_PAGESIZE);
     char path[] = "./mincore-XXXXXX";

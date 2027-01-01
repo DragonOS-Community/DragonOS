@@ -835,14 +835,6 @@ impl UserBufferWriter<'_> {
         })
     }
 
-    pub fn new_checked<U>(addr: *mut U, len: usize, from_user: bool) -> Result<Self, SystemError> {
-        let writer = Self::new(addr, len, from_user)?;
-        if user_accessible_len(writer.buffer.user_addr(), len, true) < len {
-            return Err(SystemError::EFAULT);
-        }
-        Ok(writer)
-    }
-
     pub fn size(&self) -> usize {
         self.buffer.len()
     }

@@ -119,6 +119,23 @@ TEST(UserBufferOutput, ScalarAndDescriptorResults) {
     EXPECT_EQ(0, close(pair[1]));
 }
 
+TEST(UserBufferOutput, GetcpuAttemptsBothRequestedOutputs) {
+    const size_t page = sysconf(_SC_PAGESIZE);
+    void* readonly = mmap(nullptr, page, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(MAP_FAILED, readonly);
+
+    unsigned node = ~0U;
+    EXPECT_EQ(-1, syscall(SYS_getcpu, readonly, &node, nullptr));
+    EXPECT_EQ(EFAULT, errno);
+    EXPECT_NE(~0U, node);
+
+    unsigned cpu = ~0U;
+    EXPECT_EQ(-1, syscall(SYS_getcpu, &cpu, readonly, nullptr));
+    EXPECT_EQ(EFAULT, errno);
+    EXPECT_NE(~0U, cpu);
+    EXPECT_EQ(0, munmap(readonly, page));
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

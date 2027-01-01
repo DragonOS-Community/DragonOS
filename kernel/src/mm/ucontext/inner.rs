@@ -256,6 +256,10 @@ impl InnerAddressSpace {
                                     new_mapper.try_user_leaf_table(current, creator)?
                                 }),
                             };
+                            // Like Linux copy_present_pte(), start the child cold. Only
+                            // its own accesses should affect file recency on unmap.
+                            #[cfg(target_arch = "x86_64")]
+                            let child_flags = child_flags.set_access(false);
                             unsafe { child.install_leaf(index, phys, child_flags) };
                             if let PresentPfn::Managed(page) = pfn {
                                 page.write()

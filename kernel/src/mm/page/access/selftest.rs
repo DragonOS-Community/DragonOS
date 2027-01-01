@@ -44,11 +44,11 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Result<Self, (&'static str, SystemError)> {
-        Self::create(true)
+        Self::create(true, false)
     }
 
-    fn create(populate: bool) -> Result<Self, (&'static str, SystemError)> {
-        let mm = AddressSpace::new(false, INIT_USER_NAMESPACE.clone(), 1)
+    fn create(populate: bool, create_stack: bool) -> Result<Self, (&'static str, SystemError)> {
+        let mm = AddressSpace::new(create_stack, INIT_USER_NAMESPACE.clone(), 1)
             .map_err(|_| ("new_mm", SystemError::ENOMEM))?;
         let mapping = mm
             .map_anonymous_wait(
@@ -106,6 +106,32 @@ fn isolation_check(
         crate::sched::sched_yield();
     }
     false
+}
+
+#[cfg(target_arch = "x86_64")]
+fn fork_starts_cold() -> bool {
+    let Ok(f) = Fixture::create(true, true) else {
+        return false;
+    };
+    let mapping = |mm: &AddressSpace| mm.read().user_mapper.utable.translate(f.address);
+    let Some((frame, before)) = mapping(&f.mm) else {
+        return false;
+    };
+    let Ok(child) = f.mm.try_clone_for_task(&ProcessManager::current_pcb()) else {
+        return false;
+    };
+    let (Some((parent_frame, parent)), Some((child_frame, copy))) =
+        (mapping(&f.mm), mapping(&child))
+    else {
+        return false;
+    };
+    frame == parent_frame
+        && frame == child_frame
+        && before.has_flag(MMArch::ENTRY_FLAG_ACCESSED)
+        && parent.has_flag(MMArch::ENTRY_FLAG_ACCESSED)
+        && !copy.has_flag(MMArch::ENTRY_FLAG_ACCESSED)
+        && !parent.has_write()
+        && !copy.has_write()
 }
 
 fn identity_and_scope() -> bool {
@@ -258,7 +284,7 @@ fn unsupported_and_revalidation() -> bool {
 }
 
 fn remote_copy_and_lifetime(report: &mut String) -> bool {
-    let f = match Fixture::create(false) {
+    let f = match Fixture::create(false, false) {
         Ok(fixture) => fixture,
         Err((stage, error)) => {
             writeln!(report, "remote_lifetime_fixture={stage}:{error:?}").unwrap();
@@ -418,6 +444,8 @@ pub(super) fn run_report() -> String {
     let _serial = TEST_LOCK.lock();
     let mut diagnostics = String::new();
     let cases = [
+        #[cfg(target_arch = "x86_64")]
+        ("fork_starts_cold", fork_starts_cold()),
         ("candidate_identity_and_mm_scope", identity_and_scope()),
         ("pin_isolation_exclusion", pin_and_isolation()),
         ("data_lock_and_rollback", data_lock_and_rollback()),

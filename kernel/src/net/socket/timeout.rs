@@ -21,11 +21,16 @@ pub(crate) fn map_wait_error(error: SystemError, finite: bool) -> SystemError {
 /// for returning any bytes already transferred before a wait fails.
 pub(crate) struct SocketTimeout {
     remaining: Option<Duration>,
+    // Only SO_RCVTIMEO/SO_SNDTIMEO disables signal restart, not a batch deadline.
+    finite_socket_timeout: bool,
 }
 
 impl SocketTimeout {
     pub(crate) fn new(timeout: Option<Duration>) -> Self {
-        Self { remaining: timeout }
+        Self {
+            remaining: timeout,
+            finite_socket_timeout: timeout.is_some(),
+        }
     }
 
     /// Cap each receive by the time left in the batch. The protocol still
@@ -35,7 +40,10 @@ impl SocketTimeout {
             return Self::new(timeout);
         };
         let left = end.saturating_sub(Instant::now());
-        Self::new(Some(timeout.map_or(left, |limit| limit.min(left))))
+        Self {
+            remaining: Some(timeout.map_or(left, |limit| limit.min(left))),
+            finite_socket_timeout: timeout.is_some(),
+        }
     }
 
     pub(crate) fn wait<F>(&mut self, queue: &WaitQueue, condition: F) -> Result<(), SystemError>
@@ -74,7 +82,7 @@ impl SocketTimeout {
         ));
         // Finite socket timeouts interrupt with EINTR even with SA_RESTART.
         // Restarting the syscall would otherwise create a fresh timeout budget.
-        result.map_err(|error| map_wait_error(error, true))
+        result.map_err(|error| map_wait_error(error, self.finite_socket_timeout))
     }
 }
 

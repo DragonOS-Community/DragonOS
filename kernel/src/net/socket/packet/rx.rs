@@ -1003,12 +1003,15 @@ impl PacketSocket {
         if self.is_nonblock() || flags.contains(PMSG::DONTWAIT) {
             return self.dequeue(peek);
         }
+        let socket_timeout = self.recv_timeout_ticks();
         if let Some(timeout_ticks) =
-            crate::net::socket::timeout::receive_ticks(self.recv_timeout_ticks(), deadline)
+            crate::net::socket::timeout::receive_ticks(socket_timeout, deadline)
         {
             self.wait_queue
                 .wait_until_timeout_ticks(|| self.dequeue(peek).ok(), timeout_ticks)
-                .map_err(|error| crate::net::socket::timeout::map_wait_error(error, true))
+                .map_err(|error| {
+                    crate::net::socket::timeout::map_wait_error(error, socket_timeout.is_some())
+                })
         } else {
             self.wait_queue
                 .wait_until_interruptible(|| self.dequeue(peek).ok())

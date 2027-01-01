@@ -345,7 +345,7 @@ impl SysSetsockoptHandle {
 
     /// Extracts the option name from syscall arguments
     fn optname(args: &[usize]) -> usize {
-        args[2]
+        args[2] as u32 as usize
     }
 
     /// Extracts the option value pointer from syscall arguments

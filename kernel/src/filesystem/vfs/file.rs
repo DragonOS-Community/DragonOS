@@ -3643,6 +3643,12 @@ impl File {
         return self.inode.clone();
     }
 
+    /// Borrow the runtime inode while the caller holds the open file description.
+    #[inline]
+    pub(crate) fn inode_ref(&self) -> &dyn IndexNode {
+        self.inode.as_ref()
+    }
+
     /// Inode selected by the pathname that opened this file. Special-file I/O
     /// may use a substituted runtime inode, but procfs fd links and fsnotify
     /// must retain Linux file->f_path identity.

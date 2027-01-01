@@ -134,7 +134,7 @@ pub(super) fn do_getsockopt(
 ) -> Result<usize, SystemError> {
     // Linux resolves the descriptor before reading optlen. This preserves
     // EBADF/ENOTSOCK precedence over length-pointer failures.
-    let sock = SocketFdRef::from_fd(fd as i32)?;
+    let sock = SocketFdRef::lookup(fd as i32)?;
     let socket = sock.socket()?;
 
     // 参数合法性检查

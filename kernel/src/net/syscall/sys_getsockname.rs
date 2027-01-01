@@ -91,7 +91,7 @@ pub(super) fn do_getsockname(
     addr: *mut SockAddr,
     addrlen: *mut u32,
 ) -> Result<usize, SystemError> {
-    SocketFdRef::from_fd(fd as i32)?
+    SocketFdRef::lookup(fd as i32)?
         .socket()?
         .local_endpoint()?
         .write_to_user(addr, addrlen)?;

@@ -74,6 +74,7 @@ class OutputPages {
     }
     sockaddr* Address() const { return reinterpret_cast<sockaddr*>(bytes_); }
     socklen_t* Length() const { return reinterpret_cast<socklen_t*>(bytes_ + page_); }
+    char* GuardPage() const { return bytes_ + 2 * page_; }
     socklen_t* CrossingLength() const { return reinterpret_cast<socklen_t*>(bytes_ + 2 * page_ - 2); }
     void ReadOnlyLength() { ASSERT_EQ(0, mprotect(bytes_ + page_, page_, PROT_READ)); }
     void ReadOnlyAddress() { ASSERT_EQ(0, mprotect(bytes_, page_, PROT_READ)); }
@@ -656,6 +657,61 @@ TEST(SocketAddressOutputNames, MappedNumericZeroIovecsRespectMappingPermissions)
             EXPECT_EQ(0x55, static_cast<unsigned char>(mapped.Alias()[i])) << i;
         }
     }
+}
+
+TEST(SocketAddressOutputNames, FileLookupPrecedesFlagsAndConnectCopiesBeforeSocketCheck) {
+    Fd file(open("/dev/null", O_RDONLY));
+    ASSERT_GE(file.Get(), 0);
+    EXPECT_EQ(-1, syscall(SYS_accept4, -1, nullptr, nullptr, 1));
+    EXPECT_EQ(EBADF, errno);
+    EXPECT_EQ(-1, syscall(SYS_accept4, file.Get(), nullptr, nullptr, 1));
+    EXPECT_EQ(EINVAL, errno);
+
+    EXPECT_EQ(-1, connect(file.Get(), nullptr, sizeof(sockaddr_in)));
+    EXPECT_EQ(EFAULT, errno);
+    EXPECT_EQ(-1, connect(file.Get(), nullptr, 0));
+    EXPECT_EQ(ENOTSOCK, errno);
+    EXPECT_EQ(-1, bind(file.Get(), nullptr, sizeof(sockaddr_in)));
+    EXPECT_EQ(ENOTSOCK, errno);
+}
+
+TEST(SocketAddressOutputNames, ConnectCopiesTheEntireDeclaredAddress) {
+    Fd socket_fd(socket(AF_INET, SOCK_DGRAM, 0));
+    ASSERT_GE(socket_fd.Get(), 0);
+    OutputPages pages;
+    ASSERT_NO_FATAL_FAILURE(pages.Initialize());
+    auto* end = pages.GuardPage();
+    auto* addr = reinterpret_cast<sockaddr*>(end - sizeof(sockaddr_in));
+    auto loopback = Loopback(AF_INET);
+    memcpy(addr, &loopback, sizeof(sockaddr_in));
+    EXPECT_EQ(-1, connect(socket_fd.Get(), addr, sizeof(sockaddr_in) + 1));
+    EXPECT_EQ(EFAULT, errno);
+}
+
+TEST(SocketAddressOutputNames, SocketpairWritesReservationsAndReleasesBothOnError) {
+    EXPECT_EQ(-1, syscall(SYS_socketpair, AF_UNIX, SOCK_STREAM | 0x10, 0, nullptr));
+    EXPECT_EQ(EINVAL, errno);
+    int slots[2] = {-1, -1};
+    ASSERT_EQ(-1, socketpair(AF_INET, SOCK_STREAM, 0, slots));
+    EXPECT_EQ(EOPNOTSUPP, errno);
+    ASSERT_GE(slots[0], 0);
+    ASSERT_GT(slots[1], slots[0]);
+    for (int fd : slots) {
+        EXPECT_EQ(-1, fcntl(fd, F_GETFD));
+        EXPECT_EQ(EBADF, errno);
+    }
+
+    OutputPages pages;
+    ASSERT_NO_FATAL_FAILURE(pages.Initialize());
+    auto* first = reinterpret_cast<int*>(pages.GuardPage() - sizeof(int));
+    ASSERT_EQ(-1, syscall(SYS_socketpair, AF_UNIX, SOCK_STREAM, 0, first));
+    EXPECT_EQ(EFAULT, errno);
+    EXPECT_EQ(slots[0], *first);
+    int pair[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    Fd left(pair[0]), right(pair[1]);
+    EXPECT_EQ(slots[0], pair[0]);
+    EXPECT_EQ(slots[1], pair[1]);
 }
 
 TEST(SocketAddressOutputNames, DescriptorErrorsPrecedeOutputAccess) {

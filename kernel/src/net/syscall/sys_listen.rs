@@ -80,7 +80,7 @@ pub(super) fn do_listen(fd: usize, backlog: usize) -> Result<usize, SystemError>
     // Linux takes an int and compares it as unsigned against somaxconn.
     // Negative values therefore select the limit rather than failing listen.
     let backlog = (backlog as u32 as usize).min(4096);
-    SocketFdRef::from_fd(fd as i32)?
+    SocketFdRef::lookup(fd as i32)?
         .socket()?
         .listen(backlog)
         .map(|_| 0)

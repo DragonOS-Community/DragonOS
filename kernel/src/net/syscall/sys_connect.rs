@@ -3,7 +3,6 @@ use system_error::SystemError;
 use super::socket_fd::SocketFdRef;
 use crate::arch::interrupt::TrapFrame;
 use crate::arch::syscall::nr::SYS_CONNECT;
-use crate::mm::VirtAddr;
 use crate::net::posix::SockAddr;
 use crate::syscall::table::{FormattedSyscallParam, Syscall};
 use alloc::string::ToString;
@@ -34,18 +33,10 @@ impl Syscall for SysConnectHandle {
     /// # Returns
     /// * `Ok(usize)` - 0 on success
     /// * `Err(SystemError)` - Error code if operation fails
-    fn handle(&self, args: &[usize], frame: &mut TrapFrame) -> Result<usize, SystemError> {
+    fn handle(&self, args: &[usize], _frame: &mut TrapFrame) -> Result<usize, SystemError> {
         let fd = Self::fd(args);
         let addr = Self::addr(args);
         let addrlen = Self::addrlen(args);
-
-        // Verify address validity if from user space
-        if frame.is_from_user() {
-            let virt_addr = VirtAddr::new(addr as usize);
-            if crate::mm::access_ok(virt_addr, addrlen).is_err() {
-                return Err(SystemError::EFAULT);
-            }
-        }
 
         do_connect(fd, addr, addrlen as u32)
     }
@@ -102,9 +93,11 @@ pub(super) fn do_connect(
 ) -> Result<usize, SystemError> {
     // `connect()` may sleep on a full backlog, so the socket must stay alive for
     // the whole call (Linux keeps the open file description via `fdget()`).
-    let sock = SocketFdRef::from_fd(fd as i32)?;
+    let sock = SocketFdRef::lookup(fd as i32)?;
+    let mut storage = [0; crate::net::posix::MAX_SOCKADDR_LEN as usize];
+    let address = SockAddr::copy_address(addr, addrlen, &mut storage)?;
     let socket = sock.socket()?;
-    let endpoint = socket.endpoint_from_user(addr, addrlen)?;
+    let endpoint = socket.connect_endpoint(address)?;
     socket.connect(endpoint)?;
     Ok(0)
 }

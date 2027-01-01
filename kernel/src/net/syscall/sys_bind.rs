@@ -91,7 +91,7 @@ pub(super) fn do_bind(
     addr: *const SockAddr,
     addrlen: u32,
 ) -> Result<usize, SystemError> {
-    let sock = SocketFdRef::from_fd(fd as i32)?;
+    let sock = SocketFdRef::lookup(fd as i32)?;
     let socket = sock.socket()?;
     let endpoint = socket.bind_endpoint_from_user(addr, addrlen)?;
     socket.bind(endpoint)?;

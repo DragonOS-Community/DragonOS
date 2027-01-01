@@ -80,7 +80,7 @@ impl Syscall for SysRecvmmsgHandle {
 
         // One handle for the whole batch: the descriptor is resolved once and
         // the socket stays alive across every (possibly blocking) receive.
-        let sock = SocketFdRef::from_fd(fd as i32)?;
+        let sock = SocketFdRef::lookup(fd as i32)?;
         let socket = sock.socket()?;
         let file_nonblock = sock.is_nonblocking();
 

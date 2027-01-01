@@ -9,7 +9,7 @@ use crate::net::socket::{unix::datagram::UnixDatagramSocket, unix::stream::UnixS
 use crate::net::socket::{AddressFamily, PSOCK};
 use crate::process::ProcessManager;
 use crate::syscall::table::{FormattedSyscallParam, Syscall};
-use crate::syscall::user_access::UserBufferWriter;
+use crate::syscall::user_access::write_one_to_user_protected;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use core::ffi::c_int;
@@ -40,19 +40,13 @@ impl Syscall for SysSocketpairHandle {
     /// # Returns
     /// * `Ok(usize)` - 0 on success
     /// * `Err(SystemError)` - Error code if operation fails
-    fn handle(&self, args: &[usize], frame: &mut TrapFrame) -> Result<usize, SystemError> {
+    fn handle(&self, args: &[usize], _frame: &mut TrapFrame) -> Result<usize, SystemError> {
         let domain = Self::domain(args);
         let socket_type = Self::socket_type(args);
         let protocol = Self::protocol(args);
         let fds = Self::fds(args);
 
-        // Create UserBufferWriter for the fds array
-        let mut user_buffer_writer = UserBufferWriter::new(
-            fds,
-            core::mem::size_of::<[c_int; 2]>(),
-            frame.is_from_user(),
-        )?;
-        do_socketpair(domain, socket_type, protocol, &mut user_buffer_writer)
+        do_socketpair(domain, socket_type, protocol, fds)
     }
 
     /// Formats the syscall parameters for display/debug purposes
@@ -111,10 +105,24 @@ pub(super) fn do_socketpair(
     address_family: usize,
     socket_type: usize,
     protocol: usize,
-    fds: &mut UserBufferWriter<'_>,
+    fds: *mut c_int,
 ) -> Result<usize, SystemError> {
+    let socket_type =
+        PosixArgsSocketType::from_bits(socket_type as u32).ok_or(SystemError::EINVAL)?;
+    let current = ProcessManager::current_pcb();
+    let cloexec = socket_type.contains(PosixArgsSocketType::CLOEXEC);
+    let reservation = super::reserve_socket_descriptors::<2>(&current, cloexec)?;
+
+    // Linux writes both reserved numbers before creating either socket.
+    // A failed store or protocol check releases both slots without publishing them.
+    for i in 0..2 {
+        let dest = crate::mm::VirtAddr::new(fds.wrapping_add(i) as usize);
+        // SAFETY: the source is a kernel i32 and the protected store checks
+        // the numeric user address without borrowing the output array.
+        unsafe { write_one_to_user_protected(dest, &reservation.fd(i))? };
+    }
+
     let address_family = AddressFamily::try_from(address_family as u16)?;
-    let socket_type = PosixArgsSocketType::from_bits_truncate(socket_type as u32);
     let stype = match socket::PSOCK::try_from(socket_type) {
         Ok(stype) => stype,
         Err(SystemError::EINVAL) => return Err(SystemError::ESOCKTNOSUPPORT),
@@ -137,12 +145,6 @@ pub(super) fn do_socketpair(
     if protocol != 0 && protocol != AddressFamily::Unix as usize {
         return Err(SystemError::EPROTONOSUPPORT);
     }
-
-    let current = ProcessManager::current_pcb();
-    let cloexec = socket_type.contains(PosixArgsSocketType::CLOEXEC);
-    let reservation = super::reserve_socket_descriptors::<2>(&current, cloexec)?;
-    // A failed copy drops the reservation before either descriptor is installed.
-    fds.copy_one_to_user(&[reservation.fd(0), reservation.fd(1)], 0)?;
 
     let nonblocking = socket_type.contains(PosixArgsSocketType::NONBLOCK);
 

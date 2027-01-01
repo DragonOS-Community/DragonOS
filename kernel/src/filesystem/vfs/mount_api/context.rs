@@ -156,6 +156,9 @@ fn context_from_fd(fd: i32) -> Result<Arc<FsContext>, SystemError> {
         .fd_table()
         .get_file_by_fd(fd)
         .ok_or(SystemError::EBADF)?;
+    if file.mode().contains(FileMode::FMODE_PATH) {
+        return Err(SystemError::EBADF);
+    }
     let private = file.private_data.lock();
     match &*private {
         FilePrivateData::FsContext(context) => Ok(context.clone()),
@@ -300,8 +303,14 @@ fn encode_legacy_options(state: &FsContextState) -> Result<Option<String>, Syste
     Ok(Some(data))
 }
 
-pub fn configure_fs_context(fd: i32, cmd: FsConfigCommand) -> Result<(), SystemError> {
+pub fn configure_fs_context(
+    fd: i32,
+    read_command: impl FnOnce() -> Result<FsConfigCommand, SystemError>,
+) -> Result<(), SystemError> {
+    // Resolve the descriptor once, before reading strings. Recovery retries
+    // only the operation, never the user copy or the descriptor lookup.
     let context = context_from_fd(fd)?;
+    let cmd = read_command()?;
     File::recover_io(|| try_configure_fs_context(&context, &cmd))
 }
 

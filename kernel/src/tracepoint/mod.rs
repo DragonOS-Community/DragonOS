@@ -16,9 +16,10 @@ use core::{
     ops::{Deref, DerefMut},
     sync::atomic::AtomicUsize,
 };
+pub(crate) use point::TraceEventConsumers;
 pub use point::{
     CommonTracePointMeta, TraceEntry, TraceEventField, TracePoint, TracePointCallBackFunc,
-    TracePointFunc,
+    TracePointEvent, TracePointFunc,
 };
 use system_error::SystemError;
 pub use trace_pipe::{TraceCmdLineCache, TracePipeRaw, TracePipeSnapshot};

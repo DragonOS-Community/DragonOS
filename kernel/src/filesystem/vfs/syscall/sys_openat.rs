@@ -42,12 +42,12 @@ impl Syscall for SysOpenatHandle {
     /// # Returns
     /// * `Ok(usize)` - File descriptor of the opened file
     /// * `Err(SystemError)` - Error code if operation fails
-    fn handle(&self, args: &[usize], _frame: &mut TrapFrame) -> Result<usize, SystemError> {
+    fn handle(&self, args: &[usize], frame: &mut TrapFrame) -> Result<usize, SystemError> {
         let dirfd = Self::dirfd(args);
         let path_ptr = Self::path(args);
         let o_flags = Self::o_flags(args);
         let mode = Self::mode(args);
-        trace_sys_enter_openat(args);
+        trace_sys_enter_openat(args, frame);
         let path = vfs_check_and_clone_cstr(path_ptr, Some(MAX_PATHLEN))?
             .into_string()
             .map_err(|_| SystemError::EINVAL)?;
@@ -97,7 +97,9 @@ syscall_table_macros::declare_syscall!(SYS_OPENAT, SysOpenatHandle);
 unsafe_define_event_trace!(
     sys_enter_openat,
     TP_system(syscalls),
-    TP_PROTO(args: &[usize]),
+    TP_PROTO(args: &[usize], frame: &TrapFrame),
+    TP_user_mode(frame.is_from_user()),
+    TP_task_raw_count(true),
     // Linux perf_call_bpf_enter preserves the raw argument registers.
     TP_STRUCT__entry {
         __syscall_nr: i32,

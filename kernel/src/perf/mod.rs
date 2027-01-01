@@ -54,6 +54,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt::Debug;
 use core::ops::Deref;
+use core::sync::atomic::AtomicI32;
 use intertrait::{CastFrom, CastFromSync};
 use num_traits::FromPrimitive;
 use system_error::SystemError;
@@ -246,7 +247,7 @@ impl IndexNode for PerfEventInode {
     fn ioctl(
         &self,
         cmd: u32,
-        data: usize,
+        _arg: usize,
         _private_data: MutexGuard<FilePrivateData>,
     ) -> core::result::Result<usize, crate::mm::allocation::MemoryAllocationError> {
         let req = PerfEventIoc::from_u32(cmd).ok_or(SystemError::EINVAL)?;
@@ -267,7 +268,7 @@ impl IndexNode for PerfEventInode {
             PerfEventIoc::SetBpf => Err(SystemError::EOPNOTSUPP_OR_ENOTSUP.into()),
             #[cfg(feature = "ebpf")]
             PerfEventIoc::SetBpf => {
-                let bpf_prog_fd = data;
+                let bpf_prog_fd = _arg;
                 let fd_table = ProcessManager::current_pcb().fd_table();
                 let file = fd_table
                     .read()
@@ -404,6 +405,9 @@ impl FileSystem for PerfFakeFs {
     }
 }
 
+/// Linux kernel/events/core.c uses a global signed int, sampled at open.
+pub(crate) static PERF_EVENT_PARANOID: AtomicI32 = AtomicI32::new(2);
+
 pub fn perf_event_open(
     attr: &perf_event_attr,
     pid: i32,
@@ -411,14 +415,18 @@ pub fn perf_event_open(
     group_fd: i32,
     flags: usize,
 ) -> Result<usize> {
-    // Every tracepoint fd can attach a raw callback, even when the initial
-    // sample mask is empty. Apply Linux's default tracepoint policy before
-    // resolving targets or copying dynamic probe names.
-    let tracing = attr.type_ == perf_type_id::PERF_TYPE_TRACEPOINT as u32
-        || matches!(attr.type_, PERF_TYPE_KPROBE | PERF_TYPE_UPROBE);
-    if tracing && !crate::process::cred::perfmon_capable() {
-        return Err(SystemError::EACCES);
-    }
+    let static_event = attr.type_ == perf_type_id::PERF_TYPE_TRACEPOINT as u32;
+    let tracing = static_event || matches!(attr.type_, PERF_TYPE_KPROBE | PERF_TYPE_UPROBE);
+    let restricted = tracing && !crate::process::cred::perfmon_capable();
+    let access = if restricted {
+        // Dynamic probe names and user paths require monitoring privilege.
+        if !static_event {
+            return Err(SystemError::EACCES);
+        }
+        tracepoint::check_counter_access(attr, pid)?
+    } else {
+        tracepoint::CounterAccess::Privileged
+    };
     let args = PerfProbeArgs::try_from(attr, pid, cpu, group_fd, flags)?;
     #[cfg(target_arch = "x86_64")]
     if args.type_ == PERF_TYPE_UPROBE {
@@ -432,6 +440,16 @@ pub fn perf_event_open(
             return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
         }
     }
+    // Only a plain counter has a supported unprivileged read format.
+    if restricted && !args.scalar_tracepoint {
+        return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
+    }
+    let target = if static_event {
+        args.validate_probe_scope()?;
+        tracepoint::resolve_task(pid)?
+    } else {
+        None
+    };
     let file_mode = if args
         .flags
         .contains(PerfEventOpenFlags::PERF_FLAG_FD_CLOEXEC)
@@ -443,6 +461,7 @@ pub fn perf_event_open(
     let cloexec = file_mode.contains(FileFlags::O_CLOEXEC);
     let storage = crate::filesystem::vfs::file::PreparedFile::new_recovering()?;
 
+    let start_counting = args.scalar_tracepoint && !args.disabled;
     let event: Box<dyn PerfEventOps> = match args.type_ {
         // Dynamic software PMUs are routed solely by their sysfs-advertised
         // type. Probe names and paths are data, never dispatch metadata.
@@ -479,7 +498,8 @@ pub fn perf_event_open(
             Box::new(bpf_event)
         }
         ty if ty == perf_type_id::PERF_TYPE_TRACEPOINT as u32 => {
-            let tracepoint_event = tracepoint::perf_event_open_tracepoint(args)?;
+            let tracepoint_event =
+                tracepoint::perf_event_open_tracepoint(args, target.as_ref(), access)?;
             Box::new(tracepoint_event)
         }
         _ => return Err(SystemError::ENOENT),
@@ -490,10 +510,29 @@ pub fn perf_event_open(
     if let Some(cache) = page_cache {
         cache.set_inode(Arc::downgrade(&(perf_event.clone() as _)))?;
     }
-    let file = File::new_prepared_recovering(perf_event, file_mode, storage)?;
+    let file = File::new_prepared_recovering(perf_event.clone(), file_mode, storage)?;
     let current = ProcessManager::current_pcb();
     let fd_table = current.fd_table();
     let file = Arc::try_new(file).map_err(|_| SystemError::ENOMEM)?;
+    // Prepare the unpublished file before taking the target lock.
+    // Serialize a foreign task's credential check and counter installation
+    // with exec. Keep the same task identity even if the numeric TID is reused.
+    let checked_target = target.as_ref().filter(|_| restricted && pid > 0);
+    let exec_guard = checked_target.map(|task| task.exec_update_read());
+    if let Some(task) = checked_target {
+        if !current.has_permission_to_trace(
+            task,
+            crate::process::ptrace::PtraceAccessCreds::RealCreds,
+            &ProcessManager::current_cred(),
+        ) {
+            return Err(SystemError::EACCES);
+        }
+    }
+    if start_counting {
+        // File now owns final-close cleanup, including rollback on fd allocation failure.
+        perf_event.enable()?;
+    }
+    drop(exec_guard);
     let fd = File::recover_io(|| {
         fd_table.alloc_fd_arc(
             file.clone(),

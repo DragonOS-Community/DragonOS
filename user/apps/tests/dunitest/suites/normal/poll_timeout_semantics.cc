@@ -4,16 +4,19 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/select.h>
 #include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
+#include <vector>
 
 namespace {
 
@@ -86,6 +89,91 @@ void ExpectTimeoutElapsed(struct pollfd* fds, nfds_t nfds) {
     ASSERT_EQ(poll(fds, nfds, kTimeoutMs), 0) << "poll failed with errno " << errno;
     const std::int64_t elapsed = MonotonicMilliseconds() - start;
     EXPECT_GE(elapsed, kMinimumElapsedMs);
+}
+
+TEST(SelectBitmaps, CopiesOnlyRequestedWords) {
+    constexpr int calls[] = {
+#ifdef SYS_select
+        SYS_select,
+#endif
+        SYS_pselect6,
+    };
+    for (int nr : calls) {
+        SCOPED_TRACE(nr);
+        fd_set set;
+        FD_ZERO(&set);
+        FD_SET(127, &set);
+        timespec zero{};
+        EXPECT_EQ(0, syscall(nr, 1, &set, nullptr, nullptr, &zero, nullptr));
+        EXPECT_TRUE(FD_ISSET(127, &set));
+        FD_SET(0, &set);
+        EXPECT_EQ(0, syscall(nr, 0, &set, nullptr, nullptr, &zero, nullptr));
+        EXPECT_TRUE(FD_ISSET(0, &set));
+    }
+}
+
+TEST(SelectBitmaps, RawCallAcceptsDescriptorsBeyondLibcSet) {
+    constexpr int high = 1024;
+    constexpr size_t bits = sizeof(unsigned long) * 8;
+    struct rlimit original{};
+    ASSERT_EQ(0, getrlimit(RLIMIT_NOFILE, &original));
+    if (original.rlim_max <= high) GTEST_SKIP() << "requires a descriptor above FD_SETSIZE";
+    int pipes[2];
+    ASSERT_EQ(0, pipe(pipes));
+    FdGuard source(pipes[0]);
+    close(pipes[1]);
+    if (original.rlim_cur <= high) {
+        struct rlimit raised{high + 1, original.rlim_max};
+        ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &raised));
+    }
+    FdGuard fd(fcntl(source.Get(), F_DUPFD_CLOEXEC, high));
+    if (original.rlim_cur <= high) ASSERT_EQ(0, setrlimit(RLIMIT_NOFILE, &original));
+    ASSERT_GE(fd.Get(), high);
+    std::vector<unsigned long> read_set(fd.Get() / bits + 1);
+    const unsigned long bit = 1ul << (fd.Get() % bits);
+    read_set.back() = bit;
+    timespec zero{};
+    EXPECT_EQ(1, syscall(SYS_pselect6, fd.Get() + 1, read_set.data(), nullptr, nullptr, &zero, nullptr));
+    EXPECT_EQ(bit, read_set.back());
+}
+
+TEST(SelectBitmaps, HangupDoesNotEndAnUnrelatedWait) {
+    int pipes[2];
+    ASSERT_EQ(0, pipe(pipes));
+    FdGuard reader(pipes[0]);
+    close(pipes[1]);
+    pollfd pfd{reader.Get(), 0, 0};
+    ASSERT_EQ(1, poll(&pfd, 1, 0));
+    EXPECT_NE(0, pfd.revents & POLLHUP);
+
+    FdGuard timer(timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC));
+    ASSERT_GE(timer.Get(), 0);
+    fd_set read_set, except_set;
+    FD_ZERO(&read_set);
+    FD_ZERO(&except_set);
+    FD_SET(reader.Get(), &except_set);
+    FD_SET(timer.Get(), &read_set);
+    itimerspec spec{};
+    spec.it_value.tv_nsec = 50000000;
+    ASSERT_EQ(0, timerfd_settime(timer.Get(), 0, &spec, nullptr));
+    timespec limit{2, 0};
+    EXPECT_EQ(1, syscall(SYS_pselect6, std::max(reader.Get(), timer.Get()) + 1,
+                         &read_set, nullptr, &except_set, &limit, nullptr));
+    EXPECT_TRUE(FD_ISSET(timer.Get(), &read_set));
+    EXPECT_FALSE(FD_ISSET(reader.Get(), &except_set));
+}
+
+TEST(SelectBitmaps, UsesKernelSignalSetSize) {
+    uint64_t mask[2]{};
+    struct {
+        const void* mask;
+        size_t size;
+    } arg{mask, sizeof(mask)};
+    timespec zero{};
+    EXPECT_EQ(-1, syscall(SYS_pselect6, 0, nullptr, nullptr, nullptr, &zero, &arg));
+    EXPECT_EQ(EINVAL, errno);
+    arg.mask = nullptr;
+    EXPECT_EQ(0, syscall(SYS_pselect6, 0, nullptr, nullptr, nullptr, &zero, &arg));
 }
 
 TEST(PollTimeoutSemantics, NegativeDescriptorsStillWaitForTimeout) {

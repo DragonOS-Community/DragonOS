@@ -98,7 +98,7 @@ impl<'a> PollAdapter<'a> {
         }
     }
 
-    fn add_pollfds(&mut self) -> Result<(), SystemError> {
+    fn add_pollfds(&mut self, implicit: PollFlags) -> Result<(), SystemError> {
         // 首先清除所有 revents（revents 是 output-only 字段）
         // 这确保每次 poll 调用都从干净状态开始，不受之前调用的影响
         for pollfd in self.poll_fds.iter_mut() {
@@ -167,8 +167,7 @@ impl<'a> PollAdapter<'a> {
             }
 
             let mut epoll_event = EPollEvent::default();
-            let mut poll_flags = PollFlags::from_bits_truncate(merged_events);
-            poll_flags |= PollFlags::POLLERR | PollFlags::POLLHUP;
+            let poll_flags = PollFlags::from_bits_truncate(merged_events) | implicit;
             let ep_events: EPollEventType = poll_flags.into();
             epoll_event.set_events(ep_events.bits());
             epoll_event.set_data(fd as u64);
@@ -268,6 +267,14 @@ pub fn do_sys_poll(
     poll_fds: &mut [PollFd],
     timeout: Option<PosixTimeSpec>,
 ) -> Result<usize, SystemError> {
+    poll_with_implicit_events(poll_fds, timeout, PollFlags::POLLERR | PollFlags::POLLHUP)
+}
+
+pub(super) fn poll_with_implicit_events(
+    poll_fds: &mut [PollFd],
+    timeout: Option<PosixTimeSpec>,
+    implicit: PollFlags,
+) -> Result<usize, SystemError> {
     // 特殊处理: nfds=0 时，直接进入可中断等待
     // 这种情况下只等待超时或信号，不需要创建 epoll
     if poll_fds.is_empty() {
@@ -279,7 +286,7 @@ pub fn do_sys_poll(
     let ep_file = Arc::new(ep_file);
 
     let mut adapter = PollAdapter::new(ep_file, poll_fds);
-    adapter.add_pollfds()?;
+    adapter.add_pollfds(implicit)?;
     let nevents = adapter.poll_all_fds(timeout)?;
 
     Ok(nevents)

@@ -249,9 +249,9 @@ impl EventPoll {
             epds.events &= !EPollEventType::EPOLLWAKEUP.bits();
         }
 
-        // Linux 语义：EPOLLERR/EPOLLHUP 会被无条件报告。
-        // 由于 EPollItem::ep_item_poll 会与 interested mask 相交，这里需要把它们强制加入 mask。
-        if op != EPollCtlOption::Del {
+        // Public epoll always reports ERR and HUP. The private poll adapter
+        // supplies its own mask because select subscribes by direction.
+        if op != EPollCtlOption::Del && origin == RegistrationOrigin::User {
             epds.events |= EPollEventType::EPOLLERR.bits() | EPollEventType::EPOLLHUP.bits();
         }
 

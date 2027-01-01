@@ -1077,6 +1077,11 @@ impl FdTableState {
         })
     }
 
+    /// Bitmap extent visible to select, including currently unused slots.
+    pub(super) fn capacity(&self) -> usize {
+        self.logical_capacity
+    }
+
     pub fn fd_open_count(&self) -> usize {
         self.installed_fds().count()
     }

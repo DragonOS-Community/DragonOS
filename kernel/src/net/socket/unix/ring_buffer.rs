@@ -54,7 +54,7 @@ pub struct RingBuffer<T: Pod> {
     send_shutdown: AtomicBool,
 
     /// Shared by peer resets and errors deferred after a partial batch.
-    pending_error: crate::net::socket::common::PendingError,
+    pub(super) pending_error: crate::net::socket::common::PendingError,
     /// Record (per-write) queue associated with this byte stream.
     ///
     /// Linux semantics (as exercised by gVisor): unix stream control messages
@@ -568,16 +568,11 @@ impl<T: Pod, R: Deref<Target = RingBuffer<T>>> Producer<T, R> {
 }
 
 impl<T: Pod, R: Deref<Target = RingBuffer<T>>> Consumer<T, R> {
-    pub fn has_pending_error(&self) -> bool {
-        self.ring_buffer.pending_error.is_pending()
-    }
-
-    pub fn set_pending_error(&self, error: SystemError) {
-        self.ring_buffer.pending_error.set(error);
-    }
-
-    pub fn take_pending_error(&self) -> Option<SystemError> {
-        self.ring_buffer.pending_error.take()
+    pub(super) fn shared_ring(&self) -> R
+    where
+        R: Clone,
+    {
+        self.ring_buffer.clone()
     }
 
     pub fn pop(&mut self) -> Option<T> {

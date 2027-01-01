@@ -454,13 +454,16 @@ impl UnixDatagramSocket {
         rights: Vec<Arc<File>>,
         force_creds: bool,
     ) -> Result<usize, SystemError> {
-        if self.is_write_shutdown.load(Ordering::Acquire) {
-            return Err(SystemError::EPIPE);
-        }
-
         let buf_len = buffer.len();
         if buf_len > Self::MAX_MSG_SIZE {
             return Err(SystemError::EMSGSIZE);
+        }
+        // sock_alloc_send_pskb checks the hard error before charging a record.
+        if let Some(error) = self.pending_error.take() {
+            return Err(error);
+        }
+        if self.is_write_shutdown.load(Ordering::Acquire) {
+            return Err(SystemError::EPIPE);
         }
 
         // 查找目标 socket

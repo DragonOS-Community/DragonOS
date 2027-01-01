@@ -283,6 +283,23 @@ TEST_F(MessageBatch, DeferredBatchErrorPrecedesCountButNotErrorQueue) {
     EXPECT_EQ(0, recvmmsg(pair_[1], nullptr, 0, 0, nullptr));
 }
 
+TEST(ReceiveBatch, DeferredBatchErrorStopsUnixSendOnce) {
+    for (int type : {SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET}) {
+        SCOPED_TRACE(type);
+        int pair[2];
+        ASSERT_EQ(0, socketpair(AF_UNIX, type, 0, pair));
+        DeferBatchError(pair[0], pair[1]);
+        EXPECT_EQ(-1, send(pair[1], "x", 1, MSG_NOSIGNAL));
+        EXPECT_EQ(EMSGSIZE, errno);
+        EXPECT_EQ(1, send(pair[1], "y", 1, MSG_NOSIGNAL));
+        char byte = 0;
+        EXPECT_EQ(1, recv(pair[0], &byte, 1, MSG_DONTWAIT));
+        EXPECT_EQ('y', byte);
+        close(pair[0]);
+        close(pair[1]);
+    }
+}
+
 TEST(ReceiveBatch, DeferredBatchErrorFollowsStreamData) {
     int pair[2];
     ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, pair));

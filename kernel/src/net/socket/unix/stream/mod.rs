@@ -518,6 +518,9 @@ impl UnixStreamSocket {
         let nonblock = self.is_nonblocking() || flags.contains(socket::PMSG::DONTWAIT);
 
         if self.is_seqpacket {
+            if let Some(error) = self.take_hard_error() {
+                return Err(error);
+            }
             // For SOCK_SEQPACKET, reject messages larger than SO_SNDBUF.
             // Account for our internal 4-byte record header.
             let needed = buffer.len().saturating_add(core::mem::size_of::<u32>());

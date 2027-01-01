@@ -176,6 +176,9 @@ impl Init {
 pub struct Connected {
     addr: Option<UnixBinding>,
     peer_addr: Option<UnixEndpointBound>,
+    // Keep the shared error accessible without taking the receive mutex
+    // during a send. The reader can hold that mutex across user copies.
+    rx_ring: Arc<RingBuffer<u8>>,
     reader: Mutex<RbConsumer<u8>>,
     writer: Mutex<RbProducer<u8>>,
     /// `SEND_SHUTDOWN` latched on this endpoint while it had no peer.
@@ -202,6 +205,7 @@ impl Connected {
         let this = Connected {
             addr,
             peer_addr: peer_addr.clone(),
+            rx_ring: this_reader.shared_ring(),
             reader: Mutex::new(this_reader),
             writer: Mutex::new(this_writer),
             local_send_shutdown: AtomicBool::new(false),
@@ -209,6 +213,7 @@ impl Connected {
         let peer = Connected {
             addr: peer_addr.map(UnixBinding::borrowed),
             peer_addr: local_addr,
+            rx_ring: peer_reader.shared_ring(),
             reader: Mutex::new(peer_reader),
             writer: Mutex::new(peer_writer),
             local_send_shutdown: AtomicBool::new(false),
@@ -280,11 +285,11 @@ impl Connected {
     }
 
     pub(super) fn take_pending_error(&self) -> Option<SystemError> {
-        self.reader.lock().take_pending_error()
+        self.rx_ring.pending_error.take()
     }
 
     pub(super) fn set_pending_error(&self, error: SystemError) {
-        self.reader.lock().set_pending_error(error);
+        self.rx_ring.pending_error.set(error);
     }
 
     /// Snapshot send readiness under one writer lock. `closed` is reported
@@ -318,6 +323,13 @@ impl Connected {
             return Err(SystemError::EPIPE);
         }
 
+        // Stream shutdown wins over a pending error. SEQPACKET checked
+        // its error before record admission, including zero-length sends.
+        if !is_seqpacket {
+            if let Some(error) = self.take_pending_error() {
+                return Err(error);
+            }
+        }
         let queued = guard.len();
         let start = guard.tail();
 
@@ -361,7 +373,7 @@ impl Connected {
         let mut guard = self.reader.lock();
         let available = guard.len();
         if available == 0 {
-            if let Some(error) = guard.take_pending_error() {
+            if let Some(error) = self.take_pending_error() {
                 return Err(error);
             }
             return if guard.is_read_shutdown() {
@@ -438,7 +450,7 @@ impl Connected {
 
         let available = guard.len();
         if available == 0 {
-            if let Some(error) = guard.take_pending_error() {
+            if let Some(error) = self.take_pending_error() {
                 return Err(error);
             }
             if guard.is_read_shutdown() {
@@ -660,7 +672,7 @@ impl Connected {
 
     pub(super) fn recv_interrupted(&self) -> bool {
         let reader = self.reader.lock();
-        reader.is_read_shutdown() || reader.has_pending_error()
+        reader.is_read_shutdown() || self.rx_ring.pending_error.is_pending()
     }
 
     #[allow(dead_code)]
@@ -692,7 +704,7 @@ impl Connected {
 
         let avail_len = guard.len();
         if avail_len == 0 {
-            if let Some(error) = guard.take_pending_error() {
+            if let Some(error) = self.take_pending_error() {
                 return Err(error);
             }
             if guard.is_read_shutdown() {
@@ -736,7 +748,7 @@ impl Connected {
         let mut events = EPollEventType::empty();
 
         let reader = self.reader.lock();
-        if reader.has_pending_error() {
+        if self.rx_ring.pending_error.is_pending() {
             events |= EPollEventType::EPOLLERR;
         }
 

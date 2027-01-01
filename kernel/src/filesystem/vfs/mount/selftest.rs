@@ -523,7 +523,17 @@ pub(crate) fn run_cached_lookup_debug_selftest() -> Result<String, SystemError> 
         let namespace_identity = rename_identity
             && child.dentry.is_disconnected()
             && replacement.dentry.id != child.dentry.id;
+        // Keep the fixture local so concurrent mounts cannot affect it.
+        let mut entries = Vec::with_capacity(4);
+        let capacity = entries.capacity();
+        entries.push(Arc::downgrade(&mount));
+        entries.resize_with(capacity, Weak::new);
+        register_mount_ref(&mut entries, &mount);
+        let mount_registry = entries.capacity() == capacity
+            && entries.len() == 2
+            && entries.iter().all(|entry| entry.ptr_eq(&mount.self_ref));
         let checks = [
+            ("mount_registry", mount_registry),
             ("warm_identity", warm_identity),
             ("registry", registry),
             ("children", children),

@@ -326,7 +326,6 @@ pub(crate) struct PreparedNamespaceInstall {
     new_fs: Option<Arc<FsStruct>>,
     new_cred: Option<Arc<Cred>>,
     detach_sysvsem: bool,
-    nsproxy_retire: PreparedRcuArcRetire<NsProxy>,
     cred_retire: Option<PreparedRcuArcRetire<Cred>>,
 }
 
@@ -427,7 +426,6 @@ impl PreparedNamespaceInstall {
         new_cred: Option<Arc<Cred>>,
         detach_sysvsem: bool,
     ) -> Result<Self, SystemError> {
-        let nsproxy_retire = PreparedRcuArcRetire::prepare().map_err(|_| SystemError::ENOMEM)?;
         let cred_retire = if new_cred.is_some() {
             Some(PreparedRcuArcRetire::prepare().map_err(|_| SystemError::ENOMEM)?)
         } else {
@@ -439,7 +437,6 @@ impl PreparedNamespaceInstall {
             new_fs,
             new_cred,
             detach_sysvsem,
-            nsproxy_retire,
             cred_retire,
         })
     }
@@ -454,7 +451,6 @@ impl PreparedNamespaceInstall {
             new_fs,
             new_cred,
             detach_sysvsem,
-            nsproxy_retire,
             cred_retire,
         } = self;
         let undo_replay = if detach_sysvsem {
@@ -474,13 +470,8 @@ impl PreparedNamespaceInstall {
         // serialize and do not take that lock.
         let prepared_cred = new_cred.zip(cred_retire);
         let slot_update = new_fs.is_some().then(|| tsk.lock_fs_slot_update());
-        let retired_fs = tsk.install_prepared_namespace_state(
-            new_nsproxy,
-            nsproxy_retire,
-            prepared_cred,
-            new_fs,
-            &fs_refs,
-        );
+        let (retired_fs, retired_ns) =
+            tsk.install_prepared_namespace_state(new_nsproxy, prepared_cred, new_fs, &fs_refs);
         drop(slot_update);
         // Keep copy-to-publication atomic against pivot_root, but do not make
         // unrelated fs topology writers wait for semaphore replay/wakeup work.
@@ -488,6 +479,9 @@ impl PreparedNamespaceInstall {
         // The replaced fs_struct's path-pin destructors may enqueue deferred
         // cleanup work, so it is released outside every lock taken above.
         drop(retired_fs);
+        // As in Linux switch_task_namespaces(), readers already hold their own
+        // references. Do not queue an entire mount tree behind a grace period.
+        drop(retired_ns);
         if let Some(replay) = undo_replay {
             replay.replay();
         }
@@ -521,6 +515,24 @@ mod tests {
 
     fn test_pcb() -> Arc<ProcessControlBlock> {
         ProcessControlBlock::new_idle(0, KernelStack::new().unwrap())
+    }
+
+    #[test]
+    fn last_reader_releases_detached_namespace_without_a_grace_period() {
+        let pcb = test_pcb();
+        pcb.set_nsproxy(Arc::new(pcb.nsproxy().clone_inner()));
+        let reader = pcb.nsproxy();
+        let old = Arc::downgrade(&reader);
+
+        pcb.set_nsproxy(Arc::new(reader.clone_inner()));
+        assert!(!Arc::ptr_eq(&reader, &pcb.nsproxy()));
+        drop(reader);
+        assert!(old.upgrade().is_none());
+
+        let current = Arc::downgrade(&pcb.nsproxy());
+        pcb.exit_task_namespaces();
+        assert!(pcb.try_nsproxy().is_none());
+        assert!(current.upgrade().is_none());
     }
 
     #[test]

@@ -47,7 +47,7 @@ use crate::{
         ProcessFlags, ProcessItimers, ProcessManager, ProcessSchedulerInfo, ProcessSignalInfo,
         ProcessState, RawPid, ThreadInfo, PTRACE_RELATION_LOCK,
     },
-    rcu::{PreparedRcuArcRetire, RcuArcSlot, RcuOptionArcSlot},
+    rcu::{PreparedRcuArcRetire, RcuArcSlot},
 };
 
 use crate::cgroup::memory::owned::OwnedBox;
@@ -179,8 +179,9 @@ pub struct ProcessControlBlockData {
     /// Array of PID links.
     pub(super) pid_links: [PidLink; PidType::PIDTYPE_MAX],
 
-    /// Namespace proxy.
-    pub(super) nsproxy: RcuOptionArcSlot<NsProxy>,
+    /// Readers take a strong pin under this leaf lock. Writers also hold
+    /// task_lock to publish the namespace and fs slots as one generation.
+    nsproxy: SpinLock<Option<Arc<NsProxy>>>,
     /// The cgroup (v2) this task belongs to.
     pub(super) task_cgroup: RwLock<TaskCgroupRef>,
     /// Stable charging target, replaced with runtime settlement under owner rq.
@@ -207,7 +208,7 @@ pub struct ProcessControlBlockData {
     /// Whether the current task has been counted in the global visible thread
     /// count.
     pub(super) visible_thread_accounted: AtomicBool,
-    /// Serializes task-local pointer publication for RCU-protected metadata
+    /// Serializes task-local pointer publication for metadata
     /// such as `cred`, `nsproxy`, and `sighand`.
     pub(super) task_lock: SpinLock<()>,
     /// Intrusive allocation-free global OOM wait registration.
@@ -967,7 +968,7 @@ impl ProcessControlBlock {
                 basic: basic_info,
                 exec_update_lock: RwSem::new(()),
                 pid_links: core::array::from_fn(|_| PidLink::default()),
-                nsproxy: RcuOptionArcSlot::new_some(nsproxy),
+                nsproxy: SpinLock::new(Some(nsproxy)),
                 task_cgroup: RwLock::new(task_cgroup),
                 cpu_accounting: SpinLock::new(cpu_accounting),
                 memory_high_debt: AtomicU64::new(0),
@@ -1543,9 +1544,8 @@ impl ProcessControlBlock {
     /// `new_fs` and `new_nsproxy` are installed in the same `task_lock` critical
     /// section, because a mount namespace switch replaces the task's root and
     /// its `nsproxy` as one unit: [`Self::namespace_state()`] readers must never
-    /// observe half of that pair. The replaced `fs` owner is returned instead of
-    /// being dropped here, so its path-pin destructors run after the caller
-    /// released the locks.
+    /// observe half of that pair. Return both replaced owners so their
+    /// destructors run after the caller releases its locks.
     ///
     /// The caller holds `fs_slot_update_lock` when `new_fs` is `Some`, which is
     /// what serializes the slot transition with an in-place rewrite of the
@@ -1555,11 +1555,10 @@ impl ProcessControlBlock {
     pub(crate) fn install_prepared_namespace_state(
         &self,
         new_nsproxy: Arc<NsProxy>,
-        nsproxy_retire: PreparedRcuArcRetire<NsProxy>,
         new_cred: Option<(Arc<Cred>, PreparedRcuArcRetire<Cred>)>,
         new_fs: Option<Arc<FsStruct>>,
         _fs_refs: &super::FsRefsReadGuard,
-    ) -> Option<Arc<FsStruct>> {
+    ) -> (Option<Arc<FsStruct>>, Option<Arc<NsProxy>>) {
         if new_cred.is_some() {
             self.assert_no_credential_override();
         }
@@ -1573,27 +1572,26 @@ impl ProcessControlBlock {
                 cred.sync_thread_keyring_owner(&self.objective_cred());
             }
         }
-        let (retired_fs, nsproxy_retirement, cred_retirement) = {
+        let (retired_fs, retired_ns, cred_retirement) = {
             let _task_guard = self.task_lock.lock_irqsave();
             let retired_fs = new_fs.and_then(|fs| self.swap_fs_slot_locked(fs));
-            let nsproxy_retirement = self.nsproxy.swap_prepared(new_nsproxy, nsproxy_retire);
+            let retired_ns = self.nsproxy.lock().replace(new_nsproxy);
             let cred_retirement = new_cred.map(|(cred, retire)| {
                 self.commit_cred_side_effects(&self.objective_cred(), &cred, active_mm.as_ref());
                 self.cred.swap_prepared(cred, retire)
             });
-            (retired_fs, nsproxy_retirement, cred_retirement)
+            (retired_fs, retired_ns, cred_retirement)
         };
 
-        nsproxy_retirement.enqueue();
         if let Some(retirement) = cred_retirement {
             retirement.enqueue();
         }
-        retired_fs
+        (retired_fs, retired_ns)
     }
 
     #[cfg(test)]
     pub(crate) fn namespace_unprepared_rcu_stores_for_test(&self) -> usize {
-        self.nsproxy.unprepared_store_count_for_test() + self.cred.unprepared_store_count_for_test()
+        self.cred.unprepared_store_count_for_test()
     }
 
     /// Commit new creds, updating dumpability accordingly
@@ -2407,7 +2405,7 @@ impl ProcessControlBlock {
     /// Returns None once do_exit has detached this task's namespaces. A
     /// zombie may still be discoverable by PID until its parent reaps it.
     pub fn try_nsproxy(&self) -> Option<Arc<NsProxy>> {
-        self.nsproxy.load()
+        self.nsproxy.lock_irqsave().clone()
     }
 
     /// Sets the process's namespace proxy.
@@ -2415,24 +2413,22 @@ impl ProcessControlBlock {
     /// ## Parameters
     /// - `nsproxy`: The new namespace proxy.
     pub fn set_nsproxy(&self, nsproxy: Arc<NsProxy>) {
-        let _task_guard = self.task_lock.lock_irqsave();
-        self.nsproxy.store_deferred(Some(nsproxy));
+        let old = {
+            let _task_guard = self.task_lock.lock_irqsave();
+            let mut slot = self.nsproxy.lock();
+            slot.replace(nsproxy)
+        };
+        drop(old);
     }
 
-    /// Linux exit_task_namespaces(): release namespace references before the
-    /// task becomes a zombie rather than waiting for its PCB to be reaped.
+    /// Release the task's namespace references before it becomes a zombie.
     pub(crate) fn exit_task_namespaces(&self) {
         let old = {
             let _task_guard = self.task_lock.lock_irqsave();
-            // SAFETY: the slot-owned reference is transferred to an RCU
-            // retirement after releasing task_lock.
-            unsafe { self.nsproxy.swap(None) }
+            let mut slot = self.nsproxy.lock();
+            slot.take()
         };
-        if let Some(old) = old {
-            // Exit can still schedule here. Keep the removed slot alive for
-            // pre-existing readers even if the callback cannot be allocated.
-            crate::rcu::retire_task_arc(old);
-        }
+        drop(old);
     }
 
     pub fn task_cgroup_ref(&self) -> TaskCgroupRef {

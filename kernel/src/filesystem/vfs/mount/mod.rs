@@ -4219,9 +4219,19 @@ impl MountFS {
 }
 
 fn register_mounted_superblock(mount: &Arc<MountFS>) {
-    MOUNTED_SUPERBLOCKS
-        .lock_irqsave()
-        .push(Arc::downgrade(mount));
+    register_mount_ref(&mut MOUNTED_SUPERBLOCKS.lock_irqsave(), mount);
+}
+
+fn register_mount_ref(mounts: &mut Vec<Weak<MountFS>>, mount: &Arc<MountFS>) {
+    // A dead Weak still owns the Arc allocation. Namespace copies can
+    // otherwise retain every old mount until the next writeback scan.
+    if mounts.len() == mounts.capacity() {
+        mounts.retain(|entry| entry.strong_count() != 0);
+        // Leave room for as many inserts as survivors. This is a no-op
+        // if at least half the slots were dead, and amortizes the scan.
+        mounts.reserve(mounts.len());
+    }
+    mounts.push(Arc::downgrade(mount));
 }
 
 /// Best-effort full filesystem sync before shutting down block devices.

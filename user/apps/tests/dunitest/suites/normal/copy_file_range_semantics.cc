@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -71,6 +72,52 @@ class CopyFileRangeSemantics : public ::testing::Test {
     int source = -1, target = -1;
     bool mounted_a = false, mounted_b = false, mounted_bind = false;
 };
+
+TEST_F(CopyFileRangeSemantics, DescriptorAndOffsetChecksPrecedeFlags) {
+    EXPECT_EQ(-1, syscall(SYS_copy_file_range, -1, nullptr, target, nullptr, 1, 1));
+    EXPECT_EQ(EBADF, errno);
+    const long size = sysconf(_SC_PAGESIZE);
+    ASSERT_GT(size, 0);
+    void* unreadable = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(MAP_FAILED, unreadable);
+    off_t negative = -1;
+    EXPECT_EQ(-1, syscall(SYS_copy_file_range, source, &negative, target, unreadable, 1, 1));
+    EXPECT_EQ(EFAULT, errno);
+    EXPECT_EQ(0, munmap(unreadable, size));
+}
+
+TEST_F(CopyFileRangeSemantics, OffsetWrapPrecedesSignedRangeCheck) {
+    int same = open((a + "/same").c_str(), O_CREAT | O_RDWR, 0600);
+    ASSERT_GE(same, 0);
+    off_t input = -1;
+    EXPECT_EQ(-1, Copy(source, &input, same, nullptr, 1));
+    EXPECT_EQ(EOVERFLOW, errno);
+    input = -2;
+    EXPECT_EQ(-1, Copy(source, &input, same, nullptr, 1));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(0, lseek(same, 0, SEEK_CUR));
+    close(same);
+}
+
+TEST_F(CopyFileRangeSemantics, InputWritebackFaultStillUpdatesOutputOffset) {
+    const long size = sysconf(_SC_PAGESIZE);
+    ASSERT_GT(size, 0);
+    void* readonly = mmap(nullptr, size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(MAP_FAILED, readonly);
+    int same = open((a + "/same").c_str(), O_CREAT | O_RDWR, 0600);
+    ASSERT_GE(same, 0);
+    off_t output = 1;
+    EXPECT_EQ(-1, Copy(source, static_cast<off_t*>(readonly), same, &output, 3));
+    EXPECT_EQ(EFAULT, errno);
+    EXPECT_EQ(4, output);
+    char data[4] = {};
+    EXPECT_EQ(3, pread(same, data, 3, 1));
+    EXPECT_STREQ("012", data);
+    EXPECT_EQ(2, lseek(source, 0, SEEK_CUR));
+    EXPECT_EQ(0, lseek(same, 0, SEEK_CUR));
+    close(same);
+    EXPECT_EQ(0, munmap(readonly, size));
+}
 
 TEST_F(CopyFileRangeSemantics, CrossFilesystemExplicitPreservesState) { Rejected(4, true); }
 TEST_F(CopyFileRangeSemantics, CrossFilesystemImplicitPreservesState) { Rejected(4, false); }

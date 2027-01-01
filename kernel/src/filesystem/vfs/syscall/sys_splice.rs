@@ -1,3 +1,4 @@
+use super::transfer_offset;
 use crate::arch::syscall::nr::SYS_SPLICE;
 use crate::filesystem::fsnotify::FsEvent;
 use crate::filesystem::vfs::file::FileMode;
@@ -8,7 +9,6 @@ use crate::ipc::pipe::PipeRuntime;
 use crate::process::resource::RLimitID;
 use crate::process::ProcessManager;
 use crate::syscall::table::Syscall;
-use crate::syscall::user_access::{UserBufferReader, UserBufferWriter};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use system_error::SystemError;
@@ -43,43 +43,41 @@ impl Syscall for SysSpliceHandle {
             return Ok(0);
         }
 
-        if len > MAX_RW_COUNT {
-            return Err(SystemError::EINVAL);
-        }
-
         // 解析标志位（Linux rejects unknown flags）
         let mut splice_flags = SpliceFlags::from_bits(flags).ok_or(SystemError::EINVAL)?;
 
-        // 读取输入偏移量（如果提供）
-        let read_off_in = read_offset_from_user(off_in_ptr)?;
-
-        // 读取输出偏移量（如果提供）
-        let read_off_out = read_offset_from_user(off_out_ptr)?;
-
-        // 获取文件对象
-        let (file_in, file_out) = {
-            let binding = ProcessManager::current_pcb().fd_table();
-            let fd_table_guard = binding.read();
-
-            let file_in = fd_table_guard
-                .get_file_by_fd(fd_in)
-                .ok_or(SystemError::EBADF)?;
-            let file_out = fd_table_guard
-                .get_file_by_fd(fd_out)
-                .ok_or(SystemError::EBADF)?;
-            (file_in.clone(), file_out.clone())
-        };
-
-        if !file_in.mode().contains(FileMode::FMODE_READ) {
+        let (file_in, file_out) = ProcessManager::current_pcb()
+            .fd_table()
+            .get_pair(fd_in, fd_out)
+            .ok_or(SystemError::EBADF)?;
+        let in_is_pipe = file_in.file_type() == FileType::Pipe;
+        let out_is_pipe = file_out.file_type() == FileType::Pipe;
+        // Linux __do_splice rejects offsets on pipes without reading them.
+        if (in_is_pipe && !off_in_ptr.is_null()) || (out_is_pipe && !off_out_ptr.is_null()) {
+            return Err(SystemError::ESPIPE);
+        }
+        let output = transfer_offset::read(off_out_ptr)?;
+        let input = transfer_offset::read(off_in_ptr)?;
+        if !file_in.mode().contains(FileMode::FMODE_READ)
+            || !file_out.mode().contains(FileMode::FMODE_WRITE)
+        {
             return Err(SystemError::EBADF);
         }
-        if !file_out.mode().contains(FileMode::FMODE_WRITE) {
-            return Err(SystemError::EBADF);
+        if !in_is_pipe && !out_is_pipe {
+            return Err(SystemError::EINVAL);
         }
-
-        // 判断文件类型
-        let in_is_pipe = is_pipe(&file_in);
-        let out_is_pipe = is_pipe(&file_out);
+        // MAX_RW_COUNT bounds file reads, not the syscall argument. The
+        // file-to-pipe path validates the original range before clipping.
+        if in_is_pipe
+            && !out_is_pipe
+            && (file_out.flags().contains(FileFlags::O_APPEND)
+                || (output.is_some() && !file_out.mode().contains(FileMode::FMODE_PWRITE))
+                || len > isize::MAX as usize)
+        {
+            return Err(SystemError::EINVAL);
+        }
+        let read_off_in = transfer_offset::position(input)?;
+        let read_off_out = transfer_offset::position(output)?;
 
         // Linux: inherit O_NONBLOCK from pipe endpoints only.
         // Regular files may have O_NONBLOCK but it does not affect splice behavior.
@@ -87,19 +85,6 @@ impl Syscall for SysSpliceHandle {
             || (out_is_pipe && file_out.flags().contains(FileFlags::O_NONBLOCK))
         {
             splice_flags.insert(SpliceFlags::SPLICE_F_NONBLOCK);
-        }
-
-        // 验证至少有一端是管道
-        if !in_is_pipe && !out_is_pipe {
-            return Err(SystemError::EINVAL);
-        }
-
-        // 验证偏移量指针只能用于常规文件
-        if in_is_pipe && read_off_in.is_some() {
-            return Err(SystemError::ESPIPE);
-        }
-        if out_is_pipe && read_off_out.is_some() {
-            return Err(SystemError::ESPIPE);
         }
 
         // 检查是否为同一管道（Linux 6.6.21: do_splice 第 1263 行）
@@ -121,8 +106,8 @@ impl Syscall for SysSpliceHandle {
         )?;
 
         // 写回更新后的偏移量
-        write_offset_to_user(off_out_ptr, read_off_out, result, out_is_pipe)?;
-        write_offset_to_user(off_in_ptr, read_off_in, result, in_is_pipe)?;
+        transfer_offset::advance(off_out_ptr, read_off_out, result)?;
+        transfer_offset::advance(off_in_ptr, read_off_in, result)?;
 
         Ok(result)
     }
@@ -137,52 +122,6 @@ impl Syscall for SysSpliceHandle {
             crate::syscall::table::FormattedSyscallParam::new("flags", format!("{:#x}", args[5])),
         ]
     }
-}
-
-/// 从用户空间读取偏移量
-fn read_offset_from_user(off_ptr: *mut i64) -> Result<Option<usize>, SystemError> {
-    if off_ptr.is_null() {
-        return Ok(None);
-    }
-
-    let reader = UserBufferReader::new(off_ptr as *const i64, core::mem::size_of::<i64>(), true)?;
-    let offset = reader.buffer_protected(0)?.read_one::<i64>(0)?;
-
-    if offset < 0 {
-        return Err(SystemError::EINVAL);
-    }
-
-    Ok(Some(offset as usize))
-}
-
-/// 将偏移量写回用户空间
-fn write_offset_to_user(
-    off_ptr: *mut i64,
-    initial_offset: Option<usize>,
-    transferred: usize,
-    is_pipe: bool,
-) -> Result<(), SystemError> {
-    if off_ptr.is_null() || is_pipe {
-        return Ok(());
-    }
-
-    if let Some(initial) = initial_offset {
-        let new_off = initial + transferred;
-        let mut writer = UserBufferWriter::new(off_ptr, core::mem::size_of::<i64>(), true)?;
-        writer
-            .buffer_protected(0)?
-            .write_one::<i64>(0, &(new_off as i64))?;
-    }
-
-    Ok(())
-}
-
-/// 判断文件是否为管道
-fn is_pipe(file: &File) -> bool {
-    file.inode()
-        .metadata()
-        .map(|md| md.file_type == FileType::Pipe)
-        .unwrap_or(false)
 }
 
 /// 执行 splice 操作的核心函数
@@ -269,7 +208,7 @@ fn splice_file_to_pipe(
         && (file.mode().contains(FileMode::FMODE_STREAM)
             || !file.mode().contains(FileMode::FMODE_PREAD))
     {
-        return Err(SystemError::ESPIPE);
+        return Err(SystemError::EINVAL);
     }
     let mut position = offset.unwrap_or(0);
     splice_read_to_pipe(file, &mut position, offset.is_none(), pipe, len, flags)

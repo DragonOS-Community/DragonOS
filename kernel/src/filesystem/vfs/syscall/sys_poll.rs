@@ -1,16 +1,11 @@
 use crate::arch::interrupt::TrapFrame;
 use crate::arch::syscall::nr::SYS_POLL;
-use crate::filesystem::poll::{
-    do_sys_poll, poll_select_deadline, read_pollfds_from_user, write_pollfds_revents_to_user,
-    PollFd, RestartFnPoll,
-};
+use crate::filesystem::poll::{poll_select_deadline, poll_user_fds, RestartFnPoll};
 use crate::ipc::signal::{RestartBlock, RestartBlockData};
 use crate::mm::VirtAddr;
-use crate::process::resource::RLimitID;
 use crate::process::ProcessManager;
 use crate::syscall::table::FormattedSyscallParam;
 use crate::syscall::table::Syscall;
-use crate::syscall::user_access::UserBufferWriter;
 use crate::time::{PosixTimeSpec, NSEC_PER_MSEC};
 use alloc::string::ToString;
 use alloc::vec::Vec;
@@ -99,24 +94,6 @@ syscall_table_macros::declare_syscall!(SYS_POLL, SysPollHandle);
 /// * `Err(SystemError)` - Error code if operation fails
 #[inline(never)]
 pub fn do_poll(pollfd_ptr: usize, nfds: u32, timeout_ms: i32) -> Result<usize, SystemError> {
-    // 检查 nfds 是否超过 RLIMIT_NOFILE
-    let rlimit_nofile = ProcessManager::current_pcb()
-        .get_rlimit(RLimitID::Nofile)
-        .rlim_cur as u32;
-    if nfds > rlimit_nofile {
-        return Err(SystemError::EINVAL);
-    }
-
-    // 检查长度溢出
-    let len = (nfds as usize)
-        .checked_mul(core::mem::size_of::<PollFd>())
-        .ok_or(SystemError::EINVAL)?;
-
-    // 当 nfds > 0 但 pollfd_ptr 为空指针时，返回 EFAULT
-    if nfds > 0 && pollfd_ptr == 0 {
-        return Err(SystemError::EFAULT);
-    }
-
     let pollfd_ptr = VirtAddr::new(pollfd_ptr);
 
     let timeout = (timeout_ms >= 0).then(|| {
@@ -125,29 +102,12 @@ pub fn do_poll(pollfd_ptr: usize, nfds: u32, timeout_ms: i32) -> Result<usize, S
         ))
     });
 
-    // nfds == 0 时，直接进入等待逻辑，不需要用户缓冲区
-    if nfds == 0 {
-        let mut r = do_sys_poll(&mut [], timeout);
-        if let Err(SystemError::ERESTARTNOHAND) = r {
-            let restart_block_data = RestartBlockData::new_poll(pollfd_ptr, nfds, timeout);
-            let restart_block = RestartBlock::new(&RestartFnPoll, restart_block_data);
-            r = ProcessManager::current_pcb().set_restart_fn(Some(restart_block));
-        }
-        return r;
-    }
-
-    let mut poll_fds_writer = UserBufferWriter::new(pollfd_ptr.as_ptr::<PollFd>(), len, true)?;
-    let mut user_buf = poll_fds_writer.buffer_protected(0)?;
-    let mut poll_fds = read_pollfds_from_user(&mut user_buf, nfds as usize)?;
-    let mut r = do_sys_poll(&mut poll_fds, timeout);
-    if let Err(e) = write_pollfds_revents_to_user(&mut user_buf, &poll_fds) {
-        r = Err(e);
-    }
+    let mut r = poll_user_fds(pollfd_ptr, nfds, timeout);
     if let Err(SystemError::ERESTARTNOHAND) = r {
         let restart_block_data = RestartBlockData::new_poll(pollfd_ptr, nfds, timeout);
         let restart_block = RestartBlock::new(&RestartFnPoll, restart_block_data);
         r = ProcessManager::current_pcb().set_restart_fn(Some(restart_block));
     }
 
-    return r;
+    r
 }

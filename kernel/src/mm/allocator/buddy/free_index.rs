@@ -30,7 +30,7 @@ struct Span {
 #[derive(Debug)]
 struct WordStore<A> {
     root: PhysAddr,
-    /// Zero means the root itself is a data page.
+    /// Zero denotes a contiguous run of data pages.
     height: usize,
     words: usize,
     marker: PhantomData<A>,
@@ -39,7 +39,10 @@ struct WordStore<A> {
 }
 
 impl<A: MemoryManagementArch> WordStore<A> {
-    unsafe fn new(words: usize, allocate: &mut impl FnMut() -> Option<PhysAddr>) -> Option<Self> {
+    unsafe fn new(
+        words: usize,
+        allocate: &mut impl FnMut(usize) -> Option<PhysAddr>,
+    ) -> Option<Self> {
         if A::PAGE_SIZE != 4096 || WORD_BYTES != 8 || words == 0 {
             return None;
         }
@@ -53,9 +56,9 @@ impl<A: MemoryManagementArch> WordStore<A> {
         unsafe fn build<A: MemoryManagementArch>(
             height: usize,
             pages: usize,
-            allocate: &mut impl FnMut() -> Option<PhysAddr>,
+            allocate: &mut impl FnMut(usize) -> Option<PhysAddr>,
         ) -> Option<PhysAddr> {
-            let base = allocate()?;
+            let base = allocate(1)?;
             if base.is_null() || !base.check_aligned(A::PAGE_SIZE) {
                 return None;
             }
@@ -71,8 +74,23 @@ impl<A: MemoryManagementArch> WordStore<A> {
             }
             Some(base)
         }
+        // Avoid directory pages when the boot cursor already has room.
+        // Fragmented sources can always decline and supply single pages.
+        let root = if let Some(base) = allocate(pages) {
+            if base.is_null() || !base.check_aligned(A::PAGE_SIZE) {
+                return None;
+            }
+            for i in 0..pages {
+                let addr = A::phys_2_virt(base + i * A::PAGE_SIZE)?;
+                core::ptr::write_bytes(addr.as_ptr::<u8>(), 0, A::PAGE_SIZE);
+            }
+            height = 0;
+            base
+        } else {
+            build::<A>(height, pages, allocate)?
+        };
         Some(Self {
-            root: build::<A>(height, pages, allocate)?,
+            root,
             height,
             words,
             marker: PhantomData,
@@ -89,6 +107,9 @@ impl<A: MemoryManagementArch> WordStore<A> {
 
     fn physical(&self, word: usize) -> PhysAddr {
         assert!(word < self.words, "free index word outside storage");
+        if self.height == 0 {
+            return self.root + word * WORD_BYTES;
+        }
         let page = word / FANOUT;
         let mut address = self.root;
         for level in (0..self.height).rev() {
@@ -190,7 +211,7 @@ impl<A: MemoryManagementArch> FreeIndex<A> {
     /// reserved for this index simply retain zero head slots.
     pub(super) unsafe fn initialize(
         areas: &[PhysMemoryArea],
-        mut allocate: impl FnMut() -> Option<PhysAddr>,
+        mut allocate: impl FnMut(usize) -> Option<PhysAddr>,
     ) -> Option<Self> {
         let words = Self::requirements(areas)?;
         let store = WordStore::<A>::new(words, &mut allocate)?;
@@ -622,7 +643,10 @@ impl<A: MemoryManagementArch> FreeIndex<A> {
         use crate::mm::allocator::page_frame::{allocate_page_frames, PageFrameCount};
         let mut owner = FixturePages(alloc::vec::Vec::new());
         let mut index = unsafe {
-            Self::initialize(areas, || {
+            Self::initialize(areas, |pages| {
+                if pages != 1 {
+                    return None;
+                }
                 let (address, count) = allocate_page_frames(PageFrameCount::ONE)?;
                 assert_eq!(count, PageFrameCount::ONE);
                 owner.0.push(address);
@@ -671,6 +695,33 @@ pub(super) fn selftest_checks() -> alloc::vec::Vec<(&'static str, bool)> {
     });
     let Some(index) = FreeIndex::<MMArch>::fixture(&areas) else {
         return alloc::vec![("free_index_backing", false)];
+    };
+    // Request exactly two pages and check the words on both sides of the
+    // first page boundary. The sparse fixture above declines multi-page runs.
+    let contiguous = {
+        use crate::mm::allocator::page_frame::{
+            allocate_page_frames, deallocate_page_frames, PageFrameCount, PhysPageFrame,
+        };
+        // SAFETY: Keep both pages private until the store is dropped.
+        unsafe {
+            let Some((base, count)) = allocate_page_frames(PageFrameCount::new(2)) else {
+                return alloc::vec![("free_index_backing", false)];
+            };
+            let ok = WordStore::<MMArch>::new(FANOUT + 1, &mut |pages| {
+                (pages == 2 && count.data() == pages).then_some(base)
+            })
+            .is_some_and(|store| {
+                store.write(FANOUT - 1, 7);
+                store.write(FANOUT, 9);
+                store.cost() == 1
+                    && store.read(0) == 0
+                    && store.read(FANOUT - 1) == 7
+                    && store.read(FANOUT) == 9
+                    && store.physical(FANOUT) == base + page
+            });
+            deallocate_page_frames(PhysPageFrame::new(base), count);
+            ok
+        }
     };
     // Cover multiple directory levels without allocating a large fixture.
     let directory_page = FANOUT * FANOUT + (FANOUT - 1) * FANOUT + 2;
@@ -771,7 +822,8 @@ pub(super) fn selftest_checks() -> alloc::vec::Vec<(&'static str, bool)> {
         )])
         .is_none();
     alloc::vec![
-        ("free_index_radix", radix),
+        ("free_index_radix", radix && index.store.height > 0),
+        ("free_index_contiguous", contiguous),
         ("free_index_sparse_orders", sparse),
         ("free_index_relocation", relocated),
         ("free_index_budget_readonly", bounded),

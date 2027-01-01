@@ -97,14 +97,17 @@ impl<MMA: MemoryManagementArch> BumpAllocator<MMA> {
             }
         }
     }
-}
 
-impl<MMA: MemoryManagementArch> FrameAllocator for BumpAllocator<MMA> {
-    /// @brief: 分配count个物理页帧
-    /// @param  mut self
-    /// @param  count 分配的页帧数量
-    /// @return 分配后的物理地址
-    unsafe fn allocate(&mut self, count: PageFrameCount) -> Option<(PhysAddr, PageFrameCount)> {
+    /// Try the next usable extent without consuming any shorter extent.
+    pub(super) unsafe fn allocate_prefix(&mut self, count: PageFrameCount) -> Option<PhysAddr> {
+        self.allocate_inner(count, false).map(|(base, _)| base)
+    }
+
+    unsafe fn allocate_inner(
+        &mut self,
+        count: PageFrameCount,
+        skip_short: bool,
+    ) -> Option<(PhysAddr, PageFrameCount)> {
         let mut offset = self.offset();
 
         let iter = mem_block_manager().to_iter_available();
@@ -131,7 +134,7 @@ impl<MMA: MemoryManagementArch> FrameAllocator for BumpAllocator<MMA> {
                 offset = (offset + (MMA::PAGE_SIZE - 1)) & !(MMA::PAGE_SIZE - 1);
             }
             // 如果当前offset到area_end的距离大于等于count.data() * PAGE_SIZE，说明当前的物理内存区域足以分配count个页帧
-            if offset + count.data() * MMA::PAGE_SIZE <= area_end {
+            if offset <= area_end && count.data() <= (area_end - offset) / MMA::PAGE_SIZE {
                 let res_page_phys = offset;
                 // 将offset增加至分配后的内存
                 self.offset = offset + count.data() * MMA::PAGE_SIZE;
@@ -140,8 +143,22 @@ impl<MMA: MemoryManagementArch> FrameAllocator for BumpAllocator<MMA> {
                 self.ensure_early_mapping(r.0, r.1);
                 return Some(r);
             }
+            // A speculative run must never strand a usable prefix.
+            if !skip_short && offset < area_end {
+                return None;
+            }
         }
         return None;
+    }
+}
+
+impl<MMA: MemoryManagementArch> FrameAllocator for BumpAllocator<MMA> {
+    /// @brief: 分配count个物理页帧
+    /// @param  mut self
+    /// @param  count 分配的页帧数量
+    /// @return 分配后的物理地址
+    unsafe fn allocate(&mut self, count: PageFrameCount) -> Option<(PhysAddr, PageFrameCount)> {
+        self.allocate_inner(count, true)
     }
 
     unsafe fn free(&mut self, _address: PhysAddr, _count: PageFrameCount) {

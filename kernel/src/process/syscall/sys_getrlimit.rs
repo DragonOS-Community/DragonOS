@@ -4,7 +4,7 @@ use crate::arch::interrupt::TrapFrame;
 use crate::arch::syscall::nr::SYS_GETRLIMIT;
 use crate::process::resource::RLimit64;
 use crate::process::syscall::sys_prlimit64::do_prlimit64;
-use crate::process::ProcessManager;
+use crate::process::RawPid;
 use crate::syscall::table::FormattedSyscallParam;
 use crate::syscall::table::Syscall;
 
@@ -31,12 +31,7 @@ impl Syscall for SysGetRlimit {
         let resource = Self::resource(args);
         let rlimit = Self::rlimit(args);
 
-        do_prlimit64(
-            ProcessManager::current_pcb().raw_pid(),
-            resource,
-            core::ptr::null::<RLimit64>(),
-            rlimit,
-        )
+        do_prlimit64(RawPid::new(0), resource, None, Some(rlimit))
     }
 
     fn entry_format(&self, args: &[usize]) -> Vec<FormattedSyscallParam> {

@@ -136,6 +136,43 @@ TEST(UserBufferOutput, GetcpuAttemptsBothRequestedOutputs) {
     EXPECT_EQ(0, munmap(readonly, page));
 }
 
+#if defined(SYS_getrlimit) && defined(SYS_setrlimit)
+TEST(UserBufferOutput, LegacyRlimitRequiresItsBuffer) {
+    EXPECT_EQ(-1, syscall(SYS_getrlimit, RLIMIT_NOFILE, nullptr));
+    EXPECT_EQ(EFAULT, errno);
+    EXPECT_EQ(-1, syscall(SYS_setrlimit, RLIMIT_NOFILE, nullptr));
+    EXPECT_EQ(EFAULT, errno);
+
+    // Only the setter reads user memory before checking the resource.
+    EXPECT_EQ(-1, syscall(SYS_getrlimit, -1, nullptr));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(-1, syscall(SYS_setrlimit, -1, nullptr));
+    EXPECT_EQ(EFAULT, errno);
+}
+#endif
+
+TEST(UserBufferOutput, PrlimitCopiesAroundTheUpdate) {
+    EXPECT_EQ(0, syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, nullptr, nullptr));
+    EXPECT_EQ(-1, syscall(SYS_prlimit64, -1, -1, MAP_FAILED, nullptr));
+    EXPECT_EQ(EFAULT, errno);
+    EXPECT_EQ(-1, syscall(SYS_prlimit64, -1, -1, nullptr, nullptr));
+    EXPECT_EQ(ESRCH, errno);
+
+    struct rlimit64 original{};
+    ASSERT_EQ(0, syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, nullptr, &original));
+    ASSERT_GT(original.rlim_cur, 0u);
+    auto lowered = original;
+    --lowered.rlim_cur;
+    // A failed copy of the previous limit does not undo the update.
+    long result = syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, &lowered, MAP_FAILED);
+    int error = errno;
+    struct rlimit64 previous{};
+    ASSERT_EQ(0, syscall(SYS_prlimit64, 0, RLIMIT_NOFILE, &original, &previous));
+    EXPECT_EQ(-1, result);
+    EXPECT_EQ(EFAULT, error);
+    EXPECT_EQ(lowered.rlim_cur, previous.rlim_cur);
+}
+
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

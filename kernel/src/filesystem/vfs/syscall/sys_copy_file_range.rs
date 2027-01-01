@@ -3,6 +3,7 @@
 //! 参考: Linux 6.6.21 fs/read_write.c
 //! 文档: https://man7.org/linux/man-pages/man2/copy_file_range.2.html
 
+use super::transfer_offset;
 use crate::arch::syscall::nr::SYS_COPY_FILE_RANGE;
 use crate::filesystem::fsnotify::FsEvent;
 use crate::filesystem::vfs::file::{File, FileFlags, FileMode};
@@ -10,11 +11,9 @@ use crate::filesystem::vfs::mount::MountFS;
 use crate::filesystem::vfs::FileType;
 use crate::process::ProcessManager;
 use crate::syscall::table::Syscall;
-use crate::syscall::user_access::{UserBufferReader, UserBufferWriter};
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::mem::size_of;
 use system_error::SystemError;
 
 /// copy_file_range 系统调用处理结构体
@@ -82,78 +81,61 @@ fn do_copy_file_range(
     len: usize,
     flags: u32,
 ) -> Result<usize, SystemError> {
-    // Linux 6.6: flags 必须为 0
+    let (in_file, out_file) = ProcessManager::current_pcb()
+        .fd_table()
+        .get_pair(fd_in, fd_out)
+        .ok_or(SystemError::EBADF)?;
+
+    let (mode_in, mode_out) = transfer_offset::modes(&in_file, &out_file)?;
+    let input = transfer_offset::read(off_in_ptr)?;
+    let output = transfer_offset::read(off_out_ptr)?;
     if flags != 0 {
         return Err(SystemError::EINVAL);
     }
+    generic_file_rw_checks(&in_file, &out_file, mode_in, mode_out)?;
+    check_copy_filesystem(&in_file, &out_file)?;
+    // Linux checks unsigned position + count for wrap before rejecting
+    // negative signed offsets. Keep the bit pattern until both checks run.
+    let pos_in = input.map(|pos| pos as usize);
+    let pos_out = output.map(|pos| pos as usize);
+    let copied = copy_file_range_impl(&in_file, pos_in, &out_file, pos_out, len)?;
 
-    // 获取文件对象
-    let (in_file, out_file) = {
-        let binding = ProcessManager::current_pcb().fd_table();
-        let fd_table_guard = binding.read();
-        let in_file = fd_table_guard
-            .get_file_by_fd(fd_in)
-            .ok_or(SystemError::EBADF)?;
-        let out_file = fd_table_guard
-            .get_file_by_fd(fd_out)
-            .ok_or(SystemError::EBADF)?;
-        (in_file, out_file)
-    };
-
-    // 文件类型和权限检查
-    generic_file_rw_checks(&in_file, &out_file)?;
-
-    // 读取用户空间的偏移量
-    let pos_in = read_offset_from_user(off_in_ptr)?;
-    let pos_out = read_offset_from_user(off_out_ptr)?;
-
-    // 执行拷贝
-    let copied = copy_file_range_impl(
-        &in_file,
-        off_in_ptr.is_null(),
-        pos_in,
-        &out_file,
-        off_out_ptr.is_null(),
-        pos_out,
-        len,
-    )?;
-
-    // 如果有拷贝的字节，更新用户空间的偏移
     if copied > 0 {
-        if !off_in_ptr.is_null() {
-            write_offset_to_user(off_in_ptr, pos_in.map(|p| p + copied))?;
-        }
-        if !off_out_ptr.is_null() {
-            write_offset_to_user(off_out_ptr, pos_out.map(|p| p + copied))?;
-        }
+        // The transfer is committed. Linux attempts both updates even if
+        // the input position cannot be written back.
+        let first = transfer_offset::advance(off_in_ptr, pos_in, copied);
+        let second = transfer_offset::advance(off_out_ptr, pos_out, copied);
+        first.and(second)?;
     }
-
     Ok(copied)
 }
 
 /// 通用文件读写检查（参考 Linux generic_file_rw_checks）
-fn generic_file_rw_checks(file_in: &Arc<File>, file_out: &Arc<File>) -> Result<(), SystemError> {
-    let md_in = file_in.metadata()?;
-    let md_out = file_out.metadata()?;
+fn generic_file_rw_checks(
+    file_in: &Arc<File>,
+    file_out: &Arc<File>,
+    mode_in: FileMode,
+    mode_out: FileMode,
+) -> Result<(), SystemError> {
+    let input = file_in.file_type();
+    let output = file_out.file_type();
 
     // 不允许拷贝目录
-    if md_in.file_type == FileType::Dir || md_out.file_type == FileType::Dir {
+    if input == FileType::Dir || output == FileType::Dir {
         return Err(SystemError::EISDIR);
     }
 
     // 只支持普通文件
-    if md_in.file_type != FileType::File || md_out.file_type != FileType::File {
+    if input != FileType::File || output != FileType::File {
         return Err(SystemError::EINVAL);
     }
 
     // 检查源文件读权限
-    let mode_in = file_in.mode();
     if !mode_in.contains(FileMode::FMODE_READ) {
         return Err(SystemError::EBADF);
     }
 
     // 检查目标文件写权限
-    let mode_out = file_out.mode();
     if !mode_out.contains(FileMode::FMODE_WRITE) {
         return Err(SystemError::EBADF);
     }
@@ -166,67 +148,18 @@ fn generic_file_rw_checks(file_in: &Arc<File>, file_out: &Arc<File>) -> Result<(
     Ok(())
 }
 
-/// 从用户空间读取偏移量
-///
-/// 返回 Some(offset) 如果指针非空，返回 None 如果指针为空（表示使用文件当前偏移）
-fn read_offset_from_user(off_ptr: *mut i64) -> Result<Option<usize>, SystemError> {
-    if off_ptr.is_null() {
-        return Ok(None);
-    }
-
-    let reader = UserBufferReader::new(off_ptr as *const i64, size_of::<i64>(), true)?;
-    let offset = reader.buffer_protected(0)?.read_one::<i64>(0)?;
-
-    if offset < 0 {
-        return Err(SystemError::EINVAL);
-    }
-
-    Ok(Some(offset as usize))
-}
-
-/// 将偏移量写回用户空间
-fn write_offset_to_user(off_ptr: *mut i64, offset: Option<usize>) -> Result<(), SystemError> {
-    if off_ptr.is_null() || offset.is_none() {
-        return Ok(());
-    }
-
-    let offset_val = offset.unwrap() as i64;
-    let mut writer = UserBufferWriter::new(off_ptr, size_of::<i64>(), true)?;
-    writer.buffer_protected(0)?.write_one(0, &offset_val)?;
-    Ok(())
-}
-
-/// 核心拷贝实现
-///
-/// # 参数
-/// - `in_file`: 源文件
-/// - `use_in_file_offset`: 是否使用源文件的当前偏移（off_in 为 NULL）
-/// - `pos_in`: 如果 use_in_file_offset 为 false，则为用户指定的偏移
-/// - `out_file`: 目标文件
-/// - `use_out_file_offset`: 是否使用目标文件的当前偏移（off_out 为 NULL）
-/// - `pos_out`: 如果 use_out_file_offset 为 false，则为用户指定的偏移
-/// - `len`: 要拷贝的字节数
 fn copy_file_range_impl(
     in_file: &Arc<File>,
-    use_in_file_offset: bool,
     pos_in: Option<usize>,
     out_file: &Arc<File>,
-    use_out_file_offset: bool,
     pos_out: Option<usize>,
     len: usize,
 ) -> Result<usize, SystemError> {
-    // There are no filesystem-specific copy offload methods yet. Like Linux's
-    // generic fallback, admit only files in the same superblock, before EOF
-    // clipping or a zero-length return. Pseudo files can report a nominal size
-    // unrelated to their readable contents; EXDEV lets userspace fall back to
-    // ordinary read/write instead of observing a successful, truncated copy.
-    check_copy_filesystem(in_file, out_file)?;
-
     // Explicit offsets do not participate in the shared-position transaction.
     // Sorting and deduplication also cover two descriptors of the same OFD.
     let _positions = File::lock_position_pair(
-        use_in_file_offset.then_some(in_file.as_ref()),
-        use_out_file_offset.then_some(out_file.as_ref()),
+        pos_in.is_none().then_some(in_file.as_ref()),
+        pos_out.is_none().then_some(out_file.as_ref()),
     );
     let start_pos_in = pos_in.unwrap_or_else(|| in_file.pos());
     let start_pos_out = pos_out.unwrap_or_else(|| out_file.pos());
@@ -240,6 +173,9 @@ fn copy_file_range_impl(
     start_pos_out
         .checked_add(len)
         .ok_or(SystemError::EOVERFLOW)?;
+    if start_pos_in > i64::MAX as usize || start_pos_out > i64::MAX as usize {
+        return Err(SystemError::EINVAL);
+    }
     let actual_len = len.min((md_in.size as usize).saturating_sub(start_pos_in));
     if actual_len == 0 {
         return Ok(0);
@@ -288,10 +224,10 @@ fn copy_file_range_impl(
         total_copied += written;
         current_pos_in += written;
         current_pos_out += written;
-        if use_in_file_offset {
+        if pos_in.is_none() {
             in_file.commit_position(current_pos_in);
         }
-        if use_out_file_offset {
+        if pos_out.is_none() {
             out_file.commit_position(current_pos_out);
         }
         if written < read_len {
@@ -306,6 +242,8 @@ fn copy_file_range_impl(
     completion_error.map_or(Ok(total_copied), Err)
 }
 
+// With no filesystem-specific offload, require a shared superblock before
+// EOF clipping so callers can fall back to read/write on EXDEV.
 fn check_copy_filesystem(in_file: &File, out_file: &File) -> Result<(), SystemError> {
     let in_fs = in_file.inode().fs();
     let out_fs = out_file.inode().fs();

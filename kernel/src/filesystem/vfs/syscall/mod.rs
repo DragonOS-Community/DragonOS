@@ -73,6 +73,7 @@ mod sys_utime;
 mod sys_utimensat;
 mod sys_write;
 mod sys_writev;
+mod transfer_offset;
 mod utimensat;
 
 mod epoll_utils;

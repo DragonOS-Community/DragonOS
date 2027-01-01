@@ -162,6 +162,70 @@ std::string ReadSmallFile(const char* path) {
 
 }  // namespace
 
+TEST(SpliceConcurrentIo, InvalidWriteRangePrecedesPipeReadinessAndPreservesData) {
+    TempFile file;
+    ASSERT_TRUE(file.valid());
+    int fds[2];
+    ASSERT_EQ(0, pipe(fds));
+    loff_t offset = 1;
+    EXPECT_EQ(-1, splice(fds[0], nullptr, file.fd(), &offset, INT64_MAX, SPLICE_F_NONBLOCK));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(1, offset);
+    ASSERT_EQ(1, write(fds[1], "x", 1));
+    ASSERT_EQ(1, lseek(file.fd(), 1, SEEK_SET));
+    EXPECT_EQ(-1, splice(fds[0], nullptr, file.fd(), nullptr, INT64_MAX, SPLICE_F_NONBLOCK));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(1, lseek(file.fd(), 0, SEEK_CUR));
+    EXPECT_EQ(0, lseek(file.fd(), 0, SEEK_END));
+    close(fds[1]);
+    char byte = 0;
+    EXPECT_EQ(1, read(fds[0], &byte, 1));
+    EXPECT_EQ('x', byte);
+    close(fds[0]);
+}
+
+TEST(SpliceConcurrentIo, LargeRequestTransfersAvailableBytesAndAppendKeepsPipeData) {
+    TempFile file;
+    ASSERT_TRUE(file.valid());
+    ASSERT_EQ(1, write(file.fd(), "x", 1));
+    int fds[2];
+    ASSERT_EQ(0, pipe(fds));
+    loff_t offset = 0;
+    EXPECT_EQ(1, splice(file.fd(), &offset, fds[1], nullptr, SIZE_MAX, SPLICE_F_NONBLOCK));
+    EXPECT_EQ(1, offset);
+    ASSERT_EQ(0, fcntl(file.fd(), F_SETFL, O_APPEND));
+    EXPECT_EQ(-1, splice(fds[0], nullptr, file.fd(), nullptr, 1, SPLICE_F_NONBLOCK));
+    EXPECT_EQ(EINVAL, errno);
+    close(fds[1]);
+    char byte = 0;
+    EXPECT_EQ(1, read(fds[0], &byte, 1));
+    EXPECT_EQ('x', byte);
+    close(fds[0]);
+}
+
+TEST(SpliceConcurrentIo, DescriptorAndPipeChecksPrecedeOffsetReads) {
+    const long size = sysconf(_SC_PAGESIZE);
+    ASSERT_GT(size, 0);
+    void* unreadable = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(MAP_FAILED, unreadable);
+    auto* offset = static_cast<loff_t*>(unreadable);
+    int fds[2];
+    ASSERT_EQ(0, pipe(fds));
+    int path = open("/tmp", O_PATH);
+    ASSERT_GE(path, 0);
+    EXPECT_EQ(-1, splice(path, offset, fds[1], nullptr, 1, 0));
+    EXPECT_EQ(EBADF, errno);
+    close(path);
+    EXPECT_EQ(-1, splice(-1, offset, fds[1], nullptr, 1, 0));
+    EXPECT_EQ(EBADF, errno);
+    EXPECT_EQ(-1, splice(fds[0], offset, fds[1], nullptr, 1, 0));
+    EXPECT_EQ(ESPIPE, errno);
+    EXPECT_EQ(0, splice(-1, offset, fds[1], nullptr, 0, 0));
+    close(fds[0]);
+    close(fds[1]);
+    EXPECT_EQ(0, munmap(unreadable, size));
+}
+
 TEST(SpliceConcurrentIo, FileToPipeNotStarvedByMadvise) {
     struct sigaction sa {};
     sa.sa_handler = AlarmHandler;

@@ -735,10 +735,44 @@ TEST(WaitRusage, WaitPidSelfReturnsEchild) {
   EXPECT_EQ(ECHILD, errno);
 
   siginfo_t si {};
+  memset(&si, 0x5a, sizeof(si));
   errno = 0;
   EXPECT_EQ(-1, syscall(SYS_waitid, P_PID, getpid(), &si,
                         WEXITED | WNOHANG, nullptr));
   EXPECT_EQ(ECHILD, errno);
+  EXPECT_EQ(0, si.si_signo);
+  EXPECT_EQ(0, si.si_errno);
+  EXPECT_EQ(0, si.si_code);
+  EXPECT_EQ(0, si.si_pid);
+  EXPECT_EQ(0u, si.si_uid);
+  EXPECT_EQ(0, si.si_status);
+}
+
+TEST(WaitRusage, WaitidCopiesUsageBeforeSelectedSiginfoFields) {
+  const long page_size = sysconf(_SC_PAGESIZE);
+  ASSERT_GT(page_size, 0);
+  void* readonly = mmap(nullptr, page_size, PROT_READ,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  ASSERT_NE(MAP_FAILED, readonly);
+  pid_t child = fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) _exit(23);
+
+  siginfo_t si {};
+  si.si_pid = -1;
+  si.si_utime = 123;
+  si.si_stime = 456;
+  EXPECT_EQ(-1, syscall(SYS_waitid, P_PID, child, &si,
+                        WEXITED | WNOWAIT, readonly));
+  EXPECT_EQ(EFAULT, errno);
+  EXPECT_EQ(-1, si.si_pid);
+  EXPECT_EQ(0, munmap(readonly, page_size));
+
+  ASSERT_EQ(0, syscall(SYS_waitid, P_PID, child, &si, WEXITED, nullptr));
+  EXPECT_EQ(child, si.si_pid);
+  EXPECT_EQ(23, si.si_status);
+  EXPECT_EQ(123, si.si_utime);
+  EXPECT_EQ(456, si.si_stime);
 }
 
 TEST(WaitRusage, WaitidWnohangLiveChildClearsSiginfoAndLeavesRusage) {
@@ -760,6 +794,7 @@ TEST(WaitRusage, WaitidWnohangLiveChildClearsSiginfoAndLeavesRusage) {
 
   siginfo_t si {};
   memset(&si, 0x5a, sizeof(si));
+  si.si_utime = 123;
   struct rusage usage {};
   memset(&usage, 0x5a, sizeof(usage));
   unsigned char usage_before[sizeof(usage)] = {};
@@ -772,6 +807,7 @@ TEST(WaitRusage, WaitidWnohangLiveChildClearsSiginfoAndLeavesRusage) {
   EXPECT_EQ(0, si.si_code);
   EXPECT_EQ(0, si.si_pid);
   EXPECT_EQ(0, si.si_status);
+  EXPECT_EQ(123, si.si_utime);
   EXPECT_EQ(0, memcmp(usage_before, &usage, sizeof(usage)));
 
   ASSERT_EQ(0, syscall(SYS_waitid, P_PID, child, nullptr,

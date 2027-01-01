@@ -15,7 +15,6 @@ use crate::{
         ptrace,
         wait::WaitSelector,
     },
-    syscall::user_access::UserBufferWriter,
 };
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::Ordering;
@@ -221,14 +220,13 @@ pub(crate) fn kernel_wait4_uninterruptible(pid: i32) -> Result<(usize, i32), Sys
     Ok((reaped, kwo.ret_status))
 }
 
-/// waitid 的内核实现：基于 do_wait，返回 0，必要时写回 siginfo 与 rusage
+/// Return the selected child event. The syscall owns userspace writeback.
 pub fn kernel_waitid(
     pid_selector: WaitSelector,
-    mut infop: Option<UserBufferWriter<'_>>, // PosixSigInfo
     mut options: WaitOption,
     rusage_buf: Option<&mut RUsage>,
     pidfd_nonblock: bool,
-) -> Result<bool, SystemError> {
+) -> Result<Option<WaitIdInfo>, SystemError> {
     let original_options = options;
     if pidfd_nonblock {
         options.insert(WaitOption::WNOHANG);
@@ -245,50 +243,7 @@ pub fn kernel_waitid(
         return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
     }
 
-    // 写回 siginfo（若提供）
-    if let Some(mut writer) = infop.take() {
-        // log::debug!(
-        //     "kernel_waitid: about to write PosixSigInfo, sizeof={} bytes, user_buf_size={} bytes",
-        //     core::mem::size_of::<PosixSigInfo>(),
-        //     writer.size()
-        // );
-        use crate::ipc::signal_types::{PosixSigInfo, PosixSiginfoFields, PosixSiginfoSigchld};
-        // Linux waitid() writes an all-zero siginfo when WNOHANG finds no event.
-        // Zero the whole union, not just the small _kill variant, so fields such
-        // as _sigchld.si_status cannot leak stale stack bytes.
-        let mut si = unsafe { core::mem::zeroed::<PosixSigInfo>() };
-        if let Some(info) = &kwo.ret_info {
-            si.si_signo = Signal::SIGCHLD as i32; // SIGCHLD
-            si.si_errno = 0;
-            si.si_code = info.cause; // CLD_*
-            si._sifields = PosixSiginfoFields {
-                _sigchld: PosixSiginfoSigchld {
-                    si_pid: info.pid.data() as i32,
-                    si_uid: info.uid,
-                    si_status: info.status,
-                    _padding: 0,
-                    si_utime: 0,
-                    si_stime: 0,
-                },
-            };
-        }
-        writer.copy_one_to_user(&si, 0)?;
-        // if let Some(info) = &kwo.ret_info {
-        //     log::debug!(
-        //         "kernel_waitid: wrote siginfo: signo={}, code={}, pid={}, status={}",
-        //         si.si_signo,
-        //         si.si_code,
-        //         info.pid.data(),
-        //         info.status
-        //     );
-        // } else {
-        //     log::debug!(
-        //         "kernel_waitid: wrote empty siginfo (no event): signo=0, code=0"
-        //     );
-        // }
-    }
-
-    Ok(kwo.ret_info.is_some())
+    Ok(kwo.ret_info)
 }
 
 /// 检查子进程是否可以被当前线程等待

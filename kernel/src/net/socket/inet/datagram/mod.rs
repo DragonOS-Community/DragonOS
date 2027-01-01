@@ -12,7 +12,6 @@ use super::common::pmtu::PmtuPolicy;
 use crate::driver::net::Iface;
 use crate::filesystem::epoll::event_poll::EventPoll;
 use crate::filesystem::epoll::EPollEventType;
-use crate::filesystem::vfs::iov::IoVecs;
 use crate::filesystem::vfs::{fasync::FAsyncItems, vcore::generate_inode_id, InodeId};
 use crate::libs::mutex::Mutex;
 use crate::libs::wait_queue::WaitQueue;

@@ -87,30 +87,22 @@ pub(super) fn do_sendmsg_user(
 ) -> Result<usize, SystemError> {
     let (sock, pmsg) = super::sys_sendto::prepare_send_socket(fd, flags)?;
 
-    sendmsg_with_sock(&sock, pmsg, msg, from_user)
+    sendmsg_with_sock(&sock, pmsg, msg, from_user).map(|(sent, _)| sent)
 }
 
+/// Return both the completed byte count and whether this record was short.
 pub(super) fn sendmsg_with_sock(
     sock: &SocketFdRef,
     pmsg: socket::PMSG,
     msg: *const MsgHdr,
     from_user: bool,
-) -> Result<usize, SystemError> {
-    let mut header = MsgHdr::read_user(msg, from_user)?;
-    if header.msg_namelen == 0 {
-        header.msg_name = 0;
-    }
-    let msg = &header;
+) -> Result<(usize, bool), SystemError> {
+    let msg = MsgHdr::read_user(msg, from_user)?;
     let socket = sock.socket()?;
-
-    let endpoint = if msg.msg_name == 0 {
+    let destination = if msg.msg_namelen == 0 {
         None
     } else {
-        socket.validate_sendto_addr(msg.msg_name as *const SockAddr, msg.msg_namelen)?;
-        Some(SockAddr::to_endpoint(
-            msg.msg_name as *const SockAddr,
-            msg.msg_namelen,
-        )?)
+        Some(socket.send_endpoint_from_user(msg.msg_name as *const SockAddr, msg.msg_namelen)?)
     };
 
     // Linux imports the destination before checking the vector count.
@@ -118,21 +110,17 @@ pub(super) fn sendmsg_with_sock(
         return Err(SystemError::EMSGSIZE);
     }
 
-    // Prefer socket-level send_msg if implemented.
-    match socket.send_msg(msg, pmsg) {
-        Ok(n) => return Ok(n),
-        Err(SystemError::ENOSYS) => {}
-        Err(e) => return Err(e),
-    }
-
-    // Validate and parse iovecs, then gather user data.
     let iovs = IoVecs::from_user(msg.msg_iov, msg.msg_iovlen)?;
-    let buf = iovs.gather()?;
-    if let Some(endpoint) = endpoint {
-        socket.send_to(&buf, pmsg, endpoint)
-    } else {
-        socket.send(&buf, pmsg)
-    }
+    let sent = socket.send_msg(
+        socket::SendMessage {
+            iovs: &iovs,
+            destination,
+            msg_control: msg.msg_control,
+            msg_controllen: msg.msg_controllen,
+        },
+        pmsg,
+    )?;
+    Ok((sent, sent < iovs.total_len()))
 }
 
 impl MsgHdr {

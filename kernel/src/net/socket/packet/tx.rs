@@ -5,8 +5,6 @@ use crate::driver::net::{
     types::{InterfaceFlags, InterfaceType},
     Iface,
 };
-use crate::filesystem::vfs::iov::IoVecs;
-use crate::net::posix::SockAddr;
 use crate::net::socket::endpoint::Endpoint;
 use crate::net::socket::PMSG;
 
@@ -226,27 +224,17 @@ impl PacketSocket {
     }
     pub(super) fn send_packet_msg(
         &self,
-        msg: &crate::net::posix::MsgHdr,
+        msg: crate::net::socket::SendMessage<'_>,
         flags: PMSG,
     ) -> Result<usize, SystemError> {
         Self::validate_send_flags(flags)?;
-        let iovs = IoVecs::from_user(msg.msg_iov, msg.msg_iovlen)?;
-        let total = iovs.total_len();
-        if total == usize::MAX {
-            return Err(SystemError::EMSGSIZE);
-        }
-        // A partial user copy is not a shorter datagram.
-        let dest = if msg.msg_name != 0 && msg.msg_namelen > 0 {
-            let endpoint = SockAddr::to_endpoint(msg.msg_name as *const SockAddr, msg.msg_namelen)?;
-            Some(Self::endpoint_to_sockaddr(&endpoint)?)
-        } else {
-            None
-        };
-        let prepared = self.prepare_send(total, dest)?;
-        let data = iovs.gather()?;
-        if data.len() != total {
-            return Err(SystemError::EFAULT);
-        }
+        let dest = msg
+            .destination
+            .as_ref()
+            .map(Self::endpoint_to_sockaddr)
+            .transpose()?;
+        let prepared = self.prepare_send(msg.iovs.total_len(), dest)?;
+        let data = msg.gather_record()?;
         self.finish_send(prepared, &data)
     }
 }

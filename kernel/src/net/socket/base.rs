@@ -35,6 +35,26 @@ pub struct SocketMmapLayout {
     pub size: usize,
 }
 
+/// Imported send metadata. Protocols own ancillary parsing, but never
+/// re-read the destination or vector descriptors from the caller.
+pub struct SendMessage<'a> {
+    pub iovs: &'a crate::syscall::iov::IoVecs,
+    pub destination: Option<Endpoint>,
+    pub msg_control: usize,
+    pub msg_controllen: usize,
+}
+
+impl SendMessage<'_> {
+    /// Record sockets must not publish a short copy as a complete message.
+    pub fn gather_record(&self) -> Result<Vec<u8>, SystemError> {
+        let data = self.iovs.gather()?;
+        if data.len() != self.iovs.total_len() {
+            return Err(SystemError::EFAULT);
+        }
+        Ok(data)
+    }
+}
+
 /// # `Socket` methods
 /// ## Reference
 /// - [Posix standard](https://pubs.opengion.org/onlinepubs/9699919799/)
@@ -233,7 +253,7 @@ pub trait Socket: PollableInode + IndexNode {
     fn send(&self, buffer: &[u8], flags: PMSG) -> Result<usize, SystemError>;
 
     /// # `send_msg`
-    fn send_msg(&self, msg: &MsgHdr, flags: PMSG) -> Result<usize, SystemError>;
+    fn send_msg(&self, msg: SendMessage<'_>, flags: PMSG) -> Result<usize, SystemError>;
 
     /// # `send_to`
     fn send_to(&self, buffer: &[u8], flags: PMSG, address: Endpoint) -> Result<usize, SystemError>;
@@ -320,24 +340,13 @@ pub trait Socket: PollableInode + IndexNode {
     /// Refresh protocol state derived from the sockfs owner after a UID update.
     fn inode_owner_changed(&self) {}
 
-    /// 验证 sendto/sendmsg 的目标地址
-    ///
-    /// 用于在发送数据前验证用户提供的目标地址是否有效。
-    /// 默认实现不做任何检查，各 socket 类型可根据需要覆盖此方法。
-    ///
-    /// # 参数
-    /// - `addr`: 用户提供的目标地址指针（可能为 null）
-    /// - `addrlen`: 地址长度
-    ///
-    /// # 返回
-    /// - `Ok(())`: 地址有效
-    /// - `Err(SystemError)`: 地址无效
-    fn validate_sendto_addr(
+    /// Decode the destination once, including any family-specific checks.
+    fn send_endpoint_from_user(
         &self,
-        _addr: *const SockAddr,
-        _addrlen: u32,
-    ) -> Result<(), SystemError> {
-        Ok(())
+        addr: *const SockAddr,
+        len: u32,
+    ) -> Result<Endpoint, SystemError> {
+        SockAddr::to_endpoint(addr, len)
     }
 
     // sockatmark

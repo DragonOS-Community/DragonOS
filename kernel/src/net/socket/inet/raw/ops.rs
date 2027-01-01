@@ -117,12 +117,13 @@ impl crate::net::socket::Socket for RawSocket {
         Err(SystemError::EAFNOSUPPORT)
     }
 
-    fn validate_sendto_addr(
+    fn send_endpoint_from_user(
         &self,
         addr: *const crate::net::posix::SockAddr,
         addrlen: u32,
-    ) -> Result<(), SystemError> {
-        RawSocket::validate_sendto_addr(self, addr, addrlen)
+    ) -> Result<Endpoint, SystemError> {
+        RawSocket::validate_sendto_addr(self, addr, addrlen)?;
+        crate::net::posix::SockAddr::to_endpoint(addr, addrlen)
     }
 
     fn shutdown(&self, _how: crate::net::socket::common::ShutdownBit) -> Result<(), SystemError> {
@@ -226,7 +227,11 @@ impl crate::net::socket::Socket for RawSocket {
         RawSocket::recv_msg(self, msg, flags, iovs, deadline)
     }
 
-    fn send_msg(&self, msg: &crate::net::posix::MsgHdr, flags: PMSG) -> Result<usize, SystemError> {
+    fn send_msg(
+        &self,
+        msg: crate::net::socket::SendMessage<'_>,
+        flags: PMSG,
+    ) -> Result<usize, SystemError> {
         RawSocket::send_msg(self, msg, flags)
     }
 

@@ -1,31 +1,28 @@
 use crate::{
     filesystem::{
         epoll::EPollEventType,
-        vfs::{fasync::FAsyncItems, iov::IoVecs, vcore::generate_inode_id, InodeId},
+        vfs::{fasync::FAsyncItems, vcore::generate_inode_id, InodeId},
     },
     libs::{rwsem::RwSem, wait_queue::WaitQueue},
-    net::{
-        posix::SockAddr,
-        socket::{
-            common::EPollItems,
-            common::{
-                parse_socket_buffer_size, parse_socket_buffer_size_force, SOCK_MIN_RCVBUF,
-                SOCK_MIN_SNDBUF, SYSCTL_RMEM_MAX, SYSCTL_WMEM_MAX,
-            },
-            common::{
-                parse_timeval_opt, parse_timeval_ticks, write_i32_getsockopt, write_timeval_opt,
-                write_timeval_ticks, INFINITE_TIMEOUT_TICKS,
-            },
-            endpoint::Endpoint,
-            netlink::{
-                addr::{multicast::GroupIdSet, NetlinkSocketAddr},
-                common::{bound::BoundNetlink, unbound::UnboundNetlink},
-                receiver::MessageQueue,
-                table::SupportedNetlinkProtocol,
-            },
-            utils::datagram_common::{Bound, Inner},
-            AddressFamily, Socket, SocketInodeMetadata, PMSG, PSO, PSOCK, PSOL,
+    net::socket::{
+        common::EPollItems,
+        common::{
+            parse_socket_buffer_size, parse_socket_buffer_size_force, SOCK_MIN_RCVBUF,
+            SOCK_MIN_SNDBUF, SYSCTL_RMEM_MAX, SYSCTL_WMEM_MAX,
         },
+        common::{
+            parse_timeval_opt, parse_timeval_ticks, write_i32_getsockopt, write_timeval_opt,
+            write_timeval_ticks, INFINITE_TIMEOUT_TICKS,
+        },
+        endpoint::Endpoint,
+        netlink::{
+            addr::{multicast::GroupIdSet, NetlinkSocketAddr},
+            common::{bound::BoundNetlink, unbound::UnboundNetlink},
+            receiver::MessageQueue,
+            table::SupportedNetlinkProtocol,
+        },
+        utils::datagram_common::{Bound, Inner},
+        AddressFamily, Socket, SocketInodeMetadata, PMSG, PSO, PSOCK, PSOL,
     },
     process::{
         cred::CAPFlags,
@@ -603,19 +600,15 @@ where
         }
     }
 
-    fn send_msg(&self, msg: &crate::net::posix::MsgHdr, flags: PMSG) -> Result<usize, SystemError> {
-        let iovs = IoVecs::from_user(msg.msg_iov, msg.msg_iovlen)?;
-        self.check_send_len(iovs.total_len())?;
-        let data = iovs.gather()?;
-        let sent = if msg.msg_name == 0 || msg.msg_namelen == 0 {
-            self.try_send_vec(data, None, flags)?
-        } else {
-            let endpoint = SockAddr::to_endpoint(msg.msg_name as *const SockAddr, msg.msg_namelen)?;
-            let endpoint = endpoint.try_into()?;
-            self.try_send_vec(data, Some(endpoint), flags)?
-        };
-
-        Ok(sent)
+    fn send_msg(
+        &self,
+        msg: crate::net::socket::SendMessage<'_>,
+        flags: PMSG,
+    ) -> Result<usize, SystemError> {
+        self.check_send_len(msg.iovs.total_len())?;
+        let data = msg.gather_record()?;
+        let destination = msg.destination.map(TryInto::try_into).transpose()?;
+        self.try_send_vec(data, destination, flags)
     }
 
     fn set_option(&self, level: PSOL, name: usize, val: &[u8]) -> Result<(), SystemError> {

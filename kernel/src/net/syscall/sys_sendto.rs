@@ -139,8 +139,7 @@ pub(super) fn prepare_send_common(
     let endpoint = if addr.is_null() {
         None
     } else {
-        socket.validate_sendto_addr(addr, addrlen)?;
-        Some(SockAddr::to_endpoint(addr, addrlen)?)
+        Some(socket.send_endpoint_from_user(addr, addrlen)?)
     };
 
     Ok(PreparedSend {

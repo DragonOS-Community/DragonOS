@@ -5,7 +5,7 @@ use super::{ucontext::LockedVMA, MemoryManagementArch, VirtAddr};
 use crate::arch::MMArch;
 use alloc::sync::Arc;
 use core::mem;
-use hashbrown::HashMap;
+use hashbrown::{hash_map::Entry, HashMap};
 
 /// One managed PFN has one virtual address in each source VMA.
 #[derive(Debug, Clone)]
@@ -228,8 +228,9 @@ impl Entries {
                 *self = Self::Many(vmas);
                 true
             }
-            Self::Many(vmas) => {
-                if let Some(existing) = vmas.get(&vma.lineage_id()) {
+            Self::Many(vmas) => match vmas.entry(vma.lineage_id()) {
+                Entry::Occupied(entry) => {
+                    let existing = entry.get();
                     assert_eq!(
                         existing.id(),
                         vma.id(),
@@ -241,39 +242,56 @@ impl Entries {
                         "one PFN has one VA per VMA"
                     );
                     false
-                } else {
-                    vmas.insert(vma.lineage_id(), vma);
+                }
+                Entry::Vacant(entry) => {
+                    entry.insert(vma);
                     true
                 }
-            }
+            },
         }
     }
 
     fn remove(&mut self, vma: &LockedVMA) -> (Option<bool>, Option<HashMap<u64, PageMapping>>) {
-        let Some(entry) = self.get_mut(vma) else {
-            return (None, None);
-        };
-        let locked = entry.mlocked();
-        match self {
-            Self::One(_) => *self = Self::Empty,
-            Self::Two(first, _) => {
+        let locked = match self {
+            Self::One(entry) if entry.id() == vma.id() => {
+                let locked = entry.mlocked();
+                *self = Self::Empty;
+                locked
+            }
+            Self::Two(first, second) => {
                 let remove_first = first.id() == vma.id();
+                if !remove_first && second.id() != vma.id() {
+                    return (None, None);
+                }
                 let Self::Two(first, second) = mem::replace(self, Self::Empty) else {
                     unreachable!();
                 };
-                *self = Self::One(if remove_first { second } else { first });
+                let (removed, remaining) = if remove_first {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                *self = Self::One(remaining);
+                removed.mlocked()
             }
             Self::Many(vmas) => {
-                vmas.remove(&vma.lineage_id());
+                let Entry::Occupied(entry) = vmas.entry(vma.lineage_id()) else {
+                    return (None, None);
+                };
+                if entry.get().id() != vma.id() {
+                    return (None, None);
+                }
+                let locked = entry.remove().mlocked();
                 if vmas.is_empty() {
                     let Self::Many(retired) = mem::replace(self, Self::Empty) else {
                         unreachable!();
                     };
                     return (Some(locked), Some(retired));
                 }
+                locked
             }
-            Self::Empty => unreachable!(),
-        }
+            _ => return (None, None),
+        };
         (Some(locked), None)
     }
 }

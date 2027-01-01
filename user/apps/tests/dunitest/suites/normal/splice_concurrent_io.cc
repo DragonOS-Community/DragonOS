@@ -162,6 +162,28 @@ std::string ReadSmallFile(const char* path) {
 
 }  // namespace
 
+TEST(SpliceConcurrentIo, InvalidWriteRangePrecedesPipeReadinessAndPreservesData) {
+    TempFile file;
+    ASSERT_TRUE(file.valid());
+    int fds[2];
+    ASSERT_EQ(0, pipe(fds));
+    loff_t offset = 1;
+    EXPECT_EQ(-1, splice(fds[0], nullptr, file.fd(), &offset, INT64_MAX, SPLICE_F_NONBLOCK));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(1, offset);
+    ASSERT_EQ(1, write(fds[1], "x", 1));
+    ASSERT_EQ(1, lseek(file.fd(), 1, SEEK_SET));
+    EXPECT_EQ(-1, splice(fds[0], nullptr, file.fd(), nullptr, INT64_MAX, SPLICE_F_NONBLOCK));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(1, lseek(file.fd(), 0, SEEK_CUR));
+    EXPECT_EQ(0, lseek(file.fd(), 0, SEEK_END));
+    close(fds[1]);
+    char byte = 0;
+    EXPECT_EQ(1, read(fds[0], &byte, 1));
+    EXPECT_EQ('x', byte);
+    close(fds[0]);
+}
+
 TEST(SpliceConcurrentIo, LargeRequestTransfersAvailableBytesAndAppendKeepsPipeData) {
     TempFile file;
     ASSERT_TRUE(file.valid());

@@ -66,12 +66,10 @@ impl Syscall for SysSpliceHandle {
         if !in_is_pipe && !out_is_pipe {
             return Err(SystemError::EINVAL);
         }
-        // Pipe-to-file validates the original write length before consuming data.
         if in_is_pipe
             && !out_is_pipe
             && (file_out.flags().contains(FileFlags::O_APPEND)
-                || (output.is_some() && !file_out.mode().contains(FileMode::FMODE_PWRITE))
-                || len > isize::MAX as usize)
+                || (output.is_some() && !file_out.mode().contains(FileMode::FMODE_PWRITE)))
         {
             return Err(SystemError::EINVAL);
         }
@@ -257,13 +255,7 @@ fn try_splice_read_to_pipe(
     }
     // Linux 6.6 vfs_splice_read checks the range that fits in free pipe slots.
     let len = len.min(space);
-    if position
-        .checked_add(len)
-        .filter(|end| *end <= isize::MAX as usize)
-        .is_none()
-    {
-        return Err(SystemError::EINVAL.into());
-    }
+    verify_splice_range(*position, len)?;
     let page_size = <crate::arch::MMArch as crate::mm::MemoryManagementArch>::PAGE_SIZE;
     let source_offset = if file.inode().page_cache().is_some() {
         *position & (page_size - 1)
@@ -333,6 +325,13 @@ fn splice_regular_file_has_trusted_size(file: &File) -> bool {
     file.with_io_fs(|fs| matches!(fs.name(), "ext4" | "fat" | "tmpfs" | "ramfs"))
 }
 
+fn verify_splice_range(position: usize, len: usize) -> Result<(), SystemError> {
+    if position.saturating_add(len) > isize::MAX as usize {
+        return Err(SystemError::EINVAL);
+    }
+    Ok(())
+}
+
 /// pipe 到 file 的数据传输
 fn splice_pipe_to_file(
     pipe: &File,
@@ -344,12 +343,16 @@ fn splice_pipe_to_file(
     let pipe_inode = get_pipe_inode(pipe)?;
     let nonblock = flags.contains(SpliceFlags::SPLICE_F_NONBLOCK);
 
+    // Linux verifies the original write range before checking pipe readiness.
+    let position = offset.unwrap_or_else(|| file.pos());
+    verify_splice_range(position, len)?;
+
     // Fast-path Linux ipipe_prep(): NONBLOCK + empty (with writers) => EAGAIN.
     nonblock_prep_pipe_read(pipe, flags)?;
 
     // Preserve early EFBIG without consuming pipe data. The authoritative
     // check below uses the current position after the pipe becomes readable.
-    splice_write_limit(file, offset.unwrap_or_else(|| file.pos()), len)?;
+    splice_write_limit(file, position, len)?;
     let buf_size = len.min(4096);
     let mut buffer = File::recover_io(|| {
         let actor = crate::cgroup::memory::object_for_task(&ProcessManager::current_pcb());
@@ -370,6 +373,9 @@ fn splice_pipe_to_file(
         // Retain the same pipe head and position until synchronous completion.
         // Unpublished primary failures release the hold before recovery.
         let attempt = (|| {
+            if write_offset != position {
+                verify_splice_range(write_offset, len)?;
+            }
             let allowed = splice_write_limit(file, write_offset, read)?;
             file.try_write_for_transfer(write_offset, allowed, &buffer[..allowed], offset.is_none())
         })();

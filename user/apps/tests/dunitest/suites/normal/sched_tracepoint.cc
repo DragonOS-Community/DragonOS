@@ -951,6 +951,53 @@ TEST_F(PerfTracepoint, PolicyChangesApplyToNewOpens) {
     EXPECT_EQ(0, WEXITSTATUS(status));
 }
 
+TEST_F(PerfTracepoint, NonDumpableExecRetiresTaskCounters) {
+    if (atoi(read_all("/proc/sys/fs/suid_dumpable").c_str()) == 1) {
+        GTEST_SKIP() << "execute-only images are configured to remain dumpable";
+    }
+    char path[128];
+    snprintf(path, sizeof(path), "/tmp/perf-exec-%d", getpid());
+    TemporaryPath cleanup(path);
+    ASSERT_TRUE(copy_file("/proc/self/exe", path));
+    ASSERT_EQ(0, chmod(path, 0111));
+
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        if (setgid(65534) || setuid(65534)) _exit(1);
+        attr.exclude_kernel = 1;
+        const int idle = Open(0, -1);
+        attr.disabled = 0;
+        const int active = Open(0, -1);
+        if (idle < 0 || active < 0) _exit(2);
+        if (close(openat(AT_FDCWD, "/dev/null", O_RDONLY))) _exit(3);
+        char mode[] = "--check-retired-counters";
+        char active_fd[16], idle_fd[16];
+        snprintf(active_fd, sizeof(active_fd), "%d", active);
+        snprintf(idle_fd, sizeof(idle_fd), "%d", idle);
+        char* const argv[] = {path, mode, active_fd, idle_fd, nullptr};
+        char* const envp[] = {nullptr};
+        execve(path, argv, envp);
+        _exit(4);
+    }
+    int status;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(0, WEXITSTATUS(status));
+}
+
+// A terminal event keeps its final count even if ENABLE is issued again.
+int check_retired_counters(int active, int idle) {
+    const int dump = prctl(PR_GET_DUMPABLE);
+    if (dump != 0 && dump != 2) return 5;
+    if (ioctl(active, PERF_EVENT_IOC_ENABLE, 0) || ioctl(idle, PERF_EVENT_IOC_ENABLE, 0)) return 6;
+    if (close(openat(AT_FDCWD, "/dev/null", O_RDONLY))) return 7;
+    uint64_t count;
+    if (read(active, &count, sizeof(count)) != sizeof(count) || count != 1) return 8;
+    if (read(idle, &count, sizeof(count)) != sizeof(count) || count != 0) return 9;
+    return 0;
+}
+
 TEST_F(PerfTracepoint, UnprivilegedTaskCanCountItsOwnUserEntries) {
     const auto path = root + "/tracing/events/sched/sched_process_exec/id";
     const auto sched_id = read_all(path.c_str());
@@ -1574,6 +1621,9 @@ TEST(SchedProcessExecTp, NonLeaderExecFiresWithDistinctOldPid) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 4 && strcmp(argv[1], "--check-retired-counters") == 0) {
+        _exit(check_retired_counters(atoi(argv[2]), atoi(argv[3])));
+    }
     // 子模式：被 execve 进来后立即退出 0。
     if (argc >= 2 && strcmp(argv[1], kHelperExec) == 0) {
         _exit(0);

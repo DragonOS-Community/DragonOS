@@ -20,6 +20,100 @@ use {
     crate::perf::{BasicPerfEbpfCallBack, TraceEventKind},
 };
 
+// Only tasks with open tracepoint fds need a list. Include disabled fds:
+// a later ENABLE must not revive an event detached by a protected exec.
+struct TaskEvents {
+    target: Weak<ProcessControlBlock>,
+    events: Vec<Weak<super::PerfEventCore>>,
+}
+
+static TASK_EVENTS: Mutex<Vec<TaskEvents>> = Mutex::new(Vec::new());
+
+/// The target's exec_update read lock covers registration and initial enable.
+pub(super) fn track(
+    target: &Arc<ProcessControlBlock>,
+    core: &Arc<super::PerfEventCore>,
+) -> Result<()> {
+    let mut tasks = TASK_EVENTS.lock();
+    if let Some(task) = tasks
+        .iter_mut()
+        .find(|t| t.target.as_ptr() == Arc::as_ptr(target))
+    {
+        task.events
+            .try_reserve(1)
+            .map_err(|_| SystemError::ENOMEM)?;
+        task.events.push(Arc::downgrade(core));
+        return Ok(());
+    }
+    let mut events = Vec::new();
+    events
+        .try_reserve_exact(1)
+        .map_err(|_| SystemError::ENOMEM)?;
+    events.push(Arc::downgrade(core));
+    tasks.try_reserve(1).map_err(|_| SystemError::ENOMEM)?;
+    tasks.push(TaskEvents {
+        target: Arc::downgrade(target),
+        events,
+    });
+    Ok(())
+}
+
+fn remove_task(tasks: &mut Vec<TaskEvents>, index: usize) -> TaskEvents {
+    let task = tasks.swap_remove(index);
+    if tasks.is_empty() {
+        *tasks = Vec::new();
+    }
+    task
+}
+
+/// Called by the sleepable release worker, never in the final file drop.
+pub(super) fn untrack(core: &Arc<super::PerfEventCore>) {
+    let Some(event) = core
+        .event
+        .as_any_ref()
+        .downcast_ref::<TracepointPerfEvent>()
+    else {
+        return;
+    };
+    let Some(target) = &event.subscription.task else {
+        return;
+    };
+    let mut tasks = TASK_EVENTS.lock();
+    let Some(i) = tasks.iter().position(|t| t.target.ptr_eq(target)) else {
+        return;
+    };
+    let events = &mut tasks[i].events;
+    if let Some(j) = events.iter().position(|e| e.as_ptr() == Arc::as_ptr(core)) {
+        events.swap_remove(j);
+        if events.is_empty() {
+            remove_task(&mut tasks, i);
+        }
+    }
+}
+
+/// Like perf_event_exit_task(), preserve final counts but end task monitoring.
+/// The exec writer excludes new opens. Never hold the registry across SRCU.
+pub(crate) fn detach_task_tracepoints(target: &Arc<ProcessControlBlock>) {
+    let task = {
+        let mut tasks = TASK_EVENTS.lock();
+        let Some(i) = tasks
+            .iter()
+            .position(|t| t.target.as_ptr() == Arc::as_ptr(target))
+        else {
+            return;
+        };
+        remove_task(&mut tasks, i)
+    };
+    for event in task.events {
+        if let Some(core) = event.upgrade() {
+            core.event.begin_release();
+            if PerfEventOps::release(core.event.as_ref()).is_err() {
+                crate::text_patch::fatal_text_invariant();
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum CounterAccess {
     Privileged,
@@ -275,6 +369,9 @@ impl PerfEventOps for TracepointPerfEvent {
             return Err(SystemError::EPERM.into());
         }
         let mut state = self.state.lock();
+        if self.subscription.closed.load(Ordering::Acquire) {
+            return Err(SystemError::ESRCH.into());
+        }
         if state.program.is_some() {
             return Err(SystemError::EEXIST.into());
         }
@@ -304,7 +401,7 @@ impl PerfEventOps for TracepointPerfEvent {
 
     fn enable(&self) -> Result<()> {
         let mut state = self.state.lock();
-        if state.active.is_some() {
+        if self.subscription.closed.load(Ordering::Acquire) || state.active.is_some() {
             return Ok(());
         }
         match self.kind {

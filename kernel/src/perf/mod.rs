@@ -15,6 +15,7 @@ pub(crate) use entry_probe::syscall_entry;
 pub(crate) mod release;
 mod sys_perf_event_open;
 mod tracepoint;
+pub(crate) use tracepoint::detach_task_tracepoints;
 #[cfg(target_arch = "x86_64")]
 mod uprobe;
 mod util;
@@ -518,7 +519,7 @@ pub fn perf_event_open(
     // Serialize a foreign task's credential check and counter installation
     // with exec. Keep the same task identity even if the numeric TID is reused.
     let checked_target = target.as_ref().filter(|_| restricted && pid > 0);
-    let exec_guard = checked_target.map(|task| task.exec_update_read());
+    let exec_guard = target.as_ref().map(|task| task.exec_update_read());
     if let Some(task) = checked_target {
         if !current.has_permission_to_trace(
             task,
@@ -527,6 +528,9 @@ pub fn perf_event_open(
         ) {
             return Err(SystemError::EACCES);
         }
+    }
+    if let Some(task) = &target {
+        tracepoint::track(task, &perf_event.core)?;
     }
     if start_counting {
         // File now owns final-close cleanup, including rollback on fd allocation failure.

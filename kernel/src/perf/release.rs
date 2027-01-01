@@ -77,6 +77,7 @@ fn worker_loop() -> i32 {
             let node = unsafe { Box::from_raw(reversed) };
             reversed = node.next.load(Ordering::Relaxed);
             node.next.store(ptr::null_mut(), Ordering::Relaxed);
+            super::tracepoint::untrack(&node.core);
             if let Err(_error) = super::PerfEventOps::release(node.core.event.as_ref()) {
                 // A published event must be releasable after the boot-time CPU
                 // rendezvous probe succeeds. Preserve callbacks before the

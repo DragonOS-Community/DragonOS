@@ -4671,6 +4671,32 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
             .flatten();
     }
 
+    /// Change flags within one leaf table. Reject a crossing before any write.
+    ///
+    /// # Safety
+    /// The caller must own the mappings, serialize edits and flush the range
+    /// before publishing it or returning the backing frames.
+    pub(crate) unsafe fn remap_leaf_range(
+        &mut self,
+        start: VirtAddr,
+        pages: usize,
+        flags: impl Fn(VirtAddr) -> EntryFlags<Arch>,
+    ) -> Option<()> {
+        self.visit(start, |table, first| {
+            if pages > Arch::PAGE_ENTRY_NUM - first {
+                return None;
+            }
+            // Both entry operations fail only for an out-of-bounds index.
+            for offset in 0..pages {
+                let index = first + offset;
+                let mut entry = table.entry(index).unwrap();
+                entry.set_flags(flags(start + offset * Arch::PAGE_SIZE));
+                table.set_entry(index, entry).unwrap();
+            }
+            Some(())
+        })?
+    }
+
     /// Modify the leaf PTE flags of an existing mapping without allocating or freeing any page-table pages.
     ///
     /// This variant only touches an already present leaf entry and therefore works with `&self`.

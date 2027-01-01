@@ -135,21 +135,12 @@ unsafe fn alloc_from_kernel_space() -> Result<(VirtAddr, PhysAddr, usize), Syste
         };
         #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
         kernel_mapper.prepare_pvm_direct_map_leaf(guard_vaddr)?;
-        for (mapped, i) in (0..KernelStack::SIZE / MMArch::PAGE_SIZE).enumerate() {
-            let guard_page_vaddr = guard_vaddr + i * MMArch::PAGE_SIZE;
-            let Some(flusher) = kernel_mapper.remap(guard_page_vaddr, guard_flags) else {
-                for j in 0..mapped {
-                    let addr = guard_vaddr + j * MMArch::PAGE_SIZE;
-                    kernel_mapper
-                        .remap(addr, stack_ram_flags(addr))
-                        .expect("kernel stack guard rollback failed")
-                        .ignore();
-                }
-                return Err(SystemError::EFAULT);
-            };
-            flusher.ignore();
-        }
-        Ok(())
+        // The guard starts on a stack-pair boundary and fits one leaf table.
+        kernel_mapper
+            .remap_leaf_range(guard_vaddr, KernelStack::SIZE / MMArch::PAGE_SIZE, |_| {
+                guard_flags
+            })
+            .ok_or(SystemError::EFAULT)
     })();
     if let Err(error) = result {
         // Finish the rollback before returning the run to the allocator.
@@ -198,11 +189,14 @@ unsafe fn restore_guard_mappings(first: VirtAddr, second: Option<VirtAddr>) {
         let mut mapper_guard = KernelMapper::lock();
         let mapper = mapper_guard.as_mut().unwrap();
         for start in [Some(first), second].into_iter().flatten() {
-            for offset in (0..KernelStack::SIZE).step_by(MMArch::PAGE_SIZE) {
-                let addr = start + offset;
-                // SAFETY: Only the owned guard leaves are touched. The mapper
-                // is locked and both ranges are flushed after releasing it.
-                unsafe { mapper.remap(addr, stack_ram_flags(addr)).unwrap().ignore() };
+            // SAFETY: The retired stack owns this mapped range until the
+            // shootdown below. Restore the architecture flags for each page.
+            unsafe {
+                mapper
+                    .remap_leaf_range(start, KernelStack::SIZE / MMArch::PAGE_SIZE, |addr| {
+                        stack_ram_flags(addr)
+                    })
+                    .expect("stack guard must fit a mapped leaf table");
             }
         }
     }
@@ -463,6 +457,38 @@ impl Drop for KernelStack {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "kstack_protect")]
+    #[test]
+    fn paired_stack_guards_restore_every_page() {
+        use crate::arch::MMArch;
+        use crate::mm::{kernel_mapper::KernelMapper, MemoryManagementArch};
+
+        let mut first = KernelStack::new().unwrap();
+        let mut second = KernelStack::new().unwrap();
+        let check = |stack: &KernelStack, restored: bool| {
+            let guard = stack.guard_page_address().unwrap();
+            let mapper = KernelMapper::lock();
+            for offset in (0..2 * KernelStack::SIZE).step_by(MMArch::PAGE_SIZE) {
+                let addr = guard + offset;
+                let mapping = mapper.translate(addr);
+                if restored || offset >= KernelStack::SIZE {
+                    let (phys, flags) = mapping.unwrap();
+                    // SAFETY: Both runs remain owned and directly mapped.
+                    assert_eq!(unsafe { MMArch::phys_2_virt(phys) }, Some(addr));
+                    assert!(flags.present() && flags.has_write());
+                } else {
+                    assert!(!mapping.is_some_and(|(_, flags)| flags.present() && flags.has_write()));
+                }
+            }
+        };
+        check(&first, false);
+        check(&second, false);
+        // SAFETY: Both stacks are private and have never executed.
+        unsafe { KernelStack::restore_task_guards(&mut first, &mut second) };
+        check(&first, true);
+        check(&second, true);
+    }
 
     #[test]
     fn stack_slot_consumes_only_one_weak_reference() {

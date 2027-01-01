@@ -13,13 +13,13 @@ use crate::arch::interrupt::TrapFrame;
 use crate::arch::syscall::nr::SYS_CHROOT;
 use crate::filesystem::vfs::permission::PermissionMask;
 use crate::filesystem::vfs::{
-    utils::{user_path_at, ResolvedPath},
+    utils::{user_path_start, ResolvedPath},
     FileType, MAX_PATHLEN, VFS_MAX_FOLLOW_SYMLINK_TIMES,
 };
 use crate::process::cred::CAPFlags;
 use crate::process::ProcessManager;
 use crate::syscall::table::{FormattedSyscallParam, Syscall};
-use crate::syscall::user_access::vfs_check_and_clone_cstr;
+use crate::syscall::user_access::UserCString;
 
 pub struct SysChrootHandle;
 
@@ -29,35 +29,21 @@ impl Syscall for SysChrootHandle {
     }
 
     fn handle(&self, args: &[usize], _frame: &mut TrapFrame) -> Result<usize, SystemError> {
-        let path_ptr = Self::path(args);
-        if path_ptr.is_null() {
-            return Err(SystemError::EFAULT);
-        }
-
-        let path = vfs_check_and_clone_cstr(path_ptr, Some(MAX_PATHLEN))?
-            .into_string()
-            .map_err(|_| SystemError::EINVAL)?;
-        let path = path.trim();
+        let name = UserCString::read(Self::path(args), MAX_PATHLEN)?;
+        let path = name.to_str()?;
         if path.is_empty() {
             return Err(SystemError::ENOENT);
         }
 
         let pcb = ProcessManager::current_pcb();
-        let cred = ProcessManager::current_cred();
-
-        // 权限：CAP_SYS_CHROOT
-        if !cred.has_capability(CAPFlags::CAP_SYS_CHROOT) {
-            return Err(SystemError::EPERM);
-        }
-
         // 解析路径（相对路径基于 cwd inode，绝对路径基于进程 fs root）
-        let (inode_begin, resolved_path) = user_path_at(
+        let inode_begin = user_path_start(
             &pcb,
             crate::filesystem::vfs::fcntl::AtFlags::AT_FDCWD.bits(),
             path,
         )?;
         let target = crate::filesystem::vfs::file::File::recover_io(|| {
-            inode_begin.lookup_follow_symlink(&resolved_path, VFS_MAX_FOLLOW_SYMLINK_TIMES)
+            inode_begin.lookup_follow_symlink(path, VFS_MAX_FOLLOW_SYMLINK_TIMES)
         })?;
 
         let resolved = ResolvedPath::new(target)?;
@@ -72,6 +58,11 @@ impl Syscall for SysChrootHandle {
             &meta,
             PermissionMask::MAY_EXEC,
         )?;
+
+        // Linux resolves the directory and checks search permission first.
+        if !ProcessManager::current_cred().has_capability(CAPFlags::CAP_SYS_CHROOT) {
+            return Err(SystemError::EPERM);
+        }
 
         // 更新进程 fs root；不改变 cwd（Linux 行为）
         pcb.fs_struct().set_root_resolved(resolved);

@@ -351,7 +351,7 @@ TEST_F(MountMoveTest, MoveTypeMismatchFails) {
     close(fd);
 
     EXPECT_NE(0, mount(src, dst_file, nullptr, MS_MOVE, nullptr));
-    EXPECT_EQ(ENOTDIR, errno);
+    EXPECT_EQ(EINVAL, errno);
 
     best_effort_umount(src);
 }

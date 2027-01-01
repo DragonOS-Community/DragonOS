@@ -1166,7 +1166,7 @@ impl NetfilterKernelSocket {
         let mut comm = [0u8; 16];
         let comm_len = {
             let basic = task.basic();
-            let name = basic.name().as_bytes();
+            let name = basic.name_bytes();
             let len = name.len().min(comm.len() - 1);
             comm[..len].copy_from_slice(&name[..len]);
             len + 1

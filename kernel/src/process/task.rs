@@ -736,7 +736,7 @@ impl ProcessControlBlock {
     ///
     /// A new PCB.
     pub(crate) fn new(
-        name: String,
+        name: super::info::TaskName,
         stack_account: Option<&Arc<crate::cgroup::memory::object::ObjectAccount>>,
         is_kthread: bool,
         resources: PreparedTaskResources,
@@ -758,8 +758,15 @@ impl ProcessControlBlock {
             .object_account;
         let resources =
             PreparedTaskResources::try_private(&creator).expect("idle resource preparation failed");
-        return Self::do_create_pcb(name, kstack, syscall_stack, true, true, resources)
-            .expect("idle scheduler preparation failed");
+        return Self::do_create_pcb(
+            name.as_str().into(),
+            kstack,
+            syscall_stack,
+            true,
+            true,
+            resources,
+        )
+        .expect("idle scheduler preparation failed");
     }
 
     pub(crate) fn start_boottime_ns(&self) -> u64 {
@@ -851,7 +858,7 @@ impl ProcessControlBlock {
 
     #[inline(never)]
     fn do_create_pcb(
-        name: String,
+        name: super::info::TaskName,
         kstack: KernelStack,
         syscall_stack: KernelStack,
         is_idle: bool,
@@ -921,7 +928,11 @@ impl ProcessControlBlock {
             itimers,
         } = resources;
         // Only idle tasks lack a later executable-path inheritance step.
-        let executable_path = if is_idle { name.clone() } else { String::new() };
+        let executable_path = if is_idle {
+            core::bstr::ByteStr::new(name.as_bytes()).to_string()
+        } else {
+            String::new()
+        };
         let basic_info = ProcessBasicInfo::new(name, None, fd_table);
         let preempt_count = AtomicUsize::new(0);
         let pagefault_disabled = AtomicUsize::new(0);
@@ -1268,8 +1279,9 @@ impl ProcessControlBlock {
     }
 
     #[inline(always)]
-    pub fn set_name(&self, name: String) {
-        self.basic.write().set_name(name);
+    pub fn set_name(&self, name: &str) {
+        let name = super::info::TaskName::from(name);
+        self.basic_mut().set_name(name);
     }
 
     #[inline(always)]
@@ -1999,13 +2011,6 @@ impl ProcessControlBlock {
             }
         }
         Ok(())
-    }
-
-    /// Generate the process name from a program path.
-    pub fn generate_name(program_path: &str) -> String {
-        // Extract just the basename from the program path
-        let name = program_path.split('/').next_back().unwrap_or(program_path);
-        name.to_string()
     }
 
     pub fn sig_info_irqsave(&self) -> RwLockReadGuard<'_, ProcessSignalInfo> {

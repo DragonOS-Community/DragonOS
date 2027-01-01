@@ -4,7 +4,7 @@
 
 use crate::filesystem::procfs::template::configure_readonly_seq_file;
 use crate::filesystem::vfs::OpenFileBehavior;
-use core::fmt::Write;
+use core::fmt::{self, Write};
 
 use crate::libs::mutex::MutexGuard;
 use crate::{
@@ -20,7 +20,6 @@ use crate::{
     sched::{cputime::ns_to_clock_t, prio::PrioUtil},
 };
 use alloc::{
-    string::{String, ToString},
     sync::{Arc, Weak},
     vec::Vec,
 };
@@ -75,16 +74,9 @@ fn linux_task_flags(flags: ProcessFlags) -> u32 {
     linux_flags
 }
 
-/// 清理 comm 字段，避免包含 ')' 导致解析问题
-fn sanitize_comm_for_proc_stat(comm: &str) -> String {
-    comm.chars()
-        .map(|c| if c == ')' { '_' } else { c })
-        .collect()
-}
-
-struct ProcStatSnapshot {
+struct ProcStatSnapshot<'a> {
     pid: RawPid,
-    comm: String,
+    comm: &'a [u8],
     state: ProcessState,
     ppid: RawPid,
     pgrp: RawPid,
@@ -115,46 +107,56 @@ struct ProcStatSnapshot {
     cmajflt: usize,
 }
 
-/// Writer for the single-line `/proc/[pid]/stat` format.
+/// Writer for a `/proc/[pid]/stat` record.
 ///
 /// Linux writes one field per `seq_put_decimal_*` call in
 /// `fs/proc/array.c::do_task_stat()`; keeping the same shape here makes the
 /// position of fields 1..52 visible in the source and directly comparable with
 /// Linux, instead of relying on counting the spaces of one long format string.
 struct StatLine {
-    buf: String,
+    buf: Vec<u8>,
+}
+
+impl Write for StatLine {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        self.buf.extend_from_slice(text.as_bytes());
+        Ok(())
+    }
 }
 
 impl StatLine {
     fn new() -> Self {
-        Self { buf: String::new() }
+        // Even a record with single-digit values needs over 100 bytes.
+        Self {
+            buf: Vec::with_capacity(128),
+        }
     }
 
-    /// Fields 1 and 2: `pid (comm)`
-    fn push_pid_comm(&mut self, pid: RawPid, comm: &str) {
-        // Writing into a String cannot fail, so the fmt::Result is discarded.
-        let _ = write!(self.buf, "{} ({})", pid.data(), comm);
+    /// Fields 1 and 2: Linux emits the name verbatim, including ')' or a newline.
+    fn push_pid_comm(&mut self, pid: RawPid, comm: &[u8]) {
+        let _ = write!(self, "{} (", pid.data());
+        self.buf.extend_from_slice(comm);
+        self.buf.push(b')');
     }
 
     /// Field 3: the single-character process state
-    fn push_state(&mut self, state: char) {
-        self.buf.push(' ');
+    fn push_state(&mut self, state: u8) {
+        self.buf.push(b' ');
         self.buf.push(state);
     }
 
     /// Writes a signed field, matching Linux `seq_put_decimal_ll()`.
     fn push_ll(&mut self, value: i64) {
-        let _ = write!(self.buf, " {}", value);
+        let _ = write!(self, " {}", value);
     }
 
     /// Writes an unsigned field, matching Linux `seq_put_decimal_ull()`.
     fn push_ull(&mut self, value: u64) {
-        let _ = write!(self.buf, " {}", value);
+        let _ = write!(self, " {}", value);
     }
 
-    /// Appends the newline and yields the finished line
-    fn finish(mut self) -> String {
-        self.buf.push('\n');
+    fn finish(mut self) -> Vec<u8> {
+        self.buf.push(b'\n');
         self.buf
     }
 }
@@ -170,12 +172,11 @@ impl StatLine {
 /// 0, and fields whose accounting DragonOS does not implement yet are written
 /// as 0 placeholders with the reason given per source group. A placeholder
 /// never moves the position of any later field.
-fn generate_linux_proc_stat_line(snapshot: &ProcStatSnapshot) -> String {
-    let comm = sanitize_comm_for_proc_stat(&snapshot.comm);
+fn generate_linux_proc_stat_line(snapshot: &ProcStatSnapshot<'_>) -> Vec<u8> {
     let mut line = StatLine::new();
 
-    line.push_pid_comm(snapshot.pid, &comm); // 1 pid, 2 comm
-    line.push_state(super::linux_task_state(snapshot.state).as_bytes()[0] as char); // 3 state
+    line.push_pid_comm(snapshot.pid, snapshot.comm); // 1 pid, 2 comm
+    line.push_state(super::linux_task_state(snapshot.state).as_bytes()[0]); // 3 state
     line.push_ll(snapshot.ppid.data() as i64); // 4 ppid
     line.push_ll(snapshot.pgrp.data() as i64); // 5 pgrp
     line.push_ll(0); // 6 session
@@ -247,14 +248,15 @@ fn generate_linux_proc_stat_line(snapshot: &ProcStatSnapshot) -> String {
 }
 
 impl StatFileOps {
-    /// Render the single line reported by this file.
+    /// Render the record reported by this file.
     ///
     /// Linux serves `/proc/<pid>/stat` through `single_open()`, so the line is
     /// produced when the file is read and then frozen for that fd.
     fn generate_content(&self) -> Result<Vec<u8>, SystemError> {
         let pcb = self.target.task().ok_or(SystemError::ESRCH)?;
 
-        let comm = pcb.basic().name().to_string();
+        let mut name = [0; super::PROC_KTHREAD_NAME_MAX];
+        let comm = super::snapshot_task_name(&pcb, &pcb.basic(), &mut name);
         // Match get_task_mm(): keep mappings alive through exec/exit sampling.
         let user_vm = pcb.active_vm();
         let state = pcb.sched_info().state();
@@ -363,7 +365,7 @@ impl StatFileOps {
             majflt: usage.ru_majflt,
             cmajflt: child_usage.ru_majflt,
         });
-        Ok(content.into_bytes())
+        Ok(content)
     }
 }
 

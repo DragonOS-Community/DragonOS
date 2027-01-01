@@ -983,7 +983,7 @@ fn selftest_create_stopped_stop() -> bool {
     let ready_ok = entered.load(Ordering::Acquire) == 0
         && pcb.sched_info().state() == ProcessState::Blocked(false)
         && pcb.flags().contains(ProcessFlags::KTHREAD)
-        && pcb.basic().name() == name
+        && pcb.basic().name_bytes() == name.as_bytes()
         && worker_private_ready;
     let stop_ok = KernelThreadMechanism::stop(&pcb).is_ok();
 
@@ -1126,7 +1126,7 @@ pub unsafe extern "C" fn kernel_thread_bootstrap_stage2(ptr: *const KernelThread
     // Complete all thread-visible setup before publishing Created. The arch
     // fork path may already have scheduled this child, so post-fork setup in
     // the parent cannot provide this ordering guarantee.
-    current.set_name(info.name().clone());
+    current.set_name(info.name());
     info.setup_pcb(&current);
 
     // Moving out of Box releases the allocation before any non-returning

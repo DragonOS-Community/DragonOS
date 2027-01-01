@@ -405,7 +405,7 @@ impl ProcessManager {
                     args.flags,
                     &creator,
                 )?;
-                let name = try_copy_fork_string(current_pcb.basic().name())?;
+                let name = current_pcb.basic().try_clone_name_for_fork()?;
                 ProcessControlBlock::new(name, Some(&creator), args.kthread, resources)
             })();
             let pcb = match birth {

@@ -14,7 +14,7 @@ use crate::{
     process::{
         namespace::pid_namespace::PidNamespace,
         pid::{Pid, PidType},
-        ProcessControlBlock, ProcessState, RawPid,
+        ProcessBasicInfo, ProcessControlBlock, ProcessState, RawPid, TASK_COMM_LEN,
     },
 };
 use alloc::sync::{Arc, Weak};
@@ -23,6 +23,7 @@ use system_error::SystemError;
 mod cgroup;
 mod children;
 mod cmdline;
+mod comm;
 mod exe;
 mod fd;
 mod fdinfo;
@@ -53,6 +54,28 @@ use stat::StatFileOps;
 use statm::StatmFileOps;
 use status::StatusFileOps;
 use task::TaskDirOps;
+
+// Linux proc_task_name() also exposes the longer diagnostic name of a kernel thread.
+const PROC_KTHREAD_NAME_MAX: usize = 63;
+
+fn proc_task_name_limit(task: &ProcessControlBlock) -> usize {
+    if task.is_kthread() {
+        PROC_KTHREAD_NAME_MAX
+    } else {
+        TASK_COMM_LEN - 1
+    }
+}
+
+fn snapshot_task_name<'a>(
+    task: &ProcessControlBlock,
+    basic: &ProcessBasicInfo,
+    buffer: &'a mut [u8; PROC_KTHREAD_NAME_MAX],
+) -> &'a [u8] {
+    let name = basic.name_bytes();
+    let len = name.len().min(proc_task_name_limit(task));
+    buffer[..len].copy_from_slice(&name[..len]);
+    &buffer[..len]
+}
 
 // Linux 6.6 fs/proc/array.c uses the full label in status and its
 // first character in stat. Keep both ABI fields on the same mapping.
@@ -363,6 +386,9 @@ impl PidDirOps {
                     .build()
                     .unwrap()
             }
+        }),
+        ("comm", |ops, parent| {
+            comm::CommFileOps::new_inode(ops.target.clone(), parent, false)
         }),
     ];
 }

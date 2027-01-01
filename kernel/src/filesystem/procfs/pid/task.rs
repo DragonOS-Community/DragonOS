@@ -252,6 +252,9 @@ impl TidDirOps {
         ("oom_score_adj", |ops, parent| {
             OomScoreAdjFileOps::new_inode(ops.target.clone(), parent)
         }),
+        ("comm", |ops, parent| {
+            super::comm::CommFileOps::new_inode(ops.target.clone(), parent, true)
+        }),
     ];
 }
 

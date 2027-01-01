@@ -47,6 +47,7 @@ int_like!(RawPid, AtomicRawPid, usize, AtomicUsize);
 pub use cputime::ProcessCpuTime;
 pub(crate) use cred::Cred;
 #[allow(unused_imports)]
+pub(crate) use info::TASK_COMM_LEN;
 pub use info::{ProcessBasicInfo, ProcessSignalInfo, ThreadInfo};
 pub use itimer::ProcessItimers;
 #[allow(unused_imports)]

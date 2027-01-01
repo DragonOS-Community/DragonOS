@@ -98,6 +98,63 @@ impl ThreadInfo {
     }
 }
 
+pub(crate) const TASK_COMM_LEN: usize = 16;
+
+/// Short native names live in the PCB. Preserve longer diagnostic names
+/// produced by exec and kthreads without increasing its footprint.
+#[derive(Debug)]
+pub(crate) enum TaskName {
+    Comm {
+        bytes: [u8; TASK_COMM_LEN - 1],
+        len: u8,
+    },
+    Extended(String),
+}
+
+const _: () = assert!(size_of::<TaskName>() == size_of::<String>());
+
+impl TaskName {
+    fn comm(value: &[u8]) -> Self {
+        let prefix = &value[..value.len().min(TASK_COMM_LEN - 1)];
+        let len = prefix.iter().position(|&b| b == 0).unwrap_or(prefix.len());
+        let mut bytes = [0; TASK_COMM_LEN - 1];
+        bytes[..len].copy_from_slice(&prefix[..len]);
+        Self::Comm {
+            bytes,
+            len: len as u8,
+        }
+    }
+
+    pub(super) fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Comm { bytes, len } => &bytes[..*len as usize],
+            Self::Extended(name) => name.as_bytes(),
+        }
+    }
+
+    pub(super) fn try_clone_for_fork(
+        &self,
+    ) -> Result<Self, crate::mm::allocation::MemoryAllocationError> {
+        match self {
+            Self::Comm { bytes, len } => Ok(Self::Comm {
+                bytes: *bytes,
+                len: *len,
+            }),
+            Self::Extended(name) => super::fork::try_copy_fork_string(name).map(Self::Extended),
+        }
+    }
+}
+
+impl From<&str> for TaskName {
+    fn from(name: &str) -> Self {
+        if name.len() < TASK_COMM_LEN {
+            Self::comm(name.as_bytes())
+        } else {
+            Self::Extended(String::from(name))
+        }
+    }
+}
+
 /// Basic information about a process.
 ///
 /// This struct holds process metadata that rarely changes during the process
@@ -105,7 +162,7 @@ impl ThreadInfo {
 #[derive(Debug)]
 pub struct ProcessBasicInfo {
     /// Process name.
-    name: String,
+    name: TaskName,
 
     /// User address space.
     user_vm: Option<Arc<AddressSpace>>,
@@ -174,8 +231,8 @@ impl Drop for FdTableAttachment {
 
 impl ProcessBasicInfo {
     #[inline(never)]
-    pub fn new(
-        name: String,
+    pub(super) fn new(
+        name: TaskName,
         user_vm: Option<Arc<AddressSpace>>,
         fd_table: Arc<FileDescriptorTable>,
     ) -> RwLock<Self> {
@@ -187,11 +244,26 @@ impl ProcessBasicInfo {
         });
     }
 
-    pub fn name(&self) -> &str {
-        return &self.name;
+    /// Raw task name; byte-string formatting is only used by text diagnostics.
+    pub fn name(&self) -> &core::bstr::ByteStr {
+        core::bstr::ByteStr::new(self.name.as_bytes())
     }
 
-    pub fn set_name(&mut self, name: String) {
+    pub fn name_bytes(&self) -> &[u8] {
+        self.name.as_bytes()
+    }
+
+    pub(crate) fn set_comm(&mut self, value: &[u8]) {
+        self.name = TaskName::comm(value);
+    }
+
+    pub(super) fn try_clone_name_for_fork(
+        &self,
+    ) -> Result<TaskName, crate::mm::allocation::MemoryAllocationError> {
+        self.name.try_clone_for_fork()
+    }
+
+    pub(super) fn set_name(&mut self, name: TaskName) {
         self.name = name;
     }
 

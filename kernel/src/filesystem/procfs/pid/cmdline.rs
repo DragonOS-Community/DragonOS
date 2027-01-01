@@ -58,7 +58,7 @@ impl FileOps for CmdlineFileOps {
         }
         let mut content = {
             let basic = pcb.basic();
-            basic.name().as_bytes().to_vec()
+            basic.name_bytes().to_vec()
         };
         content.push(0);
 

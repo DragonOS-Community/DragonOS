@@ -245,10 +245,8 @@ bool Contains(const std::vector<std::string>& v, const std::string& needle) {
     return std::find(v.begin(), v.end(), needle) != v.end();
 }
 
-// RAII wrapper around PR_SET_NAME. The comm shows up verbatim in the first line
-// of /proc/<pid>/status and in /proc/<pid>/stat, so changing it between two
-// reads is a deterministic way to make a record grow without depending on
-// timing.
+// RAII wrapper around PR_SET_NAME. The comm appears in both status and stat,
+// so a rename between reads can grow the record independently of timing.
 class CommGuard {
 public:
     explicit CommGuard(const char* name) {
@@ -1226,6 +1224,86 @@ TEST(ProcfsTaskSemantics, TidDirectoryResolvesForEveryThread) {
     const std::vector<std::string> tids = ListDir(TidPath(worker.tid(), "task"));
     EXPECT_TRUE(Contains(tids, std::to_string(worker.tid())));
     EXPECT_TRUE(Contains(tids, std::to_string(pid)));
+}
+
+TEST(ProcfsTaskSemantics, SetNameStopsAtNulOrFifteenBytesBeforeGuardPage) {
+    CommGuard guard("original");
+    const long page = sysconf(_SC_PAGESIZE);
+    ASSERT_GT(page, 0);
+    auto* buf = static_cast<char*>(mmap(nullptr, page * 2, PROT_READ | PROT_WRITE,
+                                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    ASSERT_NE(buf, MAP_FAILED);
+    struct ArenaGuard {
+        void* base;
+        size_t len;
+        ~ArenaGuard() { munmap(base, len); }
+    } mapping{buf, static_cast<size_t>(page) * 2};
+    char* end = buf + page;
+    char name[16] = {};
+    memcpy(end - 2, "abcd", 5);
+    EXPECT_TRUE(CommGuard::Set(end - 2));
+    EXPECT_EQ(prctl(PR_GET_NAME, name, 0, 0, 0), 0);
+    EXPECT_STREQ(name, "abcd");
+    ASSERT_EQ(mprotect(end, page, PROT_NONE), 0);
+    memcpy(end - 2, "x", 2);
+    EXPECT_TRUE(CommGuard::Set(end - 2));
+    EXPECT_EQ(prctl(PR_GET_NAME, name, 0, 0, 0), 0);
+    EXPECT_STREQ(name, "x");
+    memset(end - 15, 'a', 15);
+    EXPECT_TRUE(CommGuard::Set(end - 15));
+    EXPECT_EQ(prctl(PR_SET_NAME, end - 14, 0, 0, 0), -1);
+    EXPECT_EQ(errno, EFAULT);
+    EXPECT_EQ(prctl(PR_GET_NAME, name, 0, 0, 0), 0);
+    EXPECT_STREQ(name, "aaaaaaaaaaaaaaa");
+}
+
+TEST(ProcfsTaskSemantics, CommRenamesOnlyTheAddressedThread) {
+    CommGuard leader("comm-leader");
+    Worker worker;
+    ASSERT_TRUE(worker.Start());
+
+    const std::string path = TaskStatusPath(getpid(), worker.tid(), "comm");
+    UniqueFd fd(open(path.c_str(), O_WRONLY));
+    ASSERT_TRUE(fd.valid()) << path << ": " << strerror(errno);
+    // The 15-byte limit cuts through the last UTF-8 character.
+    constexpr char name[] = "abcdefghijklmn\xc3\xa9";
+    ASSERT_EQ(static_cast<ssize_t>(sizeof(name) - 1),
+              write(fd.get(), name, sizeof(name) - 1));
+
+    std::string text;
+    int err = 0;
+    ASSERT_TRUE(ReadWholePath(TidPath(worker.tid(), "comm"), &text, &err)) << strerror(err);
+    EXPECT_EQ(std::string(name, 15) + "\n", text);
+    text.clear();
+    ASSERT_TRUE(ReadWholePath(StatusPath(getpid(), "comm"), &text, &err)) << strerror(err);
+    EXPECT_EQ("comm-leader\n", text);
+}
+
+TEST(ProcfsTaskSemantics, StatusEscapesAndStatPreservesTaskNameBytes) {
+    constexpr char name[16] = "raw)\\\n\xff\tZ";
+    CommGuard guard(name);
+    std::string text;
+    int err = 0;
+    ASSERT_TRUE(ReadWholePath("/proc/self/status", &text, &err)) << strerror(err);
+    EXPECT_EQ("Name:\traw)\\\\\\n\xff\tZ\n", text.substr(0, text.find('\n') + 1));
+
+    text.clear();
+    ASSERT_TRUE(ReadWholePath("/proc/self/stat", &text, &err)) << strerror(err);
+    const std::string prefix = std::to_string(getpid()) + " (" + name + ") ";
+    EXPECT_EQ(prefix, text.substr(0, prefix.size()));
+}
+
+TEST(ProcfsTaskSemantics, CommWriteRejectsAnotherProcess) {
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        for (;;) pause();
+    }
+    ReapedChild reap(child);
+    UniqueFd fd(open(StatusPath(child, "comm").c_str(), O_WRONLY));
+    ASSERT_TRUE(fd.valid()) << strerror(errno);
+    ASSERT_EQ(-1, write(fd.get(), "x", 1));
+    EXPECT_EQ(EINVAL, errno);
 }
 
 // /proc *lists* group leaders only, even after a non-leader tid has been named

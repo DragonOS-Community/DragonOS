@@ -51,7 +51,20 @@ impl Syscall for SysMincoreHandle {
             vec < start_vaddr.data() + page_align_up(len) && vec + page_count > start_vaddr.data();
         let mm = AddressSpace::current()?;
         let start_frame = VirtPageFrame::new(start_vaddr);
-        let mut residency = [0u8; 256];
+        let mut local = [0u8; 256];
+        let mut large = Vec::new();
+        // Early publication within a Linux batch could change the reported
+        // residency of the output pages. Only overlapping queries need it.
+        let residency = if single_vma && page_count > local.len() {
+            let size = page_count.min(MMArch::PAGE_SIZE);
+            large
+                .try_reserve_exact(size)
+                .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?;
+            large.resize(size, 0);
+            large.as_mut_slice()
+        } else {
+            &mut local[..]
+        };
         let mut offset = 0;
         while offset < page_count {
             let limit = (page_count - offset).min(residency.len());

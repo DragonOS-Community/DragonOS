@@ -2486,18 +2486,13 @@ impl AddressSpace {
                 continue;
             }
             let index = &guard.mappings.vmas_by_start;
-            let (_, first) = index
+            let (&first, _) = index
                 .range(..=start)
                 .next_back()
                 .ok_or(SystemError::ENOMEM)?;
             let mut cursor = start;
             let mut count = 0;
-            let mut next = index.range((
-                core::ops::Bound::Excluded(start),
-                core::ops::Bound::Unbounded,
-            ));
-            let mut vma = first;
-            loop {
+            for (_, vma) in index.range(first..region.end()) {
                 let mapping = *vma.lock().region();
                 if !mapping.contains(cursor) {
                     break;
@@ -2514,11 +2509,7 @@ impl AddressSpace {
                 if single_vma || end == region.end() {
                     break;
                 }
-                let Some((_, following)) = next.next() else {
-                    break;
-                };
                 cursor = end;
-                vma = following;
             }
             if count == 0 {
                 return Err(SystemError::ENOMEM);

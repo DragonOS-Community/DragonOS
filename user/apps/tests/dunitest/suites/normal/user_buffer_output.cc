@@ -100,6 +100,25 @@ TEST(UserBufferOutput, MincoreOutputFaultUpdatesNextMappingResidency) {
     EXPECT_EQ(0, munmap(base, 2 * page));
 }
 
+TEST(UserBufferOutput, MincoreDefersOverlappingOutputWithinOneVma) {
+    const size_t page = sysconf(_SC_PAGESIZE);
+    constexpr size_t pages = 258;
+    auto* base = static_cast<unsigned char*>(
+        mmap(nullptr, pages * page, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0));
+    ASSERT_NE(MAP_FAILED, base);
+    base[0] = 1;
+    ASSERT_EQ(0, mprotect(base, page, PROT_READ));
+
+    // The first result faults in the penultimate page. The final page must
+    // be sampled before the second VMA's output crosses the page boundary.
+    auto* out = base + (pages - 1) * page - 256;
+    ASSERT_EQ(0, mincore(base, pages * page, out));
+    EXPECT_EQ(1, out[0]);
+    EXPECT_EQ(1, out[pages - 2]);
+    EXPECT_EQ(0, out[pages - 1]);
+    EXPECT_EQ(0, munmap(base, pages * page));
+}
+
 TEST(UserBufferOutput, MincoreFileOffsetAndTruncation) {
     const size_t page = sysconf(_SC_PAGESIZE);
     char path[] = "./mincore-XXXXXX";

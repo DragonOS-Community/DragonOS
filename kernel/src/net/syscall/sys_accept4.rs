@@ -2,7 +2,6 @@ use system_error::SystemError;
 
 use crate::arch::interrupt::TrapFrame;
 use crate::arch::syscall::nr::SYS_ACCEPT4;
-use crate::filesystem::vfs::file::FileFlags;
 use crate::net::posix::SockAddr;
 use crate::syscall::table::{FormattedSyscallParam, Syscall};
 use alloc::string::ToString;
@@ -42,7 +41,7 @@ impl Syscall for SysAccept4Handle {
         let addrlen = Self::addrlen(args);
         let flags = Self::flags(args);
 
-        do_accept4(fd, addr, addrlen, flags)
+        do_accept(fd, addr, addrlen, flags)
     }
 
     /// Formats the syscall parameters for display/debug purposes
@@ -85,28 +84,3 @@ impl SysAccept4Handle {
 }
 
 syscall_table_macros::declare_syscall!(SYS_ACCEPT4, SysAccept4Handle);
-
-/// Internal implementation of the accept4 operation
-///
-/// # Arguments
-/// * `fd` - File descriptor
-/// * `addr` - Address pointer (may be null)
-/// * `addrlen` - Address length pointer (may be null)
-/// * `flags` - Flags (SOCK_NONBLOCK, SOCK_CLOEXEC)
-///
-/// # Returns
-/// * `Ok(usize)` - File descriptor of the accepted socket
-/// * `Err(SystemError)` - Error code if operation fails
-pub(super) fn do_accept4(
-    fd: usize,
-    addr: *mut SockAddr,
-    addrlen: *mut u32,
-    flags: u32,
-) -> Result<usize, SystemError> {
-    // 如果flags不合法，返回错误
-    if (flags & (!(FileFlags::O_CLOEXEC | FileFlags::O_NONBLOCK)).bits()) != 0 {
-        return Err(SystemError::EINVAL);
-    }
-
-    do_accept(fd, addr, addrlen, flags)
-}

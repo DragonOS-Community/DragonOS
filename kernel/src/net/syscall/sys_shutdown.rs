@@ -78,7 +78,7 @@ syscall_table_macros::declare_syscall!(SYS_SHUTDOWN, SysShutdownHandle);
 /// * `Ok(usize)` - 0 on success
 /// * `Err(SystemError)` - Error code if operation fails
 pub(super) fn do_shutdown(fd: usize, how: usize) -> Result<usize, SystemError> {
-    SocketFdRef::from_fd(fd as i32)?
+    SocketFdRef::lookup(fd as i32)?
         .socket()?
         .shutdown(ShutdownBit::try_from(how)?)
         .map(|()| 0)

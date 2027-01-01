@@ -100,25 +100,21 @@ pub trait Socket: PollableInode + IndexNode {
     /// 对应于POSIX的bind函数，用于绑定到本机指定的端点
     fn bind(&self, endpoint: Endpoint) -> Result<(), SystemError>;
 
-    /// Decode a user sockaddr with this protocol's address-family policy.
+    /// Decode a copied sockaddr with this protocol's address-family policy.
     /// Existing protocols retain mapped-address normalization; protocols that
     /// validate the original family can preserve it until their own boundary.
-    fn endpoint_from_user(
-        &self,
-        addr: *const crate::net::posix::SockAddr,
-        len: u32,
-    ) -> Result<Endpoint, SystemError> {
-        crate::net::posix::SockAddr::to_endpoint(addr, len)
+    fn connect_endpoint(&self, address: &[u8]) -> Result<Endpoint, SystemError> {
+        crate::net::posix::SockAddr::decode(address)
     }
 
-    /// Bind may interpret a sockaddr differently from connect. Keep existing
-    /// protocol decoders by default, including overrides preserving mapped IPs.
+    /// Bind may interpret a sockaddr differently from connect. IP sockets
+    /// override this decoder to handle their own family and mapped IP rules.
     fn bind_endpoint_from_user(
         &self,
         addr: *const crate::net::posix::SockAddr,
         len: u32,
     ) -> Result<Endpoint, SystemError> {
-        self.endpoint_from_user(addr, len)
+        crate::net::posix::SockAddr::to_endpoint(addr, len)
     }
 
     /// # `close`

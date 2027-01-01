@@ -139,7 +139,7 @@ pub(super) fn do_recvfrom(
 ) -> Result<usize, SystemError> {
     // Retain the open file description while recv may block, even if another
     // thread closes or reuses the descriptor.
-    let sock = SocketFdRef::from_fd(fd as i32)?;
+    let sock = SocketFdRef::lookup(fd as i32)?;
     let socket = sock.socket()?;
 
     // Honor O_NONBLOCK set via fcntl(F_SETFL) by translating it to MSG_DONTWAIT.

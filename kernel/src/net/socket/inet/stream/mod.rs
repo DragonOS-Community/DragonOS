@@ -274,12 +274,8 @@ impl Socket for TcpSocket {
     ) -> Result<Endpoint, SystemError> {
         super::common::bind::endpoint_from_user_preserving_mapped(addr, len, self.ip_version)
     }
-    fn endpoint_from_user(
-        &self,
-        addr: *const crate::net::posix::SockAddr,
-        len: u32,
-    ) -> Result<Endpoint, SystemError> {
-        crate::net::posix::SockAddr::to_endpoint_preserving_mapped(addr, len)
+    fn connect_endpoint(&self, address: &[u8]) -> Result<Endpoint, SystemError> {
+        crate::net::posix::SockAddr::decode_preserving_mapped(address)
     }
 
     fn uses_ipv4_ifreq(&self) -> bool {

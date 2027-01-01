@@ -21,9 +21,8 @@ use alloc::sync::Arc;
 use system_error::SystemError;
 
 use crate::filesystem::vfs::file::{File, FileFlags};
-use crate::filesystem::vfs::IndexNode;
 use crate::net::socket::Socket;
-use crate::process::ProcessManager;
+use crate::process::{ProcessControlBlock, ProcessManager};
 
 /// An open file description obtained from a socket file descriptor.
 ///
@@ -36,7 +35,7 @@ use crate::process::ProcessManager;
 /// the blocking operation completes:
 ///
 /// ```ignore
-/// let sock = SocketFdRef::from_fd(fd)?;
+/// let sock = SocketFdRef::lookup(fd)?;
 /// let sk = sock.socket()?;
 /// let n = sk.sendmsg(...)?; // `sock` keeps the socket alive while blocked.
 /// ```
@@ -45,14 +44,13 @@ pub struct SocketFdRef {
     /// trigger `do_close()`, so it must not be released while the operation is
     /// still in flight.
     file: Arc<File>,
-    /// The socket inode behind the same open file description. Held separately
-    /// so that [`SocketFdRef::socket`] can hand out a borrow tied to this value.
-    inode: Arc<dyn IndexNode>,
 }
 
 impl SocketFdRef {
     /// Look up `fd` in the current process and validate that it is a socket.
     ///
+    /// Use this when ENOTSOCK must precede other argument checks. Callers
+    /// borrowing the socket immediately can use lookup and socket directly.
     /// All validation happens here so that callers can treat the handle as an
     /// already-checked socket: `EBADF` for unknown descriptors and `ENOTSOCK`
     /// for non-socket files, matching the error precedence of Linux
@@ -70,28 +68,33 @@ impl SocketFdRef {
     /// `DroppedFd::finish_close()`, which its callers run after dropping the
     /// lock.
     pub fn from_fd(fd: i32) -> Result<Self, SystemError> {
-        let file = {
-            let binding = ProcessManager::current_pcb().fd_table();
-            let guard = binding.read();
-            guard.get_file_by_fd(fd).ok_or(SystemError::EBADF)?
-        };
-
-        let inode = file.inode();
-        if inode.as_socket().is_none() {
-            return Err(SystemError::ENOTSOCK);
-        }
-
-        Ok(Self { file, inode })
+        let handle = Self::lookup(fd)?;
+        handle.socket()?;
+        Ok(handle)
     }
 
-    /// Borrow the socket.
-    ///
-    /// `SocketFdRef` never panics: the inode was checked in [`Self::from_fd`],
-    /// but a `Result` keeps the type honest for callers and lets borrow checking
-    /// tie the returned reference to `self`.
+    /// Hold the open file description without checking its type yet. Some
+    /// calls must validate flags or copy an address before reporting ENOTSOCK.
+    pub(super) fn lookup(fd: i32) -> Result<Self, SystemError> {
+        Self::lookup_in(&ProcessManager::current_pcb(), fd)
+    }
+
+    #[inline]
+    pub(super) fn lookup_in(task: &ProcessControlBlock, fd: i32) -> Result<Self, SystemError> {
+        let file = task
+            .fd_table()
+            .get_file_by_fd(fd)
+            .ok_or(SystemError::EBADF)?;
+        Ok(Self { file })
+    }
+
+    /// The file already owns the runtime inode for the whole borrow.
     #[inline]
     pub fn socket(&self) -> Result<&dyn Socket, SystemError> {
-        self.inode.as_socket().ok_or(SystemError::ENOTSOCK)
+        self.file
+            .inode_ref()
+            .as_socket()
+            .ok_or(SystemError::ENOTSOCK)
     }
 
     /// The open file description's `O_NONBLOCK` status flag.

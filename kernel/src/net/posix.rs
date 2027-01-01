@@ -50,7 +50,7 @@ use super::socket::{
 use crate::net::socket::netlink::addr::{multicast::GroupIdSet, NetlinkSocketAddr};
 use crate::net::socket::unix::UnixEndpoint;
 use crate::net::socket::vsock::addr::VsockEndpoint;
-use crate::syscall::user_access::UserBufferReader;
+use crate::syscall::user_access::copy_from_user_protected;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 use system_error::SystemError;
@@ -278,7 +278,12 @@ impl From<Endpoint> for SockAddr {
 impl SockAddr {
     /// @brief 把用户传入的SockAddr转换为Endpoint结构体
     pub fn to_endpoint(addr: *const SockAddr, len: u32) -> Result<Endpoint, SystemError> {
-        let mut endpoint = Self::to_endpoint_preserving_mapped(addr, len)?;
+        let mut storage = [0; MAX_SOCKADDR_LEN as usize];
+        Self::decode(Self::copy_address(addr, len, &mut storage)?)
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Endpoint, SystemError> {
+        let mut endpoint = Self::decode_preserving_mapped(bytes)?;
         if let Endpoint::Ip(ip) = &mut endpoint {
             if let smoltcp::wire::IpAddress::Ipv6(addr) = ip.addr {
                 if let Some(mapped) = addr.to_ipv4_mapped() {
@@ -296,44 +301,38 @@ impl SockAddr {
         addr: *const SockAddr,
         len: u32,
     ) -> Result<Endpoint, SystemError> {
-        // 统一的上限检查：防止 addrlen 过大导致内核读取越界内存
-        // 参考 Linux kernel net/socket.c:move_addr_to_kernel()
-        if len > MAX_SOCKADDR_LEN {
-            log::error!(
-                "addr_len {} exceeds MAX_SOCKADDR_LEN {}",
-                len,
-                MAX_SOCKADDR_LEN
-            );
-            return Err(SystemError::EINVAL);
+        let mut storage = [0; MAX_SOCKADDR_LEN as usize];
+        Self::decode_preserving_mapped(Self::copy_address(addr, len, &mut storage)?)
+    }
+
+    /// Copy the declared extent once, before interpreting any protocol fields.
+    pub(crate) fn copy_address(
+        addr: *const SockAddr,
+        len: u32,
+        storage: &mut [u8; MAX_SOCKADDR_LEN as usize],
+    ) -> Result<&[u8], SystemError> {
+        let bytes = storage.get_mut(..len as usize).ok_or(SystemError::EINVAL)?;
+        if !bytes.is_empty() {
+            // SAFETY: the destination is a bounded kernel slice. The protected
+            // copy validates the numeric user address and handles faults.
+            unsafe { copy_from_user_protected(bytes, crate::mm::VirtAddr::new(addr as usize))? };
         }
+        Ok(bytes)
+    }
 
-        // 至少需要包含 sa_family
-        if len < size_of::<u16>() as u32 {
-            log::error!("addr_len {} < sizeof(sa_family_t)", len);
-            return Err(SystemError::EINVAL);
-        }
-
-        // 使用 UserBufferReader 安全地读取用户空间数据
-        // buffer_protected 会使用异常表保护访问，防止用户地址缺页导致内核崩溃
-        let reader = UserBufferReader::new(addr as *const u8, len as usize, true)?;
-
-        // 先读取 sa_family 确定地址家族
-        let family = reader.buffer_protected(0)?.read_one::<u16>(0)?;
+    pub(crate) fn decode_preserving_mapped(bytes: &[u8]) -> Result<Endpoint, SystemError> {
+        let family = u16::from_ne_bytes(*bytes.first_chunk().ok_or(SystemError::EINVAL)?);
         let family = AddressFamily::try_from(family)?;
+        let len = bytes.len() as u32;
 
         match family {
             AddressFamily::INet => {
                 // 下限检查：至少需要包含完整的 sockaddr_in 结构体
-                if len < size_of::<SockAddrIn>() as u32 {
-                    // log::error!(
-                    //     "len {} < sizeof(sockaddr_in) {}",
-                    //     len,
-                    //     size_of::<SockAddrIn>()
-                    // );
-                    return Err(SystemError::EINVAL);
-                }
-
-                let addr_in = reader.buffer_protected(0)?.read_one::<SockAddrIn>(0)?;
+                let raw = bytes
+                    .first_chunk::<{ size_of::<SockAddrIn>() }>()
+                    .ok_or(SystemError::EINVAL)?;
+                // SAFETY: the complete repr(C) structure contains only integer fields.
+                let addr_in = unsafe { raw.as_ptr().cast::<SockAddrIn>().read_unaligned() };
 
                 let ip: smoltcp::wire::IpAddress = smoltcp::wire::IpAddress::from(
                     smoltcp::wire::Ipv4Address::from_bits(u32::from_be(addr_in.sin_addr)),
@@ -348,47 +347,14 @@ impl SockAddr {
                 Ok(Endpoint::Unspecified)
             }
 
-            AddressFamily::INet6 => {
-                // Snapshot the entire declared address as move_addr_to_kernel
-                // does. RFC2133's 24-byte form has no scope-id tail.
-                let mut snapshot = [0u8; MAX_SOCKADDR_LEN as usize];
-                reader
-                    .buffer_protected(0)?
-                    .read_from_user(0, &mut snapshot[..len as usize])?;
-                return Ok(Endpoint::Ip(
-                    crate::net::socket::endpoint::InetEndpoint::from_ipv6_sockaddr(
-                        &snapshot[..len as usize],
-                    )?,
-                ));
-            }
+            AddressFamily::INet6 => Ok(Endpoint::Ip(
+                crate::net::socket::endpoint::InetEndpoint::from_ipv6_sockaddr(bytes)?,
+            )),
             AddressFamily::Unix => {
-                // 在这里并没有分配抽象地址或者创建文件系统节点，这里只是简单的获取，等到bind时再创建
-
-                // Linux 语义：addrlen 过长应返回 EINVAL。
-                // 参考 Linux kernel net/unix/af_unix.c:unix_validate_addr()
-                // 注：虽然统一上限检查 (MAX_SOCKADDR_LEN) 已覆盖此场景，但保留此检查以保持与 Linux
-                // unix_validate_addr() 的语义精确性 (addr_len > sizeof(struct sockaddr_un))
                 if len > size_of::<SockAddrUn>() as u32 {
                     return Err(SystemError::EINVAL);
                 }
-
-                // 至少需要包含 sa_family_t（与 Linux unix_validate_addr 行为一致）
-                // 已在函数开头检查过
-
-                // Linux semantics: addrlen may be shorter than sizeof(sockaddr_un).
-                // Only the bytes within addrlen are visible; do not attempt to read a full
-                // SockAddrUn when len is short.
-                let mut sun_path_buf = [0u8; 108];
-                let sun_path_len = (len as usize)
-                    .saturating_sub(size_of::<u16>())
-                    .min(sun_path_buf.len());
-
-                if sun_path_len != 0 {
-                    let ub = reader.buffer_protected(size_of::<u16>())?;
-                    ub.read_from_user(0, &mut sun_path_buf[..sun_path_len])?;
-                }
-
-                let sun_path = &sun_path_buf[..sun_path_len];
+                let sun_path = &bytes[size_of::<u16>()..];
 
                 if sun_path.is_empty() {
                     // Linux semantics: bind(addrlen == sizeof(sa_family_t)) triggers autobind
@@ -400,12 +366,12 @@ impl SockAddr {
                     // 抽象地址空间，与文件系统没有关系
                     // Linux semantics: abstract names are binary and length-delimited (may
                     // contain embedded NULs). Do not treat them as C strings.
-                    if sun_path_len <= 1 {
+                    if sun_path.len() <= 1 {
                         // A lone leading NUL (no name bytes) behaves like an unnamed bind.
                         return Ok(Endpoint::Unix(UnixEndpoint::Unnamed));
                     }
 
-                    let name: Vec<u8> = sun_path[1..sun_path_len].to_vec();
+                    let name: Vec<u8> = sun_path[1..].to_vec();
                     return Ok(Endpoint::Unix(UnixEndpoint::Abstract(name)));
                 }
 
@@ -416,28 +382,15 @@ impl SockAddr {
                 };
                 let path = core::str::from_utf8(path_bytes).map_err(|_| SystemError::EINVAL)?;
 
-                // let (inode_begin, path) = crate::filesystem::vfs::utils::user_path_at(
-                //     &ProcessManager::current_pcb(),
-                //     crate::filesystem::vfs::fcntl::AtFlags::AT_FDCWD.bits(),
-                //     path.trim(),
-                // )?;
-                // let _inode =
-                //     inode_begin.lookup_follow_symlink(&path, VFS_MAX_FOLLOW_SYMLINK_TIMES)?;
-
                 return Ok(Endpoint::Unix(UnixEndpoint::File(path.to_string())));
             }
             AddressFamily::Netlink => {
                 // 下限检查：至少需要包含完整的 sockaddr_nl 结构体
-                if len < size_of::<SockAddrNl>() as u32 {
-                    log::error!(
-                        "len {} < sizeof(sockaddr_nl) {}",
-                        len,
-                        size_of::<SockAddrNl>()
-                    );
-                    return Err(SystemError::EINVAL);
-                }
-
-                let addr_nl = reader.buffer_protected(0)?.read_one::<SockAddrNl>(0)?;
+                let raw = bytes
+                    .first_chunk::<{ size_of::<SockAddrNl>() }>()
+                    .ok_or(SystemError::EINVAL)?;
+                // SAFETY: the complete repr(C) structure contains only integer fields.
+                let addr_nl = unsafe { raw.as_ptr().cast::<SockAddrNl>().read_unaligned() };
                 let nl_pid = addr_nl.nl_pid;
                 let nl_groups = addr_nl.nl_groups;
 
@@ -448,16 +401,11 @@ impl SockAddr {
             }
             AddressFamily::Packet => {
                 // 下限检查：至少需要包含完整的 sockaddr_ll 结构体
-                if len < size_of::<SockAddrLl>() as u32 {
-                    log::error!(
-                        "len {} < sizeof(sockaddr_ll) {}",
-                        len,
-                        size_of::<SockAddrLl>()
-                    );
-                    return Err(SystemError::EINVAL);
-                }
-
-                let addr_ll = reader.buffer_protected(0)?.read_one::<SockAddrLl>(0)?;
+                let raw = bytes
+                    .first_chunk::<{ size_of::<SockAddrLl>() }>()
+                    .ok_or(SystemError::EINVAL)?;
+                // SAFETY: the complete repr(C) structure contains only integer fields.
+                let addr_ll = unsafe { raw.as_ptr().cast::<SockAddrLl>().read_unaligned() };
 
                 Ok(Endpoint::LinkLayer(LinkLayerEndpoint {
                     interface: addr_ll.sll_ifindex as usize,
@@ -469,16 +417,11 @@ impl SockAddr {
                 }))
             }
             AddressFamily::Vsock => {
-                if len < size_of::<SockAddrVm>() as u32 {
-                    log::error!(
-                        "len {} < sizeof(sockaddr_vm) {}",
-                        len,
-                        size_of::<SockAddrVm>()
-                    );
-                    return Err(SystemError::EINVAL);
-                }
-
-                let addr_vm = reader.buffer_protected(0)?.read_one::<SockAddrVm>(0)?;
+                let raw = bytes
+                    .first_chunk::<{ size_of::<SockAddrVm>() }>()
+                    .ok_or(SystemError::EINVAL)?;
+                // SAFETY: the complete repr(C) structure contains only integer fields.
+                let addr_vm = unsafe { raw.as_ptr().cast::<SockAddrVm>().read_unaligned() };
                 // 当前仅支持 flags=0，避免静默接受未实现行为。
                 if addr_vm.svm_flags != 0 {
                     return Err(SystemError::EINVAL);

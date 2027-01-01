@@ -101,7 +101,11 @@ pub(crate) fn do_accept(
     // matching Linux `__sys_accept4()` (`net/socket.c`, which pairs `fdget()`
     // with `fdput()`): without it a concurrent `close(listener)` tears the
     // socket down mid-wait.
-    let sock = SocketFdRef::from_fd(fd as i32)?;
+    let current = ProcessManager::current_pcb();
+    let sock = SocketFdRef::lookup_in(&current, fd as i32)?;
+    if flags & !(FileFlags::O_CLOEXEC | FileFlags::O_NONBLOCK).bits() != 0 {
+        return Err(SystemError::EINVAL);
+    }
 
     let mut file_mode = FileFlags::O_RDWR;
     if flags & FileFlags::O_NONBLOCK.bits() != 0 {
@@ -113,8 +117,6 @@ pub(crate) fn do_accept(
 
     let cloexec = flags & FileFlags::O_CLOEXEC.bits() != 0;
 
-    let current = ProcessManager::current_pcb();
-
     // Reserve the descriptor number *before* waiting, exactly like
     // `__sys_accept4_file()` (`net/socket.c`: `get_unused_fd_flags()` precedes
     // `do_accept()`): a full descriptor table reports `EMFILE` without blocking
@@ -124,8 +126,9 @@ pub(crate) fn do_accept(
     // path; `install()` publishes the file once the syscall is ready to return.
     let reservation = super::reserve_socket_descriptors::<1>(&current, cloexec)?;
 
+    let socket = sock.socket()?;
     let prepared = super::prepare_socket_file()?;
-    let (new_socket, remote_endpoint) = sock.socket()?.accept()?;
+    let (new_socket, remote_endpoint) = socket.accept()?;
     // Linux allocates the accepted sockfs inode in `do_accept()`'s caller
     // (`sock_alloc()` in net/socket.c), so its owner is the accepting task.
     // Unix stream children are materialized by the connecting task's

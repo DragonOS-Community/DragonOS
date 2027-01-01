@@ -4849,7 +4849,8 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
             #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
             None,
         )
-        .map(|((paddr, flags), _)| {
+        .map(|step| {
+            let (paddr, flags) = step.leaf;
             (
                 paddr,
                 flags,
@@ -4876,7 +4877,7 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
             user_tables: self.user_tables.as_mut(),
             detached: DetachedUserTables::new(),
         };
-        let ((phys, flags), _) = unmap_phys_inner(
+        let step = unmap_phys_inner(
             virt,
             &table,
             unmap_parents,
@@ -4885,6 +4886,7 @@ impl<Arch: MemoryManagementArch, F: FrameAllocator> PageMapper<Arch, F> {
             #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
             self.supervisor_root,
         )?;
+        let (phys, flags) = step.leaf;
         gather.stash_user_tables(cleanup.detached);
         Some((phys, flags, PageFlush::new(virt)))
     }
@@ -4974,19 +4976,17 @@ struct UnmapTableCleanup<'a> {
     detached: DetachedUserTables,
 }
 
-/// 取消页面映射，返回被取消映射的页表项的：【物理地址】和【flags】
+struct UnmapStep<Arch: MemoryManagementArch> {
+    leaf: (PhysAddr, EntryFlags<Arch>),
+    // None means the child table stayed linked and ancestors are still live.
+    cleared_slot: Option<usize>,
+}
+
+/// Remove a leaf and report whether this level lost an entry.
 ///
-/// ## 参数
-///
-/// - vaddr 虚拟地址
-/// - table 页表
-/// - unmap_parents 是否在父页表内，取消空闲子页表的映射
-/// - allocator 页面分配器（如果页表从这个分配器分配，那么在取消映射时，也需要归还到这个分配器内）
-///
-/// ## 返回值
-///
-/// 如果取消成功，返回被取消映射的页表项的：【物理地址】和【flags】，否则返回None
-/// Return the removed leaf and the slot cleared in this table, if any.
+/// # Safety
+/// The caller must exclude concurrent page-table edits and invalidate
+/// translations before reusing detached user frames.
 unsafe fn unmap_phys_inner<Arch: MemoryManagementArch>(
     vaddr: VirtAddr,
     table: &PageTable<Arch>,
@@ -4994,18 +4994,21 @@ unsafe fn unmap_phys_inner<Arch: MemoryManagementArch>(
     allocator: &mut impl FrameAllocator,
     cleanup: &mut UnmapTableCleanup<'_>,
     #[cfg(all(target_arch = "x86_64", feature = "pvm"))] root_mirror: Option<PhysAddr>,
-) -> Option<((PhysAddr, EntryFlags<Arch>), Option<usize>)> {
+) -> Option<UnmapStep<Arch>> {
     // 获取页表项的索引
     let i = table.index_of(vaddr)?;
 
     // 如果当前是最后一级页表，直接取消页面映射
     if table.level() == 0 {
-        return table.clear_leaf(i).map(|leaf| (leaf, Some(i)));
+        return Some(UnmapStep {
+            leaf: table.clear_leaf(i)?,
+            cleared_slot: Some(i),
+        });
     }
 
     let subtable = table.next_level_table(i)?;
     // 递归地取消映射
-    let (result, cleared) = unmap_phys_inner(
+    let mut step = unmap_phys_inner(
         vaddr,
         &subtable,
         unmap_parents,
@@ -5016,11 +5019,11 @@ unsafe fn unmap_phys_inner<Arch: MemoryManagementArch>(
     )?;
 
     // A retained child is itself a live entry in every ancestor.
-    let Some(slot) = cleared else {
-        return Some((result, None));
+    let Some(slot) = step.cleared_slot.take() else {
+        return Some(step);
     };
     if !unmap_parents || subtable.has_present_entries(slot) {
-        return Some((result, None));
+        return Some(step);
     }
     #[cfg(all(target_arch = "x86_64", feature = "pvm"))]
     if let Some(supervisor) = root_mirror {
@@ -5039,7 +5042,8 @@ unsafe fn unmap_phys_inner<Arch: MemoryManagementArch>(
     }
     // Mark: intermediate page-table pages were freed; upper layer needs a heavier shootdown for this mm (`freed_tables`).
     cleanup.freed_tables = true;
-    Some((result, Some(i)))
+    step.cleared_slot = Some(i);
+    Some(step)
 }
 
 impl<Arch, F: Debug> Debug for PageMapper<Arch, F> {

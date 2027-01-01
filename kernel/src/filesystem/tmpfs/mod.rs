@@ -519,11 +519,10 @@ impl LockedTmpfsInode {
 
             let page = pin.page();
             let mut page_guard = page.write();
-            unsafe {
-                let page_offset = write_start - page_start;
-                page_guard.as_slice_mut()[page_offset..page_offset + page_write_len]
-                    .copy_from_slice(&buf[written..written + page_write_len]);
-            }
+            page_guard.write_shared(
+                write_start - page_start,
+                &buf[written..written + page_write_len],
+            );
             page_guard.add_flags(crate::mm::page::PageFlags::PG_DIRTY);
             if let Err(err) = page_cache.mark_page_dirty_page_locked(page_index, &page_guard) {
                 page_guard.remove_flags(crate::mm::page::PageFlags::PG_DIRTY);
@@ -2002,11 +2001,7 @@ impl IndexNode for LockedTmpfsInode {
 
             if let Some(page) = it.page {
                 let page_guard = page.read();
-                unsafe {
-                    buf[dst_off..dst_off + it.sub_len].copy_from_slice(
-                        &page_guard.as_slice()[it.page_offset..it.page_offset + it.sub_len],
-                    );
-                }
+                page_guard.read_shared(it.page_offset, &mut buf[dst_off..dst_off + it.sub_len]);
             } else {
                 buf[dst_off..dst_off + it.sub_len].fill(0);
             }

@@ -1361,10 +1361,13 @@ impl ReadUserBatch {
         let mut copied = 0;
         for item in self.items.into_iter().flatten() {
             let page = item.entry.page.read();
-            let source =
-                unsafe { &page.as_slice()[item.page_offset..item.page_offset + item.sub_len] };
             let n = writer
-                .write_prefix_to_user_nofault(dst_offset + copied, source)
+                .write_page_prefix_nofault(
+                    dst_offset + copied,
+                    &page,
+                    item.page_offset,
+                    item.sub_len,
+                )
                 .unwrap_or(0);
             copied += n;
             if n != item.sub_len {
@@ -1942,8 +1945,7 @@ impl PageCacheManager {
                     {
                         return Ok(false);
                     }
-                    let dst = unsafe { guard.as_slice_mut() };
-                    dst[page_offset..page_offset + data.len()].copy_from_slice(data);
+                    guard.write_shared(page_offset, data);
                     guard.add_flags(PageFlags::PG_UPTODATE);
                     return Ok(true);
                 }
@@ -2033,8 +2035,7 @@ impl PageCacheManager {
             let keep_dirty =
                 current.state() == PageState::Dirty || page.flags().contains(PageFlags::PG_DIRTY);
             debug_assert_eq!(keep_dirty, reservation.is_some());
-            let dst = unsafe { page.as_slice_mut() };
-            dst[page_offset..page_offset + data.len()].copy_from_slice(data);
+            page.write_shared(page_offset, data);
             page.add_flags(PageFlags::PG_UPTODATE);
             if let Some(reservation) = reservation.as_mut() {
                 // Keep `page -> inner` through both halves.  No fallible work
@@ -5290,11 +5291,10 @@ impl PageCache {
             let byte = volatile_read!(buf[dst_offset]);
             volatile_write!(buf[dst_offset], byte);
             let page_guard = item.entry.page.read();
-            unsafe {
-                buf[dst_offset..dst_offset + item.sub_len].copy_from_slice(
-                    &page_guard.as_slice()[item.page_offset..item.page_offset + item.sub_len],
-                );
-            }
+            page_guard.read_shared(
+                item.page_offset,
+                &mut buf[dst_offset..dst_offset + item.sub_len],
+            );
             dst_offset += item.sub_len;
         }
 
@@ -5404,10 +5404,10 @@ impl PageCache {
             // Prefault before taking the page lock.
             let _ = volatile_read!(buf[src_offset]);
             let mut page_guard = item.entry.page.write();
-            unsafe {
-                page_guard.as_slice_mut()[item.page_offset..item.page_offset + item.sub_len]
-                    .copy_from_slice(&buf[src_offset..src_offset + item.sub_len]);
-            }
+            page_guard.write_shared(
+                item.page_offset,
+                &buf[src_offset..src_offset + item.sub_len],
+            );
             page_guard.add_flags(PageFlags::PG_DIRTY);
             src_offset += item.sub_len;
             let mut inner = self.inner.lock();
@@ -5493,9 +5493,7 @@ impl PageCache {
             return Err(SystemError::ESTALE);
         }
 
-        unsafe {
-            page_guard.as_slice_mut().copy_from_slice(buf);
-        }
+        page_guard.write_shared(0, buf);
         page_guard.add_flags(PageFlags::PG_DIRTY);
         let publication = self.publish_written_range_locked(
             &mut inner,
@@ -5594,10 +5592,7 @@ impl PageCache {
 
         self.validate_expected_dirty_locked(&inner, item.page_index, &current, expected)?;
 
-        unsafe {
-            page_guard.as_slice_mut()[item.page_offset..item.page_offset + item.sub_len]
-                .copy_from_slice(buf);
-        }
+        page_guard.write_shared(item.page_offset, buf);
         page_guard.add_flags(PageFlags::PG_DIRTY);
         let publication = self.publish_written_range_locked(
             &mut inner,
@@ -5773,10 +5768,10 @@ impl PageCache {
 
         src_offset = 0;
         for (item, page_guard) in copies.items.iter().zip(page_guards.iter_mut()) {
-            unsafe {
-                page_guard.as_slice_mut()[item.page_offset..item.page_offset + item.sub_len]
-                    .copy_from_slice(&buf[src_offset..src_offset + item.sub_len]);
-            }
+            page_guard.write_shared(
+                item.page_offset,
+                &buf[src_offset..src_offset + item.sub_len],
+            );
             page_guard.add_flags(PageFlags::PG_DIRTY);
             src_offset += item.sub_len;
         }

@@ -12,6 +12,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -74,6 +76,48 @@ class ReadBufferSemantics : public ::testing::Test {
     int fd = -1;
     size_t file_size = 0;
 };
+
+TEST_F(ReadBufferSemantics, SharedMappingAndCrossPageTransfers) {
+    const size_t page = sysconf(_SC_PAGESIZE);
+    const size_t start = page - 17;
+    auto* shared = static_cast<unsigned char*>(
+        mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0));
+    ASSERT_NE(MAP_FAILED, shared);
+    std::array<unsigned char, 81> output{};
+    std::atomic<bool> ready{false};
+    std::atomic<bool> stop{false};
+    std::thread writer([&] {
+        unsigned char value = 0;
+        do {
+            __atomic_store_n(shared + page, value, __ATOMIC_RELAXED);
+            ready.store(true);
+            value ^= 0xff;
+        } while (!stop.load());
+    });
+    while (!ready.load()) std::this_thread::yield();
+    // Concurrent reads need not be snapshots. Only one byte may change.
+    for (int i = 0; i < 32; ++i) {
+        const auto n = pread(fd, output.data(), output.size(), start);
+        EXPECT_EQ(static_cast<ssize_t>(output.size()), n);
+        if (n != static_cast<ssize_t>(output.size())) break;
+        EXPECT_TRUE(output[17] == 0 || output[17] == 0xff);
+        ExpectPattern(output.data(), 17, start);
+        ExpectPattern(output.data() + 18, output.size() - 18, page + 1);
+    }
+    stop.store(true);
+    writer.join();
+
+    shared[page] = 0x5a;
+    iovec parts[] = {{output.data(), 19}, {output.data() + 19, output.size() - 19}};
+    EXPECT_EQ(static_cast<ssize_t>(output.size()), preadv(fd, parts, 2, start));
+    EXPECT_EQ(0x5a, output[17]);
+    output.fill(0x73);
+    EXPECT_EQ(static_cast<ssize_t>(output.size()), pwrite(fd, output.data(), output.size(), start));
+    EXPECT_EQ(0, memcmp(shared + start, output.data(), output.size()));
+    EXPECT_EQ(Pattern(start - 1), shared[start - 1]);
+    EXPECT_EQ(Pattern(start + output.size()), shared[start + output.size()]);
+    EXPECT_EQ(0, munmap(shared, 2 * page));
+}
 
 TEST_F(ReadBufferSemantics, ScalarChunkBoundariesPreserveDataAndOffset) {
     for (size_t length : {size_t(1), size_t(2048), size_t(2049), size_t(4096), size_t(4097),

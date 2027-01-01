@@ -10,7 +10,7 @@ use crate::net::socket::inet::stream::TcpOption;
 use crate::net::socket::packet::packet_option;
 use crate::net::socket::{IFNAMSIZ, PSO, PSOL};
 use crate::syscall::table::{FormattedSyscallParam, Syscall};
-use crate::syscall::user_access::{UserBufferReader, UserBufferWriter};
+use crate::syscall::user_buffer::UserBuffer;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
@@ -127,30 +127,19 @@ pub(super) fn do_getsockopt(
     let sock = SocketFdRef::lookup(fd as i32)?;
     let socket = sock.socket()?;
 
-    // 参数合法性检查
-    if optlen.is_null() {
-        return Err(SystemError::EFAULT);
-    }
-
-    // 使用 UserBufferReader 读取用户提供的缓冲区长度
-    let optlen_reader = UserBufferReader::new(optlen, core::mem::size_of::<u32>(), from_user)?;
-    // Linux copies socklen_t into an int and rejects negative lengths before
-    // dispatching the option. Preserve that signed 32-bit ABI here.
-    let signed_user_len = optlen_reader.buffer_protected(0)?.read_one::<u32>(0)? as i32;
-    if signed_user_len < 0 {
+    // Use one protected view for the in/out length. The initial read does
+    // not require write access and the final store can still fault.
+    let mut length = UserBuffer::new_protected(optlen, size_of::<i32>(), from_user)?;
+    let signed_len = length.read_one::<i32>(0)?;
+    if signed_len < 0 {
         return Err(SystemError::EINVAL);
     }
-    let user_len = signed_user_len as usize;
-
+    let user_len = signed_len as usize;
     let level = PSOL::try_from(level as u32)?;
-    let write_length = |len: usize| {
-        UserBufferWriter::new(optlen, size_of::<u32>(), from_user)?
-            .copy_one_to_user(&(len as u32), 0)
-    };
+    let mut write_length = |len: usize| length.write_one(0, &(len as u32));
     let copy_value = |bytes: &[u8]| -> Result<(), SystemError> {
         if !bytes.is_empty() {
-            UserBufferWriter::new(optval, bytes.len(), from_user)?
-                .copy_to_user_protected(bytes, 0)?;
+            UserBuffer::new_protected(optval, bytes.len(), from_user)?.write_to_user(0, bytes)?;
         }
         Ok(())
     };
@@ -161,7 +150,8 @@ pub(super) fn do_getsockopt(
     if matches!(level, PSOL::SOCKET) {
         let opt = PSO::try_from(optname as u32).map_err(|_| SystemError::ENOPROTOOPT)?;
         let value = &mut inline[..user_len.min(IFNAMSIZ)];
-        let written = match opt {
+        let scalar;
+        let result = match opt {
             // SO_GET_FILTER reports instructions, not bytes. Zero queries
             // the instruction count without exporting the program.
             PSO::ATTACH_FILTER => {
@@ -180,13 +170,16 @@ pub(super) fn do_getsockopt(
                 } else {
                     socket.recv_buffer_size()
                 };
-                crate::net::socket::common::write_u32_getsockopt(value, size as u32)
+                scalar = (size as u32).to_ne_bytes();
+                &scalar[..user_len.min(scalar.len())]
             }
-            _ => socket.option(level, optname, value)?,
+            _ => {
+                let written = socket.option(level, optname, value)?;
+                &value[..written.min(value.len())]
+            }
         };
-        let len = written.min(value.len());
-        copy_value(&value[..len])?;
-        write_length(len)?;
+        copy_value(result)?;
+        write_length(result.len())?;
         return Ok(0);
     }
 
@@ -224,7 +217,7 @@ pub(super) fn do_getsockopt(
         &mut storage[..]
     };
     if packet_hdrlen {
-        UserBufferReader::new(optval, capacity, from_user)?.copy_from_user_protected(value, 0)?;
+        UserBuffer::new_protected(optval, capacity, from_user)?.read_from_user(0, value)?;
     }
     let len = socket.option(level, optname, value)?.min(capacity);
     copy_value(&value[..len])?;

@@ -85,12 +85,11 @@ fn group_lifetime(leader_first: bool) -> Result<bool, SystemError> {
         leader.adopt_children()?;
         let wait = kernel_waitid(
             WaitSelector::Pid(leader_pid.clone()),
-            None,
             WaitOption::WEXITED | WaitOption::WNOHANG,
             None,
             false,
         );
-        if wait != Err(SystemError::ECHILD) {
+        if !matches!(wait, Err(SystemError::ECHILD)) {
             return Ok(false);
         }
     }

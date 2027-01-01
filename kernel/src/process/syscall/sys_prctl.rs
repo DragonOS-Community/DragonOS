@@ -7,7 +7,8 @@ use system_error::SystemError;
 use crate::process::cred::{CAPFlags, Cred, CAP_LAST_CAP};
 
 use crate::{
-    arch::{interrupt::TrapFrame, ipc::signal::Signal, syscall::nr::SYS_PRCTL},
+    arch::{interrupt::TrapFrame, ipc::signal::Signal, syscall::nr::SYS_PRCTL, MMArch},
+    mm::MemoryManagementArch,
     process::ProcessManager,
     syscall::{
         table::{FormattedSyscallParam, Syscall},
@@ -300,9 +301,17 @@ fn read_comm_buffer(
     from_user: bool,
 ) -> Result<[u8; TASK_COMM_LEN], SystemError> {
     let mut comm = [0u8; TASK_COMM_LEN];
-    let reader = UserBufferReader::new(ptr_src, TASK_COMM_LEN, from_user)?;
-    reader.copy_from_user_protected(&mut comm, 0)?;
-    comm[TASK_COMM_LEN - 1] = 0;
+    // PR_SET_NAME reads at most 15 bytes. A terminator on this page
+    // must not require the next page to be mapped.
+    let limit = TASK_COMM_LEN - 1;
+    let left = MMArch::PAGE_SIZE - (ptr_src as usize & MMArch::PAGE_OFFSET_MASK);
+    let first = left.min(limit);
+    let reader = UserBufferReader::new(ptr_src, first, from_user)?;
+    reader.copy_from_user_protected(&mut comm[..first], 0)?;
+    if first < limit && !comm[..first].contains(&0) {
+        let tail = UserBufferReader::new(ptr_src.wrapping_add(first), limit - first, from_user)?;
+        tail.copy_from_user_protected(&mut comm[first..limit], 0)?;
+    }
     Ok(comm)
 }
 

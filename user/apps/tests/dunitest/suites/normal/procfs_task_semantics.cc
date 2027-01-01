@@ -1226,6 +1226,37 @@ TEST(ProcfsTaskSemantics, TidDirectoryResolvesForEveryThread) {
     EXPECT_TRUE(Contains(tids, std::to_string(pid)));
 }
 
+TEST(ProcfsTaskSemantics, SetNameStopsAtNulOrFifteenBytesBeforeGuardPage) {
+    CommGuard guard("original");
+    const long page = sysconf(_SC_PAGESIZE);
+    ASSERT_GT(page, 0);
+    auto* buf = static_cast<char*>(mmap(nullptr, page * 2, PROT_READ | PROT_WRITE,
+                                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    ASSERT_NE(buf, MAP_FAILED);
+    struct ArenaGuard {
+        void* base;
+        size_t len;
+        ~ArenaGuard() { munmap(base, len); }
+    } mapping{buf, static_cast<size_t>(page) * 2};
+    char* end = buf + page;
+    char name[16] = {};
+    memcpy(end - 2, "abcd", 5);
+    EXPECT_TRUE(CommGuard::Set(end - 2));
+    EXPECT_EQ(prctl(PR_GET_NAME, name, 0, 0, 0), 0);
+    EXPECT_STREQ(name, "abcd");
+    ASSERT_EQ(mprotect(end, page, PROT_NONE), 0);
+    memcpy(end - 2, "x", 2);
+    EXPECT_TRUE(CommGuard::Set(end - 2));
+    EXPECT_EQ(prctl(PR_GET_NAME, name, 0, 0, 0), 0);
+    EXPECT_STREQ(name, "x");
+    memset(end - 15, 'a', 15);
+    EXPECT_TRUE(CommGuard::Set(end - 15));
+    EXPECT_EQ(prctl(PR_SET_NAME, end - 14, 0, 0, 0), -1);
+    EXPECT_EQ(errno, EFAULT);
+    EXPECT_EQ(prctl(PR_GET_NAME, name, 0, 0, 0), 0);
+    EXPECT_STREQ(name, "aaaaaaaaaaaaaaa");
+}
+
 TEST(ProcfsTaskSemantics, CommRenamesOnlyTheAddressedThread) {
     CommGuard leader("comm-leader");
     Worker worker;

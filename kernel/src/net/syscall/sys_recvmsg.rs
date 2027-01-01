@@ -7,7 +7,7 @@ use crate::filesystem::vfs::iov::IoVecs;
 use crate::net::posix::MsgHdr;
 use crate::net::socket::PMSG;
 use crate::syscall::table::{FormattedSyscallParam, Syscall};
-use crate::syscall::user_access::{UserBufferReader, UserBufferWriter};
+use crate::syscall::user_access::UserBufferWriter;
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
@@ -97,7 +97,7 @@ pub(super) fn do_recvmsg(
 ) -> Result<usize, SystemError> {
     // Keep the open file description alive across the (possibly blocking) receive.
     let sock = SocketFdRef::from_fd(fd as i32)?;
-    do_recvmsg_with_sock(&sock, msg, flags, from_user)
+    do_recvmsg_with_sock(&sock, msg, flags, from_user, None).map(|(n, _)| n)
 }
 
 /// Receive one message, with the caller owning the socket handle.
@@ -109,14 +109,13 @@ pub(super) fn do_recvmsg_with_sock(
     msg: *mut MsgHdr,
     flags: u32,
     from_user: bool,
-) -> Result<usize, SystemError> {
-    if msg.is_null() {
-        return Err(SystemError::EFAULT);
+    deadline: Option<crate::time::Instant>,
+) -> Result<(usize, i32), SystemError> {
+    let mut kmsg = MsgHdr::read_user(msg, from_user)?;
+    if kmsg.msg_iovlen > crate::syscall::iov::IOV_MAX {
+        return Err(SystemError::EMSGSIZE);
     }
-
-    // Copy msghdr in once to avoid TOCTOU on pointers/lengths.
-    let reader = UserBufferReader::new(msg, core::mem::size_of::<MsgHdr>(), from_user)?;
-    let mut kmsg = reader.buffer_protected(0)?.read_one::<MsgHdr>(0)?;
+    let report_name = kmsg.msg_name != 0;
 
     // Import the destination once; protocol owners scatter the selected payload.
     let iovs = IoVecs::from_user(kmsg.msg_iov, kmsg.msg_iovlen)?;
@@ -131,6 +130,16 @@ pub(super) fn do_recvmsg_with_sock(
     if sock.is_nonblocking() {
         pmsg_flags.insert(PMSG::DONTWAIT);
     }
+    // Validate the header and iovecs before any timeout wait. Special queues
+    // and rejected flags must reach the protocol without waiting for data.
+    if let Some(end) = deadline {
+        if !pmsg_flags.contains(PMSG::DONTWAIT)
+            && socket.recv_needs_pre_wait(pmsg_flags)
+            && socket.check_recv_flags(pmsg_flags).is_ok()
+        {
+            super::sys_recvmmsg::wait_readable_with_timeout(socket, end)?;
+        }
+    }
     // Every socket implements recv_msg. Repeating a protocol ENOSYS through
     // recv would lose its message flags and could perform a second receive.
     let recv_size = socket.recv_msg(&mut kmsg, pmsg_flags, &iovs)?;
@@ -140,14 +149,17 @@ pub(super) fn do_recvmsg_with_sock(
         UserBufferWriter::new(msg as *mut u8, core::mem::size_of::<MsgHdr>(), from_user)?;
     let mut out = writer.buffer_protected(0)?;
 
-    let namelen_off = core::mem::offset_of!(MsgHdr, msg_namelen);
-    out.write_one::<u32>(namelen_off, &kmsg.msg_namelen)?;
+    if report_name {
+        out.write_one(
+            core::mem::offset_of!(MsgHdr, msg_namelen),
+            &kmsg.msg_namelen,
+        )?;
+    }
+    out.write_one(core::mem::offset_of!(MsgHdr, msg_flags), &kmsg.msg_flags)?;
+    out.write_one(
+        core::mem::offset_of!(MsgHdr, msg_controllen),
+        &kmsg.msg_controllen,
+    )?;
 
-    let controllen_off = core::mem::offset_of!(MsgHdr, msg_controllen);
-    out.write_one::<usize>(controllen_off, &kmsg.msg_controllen)?;
-
-    let flags_off = core::mem::offset_of!(MsgHdr, msg_flags);
-    out.write_one::<i32>(flags_off, &kmsg.msg_flags)?;
-
-    Ok(recv_size)
+    Ok((recv_size, kmsg.msg_flags))
 }

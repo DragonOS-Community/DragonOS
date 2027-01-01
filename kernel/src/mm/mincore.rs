@@ -24,9 +24,12 @@ impl LockedVMA {
 
         // The mm read guard stabilizes VMAs, but mapping invalidation can
         // still remove page tables. Serialize just the walk with those edits.
-        {
+        if let Some(root) = MMArch::PAGE_LEVELS.checked_sub(1) {
             let _edit = mm.page_table_edit();
-            Self::mincore_walk_page_range(mapper, start, MMArch::PAGE_LEVELS - 1, result);
+            Self::mincore_walk_page_range(mapper, start, root, result);
+        } else {
+            // Without a page-table hierarchy only the backing can report residency.
+            result.fill(CHECK_CACHE);
         }
 
         if !result.contains(&CHECK_CACHE) {

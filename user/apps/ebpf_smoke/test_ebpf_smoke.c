@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <setjmp.h>
+#include <sched.h>
 #include <sys/epoll.h>
 #include <sys/wait.h>
 #include <stdio.h>
@@ -824,29 +825,69 @@ static void test_perf_event_output(void)
         }
     }
 
+    /* The trigger event is attached to CPU 0. Restore the test runner's
+     * affinity before moving on to other smoke sections. */
+    cpu_set_t saved, cpu;
+    CPU_ZERO(&cpu);
+    CPU_SET(0, &cpu);
+    int pinned = sched_getaffinity(0, sizeof(saved), &saved) == 0 &&
+                 sched_setaffinity(0, sizeof(cpu), &cpu) == 0;
+    report(pinned, "run perf trigger on its attached CPU", NULL);
     trigger_openat();
 
-    /* read ring: data_head@1024, data_tail@1032 (uapi perf_event_mmap_page) */
-    volatile uint8_t *meta = (volatile uint8_t *)ring;
-    uint64_t data_head = *(volatile uint64_t *)(meta + 1024);
-    uint64_t data_tail = *(volatile uint64_t *)(meta + 1032);
-    int ok = data_head > data_tail;
-    uint32_t magic = 0;
+    /* Acquire the producer's publication before inspecting the first sample. */
+    uint8_t *meta = ring;
+    uint64_t head = __atomic_load_n((uint64_t *)(meta + 1024), __ATOMIC_ACQUIRE);
+    uint64_t *tail = (uint64_t *)(meta + 1032);
+    uint64_t start = __atomic_load_n(tail, __ATOMIC_RELAXED);
+    int ok = start == 0 && head >= 16 && head <= 4096;
     if (ok) {
-        /* first record: perf_event_header{u32 type;u16 misc;u16 size} then
-         * SampleHeader{u32 size} then raw data */
-        uint8_t *base = (uint8_t *)ring + 4096;
-        uint32_t type_ = *(uint32_t *)(base + (data_tail % 4096));
-        uint16_t rsize = *(uint16_t *)(base + (data_tail % 4096) + 6);
-        uint32_t ssize = *(uint32_t *)(base + (data_tail % 4096) + 8);
-        magic = *(uint32_t *)(base + (data_tail % 4096) + 12);
+        uint8_t *base = meta + 4096;
+        uint32_t type_, ssize, magic;
+        uint16_t rsize;
+        memcpy(&type_, base, sizeof(type_));
+        memcpy(&rsize, base + 6, sizeof(rsize));
+        memcpy(&ssize, base + 8, sizeof(ssize));
+        memcpy(&magic, base + 12, sizeof(magic));
         printf("    ring: type=%u rsize=%u ssize=%u magic=%#x\n", type_, rsize,
                ssize, magic);
-        ok = (type_ == (uint32_t)PERF_RECORD_SAMPLE) && magic == 0xfeedface;
-        /* advance tail */
-        *(volatile uint64_t *)(meta + 1032) = data_tail + rsize;
+        ok = type_ == PERF_RECORD_SAMPLE && rsize == 16 && ssize == 4 &&
+             magic == 0xfeedface;
+        if (ok)
+            __atomic_store_n(tail, rsize, __ATOMIC_RELEASE);
     }
     report(ok, "perf output sample received", NULL);
+    if (ok && pinned) {
+        /* One page holds 256 of the 16-byte records. Fill it and drop one
+         * more sample, then release the page and check the next publication. */
+        for (int i = 0; i < 257; ++i)
+            trigger_openat();
+        head = __atomic_load_n((uint64_t *)(meta + 1024), __ATOMIC_ACQUIRE);
+        int full = head == 16 + 4096;
+        report(full, "perf ring stops at capacity", NULL);
+        if (full) {
+            __atomic_store_n(tail, head, __ATOMIC_RELEASE);
+            trigger_openat();
+            uint64_t end = __atomic_load_n((uint64_t *)(meta + 1024), __ATOMIC_ACQUIRE);
+            int resumed = end == head + 24 + 16;
+            if (resumed) {
+                const uint8_t *base = meta + 4096 + 16;
+                uint32_t lost_type, sample_type, value;
+                uint64_t lost_count;
+                memcpy(&lost_type, base, sizeof(lost_type));
+                memcpy(&lost_count, base + 16, sizeof(lost_count));
+                memcpy(&sample_type, base + 24, sizeof(sample_type));
+                memcpy(&value, base + 36, sizeof(value));
+                resumed = lost_type == 2 && lost_count == 1 &&
+                          sample_type == PERF_RECORD_SAMPLE && value == 0xfeedface;
+                __atomic_store_n(tail, end, __ATOMIC_RELEASE);
+            }
+            report(resumed, "perf lost record precedes resumed sample", NULL);
+        }
+    }
+    if (pinned)
+        report(sched_setaffinity(0, sizeof(saved), &saved) == 0,
+               "restore perf trigger affinity", NULL);
 
     if (tevfd >= 0) {
         ioctl(tevfd, PERF_IOC_DISABLE, 0);
@@ -1816,6 +1857,8 @@ int main(int argc, char **argv)
     if (only) {
         if (strcmp(only, "t4") == 0) {
             test_uprobe();
+        } else if (strcmp(only, "t5") == 0) {
+            test_perf_event_output();
         } else if (strcmp(only, "t6") == 0) {
             test_current_helpers();
         } else if (strcmp(only, "t7") == 0) {

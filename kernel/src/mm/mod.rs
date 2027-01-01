@@ -59,6 +59,7 @@ pub(crate) mod page_rmap;
 pub mod percpu;
 pub mod readahead;
 pub mod remote_access;
+pub(crate) mod shared_bytes;
 pub mod syscall;
 pub mod sysfs;
 pub mod tlb;

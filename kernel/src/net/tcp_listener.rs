@@ -37,14 +37,8 @@ impl Listener {
         self.domain.matches(local.addr) && (self.device == 0 || self.device == device)
     }
 
-    fn lookup_score(&self) -> (bool, u8) {
-        // Linux tries the exact-address bucket before the wildcard bucket.
-        // Within one bucket, a matching bound device and native IPv4 each
-        // contribute one point. A tie retains hash-list order.
-        (
-            !self.domain.addr.is_unspecified(),
-            u8::from(self.device != 0) + u8::from(self.options.family == IpVersion::Ipv4),
-        )
+    fn lookup_score(&self) -> u8 {
+        u8::from(self.device != 0) + u8::from(self.options.family == IpVersion::Ipv4)
     }
 }
 
@@ -177,12 +171,24 @@ impl smoltcp::iface::TcpListenRegistry for TcpListenerRegistry {
         if peers.len() < 2 {
             return None;
         }
-        // max_by_key retains the last maximum; reverse to keep the first tie.
-        let primary = peers
-            .iter()
-            .rev()
-            .filter(|peer| peer.accepts(local, meta.id))
-            .max_by_key(|peer| peer.lookup_score())?;
+        // Linux searches the exact-address bucket first. Within a bucket,
+        // the first eligible reuseport group ends the lookup immediately.
+        let primary = [false, true].into_iter().find_map(|wildcard| {
+            let mut best: Option<&Listener> = None;
+            for peer in peers {
+                if peer.domain.addr.is_unspecified() != wildcard
+                    || !peer.accepts(local, meta.id)
+                    || best.is_some_and(|prev| prev.lookup_score() >= peer.lookup_score())
+                {
+                    continue;
+                }
+                if peer.options.reuseport {
+                    return Some(peer);
+                }
+                best = Some(peer);
+            }
+            best
+        })?;
         if primary.options.reuseport {
             let mut members = peers
                 .iter()

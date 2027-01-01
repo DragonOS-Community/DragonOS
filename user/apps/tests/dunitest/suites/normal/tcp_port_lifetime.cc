@@ -301,6 +301,59 @@ TEST_P(TcpPortLifetime, PassiveChildAllowsSameOwnerListener) {
     });
 }
 
+TEST_P(TcpPortLifetime, ListenerOwnerChangePreservesBucketAdmission) {
+    if (geteuid() != 0) {
+        GTEST_SKIP() << "Changing socket ownership requires privilege";
+    }
+    InChild([&] {
+        ASSERT_EQ(seteuid(1000), 0);
+        Fd first, second;
+        Address addr = Loopback();
+        int enabled = 1;
+        for (Fd* listener : {&first, &second}) {
+            ASSERT_NO_FATAL_FAILURE(Socket(*listener, 0));
+            ASSERT_EQ(setsockopt(listener->get(), SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)), 0);
+            ASSERT_EQ(bind(listener->get(), addr.ptr(), addr.length), 0) << strerror(errno);
+            ASSERT_EQ(listen(listener->get(), 4), 0);
+            if (listener == &first) {
+                ASSERT_NO_FATAL_FAILURE(BoundAddress(first, addr));
+                ASSERT_EQ(seteuid(0), 0);
+                ASSERT_EQ(fchown(first.get(), 1001, -1), 0);
+                ASSERT_EQ(seteuid(1000), 0);
+            }
+        }
+    });
+}
+
+TEST(TcpPortLifetimeNamespace, FirstIpv4ReuseGroupWinsWithinWildcardBucket) {
+    InChild([] {
+        ASSERT_NO_FATAL_FAILURE(IsolateLoopback());
+        Fd device, any, client;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        socklen_t len = sizeof(addr);
+        int enabled = 1;
+        for (Fd* listener : {&device, &any}) {
+            listener->reset(socket(AF_INET, SOCK_STREAM, 0));
+            ASSERT_GE(listener->get(), 0);
+            ASSERT_EQ(setsockopt(listener->get(), SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)), 0);
+            if (listener == &device) {
+                ASSERT_EQ(setsockopt(device.get(), SOL_SOCKET, SO_BINDTODEVICE, "lo", 3), 0);
+            }
+            ASSERT_EQ(bind(listener->get(), reinterpret_cast<sockaddr*>(&addr), len), 0);
+            ASSERT_EQ(getsockname(listener->get(), reinterpret_cast<sockaddr*>(&addr), &len), 0);
+            ASSERT_EQ(listen(listener->get(), 4), 0);
+        }
+        client.reset(socket(AF_INET, SOCK_STREAM, 0));
+        ASSERT_GE(client.get(), 0);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        ASSERT_EQ(connect(client.get(), reinterpret_cast<sockaddr*>(&addr), len), 0);
+        pollfd ready[] = {{device.get(), POLLIN, 0}, {any.get(), POLLIN, 0}};
+        ASSERT_EQ(poll(ready, 2, 3000), 1);
+        EXPECT_TRUE(ready[1].revents & POLLIN);
+    });
+}
+
 TEST_P(TcpPortLifetime, AutomaticBindDoesNotJoinListenerGroup) {
     InChild([&] {
         ASSERT_NO_FATAL_FAILURE(IsolateLoopback());

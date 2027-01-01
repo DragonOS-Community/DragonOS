@@ -644,18 +644,18 @@ impl TcpPortReservation {
             any_address: false,
         };
         let bucket = table.ports.get(&self.port).ok_or(SystemError::EINVAL)?;
-        let cached = bucket.admits(&admission);
-        if bucket.owners.any(|id| {
-            *id != self.id
-                && bind_conflicts(
-                    admission.domain,
-                    admission.device,
-                    mine.reuse,
-                    mine.uid,
-                    cached,
-                    &table.owners[id],
-                )
-        }) {
+        if !bucket.admits(&admission)
+            && bucket.owners.any(|id| {
+                *id != self.id
+                    && bind_conflicts(
+                        admission.domain,
+                        admission.device,
+                        mine.reuse,
+                        mine.uid,
+                        &table.owners[id],
+                    )
+            })
+        {
             return Err(SystemError::EADDRINUSE);
         }
         let prepared = PortBucket::prepare_admission(Some(bucket), admission)?;
@@ -720,22 +720,13 @@ fn bind_conflicts(
     device: u32,
     reuse: TcpReuse,
     uid: usize,
-    cached: bool,
     existing: &Binding,
 ) -> bool {
-    // A matching listener group owns the admission. A passive child
-    // may have no inode yet or be accepted by a different worker UID.
-    if cached && existing.parent.is_some() {
-        return false;
-    }
     if existing.fd_bound
         && devices_overlap(device, existing.fd_device())
         && domain.overlaps(existing.domain.unwrap())
         && !(reuse.addr && existing.reuse.addr && !existing.listening)
-        && !(reuse.port
-            && uid == existing.uid
-            && (existing.reuse.port
-                || (cached && existing.tuple.is_none() && device == existing.fd_device())))
+        && !(reuse.port && uid == existing.uid && existing.reuse.port)
     {
         return true;
     }
@@ -1089,7 +1080,12 @@ impl PortManager {
                 any_address: bucket.is_none(),
             };
             if !bucket.is_some_and(|bucket| {
-                let cached = reuse.port && bucket.admits(&admission);
+                // Linux checks the bind bucket before walking its owners.
+                // Accepted sockets and later inode ownership changes do not
+                // override a successful admission for the original UID.
+                if reuse.port && bucket.admits(&admission) {
+                    return false;
+                }
                 bucket.owners.any(|id| {
                     if *id == owner.0.id {
                         return false;
@@ -1111,7 +1107,7 @@ impl PortManager {
                         }
                         false
                     } else {
-                        bind_conflicts(domain, device, reuse, uid, cached, other)
+                        bind_conflicts(domain, device, reuse, uid, other)
                     }
                 })
             }) {
@@ -1422,30 +1418,9 @@ mod tests {
         let table = manager.bindings.lock();
         let entry = &table.owners[&observer.identity()];
         assert_eq!(entry.device.ifindex(), 2);
-        assert!(!bind_conflicts(
-            domain(),
-            2,
-            TcpReuse::default(),
-            0,
-            false,
-            entry
-        ));
-        assert!(bind_conflicts(
-            domain(),
-            3,
-            TcpReuse::default(),
-            0,
-            false,
-            entry
-        ));
-        assert!(bind_conflicts(
-            domain(),
-            0,
-            TcpReuse::default(),
-            0,
-            false,
-            entry
-        ));
+        assert!(!bind_conflicts(domain(), 2, TcpReuse::default(), 0, entry));
+        assert!(bind_conflicts(domain(), 3, TcpReuse::default(), 0, entry));
+        assert!(bind_conflicts(domain(), 0, TcpReuse::default(), 0, entry));
     }
 
     #[test]

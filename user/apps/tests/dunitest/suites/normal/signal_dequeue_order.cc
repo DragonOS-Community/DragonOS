@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -88,6 +89,47 @@ class SignalDequeueOrder : public ::testing::Test {
 
     KernelSigset saved_ = 0;
 };
+
+TEST_F(SignalDequeueOrder, PendingCopiesOnlyTheRequestedBytes) {
+    RaiseToThread(SIGUSR1);
+    RaiseToProcess(SIGUSR2);
+    const KernelSigset pending = SetOf({SIGUSR1, SIGUSR2});
+    EXPECT_EQ(0, syscall(SYS_rt_sigpending, nullptr, 0));
+    for (size_t len : {1u, 3u, 7u, 8u}) {
+        SCOPED_TRACE(len);
+        KernelSigset actual = kAll;
+        KernelSigset expected = kAll;
+        memcpy(&expected, &pending, len);
+        EXPECT_EQ(0, syscall(SYS_rt_sigpending, &actual, len));
+        EXPECT_EQ(expected, actual);
+    }
+    EXPECT_EQ(-1, syscall(SYS_rt_sigpending, nullptr, sizeof(pending) + 1));
+    EXPECT_EQ(EINVAL, errno);
+}
+
+TEST_F(SignalDequeueOrder, MaskInputPrecedesOperationValidation) {
+    const long page_size = sysconf(_SC_PAGESIZE);
+    ASSERT_GT(page_size, 0);
+    void* unreadable = mmap(nullptr, page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(MAP_FAILED, unreadable);
+    EXPECT_EQ(-1, syscall(SYS_rt_sigprocmask, -1, unreadable, nullptr, sizeof(KernelSigset)));
+    EXPECT_EQ(EFAULT, errno);
+    EXPECT_EQ(0, munmap(unreadable, page_size));
+
+    KernelSigset current = 0;
+    EXPECT_EQ(0, syscall(SYS_rt_sigprocmask, -1, nullptr, &current, sizeof(current)));
+    EXPECT_EQ(kAll & ~SetOf({SIGKILL, SIGSTOP}), current);
+    EXPECT_EQ(-1, SetMask(-1, current, nullptr));
+    EXPECT_EQ(EINVAL, errno);
+}
+
+TEST_F(SignalDequeueOrder, TimedWaitRequiresReadableSetAfterSizeCheck) {
+    const timespec zero = {};
+    EXPECT_EQ(-1, syscall(SYS_rt_sigtimedwait, nullptr, nullptr, &zero, 0));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(-1, syscall(SYS_rt_sigtimedwait, nullptr, nullptr, &zero, sizeof(KernelSigset)));
+    EXPECT_EQ(EFAULT, errno);
+}
 
 TEST_F(SignalDequeueOrder, ThreadSignalsAreTakenLowestFirst) {
     for (int signal : kShuffled) {

@@ -54,23 +54,9 @@ pub fn do_kernel_rt_sigtimedwait(
         return Err(SystemError::EINVAL);
     }
 
-    // 从用户空间读取信号集合
-    let these = if uthese.is_null() {
-        return Err(SystemError::EINVAL);
-    } else {
-        let reader = UserBufferReader::new(uthese, size_of::<SigSet>(), from_user)?;
-        let sigset = reader.read_one_from_user::<SigSet>(0)?;
-        // 移除不可屏蔽的信号 SIGKILL 和 SIGSTOP
-        let mut sigset_val = SigSet::from_bits(sigset.bits()).ok_or(SystemError::EINVAL)?;
-        sigset_val.remove(SigSet::from(Signal::SIGKILL));
-        sigset_val.remove(SigSet::from(Signal::SIGSTOP));
-        sigset_val
-    };
-
-    // Construct wait/block semantics: consistent with Linux.
-    // While waiting, temporarily remove awaited from blocked, and preserve the
-    // original mask in real_blocked.
-    let awaited = these;
+    let reader = UserBufferReader::new(uthese, sigsetsize, from_user)?;
+    let mut awaited = reader.read_one_from_user::<SigSet>(0)?;
+    awaited.remove(SigSet::SIGKILL | SigSet::SIGSTOP);
 
     // Compute the timeout. Linux validates the timeout before modifying the
     // temporary signal mask, to avoid leaking temporary mask state along

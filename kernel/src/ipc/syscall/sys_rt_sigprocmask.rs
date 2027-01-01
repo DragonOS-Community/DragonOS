@@ -2,10 +2,9 @@ use crate::alloc::vec::Vec;
 use crate::arch::interrupt::TrapFrame;
 use crate::process::ProcessManager;
 use crate::{
-    arch::ipc::signal::{SigSet, Signal},
+    arch::ipc::signal::SigSet,
     arch::syscall::nr::SYS_RT_SIGPROCMASK,
     ipc::signal::{set_sigprocmask, SigHow},
-    mm::VirtAddr,
     syscall::{
         table::{FormattedSyscallParam, Syscall},
         user_access::{UserBufferReader, UserBufferWriter},
@@ -38,46 +37,26 @@ pub(super) fn do_kernel_rt_sigprocmask(
     oldset: usize,
     sigsetsize: usize,
 ) -> Result<usize, SystemError> {
-    // 对应oset传进来一个NULL的情况
-    let oset = if oldset == 0 { None } else { Some(oldset) };
-    let nset = if newset == 0 { None } else { Some(newset) };
-
     if sigsetsize != size_of::<SigSet>() {
         return Err(SystemError::EINVAL);
     }
 
-    let oldset_to_return = if let Some(nset) = nset {
-        // 只有当 newset 不为 NULL 时，才验证 how 参数
-        // 根据 POSIX 语义，当 newset 为 NULL 时，how 参数被忽略
-        let sighow = SigHow::try_from(how)?;
-
-        let reader = UserBufferReader::new(
-            VirtAddr::new(nset).as_ptr::<u64>(),
-            core::mem::size_of::<u64>(),
-            true,
-        )?;
-        let nset = reader.read_one_from_user::<u64>(0)?;
-        let mut new_set = SigSet::from_bits_truncate(nset);
-        // debug!("Get Newset: {}", &new_set.bits());
-        let to_remove: SigSet =
-            <Signal as Into<SigSet>>::into(Signal::SIGKILL) | Signal::SIGSTOP.into();
-        new_set.remove(to_remove);
-        set_sigprocmask(sighow, new_set)?
+    let previous = if newset != 0 {
+        // Linux copies the set before interpreting how. The common setter
+        // removes SIGKILL and SIGSTOP from the resulting mask.
+        let reader = UserBufferReader::new(newset as *const SigSet, sigsetsize, true)?;
+        let mask = reader.read_one_from_user::<SigSet>(0)?;
+        set_sigprocmask(SigHow::try_from(how)?, mask)?
     } else {
-        // 用户没有提供新信号集，只获取当前的信号屏蔽集用于返回
+        // A query ignores how.
         let pcb = ProcessManager::current_pcb();
-        let cur_oset = *pcb.sig_info_irqsave().sig_blocked();
-        cur_oset
+        let mask = *pcb.sig_info_irqsave().sig_blocked();
+        mask
     };
 
-    if let Some(oldset) = oset {
-        // debug!("Get Oldset to return: {}", &oldset_to_return.bits());
-        let mut writer = UserBufferWriter::new(
-            VirtAddr::new(oldset).as_ptr::<u64>(),
-            core::mem::size_of::<u64>(),
-            true,
-        )?;
-        writer.copy_one_to_user::<u64>(&oldset_to_return.bits(), 0)?;
+    if oldset != 0 {
+        UserBufferWriter::new(oldset as *mut SigSet, sigsetsize, true)?
+            .copy_one_to_user(&previous, 0)?;
     }
 
     Ok(0)

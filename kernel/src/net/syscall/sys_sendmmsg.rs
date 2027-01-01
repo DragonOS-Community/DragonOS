@@ -41,9 +41,17 @@ impl Syscall for SysSendmmsgHandle {
                 entry.cast(),
                 frame.is_from_user(),
             )
-            .and_then(|n| MMsgHdr::store_len(entry, n));
-            if let Err(error) = result {
-                return if i == 0 { Err(error) } else { Ok(i) };
+            .and_then(|(sent, short)| {
+                MMsgHdr::store_len(entry, sent)?;
+                Ok(short)
+            });
+            match result {
+                // A short stream write counts, but later entries must wait
+                // until the caller has handled its unsent suffix.
+                Ok(true) => return Ok(i + 1),
+                Ok(false) => {}
+                Err(error) if i == 0 => return Err(error),
+                Err(_) => return Ok(i),
             }
         }
         Ok(vlen)

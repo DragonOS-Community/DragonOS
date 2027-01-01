@@ -3,7 +3,6 @@ use alloc::vec::Vec;
 use core::sync::atomic::AtomicUsize;
 use system_error::SystemError;
 
-use crate::filesystem::vfs::iov::IoVecs;
 use crate::filesystem::vfs::{fasync::FAsyncItems, InodeId};
 use crate::libs::wait_queue::WaitQueue;
 use crate::mm::MemoryManagementArch;
@@ -598,10 +597,13 @@ impl Socket for TcpSocket {
         Ok(written)
     }
 
-    fn send_msg(&self, msg: &crate::net::posix::MsgHdr, flags: PMSG) -> Result<usize, SystemError> {
+    fn send_msg(
+        &self,
+        msg: crate::net::socket::SendMessage<'_>,
+        flags: PMSG,
+    ) -> Result<usize, SystemError> {
         // TCP: msg_name 作为目的地址被忽略，等价于 send(2)。
-        let iovs = IoVecs::from_user(msg.msg_iov, msg.msg_iovlen)?;
-        let data = iovs.gather()?;
+        let data = msg.iovs.gather()?;
         self.send(&data, flags)
     }
 

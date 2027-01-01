@@ -79,18 +79,23 @@ impl Socket for UdpSocket {
         crate::net::socket::inet::common::bind::endpoint_from_user(addr, len, self.ip_version)
     }
 
-    fn validate_sendto_addr(&self, addr: *const SockAddr, addrlen: u32) -> Result<(), SystemError> {
-        if self.ip_version == IpVersion::Ipv4 && !addr.is_null() {
-            // The generic decoder normalizes mapped-v4 addresses. Validate
-            // the original family through its protected user-buffer reader.
-            if matches!(
-                SockAddr::to_endpoint_preserving_mapped(addr, addrlen)?,
-                Endpoint::Ip(crate::net::socket::endpoint::InetEndpoint { addr: Ipv6(_), .. })
-            ) {
-                return Err(SystemError::EAFNOSUPPORT);
-            }
+    fn send_endpoint_from_user(
+        &self,
+        addr: *const SockAddr,
+        len: u32,
+    ) -> Result<Endpoint, SystemError> {
+        if self.ip_version != IpVersion::Ipv4 {
+            return SockAddr::to_endpoint(addr, len);
         }
-        Ok(())
+        // An IPv4 socket rejects AF_INET6 even for a mapped address.
+        let endpoint = SockAddr::to_endpoint_preserving_mapped(addr, len)?;
+        if matches!(
+            endpoint,
+            Endpoint::Ip(crate::net::socket::endpoint::InetEndpoint { addr: Ipv6(_), .. })
+        ) {
+            return Err(SystemError::EAFNOSUPPORT);
+        }
+        Ok(endpoint)
     }
 
     fn uses_ipv4_ifreq(&self) -> bool {
@@ -767,20 +772,15 @@ impl Socket for UdpSocket {
         Ok(Self::recv_return_len(copy_len, orig_len, flags))
     }
 
-    fn send_msg(&self, msg: &crate::net::posix::MsgHdr, flags: PMSG) -> Result<usize, SystemError> {
-        // Validate and gather iovecs
-        // TODO: Actual iovecs sends
-        let iovs = IoVecs::from_user(msg.msg_iov, msg.msg_iovlen)?;
-        let data = iovs.gather()?;
-
-        // Check if destination address is provided
-        if msg.msg_name != 0 && msg.msg_namelen > 0 {
-            // Send to specific address
-            let endpoint = SockAddr::to_endpoint(msg.msg_name as *const SockAddr, msg.msg_namelen)?;
-            self.send_to(&data, flags, endpoint)
-        } else {
-            // Send using connected endpoint
-            self.send(&data, flags)
+    fn send_msg(
+        &self,
+        msg: crate::net::socket::SendMessage<'_>,
+        flags: PMSG,
+    ) -> Result<usize, SystemError> {
+        let data = msg.gather_record()?;
+        match msg.destination {
+            Some(endpoint) => self.send_to(&data, flags, endpoint),
+            None => self.send(&data, flags),
         }
     }
 

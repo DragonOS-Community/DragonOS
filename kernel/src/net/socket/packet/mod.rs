@@ -408,8 +408,12 @@ impl Socket for PacketSocket {
     ) -> Result<usize, SystemError> {
         self.recv_packet_msg(m, f, iovs, deadline)
     }
-    fn send_msg(&self, m: &crate::net::posix::MsgHdr, f: PMSG) -> Result<usize, SystemError> {
-        self.send_packet_msg(m, f)
+    fn send_msg(
+        &self,
+        msg: crate::net::socket::SendMessage<'_>,
+        f: PMSG,
+    ) -> Result<usize, SystemError> {
+        self.send_packet_msg(msg, f)
     }
     fn epoll_items(&self) -> &EPollItems {
         &self.epoll_items

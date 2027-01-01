@@ -1,7 +1,6 @@
 use crate::net::socket::timeout::SocketTimeout;
 use crate::{
     filesystem::epoll::{event_poll::EventPoll, EPollEventType},
-    filesystem::vfs::iov::IoVecs,
     filesystem::vfs::{
         fasync::{FAsyncItems, FASYNC_POLL_IN},
         vcore::generate_inode_id,
@@ -1065,20 +1064,17 @@ impl Socket for UnixDatagramSocket {
         }
     }
 
-    fn send_msg(&self, _msg: &MsgHdr, _flags: socket::PMSG) -> Result<usize, SystemError> {
-        let msg = _msg;
-
+    fn send_msg(
+        &self,
+        msg: crate::net::socket::SendMessage<'_>,
+        _flags: socket::PMSG,
+    ) -> Result<usize, SystemError> {
         // Gather payload.
-        let iovs = IoVecs::from_user(msg.msg_iov, msg.msg_iovlen)?;
-        let buf = iovs.gather()?;
+        let buf = msg.gather_record()?;
 
         // Resolve destination.
-        let connected_send = msg.msg_name == 0;
-        let target_addr = if !connected_send {
-            let endpoint = crate::net::posix::SockAddr::to_endpoint(
-                msg.msg_name as *const crate::net::posix::SockAddr,
-                msg.msg_namelen,
-            )?;
+        let connected_send = msg.destination.is_none();
+        let target_addr = if let Some(endpoint) = msg.destination {
             let unix_endpoint = UnixEndpoint::try_from(endpoint)?;
             unix_endpoint.connect_in(&self.netns, UnixSocketType::Datagram)?
         } else {

@@ -35,7 +35,6 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering
 use inner::{Connected, Init, Inner, ListenerConfig, StreamReadOutcome};
 use system_error::SystemError;
 
-use crate::filesystem::vfs::iov::IoVecs;
 use crate::net::socket::unix::{nobody_ucred, write_peercred_option, SocketCred, UCred};
 use crate::process::namespace::net_namespace::NetNamespace;
 use crate::process::ProcessManager;
@@ -1428,17 +1427,22 @@ impl Socket for UnixStreamSocket {
         result.map(|(n, _, _)| n)
     }
 
-    fn send_msg(&self, _msg: &MsgHdr, _flags: socket::PMSG) -> Result<usize, SystemError> {
-        let msg = _msg;
-
-        if msg.msg_name != 0 {
+    fn send_msg(
+        &self,
+        msg: crate::net::socket::SendMessage<'_>,
+        _flags: socket::PMSG,
+    ) -> Result<usize, SystemError> {
+        if msg.destination.is_some() {
             // Connected SOCK_STREAM does not accept a destination address.
             return Err(SystemError::EISCONN);
         }
 
         // Gather payload from user iovecs.
-        let iovs = IoVecs::from_user(msg.msg_iov, msg.msg_iovlen)?;
-        let buf = iovs.gather()?;
+        let buf = if self.is_seqpacket {
+            msg.gather_record()?
+        } else {
+            msg.iovs.gather()?
+        };
 
         // Send/timeout semantics must match send(2), including EMSGSIZE checks.
 

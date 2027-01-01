@@ -15,7 +15,6 @@ use system_error::SystemError;
 use crate::filesystem::epoll::{event_poll::EventPoll, EPollEventType};
 use crate::filesystem::vfs::{
     fasync::{fasync_band_from_epoll, FAsyncItems},
-    iov::IoVecs,
     vcore::generate_inode_id,
     InodeId,
 };
@@ -1433,9 +1432,12 @@ impl Socket for VsockStreamSocket {
     }
 
     /// `sendmsg` 实现：先 gather iovec，再复用 `send`。
-    fn send_msg(&self, msg: &crate::net::posix::MsgHdr, flags: PMSG) -> Result<usize, SystemError> {
-        let iovs = IoVecs::from_user(msg.msg_iov, msg.msg_iovlen)?;
-        let data = iovs.gather()?;
+    fn send_msg(
+        &self,
+        msg: crate::net::socket::SendMessage<'_>,
+        flags: PMSG,
+    ) -> Result<usize, SystemError> {
+        let data = msg.iovs.gather()?;
         self.send(&data, flags)
     }
 

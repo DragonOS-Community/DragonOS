@@ -30,7 +30,7 @@ pub enum RecvFromAddrBehavior {
     Ignore,
 }
 
-pub use base::Socket;
+pub use base::{SendMessage, Socket};
 
 pub use family::AddressFamily;
 pub use posix::IpOption;

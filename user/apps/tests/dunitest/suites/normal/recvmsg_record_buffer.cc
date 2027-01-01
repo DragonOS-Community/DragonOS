@@ -39,6 +39,40 @@ class MessageBatch : public testing::Test {
     mmsghdr* batch_ = nullptr;
 };
 
+TEST(SendBatch, StreamShortWriteStopsBatch) {
+    int pair[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    int size = 4096;
+    EXPECT_EQ(0, setsockopt(pair[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)));
+    std::vector<char> data(512 * 1024, 'x');
+    iovec parts[] = {{data.data(), 1}, {data.data() + 1, data.size() - 1}};
+    mmsghdr batch[3]{};
+    batch[1].msg_hdr.msg_iov = parts;
+    batch[1].msg_hdr.msg_iovlen = 2;
+    batch[2].msg_len = 123;
+    // A complete empty write can advance the batch, a partial write cannot.
+    EXPECT_EQ(2, sendmmsg(pair[0], batch, 3, MSG_DONTWAIT | MSG_NOSIGNAL));
+    EXPECT_GT(batch[1].msg_len, 0u);
+    EXPECT_LT(batch[1].msg_len, data.size());
+    EXPECT_EQ(123u, batch[2].msg_len);
+    close(pair[0]);
+    close(pair[1]);
+}
+
+TEST_F(MessageBatch, IncompleteDatagramIsNotPublished) {
+    pages_ = mmap(nullptr, 2 * page_, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(MAP_FAILED, pages_);
+    char byte = 'x';
+    iovec parts[] = {{&byte, 1}, {pages_, 1}};
+    msghdr msg{};
+    msg.msg_iov = parts;
+    msg.msg_iovlen = 2;
+    EXPECT_EQ(-1, sendmsg(pair_[0], &msg, 0));
+    EXPECT_EQ(EFAULT, errno);
+    EXPECT_EQ(-1, recv(pair_[1], &byte, 1, MSG_DONTWAIT));
+    EXPECT_EQ(EAGAIN, errno);
+}
+
 TEST_F(MessageBatch, LaterHeaderFaultKeepsTheSentPrefix) {
     ASSERT_NO_FATAL_FAILURE(GuardSecondEntry(0));
     char data = 'a';

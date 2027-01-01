@@ -3,8 +3,6 @@ use core::sync::atomic::Ordering;
 use smoltcp::wire::{IpAddress, IpProtocol, IpVersion, Ipv4Packet};
 use system_error::SystemError;
 
-use crate::filesystem::vfs::iov::IoVecs;
-use crate::net::posix::SockAddr;
 use crate::net::socket::endpoint::Endpoint;
 use crate::net::socket::unix::utils::{cmsg_align, Cmsghdr};
 use crate::net::socket::utils::IPV4_MIN_HEADER_LEN;
@@ -514,26 +512,18 @@ impl RawSocket {
 
     pub fn send_msg(
         &self,
-        msg: &crate::net::posix::MsgHdr,
+        msg: crate::net::socket::SendMessage<'_>,
         flags: PMSG,
     ) -> Result<usize, SystemError> {
-        // Gather payload.
-        let iovs = IoVecs::from_user(msg.msg_iov, msg.msg_iovlen)?;
-        let buf = iovs.gather()?;
-
-        // Parse destination address if provided.
+        let buf = msg.gather_record()?;
         let mut scope_oif = None;
-        let mut to_ip: Option<IpAddress> = if msg.msg_name == 0 {
-            None
-        } else {
-            let ep = SockAddr::to_endpoint(msg.msg_name as *const SockAddr, msg.msg_namelen)?;
-            match ep {
-                Endpoint::Ip(ip) => {
-                    scope_oif = ip.scope_oif();
-                    Some(ip.addr)
-                }
-                _ => return Err(SystemError::EAFNOSUPPORT),
+        let mut to_ip = match msg.destination {
+            None => None,
+            Some(Endpoint::Ip(ip)) => {
+                scope_oif = ip.scope_oif();
+                Some(ip.addr)
             }
+            Some(_) => return Err(SystemError::EAFNOSUPPORT),
         };
 
         // Clone current options and apply per-send overrides from cmsgs.

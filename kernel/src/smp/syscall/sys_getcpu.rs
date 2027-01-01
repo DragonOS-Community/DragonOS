@@ -8,9 +8,10 @@ use system_error::SystemError;
 
 use crate::arch::interrupt::TrapFrame;
 use crate::arch::syscall::nr::SYS_GETCPU;
+use crate::mm::VirtAddr;
 use crate::smp::core::smp_get_processor_id;
 use crate::syscall::table::{FormattedSyscallParam, Syscall};
-use crate::syscall::user_access::UserBufferWriter;
+use crate::syscall::user_access::write_one_to_user_protected;
 
 pub struct SysGetcpu;
 
@@ -19,39 +20,25 @@ impl Syscall for SysGetcpu {
         3
     }
 
-    fn handle(&self, args: &[usize], frame: &mut TrapFrame) -> Result<usize, SystemError> {
-        let cpu_ptr = args[0] as *mut u32;
-        let node_ptr = args[1] as *mut u32;
-        let _cache_ptr = args[2] as *mut u8;
-
-        // 获取当前 CPU ID
-        let cpu_id = smp_get_processor_id();
-        let cpu_num = cpu_id.data();
-
-        // 如果需要返回 CPU 编号
-        if !cpu_ptr.is_null() {
-            // 验证用户空间指针并写入数据
-            let mut writer = UserBufferWriter::new(
-                cpu_ptr as *mut u8,
-                core::mem::size_of::<u32>(),
-                frame.is_from_user(),
-            )?;
-            writer.copy_one_to_user(&cpu_num, 0)?;
+    fn handle(&self, args: &[usize], _frame: &mut TrapFrame) -> Result<usize, SystemError> {
+        let cpu = args[0];
+        let node = args[1];
+        // Linux attempts both optional stores in order, even if the first faults.
+        // SAFETY: both outputs are initialized u32 values. The scalar helper
+        // checks the user range and protects each copy with the exception table.
+        let mut fault = false;
+        unsafe {
+            if cpu != 0 {
+                let id = smp_get_processor_id().data();
+                fault = write_one_to_user_protected(VirtAddr::new(cpu), &id).is_err();
+            }
+            if node != 0 {
+                fault |= write_one_to_user_protected(VirtAddr::new(node), &0u32).is_err();
+            }
         }
-
-        // 如果需要返回 NUMA 节点编号
-        if !node_ptr.is_null() {
-            // DragonOS 不支持 NUMA，所有 CPU 都在节点 0
-            let mut writer = UserBufferWriter::new(
-                node_ptr as *mut u8,
-                core::mem::size_of::<u32>(),
-                frame.is_from_user(),
-            )?;
-            writer.copy_one_to_user(&0u32, 0)?; // 固定返回节点 0
+        if fault {
+            return Err(SystemError::EFAULT);
         }
-
-        // 第三个参数 cache 在 Linux 中也未使用，直接忽略
-
         Ok(0)
     }
 

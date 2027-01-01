@@ -26,7 +26,7 @@ TEST(MountCachedLookup, ContendedIdentityLocksReturnBeforeUnlockAndPreserveIdent
     ASSERT_EQ(0, close(fd));
     for (const char* key : {"status", "warm_identity", "registry", "children", "namespace", "state", "wrapper", "fsnotify_birth", "device",
                             "idmap", "ordinary_wait", "projection_rebirth", "alias_rebirth", "retirement", "deferred_weak",
-                            "periodic_cleanup", "retry_identity", "namespace_identity"}) {
+                            "periodic_cleanup", "mount_registry", "retry_identity", "namespace_identity"}) {
         EXPECT_NE(std::string::npos, report.find(std::string(key) + "=ok\n")) << report;
     }
 }

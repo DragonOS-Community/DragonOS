@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -282,6 +283,38 @@ TEST(OverlayFsAppend, ZeroLengthWriteAfterReopenReturns) {
         return close(append_fd) == 0 && ok;
     }));
     EXPECT_EQ("data!", read_file(path));
+}
+
+TEST(OverlayFsAppend, VectorFaultAppendsOnlyTheReadablePrefix) {
+    OverlayAppendEnv env("overlay_append_prefix");
+    ASSERT_TRUE(env.setup()) << strerror(errno);
+    const std::string path = join_path(env.merged, "file");
+    int fd = open(path.c_str(), O_CREAT | O_RDWR | O_APPEND, 0644);
+    ASSERT_GE(fd, 0) << strerror(errno);
+
+    const size_t page = sysconf(_SC_PAGESIZE);
+    void* hole = mmap(nullptr, page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(MAP_FAILED, hole);
+    EXPECT_EQ(-1, write(fd, hole, page));
+    EXPECT_EQ(EFAULT, errno);
+    EXPECT_EQ(0, lseek(fd, 0, SEEK_CUR));
+
+    // Fault within the first batch, at the next batch, and after one more byte.
+    off_t offset = 0;
+    for (size_t len : {3u, 65536u, 65537u}) {
+        SCOPED_TRACE(len);
+        std::string prefix(len, 'a');
+        prefix.back() = 'z';
+        iovec parts[] = {{prefix.data(), len}, {hole, page}};
+        EXPECT_EQ(static_cast<ssize_t>(len), writev(fd, parts, 2));
+        EXPECT_EQ(offset + static_cast<off_t>(len), lseek(fd, 0, SEEK_CUR));
+        std::string contents(len + 1, '\0');
+        EXPECT_EQ(static_cast<ssize_t>(len), pread(fd, contents.data(), contents.size(), offset));
+        EXPECT_EQ(0, memcmp(prefix.data(), contents.data(), len));
+        offset += len;
+    }
+    EXPECT_EQ(0, munmap(hole, page));
+    EXPECT_EQ(0, close(fd));
 }
 
 TEST(OverlayFsAppend, PwriteStillAppendsWithoutChangingFilePosition) {

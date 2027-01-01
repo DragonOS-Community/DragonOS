@@ -3,6 +3,7 @@
 
 use alloc::{sync::Arc, vec::Vec};
 use core::mem;
+use system_error::SystemError;
 
 use crate::mm::allocator::heap::{self, AllocationCharge};
 use crate::{
@@ -11,6 +12,7 @@ use crate::{
         object::{ObjectAccount, ObjectCharge},
     },
     mm::allocation::MemoryAllocationError,
+    syscall::user_buffer::UserBuffer,
 };
 
 pub(super) struct WriteBuffer {
@@ -24,6 +26,45 @@ impl WriteBuffer {
             storage: Vec::new(),
             charge: None,
         }
+    }
+
+    /// Return the publishable prefix with its allocation charge still attached.
+    pub(super) fn from_user_prefix(
+        reader: &UserBuffer<'_>,
+        creator: &Arc<ObjectAccount>,
+        len: usize,
+    ) -> Result<Self, MemoryAllocationError> {
+        let mut scratch = Self::new();
+        let batch = len.min(super::USER_WRITE_CHUNK);
+        scratch.try_reserve(creator, batch)?;
+        scratch.resize(batch);
+
+        let mut buffer = Self::new();
+        while buffer.bytes().len() < len {
+            let offset = buffer.bytes().len();
+            let want = batch.min(len - offset);
+            let copied =
+                match reader.read_prefix_from_user(offset, &mut scratch.bytes_mut()[..want]) {
+                    Ok(n) => n,
+                    Err(SystemError::EFAULT) if offset != 0 => break,
+                    Err(error) => return Err(error.into()),
+                };
+            // A complete or short first copy needs no second allocation.
+            if offset == 0 && (copied == len || copied < want) {
+                scratch.resize(copied);
+                return Ok(scratch);
+            }
+            // Allocation failure cannot count as a short write before publication.
+            buffer.try_reserve(
+                creator,
+                offset.checked_add(copied).ok_or(SystemError::ENOMEM)?,
+            )?;
+            buffer.extend(&scratch.bytes()[..copied]);
+            if copied < want {
+                break;
+            }
+        }
+        Ok(buffer)
     }
 
     pub(super) fn try_reserve(

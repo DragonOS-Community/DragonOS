@@ -50,6 +50,7 @@ impl Syscall for SysSpliceHandle {
             .fd_table()
             .get_pair(fd_in, fd_out)
             .ok_or(SystemError::EBADF)?;
+        let (mode_in, mode_out) = transfer_offset::modes(&file_in, &file_out)?;
         let in_is_pipe = file_in.file_type() == FileType::Pipe;
         let out_is_pipe = file_out.file_type() == FileType::Pipe;
         // Linux __do_splice rejects offsets on pipes without reading them.
@@ -58,9 +59,7 @@ impl Syscall for SysSpliceHandle {
         }
         let output = transfer_offset::read(off_out_ptr)?;
         let input = transfer_offset::read(off_in_ptr)?;
-        if !file_in.mode().contains(FileMode::FMODE_READ)
-            || !file_out.mode().contains(FileMode::FMODE_WRITE)
-        {
+        if !mode_in.contains(FileMode::FMODE_READ) || !mode_out.contains(FileMode::FMODE_WRITE) {
             return Err(SystemError::EBADF);
         }
         if !in_is_pipe && !out_is_pipe {
@@ -69,7 +68,7 @@ impl Syscall for SysSpliceHandle {
         if in_is_pipe
             && !out_is_pipe
             && (file_out.flags().contains(FileFlags::O_APPEND)
-                || (output.is_some() && !file_out.mode().contains(FileMode::FMODE_PWRITE)))
+                || (output.is_some() && !mode_out.contains(FileMode::FMODE_PWRITE)))
         {
             return Err(SystemError::EINVAL);
         }

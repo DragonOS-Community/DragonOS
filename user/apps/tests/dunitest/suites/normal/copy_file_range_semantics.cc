@@ -80,6 +80,11 @@ TEST_F(CopyFileRangeSemantics, DescriptorAndOffsetChecksPrecedeFlags) {
     ASSERT_GT(size, 0);
     void* unreadable = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     ASSERT_NE(MAP_FAILED, unreadable);
+    int path = open((a + "/source").c_str(), O_PATH);
+    ASSERT_GE(path, 0);
+    EXPECT_EQ(-1, syscall(SYS_copy_file_range, source, unreadable, path, nullptr, 1, 0));
+    EXPECT_EQ(EBADF, errno);
+    close(path);
     off_t negative = -1;
     EXPECT_EQ(-1, syscall(SYS_copy_file_range, source, &negative, target, unreadable, 1, 1));
     EXPECT_EQ(EFAULT, errno);

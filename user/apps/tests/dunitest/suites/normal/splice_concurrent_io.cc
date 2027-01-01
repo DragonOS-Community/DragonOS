@@ -211,6 +211,11 @@ TEST(SpliceConcurrentIo, DescriptorAndPipeChecksPrecedeOffsetReads) {
     auto* offset = static_cast<loff_t*>(unreadable);
     int fds[2];
     ASSERT_EQ(0, pipe(fds));
+    int path = open("/tmp", O_PATH);
+    ASSERT_GE(path, 0);
+    EXPECT_EQ(-1, splice(path, offset, fds[1], nullptr, 1, 0));
+    EXPECT_EQ(EBADF, errno);
+    close(path);
     EXPECT_EQ(-1, splice(-1, offset, fds[1], nullptr, 1, 0));
     EXPECT_EQ(EBADF, errno);
     EXPECT_EQ(-1, splice(fds[0], offset, fds[1], nullptr, 1, 0));

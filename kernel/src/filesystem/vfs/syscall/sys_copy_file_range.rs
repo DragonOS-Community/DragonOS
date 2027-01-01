@@ -86,12 +86,13 @@ fn do_copy_file_range(
         .get_pair(fd_in, fd_out)
         .ok_or(SystemError::EBADF)?;
 
+    let (mode_in, mode_out) = transfer_offset::modes(&in_file, &out_file)?;
     let input = transfer_offset::read(off_in_ptr)?;
     let output = transfer_offset::read(off_out_ptr)?;
     if flags != 0 {
         return Err(SystemError::EINVAL);
     }
-    generic_file_rw_checks(&in_file, &out_file)?;
+    generic_file_rw_checks(&in_file, &out_file, mode_in, mode_out)?;
     check_copy_filesystem(&in_file, &out_file)?;
     // Linux checks unsigned position + count for wrap before rejecting
     // negative signed offsets. Keep the bit pattern until both checks run.
@@ -110,7 +111,12 @@ fn do_copy_file_range(
 }
 
 /// 通用文件读写检查（参考 Linux generic_file_rw_checks）
-fn generic_file_rw_checks(file_in: &Arc<File>, file_out: &Arc<File>) -> Result<(), SystemError> {
+fn generic_file_rw_checks(
+    file_in: &Arc<File>,
+    file_out: &Arc<File>,
+    mode_in: FileMode,
+    mode_out: FileMode,
+) -> Result<(), SystemError> {
     let input = file_in.file_type();
     let output = file_out.file_type();
 
@@ -125,13 +131,11 @@ fn generic_file_rw_checks(file_in: &Arc<File>, file_out: &Arc<File>) -> Result<(
     }
 
     // 检查源文件读权限
-    let mode_in = file_in.mode();
     if !mode_in.contains(FileMode::FMODE_READ) {
         return Err(SystemError::EBADF);
     }
 
     // 检查目标文件写权限
-    let mode_out = file_out.mode();
     if !mode_out.contains(FileMode::FMODE_WRITE) {
         return Err(SystemError::EBADF);
     }

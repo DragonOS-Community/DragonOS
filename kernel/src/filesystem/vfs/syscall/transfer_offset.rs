@@ -1,6 +1,17 @@
 //! Explicit file positions for splice and copy_file_range.
+use super::super::file::{File, FileMode};
 use crate::syscall::user_access::{UserBufferReader, UserBufferWriter};
 use system_error::SystemError;
+
+// Like Linux fdget, reject path-only descriptors before accessing offsets.
+// Reuse the mode snapshots for the later access checks.
+pub(super) fn modes(input: &File, output: &File) -> Result<(FileMode, FileMode), SystemError> {
+    let modes = (input.mode(), output.mode());
+    if (modes.0 | modes.1).contains(FileMode::FMODE_PATH) {
+        return Err(SystemError::EBADF);
+    }
+    Ok(modes)
+}
 
 // Copy before interpreting the value. Each syscall defines the ordering of
 // descriptor, user memory, flag and file checks.

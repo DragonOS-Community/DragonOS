@@ -53,6 +53,13 @@ pub(crate) use recovery::{CompactionSnapshot, DmaAllocationFailure, DmaRecoveryZ
 pub(crate) trait BuddyBootSource {
     unsafe fn usage(&self) -> PageFrameUsage;
     unsafe fn allocate_exact(&mut self, count: PageFrameCount) -> Option<PhysAddr>;
+    /// A failed multi-page attempt must leave every frame available.
+    unsafe fn allocate_index(&mut self, pages: usize) -> Option<PhysAddr> {
+        if pages != 1 {
+            return None;
+        }
+        self.allocate_exact(PageFrameCount::ONE)
+    }
     fn remaining(&self, areas: &mut [PhysMemoryArea]) -> Option<(usize, usize)>;
 }
 
@@ -68,6 +75,10 @@ impl<A: MemoryManagementArch> BuddyBootSource for BumpAllocator<A> {
 
     fn remaining(&self, areas: &mut [PhysMemoryArea]) -> Option<(usize, usize)> {
         self.remain_areas(areas)
+    }
+
+    unsafe fn allocate_index(&mut self, pages: usize) -> Option<PhysAddr> {
+        self.allocate_prefix(PageFrameCount::new(pages))
     }
 }
 
@@ -662,9 +673,8 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
         let metadata_pages = bytes.checked_add(A::PAGE_SIZE - 1)? / A::PAGE_SIZE;
         let metadata_pages = metadata_pages.max(1);
         let storage = source.allocate_exact(PageFrameCount::new(metadata_pages))?;
-        let free_index = FreeIndex::<A>::initialize(&RES_AREAS[..count], || {
-            source.allocate_exact(PageFrameCount::ONE)
-        })?;
+        let free_index =
+            FreeIndex::<A>::initialize(&RES_AREAS[..count], |pages| source.allocate_index(pages))?;
         let (count, offset) = source.remaining(&mut RES_AREAS)?;
         let count = PlacementMap::normalize::<A>(&mut RES_AREAS[..count], offset)?;
         let remain_areas = &RES_AREAS[..count];

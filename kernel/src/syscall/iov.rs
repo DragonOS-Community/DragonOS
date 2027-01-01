@@ -168,12 +168,9 @@ impl IoVecs {
 
     /// Materialize only the request admitted by the File write policy.
     pub fn gather_prefix(&self, limit: usize) -> Result<Vec<u8>, SystemError> {
-        const GATHER_SCRATCH_LEN: usize = 64 * 1024;
+        const COPY_CHUNK: usize = 64 * 1024;
 
         let mut buf = Vec::new();
-        let mut scratch = Vec::new();
-        let mut read_any = false;
-
         for iov in self.iter() {
             if buf.len() == limit {
                 break;
@@ -183,46 +180,26 @@ impl IoVecs {
                 continue;
             }
             let base = VirtAddr::new(iov.iov_base);
-            // 检查从 iov_base 开始有多少 bytes 在 vma 内部且实际可以访问
-            let accessible = user_accessible_len(base, len, false /* read */);
-
-            // 如果一个字节都不能访问
-            if accessible == 0 {
-                if !read_any {
-                    return Err(SystemError::EFAULT);
-                }
-                return Ok(buf);
+            let accessible = user_accessible_len(base, len, false);
+            if accessible == 0 && buf.is_empty() {
+                return Err(SystemError::EFAULT);
             }
 
-            let mut copied = 0usize;
+            let mut copied = 0;
             while copied < accessible {
-                let want = core::cmp::min(GATHER_SCRATCH_LEN, accessible - copied);
-                if scratch.len() < want {
-                    scratch
-                        .try_reserve(want - scratch.len())
-                        .map_err(|_| SystemError::ENOMEM)?;
-                    scratch.resize(want, 0);
-                }
-
-                // 使用异常保护的拷贝，与 scatter 保持一致
-                match unsafe { copy_from_user_protected(&mut scratch[..want], base + copied) } {
-                    Ok(_) => {
-                        buf.try_reserve(want).map_err(|_| SystemError::ENOMEM)?;
-                        buf.extend_from_slice(&scratch[..want]);
-                    }
-                    Err(SystemError::EFAULT) => {
-                        // Linux: return partial data if any bytes were copied.
-                        if !read_any {
-                            return Err(SystemError::EFAULT);
-                        }
+                // Grow only by the next bounded copy. On a fault, discard the
+                // entire unfinished chunk and keep the completed prefix.
+                let want = COPY_CHUNK.min(accessible - copied);
+                let start = buf.len();
+                buf.try_reserve(want).map_err(|_| SystemError::ENOMEM)?;
+                buf.resize(start + want, 0);
+                match unsafe { copy_from_user_protected(&mut buf[start..], base + copied) } {
+                    Ok(_) => copied += want,
+                    Err(SystemError::EFAULT) if start != 0 => {
+                        buf.truncate(start);
                         return Ok(buf);
                     }
                     Err(e) => return Err(e),
-                }
-
-                copied += want;
-                if want > 0 {
-                    read_any = true;
                 }
             }
 

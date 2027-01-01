@@ -3,7 +3,6 @@ use system_error::SystemError;
 use super::socket_fd::SocketFdRef;
 use crate::arch::interrupt::TrapFrame;
 use crate::arch::syscall::nr::SYS_RECVMMSG;
-use crate::filesystem::epoll::EPollEventType;
 use crate::libs::wait_queue::{TimeoutWaker, Waiter};
 use crate::net::posix::MsgHdr;
 use crate::net::socket::PMSG;
@@ -178,9 +177,8 @@ pub(super) fn wait_readable_with_timeout(
     sock: &dyn crate::net::socket::Socket,
     deadline: Instant,
 ) -> Result<(), SystemError> {
-    let ready = EPollEventType::EPOLLIN | EPollEventType::EPOLLHUP | EPollEventType::EPOLLERR;
     loop {
-        if sock.check_io_event().intersects(ready) {
+        if sock.recv_ready() {
             return Ok(());
         }
         let remain = deadline.saturating_sub(Instant::now());
@@ -190,7 +188,7 @@ pub(super) fn wait_readable_with_timeout(
         let (waiter, waker) = Waiter::new_pair();
         sock.wait_queue().register_waker(waker.clone())?;
 
-        if sock.check_io_event().intersects(ready) {
+        if sock.recv_ready() {
             sock.wait_queue().remove_waker(&waker);
             return Ok(());
         }

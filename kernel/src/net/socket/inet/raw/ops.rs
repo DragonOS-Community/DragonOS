@@ -13,6 +13,10 @@ use super::{InetSocket, RawSocket};
 type EP = crate::filesystem::epoll::EPollEventType;
 
 impl crate::net::socket::Socket for RawSocket {
+    fn recv_ready(&self) -> bool {
+        self.can_recv()
+    }
+
     fn recv_needs_pre_wait(&self, flags: PMSG) -> bool {
         !flags.contains(PMSG::ERRQUEUE)
     }

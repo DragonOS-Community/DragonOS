@@ -669,6 +669,10 @@ impl Socket for UdpSocket {
         }
     }
 
+    fn recv_ready(&self) -> bool {
+        self.can_recv()
+    }
+
     fn recv_needs_pre_wait(&self, flags: PMSG) -> bool {
         !flags.contains(PMSG::ERRQUEUE)
     }

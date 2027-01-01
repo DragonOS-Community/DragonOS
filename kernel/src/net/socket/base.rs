@@ -208,6 +208,14 @@ pub trait Socket: PollableInode + IndexNode {
         Ok(())
     }
 
+    /// Readiness for an ordinary receive. A separate error queue can make
+    /// poll report EPOLLERR without providing an ordinary receive result.
+    fn recv_ready(&self) -> bool {
+        self.check_io_event().intersects(
+            EPollEventType::EPOLLIN | EPollEventType::EPOLLHUP | EPollEventType::EPOLLERR,
+        )
+    }
+
     /// Whether recvmmsg's initial timeout wait uses ordinary read readiness.
     /// Owners of immediate special receive sources bypass that adapter wait;
     /// their recvmsg implementation still decides errors and consumption.

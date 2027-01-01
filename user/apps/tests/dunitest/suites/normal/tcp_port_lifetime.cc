@@ -252,40 +252,79 @@ TEST_P(TcpPortLifetime, ReusePortListenerLeavesAndPortCanBeRebound) {
     EXPECT_EQ(listen(rebound.get(), 4), 0);
 }
 
-TEST_P(TcpPortLifetime, PendingChildAllowsSameOwnerListener) {
+template <class F>
+void InChild(F check) {
     const pid_t pid = fork();
     ASSERT_GE(pid, 0);
     if (pid == 0) {
-        auto check = [&] {
-            if (geteuid() == 0) {
-                ASSERT_EQ(setuid(1000), 0);
-            }
-            Fd first, second, client;
-            int enabled = 1;
-            Address addr = Loopback();
-            for (Fd* listener : {&first, &second}) {
-                ASSERT_NO_FATAL_FAILURE(Socket(*listener, 0));
-                ASSERT_EQ(setsockopt(listener->get(), SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)), 0);
-                ASSERT_EQ(bind(listener->get(), addr.ptr(), addr.length), 0) << strerror(errno);
-                ASSERT_EQ(listen(listener->get(), 4), 0);
-                if (listener == &first) {
-                    ASSERT_NO_FATAL_FAILURE(BoundAddress(first, addr));
-                    ASSERT_NO_FATAL_FAILURE(Socket(client, 0));
-                    ASSERT_EQ(connect(client.get(), addr.ptr(), addr.length), 0);
-                    pollfd ready = {first.get(), POLLIN, 0};
-                    ASSERT_EQ(poll(&ready, 1, 3000), 1);
-                    ASSERT_TRUE(ready.revents & POLLIN);
-                }
-            }
-        };
         check();
         fflush(nullptr);
-        _exit(HasFailure() ? 1 : 0);
+        _exit(testing::Test::HasFailure() ? 1 : 0);
     }
     int status = 0;
     ASSERT_EQ(waitpid(pid, &status, 0), pid);
     ASSERT_TRUE(WIFEXITED(status));
     EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
+TEST_P(TcpPortLifetime, PassiveChildAllowsSameOwnerListener) {
+    InChild([&] {
+        const bool can_change_uid = geteuid() == 0;
+        if (can_change_uid) {
+            ASSERT_EQ(seteuid(1000), 0);
+        }
+        Address addr = Loopback();
+        auto join = [&](Fd& listener) {
+            ASSERT_NO_FATAL_FAILURE(Socket(listener, 0));
+            int enabled = 1;
+            ASSERT_EQ(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)), 0);
+            ASSERT_EQ(bind(listener.get(), addr.ptr(), addr.length), 0) << strerror(errno);
+            ASSERT_EQ(listen(listener.get(), 4), 0);
+        };
+        Fd first, client, pending, accepted, after;
+        ASSERT_NO_FATAL_FAILURE(join(first));
+        ASSERT_NO_FATAL_FAILURE(BoundAddress(first, addr));
+        ASSERT_NO_FATAL_FAILURE(Socket(client, 0));
+        ASSERT_EQ(connect(client.get(), addr.ptr(), addr.length), 0);
+        pollfd ready = {first.get(), POLLIN, 0};
+        ASSERT_EQ(poll(&ready, 1, 3000), 1);
+        ASSERT_TRUE(ready.revents & POLLIN);
+        ASSERT_NO_FATAL_FAILURE(join(pending));
+        if (can_change_uid) {
+            ASSERT_EQ(seteuid(0), 0);
+            ASSERT_EQ(seteuid(1001), 0);
+            ASSERT_NO_FATAL_FAILURE(Accept(first, accepted));
+            ASSERT_EQ(seteuid(0), 0);
+            ASSERT_EQ(seteuid(1000), 0);
+            ASSERT_NO_FATAL_FAILURE(join(after));
+        }
+    });
+}
+
+TEST_P(TcpPortLifetime, AutomaticBindDoesNotJoinListenerGroup) {
+    InChild([&] {
+        ASSERT_NO_FATAL_FAILURE(IsolateLoopback());
+        Fd range;
+        range.reset(open("/proc/sys/net/ipv4/ip_local_port_range", O_WRONLY));
+        ASSERT_GE(range.get(), 0);
+        constexpr char ports[] = "48000 48001\n";
+        ASSERT_EQ(write(range.get(), ports, sizeof(ports) - 1), sizeof(ports) - 1);
+        Fd sockets[3];
+        for (int i = 0; i < 3; ++i) {
+            ASSERT_NO_FATAL_FAILURE(Socket(sockets[i], 0));
+            int enabled = 1;
+            int fd = sockets[i].get();
+            ASSERT_EQ(setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)), 0);
+            Address addr = Loopback();
+            if (i < 2) {
+                ASSERT_EQ(bind(fd, addr.ptr(), addr.length), 0);
+                ASSERT_EQ(listen(fd, 4), 0);
+            } else {
+                ASSERT_EQ(bind(fd, addr.ptr(), addr.length), -1);
+                EXPECT_EQ(errno, EADDRINUSE);
+            }
+        }
+    });
 }
 
 TEST_P(TcpPortLifetime, DisablingReusePortAfterBindDefersConflictUntilListen) {
@@ -571,18 +610,7 @@ void CheckAutomaticReuseWithoutOtherTraffic() {
 }
 
 TEST(TcpPortLifetimeNamespace, AutomaticReuseAdvancesWithoutOtherTraffic) {
-    const pid_t child = fork();
-    ASSERT_GE(child, 0);
-    if (child == 0) {
-        CheckAutomaticReuseWithoutOtherTraffic();
-        const bool failed = testing::Test::HasFailure();
-        fflush(nullptr);
-        _exit(failed ? 1 : 0);
-    }
-    int status = 0;
-    ASSERT_EQ(waitpid(child, &status, 0), child);
-    ASSERT_TRUE(WIFEXITED(status));
-    ASSERT_EQ(WEXITSTATUS(status), 0);
+    InChild(CheckAutomaticReuseWithoutOtherTraffic);
 }
 
 INSTANTIATE_TEST_SUITE_P(Loopback, TcpPortLifetime, testing::Values(AF_INET, AF_INET6),

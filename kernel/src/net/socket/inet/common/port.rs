@@ -723,6 +723,11 @@ fn bind_conflicts(
     cached: bool,
     existing: &Binding,
 ) -> bool {
+    // A matching listener group owns the admission. A passive child
+    // may have no inode yet or be accepted by a different worker UID.
+    if cached && existing.parent.is_some() {
+        return false;
+    }
     if existing.fd_bound
         && devices_overlap(device, existing.fd_device())
         && domain.overlaps(existing.domain.unwrap())
@@ -754,10 +759,6 @@ fn bind_conflicts(
                 && !(reuse.port
                     && old_reuse.port
                     && (existing.protocol == Some(State::TimeWait)
-                        // An unaccepted child has no socket inode of its own.
-                        // Linux admits the matching listener group before
-                        // walking protocol owners in inet_csk_get_port().
-                        || (cached && !existing.fd_bound && existing.parent.is_some())
                         || uid == if existing.fd_bound { existing.uid } else { 0 }));
         }
     }
@@ -1067,7 +1068,13 @@ impl PortManager {
         if mine.fd_bound || mine.tuple.is_some() {
             return Err(SystemError::EINVAL);
         }
-        let reuse = mine.reuse;
+        // Linux scans ephemeral ports with reuseport_ok=false. Publish
+        // the real socket option only after selecting a free port.
+        let reuse = TcpReuse {
+            port: port != 0 && mine.reuse.port,
+            ..mine.reuse
+        };
+        let advertise_reuseport = mine.reuse.port && connect_remote.is_none();
         let uid = mine.uid;
         let device = mine.fd_device();
         let old_port = mine.port;
@@ -1078,7 +1085,7 @@ impl PortManager {
                 uid,
                 device,
                 domain,
-                enabled: reuse.port && connect_remote.is_none(),
+                enabled: advertise_reuseport,
                 any_address: bucket.is_none(),
             };
             if !bucket.is_some_and(|bucket| {

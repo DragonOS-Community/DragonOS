@@ -84,11 +84,10 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
         zone: BuddyZone,
         order: u8,
         metadata: PhysAddr,
+        next: PhysAddr,
     ) -> bool {
         let cursor = self.reporting.cursors[zone.index()][Self::order2index(order)];
-        !cursor.is_null()
-            && (cursor == metadata
-                || Self::read_page::<PageList<A>>(metadata).report_next != metadata)
+        !cursor.is_null() && (cursor == metadata || next != metadata)
     }
 
     /// Only newly donated metadata is linked; recycled headers preserve the ring.

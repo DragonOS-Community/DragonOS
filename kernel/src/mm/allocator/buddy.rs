@@ -1161,58 +1161,58 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
             self.has_normal_memory = true;
         }
         let mut first_addr = self.class_area(zone, order, class);
-        let needs_metadata = first_addr.is_null()
-            || Self::read_page::<PageList<A>>(first_addr).entry_num == Self::BUDDY_ENTRIES;
-        if needs_metadata {
-            let empty = self.empty_area(zone, order);
-            let reused = !empty.is_null();
-            let metadata = if reused {
-                let recycled: PageList<A> = Self::read_page(empty);
-                self.set_empty_area(zone, order, recycled.next_page);
-                empty
-            } else if self.reporting.returning && !self.reporting.spare.is_null() {
-                let spare = self.reporting.spare;
-                self.reporting.spare = PhysAddr::new(0);
-                // The prepaid owner is one page, not a target-order extent.
-                // Preserve its pageblock label; retagging a live pageblock
-                // would invalidate its existing low-order class chains.
-                let placement = self.placement.get::<A>(spare);
-                self.prepare_metadata_page(spare, MIN_ORDER as u8, placement);
-                spare
-            } else if !first_addr.is_null() && order as usize > MIN_ORDER {
-                // An already full same-class head proves this exact source
-                // exists. Preserve the incoming outside sibling as a whole;
-                // do not call the general allocator or search higher orders.
-                let source = self.take_entry(zone, order, class, first_addr, None);
-                self.prepare_metadata_page(source, order, class);
-                self.split_remainder(zone, source, order, MIN_ORDER as u8, class);
-                first_addr = self.class_area(zone, order, class);
-                source
+        let existing = (!first_addr.is_null()).then(|| Self::read_page::<PageList<A>>(first_addr));
+        let mut head =
+            if let Some(head) = existing.filter(|head| head.entry_num != Self::BUDDY_ENTRIES) {
+                head
             } else {
-                // A new class may have no source and no shared spare. The
-                // incoming extent terminates self-hosting without recursion
-                // to the same or any higher order.
-                self.prepare_metadata_page(base, order, class);
-                let report_next = self.link_reporting_metadata(zone, order, base);
-                let mut header = PageList::new(0, PhysAddr::new(0)).with_order(order);
+                let empty = self.empty_area(zone, order);
+                let mut recycled_next = None;
+                let metadata = if !empty.is_null() {
+                    let recycled: PageList<A> = Self::read_page(empty);
+                    recycled_next = Some(recycled.report_next);
+                    self.set_empty_area(zone, order, recycled.next_page);
+                    empty
+                } else if self.reporting.returning && !self.reporting.spare.is_null() {
+                    let spare = self.reporting.spare;
+                    self.reporting.spare = PhysAddr::new(0);
+                    // The prepaid owner is one page, not a target-order extent.
+                    // Preserve its pageblock label; retagging a live pageblock
+                    // would invalidate its existing low-order class chains.
+                    let placement = self.placement.get::<A>(spare);
+                    self.prepare_metadata_page(spare, MIN_ORDER as u8, placement);
+                    spare
+                } else if !first_addr.is_null() && order as usize > MIN_ORDER {
+                    // An already full same-class head proves this exact source
+                    // exists. Preserve the incoming outside sibling as a whole;
+                    // do not call the general allocator or search higher orders.
+                    let source = self.take_entry(zone, order, class, first_addr, None);
+                    self.prepare_metadata_page(source, order, class);
+                    self.split_remainder(zone, source, order, MIN_ORDER as u8, class);
+                    first_addr = self.class_area(zone, order, class);
+                    source
+                } else {
+                    // A new class may have no source and no shared spare. The
+                    // incoming extent terminates self-hosting without recursion
+                    // to the same or any higher order.
+                    self.prepare_metadata_page(base, order, class);
+                    let report_next = self.link_reporting_metadata(zone, order, base);
+                    let mut header = PageList::new(0, PhysAddr::new(0)).with_order(order);
+                    header.report_next = report_next;
+                    Self::write_page(base, header);
+                    self.set_empty_area(zone, order, base);
+                    self.split_remainder(zone, base, order, MIN_ORDER as u8, class);
+                    return;
+                };
+                let report_next = recycled_next
+                    .filter(|&next| self.reporting_metadata_linked(zone, order, metadata, next))
+                    .unwrap_or_else(|| self.link_reporting_metadata(zone, order, metadata));
+                let mut header = PageList::new(0, first_addr).with_order(order);
                 header.report_next = report_next;
-                Self::write_page(base, header);
-                self.set_empty_area(zone, order, base);
-                self.split_remainder(zone, base, order, MIN_ORDER as u8, class);
-                return;
+                self.set_class_area(zone, order, class, metadata);
+                first_addr = metadata;
+                header
             };
-            let report_next = if reused && self.reporting_metadata_linked(zone, order, metadata) {
-                Self::read_page::<PageList<A>>(metadata).report_next
-            } else {
-                self.link_reporting_metadata(zone, order, metadata)
-            };
-            let mut header = PageList::new(0, first_addr).with_order(order);
-            header.report_next = report_next;
-            Self::write_page(metadata, header);
-            self.set_class_area(zone, order, class, metadata);
-            first_addr = metadata;
-        }
-        let mut head: PageList<A> = Self::read_page(first_addr);
         assert!(head.entry_num < Self::BUDDY_ENTRIES);
         A::write(Self::entry_virt_addr(first_addr, head.entry_num), base);
         head.entry_num += 1;

@@ -3632,19 +3632,9 @@ impl File {
                 }
                 Err(error) => return Err(error),
             };
-            match ctx.fill_dir(name, next_cookie, ino, d_type) {
-                Ok(_) => {
-                    state.next_index += 1;
-                    self.offset.store(next_cookie, Ordering::SeqCst);
-                }
-                Err(SystemError::EINVAL) => {
-                    return Ok(());
-                }
-                Err(e) => {
-                    ctx.error = Some(e.clone());
-                    return Err(e);
-                }
-            }
+            ctx.fill_dir(name, next_cookie, ino, d_type)?;
+            state.next_index += 1;
+            self.offset.store(next_cookie, Ordering::SeqCst);
         }
         return Ok(());
     }

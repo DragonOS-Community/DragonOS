@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
@@ -511,6 +512,70 @@ TEST_F(SharedFilePosition, EmptyPipeSpliceDoesNotHoldOutputPositionWhileWaiting)
     close(pipe_fds[0]);
     close(pipe_fds[1]);
 }
+TEST(DirectoryRecords, CountCheckedWhenEmitting) {
+    constexpr int calls[] = {
+        SYS_getdents64,
+#ifdef SYS_getdents
+        SYS_getdents,
+#endif
+    };
+    char path[] = "/tmp/dir-count-XXXXXX";
+    ASSERT_NE(nullptr, mkdtemp(path));
+    for (int nr : calls) {
+        SCOPED_TRACE(nr);
+        char buffer[128];
+        EXPECT_EQ(-1, syscall(nr, -1, buffer, 0));
+        EXPECT_EQ(EBADF, errno);
+        int dir = open(path, O_RDONLY | O_DIRECTORY);
+        ASSERT_GE(dir, 0);
+        EXPECT_EQ(-1, syscall(nr, dir, buffer, 0));
+        EXPECT_EQ(EINVAL, errno);
+        EXPECT_EQ(-1, syscall(nr, dir, buffer, 0x80000000u));
+        EXPECT_EQ(EINVAL, errno);
+        // One entry fits. The next call must still return the other entry.
+        EXPECT_EQ(24, syscall(nr, dir, buffer, 24));
+        EXPECT_EQ(24, syscall(nr, dir, buffer, sizeof(buffer)));
+        EXPECT_EQ(0, syscall(nr, dir, buffer, 0));
+        EXPECT_EQ(0, syscall(nr, dir, nullptr, sizeof(buffer)));
+        close(dir);
+    }
+    rmdir(path);
+}
+
+#ifdef SYS_getdents
+TEST(DirectoryRecords, LegacyTypeFollowsTerminatedName) {
+    char path[] = "/tmp/dir-type-XXXXXX";
+    ASSERT_NE(nullptr, mkdtemp(path));
+    int dir = open(path, O_RDONLY | O_DIRECTORY);
+    ASSERT_GE(dir, 0);
+    int fd = openat(dir, "abcde", O_CREAT | O_WRONLY, 0600);
+    ASSERT_GE(fd, 0);
+    close(fd);
+    char buffer[128];
+    // Five name bytes and a terminator end exactly on an alignment boundary.
+    long n = syscall(SYS_getdents, dir, buffer, sizeof(buffer));
+    ASSERT_GT(n, 0);
+    bool found = false;
+    for (long at = 0; at < n;) {
+        ASSERT_GE(n - at, 24);
+        uint16_t len;
+        memcpy(&len, buffer + at + 16, sizeof(len));
+        ASSERT_GE(len, 24);
+        ASSERT_LE(len, n - at);
+        if (memcmp(buffer + at + 18, "abcde", 6) == 0) {
+            EXPECT_EQ(32, len);
+            EXPECT_EQ(DT_REG, buffer[at + len - 1]);
+            found = true;
+        }
+        at += len;
+    }
+    EXPECT_TRUE(found);
+    unlinkat(dir, "abcde", 0);
+    close(dir);
+    rmdir(path);
+}
+#endif
+
 TEST_F(SharedFilePosition, SharedDirectoryIterationKeepsOneCoherentCursor) {
     constexpr size_t kEntries = 32;
     struct Directory {

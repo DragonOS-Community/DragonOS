@@ -47,10 +47,10 @@ use crate::{
         casting::DowncastArc,
         mutex::{Mutex, MutexGuard},
     },
-    mm::{fault::PageFaultMessage, VirtRegion, VmFaultReason, VmFlags},
+    mm::{fault::PageFaultMessage, VirtAddr, VirtRegion, VmFaultReason, VmFlags},
     net::socket::Socket,
     process::ProcessManager,
-    syscall::user_buffer::UserBuffer,
+    syscall::{user_access::copy_to_user_protected, user_buffer::UserBuffer},
     time::PosixTimeSpec,
 };
 
@@ -4501,32 +4501,27 @@ define_filesystem_maker_slice!(FSMAKER);
 /// Dirent 格式类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirentFormat {
-    /// 旧格式 getdents (linux_dirent)，不包含 d_type 字段
+    /// The legacy ABI places d_type in the last byte of the aligned record.
     Getdents,
-    /// 新格式 getdents64 (linux_dirent64)，包含 d_type 字段
+    /// The 64-bit ABI places d_type immediately before the name.
     Getdents64,
 }
 
-/// # 批量填充Dirent时的上下文Add commentMore actions
-/// linux语义是通过getdents_callback *类型来实现类似链表的迭代填充，这里考虑通过填充传入的缓冲区来实现
-pub struct FilldirContext<'a> {
-    user_buf: UserBuffer<'a>,
+/// Output state shared by both directory entry layouts for one syscall.
+pub struct FilldirContext {
+    user_buf: VirtAddr,
     current_pos: usize,
     remain_size: usize,
-    error: Option<SystemError>,
     format: DirentFormat,
-    // Reuse one record buffer for this syscall, without retaining directory data.
     dirent_data: Vec<u8>,
 }
 
-impl<'a> FilldirContext<'a> {
-    pub fn new(user_buf: UserBuffer<'a>, format: DirentFormat) -> Self {
-        let len = user_buf.len();
+impl FilldirContext {
+    pub fn new(user_buf: VirtAddr, len: usize, format: DirentFormat) -> Self {
         Self {
             remain_size: len,
             user_buf,
             current_pos: 0,
-            error: None,
             format,
             dirent_data: Vec::new(),
         }
@@ -4546,97 +4541,31 @@ impl<'a> FilldirContext<'a> {
         ino: u64,
         d_type: u8,
     ) -> Result<(), SystemError> {
-        let name_len = name.len();
-        let name_bytes = name;
-
-        // 根据格式计算基础结构大小
-        // linux_dirent (旧格式): d_ino(8) + d_off(8) + d_reclen(2) = 18 bytes
-        // linux_dirent64 (新格式): d_ino(8) + d_off(8) + d_reclen(2) + d_type(1) = 19 bytes
-        let base_size = match self.format {
-            DirentFormat::Getdents => 18,   // d_ino + d_off + d_reclen
-            DirentFormat::Getdents64 => 19, // d_ino + d_off + d_reclen + d_type
-        };
-
-        // 计算总长度：基础结构 + 文件名 + null terminator
-        let total_size = base_size + name_len + 1;
-
-        // 对齐到 8 字节（Linux 要求 d_reclen 必须是 8 的倍数）
-        const ALIGN: usize = 8;
-        let align_up = |len: usize| -> usize { (len + ALIGN - 1) & !(ALIGN - 1) };
-        let align_up_reclen = align_up(total_size);
-
-        // 检查缓冲区空间是否足够
-        if align_up_reclen > self.remain_size {
-            self.error = Some(SystemError::EINVAL);
+        // Both layouts use 18 bytes for ino, off and reclen, plus a type
+        // byte and a terminating NUL. Only the position of the type differs.
+        let reclen = (18 + name.len() + 2).next_multiple_of(8);
+        if reclen > self.remain_size {
             return Err(SystemError::EINVAL);
         }
 
-        // 获取当前写入位置的偏移量
-        let buf_start = self.current_pos;
-        // 在内核空间构建完整的 dirent 数据
-        // Reset every byte, including padding, when reusing a previous record.
-        self.dirent_data.clear();
-        self.dirent_data.resize(align_up_reclen, 0);
-        let dirent_data = &mut self.dirent_data;
+        let record = &mut self.dirent_data;
+        record.clear();
+        record.resize(reclen, 0);
+        record[..8].copy_from_slice(&ino.to_ne_bytes());
+        record[8..16].copy_from_slice(&(offset as u64).to_ne_bytes());
+        record[16..18].copy_from_slice(&(reclen as u16).to_ne_bytes());
+        let (name_start, type_index) = match self.format {
+            DirentFormat::Getdents => (18, reclen - 1),
+            DirentFormat::Getdents64 => (19, 18),
+        };
+        record[type_index] = d_type;
+        record[name_start..name_start + name.len()].copy_from_slice(name);
 
-        // 根据格式填充结构
-        match self.format {
-            DirentFormat::Getdents => {
-                // linux_dirent 格式：
-                // d_ino: unsigned long (8 bytes)
-                // d_off: unsigned long (8 bytes)
-                // d_reclen: unsigned short (2 bytes)
-                // d_name[0]: char[] (可变长度)
-
-                // 写入 d_ino (offset 0, 8 bytes)
-                dirent_data[0..8].copy_from_slice(&ino.to_le_bytes());
-
-                // 写入 d_off (offset 8, 8 bytes) - 注意：旧格式使用 unsigned long
-                let d_off = offset as u64;
-                dirent_data[8..16].copy_from_slice(&d_off.to_le_bytes());
-
-                // 写入 d_reclen (offset 16, 2 bytes)
-                dirent_data[16..18].copy_from_slice(&(align_up_reclen as u16).to_le_bytes());
-
-                // 写入 d_name (offset 18)
-                dirent_data[18..18 + name_len].copy_from_slice(name_bytes);
-                dirent_data[18 + name_len] = 0; // null terminator
-            }
-            DirentFormat::Getdents64 => {
-                // linux_dirent64 格式：
-                // d_ino: uint64_t (8 bytes)
-                // d_off: int64_t (8 bytes)
-                // d_reclen: unsigned short (2 bytes)
-                // d_type: unsigned char (1 byte)
-                // d_name[0]: char[] (可变长度)
-
-                // 写入 d_ino (offset 0, 8 bytes)
-                dirent_data[0..8].copy_from_slice(&ino.to_le_bytes());
-
-                // 写入 d_off (offset 8, 8 bytes) - 注意：新格式使用 int64_t
-                let d_off = offset as i64;
-                dirent_data[8..16].copy_from_slice(&d_off.to_le_bytes());
-
-                // 写入 d_reclen (offset 16, 2 bytes)
-                dirent_data[16..18].copy_from_slice(&(align_up_reclen as u16).to_le_bytes());
-
-                // 写入 d_type (offset 18, 1 byte)
-                dirent_data[18] = d_type;
-
-                // 写入 d_name (offset 19)
-                dirent_data[19..19 + name_len].copy_from_slice(name_bytes);
-                dirent_data[19 + name_len] = 0; // null terminator
-            }
-        }
-        // 使用受保护的方法写入用户缓冲区
-        // 如果写入失败（例如访问不可写页面），应当返回 EFAULT
-        if let Err(_e) = self.user_buf.write_to_user(buf_start, dirent_data) {
-            self.error = Some(SystemError::EFAULT);
-            return Err(SystemError::EFAULT);
-        }
-        // 更新位置
-        self.current_pos += align_up_reclen;
-        self.remain_size -= align_up_reclen;
+        // SAFETY: the helper validates and protects exactly this record.
+        // Only a complete copy advances the cursor or consumes capacity.
+        unsafe { copy_to_user_protected(self.user_buf + self.current_pos, record)? };
+        self.current_pos += reclen;
+        self.remain_size -= reclen;
 
         Ok(())
     }

@@ -11,11 +11,12 @@ use crate::{
         },
         mount_api::reconfigure::prepare_reconfigure_locked,
         produce_fs_in_context,
-        utils::user_path_at,
+        utils::{user_path_at, user_path_start},
         FileType, FsCreationContext, FsReconfigureRequest, IndexNode, MountFS, MAX_PATHLEN,
         VFS_MAX_FOLLOW_SYMLINK_TIMES,
     },
     libs::casting::DowncastArc,
+    mm::MemoryManagementArch,
     process::{
         cred::{ns_capable, CAPFlags},
         namespace::propagation::{
@@ -25,7 +26,8 @@ use crate::{
     },
     syscall::{
         table::{FormattedSyscallParam, Syscall},
-        user_access,
+        user_access::{vfs_check_and_clone_cstr, UserCString},
+        user_buffer::UserBuffer,
     },
 };
 use alloc::string::String;
@@ -59,37 +61,20 @@ impl Syscall for SysMountHandle {
     }
 
     fn handle(&self, args: &[usize], _frame: &mut TrapFrame) -> Result<usize, SystemError> {
-        let source = Self::source(args);
-        let target = Self::target(args);
-        let filesystemtype = Self::filesystemtype(args);
-        let data = Self::raw_data(args);
-        let raw_mount_flags = Self::mountflags(args);
-        // log::debug!(
-        //     "sys_mount: source: {:?}, target: {:?}, filesystemtype: {:?}, mount_flags: {:?}, data: {:?}",
-        //     source, target, filesystemtype, mount_flags, data
-        // );
-        let mount_flags = MountFlags::from_bits_truncate(raw_mount_flags);
-        if is_propagation_change(mount_flags) && raw_mount_flags & !MountFlags::all().bits() != 0 {
-            return Err(SystemError::EINVAL);
-        }
-
-        let target = copy_mount_path_string(target).inspect_err(|e| {
-            log::error!("Failed to read mount target: {:?}", e);
-        })?;
-        let source = copy_mount_path_string(source).inspect_err(|e| {
-            log::error!("Failed to read mount source: {:?}", e);
-        })?;
-
-        let data = copy_mount_string(data).inspect_err(|e| {
-            log::error!("Failed to read mount data: {:?}", e);
-        })?;
-
-        let fstype_str = copy_mount_string(filesystemtype).inspect_err(|e| {
-            log::error!("Failed to read filesystem type: {:?}", e);
-        })?;
-
-        do_mount(source, target, fstype_str, data, mount_flags)?;
-
+        // Linux copies type, device and options before resolving the target.
+        let filesystemtype = Self::filesystemtype(args)
+            .map(mount_parameter)
+            .transpose()?;
+        let source = Self::source(args).map(mount_parameter).transpose()?;
+        let data = Self::raw_data(args).map(mount_options).transpose()?;
+        let target = UserCString::read(Self::target(args), MAX_PATHLEN)?;
+        do_mount(
+            source,
+            target.to_str()?,
+            filesystemtype,
+            data,
+            Self::mountflags(args),
+        )?;
         return Ok(0);
     }
 
@@ -121,13 +106,8 @@ impl SysMountHandle {
             Some(source)
         }
     }
-    fn target(args: &[usize]) -> Option<*const u8> {
-        let target = args[1] as *const u8;
-        if target.is_null() {
-            None
-        } else {
-            Some(target)
-        }
+    fn target(args: &[usize]) -> *const u8 {
+        args[1] as *const u8
     }
     fn filesystemtype(args: &[usize]) -> Option<*const u8> {
         let p = args[2] as *const u8;
@@ -176,22 +156,28 @@ pub(super) fn may_mount() -> bool {
 ///
 /// - `Ok(())`: mount operation completed successfully.
 /// - `Err(SystemError)`: Returns an error on failure.
-pub fn do_mount(
+fn do_mount(
     source: Option<String>,
-    target: Option<String>,
+    target: &str,
     filesystemtype: Option<String>,
     data: Option<String>,
-    mount_flags: MountFlags,
+    raw_flags: u32,
 ) -> Result<(), SystemError> {
-    let requested_target = target.as_deref().unwrap_or("");
-    let (current_node, rest_path) = user_path_at(
+    if target.is_empty() {
+        return Err(SystemError::ENOENT);
+    }
+    let current_node = user_path_start(
         &ProcessManager::current_pcb(),
         AtFlags::AT_FDCWD.bits(),
-        requested_target,
+        target,
     )?;
     let inode = crate::filesystem::vfs::file::File::recover_io(|| {
-        current_node.lookup_follow_symlink(&rest_path, VFS_MAX_FOLLOW_SYMLINK_TIMES)
+        current_node.lookup_follow_symlink(target, VFS_MAX_FOLLOW_SYMLINK_TIMES)
     })?;
+    let mount_flags = MountFlags::from_bits_truncate(raw_flags);
+    if is_propagation_change(mount_flags) && raw_flags & !MountFlags::all().bits() != 0 {
+        return Err(SystemError::EINVAL);
+    }
     path_mount(source, inode, filesystemtype, data, mount_flags)
 }
 
@@ -566,34 +552,46 @@ fn do_new_mount(
         return Ok(prepared);
     }
 }
-#[inline(never)]
-fn copy_mount_string(raw: Option<*const u8>) -> Result<Option<String>, SystemError> {
-    if let Some(raw) = raw {
-        let s = user_access::check_and_clone_cstr(raw, Some(MAX_PATHLEN))
-            .inspect_err(|e| {
-                log::error!("Failed to read mount string: {:?}", e);
-            })?
-            .into_string()
-            .map_err(|_| SystemError::EINVAL)?;
-        Ok(Some(s))
-    } else {
-        Ok(None)
-    }
+// Device and type use strndup_user, not pathname length errors.
+fn mount_parameter(raw: *const u8) -> Result<String, SystemError> {
+    vfs_check_and_clone_cstr(raw, Some(MAX_PATHLEN))
+        .map_err(|err| match err {
+            SystemError::ENAMETOOLONG => SystemError::EINVAL,
+            other => other,
+        })?
+        .into_string()
+        .map_err(|_| SystemError::EINVAL)
 }
 
-#[inline(never)]
-fn copy_mount_path_string(raw: Option<*const u8>) -> Result<Option<String>, SystemError> {
-    if let Some(raw) = raw {
-        let s = user_access::vfs_check_and_clone_cstr(raw, Some(MAX_PATHLEN))
-            .inspect_err(|e| {
-                log::error!("Failed to read mount path string: {:?}", e);
-            })?
-            .into_string()
-            .map_err(|_| SystemError::EINVAL)?;
-        Ok(Some(s))
-    } else {
-        Ok(None)
+// Linux accepts a readable prefix of the options page and reserves the last
+// byte for NUL. DragonOS filesystems consume only the text before that NUL.
+fn mount_options(raw: *const u8) -> Result<String, SystemError> {
+    let page = crate::arch::MMArch::PAGE_SIZE;
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 128];
+    while bytes.len() < page - 1 {
+        let ptr = raw.wrapping_add(bytes.len());
+        let size = (page - 1 - bytes.len())
+            .min(page - (ptr as usize & (page - 1)))
+            .min(chunk.len());
+        let copied = match UserBuffer::new_protected(ptr.cast_mut(), size, true)
+            .and_then(|buf| buf.read_prefix_from_user(0, &mut chunk[..size]))
+        {
+            Ok(n) => n,
+            Err(SystemError::EFAULT) if !bytes.is_empty() => break,
+            Err(err) => return Err(err),
+        };
+        let len = chunk[..copied]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(copied);
+        bytes.try_reserve(len).map_err(|_| SystemError::ENOMEM)?;
+        bytes.extend_from_slice(&chunk[..len]);
+        if len < size {
+            break;
+        }
     }
+    String::from_utf8(bytes).map_err(|_| SystemError::EINVAL)
 }
 
 /// Perform a bind mount operation.
@@ -806,7 +804,7 @@ fn do_move_mount(
     let source_is_dir = source_inode.metadata()?.file_type == FileType::Dir;
     let target_is_dir = target_inode.metadata()?.file_type == FileType::Dir;
     if source_is_dir != target_is_dir {
-        return Err(SystemError::ENOTDIR);
+        return Err(SystemError::EINVAL);
     }
 
     // Target mount point inode (for topology attachment and propagation).

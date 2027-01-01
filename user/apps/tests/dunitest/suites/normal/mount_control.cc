@@ -7,6 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -152,6 +154,73 @@ protected:
     std::string root_, src_, alias_;
     std::vector<std::string> mounts_;
 };
+
+TEST_F(MountControlTest, LegacyMountCopiesParametersBeforeTargetLookup) {
+    const std::string too_long(4096, 'x');
+    EXPECT_EQ(-1, syscall(SYS_mount, too_long.c_str(), nullptr, "tmpfs", 0, nullptr));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(-1, mount(nullptr, too_long.c_str(), too_long.c_str(), 0, nullptr));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(-1, mount(nullptr, too_long.c_str(), "tmpfs", 0, nullptr));
+    EXPECT_EQ(ENAMETOOLONG, errno);
+    EXPECT_EQ(-1, syscall(SYS_mount, nullptr, nullptr, "tmpfs", 0, nullptr));
+    EXPECT_EQ(EFAULT, errno);
+    EXPECT_EQ(-1, mount(nullptr, "", "tmpfs", 0, nullptr));
+    EXPECT_EQ(ENOENT, errno);
+}
+
+TEST_F(MountControlTest, LegacyMountAcceptsReadableOptionPrefix) {
+    const long page = sysconf(_SC_PAGESIZE);
+    ASSERT_GT(page, 0);
+    auto* mem = static_cast<char*>(
+        mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    ASSERT_NE(MAP_FAILED, mem);
+    ASSERT_EQ(0, mprotect(mem + page, page, PROT_NONE));
+    EXPECT_EQ(-1, mount(nullptr, alias_.c_str(), "tmpfs", 0, mem + page));
+    EXPECT_EQ(EFAULT, errno);
+
+    constexpr char options[] = "mode=0711";
+    char* start = mem + page - (sizeof(options) - 1);
+    memcpy(start, options, sizeof(options) - 1);
+    const int result = mount(nullptr, alias_.c_str(), "tmpfs", 0, start);
+    EXPECT_EQ(0, munmap(mem, 2 * page));
+    ASSERT_EQ(0, result);
+    mounts_.push_back(alias_);
+    struct stat st {};
+    ASSERT_EQ(0, stat(alias_.c_str(), &st));
+    EXPECT_EQ(0711, st.st_mode & 0777);
+}
+
+TEST_F(MountControlTest, ChrootPreservesTrailingSpace) {
+    const std::string spaced = src_ + "/child ";
+    ASSERT_EQ(0, mkdir((spaced + "/").c_str(), 0755));
+    const pid_t pid = fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        struct stat expected {}, actual {};
+        if (stat(spaced.c_str(), &expected) || chroot(spaced.c_str()) || stat("/", &actual))
+            _exit(1);
+        _exit(expected.st_dev == actual.st_dev && expected.st_ino == actual.st_ino ? 0 : 2);
+    }
+    int status = 0;
+    ASSERT_EQ(pid, waitpid(pid, &status, 0));
+    EXPECT_EQ(0, status);
+}
+
+TEST_F(MountControlTest, ChrootLooksUpPathBeforeCapabilityCheck) {
+    const std::string missing = root_ + "-missing";
+    const pid_t pid = fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        if (setuid(65534) != 0) _exit(1);
+        if (chroot(missing.c_str()) != -1 || errno != ENOENT) _exit(2);
+        if (chroot("/") != -1 || errno != EPERM) _exit(3);
+        _exit(0);
+    }
+    int status = 0;
+    ASSERT_EQ(pid, waitpid(pid, &status, 0));
+    EXPECT_EQ(0, status);
+}
 
 TEST_F(MountControlTest, BindRejectsEmptySource) {
     ASSERT_EQ(-1, mount("", alias_.c_str(), "ramfs", MS_BIND, nullptr));

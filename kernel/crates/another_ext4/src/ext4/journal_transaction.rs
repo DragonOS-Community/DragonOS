@@ -2151,6 +2151,58 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn batch_wakes_disk_for_deadlines_and_runnable_seals() {
+        #[derive(Default)]
+        struct Wakes {
+            disk: AtomicUsize,
+            retries: AtomicUsize,
+        }
+
+        impl crate::MetadataMutationWaker for Wakes {
+            fn wake_all(&self) {
+                self.disk.fetch_add(1, Ordering::Relaxed);
+                self.wake_retries();
+            }
+
+            fn wake_retries(&self) {
+                self.retries.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let core = JournalBatchCore::new(context(), 3).unwrap();
+        let wakes = Arc::new(Wakes::default());
+        core.install_waker(wakes.clone());
+        let publish = || {
+            let mut operation = core.start(1).unwrap();
+            operation.stage(2, Box::new([1; BLOCK_SIZE])).unwrap();
+            operation.publish(&Publisher(AtomicUsize::new(0))).unwrap();
+        };
+        let disk = || wakes.disk.load(Ordering::Relaxed);
+        publish();
+        assert_eq!(disk(), 1);
+        let retries = wakes.retries.load(Ordering::Relaxed);
+        publish();
+        assert_eq!(disk(), 1);
+        assert!(wakes.retries.load(Ordering::Relaxed) > retries);
+        publish();
+        assert!(core.progress().seal_requested);
+        assert!(disk() > 1);
+        let device = MemoryDevice::new();
+        assert_eq!(core.commit_pending(&device).unwrap(), Some(3));
+        let after_commit = disk();
+        publish();
+        assert_eq!(disk(), after_commit + 1);
+
+        let operation = core.start(1).unwrap();
+        core.request_seal();
+        assert_eq!(core.commit_pending(&device).unwrap(), None);
+        let waiting = disk();
+        operation.abort();
+        assert!(disk() > waiting);
+        assert_eq!(core.commit_pending(&device).unwrap(), Some(4));
+    }
+
+    #[test]
     fn batch_capacity_and_seal_respect_private_operation_boundary() {
         let core = JournalBatchCore::new(context(), 2).unwrap();
         let device = MemoryDevice::new();

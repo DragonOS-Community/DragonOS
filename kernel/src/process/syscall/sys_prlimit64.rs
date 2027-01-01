@@ -43,7 +43,12 @@ impl Syscall for SysPrlimit64 {
         let new_limit = Self::new_limit(args);
         let old_limit = Self::old_limit(args);
 
-        do_prlimit64(pid, resource, new_limit, old_limit)
+        do_prlimit64(
+            pid,
+            resource,
+            (!new_limit.is_null()).then_some(new_limit),
+            (!old_limit.is_null()).then_some(old_limit),
+        )
     }
 
     fn entry_format(&self, args: &[usize]) -> Vec<FormattedSyscallParam> {
@@ -65,44 +70,39 @@ impl Syscall for SysPrlimit64 {
 syscall_table_macros::declare_syscall!(SYS_PRLIMIT64, SysPrlimit64);
 
 /// Read or update a resource limit, optionally returning its previous value.
-pub fn do_prlimit64(
+/// Only prlimit64 treats null as omitted. Legacy calls pass their
+/// mandatory buffer as Some even when its address is null.
+pub(super) fn do_prlimit64(
     pid: RawPid,
     resource: usize,
-    new_limit: *const RLimit64,
-    old_limit: *mut RLimit64,
+    new_limit: Option<*const RLimit64>,
+    old_limit: Option<*mut RLimit64>,
 ) -> Result<usize, SystemError> {
-    let resource = RLimitID::try_from(resource)?;
-    let mut writer = None;
-    if !old_limit.is_null() {
-        writer = Some(UserBuffer::new_protected(
-            old_limit,
-            core::mem::size_of::<RLimit64>(),
-            true,
-        )?);
-    }
+    // Linux copies the input before looking up the task or validating the resource.
+    let new_value = if let Some(ptr) = new_limit {
+        let reader =
+            UserBuffer::new_protected(ptr.cast_mut(), core::mem::size_of::<RLimit64>(), true)?;
+        Some(reader.read_one::<RLimit64>(0)?)
+    } else {
+        None
+    };
 
-    // 找到目标进程（仅支持当前命名空间可见）
     let target = if pid.data() == 0 {
         ProcessManager::current_pcb()
     } else {
         ProcessManager::find_task_by_vpid(pid).ok_or(SystemError::ESRCH)?
     };
 
-    // Copy the new value first, then obtain the old value from the same
-    // serialized update that replaces it. This keeps prlimit(old, new)
-    // coherent when another thread in the group updates a shared limit.
-    let old_value = if !new_limit.is_null() {
-        let reader = UserBuffer::new_protected(
-            new_limit.cast_mut(),
-            core::mem::size_of::<RLimit64>(),
-            true,
-        )?;
-        target.set_rlimit(resource, reader.read_one::<RLimit64>(0)?)?
+    let resource = RLimitID::try_from(resource)?;
+    let old_value = if let Some(value) = new_value {
+        target.set_rlimit(resource, value)?
     } else {
         target.get_rlimit(resource)
     };
 
-    if let Some(mut writer) = writer {
+    // Even a range error on copyout must leave the serialized update in place.
+    if let Some(ptr) = old_limit {
+        let mut writer = UserBuffer::new_protected(ptr, core::mem::size_of::<RLimit64>(), true)?;
         writer.write_one(0, &old_value)?;
     }
 

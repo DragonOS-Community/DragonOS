@@ -281,14 +281,14 @@ impl Drop for TracepointPerfEvent {
 /// Creates a new `TracepointPerfEvent` for the given tracepoint ID.
 pub fn perf_event_open_tracepoint(args: PerfProbeArgs) -> Result<TracepointPerfEvent> {
     args.validate_probe_scope()?;
-    let tp_id = match args.config {
-        PerfProbeConfig::Raw(tp_id) => tp_id as u32,
-        _ => {
-            panic!("Invalid PerfProbeConfig for TracepointPerfEvent");
-        }
+    let PerfProbeConfig::Raw(config) = args.config else {
+        return Err(SystemError::EINVAL);
     };
-    let tp_manager = crate::debug::tracing::tracing_events_manager();
-    let tp_map = tp_manager.tracepoint_map();
-    let tp = tp_map.get(&tp_id).ok_or(SystemError::ENOENT)?;
+    // Linux matches the entire perf_event_attr.config against the event ID.
+    let id = u32::try_from(config).map_err(|_| SystemError::EINVAL)?;
+    let tp = crate::debug::tracing::tracing_events_manager()
+        .tracepoint_map()
+        .get(&id)
+        .ok_or(SystemError::EINVAL)?;
     TracepointPerfEvent::new(args, tp)
 }

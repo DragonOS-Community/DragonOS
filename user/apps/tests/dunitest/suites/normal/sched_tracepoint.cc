@@ -828,6 +828,18 @@ TEST_F(PerfTracepoint, EnableValidatesTheWholeValue) {
     close(fd);
 }
 
+TEST_F(PerfTracepoint, RejectsUnknownEventIds) {
+    const auto id = attr.config;
+    for (const auto config : {id | (1ULL << 32), 0xffffffffULL}) {
+        attr.config = config;
+        const int fd = Open(0, -1);
+        const int error = errno;
+        if (fd >= 0) close(fd);
+        EXPECT_EQ(-1, fd);
+        EXPECT_EQ(EINVAL, error);
+    }
+}
+
 TEST_F(PerfTracepoint, ScopeAndCredentials) {
     const int own = Open(syscall(SYS_gettid), -1);
     ASSERT_GE(own, 0) << strerror(errno);

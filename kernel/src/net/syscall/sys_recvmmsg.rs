@@ -3,13 +3,10 @@ use system_error::SystemError;
 use super::socket_fd::SocketFdRef;
 use crate::arch::interrupt::TrapFrame;
 use crate::arch::syscall::nr::SYS_RECVMMSG;
-use crate::libs::wait_queue::{TimeoutWaker, Waiter};
 use crate::net::posix::MsgHdr;
 use crate::net::socket::PMSG;
-use crate::process::ProcessManager;
 use crate::syscall::table::{FormattedSyscallParam, Syscall};
 use crate::syscall::user_access::{UserBufferReader, UserBufferWriter};
-use crate::time::timer::{next_n_us_timer_jiffies, Timer};
 use crate::time::{Duration, Instant, PosixTimeSpec};
 use alloc::string::ToString;
 use alloc::vec::Vec;
@@ -172,46 +169,3 @@ impl Syscall for SysRecvmmsgHandle {
 }
 
 syscall_table_macros::declare_syscall!(SYS_RECVMMSG, SysRecvmmsgHandle);
-
-pub(super) fn wait_readable_with_timeout(
-    sock: &dyn crate::net::socket::Socket,
-    deadline: Instant,
-) -> Result<(), SystemError> {
-    loop {
-        if sock.recv_ready() {
-            return Ok(());
-        }
-        let remain = deadline.saturating_sub(Instant::now());
-        if remain == Duration::ZERO {
-            return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
-        }
-        let (waiter, waker) = Waiter::new_pair();
-        sock.wait_queue().register_waker(waker.clone())?;
-
-        if sock.recv_ready() {
-            sock.wait_queue().remove_waker(&waker);
-            return Ok(());
-        }
-
-        if crate::arch::ipc::signal::Signal::signal_pending_state(
-            true,
-            false,
-            &ProcessManager::current_pcb(),
-        ) {
-            sock.wait_queue().remove_waker(&waker);
-            return Err(SystemError::ERESTARTSYS);
-        }
-
-        let timer = Timer::new(
-            TimeoutWaker::new(waker.clone()),
-            next_n_us_timer_jiffies(remain.total_micros()),
-        );
-        timer.activate();
-        let result = waiter.wait(true);
-        if !timer.timeout() {
-            timer.cancel();
-        }
-        sock.wait_queue().remove_waker(&waker);
-        result?;
-    }
-}

@@ -208,21 +208,6 @@ pub trait Socket: PollableInode + IndexNode {
         Ok(())
     }
 
-    /// Readiness for an ordinary receive. A separate error queue can make
-    /// poll report EPOLLERR without providing an ordinary receive result.
-    fn recv_ready(&self) -> bool {
-        self.check_io_event().intersects(
-            EPollEventType::EPOLLIN | EPollEventType::EPOLLHUP | EPollEventType::EPOLLERR,
-        )
-    }
-
-    /// Whether recvmmsg's initial timeout wait uses ordinary read readiness.
-    /// Owners of immediate special receive sources bypass that adapter wait;
-    /// their recvmsg implementation still decides errors and consumption.
-    fn recv_needs_pre_wait(&self, _flags: PMSG) -> bool {
-        true
-    }
-
     /// Receive directly into a protected destination. Record owners must
     /// release queue and transport locks before faultable copyout.
     fn recv_from_user_buffer(
@@ -234,11 +219,13 @@ pub trait Socket: PollableInode + IndexNode {
     /// Receive using the syscall's validated iovec snapshot. Owners must not
     /// reimport msg_iov: the borrowed snapshot stays alive across waiting and
     /// error-queue processing, including message truncation and copy faults.
+    /// A batch deadline limits blocking only. Always attempt I/O first.
     fn recv_msg(
         &self,
         msg: &mut MsgHdr,
         flags: PMSG,
         iovs: &crate::syscall::iov::IoVecs,
+        deadline: Option<crate::time::Instant>,
     ) -> Result<usize, SystemError>;
 
     // select

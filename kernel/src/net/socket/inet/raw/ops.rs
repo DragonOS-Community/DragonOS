@@ -13,14 +13,6 @@ use super::{InetSocket, RawSocket};
 type EP = crate::filesystem::epoll::EPollEventType;
 
 impl crate::net::socket::Socket for RawSocket {
-    fn recv_ready(&self) -> bool {
-        self.can_recv()
-    }
-
-    fn recv_needs_pre_wait(&self, flags: PMSG) -> bool {
-        !flags.contains(PMSG::ERRQUEUE)
-    }
-
     fn bind_endpoint_from_user(
         &self,
         addr: *const crate::net::posix::SockAddr,
@@ -183,7 +175,7 @@ impl crate::net::socket::Socket for RawSocket {
         flags: PMSG,
     ) -> Result<(usize, Endpoint), SystemError> {
         crate::net::socket::recv_buffer::check_record_buffer(buffer)?;
-        self.recv_user_record(buffer, flags, None)
+        self.recv_user_record(buffer, flags, None, None)
     }
 
     fn recv_from(
@@ -229,8 +221,9 @@ impl crate::net::socket::Socket for RawSocket {
         msg: &mut crate::net::posix::MsgHdr,
         flags: PMSG,
         iovs: &crate::syscall::iov::IoVecs,
+        deadline: Option<crate::time::Instant>,
     ) -> Result<usize, SystemError> {
-        RawSocket::recv_msg(self, msg, flags, iovs)
+        RawSocket::recv_msg(self, msg, flags, iovs, deadline)
     }
 
     fn send_msg(&self, msg: &crate::net::posix::MsgHdr, flags: PMSG) -> Result<usize, SystemError> {

@@ -28,6 +28,16 @@ impl SocketTimeout {
         Self { remaining: timeout }
     }
 
+    /// Cap each receive by the time left in the batch. The protocol still
+    /// attempts I/O before consulting the budget, even for a zero timeout.
+    pub(crate) fn for_receive(timeout: Option<Duration>, deadline: Option<Instant>) -> Self {
+        let Some(end) = deadline else {
+            return Self::new(timeout);
+        };
+        let left = end.saturating_sub(Instant::now());
+        Self::new(Some(timeout.map_or(left, |limit| limit.min(left))))
+    }
+
     pub(crate) fn wait<F>(&mut self, queue: &WaitQueue, condition: F) -> Result<(), SystemError>
     where
         F: FnMut() -> bool,
@@ -66,4 +76,12 @@ impl SocketTimeout {
         // Restarting the syscall would otherwise create a fresh timeout budget.
         result.map_err(|error| map_wait_error(error, true))
     }
+}
+
+/// Packet and netlink waits use scheduler ticks, rounding a partial tick up.
+pub(super) fn receive_ticks(timeout: Option<u64>, deadline: Option<Instant>) -> Option<u64> {
+    let Some(end) = deadline else { return timeout };
+    let us = end.saturating_sub(Instant::now()).total_micros();
+    let ticks = (us as u128 * crate::time::clocksource::HZ as u128).div_ceil(1_000_000) as u64;
+    Some(timeout.map_or(ticks, |limit| limit.min(ticks)))
 }

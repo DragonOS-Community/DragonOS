@@ -225,9 +225,10 @@ impl RawSocket {
         &self,
         buffer: &mut RecvBuffer,
         flags: PMSG,
+        deadline: Option<crate::time::Instant>,
     ) -> Result<RawReceived, SystemError> {
         let nonblock = self.is_nonblock() || flags.contains(PMSG::DONTWAIT);
-        let mut timeout = SocketTimeout::new(self.recv_timeout());
+        let mut timeout = SocketTimeout::for_receive(self.recv_timeout(), deadline);
         loop {
             match self.try_recv_packet(
                 &mut RawReceiveTarget::Record(buffer),
@@ -264,7 +265,7 @@ impl RawSocket {
             }
             IpVersion::Ipv6 => {
                 let mut buffer = RecvBuffer::default();
-                let received = self.recv_packet_record(&mut buffer, PMSG::DONTWAIT)?;
+                let received = self.recv_packet_record(&mut buffer, PMSG::DONTWAIT, None)?;
                 let recv_size = received.copied;
                 let src_addr = received.source;
                 let ifindex = received.ifindex;
@@ -476,6 +477,7 @@ impl RawSocket {
         msg: &mut crate::net::posix::MsgHdr,
         flags: crate::net::socket::PMSG,
         iovs: &crate::syscall::iov::IoVecs,
+        deadline: Option<crate::time::Instant>,
     ) -> Result<usize, SystemError> {
         if flags.contains(PMSG::OOB) {
             return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
@@ -513,7 +515,7 @@ impl RawSocket {
         }
 
         let mut dst = UserBuffer::new_vectored(iovs, iovs.total_len());
-        let (n, _) = self.recv_user_record(&mut dst, flags, Some(msg))?;
+        let (n, _) = self.recv_user_record(&mut dst, flags, Some(msg), deadline)?;
         Ok(n)
     }
 
@@ -522,9 +524,10 @@ impl RawSocket {
         dst: &mut UserBuffer<'_>,
         flags: PMSG,
         msg: Option<&mut crate::net::posix::MsgHdr>,
+        deadline: Option<crate::time::Instant>,
     ) -> Result<(usize, Endpoint), SystemError> {
         let mut scratch = RecvBuffer::default();
-        let received = self.recv_packet_record(&mut scratch, flags)?;
+        let received = self.recv_packet_record(&mut scratch, flags, deadline)?;
         let packet = received.packet(&scratch);
         // IPv6 raw sockets omit the fixed header, including in MSG_TRUNC.
         let payload = match self.ip_version {

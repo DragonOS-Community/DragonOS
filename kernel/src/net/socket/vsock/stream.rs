@@ -430,16 +430,18 @@ impl VsockStreamSocket {
         &self,
         user_buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,
         flags: PMSG,
+        deadline: Option<crate::time::Instant>,
     ) -> Result<usize, SystemError> {
         if user_buffer.is_empty() {
             return Ok(0);
         }
 
         let nonblock = self.is_nonblock() || flags.contains(PMSG::DONTWAIT);
+        let mut timeout = crate::net::socket::timeout::SocketTimeout::for_receive(None, deadline);
         loop {
             match self.try_read_to_user_buffer_once(user_buffer, flags.contains(PMSG::PEEK)) {
                 Err(SystemError::EAGAIN_OR_EWOULDBLOCK) if !nonblock => {
-                    wq_wait_event_interruptible!(self.wait_queue, self.can_recv(), {})?;
+                    timeout.wait(&self.wait_queue, || self.can_recv())?;
                 }
                 result => return result,
             }
@@ -1364,7 +1366,7 @@ impl Socket for VsockStreamSocket {
         &self,
         user_buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,
     ) -> Result<usize, SystemError> {
-        self.recv_to_user_buffer_impl(user_buffer, PMSG::empty())
+        self.recv_to_user_buffer_impl(user_buffer, PMSG::empty(), None)
     }
 
     fn recv_from_user_buffer(
@@ -1372,7 +1374,7 @@ impl Socket for VsockStreamSocket {
         buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,
         flags: PMSG,
     ) -> Result<(usize, Endpoint), SystemError> {
-        let n = self.recv_to_user_buffer_impl(buffer, flags)?;
+        let n = self.recv_to_user_buffer_impl(buffer, flags, None)?;
         let endpoint = self
             .remote_endpoint()
             .unwrap_or_else(|_| Endpoint::Vsock(Self::unspecified_local_endpoint()));
@@ -1399,10 +1401,11 @@ impl Socket for VsockStreamSocket {
         msg: &mut crate::net::posix::MsgHdr,
         flags: PMSG,
         iovs: &crate::syscall::iov::IoVecs,
+        deadline: Option<crate::time::Instant>,
     ) -> Result<usize, SystemError> {
         let total = min(iovs.total_len(), DEFAULT_RECV_BUF_SIZE);
         let mut user_buffer = crate::syscall::user_buffer::UserBuffer::new_vectored(iovs, total);
-        let written = self.recv_to_user_buffer_impl(&mut user_buffer, flags)?;
+        let written = self.recv_to_user_buffer_impl(&mut user_buffer, flags, deadline)?;
         msg.msg_flags = 0;
         msg.msg_namelen = 0;
         Ok(written)

@@ -270,7 +270,7 @@ where
         address: Option<crate::net::socket::endpoint::Endpoint>,
     ) -> Result<(usize, usize, crate::net::socket::endpoint::Endpoint), system_error::SystemError>
     {
-        let packet = self.recv_packet(flags, address)?;
+        let packet = self.recv_packet(flags, address, None)?;
         let bytes = P::message_bytes(&packet);
         let copied = buffer.len().min(bytes.len());
         buffer[..copied].copy_from_slice(&bytes[..copied]);
@@ -281,6 +281,7 @@ where
         &self,
         flags: PMSG,
         address: Option<Endpoint>,
+        deadline: Option<crate::time::Instant>,
     ) -> Result<P::Message, SystemError> {
         // Netlink does not support out-of-band data, even before bind. Reject
         // it before the unbound state can report an empty receive queue.
@@ -299,6 +300,11 @@ where
             self.try_recv_packet(flags)
         } else {
             let timeout = self.recv_timeout_ticks.load(Ordering::Relaxed);
+            let timeout = crate::net::socket::timeout::receive_ticks(
+                (timeout != INFINITE_TIMEOUT_TICKS).then_some(timeout),
+                deadline,
+            )
+            .unwrap_or(INFINITE_TIMEOUT_TICKS);
             let started = crate::time::timer::clock();
             loop {
                 match self.try_recv_packet(flags) {
@@ -448,7 +454,7 @@ where
         buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,
         flags: PMSG,
     ) -> Result<(usize, Endpoint), SystemError> {
-        let packet = self.recv_packet(flags, None)?;
+        let packet = self.recv_packet(flags, None, None)?;
         let bytes = P::message_bytes(&packet);
         let copied = buffer.write_to_user(0, bytes)?;
         Ok((
@@ -481,7 +487,7 @@ where
         if user_buffer.is_empty() {
             return Ok(0);
         }
-        let packet = self.recv_packet(PMSG::empty(), None)?;
+        let packet = self.recv_packet(PMSG::empty(), None, None)?;
         user_buffer.write_all(P::message_bytes(&packet))
     }
 
@@ -490,8 +496,9 @@ where
         msg: &mut crate::net::posix::MsgHdr,
         flags: PMSG,
         iovs: &crate::syscall::iov::IoVecs,
+        deadline: Option<crate::time::Instant>,
     ) -> Result<usize, SystemError> {
-        let packet = self.recv_packet(flags, None)?;
+        let packet = self.recv_packet(flags, None, deadline)?;
         let bytes = P::message_bytes(&packet);
         let orig_len = bytes.len();
         let copy_len = iovs.total_len().min(orig_len);

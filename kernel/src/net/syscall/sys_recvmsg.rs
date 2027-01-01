@@ -130,19 +130,9 @@ pub(super) fn do_recvmsg_with_sock(
     if sock.is_nonblocking() {
         pmsg_flags.insert(PMSG::DONTWAIT);
     }
-    // Validate the header and iovecs before any timeout wait. Special queues
-    // and rejected flags must reach the protocol without waiting for data.
-    if let Some(end) = deadline {
-        if !pmsg_flags.contains(PMSG::DONTWAIT)
-            && socket.recv_needs_pre_wait(pmsg_flags)
-            && socket.check_recv_flags(pmsg_flags).is_ok()
-        {
-            super::sys_recvmmsg::wait_readable_with_timeout(socket, end)?;
-        }
-    }
     // Every socket implements recv_msg. Repeating a protocol ENOSYS through
     // recv would lose its message flags and could perform a second receive.
-    let recv_size = socket.recv_msg(&mut kmsg, pmsg_flags, &iovs)?;
+    let recv_size = socket.recv_msg(&mut kmsg, pmsg_flags, &iovs, deadline)?;
 
     // Copy out only the result fields that Linux updates.
     let mut writer =

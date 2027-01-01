@@ -61,9 +61,10 @@ impl TcpSocket {
         &self,
         target: &mut TcpReceiveTarget<'_, '_>,
         flags: PMSG,
+        deadline: Option<crate::time::Instant>,
     ) -> Result<usize, SystemError> {
         let nonblock = self.is_nonblock() || flags.contains(PMSG::DONTWAIT);
-        let mut timeout = SocketTimeout::new(self.recv_timeout());
+        let mut timeout = SocketTimeout::for_receive(self.recv_timeout(), deadline);
         let waitall = flags.contains(PMSG::WAITALL);
         let mut cursor = TcpPeekCursor::default();
         let mut total_read = 0usize;
@@ -140,12 +141,17 @@ impl TcpSocket {
         &self,
         buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,
         flags: PMSG,
+        deadline: Option<crate::time::Instant>,
     ) -> Result<usize, SystemError> {
         if flags.contains(PMSG::OOB) {
             return self.recv_urgent_to_user(buffer, flags);
         }
         if flags.contains(PMSG::TRUNC) {
-            self.recv_with_target(&mut TcpReceiveTarget::Discard(buffer.len()), flags)
+            self.recv_with_target(
+                &mut TcpReceiveTarget::Discard(buffer.len()),
+                flags,
+                deadline,
+            )
         } else if flags.contains(PMSG::PEEK) {
             self.recv_with_target(
                 &mut TcpReceiveTarget::Peek {
@@ -153,12 +159,14 @@ impl TcpSocket {
                     staging: RecvBuffer::default(),
                 },
                 flags,
+                deadline,
             )
         } else {
             self.recv_to_user_buffer_impl(
                 buffer,
                 self.is_nonblock() || flags.contains(PMSG::DONTWAIT),
                 flags.contains(PMSG::WAITALL),
+                deadline,
             )
         }
     }
@@ -403,7 +411,7 @@ impl Socket for TcpSocket {
                 _ => 0,
             });
         }
-        self.recv_with_target(&mut TcpReceiveTarget::Buffer(buffer), flags)
+        self.recv_with_target(&mut TcpReceiveTarget::Buffer(buffer), flags, None)
     }
 
     fn read_to_user_buffer(
@@ -510,7 +518,7 @@ impl Socket for TcpSocket {
         if flags.contains(PMSG::ERRQUEUE) {
             return self.recv_error_to_user(buffer);
         }
-        let n = self.recv_user_buffer(buffer, flags)?;
+        let n = self.recv_user_buffer(buffer, flags, None)?;
         // TCP ignores source-address output, as in the kernel-buffer adapter.
         let endpoint = self.remote_endpoint().unwrap_or_else(|_| {
             self.local_endpoint()
@@ -519,15 +527,12 @@ impl Socket for TcpSocket {
         Ok((n, endpoint))
     }
 
-    fn recv_needs_pre_wait(&self, flags: PMSG) -> bool {
-        !flags.intersects(PMSG::ERRQUEUE | PMSG::OOB)
-    }
-
     fn recv_msg(
         &self,
         msg: &mut crate::net::posix::MsgHdr,
         flags: PMSG,
         iovs: &crate::syscall::iov::IoVecs,
+        deadline: Option<crate::time::Instant>,
     ) -> Result<usize, SystemError> {
         if flags.contains(PMSG::ERRQUEUE) {
             return self.recv_icmp_error(msg, iovs);
@@ -540,7 +545,7 @@ impl Socket for TcpSocket {
             self.recv_urgent_msg(&mut user_buffer, flags)?
         } else {
             (
-                self.recv_user_buffer(&mut user_buffer, flags)?,
+                self.recv_user_buffer(&mut user_buffer, flags, deadline)?,
                 PMSG::empty(),
             )
         };

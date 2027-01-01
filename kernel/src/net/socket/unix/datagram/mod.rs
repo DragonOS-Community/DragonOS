@@ -588,11 +588,12 @@ impl UnixDatagramSocket {
         &self,
         capacity: usize,
         flags: PMSG,
+        deadline: Option<crate::time::Instant>,
         copy: impl FnOnce(&[u8]) -> Result<(), SystemError>,
     ) -> Result<DatagramRecvMeta, SystemError> {
         let peek = flags.contains(PMSG::PEEK);
         let nonblock = self.is_nonblocking() || flags.contains(PMSG::DONTWAIT);
-        let mut timeout = SocketTimeout::new(self.recv_timeout());
+        let mut timeout = SocketTimeout::for_receive(self.recv_timeout(), deadline);
         let mut snapshot = RecvBuffer::default();
 
         loop {
@@ -894,7 +895,7 @@ impl Socket for UnixDatagramSocket {
         buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,
         flags: PMSG,
     ) -> Result<(usize, Endpoint), SystemError> {
-        let received = self.recv_record(buffer.len(), flags, |bytes| {
+        let received = self.recv_record(buffer.len(), flags, None, |bytes| {
             buffer.write_to_user(0, bytes).map(|_| ())
         })?;
         let endpoint = received
@@ -921,6 +922,7 @@ impl Socket for UnixDatagramSocket {
         msg: &mut MsgHdr,
         flags: socket::PMSG,
         iovs: &crate::syscall::iov::IoVecs,
+        deadline: Option<crate::time::Instant>,
     ) -> Result<usize, SystemError> {
         // recvmsg semantics:
         // - Deliver SCM_RIGHTS if present on the next datagram.
@@ -935,7 +937,7 @@ impl Socket for UnixDatagramSocket {
             orig_len,
             rights,
             creds,
-        } = self.recv_record(capacity, flags, |bytes| {
+        } = self.recv_record(capacity, flags, deadline, |bytes| {
             iovs.scatter_exact(bytes).map(|_| ())
         })?;
 

@@ -110,6 +110,29 @@ TEST_F(MessageBatch, TimeoutDoesNotImplyWaitForOne) {
     EXPECT_EQ(0, memcmp(bytes, "ab", 2));
 }
 
+TEST_F(MessageBatch, BatchDeadlineDoesNotExtendSocketTimeout) {
+    // Linux treats a negative timeval as a zero wait budget.
+    timeval expired{-1, 0};
+    ASSERT_EQ(0, setsockopt(pair_[1], SOL_SOCKET, SO_RCVTIMEO, &expired, sizeof(expired)));
+    ASSERT_EQ(1, send(pair_[0], "a", 1, 0));
+    std::atomic<bool> finished{false};
+    std::thread sender([&] {
+        char byte;
+        while (!finished.load() && recv(pair_[1], &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 1)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (!finished.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            EXPECT_EQ(1, send(pair_[0], "b", 1, 0));
+        }
+    });
+    mmsghdr messages[2]{};
+    timespec timeout{2, 0};
+    int count = recvmmsg(pair_[1], messages, 2, 0, &timeout);
+    finished.store(true);
+    sender.join();
+    EXPECT_EQ(1, count);
+}
+
 TEST_F(MessageBatch, HeaderValidationPrecedesPayloadAndWait) {
     mmsghdr message{};
     message.msg_hdr.msg_iovlen = 1025;

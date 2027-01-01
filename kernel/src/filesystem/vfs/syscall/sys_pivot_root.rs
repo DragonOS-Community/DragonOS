@@ -15,7 +15,7 @@ use crate::{
     process::{lock_fs_refs_pivot, snapshot_all_processes, ProcessControlBlock, ProcessManager},
     syscall::{
         table::{FormattedSyscallParam, Syscall},
-        user_access::vfs_check_and_clone_cstr,
+        user_access::UserCString,
     },
 };
 
@@ -84,56 +84,33 @@ fn resolve_pivot_root_targets(
         return Err(SystemError::EPERM);
     }
 
-    if new_root_ptr.is_null() || put_old_ptr.is_null() {
-        return Err(SystemError::EFAULT);
-    }
-
-    let new_root_path = vfs_check_and_clone_cstr(new_root_ptr, Some(MAX_PATHLEN))?
-        .into_string()
-        .map_err(|_| SystemError::EINVAL)?;
-    let put_old_path = vfs_check_and_clone_cstr(put_old_ptr, Some(MAX_PATHLEN))?
-        .into_string()
-        .map_err(|_| SystemError::EINVAL)?;
-
-    if new_root_path.is_empty() || put_old_path.is_empty() {
-        return Err(SystemError::ENOENT);
-    }
-
     let current_pcb = ProcessManager::current_pcb();
     let current_mntns = ProcessManager::current_mntns();
-    let new_root_begin = user_resolved_start_at(
-        &current_pcb,
-        crate::filesystem::vfs::fcntl::AtFlags::AT_FDCWD.bits(),
-        &new_root_path,
-    )?;
-    let new_root = crate::filesystem::vfs::file::File::recover_io(|| {
-        new_root_begin.inode().lookup_follow_symlink_owned(
-            &new_root_begin,
-            &new_root_path,
-            VFS_MAX_FOLLOW_SYMLINK_TIMES,
-            true,
-        )
-    })?;
-
-    let put_old_begin = user_resolved_start_at(
-        &current_pcb,
-        crate::filesystem::vfs::fcntl::AtFlags::AT_FDCWD.bits(),
-        &put_old_path,
-    )?;
-    let put_old = crate::filesystem::vfs::file::File::recover_io(|| {
-        put_old_begin.inode().lookup_follow_symlink_owned(
-            &put_old_begin,
-            &put_old_path,
-            VFS_MAX_FOLLOW_SYMLINK_TIMES,
-            true,
-        )
-    })?;
-    // Match Linux get_fs_root(): one pinned caller-root snapshot is used for
-    // every check, topology mutation, and chroot_fs_refs-style replacement.
+    let resolve_dir = |ptr| {
+        let name = UserCString::read(ptr, MAX_PATHLEN)?;
+        let path = name.to_str()?;
+        if path.is_empty() {
+            return Err(SystemError::ENOENT);
+        }
+        let begin = user_resolved_start_at(
+            &current_pcb,
+            crate::filesystem::vfs::fcntl::AtFlags::AT_FDCWD.bits(),
+            path,
+        )?;
+        let resolved = crate::filesystem::vfs::file::File::recover_io(|| {
+            begin.inode().lookup_follow_symlink_owned(
+                &begin,
+                path,
+                VFS_MAX_FOLLOW_SYMLINK_TIMES,
+                true,
+            )
+        })?;
+        ensure_searchable_dir(&resolved.inode())?;
+        Ok(resolved)
+    };
+    let new_root = resolve_dir(new_root_ptr)?;
+    let put_old = resolve_dir(put_old_ptr)?;
     let current_root = current_pcb.fs_struct().root_resolved()?;
-
-    ensure_searchable_dir(&new_root.inode())?;
-    ensure_searchable_dir(&put_old.inode())?;
 
     Ok(PivotRootTargets {
         current_mntns,

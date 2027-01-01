@@ -33,16 +33,12 @@ impl Syscall for SysUmount2Handle {
 
     fn handle(&self, args: &[usize], _frame: &mut TrapFrame) -> Result<usize, SystemError> {
         let target = Self::target(args);
-        let flags = Self::flags(args);
+        let flags = UmountFlag::from_bits(Self::flags(args)).ok_or(SystemError::EINVAL)?;
 
         let target = user_access::vfs_check_and_clone_cstr(target, Some(MAX_PATHLEN))?
             .into_string()
             .map_err(|_| SystemError::EINVAL)?;
-        do_umount2(
-            AtFlags::AT_FDCWD.bits(),
-            &target,
-            UmountFlag::from_bits(flags).ok_or(SystemError::EINVAL)?,
-        )?;
+        do_umount2(AtFlags::AT_FDCWD.bits(), &target, flags)?;
         return Ok(0);
     }
 

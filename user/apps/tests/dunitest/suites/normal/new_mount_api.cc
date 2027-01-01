@@ -214,6 +214,60 @@ TEST_F(NewMountApiTest, OpenTreeOrdinaryFdAndFlagValidation) {
     EXPECT_EQ(EBADF, errno);
 }
 
+TEST_F(NewMountApiTest, FsconfigValidatesDescriptorBeforeReadingParameters) {
+    const long page = sysconf(_SC_PAGESIZE);
+    ASSERT_GT(page, 0);
+    auto* bad = static_cast<char*>(
+        mmap(nullptr, page, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    ASSERT_NE(MAP_FAILED, bad);
+    const int dir = open(root_.c_str(), O_DIRECTORY | O_RDONLY);
+    ASSERT_GE(dir, 0);
+    const int path = open(root_.c_str(), O_PATH);
+    ASSERT_GE(path, 0);
+    const int context = fsopen_type("tmpfs", 0);
+    ASSERT_GE(context, 0);
+    EXPECT_EQ(-1, fsconfig_call(dir, kFsconfigSetString, bad, bad, 0));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(-1, fsconfig_call(path, kFsconfigSetString, bad, bad, 0));
+    EXPECT_EQ(EBADF, errno);
+    EXPECT_EQ(-1, fsconfig_call(context, kFsconfigSetString, "source", bad, 0));
+    EXPECT_EQ(EFAULT, errno);
+    close(context);
+    EXPECT_EQ(-1, fsconfig_call(context, kFsconfigSetString, bad, bad, 0));
+    EXPECT_EQ(EBADF, errno);
+    EXPECT_EQ(-1, fsconfig_call(context, kFsconfigSetString, bad, nullptr, 0));
+    EXPECT_EQ(EINVAL, errno);
+    close(path);
+    close(dir);
+    EXPECT_EQ(0, munmap(bad, page));
+}
+
+TEST_F(NewMountApiTest, ParameterLimitsAreNotPathLimits) {
+    const std::string name(4096, 'x');
+    EXPECT_EQ(-1, fsopen_type(name.c_str(), 0));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(-1, open_tree_at(AT_FDCWD, name.c_str(), 0));
+    EXPECT_EQ(ENAMETOOLONG, errno);
+
+    const int context = fsopen_type("tmpfs", 0);
+    ASSERT_GE(context, 0);
+    const std::string value(256, 'x');
+    EXPECT_EQ(-1, fsconfig_call(context, kFsconfigSetString, "source", value.c_str(), 0));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(0, fsconfig_call(context, kFsconfigSetString, "source", value.c_str() + 1, 0));
+    close(context);
+}
+
+TEST_F(NewMountApiTest, FirstPathErrorsPrecedeSecondPathCopy) {
+    const std::string missing = root_ + "/missing";
+    EXPECT_EQ(-1, move_mount_at(AT_FDCWD, missing.c_str(), AT_FDCWD, nullptr, 0));
+    EXPECT_EQ(ENOENT, errno);
+    EXPECT_EQ(-1, syscall(SYS_pivot_root, missing.c_str(), nullptr));
+    EXPECT_EQ(ENOENT, errno);
+    EXPECT_EQ(-1, syscall(SYS_umount2, nullptr, 0x100));
+    EXPECT_EQ(EINVAL, errno);
+}
+
 TEST_F(NewMountApiTest, FscontextValidationAndPhase) {
     errno = 0;
     EXPECT_EQ(-1, fsopen_type("tmpfs", 0x2));

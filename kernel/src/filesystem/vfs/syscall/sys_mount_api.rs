@@ -25,7 +25,7 @@ use crate::{
     process::ProcessManager,
     syscall::{
         table::{FormattedSyscallParam, Syscall},
-        user_access::vfs_check_and_clone_cstr,
+        user_access::{vfs_check_and_clone_cstr, UserCString},
     },
 };
 
@@ -77,10 +77,12 @@ fn user_path(ptr: usize) -> Result<alloc::string::String, SystemError> {
         .map_err(|_| SystemError::EINVAL)
 }
 
-fn fsconfig_string(ptr: usize) -> Result<alloc::string::String, SystemError> {
-    vfs_check_and_clone_cstr(ptr as *const u8, Some(256))?
-        .into_string()
-        .map_err(|_| SystemError::EINVAL)
+// Linux strndup_user reports EINVAL for an unterminated parameter.
+fn fs_parameter(ptr: usize, limit: usize) -> Result<UserCString, SystemError> {
+    UserCString::read(ptr as *const u8, limit).map_err(|err| match err {
+        SystemError::ENAMETOOLONG => SystemError::EINVAL,
+        other => other,
+    })
 }
 
 /// Resolve empty paths from the supplied fd, not from cwd as the legacy
@@ -236,8 +238,8 @@ impl Syscall for SysFsopen {
         if flags & !FSOPEN_CLOEXEC != 0 {
             return Err(SystemError::EINVAL);
         }
-        let name = user_path(args[0])?;
-        Ok(open_fs_context(&name, flags & FSOPEN_CLOEXEC != 0)? as usize)
+        let name = fs_parameter(args[0], MAX_PATHLEN)?;
+        Ok(open_fs_context(name.to_str()?, flags & FSOPEN_CLOEXEC != 0)? as usize)
     }
 
     fn entry_format(&self, args: &[usize]) -> Vec<FormattedSyscallParam> {
@@ -311,31 +313,31 @@ impl Syscall for SysFsconfig {
         let key_ptr = args[2];
         let value_ptr = args[3];
         let aux = args[4] as i32;
-        let cmd = match command {
-            0 if key_ptr != 0 && value_ptr == 0 && aux == 0 => {
-                FsConfigCommand::SetFlag(fsconfig_string(key_ptr)?)
+        let valid = match command {
+            0 => key_ptr != 0 && value_ptr == 0 && aux == 0,
+            1 => key_ptr != 0 && value_ptr != 0 && aux == 0,
+            2 => key_ptr != 0 && value_ptr != 0 && (1..=1024 * 1024).contains(&aux),
+            3 | 4 => {
+                key_ptr != 0 && value_ptr != 0 && (aux == AtFlags::AT_FDCWD.bits() || aux >= 0)
             }
-            1 if key_ptr != 0 && value_ptr != 0 && aux == 0 => {
-                FsConfigCommand::SetString(fsconfig_string(key_ptr)?, fsconfig_string(value_ptr)?)
-            }
-            2 if key_ptr != 0 && value_ptr != 0 && (1..=1024 * 1024).contains(&aux) => {
-                FsConfigCommand::UnsupportedTyped
-            }
-            3 | 4
-                if key_ptr != 0
-                    && value_ptr != 0
-                    && (aux == AtFlags::AT_FDCWD.bits() || aux >= 0) =>
-            {
-                FsConfigCommand::UnsupportedTyped
-            }
-            5 if key_ptr != 0 && value_ptr == 0 && aux >= 0 => FsConfigCommand::UnsupportedTyped,
-            6 if key_ptr == 0 && value_ptr == 0 && aux == 0 => FsConfigCommand::Create,
-            8 if key_ptr == 0 && value_ptr == 0 && aux == 0 => FsConfigCommand::CreateExcl,
-            7 if key_ptr == 0 && value_ptr == 0 && aux == 0 => FsConfigCommand::Reconfigure,
-            0..=8 => return Err(SystemError::EINVAL),
+            5 => key_ptr != 0 && value_ptr == 0 && aux >= 0,
+            6..=8 => key_ptr == 0 && value_ptr == 0 && aux == 0,
             _ => return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP),
         };
-        configure_fs_context(args[0] as i32, cmd)?;
+        if !valid {
+            return Err(SystemError::EINVAL);
+        }
+        configure_fs_context(args[0] as i32, || {
+            let string = |ptr| Ok::<_, SystemError>(fs_parameter(ptr, 256)?.to_str()?.to_string());
+            Ok(match command {
+                0 => FsConfigCommand::SetFlag(string(key_ptr)?),
+                1 => FsConfigCommand::SetString(string(key_ptr)?, string(value_ptr)?),
+                6 => FsConfigCommand::Create,
+                7 => FsConfigCommand::Reconfigure,
+                8 => FsConfigCommand::CreateExcl,
+                _ => FsConfigCommand::UnsupportedTyped,
+            })
+        })?;
         Ok(0)
     }
 
@@ -430,7 +432,6 @@ impl Syscall for SysMoveMount {
             return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
         }
         let from_path = user_path(args[1])?;
-        let to_path = user_path(args[3])?;
         let source = resolve_mount_path(
             args[0] as i32,
             &from_path,
@@ -438,6 +439,7 @@ impl Syscall for SysMoveMount {
             flags & MOVE_MOUNT_F_SYMLINKS != 0,
             flags & MOVE_MOUNT_F_AUTOMOUNTS == 0,
         )?;
+        let to_path = user_path(args[3])?;
         let target = resolve_mount_path(
             args[2] as i32,
             &to_path,

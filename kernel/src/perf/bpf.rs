@@ -16,6 +16,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
 use core::fmt::Debug;
+use core::sync::atomic::{AtomicU64, Ordering};
 use system_error::SystemError;
 const PAGE_SIZE: usize = MMArch::PAGE_SIZE;
 #[derive(Debug)]
@@ -36,208 +37,135 @@ pub struct BpfPerfEventData {
     offset: usize,
 }
 
-#[derive(Debug)]
-pub struct RingPage {
+// The event lock serializes producers and pins the mapping. Userspace
+// accesses the metadata independently, so never borrow the whole backing.
+#[derive(Debug, Default)]
+struct RingPage {
     size: usize,
     ptr: usize,
     data_region_size: usize,
-    lost: usize,
+    head: usize,
+    lost: u64,
 }
 
+const _: () = {
+    assert!(core::mem::offset_of!(perf_event_mmap_page, data_head) == 1024);
+    assert!(core::mem::offset_of!(perf_event_mmap_page, data_tail) == 1032);
+    assert!(size_of::<LostSamples>() == 24);
+    assert!(size_of::<SampleHeader>() == 12);
+};
+
 impl RingPage {
-    pub fn empty() -> Self {
-        RingPage {
-            ptr: 0,
-            size: 0,
-            data_region_size: 0,
-            lost: 0,
-        }
-    }
-
-    pub fn new_init(start: usize, len: usize) -> Self {
-        Self::init(start as _, len)
-    }
-
-    fn init(ptr: *mut u8, size: usize) -> Self {
-        assert_eq!(size % PAGE_SIZE, 0);
-        assert!(size / PAGE_SIZE >= 2);
-        // The first page will be filled with perf_event_mmap_page
-        unsafe {
-            let perf_event_mmap_page = &mut *(ptr as *mut perf_event_mmap_page);
-            perf_event_mmap_page.data_offset = PAGE_SIZE as u64;
-            perf_event_mmap_page.data_size = (size - PAGE_SIZE) as u64;
-            // user will read sample or lost record from data_tail
-            perf_event_mmap_page.data_tail = 0;
-            // kernel will write sample or lost record from data_head
-            perf_event_mmap_page.data_head = 0;
-            // It is a ring buffer.
-        }
-        RingPage {
-            ptr: ptr as usize,
+    /// # Safety
+    /// The caller provides a private, page-aligned contiguous allocation
+    /// and keeps it alive until the ring is detached under the event lock.
+    unsafe fn init(start: usize, size: usize) -> Self {
+        let metadata = &mut *(start as *mut perf_event_mmap_page);
+        metadata.data_offset = PAGE_SIZE as u64;
+        metadata.data_size = (size - PAGE_SIZE) as u64;
+        metadata.data_tail = 0;
+        metadata.data_head = 0;
+        Self {
             size,
+            ptr: start,
             data_region_size: size - PAGE_SIZE,
-            lost: 0,
+            ..Self::default()
         }
     }
 
-    #[inline]
-    fn can_write(&self, data_size: usize, data_tail: usize, data_head: usize) -> bool {
-        let capacity = self.data_region_size - data_head + data_tail;
-        data_size <= capacity
+    fn tail(&self) -> usize {
+        // SAFETY: the active mapping is page aligned and the ABI guarantees
+        // aligned 64-bit cursors. Acquire before reusing consumed bytes.
+        unsafe {
+            let metadata = self.ptr as *mut perf_event_mmap_page;
+            AtomicU64::from_ptr(&raw mut (*metadata).data_tail).load(Ordering::Acquire) as usize
+        }
     }
 
-    /// Whether the user has not mapped the ring yet: there is no memory
-    /// behind it.
-    #[inline]
-    fn is_unmapped(&self) -> bool {
-        self.size == 0
+    fn readable(&self) -> bool {
+        self.size != 0 && self.head != self.tail()
     }
 
-    pub fn write_event(&mut self, data: &[u8]) -> Result<()> {
-        if self.is_unmapped() {
-            // As perf_event_output() of Linux without a buffer.
+    fn write_event(&mut self, data: &[u8]) -> Result<()> {
+        if self.size == 0 {
             return Err(SystemError::ENOSPC);
         }
-        let data_tail = unsafe { &mut (*(self.ptr as *mut perf_event_mmap_page)).data_tail };
-        let data_head = unsafe { &mut (*(self.ptr as *mut perf_event_mmap_page)).data_head };
-
-        // user lib will update the tail after read the data,but it will not % data_region_size
-        let perf_header_size = size_of::<perf_event_header>();
-        let can_write_perf_header =
-            self.can_write(perf_header_size, *data_tail as usize, *data_head as usize);
-
-        if can_write_perf_header {
-            let can_write_lost_record = self.can_write(
-                size_of::<LostSamples>(),
-                *data_tail as usize,
-                *data_head as usize,
-            );
-            // if there is lost record, we need to write the lost record first
-            if self.lost > 0 && can_write_lost_record {
-                let new_data_head = self.write_lost(*data_head as usize)?;
-                *data_head = new_data_head as u64;
-                // log::info!(
-                //     "Write lost record: {}, data_tail: {}, new_data_head: {}",
-                //     self.lost,
-                //     *data_tail,
-                //     *data_head
-                // );
+        let tail = self.tail();
+        let before = self.head;
+        if self.lost != 0 {
+            if let Some(size) = self.record_size(tail, size_of::<LostSamples>()) {
+                let lost = LostSamples {
+                    header: perf_event_header {
+                        type_: perf_event_type::PERF_RECORD_LOST as u32,
+                        misc: 0,
+                        size,
+                    },
+                    id: 0,
+                    count: self.lost,
+                };
+                self.append(lost.as_bytes(), &[], size);
                 self.lost = 0;
-                // try to write the event again
-                return self.write_event(data);
             }
-            let sample_size = PerfSample::calculate_size(data.len());
-            let can_write_sample =
-                self.can_write(sample_size, *data_tail as usize, *data_head as usize);
-            // log::error!(
-            //     "can_write_sample: {}, data_tail: {}, data_head: {}, data.len(): {}, region_size: {}",
-            //     can_write_sample,
-            //     *data_tail,
-            //     *data_head,
-            //     data.len(),
-            //     self.data_region_size
-            // );
-            if can_write_sample {
-                let new_data_head = self.write_sample(data, *data_head as usize)?;
-                *data_head = new_data_head as u64;
-                // log::info!(
-                //     "Write sample record, data_tail: {}, new_data_head: {}",
-                //     *data_tail,
-                //     *data_head
-                // );
-            } else {
-                self.lost += 1;
-            }
-        } else {
-            self.lost += 1;
         }
-        Ok(())
-    }
-
-    /// Write any data to the page.
-    ///
-    /// Return the new data_head
-    fn write_any(&mut self, data: &[u8], data_head: usize) -> Result<()> {
-        let data_region_len = self.data_region_size;
-        let data_region = self.as_mut_slice()[PAGE_SIZE..].as_mut();
-        let data_len = data.len();
-        let start = data_head % data_region_len;
-        let end = (data_head + data_len) % data_region_len;
-        if start < end {
-            data_region[start..end].copy_from_slice(data);
-        } else {
-            let first_len = data_region_len - start;
-            data_region[start..start + first_len].copy_from_slice(&data[..first_len]);
-            data_region[0..end].copy_from_slice(&data[first_len..]);
-        }
-        Ok(())
-    }
-    #[inline]
-    fn fill_size(&self, data_head_mod: usize) -> usize {
-        if self.data_region_size - data_head_mod < size_of::<perf_event_header>() {
-            // The remaining space is not enough to write the perf_event_header
-            // We need to fill the remaining space with 0
-            self.data_region_size - data_head_mod
-        } else {
-            0
-        }
-    }
-
-    /// Write a sample to the page.
-    fn write_sample(&mut self, data: &[u8], data_head: usize) -> Result<usize> {
-        let sample_size = PerfSample::calculate_size(data.len());
-        let maybe_end = (data_head + sample_size) % self.data_region_size;
-        let fill_size = self.fill_size(maybe_end);
-        let perf_sample = PerfSample {
-            s_hdr: SampleHeader {
+        let len = size_of::<SampleHeader>().saturating_add(data.len());
+        if let Some(size) = self.record_size(tail, len) {
+            let sample = SampleHeader {
                 header: perf_event_header {
                     type_: perf_event_type::PERF_RECORD_SAMPLE as u32,
                     misc: 0,
-                    size: size_of::<SampleHeader>() as u16 + data.len() as u16 + fill_size as u16,
+                    size,
                 },
                 size: data.len() as u32,
-            },
-            value: data,
-        };
-        self.write_any(perf_sample.s_hdr.as_bytes(), data_head)?;
-        self.write_any(perf_sample.value, data_head + size_of::<SampleHeader>())?;
-        Ok(data_head + sample_size + fill_size)
-    }
-
-    /// Write a lost record to the page.
-    ///
-    /// Return the new data_head
-    fn write_lost(&mut self, data_head: usize) -> Result<usize> {
-        let maybe_end = (data_head + size_of::<LostSamples>()) % self.data_region_size;
-        let fill_size = self.fill_size(maybe_end);
-        let lost = LostSamples {
-            header: perf_event_header {
-                type_: perf_event_type::PERF_RECORD_LOST as u32,
-                misc: 0,
-                size: size_of::<LostSamples>() as u16 + fill_size as u16,
-            },
-            id: 0,
-            count: self.lost as u64,
-        };
-        self.write_any(lost.as_bytes(), data_head)?;
-        Ok(data_head + size_of::<LostSamples>() + fill_size)
-    }
-
-    pub fn readable(&self) -> bool {
-        if self.is_unmapped() {
-            return false;
+            };
+            self.append(sample.as_bytes(), data, size);
+        } else {
+            self.lost = self.lost.saturating_add(1);
         }
-        let data_tail = unsafe { &(*(self.ptr as *mut perf_event_mmap_page)).data_tail };
-        let data_head = unsafe { &(*(self.ptr as *mut perf_event_mmap_page)).data_head };
-        data_tail != data_head
+        if self.head != before {
+            // SAFETY: same alignment and lifetime as tail(). Publish only
+            // after completing all record bytes, including wrap padding.
+            unsafe {
+                let metadata = self.ptr as *mut perf_event_mmap_page;
+                AtomicU64::from_ptr(&raw mut (*metadata).data_head)
+                    .store(self.head as u64, Ordering::Release);
+            }
+        }
+        Ok(())
     }
 
-    #[allow(dead_code)]
-    pub fn as_slice(&self) -> &[u8] {
-        unsafe { core::slice::from_raw_parts(self.ptr as *const u8, self.size) }
+    fn record_size(&self, tail: usize, len: usize) -> Option<u16> {
+        let available = self
+            .data_region_size
+            .checked_sub(self.head.wrapping_sub(tail))?;
+        let end = self.head.wrapping_add(len) & (self.data_region_size - 1);
+        let remaining = self.data_region_size - end;
+        // Keep the next perf header contiguous, counting padding against
+        // both the advertised record length and the available space.
+        let size = if remaining < size_of::<perf_event_header>() {
+            len.checked_add(remaining)?
+        } else {
+            len
+        };
+        u16::try_from(size).ok().filter(|_| size <= available)
     }
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        unsafe { core::slice::from_raw_parts_mut(self.ptr as *mut u8, self.size) }
+
+    fn append(&mut self, header: &[u8], data: &[u8], size: u16) {
+        self.write_bytes(header);
+        self.write_bytes(data);
+        let padding = size as usize - header.len() - data.len();
+        self.write_bytes(&[0; size_of::<perf_event_header>()][..padding]);
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        let start = self.head & (self.data_region_size - 1);
+        let (first, second) = bytes.split_at(bytes.len().min(self.data_region_size - start));
+        for (offset, part) in [(start, first), (0, second)] {
+            // SAFETY: each half is bounded by the mapped data area. Byte
+            // accesses do not claim exclusive ownership of shared memory.
+            let dst = (self.ptr + PAGE_SIZE + offset) as *mut u8;
+            unsafe { crate::mm::shared_bytes::write(dst, part) };
+        }
+        self.head = self.head.wrapping_add(bytes.len());
     }
 }
 
@@ -248,7 +176,7 @@ impl BpfPerfEvent {
             setup_lock: Mutex::new(()),
             data: SpinLock::new(BpfPerfEventData {
                 enabled: false,
-                mmap_page: RingPage::empty(),
+                mmap_page: RingPage::default(),
                 page_cache: None,
                 mappings: 0,
                 offset: 0,
@@ -294,7 +222,9 @@ impl BpfPerfEvent {
         page_cache.adopt_preallocated_unevictable_batch(0, batch)?;
         let virt_addr = unsafe { MMArch::phys_2_virt(phy_addr) }.ok_or(SystemError::EFAULT)?;
         // create mmap page
-        let mmap_page = RingPage::new_init(virt_addr.data(), len);
+        // SAFETY: the new contiguous batch is private until publication
+        // below. The event retains its cache until the last mapping closes.
+        let mmap_page = unsafe { RingPage::init(virt_addr.data(), len) };
         let mut data = self.data.lock();
         debug_assert_eq!(data.mmap_page.size, 0);
         data.page_cache = Some(page_cache);
@@ -379,7 +309,7 @@ impl PerfEventOps for BpfPerfEvent {
         if data.mappings == 0 {
             // Detach the ring under the same lock used by poll and output.
             // Cache destruction can sleep and must run outside the lock.
-            data.mmap_page = RingPage::empty();
+            data.mmap_page = RingPage::default();
             let cache = data.page_cache.take();
             drop(data);
             drop(cache);
@@ -424,18 +354,5 @@ pub struct SampleHeader {
 impl SampleHeader {
     pub fn as_bytes(&self) -> &[u8] {
         unsafe { core::slice::from_raw_parts(self as *const Self as *const u8, size_of::<Self>()) }
-    }
-}
-
-#[repr(C)]
-#[derive(Debug)]
-pub struct PerfSample<'a> {
-    pub s_hdr: SampleHeader,
-    pub value: &'a [u8],
-}
-
-impl PerfSample<'_> {
-    pub fn calculate_size(value_size: usize) -> usize {
-        size_of::<SampleHeader>() + value_size
     }
 }

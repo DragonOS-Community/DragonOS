@@ -223,21 +223,10 @@ impl PerfEventOps for TracepointPerfEvent {
         // Capacity was reserved before any external publication, so this cannot allocate.
         state.callbacks.push((id, callback));
 
-        log::info!(
-            "Registered BPF program for tracepoint: {}:{} with ID: {}",
-            self.tp.system(),
-            self.tp.name(),
-            id
-        );
         Ok(())
     }
 
     fn enable(&self) -> Result<()> {
-        log::info!(
-            "Enabling tracepoint event: {}:{}",
-            self.tp.system(),
-            self.tp.name()
-        );
         let mut state = self.state.lock();
         if state.enabled {
             return Ok(());

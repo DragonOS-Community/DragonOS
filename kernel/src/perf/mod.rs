@@ -55,7 +55,6 @@ use core::any::Any;
 use core::fmt::Debug;
 use core::ops::Deref;
 use intertrait::{CastFrom, CastFromSync};
-use log::info;
 use num_traits::FromPrimitive;
 use system_error::SystemError;
 
@@ -251,7 +250,6 @@ impl IndexNode for PerfEventInode {
         _private_data: MutexGuard<FilePrivateData>,
     ) -> core::result::Result<usize, crate::mm::allocation::MemoryAllocationError> {
         let req = PerfEventIoc::from_u32(cmd).ok_or(SystemError::EINVAL)?;
-        info!("perf_event_ioctl: request: {:?}, arg: {}", req, data);
         match req {
             PerfEventIoc::Enable => {
                 self.core.event.enable()?;
@@ -269,7 +267,6 @@ impl IndexNode for PerfEventInode {
             PerfEventIoc::SetBpf => Err(SystemError::EOPNOTSUPP_OR_ENOTSUP.into()),
             #[cfg(feature = "ebpf")]
             PerfEventIoc::SetBpf => {
-                info!("perf_event_ioctl: PERF_EVENT_IOC_SET_BPF, arg: {}", data);
                 let bpf_prog_fd = data;
                 let fd_table = ProcessManager::current_pcb().fd_table();
                 let file = fd_table
@@ -435,7 +432,6 @@ pub fn perf_event_open(
             return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
         }
     }
-    log::info!("perf_event_process: {:#?}", args);
     let file_mode = if args
         .flags
         .contains(PerfEventOpenFlags::PERF_FLAG_FD_CLOEXEC)

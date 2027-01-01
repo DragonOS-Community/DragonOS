@@ -274,14 +274,17 @@ TEST_P(TcpPortLifetime, PassiveChildAllowsSameOwnerListener) {
             ASSERT_EQ(seteuid(1000), 0);
         }
         Address addr = Loopback();
-        auto join = [&](Fd& listener) {
+        auto join = [&](Fd& listener, bool loopback_only = false) {
             ASSERT_NO_FATAL_FAILURE(Socket(listener, 0));
             int enabled = 1;
             ASSERT_EQ(setsockopt(listener.get(), SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)), 0);
+            if (loopback_only) {
+                ASSERT_EQ(setsockopt(listener.get(), SOL_SOCKET, SO_BINDTODEVICE, "lo", 3), 0);
+            }
             ASSERT_EQ(bind(listener.get(), addr.ptr(), addr.length), 0) << strerror(errno);
             ASSERT_EQ(listen(listener.get(), 4), 0);
         };
-        Fd first, client, pending, accepted, after;
+        Fd first, client, pending, loopback, accepted, after;
         ASSERT_NO_FATAL_FAILURE(join(first));
         ASSERT_NO_FATAL_FAILURE(BoundAddress(first, addr));
         ASSERT_NO_FATAL_FAILURE(Socket(client, 0));
@@ -290,6 +293,8 @@ TEST_P(TcpPortLifetime, PassiveChildAllowsSameOwnerListener) {
         ASSERT_EQ(poll(&ready, 1, 3000), 1);
         ASSERT_TRUE(ready.revents & POLLIN);
         ASSERT_NO_FATAL_FAILURE(join(pending));
+        // A device-specific listener shares the same admission bucket.
+        ASSERT_NO_FATAL_FAILURE(join(loopback, true));
         if (can_change_uid) {
             ASSERT_EQ(seteuid(0), 0);
             ASSERT_EQ(seteuid(1001), 0);

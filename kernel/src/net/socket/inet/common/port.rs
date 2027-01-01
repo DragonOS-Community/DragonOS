@@ -116,10 +116,11 @@ type TupleIndex = HashMap<(IpEndpoint, IpEndpoint), OwnerBucket<Vec<u64>>>;
 
 /// Bind-bucket state shared by bind and listen. Linux updates this admission
 /// history on successful port acquisition, not on a later setsockopt.
+/// Ordinary interface bindings affect conflict checks and packet delivery,
+/// but do not partition the bind bucket within this network namespace.
 #[derive(Debug, Clone, Copy)]
 struct ReusePortAdmission {
     uid: usize,
-    device: u32,
     domain: TcpBindDomain,
     enabled: bool,
     any_address: bool,
@@ -130,7 +131,6 @@ impl ReusePortAdmission {
         self.enabled
             && candidate.enabled
             && self.uid == candidate.uid
-            && self.device == candidate.device
             && (self.any_address
                 || self.domain.addr == candidate.domain.addr
                 || (self.domain.addr.is_unspecified() && self.domain.overlaps(candidate.domain)))
@@ -638,7 +638,6 @@ impl TcpPortReservation {
         let mine = &table.owners[&self.id];
         let admission = ReusePortAdmission {
             uid: mine.uid,
-            device: mine.fd_device(),
             domain: mine.domain.unwrap(),
             enabled: mine.reuse.port,
             any_address: false,
@@ -649,7 +648,7 @@ impl TcpPortReservation {
                 *id != self.id
                     && bind_conflicts(
                         admission.domain,
-                        admission.device,
+                        mine.fd_device(),
                         mine.reuse,
                         mine.uid,
                         &table.owners[id],
@@ -1074,7 +1073,6 @@ impl PortManager {
             let bucket = bindings.ports.get(&candidate);
             let admission = ReusePortAdmission {
                 uid,
-                device,
                 domain,
                 enabled: advertise_reuseport,
                 any_address: bucket.is_none(),

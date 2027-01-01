@@ -999,6 +999,9 @@ impl PacketSocket {
         deadline: Option<crate::time::Instant>,
     ) -> Result<ReceivedPacket, SystemError> {
         self.check_recv_flags(flags)?;
+        if let Some(error) = self.pending_error.take() {
+            return Err(error);
+        }
         let peek = flags.contains(PMSG::PEEK);
         if self.is_nonblock() || flags.contains(PMSG::DONTWAIT) {
             return self.dequeue(peek);

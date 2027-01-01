@@ -25,7 +25,7 @@ struct QueueLimits<Message> {
     receive_buffer: AtomicUsize,
     charge: fn(&Message) -> usize,
     queued_bytes: AtomicUsize,
-    pending_error: AtomicBool,
+    pending_error: crate::net::socket::common::PendingError,
     congested: AtomicBool,
     closed: AtomicBool,
     space: WaitQueue,
@@ -52,7 +52,7 @@ impl<Message> MessageQueue<Message> {
                 receive_buffer: AtomicUsize::new(DEFAULT_BUFFER),
                 charge,
                 queued_bytes: AtomicUsize::new(0),
-                pending_error: AtomicBool::new(false),
+                pending_error: Default::default(),
                 congested: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
                 space: WaitQueue::default(),
@@ -77,13 +77,13 @@ impl<Message> MessageQueue<Message> {
         self.1.closed.load(Ordering::Acquire)
     }
     pub fn has_error(&self) -> bool {
-        self.1.pending_error.load(Ordering::Acquire)
+        self.1.pending_error.is_pending()
     }
     pub fn take_error(&self) -> Option<SystemError> {
-        self.1
-            .pending_error
-            .swap(false, Ordering::AcqRel)
-            .then_some(SystemError::ENOBUFS)
+        self.1.pending_error.take()
+    }
+    pub fn set_error(&self, error: SystemError) {
+        self.1.pending_error.set(error);
     }
     pub fn close(&self) {
         let messages = {
@@ -106,7 +106,7 @@ impl<Message> MessageQueue<Message> {
         if self.1.congested.swap(true, Ordering::Relaxed) {
             return false;
         }
-        self.1.pending_error.store(true, Ordering::Release);
+        self.set_error(SystemError::ENOBUFS);
         true
     }
     /// Called after releasing the receive lock. PEEK must not call this.
@@ -147,7 +147,7 @@ impl<Message> MessageQueue<Message> {
             if matches!(delivery, Delivery::Kernel) {
                 let notify = !self.1.congested.swap(true, Ordering::Relaxed);
                 if notify {
-                    self.1.pending_error.store(true, Ordering::Release);
+                    self.set_error(SystemError::ENOBUFS);
                 }
                 return Err((SystemError::ENOBUFS, notify));
             }
@@ -160,7 +160,7 @@ impl<Message> MessageQueue<Message> {
             let notify = matches!(delivery, Delivery::Kernel)
                 && !self.1.congested.swap(true, Ordering::Relaxed);
             if notify {
-                self.1.pending_error.store(true, Ordering::Release);
+                self.set_error(SystemError::ENOBUFS);
             }
             (SystemError::ENOBUFS, notify)
         })?;

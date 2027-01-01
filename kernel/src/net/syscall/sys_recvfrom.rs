@@ -5,7 +5,6 @@ use crate::arch::interrupt::TrapFrame;
 use crate::arch::syscall::nr::SYS_RECVFROM;
 use crate::mm::VirtAddr;
 use crate::net::posix::SockAddr;
-use crate::net::socket::PMSG;
 use crate::net::socket::{endpoint::write_address_to_user, RecvFromAddrBehavior};
 use crate::syscall::table::{FormattedSyscallParam, Syscall};
 use alloc::string::ToString;
@@ -142,12 +141,7 @@ pub(super) fn do_recvfrom(
     let sock = SocketFdRef::lookup(fd as i32)?;
     let socket = sock.socket()?;
 
-    // Honor O_NONBLOCK set via fcntl(F_SETFL) by translating it to MSG_DONTWAIT.
-    let mut pmsg_flags = PMSG::from_bits_retain(flags);
-    if sock.is_nonblocking() {
-        pmsg_flags.insert(PMSG::DONTWAIT);
-    }
-
+    let pmsg_flags = sock.receive_flags(flags);
     let (recv_len, endpoint) = socket.recv_from_user_buffer(buf, pmsg_flags)?;
     // Linux ignores addr_len entirely when addr is NULL. Otherwise even an
     // empty protocol address result participates in move_addr_to_user's length

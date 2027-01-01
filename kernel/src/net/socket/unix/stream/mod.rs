@@ -481,7 +481,7 @@ impl UnixStreamSocket {
     fn can_recv(&self) -> bool {
         self.map_inner(false, |inner| match inner {
             Inner::Connected(connected) => {
-                connected.recv_ready(self.is_seqpacket) || connected.recv_closed()
+                connected.recv_ready(self.is_seqpacket) || connected.recv_interrupted()
             }
             _ => false,
         })
@@ -494,24 +494,13 @@ impl UnixStreamSocket {
         })
     }
 
-    fn take_connreset_from_peer(&self) -> bool {
-        self.map_inner(false, |inner| match inner {
-            Inner::Connected(connected) => connected.take_connreset_from_peer(),
-            _ => false,
-        })
-    }
-
-    fn take_pending_reset(&self) -> bool {
-        // The shared reader ring owns the error for every connection form.
-        self.take_connreset_from_peer()
-    }
-
     fn admit_seqpacket_receive(&self) -> Result<(), SystemError> {
-        if self.is_seqpacket && self.take_pending_reset() {
-            Err(SystemError::ECONNRESET)
-        } else {
-            Ok(())
+        if self.is_seqpacket {
+            if let Some(error) = self.take_hard_error() {
+                return Err(error);
+            }
         }
+        Ok(())
     }
 
     fn send_with_timeout(
@@ -695,12 +684,7 @@ impl UnixStreamSocket {
                         return if copied == 0 { Err(error) } else { Ok(copied) };
                     }
                 }
-                Ok(0) => {
-                    if !queue_consumed && self.take_pending_reset() && copied == 0 {
-                        return Err(SystemError::ECONNRESET);
-                    }
-                    return Ok(copied);
-                }
+                Ok(0) => return Ok(copied),
                 Ok(n) => {
                     copied += n;
                     if !waitall || copied == user_buffer.len() {
@@ -717,6 +701,21 @@ impl UnixStreamSocket {
 impl Socket for UnixStreamSocket {
     fn netns(&self) -> Arc<crate::process::namespace::net_namespace::NetNamespace> {
         self.netns.clone()
+    }
+
+    fn take_hard_error(&self) -> Option<SystemError> {
+        self.map_inner(None, |inner| match inner {
+            Inner::Connected(connected) => connected.take_pending_error(),
+            _ => None,
+        })
+    }
+
+    fn set_hard_error(&self, error: SystemError) {
+        self.map_inner((), |inner| {
+            if let Inner::Connected(connected) = inner {
+                connected.set_pending_error(error);
+            }
+        });
     }
 
     fn fsnotify_watch_counter(&self) -> &AtomicUsize {
@@ -1095,12 +1094,7 @@ impl Socket for UnixStreamSocket {
                     }
                     continue;
                 }
-                Ok(StreamReadOutcome::Eof) => {
-                    if self.take_pending_reset() && total_read == 0 {
-                        return Err(SystemError::ECONNRESET);
-                    }
-                    return Ok(total_read);
-                }
+                Ok(StreamReadOutcome::Eof) => return Ok(total_read),
                 Ok(StreamReadOutcome::Data(n)) => {
                     if !peek && (n != 0 || self.is_seqpacket) {
                         self.wake_peer_writable();
@@ -1306,9 +1300,6 @@ impl Socket for UnixStreamSocket {
                         );
                     }
                     Ok(StreamReadOutcome::Eof) => {
-                        if self.take_pending_reset() {
-                            return Err(SystemError::ECONNRESET);
-                        }
                         // scm_recv_unix emits zeroed SCM_CREDENTIALS on EOF
                         // when SO_PASSCRED is enabled.
                         let cred = want_creds.then_some(UCred {
@@ -1632,11 +1623,7 @@ impl Socket for UnixStreamSocket {
             crate::net::socket::PSO::try_from(name as u32).map_err(|_| SystemError::ENOPROTOOPT)?;
         match opt {
             crate::net::socket::PSO::ERROR => {
-                let error = if self.take_pending_reset() {
-                    -SystemError::ECONNRESET.to_posix_errno()
-                } else {
-                    0
-                };
+                let error = self.take_hard_error().map_or(0, |e| -e.to_posix_errno());
                 Ok(write_i32_getsockopt(value, error))
             }
 

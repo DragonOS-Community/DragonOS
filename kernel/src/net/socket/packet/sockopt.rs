@@ -328,6 +328,10 @@ impl PacketSocket {
     }
     fn get_socket_option(&self, name: usize, value: &mut [u8]) -> Result<usize, SystemError> {
         match PSO::try_from(name as u32) {
+            Ok(PSO::ERROR) => Ok(write_i32_getsockopt(
+                value,
+                self.pending_error.take().map_or(0, |e| -e.to_posix_errno()),
+            )),
             Ok(PSO::RCVBUF) => Ok(write_u32_getsockopt(
                 value,
                 self.recv_buffer_bytes.load(Ordering::Relaxed) as u32,

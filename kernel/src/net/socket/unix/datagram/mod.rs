@@ -216,6 +216,7 @@ lazy_static! {
 #[cast_to([sync] Socket)]
 pub struct UnixDatagramSocket {
     inner: Mutex<Inner>,
+    pending_error: crate::net::socket::common::PendingError,
     epitems: EPollItems,
     fasync_items: FAsyncItems,
     wait_queue: Arc<WaitQueue>,
@@ -262,6 +263,7 @@ impl UnixDatagramSocket {
         let inode_id = generate_inode_id();
         Arc::new_cyclic(|weak| Self {
             inner: Mutex::new(Inner::new()),
+            pending_error: Default::default(),
             epitems: EPollItems::default(),
             fasync_items: FAsyncItems::default(),
             wait_queue: Arc::new(WaitQueue::default()),
@@ -549,6 +551,9 @@ impl UnixDatagramSocket {
         peek: bool,
     ) -> Result<(usize, Option<UnixEndpointBound>, usize), SystemError> {
         let mut inner = self.inner.lock();
+        if let Some(error) = self.pending_error.take() {
+            return Err(error);
+        }
 
         if peek {
             let msg = inner
@@ -591,18 +596,26 @@ impl UnixDatagramSocket {
         copy: impl FnOnce(&[u8]) -> Result<(), SystemError>,
     ) -> Result<DatagramRecvMeta, SystemError> {
         let peek = flags.contains(PMSG::PEEK);
-        let nonblock = self.is_nonblocking() || flags.contains(PMSG::DONTWAIT);
-        let mut timeout = SocketTimeout::for_receive(self.recv_timeout(), deadline);
+        // Sample the wait policy only if no record is ready. Keep the
+        // original budget across wakeups and retries.
+        let mut timeout = None;
         let mut snapshot = RecvBuffer::default();
 
         loop {
             let mut inner = self.inner.lock();
+            if let Some(error) = self.pending_error.take() {
+                return Err(error);
+            }
             let Some(head) = inner.recv_queue.front() else {
                 drop(inner);
-                if nonblock {
+                if timeout.is_none() && (flags.contains(PMSG::DONTWAIT) || self.is_nonblocking()) {
                     return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
                 }
-                timeout.wait(&self.wait_queue, || self.can_recv())?;
+                timeout
+                    .get_or_insert_with(|| {
+                        SocketTimeout::for_receive(self.recv_timeout(), deadline)
+                    })
+                    .wait(&self.wait_queue, || self.can_recv())?;
                 continue;
             };
             let orig_len = head.data.len();
@@ -660,13 +673,22 @@ impl UnixDatagramSocket {
     }
 
     fn can_recv(&self) -> bool {
-        self.inner.lock().has_message()
+        let inner = self.inner.lock();
+        self.pending_error.is_pending() || inner.has_message()
     }
 }
 
 impl Socket for UnixDatagramSocket {
     fn netns(&self) -> Arc<crate::process::namespace::net_namespace::NetNamespace> {
         self.netns.clone()
+    }
+
+    fn take_hard_error(&self) -> Option<SystemError> {
+        self.pending_error.take()
+    }
+
+    fn set_hard_error(&self, error: SystemError) {
+        self.pending_error.set(error);
     }
 
     fn fsnotify_watch_counter(&self) -> &AtomicUsize {
@@ -1240,6 +1262,10 @@ impl Socket for UnixDatagramSocket {
             crate::net::socket::PSO::REUSEADDR | crate::net::socket::PSO::REUSEPORT => {
                 self.reuse_options.get(opt, value)
             }
+            crate::net::socket::PSO::ERROR => Ok(write_i32_getsockopt(
+                value,
+                self.take_hard_error().map_or(0, |e| -e.to_posix_errno()),
+            )),
             crate::net::socket::PSO::TYPE => {
                 let v = PSOCK::Datagram as i32;
                 Ok(write_i32_getsockopt(value, v))
@@ -1341,6 +1367,9 @@ impl Socket for UnixDatagramSocket {
         let mut events = EPollEventType::empty();
 
         let inner = self.inner.lock();
+        if self.pending_error.is_pending() {
+            events |= EPollEventType::EPOLLERR;
+        }
         if inner.has_message() {
             events |= EPollEventType::EPOLLIN;
         }

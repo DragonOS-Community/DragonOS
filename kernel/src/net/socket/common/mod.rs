@@ -30,3 +30,29 @@ pub use timeval::{
 //     /// socket的选项
 //     pub options: SocketOptions,
 // }
+
+/// One hard error per socket. A later error replaces an unconsumed one.
+#[derive(Debug, Default)]
+pub(crate) struct PendingError(core::sync::atomic::AtomicI32);
+
+impl PendingError {
+    pub fn set(&self, error: system_error::SystemError) {
+        self.0.store(
+            error.to_posix_errno(),
+            core::sync::atomic::Ordering::Release,
+        );
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.0.load(core::sync::atomic::Ordering::Acquire) != 0
+    }
+
+    pub fn take(&self) -> Option<system_error::SystemError> {
+        if !self.is_pending() {
+            return None;
+        }
+        system_error::SystemError::from_posix_errno(
+            self.0.swap(0, core::sync::atomic::Ordering::AcqRel),
+        )
+    }
+}

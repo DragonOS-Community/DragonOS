@@ -102,6 +102,7 @@ pub struct PacketSocket {
     pub(super) bind_lock: Mutex<()>,
     pub(super) bound_iface: RwSem<Option<Arc<dyn Iface>>>,
     pub(super) rx_buffer: Mutex<VecDeque<ReceivedPacket>>,
+    pending_error: crate::net::socket::common::PendingError,
     pub(super) rx_buffer_bytes: AtomicUsize,
     pub(super) send_buffer_bytes: AtomicUsize,
     pub(super) recv_buffer_bytes: AtomicUsize,
@@ -158,6 +159,7 @@ impl PacketSocket {
             bind_lock: Mutex::new(()),
             bound_iface: RwSem::new(None),
             rx_buffer: Mutex::new(VecDeque::new()),
+            pending_error: Default::default(),
             rx_buffer_bytes: AtomicUsize::new(0),
             send_buffer_bytes: AtomicUsize::new(DEFAULT_TX_BUFFER_SIZE),
             recv_buffer_bytes: AtomicUsize::new(DEFAULT_RX_BUFFER_SIZE),
@@ -318,6 +320,14 @@ impl Socket for PacketSocket {
 
     fn netns(&self) -> Arc<NetNamespace> {
         PacketSocket::netns(self)
+    }
+
+    fn take_hard_error(&self) -> Option<SystemError> {
+        self.pending_error.take()
+    }
+
+    fn set_hard_error(&self, error: SystemError) {
+        self.pending_error.set(error);
     }
 
     fn fsnotify_watch_counter(&self) -> &AtomicUsize {

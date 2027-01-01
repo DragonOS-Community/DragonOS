@@ -44,6 +44,14 @@ impl crate::net::socket::Socket for RawSocket {
         RawSocket::netns(self)
     }
 
+    fn take_hard_error(&self) -> Option<SystemError> {
+        self.take_pending_error().err()
+    }
+
+    fn set_hard_error(&self, error: SystemError) {
+        self.errors.lock().0 = -error.to_posix_errno();
+    }
+
     fn fsnotify_watch_counter(&self) -> &core::sync::atomic::AtomicUsize {
         &self.fsnotify_watches
     }

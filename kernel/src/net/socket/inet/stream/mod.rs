@@ -293,6 +293,18 @@ impl Socket for TcpSocket {
         TcpSocket::netns(self)
     }
 
+    fn take_hard_error(&self) -> Option<SystemError> {
+        self.inner.read().as_ref()?.take_error(false)
+    }
+
+    fn set_hard_error(&self, error: SystemError) {
+        if let Some(inner) = self.inner.write().as_mut() {
+            inner.with_data_socket_mut(|socket| {
+                socket.set_local_error((-error.to_posix_errno()) as u16)
+            });
+        }
+    }
+
     fn fsnotify_watch_counter(&self) -> &AtomicUsize {
         &self.fsnotify_watches
     }

@@ -106,6 +106,14 @@ impl Socket for UdpSocket {
         UdpSocket::netns(self)
     }
 
+    fn take_hard_error(&self) -> Option<SystemError> {
+        self.take_socket_error().err()
+    }
+
+    fn set_hard_error(&self, error: SystemError) {
+        self.errqueue.lock().0 = -error.to_posix_errno();
+    }
+
     fn fsnotify_watch_counter(&self) -> &AtomicUsize {
         &self.fsnotify_watches
     }

@@ -255,6 +255,11 @@ pub trait Socket: PollableInode + IndexNode {
     /// # `send_msg`
     fn send_msg(&self, msg: SendMessage<'_>, flags: PMSG) -> Result<usize, SystemError>;
 
+    /// Share the protocol's hard error with regular I/O and SO_ERROR.
+    /// Neither operation consumes soft errors or the extended error queue.
+    fn take_hard_error(&self) -> Option<SystemError>;
+    fn set_hard_error(&self, error: SystemError);
+
     /// # `send_to`
     fn send_to(&self, buffer: &[u8], flags: PMSG, address: Endpoint) -> Result<usize, SystemError>;
 

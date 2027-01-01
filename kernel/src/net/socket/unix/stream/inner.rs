@@ -279,8 +279,12 @@ impl Connected {
         self.writer.lock().set_connreset_pending();
     }
 
-    pub(super) fn take_connreset_from_peer(&self) -> bool {
-        self.reader.lock().take_connreset_pending()
+    pub(super) fn take_pending_error(&self) -> Option<SystemError> {
+        self.reader.lock().take_pending_error()
+    }
+
+    pub(super) fn set_pending_error(&self, error: SystemError) {
+        self.reader.lock().set_pending_error(error);
     }
 
     /// Snapshot send readiness under one writer lock. `closed` is reported
@@ -357,6 +361,9 @@ impl Connected {
         let mut guard = self.reader.lock();
         let available = guard.len();
         if available == 0 {
+            if let Some(error) = guard.take_pending_error() {
+                return Err(error);
+            }
             return if guard.is_read_shutdown() {
                 Ok(StreamReadOutcome::Eof)
             } else {
@@ -431,6 +438,9 @@ impl Connected {
 
         let available = guard.len();
         if available == 0 {
+            if let Some(error) = guard.take_pending_error() {
+                return Err(error);
+            }
             if guard.is_read_shutdown() {
                 return Ok(0);
             }
@@ -648,8 +658,9 @@ impl Connected {
         }
     }
 
-    pub(super) fn recv_closed(&self) -> bool {
-        self.reader.lock().is_read_shutdown()
+    pub(super) fn recv_interrupted(&self) -> bool {
+        let reader = self.reader.lock();
+        reader.is_read_shutdown() || reader.has_pending_error()
     }
 
     #[allow(dead_code)]
@@ -681,6 +692,9 @@ impl Connected {
 
         let avail_len = guard.len();
         if avail_len == 0 {
+            if let Some(error) = guard.take_pending_error() {
+                return Err(error);
+            }
             if guard.is_read_shutdown() {
                 return Ok(StreamReadOutcome::Eof);
             }
@@ -722,7 +736,7 @@ impl Connected {
         let mut events = EPollEventType::empty();
 
         let reader = self.reader.lock();
-        if reader.has_connreset_pending() {
+        if reader.has_pending_error() {
             events |= EPollEventType::EPOLLERR;
         }
 

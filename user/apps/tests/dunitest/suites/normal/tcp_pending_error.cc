@@ -113,6 +113,27 @@ class TcpPendingError : public ::testing::TestWithParam<int> {
     Fd server_;
 };
 
+TEST_P(TcpPendingError, DeferredBatchErrorDoesNotCloseConnection) {
+    ASSERT_EQ(1, send(server_.Get(), "x", 1, 0));
+    ASSERT_NO_FATAL_FAILURE(WaitFor(POLLIN, POLLIN));
+    char byte;
+    iovec part{&byte, 1};
+    mmsghdr batch[2]{};
+    batch[0].msg_hdr.msg_iov = &part;
+    batch[0].msg_hdr.msg_iovlen = 1;
+    batch[1].msg_hdr.msg_iovlen = 1025;
+    ASSERT_EQ(1, recvmmsg(client_.Get(), batch, 2, MSG_DONTWAIT, nullptr));
+    pollfd ready{client_.Get(), 0, 0};
+    EXPECT_EQ(1, poll(&ready, 1, 0));
+    EXPECT_NE(0, ready.revents & POLLERR);
+    ExpectError(EMSGSIZE);
+    EXPECT_EQ(0, poll(&ready, 1, 0));
+    ExpectError(0);
+    ASSERT_EQ(1, send(server_.Get(), "y", 1, 0));
+    ASSERT_EQ(1, recv(client_.Get(), &byte, 1, 0));
+    EXPECT_EQ('y', byte);
+}
+
 TEST_P(TcpPendingError, ExplicitPushPreservesCorkForFutureWrites) {
     const int on = 1;
     const int off = 0;

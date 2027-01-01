@@ -100,6 +100,10 @@ TEST_F(MessageBatch, LaterLengthFaultCountsOnlyReportedReceives) {
     EXPECT_EQ(1, recvmmsg(pair_[1], batch_, 2, MSG_DONTWAIT, nullptr));
     EXPECT_EQ(1U, batch_[0].msg_len);
     EXPECT_EQ(0, memcmp(data, "ab", 2));
+    int error = 0;
+    socklen_t length = sizeof(error);
+    ASSERT_EQ(0, getsockopt(pair_[1], SOL_SOCKET, SO_ERROR, &error, &length));
+    EXPECT_EQ(EFAULT, error);
 }
 
 TEST_F(MessageBatch, CountAndTimeoutFollowTheNativeAbi) {
@@ -115,6 +119,8 @@ TEST_F(MessageBatch, CountAndTimeoutFollowTheNativeAbi) {
     EXPECT_EQ(1, recvmmsg(pair_[1], messages, 2, MSG_DONTWAIT, &zero));
     // A large receive count does not require an array-wide preflight.
     EXPECT_EQ(1, syscall(SYS_recvmmsg, pair_[1], messages, 1025, MSG_DONTWAIT, nullptr));
+    // An empty queue after progress must not leave EAGAIN pending.
+    EXPECT_EQ(0, recvmmsg(pair_[1], nullptr, 0, 0, nullptr));
 }
 
 TEST_F(MessageBatch, TimeoutDoesNotImplyWaitForOne) {
@@ -236,6 +242,62 @@ class RecvmsgRecordBuffer : public testing::TestWithParam<int> {
     int descriptors_[2] = {-1, -1};
     void* memory_ = MAP_FAILED;
 };
+void DeferBatchError(int sender, int receiver) {
+    ASSERT_EQ(1, send(sender, "x", 1, 0));
+    pollfd ready{receiver, POLLIN, 0};
+    ASSERT_EQ(1, poll(&ready, 1, 2000));
+    char byte = 0;
+    iovec part{&byte, 1};
+    mmsghdr batch[2]{};
+    batch[0].msg_hdr.msg_iov = &part;
+    batch[0].msg_hdr.msg_iovlen = 1;
+    batch[1].msg_hdr.msg_iovlen = 1025;
+    ASSERT_EQ(1, recvmmsg(receiver, batch, 2, MSG_DONTWAIT, nullptr));
+    EXPECT_EQ('x', byte);
+}
+
+TEST_P(RecvmsgRecordBuffer, DeferredBatchErrorIsSharedAndConsumedOnce) {
+    const int fd = descriptors_[1];
+    ASSERT_NO_FATAL_FAILURE(DeferBatchError(descriptors_[0], fd));
+    pollfd ready{fd, 0, 0};
+    EXPECT_EQ(1, poll(&ready, 1, 0));
+    EXPECT_NE(0, ready.revents & POLLERR);
+    int alias = dup(fd);
+    ASSERT_GE(alias, 0);
+    int error = -1;
+    socklen_t length = sizeof(error);
+    EXPECT_EQ(0, getsockopt(alias, SOL_SOCKET, SO_ERROR, &error, &length));
+    close(alias);
+    EXPECT_EQ(EMSGSIZE, error);
+    EXPECT_EQ(0, poll(&ready, 1, 0));
+    EXPECT_EQ(0, getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length));
+    EXPECT_EQ(0, error);
+}
+
+TEST_F(MessageBatch, DeferredBatchErrorPrecedesCountButNotErrorQueue) {
+    ASSERT_NO_FATAL_FAILURE(DeferBatchError(pair_[0], pair_[1]));
+    EXPECT_EQ(-1, recvmmsg(pair_[1], nullptr, 0, MSG_ERRQUEUE, nullptr));
+    EXPECT_EQ(EBADF, errno);
+    EXPECT_EQ(-1, recvmmsg(pair_[1], nullptr, 0, 0, nullptr));
+    EXPECT_EQ(EMSGSIZE, errno);
+    EXPECT_EQ(0, recvmmsg(pair_[1], nullptr, 0, 0, nullptr));
+}
+
+TEST(ReceiveBatch, DeferredBatchErrorFollowsStreamData) {
+    int pair[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    DeferBatchError(pair[0], pair[1]);
+    EXPECT_EQ(1, send(pair[0], "y", 1, 0));
+    char byte;
+    EXPECT_EQ(1, recv(pair[1], &byte, 1, MSG_DONTWAIT));
+    EXPECT_EQ(-1, recv(pair[1], &byte, 1, MSG_DONTWAIT));
+    EXPECT_EQ(EMSGSIZE, errno);
+    EXPECT_EQ(-1, recv(pair[1], &byte, 1, MSG_DONTWAIT));
+    EXPECT_EQ(EAGAIN, errno);
+    close(pair[0]);
+    close(pair[1]);
+}
+
 TEST_P(RecvmsgRecordBuffer, ScalarPeekAndVectoredReadShareOneRecord) {
     constexpr char payload[] = "one record";
     constexpr ssize_t size = sizeof(payload);

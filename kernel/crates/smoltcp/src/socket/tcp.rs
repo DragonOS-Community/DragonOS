@@ -87,6 +87,8 @@ pub enum NetworkError {
 /// A socket error is independent of whether the TCP connection has terminated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorReason {
+    /// Opaque error reported by the local socket layer, without a TCP state change.
+    Local(u16),
     Reset,
     Network(NetworkError),
     TimedOut,
@@ -1765,6 +1767,13 @@ impl<'a> Socket<'a> {
     /// SO_ERROR may explicitly consume a soft error, unlike ordinary I/O.
     pub fn take_soft_error(&mut self) -> Option<NetworkError> {
         self.soft_error.take()
+    }
+
+    pub fn set_local_error(&mut self, code: u16) {
+        self.pending_error = Some(PendingError {
+            reason: ErrorReason::Local(code),
+            state: self.state,
+        });
     }
 
     /// Restore the next queued ABI error without changing TCP state.

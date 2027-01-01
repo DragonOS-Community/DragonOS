@@ -165,6 +165,9 @@ pub(super) fn reset_error(state: tcp::State) -> SystemError {
 pub(super) fn transport_error(error: tcp::PendingError) -> SystemError {
     use tcp::{ErrorReason, NetworkError as N};
     match error.reason {
+        ErrorReason::Local(code) => {
+            SystemError::from_posix_errno(-i32::from(code)).unwrap_or(SystemError::EIO)
+        }
         ErrorReason::Reset => reset_error(error.state),
         ErrorReason::TimedOut => SystemError::ETIMEDOUT,
         ErrorReason::Network(reason) => match reason {

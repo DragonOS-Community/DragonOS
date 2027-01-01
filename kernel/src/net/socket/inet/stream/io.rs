@@ -6,7 +6,7 @@ use system_error::SystemError;
 use crate::exception::workqueue::{schedule_work, Work};
 use crate::net::socket::recv_buffer::{ReceiveAttempt, RecvBuffer};
 use crate::net::socket::timeout::SocketTimeout;
-use crate::net::socket::PMSG;
+use crate::net::socket::{Socket, PMSG};
 use crate::net::tcp_stack::TcpStack;
 use crate::syscall::user_buffer::UserBuffer;
 use crate::time::timer::{next_n_us_timer_jiffies, Timer, TimerFunction};
@@ -937,10 +937,6 @@ impl TcpSocket {
         self.recv_to_user_buffer_impl(user_buffer, self.is_nonblock(), false, None)
     }
 
-    fn take_pending_error(&self) -> Option<SystemError> {
-        self.inner.read().as_ref()?.take_error(false)
-    }
-
     pub(super) fn try_send(
         &self,
         buf: &[u8],
@@ -950,7 +946,7 @@ impl TcpSocket {
         // Background cork flushes use try_send_direct and must leave the error
         // available to SO_ERROR or a subsequent user I/O operation.
         if report_error {
-            if let Some(error) = self.take_pending_error() {
+            if let Some(error) = self.take_hard_error() {
                 self.update_events();
                 return Err(error);
             }
@@ -958,7 +954,7 @@ impl TcpSocket {
         let result = self.try_send_inner(buf, flags.contains(PMSG::OOB));
         if let Err(error) = result {
             let error = if report_error {
-                self.take_pending_error().unwrap_or(error)
+                self.take_hard_error().unwrap_or(error)
             } else {
                 error
             };

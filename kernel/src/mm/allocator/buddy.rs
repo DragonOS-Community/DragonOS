@@ -1532,8 +1532,10 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
         if self.quarantine_free(base, order) {
             return;
         }
-        // debug!("buddy_free: base = {:?}, order = {}", base, order);
         let mut order = order as usize;
+        // Below BLOCK_ORDER the buddy bit stays inside the initial pageblock.
+        // Whole pageblocks and larger extents use the neutral list.
+        let mut class = self.free_block_class(base, order);
 
         while order < MAX_ORDER {
             let zone = Self::zone_for(base, order);
@@ -1549,26 +1551,30 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
                 );
             }
 
-            // 在链表中寻找伙伴块
-            // 伙伴块的地址是base ^ (1 << order)
             let buddy_addr = PhysAddr::new(base.data() ^ (1 << order));
-
-            let buddy = if order != MAX_ORDER - 1 {
-                self.free_entry(buddy_addr)
-                    .filter(|(buddy_order, _, _)| *buddy_order as usize == order)
-            } else {
+            let head = self.class_area(zone, order as u8, class);
+            let buddy = if head.is_null() || order == MAX_ORDER - 1 {
                 None
+            } else {
+                // Splitting pushes each sibling onto its order's list. Check
+                // the pop slot first. take_entry still validates its index.
+                let list: PageList<A> = Self::read_page(head);
+                assert!(list.entry_num > 0);
+                let last = list.entry_num - 1;
+                if Self::read_entry(head, last) == buddy_addr {
+                    Some((head, last))
+                } else {
+                    self.free_entry(buddy_addr)
+                        .filter(|(found, _, _)| *found as usize == order)
+                        .map(|(_, page, index)| (page, index))
+                }
             };
-            if let Some((_, metadata, slot)) = buddy {
-                // Below BLOCK_ORDER the buddy bit stays inside the same
-                // pageblock. Larger blocks already use the neutral list.
-                let class = self.free_block_class(buddy_addr, order);
-                let removed = self.remove_entry(zone, order as u8, class, metadata, slot);
+            if let Some(target) = buddy {
+                let removed = self.take_entry(zone, order as u8, class, head, Some(target));
                 debug_assert_eq!(removed, buddy_addr);
             } else {
-                self.insert_without_merge(base, order as u8);
+                self.insert_classified(base, order as u8, zone, class);
                 if reported && order == original_order {
-                    let class = self.free_block_class(base, order);
                     let head = self.class_area(zone, order as u8, class);
                     let page: PageList<A> = Self::read_page(head);
                     debug_assert_eq!(Self::read_entry(head, page.entry_num - 1), base);
@@ -1581,6 +1587,9 @@ impl<A: MemoryManagementArch> BuddyAllocator<A> {
             }
             base = min(base, buddy_addr);
             order += 1;
+            if order == BLOCK_ORDER {
+                class = FramePlacement::Unmovable;
+            }
         }
         // 走到这一步，order应该为MAX_ORDER-1
         assert!(order == MAX_ORDER - 1);

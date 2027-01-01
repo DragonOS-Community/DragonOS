@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <string>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 namespace {
@@ -39,6 +40,38 @@ protected:
     int directory_fd_ = -1;
     int file_fd_ = -1;
 };
+
+TEST_F(StatPath, LookupErrorsPrecedeOutputFaults) {
+    const std::string missing = directory_ + "/missing";
+#ifdef SYS_stat
+    EXPECT_EQ(-1, syscall(SYS_stat, missing.c_str(), nullptr));
+    EXPECT_EQ(ENOENT, errno);
+#endif
+#ifdef SYS_lstat
+    EXPECT_EQ(-1, syscall(SYS_lstat, missing.c_str(), nullptr));
+    EXPECT_EQ(ENOENT, errno);
+#endif
+#ifdef SYS_fstat
+    EXPECT_EQ(-1, syscall(SYS_fstat, -1, nullptr));
+    EXPECT_EQ(EBADF, errno);
+#endif
+#ifdef SYS_newfstatat
+    EXPECT_EQ(-1, syscall(SYS_newfstatat, directory_fd_, "missing", nullptr, 0));
+    EXPECT_EQ(ENOENT, errno);
+#endif
+    EXPECT_EQ(-1, syscall(SYS_statx, directory_fd_, "missing", 0, STATX_BASIC_STATS, nullptr));
+    EXPECT_EQ(ENOENT, errno);
+    EXPECT_EQ(-1, syscall(SYS_statfs, missing.c_str(), nullptr));
+    EXPECT_EQ(ENOENT, errno);
+    EXPECT_EQ(-1, syscall(SYS_fstatfs, -1, nullptr));
+    EXPECT_EQ(EBADF, errno);
+
+    // Existing objects reach the copyout step.
+    EXPECT_EQ(-1, syscall(SYS_statx, directory_fd_, "child", 0, STATX_BASIC_STATS, nullptr));
+    EXPECT_EQ(EFAULT, errno);
+    EXPECT_EQ(-1, syscall(SYS_fstatfs, file_fd_, nullptr));
+    EXPECT_EQ(EFAULT, errno);
+}
 
 TEST_F(StatPath, EmptyPathFlagUsesTheFdOnlyForAnEmptyPath) {
     struct stat result {};

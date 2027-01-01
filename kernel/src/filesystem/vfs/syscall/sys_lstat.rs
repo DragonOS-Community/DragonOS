@@ -22,10 +22,6 @@ impl Syscall for SysLstatHandle {
         let path_ptr = Self::path(args);
         let usr_kstat = Self::usr_kstat(args);
 
-        if usr_kstat == 0 {
-            return Err(SystemError::EFAULT);
-        }
-
         let path = vfs_check_and_clone_cstr(path_ptr, Some(MAX_PATHLEN))?;
         let path_str = path.to_str().map_err(|_| SystemError::EINVAL)?;
 

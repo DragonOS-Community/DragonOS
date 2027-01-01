@@ -6,6 +6,8 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <thread>
 #include <vector>
 
 TEST(UserBufferOutput, MincoreClipsEveryBatchAcrossMappings) {
@@ -27,6 +29,81 @@ TEST(UserBufferOutput, MincoreClipsEveryBatchAcrossMappings) {
         EXPECT_EQ(1, out[i] & 1) << i;
     }
     EXPECT_EQ(0, munmap(base, len));
+}
+
+TEST(UserBufferOutput, MincoreSparseAcrossTableAndBatchBoundaries) {
+    const size_t page = sysconf(_SC_PAGESIZE);
+    const size_t span = 512 * page;
+    auto* base = static_cast<unsigned char*>(
+        mmap(nullptr, 3 * span, PROT_READ | PROT_WRITE, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0));
+    ASSERT_NE(MAP_FAILED, base);
+    // Leave the preceding table untouched. A missing entry must stop at
+    // the table boundary even when the query begins partway through it.
+    const size_t offset = 2 * span - reinterpret_cast<uintptr_t>(base) % span;
+    auto* start = base + offset - 254 * page;
+    start[254 * page] = 1;
+    start[256 * page] = 1;
+    unsigned char out[258] = {};
+    for (size_t pages : {255u, 256u, 257u}) {
+        out[pages] = 0xa5;
+        ASSERT_EQ(0, mincore(start, pages * page, out));
+        EXPECT_EQ(1, out[254]);
+        if (pages == 257) {
+            EXPECT_EQ(1, out[256]);
+        }
+        EXPECT_EQ(0xa5, out[pages]);
+    }
+    EXPECT_EQ(-1, mincore(start + 1, page, out));
+    EXPECT_EQ(EINVAL, errno);
+    ASSERT_EQ(0, mprotect(base, page, PROT_READ));
+    EXPECT_EQ(-1, mincore(start, page, base));
+    EXPECT_EQ(EFAULT, errno);
+    ASSERT_EQ(0, munmap(start + page, page));
+    EXPECT_EQ(-1, mincore(start, 3 * page, out));
+    EXPECT_EQ(ENOMEM, errno);
+    EXPECT_EQ(0, munmap(base, 3 * span));
+}
+
+TEST(UserBufferOutput, MincoreFileOffsetAndTruncation) {
+    const size_t page = sysconf(_SC_PAGESIZE);
+    char path[] = "./mincore-XXXXXX";
+    const int fd = mkstemp(path);
+    ASSERT_GE(fd, 0) << strerror(errno);
+    ASSERT_EQ(0, unlink(path));
+    ASSERT_EQ(0, ftruncate(fd, 4 * page));
+    ASSERT_EQ(1, pwrite(fd, "x", 1, 2 * page));
+    auto* base = static_cast<unsigned char*>(
+        mmap(nullptr, 3 * page, PROT_READ, MAP_SHARED, fd, page));
+    ASSERT_NE(MAP_FAILED, base);
+
+    // No user PTE yet. The cached file page is at index 1 of this view.
+    unsigned char out[3] = {};
+    ASSERT_EQ(0, mincore(base, 3 * page, out));
+    EXPECT_EQ(1, out[1]);
+    EXPECT_EQ('x', base[page]);
+    // During invalidation either residency value is valid. Check the exact
+    // result only after the truncating thread has completed.
+    std::atomic<bool> ready{false};
+    int rc = -1;
+    std::thread shrink([&] {
+        while (!ready.load()) {
+            std::this_thread::yield();
+        }
+        rc = ftruncate(fd, page);
+    });
+    ready.store(true);
+    EXPECT_EQ(0, mincore(base, 3 * page, out));
+    shrink.join();
+    ASSERT_EQ(0, rc);
+    for (auto value : out) {
+        EXPECT_LE(value, 1);
+    }
+    ASSERT_EQ(0, mincore(base, 3 * page, out));
+    for (auto value : out) {
+        EXPECT_EQ(0, value);
+    }
+    EXPECT_EQ(0, munmap(base, 3 * page));
+    EXPECT_EQ(0, close(fd));
 }
 
 TEST(UserBufferOutput, ScalarAndDescriptorResults) {

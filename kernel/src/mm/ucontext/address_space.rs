@@ -2482,7 +2482,7 @@ impl AddressSpace {
                 self.wait_for_no_reservation_conflict(region);
                 continue;
             }
-            return guard.mincore(start_page, page_count, vec);
+            return guard.mincore(self, start_page, page_count, vec);
         }
     }
 

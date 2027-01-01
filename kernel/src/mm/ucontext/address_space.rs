@@ -2468,13 +2468,16 @@ impl AddressSpace {
         }
     }
 
+    /// Collect the contiguous mapped prefix without allocating a VMA list.
+    /// Publish any progress before reporting a gap on the next lookup.
     pub fn mincore_wait(
         self: &Arc<Self>,
         start_page: VirtPageFrame,
-        page_count: PageFrameCount,
-        vec: &mut [u8],
-    ) -> Result<(), SystemError> {
-        let region = VirtRegion::new(start_page.virt_address(), page_count.bytes());
+        result: &mut [u8],
+        single_vma: bool,
+    ) -> Result<usize, SystemError> {
+        let start = start_page.virt_address();
+        let region = VirtRegion::new(start, result.len() << MMArch::PAGE_SHIFT);
         loop {
             let guard = self.read();
             if guard.mappings.first_reservation_conflict(region).is_some() {
@@ -2482,7 +2485,45 @@ impl AddressSpace {
                 self.wait_for_no_reservation_conflict(region);
                 continue;
             }
-            return guard.mincore(self, start_page, page_count, vec);
+            let index = &guard.mappings.vmas_by_start;
+            let (_, first) = index
+                .range(..=start)
+                .next_back()
+                .ok_or(SystemError::ENOMEM)?;
+            let mut cursor = start;
+            let mut count = 0;
+            let mut next = index.range((
+                core::ops::Bound::Excluded(start),
+                core::ops::Bound::Unbounded,
+            ));
+            let mut vma = first;
+            loop {
+                let mapping = *vma.lock().region();
+                if !mapping.contains(cursor) {
+                    break;
+                }
+                let end = mapping.end().min(region.end());
+                let limit = (end - start) >> MMArch::PAGE_SHIFT;
+                vma.do_mincore(
+                    self,
+                    &guard.user_mapper.utable,
+                    cursor,
+                    &mut result[count..limit],
+                );
+                count = limit;
+                if single_vma || end == region.end() {
+                    break;
+                }
+                let Some((_, following)) = next.next() else {
+                    break;
+                };
+                cursor = end;
+                vma = following;
+            }
+            if count == 0 {
+                return Err(SystemError::ENOMEM);
+            }
+            return Ok(count);
         }
     }
 

@@ -6,7 +6,6 @@ use crate::arch::syscall::nr::SYS_SENDTO;
 use crate::mm::VirtAddr;
 use crate::net::posix::SockAddr;
 use crate::net::socket;
-use crate::net::socket::endpoint::Endpoint;
 use crate::syscall::table::{FormattedSyscallParam, Syscall};
 use crate::syscall::user_access::UserBufferReader;
 use alloc::string::ToString;
@@ -57,14 +56,20 @@ impl Syscall for SysSendtoHandle {
             }
         }
 
-        let prepared = prepare_send_common(fd, flags, addr, addrlen as u32)?;
+        let (sock, flags) = prepare_send_socket(fd, flags)?;
+        let socket = sock.socket()?;
+        let endpoint = if addr.is_null() {
+            None
+        } else {
+            Some(socket.send_endpoint_from_user(addr, addrlen as u32)?)
+        };
 
         // Pass the validated user payload to the socket layer. Stream sockets
         // can consume it in bounded chunks; message-oriented sockets keep their
         // atomic message copy after length validation.
         let user_buffer_reader = UserBufferReader::new(buf, len, frame.is_from_user())?;
 
-        do_sendto_user_prepared(&prepared, &user_buffer_reader, len)
+        socket.send_user_buffer(&user_buffer_reader, len, flags, endpoint)
     }
 
     /// Formats the syscall parameters for display/debug purposes
@@ -120,35 +125,6 @@ impl SysSendtoHandle {
 
 syscall_table_macros::declare_syscall!(SYS_SENDTO, SysSendtoHandle);
 
-pub(super) struct PreparedSend {
-    /// Keeps the socket alive for the whole (possibly blocking) send.
-    pub(super) sock: SocketFdRef,
-    pub(super) pmsg_flags: socket::PMSG,
-    endpoint: Option<Endpoint>,
-}
-
-pub(super) fn prepare_send_common(
-    fd: usize,
-    flags: u32,
-    addr: *const SockAddr,
-    addrlen: u32,
-) -> Result<PreparedSend, SystemError> {
-    let (sock, pmsg_flags) = prepare_send_socket(fd, flags)?;
-
-    let socket = sock.socket()?;
-    let endpoint = if addr.is_null() {
-        None
-    } else {
-        Some(socket.send_endpoint_from_user(addr, addrlen)?)
-    };
-
-    Ok(PreparedSend {
-        sock,
-        pmsg_flags,
-        endpoint,
-    })
-}
-
 pub(super) fn prepare_send_socket(
     fd: usize,
     flags: u32,
@@ -165,13 +141,4 @@ pub(super) fn prepare_send_socket(
     }
 
     Ok((sock, pmsg_flags))
-}
-
-pub(super) fn do_sendto_user_prepared(
-    prepared: &PreparedSend,
-    reader: &UserBufferReader<'_>,
-    len: usize,
-) -> Result<usize, SystemError> {
-    let socket = prepared.sock.socket()?;
-    socket.send_user_buffer(reader, len, prepared.pmsg_flags, prepared.endpoint.clone())
 }

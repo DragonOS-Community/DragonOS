@@ -47,7 +47,7 @@ impl PacketSocket {
             .ok_or(SystemError::EDESTADDRREQ)
     }
 
-    fn prepare_send(
+    fn plan_send(
         &self,
         len: usize,
         dest: Option<SockAddrLl>,
@@ -91,6 +91,20 @@ impl PacketSocket {
         }
 
         Ok(PreparedPacketSend { iface, kind })
+    }
+
+    fn prepare_send(
+        &self,
+        len: usize,
+        dest: Option<SockAddrLl>,
+    ) -> Result<PreparedPacketSend, SystemError> {
+        let plan = self.plan_send(len, dest)?;
+        // packet_alloc_skb checks sk_err after destination and coarse MTU
+        // validation, before copying the frame or handing it to the device.
+        if let Some(error) = self.pending_error.take() {
+            return Err(error);
+        }
+        Ok(plan)
     }
 
     fn finish_send(&self, prepared: PreparedPacketSend, buf: &[u8]) -> Result<usize, SystemError> {
@@ -164,7 +178,7 @@ impl PacketSocket {
         address: Option<&Endpoint>,
     ) -> Result<(), SystemError> {
         let dest = address.map(Self::endpoint_to_sockaddr).transpose()?;
-        self.prepare_send(len, dest).map(|_| ())
+        self.plan_send(len, dest).map(|_| ())
     }
 
     pub(super) fn send_packet_user_buffer(

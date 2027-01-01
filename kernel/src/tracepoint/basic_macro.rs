@@ -42,10 +42,14 @@
 /// reachable from NMI/MCE context.
 #[macro_export]
 macro_rules! unsafe_define_event_trace{
+    (@default_false) => { false };
+    (@default_false $value:expr) => { $value };
     (
         $name:ident,
         TP_system($system:ident),
         TP_PROTO($($arg:ident:$arg_type:ty),*),
+        $(TP_user_mode($user_mode:expr),)?
+        $(TP_task_raw_count($task_raw_count:literal),)?
         TP_STRUCT__entry{
             __string($dynamic:ident, $dynamic_value:expr),
             $($entry:ident:$entry_type:ty,)*
@@ -63,6 +67,7 @@ macro_rules! unsafe_define_event_trace{
                 &[<__ $name _KEY>],
                 stringify!($name),
                 stringify!($system),
+                $crate::unsafe_define_event_trace!(@default_false $($task_raw_count)?),
                 [<trace_fmt_ $name>],
                 [<trace_fmt_show $name>],
                 {
@@ -84,19 +89,26 @@ macro_rules! unsafe_define_event_trace{
             #[allow(non_snake_case)]
             pub fn [<trace_ $name>]($($arg:$arg_type),*) {
                 if $crate::maskable_static_branch_unlikely!([<__ $name _KEY>]) {
-                    let mut f = |trace_func: &$crate::tracepoint::TracePointFunc| {
-                        let func = trace_func.func;
-                        let data = trace_func.data.as_ref();
-                        let func = unsafe {
-                            core::mem::transmute::<
-                                fn(),
-                                fn(&(dyn core::any::Any + Send + Sync), $($arg_type),*)
-                            >(func)
-                        };
-                        func(data $(,$arg)*);
-                    };
-                    [<__ $name>].callback_list(&mut f);
+                    [<__trace_enabled_ $name>]($($arg),*);
                 }
+            }
+
+            // Keep callback captures and their stack slots off the disabled path.
+            #[inline(never)]
+            #[allow(non_snake_case)]
+            fn [<__trace_enabled_ $name>]($($arg:$arg_type),*) {
+                let mut f = |trace_func: &$crate::tracepoint::TracePointFunc| {
+                    let func = trace_func.func;
+                    let data = trace_func.data.as_ref();
+                    let func = unsafe {
+                        core::mem::transmute::<
+                            fn(),
+                            fn(&(dyn core::any::Any + Send + Sync), $($arg_type),*)
+                        >(func)
+                    };
+                    func(data $(,$arg)*);
+                };
+                [<__ $name>].callback_list(&mut f);
             }
 
             #[allow(unused, non_snake_case)]
@@ -147,6 +159,17 @@ macro_rules! unsafe_define_event_trace{
                 _data: &(dyn core::any::Any + Send + Sync),
                 $($arg:$arg_type),*
             ) {
+                [<__ $name>].emit_event(
+                    $crate::unsafe_define_event_trace!(@default_false $($user_mode)?),
+                    |consumers| [<trace_record_ $name>](consumers $(, $arg)*),
+                );
+            }
+
+            #[allow(unused, non_snake_case, clippy::redundant_field_names)]
+            fn [<trace_record_ $name>](
+                consumers: $crate::tracepoint::TraceEventConsumers<'_>,
+                $($arg:$arg_type),*
+            ) {
                 fn align_up(value: usize, align: usize) -> Option<usize> {
                     value.checked_add(align.checked_sub(1)?)?.checked_div(align)?.checked_mul(align)
                 }
@@ -163,9 +186,12 @@ macro_rules! unsafe_define_event_trace{
                 let Some(record_len) = fixed_len.checked_add(dynamic_len) else { return; };
                 let data_loc = ((dynamic_len_u16 as u32) << 16) | dynamic_offset as u32;
 
-                let process = $crate::process::ProcessManager::current_pcb();
-                let common_pid = process.raw_pid().data() as i32;
-                let mut event_buf = alloc::vec![0u8; fixed_len];
+                let common_pid = consumers.task.raw_pid().data() as i32;
+                let mut event_buf = alloc::vec::Vec::new();
+                if event_buf.try_reserve_exact(record_len).is_err() {
+                    return;
+                }
+                event_buf.resize(fixed_len, 0u8);
                 event_buf[0..2].copy_from_slice(&([<__ $name>].id() as u16).to_ne_bytes());
                 event_buf[2] = [<__ $name>].flags();
                 event_buf[3] = 0;
@@ -187,13 +213,12 @@ macro_rules! unsafe_define_event_trace{
                     field_offset = field_end;
                 )*
                 debug_assert_eq!(event_buf.len(), fixed_len);
-                event_buf.reserve(record_len - fixed_len);
                 event_buf.extend_from_slice(dynamic_value);
                 event_buf.push(0);
 
                 let stamp = [<__ $name>].is_trace_pipe_enabled()
                     .then($crate::tracepoint::TraceStamp::capture);
-                [<__ $name>].for_each_raw_callback(|callback| callback.call(&event_buf));
+                consumers.submit(&event_buf);
 
                 if let Some(stamp) =
                     stamp.filter(|_| [<__ $name>].is_trace_pipe_enabled())
@@ -302,6 +327,8 @@ macro_rules! unsafe_define_event_trace{
         $name:ident,
         TP_system($system:ident),
         TP_PROTO($($arg:ident:$arg_type:ty),*),
+        $(TP_user_mode($user_mode:expr),)?
+        $(TP_task_raw_count($task_raw_count:literal),)?
         TP_STRUCT__entry{$($entry:ident:$entry_type:ty,)*},
         TP_fast_assign{$($assign:ident:$value:expr,)*},
         TP_ident($tp_ident:ident),
@@ -315,6 +342,7 @@ macro_rules! unsafe_define_event_trace{
                 &[<__ $name _KEY>],
                 stringify!($name),
                 stringify!($system),
+                $crate::unsafe_define_event_trace!(@default_false $($task_raw_count)?),
                 [<trace_fmt_ $name>],
                 [<trace_fmt_show $name>],
                 core::mem::size_of::<$crate::tracepoint::TraceEntry>()
@@ -325,15 +353,22 @@ macro_rules! unsafe_define_event_trace{
             #[allow(non_snake_case)]
             pub fn [<trace_ $name>]( $($arg:$arg_type),* ){
                 if $crate::maskable_static_branch_unlikely!([<__ $name _KEY>]) {
-                    let mut f = |trace_func: &$crate::tracepoint::TracePointFunc |{
-                        let func = trace_func.func;
-                        let data = trace_func.data.as_ref();
-                        let func = unsafe{core::mem::transmute::<fn(),fn(& (dyn core::any::Any+Send+Sync), $($arg_type),*)>(func)};
-                        func(data $(,$arg)*);
-                    };
-                    let trace_point = &[<__ $name>];
-                    trace_point.callback_list(&mut f);
+                    [<__trace_enabled_ $name>]($($arg),*);
                 }
+            }
+
+            // Keep callback captures and their stack slots off the disabled path.
+            #[inline(never)]
+            #[allow(non_snake_case)]
+            fn [<__trace_enabled_ $name>]($($arg:$arg_type),*) {
+                let mut f = |trace_func: &$crate::tracepoint::TracePointFunc |{
+                    let func = trace_func.func;
+                    let data = trace_func.data.as_ref();
+                    let func = unsafe{core::mem::transmute::<fn(),fn(& (dyn core::any::Any+Send+Sync), $($arg_type),*)>(func)};
+                    func(data $(,$arg)*);
+                };
+                let trace_point = &[<__ $name>];
+                trace_point.callback_list(&mut f);
             }
             #[allow(unused,non_snake_case)]
             pub fn [<register_trace_ $name>](func: fn(& (dyn core::any::Any+Send+Sync), $($arg_type),*), data: alloc::boxed::Box<dyn core::any::Any+Send+Sync>) -> Result<(), system_error::SystemError> {
@@ -372,6 +407,17 @@ macro_rules! unsafe_define_event_trace{
             #[allow(unused,non_snake_case)]
             #[allow(clippy::redundant_field_names)]
             pub fn [<trace_default_ $name>](_data:&(dyn core::any::Any+Send+Sync), $($arg:$arg_type),* ){
+                [<__ $name>].emit_event(
+                    $crate::unsafe_define_event_trace!(@default_false $($user_mode)?),
+                    |consumers| [<trace_record_ $name>](consumers $(, $arg)*),
+                );
+            }
+
+            #[allow(unused, non_snake_case, clippy::redundant_field_names)]
+            fn [<trace_record_ $name>](
+                consumers: $crate::tracepoint::TraceEventConsumers<'_>,
+                $($arg:$arg_type),*
+            ) {
                 #[repr(C, packed)]
                 struct FullEntry {
                     common: $crate::tracepoint::TraceEntry,
@@ -382,8 +428,7 @@ macro_rules! unsafe_define_event_trace{
                     $($assign: $value,)*
                 };
 
-                let process = $crate::process::ProcessManager::current_pcb();
-                let pid = process.raw_pid().data() as _;
+                let pid = consumers.task.raw_pid().data() as _;
 
                 let common = $crate::tracepoint::TraceEntry {
                     type_: [<__ $name>].id() as _,
@@ -406,7 +451,7 @@ macro_rules! unsafe_define_event_trace{
 
                 let stamp = [<__ $name>].is_trace_pipe_enabled()
                     .then($crate::tracepoint::TraceStamp::capture);
-                [<__ $name>].for_each_raw_callback(|callback| callback.call(event_buf));
+                consumers.submit(event_buf);
 
                 if let Some(stamp) =
                     stamp.filter(|_| [<__ $name>].is_trace_pipe_enabled())

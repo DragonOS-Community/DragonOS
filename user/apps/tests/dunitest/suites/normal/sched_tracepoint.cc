@@ -25,6 +25,7 @@
 #include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -783,6 +784,8 @@ TEST(SchedProcessExecTp, EventFilesExist) {
     while (end != nullptr && (*end == '\n' || *end == '\r' || *end == ' ')) ++end;
     EXPECT_EQ(end != nullptr && *end == '\0', true) << "id has trailing garbage: " << id;
     EXPECT_GE(idval, 0) << "invalid id: " << id;
+    EXPECT_EQ(std::to_string(idval) + "\n", read_all(file, 1));
+    EXPECT_NE(std::string::npos, fmt.find("\nID: " + id));
 
     // 清理由 RAII guard 析构完成（umount + rmdir；本测例未 enable，无需 disable）。
 }
@@ -882,6 +885,227 @@ TEST_F(PerfTracepoint, ScopeAndCredentials) {
     EXPECT_EQ(0, WEXITSTATUS(status));
 }
 
+TEST_F(PerfTracepoint, PolicyChangesApplyToNewOpens) {
+    struct utsname identity{};
+    ASSERT_EQ(0, uname(&identity));
+    if (!strstr(identity.release, "-dragonos") && !strstr(identity.version, "-dragonos") &&
+        strcmp(identity.sysname, "DragonOS") != 0) {
+        GTEST_SKIP() << "Only change global perf policy in a DragonOS test guest";
+    }
+
+    constexpr char policy[] = "/proc/sys/kernel/perf_event_paranoid";
+    const auto saved = read_all(policy);
+    ASSERT_FALSE(saved.empty());
+    const auto sched_id = read_all((root + "/tracing/events/sched/sched_process_exec/id").c_str());
+    ASSERT_FALSE(sched_id.empty());
+
+    // Keep ownership of the sysctl but drop monitoring privileges in the child.
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        __user_cap_header_struct header{};
+        header.version = _LINUX_CAPABILITY_VERSION_3;
+        __user_cap_data_struct caps[2]{};
+        if (syscall(SYS_capget, &header, caps)) _exit(1);
+        for (auto& word : caps) word.effective = 0;
+        if (syscall(SYS_capset, &header, caps)) _exit(2);
+
+        if (!write_file(policy, "1\n")) _exit(3);
+        const int existing = Open(0, -1);
+        if (existing < 0) _exit(4);
+        const int cpu = sched_getcpu();
+        if (cpu < 0 || Open(-1, cpu) >= 0 || errno != EACCES) _exit(5);
+        if (!write_file(policy, "0\n")) _exit(6);
+        const int system = Open(-1, cpu);
+        if (system < 0 || close(system)) _exit(7);
+
+        // A scheduler event has no task-scoped syscall RAW exception.
+        const auto original = attr;
+        attr.config = strtoul(sched_id.c_str(), nullptr, 10);
+        attr.sample_type = PERF_SAMPLE_RAW;
+        if (Open(0, -1) >= 0 || errno != EPERM) _exit(8);
+        if (!write_file(policy, "-1\n")) _exit(9);
+        const int raw = Open(0, -1);
+        if (raw < 0 || close(raw)) _exit(10);
+
+        attr = original;
+        if (!write_file(policy, "2\n")) _exit(11);
+        if (Open(0, -1) >= 0 || errno != EACCES) _exit(12);
+        if (ioctl(existing, PERF_EVENT_IOC_ENABLE, 0)) _exit(13);
+        if (close(openat(AT_FDCWD, "/dev/null", O_RDONLY))) _exit(14);
+        uint64_t count = 0;
+        if (read(existing, &count, sizeof(count)) != sizeof(count) || count != 1) _exit(15);
+        _exit(0);
+    }
+
+    // Restore the original value even if the child failed or was signalled.
+    int status;
+    pid_t reaped;
+    do {
+        reaped = waitpid(child, &status, 0);
+    } while (reaped < 0 && errno == EINTR);
+    ASSERT_TRUE(write_file(policy, saved.c_str())) << strerror(errno);
+    EXPECT_EQ(saved, read_all(policy));
+    ASSERT_EQ(child, reaped);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(0, WEXITSTATUS(status));
+}
+
+TEST_F(PerfTracepoint, NonDumpableExecRetiresTaskCounters) {
+    if (atoi(read_all("/proc/sys/fs/suid_dumpable").c_str()) == 1) {
+        GTEST_SKIP() << "execute-only images are configured to remain dumpable";
+    }
+    char path[128];
+    snprintf(path, sizeof(path), "/tmp/perf-exec-%d", getpid());
+    TemporaryPath cleanup(path);
+    ASSERT_TRUE(copy_file("/proc/self/exe", path));
+    ASSERT_EQ(0, chmod(path, 0111));
+
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        if (setgid(65534) || setuid(65534)) _exit(1);
+        attr.exclude_kernel = 1;
+        const int idle = Open(0, -1);
+        attr.disabled = 0;
+        const int active = Open(0, -1);
+        if (idle < 0 || active < 0) _exit(2);
+        if (close(openat(AT_FDCWD, "/dev/null", O_RDONLY))) _exit(3);
+        char mode[] = "--check-retired-counters";
+        char active_fd[16], idle_fd[16];
+        snprintf(active_fd, sizeof(active_fd), "%d", active);
+        snprintf(idle_fd, sizeof(idle_fd), "%d", idle);
+        char* const argv[] = {path, mode, active_fd, idle_fd, nullptr};
+        char* const envp[] = {nullptr};
+        execve(path, argv, envp);
+        _exit(4);
+    }
+    int status;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(0, WEXITSTATUS(status));
+}
+
+// A terminal event keeps its final count even if ENABLE is issued again.
+int check_retired_counters(int active, int idle) {
+    const int dump = prctl(PR_GET_DUMPABLE);
+    if (dump != 0 && dump != 2) return 5;
+    if (ioctl(active, PERF_EVENT_IOC_ENABLE, 0) || ioctl(idle, PERF_EVENT_IOC_ENABLE, 0)) return 6;
+    if (close(openat(AT_FDCWD, "/dev/null", O_RDONLY))) return 7;
+    uint64_t count;
+    if (read(active, &count, sizeof(count)) != sizeof(count) || count != 1) return 8;
+    if (read(idle, &count, sizeof(count)) != sizeof(count) || count != 0) return 9;
+    return 0;
+}
+
+TEST_F(PerfTracepoint, UnprivilegedTaskCanCountItsOwnUserEntries) {
+    const auto path = root + "/tracing/events/sched/sched_process_exec/id";
+    const auto sched_id = read_all(path.c_str());
+    ASSERT_FALSE(sched_id.empty());
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        if (setgid(65534) || setuid(65534)) _exit(1);
+        attr.exclude_kernel = 1;
+        attr.disabled = 0;
+        int fd = Open(0, -1);
+        if (fd < 0) _exit(2);
+        int file = openat(AT_FDCWD, "/dev/null", O_RDONLY);
+        if (file < 0 || close(file)) _exit(3);
+        uint64_t count = 0;
+        if (read(fd, &count, sizeof(count)) != sizeof(count) || count != 1) _exit(4);
+        if (Open(getppid(), -1) >= 0 || errno != EACCES) _exit(5);
+        attr.sample_type = PERF_SAMPLE_RAW;
+        // With no sampling period, RAW still yields only a scalar syscall count.
+        close(fd);
+        fd = Open(0, -1);
+        if (fd < 0) _exit(6);
+        if (close(openat(AT_FDCWD, "/dev/null", O_RDONLY))) _exit(7);
+        if (read(fd, &count, sizeof(count)) != sizeof(count) || count != 1) _exit(8);
+        attr.config = strtoul(sched_id.c_str(), nullptr, 10);
+        if (Open(0, -1) >= 0 || errno != EPERM) _exit(9);
+        _exit(0);
+    }
+    int status;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(0, WEXITSTATUS(status));
+}
+
+TEST_F(PerfTracepoint, FailedExecCountsEntryAndReportsRawErrno) {
+    const std::string base = root + "/tracing/events/syscalls/";
+    const std::string id = read_all((base + "sys_enter_execve/id").c_str());
+    ASSERT_FALSE(id.empty());
+    attr.config = strtoul(id.c_str(), nullptr, 10);
+    attr.exclude_kernel = 1;
+    attr.disabled = 0;
+    Fd entry{Open(0, -1)};
+    ASSERT_GE(entry.value, 0) << strerror(errno);
+
+    const std::string trace = root + "/tracing/trace";
+    const std::string enable = base + "sys_exit_execve/enable";
+    ASSERT_TRUE(write_file(trace.c_str(), "0"));
+    mount.arm_enable(enable.c_str());
+    ASSERT_TRUE(write_file(enable.c_str(), "1"));
+    char name[] = "missing";
+    char* argv[] = {name, nullptr};
+    char* envp[] = {nullptr};
+    ASSERT_EQ(-1, execve((root + "/missing").c_str(), argv, envp));
+    EXPECT_EQ(ENOENT, errno);
+    ASSERT_TRUE(write_file(enable.c_str(), "0"));
+
+    uint64_t count = 0;
+    ASSERT_EQ(static_cast<ssize_t>(sizeof(count)), read(entry.value, &count, sizeof(count)));
+    EXPECT_EQ(1u, count);
+    const auto event = "sys_exit_execve(id: " + std::to_string(SYS_execve) +
+                       ", ret: " + std::to_string(-ENOENT) + ")";
+    EXPECT_NE(std::string::npos, read_all(trace.c_str()).find(event));
+}
+
+TEST_F(PerfTracepoint, IndependentScalarCounters) {
+    auto emit = [] {
+        return close(syscall(SYS_openat, AT_FDCWD, "/dev/null", O_RDONLY, 0));
+    };
+    auto expect_count = [](int fd, uint64_t expected) {
+        uint64_t value = 0;
+        ASSERT_EQ(static_cast<ssize_t>(sizeof(value)), read(fd, &value, sizeof(value)))
+            << strerror(errno);
+        EXPECT_EQ(expected, value);
+    };
+
+    Fd first{Open(0, -1)};
+    ASSERT_GE(first.value, 0) << strerror(errno);
+    uint64_t short_read;
+    ASSERT_EQ(-1, read(first.value, &short_read, sizeof(short_read) - 1));
+    ASSERT_EQ(ENOSPC, errno);
+
+    {
+        attr.disabled = 0;
+        Fd second{Open(0, -1)};
+        ASSERT_GE(second.value, 0) << strerror(errno);
+        ASSERT_EQ(0, emit());
+        expect_count(first.value, 0);
+        expect_count(second.value, 1);
+
+        // Repeated enable must not install a second copy of the counter.
+        ASSERT_EQ(0, ioctl(first.value, PERF_EVENT_IOC_ENABLE, 0));
+        ASSERT_EQ(0, ioctl(first.value, PERF_EVENT_IOC_ENABLE, 0));
+        ASSERT_EQ(0, emit());
+        expect_count(first.value, 1);
+        ASSERT_EQ(0, ioctl(first.value, PERF_EVENT_IOC_DISABLE, 0));
+        ASSERT_EQ(0, emit());
+        expect_count(first.value, 1);
+        expect_count(second.value, 3);
+        ASSERT_EQ(0, ioctl(first.value, PERF_EVENT_IOC_RESET, 0));
+        expect_count(first.value, 0);
+        ASSERT_EQ(0, ioctl(first.value, PERF_EVENT_IOC_ENABLE, 0));
+    }
+
+    // Closing the other active event must preserve this subscription.
+    ASSERT_EQ(0, emit());
+    expect_count(first.value, 1);
+}
+
 TEST_F(PerfTracepoint, CountsOnlySelectedTaskAndCpu) {
     cpu_set_t available;
     ASSERT_EQ(0, sched_getaffinity(0, sizeof(available), &available));
@@ -954,6 +1178,20 @@ TEST_F(PerfTracepoint, CountsOnlySelectedTaskAndCpu) {
     lookup.key = reinterpret_cast<uintptr_t>(&key);
     lookup.value = reinterpret_cast<uintptr_t>(&count);
     ASSERT_EQ(0, syscall(SYS_bpf, BPF_MAP_LOOKUP_ELEM, &lookup, sizeof(lookup)));
+    EXPECT_EQ(1U, count);
+
+    // A disabled tracepoint fd keeps its filter attached until final close.
+    ASSERT_EQ(0, pin(cpu));
+    attr.disabled = 0;
+    Fd scalar{Open(0, cpu)};
+    ASSERT_GE(scalar.value, 0);
+    ASSERT_EQ(0, emit());
+    ASSERT_EQ(static_cast<ssize_t>(sizeof(count)), read(scalar.value, &count, sizeof(count)));
+    EXPECT_EQ(0U, count);
+    ASSERT_EQ(0, close(event.value));
+    event.value = -1;
+    ASSERT_EQ(0, emit());
+    ASSERT_EQ(static_cast<ssize_t>(sizeof(count)), read(scalar.value, &count, sizeof(count)));
     EXPECT_EQ(1U, count);
 }
 
@@ -1383,6 +1621,9 @@ TEST(SchedProcessExecTp, NonLeaderExecFiresWithDistinctOldPid) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 4 && strcmp(argv[1], "--check-retired-counters") == 0) {
+        _exit(check_retired_counters(atoi(argv[2]), atoi(argv[3])));
+    }
     // 子模式：被 execve 进来后立即退出 0。
     if (argc >= 2 && strcmp(argv[1], kHelperExec) == 0) {
         _exit(0);

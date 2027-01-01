@@ -48,6 +48,8 @@ pub struct PerfProbeArgs {
     pub group_fd: i32,
     pub flags: PerfEventOpenFlags,
     pub sample_type: Option<perf_event_sample_format>,
+    pub scalar_tracepoint: bool,
+    pub exclude_kernel: bool,
     /// Requested layout for read(2) on the perf event fd.
     pub read_format: u64,
     /// `perf_event_attr.disabled`: whether the event starts disabled (review R11a).
@@ -162,6 +164,15 @@ impl PerfProbeArgs {
             group_fd,
             flags: PerfEventOpenFlags::from_bits(raw_flags).ok_or(SystemError::EINVAL)?,
             sample_type: sample_ty,
+            // sample_type describes a sample, not the read(2) layout.
+            // With no sampling period Linux still returns a scalar counter.
+            scalar_tracepoint: ty == perf_type_id::PERF_TYPE_TRACEPOINT as u32
+                && (attr.sample_type == 0
+                    || attr.sample_type == perf_event_sample_format::PERF_SAMPLE_RAW as u64)
+                && unsafe { attr.__bindgen_anon_1.sample_period } == 0
+                && attr.read_format == 0
+                && attr._bitfield_1.get(8, 30) == 0,
+            exclude_kernel: attr.exclude_kernel() != 0,
             read_format: attr.read_format,
             disabled: attr.disabled() != 0,
             inherit: attr.inherit() != 0,

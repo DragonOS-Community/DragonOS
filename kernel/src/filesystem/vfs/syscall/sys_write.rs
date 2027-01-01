@@ -39,6 +39,7 @@ impl Syscall for SysWriteHandle {
     /// * `Ok(usize)` - Number of bytes successfully written
     /// * `Err(SystemError)` - Error code if operation fails
     fn handle(&self, args: &[usize], frame: &mut TrapFrame) -> Result<usize, SystemError> {
+        crate::syscall::trace::trace_sys_enter_write(args, frame);
         let fd = Self::fd(args);
         let buf_vaddr = Self::buf(args);
         let len = Self::len(args);

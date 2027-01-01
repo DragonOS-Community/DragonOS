@@ -50,6 +50,15 @@ impl DirOps for KernelDirOps {
         dir: &ProcDir<Self>,
         name: &str,
     ) -> Result<Arc<dyn IndexNode>, SystemError> {
+        if let Some((_, setting)) = KERNEL_INTS.iter().find(|(key, _)| *key == name) {
+            let mut children = dir.cached_children().write();
+            if let Some(child) = children.get(name) {
+                return Ok(child.clone());
+            }
+            let inode = setting.new_inode(dir.self_ref_weak().clone());
+            children.insert(name.to_string(), inode.clone());
+            return Ok(inode);
+        }
         match name {
             "keys" => {
                 let mut cached_children = dir.cached_children().write();
@@ -67,24 +76,6 @@ impl DirOps for KernelDirOps {
                 }
 
                 let inode = CapLastCapFileOps::new_inode(dir.self_ref_weak().clone());
-                cached_children.insert(name.to_string(), inode.clone());
-                return Ok(inode);
-            }
-            "threads-max" => {
-                let mut cached_children = dir.cached_children().write();
-                if let Some(child) = cached_children.get(name) {
-                    return Ok(child.clone());
-                }
-                let inode = ThreadsMaxFileOps::new_inode(dir.self_ref_weak().clone());
-                cached_children.insert(name.to_string(), inode.clone());
-                return Ok(inode);
-            }
-            "pid_max" => {
-                let mut cached_children = dir.cached_children().write();
-                if let Some(child) = cached_children.get(name) {
-                    return Ok(child.clone());
-                }
-                let inode = PidMaxFileOps::new_inode(dir.self_ref_weak().clone());
                 cached_children.insert(name.to_string(), inode.clone());
                 return Ok(inode);
             }
@@ -140,12 +131,11 @@ impl DirOps for KernelDirOps {
         cached_children
             .entry("cap_last_cap".to_string())
             .or_insert_with(|| CapLastCapFileOps::new_inode(dir.self_ref_weak().clone()));
-        cached_children
-            .entry("threads-max".to_string())
-            .or_insert_with(|| ThreadsMaxFileOps::new_inode(dir.self_ref_weak().clone()));
-        cached_children
-            .entry("pid_max".to_string())
-            .or_insert_with(|| PidMaxFileOps::new_inode(dir.self_ref_weak().clone()));
+        for (name, setting) in KERNEL_INTS {
+            cached_children
+                .entry(name.to_string())
+                .or_insert_with(|| setting.new_inode(dir.self_ref_weak().clone()));
+        }
         cached_children
             .entry("printk".to_string())
             .or_insert_with(|| PrintkFileOps::new_inode(dir.self_ref_weak().clone()));
@@ -210,12 +200,22 @@ impl FileOps for CapLastCapFileOps {
     }
 }
 
-#[derive(Debug)]
-struct ThreadsMaxFileOps;
+#[derive(Debug, Clone, Copy)]
+enum KernelInt {
+    ThreadsMax,
+    PidMax,
+    PerfEventParanoid,
+}
 
-impl ThreadsMaxFileOps {
-    fn new_inode(parent: Weak<dyn IndexNode>) -> Arc<dyn IndexNode> {
-        ProcFileBuilder::new(Self, InodeMode::from_bits_truncate(0o644))
+const KERNEL_INTS: [(&str, KernelInt); 3] = [
+    ("threads-max", KernelInt::ThreadsMax),
+    ("pid_max", KernelInt::PidMax),
+    ("perf_event_paranoid", KernelInt::PerfEventParanoid),
+];
+
+impl KernelInt {
+    fn new_inode(self, parent: Weak<dyn IndexNode>) -> Arc<dyn IndexNode> {
+        ProcFileBuilder::new(self, InodeMode::from_bits_truncate(0o644))
             .parent(parent)
             .sysctl_permissions()
             .build()
@@ -223,7 +223,7 @@ impl ThreadsMaxFileOps {
     }
 }
 
-impl FileOps for ThreadsMaxFileOps {
+impl FileOps for KernelInt {
     const SEEK_KIND: crate::filesystem::procfs::template::ProcfsSeekKind =
         crate::filesystem::procfs::template::ProcfsSeekKind::Default;
 
@@ -248,79 +248,19 @@ impl FileOps for ThreadsMaxFileOps {
         if offset != 0 {
             return Ok(0);
         }
-        let content = format!("{}\n", crate::process::max_threads());
+        let value = match self {
+            Self::ThreadsMax => crate::process::max_threads() as i64,
+            Self::PidMax => crate::process::pid::pid_max() as i64,
+            Self::PerfEventParanoid => {
+                crate::perf::PERF_EVENT_PARANOID.load(Ordering::Relaxed) as i64
+            }
+        };
+        let content = format!("{value}\n");
         proc_read(0, len, buf, content.as_bytes())
     }
 }
 
-impl ThreadsMaxFileOps {
-    fn write_at(
-        &self,
-        offset: usize,
-        _len: usize,
-        buf: &[u8],
-        _data: MutexGuard<FilePrivateData>,
-    ) -> Result<usize, SystemError> {
-        if ProcessManager::current_cred().euid.data() != 0 {
-            return Err(SystemError::EPERM);
-        }
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if offset != 0 {
-            return Ok(buf.len());
-        }
-        let (value, consumed) = parse_numeric_sysctl(buf)?;
-        let value = usize::try_from(value).map_err(|_| SystemError::EINVAL)?;
-        crate::process::set_max_threads(value)?;
-        Ok(consumed)
-    }
-}
-
-#[derive(Debug)]
-struct PidMaxFileOps;
-
-impl PidMaxFileOps {
-    fn new_inode(parent: Weak<dyn IndexNode>) -> Arc<dyn IndexNode> {
-        ProcFileBuilder::new(Self, InodeMode::from_bits_truncate(0o644))
-            .parent(parent)
-            .sysctl_permissions()
-            .build()
-            .unwrap()
-    }
-}
-
-impl FileOps for PidMaxFileOps {
-    const SEEK_KIND: crate::filesystem::procfs::template::ProcfsSeekKind =
-        crate::filesystem::procfs::template::ProcfsSeekKind::Default;
-
-    fn write_callback(&self) -> Option<ProcWriteCallback<Self>> {
-        Some(|ops, offset, len, buf, data| {
-            ops.write_at(offset, len, buf, data)
-                .map(crate::filesystem::vfs::PrimaryWriteResult::new)
-        })
-    }
-
-    fn supports_write_iter_flags(&self) -> bool {
-        true
-    }
-
-    fn read_at(
-        &self,
-        offset: usize,
-        len: usize,
-        buf: &mut [u8],
-        _data: MutexGuard<FilePrivateData>,
-    ) -> Result<usize, SystemError> {
-        if offset != 0 {
-            return Ok(0);
-        }
-        let content = format!("{}\n", crate::process::pid::pid_max());
-        proc_read(0, len, buf, content.as_bytes())
-    }
-}
-
-impl PidMaxFileOps {
+impl KernelInt {
     fn write_at(
         &self,
         offset: usize,
@@ -340,8 +280,15 @@ impl PidMaxFileOps {
             return Ok(buf.len());
         }
         let (value, consumed) = parse_numeric_sysctl(buf)?;
-        let value = usize::try_from(value).map_err(|_| SystemError::EINVAL)?;
-        crate::process::pid::set_pid_max(value)?;
+        let unsigned = || usize::try_from(value).map_err(|_| SystemError::EINVAL);
+        match self {
+            Self::ThreadsMax => crate::process::set_max_threads(unsigned()?)?,
+            Self::PidMax => crate::process::pid::set_pid_max(unsigned()?)?,
+            Self::PerfEventParanoid => {
+                let value = i32::try_from(value).map_err(|_| SystemError::EINVAL)?;
+                crate::perf::PERF_EVENT_PARANOID.store(value, Ordering::Relaxed);
+            }
+        }
         Ok(consumed)
     }
 }

@@ -1,7 +1,7 @@
 use crate::{
     debug::jump_label::{disable_maskable_key, enable_maskable_key, MaskableStaticFalseKey},
     libs::mutex::Mutex,
-    process::ProcessManager,
+    process::{CurrentTask, ProcessControlBlock, ProcessManager},
     rcu::srcu::SrcuDomain,
 };
 use alloc::{boxed::Box, format, string::String, sync::Arc, vec::Vec};
@@ -55,19 +55,25 @@ pub struct TracePoint {
     trace_entry_fmt_func: fn(&[u8]) -> String,
     trace_print_func: fn() -> String,
     flags: u8,
+    /// Linux TRACE_EVENT_FL_CAP_ANY for task counters, separate from record flags.
+    pub(crate) task_raw_count: bool,
     fixed_size: usize,
 }
 
+// The callback vector is immutable after publication. Raw lists may be
+// updated in place under callback_update so unlink never needs an allocation.
 struct TracePointSnapshot {
+    programs: AtomicPtr<RawCallback>,
+    counters: AtomicPtr<RawCallback>,
     callbacks: Vec<TracePointFunc>,
-    raw_callbacks: Vec<(usize, Arc<dyn TracePointCallBackFunc>)>,
 }
 
 impl TracePointSnapshot {
     fn new() -> Self {
         Self {
             callbacks: Vec::new(),
-            raw_callbacks: Vec::new(),
+            programs: AtomicPtr::new(ptr::null_mut()),
+            counters: AtomicPtr::new(ptr::null_mut()),
         }
     }
 
@@ -77,15 +83,33 @@ impl TracePointSnapshot {
             .try_reserve_exact(self.callbacks.len())
             .map_err(|_| SystemError::ENOMEM)?;
         callbacks.extend(self.callbacks.iter().cloned());
-        let mut raw_callbacks = Vec::new();
-        raw_callbacks
-            .try_reserve_exact(self.raw_callbacks.len())
-            .map_err(|_| SystemError::ENOMEM)?;
-        raw_callbacks.extend(self.raw_callbacks.iter().cloned());
+        // The writer holds callback_update until publication. Retired heads
+        // remain readable under SRCU but do not own the linked nodes.
         Ok(Self {
             callbacks,
-            raw_callbacks,
+            programs: AtomicPtr::new(self.programs.load(Ordering::Relaxed)),
+            counters: AtomicPtr::new(self.counters.load(Ordering::Relaxed)),
         })
+    }
+}
+
+/// The tracepoint owns linked nodes. Removal preserves next until every SRCU
+/// reader that could have reached the node has left its read-side section.
+struct RawCallback {
+    callback: Arc<dyn TracePointCallBackFunc>,
+    next: AtomicPtr<RawCallback>,
+}
+
+struct RawCallbacks<'a>(Option<&'a RawCallback>);
+
+impl<'a> Iterator for RawCallbacks<'a> {
+    type Item = &'a dyn TracePointCallBackFunc;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let node = self.0?;
+        // SAFETY: the iterator cannot escape the tracepoint SRCU read section.
+        self.0 = unsafe { node.next.load(Ordering::Acquire).as_ref() };
+        Some(node.callback.as_ref())
     }
 }
 
@@ -118,14 +142,12 @@ pub(crate) fn tracepoint_srcu_init() -> Result<(), SystemError> {
     Ok(())
 }
 
-struct TracepointDepthGuard;
+struct TracepointDepthGuard<'a>(&'a ProcessControlBlock);
 
-impl TracepointDepthGuard {
-    fn enter() -> Self {
-        ProcessManager::current_pcb()
-            .tracepoint_srcu_depth
-            .fetch_add(1, Ordering::Relaxed);
-        Self
+impl<'a> TracepointDepthGuard<'a> {
+    fn enter(task: &'a ProcessControlBlock) -> Self {
+        task.tracepoint_srcu_depth.fetch_add(1, Ordering::Relaxed);
+        Self(task)
     }
 }
 
@@ -136,11 +158,9 @@ fn tracepoint_read_held_by_current() -> bool {
         != 0
 }
 
-impl Drop for TracepointDepthGuard {
+impl Drop for TracepointDepthGuard<'_> {
     fn drop(&mut self) {
-        let previous = ProcessManager::current_pcb()
-            .tracepoint_srcu_depth
-            .fetch_sub(1, Ordering::Relaxed);
+        let previous = self.0.tracepoint_srcu_depth.fetch_sub(1, Ordering::Relaxed);
         assert!(previous != 0, "tracepoint SRCU depth underflow");
     }
 }
@@ -175,8 +195,54 @@ pub struct TracePointFunc {
     pub data: Arc<dyn Any + Send + Sync>,
 }
 
+/// A single dispatch uses the same task and pinned CPU for every subscriber.
+pub struct TracePointEvent<'a> {
+    pub task: &'a ProcessControlBlock,
+    pub cpu: u32,
+    pub user_mode: bool,
+    pub entry: &'a [u8],
+}
+
 pub trait TracePointCallBackFunc: Send + Sync {
-    fn call(&self, entry: &[u8]);
+    /// A program can veto counter delivery. Counters run after all programs.
+    fn call(&self, event: &TracePointEvent<'_>) -> bool;
+    fn is_counter(&self) -> bool {
+        false
+    }
+}
+
+/// The two heads are sampled once under SRCU. When no program needs a payload
+/// a concurrent attachment cannot enter the count-only dispatch.
+pub(crate) struct TraceEventConsumers<'a> {
+    pub(crate) task: &'a ProcessControlBlock,
+    programs: RawCallbacks<'a>,
+    counters: RawCallbacks<'a>,
+    user_mode: bool,
+}
+
+impl TraceEventConsumers<'_> {
+    pub(crate) fn submit(self, entry: &[u8]) {
+        if self.programs.0.is_none() && self.counters.0.is_none() {
+            return;
+        }
+        let _pin = crate::process::preempt::PreemptGuard::new();
+        let event = TracePointEvent {
+            task: self.task,
+            cpu: crate::smp::core::smp_get_processor_id().data(),
+            user_mode: self.user_mode,
+            entry,
+        };
+        // Linux runs all attached programs, including those after a rejection.
+        let mut accepted = true;
+        for program in self.programs {
+            accepted &= program.call(&event);
+        }
+        if accepted {
+            for counter in self.counters {
+                counter.call(&event);
+            }
+        }
+    }
 }
 
 /// Field codec used by dynamic records and by fixed-record formatters.
@@ -268,6 +334,7 @@ impl TracePoint {
         key: &'static MaskableStaticFalseKey,
         name: &'static str,
         system: &'static str,
+        task_raw_count: bool,
         fmt_func: fn(&[u8]) -> String,
         trace_print_func: fn() -> String,
         fixed_size: usize,
@@ -279,6 +346,7 @@ impl TracePoint {
             id: AtomicU32::new(0),
             fixed_size,
             flags: 0,
+            task_raw_count,
             trace_entry_fmt_func: fmt_func,
             trace_print_func,
             callbacks: AtomicPtr::new(ptr::null_mut()),
@@ -450,7 +518,8 @@ impl TracePoint {
             return;
         };
         let _guard = domain.read_lock_notrace();
-        let _depth = TracepointDepthGuard::enter();
+        let current = CurrentTask::capture();
+        let _depth = TracepointDepthGuard::enter(current.pcb());
         let snapshot = self.callbacks.load(Ordering::Acquire);
         if snapshot.is_null() {
             return;
@@ -461,163 +530,121 @@ impl TracePoint {
         }
     }
 
-    /// Register a raw callback function to the tracepoint
-    ///
-    /// This function will be called when default tracepoint fmt function is called.
-    pub fn register_raw_callback(
+    /// Counter insertion uses the head. Other operations look up the listener
+    /// by allocation identity, which its owner keeps alive until unlink.
+    fn raw_link<'a>(
+        &'a self,
+        callback: &dyn TracePointCallBackFunc,
+        inserting: bool,
+        _update: &'a crate::libs::mutex::MutexGuard<'_, ()>,
+    ) -> Result<&'a AtomicPtr<RawCallback>, SystemError> {
+        // SAFETY: callback_update pins the published snapshot for this borrow.
+        let snapshot = unsafe { self.callbacks.load(Ordering::Acquire).as_ref() }
+            .ok_or(SystemError::ENODEV)?;
+        let mut link = if callback.is_counter() {
+            if inserting {
+                return Ok(&snapshot.counters);
+            }
+            &snapshot.counters
+        } else {
+            &snapshot.programs
+        };
+        // SAFETY: callback_update excludes unlink and retirement of every
+        // currently linked node until the returned link is no longer used.
+        while let Some(node) = unsafe { link.load(Ordering::Acquire).as_ref() } {
+            if ptr::addr_eq(node.callback.as_ref(), callback) {
+                break;
+            }
+            link = &node.next;
+        }
+        Ok(link)
+    }
+
+    pub(crate) fn enable_raw_callback(
         &self,
-        callback_id: usize,
         callback: Arc<dyn TracePointCallBackFunc>,
     ) -> Result<(), SystemError> {
-        let retained = callback.clone();
-        let result = self.update_callbacks(|snapshot| {
-            match snapshot
-                .raw_callbacks
-                .binary_search_by_key(&callback_id, |entry| entry.0)
-            {
-                Ok(_) => Err(SystemError::EEXIST),
-                Err(index) => {
-                    snapshot
-                        .raw_callbacks
-                        .try_reserve(1)
-                        .map_err(|_| SystemError::ENOMEM)?;
-                    snapshot
-                        .raw_callbacks
-                        .insert(index, (callback_id, callback));
-                    Ok(())
-                }
-            }
-        });
-        // Keep fallible snapshot preparation from running a final callback
-        // destructor while callback_update is held.
-        drop(retained);
-        result
-    }
-
-    /// Unregister a raw callback function from the tracepoint
-    pub fn unregister_raw_callback(&self, callback_id: usize) -> Result<(), SystemError> {
-        self.update_callbacks(|snapshot| {
-            let index = snapshot
-                .raw_callbacks
-                .binary_search_by_key(&callback_id, |entry| entry.0)
-                .map_err(|_| SystemError::ENOENT)?;
-            snapshot.raw_callbacks.remove(index);
-            Ok(())
+        if tracepoint_read_held_by_current() {
+            return Err(SystemError::EDEADLK_OR_EDEADLOCK);
+        }
+        tracepoint_srcu()?.validate_update_context()?;
+        let node = Box::try_new(RawCallback {
+            callback,
+            next: AtomicPtr::new(ptr::null_mut()),
         })
-    }
-
-    /// Atomically installs a group of raw callbacks and acquires one enable
-    /// reference. Either the whole group becomes visible, or nothing changes.
-    pub(crate) fn enable_raw_callbacks(
-        &self,
-        callbacks: &[(usize, Arc<dyn TracePointCallBackFunc>)],
-    ) -> Result<(), SystemError> {
-        let domain = tracepoint_srcu()?;
-        if tracepoint_read_held_by_current() {
-            return Err(SystemError::EDEADLK_OR_EDEADLOCK);
-        }
-        domain.validate_update_context()?;
+        .map_err(|_| SystemError::ENOMEM)?;
         let update = self.callback_update.lock();
-        let old = self.callbacks.load(Ordering::Acquire);
-        if old.is_null() {
-            return Err(SystemError::ENODEV);
-        }
-        // SAFETY: publication is serialized and the slot still owns `old`.
-        let mut next = unsafe { &*old }.try_clone()?;
-        next.raw_callbacks
-            .try_reserve(callbacks.len())
-            .map_err(|_| SystemError::ENOMEM)?;
-        for (callback_id, callback) in callbacks {
-            match next
-                .raw_callbacks
-                .binary_search_by_key(callback_id, |entry| entry.0)
-            {
-                Ok(_) => return Err(SystemError::EEXIST),
-                Err(index) => next
-                    .raw_callbacks
-                    .insert(index, (*callback_id, callback.clone())),
+        // Counter enablement is serialized by its event mutex. Every counter
+        // runs after all programs, so counters need no ordering among themselves.
+        // Programs retain attachment order.
+        let link = self.raw_link(node.callback.as_ref(), true, &update)?;
+        let current = link.load(Ordering::Relaxed);
+        if !current.is_null() {
+            if !node.callback.is_counter() {
+                return Err(SystemError::EEXIST);
             }
+            node.next.store(current, Ordering::Relaxed);
         }
-        let next = Box::try_new(next).map_err(|_| SystemError::ENOMEM)?;
         self.acquire_enable()?;
-        let old = self.callbacks.swap(Box::into_raw(next), Ordering::AcqRel);
-        drop(update);
-        domain.synchronize_after_publication();
-        // SAFETY: the old snapshot was removed once and the GP covers its readers.
-        // Drop outside callback_update because callback-owned data may re-enter this tracepoint.
-        unsafe { drop(Box::from_raw(old)) };
+        link.store(Box::into_raw(node), Ordering::Release);
         Ok(())
     }
 
-    /// Atomically removes a group of raw callbacks and releases one enable
-    /// reference. Preparation completes before either externally visible step.
-    pub(crate) fn disable_raw_callbacks(
+    pub(crate) fn disable_raw_callback(
         &self,
-        callbacks: &[(usize, Arc<dyn TracePointCallBackFunc>)],
+        callback: &dyn TracePointCallBackFunc,
     ) -> Result<(), SystemError> {
-        let domain = tracepoint_srcu()?;
         if tracepoint_read_held_by_current() {
             return Err(SystemError::EDEADLK_OR_EDEADLOCK);
         }
+        let domain = tracepoint_srcu()?;
         domain.validate_update_context()?;
         let update = self.callback_update.lock();
-        let old = self.callbacks.load(Ordering::Acquire);
-        if old.is_null() {
-            return Err(SystemError::ENODEV);
-        }
-        // SAFETY: publication is serialized and the slot still owns `old`.
-        let mut next = unsafe { &*old }.try_clone()?;
-        for (callback_id, _) in callbacks {
-            let index = next
-                .raw_callbacks
-                .binary_search_by_key(callback_id, |entry| entry.0)
-                .map_err(|_| SystemError::ENOENT)?;
-            next.raw_callbacks.remove(index);
-        }
-        let next = Box::try_new(next).map_err(|_| SystemError::ENOMEM)?;
+        let link = self.raw_link(callback, false, &update)?;
+        let raw = link.load(Ordering::Relaxed);
+        // SAFETY: callback_update keeps this node linked and alive.
+        let node = unsafe { raw.as_ref() }.ok_or(SystemError::ENOENT)?;
         self.release_enable()?;
-        let old = self.callbacks.swap(Box::into_raw(next), Ordering::AcqRel);
+        link.store(node.next.load(Ordering::Relaxed), Ordering::Release);
         drop(update);
         domain.synchronize_after_publication();
-        // SAFETY: the old snapshot was removed once and the GP covers its readers.
-        // Drop outside callback_update because callback-owned data may re-enter this tracepoint.
-        unsafe { drop(Box::from_raw(old)) };
+        // SAFETY: this writer unlinked the Box and all prior readers have left.
+        unsafe { drop(Box::from_raw(raw)) };
         Ok(())
     }
 
-    /// Snapshot all registered raw callbacks.
-    ///
-    /// Callback execution may allocate and run arbitrary BPF code, so it must
-    /// not happen while the registry spin lock is held. `Arc` keeps callbacks
-    /// alive when an owner unregisters after this snapshot was taken.
-    pub fn for_each_raw_callback(&self, mut f: impl FnMut(&dyn TracePointCallBackFunc)) {
+    pub(crate) fn emit_event(
+        &self,
+        user_mode: bool,
+        format_record: impl FnOnce(TraceEventConsumers<'_>),
+    ) {
         let Ok(domain) = tracepoint_srcu() else {
             return;
         };
-        if tracepoint_read_held_by_current() {
-            self.for_each_raw_snapshot(&mut f);
+        let current = CurrentTask::capture();
+        let task = current.pcb();
+        let needs_guard = task.tracepoint_srcu_depth.load(Ordering::Relaxed) == 0;
+        let _guard = needs_guard.then(|| domain.read_lock_notrace());
+        let _depth = needs_guard.then(|| TracepointDepthGuard::enter(task));
+        // SAFETY: the read section also protects the published snapshot.
+        let Some(snapshot) = (unsafe { self.callbacks.load(Ordering::Acquire).as_ref() }) else {
             return;
-        }
-        let _guard = domain.read_lock_notrace();
-        let _depth = TracepointDepthGuard::enter();
-        self.for_each_raw_snapshot(&mut f);
-    }
-
-    fn for_each_raw_snapshot(&self, f: &mut impl FnMut(&dyn TracePointCallBackFunc)) {
-        let snapshot = self.callbacks.load(Ordering::Acquire);
-        if snapshot.is_null() {
-            return;
-        }
-        // SAFETY: snapshot reclamation waits for this SRCU guard.
-        let callbacks = unsafe { &(*snapshot).raw_callbacks };
-        if callbacks.is_empty() {
-            return;
-        }
-        // SRCU protects the list, not CPU affinity. All non-sleepable raw
-        // programs for one event must see the same CPU and per-CPU maps.
-        let _pin = crate::process::preempt::PreemptGuard::new();
-        for (_, callback) in callbacks {
-            f(callback.as_ref());
+        };
+        // SAFETY: unlinking waits for the enclosing or local SRCU reader.
+        // Neither iterator can escape the formatting callback.
+        let programs = RawCallbacks(unsafe { snapshot.programs.load(Ordering::Acquire).as_ref() });
+        let counters = RawCallbacks(unsafe { snapshot.counters.load(Ordering::Acquire).as_ref() });
+        let needs_payload = programs.0.is_some() || self.is_trace_pipe_enabled();
+        let consumers = TraceEventConsumers {
+            task,
+            programs,
+            counters,
+            user_mode,
+        };
+        if needs_payload {
+            format_record(consumers);
+        } else {
+            consumers.submit(&[]);
         }
     }
 

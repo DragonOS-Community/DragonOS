@@ -293,6 +293,9 @@ fn do_execve_internal(
                 SUID_DUMP_USER as u8
             };
             address_space.set_dumpable(dump);
+            if dump != SUID_DUMP_USER as u8 {
+                crate::perf::detach_task_tracepoints(&exec_pcb);
+            }
             #[cfg(target_arch = "x86_64")]
             crate::mm::ucontext::uprobe::uprobe_apply_to_exec_mm(&pcb, &address_space);
             #[cfg(target_arch = "x86_64")]

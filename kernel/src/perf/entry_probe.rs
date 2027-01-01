@@ -28,7 +28,7 @@ mod enabled {
     use crate::{
         arch::kprobe::KProbeContext,
         perf::{tracepoint::Subscription, util::PerfProbeConfig, BasicPerfEbpfCallBack},
-        tracepoint::{TracePoint, TracePointCallBackFunc},
+        tracepoint::{TracePoint, TracePointCallBackFunc, TracePointEvent},
     };
     use alloc::{string::String, sync::Arc};
     use core::mem::{offset_of, size_of};
@@ -39,6 +39,7 @@ mod enabled {
         &SYSCALL_KEY,
         SYSCALL,
         "kprobes",
+        false,
         |_| String::new(),
         String::new,
         size_of::<KProbeContext>(),
@@ -70,7 +71,7 @@ mod enabled {
         ] {
             record[offset..offset + 8].copy_from_slice(&value.to_ne_bytes());
         }
-        ENTRY.for_each_raw_callback(|cb| cb.call(&record));
+        ENTRY.emit_event(false, |consumers| consumers.submit(&record));
     }
 
     pub(super) fn open(args: PerfProbeArgs) -> Result<TracepointPerfEvent, SystemError> {
@@ -82,8 +83,9 @@ mod enabled {
         {
             return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
         }
+        let target = crate::perf::tracepoint::resolve_task(args.pid)?;
         ENTRY.init_raw_callbacks()?;
-        TracepointPerfEvent::new(args, &ENTRY)
+        TracepointPerfEvent::new(args, &ENTRY, target.as_ref(), false)
     }
 
     impl Subscription {
@@ -97,13 +99,14 @@ mod enabled {
 
     struct Callback(Arc<Subscription>, BasicPerfEbpfCallBack);
     impl TracePointCallBackFunc for Callback {
-        fn call(&self, entry: &[u8]) {
-            if !self.0.matches_current() {
-                return;
+        fn call(&self, event: &TracePointEvent<'_>) -> bool {
+            if !self.0.matches(event) {
+                return true;
             }
             let mut private = [0; size_of::<KProbeContext>()];
-            private.copy_from_slice(entry);
+            private.copy_from_slice(event.entry);
             self.1.call(&mut private);
+            true
         }
     }
 }

@@ -72,6 +72,7 @@ impl Syscall for SysExecve {
     }
 
     fn handle(&self, args: &[usize], frame: &mut TrapFrame) -> Result<usize, SystemError> {
+        crate::syscall::trace::trace_sys_enter_execve(args, frame);
         let path_ptr = Self::path_ptr(args);
         let argv_ptr = Self::argv_ptr(args);
         let env_ptr = Self::env_ptr(args);

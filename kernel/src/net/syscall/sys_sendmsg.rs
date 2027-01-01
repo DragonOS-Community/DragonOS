@@ -87,22 +87,20 @@ pub(super) fn do_sendmsg_user(
 ) -> Result<usize, SystemError> {
     let (sock, pmsg) = super::sys_sendto::prepare_send_socket(fd, flags)?;
 
-    // Read MsgHdr from user space only after fd/socket validation, matching
-    // Linux error ordering for bad fd plus bad user pointer.
-    let msg_hdr = {
-        let user_buffer_reader =
-            UserBufferReader::new(msg, core::mem::size_of::<MsgHdr>(), from_user)?;
-        user_buffer_reader.read_one_from_user::<MsgHdr>(0)?
-    };
-
-    do_sendmsg_prepared(&sock, pmsg, &msg_hdr)
+    sendmsg_with_sock(&sock, pmsg, msg, from_user)
 }
 
-pub(super) fn do_sendmsg_prepared(
+pub(super) fn sendmsg_with_sock(
     sock: &SocketFdRef,
     pmsg: socket::PMSG,
-    msg: &MsgHdr,
+    msg: *const MsgHdr,
+    from_user: bool,
 ) -> Result<usize, SystemError> {
+    let mut header = MsgHdr::read_user(msg, from_user)?;
+    if header.msg_namelen == 0 {
+        header.msg_name = 0;
+    }
+    let msg = &header;
     let socket = sock.socket()?;
 
     let endpoint = if msg.msg_name == 0 {
@@ -114,6 +112,11 @@ pub(super) fn do_sendmsg_prepared(
             msg.msg_namelen,
         )?)
     };
+
+    // Linux imports the destination before checking the vector count.
+    if msg.msg_iovlen > crate::syscall::iov::IOV_MAX {
+        return Err(SystemError::EMSGSIZE);
+    }
 
     // Prefer socket-level send_msg if implemented.
     match socket.send_msg(msg, pmsg) {
@@ -129,5 +132,21 @@ pub(super) fn do_sendmsg_prepared(
         socket.send_to(&buf, pmsg, endpoint)
     } else {
         socket.send(&buf, pmsg)
+    }
+}
+
+impl MsgHdr {
+    /// Import a native header once. Linux ignores the length of a null name.
+    pub(super) fn read_user(ptr: *const Self, from_user: bool) -> Result<Self, SystemError> {
+        let reader = UserBufferReader::new(ptr, size_of::<Self>(), from_user)?;
+        let mut msg = reader.read_one_from_user::<Self>(0)?;
+        if msg.msg_name == 0 {
+            msg.msg_namelen = 0;
+        } else if (msg.msg_namelen as i32) < 0 {
+            return Err(SystemError::EINVAL);
+        } else {
+            msg.msg_namelen = msg.msg_namelen.min(crate::net::posix::MAX_SOCKADDR_LEN);
+        }
+        Ok(msg)
     }
 }

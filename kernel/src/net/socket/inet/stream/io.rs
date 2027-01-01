@@ -876,8 +876,9 @@ impl TcpSocket {
         user_buffer: &mut UserBuffer<'_>,
         nonblock: bool,
         waitall: bool,
+        deadline: Option<crate::time::Instant>,
     ) -> Result<usize, SystemError> {
-        let mut timeout = SocketTimeout::new(self.recv_timeout());
+        let mut timeout = SocketTimeout::for_receive(self.recv_timeout(), deadline);
         let mut total_read = 0usize;
         let mut staging = RecvBuffer::default();
         let mut boundary = false;
@@ -933,7 +934,7 @@ impl TcpSocket {
         &self,
         user_buffer: &mut UserBuffer<'_>,
     ) -> Result<usize, SystemError> {
-        self.recv_to_user_buffer_impl(user_buffer, self.is_nonblock(), false)
+        self.recv_to_user_buffer_impl(user_buffer, self.is_nonblock(), false, None)
     }
 
     fn take_pending_error(&self) -> Option<SystemError> {

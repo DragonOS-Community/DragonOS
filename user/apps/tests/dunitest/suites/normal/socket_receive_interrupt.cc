@@ -127,7 +127,7 @@ class SignalDriver {
   int ack_[2] = {-1, -1};
 };
 
-enum class Entry { Read, Readv, Recv, Recvmsg };
+enum class Entry { Read, Readv, Recv, Recvmsg, Recvmmsg };
 ssize_t Receive(int fd, Entry entry, int flags = 0) {
   char bytes[128] = {};
   iovec vector = {bytes, sizeof(bytes)};
@@ -139,6 +139,12 @@ ssize_t Receive(int fd, Entry entry, int flags = 0) {
     case Entry::Readv: return readv(fd, &vector, 1);
     case Entry::Recv: return recv(fd, bytes, sizeof(bytes), flags);
     case Entry::Recvmsg: return recvmsg(fd, &message, flags);
+    case Entry::Recvmmsg: {
+      mmsghdr batch = {};
+      batch.msg_hdr = message;
+      timespec deadline = {2, 0};
+      return recvmmsg(fd, &batch, 1, flags, &deadline);
+    }
   }
   return -1;
 }
@@ -148,6 +154,44 @@ ssize_t Receive(int fd, Entry entry, int flags = 0) {
 constexpr long kHugeFiniteSeconds = 20000000000000L;
 using Case = std::tuple<bool, int, bool, Entry>;
 class SocketReceiveInterrupt : public testing::TestWithParam<Case> {};
+
+void CheckInterruptedReceive(int fd, bool finite, bool restart, Entry entry) {
+  SignalHandlers handlers;
+  ASSERT_TRUE(handlers.Install(restart)) << strerror(errno);
+  first_signal = second_signal = 0;
+  SignalDriver driver;
+  ASSERT_TRUE(driver.Start()) << strerror(errno);
+  errno = 0;
+  const ssize_t result = Receive(fd, entry);
+  const int error = errno;
+  const bool saw_first = first_signal != 0;
+  const bool saw_second = second_signal != 0;
+  ASSERT_TRUE(driver.Acknowledge());
+  // Reap before restoring handlers; no sender can signal a later case.
+  ASSERT_TRUE(driver.Join());
+  EXPECT_EQ(-1, result);
+  EXPECT_EQ(EINTR, error);
+  EXPECT_TRUE(saw_first);
+  EXPECT_EQ(!finite && restart, saw_second);
+}
+
+TEST(SocketReceiveInterruptControls, BatchTimeoutPreservesSocketRestartPolicy) {
+  for (int family : {AF_INET, AF_PACKET, AF_NETLINK}) {
+    SCOPED_TRACE(family);
+    Socket receiver;
+    if (family == AF_INET) {
+      receiver.fd = socket(AF_INET, SOCK_DGRAM, 0);
+      ASSERT_GE(receiver.fd, 0);
+    } else {
+      ASSERT_TRUE(receiver.Open(family == AF_PACKET));
+    }
+    for (bool finite : {false, true}) {
+      SCOPED_TRACE(finite);
+      ASSERT_TRUE(receiver.Timeout(finite ? 2 : 0));
+      ASSERT_NO_FATAL_FAILURE(CheckInterruptedReceive(receiver.fd, finite, true, Entry::Recvmmsg));
+    }
+  }
+}
 
 TEST_P(SocketReceiveInterrupt, UsesOriginalTimeoutRestartPolicy) {
   const auto [packet, timeout_kind, restart, entry] = GetParam();
@@ -159,28 +203,12 @@ TEST_P(SocketReceiveInterrupt, UsesOriginalTimeoutRestartPolicy) {
   }
   ASSERT_TRUE(socket.Timeout(timeout_kind == 2 ? kHugeFiniteSeconds :
                              timeout_kind == 1 ? 2 : 0)) << strerror(errno);
-  SignalHandlers handlers;
-  ASSERT_TRUE(handlers.Install(restart)) << strerror(errno);
-  first_signal = second_signal = 0;
-  SignalDriver driver;
-  ASSERT_TRUE(driver.Start()) << strerror(errno);
-  errno = 0;
-  const ssize_t result = Receive(socket.fd, entry);
-  const int error = errno;
-  const bool saw_first = first_signal != 0;
-  const bool saw_second = second_signal != 0;
-  ASSERT_TRUE(driver.Acknowledge());
-  // Reap before restoring handlers; no sender can signal a later case.
-  ASSERT_TRUE(driver.Join());
-  EXPECT_EQ(-1, result);
-  EXPECT_EQ(EINTR, error);
-  EXPECT_TRUE(saw_first);
-  EXPECT_EQ(timeout_kind == 0 && restart, saw_second);
+  CheckInterruptedReceive(socket.fd, timeout_kind != 0, restart, entry);
 }
 
 std::string CaseName(const testing::TestParamInfo<Case>& info) {
   const auto [packet, timeout, restart, entry] = info.param;
-  const char* names[] = {"Read", "Readv", "Recv", "Recvmsg"};
+  const char* names[] = {"Read", "Readv", "Recv", "Recvmsg", "Recvmmsg"};
   return std::string(packet ? "Packet" : "Netlink") +
          (timeout == 0 ? "Infinite" : timeout == 1 ? "Finite" : "HugeFinite") +
          (restart ? "Restart" : "Interrupt") + names[static_cast<int>(entry)];

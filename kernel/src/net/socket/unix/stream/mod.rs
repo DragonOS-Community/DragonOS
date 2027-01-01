@@ -1215,6 +1215,7 @@ impl Socket for UnixStreamSocket {
         _msg: &mut MsgHdr,
         _flags: socket::PMSG,
         iovs: &crate::syscall::iov::IoVecs,
+        deadline: Option<crate::time::Instant>,
     ) -> Result<usize, SystemError> {
         let msg = _msg;
 
@@ -1226,7 +1227,7 @@ impl Socket for UnixStreamSocket {
 
         // Read payload first.
         let nonblock = self.is_nonblocking() || _flags.contains(socket::PMSG::DONTWAIT);
-        let mut timeout = SocketTimeout::new(self.recv_timeout());
+        let mut timeout = SocketTimeout::for_receive(self.recv_timeout(), deadline);
         let peek = _flags.contains(socket::PMSG::PEEK);
         let want_creds = self.passcred.load(core::sync::atomic::Ordering::Relaxed);
 

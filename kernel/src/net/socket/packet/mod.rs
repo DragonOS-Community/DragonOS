@@ -404,8 +404,9 @@ impl Socket for PacketSocket {
         m: &mut crate::net::posix::MsgHdr,
         f: PMSG,
         iovs: &crate::syscall::iov::IoVecs,
+        deadline: Option<crate::time::Instant>,
     ) -> Result<usize, SystemError> {
-        self.recv_packet_msg(m, f, iovs)
+        self.recv_packet_msg(m, f, iovs, deadline)
     }
     fn send_msg(&self, m: &crate::net::posix::MsgHdr, f: PMSG) -> Result<usize, SystemError> {
         self.send_packet_msg(m, f)

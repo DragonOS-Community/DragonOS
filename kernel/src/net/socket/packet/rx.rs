@@ -993,23 +993,32 @@ impl PacketSocket {
         }
         Ok(packet)
     }
-    fn wait_dequeue(&self, flags: PMSG) -> Result<ReceivedPacket, SystemError> {
+    fn wait_dequeue(
+        &self,
+        flags: PMSG,
+        deadline: Option<crate::time::Instant>,
+    ) -> Result<ReceivedPacket, SystemError> {
         self.check_recv_flags(flags)?;
         let peek = flags.contains(PMSG::PEEK);
         if self.is_nonblock() || flags.contains(PMSG::DONTWAIT) {
             return self.dequeue(peek);
         }
-        if let Some(timeout_ticks) = self.recv_timeout_ticks() {
+        let socket_timeout = self.recv_timeout_ticks();
+        if let Some(timeout_ticks) =
+            crate::net::socket::timeout::receive_ticks(socket_timeout, deadline)
+        {
             self.wait_queue
                 .wait_until_timeout_ticks(|| self.dequeue(peek).ok(), timeout_ticks)
-                .map_err(|error| crate::net::socket::timeout::map_wait_error(error, true))
+                .map_err(|error| {
+                    crate::net::socket::timeout::map_wait_error(error, socket_timeout.is_some())
+                })
         } else {
             self.wait_queue
                 .wait_until_interruptible(|| self.dequeue(peek).ok())
         }
     }
     pub(super) fn recv_packet(&self, buf: &mut [u8], flags: PMSG) -> Result<usize, SystemError> {
-        let packet = self.wait_dequeue(flags)?;
+        let packet = self.wait_dequeue(flags, None)?;
         let n = buf.len().min(packet.data.len());
         buf[..n].copy_from_slice(&packet.data[..n]);
         Ok(if flags.contains(PMSG::TRUNC) {
@@ -1023,7 +1032,7 @@ impl PacketSocket {
         flags: PMSG,
         copy: impl FnOnce(&[u8]) -> Result<usize, SystemError>,
     ) -> Result<(usize, Endpoint), SystemError> {
-        let packet = self.wait_dequeue(flags)?;
+        let packet = self.wait_dequeue(flags, None)?;
         let n = copy(&packet.data)?;
         let mut ll = LinkLayerEndpoint::new(packet.metadata.ifindex as usize);
         ll.addr[..6].copy_from_slice(&packet.metadata.src_mac);
@@ -1045,12 +1054,13 @@ impl PacketSocket {
         msg: &mut crate::net::posix::MsgHdr,
         flags: PMSG,
         iovs: &crate::syscall::iov::IoVecs,
+        deadline: Option<crate::time::Instant>,
     ) -> Result<usize, SystemError> {
         let capacity = iovs.total_len();
         if capacity == usize::MAX {
             return Err(SystemError::EINVAL);
         }
-        let packet = self.wait_dequeue(flags)?;
+        let packet = self.wait_dequeue(flags, deadline)?;
         let mut dst = crate::syscall::user_buffer::UserBuffer::new_vectored(iovs, capacity);
         let copy_len = super::super::recv_buffer::copy_record(&mut dst, &packet.data)?;
         if msg.msg_name != 0 {

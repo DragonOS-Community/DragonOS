@@ -12,7 +12,7 @@ use crate::{
 };
 
 /// Linux UIO_MAXIOV: maximum number of iovec structures per syscall
-const IOV_MAX: usize = 1024;
+pub(crate) const IOV_MAX: usize = 1024;
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct IoVec {

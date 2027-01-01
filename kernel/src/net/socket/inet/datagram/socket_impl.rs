@@ -11,9 +11,10 @@ impl UdpSocket {
         &self,
         dst: &mut UserBuffer<'_>,
         flags: PMSG,
+        deadline: Option<crate::time::Instant>,
     ) -> Result<Option<inner::UdpReceived>, SystemError> {
         let nonblock = self.is_nonblock() || flags.contains(PMSG::DONTWAIT);
-        let mut timeout = SocketTimeout::new(self.recv_timeout());
+        let mut timeout = SocketTimeout::for_receive(self.recv_timeout(), deadline);
         // User capacity is independent of the storage admitted for this record.
         let buf_cap = dst.len();
         let mut buf = RecvBuffer::default();
@@ -445,7 +446,7 @@ impl Socket for UdpSocket {
             return Ok(0);
         }
         Ok(self
-            .recv_user_record(dst, PMSG::empty())?
+            .recv_user_record(dst, PMSG::empty(), None)?
             .map_or(0, |record| record.copied))
     }
 
@@ -455,7 +456,7 @@ impl Socket for UdpSocket {
         flags: PMSG,
     ) -> Result<(usize, Endpoint), SystemError> {
         crate::net::socket::recv_buffer::check_record_buffer(buffer)?;
-        let Some(received) = self.recv_user_record(buffer, flags)? else {
+        let Some(received) = self.recv_user_record(buffer, flags, None)? else {
             return Ok((0, self.name_endpoint(self.shutdown_peer()?)));
         };
         let source = crate::net::socket::endpoint::InetEndpoint::from(received.source)
@@ -669,15 +670,12 @@ impl Socket for UdpSocket {
         }
     }
 
-    fn recv_needs_pre_wait(&self, flags: PMSG) -> bool {
-        !flags.contains(PMSG::ERRQUEUE)
-    }
-
     fn recv_msg(
         &self,
         msg: &mut crate::net::posix::MsgHdr,
         flags: PMSG,
         iovs: &crate::syscall::iov::IoVecs,
+        deadline: Option<crate::time::Instant>,
     ) -> Result<usize, SystemError> {
         // Handle MSG_ERRQUEUE for socket error queue
         if flags.contains(PMSG::ERRQUEUE) {
@@ -701,7 +699,7 @@ impl Socket for UdpSocket {
         }
 
         let mut dst = UserBuffer::new_vectored(iovs, iovs.total_len());
-        let received = match self.recv_user_record(&mut dst, flags)? {
+        let received = match self.recv_user_record(&mut dst, flags, deadline)? {
             Some(record) => record,
             None => inner::UdpReceived {
                 owned: None,

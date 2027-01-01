@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sched.h>
+#include <signal.h>
 #include <linux/errqueue.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
@@ -230,6 +231,42 @@ TEST(UdpIpv6SendSemantics, OversizeErrqueueUsesPacketFamily) {
             }
         }
     }
+}
+
+TEST(UdpIpv6SendSemantics, ErrorQueueAloneDoesNotChangeOrdinaryBatchWait) {
+    FdGuard fd(socket(AF_INET6, SOCK_DGRAM, 0));
+    ASSERT_GE(fd.Get(), 0);
+    int on = 1;
+    ASSERT_EQ(0, setsockopt(fd.Get(), IPPROTO_IPV6, IPV6_RECVERR, &on, sizeof(on)));
+
+    // Linux may wait for the first record despite a zero batch timeout.
+    // Bound that wait and compare the same socket before and after POLLERR.
+    auto ordinary_receive = [&] {
+        struct sigaction action {}, saved {};
+        action.sa_handler = [](int) {};
+        if (sigaction(SIGALRM, &action, &saved) != 0) return 0;
+        mmsghdr message {};
+        timespec zero {};
+        ualarm(100000, 0);
+        int result = recvmmsg(fd.Get(), &message, 1, 0, &zero);
+        int error = result < 0 ? errno : 0;
+        ualarm(0, 0);
+        EXPECT_EQ(0, sigaction(SIGALRM, &saved, nullptr));
+        return error;
+    };
+    int empty = ordinary_receive();
+    ASSERT_TRUE(empty == EAGAIN || empty == EINTR);
+    std::vector<char> payload(65536, 'x');
+    sockaddr_in6 dst = MakeIpv6Addr("::1", 12345);
+    ASSERT_EQ(-1, sendto(fd.Get(), payload.data(), payload.size(), 0,
+                         reinterpret_cast<sockaddr*>(&dst), sizeof(dst)));
+    ASSERT_EQ(EMSGSIZE, errno);
+    pollfd pfd {fd.Get(), POLLIN, 0};
+    ASSERT_EQ(1, poll(&pfd, 1, 0));
+    ASSERT_EQ(POLLERR, pfd.revents & (POLLIN | POLLERR));
+    EXPECT_EQ(empty, ordinary_receive());
+    msghdr error {};
+    EXPECT_EQ(0, recvmsg(fd.Get(), &error, MSG_ERRQUEUE | MSG_DONTWAIT));
 }
 
 TEST(UdpIpv6SendSemantics, OversizeSendtoErrqueueUsesExplicitDestination) {

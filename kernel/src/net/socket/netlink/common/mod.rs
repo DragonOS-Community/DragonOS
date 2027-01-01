@@ -270,7 +270,7 @@ where
         address: Option<crate::net::socket::endpoint::Endpoint>,
     ) -> Result<(usize, usize, crate::net::socket::endpoint::Endpoint), system_error::SystemError>
     {
-        let packet = self.recv_packet(flags, address)?;
+        let packet = self.recv_packet(flags, address, None)?;
         let bytes = P::message_bytes(&packet);
         let copied = buffer.len().min(bytes.len());
         buffer[..copied].copy_from_slice(&bytes[..copied]);
@@ -281,6 +281,7 @@ where
         &self,
         flags: PMSG,
         address: Option<Endpoint>,
+        deadline: Option<crate::time::Instant>,
     ) -> Result<P::Message, SystemError> {
         // Netlink does not support out-of-band data, even before bind. Reject
         // it before the unbound state can report an empty receive queue.
@@ -299,12 +300,13 @@ where
             self.try_recv_packet(flags)
         } else {
             let timeout = self.recv_timeout_ticks.load(Ordering::Relaxed);
+            let socket_timeout = (timeout != INFINITE_TIMEOUT_TICKS).then_some(timeout);
+            let timeout = crate::net::socket::timeout::receive_ticks(socket_timeout, deadline);
             let started = crate::time::timer::clock();
             loop {
                 match self.try_recv_packet(flags) {
                     Err(SystemError::EAGAIN_OR_EWOULDBLOCK) => {
-                        let finite = timeout != INFINITE_TIMEOUT_TICKS;
-                        let wait = if finite {
+                        let wait = if let Some(timeout) = timeout {
                             let elapsed = crate::time::timer::clock().saturating_sub(started);
                             self.wait_queue.wait_event_io_interruptible_timeout_ticks(
                                 || self.can_recv(),
@@ -315,7 +317,10 @@ where
                                 .wait_event_io_interruptible_timeout(|| self.can_recv(), None)
                         };
                         wait.map_err(|error| {
-                            crate::net::socket::timeout::map_wait_error(error, finite)
+                            crate::net::socket::timeout::map_wait_error(
+                                error,
+                                socket_timeout.is_some(),
+                            )
                         })?;
                     }
                     result => break result,
@@ -448,7 +453,7 @@ where
         buffer: &mut crate::syscall::user_buffer::UserBuffer<'_>,
         flags: PMSG,
     ) -> Result<(usize, Endpoint), SystemError> {
-        let packet = self.recv_packet(flags, None)?;
+        let packet = self.recv_packet(flags, None, None)?;
         let bytes = P::message_bytes(&packet);
         let copied = buffer.write_to_user(0, bytes)?;
         Ok((
@@ -481,7 +486,7 @@ where
         if user_buffer.is_empty() {
             return Ok(0);
         }
-        let packet = self.recv_packet(PMSG::empty(), None)?;
+        let packet = self.recv_packet(PMSG::empty(), None, None)?;
         user_buffer.write_all(P::message_bytes(&packet))
     }
 
@@ -490,8 +495,9 @@ where
         msg: &mut crate::net::posix::MsgHdr,
         flags: PMSG,
         iovs: &crate::syscall::iov::IoVecs,
+        deadline: Option<crate::time::Instant>,
     ) -> Result<usize, SystemError> {
-        let packet = self.recv_packet(flags, None)?;
+        let packet = self.recv_packet(flags, None, deadline)?;
         let bytes = P::message_bytes(&packet);
         let orig_len = bytes.len();
         let copy_len = iovs.total_len().min(orig_len);

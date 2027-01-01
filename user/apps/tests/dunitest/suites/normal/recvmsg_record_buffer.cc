@@ -8,6 +8,7 @@
 #include <vector>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/uio.h>
 #include <chrono>
 #include <unistd.h>
@@ -16,6 +17,139 @@
 #include <cstring>
 
 namespace {
+class MessageBatch : public testing::Test {
+ protected:
+    void SetUp() override {
+        ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_DGRAM, 0, pair_));
+    }
+    void TearDown() override {
+        for (int fd : pair_) if (fd >= 0) close(fd);
+        if (pages_ != MAP_FAILED) munmap(pages_, 2 * page_);
+    }
+    void GuardSecondEntry(size_t readable) {
+        pages_ = mmap(nullptr, 2 * page_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        ASSERT_NE(MAP_FAILED, pages_);
+        auto* guard = static_cast<char*>(pages_) + page_;
+        ASSERT_EQ(0, mprotect(guard, page_, PROT_NONE));
+        batch_ = reinterpret_cast<mmsghdr*>(guard - readable - sizeof(mmsghdr));
+    }
+    int pair_[2] = {-1, -1};
+    const size_t page_ = sysconf(_SC_PAGESIZE);
+    void* pages_ = MAP_FAILED;
+    mmsghdr* batch_ = nullptr;
+};
+
+TEST_F(MessageBatch, LaterHeaderFaultKeepsTheSentPrefix) {
+    ASSERT_NO_FATAL_FAILURE(GuardSecondEntry(0));
+    char data = 'a';
+    iovec iov{&data, 1};
+    batch_[0].msg_hdr.msg_iov = &iov;
+    batch_[0].msg_hdr.msg_iovlen = 1;
+    EXPECT_EQ(1, sendmmsg(pair_[0], batch_, 2, MSG_DONTWAIT));
+    EXPECT_EQ(1U, batch_[0].msg_len);
+    char byte = 0;
+    ASSERT_EQ(1, recv(pair_[1], &byte, 1, MSG_DONTWAIT));
+    EXPECT_EQ(data, byte);
+    EXPECT_EQ(-1, sendmmsg(pair_[0], batch_ + 1, 1, MSG_DONTWAIT));
+    EXPECT_EQ(EFAULT, errno);
+}
+
+TEST_F(MessageBatch, LaterLengthFaultCountsOnlyReportedReceives) {
+    ASSERT_NO_FATAL_FAILURE(GuardSecondEntry(offsetof(mmsghdr, msg_len)));
+    char data[2]{};
+    iovec iov[] = {{data, 1}, {data + 1, 1}};
+    for (int i = 0; i < 2; ++i) {
+        batch_[i].msg_hdr.msg_iov = &iov[i];
+        batch_[i].msg_hdr.msg_iovlen = 1;
+        ASSERT_EQ(1, send(pair_[0], "ab" + i, 1, 0));
+    }
+    EXPECT_EQ(1, recvmmsg(pair_[1], batch_, 2, MSG_DONTWAIT, nullptr));
+    EXPECT_EQ(1U, batch_[0].msg_len);
+    EXPECT_EQ(0, memcmp(data, "ab", 2));
+}
+
+TEST_F(MessageBatch, CountAndTimeoutFollowTheNativeAbi) {
+    EXPECT_EQ(0, syscall(SYS_recvmmsg, pair_[1], nullptr, 1UL << 32, MSG_DONTWAIT, nullptr));
+    EXPECT_EQ(-1, syscall(SYS_recvmmsg, -1, nullptr, 1, MSG_DONTWAIT, nullptr));
+    EXPECT_EQ(EBADF, errno);
+    timespec invalid{-1, 0};
+    EXPECT_EQ(-1, syscall(SYS_recvmmsg, -1, nullptr, 1, MSG_DONTWAIT, &invalid));
+    EXPECT_EQ(EINVAL, errno);
+    mmsghdr messages[2]{};
+    for (int i = 0; i < 2; ++i) ASSERT_EQ(1, send(pair_[0], "x", 1, 0));
+    timespec zero{};
+    EXPECT_EQ(1, recvmmsg(pair_[1], messages, 2, MSG_DONTWAIT, &zero));
+    // A large receive count does not require an array-wide preflight.
+    EXPECT_EQ(1, syscall(SYS_recvmmsg, pair_[1], messages, 1025, MSG_DONTWAIT, nullptr));
+}
+
+TEST_F(MessageBatch, TimeoutDoesNotImplyWaitForOne) {
+    timeval limit{2, 0};
+    ASSERT_EQ(0, setsockopt(pair_[1], SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)));
+    char bytes[2]{};
+    iovec iov[] = {{bytes, 1}, {bytes + 1, 1}};
+    mmsghdr messages[2]{};
+    for (int i = 0; i < 2; ++i) {
+        messages[i].msg_hdr.msg_iov = &iov[i];
+        messages[i].msg_hdr.msg_iovlen = 1;
+    }
+    ASSERT_EQ(1, send(pair_[0], "a", 1, 0));
+    std::atomic<bool> finished{false};
+    std::thread sender([&] {
+        // Queue the second record only after the first one has been consumed.
+        char byte;
+        while (!finished.load() && recv(pair_[1], &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 1)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (!finished.load()) EXPECT_EQ(1, send(pair_[0], "b", 1, 0));
+    });
+    timespec timeout{2, 0};
+    int count = recvmmsg(pair_[1], messages, 2, 0, &timeout);
+    finished.store(true);
+    sender.join();
+    ASSERT_EQ(2, count);
+    EXPECT_EQ(0, memcmp(bytes, "ab", 2));
+}
+
+TEST_F(MessageBatch, BatchDeadlineDoesNotExtendSocketTimeout) {
+    // Linux treats a negative timeval as a zero wait budget.
+    timeval expired{-1, 0};
+    ASSERT_EQ(0, setsockopt(pair_[1], SOL_SOCKET, SO_RCVTIMEO, &expired, sizeof(expired)));
+    ASSERT_EQ(1, send(pair_[0], "a", 1, 0));
+    std::atomic<bool> finished{false};
+    std::thread sender([&] {
+        char byte;
+        while (!finished.load() && recv(pair_[1], &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 1)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (!finished.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            EXPECT_EQ(1, send(pair_[0], "b", 1, 0));
+        }
+    });
+    mmsghdr messages[2]{};
+    timespec timeout{2, 0};
+    int count = recvmmsg(pair_[1], messages, 2, 0, &timeout);
+    finished.store(true);
+    sender.join();
+    EXPECT_EQ(1, count);
+}
+
+TEST_F(MessageBatch, HeaderValidationPrecedesPayloadAndWait) {
+    mmsghdr message{};
+    message.msg_hdr.msg_iovlen = 1025;
+    timespec zero{};
+    EXPECT_EQ(-1, recvmmsg(pair_[1], &message, 1, 0, &zero));
+    EXPECT_EQ(EMSGSIZE, errno);
+    EXPECT_EQ(-1, sendmsg(pair_[0], &message.msg_hdr, MSG_DONTWAIT));
+    EXPECT_EQ(EMSGSIZE, errno);
+    message.msg_hdr = {};
+    message.msg_hdr.msg_name = reinterpret_cast<void*>(1);
+    ASSERT_EQ(0, sendmsg(pair_[0], &message.msg_hdr, MSG_DONTWAIT));
+    message.msg_hdr.msg_name = nullptr;
+    message.msg_hdr.msg_namelen = 37;
+    EXPECT_EQ(0, recvmsg(pair_[1], &message.msg_hdr, MSG_DONTWAIT));
+    EXPECT_EQ(37U, message.msg_hdr.msg_namelen);
+}
+
 // These mappings reserve address space only. A tiny queued record must not
 // cause the kernel to allocate payload storage for the advertised capacity.
 constexpr size_t kLargeCapacity = size_t{2} * 1024 * 1024 * 1024;

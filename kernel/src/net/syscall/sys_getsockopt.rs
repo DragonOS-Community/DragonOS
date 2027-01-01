@@ -220,8 +220,9 @@ pub(super) fn do_getsockopt(
         UserBuffer::new_protected(optval, capacity, from_user)?.read_from_user(0, value)?;
     }
     let len = socket.option(level, optname, value)?.min(capacity);
-    copy_value(&value[..len])?;
+    // Protocol options publish the length first, unlike SOL_SOCKET.
     write_length(len)?;
+    copy_value(&value[..len])?;
     Ok(0)
 }
 

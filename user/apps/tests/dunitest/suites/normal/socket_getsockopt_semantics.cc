@@ -193,6 +193,15 @@ TEST(SocketGetsockoptSemantics, ScalarCapacityDoesNotDetermineCopySize) {
     }
 }
 
+TEST(SocketGetsockoptSemantics, ProtocolLengthPrecedesValueCopy) {
+    FdGuard fd(socket(AF_INET, SOCK_DGRAM, 0));
+    ASSERT_GE(fd.Get(), 0);
+    socklen_t len = 8;
+    EXPECT_EQ(-1, getsockopt(fd.Get(), IPPROTO_IP, IP_MULTICAST_TTL, nullptr, &len));
+    EXPECT_EQ(EFAULT, errno);
+    EXPECT_EQ(sizeof(int), len);
+}
+
 TEST(SocketGetsockoptSemantics, NetlinkMembershipsReportRequiredLengthOnCopyError) {
     FdGuard fd(socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE));
     ASSERT_GE(fd.Get(), 0);

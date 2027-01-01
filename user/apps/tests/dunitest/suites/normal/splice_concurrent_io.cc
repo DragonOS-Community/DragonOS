@@ -169,7 +169,7 @@ TEST(SpliceConcurrentIo, LargeRequestTransfersAvailableBytesAndAppendKeepsPipeDa
     int fds[2];
     ASSERT_EQ(0, pipe(fds));
     loff_t offset = 0;
-    EXPECT_EQ(1, splice(file.fd(), &offset, fds[1], nullptr, 1ULL << 31, SPLICE_F_NONBLOCK));
+    EXPECT_EQ(1, splice(file.fd(), &offset, fds[1], nullptr, SIZE_MAX, SPLICE_F_NONBLOCK));
     EXPECT_EQ(1, offset);
     ASSERT_EQ(0, fcntl(file.fd(), F_SETFL, O_APPEND));
     EXPECT_EQ(-1, splice(fds[0], nullptr, file.fd(), nullptr, 1, SPLICE_F_NONBLOCK));

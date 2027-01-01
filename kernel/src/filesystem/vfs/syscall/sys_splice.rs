@@ -66,8 +66,7 @@ impl Syscall for SysSpliceHandle {
         if !in_is_pipe && !out_is_pipe {
             return Err(SystemError::EINVAL);
         }
-        // MAX_RW_COUNT bounds file reads, not the syscall argument. The
-        // file-to-pipe path validates the original range before clipping.
+        // Pipe-to-file validates the original write length before consuming data.
         if in_is_pipe
             && !out_is_pipe
             && (file_out.flags().contains(FileFlags::O_APPEND)
@@ -256,11 +255,12 @@ fn try_splice_read_to_pipe(
     if implicit_position {
         *position = file.pos();
     }
-    if len > isize::MAX as usize
-        || position
-            .checked_add(len)
-            .filter(|end| *end <= isize::MAX as usize)
-            .is_none()
+    // Linux 6.6 vfs_splice_read checks the range that fits in free pipe slots.
+    let len = len.min(space);
+    if position
+        .checked_add(len)
+        .filter(|end| *end <= isize::MAX as usize)
+        .is_none()
     {
         return Err(SystemError::EINVAL.into());
     }
@@ -271,9 +271,7 @@ fn try_splice_read_to_pipe(
         0
     };
     let limit = len.min(MAX_RW_COUNT).min(page_size - source_offset);
-    let buf_size = splice_trusted_file_read_limit(file, Some(*position), limit)
-        .unwrap_or(limit)
-        .min(space);
+    let buf_size = splice_trusted_file_read_limit(file, Some(*position), limit).unwrap_or(limit);
     // Even zero-count/EOF requests perform pipe readiness checks above.
     if buf_size == 0 {
         return Ok(0);

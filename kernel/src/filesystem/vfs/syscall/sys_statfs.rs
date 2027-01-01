@@ -23,7 +23,6 @@ impl Syscall for SysStatfsHandle {
     fn handle(&self, args: &[usize], _frame: &mut TrapFrame) -> Result<usize, SystemError> {
         let path = Self::path(args);
         let user_statfs = Self::statfs(args);
-        let mut writer = UserBufferWriter::new(user_statfs, size_of::<PosixStatfs>(), true)?;
         let path = vfs_check_and_clone_cstr(path, Some(MAX_PATHLEN))?
             .into_string()
             .map_err(|_| SystemError::EINVAL)?;
@@ -44,6 +43,7 @@ impl Syscall for SysStatfsHandle {
         let inode = resolved.inode();
         let sb = inode.fs().statfs(&inode)?;
         let statfs = PosixStatfs::from(sb);
+        let mut writer = UserBufferWriter::new(user_statfs, size_of::<PosixStatfs>(), true)?;
         writer.copy_one_to_user(&statfs, 0)?;
         return Ok(0);
     }

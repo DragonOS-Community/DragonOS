@@ -63,10 +63,6 @@ impl SysNewFstatatHandle {
         user_stat_buf_ptr: usize,
         flags: u32,
     ) -> Result<usize, SystemError> {
-        if user_stat_buf_ptr == 0 {
-            return Err(SystemError::EFAULT);
-        }
-
         let filename = UserCString::read(filename_ptr as *const u8, MAX_PATHLEN)?;
         let filename_str = filename.to_str()?;
 

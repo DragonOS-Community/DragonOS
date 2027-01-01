@@ -18,7 +18,6 @@ impl Syscall for SysFstatfsHandle {
     fn handle(&self, args: &[usize], _frame: &mut TrapFrame) -> Result<usize, SystemError> {
         let fd = Self::fd(args);
         let user_statfs = Self::statfs(args);
-        let mut writer = UserBufferWriter::new(user_statfs, size_of::<PosixStatfs>(), true)?;
         let binding = ProcessManager::current_pcb().fd_table();
         let fd_table_guard = binding.read();
         let file = fd_table_guard
@@ -28,6 +27,7 @@ impl Syscall for SysFstatfsHandle {
         let inode = file.inode();
         let sb = file.with_io_fs(|fs| fs.statfs(&inode))?;
         let statfs = PosixStatfs::from(sb);
+        let mut writer = UserBufferWriter::new(user_statfs, size_of::<PosixStatfs>(), true)?;
         writer.copy_one_to_user(&statfs, 0)?;
         return Ok(0);
     }

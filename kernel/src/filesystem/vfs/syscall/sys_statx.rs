@@ -47,10 +47,6 @@ impl SysStatxHandle {
         mask: u32,
         user_kstat_ptr: usize,
     ) -> Result<usize, SystemError> {
-        if user_kstat_ptr == 0 {
-            return Err(SystemError::EFAULT);
-        }
-
         let filename = UserCString::read(filename_ptr as *const u8, MAX_PATHLEN)?;
         let filename_str = filename.to_str()?;
 

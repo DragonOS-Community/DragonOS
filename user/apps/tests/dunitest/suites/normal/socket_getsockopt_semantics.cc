@@ -3,10 +3,13 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <limits.h>
+#include <linux/if_packet.h>
+#include <linux/netlink.h>
 #include <net/if.h>
 #include <netinet/in.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <cstring>
@@ -153,6 +156,77 @@ TEST(SocketGetsockoptSemantics, UnixStreamScalarOptionsAllowShortBuffers) {
     ExpectIntOptionPrefix(fd.Get(), SOL_SOCKET, SO_DOMAIN, AF_UNIX, 2);
     ExpectIntOptionPrefix(fd.Get(), SOL_SOCKET, SO_PROTOCOL, 0, 2);
     ExpectIntOptionPrefix(fd.Get(), SOL_SOCKET, SO_ACCEPTCONN, 0, 1);
+}
+
+TEST(SocketGetsockoptSemantics, BufferSizesReportOnlyTheCopiedPrefix) {
+    FdGuard fd(socket(AF_UNIX, SOCK_STREAM, 0));
+    ASSERT_GE(fd.Get(), 0);
+    for (int option : {SO_SNDBUF, SO_RCVBUF}) {
+        SCOPED_TRACE(option);
+        int size = 0;
+        socklen_t len = sizeof(size);
+        ASSERT_EQ(0, getsockopt(fd.Get(), SOL_SOCKET, option, &size, &len));
+        ASSERT_EQ(sizeof(size), len);
+        for (socklen_t prefix : {0u, 1u, 3u}) {
+            ExpectIntOptionPrefix(fd.Get(), SOL_SOCKET, option, size, prefix);
+        }
+    }
+}
+
+TEST(SocketGetsockoptSemantics, ScalarCapacityDoesNotDetermineCopySize) {
+    FdGuard fd(socket(AF_UNIX, SOCK_STREAM, 0));
+    ASSERT_GE(fd.Get(), 0);
+    for (int option : {SO_TYPE, SO_RCVBUF}) {
+        SCOPED_TRACE(option);
+        socklen_t len = 0;
+        ASSERT_EQ(0, getsockopt(fd.Get(), SOL_SOCKET, option, nullptr, &len));
+        EXPECT_EQ(0u, len);
+        len = 8;
+        EXPECT_EQ(-1, getsockopt(fd.Get(), SOL_SOCKET, option, nullptr, &len));
+        EXPECT_EQ(EFAULT, errno);
+        EXPECT_EQ(8u, len);
+        int value = 0;
+        len = INT_MAX;
+        ASSERT_EQ(0, getsockopt(fd.Get(), SOL_SOCKET, option, &value, &len));
+        EXPECT_EQ(sizeof(value), len);
+        EXPECT_GT(value, 0);
+    }
+}
+
+TEST(SocketGetsockoptSemantics, NetlinkMembershipsReportRequiredLengthOnCopyError) {
+    FdGuard fd(socket(AF_NETLINK, SOCK_RAW, NETLINK_ROUTE));
+    ASSERT_GE(fd.Get(), 0);
+    int group = 1;
+    ASSERT_EQ(0, setsockopt(fd.Get(), SOL_NETLINK, NETLINK_ADD_MEMBERSHIP, &group, sizeof(group)));
+    socklen_t required = 0;
+    ASSERT_EQ(0, getsockopt(fd.Get(), SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS, nullptr, &required));
+    ASSERT_GE(required, sizeof(unsigned));
+    socklen_t len = 3;
+    ASSERT_EQ(0, getsockopt(fd.Get(), SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS, nullptr, &len));
+    EXPECT_EQ(required, len);
+    len = required + sizeof(unsigned);
+    EXPECT_EQ(-1, getsockopt(fd.Get(), SOL_NETLINK, NETLINK_LIST_MEMBERSHIPS, nullptr, &len));
+    EXPECT_EQ(EFAULT, errno);
+    EXPECT_EQ(required, len);
+}
+
+TEST(SocketGetsockoptSemantics, PacketHeaderUsesNativeOptionNumber) {
+    FdGuard fd(socket(AF_PACKET, SOCK_DGRAM, 0));
+    ASSERT_GE(fd.Get(), 0);
+    constexpr unsigned long high = 1UL << 32;
+    int version = TPACKET_V2;
+    ASSERT_EQ(0, syscall(SYS_setsockopt, fd.Get(), SOL_PACKET, high | PACKET_VERSION,
+                         &version, sizeof(version)));
+    int actual = -1;
+    socklen_t size = sizeof(actual);
+    ASSERT_EQ(0, getsockopt(fd.Get(), SOL_PACKET, PACKET_VERSION, &actual, &size));
+    EXPECT_EQ(version, actual);
+    int header = 0;
+    socklen_t len = sizeof(header);
+    ASSERT_EQ(0, syscall(SYS_getsockopt, fd.Get(), SOL_PACKET, high | PACKET_HDRLEN,
+                         &header, &len));
+    EXPECT_GT(header, 0);
+    EXPECT_EQ(sizeof(header), len);
 }
 
 TEST(SocketGetsockoptSemantics, UnixStreamSndbufClampsToLinuxDefaultMax) {

@@ -8,25 +8,15 @@ use crate::cbpf::{SockFilter, BPF_MAXINSNS};
 use crate::mm::MemoryManagementArch;
 use crate::net::socket::inet::stream::TcpOption;
 use crate::net::socket::packet::packet_option;
-use crate::net::socket::{PSO, PSOL};
+use crate::net::socket::{IFNAMSIZ, PSO, PSOL};
 use crate::syscall::table::{FormattedSyscallParam, Syscall};
 use crate::syscall::user_access::{UserBufferReader, UserBufferWriter};
 use alloc::string::ToString;
 use alloc::vec::Vec;
 
-/// getsockopt optval 最大长度限制（一页）
+// Bound protocol scratch space independently of the advertised capacity.
 const MAX_OPTVAL_LEN: usize = MMArch::PAGE_SIZE;
 const NETLINK_LIST_MEMBERSHIPS: usize = 9;
-
-/// 计算实际拷贝长度：若 optval 为 null 则返回 need，否则返回 min(user_len, need)
-#[inline]
-fn calc_out_len(optval: *mut u8, user_len: usize, need: usize) -> usize {
-    if optval.is_null() {
-        need
-    } else {
-        core::cmp::min(user_len, need)
-    }
-}
 
 /// System call handler for the `getsockopt` syscall
 ///
@@ -96,7 +86,7 @@ impl SysGetsockoptHandle {
 
     /// Extracts the option name from syscall arguments
     fn optname(args: &[usize]) -> usize {
-        args[2]
+        args[2] as u32 as usize
     }
 
     /// Extracts the option value pointer from syscall arguments
@@ -152,185 +142,100 @@ pub(super) fn do_getsockopt(
     }
     let user_len = signed_user_len as usize;
 
-    let get_filter = level == PSOL::SOCKET as usize
-        && matches!(PSO::try_from(optname as u32), Ok(PSO::ATTACH_FILTER));
-    let packet_hdrlen = level == PSOL::PACKET as usize && optname == packet_option::PACKET_HDRLEN;
-    let peercred = level == PSOL::SOCKET as usize && optname == PSO::PEERCRED as usize;
-    if user_len > MAX_OPTVAL_LEN && !get_filter && !packet_hdrlen && !peercred {
-        return Err(SystemError::EINVAL);
-    }
-
     let level = PSOL::try_from(level as u32)?;
+    let write_length = |len: usize| {
+        UserBufferWriter::new(optlen, size_of::<u32>(), from_user)?
+            .copy_one_to_user(&(len as u32), 0)
+    };
+    let copy_value = |bytes: &[u8]| -> Result<(), SystemError> {
+        if !bytes.is_empty() {
+            UserBufferWriter::new(optval, bytes.len(), from_user)?
+                .copy_to_user_protected(bytes, 0)?;
+        }
+        Ok(())
+    };
 
+    // Fixed SOL_SOCKET results fit in an int, linger, ucred, timeval or
+    // interface name. A large advertised capacity need not allocate a page.
+    let mut inline = [0u8; IFNAMSIZ];
     if matches!(level, PSOL::SOCKET) {
         let opt = PSO::try_from(optname as u32).map_err(|_| SystemError::ENOPROTOOPT)?;
-
-        match opt {
-            // SO_GET_FILTER shares value 26 with SO_ATTACH_FILTER. Unlike
-            // ordinary getsockopt options, optlen is an instruction count.
+        let value = &mut inline[..user_len.min(IFNAMSIZ)];
+        let written = match opt {
+            // SO_GET_FILTER reports instructions, not bytes. Zero queries
+            // the instruction count without exporting the program.
             PSO::ATTACH_FILTER => {
-                let insn_size = core::mem::size_of::<SockFilter>();
-                let capacity = user_len.min(BPF_MAXINSNS);
-                let byte_capacity = capacity.checked_mul(insn_size).ok_or(SystemError::ENOMEM)?;
-                let mut kbuf = Vec::new();
-                kbuf.try_reserve_exact(byte_capacity)
-                    .map_err(|_| SystemError::ENOMEM)?;
-                kbuf.resize(byte_capacity, 0);
-                let count = socket.option(level, optname, &mut kbuf)?;
-
-                if user_len != 0 && count != 0 {
-                    let bytes = count * insn_size;
-                    let mut optval_writer = UserBufferWriter::new(optval, bytes, from_user)?;
-                    optval_writer.copy_to_user_protected(&kbuf[..bytes], 0)?;
+                let size = size_of::<SockFilter>();
+                let mut program = option_buffer(user_len.min(BPF_MAXINSNS) * size)?;
+                let count = socket.option(level, optname, &mut program)?;
+                if user_len != 0 {
+                    copy_value(&program[..count * size])?;
                 }
-
-                let mut optlen_writer =
-                    UserBufferWriter::new(optlen, core::mem::size_of::<u32>(), from_user)?;
-                optlen_writer
-                    .buffer_protected(0)?
-                    .write_one::<u32>(0, &(count as u32))?;
+                write_length(count)?;
                 return Ok(0);
             }
-            PSO::SNDBUF => {
-                let need = core::mem::size_of::<u32>();
-                let out_len = calc_out_len(optval, user_len, need);
-
-                if !optval.is_null() && out_len != 0 {
-                    let value = socket.send_buffer_size() as u32;
-                    let bytes = value.to_ne_bytes();
-                    let mut optval_writer = UserBufferWriter::new(optval, out_len, from_user)?;
-                    optval_writer.copy_to_user_protected(&bytes[..out_len], 0)?;
-                }
-
-                // 写回选项值的实际长度（Linux ABI），而不是截断后的拷贝长度。
-                let mut optlen_writer =
-                    UserBufferWriter::new(optlen, core::mem::size_of::<u32>(), from_user)?;
-                optlen_writer
-                    .buffer_protected(0)?
-                    .write_one::<u32>(0, &(need as u32))?;
-                return Ok(0);
-            }
-            PSO::RCVBUF => {
-                let need = core::mem::size_of::<u32>();
-                let out_len = calc_out_len(optval, user_len, need);
-
-                if !optval.is_null() && out_len != 0 {
-                    let value = socket.recv_buffer_size() as u32;
-                    let bytes = value.to_ne_bytes();
-                    let mut optval_writer = UserBufferWriter::new(optval, out_len, from_user)?;
-                    optval_writer.copy_to_user_protected(&bytes[..out_len], 0)?;
-                }
-
-                // 写回选项值的实际长度（Linux ABI），而不是截断后的拷贝长度。
-                let mut optlen_writer =
-                    UserBufferWriter::new(optlen, core::mem::size_of::<u32>(), from_user)?;
-                optlen_writer
-                    .buffer_protected(0)?
-                    .write_one::<u32>(0, &(need as u32))?;
-                return Ok(0);
-            }
-            _ => {
-                // 其它 SOL_SOCKET 选项交给具体 socket 实现。
-                // 这里采用"内核缓冲区 -> copy_to_user"的方式，避免假设 optval 是 u32。
-                let kbuf_len = if matches!(opt, PSO::PEERCRED) {
-                    user_len.min(core::mem::size_of::<crate::net::socket::unix::UCred>())
+            PSO::SNDBUF | PSO::RCVBUF => {
+                let size = if matches!(opt, PSO::SNDBUF) {
+                    socket.send_buffer_size()
                 } else {
-                    user_len.min(MAX_OPTVAL_LEN)
+                    socket.recv_buffer_size()
                 };
-                let mut kbuf = vec![0u8; kbuf_len];
-                let written = socket.option(level, optname, &mut kbuf)?;
-                let out_len = calc_out_len(optval, user_len, written);
-
-                // Linux sk_getsockopt(SO_PEERCRED) copies even when optval is
-                // NULL; a nonzero copy must therefore fault, not succeed.
-                if matches!(opt, PSO::PEERCRED) && optval.is_null() && out_len != 0 {
-                    return Err(SystemError::EFAULT);
-                }
-
-                if !optval.is_null() && out_len != 0 {
-                    let mut optval_writer = UserBufferWriter::new(optval, out_len, from_user)?;
-                    optval_writer.copy_to_user_protected(&kbuf[..out_len], 0)?;
-                }
-
-                // 写回选项值的实际长度（Linux ABI），而不是截断后的拷贝长度。
-                let mut optlen_writer =
-                    UserBufferWriter::new(optlen, core::mem::size_of::<u32>(), from_user)?;
-                optlen_writer
-                    .buffer_protected(0)?
-                    .write_one::<u32>(0, &(written as u32))?;
-                return Ok(0);
+                crate::net::socket::common::write_u32_getsockopt(value, size as u32)
             }
-        }
-    }
-
-    // To manipulate options at any other level the
-    // protocol number of the appropriate protocol controlling the
-    // option is supplied.  For example, to indicate that an option is
-    // to be interpreted by the TCP protocol, level should be set to the
-    // protocol number of TCP.
-
-    if matches!(level, PSOL::TCP) {
-        let _optname = TcpOption::try_from(optname as i32).map_err(|_| SystemError::ENOPROTOOPT)?;
-        // TcpOption::Congestion => return Ok(0),
-        // Other TCP options are delegated to the socket implementation below.
-    }
-
-    if matches!(level, PSOL::NETLINK) && optname == NETLINK_LIST_MEMBERSHIPS {
-        let mut kbuf = vec![0u8; MAX_OPTVAL_LEN];
-        let written = socket.option(level, optname, &mut kbuf)?;
-        let out_len = if optval.is_null() {
-            0
-        } else {
-            core::cmp::min(
-                (user_len / core::mem::size_of::<u32>()) * core::mem::size_of::<u32>(),
-                written,
-            )
+            _ => socket.option(level, optname, value)?,
         };
-
-        if !optval.is_null() && out_len != 0 {
-            let mut optval_writer = UserBufferWriter::new(optval, out_len, from_user)?;
-            optval_writer.copy_to_user_protected(&kbuf[..out_len], 0)?;
-        }
-
-        let mut optlen_writer =
-            UserBufferWriter::new(optlen, core::mem::size_of::<u32>(), from_user)?;
-        optlen_writer
-            .buffer_protected(0)?
-            .write_one::<u32>(0, &(written as u32))?;
+        let len = written.min(value.len());
+        copy_value(&value[..len])?;
+        write_length(len)?;
         return Ok(0);
     }
 
-    // 其它 level（如 SOL_IP/SOL_IPV6/SOL_RAW 等）交给具体 socket 实现。
-    // gVisor raw_socket_test: getsockopt(SOL_IPV6, IPV6_CHECKSUM) 等
-    // PACKET_HDRLEN is the sole non-SOL_SOCKET in/out option: Linux reads
-    // exactly one int even when the advertised buffer is larger. Every other
-    // option is output-only and must not pre-read userspace.
-    if packet_hdrlen && user_len < core::mem::size_of::<i32>() {
-        return Err(SystemError::EINVAL);
+    if matches!(level, PSOL::TCP) {
+        TcpOption::try_from(optname as i32).map_err(|_| SystemError::ENOPROTOOPT)?;
     }
-    let kbuf_len = if packet_hdrlen {
-        core::mem::size_of::<i32>()
+
+    if matches!(level, PSOL::NETLINK) && optname == NETLINK_LIST_MEMBERSHIPS {
+        // The membership mask is a u64. Linux copies only complete words
+        // and reports the required length even if the value copy fails.
+        let needed = socket.option(level, optname, &mut inline)?;
+        let word = size_of::<u32>();
+        let len = user_len.min(needed) / word * word;
+        let result = copy_value(&inline[..len]);
+        write_length(needed)?;
+        result?;
+        return Ok(0);
+    }
+
+    // PACKET_HDRLEN takes the requested version in the first integer.
+    let packet_hdrlen = matches!(level, PSOL::PACKET) && optname == packet_option::PACKET_HDRLEN;
+    let capacity = if packet_hdrlen {
+        if user_len < size_of::<i32>() {
+            return Err(SystemError::EINVAL);
+        }
+        size_of::<i32>()
     } else {
         user_len.min(MAX_OPTVAL_LEN)
     };
-    let mut kbuf = vec![0u8; kbuf_len];
+    let mut storage;
+    let value = if capacity <= inline.len() {
+        &mut inline[..capacity]
+    } else {
+        storage = option_buffer(capacity)?;
+        &mut storage[..]
+    };
     if packet_hdrlen {
-        let optval_reader = UserBufferReader::new(optval, kbuf_len, from_user)?;
-        optval_reader.copy_from_user(&mut kbuf, 0)?;
+        UserBufferReader::new(optval, capacity, from_user)?.copy_from_user_protected(value, 0)?;
     }
-    let written = socket.option(level, optname, &mut kbuf)?;
-    let out_len = user_len.min(written);
-
-    if out_len != 0 {
-        let mut optval_writer = UserBufferWriter::new(optval, out_len, from_user)?;
-        optval_writer.copy_to_user_protected(&kbuf[..out_len], 0)?;
-    }
-
-    // Linux packet_getsockopt writes back the number of bytes selected for
-    // copy, including zero when the caller advertises a zero-length buffer.
-    let mut optlen_writer = UserBufferWriter::new(optlen, core::mem::size_of::<u32>(), from_user)?;
-    optlen_writer
-        .buffer_protected(0)?
-        .write_one::<u32>(0, &(out_len as u32))?;
+    let len = socket.option(level, optname, value)?.min(capacity);
+    copy_value(&value[..len])?;
+    write_length(len)?;
     Ok(0)
+}
+
+fn option_buffer(len: usize) -> Result<Vec<u8>, SystemError> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|_| SystemError::ENOMEM)?;
+    buf.resize(len, 0);
+    Ok(buf)
 }

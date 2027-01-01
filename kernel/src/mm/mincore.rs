@@ -1,114 +1,92 @@
-use crate::arch::MMArch;
 use crate::{
-    arch::mm::PageMapper,
-    mm::{ucontext::LockedVMA, MemoryManagementArch, VirtAddr},
+    arch::{mm::PageMapper, MMArch},
+    mm::{
+        ucontext::{AddressSpace, LockedVMA},
+        MemoryManagementArch, VirtAddr,
+    },
 };
-use system_error::SystemError;
+
+// Internal only. Resolve all holes before copying the residency vector to userspace.
+const CHECK_CACHE: u8 = 2;
 
 impl LockedVMA {
-    pub fn do_mincore(
+    pub(super) fn do_mincore(
         &self,
+        mm: &AddressSpace,
         mapper: &PageMapper,
-        vec: &mut [u8],
-        start_addr: VirtAddr,
-        end_addr: VirtAddr,
-        offset: usize,
-    ) -> Result<(), SystemError> {
-        let total_pages = (end_addr - start_addr) >> MMArch::PAGE_SHIFT;
-        if vec.len() < total_pages + offset {
-            return Err(SystemError::EINVAL);
+        start: VirtAddr,
+        result: &mut [u8],
+    ) {
+        if !self.can_do_mincore() {
+            result.fill(0);
+            return;
         }
 
-        if !self.can_do_mincore() {
-            let pages = (end_addr - start_addr) >> MMArch::PAGE_SHIFT;
-            vec[offset..offset + pages].fill(0);
-            return Ok(());
+        // The mm read guard stabilizes VMAs, but mapping invalidation can
+        // still remove page tables. Serialize just the walk with those edits.
+        {
+            let _edit = mm.page_table_edit();
+            Self::mincore_walk_page_range(mapper, start, MMArch::PAGE_LEVELS - 1, result);
         }
-        // 支持多级页表遍历；在遇到大页时按4K粒度填充
-        self.mincore_walk_page_range(mapper, start_addr, end_addr, 3, vec, offset);
-        Ok(())
+
+        if !result.contains(&CHECK_CACHE) {
+            return;
+        }
+        let (file, offset) = {
+            let vma = self.lock();
+            let delta = (start - vma.region().start()) >> MMArch::PAGE_SHIFT;
+            (
+                vma.vm_file(),
+                vma.backing_page_offset().map(|base| base + delta),
+            )
+        };
+        let cache = file.and_then(|file| file.inode().page_cache()).zip(offset);
+        for (i, value) in result.iter_mut().enumerate() {
+            if *value == CHECK_CACHE {
+                *value = u8::from(
+                    cache
+                        .as_ref()
+                        .is_some_and(|(cache, base)| cache.is_page_ready(*base + i)),
+                );
+            }
+        }
     }
 
     fn mincore_walk_page_range(
-        &self,
         mapper: &PageMapper,
-        start_addr: VirtAddr,
-        end_addr: VirtAddr,
+        mut start: VirtAddr,
         level: usize,
-        vec: &mut [u8],
-        vec_offset: usize,
-    ) -> usize {
-        let mut page_count = 0;
-        let mut start = start_addr;
-        while start < end_addr {
-            let entry_size = MMArch::PAGE_SIZE << (level * MMArch::PAGE_ENTRY_SHIFT);
-            let next = core::cmp::min(end_addr, start + entry_size);
-            if let Some(entry) = mapper.get_entry(start, level) {
-                // 大页处理：当上层条目标记为大页时，按子页数量批量填充
-                if level > 0 && entry.flags().has_flag(MMArch::ENTRY_FLAG_HUGE_PAGE) {
-                    let sub_pages = (next - start) >> MMArch::PAGE_SHIFT;
-                    let val = if entry.present() { 1 } else { 0 };
-                    vec[vec_offset + page_count..vec_offset + page_count + sub_pages].fill(val);
-                    page_count += sub_pages;
-                } else if level > 0 {
-                    let sub_pages = self.mincore_walk_page_range(
-                        mapper,
-                        start,
-                        next,
-                        level - 1,
-                        vec,
-                        vec_offset + page_count,
-                    );
-                    page_count += sub_pages;
-                } else {
-                    vec[vec_offset + page_count] = if entry.present() { 1 } else { 0 };
-                    page_count += 1;
+        mut result: &mut [u8],
+    ) {
+        // The parent clips each recursive call to a single child table.
+        // Resolve it once rather than walking from the root for every PTE.
+        let Some(table) = mapper.get_table(start, level) else {
+            result.fill(CHECK_CACHE);
+            return;
+        };
+        let Some(mut index) = table.index_of(start) else {
+            result.fill(CHECK_CACHE);
+            return;
+        };
+        let entry_size = MMArch::PAGE_SIZE << (level * MMArch::PAGE_ENTRY_SHIFT);
+        while !result.is_empty() {
+            let remaining = entry_size - (start.data() & (entry_size - 1));
+            let count = result.len().min(remaining >> MMArch::PAGE_SHIFT);
+            let (current, rest) = result.split_at_mut(count);
+            // SAFETY: page_table_edit keeps this table alive throughout the
+            // walk. No table or entry escapes the protected section.
+            let entry = unsafe { table.entry(index) }.filter(|entry| !entry.empty());
+            match entry {
+                None => current.fill(CHECK_CACHE),
+                Some(entry) if level == 0 || MMArch::entry_is_leaf(level, entry.flags().data()) => {
+                    current.fill(u8::from(entry.present()));
                 }
-            } else {
-                let unmapped_pages =
-                    self.mincore_unmapped_range(start, next, vec, vec_offset + page_count);
-                page_count += unmapped_pages;
+                Some(_) => Self::mincore_walk_page_range(mapper, start, level - 1, current),
             }
-            start = next;
+            index += 1;
+            start += count << MMArch::PAGE_SHIFT;
+            result = rest;
         }
-        page_count
-    }
-
-    fn mincore_unmapped_range(
-        &self,
-        start_addr: VirtAddr,
-        end_addr: VirtAddr,
-        vec: &mut [u8],
-        vec_offset: usize,
-    ) -> usize {
-        let nr = (end_addr - start_addr) >> MMArch::PAGE_SHIFT;
-        if self.is_anonymous() {
-            vec[vec_offset..vec_offset + nr].fill(0);
-        } else {
-            let guard = self.lock();
-            let pgoff = ((start_addr.data() - guard.region().start().data()) >> MMArch::PAGE_SHIFT)
-                + guard.backing_page_offset().unwrap();
-            if guard.vm_file().is_none() {
-                vec[vec_offset..vec_offset + nr].fill(0);
-                return nr;
-            }
-            let page_cache = guard.vm_file().unwrap().inode().page_cache();
-            match page_cache {
-                Some(page_cache) => {
-                    for i in 0..nr {
-                        if page_cache.is_page_ready(pgoff + i) {
-                            vec[vec_offset + i] = 1;
-                        } else {
-                            vec[vec_offset + i] = 0;
-                        }
-                    }
-                }
-                None => {
-                    vec[vec_offset..vec_offset + nr].fill(0);
-                }
-            }
-        }
-        nr
     }
 
     pub fn can_do_mincore(&self) -> bool {

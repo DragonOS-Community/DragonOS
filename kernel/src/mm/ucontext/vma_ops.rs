@@ -866,8 +866,9 @@ impl InnerAddressSpace {
         }
     }
 
-    pub fn mincore(
+    pub(super) fn mincore(
         &self,
+        mm: &AddressSpace,
         start_page: VirtPageFrame,
         page_count: PageFrameCount,
         vec: &mut [u8],
@@ -893,8 +894,11 @@ impl InnerAddressSpace {
             let start_vaddr = last_vaddr;
             let end_vaddr =
                 core::cmp::min(region.end(), start_page.virt_address() + page_count.bytes());
-            v.do_mincore(mapper, vec, start_vaddr, end_vaddr, offset)?;
             let page_count_this_vma = (end_vaddr - start_vaddr) >> MMArch::PAGE_SHIFT;
+            let result = vec
+                .get_mut(offset..offset + page_count_this_vma)
+                .ok_or(SystemError::EINVAL)?;
+            v.do_mincore(mm, mapper, start_vaddr, result);
             offset += page_count_this_vma;
             last_vaddr = end_vaddr;
         }

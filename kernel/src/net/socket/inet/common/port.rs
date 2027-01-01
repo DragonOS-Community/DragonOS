@@ -754,6 +754,10 @@ fn bind_conflicts(
                 && !(reuse.port
                     && old_reuse.port
                     && (existing.protocol == Some(State::TimeWait)
+                        // An unaccepted child has no socket inode of its own.
+                        // Linux admits the matching listener group before
+                        // walking protocol owners in inet_csk_get_port().
+                        || (cached && !existing.fd_bound && existing.parent.is_some())
                         || uid == if existing.fd_bound { existing.uid } else { 0 }));
         }
     }

@@ -176,6 +176,14 @@ class TcpPortLifetime : public testing::TestWithParam<int> {
         listener.reset();
         Probe(server, 1, inherited != 0);
     }
+    void ResetPeer(Fd& child, Fd& client) {
+        linger reset{1, 0};
+        ASSERT_EQ(setsockopt(child.get(), SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)), 0);
+        child.reset();
+        char byte;
+        ASSERT_EQ(recv(client.get(), &byte, 1, 0), -1);
+        ASSERT_EQ(errno, ECONNRESET);
+    }
     void PeerReset(int binding) {
         Fd listener, client, child, chooser;
         Address remote, local = Loopback();
@@ -194,12 +202,7 @@ class TcpPortLifetime : public testing::TestWithParam<int> {
         ASSERT_NO_FATAL_FAILURE(Accept(listener, child));
         ASSERT_NO_FATAL_FAILURE(BoundAddress(client, local));
         ASSERT_NO_FATAL_FAILURE(Exchange(client, child));
-        linger reset{1, 0};
-        ASSERT_EQ(setsockopt(child.get(), SOL_SOCKET, SO_LINGER, &reset, sizeof(reset)), 0);
-        child.reset();
-        char byte;
-        ASSERT_EQ(recv(client.get(), &byte, 1, 0), -1);
-        ASSERT_EQ(errno, ECONNRESET);
+        ASSERT_NO_FATAL_FAILURE(ResetPeer(child, client));
         // The original descriptor deliberately remains alive. Protocol CLOSE
         // releases auto-selected ports, but not a nonzero user bind lock.
         Probe(local, 0, binding != 2);
@@ -239,17 +242,50 @@ TEST_P(TcpPortLifetime, ReusePortListenerLeavesAndPortCanBeRebound) {
     remaining.reset();
     ASSERT_NO_FATAL_FAILURE(Exchange(client, accepted));
 
-    // Let the client close actively, so TIME_WAIT does not occupy the server port.
-    char byte;
-    ASSERT_EQ(shutdown(client.get(), SHUT_WR), 0);
-    ASSERT_EQ(recv(accepted.get(), &byte, 1, 0), 0);
-    accepted.reset();
-    ASSERT_EQ(recv(client.get(), &byte, 1, 0), 0);
+    // EOF on the client can precede the final ACK at the server. Observe
+    // a reset to finish the child before checking listener port ownership.
+    ASSERT_NO_FATAL_FAILURE(ResetPeer(accepted, client));
 
     Fd rebound;
     ASSERT_NO_FATAL_FAILURE(Socket(rebound, 0));
     ASSERT_EQ(bind(rebound.get(), server.ptr(), server.length), 0) << strerror(errno);
     EXPECT_EQ(listen(rebound.get(), 4), 0);
+}
+
+TEST_P(TcpPortLifetime, PendingChildAllowsSameOwnerListener) {
+    const pid_t pid = fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        auto check = [&] {
+            if (geteuid() == 0) {
+                ASSERT_EQ(setuid(1000), 0);
+            }
+            Fd first, second, client;
+            int enabled = 1;
+            Address addr = Loopback();
+            for (Fd* listener : {&first, &second}) {
+                ASSERT_NO_FATAL_FAILURE(Socket(*listener, 0));
+                ASSERT_EQ(setsockopt(listener->get(), SOL_SOCKET, SO_REUSEPORT, &enabled, sizeof(enabled)), 0);
+                ASSERT_EQ(bind(listener->get(), addr.ptr(), addr.length), 0) << strerror(errno);
+                ASSERT_EQ(listen(listener->get(), 4), 0);
+                if (listener == &first) {
+                    ASSERT_NO_FATAL_FAILURE(BoundAddress(first, addr));
+                    ASSERT_NO_FATAL_FAILURE(Socket(client, 0));
+                    ASSERT_EQ(connect(client.get(), addr.ptr(), addr.length), 0);
+                    pollfd ready = {first.get(), POLLIN, 0};
+                    ASSERT_EQ(poll(&ready, 1, 3000), 1);
+                    ASSERT_TRUE(ready.revents & POLLIN);
+                }
+            }
+        };
+        check();
+        fflush(nullptr);
+        _exit(HasFailure() ? 1 : 0);
+    }
+    int status = 0;
+    ASSERT_EQ(waitpid(pid, &status, 0), pid);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
 }
 
 TEST_P(TcpPortLifetime, DisablingReusePortAfterBindDefersConflictUntilListen) {

@@ -16,12 +16,13 @@ pub fn do_readlink_at(
     dirfd: i32,
     path: *const u8,
     user_buf: *mut u8,
-    buf_size: usize,
+    buf_size: i32,
 ) -> Result<usize, SystemError> {
-    if buf_size == 0 || buf_size > i32::MAX as usize {
+    if buf_size <= 0 {
         return Err(SystemError::EINVAL);
     }
 
+    let buf_size = buf_size as usize;
     let snapshot = UserCString::read_truncated(path, MAX_PATHLEN)?;
     let path = snapshot.to_str()?;
     let (inode, _file_guard) = if path.is_empty() {

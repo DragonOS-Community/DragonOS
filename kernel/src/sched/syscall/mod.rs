@@ -2,6 +2,7 @@
 mod sys_pause;
 
 mod sys_getpriority;
+pub(crate) mod sys_membarrier;
 mod sys_sched_get_priority;
 mod sys_sched_getparam;
 mod sys_sched_getscheduler;

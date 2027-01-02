@@ -23,6 +23,7 @@ pub const IPI_NUM_KICK_CPU: IrqNumber = IrqNumber::new(200);
 pub const IPI_NUM_FLUSH_TLB: IrqNumber = IrqNumber::new(201);
 pub const IPI_NUM_STOP_CPU: IrqNumber = IrqNumber::new(202);
 pub const IPI_NUM_LOADED_VMCS_CLEAR: IrqNumber = IrqNumber::new(203);
+pub const IPI_NUM_MEMBARRIER: IrqNumber = IrqNumber::new(204);
 pub const IPI_NUM_CLOCKEVENT: IrqNumber = IrqNumber::new(205);
 const IPI_NUM_RESCHEDULE: IrqNumber = IrqNumber::new(206);
 
@@ -32,6 +33,7 @@ pub(crate) const LOCAL_IPI_IRQS: &[IrqNumber] = &[
     IPI_NUM_FLUSH_TLB,
     IPI_NUM_STOP_CPU,
     IPI_NUM_LOADED_VMCS_CLEAR,
+    IPI_NUM_MEMBARRIER,
     IPI_NUM_CLOCKEVENT,
     IPI_NUM_RESCHEDULE,
 ];
@@ -296,6 +298,10 @@ pub(crate) fn dispatch_ipi(irq: IrqNumber, context: &IrqContext) {
         }
         IPI_NUM_LOADED_VMCS_CLEAR => {
             crate::arch::vm::vmx::VmxKvmFunc::handle_remote_loaded_vmcs_clear();
+            CurrentApic.send_eoi();
+        }
+        IPI_NUM_MEMBARRIER => {
+            crate::sched::syscall::sys_membarrier::handle_membarrier_ipi();
             CurrentApic.send_eoi();
         }
         IPI_NUM_CLOCKEVENT => {

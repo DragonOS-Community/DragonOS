@@ -19,6 +19,10 @@
 #define CLONE_NEWUSER 0x10000000
 #endif
 
+#ifndef CLONE_NEWPID
+#define CLONE_NEWPID 0x20000000
+#endif
+
 template <typename T>
 static T* bad_user_ptr(uintptr_t addr) {
     return reinterpret_cast<T*>(addr);
@@ -358,6 +362,159 @@ TEST(CapSet, NonCurrentPidReturnsEpermBeforeDataRead) {
     int ret = syscall(SYS_capset, &hdr, bad_user_ptr<cap_user_data_t>(0xcafebabe));
     ASSERT_EQ(-1, ret);
     EXPECT_EQ(EPERM, errno);
+}
+
+TEST(CapSet, PidNamespaceUsesCallerVpid) {
+    pid_t outer = fork();
+    ASSERT_GE(outer, 0) << "fork failed: errno=" << errno << " (" << strerror(errno) << ")";
+    if (outer == 0) {
+        if (unshare(CLONE_NEWPID) != 0) {
+            if (errno != EPERM || unshare(CLONE_NEWUSER | CLONE_NEWPID) != 0) {
+                _exit((errno == EPERM || errno == EACCES) ? 77 : 2);
+            }
+        }
+
+        int pid_pipe[2];
+        if (pipe(pid_pipe) != 0) {
+            _exit(3);
+        }
+
+        pid_t init_child = fork();
+        if (init_child < 0) {
+            _exit(4);
+        }
+        if (init_child == 0) {
+            close(pid_pipe[1]);
+            pid_t outer_pid = 0;
+            if (read(pid_pipe[0], &outer_pid, sizeof(outer_pid)) !=
+                static_cast<ssize_t>(sizeof(outer_pid))) {
+                _exit(10);
+            }
+            close(pid_pipe[0]);
+
+            const pid_t self_vpid = getpid();
+            if (self_vpid != 1 || outer_pid <= 1) {
+                _exit(11);
+            }
+
+            cap_user_data_t current[2] = {};
+            if (capget_errno(_LINUX_CAPABILITY_VERSION_3, self_vpid, current) != 0) {
+                _exit(12);
+            }
+
+            // Outer-namespace PID must be rejected with EPERM inside a child PID namespace.
+            if (capset_errno(_LINUX_CAPABILITY_VERSION_3, outer_pid, current) != EPERM) {
+                _exit(13);
+            }
+
+            // Caller's own virtual PID (1) must be accepted.
+            cap_user_data_t zero[2];
+            fill_caps_v3(0, 0, 0, zero);
+            if (capset_errno(_LINUX_CAPABILITY_VERSION_3, self_vpid, zero) != 0) {
+                _exit(14);
+            }
+
+            cap_user_data_t after[2] = {};
+            if (capget_errno(_LINUX_CAPABILITY_VERSION_3, 0, after) != 0 ||
+                cap_effective_u64(after) != 0 || cap_permitted_u64(after) != 0 ||
+                cap_inheritable_u64(after) != 0) {
+                _exit(15);
+            }
+
+            // A non-init child in the same PID namespace must match its own vpid, not PID 1.
+            pid_t grandchild = fork();
+            if (grandchild < 0) {
+                _exit(16);
+            }
+            if (grandchild == 0) {
+                const pid_t gc_vpid = getpid();
+                if (gc_vpid <= 1) {
+                    _exit(20);
+                }
+                if (capset_errno(_LINUX_CAPABILITY_VERSION_3, 1, zero) != EPERM) {
+                    _exit(21);
+                }
+                if (capset_errno(_LINUX_CAPABILITY_VERSION_3, gc_vpid, zero) != 0) {
+                    _exit(22);
+                }
+                _exit(0);
+            }
+
+            int gc_status = 0;
+            if (waitpid(grandchild, &gc_status, 0) != grandchild || !WIFEXITED(gc_status) ||
+                WEXITSTATUS(gc_status) != 0) {
+                _exit(17);
+            }
+            _exit(0);
+        }
+
+        close(pid_pipe[0]);
+        if (write(pid_pipe[1], &init_child, sizeof(init_child)) !=
+            static_cast<ssize_t>(sizeof(init_child))) {
+            _exit(5);
+        }
+        close(pid_pipe[1]);
+
+        int child_status = 0;
+        if (waitpid(init_child, &child_status, 0) != init_child || !WIFEXITED(child_status)) {
+            _exit(6);
+        }
+        _exit(WEXITSTATUS(child_status));
+    }
+
+    int status = 0;
+    ASSERT_EQ(outer, waitpid(outer, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status)) << "status=" << status;
+    if (WEXITSTATUS(status) == 77) {
+        GTEST_SKIP() << "CLONE_NEWPID unavailable";
+    }
+    EXPECT_EQ(0, WEXITSTATUS(status));
+}
+
+TEST(CapSet, ThreadUsesCallerTidNotTgid) {
+    pid_t child = fork();
+    ASSERT_GE(child, 0) << "fork failed: errno=" << errno << " (" << strerror(errno) << ")";
+    if (child == 0) {
+        struct ThreadResult {
+            int code;
+        } result = {1};
+
+        pthread_t worker;
+        auto fn = [](void* arg) -> void* {
+            auto* res = static_cast<ThreadResult*>(arg);
+            const pid_t tgid = getpid();
+            const pid_t tid = static_cast<pid_t>(syscall(SYS_gettid));
+            if (tid <= 0 || tid == tgid) {
+                res->code = 2;
+                return nullptr;
+            }
+            cap_user_data_t zero[2];
+            fill_caps_v3(0, 0, 0, zero);
+            if (capset_errno(_LINUX_CAPABILITY_VERSION_3, tgid, zero) != EPERM) {
+                res->code = 3;
+                return nullptr;
+            }
+            if (capset_errno(_LINUX_CAPABILITY_VERSION_3, tid, zero) != 0) {
+                res->code = 4;
+                return nullptr;
+            }
+            res->code = 0;
+            return nullptr;
+        };
+
+        if (pthread_create(&worker, nullptr, fn, &result) != 0) {
+            _exit(5);
+        }
+        if (pthread_join(worker, nullptr) != 0) {
+            _exit(6);
+        }
+        _exit(result.code);
+    }
+
+    int status = 0;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status)) << "status=" << status;
+    EXPECT_EQ(0, WEXITSTATUS(status));
 }
 
 TEST(CapSet, PermittedNotIncrease) {

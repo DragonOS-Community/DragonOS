@@ -94,12 +94,13 @@ impl Syscall for SysCapset {
 
         let tocopy = cap_validate_magic_user(header_ptr, from_user)?;
 
-        // pid 仅允许当前进程
+        // Linux kernel/capability.c: capset may only target the calling task
+        // via 0 or its PID in the active PID namespace (task_pid_vnr(current)).
         let pid_ptr = (header_ptr as usize + size_of::<u32>()) as *const c_int;
         let pid_reader = UserBufferReader::new(pid_ptr, size_of::<c_int>(), from_user)?;
         let pid = pid_reader.buffer_protected(0)?.read_one::<c_int>(0)?;
         let pcb = ProcessManager::current_pcb();
-        if pid != 0 && pid as usize != pcb.raw_pid().data() {
+        if pid != 0 && usize::try_from(pid).ok() != Some(pcb.task_pid_vnr().data()) {
             return Err(SystemError::EPERM);
         }
 

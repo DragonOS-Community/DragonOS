@@ -230,6 +230,7 @@ pub struct ExecParam {
     /// Whether exec has crossed the point where the old program may no longer
     /// resume. Errors after this point must terminate the current task.
     point_of_no_return: bool,
+    pub(super) credentials: Option<super::exec_cred::ExecCredentials>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -275,6 +276,7 @@ impl ExecParam {
             interp_flags,
             init_info,
             point_of_no_return: false,
+            credentials: None,
         })
     }
 
@@ -379,11 +381,16 @@ impl ExecParam {
     /// https://code.dragonos.org.cn/xref/linux-6.6.21/fs/exec.c#1246
     pub fn begin_new_exec(&mut self) -> Result<(), ExecError> {
         let me = ProcessManager::current_pcb();
-        // TODO: Implement the remaining Linux logic.
+        // Only the final binary reaches this point. A preparation failure
+        // must still allow the old program and all its threads to resume.
+        let (credentials, fs_guard) = super::exec_cred::ExecCredentials::prepare(&me, &self.file)
+            .map_err(ExecError::SystemError)?;
         de_thread(&me, &mut self.point_of_no_return).map_err(ExecError::SystemError)?;
         // A successful de_thread has committed the exec transaction even when
         // there were no sibling threads to signal.
         self.point_of_no_return = true;
+        drop(fs_guard);
+        self.credentials = Some(credentials);
 
         // POSIX timer IDs belong to the old image's thread group. Detach the
         // registry before cancelling events and releasing notification slots.

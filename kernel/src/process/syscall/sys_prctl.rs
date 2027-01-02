@@ -295,7 +295,7 @@ impl Syscall for SysPrctl {
                         if !old_cred.cap_ambient.is_empty() {
                             let mut new_cred = (*old_cred).clone();
                             new_cred.cap_ambient = CAPFlags::CAP_EMPTY_SET;
-                            current.commit_cred(Cred::new_arc(new_cred))?;
+                            current.commit_cred(Cred::try_new_arc(new_cred)?)?;
                         }
                         Ok(0)
                     }
@@ -315,7 +315,7 @@ impl Syscall for SysPrctl {
                         if old_cred.cap_ambient.contains(cap_flag) {
                             let mut new_cred = (*old_cred).clone();
                             new_cred.cap_ambient.remove(cap_flag);
-                            current.commit_cred(Cred::new_arc(new_cred))?;
+                            current.commit_cred(Cred::try_new_arc(new_cred)?)?;
                         }
                         Ok(0)
                     }
@@ -337,7 +337,7 @@ impl Syscall for SysPrctl {
                         if !old_cred.cap_ambient.contains(cap_flag) {
                             let mut new_cred = (*old_cred).clone();
                             new_cred.cap_ambient.insert(cap_flag);
-                            current.commit_cred(Cred::new_arc(new_cred))?;
+                            current.commit_cred(Cred::try_new_arc(new_cred)?)?;
                         }
                         Ok(0)
                     }

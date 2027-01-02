@@ -420,7 +420,14 @@ pub fn traceme_current() -> Result<(), SystemError> {
             let tracer = traceme_parent_for(&current)?;
             traceme_allowed(&tracer, &current)?;
             if relation_slot_available_locked(&tracer) {
-                link_relation_locked(&current, &tracer, PtraceOptions::empty(), false, None)?;
+                link_relation_locked(
+                    &current,
+                    &tracer,
+                    PtraceOptions::empty(),
+                    false,
+                    None,
+                    current.objective_cred(),
+                )?;
                 break;
             }
             tracer

@@ -14,6 +14,14 @@ use alloc::{
 use core::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
 use system_error::SystemError;
 
+/// Keep attach-time credentials only for active relations. An ordinary
+/// task pays neither a per-task pointer nor an extra allocation.
+#[derive(Debug)]
+struct TracedTask {
+    task: Arc<ProcessControlBlock>,
+    credentials: Arc<cred::Cred>,
+}
+
 /// Bidirectional ptrace ownership kept in every PCB.
 ///
 /// `PTRACE_RELATION_LOCK` remains the only transaction lock. The inner lock
@@ -22,7 +30,7 @@ use system_error::SystemError;
 #[derive(Debug)]
 pub(super) struct PtraceRelations {
     /// Tasks traced by this PCB when it acts as a tracer.
-    tracees: RwLock<Vec<Arc<ProcessControlBlock>>>,
+    tracees: RwLock<Vec<TracedTask>>,
     /// This PCB's slot in its tracer's `tracees` vector.
     tracee_slot: AtomicUsize,
     /// The tracer of this PCB when it acts as a tracee.
@@ -71,6 +79,7 @@ pub(super) fn link_relation_locked(
     options: PtraceOptions,
     seized: bool,
     initial_stop: Option<Signal>,
+    credentials: Arc<cred::Cred>,
 ) -> Result<(), SystemError> {
     if tracee
         .ptrace
@@ -90,7 +99,10 @@ pub(super) fn link_relation_locked(
             "ptrace relation link entered irqsave lock without reserved capacity"
         );
         let slot = tracees.len();
-        tracees.push(tracee.clone());
+        tracees.push(TracedTask {
+            task: tracee.clone(),
+            credentials,
+        });
         slot
     };
     tracee
@@ -149,11 +161,11 @@ pub(super) fn unlink_relation_locked(
         let mut tracees = tracer.ptrace.relations.tracees.write_irqsave();
         assert!(slot < tracees.len(), "ptrace relation slot out of bounds");
         assert!(
-            Arc::ptr_eq(&tracees[slot], tracee),
+            Arc::ptr_eq(&tracees[slot].task, tracee),
             "ptrace relation slot points at another tracee"
         );
         tracees.swap_remove(slot);
-        tracees.get(slot).cloned()
+        tracees.get(slot).map(|entry| entry.task.clone())
     };
     if let Some(moved) = moved {
         moved
@@ -179,7 +191,7 @@ pub(super) fn unlink_relation_locked(
 pub(super) fn pop_tracee_locked(
     tracer: &Arc<ProcessControlBlock>,
 ) -> Option<Arc<ProcessControlBlock>> {
-    let tracee = tracer.ptrace.relations.tracees.write_irqsave().pop()?;
+    let tracee = tracer.ptrace.relations.tracees.write_irqsave().pop()?.task;
     let expected_slot = tracer.ptrace.relations.tracees.read_irqsave().len();
     assert_eq!(
         tracee.ptrace.relations.tracee_slot.load(Ordering::Relaxed),
@@ -216,9 +228,12 @@ pub(crate) fn wait_tracees(
 ) -> impl Iterator<Item = Arc<ProcessControlBlock>> + '_ {
     let tracees = &tracer.ptrace.relations.tracees;
     let count = tracees.read_irqsave().len();
-    (0..count)
-        .rev()
-        .filter_map(move |slot| tracees.read_irqsave().get(slot).cloned())
+    (0..count).rev().filter_map(move |slot| {
+        tracees
+            .read_irqsave()
+            .get(slot)
+            .map(|entry| entry.task.clone())
+    })
 }
 
 pub fn tracees_of(tracer: &Arc<ProcessControlBlock>) -> Vec<RawPid> {
@@ -234,7 +249,7 @@ pub fn tracees_of(tracer: &Arc<ProcessControlBlock>) -> Vec<RawPid> {
             let tracees = tracer.ptrace.relations.tracees.read();
             if result.capacity() >= tracees.len() {
                 result.clear();
-                result.extend(tracees.iter().map(|tracee| tracee.raw_pid()));
+                result.extend(tracees.iter().map(|entry| entry.task.raw_pid()));
                 return result;
             }
             tracees.len()
@@ -256,7 +271,35 @@ pub fn ptracer_of(tracee: &Arc<ProcessControlBlock>) -> Option<Arc<ProcessContro
     ptracer_of_locked(tracee)
 }
 
+/// The relation lock serializes slot movement and tracer exit.
+fn session_credentials_locked(
+    task: &ProcessControlBlock,
+    tracer: &ProcessControlBlock,
+) -> Arc<cred::Cred> {
+    let slot = task.ptrace.relations.tracee_slot.load(Ordering::Relaxed);
+    tracer.ptrace.relations.tracees.read_irqsave()[slot]
+        .credentials
+        .clone()
+}
+
 impl ProcessControlBlock {
+    pub(crate) fn exec_ptracer_capable(
+        &self,
+        ns: &Arc<crate::process::namespace::user_namespace::UserNamespace>,
+    ) -> bool {
+        if !self.flags().contains(ProcessFlags::PTRACED) {
+            return true;
+        }
+        let credentials = {
+            let _guard = PTRACE_RELATION_LOCK.lock_irqsave();
+            let Some(tracer) = self.ptrace.relations.tracer.read_irqsave().upgrade() else {
+                return true;
+            };
+            session_credentials_locked(self, &tracer)
+        };
+        cred::cap_capable(&credentials, ns, cred::CAPFlags::CAP_SYS_PTRACE)
+    }
+
     /// Snapshot the ownership generation without taking the relation lock.
     /// Deferred debug records use the Acquire load to reject stale sessions.
     pub(crate) fn ptrace_session_generation(&self) -> u64 {
@@ -582,6 +625,7 @@ impl ProcessControlBlock {
             session.options,
             session.seized,
             session.seized.then_some(Signal::SIGTRAP),
+            session_credentials_locked(source, &session.tracer),
         )
         .expect("validated fork relation link failed");
 
@@ -632,7 +676,14 @@ impl ProcessControlBlock {
                 }
                 if relation_slot_available_locked(tracer) {
                     let tracee = self.self_ref.upgrade().ok_or(SystemError::ESRCH)?;
-                    link_relation_locked(&tracee, tracer, options, seized, None)?;
+                    link_relation_locked(
+                        &tracee,
+                        tracer,
+                        options,
+                        seized,
+                        None,
+                        tracer.objective_cred(),
+                    )?;
                     return Ok(());
                 }
             }

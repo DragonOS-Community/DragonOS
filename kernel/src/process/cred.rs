@@ -219,19 +219,6 @@ impl Cred {
         Ok(Some(Self::try_new_arc(next)?))
     }
 
-    /// Prepare before exec's last fallible operation.  The successful commit
-    /// then only publishes an already allocated credential.
-    pub fn prepare_exec_keyrings(&self) -> Result<Option<Arc<Self>>, SystemError> {
-        if !self.keepcaps() && self.thread_keyring.is_none() && self.process_keyring.is_none() {
-            return Ok(None);
-        }
-        let mut next = self.clone();
-        next.securebits.remove(SecureBits::SECBIT_KEEP_CAPS);
-        next.thread_keyring = None;
-        next.process_keyring = None;
-        Ok(Some(Self::try_new_arc(next)?))
-    }
-
     #[inline]
     pub fn keepcaps(&self) -> bool {
         self.securebits.contains(SecureBits::SECBIT_KEEP_CAPS)

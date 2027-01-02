@@ -7,7 +7,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/prctl.h>
+#include <sys/statvfs.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
@@ -209,7 +211,51 @@ TEST(ExecDumpableSemantics, ReadPermissionControlsNewMmDumpability) {
     }
 }
 
+TEST(ExecCredentials, SetIdAndNoNewPrivsPublishConsistentIdentity) {
+    if (getuid() != 0 || getgid() != 0) GTEST_SKIP() << "requires root";
+    struct statvfs fs = {};
+    ASSERT_EQ(0, statvfs("/tmp", &fs));
+    const bool nosuid = (fs.f_flag & ST_NOSUID) != 0;
+
+    char path[] = "/tmp/dunitest_exec_ids_XXXXXX";
+    const int fd = mkstemp(path);
+    ASSERT_GE(fd, 0);
+    const bool ready = copy_self_to(fd) && fchown(fd, kTestId, kTestId) == 0 &&
+                       fchmod(fd, 06755) == 0;
+    close(fd);
+    if (!ready) {
+        unlink(path);
+        FAIL() << "could not prepare executable";
+    }
+    for (bool restricted : {false, true}) {
+        const pid_t child = fork();
+        if (child == 0) {
+            if (restricted && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) _exit(10);
+            execl(path, path, (restricted || nosuid) ? "--unchanged" : "--set-id", nullptr);
+            _exit(11);
+        }
+        EXPECT_GE(child, 0);
+        if (child < 0) break;
+        int status = 0;
+        EXPECT_EQ(child, waitpid(child, &status, 0));
+        EXPECT_EQ(0, status) << "no_new_privs=" << restricted;
+    }
+    unlink(path);
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && (!strcmp(argv[1], "--unchanged") || !strcmp(argv[1], "--set-id"))) {
+        const bool changed = !strcmp(argv[1], "--set-id");
+        const unsigned id = changed ? kTestId : 0;
+        uid_t r, e, s;
+        gid_t gr, ge, gs;
+        if (getresuid(&r, &e, &s) || r || e != id || s != id) return 12;
+        if (getresgid(&gr, &ge, &gs) || gr || ge != id || gs != id) return 13;
+        if (getauxval(AT_EUID) != e || getauxval(AT_EGID) != ge ||
+            getauxval(AT_UID) != r || getauxval(AT_GID) != gr) return 14;
+        if (getauxval(AT_SECURE) != static_cast<unsigned>(changed)) return 15;
+        return 0;
+    }
     if (const char* fd_string = getenv(kProbeFdEnv)) {
         const int fd = atoi(fd_string);
         const char* resume_string = getenv(kResumeFdEnv);

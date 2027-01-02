@@ -162,3 +162,48 @@ pub(super) fn get(
     }
     Ok(value.len)
 }
+
+/// Capabilities as seen from the executable's mount and current user namespace.
+pub(crate) struct ExecFileCaps {
+    pub permitted: CAPFlags,
+    pub inheritable: CAPFlags,
+    pub effective: bool,
+}
+
+impl super::MountFSInode {
+    pub(crate) fn may_suid(&self, ns: &Arc<UserNamespace>) -> bool {
+        !self
+            .mount_fs
+            .mount_flags()
+            .contains(super::MountFlags::NOSUID)
+            && self.mount_fs.namespace().is_some_and(|mnt| {
+                Arc::ptr_eq(&mnt, &crate::process::ProcessManager::current_mntns())
+            })
+            && self
+                .mount_fs
+                .super_block_state
+                .owner_user_ns()
+                .is_ancestor_of(ns)
+    }
+
+    pub(crate) fn exec_file_caps(&self) -> Result<Option<ExecFileCaps>, SystemError> {
+        // Only a revision-2 view represents a root applicable to this
+        // namespace. A visible nonzero revision-3 root belongs to another view.
+        let mut data = [0u8; 24];
+        match self.getxattr(NAME, &mut data) {
+            Ok(20) => {}
+            Ok(24)
+            | Err(
+                SystemError::ENODATA | SystemError::EOPNOTSUPP_OR_ENOTSUP | SystemError::EOVERFLOW,
+            ) => return Ok(None),
+            Ok(_) => return Err(SystemError::EINVAL),
+            Err(error) => return Err(error),
+        }
+        let word = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap()) as u64;
+        Ok(Some(ExecFileCaps {
+            effective: data[0] & EFFECTIVE as u8 != 0,
+            permitted: CAPFlags::from_bits_truncate(word(4) | (word(12) << 32)),
+            inheritable: CAPFlags::from_bits_truncate(word(8) | (word(16) << 32)),
+        }))
+    }
+}

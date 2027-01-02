@@ -785,12 +785,11 @@ int run_setgroups_open_capability_flow(std::string* detail) {
     return 0;
 }
 
-int verify_clone_vm_userns_child(void*, std::string* detail) {
+int verify_clone_vm_userns_child(void* arg, std::string* detail) {
+    const auto& parent_ns = *static_cast<const std::string*>(arg);
     std::string current_ns;
-    std::string init_ns;
     int err = read_link_text("/proc/self/ns/user", &current_ns);
-    if (err == 0) err = read_link_text("/proc/1/ns/user", &init_ns);
-    if (err != 0 || current_ns == init_ns || prctl(PR_GET_KEEPCAPS) != 0) {
+    if (err != 0 || current_ns == parent_ns || prctl(PR_GET_KEEPCAPS) != 0) {
         *detail = "CLONE_NEWUSER|CLONE_VM inherited old user namespace or keepcaps";
         return 1;
     }
@@ -802,7 +801,15 @@ int run_clone_vm_userns_flow(std::string* detail) {
         *detail = errno_detail("set keepcaps", errno);
         return 1;
     }
-    return run_in_new_userns(verify_clone_vm_userns_child, nullptr, detail, CLONE_VM);
+    // The child may not inspect PID 1. Compare with the actual parent
+    // namespace captured before clone, including in a nested test runner.
+    std::string parent_ns;
+    const int err = read_link_text("/proc/self/ns/user", &parent_ns);
+    if (err != 0) {
+        *detail = errno_detail("read parent user namespace", err);
+        return 1;
+    }
+    return run_in_new_userns(verify_clone_vm_userns_child, &parent_ns, detail, CLONE_VM);
 }
 
 int run_id_and_groups_abi_flow(std::string* detail) {

@@ -10,11 +10,13 @@ use crate::{
     libs::rand::fill_random_bytes,
     mm::ucontext::AddressSpace,
     process::{
+        abi::AtType,
         cred::{SUID_DUMPABLE, SUID_DUMP_DISABLE, SUID_DUMP_USER},
         exec::{
             load_binary_file_with_context, ExecContext, ExecInterpFlags, ExecParam, ExecParamFlags,
             ExecStackPointers, ExecStartInfo, LoadBinaryResult,
         },
+        namespace::user_namespace::{from_kgid_munged, from_kuid_munged},
         pid::PidType,
         ptrace, ProcessControlBlock, ProcessFlags, ProcessManager, RawPid,
     },
@@ -212,6 +214,20 @@ fn do_execve_internal(
 
     match load_result {
         Ok(LoadBinaryResult::Loaded(result)) => {
+            let pcb = ProcessManager::current_pcb();
+            let credentials = param
+                .credentials
+                .take()
+                .expect("ELF loaded without begin_new_exec");
+            let secure = credentials.secure;
+            let cred = &credentials.next;
+            let ns = &cred.user_ns;
+            let auxv = &mut param.init_info_mut().auxv;
+            auxv.insert(AtType::Uid as u8, from_kuid_munged(ns, cred.uid) as usize);
+            auxv.insert(AtType::EUid as u8, from_kuid_munged(ns, cred.euid) as usize);
+            auxv.insert(AtType::Gid as u8, from_kgid_munged(ns, cred.gid) as usize);
+            auxv.insert(AtType::EGid as u8, from_kgid_munged(ns, cred.egid) as usize);
+            auxv.insert(AtType::Secure as u8, usize::from(secure));
             // 正常ELF加载流程
             // 生成16字节随机数
             fill_random_bytes(&mut param.init_info_mut().rand_num);
@@ -234,12 +250,6 @@ fn do_execve_internal(
                 Err(err) => return finish_exec_error(&param, old_vm.as_ref(), err),
             };
             address_space.write().user_stack = Some(ustack_message);
-
-            let pcb = ProcessManager::current_pcb();
-            let prepared_exec_cred = match pcb.objective_cred().prepare_exec_keyrings() {
-                Ok(prepared) => prepared,
-                Err(err) => return finish_exec_error(&param, old_vm.as_ref(), err),
-            };
 
             commit_exec_futex_state(&pcb, old_vm.as_ref(), &address_space);
 
@@ -274,26 +284,23 @@ fn do_execve_internal(
             if let Err(err) = Syscall::arch_do_execve(regs, &param, &result, user_sp, argv_ptr) {
                 return finish_exec_error(&param, old_vm.as_ref(), err);
             }
-            // Successful exec clears thread/process keyrings and KEEP_CAPS,
-            // while retaining the session keyring.  Preparation happened
-            // before the last fallible call above; commit cannot now fail.
-            if let Some(cred) = prepared_exec_cred {
-                pcb.install_cred(cred);
-            }
-            // A successful exec does not inherit ptrace hardware debug state.
-            exec_pcb.flush_ptrace_hw_debug_regs();
-            // After commit, reset dumpability according to the new credentials.
-            let cred = exec_pcb.objective_cred();
-            let dump = if address_space.exec_enforces_nondump()
-                || cred.euid != cred.uid
-                || cred.egid != cred.gid
-            {
+            // Match begin_new_exec: establish dumpability from the old
+            // identity, then let commit_creds tighten it on a capability gain.
+            let dump = if address_space.exec_enforces_nondump() || secure {
                 SUID_DUMPABLE.load(Ordering::SeqCst) as u8
             } else {
                 SUID_DUMP_USER as u8
             };
             address_space.set_dumpable(dump);
-            if dump != SUID_DUMP_USER as u8 {
+            if secure {
+                pcb.set_pdeath_signal(Signal::INVALID);
+            }
+            if let Some(retire) = credentials.retire {
+                pcb.commit_cred_locked(credentials.next, Some(retire));
+            }
+            // A successful exec does not inherit ptrace hardware debug state.
+            exec_pcb.flush_ptrace_hw_debug_regs();
+            if address_space.dumpable() != SUID_DUMP_USER as u8 {
                 crate::perf::detach_task_tracepoints(&exec_pcb);
             }
             #[cfg(target_arch = "x86_64")]

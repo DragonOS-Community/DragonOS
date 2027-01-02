@@ -1425,11 +1425,14 @@ impl ProcessManager {
     ) -> Result<(), MemoryAllocationError> {
         let fs = parent_pcb.fs_struct();
         let child_fs = if clone_flags.contains(CloneFlags::CLONE_FS) {
-            fs
+            crate::filesystem::fs::FsAttachment::try_share(fs)?
         } else {
-            FsStruct::try_clone_for(&fs, &crate::cgroup::memory::object_for_task(parent_pcb))?
+            crate::filesystem::fs::FsAttachment::new(FsStruct::try_clone_for(
+                &fs,
+                &crate::cgroup::memory::object_for_task(parent_pcb),
+            )?)
         };
-        let retired = child_pcb.set_fs_struct(child_fs, fs_refs);
+        let retired = child_pcb.install_fork_fs(child_fs, fs_refs);
         // First unpublished installation has no old slot or private stock.
         assert!(retired.is_none(), "fork installed fs twice");
         Ok(())

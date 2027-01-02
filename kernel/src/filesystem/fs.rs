@@ -105,7 +105,30 @@ struct FsStructData {
     users: AtomicUsize,
 }
 
+// Share one atomic decision between exec and CLONE_FS. The high bit
+// excludes new attachments while sibling threads are being retired.
+const EXEC_PENDING: usize = 1 << (usize::BITS - 1);
+
+pub(crate) struct ExecFsGuard(Arc<FsStruct>);
+
+impl Drop for ExecFsGuard {
+    fn drop(&mut self) {
+        self.0
+            .body
+            .users
+            .fetch_and(!EXEC_PENDING, Ordering::Release);
+    }
+}
+
 impl FsStruct {
+    pub(crate) fn reserve_exec(self: &Arc<Self>) -> Option<(ExecFsGuard, usize)> {
+        let users = self.body.users.fetch_or(EXEC_PENDING, Ordering::AcqRel);
+        if users & EXEC_PENDING != 0 {
+            return None;
+        }
+        Some((ExecFsGuard(self.clone()), users))
+    }
+
     pub(crate) fn try_new_for(
         root: Arc<dyn IndexNode>,
         creator: &Arc<ObjectAccount>,
@@ -141,7 +164,7 @@ impl FsStruct {
     }
 
     pub(crate) fn task_users(&self) -> usize {
-        self.body.users.load(Ordering::Acquire)
+        self.body.users.load(Ordering::Acquire) & !EXEC_PENDING
     }
 
     pub fn umask(&self) -> InodeMode {
@@ -252,13 +275,17 @@ pub(crate) struct FsAttachment {
 
 impl FsAttachment {
     pub(crate) fn new(fs: Arc<FsStruct>) -> Self {
+        Self::try_share(fs).expect("private fs cannot be executing")
+    }
+
+    pub(crate) fn try_share(fs: Arc<FsStruct>) -> Result<Self, SystemError> {
         fs.body
             .users
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |users| {
-                users.checked_add(1)
+                (users < EXEC_PENDING - 1).then(|| users + 1)
             })
-            .expect("fs task-user overflow");
-        Self { fs: Some(fs) }
+            .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?;
+        Ok(Self { fs: Some(fs) })
     }
     pub(crate) fn observer(&self) -> Arc<FsStruct> {
         self.fs.as_ref().expect("retired fs attachment").clone()

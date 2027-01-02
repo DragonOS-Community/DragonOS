@@ -26,6 +26,7 @@
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/uio.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <cstddef>
@@ -733,6 +734,20 @@ TEST(AfPacketE2E, DeferredBatchErrorStopsPacketSendOnce) {
         EXPECT_EQ(-1, recv(fd.Get(), &byte, 1, 0));
         EXPECT_EQ(EMSGSIZE, errno);
     }
+    FdGuard bound(MakeBoundRaw(name, index, mac));
+    ASSERT_GE(bound.Get(), 0);
+    Stimulate(tx.Get(), index, mac);
+    mmsghdr batch[2]{};
+    batch[1].msg_hdr.msg_iovlen = 1025;
+    ASSERT_EQ(1, recvmmsg(bound.Get(), batch, 2, MSG_DONTWAIT, nullptr));
+    void* page = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(MAP_FAILED, page);
+    iovec parts[] = {{page, kEthHdrLen}, {page, kArpFrameLen - kEthHdrLen}};
+    EXPECT_EQ(-1, writev(bound.Get(), parts, 2));
+    EXPECT_EQ(EMSGSIZE, errno);
+    EXPECT_EQ(-1, writev(bound.Get(), parts, 2));
+    EXPECT_EQ(EFAULT, errno);
+    munmap(page, 4096);
 }
 
 // ===== Test 5: SOCK_DGRAM send/receive (kernel constructs Ethernet header) =====

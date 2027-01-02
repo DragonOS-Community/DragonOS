@@ -359,7 +359,7 @@ impl Socket for PacketSocket {
         self.send_endpoint(b, f, a)
     }
     fn prepare_user_send(&self, len: usize, address: Option<&Endpoint>) -> Result<(), SystemError> {
-        self.validate_packet_send_len(len, address)
+        self.prepare_packet_user_send(len, address)
     }
     fn send_user_buffer(
         &self,

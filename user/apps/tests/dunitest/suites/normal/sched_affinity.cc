@@ -863,9 +863,7 @@ long Membarrier(int command, int flags = 0) {
     return syscall(SYS_membarrier, command, flags, 0);
 }
 
-}  // namespace
-
-TEST_F(SchedAffinityFixture, MembarrierRegistrationAndOrdering) {
+void CheckMembarrier(const cpu_set_t& original) {
     constexpr int commands = kGlobal | kGlobalExpedited | kRegisterGlobal |
                              kPrivate | kRegisterPrivate | kGetRegistrations;
     const long supported = Membarrier(0);
@@ -896,8 +894,8 @@ TEST_F(SchedAffinityFixture, MembarrierRegistrationAndOrdering) {
     EXPECT_EQ(0, Membarrier(kGlobal));
     EXPECT_EQ(0, Membarrier(kGlobalExpedited));
 
-    const int first = FirstCpu(original_);
-    const int second = NextCpu(original_, first);
+    const int first = FirstCpu(original);
+    const int second = NextCpu(original, first);
     if (second < 0) return;
     ASSERT_EQ(0, SetOneCpu(0, first));
 
@@ -905,11 +903,17 @@ TEST_F(SchedAffinityFixture, MembarrierRegistrationAndOrdering) {
     // the peer must suffice to forbid both loads observing zero.
     constexpr int rounds = 256;
     std::atomic<int> start{0}, done{0}, x{0}, y{0};
+    // Registration can wait for a grace period. Keep it outside the bounded
+    // ordering rounds while still exercising simultaneous barrier senders.
+    pthread_barrier_t phase;
+    ASSERT_EQ(0, pthread_barrier_init(&phase, nullptr, 2));
     int observed = 0;
     std::thread peer([&] {
         EXPECT_EQ(0, SetOneCpu(0, second));
         EXPECT_EQ(0, Membarrier(kRegisterGlobal));
+        pthread_barrier_wait(&phase);
         for (int i = 0; i < 32; ++i) EXPECT_EQ(0, Membarrier(kPrivate));
+        pthread_barrier_wait(&phase);
         for (int i = 1; i <= rounds; ++i) {
             if (!WaitUntil(start, i, 100000)) return;
             y.store(1, std::memory_order_relaxed);
@@ -918,8 +922,10 @@ TEST_F(SchedAffinityFixture, MembarrierRegistrationAndOrdering) {
             done.store(i, std::memory_order_release);
         }
     });
+    pthread_barrier_wait(&phase);
     // Exercise competing senders before testing ordering in one direction.
     for (int i = 0; i < 32; ++i) EXPECT_EQ(0, Membarrier(kPrivate));
+    pthread_barrier_wait(&phase);
     int completed = 0;
     for (int i = 1; i <= rounds; ++i) {
         x.store(0, std::memory_order_relaxed);
@@ -934,8 +940,26 @@ TEST_F(SchedAffinityFixture, MembarrierRegistrationAndOrdering) {
         ++completed;
     }
     peer.join();
+    EXPECT_EQ(0, pthread_barrier_destroy(&phase));
     EXPECT_EQ(rounds, completed);
     EXPECT_EQ(kRegisterPrivate | kRegisterGlobal, Membarrier(kGetRegistrations));
+}
+
+}  // namespace
+
+TEST_F(SchedAffinityFixture, MembarrierRegistrationAndOrdering) {
+    // Registration belongs to the address space and cannot be undone.
+    // Leave the test runner unregistered for subsequent iterations.
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        CheckMembarrier(original_);
+        _exit(HasFailure() ? 1 : 0);
+    }
+    int status = 0;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(0, WEXITSTATUS(status));
 }
 #endif
 

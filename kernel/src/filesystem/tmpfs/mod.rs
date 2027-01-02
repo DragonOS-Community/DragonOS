@@ -2309,6 +2309,18 @@ impl IndexNode for LockedTmpfsInode {
     }
 
     fn metadata(&self) -> Result<Metadata, SystemError> {
+        Ok(self.0.lock().metadata.clone())
+    }
+
+    fn cached_metadata(&self) -> Result<Metadata, SystemError> {
+        let inode = self
+            .0
+            .try_lock()
+            .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?;
+        Ok(inode.metadata.clone())
+    }
+
+    fn stat_metadata(&self) -> Result<Metadata, SystemError> {
         let (mut metadata, cache) = {
             let inode = self.0.lock();
             (inode.metadata.clone(), inode.page_cache.clone())
@@ -2317,23 +2329,6 @@ impl IndexNode for LockedTmpfsInode {
             metadata.blocks = cache
                 .manager()
                 .pages_count()?
-                .checked_mul(MMArch::PAGE_SIZE / 512)
-                .ok_or(SystemError::EOVERFLOW)?;
-        }
-        Ok(metadata)
-    }
-
-    fn cached_metadata(&self) -> Result<Metadata, SystemError> {
-        let (mut metadata, cache) = {
-            let inode = self
-                .0
-                .try_lock()
-                .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?;
-            (inode.metadata.clone(), inode.page_cache.clone())
-        };
-        if let Some(cache) = cache {
-            metadata.blocks = cache
-                .try_pages_count()?
                 .checked_mul(MMArch::PAGE_SIZE / 512)
                 .ok_or(SystemError::EOVERFLOW)?;
         }

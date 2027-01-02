@@ -227,11 +227,17 @@ impl SysFS {
             .split('/')
             .filter(|component| !component.is_empty())
             .count();
+        let target_trimmed = target_path.trim_start_matches('/');
         let mut path = String::new();
         let capacity = parent_depth
             .checked_mul(3)
-            .and_then(|length| length.checked_add(target_path.len().saturating_sub(1)))
-            .and_then(|length| length.checked_add(1))
+            .and_then(|length| {
+                length.checked_add(if target_trimmed.is_empty() {
+                    0
+                } else {
+                    target_trimmed.len() + 1
+                })
+            })
             .and_then(|length| length.checked_add(child_name.len()))
             .ok_or(SystemError::ENOMEM)?;
         path.try_reserve_exact(capacity)
@@ -239,8 +245,10 @@ impl SysFS {
         for _ in 0..parent_depth {
             path.push_str("../");
         }
-        path.push_str(target_path.trim_start_matches('/'));
-        path.push('/');
+        if !target_trimmed.is_empty() {
+            path.push_str(target_trimmed);
+            path.push('/');
+        }
         path.push_str(child_name);
         Ok(path)
     }

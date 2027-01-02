@@ -74,14 +74,11 @@ impl PipeRuntime {
         if len == 0 {
             return Ok(0);
         }
+        let nonblock = flags.contains(FileFlags::O_NONBLOCK);
         let mut scratch = None;
-        let mut total = 0;
         'read: loop {
-            match self.wait_readable(flags.contains(FileFlags::O_NONBLOCK) || total != 0) {
-                Ok(true) => {}
-                Ok(false) => return Ok(total),
-                Err(_) if total != 0 => return Ok(total),
-                Err(error) => return Err(error),
+            if !self.wait_readable(nonblock)? {
+                return Ok(0);
             }
             let transaction = self.begin_writer_transaction();
             let mut inner = self.inner.lock();
@@ -94,6 +91,7 @@ impl PipeRuntime {
             inner.splice_hold = Some(inner.valid_cnt.max(0) as usize);
             drop(inner);
             let mut hold = PipeReadHold::new(self, transaction);
+            let mut total = 0;
             for _ in 0..slots {
                 let mut inner = self.inner.lock();
                 let segment = inner.data.first_segment().expect("reserved pipe slot");
@@ -102,6 +100,16 @@ impl PipeRuntime {
                     hold.freed_slots = true;
                     if segment.packet {
                         return Ok(total);
+                    }
+                    // Decide before releasing the reservation: a woken writer
+                    // can refill the last slot before the next readiness check.
+                    if !inner.has_slots() && total == 0 {
+                        if inner.writer == 0 {
+                            return Ok(0);
+                        }
+                        if nonblock {
+                            return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
+                        }
                     }
                     continue;
                 }

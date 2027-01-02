@@ -22,6 +22,10 @@ class PipePair {
   bool Open(int flags = 0) { return pipe2(fds_, O_CLOEXEC | O_NONBLOCK | flags) == 0; }
   int reader() const { return fds_[0]; }
   int writer() const { return fds_[1]; }
+  void CloseWriter() {
+    ASSERT_EQ(0, close(fds_[1]));
+    fds_[1] = -1;
+  }
  private:
   int fds_[2] = {-1, -1};
 };
@@ -73,6 +77,30 @@ TEST_F(PipeEmptySlot, PollReportsReservedSlotEvenWithZeroAvailableBytes) {
   ExpectEmptyStreamRead(pipe);
   ExpectReady(pipe.reader(), POLLIN, false);
   ExpectReady(pipe.writer(), POLLOUT, true);
+}
+
+TEST_F(PipeEmptySlot, EmptyStreamSlotReturnsEofAfterLastWriterCloses) {
+  PipePair pipe;
+  ASSERT_TRUE(pipe.Open());
+  AddEmptySlot(pipe);
+  pipe.CloseWriter();
+  char byte;
+  EXPECT_EQ(0, read(pipe.reader(), &byte, 1));
+  pollfd state = {pipe.reader(), POLLIN, 0};
+  ASSERT_EQ(1, poll(&state, 1, 0));
+  EXPECT_EQ(POLLHUP, state.revents);
+}
+
+TEST_F(PipeEmptySlot, TrailingEmptyStreamSlotPreservesReadProgress) {
+  PipePair pipe;
+  ASSERT_TRUE(pipe.Open());
+  ASSERT_EQ(2 * page_, fcntl(pipe.writer(), F_SETPIPE_SZ, 2 * page_));
+  ASSERT_EQ(1, write(pipe.writer(), "a", 1));
+  AddEmptySlot(pipe);
+  char bytes[2];
+  ASSERT_EQ(1, read(pipe.reader(), bytes, sizeof(bytes)));
+  EXPECT_EQ('a', bytes[0]);
+  ExpectReady(pipe.reader(), POLLIN, false);
 }
 
 TEST_F(PipeEmptySlot, ShrinkingCapacityCountsSlotsRatherThanBytes) {

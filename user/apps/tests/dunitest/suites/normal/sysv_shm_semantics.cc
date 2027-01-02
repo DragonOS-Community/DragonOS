@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <errno.h>
 #include <fcntl.h>
+#include <optional>
 #include <signal.h>
 #include <stdio.h>
 #include <stdint.h>
@@ -13,6 +14,7 @@
 #include <sys/shm.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 
 #ifndef SYS_mremap
@@ -517,6 +519,36 @@ TEST(SysvShmSemantics, ShmctlRejectsNegativeIdBeforeInfoCommands) {
     errno = 0;
     EXPECT_EQ(-1, shmctl(-1, SHM_INFO, reinterpret_cast<struct shmid_ds*>(&info)));
     EXPECT_EQ(EINVAL, errno);
+}
+
+TEST(SysvShmSemantics, ShmctlUsesLow32BitsForIdAndCommand) {
+    ShmSegment shm(SegmentSize());
+    ASSERT_TRUE(shm.valid());
+    constexpr unsigned long high = 1UL << 32;
+    struct shmid_ds ds = {};
+    ASSERT_EQ(0, syscall(SYS_shmctl, high | shm.id(), high | IPC_STAT, &ds));
+    EXPECT_EQ(SegmentSize(), ds.shm_segsz);
+}
+
+TEST(SysvShmSemantics, ShmctlReportsProcessIdForWorkerThread) {
+    std::optional<ShmSegment> shm;
+    std::thread worker([&] {
+        shm.emplace(SegmentSize());
+        ASSERT_TRUE(shm->valid());
+        void* addr = Attach(shm->id());
+        ASSERT_NE(MAP_FAILED, addr);
+        struct shmid_ds ds = {};
+        EXPECT_EQ(0, shmctl(shm->id(), IPC_STAT, &ds));
+        EXPECT_EQ(getpid(), ds.shm_lpid);
+        EXPECT_EQ(0, shmdt(addr));
+    });
+    worker.join();
+
+    ASSERT_TRUE(shm->valid());
+    struct shmid_ds ds = {};
+    ASSERT_EQ(0, shmctl(shm->id(), IPC_STAT, &ds));
+    EXPECT_EQ(getpid(), ds.shm_cpid);
+    EXPECT_EQ(getpid(), ds.shm_lpid);
 }
 
 TEST(SysvShmSemantics, NegativeKeyRoundTripsThroughIpcStat) {

@@ -128,12 +128,12 @@ pub(super) fn do_kernel_shmctl(
 impl SysShmctlHandle {
     #[inline(always)]
     fn id(args: &[usize]) -> ShmId {
-        ShmId::new(args[0]) // Assuming ShmId::new takes usize or can infer from args[0]
+        ShmId::new(args[0] as u32 as usize)
     }
 
     #[inline(always)]
     fn cmd(args: &[usize]) -> ShmCtlCmd {
-        ShmCtlCmd::from(args[1])
+        ShmCtlCmd::from(args[1] as u32 as usize)
     }
 
     #[inline(always)]
@@ -155,7 +155,7 @@ impl Syscall for SysShmctlHandle {
     }
 
     fn handle(&self, args: &[usize], frame: &mut TrapFrame) -> Result<usize, SystemError> {
-        if args[0] > i32::MAX as usize || args[1] > i32::MAX as usize {
+        if (args[0] as i32) < 0 || (args[1] as i32) < 0 {
             return Err(SystemError::EINVAL);
         }
         let id = Self::id(args);

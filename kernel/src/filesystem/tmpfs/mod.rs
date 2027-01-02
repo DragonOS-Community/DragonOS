@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 mod seals;
 use seals::{MemfdSeals, F_ALL_SEALS, F_SEAL_EXEC, F_SEAL_SEAL};
 
+use crate::cgroup::memory::io::MemoryIoSource;
 use crate::filesystem::page_cache::{PageCache, PageCacheBackend, PageCacheWritebackDomain};
 use crate::filesystem::vfs::syscall::RenameFlags;
 use crate::filesystem::vfs::{FileSystemMakerData, FSMAKER};
@@ -2157,9 +2158,7 @@ impl IndexNode for LockedTmpfsInode {
             return Ok(super::vfs::PrimaryWriteResult::new(0));
         }
         drop(_data);
-        let task = crate::process::ProcessManager::current_pcb();
-        let owner = crate::cgroup::memory::account_for_task(&task);
-        let creator = crate::cgroup::memory::object_for_task(&task);
+        let (owner, creator) = MemoryIoSource::current_allocation_owners();
         let content = self.1.read();
         let (page_cache, permitted_len) =
             self.prepare_primary_write_locked(offset, len, context, stage)?;
@@ -2608,9 +2607,7 @@ impl IndexNode for LockedTmpfsInode {
             let _ = lock_owner;
             return Ok(());
         }
-        let task = crate::process::ProcessManager::current_pcb();
-        let owner = crate::cgroup::memory::account_for_task(&task);
-        let creator = crate::cgroup::memory::object_for_task(&task);
+        let (owner, creator) = MemoryIoSource::current_allocation_owners();
         let result = (|| -> Result<(), crate::mm::allocation::MemoryAllocationError> {
             let _size_guard = self.1.write();
             let (page_cache, fs) = {
@@ -2690,9 +2687,7 @@ impl IndexNode for LockedTmpfsInode {
             return Err(SystemError::ENAMETOOLONG.into());
         }
 
-        let task = crate::process::ProcessManager::current_pcb();
-        let owner = crate::cgroup::memory::account_for_task(&task);
-        let creator = crate::cgroup::memory::object_for_task(&task);
+        let (owner, creator) = MemoryIoSource::current_allocation_owners();
         let name = DName::from(name);
         let mut parent = self.0.lock();
         tmpfs_require_live_dir(&parent)?;

@@ -4,11 +4,14 @@ use crate::arch::{interrupt::TrapFrame, syscall::nr::SYS_GET_MEMPOLICY, MMArch};
 use crate::mm::{ucontext::AddressSpace, MemoryManagementArch, VirtAddr, VirtRegion};
 use crate::syscall::table::{FormattedSyscallParam, Syscall};
 use alloc::vec::Vec;
+use core::mem::size_of;
 use system_error::SystemError;
 
-use super::mempolice_utils::{
-    write_nodemask_to_user, write_policy_to_user, Mempolicy, MempolicyFlags,
-};
+use crate::syscall::user_buffer::UserBuffer;
+
+const MPOL_F_NODE: usize = 1;
+const MPOL_F_ADDR: usize = 2;
+const MPOL_F_MEMS_ALLOWED: usize = 4;
 
 /// ## get_mempolicy系统调用
 ///
@@ -39,51 +42,37 @@ impl Syscall for SysGetMempolicy {
         let nmask_ptr = VirtAddr::new(Self::nmask(args));
         let maxnode = Self::maxnode(args);
         let addr = VirtAddr::new(Self::addr(args));
-        let flags = Self::flags(args) as u32;
+        let flags = Self::flags(args);
 
-        if flags
-            & !((MempolicyFlags::MPOL_F_NODE.bits())
-                | (MempolicyFlags::MPOL_F_ADDR.bits())
-                | (MempolicyFlags::MPOL_F_MEMS_ALLOWED.bits()))
-            > 0
-        {
+        if !nmask_ptr.is_null() && maxnode == 0 {
+            return Err(SystemError::EINVAL);
+        }
+        if flags & !(MPOL_F_NODE | MPOL_F_ADDR | MPOL_F_MEMS_ALLOWED) != 0 {
             return Err(SystemError::EINVAL);
         }
 
-        if flags & MempolicyFlags::MPOL_F_MEMS_ALLOWED.bits() > 0
-            && (flags & (MempolicyFlags::MPOL_F_NODE.bits() | MempolicyFlags::MPOL_F_ADDR.bits()))
-                > 0
-        {
-            return Err(SystemError::EINVAL);
-        }
-
-        // 验证参数
-        if maxnode > 1024 {
-            return Err(SystemError::EINVAL);
-        }
-
-        // 获取当前进程的内存策略
-        let mempolicy = Self::get_process_mempolicy(addr, flags)?;
-
-        // 根据flags决定返回的内容
-        if flags & MempolicyFlags::MPOL_F_NODE.bits() > 0 {
-            // 返回首选节点或有效节点
-            let node = mempolicy.preferred_node.unwrap_or(0);
-            write_policy_to_user(policy_ptr, node)?;
-        } else if flags & MempolicyFlags::MPOL_F_MEMS_ALLOWED.bits() > 0 {
-            // 返回允许的内存节点掩码
-            let allowed_mask = Self::get_allowed_nodes()?;
-            write_nodemask_to_user(nmask_ptr, allowed_mask, maxnode)?;
-        } else {
-            // 返回策略模式
-            write_policy_to_user(policy_ptr, mempolicy.mode_as_u32())?;
-
-            // 返回节点掩码
-            if mempolicy.is_node_policy() {
-                write_nodemask_to_user(nmask_ptr, mempolicy.nodemask, maxnode)?;
+        let allowed = flags == MPOL_F_MEMS_ALLOWED;
+        if !allowed {
+            if flags & MPOL_F_MEMS_ALLOWED != 0 {
+                return Err(SystemError::EINVAL);
+            }
+            if flags & MPOL_F_ADDR != 0 {
+                Self::check_mapping(addr)?;
+            } else if !addr.is_null() || flags & MPOL_F_NODE != 0 {
+                // Without an address, a node query requires interleave policy.
+                return Err(SystemError::EINVAL);
             }
         }
 
+        // In a single-node guest, both MPOL_DEFAULT and node zero are 0.
+        // Linux also initializes the policy output for MPOL_F_MEMS_ALLOWED.
+        if !policy_ptr.is_null() {
+            UserBuffer::new_protected(policy_ptr.as_ptr::<i32>(), size_of::<i32>(), true)?
+                .write_one(0, &0i32)?;
+        }
+        if !nmask_ptr.is_null() {
+            Self::write_mask(nmask_ptr, maxnode, u64::from(allowed))?;
+        }
         Ok(0)
     }
 
@@ -116,44 +105,31 @@ impl SysGetMempolicy {
         args[4]
     }
 
-    /// 获取进程的内存策略
-    fn get_process_mempolicy(addr: VirtAddr, flags: u32) -> Result<Mempolicy, SystemError> {
-        if flags & MempolicyFlags::MPOL_F_ADDR.bits() > 0 {
-            // 查询特定地址的策略
-            Self::get_vma_mempolicy(addr)
-        } else {
-            // 查询进程默认策略
-            Self::get_default_mempolicy()
-        }
-    }
-
-    /// 获取VMA的内存策略
-    fn get_vma_mempolicy(addr: VirtAddr) -> Result<Mempolicy, SystemError> {
+    fn check_mapping(addr: VirtAddr) -> Result<(), SystemError> {
         let current_as = AddressSpace::current()?;
         let page = VirtAddr::new(addr.data() & !MMArch::PAGE_OFFSET_MASK);
         let as_guard =
             current_as.read_guard_no_reservation_conflict(VirtRegion::new(page, MMArch::PAGE_SIZE));
 
-        // 检查地址是否在有效的VMA中
-        if let Some(_vma) = as_guard.mappings.contains(addr) {
-            // 目前DragonOS还没有实现per-VMA的内存策略
-            // 返回默认策略
-            Ok(Mempolicy::new_default())
-        } else {
-            Err(SystemError::EFAULT)
+        if as_guard.mappings.contains(addr).is_none() {
+            return Err(SystemError::EFAULT);
         }
+        Ok(())
     }
 
-    /// 获取默认内存策略
-    fn get_default_mempolicy() -> Result<Mempolicy, SystemError> {
-        // 目前DragonOS是单节点系统，返回默认策略
-        Ok(Mempolicy::new_default())
-    }
-
-    /// 获取允许的NUMA节点掩码
-    fn get_allowed_nodes() -> Result<u64, SystemError> {
-        // 目前DragonOS是单节点系统，只有节点0可用
-        Ok(1u64) // 只有第0位设置，表示只有节点0
+    fn write_mask(addr: VirtAddr, maxnode: usize, mask: u64) -> Result<(), SystemError> {
+        // Linux copy_nodes_to_user rounds maxnode - 1 up to a 64-bit word.
+        let bytes = (maxnode - 1).div_ceil(64) * size_of::<u64>();
+        if bytes == 0 {
+            return Ok(());
+        }
+        if bytes > MMArch::PAGE_SIZE {
+            return Err(SystemError::EINVAL);
+        }
+        let mut out = UserBuffer::new_protected(addr.as_ptr::<u64>(), bytes, true)?;
+        // Clear the unused words before publishing the first word.
+        out.clear_range(size_of::<u64>(), bytes - size_of::<u64>())?;
+        out.write_one(0, &mask)
     }
 }
 

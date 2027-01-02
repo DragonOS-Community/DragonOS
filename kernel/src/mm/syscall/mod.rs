@@ -5,7 +5,6 @@ use crate::{
 
 use super::{allocator::page_frame::PageFrameCount, MsFlags, VmFlags};
 
-mod mempolice_utils;
 mod sys_brk;
 mod sys_fadvise64;
 pub(crate) use sys_fadvise64::{fadvise_end_byte, fadvise_file, generic_fadvise, PosixFadviseFlag};

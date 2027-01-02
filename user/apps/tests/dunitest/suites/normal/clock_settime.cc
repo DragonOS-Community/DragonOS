@@ -13,6 +13,7 @@
 #include <limits>
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -72,6 +73,74 @@ clockid_t ThreadCpuClock(unsigned kind) {
     return static_cast<clockid_t>((~uint32_t(0) << 3) | 4U | kind);
 }
 
+void ExpectSettimeofdayError(const timeval* tv, const struct timezone* tz, int expected) {
+    errno = 0;
+    const long result = syscall(SYS_settimeofday, tv, tz);
+    const int error = errno;
+    EXPECT_EQ(-1, result);
+    EXPECT_EQ(expected, error);
+}
+
+void ExpectSettimeofdayDenied() {
+    const timeval epoch = {0, 0};
+    const timeval invalid_time = {-1, 0};
+    const struct timezone invalid_zone = {901, 0};
+    ExpectSettimeofdayError(nullptr, nullptr, EPERM);
+    ExpectSettimeofdayError(&epoch, nullptr, EPERM);
+    ExpectSettimeofdayError(nullptr, &invalid_zone, EPERM);
+    ExpectSettimeofdayError(&invalid_time, nullptr, EINVAL);
+}
+
+TEST(Settimeofday, CopiesAndValidatesBeforeCheckingPermission) {
+    const auto* bad_zone = reinterpret_cast<const struct timezone*>(uintptr_t(1));
+    ExpectSettimeofdayError(reinterpret_cast<const timeval*>(uintptr_t(1)), nullptr, EFAULT);
+    ExpectSettimeofdayError(nullptr, bad_zone, EFAULT);
+    for (long usec : {-1L, 1000001L, 1L << 32}) {
+        const timeval value = {0, usec};
+        ExpectSettimeofdayError(&value, bad_zone, EINVAL);
+    }
+    const timeval invalid_seconds = {-1, 999999};
+    ExpectSettimeofdayError(&invalid_seconds, bad_zone, EFAULT);
+    ExpectSettimeofdayError(&invalid_seconds, nullptr, EINVAL);
+    const timeval invalid_usec = {0, 1000000};
+    ExpectSettimeofdayError(&invalid_usec, nullptr, EINVAL);
+}
+
+TEST(Settimeofday, TimezoneRoundTripAndLimits) {
+    struct timezone saved {};
+    ASSERT_EQ(0, syscall(SYS_gettimeofday, nullptr, &saved));
+    const long probe = syscall(SYS_settimeofday, nullptr, nullptr);
+    if (probe == -1 && errno == EPERM) {
+        GTEST_SKIP() << "CAP_SYS_TIME unavailable";
+    }
+    ASSERT_EQ(0, probe) << strerror(errno);
+    for (int minutes : {-901, 901}) {
+        const struct timezone invalid = {minutes, 0};
+        ExpectSettimeofdayError(nullptr, &invalid, EINVAL);
+    }
+    // Start at zero so even the first timezone-only call leaves the clock alone.
+    const int64_t start = MonoNow();
+    timespec before {};
+    ASSERT_EQ(0, clock_gettime(CLOCK_REALTIME, &before));
+    for (int minutes : {0, -900, 900}) {
+        const struct timezone zone = {minutes, -7};
+        if (syscall(SYS_settimeofday, nullptr, &zone) != 0) {
+            ADD_FAILURE() << strerror(errno);
+            break;
+        }
+        struct timezone current {};
+        EXPECT_EQ(0, syscall(SYS_gettimeofday, nullptr, &current));
+        EXPECT_EQ(zone.tz_minuteswest, current.tz_minuteswest);
+        EXPECT_EQ(zone.tz_dsttime, current.tz_dsttime);
+        timespec after {};
+        EXPECT_EQ(0, clock_gettime(CLOCK_REALTIME, &after));
+        const int64_t elapsed = after.tv_sec - before.tv_sec;
+        EXPECT_GE(elapsed, 0);
+        EXPECT_LE(elapsed, (MonoNow() - start) / 1000000000 + 1);
+    }
+    EXPECT_EQ(0, syscall(SYS_settimeofday, nullptr, &saved));
+}
+
 TEST(ClockSettime, StaticUnsettableClocksRejectBeforeUserCopy) {
     const timespec invalid = {-1, -1};
     const auto* inaccessible = reinterpret_cast<const timespec*>(uintptr_t(1));
@@ -127,6 +196,7 @@ TEST(ClockSettime, EffectiveSysTimeCapabilityIsRequiredInInitialUserNamespace) {
         ExpectError(CLOCK_REALTIME, &valid, EPERM);
         ExpectError(CLOCK_REALTIME, &invalid, EINVAL);
         ExpectError(CLOCK_REALTIME, nullptr, EFAULT);
+        ExpectSettimeofdayDenied();
     }));
 }
 
@@ -155,6 +225,7 @@ TEST(ClockSettime, ChildUserNamespaceRootCannotSetTheGlobalClock) {
         ExpectError(CLOCK_REALTIME, &valid, EPERM);
         ExpectError(CLOCK_REALTIME, &invalid, EINVAL);
         ExpectError(CLOCK_REALTIME, nullptr, EFAULT);
+        ExpectSettimeofdayDenied();
     }, &skipped);
     if (skipped) {
         GTEST_SKIP() << "user namespace creation unavailable or not permitted";

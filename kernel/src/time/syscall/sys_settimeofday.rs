@@ -9,8 +9,8 @@ use crate::{
         user_access::UserBufferReader,
     },
     time::{
-        syscall::{set_sys_timezone, PosixTimeZone, PosixTimeval},
-        timekeeping::{do_settimeofday64, validate_settimeofday},
+        syscall::{PosixTimeZone, PosixTimeval},
+        timekeeping::{settimeofday_with_timezone, validate_settimeofday},
         PosixTimeSpec,
     },
 };
@@ -48,7 +48,9 @@ impl Syscall for SysSettimeofday {
             let reader =
                 UserBufferReader::new(tv_ptr, core::mem::size_of::<PosixTimeval>(), from_user)?;
             let tv = reader.buffer_protected(0)?.read_one::<PosixTimeval>(0)?;
-            if tv.tv_usec < 0 || tv.tv_usec >= USEC_PER_SEC {
+            // Linux 6.6 defers the exact one-second case to timespec
+            // validation, so a fault copying tz still takes precedence.
+            if !(0..=USEC_PER_SEC).contains(&tv.tv_usec) {
                 return Err(SystemError::EINVAL);
             }
             Some(PosixTimeSpec {
@@ -81,12 +83,9 @@ impl Syscall for SysSettimeofday {
             if tz.tz_minuteswest > MAX_TZ_MINUTESWEST || tz.tz_minuteswest < -MAX_TZ_MINUTESWEST {
                 return Err(SystemError::EINVAL);
             }
-            set_sys_timezone(tz);
         }
 
-        if let Some(ts) = requested_ts {
-            do_settimeofday64(ts)?;
-        }
+        settimeofday_with_timezone(requested_ts, requested_tz)?;
 
         Ok(0)
     }

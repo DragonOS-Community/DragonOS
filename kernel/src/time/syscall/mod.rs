@@ -109,7 +109,7 @@ const fn pack_timezone(tz: PosixTimeZone) -> u64 {
     (tz.tz_minuteswest as u32 as u64) | ((tz.tz_dsttime as u32 as u64) << 32)
 }
 
-/// 系统时区（默认东八区，可通过 `settimeofday` 更新）
+/// Preserve the DragonOS UTC+8 default until userspace supplies a timezone.
 static SYS_TZ: AtomicU64 = AtomicU64::new(pack_timezone(PosixTimeZone {
     tz_minuteswest: -480,
     tz_dsttime: 0,
@@ -123,7 +123,7 @@ pub fn sys_timezone() -> PosixTimeZone {
     }
 }
 
-pub fn set_sys_timezone(tz: PosixTimeZone) {
+pub(super) fn set_sys_timezone(tz: PosixTimeZone) {
     SYS_TZ.store(pack_timezone(tz), Ordering::Release);
 }
 

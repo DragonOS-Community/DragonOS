@@ -223,24 +223,39 @@ impl SysFS {
     ) -> Result<String, SystemError> {
         let from_path = self.try_kernfs_path(from_dir)?;
         let target_path = self.try_kernfs_path(target_parent)?;
-        let parent_depth = from_path
-            .split('/')
-            .filter(|component| !component.is_empty())
-            .count();
+        if from_path.starts_with("(null)") || target_path.starts_with("(null)") {
+            return Err(SystemError::ENOENT);
+        }
+
+        // Walk only to the nearest common ancestor, as kernfs_get_target_path
+        // does. A link must stay inside its sysfs mount even after a chroot.
+        let mut from = from_path.trim_start_matches('/');
+        let mut target = target_path.trim_start_matches('/');
+        while !from.is_empty() && !target.is_empty() {
+            let (a, rest_a) = from.split_once('/').unwrap_or((from, ""));
+            let (b, rest_b) = target.split_once('/').unwrap_or((target, ""));
+            if a != b {
+                break;
+            }
+            from = rest_a;
+            target = rest_b;
+        }
+        let parent_depth = from.split_terminator('/').count();
+        let capacity =
+            parent_depth * 3 + target.len() + usize::from(!target.is_empty()) + child_name.len();
+        if capacity >= crate::filesystem::vfs::MAX_PATHLEN {
+            return Err(SystemError::ENAMETOOLONG);
+        }
         let mut path = String::new();
-        let capacity = parent_depth
-            .checked_mul(3)
-            .and_then(|length| length.checked_add(target_path.len().saturating_sub(1)))
-            .and_then(|length| length.checked_add(1))
-            .and_then(|length| length.checked_add(child_name.len()))
-            .ok_or(SystemError::ENOMEM)?;
         path.try_reserve_exact(capacity)
             .map_err(|_| SystemError::ENOMEM)?;
         for _ in 0..parent_depth {
             path.push_str("../");
         }
-        path.push_str(target_path.trim_start_matches('/'));
-        path.push('/');
+        if !target.is_empty() {
+            path.push_str(target);
+            path.push('/');
+        }
         path.push_str(child_name);
         Ok(path)
     }

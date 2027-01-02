@@ -30,10 +30,7 @@ use crate::{
         kobject::message::KobjectUeventMessage,
         table::{NetlinkKobjectUeventProtocol, SupportedNetlinkProtocol},
     },
-    process::{
-        namespace::net_namespace::{NetNamespace, INIT_NET_NAMESPACE},
-        ProcessManager,
-    },
+    process::namespace::net_namespace::NetNamespace,
 };
 
 use system_error::SystemError;
@@ -41,6 +38,72 @@ use system_error::SystemError;
 use super::kset::KSet;
 
 static UEVENT_SEQNUM: AtomicU64 = AtomicU64::new(1);
+
+// Linux includes the terminating NUL of each environment entry in this limit.
+const UEVENT_BUFFER_SIZE: usize = 2048;
+const UEVENT_NUM_ENVP: usize = 64;
+
+/// Borrow the sysfs write buffer until the event is serialized. In particular,
+/// a long list of synthetic arguments needs no per-key allocations.
+pub(super) struct SyntheticUevent<'a> {
+    action: &'a str,
+    uuid: &'a str,
+    args: Option<&'a str>,
+}
+
+impl<'a> SyntheticUevent<'a> {
+    pub(super) fn parse(buf: &'a [u8]) -> Result<Self, SystemError> {
+        let text = core::str::from_utf8(buf).map_err(|_| SystemError::EINVAL)?;
+        let text = text.strip_suffix(['\n', '\0']).unwrap_or(text);
+        let mut words = text.splitn(3, ' ');
+        let action = match words.next() {
+            Some(
+                action @ ("add" | "remove" | "change" | "move" | "online" | "offline" | "bind"
+                | "unbind"),
+            ) => action,
+            _ => return Err(SystemError::EINVAL),
+        };
+        let Some(uuid) = words.next() else {
+            return Ok(Self {
+                action,
+                uuid: "0",
+                args: None,
+            });
+        };
+        if uuid.len() != 36
+            || !uuid.bytes().enumerate().all(|(i, c)| match i {
+                8 | 13 | 18 | 23 => c == b'-',
+                _ => c.is_ascii_hexdigit(),
+            })
+        {
+            return Err(SystemError::EINVAL);
+        }
+        let args = words.next();
+        let mut count = 1;
+        let mut size = "SYNTH_UUID=".len() + uuid.len() + 1;
+        for arg in args.into_iter().flat_map(|s| s.split(' ')) {
+            let (key, value) = arg.split_once('=').ok_or(SystemError::EINVAL)?;
+            let valid =
+                |word: &str| !word.is_empty() && word.bytes().all(|c| c.is_ascii_alphanumeric());
+            count += 1;
+            size += "SYNTH_ARG_".len() + arg.len() + 1;
+            if !valid(key) || !valid(value) || count > UEVENT_NUM_ENVP || size > UEVENT_BUFFER_SIZE
+            {
+                return Err(SystemError::EINVAL);
+            }
+        }
+        Ok(Self { action, uuid, args })
+    }
+
+    pub(super) fn emit(
+        self,
+        devpath: &str,
+        env: &[(&str, String)],
+        netns: Option<Arc<NetNamespace>>,
+    ) -> Result<(), SystemError> {
+        <dyn KObject>::send_uevent(self.action, devpath, env, netns, Some(self))
+    }
+}
 
 pub trait KObject: Any + Send + Sync + Debug + CastFromSync {
     fn as_any_ref(&self) -> &dyn core::any::Any;
@@ -115,12 +178,7 @@ impl dyn KObject {
         devpath: &str,
         extra_env: &[(&str, String)],
     ) -> Result<(), SystemError> {
-        let netns = if ProcessManager::initialized() {
-            ProcessManager::current_netns()
-        } else {
-            INIT_NET_NAMESPACE.clone()
-        };
-        Self::emit_uevent_in_netns(action, devpath, extra_env, netns)
+        Self::send_uevent(action, devpath, extra_env, None, None)
     }
 
     pub fn emit_uevent_in_netns(
@@ -129,23 +187,53 @@ impl dyn KObject {
         extra_env: &[(&str, String)],
         netns: Arc<NetNamespace>,
     ) -> Result<(), SystemError> {
+        Self::send_uevent(action, devpath, extra_env, Some(netns), None)
+    }
+
+    fn send_uevent(
+        action: &str,
+        devpath: &str,
+        extra_env: &[(&str, String)],
+        netns: Option<Arc<NetNamespace>>,
+        synthetic: Option<SyntheticUevent<'_>>,
+    ) -> Result<(), SystemError> {
         let mut payload = Vec::new();
         try_push_env_components(&mut payload, &[action.as_bytes(), b"@", devpath.as_bytes()])?;
+        let env_start = payload.len();
         try_push_env_components(&mut payload, &[b"ACTION=", action.as_bytes()])?;
         try_push_env_components(&mut payload, &[b"DEVPATH=", devpath.as_bytes()])?;
         for (key, value) in extra_env {
             try_push_env_components(&mut payload, &[key.as_bytes(), b"=", value.as_bytes()])?;
+        }
+        // ACTION, DEVPATH and SEQNUM are added by the core.
+        let mut fields = 3 + extra_env.len();
+        if let Some(synth) = synthetic {
+            try_push_env_components(&mut payload, &[b"SYNTH_UUID=", synth.uuid.as_bytes()])?;
+            fields += 1;
+            for arg in synth.args.into_iter().flat_map(|s| s.split(' ')) {
+                try_push_env_components(&mut payload, &[b"SYNTH_ARG_", arg.as_bytes()])?;
+                fields += 1;
+            }
         }
         let seqnum = UEVENT_SEQNUM.fetch_add(1, Ordering::Relaxed);
         let mut digits = [0u8; 20];
         let seqnum = decimal_bytes(seqnum, &mut digits);
         try_push_env_components(&mut payload, &[b"SEQNUM=", seqnum])?;
 
-        NetlinkKobjectUeventProtocol::multicast(
-            GroupIdSet::new(1),
-            KobjectUeventMessage::try_from_vec(payload)?,
-            netns,
-        )
+        if fields > UEVENT_NUM_ENVP || payload.len() - env_start > UEVENT_BUFFER_SIZE {
+            return Err(SystemError::ENOMEM);
+        }
+
+        let message = KobjectUeventMessage::try_from_vec(payload)?;
+        let Some(netns) = netns else {
+            return NetlinkKobjectUeventProtocol::broadcast_untagged(message);
+        };
+        match NetlinkKobjectUeventProtocol::multicast(GroupIdSet::new(1), message, netns) {
+            // A listener can close after the multicast snapshot. Like an
+            // overrun or an empty group, this does not fail the broadcast.
+            Err(SystemError::ENOBUFS | SystemError::ESRCH | SystemError::ECONNREFUSED) => Ok(()),
+            result => result,
+        }
     }
 
     pub fn devpath(kobj: &Arc<dyn KObject>) -> Result<String, SystemError> {

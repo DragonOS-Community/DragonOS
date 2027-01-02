@@ -18,7 +18,7 @@ use crate::{
         kernfs::KernFSInode,
         sysfs::{
             file::sysfs_emit_str, sysfs_instance, Attribute, AttributeGroup, SysFSOps,
-            SysFSOpsSupport,
+            SysFSOpsSupport, SYSFS_ATTR_MODE_RW,
         },
         vfs::InodeMode,
     },
@@ -44,7 +44,7 @@ use super::{
     class::{Class, ClassKObjbectType},
     kobject::{
         CommonKobj, KObjType, KObject, KObjectCommonData, KObjectManager, KObjectState,
-        LockedKObjectState,
+        LockedKObjectState, SyntheticUevent,
     },
     kset::KSet,
     swnode::software_node_notify,
@@ -263,6 +263,11 @@ pub trait Device: KObject {
     /// @parameter: None
     /// @return: 实现该trait的设备所属类型
     fn dev_type(&self) -> DeviceType;
+
+    /// Optional permissions advertised to userspace for the device node.
+    fn devnode_mode(&self) -> Option<u16> {
+        None
+    }
 
     /// @brief: 获取设备标识
     /// @parameter: None
@@ -669,6 +674,11 @@ impl DeviceManager {
         device: Arc<dyn Device>,
         namespace: Option<crate::filesystem::kernfs::KernFSNamespaceTag>,
     ) -> Result<(), SystemError> {
+        // Ensure drivers that bypass device_default_initialize() still have
+        // standard device sysfs attribute operations before creating sysfs files.
+        if device.kobj_type().is_none() {
+            device.set_kobj_type(Some(&DeviceKObjType));
+        }
         // 在这里处理与parent相关的逻辑
         let deivce_parent = device.dev_parent().and_then(|x| x.upgrade());
         if let Some(ref dev) = deivce_parent {
@@ -703,6 +713,12 @@ impl DeviceManager {
             e
         })?;
 
+        // Install the standard attribute before publishing bus or class links.
+        if let Err(error) = self.create_file(&device, &DeviceAttrUevent) {
+            KObjectManager::remove_kobj(device);
+            return Err(error);
+        }
+
         self.device_platform_notify(&device);
 
         self.add_class_symlinks(&device)?;
@@ -728,23 +744,16 @@ impl DeviceManager {
             );
         }
 
-        if let Some(subsystem) = device
-            .class()
-            .map(|class| class.name().to_string())
-            .or_else(|| {
-                device
-                    .bus()
-                    .and_then(|bus| bus.upgrade())
-                    .map(|bus| bus.name())
-            })
-        {
+        if let Some(subsystem) = device_subsystem_name(&device) {
+            // Network devices publish only after the topology has committed.
             if subsystem != "net" {
-                let devname = device.name();
-                let _ = <dyn KObject>::kobject_uevent(
-                    &(device.clone() as Arc<dyn KObject>),
-                    "add",
-                    &[("SUBSYSTEM", subsystem), ("DEVNAME", devname)],
-                );
+                if let Ok(env) = build_device_uevent_env(&device, Some(subsystem)) {
+                    let _ = <dyn KObject>::kobject_uevent(
+                        &(device.clone() as Arc<dyn KObject>),
+                        "add",
+                        &env,
+                    );
+                }
             }
         }
 
@@ -933,6 +942,7 @@ impl DeviceManager {
             self.remove_sys_dev_entry(dev);
             self.remove_file(dev, &DeviceAttrDev);
         }
+        self.remove_file(dev, &DeviceAttrUevent);
 
         self.remove_class_device(dev);
         self.remove_attrs(dev);
@@ -1491,6 +1501,99 @@ impl Attribute for DeviceAttrDev {
 
     fn support(&self) -> SysFSOpsSupport {
         SysFSOpsSupport::ATTR_SHOW
+    }
+}
+
+fn device_subsystem_name(dev: &Arc<dyn Device>) -> Option<String> {
+    dev.bus()
+        .and_then(|bus| bus.upgrade())
+        .map(|bus| bus.name())
+        .or_else(|| dev.class().map(|class| class.name().to_string()))
+}
+
+/// sysfs reads expose device properties only. Notifications add SUBSYSTEM
+/// here and the remaining transport fields in the kobject core.
+fn build_device_uevent_env(
+    dev: &Arc<dyn Device>,
+    subsystem: Option<String>,
+) -> Result<Vec<(&'static str, String)>, SystemError> {
+    let mut env = Vec::new();
+    env.try_reserve_exact(8).map_err(|_| SystemError::ENOMEM)?;
+    if let Some(subsystem) = subsystem {
+        env.push(("SUBSYSTEM", subsystem));
+    }
+    let dev_num = dev.id_table().device_number();
+    if dev_num.major() != Major::UNNAMED_MAJOR {
+        env.push(("MAJOR", dev_num.major().data().to_string()));
+        env.push(("MINOR", dev_num.minor().to_string()));
+        env.push(("DEVNAME", dev.name()));
+        if let Some(mode) = dev.devnode_mode() {
+            env.push(("DEVMODE", format!("0{:o}", mode & 0o777)));
+        }
+    }
+    if dev.bus().is_some() {
+        if let Some(driver) = dev.driver() {
+            env.push(("DRIVER", driver.name()));
+        }
+    }
+    if let Ok(iface) = (dev.clone() as Arc<dyn KObject>).cast::<dyn crate::driver::net::Iface>() {
+        env.push(("INTERFACE", iface.iface_name()));
+        env.push(("IFINDEX", iface.nic_id().to_string()));
+    }
+    Ok(env)
+}
+
+#[derive(Debug)]
+struct DeviceAttrUevent;
+
+impl Attribute for DeviceAttrUevent {
+    fn mode(&self) -> InodeMode {
+        SYSFS_ATTR_MODE_RW
+    }
+
+    fn name(&self) -> &str {
+        "uevent"
+    }
+
+    fn show(&self, kobj: Arc<dyn KObject>, buf: &mut [u8]) -> Result<usize, SystemError> {
+        let dev = kobj.cast::<dyn Device>().map_err(|_| SystemError::ENODEV)?;
+        if device_subsystem_name(&dev).is_none() {
+            return Ok(0);
+        }
+        let mut out = String::new();
+        for (key, value) in build_device_uevent_env(&dev, None)? {
+            out.try_reserve(key.len() + value.len() + 2)
+                .map_err(|_| SystemError::ENOMEM)?;
+            out.push_str(key);
+            out.push('=');
+            out.push_str(&value);
+            out.push('\n');
+        }
+        sysfs_emit_str(buf, &out)
+    }
+
+    fn store(&self, kobj: Arc<dyn KObject>, buf: &[u8]) -> Result<usize, SystemError> {
+        let event = SyntheticUevent::parse(buf)?;
+        let iface = kobj.clone().cast::<dyn crate::driver::net::Iface>().ok();
+        // Keep the path, interface identity and owning namespace consistent
+        // with rename, removal and network namespace migration.
+        let _rtnl = iface.as_ref().map(|_| crate::net::rtnl::lock());
+        let dev = kobj.cast::<dyn Device>().map_err(|_| SystemError::ENODEV)?;
+        let Some(subsystem) = device_subsystem_name(&dev) else {
+            return Ok(buf.len());
+        };
+        let netns = iface
+            .map(|iface| iface.net_namespace().ok_or(SystemError::ENODEV))
+            .transpose()?;
+        let inode = dev.inode().ok_or(SystemError::ENODEV)?;
+        let devpath = sysfs_instance().try_kernfs_path(&inode)?;
+        let env = build_device_uevent_env(&dev, Some(subsystem))?;
+        event.emit(&devpath, &env, netns)?;
+        Ok(buf.len())
+    }
+
+    fn support(&self) -> SysFSOpsSupport {
+        SysFSOpsSupport::ATTR_SHOW | SysFSOpsSupport::ATTR_STORE
     }
 }
 

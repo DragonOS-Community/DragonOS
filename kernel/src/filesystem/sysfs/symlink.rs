@@ -1,8 +1,4 @@
-use alloc::{
-    borrow::ToOwned,
-    string::{String, ToString},
-    sync::Arc,
-};
+use alloc::{string::String, sync::Arc};
 use log::warn;
 use system_error::SystemError;
 
@@ -105,19 +101,11 @@ impl SysFS {
     ) -> Result<(), SystemError> {
         let target_inode = target.inode().ok_or(SystemError::ENOENT)?;
 
-        // A link exposed through a namespace-filtered sysfs view must remain
-        // inside that mount. This covers both class links stored under a
-        // namespace-enabled parent and links inside a tagged device inode.
-        let target_abs_path = if inode.namespace_children_enabled() || inode.namespace().is_some() {
-            let target_parent = target_inode.parent().ok_or(SystemError::ENOENT)?;
-            self.child_relative_path(inode, &target_parent, &target_inode.name())?
-        } else {
-            "/sys".to_string() + &self.kernfs_path(&target_inode).to_owned()
-        };
-        // let current_path = self.kernfs_path(inode);
-        // debug!("sysfs: create link {} to {}", current_path, target_abs_path);
+        let target_parent = target_inode.parent().ok_or(SystemError::ENOENT)?;
+        let target_path =
+            self.child_relative_path(inode, &target_parent, &target_inode.try_name()?)?;
 
-        let kn = inode.add_link(name.clone(), &target_inode, target_abs_path);
+        let kn = inode.add_link(name.clone(), &target_inode, target_path);
         if kn.is_ok() {
             return Ok(());
         }

@@ -160,10 +160,13 @@ impl SysFS {
             }
             _ => return Err(SystemError::ENOTDIR),
         };
-        let sysfs_ops: &dyn SysFSOps = kobj.kobj_type().unwrap().sysfs_ops().ok_or_else(|| {
-            warn!("missing sysfs attribute operations for kobject: {kobj:?}");
-            SystemError::EINVAL
-        })?;
+        let sysfs_ops: &dyn SysFSOps =
+            kobj.kobj_type()
+                .and_then(|kt| kt.sysfs_ops())
+                .ok_or_else(|| {
+                    warn!("missing sysfs attribute operations for kobject: {kobj:?}");
+                    SystemError::EINVAL
+                })?;
 
         // assume that all sysfs ops are preallocated.
 

@@ -18,7 +18,7 @@ use crate::{
         kernfs::KernFSInode,
         sysfs::{
             file::sysfs_emit_str, sysfs_instance, Attribute, AttributeGroup, SysFSOps,
-            SysFSOpsSupport,
+            SysFSOpsSupport, SYSFS_ATTR_MODE_RW,
         },
         vfs::InodeMode,
     },
@@ -669,6 +669,11 @@ impl DeviceManager {
         device: Arc<dyn Device>,
         namespace: Option<crate::filesystem::kernfs::KernFSNamespaceTag>,
     ) -> Result<(), SystemError> {
+        // Ensure drivers that bypass device_default_initialize() still have
+        // standard device sysfs attribute operations before creating sysfs files.
+        if device.kobj_type().is_none() {
+            device.set_kobj_type(Some(&DeviceKObjType));
+        }
         // 在这里处理与parent相关的逻辑
         let deivce_parent = device.dev_parent().and_then(|x| x.upgrade());
         if let Some(ref dev) = deivce_parent {
@@ -711,6 +716,8 @@ impl DeviceManager {
 
         bus_add_device(&device)?;
 
+        self.create_file(&device, &DeviceAttrUevent)?;
+
         if device.id_table().device_number().major() != Major::UNNAMED_MAJOR {
             self.create_file(&device, &DeviceAttrDev)?;
 
@@ -739,11 +746,11 @@ impl DeviceManager {
             })
         {
             if subsystem != "net" {
-                let devname = device.name();
+                let extra_env = build_device_uevent_env(&device, Some(subsystem));
                 let _ = <dyn KObject>::kobject_uevent(
                     &(device.clone() as Arc<dyn KObject>),
                     "add",
-                    &[("SUBSYSTEM", subsystem), ("DEVNAME", devname)],
+                    &extra_env,
                 );
             }
         }
@@ -933,6 +940,7 @@ impl DeviceManager {
             self.remove_sys_dev_entry(dev);
             self.remove_file(dev, &DeviceAttrDev);
         }
+        self.remove_file(dev, &DeviceAttrUevent);
 
         self.remove_class_device(dev);
         self.remove_attrs(dev);
@@ -1491,6 +1499,134 @@ impl Attribute for DeviceAttrDev {
 
     fn support(&self) -> SysFSOpsSupport {
         SysFSOpsSupport::ATTR_SHOW
+    }
+}
+
+fn device_subsystem_name(dev: &Arc<dyn Device>) -> Option<String> {
+    dev.class()
+        .map(|class| class.name().to_string())
+        .or_else(|| {
+            dev.bus()
+                .and_then(|bus| bus.upgrade())
+                .map(|bus| bus.name())
+        })
+}
+
+fn build_device_uevent_env(
+    dev: &Arc<dyn Device>,
+    subsystem: Option<String>,
+) -> Vec<(&'static str, String)> {
+    let mut env = Vec::new();
+    if let Some(subsystem) = subsystem {
+        env.push(("SUBSYSTEM", subsystem));
+    }
+    let dev_num = dev.id_table().device_number();
+    if dev_num.major() != Major::UNNAMED_MAJOR {
+        env.push(("MAJOR", format!("{}", dev_num.major().data())));
+        env.push(("MINOR", format!("{}", dev_num.minor())));
+    }
+    let devname = dev.name();
+    if !devname.is_empty() {
+        env.push(("DEVNAME", devname));
+    }
+    if let Some(driver) = dev.driver() {
+        env.push(("DRIVER", driver.name()));
+    }
+    env
+}
+
+/// Parse a synthetic uevent action written to `/sys/.../uevent`, matching
+/// Linux `lib/kobject_uevent.c` (`kobject_synth_uevent`).
+fn parse_uevent_action(buf: &[u8]) -> Result<&'static str, SystemError> {
+    let text = core::str::from_utf8(buf).map_err(|_| SystemError::EINVAL)?;
+    let trimmed = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\0');
+    let action = trimmed
+        .split(|c: char| c.is_ascii_whitespace() || c == '\0')
+        .next()
+        .unwrap_or("");
+    match action {
+        "add" => Ok("add"),
+        "remove" => Ok("remove"),
+        "change" => Ok("change"),
+        "move" => Ok("move"),
+        "online" => Ok("online"),
+        "offline" => Ok("offline"),
+        "bind" => Ok("bind"),
+        "unbind" => Ok("unbind"),
+        _ => Err(SystemError::EINVAL),
+    }
+}
+
+/// 设备文件夹下的 `uevent` 属性文件（对齐 Linux `drivers/base/core.c` `dev_attr_uevent`）
+#[derive(Debug, Clone, Copy)]
+pub struct DeviceAttrUevent;
+
+impl Attribute for DeviceAttrUevent {
+    fn mode(&self) -> InodeMode {
+        SYSFS_ATTR_MODE_RW
+    }
+
+    fn name(&self) -> &str {
+        "uevent"
+    }
+
+    fn show(&self, kobj: Arc<dyn KObject>, buf: &mut [u8]) -> Result<usize, SystemError> {
+        let dev = kobj.clone().cast::<dyn Device>().map_err(|kobj| {
+            error!(
+                "Intertrait casting not implemented for kobj: {}",
+                kobj.name()
+            );
+            SystemError::ENOSYS
+        })?;
+
+        let mut out = String::new();
+        let dev_num = dev.id_table().device_number();
+        if dev_num.major() != Major::UNNAMED_MAJOR {
+            out.push_str(&format!(
+                "MAJOR={}\nMINOR={}\nDEVNAME={}\n",
+                dev_num.major().data(),
+                dev_num.minor(),
+                dev.name()
+            ));
+        }
+        if let Ok(iface) = kobj.cast::<dyn crate::driver::net::Iface>() {
+            let ifname = iface.iface_name();
+            out.push_str(&format!(
+                "INTERFACE={}\nIFINDEX={}\n",
+                ifname,
+                iface.nic_id()
+            ));
+        }
+        if let Some(driver) = dev.driver() {
+            out.push_str(&format!("DRIVER={}\n", driver.name()));
+        }
+
+        sysfs_emit_str(buf, &out)
+    }
+
+    fn store(&self, kobj: Arc<dyn KObject>, buf: &[u8]) -> Result<usize, SystemError> {
+        let action = parse_uevent_action(buf)?;
+        let dev = kobj.clone().cast::<dyn Device>().map_err(|kobj| {
+            error!(
+                "Intertrait casting not implemented for kobj: {}",
+                kobj.name()
+            );
+            SystemError::ENOSYS
+        })?;
+
+        if let Ok(iface) = kobj.clone().cast::<dyn crate::driver::net::Iface>() {
+            crate::driver::net::sysfs::netdev_emit_uevent(iface, action);
+            return Ok(buf.len());
+        }
+
+        let subsystem = device_subsystem_name(&dev);
+        let extra_env = build_device_uevent_env(&dev, subsystem);
+        let _ = <dyn KObject>::kobject_uevent(&kobj, action, &extra_env);
+        Ok(buf.len())
+    }
+
+    fn support(&self) -> SysFSOpsSupport {
+        SysFSOpsSupport::ATTR_SHOW | SysFSOpsSupport::ATTR_STORE
     }
 }
 

@@ -969,6 +969,10 @@ impl IndexNode for Cgroup2Inode {
         result.map_err(Into::into)
     }
 
+    fn regular_file_size(&self) -> Result<Option<i64>, SystemError> {
+        Ok(Some(self.inner.lock().metadata.size))
+    }
+
     fn metadata(&self) -> Result<Metadata, SystemError> {
         let (mut metadata, permissions) = {
             let inner = self.inner.lock();

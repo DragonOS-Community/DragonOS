@@ -408,6 +408,10 @@ impl IndexNode for KernFSInode {
         return Ok(());
     }
 
+    fn regular_file_size(&self) -> Result<Option<i64>, SystemError> {
+        Ok(Some(self.inner.read().metadata.size))
+    }
+
     fn metadata(&self) -> Result<Metadata, SystemError> {
         return Ok(self.inner.read().metadata.clone());
     }

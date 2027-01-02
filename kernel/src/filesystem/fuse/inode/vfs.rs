@@ -994,6 +994,13 @@ impl IndexNode for FuseNode {
         self.cached_or_fetch_metadata()
     }
 
+    fn regular_file_size(&self) -> Result<Option<i64>, SystemError> {
+        // Attribute expiry does not invalidate the open inode's local size.
+        let cached = self.cached_metadata.lock();
+        let md = cached.as_ref().ok_or(SystemError::EIO)?;
+        Ok((md.file_type == FileType::File).then_some(md.size))
+    }
+
     fn cached_identity(&self) -> Option<InodeIdentity> {
         self.check_not_stale().ok()?;
         self.conn.check_allow_current_process().ok()?;

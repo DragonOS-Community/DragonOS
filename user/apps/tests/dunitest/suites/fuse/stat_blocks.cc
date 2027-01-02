@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include "fuse_gtest_common.h"
+#include <sys/ioctl.h>
 #include <atomic>
 #include <thread>
 #include <string>
@@ -80,6 +81,16 @@ protected:
                     entry.nodeid = id; entry.generation = 1; entry.attr = attr(id);
                     result = fuse_write_reply(fd_, header.unique, 0, &entry, sizeof(entry));
                 }
+            } else if (header.opcode == FUSE_STATFS) {
+                fuse_statfs_out out {};
+                out.st.bsize = out.st.frsize = 4096;
+                out.st.namelen = 255;
+                result = fuse_write_reply(fd_, header.unique, 0, &out, sizeof(out));
+            } else if (header.opcode == FUSE_OPEN) {
+                fuse_open_out out {};
+                result = fuse_write_reply(fd_, header.unique, 0, &out, sizeof(out));
+            } else if (header.opcode == FUSE_RELEASE || header.opcode == FUSE_FLUSH) {
+                result = fuse_write_reply(fd_, header.unique, 0, nullptr, 0);
             } else if (header.opcode == FUSE_GETATTR) {
                 if (header.nodeid == 2) allocated_getattrs_.fetch_add(1);
                 fuse_attr_out out {}; out.attr = attr(header.nodeid);
@@ -91,8 +102,22 @@ protected:
             } else {
                 result = fuse_write_reply(fd_, header.unique, -ENOSYS, nullptr, 0);
             }
+            if (header.opcode == FUSE_RELEASE && result == 0) released_.store(true);
             if (result != 0) { error_.store(errno ? errno : EIO); return; }
         }
+    }
+    void check_remaining(const std::string& directory) {
+        int fd = open((directory + "/allocated").c_str(), O_RDONLY);
+        ASSERT_GE(fd, 0) << strerror(errno);
+        const unsigned before = allocated_getattrs_.load();
+        int remaining = -1;
+        EXPECT_EQ(0, ioctl(fd, FIONREAD, &remaining)) << strerror(errno);
+        EXPECT_EQ(1, remaining);
+        EXPECT_EQ(before, allocated_getattrs_.load());
+        EXPECT_EQ(0, close(fd));
+        // Finish the asynchronous RELEASE reply before tearing down the mount.
+        for (int i = 0; i < 2000 && !released_.load(); ++i) usleep(1000);
+        EXPECT_TRUE(released_.load());
     }
     void check(const char* name, blkcnt_t blocks, off_t size) {
         const std::string path = root_ + "/" + name;
@@ -117,12 +142,30 @@ protected:
     bool mounted_ = false;
     std::atomic<bool> stop_ {false};
     std::atomic<int> error_ {0};
+    std::atomic<bool> released_ {false};
     std::atomic<unsigned> allocated_getattrs_ {0};
     std::thread server_;
 };
 TEST_F(FuseBlocks, DaemonBlocksAre512SectorsIndependentOfSizeAndBlksize) {
     ASSERT_NO_FATAL_FAILURE(check("allocated", 37, 1));
     ASSERT_NO_FATAL_FAILURE(check("sparse", 0, 1024 * 1024));
+}
+TEST_F(FuseBlocks, FionreadUsesResidentSizeEvenWithZeroAttributeTtl) {
+    check_remaining(root_);
+}
+TEST_F(FuseBlocks, OverlayFionreadUsesResidentLowerSize) {
+    const std::string empty = root_ + "_empty", merged = root_ + "_merged";
+    ASSERT_EQ(0, mkdir(empty.c_str(), 0755));
+    ASSERT_EQ(0, mkdir(merged.c_str(), 0755));
+    const std::string options = "lowerdir=" + root_ + ":" + empty;
+    if (mount("overlay", merged.c_str(), "overlay", 0, options.c_str()) == 0) {
+        check_remaining(merged);
+        EXPECT_EQ(0, umount(merged.c_str())) << strerror(errno);
+    } else {
+        ADD_FAILURE() << strerror(errno);
+    }
+    EXPECT_EQ(0, rmdir(merged.c_str()));
+    EXPECT_EQ(0, rmdir(empty.c_str()));
 }
 TEST_F(FuseBlocks, LastCloseOfUnlockedPathDoesNotRefreshAttributes) {
     int fd = open((root_ + "/allocated").c_str(), O_PATH);

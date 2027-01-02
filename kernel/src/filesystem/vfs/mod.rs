@@ -1654,6 +1654,12 @@ pub trait IndexNode: Any + Sync + Send + Debug + CastFromSync {
         metadata.mode | metadata.file_type.into()
     }
 
+    /// Resident EOF for FIONREAD on an open file. Do not revalidate paths or
+    /// fetch attributes here. Anonymous descriptors keep their own ioctl.
+    fn regular_file_size(&self) -> Result<Option<i64>, SystemError> {
+        Ok(None)
+    }
+
     /// Inode number exposed through stat and directory entries. Filesystems
     /// with fixed on-disk numbers may differ from the VFS's internal inode ID.
     fn reported_ino(&self, metadata: &Metadata) -> InodeId {

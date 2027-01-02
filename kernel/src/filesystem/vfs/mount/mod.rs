@@ -7089,6 +7089,10 @@ impl IndexNode for MountFSInode {
         self.map_inode_metadata(self.dentry.inode.metadata()?)
     }
 
+    fn regular_file_size(&self) -> Result<Option<i64>, SystemError> {
+        self.dentry.inode.regular_file_size()
+    }
+
     fn stat_metadata(&self) -> Result<super::Metadata, SystemError> {
         self.map_inode_metadata(self.dentry.inode.stat_metadata()?)
     }

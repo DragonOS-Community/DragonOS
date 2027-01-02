@@ -2249,6 +2249,10 @@ impl IndexNode for LockedTmpfsInode {
         Ok(0)
     }
 
+    fn regular_file_size(&self) -> Result<Option<i64>, SystemError> {
+        Ok(Some(self.0.lock().metadata.size))
+    }
+
     fn metadata(&self) -> Result<Metadata, SystemError> {
         let (mut metadata, cache) = {
             let inode = self.0.lock();

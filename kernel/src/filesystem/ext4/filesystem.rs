@@ -1982,6 +1982,7 @@ impl Drop for Ext4FileSystem {
 }
 
 impl MountableFileSystem for Ext4FileSystem {
+    const REQUIRES_DEV: bool = true;
     const SUPPORTS_FSCONFIG_LEGACY_OPTIONS: bool = true;
 
     fn make_fs_with_flags(

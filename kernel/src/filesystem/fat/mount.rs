@@ -44,6 +44,8 @@ impl FatMountData {
 }
 
 impl MountableFileSystem for FATFileSystem {
+    const REQUIRES_DEV: bool = true;
+
     fn make_fs(
         data: Option<&dyn crate::filesystem::vfs::FileSystemMakerData>,
     ) -> Result<Arc<dyn FileSystem + 'static>, SystemError> {

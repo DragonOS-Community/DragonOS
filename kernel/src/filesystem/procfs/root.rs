@@ -9,6 +9,7 @@ use crate::{
         procfs::{
             cmdline::CmdlineFileOps,
             cpuinfo::CpuInfoFileOps,
+            filesystems::FilesystemsFileOps,
             keys::{KeyUsersFileOps, KeysFileOps},
             kmsg_file::KmsgFileOps,
             loadavg::LoadavgFileOps,
@@ -91,6 +92,7 @@ impl RootDirOps {
     )] = &[
         ("cmdline", CmdlineFileOps::new_inode),
         ("cpuinfo", CpuInfoFileOps::new_inode),
+        ("filesystems", FilesystemsFileOps::new_inode),
         ("keys", KeysFileOps::new_inode),
         ("key-users", KeyUsersFileOps::new_inode),
         ("kmsg", KmsgFileOps::new_inode),

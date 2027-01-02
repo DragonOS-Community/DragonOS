@@ -399,8 +399,7 @@ mod dot_lookup_tests {
             FileType::Dir,
             None,
             Vec::new(),
-            None,
-            Arc::new(SharedInodeState::new()),
+            super::super::inode::OverlayIdentity::Inode(Arc::new(SharedInodeState::new())),
             None,
         );
         let weak = Arc::downgrade(&inode);

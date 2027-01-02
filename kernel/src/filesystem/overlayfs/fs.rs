@@ -1,6 +1,6 @@
 use super::config::OverlayMountData;
 use super::entry::OvlLayer;
-use super::inode::{DirState, DirectoryInfo, OvlInode, OvlLinkState};
+use super::inode::{DirState, DirectoryInfo, OverlayIdentity, OvlInode, OvlLinkState};
 use crate::driver::base::device::device_number::DeviceNumber;
 use crate::filesystem::fuse::inode::FuseNode;
 use crate::filesystem::vfs::mount::{MountFS, MountFSInode};
@@ -173,7 +173,7 @@ impl DirBackingIdentity {
             return Ok(Self::Fuse(node.node_incarnation()));
         }
         if let Some(overlay) = backing.downcast_ref::<OvlInode>() {
-            let directory = overlay.directory.as_ref().ok_or(SystemError::EIO)?;
+            let directory = overlay.directory().ok_or(SystemError::EIO)?;
             return Ok(Self::Overlay(directory.state.id));
         }
         Ok(Self::Physical(identity))
@@ -731,7 +731,7 @@ impl OverlayFS {
             }
 
             let replacement = {
-                let directory = if file_type == FileType::Dir {
+                let (identity, fifo) = if file_type == FileType::Dir {
                     let dir_identity = match &key.origin {
                         OvlInodeOrigin::Lower { lower, .. } => {
                             let identities = lower_inodes
@@ -748,34 +748,32 @@ impl OverlayFS {
                             DirIdentity::Upper(DirBackingIdentity::from_observed(upper, *identity)?)
                         }
                     };
-                    Some(DirectoryInfo {
+                    let info = DirectoryInfo {
                         inode_id: retain_fallback_dir.then(generate_inode_id),
                         state: self.dir_state_cache.lock().intern(dir_identity),
-                    })
-                } else {
-                    None
-                };
-                // A cache hit already owns the canonical coordinator. Only
-                // intern one when this lookup really needs a new inode; the
-                // cache comparison below decides which racing replacement is
-                // published, and the loser drops its temporary references.
-                let (link_coordinator, fifo) = match link_identity {
-                    Some(identity) if file_type != FileType::Dir => self
+                    };
+                    (OverlayIdentity::Directory(info), None)
+                } else if let Some(identity) = link_identity {
+                    let (shared, fifo) = self
                         .link_state_cache
                         .lock()
-                        .intern_inode_owners(identity, file_type)?,
-                    _ => (
-                        Arc::try_new(SharedInodeState::new()).map_err(|_| SystemError::ENOMEM)?,
+                        .intern_inode_owners(identity, file_type)?;
+                    (OverlayIdentity::Inode(shared), fifo)
+                } else {
+                    (
+                        OverlayIdentity::Inode(
+                            Arc::try_new(SharedInodeState::new())
+                                .map_err(|_| SystemError::ENOMEM)?,
+                        ),
                         None,
-                    ),
+                    )
                 };
                 let inode = OvlInode::new(
                     redirect.clone(),
                     file_type,
                     upper_inode.clone(),
                     lower_inodes.clone(),
-                    directory,
-                    link_coordinator,
+                    identity,
                     fifo,
                 );
                 inode.set_fs(Arc::downgrade(self));
@@ -1225,8 +1223,10 @@ impl MountableFileSystem for OverlayFS {
                         FileType::Dir,
                         Some(inode.clone()),
                         Vec::new(),
-                        None,
-                        Arc::try_new(SharedInodeState::new()).map_err(|_| SystemError::ENOMEM)?,
+                        OverlayIdentity::Inode(
+                            Arc::try_new(SharedInodeState::new())
+                                .map_err(|_| SystemError::ENOMEM)?,
+                        ),
                         None,
                     ),
                     index: 0,
@@ -1281,8 +1281,10 @@ impl MountableFileSystem for OverlayFS {
                         FileType::Dir,
                         None,
                         vec![lower.inode.clone()],
-                        None,
-                        Arc::try_new(SharedInodeState::new()).map_err(|_| SystemError::ENOMEM)?,
+                        OverlayIdentity::Inode(
+                            Arc::try_new(SharedInodeState::new())
+                                .map_err(|_| SystemError::ENOMEM)?,
+                        ),
                         None,
                     ),
                     index: (i + 1) as u32,
@@ -1366,11 +1368,10 @@ impl MountableFileSystem for OverlayFS {
                 .iter()
                 .map(|lower| lower.inode.clone())
                 .collect(),
-            Some(DirectoryInfo {
+            OverlayIdentity::Directory(DirectoryInfo {
                 inode_id: (!samefs).then(generate_inode_id),
                 state: root_state,
             }),
-            Arc::try_new(SharedInodeState::new()).map_err(|_| SystemError::ENOMEM)?,
             None,
         );
 

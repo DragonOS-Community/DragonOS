@@ -84,12 +84,11 @@ pub struct OvlInode {
     pub(super) backing_retentions: Mutex<Vec<InodeRetentionGuard>>,
     origin: Mutex<OriginState>,
     pub(super) content_privilege_lock: Mutex<()>,
-    shared_inode_state: Arc<SharedInodeState>,
+    identity: OverlayIdentity,
     /// Lazy overlay-visible link fact. Lookup records only the already-known
     /// identity/count seed; the shared heap object is created on the first
     /// lower-origin link-count mutation.
     link_state: Mutex<OvlLinkStateSlot>,
-    pub(super) directory: Option<DirectoryInfo>,
     #[allow(dead_code)]
     pub(super) oe: Arc<OvlEntry>,
     pub(super) fs: Mutex<Weak<OverlayFS>>,
@@ -166,6 +165,12 @@ impl DirStateData {
 }
 
 #[derive(Debug)]
+pub(super) enum OverlayIdentity {
+    Directory(DirectoryInfo),
+    Inode(Arc<SharedInodeState>),
+}
+
+#[derive(Debug)]
 pub(super) struct DirectoryInfo {
     pub(super) inode_id: Option<InodeId>,
     pub(super) state: Arc<DirState>,
@@ -173,6 +178,8 @@ pub(super) struct DirectoryInfo {
 
 #[derive(Debug)]
 pub(super) struct DirState {
+    // Redirects may change on rename, but the backing directory identity is stable.
+    shared: SharedInodeState,
     pub(super) id: u64,
     pub(super) mutation_lock: RwSem<()>,
     data: Mutex<DirStateData>,
@@ -186,6 +193,7 @@ impl Default for DirState {
         assert_ne!(id, 0, "overlay directory state identity exhausted");
         Self {
             id,
+            shared: SharedInodeState::new(),
             mutation_lock: RwSem::new(()),
             data: Mutex::new(DirStateData::default()),
             lookup_names: LookupNames::default(),
@@ -351,8 +359,7 @@ impl OvlInode {
         file_type: FileType,
         upper: Option<Arc<dyn IndexNode>>,
         lower_inodes: Vec<Arc<dyn IndexNode>>,
-        directory: Option<DirectoryInfo>,
-        shared_inode_state: Arc<SharedInodeState>,
+        identity: OverlayIdentity,
         fifo: Option<Arc<crate::ipc::pipe::LockedPipeInode>>,
     ) -> Arc<Self> {
         let backing_retentions = upper
@@ -372,9 +379,8 @@ impl OvlInode {
             backing_retentions: Mutex::new(backing_retentions),
             origin: Mutex::new(OriginState::Unchecked),
             content_privilege_lock: Mutex::new(()),
-            shared_inode_state,
+            identity,
             link_state: Mutex::new(OvlLinkStateSlot::Unseeded),
-            directory,
             oe: Arc::new(OvlEntry::new()),
             fs: Mutex::new(Weak::default()),
         })
@@ -545,12 +551,18 @@ impl OvlInode {
         self.fs.lock().upgrade().ok_or(SystemError::EINVAL)
     }
 
+    pub(super) fn directory(&self) -> Option<&DirectoryInfo> {
+        match &self.identity {
+            OverlayIdentity::Directory(info) => Some(info),
+            OverlayIdentity::Inode(_) => None,
+        }
+    }
+
     pub(super) fn dir_state(&self) -> Result<Arc<DirState>, SystemError> {
         if !self.is_dir() {
             return Err(SystemError::ENOTDIR);
         }
-        self.directory
-            .as_ref()
+        self.directory()
             .map(|directory| directory.state.clone())
             .ok_or(SystemError::EIO)
     }
@@ -661,7 +673,10 @@ impl OvlInode {
 
 impl IndexNode for OvlInode {
     fn shared_inode_state(&self) -> Option<&SharedInodeState> {
-        Some(self.shared_inode_state.as_ref())
+        Some(match &self.identity {
+            OverlayIdentity::Directory(info) => &info.state.shared,
+            OverlayIdentity::Inode(state) => state.as_ref(),
+        })
     }
 
     fn configure_open_file(&self, _data: &FilePrivateData, behavior: &mut OpenFileBehavior) {

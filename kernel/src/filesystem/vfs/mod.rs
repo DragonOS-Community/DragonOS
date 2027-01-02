@@ -1685,12 +1685,6 @@ pub trait IndexNode: Any + Sync + Send + Debug + CastFromSync {
         0
     }
 
-    /// In-memory write lifetime shared by all opens of this inode.
-    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
-        self.shared_inode_state()
-            .map(|state| atomic_rw_hint(&state.write_hint, set))
-    }
-
     /// Stable state shared by every alias of this canonical inode.
     ///
     /// Any filesystem which can create hard links, relink a zero-link inode,
@@ -2773,6 +2767,12 @@ pub trait IndexNode: Any + Sync + Send + Debug + CastFromSync {
         _advise: i32,
     ) -> Option<Result<usize, SystemError>> {
         None
+    }
+
+    /// In-memory write lifetime shared by all opens of this inode.
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        self.shared_inode_state()
+            .map(|state| atomic_rw_hint(&state.write_hint, set))
     }
 }
 

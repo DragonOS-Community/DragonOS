@@ -64,6 +64,7 @@ pub struct PmemBlockDevice {
     self_ref: Weak<Self>,
     parent: RwLock<Weak<LockedDevFSInode>>,
     fs: RwLock<Weak<DevFS>>,
+    hint: core::sync::atomic::AtomicU8,
     metadata: Metadata,
     region_start: PhysAddr,
     usable_size: usize,
@@ -135,8 +136,9 @@ impl PmemBlockDevice {
                 self_ref: self_ref.clone(),
                 parent: RwLock::new(Weak::default()),
                 fs: RwLock::new(Weak::default()),
+                hint: core::sync::atomic::AtomicU8::new(0),
                 metadata: Metadata {
-                    write_hint: Default::default(),
+                    write_hint: 0,
                     dev_id: 0,
                     inode_id: InodeId::new(0),
                     size: (usable_size.min(i64::MAX as usize)) as i64,
@@ -277,7 +279,7 @@ impl PmemBlockDevice {
 
 impl IndexNode for PmemBlockDevice {
     fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
-        Some(self.metadata.rw_hint(set))
+        Some(crate::filesystem::vfs::atomic_rw_hint(&self.hint, set))
     }
 
     fn fs(&self) -> Arc<dyn crate::filesystem::vfs::FileSystem> {

@@ -668,6 +668,7 @@ pub struct VirtIOBlkDevice {
     self_ref: Weak<Self>,
     parent: RwLock<Weak<LockedDevFSInode>>,
     fs: RwLock<Weak<DevFS>>,
+    hint: core::sync::atomic::AtomicU8,
     metadata: Metadata,
     stats: VirtIOBlkStats,
     /// Descriptor reclamation or shutdown makes a blocked submission retryable.
@@ -759,6 +760,7 @@ impl VirtIOBlkDevice {
             }),
             parent: RwLock::new(Weak::default()),
             fs: RwLock::new(Weak::default()),
+            hint: core::sync::atomic::AtomicU8::new(0),
             metadata: Metadata::new(
                 crate::filesystem::vfs::FileType::BlockDevice,
                 InodeMode::from_bits_truncate(0o755),
@@ -987,7 +989,7 @@ impl VirtIOBlkDevice {
 
 impl IndexNode for VirtIOBlkDevice {
     fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
-        Some(self.metadata.rw_hint(set))
+        Some(crate::filesystem::vfs::atomic_rw_hint(&self.hint, set))
     }
 
     fn fs(&self) -> Arc<dyn crate::filesystem::vfs::FileSystem> {

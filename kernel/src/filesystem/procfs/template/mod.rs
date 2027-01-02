@@ -49,7 +49,7 @@ pub(super) struct Common {
 
 impl Common {
     fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
-        Some(self.metadata.read().rw_hint(set))
+        Some(self.metadata.write().rw_hint(set))
     }
 
     /// 创建一个新的 Common 实例

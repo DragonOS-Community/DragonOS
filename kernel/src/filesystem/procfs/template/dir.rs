@@ -44,7 +44,7 @@ impl<Ops: DirOps> ProcDir<Ops> {
             // let ino = generate_inode_id();
             // let metadata = Metadata::new_dir(ino, mode, super::BLOCK_SIZE);
             let metadata = Metadata {
-                write_hint: Default::default(),
+                write_hint: 0,
                 dev_id: 0,
                 inode_id: generate_inode_id(),
                 size: 0,

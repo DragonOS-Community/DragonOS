@@ -13,7 +13,7 @@ use crate::filesystem::vfs::{
     FsInfo, IndexNode, InodeFlags, InodeId, InodeMode, Magic, Metadata, MountableFileSystem,
     SuperBlock, FSMAKER,
 };
-use crate::libs::mutex::{Mutex, MutexGuard};
+use crate::libs::mutex::MutexGuard;
 use crate::register_mountable_fs;
 use crate::time::PosixTimeSpec;
 
@@ -31,7 +31,8 @@ pub struct MqueueFs {
 #[derive(Debug)]
 pub struct MqueueRootInode {
     self_ref: Weak<MqueueRootInode>,
-    fs: Mutex<Weak<MqueueFs>>,
+    fs: Weak<MqueueFs>,
+    hint: core::sync::atomic::AtomicU8,
     metadata: Metadata,
 }
 
@@ -43,9 +44,10 @@ impl MqueueFs {
         Arc::new_cyclic(|weak_fs| {
             let root = Arc::new_cyclic(|weak_root| MqueueRootInode {
                 self_ref: weak_root.clone(),
-                fs: Mutex::new(weak_fs.clone()),
+                fs: weak_fs.clone(),
+                hint: core::sync::atomic::AtomicU8::new(0),
                 metadata: Metadata {
-                    write_hint: Default::default(),
+                    write_hint: 0,
                     dev_id: 0,
                     inode_id: generate_inode_id(),
                     size: 0,
@@ -123,7 +125,7 @@ register_mountable_fs!(MqueueFs, MQUEUEFSMAKER, "mqueue");
 
 impl IndexNode for MqueueRootInode {
     fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
-        Some(self.metadata.rw_hint(set))
+        Some(crate::filesystem::vfs::atomic_rw_hint(&self.hint, set))
     }
 
     fn read_at(
@@ -167,7 +169,7 @@ impl IndexNode for MqueueRootInode {
     }
 
     fn fs(&self) -> Arc<dyn FileSystem> {
-        self.fs.lock().upgrade().unwrap()
+        self.fs.upgrade().unwrap()
     }
 
     fn metadata(&self) -> Result<Metadata, SystemError> {

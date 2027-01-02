@@ -192,7 +192,7 @@ fn ramfs_insert_whiteout(dir: &mut RamFSInode, name: &DName) -> Result<(), Syste
             children: BTreeMap::new(),
             page_cache: None,
             metadata: Metadata {
-                write_hint: Default::default(),
+                write_hint: 0,
                 dev_id: 0,
                 inode_id: generate_inode_id(),
                 size: 0,
@@ -309,7 +309,7 @@ impl RamFSInode {
             children: BTreeMap::new(),
             page_cache: None,
             metadata: Metadata {
-                write_hint: Default::default(),
+                write_hint: 0,
                 dev_id: 0,
                 inode_id: generate_inode_id(),
                 size: 0,
@@ -617,7 +617,7 @@ impl LockedRamFSInode {
                 children: BTreeMap::new(),
                 page_cache: None,
                 metadata: Metadata {
-                    write_hint: Default::default(),
+                    write_hint: 0,
                     dev_id: 0,
                     inode_id: generate_inode_id(),
                     size: 0,
@@ -1641,7 +1641,7 @@ impl IndexNode for LockedRamFSInode {
                 children: BTreeMap::new(),
                 page_cache: None,
                 metadata: Metadata {
-                    write_hint: Default::default(),
+                    write_hint: 0,
                     dev_id: 0,
                     inode_id: generate_inode_id(),
                     size: 0,

@@ -485,7 +485,7 @@ impl LockedFATInode {
                 fs: Arc::downgrade(&fs),
                 inode_type,
                 metadata: Metadata {
-                    write_hint: Default::default(),
+                    write_hint: 0,
                     dev_id: 0,
                     inode_id: generate_inode_id(),
                     size: 0,
@@ -1209,7 +1209,7 @@ impl FATFileSystem {
                 fs: Weak::default(),
                 inode_type: FATDirEntry::UnInit,
                 metadata: Metadata {
-                    write_hint: Default::default(),
+                    write_hint: 0,
                     dev_id: 0,
                     inode_id: generate_inode_id(),
                     size: 0,

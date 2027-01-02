@@ -54,7 +54,7 @@ impl LockedKvmInode {
             fs: Weak::default(),
             parent: Weak::default(),
             metadata: Metadata {
-                write_hint: Default::default(),
+                write_hint: 0,
                 dev_id: 1,
                 inode_id: generate_inode_id(),
                 size: 0,
@@ -227,7 +227,7 @@ impl KvmInstance {
         Arc::new(Self {
             kvm: vm,
             metadata: Metadata {
-                write_hint: Default::default(),
+                write_hint: 0,
                 dev_id: 1,
                 inode_id: generate_inode_id(),
                 size: 0,
@@ -251,7 +251,7 @@ impl KvmInstance {
 
 impl IndexNode for KvmInstance {
     fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
-        Some(self.metadata.rw_hint(set))
+        Some(crate::filesystem::anon_inode::rw_hint(set))
     }
 
     fn open(
@@ -379,7 +379,7 @@ impl KvmVcpuDev {
         Arc::new(Self {
             vcpu,
             metadata: Metadata {
-                write_hint: Default::default(),
+                write_hint: 0,
                 dev_id: 1,
                 inode_id: generate_inode_id(),
                 size: 0,
@@ -403,7 +403,7 @@ impl KvmVcpuDev {
 
 impl IndexNode for KvmVcpuDev {
     fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
-        Some(self.metadata.rw_hint(set))
+        Some(crate::filesystem::anon_inode::rw_hint(set))
     }
 
     fn open(

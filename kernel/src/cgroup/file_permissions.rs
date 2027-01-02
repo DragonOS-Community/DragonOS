@@ -23,6 +23,7 @@ pub(super) fn canonical_instance(
         uid: 0,
         gid: 0,
         mode: default_mode,
+        write_hint: 0,
         generation: 0,
     }))
     .map_err(|_| SystemError::ENOMEM)?;

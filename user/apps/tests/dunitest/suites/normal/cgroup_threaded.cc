@@ -1504,6 +1504,16 @@ TEST_F(ThreadedCgroup, DirectoryAndFileOwnershipSharedAcrossMountViews) {
         st.st_gid != 65534 || (st.st_mode & 0777) != 0620) _exit(6);
     if (chmod((mirror + "/cgroup.threads").c_str(), 0600) ||
         stat((a_ + "/cgroup.threads").c_str(), &st) || (st.st_mode & 0777) != 0600) _exit(7);
+    {
+      ScopedFd first(open((a_ + "/cgroup.controllers").c_str(), O_RDONLY | O_CLOEXEC));
+      ScopedFd second(open((mirror + "/cgroup.controllers").c_str(), O_RDONLY | O_CLOEXEC));
+      ScopedFd other(open((mirror + "/cgroup.threads").c_str(), O_RDONLY | O_CLOEXEC));
+      uint64_t hint = RWH_WRITE_LIFE_LONG;
+      if (fcntl(first.value, F_SET_RW_HINT, &hint)) _exit(9);
+      hint = 0;
+      if (fcntl(second.value, F_GET_RW_HINT, &hint) || hint != RWH_WRITE_LIFE_LONG) _exit(10);
+      if (fcntl(other.value, F_GET_RW_HINT, &hint) || hint != RWH_WRITE_LIFE_NOT_SET) _exit(11);
+    }
     if (umount(location)) _exit(8);
     _exit(0);
   }

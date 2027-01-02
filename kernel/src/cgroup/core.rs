@@ -57,9 +57,10 @@ impl DeviceBpfState {
     }
 }
 
-/// Canonical DAC identity, shared by all mount views of a cgroup file.
+/// Attributes for one cgroup file generation, shared by all mount views.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CgroupFilePermissions {
+    pub write_hint: u8,
     pub uid: u32,
     pub gid: u32,
     pub mode: u32,
@@ -86,6 +87,7 @@ impl CgroupFilePermissions {
                 gid
             },
             mode: mode | if directory && sgid { 0o2000 } else { 0 },
+            write_hint: 0,
             generation: 0,
         }
     }
@@ -268,6 +270,7 @@ impl CgroupNode {
                     uid: 0,
                     gid: 0,
                     mode: default_mode,
+                    write_hint: 0,
                     generation: 0,
                 }))
             })
@@ -279,6 +282,7 @@ impl CgroupNode {
         let mut attrs = instance.write();
         *attrs = CgroupFilePermissions {
             generation: attrs.generation,
+            write_hint: attrs.write_hint,
             ..permissions
         };
     }
@@ -325,6 +329,7 @@ impl CgroupNode {
                 uid: 0,
                 gid: 0,
                 mode: 0o755,
+                write_hint: 0,
                 generation: 0,
             },
             |entry| *entry.read(),

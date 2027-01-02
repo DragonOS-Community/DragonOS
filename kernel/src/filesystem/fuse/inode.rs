@@ -1711,7 +1711,7 @@ impl FuseNode {
         let inode_id = InodeId::new(attr.ino as usize);
 
         Metadata {
-            write_hint: Default::default(),
+            write_hint: 0,
             dev_id: 0,
             inode_id,
             size: attr.size as i64,

@@ -351,7 +351,7 @@ impl PollableInode for TtyDevice {
 
 impl IndexNode for TtyDevice {
     fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
-        Some(self.inner.read().metadata.rw_hint(set))
+        Some(self.inner.write().metadata.rw_hint(set))
     }
 
     fn open(
@@ -594,7 +594,7 @@ impl IndexNode for TtyDevice {
         // devpts initializes the device number and block size through this setter.
         let mut guard = self.inner_write();
         guard.metadata = Metadata {
-            write_hint: guard.metadata.write_hint.clone(),
+            write_hint: guard.metadata.write_hint,
             ..metadata.clone()
         };
         Ok(())

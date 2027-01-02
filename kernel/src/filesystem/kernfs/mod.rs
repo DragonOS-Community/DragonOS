@@ -259,7 +259,7 @@ impl KernFS {
 
     fn create_root_inode() -> Arc<KernFSInode> {
         let metadata = Metadata {
-            write_hint: Default::default(),
+            write_hint: 0,
             size: 0,
             mode: InodeMode::from_bits_truncate(0o755),
             uid: 0,
@@ -414,7 +414,7 @@ impl IndexNode for KernFSInode {
     }
 
     fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
-        Some(self.inner.read().metadata.rw_hint(set))
+        Some(self.inner.write().metadata.rw_hint(set))
     }
 
     fn metadata(&self) -> Result<Metadata, SystemError> {
@@ -1151,7 +1151,7 @@ impl KernFSInode {
         };
 
         let metadata = Metadata {
-            write_hint: Default::default(),
+            write_hint: 0,
             size: size as i64,
             mode: args.mode,
             uid: 0,

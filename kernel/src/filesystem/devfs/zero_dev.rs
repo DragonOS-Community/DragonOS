@@ -42,7 +42,7 @@ impl LockedZeroInode {
             parent: Weak::default(),
             fs: Weak::default(),
             metadata: Metadata {
-                write_hint: Default::default(),
+                write_hint: 0,
                 dev_id: 1,
                 inode_id: generate_inode_id(),
                 size: 0,

@@ -50,7 +50,7 @@ impl LockedRandomInode {
             dname: DName::from(name),
             blocking: name == "random",
             metadata: Metadata {
-                write_hint: Default::default(),
+                write_hint: 0,
                 dev_id: 1,
                 inode_id: generate_inode_id(),
                 size: 0,

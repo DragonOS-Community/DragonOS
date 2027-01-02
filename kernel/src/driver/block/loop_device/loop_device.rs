@@ -280,7 +280,7 @@ impl LoopDevice {
             id,
             minor,
             inner: SpinLock::new(LoopDeviceInner {
-                write_hint: Default::default(),
+                write_hint: 0,
                 backing_file: None,
                 file_size: 0,
                 device_number: DeviceNumber::new(Major::LOOP_MAJOR, minor),
@@ -1312,7 +1312,7 @@ impl IndexNode for LoopDevice {
 
         let file_metadata = backing_file.inode().metadata()?;
         let metadata = Metadata {
-            write_hint: Default::default(),
+            write_hint: 0,
             dev_id: 0,
             inode_id: InodeId::new(0),
             size: file_size as i64,

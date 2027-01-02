@@ -72,6 +72,7 @@ pub struct MMC {
     _mmio_guard: MMIOSpaceGuard,
 
     fs: RwLock<Weak<DevFS>>,
+    hint: core::sync::atomic::AtomicU8,
     metadata: Metadata,
 }
 
@@ -114,6 +115,7 @@ impl MMC {
                 kobject_common: KObjectCommonData::default(),
             }),
             fs: RwLock::new(Weak::default()),
+            hint: core::sync::atomic::AtomicU8::new(0),
             metadata: Metadata::new(
                 crate::filesystem::vfs::FileType::BlockDevice,
                 InodeMode::from_bits_truncate(0o755),
@@ -938,7 +940,7 @@ impl KObject for MMC {
 
 impl IndexNode for MMC {
     fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
-        Some(self.metadata.rw_hint(set))
+        Some(crate::filesystem::vfs::atomic_rw_hint(&self.hint, set))
     }
 
     fn fs(&self) -> Arc<dyn crate::filesystem::vfs::FileSystem> {

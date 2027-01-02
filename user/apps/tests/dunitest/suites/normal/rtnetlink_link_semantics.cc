@@ -1407,6 +1407,23 @@ TEST(RtnetlinkLinkSemantics, ZeroChangeMaskReplacesOnlyConfigurableFlags) {
     EXPECT_EQ(result, 0);
 }
 
+TEST(RtnetlinkLinkSemantics, FionreadUsesOpenSysctlAfterLinkRename) {
+    const int result = RunChild([] {
+        if (unshare(CLONE_NEWNET) != 0) return 77;
+        FdGuard route(OpenRouteSocket());
+        const auto index = FindIfindex("lo");
+        if (route.Get() < 0 || !index) return 1;
+        FdGuard file(open("/proc/sys/net/ipv4/conf/lo/route_localnet", O_RDONLY));
+        if (file.Get() < 0) return 2;
+        if (SetLink(route.Get(), *index, 0, 0, std::nullopt, "renamed0", 1)) return 3;
+        int available = -1;
+        if (ioctl(file.Get(), FIONREAD, &available) != 0) return 4;
+        return available == 0 ? 0 : 5;
+    });
+    if (result == 77) GTEST_SKIP() << "network namespace unavailable";
+    EXPECT_EQ(0, result);
+}
+
 TEST(RtnetlinkLinkSemantics, RenameValidatesNamesFormatsAndProjectedIdentity) {
     const int result = RunChild(RunRenameValidationCase);
     if (result == 77 && !IsDragonOS()) {

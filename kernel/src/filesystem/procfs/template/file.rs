@@ -404,6 +404,10 @@ impl<F: FileOps + 'static> IndexNode for ProcFile<F> {
         )
     }
 
+    fn regular_file_size(&self) -> Result<Option<i64>, SystemError> {
+        Ok(Some(self.common.metadata.read().size))
+    }
+
     fn metadata(&self) -> Result<Metadata, SystemError> {
         let mut metadata = self.common.metadata()?;
         let owner = self.inner.owner();

@@ -1654,11 +1654,10 @@ pub trait IndexNode: Any + Sync + Send + Debug + CastFromSync {
         metadata.mode | metadata.file_type.into()
     }
 
-    /// Size for FIONREAD, excluding anonymous descriptors with their own ioctl.
-    /// Remote filesystems should use the resident size without revalidation.
+    /// Resident EOF for FIONREAD on an open file. Do not revalidate paths or
+    /// fetch attributes here. Anonymous descriptors keep their own ioctl.
     fn regular_file_size(&self) -> Result<Option<i64>, SystemError> {
-        let md = self.metadata()?;
-        Ok((self.stat_mode(&md) & InodeMode::S_IFMT == InodeMode::S_IFREG).then_some(md.size))
+        Ok(None)
     }
 
     /// Inode number exposed through stat and directory entries. Filesystems

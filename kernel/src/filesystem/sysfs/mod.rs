@@ -247,13 +247,20 @@ impl SysFS {
 
 use linkme::distributed_slice;
 
+#[derive(Debug)]
+struct SysfsWriteHint {
+    // Keep the address unique until the stale entry is discarded.
+    node: Weak<dyn IndexNode>,
+    value: u8,
+}
+
 // One live superblock per network namespace, as in kernfs_get_tree.
 // The permanent kernfs nodes carry no mount-specific state.
 #[derive(Debug)]
 pub(crate) struct SysfsView {
     netns_tag: KernFSNamespaceTag,
     superblock: Arc<SuperBlockState>,
-    hints: Mutex<HashMap<usize, (Weak<dyn IndexNode>, u8)>>,
+    hints: Mutex<HashMap<usize, SysfsWriteHint>>,
 }
 
 impl SysfsView {
@@ -315,23 +322,28 @@ impl FileSystem for SysfsView {
         inode: &Arc<dyn IndexNode>,
         set: Option<u8>,
     ) -> Result<Option<u8>, SystemError> {
-        // A weak reference prevents address reuse without pinning the node.
         let key = Arc::as_ptr(inode) as *const () as usize;
         let mut hints = self.hints.lock();
         match set {
-            None => return Ok(Some(hints.get(&key).map_or(0, |entry| entry.1))),
+            None => return Ok(Some(hints.get(&key).map_or(0, |entry| entry.value))),
             Some(0) => {
                 hints.remove(&key);
             }
             Some(value) => {
                 if let Some(entry) = hints.get_mut(&key) {
-                    entry.1 = value;
+                    entry.value = value;
                 } else {
                     if hints.len() == hints.capacity() {
-                        hints.retain(|_, (node, _)| node.strong_count() != 0);
+                        hints.retain(|_, entry| entry.node.strong_count() != 0);
                     }
                     hints.try_reserve(1).map_err(|_| SystemError::ENOMEM)?;
-                    hints.insert(key, (Arc::downgrade(inode), value));
+                    hints.insert(
+                        key,
+                        SysfsWriteHint {
+                            node: Arc::downgrade(inode),
+                            value,
+                        },
+                    );
                 }
             }
         }

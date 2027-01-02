@@ -3506,16 +3506,6 @@ impl PageCache {
         self.inner.lock()
     }
 
-    /// Cache-only metadata may inspect membership, but must not wait, fill
-    /// pages or call the backing filesystem while doing so.
-    pub(crate) fn try_pages_count(&self) -> Result<usize, SystemError> {
-        Ok(self
-            .inner
-            .try_lock()
-            .map_err(|_| SystemError::EAGAIN_OR_EWOULDBLOCK)?
-            .pages_count())
-    }
-
     pub fn manager(&self) -> &PageCacheManager {
         &self.manager
     }

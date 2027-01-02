@@ -108,7 +108,7 @@ impl RouteEntry {
         }
     }
 
-    pub(super) fn is_ra_prefix(self) -> bool {
+    pub(crate) fn is_ra_prefix(self) -> bool {
         matches!(
             self.ipv6_metadata,
             Some(Ipv6RouteMetadata::RaOnLinkPrefix { .. })

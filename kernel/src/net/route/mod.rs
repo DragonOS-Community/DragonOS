@@ -752,6 +752,11 @@ pub(crate) struct Ipv4MainRoute {
     order: fib_index::AliasOrder,
 }
 
+pub(crate) struct Ipv6ProcRoute {
+    pub(crate) entry: RouteEntry,
+    order: fib_index::AliasOrder,
+}
+
 pub(in crate::net) fn dump_ipv6_rule(netns: &NetNamespace, index: usize) -> Option<Ipv6Rule> {
     netns
         .router()
@@ -807,6 +812,28 @@ pub(crate) fn snapshot_ipv4_main(netns: &NetNamespace) -> Result<Vec<Ipv4MainRou
             route.destination.address(),
             Reverse(route.destination.prefix_len()),
             Reverse(route.tos),
+            row.order,
+        )
+    });
+    Ok(entries)
+}
+
+/// Read-only display snapshot of live IPv6 routes across namespace FIB tables
+/// for `/proc/net/ipv6_route`. Sorting runs after releasing the FIB lock.
+pub(crate) fn snapshot_ipv6_routes(
+    netns: &NetNamespace,
+) -> Result<Vec<Ipv6ProcRoute>, SystemError> {
+    use core::cmp::Reverse;
+
+    let now_us = crate::time::Instant::now().total_micros();
+    let mut entries = netns.router().fib.read().snapshot_ipv6_routes(now_us)?;
+    entries.sort_unstable_by_key(|row| {
+        let route = row.entry;
+        (
+            route.table,
+            route.destination.address(),
+            Reverse(route.destination.prefix_len()),
+            route.priority,
             row.order,
         )
     });

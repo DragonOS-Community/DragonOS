@@ -17,6 +17,7 @@ use system_error::SystemError;
 
 mod arp;
 mod dev;
+mod ipv6_route;
 mod protocols;
 mod route;
 mod tcp;
@@ -26,6 +27,7 @@ use core::fmt::{self, Write};
 
 use arp::ArpFileOps;
 use dev::DevFileOps;
+use ipv6_route::Ipv6RouteFileOps;
 use protocols::ProtocolsFileOps;
 use route::RouteFileOps;
 
@@ -80,6 +82,7 @@ impl NetDirOps {
         ("tcp6", |view, parent| {
             tcp::TcpFileOps::new_inode(view, parent, smoltcp::wire::IpVersion::Ipv6)
         }),
+        ("ipv6_route", Ipv6RouteFileOps::new_inode),
         ("route", RouteFileOps::new_inode),
     ];
 }

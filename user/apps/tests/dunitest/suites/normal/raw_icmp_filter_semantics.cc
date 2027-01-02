@@ -7,6 +7,7 @@
 #include <sched.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <array>
@@ -63,6 +64,50 @@ void IsolateLoopback() {
     ASSERT_EQ(0, ioctl(control.fd(), SIOCGIFFLAGS, &request)) << errno;
     request.ifr_flags |= IFF_UP;
     ASSERT_EQ(0, ioctl(control.fd(), SIOCSIFFLAGS, &request)) << errno;
+}
+
+TEST(RawSend, DeferredBatchErrorSurvivesWrongDestinationFamily) {
+    ASSERT_NO_FATAL_FAILURE(IsolateLoopback());
+    for (int family : {AF_INET, AF_INET6}) {
+        SCOPED_TRACE(family);
+        int fd = socket(family, SOCK_RAW, family == AF_INET ? int{IPPROTO_ICMP} : int{IPPROTO_ICMPV6});
+        ASSERT_GE(fd, 0);
+        if (family == AF_INET6) {
+            ASSERT_EQ(static_cast<ssize_t>(sizeof(icmp6_hdr)), SendType(fd, 255));
+        } else {
+            sockaddr_in loopback{};
+            loopback.sin_family = AF_INET;
+            loopback.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            // Unknown ICMP type with a valid checksum, delivered only on loopback.
+            unsigned char packet[8] = {255, 0, 0, 255};
+            ASSERT_EQ(8, sendto(fd, packet, sizeof(packet), 0,
+                                reinterpret_cast<sockaddr*>(&loopback), sizeof(loopback)));
+        }
+        ASSERT_EQ(1, WaitReadable(fd));
+        char bytes[128]{};
+        iovec part{bytes, sizeof(bytes)};
+        mmsghdr batch[2]{};
+        batch[0].msg_hdr.msg_iov = &part;
+        batch[0].msg_hdr.msg_iovlen = 1;
+        batch[1].msg_hdr.msg_iovlen = 1025;
+        ASSERT_EQ(1, recvmmsg(fd, batch, 2, MSG_DONTWAIT, nullptr));
+        sockaddr_un wrong{};
+        wrong.sun_family = AF_UNIX;
+        EXPECT_EQ(-1, sendto(fd, bytes, 1, 0, reinterpret_cast<sockaddr*>(&wrong), sizeof(wrong)));
+        EXPECT_EQ(EAFNOSUPPORT, errno);
+        msghdr msg{};
+        msg.msg_name = &wrong;
+        msg.msg_namelen = sizeof(wrong);
+        msg.msg_iov = &part;
+        msg.msg_iovlen = 1;
+        EXPECT_EQ(-1, sendmsg(fd, &msg, 0));
+        EXPECT_EQ(EAFNOSUPPORT, errno);
+        int error = 0;
+        socklen_t size = sizeof(error);
+        EXPECT_EQ(0, getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size));
+        EXPECT_EQ(EMSGSIZE, error);
+        close(fd);
+    }
 }
 
 class RawIcmp6Filter : public ::testing::TestWithParam<uint8_t> {};

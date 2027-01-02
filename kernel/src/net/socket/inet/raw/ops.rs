@@ -130,8 +130,31 @@ impl crate::net::socket::Socket for RawSocket {
         addr: *const crate::net::posix::SockAddr,
         addrlen: u32,
     ) -> Result<Endpoint, SystemError> {
-        RawSocket::validate_sendto_addr(self, addr, addrlen)?;
-        crate::net::posix::SockAddr::to_endpoint(addr, addrlen)
+        use crate::net::posix::{SockAddr, SockAddrIn, MAX_SOCKADDR_LEN};
+        use crate::net::socket::AddressFamily;
+
+        // Both sendto and sendmsg import the address here, before any
+        // payload access or socket error consumption. RAW accepts a zero
+        // family as the socket family and IPv6 allows the RFC 2133 layout.
+        let mut storage = [0; MAX_SOCKADDR_LEN as usize];
+        let bytes = SockAddr::copy_address(addr, addrlen, &mut storage)?;
+        let (expected, minimum) = if self.is_ipv6() {
+            (AddressFamily::INet6 as u16, 24)
+        } else {
+            (
+                AddressFamily::INet as u16,
+                core::mem::size_of::<SockAddrIn>(),
+            )
+        };
+        if bytes.len() < minimum {
+            return Err(SystemError::EINVAL);
+        }
+        let family = u16::from_ne_bytes([bytes[0], bytes[1]]);
+        if family != 0 && family != expected {
+            return Err(SystemError::EAFNOSUPPORT);
+        }
+        storage[..2].copy_from_slice(&expected.to_ne_bytes());
+        SockAddr::decode_preserving_mapped(&storage[..addrlen as usize])
     }
 
     fn shutdown(&self, _how: crate::net::socket::common::ShutdownBit) -> Result<(), SystemError> {

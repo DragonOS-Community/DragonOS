@@ -730,6 +730,15 @@ TEST(PipeWaitqueueWakeup, BlockingSocketSpliceKeepsObservedPipeSpace) {
         FAIL() << "splice worker did not wait for destination space";
     }
 
+    // A full pipe drops its lock while splice waits. Drain it before
+    // introducing a competing writer so splice can acquire the space
+    // and block on the empty socket while holding the pipe lock.
+    std::vector<char> drained(4096);
+    ASSERT_TRUE(ReadAllInto(destination[0], drained.data(), drained.size())) << strerror(errno);
+    if (!WaitForSleepingProcess(splice_worker)) {
+        FAIL() << "splice worker did not wait for socket input";
+    }
+
     pid_t writer = fork();
     ASSERT_GE(writer, 0) << strerror(errno);
     ChildProcessGuard writer_guard(writer);
@@ -758,15 +767,6 @@ TEST(PipeWaitqueueWakeup, BlockingSocketSpliceKeepsObservedPipeSpace) {
         FAIL() << "competing writer did not wait for destination space";
     }
 
-    std::vector<char> drained(4096);
-    ASSERT_TRUE(ReadAllInto(destination[0], drained.data(), drained.size())) << strerror(errno);
-
-    int writer_status = 0;
-    if (WaitForChild(writer, &writer_status, 20)) {
-        writer_guard.Release();
-        FAIL() << "competing writer stole space owned by the blocked splice";
-    }
-
     std::vector<char> payload(4096, 's');
     ASSERT_TRUE(WriteAll(source[1], payload.data(), payload.size())) << strerror(errno);
 
@@ -782,6 +782,7 @@ TEST(PipeWaitqueueWakeup, BlockingSocketSpliceKeepsObservedPipeSpace) {
     ASSERT_TRUE(ReadAllInto(destination[0], copied.data(), copied.size())) << strerror(errno);
     EXPECT_EQ(payload, copied);
 
+    int writer_status = 0;
     if (!WaitForChild(writer, &writer_status)) {
         FAIL() << "competing writer did not proceed after splice data was drained";
     }

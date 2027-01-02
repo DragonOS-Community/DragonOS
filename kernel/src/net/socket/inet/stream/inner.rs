@@ -1036,15 +1036,6 @@ impl Connecting {
         })
     }
 
-    /// A completed handshake must use the receive path, which drains data and
-    /// honors a received FIN before considering a pending reset.
-    pub fn take_connect_error(&self) -> Option<SystemError> {
-        self.with_observed_result(|_, result, _| match result {
-            ConnectResult::Failed { error, .. } => error.take(),
-            _ => None,
-        })
-    }
-
     pub fn is_refused_consumed(&self) -> bool {
         matches!(
             *self.result.read(),
@@ -1992,6 +1983,12 @@ pub enum Inner {
     Closed(Closed),
 }
 
+pub(super) enum ErrorConsumer {
+    SocketOption,
+    BatchEntry,
+    Receive,
+}
+
 impl Inner {
     /// Match the owner used by take_error and readiness after a failed handshake.
     pub(super) fn set_hard_error(&self, error: SystemError, disconnected: &PendingError) {
@@ -2020,7 +2017,7 @@ impl Inner {
     /// the slot due for output, so avoid it on an empty read.
     pub(super) fn take_error(
         &self,
-        include_soft: bool,
+        consumer: ErrorConsumer,
         disconnected: &PendingError,
     ) -> Option<SystemError> {
         let (bound, handshake) = match self {
@@ -2034,6 +2031,13 @@ impl Inner {
         let socket = sockets.get::<tcp::Socket>(handle);
         if let Some(result) = result.as_deref_mut() {
             let transferred = Connecting::observe_result(socket, result);
+            // Promotion can race a receive. Once connected, deliver queued
+            // data and FIN before allowing the stream to consume a reset.
+            if matches!(consumer, ErrorConsumer::Receive)
+                && matches!(result, ConnectResult::Connected)
+            {
+                return None;
+            }
             if let ConnectResult::Failed { error, .. } = result {
                 if error.is_some() {
                     if transferred {
@@ -2053,7 +2057,7 @@ impl Inner {
                 .take_error()
                 .map(transport_error);
         }
-        if !include_soft || socket.soft_error().is_none() {
+        if !matches!(consumer, ErrorConsumer::SocketOption) || socket.soft_error().is_none() {
             return None;
         }
         let socket = sockets.get_mut::<tcp::Socket>(handle);

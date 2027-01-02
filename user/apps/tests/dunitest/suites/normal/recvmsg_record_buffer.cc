@@ -6,6 +6,7 @@
 #include <atomic>
 #include <thread>
 #include <vector>
+#include <utility>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
@@ -339,7 +340,10 @@ TEST(ReceiveBatch, DeferredBatchErrorSurvivesMissingUnixPeer) {
 }
 
 TEST(ReceiveBatch, DeferredBatchErrorStopsBlockedUnixSend) {
-    for (int type : {SOCK_STREAM, SOCK_SEQPACKET, SOCK_DGRAM}) {
+    for (auto [type, close_write] : {std::pair{SOCK_STREAM, false}, {SOCK_SEQPACKET, false},
+                                     {SOCK_DGRAM, false}, {SOCK_STREAM, true},
+                                     {SOCK_SEQPACKET, true}}) {
+        SCOPED_TRACE(close_write);
         SCOPED_TRACE(type);
         int pair[2];
         ASSERT_EQ(0, socketpair(AF_UNIX, type, 0, pair));
@@ -359,22 +363,31 @@ TEST(ReceiveBatch, DeferredBatchErrorStopsBlockedUnixSend) {
         int result = 0;
         std::thread writer([&] {
             started.store(true);
-            if (send(pair[1], record, sizeof(record), 0) < 0) result = errno;
+            if (send(pair[1], record, sizeof(record), MSG_NOSIGNAL) < 0) result = errno;
         });
         while (!started.load()) std::this_thread::yield();
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         DeferBatchError(pair[0], pair[1]);
-        // Wake the sender with inbound data without freeing outbound space.
-        EXPECT_EQ(1, send(pair[0], "z", 1, MSG_DONTWAIT));
+        // Neither wakeup frees outbound space.
+        if (close_write) {
+            EXPECT_EQ(0, shutdown(pair[1], SHUT_WR));
+        } else {
+            EXPECT_EQ(1, send(pair[0], "z", 1, MSG_DONTWAIT));
+        }
         writer.join();
         EXPECT_EQ(EMSGSIZE, result);
         char drain[1024];
         for (int i = 0; i < queued; ++i) {
             EXPECT_EQ(sizeof(drain), recv(pair[0], drain, sizeof(drain), MSG_DONTWAIT));
         }
-        EXPECT_EQ(-1, recv(pair[0], drain, sizeof(drain), MSG_DONTWAIT));
-        EXPECT_EQ(EAGAIN, errno);
-        EXPECT_EQ(1, send(pair[1], "y", 1, MSG_DONTWAIT));
+        if (close_write) {
+            EXPECT_EQ(0, recv(pair[0], drain, sizeof(drain), MSG_DONTWAIT));
+            EXPECT_EQ(0, recvmmsg(pair[1], nullptr, 0, MSG_DONTWAIT, nullptr));
+        } else {
+            EXPECT_EQ(-1, recv(pair[0], drain, sizeof(drain), MSG_DONTWAIT));
+            EXPECT_EQ(EAGAIN, errno);
+            EXPECT_EQ(1, send(pair[1], "y", 1, MSG_DONTWAIT));
+        }
         close(pair[0]);
         close(pair[1]);
     }

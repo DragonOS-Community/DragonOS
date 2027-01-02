@@ -297,7 +297,7 @@ impl Socket for TcpSocket {
         self.inner
             .read()
             .as_ref()?
-            .take_error(false, &self.disconnected_error)
+            .take_error(inner::ErrorConsumer::BatchEntry, &self.disconnected_error)
     }
 
     fn set_hard_error(&self, error: SystemError) {

@@ -287,7 +287,7 @@ void CheckSynErrorQueue(int family, bool enabled, int scalar_mode) {
         EXPECT_EQ((event.revents & POLLERR) != 0, expected);
     };
     if (scalar_mode >= 7) {
-        const bool retry = scalar_mode == 8;
+        const bool retry = scalar_mode == 8 || scalar_mode == 10;
         if (scalar_mode >= 8) {
             auto* addr = reinterpret_cast<sockaddr*>(&address);
             ASSERT_EQ(-1, connect(client.get(), addr, AddressLength(family)));
@@ -305,8 +305,14 @@ void CheckSynErrorQueue(int family, bool enabled, int scalar_mode) {
         pollfd event{client.get(), POLLOUT, 0};
         ASSERT_EQ(1, poll(&event, 1, 0));
         EXPECT_NE(0, event.revents & POLLERR);
+        const bool read_error = scalar_mode == 10 || scalar_mode == 11;
+        if (read_error) {
+            char byte;
+            EXPECT_EQ(-1, recv(client.get(), &byte, 1, MSG_DONTWAIT));
+            EXPECT_EQ(EMSGSIZE, errno);
+        }
         ASSERT_EQ(0, getsockopt(client.get(), SOL_SOCKET, SO_ERROR, &pending, &length));
-        EXPECT_EQ(EMSGSIZE, pending);
+        EXPECT_EQ(read_error ? 0 : EMSGSIZE, pending);
         if (retry) {
             // Consuming a local receive error must leave the retry in progress.
             EXPECT_EQ(0, poll(&event, 1, 0));
@@ -444,6 +450,14 @@ TEST(TcpErrorQueue, LocalBatchErrorDoesNotFailReconnect) {
 
 TEST(TcpErrorQueue, DeferredBatchErrorAfterConnectRollback) {
     CheckSynErrorQueue(AF_INET, true, 9);
+}
+
+TEST(TcpErrorQueue, LocalBatchErrorOnReceiveDuringReconnect) {
+    CheckSynErrorQueue(AF_INET, true, 10);
+}
+
+TEST(TcpErrorQueue, LocalBatchErrorOnReceiveAfterRollback) {
+    CheckSynErrorQueue(AF_INET, true, 11);
 }
 
 TEST_P(TcpIcmpErrors, SynErrorCompletesConnectAndPreservesQuotedTcpHeader) {

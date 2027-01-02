@@ -616,6 +616,15 @@ impl UnixStreamSocket {
                         timeout,
                     )?;
 
+                    // After waiting for space, sock_alloc_send_pskb checks
+                    // a pending error before shutdown, unlike initial admission.
+                    if let Some(error) = self.pending_error.take() {
+                        if total_sent > 0 {
+                            break;
+                        }
+                        return Err(error);
+                    }
+
                     if let Some(d) = deadline {
                         if Instant::now() >= d {
                             if total_sent > 0 {

@@ -67,7 +67,7 @@ impl TcpSocket {
         self.inner
             .read()
             .as_ref()?
-            .take_error(true, &self.disconnected_error)
+            .take_error(inner::ErrorConsumer::SocketOption, &self.disconnected_error)
     }
 
     pub(super) fn set_recv_error_policy(&self, version: IpVersion, enabled: bool) {

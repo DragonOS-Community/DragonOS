@@ -698,10 +698,13 @@ impl TcpSocket {
                 self.update_events();
                 guard = self.inner.read();
             }
-            break match guard.as_ref().expect("Tcp inner::Inner is None") {
+            let state = guard.as_ref().expect("Tcp inner::Inner is None");
+            break match state {
                 inner::Inner::Established(established) => receive(established),
                 inner::Inner::Connecting(connecting) => {
-                    if let Some(err) = connecting.take_connect_error() {
+                    if let Some(err) =
+                        state.take_error(inner::ErrorConsumer::Receive, &self.disconnected_error)
+                    {
                         Err(err)
                     } else if connecting.is_connected() {
                         continue;
@@ -711,7 +714,10 @@ impl TcpSocket {
                         Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
                     }
                 }
-                inner::Inner::Init(_) | inner::Inner::Closed(_) => Err(SystemError::ENOTCONN),
+                inner::Inner::Init(_) | inner::Inner::Closed(_) => Err(self
+                    .disconnected_error
+                    .take()
+                    .unwrap_or(SystemError::ENOTCONN)),
                 _ => Err(SystemError::EINVAL),
             };
         };

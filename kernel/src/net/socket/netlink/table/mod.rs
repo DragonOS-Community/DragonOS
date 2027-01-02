@@ -19,7 +19,7 @@ use crate::{
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::fmt::Debug;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::any::Any;
 use hashbrown::HashMap;
@@ -458,9 +458,67 @@ pub struct NetlinkKobjectUeventProtocol;
 #[derive(Debug)]
 pub struct NetlinkNetfilterProtocol;
 
+type UeventTable = RwSem<ProtocolSocketTable<KobjectUeventMessage>>;
+
+// A netns may be released on its NAPI stack. Retain only weak table
+// references and reclaim expired entries on the next bind.
+static UNTAGGED_UEVENT_TABLES: RwSem<Vec<Weak<UeventTable>>> = RwSem::new(Vec::new());
+
+impl NetlinkKobjectUeventProtocol {
+    pub(crate) fn broadcast_untagged(message: KobjectUeventMessage) -> Result<(), SystemError> {
+        let tables = {
+            let registry = UNTAGGED_UEVENT_TABLES.read();
+            let mut tables = Vec::new();
+            tables
+                .try_reserve_exact(registry.len())
+                .map_err(|_| SystemError::ENOMEM)?;
+            tables.extend(registry.iter().filter_map(Weak::upgrade));
+            tables
+        };
+        // Snapshot each table separately. No registry or table lock may be
+        // held when enqueueing wakes a receiver or dispatches async signals.
+        let mut result = Ok(());
+        for table in tables {
+            let receivers = table.read().group_receivers(GroupIdSet::new(1), None);
+            match receivers {
+                Ok(receivers) => {
+                    for receiver in receivers {
+                        // A closed or congested listener cannot block its peers.
+                        let _ = receiver.enqueue_message(message.clone());
+                    }
+                }
+                Err(error) => result = Err(error),
+            }
+        }
+        result
+    }
+}
+
 impl SupportedNetlinkProtocol for NetlinkKobjectUeventProtocol {
     type Message = KobjectUeventMessage;
     type SocketState = ();
+
+    fn bind(
+        addr: &NetlinkSocketAddr,
+        receiver: MessageReceiver<Self::Message>,
+        netns: Arc<NetNamespace>,
+    ) -> Result<BoundHandle<Self::Message>, SystemError> {
+        use crate::process::namespace::user_namespace::INIT_USER_NAMESPACE;
+        let table = netns.netlink_socket_table().kobject_uevent();
+        // Linux uevent_net_init selects the netns owner, not the opener.
+        // Bind also covers sockets joining multicast group 1 later.
+        if Arc::ptr_eq(netns.user_ns(), &INIT_USER_NAMESPACE) {
+            let weak = Arc::downgrade(&table);
+            let mut registry = UNTAGGED_UEVENT_TABLES.write();
+            registry.retain(|entry| entry.strong_count() != 0);
+            if !registry.iter().any(|entry| entry.ptr_eq(&weak)) {
+                registry.try_reserve(1).map_err(|_| SystemError::ENOMEM)?;
+                registry.push(weak);
+            }
+        }
+        let mut sockets = table.write();
+        sockets.bind(table.clone(), addr, receiver)
+    }
 
     fn message_bytes(message: &Self::Message) -> &[u8] {
         message.as_bytes()

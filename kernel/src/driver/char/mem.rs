@@ -8,7 +8,6 @@
 use alloc::{
     string::{String, ToString},
     sync::{Arc, Weak},
-    vec::Vec,
 };
 use system_error::SystemError;
 use unified_init::macros::unified_init;
@@ -23,7 +22,9 @@ use crate::{
             driver::Driver,
             sys_dev_char_kobj, Device, DeviceCommonData, DeviceType, IdTable,
         },
-        kobject::{KObjType, KObject, KObjectCommonData, KObjectState, LockedKObjectState},
+        kobject::{
+            KObjType, KObject, KObjectCommonData, KObjectManager, KObjectState, LockedKObjectState,
+        },
         kset::KSet,
         subsys::SubSysPrivate,
     },
@@ -43,8 +44,7 @@ const MEM_DEVICES: &[(&str, u32)] = &[
     ("urandom", 9),
 ];
 
-static CLASS_MEM_INSTANCE: SpinLock<Option<Arc<MemClass>>> = SpinLock::new(None);
-static MEM_DEVICE_INSTANCES: SpinLock<Vec<Arc<MemDevice>>> = SpinLock::new(Vec::new());
+static CLASS_MEM_INSTANCE: SpinLock<Option<Arc<dyn Class>>> = SpinLock::new(None);
 
 /// `/sys/class/mem` class
 #[derive(Debug)]
@@ -56,12 +56,9 @@ impl MemClass {
     const NAME: &'static str = "mem";
 
     fn new() -> Arc<Self> {
-        let r = Arc::new(Self {
+        Arc::new(Self {
             subsystem: SubSysPrivate::new(Self::NAME.to_string(), None, None, &[]),
-        });
-        r.subsystem()
-            .set_class(Some(Arc::downgrade(&r) as Weak<dyn Class>));
-        r
+        })
     }
 }
 
@@ -75,7 +72,7 @@ impl Class for MemClass {
     }
 
     fn set_dev_kobj(&self, _kobj: Arc<dyn KObject>) {
-        unimplemented!("MemClass::set_dev_kobj");
+        // The mem class always uses the built-in character device directory.
     }
 
     fn subsystem(&self) -> &SubSysPrivate {
@@ -119,6 +116,10 @@ impl MemDevice {
 impl Device for MemDevice {
     fn dev_type(&self) -> DeviceType {
         DeviceType::Char
+    }
+
+    fn devnode_mode(&self) -> Option<u16> {
+        Some(0o666)
     }
 
     fn id_table(&self) -> IdTable {
@@ -236,19 +237,29 @@ impl KObject for MemDevice {
 
 #[unified_init(INITCALL_DEVICE)]
 pub fn mem_char_sysfs_init() -> Result<(), SystemError> {
-    let mem_class = MemClass::new();
-    class_manager().class_register(&(mem_class.clone() as Arc<dyn Class>))?;
-    *CLASS_MEM_INSTANCE.lock() = Some(mem_class.clone());
-
-    let mut registered = MEM_DEVICE_INSTANCES.lock();
+    let class: Arc<dyn Class> = MemClass::new();
+    class_manager().class_register(&class)?;
     for &(name, minor) in MEM_DEVICES {
-        let dev = MemDevice::new(name, minor);
-        let dyn_dev = dev.clone() as Arc<dyn Device>;
-        device_manager().device_default_initialize(&dyn_dev);
-        dev.set_class(Some(Arc::downgrade(&(mem_class.clone() as Arc<dyn Class>))));
-        device_manager().add_device(dyn_dev)?;
-        registered.push(dev);
+        let dev: Arc<dyn Device> = MemDevice::new(name, minor);
+        dev.set_class(Some(Arc::downgrade(&class)));
+        if let Err(error) = device_manager().register(dev.clone()) {
+            if dev.is_registered() {
+                // A failed add may have collided with an existing /sys/dev/char
+                // link. Remove only our directory. The private class and its
+                // remaining links are torn down below.
+                KObjectManager::remove_kobj(dev);
+            }
+            // Drop the class read guard before removal takes its write lock.
+            loop {
+                let last = class.subsystem().devices().last().cloned();
+                let Some(registered) = last else { break };
+                device_manager().remove(&registered);
+            }
+            class_manager().class_unregister(&class);
+            return Err(error);
+        }
     }
-
+    // The class already owns all registered devices via its subsystem.
+    *CLASS_MEM_INSTANCE.lock() = Some(class);
     Ok(())
 }

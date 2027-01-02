@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
+#include <initializer_list>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -1477,6 +1478,133 @@ TEST(RtnetlinkLinkSemantics, StaleSysfsAttributeFdFailsWithoutKernelPanic) {
         GTEST_SKIP() << "host cannot create and mount a network-namespace sysfs view";
     }
     EXPECT_EQ(result, 0);
+}
+
+TEST(SysfsUevent, MemoryDevicesExposeRelativeLinksAndColdplugProperties) {
+    constexpr struct {
+        const char* name;
+        int minor;
+    } devices[] = {{"null", 3}, {"zero", 5}, {"full", 7}, {"random", 8}, {"urandom", 9}};
+    for (const auto& dev : devices) {
+        const std::string path = std::string("/sys/class/mem/") + dev.name;
+        SCOPED_TRACE(path);
+        char buf[512];
+        const ssize_t len = readlink(path.c_str(), buf, sizeof(buf));
+        ASSERT_GT(len, 0) << strerror(errno);
+        EXPECT_EQ(std::string(buf, len), std::string("../../devices/virtual/mem/") + dev.name);
+
+        struct stat from_class {}, from_number {};
+        ASSERT_EQ(stat(path.c_str(), &from_class), 0);
+        ASSERT_EQ(stat(("/sys/dev/char/1:" + std::to_string(dev.minor)).c_str(), &from_number), 0);
+        EXPECT_EQ(from_class.st_ino, from_number.st_ino);
+        FdGuard attr(open((path + "/uevent").c_str(), O_RDONLY | O_CLOEXEC));
+        ASSERT_GE(attr.Get(), 0) << strerror(errno);
+        const ssize_t n = read(attr.Get(), buf, sizeof(buf));
+        ASSERT_GT(n, 0);
+        const std::string fields(buf, n);
+        EXPECT_NE(fields.find("MAJOR=1\n"), std::string::npos);
+        EXPECT_NE(fields.find("MINOR=" + std::to_string(dev.minor) + "\n"), std::string::npos);
+        EXPECT_NE(fields.find(std::string("DEVNAME=") + dev.name + "\n"), std::string::npos);
+        EXPECT_NE(fields.find("DEVMODE=0666\n"), std::string::npos);
+        EXPECT_EQ(fields.find("SYNTH_UUID="), std::string::npos);
+    }
+}
+
+TEST(SysfsUevent, UntaggedEventsReachOnlyInitialUserNamespaceOwnedNetworks) {
+    const int result = RunChild([]() -> int {
+        FdGuard mem(open("/sys/class/mem/null/uevent", O_WRONLY | O_CLOEXEC));
+        if (mem.Get() < 0) return 77;
+        FdGuard initial(OpenUeventSocket());
+        if (initial.Get() < 0) return 10;
+        if (unshare(CLONE_NEWNET) != 0) return 77;
+        FdGuard peer(OpenUeventSocket());
+        if (peer.Get() < 0) return 11;
+        if (unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0) return 77;
+        FdGuard nested(OpenUeventSocket());
+        if (nested.Get() < 0) return 12;
+
+        // Write through the original fd from a third netns. The kernel queues
+        // the multicast synchronously, so a nonblocking drain also checks for
+        // duplicate delivery without sleeping or relying on a negative timeout.
+        constexpr char event[] = "change 9bf15a8c-330d-4b21-a46c-c3db5904d055\n";
+        if (write(mem.Get(), event, sizeof(event) - 1) != sizeof(event) - 1) return 13;
+        auto count = [](int fd) {
+            std::array<unsigned char, 4096> buf {};
+            int matches = 0;
+            for (int i = 0; i < 64; ++i) {
+                const ssize_t n = recv(fd, buf.data(), buf.size(), MSG_DONTWAIT);
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return matches;
+                if (n <= 0) return -1;
+                if (UeventHasField(buf.data(), n, "DEVNAME=null") &&
+                    UeventHasField(buf.data(), n, "SYNTH_UUID=9bf15a8c-330d-4b21-a46c-c3db5904d055")) {
+                    ++matches;
+                }
+            }
+            return -1;
+        };
+        if (count(initial.Get()) != 1) return 14;
+        if (count(peer.Get()) != 1) return 15;
+        return count(nested.Get()) == 0 ? 0 : 16;
+    });
+    if (result == 77 && !IsDragonOS()) {
+        GTEST_SKIP() << "host cannot create the required network namespaces or write sysfs";
+    }
+    EXPECT_EQ(result, 0);
+}
+
+TEST(SysfsUevent, SyntheticEventsValidateArgumentsAndPreserveIdentity) {
+    FdGuard mem(open("/sys/class/mem/null/uevent", O_WRONLY | O_CLOEXEC));
+    if (mem.Get() < 0 && (errno == EROFS || errno == EACCES || errno == EPERM) && !IsDragonOS()) {
+        GTEST_SKIP() << "host does not allow sysfs event writes";
+    }
+    ASSERT_GE(mem.Get(), 0) << strerror(errno);
+    FdGuard net(open("/sys/class/net/lo/uevent", O_WRONLY | O_CLOEXEC));
+    ASSERT_GE(net.Get(), 0) << strerror(errno);
+    const auto index = FindIfindex("lo");
+    ASSERT_TRUE(index.has_value());
+    FdGuard listener(OpenUeventSocket());
+    ASSERT_GE(listener.Get(), 0) << strerror(errno);
+    for (const char* invalid : {"bad", " add", "add garbage", "change\n\n",
+                                "change 12345678-1234-1234-1234-123456789abc Key="}) {
+        ASSERT_EQ(write(mem.Get(), invalid, strlen(invalid)), -1) << invalid;
+        EXPECT_EQ(errno, EINVAL);
+    }
+
+    auto receive = [&](const char* device, std::initializer_list<std::string> expected) {
+        std::array<unsigned char, 4096> buf {};
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        for (int attempt = 0; attempt < 64; ++attempt) {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                end - std::chrono::steady_clock::now());
+            if (left.count() <= 0) break;
+            pollfd pfd {listener.Get(), POLLIN, 0};
+            ASSERT_GT(poll(&pfd, 1, static_cast<int>(left.count())), 0) << device;
+            sockaddr_nl sender {};
+            socklen_t size = sizeof(sender);
+            const ssize_t n = recvfrom(listener.Get(), buf.data(), buf.size(), MSG_DONTWAIT,
+                                       reinterpret_cast<sockaddr*>(&sender), &size);
+            ASSERT_GT(n, 0);
+            if (!UeventHasField(buf.data(), n, device)) continue;
+            EXPECT_EQ(sender.nl_pid, 0u);
+            EXPECT_TRUE(UeventHasField(buf.data(), n, "ACTION=change"));
+            EXPECT_TRUE(UeventHasNonemptyField(buf.data(), n, "SEQNUM="));
+            for (const auto& field : expected) {
+                EXPECT_TRUE(UeventHasField(buf.data(), n, field)) << field;
+            }
+            return;
+        }
+        FAIL() << "missing synthetic event for " << device;
+    };
+    constexpr char simple[] = "change\n";
+    ASSERT_EQ(write(mem.Get(), simple, sizeof(simple) - 1), sizeof(simple) - 1);
+    receive("DEVNAME=null", {"SUBSYSTEM=mem", "MAJOR=1", "MINOR=3", "DEVMODE=0666",
+                             "DEVPATH=/devices/virtual/mem/null", "SYNTH_UUID=0"});
+
+    constexpr char with_args[] = "change 12345678-1234-1234-1234-123456789abc Key=Value N=2\n";
+    ASSERT_EQ(write(net.Get(), with_args, sizeof(with_args) - 1), sizeof(with_args) - 1);
+    receive("INTERFACE=lo", {"SUBSYSTEM=net", "IFINDEX=" + std::to_string(*index),
+                             "SYNTH_UUID=12345678-1234-1234-1234-123456789abc",
+                             "SYNTH_ARG_Key=Value", "SYNTH_ARG_N=2"});
 }
 
 TEST(RtnetlinkLinkSemantics, MoveUeventIsDeliveredOnlyToOwningNetworkNamespace) {

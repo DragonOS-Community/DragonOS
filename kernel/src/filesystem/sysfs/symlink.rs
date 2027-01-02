@@ -1,7 +1,4 @@
-use alloc::{
-    string::{String, ToString},
-    sync::Arc,
-};
+use alloc::{string::String, sync::Arc};
 use log::warn;
 use system_error::SystemError;
 
@@ -104,14 +101,9 @@ impl SysFS {
     ) -> Result<(), SystemError> {
         let target_inode = target.inode().ok_or(SystemError::ENOENT)?;
 
-        // Match Linux fs/kernfs/symlink.c (kernfs_get_target_path): emit
-        // mount-independent relative symlinks so sysfs links work across
-        // alternate mount points, chroots, and userspace tools like udevtrigger.
-        let target_path = if let Some(target_parent) = target_inode.parent() {
-            self.child_relative_path(inode, &target_parent, &target_inode.name())?
-        } else {
-            "/sys".to_string() + &self.kernfs_path(&target_inode)
-        };
+        let target_parent = target_inode.parent().ok_or(SystemError::ENOENT)?;
+        let target_path =
+            self.child_relative_path(inode, &target_parent, &target_inode.try_name()?)?;
 
         let kn = inode.add_link(name.clone(), &target_inode, target_path);
         if kn.is_ok() {

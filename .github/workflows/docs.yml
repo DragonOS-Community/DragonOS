@@ -13,9 +13,14 @@ jobs:
   build-current-version:
     if: github.repository == 'DragonOS-Community/DragonOS'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     steps:
     - uses: actions/checkout@v4
+
+    - name: check Mermaid diagrams parse
+      uses: jasonworden/mermaid-lint-action@ffa53876a81c77e956ebc74e7062bae3bf782faa # v1.10.0
 
     - name: setup node
       uses: actions/setup-node@v4

@@ -591,7 +591,13 @@ impl IndexNode for TtyDevice {
         &self,
         metadata: &Metadata,
     ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
-        self.set_metadata_masked(metadata, SetMetadataMask::all())
+        // devpts initializes the device number and block size through this setter.
+        let mut guard = self.inner_write();
+        guard.metadata = Metadata {
+            write_hint: guard.metadata.write_hint.clone(),
+            ..metadata.clone()
+        };
+        Ok(())
     }
 
     fn set_metadata_masked(
@@ -1019,5 +1025,9 @@ mod tests {
             .unwrap();
         assert_eq!(tty.rw_hint(None), Some(3));
         assert_eq!(tty.metadata().unwrap().mode, snapshot.mode);
+        snapshot.raw_dev = DeviceNumber::new(Major::UNIX98_PTY_SLAVE_MAJOR, 1);
+        tty.set_metadata(&snapshot).unwrap();
+        assert_eq!(tty.metadata().unwrap().raw_dev, snapshot.raw_dev);
+        assert_eq!(tty.rw_hint(None), Some(3));
     }
 }

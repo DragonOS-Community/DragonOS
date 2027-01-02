@@ -113,9 +113,8 @@ impl ExecCredentials {
         let effective_root = root == Some(euid);
         // Linux handle_privileged_root: explicit file capabilities take
         // precedence for a setuid-root executable started by a non-root user.
-        if !old.securebits.contains(SecureBits::SECBIT_NOROOT)
-            && !(file_caps.is_some() && !real_root && effective_root)
-        {
+        let setuid_root_with_caps = file_caps.is_some() && !real_root && effective_root;
+        if !old.securebits.contains(SecureBits::SECBIT_NOROOT) && !setuid_root_with_caps {
             if real_root || effective_root {
                 permitted = old.cap_bset | old.cap_inheritable;
             }

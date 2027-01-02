@@ -414,36 +414,16 @@ fn try_configure_fs_context(
         state.phase = Phase::ReconfParams;
     }
     match cmd {
-        FsConfigCommand::SetFlag(key) => {
+        FsConfigCommand::SetFlag(key) | FsConfigCommand::SetString(key, _) => {
+            let value = match cmd {
+                FsConfigCommand::SetString(_, value) => Some(value.as_str()),
+                _ => None,
+            };
             if !matches!(state.phase, Phase::CreateParams | Phase::ReconfParams) {
                 return Err(SystemError::EBUSY.into());
             }
             if key == "source" {
-                return Err(SystemError::EINVAL.into());
-            }
-            if common_superblock_option(key, &mut state) {
-                return Ok(());
-            }
-            if state.phase == Phase::ReconfParams {
-                state
-                    .target
-                    .as_ref()
-                    .ok_or(SystemError::EINVAL)?
-                    .mount
-                    .inner_filesystem()
-                    .validate_reconfigure_parameter(key, None)?;
-            } else {
-                filesystem_maker(&context.fs_type)
-                    .ok_or(SystemError::ENODEV)?
-                    .validate_fsconfig_parameter(key, None)?;
-            }
-            append_legacy_option(&mut state, copy_parameter(key)?, None).map_err(Into::into)
-        }
-        FsConfigCommand::SetString(key, value) => {
-            if !matches!(state.phase, Phase::CreateParams | Phase::ReconfParams) {
-                return Err(SystemError::EBUSY.into());
-            }
-            if key == "source" {
+                let value = value.ok_or(SystemError::EINVAL)?;
                 if state.source.is_some() {
                     return Err(SystemError::EINVAL.into());
                 }
@@ -458,8 +438,7 @@ fn try_configure_fs_context(
             // backend and must not run a new-filesystem preparer.
             let prepared = if state.phase == Phase::CreateParams {
                 let maker = filesystem_maker(&context.fs_type).ok_or(SystemError::ENODEV)?;
-                maker.validate_fsconfig_parameter(key, Some(value))?;
-                maker.prepare_fsconfig_string(
+                maker.prepare_fsconfig_parameter(
                     key,
                     value,
                     state.prepared.as_ref(),
@@ -472,13 +451,13 @@ fn try_configure_fs_context(
                     .ok_or(SystemError::EINVAL)?
                     .mount
                     .inner_filesystem()
-                    .validate_reconfigure_parameter(key, Some(value))?;
+                    .validate_reconfigure_parameter(key, value)?;
                 None
             };
             append_legacy_option(
                 &mut state,
                 copy_parameter(key)?,
-                Some(copy_parameter(value)?),
+                value.map(copy_parameter).transpose()?,
             )?;
             state.prepared = prepared;
             Ok(())

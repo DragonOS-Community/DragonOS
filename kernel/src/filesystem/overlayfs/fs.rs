@@ -1141,12 +1141,15 @@ impl OverlayFS {
 impl MountableFileSystem for OverlayFS {
     const SUPPORTS_FSCONFIG_LEGACY_OPTIONS: bool = true;
 
-    fn prepare_fsconfig_string(
+    fn prepare_fsconfig_parameter(
         key: &str,
-        value: &str,
+        value: Option<&str>,
         previous: Option<&FsconfigPreparedData>,
         _owner: &crate::process::namespace::user_namespace::UserNamespace,
     ) -> Result<Option<FsconfigPreparedData>, crate::mm::allocation::MemoryAllocationError> {
+        let Some(value) = value else {
+            return Ok(previous.cloned());
+        };
         let mut paths = match previous {
             Some(previous) => previous
                 .downcast_ref::<OverlayFsconfigPaths>()

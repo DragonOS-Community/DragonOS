@@ -5,7 +5,7 @@ use crate::arch::interrupt::TrapFrame;
 use crate::arch::syscall::nr::SYS_RECVMSG;
 use crate::filesystem::vfs::iov::IoVecs;
 use crate::net::posix::MsgHdr;
-use crate::net::socket::PMSG;
+use crate::net::socket::Socket;
 use crate::syscall::table::{FormattedSyscallParam, Syscall};
 use crate::syscall::user_access::UserBufferWriter;
 use alloc::string::ToString;
@@ -96,8 +96,8 @@ pub(super) fn do_recvmsg(
     from_user: bool,
 ) -> Result<usize, SystemError> {
     // Keep the open file description alive across the (possibly blocking) receive.
-    let sock = SocketFdRef::from_fd(fd as i32)?;
-    do_recvmsg_with_sock(&sock, msg, flags, from_user, None).map(|(n, _)| n)
+    let sock = SocketFdRef::lookup(fd as i32)?;
+    do_recvmsg_with_sock(&sock, sock.socket()?, msg, flags, from_user, None).map(|(n, _)| n)
 }
 
 /// Receive one message, with the caller owning the socket handle.
@@ -106,6 +106,7 @@ pub(super) fn do_recvmsg(
 /// resolved exactly once even though several messages are received.
 pub(super) fn do_recvmsg_with_sock(
     sock: &SocketFdRef,
+    socket: &dyn Socket,
     msg: *mut MsgHdr,
     flags: u32,
     from_user: bool,
@@ -120,16 +121,7 @@ pub(super) fn do_recvmsg_with_sock(
     // Import the destination once; protocol owners scatter the selected payload.
     let iovs = IoVecs::from_user(kmsg.msg_iov, kmsg.msg_iovlen)?;
 
-    // Honor O_NONBLOCK set via fcntl(F_SETFL) by translating it to MSG_DONTWAIT.
-    // `PMSG` is imported rather than spelled `socket::PMSG`, matching the other
-    // recv/send syscalls and keeping the flag type distinguishable from the
-    // local socket handle bound below.
-    let socket = sock.socket()?;
-
-    let mut pmsg_flags = PMSG::from_bits_retain(flags);
-    if sock.is_nonblocking() {
-        pmsg_flags.insert(PMSG::DONTWAIT);
-    }
+    let pmsg_flags = sock.receive_flags(flags);
     // Every socket implements recv_msg. Repeating a protocol ENOSYS through
     // recv would lose its message flags and could perform a second receive.
     let recv_size = socket.recv_msg(&mut kmsg, pmsg_flags, &iovs, deadline)?;

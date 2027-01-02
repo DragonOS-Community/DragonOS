@@ -252,6 +252,9 @@ pub struct TcpSocketData {
     /// If SHUT_WR is requested while `cork_buf` still contains bytes that have not been
     /// handed to the underlying TCP stack, defer sending FIN until those bytes are flushed.
     pub(crate) send_fin_deferred: AtomicBool,
+    /// An extended error can outlive its connection. No active transport
+    /// owns a subsequent batch error while the socket is disconnected.
+    pub(super) disconnected_error: crate::net::socket::common::PendingError,
     pub(crate) nonblock: AtomicBool,
     pub(crate) wait_queue: WaitQueue,
     pub(crate) inode_id: InodeId,
@@ -339,6 +342,7 @@ impl TcpSocket {
             options,
             cork_buf: Mutex::new(super::io::CorkBuffer::default()),
             owner_file: Mutex::new(Weak::new()),
+            disconnected_error: Default::default(),
             error_queue: spin::Once::new(),
             recv_lock: Mutex::new(()),
             resize_lock: Mutex::new(()),

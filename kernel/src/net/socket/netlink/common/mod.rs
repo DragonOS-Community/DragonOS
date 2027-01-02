@@ -386,6 +386,14 @@ where
         NetlinkSocket::netns(self)
     }
 
+    fn take_hard_error(&self) -> Option<SystemError> {
+        self.receive_queue.take_error()
+    }
+
+    fn set_hard_error(&self, error: SystemError) {
+        self.receive_queue.set_error(error);
+    }
+
     fn fsnotify_watch_counter(&self) -> &AtomicUsize {
         &self.fsnotify_watches
     }

@@ -1,4 +1,5 @@
 use crate::mm::allocator::heap::{self, AllocationCharge};
+use crate::net::socket::common::PendingError;
 use crate::net::socket::inet::common::SocketDeviceBinding;
 use alloc::sync::Arc;
 use core::num::NonZeroU32;
@@ -165,6 +166,9 @@ pub(super) fn reset_error(state: tcp::State) -> SystemError {
 pub(super) fn transport_error(error: tcp::PendingError) -> SystemError {
     use tcp::{ErrorReason, NetworkError as N};
     match error.reason {
+        ErrorReason::Local(code) => {
+            SystemError::from_posix_errno(-i32::from(code)).unwrap_or(SystemError::EIO)
+        }
         ErrorReason::Reset => reset_error(error.state),
         ErrorReason::TimedOut => SystemError::ETIMEDOUT,
         ErrorReason::Network(reason) => match reason {
@@ -889,9 +893,13 @@ impl Connecting {
             return false;
         }
         let state = socket.state();
-        let reset_state = socket.pending_error().map(|error| error.state);
+        // A deferred receive error describes the syscall, not the handshake.
+        // Its saved state can also predate a successful retransmission.
+        let transport_failure = socket
+            .pending_error()
+            .filter(|error| !matches!(error.reason, tcp::ErrorReason::Local(_)));
         let completed = matches!(
-            reset_state.unwrap_or(state),
+            transport_failure.map_or(state, |error| error.state),
             tcp::State::Established
                 | tcp::State::CloseWait
                 | tcp::State::FinWait1
@@ -902,7 +910,7 @@ impl Connecting {
         );
         if completed {
             *result = ConnectResult::Connected;
-        } else if let Some(error) = socket.pending_error() {
+        } else if let Some(error) = transport_failure {
             *result = ConnectResult::failed(transport_error(error));
             return true;
         } else if !socket.is_open() {
@@ -959,7 +967,11 @@ impl Connecting {
                         events |= EPollEventType::EPOLLERR;
                     }
                 }
-                ConnectResult::Connecting => {}
+                ConnectResult::Connecting => {
+                    if socket.pending_error().is_some() {
+                        events |= EPollEventType::EPOLLERR;
+                    }
+                }
             }
             // A local readiness query may discover the failure before the
             // poller. Only a broadcast claims the terminal notification.
@@ -1001,16 +1013,12 @@ impl Connecting {
     /// handshake's transferred error. No second error owner is introduced.
     pub(super) fn consume_error_queue<R>(
         &self,
-        mut consume: impl FnMut(Option<SystemError>) -> Option<(Option<SystemError>, R)>,
+        consume: impl Fn() -> Option<(Option<SystemError>, R)>,
     ) -> Option<R> {
         self.with_mut(|socket| {
             let mut result = self.result.write();
             Self::refresh_result(socket, &mut result);
-            let previous = match &*result {
-                ConnectResult::Failed { error, .. } => error.clone(),
-                _ => socket.pending_error().map(transport_error),
-            };
-            let (next, value) = consume(previous)?;
+            let (next, value) = consume()?;
             socket.take_error();
             match &mut *result {
                 ConnectResult::Failed { error, .. } => *error = next,
@@ -1021,15 +1029,6 @@ impl Connecting {
                 }
             }
             Some(value)
-        })
-    }
-
-    /// A completed handshake must use the receive path, which drains data and
-    /// honors a received FIN before considering a pending reset.
-    pub fn take_connect_error(&self) -> Option<SystemError> {
-        self.with_observed_result(|_, result, _| match result {
-            ConnectResult::Failed { error, .. } => error.take(),
-            _ => None,
         })
     }
 
@@ -1980,15 +1979,47 @@ pub enum Inner {
     Closed(Closed),
 }
 
+pub(super) enum ErrorConsumer {
+    SocketOption,
+    BatchEntry,
+    Receive,
+}
+
 impl Inner {
+    /// Match the owner used by take_error and readiness after a failed handshake.
+    pub(super) fn set_hard_error(&self, error: SystemError, disconnected: &PendingError) {
+        let store = |socket: &mut tcp::Socket<'static>| {
+            socket.set_local_error((-error.to_posix_errno()) as u16);
+        };
+        if let Self::Connecting(conn) = self {
+            conn.with_mut(|socket| {
+                let mut result = conn.result.write();
+                Connecting::refresh_result(socket, &mut result);
+                if let ConnectResult::Failed { error: slot, .. } = &mut *result {
+                    *slot = Some(error.clone());
+                } else {
+                    store(socket);
+                }
+            });
+        } else if let Self::Established(stream) = self {
+            stream.with_mut(store);
+        } else {
+            disconnected.set(error);
+        }
+    }
+
     /// Consume a hard error first. Only SO_ERROR can consume a soft error.
     /// Keep the transport locked across both checks. A mutable borrow marks
     /// the slot due for output, so avoid it on an empty read.
-    pub(super) fn take_error(&self, include_soft: bool) -> Option<SystemError> {
+    pub(super) fn take_error(
+        &self,
+        consumer: ErrorConsumer,
+        disconnected: &PendingError,
+    ) -> Option<SystemError> {
         let (bound, handshake) = match self {
             Self::Connecting(conn) => (&conn.inner, Some(&conn.result)),
             Self::Established(stream) => (&stream.inner, None),
-            _ => return None,
+            _ => return disconnected.take(),
         };
         let mut sockets = bound.stack().sockets().lock();
         let handle = bound.handle();
@@ -1996,6 +2027,13 @@ impl Inner {
         let socket = sockets.get::<tcp::Socket>(handle);
         if let Some(result) = result.as_deref_mut() {
             let transferred = Connecting::observe_result(socket, result);
+            // Promotion can race a receive. Once connected, deliver queued
+            // data and FIN before allowing the stream to consume a reset.
+            if matches!(consumer, ErrorConsumer::Receive)
+                && matches!(result, ConnectResult::Connected)
+            {
+                return None;
+            }
             if let ConnectResult::Failed { error, .. } = result {
                 if error.is_some() {
                     if transferred {
@@ -2005,14 +2043,17 @@ impl Inner {
                 }
             }
         }
-        let stream = matches!(result.as_deref(), None | Some(ConnectResult::Connected));
-        if stream && socket.pending_error().is_some() {
+        // A failed handshake owns its error. Otherwise the transport slot
+        // remains consumable even while the handshake is still pending.
+        if !matches!(result.as_deref(), Some(ConnectResult::Failed { .. }))
+            && socket.pending_error().is_some()
+        {
             return sockets
                 .get_mut::<tcp::Socket>(handle)
                 .take_error()
                 .map(transport_error);
         }
-        if !include_soft || socket.soft_error().is_none() {
+        if !matches!(consumer, ErrorConsumer::SocketOption) || socket.soft_error().is_none() {
             return None;
         }
         let socket = sockets.get_mut::<tcp::Socket>(handle);

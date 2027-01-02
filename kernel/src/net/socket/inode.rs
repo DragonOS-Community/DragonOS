@@ -187,7 +187,21 @@ impl<T: Socket + 'static> IndexNode for T {
     ) -> Result<Option<usize>, crate::mm::allocation::MemoryAllocationError> {
         drop(data);
         let Some(address) = source.as_contiguous_address() else {
-            // A vector retains the existing single-record kernel fallback.
+            // Like sock_write_iter, pass the iterator to the protocol so
+            // writev and sendmsg share admission and record boundaries.
+            if let Some(iovs) = source.full_iovs(len) {
+                let msg = super::SendMessage {
+                    iovs,
+                    destination: None,
+                    control: &[],
+                };
+                return self
+                    .send_msg(msg, super::PMSG::empty())
+                    .map(Some)
+                    .map_err(Into::into);
+            }
+            // The VFS fallback copies only the admitted prefix.
+            self.prepare_user_send(len, None)?;
             return Ok(None);
         };
         let reader = UserBufferReader::new(address.data() as *const u8, source.len(), true)?;

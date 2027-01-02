@@ -58,6 +58,13 @@ impl TcpSocket {
         events
     }
 
+    fn publish_disconnected_events(&self, mut events: EP) {
+        if self.disconnected_error.is_pending() {
+            events |= EP::EPOLLERR;
+        }
+        self.publish_events(events);
+    }
+
     fn refresh_events(&self, broadcast: bool) -> Refresh {
         self.retry_cork_flush();
 
@@ -107,14 +114,13 @@ impl TcpSocket {
                 }
                 // A poll snapshot can outlive a failed attempt. The initial
                 // HUP is a level, not a new event on unrelated traffic.
-                self.publish_events(events);
+                self.publish_disconnected_events(events);
                 Refresh::plain(TcpPoll::WaitersOnly)
             }
             Some(inner::Inner::Closed(_)) => {
-                // No transport remains. Only the queue can still report an error.
                 let mut events = EP::from_bits_truncate(self.do_poll() as u32);
                 events.remove(EP::EPOLLERR);
-                self.publish_events(events | EP::EPOLLHUP);
+                self.publish_disconnected_events(events | EP::EPOLLHUP);
                 Refresh::plain(TcpPoll::Notify)
             }
             // Promotion or listener maintenance dropped the original read
@@ -128,17 +134,19 @@ impl TcpSocket {
         }
     }
 
-    /// Normal receive must not wake repeatedly for an extended error queue:
-    /// MSG_ERRQUEUE owns that queue, while transport errors still wake recv.
-    pub(super) fn recv_wait_ready(&self) -> bool {
-        let events = self.check_io_event();
-        if events.intersects(EP::EPOLLIN | EP::EPOLLHUP | EP::EPOLLRDHUP) {
-            return true;
-        }
+    // EPOLLERR also describes the extended error queue. Only a pending
+    // transport error can stop ordinary stream I/O.
+    pub(super) fn stream_error_ready(&self, events: EP) -> bool {
         events.contains(EP::EPOLLERR)
             && self.inner.read().as_ref().is_some_and(|inner| {
                 inner.with_socket(|socket| socket.pending_error().is_some()) == Some(true)
             })
+    }
+
+    pub(super) fn recv_wait_ready(&self) -> bool {
+        let events = self.check_io_event();
+        events.intersects(EP::EPOLLIN | EP::EPOLLHUP | EP::EPOLLRDHUP)
+            || self.stream_error_ready(events)
     }
 
     #[inline]

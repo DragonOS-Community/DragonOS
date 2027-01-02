@@ -689,6 +689,8 @@ impl TcpSocket {
         };
         match init.connect(remote, self, registration) {
             Ok(connecting) => {
+                // tcp_connect_init clears sk_err when starting a new open.
+                self.disconnected_error.take();
                 *state = Some(inner::Inner::Connecting(connecting));
                 Ok(())
             }

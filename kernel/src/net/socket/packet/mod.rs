@@ -102,6 +102,7 @@ pub struct PacketSocket {
     pub(super) bind_lock: Mutex<()>,
     pub(super) bound_iface: RwSem<Option<Arc<dyn Iface>>>,
     pub(super) rx_buffer: Mutex<VecDeque<ReceivedPacket>>,
+    pending_error: crate::net::socket::common::PendingError,
     pub(super) rx_buffer_bytes: AtomicUsize,
     pub(super) send_buffer_bytes: AtomicUsize,
     pub(super) recv_buffer_bytes: AtomicUsize,
@@ -158,6 +159,7 @@ impl PacketSocket {
             bind_lock: Mutex::new(()),
             bound_iface: RwSem::new(None),
             rx_buffer: Mutex::new(VecDeque::new()),
+            pending_error: Default::default(),
             rx_buffer_bytes: AtomicUsize::new(0),
             send_buffer_bytes: AtomicUsize::new(DEFAULT_TX_BUFFER_SIZE),
             recv_buffer_bytes: AtomicUsize::new(DEFAULT_RX_BUFFER_SIZE),
@@ -320,6 +322,14 @@ impl Socket for PacketSocket {
         PacketSocket::netns(self)
     }
 
+    fn take_hard_error(&self) -> Option<SystemError> {
+        self.pending_error.take()
+    }
+
+    fn set_hard_error(&self, error: SystemError) {
+        self.pending_error.set(error);
+    }
+
     fn fsnotify_watch_counter(&self) -> &AtomicUsize {
         &self.fsnotify_watches
     }
@@ -348,12 +358,8 @@ impl Socket for PacketSocket {
     fn send_to(&self, b: &[u8], f: PMSG, a: Endpoint) -> Result<usize, SystemError> {
         self.send_endpoint(b, f, a)
     }
-    fn validate_send_buffer_len(
-        &self,
-        len: usize,
-        address: Option<&Endpoint>,
-    ) -> Result<(), SystemError> {
-        self.validate_packet_send_len(len, address)
+    fn prepare_user_send(&self, len: usize, address: Option<&Endpoint>) -> Result<(), SystemError> {
+        self.prepare_packet_user_send(len, address)
     }
     fn send_user_buffer(
         &self,

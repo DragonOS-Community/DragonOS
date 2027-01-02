@@ -80,9 +80,17 @@ impl Syscall for SysRecvmmsgHandle {
 
         // One handle for the whole batch: the descriptor is resolved once and
         // the socket stays alive across every (possibly blocking) receive.
-        let sock = SocketFdRef::from_fd(fd as i32)?;
-        if vlen == 0 {
-            return Ok(0);
+        let sock = SocketFdRef::lookup(fd as i32)?;
+        let socket = sock.socket()?;
+        // Linux checks sk_err before even a zero-length batch.
+        if flags & PMSG::ERRQUEUE.bits() == 0 {
+            if let Some(error) = socket.take_hard_error() {
+                return Err(error);
+            }
+        } else if vlen == 0 {
+            // Linux 6.6 do_recvmmsg retains sockfd_lookup_light's EBADF
+            // when neither sock_error nor a receive replaces the result.
+            return Err(SystemError::EBADF);
         }
 
         let wait_for_one = flags & PMSG::WAITFORONE.bits() != 0;
@@ -94,6 +102,7 @@ impl Syscall for SysRecvmmsgHandle {
             let entry = msgvec.wrapping_add(i);
             let result = super::sys_recvmsg::do_recvmsg_with_sock(
                 &sock,
+                socket,
                 entry.cast(),
                 this_flags,
                 frame.is_from_user(),
@@ -121,7 +130,11 @@ impl Syscall for SysRecvmmsgHandle {
                     }
                 }
                 Err(error) if received == 0 => return Err(error),
-                Err(_) => break,
+                Err(SystemError::EAGAIN_OR_EWOULDBLOCK) => break,
+                Err(error) => {
+                    socket.set_hard_error(error);
+                    break;
+                }
             }
         }
 

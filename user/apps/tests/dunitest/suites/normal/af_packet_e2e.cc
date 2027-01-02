@@ -26,6 +26,7 @@
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/uio.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <cstddef>
@@ -691,6 +692,62 @@ TEST(AfPacketE2E, RecvmsgIovecScatter) {
     }
 
     EXPECT_TRUE(ValidateSll(&from, joined, n));
+}
+
+TEST(AfPacketE2E, DeferredBatchErrorStopsPacketSendOnce) {
+    const auto name = DiscoverIfname();
+    const int index = ProbeIfindex(name);
+    if (index < 0) GTEST_SKIP() << "No usable NIC";
+    uint8_t mac[6];
+    FdGuard tx(MakeBoundRaw(name, index, mac));
+    ASSERT_GE(tx.Get(), 0);
+    uint8_t frame[kArpFrameLen];
+    BuildArpRequest(frame, mac);
+    sockaddr_ll dst{};
+    MakeDstLL(&dst, index, frame);
+    for (int type : {SOCK_RAW, SOCK_DGRAM}) {
+        SCOPED_TRACE(type);
+        FdGuard fd(socket(AF_PACKET, type, htons(ETH_P_ALL)));
+        ASSERT_GE(fd.Get(), 0);
+        Stimulate(tx.Get(), index, mac);
+        mmsghdr batch[2]{};
+        batch[1].msg_hdr.msg_iovlen = 1025;
+        const int count = recvmmsg(fd.Get(), batch, 2, MSG_DONTWAIT, nullptr);
+        if (count < 0 && errno == EAGAIN) GTEST_SKIP() << "No incoming frames";
+        ASSERT_EQ(1, count);
+        const int offset = type == SOCK_RAW ? 0 : kEthHdrLen;
+        auto transmit = [&] {
+            return sendto(fd.Get(), frame + offset, sizeof(frame) - offset, 0,
+                          reinterpret_cast<sockaddr*>(&dst), sizeof(dst));
+        };
+        EXPECT_EQ(-1, transmit());
+        EXPECT_EQ(EMSGSIZE, errno);
+        EXPECT_EQ(kArpFrameLen - offset, transmit());
+
+        // Blocking dequeue must propagate an error rather than treating it
+        // as an empty queue, even if additional frames are already queued.
+        Stimulate(tx.Get(), index, mac);
+        ASSERT_EQ(1, recvmmsg(fd.Get(), batch, 2, MSG_DONTWAIT, nullptr));
+        timeval timeout{1, 0};
+        ASSERT_EQ(0, setsockopt(fd.Get(), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
+        char byte;
+        EXPECT_EQ(-1, recv(fd.Get(), &byte, 1, 0));
+        EXPECT_EQ(EMSGSIZE, errno);
+    }
+    FdGuard bound(MakeBoundRaw(name, index, mac));
+    ASSERT_GE(bound.Get(), 0);
+    Stimulate(tx.Get(), index, mac);
+    mmsghdr batch[2]{};
+    batch[1].msg_hdr.msg_iovlen = 1025;
+    ASSERT_EQ(1, recvmmsg(bound.Get(), batch, 2, MSG_DONTWAIT, nullptr));
+    void* page = mmap(nullptr, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(MAP_FAILED, page);
+    iovec parts[] = {{page, kEthHdrLen}, {page, kArpFrameLen - kEthHdrLen}};
+    EXPECT_EQ(-1, writev(bound.Get(), parts, 2));
+    EXPECT_EQ(EMSGSIZE, errno);
+    EXPECT_EQ(-1, writev(bound.Get(), parts, 2));
+    EXPECT_EQ(EFAULT, errno);
+    munmap(page, 4096);
 }
 
 // ===== Test 5: SOCK_DGRAM send/receive (kernel constructs Ethernet header) =====

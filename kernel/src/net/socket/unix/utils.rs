@@ -29,6 +29,52 @@ pub const SCM_CREDENTIALS: i32 = 2;
 /// MSG_CTRUNC - control data truncated.
 pub const MSG_CTRUNC: i32 = 0x8;
 
+/// Resolve UNIX ancillary data from the immutable sendmsg snapshot.
+/// Never allocate temporary descriptor arrays or read user pages under the
+/// descriptor table lock.
+pub(super) fn parse_send_control(
+    mut bytes: &[u8],
+) -> Result<(alloc::vec::Vec<Arc<File>>, bool), SystemError> {
+    const HEADER: usize = size_of::<Cmsghdr>();
+    const SCM_MAX_FD: usize = 253;
+    let mut files = alloc::vec::Vec::new();
+    let mut credentials = false;
+    while bytes.len() >= HEADER {
+        // SAFETY: the snapshot contains a full header of integer fields.
+        let hdr = unsafe { bytes.as_ptr().cast::<Cmsghdr>().read_unaligned() };
+        if !(HEADER..=bytes.len()).contains(&hdr.cmsg_len) {
+            return Err(SystemError::EINVAL);
+        }
+        if hdr.cmsg_level == SOL_SOCKET {
+            let data = &bytes[HEADER..hdr.cmsg_len];
+            match hdr.cmsg_type {
+                SCM_RIGHTS => {
+                    let (fds, _) = data.as_chunks::<4>();
+                    if files.len() + fds.len() > SCM_MAX_FD {
+                        return Err(SystemError::EINVAL);
+                    }
+                    files
+                        .try_reserve_exact(fds.len())
+                        .map_err(|_| SystemError::ENOMEM)?;
+                    let table = ProcessManager::current_pcb().fd_table();
+                    let table = table.read();
+                    for fd in fds {
+                        files.push(
+                            table
+                                .get_file_by_fd(i32::from_ne_bytes(*fd))
+                                .ok_or(SystemError::EBADF)?,
+                        );
+                    }
+                }
+                SCM_CREDENTIALS if data.len() == size_of::<super::UCred>() => credentials = true,
+                _ => return Err(SystemError::EINVAL),
+            }
+        }
+        bytes = bytes.get(cmsg_align(hdr.cmsg_len)..).unwrap_or_default();
+    }
+    Ok((files, credentials))
+}
+
 /// Aligns a length to the alignment requirement for ancillary messages.
 pub fn cmsg_align(len: usize) -> usize {
     let align = size_of::<usize>();

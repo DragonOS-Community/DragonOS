@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <thread>
 #include <vector>
@@ -48,7 +49,7 @@ class UnixScmRights : public testing::TestWithParam<int> {};
 // available >= 0 exhausts the fd table, then frees precisely that many slots.
 void ReceiveRights(int type, size_t capacity, int expected, bool cloexec,
                    int available = -1, int fault_after = -1, bool header_fault = false,
-                   bool passcred = false) {
+                   bool passcred = false, bool block_send = false) {
     int sockets[2];
     ASSERT_EQ(socketpair(AF_UNIX, type, 0, sockets), 0);
     if (passcred) {
@@ -73,7 +74,34 @@ void ReceiveRights(int type, size_t capacity, int expected, bool cloexec,
     header->cmsg_len = CMSG_LEN(kSentFds * sizeof(int));
     const int sent_fds[kSentFds] = {source, source, source};
     std::memcpy(CMSG_DATA(header), sent_fds, sizeof(sent_fds));
-    ASSERT_EQ(sendmsg(sockets[0], &sent, 0), static_cast<ssize_t>(sizeof(kPayload)));
+    if (block_send) {
+        int size = 8192;
+        timeval timeout{2, 0};
+        ASSERT_EQ(0, setsockopt(sockets[0], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)));
+        ASSERT_EQ(0, setsockopt(sockets[0], SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)));
+        char filler[1024]{};
+        int queued = 0;
+        while (send(sockets[0], filler, sizeof(filler), MSG_DONTWAIT) == sizeof(filler)) {
+            ++queued;
+        }
+        ASSERT_EQ(EAGAIN, errno);
+        ASSERT_GT(queued, 0);
+        std::atomic<bool> started{false};
+        ssize_t result = -1;
+        std::thread writer([&] {
+            started.store(true);
+            result = sendmsg(sockets[0], &sent, 0);
+        });
+        while (!started.load()) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        for (int i = 0; i < queued; ++i) {
+            EXPECT_EQ(sizeof(filler), recv(sockets[1], filler, sizeof(filler), MSG_DONTWAIT));
+        }
+        writer.join();
+        ASSERT_EQ(static_cast<ssize_t>(sizeof(kPayload)), result);
+    } else {
+        ASSERT_EQ(sendmsg(sockets[0], &sent, 0), static_cast<ssize_t>(sizeof(kPayload)));
+    }
 
     // Filling after send avoids testing sender-side in-flight limits instead.
     if (available >= 0) {
@@ -200,6 +228,42 @@ void ReceiveRights(int type, size_t capacity, int expected, bool cloexec,
     close(source);
     close(sockets[0]);
     close(sockets[1]);
+}
+
+TEST(UnixDatagramRights, ControlSnapshotHonorsDescriptorLimit) {
+    InChild([] {
+        int pair[2];
+        ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_DGRAM, 0, pair));
+        const int fd = open("/dev/null", O_RDONLY);
+        ASSERT_GE(fd, 0);
+        constexpr size_t limit = 253;
+        alignas(cmsghdr) char control[CMSG_SPACE((limit + 1) * sizeof(int))]{};
+        char data = 'x';
+        iovec part{&data, 1};
+        msghdr msg{};
+        msg.msg_iov = &part;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control;
+        msg.msg_controllen = sizeof(control);
+        auto* hdr = CMSG_FIRSTHDR(&msg);
+        hdr->cmsg_level = SOL_SOCKET;
+        hdr->cmsg_type = SCM_RIGHTS;
+        hdr->cmsg_len = CMSG_LEN((limit + 1) * sizeof(int));
+        for (size_t i = 0; i <= limit; ++i)
+            std::memcpy(CMSG_DATA(hdr) + i * sizeof(fd), &fd, sizeof(fd));
+        EXPECT_EQ(-1, sendmsg(pair[0], &msg, MSG_DONTWAIT));
+        EXPECT_EQ(EINVAL, errno);
+        hdr->cmsg_len = CMSG_LEN(limit * sizeof(int));
+        ASSERT_EQ(1, sendmsg(pair[0], &msg, MSG_DONTWAIT));
+        ASSERT_EQ(1, recv(pair[1], &data, 1, MSG_DONTWAIT));
+        EXPECT_EQ(-1, recv(pair[1], &data, 1, MSG_DONTWAIT));
+        EXPECT_EQ(EAGAIN, errno);
+    });
+}
+
+TEST(UnixDatagramRights, BlockedSendPreservesRecordAndDescriptors) {
+    InChild([] { ReceiveRights(SOCK_DGRAM, CMSG_SPACE(kSentFds * sizeof(int)), kSentFds,
+                              false, -1, -1, false, false, true); });
 }
 
 TEST_P(UnixScmRights, CompleteAndCloexec) {

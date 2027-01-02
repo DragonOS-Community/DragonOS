@@ -555,18 +555,6 @@ impl RawSocket {
         Ok((len, Endpoint::ip(source)))
     }
 
-    pub fn validate_sendto_addr(
-        &self,
-        addr: *const crate::net::posix::SockAddr,
-        addrlen: u32,
-    ) -> Result<(), SystemError> {
-        // Linux also accepts RFC2133's 24-byte layout without a scope tail.
-        if !addr.is_null() && self.is_ipv6() && addrlen < 24 {
-            return Err(SystemError::EINVAL);
-        }
-        Ok(())
-    }
-
     pub fn recv(
         &self,
         buffer: &mut [u8],

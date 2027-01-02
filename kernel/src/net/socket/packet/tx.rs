@@ -90,6 +90,11 @@ impl PacketSocket {
             return Err(SystemError::EMSGSIZE);
         }
 
+        // packet_alloc_skb checks sk_err after destination and coarse MTU
+        // validation, before copying the frame or handing it to the device.
+        if let Some(error) = self.pending_error.take() {
+            return Err(error);
+        }
         Ok(PreparedPacketSend { iface, kind })
     }
 
@@ -158,7 +163,7 @@ impl PacketSocket {
         self.finish_send(prepared, buf)
     }
 
-    pub(super) fn validate_packet_send_len(
+    pub(super) fn prepare_packet_user_send(
         &self,
         len: usize,
         address: Option<&Endpoint>,

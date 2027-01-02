@@ -107,6 +107,9 @@ impl PacketSocket {
     pub(super) fn packet_io_event(&self) -> EPollEventType {
         use crate::filesystem::epoll::EPollEventType as E;
         let mut out = E::empty();
+        if self.pending_error.is_pending() {
+            out.insert(E::EPOLLERR);
+        }
         if self.can_recv() {
             out.insert(E::EPOLLIN | E::EPOLLRDNORM);
         }

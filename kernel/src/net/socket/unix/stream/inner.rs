@@ -3,7 +3,7 @@ use crate::filesystem::vfs::{file::File, InodeMode};
 use crate::libs::mutex::Mutex;
 use crate::libs::rwsem::RwSem;
 use crate::libs::wait_queue::WaitQueue;
-use crate::net::socket::common::{ShutdownBit, ShutdownState};
+use crate::net::socket::common::{PendingError, ShutdownBit, ShutdownState};
 use crate::net::socket::endpoint::Endpoint;
 use crate::net::socket::recv_buffer::{ReceiveAttempt, RecvBuffer};
 use crate::net::socket::unix::ring_buffer::{RbConsumer, RbProducer, RingBuffer};
@@ -275,12 +275,11 @@ impl Connected {
         self.reader.lock().capacity()
     }
 
-    pub(super) fn set_connreset_to_peer(&self) {
-        self.writer.lock().set_connreset_pending();
-    }
-
-    pub(super) fn take_connreset_from_peer(&self) -> bool {
-        self.reader.lock().take_connreset_pending()
+    pub(super) fn check_stream_send_error(&self, error: &PendingError) -> Result<(), SystemError> {
+        if self.send_closed(&self.writer.lock()) {
+            return Err(SystemError::EPIPE);
+        }
+        error.take().map_or(Ok(()), Err)
     }
 
     /// Snapshot send readiness under one writer lock. `closed` is reported
@@ -294,6 +293,7 @@ impl Connected {
 
     pub(super) fn try_send(
         &self,
+        pending_error: &PendingError,
         buf: &[u8],
         is_seqpacket: bool,
         sndbuf_limit: usize,
@@ -314,6 +314,10 @@ impl Connected {
             return Err(SystemError::EPIPE);
         }
 
+        // A hard error can arrive while a sender waits for space.
+        if let Some(error) = pending_error.take() {
+            return Err(error);
+        }
         let queued = guard.len();
         let start = guard.tail();
 
@@ -351,13 +355,19 @@ impl Connected {
 
     pub(super) fn try_recv_stream(
         &self,
+        pending_error: &PendingError,
         buf: &mut [u8],
         peek: bool,
     ) -> Result<StreamReadOutcome<usize>, SystemError> {
         let mut guard = self.reader.lock();
         let available = guard.len();
         if available == 0 {
-            return if guard.is_read_shutdown() {
+            // Acquire shutdown before checking for a reset published before EOF.
+            let closed = guard.is_read_shutdown();
+            if let Some(error) = pending_error.take() {
+                return Err(error);
+            }
+            return if closed {
                 Ok(StreamReadOutcome::Eof)
             } else {
                 Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
@@ -381,6 +391,7 @@ impl Connected {
     /// after the protected copy succeeds.
     pub fn try_recv_to_user(
         &self,
+        pending_error: &PendingError,
         out: &mut crate::syscall::user_buffer::UserBuffer<'_>,
         is_seqpacket: bool,
         flags: crate::net::socket::PMSG,
@@ -431,7 +442,11 @@ impl Connected {
 
         let available = guard.len();
         if available == 0 {
-            if guard.is_read_shutdown() {
+            let closed = guard.is_read_shutdown();
+            if let Some(error) = pending_error.take() {
+                return Err(error);
+            }
+            if closed {
                 return Ok(0);
             }
             return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
@@ -649,7 +664,8 @@ impl Connected {
     }
 
     pub(super) fn recv_closed(&self) -> bool {
-        self.reader.lock().is_read_shutdown()
+        let reader = self.reader.lock();
+        reader.is_read_shutdown()
     }
 
     #[allow(dead_code)]
@@ -673,6 +689,7 @@ impl Connected {
 
     pub(super) fn try_recv_stream_recvmsg_meta(
         &self,
+        pending_error: &PendingError,
         out: &mut crate::syscall::user_buffer::UserBuffer<'_>,
         peek: bool,
         want_creds: bool,
@@ -681,7 +698,11 @@ impl Connected {
 
         let avail_len = guard.len();
         if avail_len == 0 {
-            if guard.is_read_shutdown() {
+            let closed = guard.is_read_shutdown();
+            if let Some(error) = pending_error.take() {
+                return Err(error);
+            }
+            if closed {
                 return Ok(StreamReadOutcome::Eof);
             }
             return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
@@ -722,9 +743,6 @@ impl Connected {
         let mut events = EPollEventType::empty();
 
         let reader = self.reader.lock();
-        if reader.has_connreset_pending() {
-            events |= EPollEventType::EPOLLERR;
-        }
 
         let has_data = !reader.is_empty();
         let recv_shutdown = reader.is_read_shutdown();

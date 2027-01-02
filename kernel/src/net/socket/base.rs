@@ -40,8 +40,7 @@ pub struct SocketMmapLayout {
 pub struct SendMessage<'a> {
     pub iovs: &'a crate::syscall::iov::IoVecs,
     pub destination: Option<Endpoint>,
-    pub msg_control: usize,
-    pub msg_controllen: usize,
+    pub control: &'a [u8],
 }
 
 impl SendMessage<'_> {
@@ -255,15 +254,21 @@ pub trait Socket: PollableInode + IndexNode {
     /// # `send_msg`
     fn send_msg(&self, msg: SendMessage<'_>, flags: PMSG) -> Result<usize, SystemError>;
 
+    /// Share the protocol's hard error with regular I/O and SO_ERROR.
+    /// Neither operation consumes soft errors or the extended error queue.
+    fn take_hard_error(&self) -> Option<SystemError>;
+    fn set_hard_error(&self, error: SystemError);
+
     /// # `send_to`
     fn send_to(&self, buffer: &[u8], flags: PMSG, address: Endpoint) -> Result<usize, SystemError>;
 
-    /// Validate a send buffer length before copying the user payload.
+    /// Admit a user send before payload copying. Protocols may consume
+    /// pending errors here, so this is not a side-effect-free size query.
     ///
     /// Message-oriented sockets should reject impossible message sizes here so
     /// syscall code does not allocate a kernel buffer that the socket will later
     /// reject as `EMSGSIZE`.
-    fn validate_send_buffer_len(
+    fn prepare_user_send(
         &self,
         _len: usize,
         _address: Option<&Endpoint>,
@@ -283,7 +288,7 @@ pub trait Socket: PollableInode + IndexNode {
         flags: PMSG,
         address: Option<Endpoint>,
     ) -> Result<usize, SystemError> {
-        self.validate_send_buffer_len(len, address.as_ref())?;
+        self.prepare_user_send(len, address.as_ref())?;
 
         let data = copy_user_buffer_to_vec(reader, len)?;
         if let Some(endpoint) = address {

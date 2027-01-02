@@ -6,10 +6,12 @@
 #include <atomic>
 #include <thread>
 #include <vector>
+#include <utility>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <chrono>
 #include <unistd.h>
 
@@ -100,6 +102,10 @@ TEST_F(MessageBatch, LaterLengthFaultCountsOnlyReportedReceives) {
     EXPECT_EQ(1, recvmmsg(pair_[1], batch_, 2, MSG_DONTWAIT, nullptr));
     EXPECT_EQ(1U, batch_[0].msg_len);
     EXPECT_EQ(0, memcmp(data, "ab", 2));
+    int error = 0;
+    socklen_t length = sizeof(error);
+    ASSERT_EQ(0, getsockopt(pair_[1], SOL_SOCKET, SO_ERROR, &error, &length));
+    EXPECT_EQ(EFAULT, error);
 }
 
 TEST_F(MessageBatch, CountAndTimeoutFollowTheNativeAbi) {
@@ -115,6 +121,8 @@ TEST_F(MessageBatch, CountAndTimeoutFollowTheNativeAbi) {
     EXPECT_EQ(1, recvmmsg(pair_[1], messages, 2, MSG_DONTWAIT, &zero));
     // A large receive count does not require an array-wide preflight.
     EXPECT_EQ(1, syscall(SYS_recvmmsg, pair_[1], messages, 1025, MSG_DONTWAIT, nullptr));
+    // An empty queue after progress must not leave EAGAIN pending.
+    EXPECT_EQ(0, recvmmsg(pair_[1], nullptr, 0, 0, nullptr));
 }
 
 TEST_F(MessageBatch, TimeoutDoesNotImplyWaitForOne) {
@@ -236,6 +244,318 @@ class RecvmsgRecordBuffer : public testing::TestWithParam<int> {
     int descriptors_[2] = {-1, -1};
     void* memory_ = MAP_FAILED;
 };
+void DeferBatchError(int sender, int receiver) {
+    ASSERT_EQ(1, send(sender, "x", 1, 0));
+    pollfd ready{receiver, POLLIN, 0};
+    ASSERT_EQ(1, poll(&ready, 1, 2000));
+    char byte = 0;
+    iovec part{&byte, 1};
+    mmsghdr batch[2]{};
+    batch[0].msg_hdr.msg_iov = &part;
+    batch[0].msg_hdr.msg_iovlen = 1;
+    batch[1].msg_hdr.msg_iovlen = 1025;
+    ASSERT_EQ(1, recvmmsg(receiver, batch, 2, MSG_DONTWAIT, nullptr));
+    EXPECT_EQ('x', byte);
+}
+
+TEST_P(RecvmsgRecordBuffer, DeferredBatchErrorIsSharedAndConsumedOnce) {
+    const int fd = descriptors_[1];
+    ASSERT_NO_FATAL_FAILURE(DeferBatchError(descriptors_[0], fd));
+    pollfd ready{fd, 0, 0};
+    EXPECT_EQ(1, poll(&ready, 1, 0));
+    EXPECT_NE(0, ready.revents & POLLERR);
+    if (GetParam() >= 2) {
+        // Neither a missing destination nor an invalid address reaches
+        // the UDP send-buffer allocation that consumes the socket error.
+        EXPECT_EQ(-1, send(fd, "x", 1, MSG_NOSIGNAL));
+        EXPECT_EQ(EDESTADDRREQ, errno);
+        sockaddr_un wrong{};
+        wrong.sun_family = AF_UNIX;
+        EXPECT_EQ(-1, sendto(fd, "x", 1, 0, reinterpret_cast<sockaddr*>(&wrong), sizeof(wrong)));
+        EXPECT_EQ(GetParam() == 3 ? EINVAL : EAFNOSUPPORT, errno);
+    }
+    int alias = dup(fd);
+    ASSERT_GE(alias, 0);
+    int error = -1;
+    socklen_t length = sizeof(error);
+    EXPECT_EQ(0, getsockopt(alias, SOL_SOCKET, SO_ERROR, &error, &length));
+    close(alias);
+    EXPECT_EQ(EMSGSIZE, error);
+    EXPECT_EQ(0, poll(&ready, 1, 0));
+    EXPECT_EQ(0, getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length));
+    EXPECT_EQ(0, error);
+
+    if (GetParam() >= 2) {
+        sockaddr_storage peer{};
+        socklen_t size = sizeof(peer);
+        auto* address = reinterpret_cast<sockaddr*>(&peer);
+        ASSERT_EQ(0, getsockname(descriptors_[0], address, &size));
+        ASSERT_EQ(0, connect(fd, address, size));
+        ASSERT_NO_FATAL_FAILURE(DeferBatchError(descriptors_[0], fd));
+        ASSERT_EQ(0, shutdown(fd, SHUT_WR));
+        EXPECT_EQ(-1, send(fd, "x", 1, MSG_NOSIGNAL));
+        EXPECT_EQ(EMSGSIZE, errno);
+        EXPECT_EQ(-1, send(fd, "x", 1, MSG_NOSIGNAL));
+        EXPECT_EQ(EPIPE, errno);
+        EXPECT_EQ(0, getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length));
+        EXPECT_EQ(0, error);
+    }
+}
+
+TEST_F(MessageBatch, DeferredBatchErrorPrecedesCountButNotErrorQueue) {
+    ASSERT_NO_FATAL_FAILURE(DeferBatchError(pair_[0], pair_[1]));
+    EXPECT_EQ(-1, recvmmsg(pair_[1], nullptr, 0, MSG_ERRQUEUE, nullptr));
+    EXPECT_EQ(EBADF, errno);
+    EXPECT_EQ(-1, recvmmsg(pair_[1], nullptr, 0, 0, nullptr));
+    EXPECT_EQ(EMSGSIZE, errno);
+    EXPECT_EQ(0, recvmmsg(pair_[1], nullptr, 0, 0, nullptr));
+}
+
+TEST_F(MessageBatch, DeferredBatchErrorSurvivesWrongUnixAddressFamily) {
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    ASSERT_NO_FATAL_FAILURE(DeferBatchError(pair_[0], pair_[1]));
+    EXPECT_EQ(-1, sendto(pair_[1], "x", 1, 0, reinterpret_cast<sockaddr*>(&address),
+                         sizeof(address)));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(-1, recvmmsg(pair_[1], nullptr, 0, 0, nullptr));
+    EXPECT_EQ(EMSGSIZE, errno);
+}
+
+TEST_F(MessageBatch, DeferredBatchErrorPrecedesUnixDestinationLookup) {
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    memcpy(address.sun_path + 1, "batch-unbound", 13);
+    char byte = 'x';
+    iovec part{&byte, 1};
+    msghdr msg{};
+    msg.msg_name = &address;
+    msg.msg_namelen = sizeof(address);
+    msg.msg_iov = &part;
+    msg.msg_iovlen = 1;
+    ASSERT_NO_FATAL_FAILURE(DeferBatchError(pair_[0], pair_[1]));
+    EXPECT_EQ(-1, sendmsg(pair_[1], &msg, 0));
+    EXPECT_EQ(EMSGSIZE, errno);
+    EXPECT_EQ(1, send(pair_[1], &byte, 1, 0));
+}
+
+// Linux 6.6 checks the connected peer before allocating a datagram.
+TEST(ReceiveBatch, DeferredBatchErrorSurvivesMissingUnixPeer) {
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    memcpy(address.sun_path + 1, "batch-peer", 10);
+    int sender = socket(AF_UNIX, SOCK_DGRAM, 0);
+    int receiver = socket(AF_UNIX, SOCK_DGRAM, 0);
+    auto* target = reinterpret_cast<sockaddr*>(&address);
+    ASSERT_EQ(0, bind(receiver, target, sizeof(address)));
+    ASSERT_EQ(0, connect(sender, target, sizeof(address)));
+    char byte = 'x';
+    iovec part{&byte, 1};
+    msghdr msg{};
+    msg.msg_iov = &part;
+    msg.msg_iovlen = 1;
+    for (bool vectored : {false, true}) {
+        ASSERT_NO_FATAL_FAILURE(DeferBatchError(sender, receiver));
+        EXPECT_EQ(-1, vectored ? sendmsg(receiver, &msg, 0) : send(receiver, &byte, 1, 0));
+        EXPECT_EQ(ENOTCONN, errno);
+        EXPECT_EQ(-1, recvmmsg(receiver, nullptr, 0, 0, nullptr));
+        EXPECT_EQ(EMSGSIZE, errno);
+    }
+    close(sender);
+    close(receiver);
+}
+
+TEST(ReceiveBatch, DeferredBatchErrorStopsBlockedUnixSend) {
+    for (auto [type, close_write] : {std::pair{SOCK_STREAM, false}, {SOCK_SEQPACKET, false},
+                                     {SOCK_DGRAM, false}, {SOCK_STREAM, true},
+                                     {SOCK_SEQPACKET, true}}) {
+        SCOPED_TRACE(close_write);
+        SCOPED_TRACE(type);
+        int pair[2];
+        ASSERT_EQ(0, socketpair(AF_UNIX, type, 0, pair));
+        int size = 8192;
+        ASSERT_EQ(0, setsockopt(pair[1], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)));
+        timeval timeout{2, 0};
+        ASSERT_EQ(0, setsockopt(pair[1], SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)));
+        char record[1024]{};
+        int queued = 0;
+        while (send(pair[1], record, sizeof(record), MSG_DONTWAIT) == sizeof(record)) {
+            ++queued;
+        }
+        ASSERT_EQ(EAGAIN, errno);
+        ASSERT_GT(queued, 0);
+
+        std::atomic<bool> started{false};
+        int result = 0;
+        std::thread writer([&] {
+            started.store(true);
+            if (send(pair[1], record, sizeof(record), MSG_NOSIGNAL) < 0) result = errno;
+        });
+        while (!started.load()) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        DeferBatchError(pair[0], pair[1]);
+        // Neither wakeup frees outbound space.
+        if (close_write) {
+            EXPECT_EQ(0, shutdown(pair[1], SHUT_WR));
+        } else {
+            EXPECT_EQ(1, send(pair[0], "z", 1, MSG_DONTWAIT));
+        }
+        writer.join();
+        EXPECT_EQ(EMSGSIZE, result);
+        char drain[1024];
+        for (int i = 0; i < queued; ++i) {
+            EXPECT_EQ(sizeof(drain), recv(pair[0], drain, sizeof(drain), MSG_DONTWAIT));
+        }
+        if (close_write) {
+            EXPECT_EQ(0, recv(pair[0], drain, sizeof(drain), MSG_DONTWAIT));
+            EXPECT_EQ(0, recvmmsg(pair[1], nullptr, 0, MSG_DONTWAIT, nullptr));
+        } else {
+            EXPECT_EQ(-1, recv(pair[0], drain, sizeof(drain), MSG_DONTWAIT));
+            EXPECT_EQ(EAGAIN, errno);
+            EXPECT_EQ(1, send(pair[1], "y", 1, MSG_DONTWAIT));
+        }
+        close(pair[0]);
+        close(pair[1]);
+    }
+}
+
+TEST(ReceiveBatch, DeferredBatchErrorStopsUnixSendOnce) {
+    for (int type : {SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET}) {
+        SCOPED_TRACE(type);
+        int pair[2];
+        ASSERT_EQ(0, socketpair(AF_UNIX, type, 0, pair));
+        DeferBatchError(pair[0], pair[1]);
+        EXPECT_EQ(-1, send(pair[1], "x", 1, MSG_NOSIGNAL));
+        EXPECT_EQ(EMSGSIZE, errno);
+        EXPECT_EQ(1, send(pair[1], "y", 1, MSG_NOSIGNAL));
+        char byte = 0;
+        EXPECT_EQ(1, recv(pair[0], &byte, 1, MSG_DONTWAIT));
+        EXPECT_EQ('y', byte);
+        close(pair[0]);
+        close(pair[1]);
+    }
+}
+
+void CheckDeferredSendError(int sender, int receiver, void* page) {
+    // Control data belongs to message import, before protocol admission.
+    char byte = 'x';
+    iovec valid{&byte, 1};
+    msghdr control{};
+    control.msg_iov = &valid;
+    control.msg_iovlen = 1;
+    control.msg_control = page;
+    DeferBatchError(sender, receiver);
+    for (size_t size : {sizeof(cmsghdr), size_t{128}}) {
+        control.msg_controllen = size;
+        EXPECT_EQ(-1, sendmsg(receiver, &control, MSG_NOSIGNAL));
+        EXPECT_EQ(EFAULT, errno);
+    }
+    int error = 0;
+    socklen_t length = sizeof(error);
+    ASSERT_EQ(0, getsockopt(receiver, SOL_SOCKET, SO_ERROR, &error, &length));
+    EXPECT_EQ(EMSGSIZE, error);
+
+    iovec part{page, 1};
+    msghdr msg{};
+    msg.msg_iov = &part;
+    msg.msg_iovlen = 1;
+    DeferBatchError(sender, receiver);
+    EXPECT_EQ(-1, send(receiver, page, 1, MSG_NOSIGNAL));
+    EXPECT_EQ(EMSGSIZE, errno);
+    DeferBatchError(sender, receiver);
+    EXPECT_EQ(-1, sendmsg(receiver, &msg, MSG_NOSIGNAL));
+    EXPECT_EQ(EMSGSIZE, errno);
+    EXPECT_EQ(-1, sendmsg(receiver, &msg, MSG_NOSIGNAL));
+    EXPECT_EQ(EFAULT, errno);
+    iovec parts[] = {{page, 1}, {page, 1}};
+    DeferBatchError(sender, receiver);
+    EXPECT_EQ(-1, writev(receiver, parts, 2));
+    EXPECT_EQ(EMSGSIZE, errno);
+    EXPECT_EQ(-1, writev(receiver, parts, 2));
+    EXPECT_EQ(EFAULT, errno);
+}
+
+TEST(ReceiveBatch, DeferredBatchErrorPrecedesInetPayloadCopy) {
+    const size_t size = sysconf(_SC_PAGESIZE);
+    void* page = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(MAP_FAILED, page);
+    for (int type : {SOCK_STREAM, SOCK_DGRAM}) {
+        SCOPED_TRACE(type);
+        int server = socket(AF_INET, type, 0);
+        int client = socket(AF_INET, type, 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        auto* address = reinterpret_cast<sockaddr*>(&addr);
+        socklen_t len = sizeof(addr);
+        ASSERT_EQ(0, bind(server, address, len));
+        ASSERT_EQ(0, getsockname(server, address, &len));
+        if (type == SOCK_STREAM) {
+            ASSERT_EQ(0, listen(server, 1));
+        }
+        ASSERT_EQ(0, connect(client, address, len));
+        if (type == SOCK_STREAM) {
+            int peer = accept(server, nullptr, nullptr);
+            ASSERT_GE(peer, 0);
+            CheckDeferredSendError(peer, client, page);
+            close(peer);
+        } else {
+            ASSERT_EQ(0, getsockname(client, address, &len));
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            ASSERT_EQ(0, connect(server, address, len));
+            CheckDeferredSendError(server, client, page);
+        }
+        close(client);
+        close(server);
+    }
+    munmap(page, size);
+}
+
+TEST(ReceiveBatch, DeferredBatchErrorPrecedesUnixPayloadCopy) {
+    const size_t size = sysconf(_SC_PAGESIZE);
+    void* page = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(MAP_FAILED, page);
+    for (int type : {SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET}) {
+        SCOPED_TRACE(type);
+        int pair[2];
+        ASSERT_EQ(0, socketpair(AF_UNIX, type, 0, pair));
+        CheckDeferredSendError(pair[0], pair[1], page);
+        close(pair[0]);
+        close(pair[1]);
+    }
+    munmap(page, size);
+}
+
+TEST(ReceiveBatch, DeferredBatchErrorFollowsStreamData) {
+    int pair[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+    DeferBatchError(pair[0], pair[1]);
+    EXPECT_EQ(1, send(pair[0], "y", 1, 0));
+    char byte;
+    EXPECT_EQ(1, recv(pair[1], &byte, 1, MSG_DONTWAIT));
+    EXPECT_EQ(-1, recv(pair[1], &byte, 1, MSG_DONTWAIT));
+    EXPECT_EQ(EMSGSIZE, errno);
+    EXPECT_EQ(-1, recv(pair[1], &byte, 1, MSG_DONTWAIT));
+    EXPECT_EQ(EAGAIN, errno);
+    close(pair[0]);
+    close(pair[1]);
+}
+
+TEST_P(RecvmsgRecordBuffer, WritevFaultDoesNotPublishRecordPrefix) {
+    ASSERT_EQ(0, mprotect(memory_, sysconf(_SC_PAGESIZE), PROT_NONE));
+    char bytes[] = "ab";
+    iovec parts[] = {{bytes, 1}, {memory_, 1}};
+    EXPECT_EQ(-1, writev(descriptors_[0], parts, 2));
+    EXPECT_EQ(EFAULT, errno);
+    parts[1].iov_base = bytes + 1;
+    ASSERT_EQ(2, writev(descriptors_[0], parts, 2));
+    pollfd ready{descriptors_[1], POLLIN, 0};
+    ASSERT_EQ(1, poll(&ready, 1, 2000));
+    char record[2]{};
+    ASSERT_EQ(2, recv(descriptors_[1], record, sizeof(record), MSG_DONTWAIT));
+    EXPECT_EQ(0, memcmp(bytes, record, sizeof(record)));
+}
+
 TEST_P(RecvmsgRecordBuffer, ScalarPeekAndVectoredReadShareOneRecord) {
     constexpr char payload[] = "one record";
     constexpr ssize_t size = sizeof(payload);

@@ -108,6 +108,17 @@ impl<'a> UserBuffer<'a> {
         }
     }
 
+    /// Reuse the imported descriptors only when the entire snapshot was
+    /// admitted. A shortened VFS request must retain its prefix limit.
+    pub(crate) fn full_iovs(&self, len: usize) -> Option<&IoVecs> {
+        match self.backing {
+            UserBufferBacking::Vectored(iovs) if len == self.len && len == iovs.total_len() => {
+                Some(iovs)
+            }
+            _ => None,
+        }
+    }
+
     /// OR alignment used by legacy direct-I/O owners (notably FAT). Empty
     /// segments do not contribute, matching Linux iov_iter_alignment().
     pub(crate) fn alignment(&self, len: usize) -> usize {

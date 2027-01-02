@@ -191,7 +191,13 @@ impl IoVecs {
                 // entire unfinished chunk and keep the completed prefix.
                 let want = COPY_CHUNK.min(accessible - copied);
                 let start = buf.len();
-                buf.try_reserve(want).map_err(|_| SystemError::ENOMEM)?;
+                if start + want > buf.capacity() {
+                    // A queued record can retain this allocation. Keep geometric
+                    // growth but never request more than the admitted payload.
+                    let target = (buf.capacity() * 2).clamp(start + want, limit);
+                    buf.try_reserve_exact(target - start)
+                        .map_err(|_| SystemError::ENOMEM)?;
+                }
                 buf.resize(start + want, 0);
                 match unsafe { copy_from_user_protected(&mut buf[start..], base + copied) } {
                     Ok(_) => copied += want,

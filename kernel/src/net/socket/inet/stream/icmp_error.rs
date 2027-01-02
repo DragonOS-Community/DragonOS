@@ -13,7 +13,7 @@ use crate::net::{
     icmp_error::IcmpErrorFeedback,
     socket::{
         inet::common::error_queue::{
-            ErrorCmsgOptions, ErrorPacketMetadata, ErrorQueueEntry, SockExtendedErr,
+            ErrorCmsgOptions, ErrorPacketMetadata, ErrorQueue, ErrorQueueEntry, SockExtendedErr,
             SO_EE_ORIGIN_ICMP, SO_EE_ORIGIN_ICMP6,
         },
         PMSG,
@@ -64,7 +64,10 @@ fn abort_passive_request(feedback: &IcmpErrorFeedback) -> bool {
 
 impl TcpSocket {
     pub(super) fn take_socket_option_error(&self) -> Option<SystemError> {
-        self.inner.read().as_ref()?.take_error(true)
+        self.inner
+            .read()
+            .as_ref()?
+            .take_error(inner::ErrorConsumer::SocketOption, &self.disconnected_error)
     }
 
     pub(super) fn set_recv_error_policy(&self, version: IpVersion, enabled: bool) {
@@ -129,25 +132,43 @@ impl TcpSocket {
     pub(super) fn pop_icmp_error(&self) -> Result<ErrorQueueEntry, SystemError> {
         let entry = {
             let guard = self.inner.read();
-            let consume = |previous: Option<SystemError>| {
-                let mut queue = self.error_queue.get()?.lock();
+            // TCP queues only ICMP reports. As in sock_dequeue_err_skb,
+            // the next report replaces the hard error, or the last pop
+            // clears it. A failed pop must leave the error untouched.
+            let pop = |queue: &mut ErrorQueue| {
                 let entry = queue.pop()?;
-                let next = queue
-                    .pending_after_pop(&entry, previous.map_or(0, |error| -error.to_posix_errno()));
+                let next = queue.pending_after_pop(&entry, 0);
                 Some((SystemError::from_posix_errno(-next), entry))
             };
+            let queue = self
+                .error_queue
+                .get()
+                .ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)?;
             match guard.as_ref() {
-                Some(inner::Inner::Connecting(owner)) => owner.consume_error_queue(consume),
+                Some(inner::Inner::Connecting(owner)) => {
+                    owner.consume_error_queue(|| pop(&mut queue.lock()))
+                }
                 Some(inner::Inner::Established(owner)) => owner.with_mut(|socket| {
-                    let (next, entry) =
-                        consume(socket.pending_error().map(inner::transport_error))?;
+                    let (next, entry) = pop(&mut queue.lock())?;
                     socket.take_error();
                     if let Some(error) = next {
                         socket.set_reported_network_error(network_reason(error));
                     }
                     Some(entry)
                 }),
-                _ => self.error_queue.get().and_then(|queue| queue.lock().pop()),
+                _ => {
+                    // After rollback there is no transport lock. Serialize
+                    // the slot update with other dequeues under the queue lock.
+                    let mut queue = queue.lock();
+                    pop(&mut queue).map(|(next, entry)| {
+                        if let Some(error) = next {
+                            self.disconnected_error.set(error);
+                        } else {
+                            self.disconnected_error.take();
+                        }
+                        entry
+                    })
+                }
             }
         }
         .ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)?;

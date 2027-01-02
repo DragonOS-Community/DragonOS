@@ -6,7 +6,7 @@ use system_error::SystemError;
 use crate::exception::workqueue::{schedule_work, Work};
 use crate::net::socket::recv_buffer::{ReceiveAttempt, RecvBuffer};
 use crate::net::socket::timeout::SocketTimeout;
-use crate::net::socket::PMSG;
+use crate::net::socket::{Socket, PMSG};
 use crate::net::tcp_stack::TcpStack;
 use crate::syscall::user_buffer::UserBuffer;
 use crate::time::timer::{next_n_us_timer_jiffies, Timer, TimerFunction};
@@ -698,10 +698,13 @@ impl TcpSocket {
                 self.update_events();
                 guard = self.inner.read();
             }
-            break match guard.as_ref().expect("Tcp inner::Inner is None") {
+            let state = guard.as_ref().expect("Tcp inner::Inner is None");
+            break match state {
                 inner::Inner::Established(established) => receive(established),
                 inner::Inner::Connecting(connecting) => {
-                    if let Some(err) = connecting.take_connect_error() {
+                    if let Some(err) =
+                        state.take_error(inner::ErrorConsumer::Receive, &self.disconnected_error)
+                    {
                         Err(err)
                     } else if connecting.is_connected() {
                         continue;
@@ -711,7 +714,10 @@ impl TcpSocket {
                         Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
                     }
                 }
-                inner::Inner::Init(_) | inner::Inner::Closed(_) => Err(SystemError::ENOTCONN),
+                inner::Inner::Init(_) | inner::Inner::Closed(_) => Err(self
+                    .disconnected_error
+                    .take()
+                    .unwrap_or(SystemError::ENOTCONN)),
                 _ => Err(SystemError::EINVAL),
             };
         };
@@ -937,28 +943,16 @@ impl TcpSocket {
         self.recv_to_user_buffer_impl(user_buffer, self.is_nonblock(), false, None)
     }
 
-    fn take_pending_error(&self) -> Option<SystemError> {
-        self.inner.read().as_ref()?.take_error(false)
-    }
-
     pub(super) fn try_send(
         &self,
         buf: &[u8],
         flags: PMSG,
         report_error: bool,
     ) -> Result<usize, SystemError> {
-        // Background cork flushes use try_send_direct and must leave the error
-        // available to SO_ERROR or a subsequent user I/O operation.
-        if report_error {
-            if let Some(error) = self.take_pending_error() {
-                self.update_events();
-                return Err(error);
-            }
-        }
         let result = self.try_send_inner(buf, flags.contains(PMSG::OOB));
         if let Err(error) = result {
             let error = if report_error {
-                self.take_pending_error().unwrap_or(error)
+                self.take_hard_error().unwrap_or(error)
             } else {
                 error
             };

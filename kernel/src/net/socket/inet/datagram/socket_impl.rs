@@ -1,10 +1,96 @@
 use super::*;
+use crate::net::socket::endpoint::InetEndpoint;
 use crate::net::socket::timeout::SocketTimeout;
 use crate::net::socket::SocketInodeMetadata;
+use crate::syscall::user_access::UserBufferReader;
 use crate::syscall::user_buffer::UserBuffer;
 use smoltcp::phy::EMPTY_ROUTE_COOKIE;
 
 impl UdpSocket {
+    // Destination validation must finish before consuming a socket error.
+    // A connected send keeps its implicit destination for route-cache lookup.
+    fn admit_datagram(
+        &self,
+        address: Option<&Endpoint>,
+    ) -> Result<(Option<InetEndpoint>, IpVersion), SystemError> {
+        let remote = match address {
+            Some(Endpoint::Ip(dest)) => Some(*dest),
+            Some(_) if self.ip_version == IpVersion::Ipv4 => return Err(SystemError::EAFNOSUPPORT),
+            Some(_) => return Err(SystemError::EINVAL),
+            None => None,
+        };
+        let dest = match remote {
+            Some(dest) => dest.wire(),
+            None => self
+                .connected_peer()
+                .map_err(|_| SystemError::EDESTADDRREQ)?,
+        };
+        if self.ip_version == IpVersion::Ipv4 && matches!(dest.addr, Ipv6(_)) {
+            return Err(SystemError::EAFNOSUPPORT);
+        }
+        // Linux rejects an explicit zero port, but send() may still use
+        // an association created by connect() with port zero.
+        if remote.is_some() && dest.port == 0 {
+            return Err(SystemError::EINVAL);
+        }
+        // sock_alloc_send_pskb reports a hard error before send shutdown,
+        // including on retries after waiting for space.
+        self.take_socket_error()?;
+        if self.shutdown.load(Ordering::Acquire) & 0x02 != 0 {
+            return Err(SystemError::EPIPE);
+        }
+        let family = match Self::normalize_unspecified_dest(dest).addr {
+            Ipv4(_) => IpVersion::Ipv4,
+            Ipv6(_) => IpVersion::Ipv6,
+        };
+        Ok((remote, family))
+    }
+
+    // Materialize the record exactly once, after admission and without socket
+    // locks. A blocked sender rechecks socket state but never rereads user data.
+    fn send_record<B: AsRef<[u8]>>(
+        &self,
+        address: Option<&Endpoint>,
+        flags: PMSG,
+        payload: impl FnOnce() -> Result<B, SystemError>,
+    ) -> Result<usize, SystemError> {
+        let target = self.admit_datagram(address)?;
+        let data = payload()?;
+        self.send_admitted(data.as_ref(), address, flags, target)
+    }
+
+    fn send_admitted(
+        &self,
+        buf: &[u8],
+        address: Option<&Endpoint>,
+        flags: PMSG,
+        (mut remote, mut family): (Option<InetEndpoint>, IpVersion),
+    ) -> Result<usize, SystemError> {
+        let mut timeout = None;
+        loop {
+            let to = remote.map(|endpoint| Self::normalize_unspecified_dest(endpoint.wire()));
+            let result = match family {
+                IpVersion::Ipv4 => self.try_send_ipv4_prepared(buf, to),
+                IpVersion::Ipv6 => self.try_send_ipv6_prepared(
+                    buf,
+                    to,
+                    remote.and_then(|endpoint| endpoint.scope_oif()),
+                ),
+            };
+            if result != Err(SystemError::EAGAIN_OR_EWOULDBLOCK) {
+                return result;
+            }
+            // Successful sends need neither a wait budget nor a flag lookup.
+            if timeout.is_none() && (flags.contains(PMSG::DONTWAIT) || self.is_nonblock()) {
+                return result;
+            }
+            timeout
+                .get_or_insert_with(|| SocketTimeout::new(self.send_timeout()))
+                .wait_io(&self.wait_queue, || self.can_send_to(remote, buf.len()))?;
+            (remote, family) = self.admit_datagram(address)?;
+        }
+    }
+
     /// None denotes shutdown after draining the queue. A zero-length
     /// datagram still carries a source and is returned as Some.
     fn recv_user_record(
@@ -46,7 +132,7 @@ impl UdpSocket {
         Ok(Some(received))
     }
 
-    fn shutdown_peer(&self) -> Result<IpEndpoint, SystemError> {
+    fn connected_peer(&self) -> Result<IpEndpoint, SystemError> {
         if let Some(UdpInner::Bound(bound)) = self.inner.read().as_ref() {
             if let Ok(remote) = bound.remote_endpoint() {
                 return Ok(remote);
@@ -104,6 +190,14 @@ impl Socket for UdpSocket {
 
     fn netns(&self) -> Arc<crate::process::namespace::net_namespace::NetNamespace> {
         UdpSocket::netns(self)
+    }
+
+    fn take_hard_error(&self) -> Option<SystemError> {
+        self.take_socket_error().err()
+    }
+
+    fn set_hard_error(&self, error: SystemError) {
+        self.errqueue.lock().0 = -error.to_posix_errno();
     }
 
     fn fsnotify_watch_counter(&self) -> &AtomicUsize {
@@ -313,95 +407,31 @@ impl Socket for UdpSocket {
     }
 
     fn send(&self, buffer: &[u8], flags: PMSG) -> Result<usize, SystemError> {
-        if buffer.is_empty() {
-            log::debug!("UDP send() called with ZERO-LENGTH buffer");
-        }
-
-        // Check if write is shutdown (0x02 = SEND_SHUTDOWN)
-        let shutdown_bits = self.shutdown.load(Ordering::Acquire);
-        if shutdown_bits & 0x02 != 0 {
-            return Err(SystemError::EPIPE);
-        }
-
-        if self.is_nonblock() || flags.contains(PMSG::DONTWAIT) {
-            return self.try_send(buffer, None);
-        } else {
-            let deadline = self.send_timeout().map(|t| Instant::now() + t);
-            loop {
-                // Re-check shutdown state inside the loop
-                let shutdown_bits = self.shutdown.load(Ordering::Acquire);
-                if shutdown_bits & 0x02 != 0 {
-                    return Err(SystemError::EPIPE);
-                }
-
-                match self.try_send(buffer, None) {
-                    Ok(len) => return Ok(len),
-                    Err(SystemError::EAGAIN_OR_EWOULDBLOCK) => {
-                        let timeout = deadline
-                            .map(|d| d.duration_since(Instant::now()).unwrap_or(Duration::ZERO));
-                        self.wait_queue.wait_event_io_interruptible_timeout(
-                            || self.can_send_to(None, buffer.len()),
-                            timeout,
-                        )?;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-        }
+        self.send_record(None, flags, || Ok(buffer))
     }
 
     fn send_to(&self, buffer: &[u8], flags: PMSG, address: Endpoint) -> Result<usize, SystemError> {
-        // Check if write is shutdown (0x02 = SEND_SHUTDOWN)
-        let shutdown_bits = self.shutdown.load(Ordering::Acquire);
-        if shutdown_bits & 0x02 != 0 {
-            return Err(SystemError::EPIPE);
-        }
-
-        let remote = if let Endpoint::Ip(remote) = address {
-            remote
-        } else {
-            return Err(SystemError::EINVAL);
-        };
-
-        if self.is_nonblock() || flags.contains(PMSG::DONTWAIT) {
-            return self.try_send(buffer, Some(remote));
-        } else {
-            let deadline = self.send_timeout().map(|t| Instant::now() + t);
-            loop {
-                // Re-check shutdown state inside the loop
-                let shutdown_bits = self.shutdown.load(Ordering::Acquire);
-                if shutdown_bits & 0x02 != 0 {
-                    return Err(SystemError::EPIPE);
-                }
-
-                match self.try_send(buffer, Some(remote)) {
-                    Ok(len) => return Ok(len),
-                    Err(SystemError::EAGAIN_OR_EWOULDBLOCK) => {
-                        let timeout = deadline
-                            .map(|d| d.duration_since(Instant::now()).unwrap_or(Duration::ZERO));
-                        self.wait_queue.wait_event_io_interruptible_timeout(
-                            || self.can_send_to(Some(remote), buffer.len()),
-                            timeout,
-                        )?;
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-        }
+        self.send_record(Some(&address), flags, || Ok(buffer))
     }
 
-    fn validate_send_buffer_len(
+    fn prepare_user_send(
         &self,
         _len: usize,
         address: Option<&Endpoint>,
     ) -> Result<(), SystemError> {
-        if self.ip_version == IpVersion::Ipv6
-            && matches!(address, Some(Endpoint::Ip(dest)) if dest.port == 0)
-        {
-            return Err(SystemError::EINVAL);
-        }
+        self.admit_datagram(address).map(|_| ())
+    }
 
-        Ok(())
+    fn send_user_buffer(
+        &self,
+        reader: &UserBufferReader<'_>,
+        len: usize,
+        flags: PMSG,
+        address: Option<Endpoint>,
+    ) -> Result<usize, SystemError> {
+        self.send_record(address.as_ref(), flags, || {
+            crate::net::socket::base::copy_user_buffer_to_vec(reader, len)
+        })
     }
 
     fn recv(&self, buffer: &mut [u8], flags: PMSG) -> Result<usize, SystemError> {
@@ -462,7 +492,7 @@ impl Socket for UdpSocket {
     ) -> Result<(usize, Endpoint), SystemError> {
         crate::net::socket::recv_buffer::check_record_buffer(buffer)?;
         let Some(received) = self.recv_user_record(buffer, flags, None)? else {
-            return Ok((0, self.name_endpoint(self.shutdown_peer()?)));
+            return Ok((0, self.name_endpoint(self.connected_peer()?)));
         };
         let source = crate::net::socket::endpoint::InetEndpoint::from(received.source)
             .with_scope(received.ifindex as u32);
@@ -511,7 +541,7 @@ impl Socket for UdpSocket {
                     Err(SystemError::EAGAIN_OR_EWOULDBLOCK) => {
                         // If shutdown and no data available, return EOF
                         if is_recv_shutdown {
-                            return Ok((0, self.name_endpoint(self.shutdown_peer()?)));
+                            return Ok((0, self.name_endpoint(self.connected_peer()?)));
                         }
                         timeout.wait_io(&self.wait_queue, || self.can_recv())?;
                         // log::debug!("UdpSocket::recv_from: wake up");
@@ -709,7 +739,7 @@ impl Socket for UdpSocket {
             None => inner::UdpReceived {
                 owned: None,
                 copied: 0,
-                source: self.shutdown_peer()?,
+                source: self.connected_peer()?,
                 original_len: 0,
                 destination: IpEndpoint::new(self.unspecified_addr(), 0),
                 ifindex: 0,
@@ -777,11 +807,7 @@ impl Socket for UdpSocket {
         msg: crate::net::socket::SendMessage<'_>,
         flags: PMSG,
     ) -> Result<usize, SystemError> {
-        let data = msg.gather_record()?;
-        match msg.destination {
-            Some(endpoint) => self.send_to(&data, flags, endpoint),
-            None => self.send(&data, flags),
-        }
+        self.send_record(msg.destination.as_ref(), flags, || msg.gather_record())
     }
 
     fn epoll_items(&self) -> &crate::net::socket::common::EPollItems {

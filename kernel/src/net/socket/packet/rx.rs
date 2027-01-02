@@ -978,20 +978,23 @@ impl PacketSocket {
         let ring_ready = ring.is_some_and(|ring| ring.writer().lock().has_user_frames());
         ring_ready || !self.rx_buffer.lock().is_empty()
     }
-    fn dequeue(&self, peek: bool) -> Result<ReceivedPacket, SystemError> {
+    // Every retry must distinguish an empty queue from a pending error.
+    fn dequeue(&self, peek: bool) -> Option<Result<ReceivedPacket, SystemError>> {
+        if let Some(error) = self.pending_error.take() {
+            return Some(Err(error));
+        }
         let mut queue = self.rx_buffer.lock();
         let packet = if peek {
             queue.front().cloned()
         } else {
             queue.pop_front()
-        }
-        .ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)?;
+        }?;
         drop(queue);
         if !peek {
             self.rx_buffer_bytes
                 .fetch_sub(packet.accounted_bytes, Ordering::AcqRel);
         }
-        Ok(packet)
+        Some(Ok(packet))
     }
     fn wait_dequeue(
         &self,
@@ -1001,20 +1004,22 @@ impl PacketSocket {
         self.check_recv_flags(flags)?;
         let peek = flags.contains(PMSG::PEEK);
         if self.is_nonblock() || flags.contains(PMSG::DONTWAIT) {
-            return self.dequeue(peek);
+            return self
+                .dequeue(peek)
+                .ok_or(SystemError::EAGAIN_OR_EWOULDBLOCK)?;
         }
         let socket_timeout = self.recv_timeout_ticks();
         if let Some(timeout_ticks) =
             crate::net::socket::timeout::receive_ticks(socket_timeout, deadline)
         {
             self.wait_queue
-                .wait_until_timeout_ticks(|| self.dequeue(peek).ok(), timeout_ticks)
+                .wait_until_timeout_ticks(|| self.dequeue(peek), timeout_ticks)
                 .map_err(|error| {
                     crate::net::socket::timeout::map_wait_error(error, socket_timeout.is_some())
-                })
+                })?
         } else {
             self.wait_queue
-                .wait_until_interruptible(|| self.dequeue(peek).ok())
+                .wait_until_interruptible(|| self.dequeue(peek))?
         }
     }
     pub(super) fn recv_packet(&self, buf: &mut [u8], flags: PMSG) -> Result<usize, SystemError> {

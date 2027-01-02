@@ -1,4 +1,3 @@
-use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 use smoltcp::wire::{IpAddress, IpProtocol, IpVersion, Ipv4Packet};
 use system_error::SystemError;
@@ -6,8 +5,7 @@ use system_error::SystemError;
 use crate::net::socket::endpoint::Endpoint;
 use crate::net::socket::unix::utils::{cmsg_align, Cmsghdr};
 use crate::net::socket::utils::IPV4_MIN_HEADER_LEN;
-use crate::net::socket::{IpOption, PIPV6, PMSG, PSOL};
-use crate::syscall::user_access::UserBufferReader;
+use crate::net::socket::{IpOption, Socket, PIPV6, PMSG, PSOL};
 
 use super::inner::RawInner;
 use super::packet::{build_ip_packet, emit_ipv4_packet, IpPacketParams};
@@ -515,7 +513,6 @@ impl RawSocket {
         msg: crate::net::socket::SendMessage<'_>,
         flags: PMSG,
     ) -> Result<usize, SystemError> {
-        let buf = msg.gather_record()?;
         let mut scope_oif = None;
         let mut to_ip = match msg.destination {
             None => None,
@@ -532,15 +529,8 @@ impl RawSocket {
         let mut ipv6_hop_limit = None;
         let is_ipv6 = self.is_ipv6();
 
-        if msg.msg_control != 0 && msg.msg_controllen != 0 {
-            let reader =
-                UserBufferReader::new(msg.msg_control as *const u8, msg.msg_controllen, true)?;
-            let mut cbuf = Vec::new();
-            cbuf.try_reserve_exact(msg.msg_controllen)
-                .map_err(|_| SystemError::ENOMEM)?;
-            cbuf.resize(msg.msg_controllen, 0u8);
-            reader.copy_from_user(&mut cbuf, 0)?;
-
+        if !msg.control.is_empty() {
+            let cbuf = msg.control;
             let hdr_len = core::mem::size_of::<Cmsghdr>();
             let mut off = 0usize;
 
@@ -626,11 +616,12 @@ impl RawSocket {
             }
         }
         let dest = to_ip.ok_or(SystemError::EDESTADDRREQ)?;
-
+        if !self.addr_matches_ip_version(dest) {
+            return Err(SystemError::EAFNOSUPPORT);
+        }
+        self.prepare_user_send(msg.iovs.total_len(), msg.destination.as_ref())?;
+        let buf = msg.gather_record()?;
         if self.ip_version == IpVersion::Ipv4 {
-            if !self.addr_matches_ip_version(dest) {
-                return Err(SystemError::EAFNOSUPPORT);
-            }
             if flags.contains(PMSG::DONTWAIT) || self.is_nonblock() {
                 return self.try_send_ipv4_prepared(&buf, Some(dest), &options, ipv4_ttl_override);
             }

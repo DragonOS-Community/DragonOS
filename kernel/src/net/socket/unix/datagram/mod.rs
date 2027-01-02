@@ -25,6 +25,7 @@ use crate::{
     },
 };
 use alloc::{
+    borrow::Cow,
     collections::VecDeque,
     sync::{Arc, Weak},
     vec::Vec,
@@ -44,7 +45,7 @@ use crate::{
 };
 
 // Use common ancillary message types from parent module
-use super::{cmsg_align, CmsgBuffer, Cmsghdr, MSG_CTRUNC, SCM_CREDENTIALS, SCM_RIGHTS, SOL_SOCKET};
+use super::{cmsg_align, CmsgBuffer, Cmsghdr, MSG_CTRUNC, SCM_CREDENTIALS, SOL_SOCKET};
 
 /// Unix 域数据报消息
 #[derive(Debug, Clone)]
@@ -143,14 +144,14 @@ impl Inner {
         self.peer_addr.clone()
     }
 
-    fn push_message(&mut self, msg: DatagramMessage) -> Result<(), SystemError> {
+    fn push_message(&mut self, make: impl FnOnce() -> DatagramMessage) -> Result<(), SystemError> {
         if self.closed {
             return Err(SystemError::ECONNREFUSED);
         }
         if self.recv_queue.len() >= self.recv_queue_capacity {
             return Err(SystemError::ENOBUFS);
         }
-        self.recv_queue.push_back(msg);
+        self.recv_queue.push_back(make());
         Ok(())
     }
 
@@ -216,6 +217,7 @@ lazy_static! {
 #[cast_to([sync] Socket)]
 pub struct UnixDatagramSocket {
     inner: Mutex<Inner>,
+    pending_error: crate::net::socket::common::PendingError,
     epitems: EPollItems,
     fasync_items: FAsyncItems,
     wait_queue: Arc<WaitQueue>,
@@ -262,6 +264,7 @@ impl UnixDatagramSocket {
         let inode_id = generate_inode_id();
         Arc::new_cyclic(|weak| Self {
             inner: Mutex::new(Inner::new()),
+            pending_error: Default::default(),
             epitems: EPollItems::default(),
             fasync_items: FAsyncItems::default(),
             wait_queue: Arc::new(WaitQueue::default()),
@@ -388,10 +391,31 @@ impl UnixDatagramSocket {
         requested.saturating_mul(2)
     }
 
-    fn send_buffer_available(&self, len: usize) -> bool {
+    fn admit_record(&self, len: usize, check_peer: bool) -> Result<(), SystemError> {
+        if len > Self::MAX_MSG_SIZE || len > self.sndbuf.load(Ordering::Relaxed) {
+            return Err(SystemError::EMSGSIZE);
+        }
+        // Linux 6.6 checks the connected peer before consuming an error.
+        // sendmsg already validated its peer. Avoid a second lookup unless
+        // an unnamed send has an error to consume.
+        if check_peer {
+            if !self.pending_error.is_pending() {
+                return Ok(());
+            }
+            if self.inner.lock().peer_addr.is_none() {
+                return Err(SystemError::ENOTCONN);
+            }
+        }
+        if let Some(error) = self.pending_error.take() {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn can_retry_send(&self, len: usize) -> bool {
         let sndbuf = self.sndbuf.load(Ordering::Relaxed);
         let used = self.snd_used.load(Ordering::Relaxed);
-        used.saturating_add(len) <= sndbuf
+        used.saturating_add(len) <= sndbuf || self.pending_error.is_pending()
     }
 
     fn try_account_send_buffer(&self, len: usize) -> Result<(), SystemError> {
@@ -436,29 +460,69 @@ impl UnixDatagramSocket {
         }
     }
 
-    /// 发送数据报到指定地址
-    fn try_send_to(
+    fn send_buffer(
         &self,
-        buffer: &[u8],
-        target_addr: &UnixEndpointBound,
+        buffer: Cow<'_, [u8]>,
+        flags: PMSG,
+        address: Option<Endpoint>,
     ) -> Result<usize, SystemError> {
-        self.try_send_to_with_rights(buffer, target_addr, Vec::new(), false)
+        let connected = address.is_none();
+        let target = match address {
+            Some(endpoint) => UnixEndpoint::try_from(endpoint)?
+                .connect_in(&self.netns, UnixSocketType::Datagram)?,
+            None => self
+                .inner
+                .lock()
+                .peer_endpoint()
+                .ok_or(SystemError::ENOTCONN)?,
+        };
+        self.send_record(buffer, flags, target, connected, Vec::new(), false)
     }
 
-    fn try_send_to_with_rights(
+    fn send_record(
         &self,
-        buffer: &[u8],
-        target_addr: &UnixEndpointBound,
-        rights: Vec<Arc<File>>,
+        mut buffer: Cow<'_, [u8]>,
+        flags: PMSG,
+        target: UnixEndpointBound,
+        connected: bool,
+        mut rights: Vec<Arc<File>>,
         force_creds: bool,
     ) -> Result<usize, SystemError> {
-        if self.is_write_shutdown.load(Ordering::Acquire) {
-            return Err(SystemError::EPIPE);
+        let nonblock = flags.contains(PMSG::DONTWAIT) || self.is_nonblocking();
+        loop {
+            match self.try_send_record(&mut buffer, &target, &mut rights, force_creds) {
+                Err(SystemError::ENOBUFS) if !nonblock => {
+                    self.wait_queue.wait_event_interruptible_timeout(
+                        || self.can_retry_send(buffer.len()),
+                        self.send_timeout(),
+                    )?;
+                }
+                Err(SystemError::ECONNREFUSED) if connected => {
+                    self.forget_dead_peer(&target);
+                    return Err(SystemError::ECONNREFUSED);
+                }
+                result => return Self::convert_enobufs_to_eagain(result),
+            }
         }
+    }
 
+    fn try_send_record(
+        &self,
+        buffer: &mut Cow<'_, [u8]>,
+        target_addr: &UnixEndpointBound,
+        rights: &mut Vec<Arc<File>>,
+        force_creds: bool,
+    ) -> Result<usize, SystemError> {
         let buf_len = buffer.len();
         if buf_len > Self::MAX_MSG_SIZE {
             return Err(SystemError::EMSGSIZE);
+        }
+        // sock_alloc_send_pskb checks the hard error before charging a record.
+        if let Some(error) = self.pending_error.take() {
+            return Err(error);
+        }
+        if self.is_write_shutdown.load(Ordering::Acquire) {
+            return Err(SystemError::EPIPE);
         }
 
         // 查找目标 socket
@@ -489,17 +553,21 @@ impl UnixDatagramSocket {
             None
         };
 
-        // 创建消息
-        let msg = DatagramMessage::new(buffer.to_vec(), sender_addr, rights, creds);
-
-        // 将消息放入目标 socket 的接收队列
-        {
-            let mut target_inner = target_socket.inner.lock();
-            if let Err(e) = target_inner.push_message(msg) {
-                // 回滚记账并返回错误
-                self.unaccount_send_buffer(buf_len);
-                return Err(e);
-            }
+        // User sends already own a complete snapshot. Copy a borrowed
+        // kernel buffer only once, outside the destination lock. Move both
+        // payload and file references only when the queue accepts the record.
+        let data = buffer.to_mut();
+        let result = target_socket.inner.lock().push_message(|| {
+            DatagramMessage::new(
+                core::mem::take(data),
+                sender_addr,
+                core::mem::take(rights),
+                creds,
+            )
+        });
+        if let Err(error) = result {
+            self.unaccount_send_buffer(buf_len);
+            return Err(error);
         }
 
         // 唤醒目标 socket 的等待队列
@@ -549,6 +617,9 @@ impl UnixDatagramSocket {
         peek: bool,
     ) -> Result<(usize, Option<UnixEndpointBound>, usize), SystemError> {
         let mut inner = self.inner.lock();
+        if let Some(error) = self.pending_error.take() {
+            return Err(error);
+        }
 
         if peek {
             let msg = inner
@@ -591,18 +662,26 @@ impl UnixDatagramSocket {
         copy: impl FnOnce(&[u8]) -> Result<(), SystemError>,
     ) -> Result<DatagramRecvMeta, SystemError> {
         let peek = flags.contains(PMSG::PEEK);
-        let nonblock = self.is_nonblocking() || flags.contains(PMSG::DONTWAIT);
-        let mut timeout = SocketTimeout::for_receive(self.recv_timeout(), deadline);
+        // Sample the wait policy only if no record is ready. Keep the
+        // original budget across wakeups and retries.
+        let mut timeout = None;
         let mut snapshot = RecvBuffer::default();
 
         loop {
             let mut inner = self.inner.lock();
+            if let Some(error) = self.pending_error.take() {
+                return Err(error);
+            }
             let Some(head) = inner.recv_queue.front() else {
                 drop(inner);
-                if nonblock {
+                if timeout.is_none() && (flags.contains(PMSG::DONTWAIT) || self.is_nonblocking()) {
                     return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
                 }
-                timeout.wait(&self.wait_queue, || self.can_recv())?;
+                timeout
+                    .get_or_insert_with(|| {
+                        SocketTimeout::for_receive(self.recv_timeout(), deadline)
+                    })
+                    .wait(&self.wait_queue, || self.can_recv())?;
                 continue;
             };
             let orig_len = head.data.len();
@@ -660,13 +739,22 @@ impl UnixDatagramSocket {
     }
 
     fn can_recv(&self) -> bool {
-        self.inner.lock().has_message()
+        let inner = self.inner.lock();
+        self.pending_error.is_pending() || inner.has_message()
     }
 }
 
 impl Socket for UnixDatagramSocket {
     fn netns(&self) -> Arc<crate::process::namespace::net_namespace::NetNamespace> {
         self.netns.clone()
+    }
+
+    fn take_hard_error(&self) -> Option<SystemError> {
+        self.pending_error.take()
+    }
+
+    fn set_hard_error(&self, error: SystemError) {
+        self.pending_error.set(error);
     }
 
     fn fsnotify_watch_counter(&self) -> &AtomicUsize {
@@ -1030,187 +1118,78 @@ impl Socket for UnixDatagramSocket {
     }
 
     fn send(&self, buffer: &[u8], flags: socket::PMSG) -> Result<usize, SystemError> {
-        // send 需要先 connect
-        let peer_addr = self
-            .inner
-            .lock()
-            .peer_endpoint()
-            .ok_or(SystemError::ENOTCONN)?;
+        self.send_buffer(Cow::Borrowed(buffer), flags, None)
+    }
 
-        let nonblock = self.is_nonblocking() || flags.contains(PMSG::DONTWAIT);
-        if nonblock {
-            let result = Self::convert_enobufs_to_eagain(self.try_send_to(buffer, &peer_addr));
-            if result == Err(SystemError::ECONNREFUSED) {
-                self.forget_dead_peer(&peer_addr);
-            }
-            return result;
-        }
-
-        loop {
-            match self.try_send_to(buffer, &peer_addr) {
-                Ok(len) => return Ok(len),
-                Err(SystemError::ENOBUFS) => {
-                    self.wait_queue.wait_event_interruptible_timeout(
-                        || self.send_buffer_available(buffer.len()),
-                        self.send_timeout(),
-                    )?;
-                }
-                Err(SystemError::ECONNREFUSED) => {
-                    self.forget_dead_peer(&peer_addr);
-                    return Err(SystemError::ECONNREFUSED);
-                }
-                Err(e) => return Err(e),
-            }
-        }
+    fn send_user_buffer(
+        &self,
+        reader: &UserBufferReader<'_>,
+        len: usize,
+        flags: PMSG,
+        address: Option<Endpoint>,
+    ) -> Result<usize, SystemError> {
+        self.prepare_user_send(len, address.as_ref())?;
+        let data = crate::net::socket::base::copy_user_buffer_to_vec(reader, len)?;
+        self.send_buffer(Cow::Owned(data), flags, address)
     }
 
     fn send_msg(
         &self,
-        msg: crate::net::socket::SendMessage<'_>,
-        _flags: socket::PMSG,
+        mut msg: crate::net::socket::SendMessage<'_>,
+        flags: socket::PMSG,
     ) -> Result<usize, SystemError> {
-        // Gather payload.
-        let buf = msg.gather_record()?;
+        let (rights_files, force_creds) = super::utils::parse_send_control(msg.control)?;
 
-        // Resolve destination.
-        let connected_send = msg.destination.is_none();
-        let target_addr = if let Some(endpoint) = msg.destination {
-            let unix_endpoint = UnixEndpoint::try_from(endpoint)?;
-            unix_endpoint.connect_in(&self.netns, UnixSocketType::Datagram)?
-        } else {
-            self.inner
-                .lock()
-                .peer_endpoint()
-                .ok_or(SystemError::ENOTCONN)?
+        // Linux validates the address or connected peer before admitting
+        // the record, but looks up an explicit destination after the copy.
+        let destination = msg.destination.take();
+        let connected_send = destination.is_none();
+        let gather = || {
+            self.admit_record(msg.iovs.total_len(), false)?;
+            msg.gather_record()
         };
-
-        // Parse SCM_RIGHTS / SCM_CREDENTIALS from msg_control.
-        let mut rights_files: Vec<Arc<File>> = Vec::new();
-        let mut force_creds = false;
-        if msg.msg_control != 0 && msg.msg_controllen != 0 {
-            if msg.msg_controllen < core::mem::size_of::<Cmsghdr>() {
+        let (target_addr, buf) = if let Some(endpoint) = destination {
+            let address = UnixEndpoint::try_from(endpoint)?;
+            if matches!(address, UnixEndpoint::Unnamed) {
                 return Err(SystemError::EINVAL);
             }
+            let buf = gather()?;
+            (
+                address.connect_in(&self.netns, UnixSocketType::Datagram)?,
+                buf,
+            )
+        } else {
+            let peer = self
+                .inner
+                .lock()
+                .peer_endpoint()
+                .ok_or(SystemError::ENOTCONN)?;
+            (peer, gather()?)
+        };
+        self.send_record(
+            Cow::Owned(buf),
+            flags,
+            target_addr,
+            connected_send,
+            rights_files,
+            force_creds,
+        )
+    }
 
-            let reader =
-                UserBufferReader::new(msg.msg_control as *const u8, msg.msg_controllen, true)?;
-            let mut off = 0usize;
-            while off + core::mem::size_of::<Cmsghdr>() <= msg.msg_controllen {
-                let hdr = reader.read_one_from_user::<Cmsghdr>(off)?;
-                if hdr.cmsg_len < core::mem::size_of::<Cmsghdr>() {
-                    return Err(SystemError::EINVAL);
-                }
-                if off + hdr.cmsg_len > msg.msg_controllen {
-                    return Err(SystemError::EINVAL);
-                }
+    fn send_to(&self, buffer: &[u8], flags: PMSG, address: Endpoint) -> Result<usize, SystemError> {
+        self.send_buffer(Cow::Borrowed(buffer), flags, Some(address))
+    }
 
-                if hdr.cmsg_level == SOL_SOCKET && hdr.cmsg_type == SCM_RIGHTS {
-                    let data_off = off + core::mem::size_of::<Cmsghdr>();
-                    let data_len = hdr.cmsg_len - core::mem::size_of::<Cmsghdr>();
-                    if !data_len.is_multiple_of(core::mem::size_of::<i32>()) {
-                        return Err(SystemError::EINVAL);
-                    }
-                    let fd_count = data_len / core::mem::size_of::<i32>();
-                    if fd_count != 0 {
-                        let mut fds: Vec<i32> = vec![0; fd_count];
-                        reader.copy_from_user::<i32>(&mut fds, data_off)?;
-
-                        let fd_table_binding = ProcessManager::current_pcb().fd_table();
-                        let fd_table = fd_table_binding.read();
-                        for fd in fds {
-                            let file = fd_table.get_file_by_fd(fd).ok_or(SystemError::EBADF)?;
-                            rights_files.push(file);
-                        }
-                    }
-                }
-
-                if hdr.cmsg_level == SOL_SOCKET && hdr.cmsg_type == SCM_CREDENTIALS {
-                    // SCM_CREDENTIALS must carry a full ucred.
-                    let want = core::mem::size_of::<Cmsghdr>() + core::mem::size_of::<UCred>();
-                    if hdr.cmsg_len != want {
-                        return Err(SystemError::EINVAL);
-                    }
-                    force_creds = true;
-                }
-
-                off += cmsg_align(hdr.cmsg_len);
-            }
-        }
-
-        let nonblock = self.is_nonblocking() || _flags.contains(PMSG::DONTWAIT);
-        if nonblock {
-            let result = Self::convert_enobufs_to_eagain(self.try_send_to_with_rights(
-                &buf,
-                &target_addr,
-                rights_files,
-                force_creds,
-            ));
-            if connected_send && result == Err(SystemError::ECONNREFUSED) {
-                self.forget_dead_peer(&target_addr);
-            }
-            return result;
-        }
-
-        loop {
-            match self.try_send_to_with_rights(
-                &buf,
-                &target_addr,
-                rights_files.clone(),
-                force_creds,
+    fn prepare_user_send(&self, len: usize, address: Option<&Endpoint>) -> Result<(), SystemError> {
+        if let Some(endpoint) = address {
+            if !matches!(
+                endpoint,
+                Endpoint::Unix(UnixEndpoint::File(_) | UnixEndpoint::Abstract(_))
             ) {
-                Ok(len) => return Ok(len),
-                Err(SystemError::ENOBUFS) => {
-                    self.wait_queue.wait_event_interruptible_timeout(
-                        || self.send_buffer_available(buf.len()),
-                        self.send_timeout(),
-                    )?;
-                }
-                Err(SystemError::ECONNREFUSED) if connected_send => {
-                    self.forget_dead_peer(&target_addr);
-                    return Err(SystemError::ECONNREFUSED);
-                }
-                Err(e) => return Err(e),
+                return Err(SystemError::EINVAL);
             }
         }
-    }
-
-    fn send_to(
-        &self,
-        buffer: &[u8],
-        flags: socket::PMSG,
-        address: Endpoint,
-    ) -> Result<usize, SystemError> {
-        let unix_endpoint = UnixEndpoint::try_from(address)?;
-        let target_addr = unix_endpoint.connect_in(&self.netns, UnixSocketType::Datagram)?;
-
-        let nonblock = self.is_nonblocking() || flags.contains(PMSG::DONTWAIT);
-        if nonblock {
-            return Self::convert_enobufs_to_eagain(self.try_send_to(buffer, &target_addr));
-        }
-
-        loop {
-            match self.try_send_to(buffer, &target_addr) {
-                Ok(len) => return Ok(len),
-                Err(SystemError::ENOBUFS) => {
-                    self.wait_queue.wait_event_interruptible_timeout(
-                        || self.send_buffer_available(buffer.len()),
-                        self.send_timeout(),
-                    )?;
-                }
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    fn validate_send_buffer_len(
-        &self,
-        len: usize,
-        _address: Option<&Endpoint>,
-    ) -> Result<(), SystemError> {
-        if len > Self::MAX_MSG_SIZE {
-            return Err(SystemError::EMSGSIZE);
-        }
-        Ok(())
+        self.admit_record(len, address.is_none())
     }
 
     fn send_buffer_size(&self) -> usize {
@@ -1240,6 +1219,10 @@ impl Socket for UnixDatagramSocket {
             crate::net::socket::PSO::REUSEADDR | crate::net::socket::PSO::REUSEPORT => {
                 self.reuse_options.get(opt, value)
             }
+            crate::net::socket::PSO::ERROR => Ok(write_i32_getsockopt(
+                value,
+                self.take_hard_error().map_or(0, |e| -e.to_posix_errno()),
+            )),
             crate::net::socket::PSO::TYPE => {
                 let v = PSOCK::Datagram as i32;
                 Ok(write_i32_getsockopt(value, v))
@@ -1341,6 +1324,9 @@ impl Socket for UnixDatagramSocket {
         let mut events = EPollEventType::empty();
 
         let inner = self.inner.lock();
+        if self.pending_error.is_pending() {
+            events |= EPollEventType::EPOLLERR;
+        }
         if inner.has_message() {
             events |= EPollEventType::EPOLLIN;
         }

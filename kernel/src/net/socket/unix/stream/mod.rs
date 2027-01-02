@@ -38,11 +38,10 @@ use system_error::SystemError;
 use crate::net::socket::unix::{nobody_ucred, write_peercred_option, SocketCred, UCred};
 use crate::process::namespace::net_namespace::NetNamespace;
 use crate::process::ProcessManager;
-use crate::syscall::user_access::UserBufferReader;
 use crate::time::{Duration, Instant};
 
 // Use common ancillary message types from parent module
-use super::{cmsg_align, CmsgBuffer, Cmsghdr, MSG_CTRUNC, SCM_CREDENTIALS, SCM_RIGHTS, SOL_SOCKET};
+use super::{cmsg_align, CmsgBuffer, Cmsghdr, MSG_CTRUNC, SCM_CREDENTIALS, SOL_SOCKET};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -111,6 +110,8 @@ pub struct UnixStreamSocket {
     /// concurrent close, so they go through [`Self::map_inner`] and answer a
     /// defined terminal value instead of panicking.
     inner: RwSem<Option<Inner>>,
+    // One socket-wide slot for deferred receive errors and peer resets.
+    pending_error: crate::net::socket::common::PendingError,
     //todo options
     epitems: EPollItems,
     fasync_items: FAsyncItems,
@@ -169,6 +170,7 @@ impl UnixStreamSocket {
     ) -> Arc<Self> {
         let inode_id = generate_inode_id();
         Arc::new_cyclic(|self_weak| Self {
+            pending_error: Default::default(),
             inner: RwSem::new(Some(Inner::Init(init))),
             wait_queue: Arc::new(WaitQueue::default()),
             inode_id,
@@ -204,6 +206,7 @@ impl UnixStreamSocket {
     ) -> Arc<Self> {
         let inode_id = generate_inode_id();
         Arc::new_cyclic(|self_weak| Self {
+            pending_error: Default::default(),
             inner: RwSem::new(Some(Inner::Connected(connected))),
             wait_queue: Arc::new(WaitQueue::default()),
             inode_id,
@@ -375,9 +378,14 @@ impl UnixStreamSocket {
         let is_seqpacket = self.is_seqpacket;
         let sndbuf = self.sndbuf.load(Ordering::Relaxed);
         self.map_inner(Err(SystemError::ENOTCONN), |inner| match inner {
-            Inner::Connected(connected) => {
-                connected.try_send(buffer, is_seqpacket, sndbuf, cred, rights)
-            }
+            Inner::Connected(connected) => connected.try_send(
+                &self.pending_error,
+                buffer,
+                is_seqpacket,
+                sndbuf,
+                cred,
+                rights,
+            ),
             _ => {
                 // log::error!("the socket is not connected");
                 Err(SystemError::ENOTCONN)
@@ -481,7 +489,9 @@ impl UnixStreamSocket {
     fn can_recv(&self) -> bool {
         self.map_inner(false, |inner| match inner {
             Inner::Connected(connected) => {
-                connected.recv_ready(self.is_seqpacket) || connected.recv_closed()
+                connected.recv_ready(self.is_seqpacket)
+                    || connected.recv_closed()
+                    || self.pending_error.is_pending()
             }
             _ => false,
         })
@@ -494,24 +504,13 @@ impl UnixStreamSocket {
         })
     }
 
-    fn take_connreset_from_peer(&self) -> bool {
-        self.map_inner(false, |inner| match inner {
-            Inner::Connected(connected) => connected.take_connreset_from_peer(),
-            _ => false,
-        })
-    }
-
-    fn take_pending_reset(&self) -> bool {
-        // The shared reader ring owns the error for every connection form.
-        self.take_connreset_from_peer()
-    }
-
     fn admit_seqpacket_receive(&self) -> Result<(), SystemError> {
-        if self.is_seqpacket && self.take_pending_reset() {
-            Err(SystemError::ECONNRESET)
-        } else {
-            Ok(())
+        if self.is_seqpacket {
+            if let Some(error) = self.take_hard_error() {
+                return Err(error);
+            }
         }
+        Ok(())
     }
 
     fn send_with_timeout(
@@ -529,6 +528,9 @@ impl UnixStreamSocket {
         let nonblock = self.is_nonblocking() || flags.contains(socket::PMSG::DONTWAIT);
 
         if self.is_seqpacket {
+            if let Some(error) = self.take_hard_error() {
+                return Err(error);
+            }
             // For SOCK_SEQPACKET, reject messages larger than SO_SNDBUF.
             // Account for our internal 4-byte record header.
             let needed = buffer.len().saturating_add(core::mem::size_of::<u32>());
@@ -590,6 +592,9 @@ impl UnixStreamSocket {
                         .map(|d| d.duration_since(Instant::now()).unwrap_or(Duration::ZERO));
                     self.wait_queue.wait_event_interruptible_timeout(
                         || {
+                            if self.pending_error.is_pending() {
+                                return true;
+                            }
                             self.map_inner(true, |inner| match inner {
                                 Inner::Connected(connected) => {
                                     let sndbuf = self.sndbuf.load(Ordering::Relaxed);
@@ -609,6 +614,15 @@ impl UnixStreamSocket {
                         },
                         timeout,
                     )?;
+
+                    // After waiting for space, sock_alloc_send_pskb checks
+                    // a pending error before shutdown, unlike initial admission.
+                    if let Some(error) = self.pending_error.take() {
+                        if total_sent > 0 {
+                            break;
+                        }
+                        return Err(error);
+                    }
 
                     if let Some(d) = deadline {
                         if Instant::now() >= d {
@@ -673,6 +687,7 @@ impl UnixStreamSocket {
             let mut queue_consumed = false;
             let result = match self.inner.read().as_ref().expect("inner is None") {
                 Inner::Connected(connected) => connected.try_recv_to_user(
+                    &self.pending_error,
                     user_buffer,
                     self.is_seqpacket,
                     flags,
@@ -695,12 +710,7 @@ impl UnixStreamSocket {
                         return if copied == 0 { Err(error) } else { Ok(copied) };
                     }
                 }
-                Ok(0) => {
-                    if !queue_consumed && self.take_pending_reset() && copied == 0 {
-                        return Err(SystemError::ECONNRESET);
-                    }
-                    return Ok(copied);
-                }
+                Ok(0) => return Ok(copied),
                 Ok(n) => {
                     copied += n;
                     if !waitall || copied == user_buffer.len() {
@@ -717,6 +727,14 @@ impl UnixStreamSocket {
 impl Socket for UnixStreamSocket {
     fn netns(&self) -> Arc<crate::process::namespace::net_namespace::NetNamespace> {
         self.netns.clone()
+    }
+
+    fn take_hard_error(&self) -> Option<SystemError> {
+        self.pending_error.take()
+    }
+
+    fn set_hard_error(&self, error: SystemError) {
+        self.pending_error.set(error);
     }
 
     fn fsnotify_watch_counter(&self) -> &AtomicUsize {
@@ -1074,9 +1092,11 @@ impl Socket for UnixStreamSocket {
                 }
             } else {
                 match self.inner.read().as_ref().expect("inner is None") {
-                    Inner::Connected(connected) => {
-                        connected.try_recv_stream(&mut buffer[total_read..], peek)
-                    }
+                    Inner::Connected(connected) => connected.try_recv_stream(
+                        &self.pending_error,
+                        &mut buffer[total_read..],
+                        peek,
+                    ),
                     _ => Err(SystemError::EINVAL),
                 }
             };
@@ -1095,12 +1115,7 @@ impl Socket for UnixStreamSocket {
                     }
                     continue;
                 }
-                Ok(StreamReadOutcome::Eof) => {
-                    if self.take_pending_reset() && total_read == 0 {
-                        return Err(SystemError::ECONNRESET);
-                    }
-                    return Ok(total_read);
-                }
+                Ok(StreamReadOutcome::Eof) => return Ok(total_read),
                 Ok(StreamReadOutcome::Data(n)) => {
                     if !peek && (n != 0 || self.is_seqpacket) {
                         self.wake_peer_writable();
@@ -1287,6 +1302,7 @@ impl Socket for UnixStreamSocket {
                     let inner = self.inner.read();
                     match inner.as_ref().expect("UnixStreamSocket inner is None") {
                         Inner::Connected(connected) => connected.try_recv_stream_recvmsg_meta(
+                            &self.pending_error,
                             &mut user_buffer,
                             peek,
                             want_creds,
@@ -1306,9 +1322,6 @@ impl Socket for UnixStreamSocket {
                         );
                     }
                     Ok(StreamReadOutcome::Eof) => {
-                        if self.take_pending_reset() {
-                            return Err(SystemError::ECONNRESET);
-                        }
                         // scm_recv_unix emits zeroed SCM_CREDENTIALS on EOF
                         // when SO_PASSCRED is enabled.
                         let cred = want_creds.then_some(UCred {
@@ -1432,76 +1445,21 @@ impl Socket for UnixStreamSocket {
         msg: crate::net::socket::SendMessage<'_>,
         _flags: socket::PMSG,
     ) -> Result<usize, SystemError> {
-        if msg.destination.is_some() {
-            // Connected SOCK_STREAM does not accept a destination address.
+        if !self.is_seqpacket && msg.destination.is_some() {
             return Err(SystemError::EISCONN);
         }
+        if self.is_seqpacket {
+            self.prepare_user_send(msg.iovs.total_len(), msg.destination.as_ref())?;
+        }
 
-        // Gather payload from user iovecs.
+        let (rights_files, force_creds) = super::utils::parse_send_control(msg.control)?;
+
         let buf = if self.is_seqpacket {
             msg.gather_record()?
         } else {
+            self.prepare_user_send(msg.iovs.total_len(), None)?;
             msg.iovs.gather()?
         };
-
-        // Send/timeout semantics must match send(2), including EMSGSIZE checks.
-
-        // Parse SCM_RIGHTS / SCM_CREDENTIALS from msg_control (if present).
-        let mut rights_files: alloc::vec::Vec<
-            alloc::sync::Arc<crate::filesystem::vfs::file::File>,
-        > = alloc::vec::Vec::new();
-        let mut force_creds = false;
-
-        if msg.msg_control != 0 && msg.msg_controllen != 0 {
-            if msg.msg_controllen < core::mem::size_of::<Cmsghdr>() {
-                return Err(SystemError::EINVAL);
-            }
-
-            let reader =
-                UserBufferReader::new(msg.msg_control as *const u8, msg.msg_controllen, true)?;
-            let mut off = 0usize;
-            while off + core::mem::size_of::<Cmsghdr>() <= msg.msg_controllen {
-                let hdr = reader.read_one_from_user::<Cmsghdr>(off)?;
-                if hdr.cmsg_len < core::mem::size_of::<Cmsghdr>() {
-                    return Err(SystemError::EINVAL);
-                }
-                if off + hdr.cmsg_len > msg.msg_controllen {
-                    return Err(SystemError::EINVAL);
-                }
-
-                if hdr.cmsg_level == SOL_SOCKET && hdr.cmsg_type == SCM_RIGHTS {
-                    let data_off = off + core::mem::size_of::<Cmsghdr>();
-                    let data_len = hdr.cmsg_len - core::mem::size_of::<Cmsghdr>();
-                    if !data_len.is_multiple_of(core::mem::size_of::<i32>()) {
-                        return Err(SystemError::EINVAL);
-                    }
-
-                    let fd_count = data_len / core::mem::size_of::<i32>();
-                    if fd_count != 0 {
-                        let mut fds: alloc::vec::Vec<i32> = alloc::vec![0; fd_count];
-                        reader.copy_from_user::<i32>(&mut fds, data_off)?;
-
-                        let fd_table_binding = ProcessManager::current_pcb().fd_table();
-                        let fd_table = fd_table_binding.read();
-                        for fd in fds {
-                            let file = fd_table.get_file_by_fd(fd).ok_or(SystemError::EBADF)?;
-                            rights_files.push(file);
-                        }
-                    }
-                }
-
-                if hdr.cmsg_level == SOL_SOCKET && hdr.cmsg_type == SCM_CREDENTIALS {
-                    let want = core::mem::size_of::<Cmsghdr>() + core::mem::size_of::<UCred>();
-                    if hdr.cmsg_len != want {
-                        return Err(SystemError::EINVAL);
-                    }
-                    force_creds = true;
-                }
-
-                off += cmsg_align(hdr.cmsg_len);
-            }
-        }
-
         let peer_passcred = self
             .peer
             .lock()
@@ -1561,15 +1519,22 @@ impl Socket for UnixStreamSocket {
         Err(SystemError::EISCONN)
     }
 
-    fn validate_send_buffer_len(
-        &self,
-        len: usize,
-        _address: Option<&Endpoint>,
-    ) -> Result<(), SystemError> {
-        if self.is_seqpacket
-            && len.saturating_add(core::mem::size_of::<u32>()) > self.sndbuf.load(Ordering::Relaxed)
-        {
-            return Err(SystemError::EMSGSIZE);
+    fn prepare_user_send(&self, len: usize, address: Option<&Endpoint>) -> Result<(), SystemError> {
+        if self.is_seqpacket {
+            if let Some(error) = self.take_hard_error() {
+                return Err(error);
+            }
+            if len.saturating_add(core::mem::size_of::<u32>()) > self.sndbuf.load(Ordering::Relaxed)
+            {
+                return Err(SystemError::EMSGSIZE);
+            }
+        } else if len != 0 && address.is_none() && self.pending_error.is_pending() {
+            return self.map_inner(Err(SystemError::ENOTCONN), |inner| match inner {
+                Inner::Connected(connected) => {
+                    connected.check_stream_send_error(&self.pending_error)
+                }
+                _ => Err(SystemError::ENOTCONN),
+            });
         }
         Ok(())
     }
@@ -1581,7 +1546,7 @@ impl Socket for UnixStreamSocket {
         flags: socket::PMSG,
         address: Option<Endpoint>,
     ) -> Result<usize, SystemError> {
-        self.validate_send_buffer_len(len, address.as_ref())?;
+        self.prepare_user_send(len, address.as_ref())?;
 
         if self.is_seqpacket {
             let data = crate::net::socket::base::copy_user_buffer_to_vec(reader, len)?;
@@ -1632,11 +1597,7 @@ impl Socket for UnixStreamSocket {
             crate::net::socket::PSO::try_from(name as u32).map_err(|_| SystemError::ENOPROTOOPT)?;
         match opt {
             crate::net::socket::PSO::ERROR => {
-                let error = if self.take_pending_reset() {
-                    -SystemError::ECONNRESET.to_posix_errno()
-                } else {
-                    0
-                };
+                let error = self.take_hard_error().map_or(0, |e| -e.to_posix_errno());
                 Ok(write_i32_getsockopt(value, error))
             }
 
@@ -1729,10 +1690,13 @@ impl Socket for UnixStreamSocket {
             Inner::Connected(connected) => {
                 // Closing with unread records can reset the peer. The close
                 // predicate also handles Linux's empty-head record exception.
-                if connected.has_unread_for_reset(self.is_seqpacket) {
-                    // Signal via the shared writer ring buffer so it works even when
-                    // UnixStreamSocket.peer isn't wired up (e.g. filesystem/abstract bind).
-                    connected.set_connreset_to_peer();
+                // Both socketpair and backlog connections publish peer links
+                // before use. Publish a reset before making EOF visible.
+                let peer = self.peer.lock().as_ref().and_then(Weak::upgrade);
+                if let Some(peer) = &peer {
+                    if connected.has_unread_for_reset(self.is_seqpacket) {
+                        peer.set_hard_error(SystemError::ECONNRESET);
+                    }
                 }
 
                 // Inform peer that we will no longer receive or send.
@@ -1744,22 +1708,20 @@ impl Socket for UnixStreamSocket {
                     .wakeup(Some(crate::process::ProcessState::Blocked(true)));
 
                 // Wake peer waiters/epoll so blocking read/write can observe shutdown.
-                if let Some(peer_weak) = self.peer.lock().as_ref() {
-                    if let Some(peer) = peer_weak.upgrade() {
-                        peer.wait_queue
-                            .wakeup(Some(crate::process::ProcessState::Blocked(true)));
-                        let _ = EventPoll::wakeup_epoll(
-                            peer.epoll_items().as_ref(),
-                            EPollEventType::EPOLLIN
-                                | EPollEventType::EPOLLRDNORM
-                                | EPollEventType::EPOLLERR
-                                | EPollEventType::EPOLLHUP
-                                | EPollEventType::EPOLLOUT
-                                | EPollEventType::EPOLLWRNORM
-                                | EPollEventType::EPOLLWRBAND,
-                        );
-                        peer.fasync_items.send_sigio(FASYNC_POLL_HUP);
-                    }
+                if let Some(peer) = peer {
+                    peer.wait_queue
+                        .wakeup(Some(crate::process::ProcessState::Blocked(true)));
+                    let _ = EventPoll::wakeup_epoll(
+                        peer.epoll_items().as_ref(),
+                        EPollEventType::EPOLLIN
+                            | EPollEventType::EPOLLRDNORM
+                            | EPollEventType::EPOLLERR
+                            | EPollEventType::EPOLLHUP
+                            | EPollEventType::EPOLLOUT
+                            | EPollEventType::EPOLLWRNORM
+                            | EPollEventType::EPOLLWRBAND,
+                    );
+                    peer.fasync_items.send_sigio(FASYNC_POLL_HUP);
                 }
             }
             Inner::Listener(_listener) => {
@@ -1849,7 +1811,8 @@ impl Socket for UnixStreamSocket {
     }
 
     fn check_io_event(&self) -> crate::filesystem::epoll::EPollEventType {
-        self.inner
+        let mut events = self
+            .inner
             .read()
             .as_ref()
             .map(|inner| {
@@ -1858,7 +1821,11 @@ impl Socket for UnixStreamSocket {
             // Concurrent close has already made the socket terminal and
             // emitted its wakeups. Event queries racing with it must observe
             // HUP rather than panic on the consumed Inner value.
-            .unwrap_or(EPollEventType::EPOLLHUP)
+            .unwrap_or(EPollEventType::EPOLLHUP);
+        if self.pending_error.is_pending() {
+            events |= EPollEventType::EPOLLERR;
+        }
+        events
     }
 
     fn socket_inode_id(&self) -> InodeId {

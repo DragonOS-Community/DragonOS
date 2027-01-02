@@ -915,6 +915,14 @@ impl Socket for VsockStreamSocket {
         crate::process::namespace::net_namespace::INIT_NET_NAMESPACE.clone()
     }
 
+    fn take_hard_error(&self) -> Option<SystemError> {
+        self.inner.lock().pending_error.take()
+    }
+
+    fn set_hard_error(&self, error: SystemError) {
+        self.inner.lock().pending_error = Some(error);
+    }
+
     fn fsnotify_watch_counter(&self) -> &AtomicUsize {
         &self.fsnotify_watches
     }

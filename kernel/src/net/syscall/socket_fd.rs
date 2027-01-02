@@ -21,7 +21,7 @@ use alloc::sync::Arc;
 use system_error::SystemError;
 
 use crate::filesystem::vfs::file::{File, FileFlags};
-use crate::net::socket::Socket;
+use crate::net::socket::{Socket, PMSG};
 use crate::process::{ProcessControlBlock, ProcessManager};
 
 /// An open file description obtained from a socket file descriptor.
@@ -104,5 +104,16 @@ impl SocketFdRef {
     #[inline]
     pub fn is_nonblocking(&self) -> bool {
         self.file.flags().contains(FileFlags::O_NONBLOCK)
+    }
+
+    /// Explicit nonblocking receives never need the shared file flags lock.
+    /// Otherwise recheck O_NONBLOCK for each message in the batch.
+    #[inline]
+    pub(super) fn receive_flags(&self, flags: u32) -> PMSG {
+        let mut flags = PMSG::from_bits_retain(flags);
+        if !flags.contains(PMSG::DONTWAIT) && self.is_nonblocking() {
+            flags.insert(PMSG::DONTWAIT);
+        }
+        flags
     }
 }

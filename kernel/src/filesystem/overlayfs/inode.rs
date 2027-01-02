@@ -933,6 +933,14 @@ impl IndexNode for OvlInode {
         super::metadata::metadata(self, false)
     }
 
+    fn regular_file_size(&self) -> Result<Option<i64>, SystemError> {
+        let fs = self.overlay_fs()?;
+        crate::process::ProcessManager::with_current_credentials(fs.backing_cred.clone(), || {
+            let (real, _) = self.current_realdata_inode()?;
+            real.regular_file_size()
+        })
+    }
+
     fn stat_metadata(&self) -> Result<Metadata, SystemError> {
         self.load_origin_once()?;
         super::metadata::metadata(self, true)

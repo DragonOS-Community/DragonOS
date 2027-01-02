@@ -1260,6 +1260,14 @@ impl Socket for UnixDatagramSocket {
     }
 
     fn prepare_user_send(&self, len: usize, address: Option<&Endpoint>) -> Result<(), SystemError> {
+        if let Some(endpoint) = address {
+            if !matches!(
+                endpoint,
+                Endpoint::Unix(UnixEndpoint::File(_) | UnixEndpoint::Abstract(_))
+            ) {
+                return Err(SystemError::EINVAL);
+            }
+        }
         self.admit_record(len, address.is_none())
     }
 

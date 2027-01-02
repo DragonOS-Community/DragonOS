@@ -286,6 +286,18 @@ void CheckSynErrorQueue(int family, bool enabled, int scalar_mode) {
         ASSERT_EQ(poll(&event, 1, 0), 1);
         EXPECT_EQ((event.revents & POLLERR) != 0, expected);
     };
+    if (scalar_mode == 7) {
+        ASSERT_TRUE(queued);
+        mmsghdr batch[2]{};
+        batch[0].msg_hdr = message;
+        batch[1].msg_hdr.msg_iovlen = 1025;
+        ASSERT_EQ(1, recvmmsg(client.get(), batch, 2, MSG_ERRQUEUE | MSG_DONTWAIT, nullptr));
+        check_error(true);
+        ASSERT_EQ(0, getsockopt(client.get(), SOL_SOCKET, SO_ERROR, &pending, &length));
+        EXPECT_EQ(EMSGSIZE, pending);
+        check_error(false);
+        return;
+    }
     sockaddr_storage error_destination{};
     socklen_t error_destination_length = sizeof(error_destination);
     ssize_t got;
@@ -398,6 +410,10 @@ void CheckSynErrorQueue(int family, bool enabled, int scalar_mode) {
     ASSERT_EQ(getsockopt(client.get(), SOL_SOCKET, SO_ERROR, &pending, &length), 0);
     EXPECT_EQ(pending, 0);
     ASSERT_NO_FATAL_FAILURE(expect_no_peer());
+}
+
+TEST(TcpErrorQueue, DeferredBatchErrorAfterFailedConnect) {
+    CheckSynErrorQueue(AF_INET, true, 7);
 }
 
 TEST_P(TcpIcmpErrors, SynErrorCompletesConnectAndPreservesQuotedTcpHeader) {

@@ -1984,6 +1984,26 @@ pub enum Inner {
 }
 
 impl Inner {
+    /// Match the owner used by take_error and readiness after a failed handshake.
+    pub(super) fn set_hard_error(&mut self, error: SystemError) {
+        let store = |socket: &mut tcp::Socket<'static>| {
+            socket.set_local_error((-error.to_posix_errno()) as u16);
+        };
+        if let Self::Connecting(conn) = self {
+            conn.with_mut(|socket| {
+                let mut result = conn.result.write();
+                Connecting::refresh_result(socket, &mut result);
+                if let ConnectResult::Failed { error: slot, .. } = &mut *result {
+                    *slot = Some(error.clone());
+                } else {
+                    store(socket);
+                }
+            });
+        } else {
+            self.with_data_socket_mut(store);
+        }
+    }
+
     /// Consume a hard error first. Only SO_ERROR can consume a soft error.
     /// Keep the transport locked across both checks. A mutable borrow marks
     /// the slot due for output, so avoid it on an empty read.

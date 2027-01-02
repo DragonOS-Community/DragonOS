@@ -284,6 +284,17 @@ TEST_F(MessageBatch, DeferredBatchErrorPrecedesCountButNotErrorQueue) {
     EXPECT_EQ(0, recvmmsg(pair_[1], nullptr, 0, 0, nullptr));
 }
 
+TEST_F(MessageBatch, DeferredBatchErrorSurvivesWrongUnixAddressFamily) {
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    ASSERT_NO_FATAL_FAILURE(DeferBatchError(pair_[0], pair_[1]));
+    EXPECT_EQ(-1, sendto(pair_[1], "x", 1, 0, reinterpret_cast<sockaddr*>(&address),
+                         sizeof(address)));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(-1, recvmmsg(pair_[1], nullptr, 0, 0, nullptr));
+    EXPECT_EQ(EMSGSIZE, errno);
+}
+
 TEST_F(MessageBatch, DeferredBatchErrorPrecedesUnixDestinationLookup) {
     sockaddr_un address{};
     address.sun_family = AF_UNIX;

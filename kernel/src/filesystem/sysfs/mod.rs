@@ -52,12 +52,11 @@ pub fn sysfs_init() -> Result<(), SystemError> {
     INIT.call_once(|| {
         info!("Initializing SysFS...");
 
-        // 创建 sysfs 实例
-        // let sysfs: Arc<OldSysFS> = OldSysFS::new();
-        let sysfs = Arc::new(SysFS::new());
-        unsafe { SYSFS_INSTANCE = Some(sysfs.clone()) };
+        // Only the kernfs tree is permanent. The boot mount has the same
+        // lifetime rules as subsequent mounts in the initial net namespace.
+        unsafe { SYSFS_INSTANCE = Some(Arc::new(SysFS::new())) };
         let root_inode = ProcessManager::current_mntns().root_inode();
-        let fs: Arc<dyn FileSystem> = sysfs;
+        let fs = Arc::new(SysfsView::new(&INIT_NET_NAMESPACE).expect("boot sysfs view"));
         // sysfs 挂载
         root_inode
             .mkdir("sys", InodeMode::from_bits_truncate(0o755))
@@ -240,43 +239,17 @@ impl SysfsHints {
 pub struct SysFS {
     root_inode: Arc<KernFSInode>,
     kernfs: Arc<KernFS>,
-    netns_tag: KernFSNamespaceTag,
-    hints: Arc<SysfsHints>,
-    owner_user_ns: Arc<UserNamespace>,
 }
 
 impl SysFS {
     pub fn new() -> Self {
-        let kernfs: Arc<KernFS> = KernFS::new("sysfs");
-
-        let root_inode: Arc<KernFSInode> = kernfs.root_inode().downcast_arc().unwrap();
-
-        // Sysfs is initialized before process management, so the boot mount
-        // binds explicitly to the initial network namespace.
-        let netns = INIT_NET_NAMESPACE.clone();
-        let sysfs = SysFS {
-            root_inode,
-            kernfs,
-            netns_tag: KernFSNamespaceTag::new(netns.ns_common().nsid.data()),
-            hints: SysfsHints::for_net(&netns).expect("boot sysfs view"),
-            owner_user_ns: netns.user_ns().clone(),
-        };
-
-        return sysfs;
+        let kernfs = KernFS::new("sysfs");
+        let root_inode = kernfs.root_inode().downcast_arc().unwrap();
+        Self { root_inode, kernfs }
     }
 
     pub fn root_inode(&self) -> &Arc<KernFSInode> {
         return &self.root_inode;
-    }
-
-    fn view_for(&self, data: &SysFSMountData) -> Self {
-        Self {
-            root_inode: self.root_inode.clone(),
-            kernfs: self.kernfs.clone(),
-            netns_tag: data.netns_tag,
-            hints: data.hints.clone(),
-            owner_user_ns: data.owner_user_ns.clone(),
-        }
     }
 
     /// 警告：重复的sysfs entry
@@ -288,7 +261,26 @@ impl SysFS {
 
 use linkme::distributed_slice;
 
-impl FileSystem for SysFS {
+#[derive(Debug, Clone)]
+struct SysfsView {
+    netns_tag: KernFSNamespaceTag,
+    hints: Arc<SysfsHints>,
+    owner_user_ns: Arc<UserNamespace>,
+}
+
+impl SysfsView {
+    fn new(
+        netns: &crate::process::namespace::net_namespace::NetNamespace,
+    ) -> Result<Self, SystemError> {
+        Ok(Self {
+            netns_tag: KernFSNamespaceTag::new(netns.ns_common().nsid.data()),
+            hints: SysfsHints::for_net(netns)?,
+            owner_user_ns: netns.user_ns().clone(),
+        })
+    }
+}
+
+impl FileSystem for SysfsView {
     fn page_cache_writeback_domain(
         &self,
     ) -> Option<&Arc<crate::filesystem::page_cache::PageCacheWritebackDomain>> {
@@ -296,7 +288,7 @@ impl FileSystem for SysFS {
     }
 
     fn root_inode(&self) -> Arc<dyn super::vfs::IndexNode> {
-        return self.root_inode.clone();
+        return sysfs_instance().root_inode.clone();
     }
 
     fn mount_owner_user_ns(&self) -> Option<Arc<UserNamespace>> {
@@ -371,7 +363,7 @@ impl FileSystem for SysFS {
     }
 
     fn info(&self) -> super::vfs::FsInfo {
-        return self.kernfs.info();
+        return sysfs_instance().kernfs.info();
     }
 
     fn as_any_ref(&self) -> &dyn core::any::Any {
@@ -383,13 +375,13 @@ impl FileSystem for SysFS {
     }
 
     fn super_block(&self) -> SuperBlock {
-        let mut sb = self.kernfs.super_block();
+        let mut sb = sysfs_instance().kernfs.super_block();
         sb.magic = Magic::SYSFS_MAGIC;
         sb
     }
 }
 
-impl MountableFileSystem for SysFS {
+impl MountableFileSystem for SysfsView {
     // Linux sysfs advertises FS_USERNS_MOUNT. The maker below still requires
     // CAP_SYS_ADMIN in the captured network namespace's owning user namespace.
     const SUPPORTS_USERNS_MOUNT: bool = true;
@@ -419,34 +411,24 @@ impl MountableFileSystem for SysFS {
         if !cap_capable(&context.cred, netns.user_ns(), CAPFlags::CAP_SYS_ADMIN) {
             return Err(SystemError::EPERM.into());
         }
-        Ok(Some(Arc::new(SysFSMountData {
-            netns_tag: KernFSNamespaceTag::new(netns.ns_common().nsid.data()),
-            hints: SysfsHints::for_net(netns)?,
-            owner_user_ns: netns.user_ns().clone(),
-        })))
+        Ok(Some(Arc::new(Self::new(netns)?)))
     }
 
     fn make_fs(
         data: Option<&dyn FileSystemMakerData>,
     ) -> Result<Arc<dyn FileSystem + 'static>, SystemError> {
         let data = data
-            .and_then(|data| data.as_any().downcast_ref::<SysFSMountData>())
+            .and_then(|data| data.as_any().downcast_ref::<Self>())
             .ok_or(SystemError::EINVAL)?;
-        Ok(Arc::new(sysfs_instance().view_for(data)))
+        Ok(Arc::new(data.clone()))
     }
 }
 
-struct SysFSMountData {
-    netns_tag: KernFSNamespaceTag,
-    hints: Arc<SysfsHints>,
-    owner_user_ns: Arc<UserNamespace>,
-}
-
-impl FileSystemMakerData for SysFSMountData {
+impl FileSystemMakerData for SysfsView {
     fn as_any(&self) -> &dyn Any {
         self
     }
 }
 
 // 注册 sysfs 为可挂载文件系统
-register_mountable_fs!(SysFS, SYSFSMAKER, "sysfs");
+register_mountable_fs!(SysfsView, SYSFSMAKER, "sysfs");

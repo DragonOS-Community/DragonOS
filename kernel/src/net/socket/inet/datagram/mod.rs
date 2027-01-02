@@ -53,6 +53,12 @@ pub(crate) mod udp_bindings;
 
 type EP = crate::filesystem::epoll::EPollEventType;
 
+struct Ipv4SendEndpoints {
+    destination: IpEndpoint,
+    local: IpListenEndpoint,
+    connected_source: Option<IpAddress>,
+}
+
 struct Ipv4SendSnapshot {
     owner: Arc<dyn Iface>,
     source: smoltcp::wire::Ipv4Address,
@@ -1316,13 +1322,16 @@ impl UdpSocket {
 
     fn connected_path_mtu(&self, version: IpVersion) -> Result<usize, SystemError> {
         if version == IpVersion::Ipv4 {
-            let snapshot = self.ipv4_send_snapshot(None).map_err(|error| {
-                if error == SystemError::EDESTADDRREQ {
-                    SystemError::ENOTCONN
-                } else {
-                    error
-                }
-            })?;
+            let snapshot = self
+                .ipv4_send_endpoints(None)
+                .and_then(|endpoints| self.ipv4_send_snapshot(endpoints))
+                .map_err(|error| {
+                    if error == SystemError::EDESTADDRREQ {
+                        SystemError::ENOTCONN
+                    } else {
+                        error
+                    }
+                })?;
             return Ok(self
                 .output_path_mtu(
                     snapshot.route,
@@ -1409,28 +1418,41 @@ impl UdpSocket {
         ))
     }
 
-    /// Snapshot only socket state under the placement lock. Both the nft
-    /// interpreter and local receive handoff run after that lock is released.
-    fn ipv4_send_snapshot(&self, to: Option<IpEndpoint>) -> Result<Ipv4SendSnapshot, SystemError> {
-        let (destination, local, connected_source) = {
-            let inner = self.inner.read();
-            let bound = match inner.as_ref() {
-                Some(UdpInner::Bound(bound)) => bound,
-                Some(UdpInner::Unbound(_)) => return Err(SystemError::EDESTADDRREQ),
-                None => return Err(SystemError::EBADF),
-            };
-            (
-                Self::normalize_unspecified_dest(
-                    to.or_else(|| bound.remote_endpoint().ok())
-                        .ok_or(SystemError::EDESTADDRREQ)?,
-                ),
-                bound.endpoint(),
-                bound.connected_source(),
-            )
+    // Use a single connection snapshot for classification and source
+    // selection. Release inner before performing any route lookup.
+    fn ipv4_send_endpoints(
+        &self,
+        to: Option<IpEndpoint>,
+    ) -> Result<Ipv4SendEndpoints, SystemError> {
+        let inner = self.inner.read();
+        let bound = match inner.as_ref() {
+            Some(UdpInner::Bound(bound)) => bound,
+            Some(UdpInner::Unbound(_)) => return Err(SystemError::EDESTADDRREQ),
+            None => return Err(SystemError::EBADF),
         };
+        let connection = bound.connection();
+        let destination = to
+            .or_else(|| connection.map(|c| c.remote))
+            .ok_or(SystemError::EDESTADDRREQ)?;
         if to.is_some() && destination.port == 0 {
             return Err(SystemError::EINVAL);
         }
+        Ok(Ipv4SendEndpoints {
+            destination: Self::normalize_unspecified_dest(destination),
+            local: bound.endpoint(),
+            connected_source: connection.and_then(|c| c.source),
+        })
+    }
+
+    fn ipv4_send_snapshot(
+        &self,
+        endpoints: Ipv4SendEndpoints,
+    ) -> Result<Ipv4SendSnapshot, SystemError> {
+        let Ipv4SendEndpoints {
+            destination,
+            local,
+            connected_source,
+        } = endpoints;
         let Ipv4(destination_addr) = destination.addr else {
             return Err(SystemError::EAFNOSUPPORT);
         };
@@ -1481,17 +1503,13 @@ impl UdpSocket {
         }
         let packet_len = ipv4_packet::packet_len(payload.len());
         let placement = self.iface_placement.read();
-        let ordinary_bound_send = {
-            let inner = self.inner.read();
-            match inner.as_ref() {
-                Some(UdpInner::Bound(bound)) => to
-                    .or_else(|| bound.remote_endpoint().ok())
-                    .is_some_and(|dest| !dest.addr.is_multicast()),
-                _ => false,
-            }
+        let ordinary = match self.ipv4_send_endpoints(to) {
+            Ok(endpoints) if !endpoints.destination.addr.is_multicast() => Some(endpoints),
+            Ok(_) | Err(SystemError::EDESTADDRREQ) => None,
+            Err(error) => return Err(error),
         };
-        let snapshot = if ordinary_bound_send {
-            let snapshot = self.ipv4_send_snapshot(to)?;
+        let snapshot = if let Some(endpoints) = ordinary {
+            let snapshot = self.ipv4_send_snapshot(endpoints)?;
             drop(placement);
             snapshot
         } else {
@@ -1516,7 +1534,7 @@ impl UdpSocket {
                     // or output reservation was published, so retry just bind.
                     continue;
                 }
-                break self.ipv4_send_snapshot(to)?;
+                break self.ipv4_send_snapshot(self.ipv4_send_endpoints(to)?)?;
             }
         };
 

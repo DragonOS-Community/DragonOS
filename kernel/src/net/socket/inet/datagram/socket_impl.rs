@@ -28,13 +28,17 @@ impl UdpSocket {
         if self.ip_version == IpVersion::Ipv4 && matches!(dest.addr, Ipv6(_)) {
             return Err(SystemError::EAFNOSUPPORT);
         }
-        if dest.port == 0 {
+        // Linux rejects an explicit zero port, but send() may still use
+        // an association created by connect() with port zero.
+        if remote.is_some() && dest.port == 0 {
             return Err(SystemError::EINVAL);
         }
+        // sock_alloc_send_pskb reports a hard error before send shutdown,
+        // including on retries after waiting for space.
+        self.take_socket_error()?;
         if self.shutdown.load(Ordering::Acquire) & 0x02 != 0 {
             return Err(SystemError::EPIPE);
         }
-        self.take_socket_error()?;
         let family = match Self::normalize_unspecified_dest(dest).addr {
             Ipv4(_) => IpVersion::Ipv4,
             Ipv6(_) => IpVersion::Ipv6,

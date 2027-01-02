@@ -264,12 +264,15 @@ TEST_P(RecvmsgRecordBuffer, DeferredBatchErrorIsSharedAndConsumedOnce) {
     pollfd ready{fd, 0, 0};
     EXPECT_EQ(1, poll(&ready, 1, 0));
     EXPECT_NE(0, ready.revents & POLLERR);
-    if (GetParam() == 3) {
-        // A malformed destination never reaches UDP payload admission.
+    if (GetParam() >= 2) {
+        // Neither a missing destination nor an invalid address reaches
+        // the UDP send-buffer allocation that consumes the socket error.
+        EXPECT_EQ(-1, send(fd, "x", 1, MSG_NOSIGNAL));
+        EXPECT_EQ(EDESTADDRREQ, errno);
         sockaddr_un wrong{};
         wrong.sun_family = AF_UNIX;
         EXPECT_EQ(-1, sendto(fd, "x", 1, 0, reinterpret_cast<sockaddr*>(&wrong), sizeof(wrong)));
-        EXPECT_EQ(EINVAL, errno);
+        EXPECT_EQ(GetParam() == 3 ? EINVAL : EAFNOSUPPORT, errno);
     }
     int alias = dup(fd);
     ASSERT_GE(alias, 0);
@@ -281,6 +284,22 @@ TEST_P(RecvmsgRecordBuffer, DeferredBatchErrorIsSharedAndConsumedOnce) {
     EXPECT_EQ(0, poll(&ready, 1, 0));
     EXPECT_EQ(0, getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length));
     EXPECT_EQ(0, error);
+
+    if (GetParam() >= 2) {
+        sockaddr_storage peer{};
+        socklen_t size = sizeof(peer);
+        auto* address = reinterpret_cast<sockaddr*>(&peer);
+        ASSERT_EQ(0, getsockname(descriptors_[0], address, &size));
+        ASSERT_EQ(0, connect(fd, address, size));
+        ASSERT_NO_FATAL_FAILURE(DeferBatchError(descriptors_[0], fd));
+        ASSERT_EQ(0, shutdown(fd, SHUT_WR));
+        EXPECT_EQ(-1, send(fd, "x", 1, MSG_NOSIGNAL));
+        EXPECT_EQ(EMSGSIZE, errno);
+        EXPECT_EQ(-1, send(fd, "x", 1, MSG_NOSIGNAL));
+        EXPECT_EQ(EPIPE, errno);
+        EXPECT_EQ(0, getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length));
+        EXPECT_EQ(0, error);
+    }
 }
 
 TEST_F(MessageBatch, DeferredBatchErrorPrecedesCountButNotErrorQueue) {

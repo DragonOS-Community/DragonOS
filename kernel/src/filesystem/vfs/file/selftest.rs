@@ -77,6 +77,14 @@ impl IndexNode for CountedInode {
 }
 
 pub(crate) fn run_body_lifetime() -> Result<bool, MemoryAllocationError> {
+    // Exercise an inode with no per-open hooks alongside the counted hooks.
+    {
+        let inode = AnonInodeFs.root_inode();
+        let data = crate::libs::mutex::Mutex::new(FilePrivateData::Unused);
+        inode.open(data.lock(), &FileFlags::O_RDONLY)?;
+        inode.close(data.lock())?;
+    }
+
     let root = MemoryAccount::new(0x776600, None)?;
     let account = MemoryAccount::new(0x776601, Some(root.clone()))?;
     let creator = ObjectAccount::new_for_selftest(&account)?;

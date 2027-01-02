@@ -1189,13 +1189,10 @@ pub trait IndexNode: Any + Sync + Send + Debug + CastFromSync {
         Ok(())
     }
 
-    /// @brief 释放最后一个 open file description 引用
-    ///
-    /// @return 成功：Ok()
-    ///         失败：Err(错误码)
+    /// Release the last open file description reference. Inodes without
+    /// per-open resources need no release action, just as for default open.
     fn close(&self, _data: MutexGuard<FilePrivateData>) -> Result<(), SystemError> {
-        // 若文件系统没有实现此方法，则返回"不支持"
-        return Err(SystemError::ENOSYS);
+        Ok(())
     }
 
     /// @brief 在inode的指定偏移量开始，读取指定大小的数据

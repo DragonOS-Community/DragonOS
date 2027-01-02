@@ -171,7 +171,7 @@ impl crate::net::socket::Socket for RawSocket {
         if len > u16::MAX as usize {
             return Err(SystemError::EMSGSIZE);
         }
-        Ok(())
+        self.take_pending_error()
     }
 
     fn recv(&self, buffer: &mut [u8], flags: PMSG) -> Result<usize, SystemError> {

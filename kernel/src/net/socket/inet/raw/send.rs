@@ -515,6 +515,7 @@ impl RawSocket {
         msg: crate::net::socket::SendMessage<'_>,
         flags: PMSG,
     ) -> Result<usize, SystemError> {
+        self.take_pending_error()?;
         let buf = msg.gather_record()?;
         let mut scope_oif = None;
         let mut to_ip = match msg.destination {

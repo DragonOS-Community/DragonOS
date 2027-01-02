@@ -409,7 +409,7 @@ impl Socket for UdpSocket {
             return Err(SystemError::EINVAL);
         }
 
-        Ok(())
+        self.take_socket_error()
     }
 
     fn recv(&self, buffer: &mut [u8], flags: PMSG) -> Result<usize, SystemError> {
@@ -785,6 +785,7 @@ impl Socket for UdpSocket {
         msg: crate::net::socket::SendMessage<'_>,
         flags: PMSG,
     ) -> Result<usize, SystemError> {
+        self.prepare_user_send(msg.iovs.total_len(), msg.destination.as_ref())?;
         let data = msg.gather_record()?;
         match msg.destination {
             Some(endpoint) => self.send_to(&data, flags, endpoint),

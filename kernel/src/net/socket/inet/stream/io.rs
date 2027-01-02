@@ -949,14 +949,6 @@ impl TcpSocket {
         flags: PMSG,
         report_error: bool,
     ) -> Result<usize, SystemError> {
-        // Background cork flushes use try_send_direct and must leave the error
-        // available to SO_ERROR or a subsequent user I/O operation.
-        if report_error {
-            if let Some(error) = self.take_hard_error() {
-                self.update_events();
-                return Err(error);
-            }
-        }
         let result = self.try_send_inner(buf, flags.contains(PMSG::OOB));
         if let Err(error) = result {
             let error = if report_error {

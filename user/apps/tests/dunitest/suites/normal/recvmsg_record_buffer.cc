@@ -410,6 +410,63 @@ TEST(ReceiveBatch, DeferredBatchErrorStopsUnixSendOnce) {
     }
 }
 
+void CheckDeferredSendError(int sender, int receiver, void* page) {
+    iovec part{page, 1};
+    msghdr msg{};
+    msg.msg_iov = &part;
+    msg.msg_iovlen = 1;
+    DeferBatchError(sender, receiver);
+    EXPECT_EQ(-1, send(receiver, page, 1, MSG_NOSIGNAL));
+    EXPECT_EQ(EMSGSIZE, errno);
+    DeferBatchError(sender, receiver);
+    EXPECT_EQ(-1, sendmsg(receiver, &msg, MSG_NOSIGNAL));
+    EXPECT_EQ(EMSGSIZE, errno);
+    EXPECT_EQ(-1, sendmsg(receiver, &msg, MSG_NOSIGNAL));
+    EXPECT_EQ(EFAULT, errno);
+    iovec parts[] = {{page, 1}, {page, 1}};
+    DeferBatchError(sender, receiver);
+    EXPECT_EQ(-1, writev(receiver, parts, 2));
+    EXPECT_EQ(EMSGSIZE, errno);
+    EXPECT_EQ(-1, writev(receiver, parts, 2));
+    EXPECT_EQ(EFAULT, errno);
+}
+
+TEST(ReceiveBatch, DeferredBatchErrorPrecedesInetPayloadCopy) {
+    const size_t size = sysconf(_SC_PAGESIZE);
+    void* page = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(MAP_FAILED, page);
+    for (int type : {SOCK_STREAM, SOCK_DGRAM}) {
+        SCOPED_TRACE(type);
+        int server = socket(AF_INET, type, 0);
+        int client = socket(AF_INET, type, 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        auto* address = reinterpret_cast<sockaddr*>(&addr);
+        socklen_t len = sizeof(addr);
+        ASSERT_EQ(0, bind(server, address, len));
+        ASSERT_EQ(0, getsockname(server, address, &len));
+        if (type == SOCK_STREAM) {
+            ASSERT_EQ(0, listen(server, 1));
+        }
+        ASSERT_EQ(0, connect(client, address, len));
+        if (type == SOCK_STREAM) {
+            int peer = accept(server, nullptr, nullptr);
+            ASSERT_GE(peer, 0);
+            CheckDeferredSendError(peer, client, page);
+            close(peer);
+        } else {
+            ASSERT_EQ(0, getsockname(client, address, &len));
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            ASSERT_EQ(0, connect(server, address, len));
+            CheckDeferredSendError(server, client, page);
+        }
+        close(client);
+        close(server);
+    }
+    munmap(page, size);
+}
+
 TEST(ReceiveBatch, DeferredBatchErrorPrecedesUnixPayloadCopy) {
     const size_t size = sysconf(_SC_PAGESIZE);
     void* page = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -418,24 +475,7 @@ TEST(ReceiveBatch, DeferredBatchErrorPrecedesUnixPayloadCopy) {
         SCOPED_TRACE(type);
         int pair[2];
         ASSERT_EQ(0, socketpair(AF_UNIX, type, 0, pair));
-        iovec part{page, 1};
-        msghdr msg{};
-        msg.msg_iov = &part;
-        msg.msg_iovlen = 1;
-        DeferBatchError(pair[0], pair[1]);
-        EXPECT_EQ(-1, send(pair[1], page, 1, MSG_NOSIGNAL));
-        EXPECT_EQ(EMSGSIZE, errno);
-        DeferBatchError(pair[0], pair[1]);
-        EXPECT_EQ(-1, sendmsg(pair[1], &msg, MSG_NOSIGNAL));
-        EXPECT_EQ(EMSGSIZE, errno);
-        EXPECT_EQ(-1, sendmsg(pair[1], &msg, MSG_NOSIGNAL));
-        EXPECT_EQ(EFAULT, errno);
-        iovec parts[] = {{page, 1}, {page, 1}};
-        DeferBatchError(pair[0], pair[1]);
-        EXPECT_EQ(-1, writev(pair[1], parts, 2));
-        EXPECT_EQ(EMSGSIZE, errno);
-        EXPECT_EQ(-1, writev(pair[1], parts, 2));
-        EXPECT_EQ(EFAULT, errno);
+        CheckDeferredSendError(pair[0], pair[1], page);
         close(pair[0]);
         close(pair[1]);
     }

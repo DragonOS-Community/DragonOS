@@ -193,6 +193,9 @@ impl TcpSocket {
             if ret == Err(SystemError::EAGAIN_OR_EWOULDBLOCK) {
                 if let Some(stack) = self.stack_poll_snapshot() {
                     poll_util::poll_stack_batch(stack.as_ref());
+                    if report_error {
+                        self.prepare_user_send(buffer.len(), None)?;
+                    }
                     ret = self.try_send(buffer, flags, report_error);
                 }
             }
@@ -236,6 +239,9 @@ impl TcpSocket {
                             break;
                         }
                         return Err(e);
+                    }
+                    if report_error && total_sent == 0 {
+                        self.prepare_user_send(buffer.len(), None)?;
                     }
                 }
                 Err(e) => {
@@ -433,8 +439,25 @@ impl Socket for TcpSocket {
         self.read_to_user_buffer_impl(user_buffer)
     }
 
+    fn prepare_user_send(
+        &self,
+        len: usize,
+        _address: Option<&Endpoint>,
+    ) -> Result<(), SystemError> {
+        // Check before touching payload pages and again after waiting for space.
+        // Once a write makes progress the next operation owns the error.
+        if len != 0 {
+            if let Some(error) = self.take_hard_error() {
+                self.update_events();
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     fn send(&self, buffer: &[u8], flags: PMSG) -> Result<usize, SystemError> {
         let mut timeout = SocketTimeout::new(self.send_timeout());
+        self.prepare_user_send(buffer.len(), None)?;
         self.send_with_progress(buffer, flags, true, &mut timeout)
     }
 
@@ -616,8 +639,10 @@ impl Socket for TcpSocket {
         flags: PMSG,
     ) -> Result<usize, SystemError> {
         // TCP: msg_name 作为目的地址被忽略，等价于 send(2)。
+        self.prepare_user_send(msg.iovs.total_len(), None)?;
         let data = msg.iovs.gather()?;
-        self.send(&data, flags)
+        let mut timeout = SocketTimeout::new(self.send_timeout());
+        self.send_with_progress(&data, flags, true, &mut timeout)
     }
 
     fn send_to(
@@ -642,6 +667,7 @@ impl Socket for TcpSocket {
             return Ok(0);
         }
         let mut timeout = SocketTimeout::new(self.send_timeout());
+        self.prepare_user_send(len, None)?;
         // Retain bounded user-memory staging while carrying progress across
         // chunks: an error following an earlier chunk must remain pending.
         let scratch_len = core::cmp::min(STREAM_SEND_CHUNK, len);

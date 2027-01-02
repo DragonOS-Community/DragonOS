@@ -8,6 +8,7 @@ use super::{
         Magic, MountableFileSystem, SuperBlock,
     },
 };
+use crate::libs::mutex::Mutex;
 use crate::{
     driver::base::kobject::KObject,
     filesystem::vfs::{mount::MountFlags, FSMAKER},
@@ -21,7 +22,12 @@ use crate::{
     },
     register_mountable_fs,
 };
-use alloc::{string::String, sync::Arc, vec::Vec};
+use alloc::{
+    string::String,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
+use hashbrown::HashMap;
 use log::{info, warn};
 use system_error::SystemError;
 
@@ -210,11 +216,32 @@ bitflags! {
     }
 }
 
+// A kernfs node can be visible on several sysfs superblocks. Store only
+// nonzero hints, scoped to the lifetime of a network namespace's mounts.
+#[derive(Debug)]
+pub(crate) struct SysfsHints(Mutex<HashMap<usize, (Weak<dyn IndexNode>, u8)>>);
+
+impl SysfsHints {
+    fn for_net(
+        net: &crate::process::namespace::net_namespace::NetNamespace,
+    ) -> Result<Arc<Self>, SystemError> {
+        let mut slot = net.sysfs_hints.lock();
+        if let Some(view) = slot.upgrade() {
+            return Ok(view);
+        }
+        let view =
+            Arc::try_new(Self(Mutex::new(HashMap::new()))).map_err(|_| SystemError::ENOMEM)?;
+        *slot = Arc::downgrade(&view);
+        Ok(view)
+    }
+}
+
 #[derive(Debug)]
 pub struct SysFS {
     root_inode: Arc<KernFSInode>,
     kernfs: Arc<KernFS>,
     netns_tag: KernFSNamespaceTag,
+    hints: Arc<SysfsHints>,
     owner_user_ns: Arc<UserNamespace>,
 }
 
@@ -231,6 +258,7 @@ impl SysFS {
             root_inode,
             kernfs,
             netns_tag: KernFSNamespaceTag::new(netns.ns_common().nsid.data()),
+            hints: SysfsHints::for_net(&netns).expect("boot sysfs view"),
             owner_user_ns: netns.user_ns().clone(),
         };
 
@@ -241,12 +269,13 @@ impl SysFS {
         return &self.root_inode;
     }
 
-    fn view_for(&self, netns_tag: KernFSNamespaceTag, owner_user_ns: Arc<UserNamespace>) -> Self {
+    fn view_for(&self, data: &SysFSMountData) -> Self {
         Self {
             root_inode: self.root_inode.clone(),
             kernfs: self.kernfs.clone(),
-            netns_tag,
-            owner_user_ns,
+            netns_tag: data.netns_tag,
+            hints: data.hints.clone(),
+            owner_user_ns: data.owner_user_ns.clone(),
         }
     }
 
@@ -272,6 +301,34 @@ impl FileSystem for SysFS {
 
     fn mount_owner_user_ns(&self) -> Option<Arc<UserNamespace>> {
         Some(self.owner_user_ns.clone())
+    }
+
+    fn rw_hint_in_view(
+        &self,
+        inode: &Arc<dyn IndexNode>,
+        set: Option<u8>,
+    ) -> Result<Option<u8>, SystemError> {
+        // A weak reference prevents address reuse without pinning the node.
+        let key = Arc::as_ptr(inode) as *const () as usize;
+        let mut hints = self.hints.0.lock();
+        match set {
+            None => return Ok(Some(hints.get(&key).map_or(0, |entry| entry.1))),
+            Some(0) => {
+                hints.remove(&key);
+            }
+            Some(value) => {
+                if let Some(entry) = hints.get_mut(&key) {
+                    entry.1 = value;
+                } else {
+                    if hints.len() == hints.capacity() {
+                        hints.retain(|_, (node, _)| node.strong_count() != 0);
+                    }
+                    hints.try_reserve(1).map_err(|_| SystemError::ENOMEM)?;
+                    hints.insert(key, (Arc::downgrade(inode), value));
+                }
+            }
+        }
+        Ok(set)
     }
 
     fn find_in_view(
@@ -364,6 +421,7 @@ impl MountableFileSystem for SysFS {
         }
         Ok(Some(Arc::new(SysFSMountData {
             netns_tag: KernFSNamespaceTag::new(netns.ns_common().nsid.data()),
+            hints: SysfsHints::for_net(netns)?,
             owner_user_ns: netns.user_ns().clone(),
         })))
     }
@@ -374,14 +432,13 @@ impl MountableFileSystem for SysFS {
         let data = data
             .and_then(|data| data.as_any().downcast_ref::<SysFSMountData>())
             .ok_or(SystemError::EINVAL)?;
-        Ok(Arc::new(
-            sysfs_instance().view_for(data.netns_tag, data.owner_user_ns.clone()),
-        ))
+        Ok(Arc::new(sysfs_instance().view_for(data)))
     }
 }
 
 struct SysFSMountData {
     netns_tag: KernFSNamespaceTag,
+    hints: Arc<SysfsHints>,
     owner_user_ns: Arc<UserNamespace>,
 }
 

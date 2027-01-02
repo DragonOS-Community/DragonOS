@@ -3649,9 +3649,15 @@ impl File {
         self.inode.as_ref()
     }
 
-    pub(crate) fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+    pub(crate) fn rw_hint(&self, set: Option<u8>) -> Result<Option<u8>, SystemError> {
         let inode = self.fsnotify_path_inode.as_ref().unwrap_or(&self.inode);
-        canonical_inode_ref(inode).rw_hint(set)
+        if let Some(mount) = as_mount(inode.as_ref()) {
+            return mount
+                .mount_fs()
+                .inner_filesystem()
+                .rw_hint_in_view(canonical_inode_ref(inode), set);
+        }
+        Ok(inode.rw_hint(set))
     }
 
     /// Inode selected by the pathname that opened this file. Special-file I/O

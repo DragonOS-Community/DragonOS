@@ -393,7 +393,7 @@ impl SysFcntlHandle {
                 }
                 let mut buf = UserBuffer::new_protected(arg as *mut u64, size_of::<u64>(), true)?;
                 if cmd == FcntlCommand::GetRwHint {
-                    let hint = file.rw_hint(None).unwrap_or(0);
+                    let hint = file.rw_hint(None)?.unwrap_or(0);
                     buf.write_one(0, &u64::from(hint))?;
                 } else {
                     let hint = buf.read_one::<u64>(0)?;
@@ -401,7 +401,7 @@ impl SysFcntlHandle {
                     if hint > 5 {
                         return Err(SystemError::EINVAL);
                     }
-                    if file.rw_hint(Some(hint as u8)).is_none() && hint != 0 {
+                    if file.rw_hint(Some(hint as u8))?.is_none() && hint != 0 {
                         return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
                     }
                 }

@@ -22,6 +22,12 @@ use linkme::distributed_slice;
 const MQUEUE_MAX_NAMELEN: u64 = 255;
 const MQUEUE_BLOCK_SIZE: u64 = 4096;
 
+/// The IPC namespace pins the mqueue root across independent mounts.
+#[derive(Debug, Default)]
+pub(crate) struct MqueueRootState {
+    hint: core::sync::atomic::AtomicU8,
+}
+
 #[derive(Debug)]
 pub struct MqueueFs {
     root: Arc<MqueueRootInode>,
@@ -32,12 +38,12 @@ pub struct MqueueFs {
 pub struct MqueueRootInode {
     self_ref: Weak<MqueueRootInode>,
     fs: Weak<MqueueFs>,
-    hint: core::sync::atomic::AtomicU8,
+    state: Arc<MqueueRootState>,
     metadata: Metadata,
 }
 
 impl MqueueFs {
-    fn new() -> Arc<Self> {
+    fn new(state: Arc<MqueueRootState>) -> Arc<Self> {
         let super_block =
             SuperBlock::new(Magic::MQUEUE_MAGIC, MQUEUE_BLOCK_SIZE, MQUEUE_MAX_NAMELEN);
 
@@ -45,7 +51,7 @@ impl MqueueFs {
             let root = Arc::new_cyclic(|weak_root| MqueueRootInode {
                 self_ref: weak_root.clone(),
                 fs: weak_fs.clone(),
-                hint: core::sync::atomic::AtomicU8::new(0),
+                state,
                 metadata: Metadata {
                     write_hint: 0,
                     dev_id: 0,
@@ -117,7 +123,19 @@ impl MountableFileSystem for MqueueFs {
     fn make_fs(
         _data: Option<&dyn FileSystemMakerData>,
     ) -> Result<Arc<dyn FileSystem + 'static>, SystemError> {
-        Ok(Self::new())
+        Ok(Self::new(
+            crate::process::ProcessManager::current_ipcns()
+                .mqueue_root
+                .clone(),
+        ))
+    }
+
+    fn make_fs_in_context(
+        _data: Option<&dyn FileSystemMakerData>,
+        _flags: crate::filesystem::vfs::mount::MountFlags,
+        context: &crate::filesystem::vfs::FsCreationContext,
+    ) -> Result<Arc<dyn FileSystem>, SystemError> {
+        Ok(Self::new(context.mqueue_root.clone()))
     }
 }
 
@@ -125,7 +143,10 @@ register_mountable_fs!(MqueueFs, MQUEUEFSMAKER, "mqueue");
 
 impl IndexNode for MqueueRootInode {
     fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
-        Some(crate::filesystem::vfs::atomic_rw_hint(&self.hint, set))
+        Some(crate::filesystem::vfs::atomic_rw_hint(
+            &self.state.hint,
+            set,
+        ))
     }
 
     fn read_at(

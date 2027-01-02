@@ -4,7 +4,11 @@
 #include <cstdint>
 #include <cstdlib>
 #include <fcntl.h>
+#include <sched.h>
 #include <string>
+#include <sys/mount.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -139,6 +143,50 @@ TEST(FcntlSpecialHint, DeviceOpensShareTheInodeNotTheConnection) {
     EXPECT_EQ(value, readback) << path;
     close(a);
     close(b);
+  }
+}
+
+// A mount captures its namespace. Switching namespaces must not retarget
+// open descriptors, even when the underlying directory tree is shared.
+static bool CheckMountHints(const char* type, int flag) {
+  if (unshare(CLONE_NEWNS | flag) ||
+      mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr)) return false;
+  if (mount("tmpfs", "/tmp", "tmpfs", 0, nullptr)) return false;
+  auto open_root = [type](const char* path) {
+    if (mkdir(path, 0700) || mount(type, path, type, 0, nullptr)) return -1;
+    return open(path, O_RDONLY | O_DIRECTORY);
+  };
+  auto get = [](int fd) -> uint64_t {
+    uint64_t hint = 0;
+    return fcntl(fd, F_GET_RW_HINT, &hint) ? UINT64_MAX : hint;
+  };
+  int a = open_root("/tmp/a");
+  int b = open_root("/tmp/b");
+  uint64_t hint = RWH_WRITE_LIFE_LONG;
+  if (fcntl(a, F_SET_RW_HINT, &hint) || get(b) != hint || unshare(flag)) return false;
+  int c = open_root("/tmp/c");
+  int d = open_root("/tmp/d");
+  if (get(c) != 0 || get(d) != 0) return false;
+  hint = RWH_WRITE_LIFE_MEDIUM;
+  if (fcntl(c, F_SET_RW_HINT, &hint) || get(d) != hint ||
+      get(a) != RWH_WRITE_LIFE_LONG || get(b) != RWH_WRITE_LIFE_LONG) return false;
+  close(c);
+  close(d);
+  if (umount("/tmp/d") || umount("/tmp/c")) return false;
+  // Linux pins an internal mqueue mount for the IPC namespace.
+  return get(open_root("/tmp/e")) == (flag == CLONE_NEWIPC ? hint : 0);
+}
+
+TEST(FcntlSpecialHint, MountsShareHintsWithinTheirNamespace) {
+  if (geteuid() != 0) GTEST_SKIP() << "requires mount privileges";
+  for (int flag : {CLONE_NEWNET, CLONE_NEWIPC}) {
+    const char* type = flag == CLONE_NEWNET ? "sysfs" : "mqueue";
+    pid_t pid = fork();
+    ASSERT_GE(pid, 0);
+    if (!pid) _exit(CheckMountHints(type, flag) ? 0 : 1);
+    int status;
+    ASSERT_EQ(pid, waitpid(pid, &status, 0));
+    EXPECT_EQ(0, status) << type;
   }
 }
 

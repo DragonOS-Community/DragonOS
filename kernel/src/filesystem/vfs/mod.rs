@@ -3768,6 +3768,14 @@ pub trait FileSystem: Any + Sync + Send + Debug {
 
     /// Per-filesystem mount view hooks. Pseudo filesystems may override these
     /// without teaching generic inodes about mount policy.
+    fn rw_hint_in_view(
+        &self,
+        inode: &Arc<dyn IndexNode>,
+        set: Option<u8>,
+    ) -> Result<Option<u8>, SystemError> {
+        Ok(inode.rw_hint(set))
+    }
+
     fn find_in_view(
         &self,
         inode: &Arc<dyn IndexNode>,
@@ -4360,6 +4368,8 @@ pub struct FsCreationContext {
     pub cred: Arc<crate::process::Cred>,
     pub pid_ns: Arc<crate::process::namespace::pid_namespace::PidNamespace>,
     pub net_ns: Arc<crate::process::namespace::net_namespace::NetNamespace>,
+    // Capture mqueue identity at fsopen without pinning unrelated SysV resources.
+    pub(crate) mqueue_root: Arc<crate::filesystem::mqueue::MqueueRootState>,
     pub mnt_ns: Arc<crate::process::namespace::mnt::MntNamespace>,
     pub cgroup_ns: Arc<crate::process::namespace::cgroup_namespace::CgroupNamespace>,
     pub fsconfig_prepared: Option<FsconfigPreparedData>,
@@ -4372,6 +4382,7 @@ impl FsCreationContext {
             cred: ProcessManager::current_cred(),
             pid_ns: pcb.active_pid_ns(),
             net_ns: ProcessManager::current_netns(),
+            mqueue_root: pcb.nsproxy().ipc_ns.mqueue_root.clone(),
             mnt_ns: ProcessManager::current_mntns(),
             cgroup_ns: pcb.nsproxy().cgroup_ns.clone(),
             fsconfig_prepared: None,

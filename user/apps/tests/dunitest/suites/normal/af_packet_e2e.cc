@@ -722,6 +722,16 @@ TEST(AfPacketE2E, DeferredBatchErrorStopsPacketSendOnce) {
         EXPECT_EQ(-1, transmit());
         EXPECT_EQ(EMSGSIZE, errno);
         EXPECT_EQ(kArpFrameLen - offset, transmit());
+
+        // Blocking dequeue must propagate an error rather than treating it
+        // as an empty queue, even if additional frames are already queued.
+        Stimulate(tx.Get(), index, mac);
+        ASSERT_EQ(1, recvmmsg(fd.Get(), batch, 2, MSG_DONTWAIT, nullptr));
+        timeval timeout{1, 0};
+        ASSERT_EQ(0, setsockopt(fd.Get(), SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)));
+        char byte;
+        EXPECT_EQ(-1, recv(fd.Get(), &byte, 1, 0));
+        EXPECT_EQ(EMSGSIZE, errno);
     }
 }
 

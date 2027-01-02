@@ -288,6 +288,18 @@ impl Connected {
         self.rx_ring.pending_error.take()
     }
 
+    pub(super) fn check_stream_send_error(&self) -> Result<(), SystemError> {
+        if self.rx_ring.pending_error.is_pending() {
+            if self.send_closed(&self.writer.lock()) {
+                return Err(SystemError::EPIPE);
+            }
+            if let Some(error) = self.take_pending_error() {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn set_pending_error(&self, error: SystemError) {
         self.rx_ring.pending_error.set(error);
     }

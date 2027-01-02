@@ -163,7 +163,7 @@ impl crate::net::socket::Socket for RawSocket {
         RawSocket::send_to(self, buffer, flags, address)
     }
 
-    fn validate_send_buffer_len(
+    fn prepare_user_send(
         &self,
         len: usize,
         _address: Option<&Endpoint>,

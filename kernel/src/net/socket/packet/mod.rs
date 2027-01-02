@@ -358,11 +358,7 @@ impl Socket for PacketSocket {
     fn send_to(&self, b: &[u8], f: PMSG, a: Endpoint) -> Result<usize, SystemError> {
         self.send_endpoint(b, f, a)
     }
-    fn validate_send_buffer_len(
-        &self,
-        len: usize,
-        address: Option<&Endpoint>,
-    ) -> Result<(), SystemError> {
+    fn prepare_user_send(&self, len: usize, address: Option<&Endpoint>) -> Result<(), SystemError> {
         self.validate_packet_send_len(len, address)
     }
     fn send_user_buffer(

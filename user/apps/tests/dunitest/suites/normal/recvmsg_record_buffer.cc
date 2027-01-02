@@ -300,6 +300,32 @@ TEST(ReceiveBatch, DeferredBatchErrorStopsUnixSendOnce) {
     }
 }
 
+TEST(ReceiveBatch, DeferredBatchErrorPrecedesUnixPayloadCopy) {
+    const size_t size = sysconf(_SC_PAGESIZE);
+    void* page = mmap(nullptr, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(MAP_FAILED, page);
+    for (int type : {SOCK_STREAM, SOCK_DGRAM, SOCK_SEQPACKET}) {
+        SCOPED_TRACE(type);
+        int pair[2];
+        ASSERT_EQ(0, socketpair(AF_UNIX, type, 0, pair));
+        iovec part{page, 1};
+        msghdr msg{};
+        msg.msg_iov = &part;
+        msg.msg_iovlen = 1;
+        DeferBatchError(pair[0], pair[1]);
+        EXPECT_EQ(-1, send(pair[1], page, 1, MSG_NOSIGNAL));
+        EXPECT_EQ(EMSGSIZE, errno);
+        DeferBatchError(pair[0], pair[1]);
+        EXPECT_EQ(-1, sendmsg(pair[1], &msg, MSG_NOSIGNAL));
+        EXPECT_EQ(EMSGSIZE, errno);
+        EXPECT_EQ(-1, sendmsg(pair[1], &msg, MSG_NOSIGNAL));
+        EXPECT_EQ(EFAULT, errno);
+        close(pair[0]);
+        close(pair[1]);
+    }
+    munmap(page, size);
+}
+
 TEST(ReceiveBatch, DeferredBatchErrorFollowsStreamData) {
     int pair[2];
     ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_STREAM, 0, pair));

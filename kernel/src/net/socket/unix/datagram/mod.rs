@@ -1091,15 +1091,12 @@ impl Socket for UnixDatagramSocket {
 
     fn send_msg(
         &self,
-        msg: crate::net::socket::SendMessage<'_>,
+        mut msg: crate::net::socket::SendMessage<'_>,
         _flags: socket::PMSG,
     ) -> Result<usize, SystemError> {
-        // Gather payload.
-        let buf = msg.gather_record()?;
-
         // Resolve destination.
         let connected_send = msg.destination.is_none();
-        let target_addr = if let Some(endpoint) = msg.destination {
+        let target_addr = if let Some(endpoint) = msg.destination.take() {
             let unix_endpoint = UnixEndpoint::try_from(endpoint)?;
             unix_endpoint.connect_in(&self.netns, UnixSocketType::Datagram)?
         } else {
@@ -1162,6 +1159,8 @@ impl Socket for UnixDatagramSocket {
             }
         }
 
+        self.prepare_user_send(msg.iovs.total_len(), None)?;
+        let buf = msg.gather_record()?;
         let nonblock = self.is_nonblocking() || _flags.contains(PMSG::DONTWAIT);
         if nonblock {
             let result = Self::convert_enobufs_to_eagain(self.try_send_to_with_rights(
@@ -1227,13 +1226,16 @@ impl Socket for UnixDatagramSocket {
         }
     }
 
-    fn validate_send_buffer_len(
+    fn prepare_user_send(
         &self,
         len: usize,
         _address: Option<&Endpoint>,
     ) -> Result<(), SystemError> {
-        if len > Self::MAX_MSG_SIZE {
+        if len > Self::MAX_MSG_SIZE || len > self.sndbuf.load(Ordering::Relaxed) {
             return Err(SystemError::EMSGSIZE);
+        }
+        if let Some(error) = self.pending_error.take() {
+            return Err(error);
         }
         Ok(())
     }

@@ -1426,19 +1426,12 @@ impl Socket for UnixStreamSocket {
         msg: crate::net::socket::SendMessage<'_>,
         _flags: socket::PMSG,
     ) -> Result<usize, SystemError> {
-        if msg.destination.is_some() {
-            // Connected SOCK_STREAM does not accept a destination address.
+        if !self.is_seqpacket && msg.destination.is_some() {
             return Err(SystemError::EISCONN);
         }
-
-        // Gather payload from user iovecs.
-        let buf = if self.is_seqpacket {
-            msg.gather_record()?
-        } else {
-            msg.iovs.gather()?
-        };
-
-        // Send/timeout semantics must match send(2), including EMSGSIZE checks.
+        if self.is_seqpacket {
+            self.prepare_user_send(msg.iovs.total_len(), msg.destination.as_ref())?;
+        }
 
         // Parse SCM_RIGHTS / SCM_CREDENTIALS from msg_control (if present).
         let mut rights_files: alloc::vec::Vec<
@@ -1496,6 +1489,12 @@ impl Socket for UnixStreamSocket {
             }
         }
 
+        let buf = if self.is_seqpacket {
+            msg.gather_record()?
+        } else {
+            self.prepare_user_send(msg.iovs.total_len(), None)?;
+            msg.iovs.gather()?
+        };
         let peer_passcred = self
             .peer
             .lock()
@@ -1555,15 +1554,20 @@ impl Socket for UnixStreamSocket {
         Err(SystemError::EISCONN)
     }
 
-    fn validate_send_buffer_len(
-        &self,
-        len: usize,
-        _address: Option<&Endpoint>,
-    ) -> Result<(), SystemError> {
-        if self.is_seqpacket
-            && len.saturating_add(core::mem::size_of::<u32>()) > self.sndbuf.load(Ordering::Relaxed)
-        {
-            return Err(SystemError::EMSGSIZE);
+    fn prepare_user_send(&self, len: usize, address: Option<&Endpoint>) -> Result<(), SystemError> {
+        if self.is_seqpacket {
+            if let Some(error) = self.take_hard_error() {
+                return Err(error);
+            }
+            if len.saturating_add(core::mem::size_of::<u32>()) > self.sndbuf.load(Ordering::Relaxed)
+            {
+                return Err(SystemError::EMSGSIZE);
+            }
+        } else if len != 0 && address.is_none() {
+            return self.map_inner(Err(SystemError::ENOTCONN), |inner| match inner {
+                Inner::Connected(connected) => connected.check_stream_send_error(),
+                _ => Err(SystemError::ENOTCONN),
+            });
         }
         Ok(())
     }
@@ -1575,7 +1579,7 @@ impl Socket for UnixStreamSocket {
         flags: socket::PMSG,
         address: Option<Endpoint>,
     ) -> Result<usize, SystemError> {
-        self.validate_send_buffer_len(len, address.as_ref())?;
+        self.prepare_user_send(len, address.as_ref())?;
 
         if self.is_seqpacket {
             let data = crate::net::socket::base::copy_user_buffer_to_vec(reader, len)?;

@@ -398,7 +398,7 @@ impl Socket for UdpSocket {
         }
     }
 
-    fn validate_send_buffer_len(
+    fn prepare_user_send(
         &self,
         _len: usize,
         address: Option<&Endpoint>,

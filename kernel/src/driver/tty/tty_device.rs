@@ -33,9 +33,11 @@ use crate::{
         vfs::{
             fasync::FAsyncItem,
             file::{File, FileFlags},
+            merge_metadata_masked,
             read_buffer::{ReadScratch, MAX_CHUNK},
             utils::DName,
-            FilePrivateData, FileType, IndexNode, InodeMode, Metadata, PollableInode, UserReadMode,
+            FilePrivateData, FileType, IndexNode, InodeMode, Metadata, PollableInode,
+            SetMetadataMask, UserReadMode,
         },
     },
     init::initcall::INITCALL_DEVICE,
@@ -589,9 +591,16 @@ impl IndexNode for TtyDevice {
         &self,
         metadata: &Metadata,
     ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
-        let mut guard = self.inner_write();
-        guard.metadata = metadata.clone();
+        self.set_metadata_masked(metadata, SetMetadataMask::all())
+    }
 
+    fn set_metadata_masked(
+        &self,
+        metadata: &Metadata,
+        mask: SetMetadataMask,
+    ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
+        // Attribute snapshots may predate an independent F_SET_RW_HINT.
+        merge_metadata_masked(&mut self.inner_write().metadata, metadata, mask);
         Ok(())
     }
 
@@ -987,4 +996,28 @@ pub fn tty_init() -> Result<(), SystemError> {
 
     tty_flush_thread_init();
     return vty_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_attributes_do_not_reset_write_hint() {
+        let tty = TtyDevice::new(
+            "tty".into(),
+            IdTable::new(
+                "tty".into(),
+                Some(DeviceNumber::new(Major::TTYAUX_MAJOR, 0)),
+            ),
+            TtyType::Tty,
+        );
+        let mut snapshot = tty.metadata().unwrap();
+        snapshot.mode = InodeMode::S_IFCHR | InodeMode::S_IRUSR;
+        tty.rw_hint(Some(3));
+        tty.set_metadata_masked(&snapshot, SetMetadataMask::MODE)
+            .unwrap();
+        assert_eq!(tty.rw_hint(None), Some(3));
+        assert_eq!(tty.metadata().unwrap().mode, snapshot.mode);
+    }
 }

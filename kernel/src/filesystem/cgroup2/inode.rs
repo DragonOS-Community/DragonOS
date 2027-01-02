@@ -80,7 +80,7 @@ impl Cgroup2Inode {
                 parent: Weak::new(),
                 permissions,
                 metadata: Metadata {
-                    write_hint: 0,
+                    write_hint: Default::default(),
                     size: 0,
                     mode: InodeMode::from_bits_truncate(0o755),
                     uid: 0,
@@ -223,7 +223,7 @@ impl Cgroup2Inode {
                 parent: Weak::new(),
                 permissions,
                 metadata: Metadata {
-                    write_hint: 0,
+                    write_hint: Default::default(),
                     // Like kernfs cgroup files, generated text has zero logical inode size.
                     size: 0,
                     mode: InodeMode::from_bits_truncate(mode as u32),

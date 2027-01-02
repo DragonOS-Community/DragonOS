@@ -3474,6 +3474,25 @@ impl dyn IndexNode {
     }
 }
 
+/// Inode-local state for devices even when their other metadata is immutable.
+/// A stat snapshot owns a copy, never a reference to the live hint.
+#[derive(Debug, Default)]
+pub(crate) struct WriteHint(AtomicU8);
+
+impl Clone for WriteHint {
+    fn clone(&self) -> Self {
+        Self(AtomicU8::new(self.0.load(Ordering::Relaxed)))
+    }
+}
+
+impl PartialEq for WriteHint {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.load(Ordering::Relaxed) == other.0.load(Ordering::Relaxed)
+    }
+}
+
+impl Eq for WriteHint {}
+
 /// IndexNode的元数据
 ///
 /// 对应Posix2008中的sys/stat.h中的定义 https://pubs.opengroup.org/onlinepubs/9699919799/basedefs/sys_stat.h.html
@@ -3516,7 +3535,7 @@ pub struct Metadata {
 
     /// Volatile hint for pseudo inodes whose metadata is their canonical state.
     #[builder(default)]
-    pub(crate) write_hint: u8,
+    pub(crate) write_hint: WriteHint,
 
     /// 权限
     pub mode: InodeMode,
@@ -3540,7 +3559,7 @@ pub struct Metadata {
 impl Default for Metadata {
     fn default() -> Self {
         return Self {
-            write_hint: 0,
+            write_hint: Default::default(),
             dev_id: 0,
             inode_id: InodeId::new(0),
             size: 0,
@@ -4229,17 +4248,14 @@ pub struct FsInfo {
 }
 
 impl Metadata {
-    /// Use only when this locked metadata is the backing store, not a stat snapshot.
-    pub(crate) fn rw_hint(&mut self, set: Option<u8>) -> u8 {
-        if let Some(value) = set {
-            self.write_hint = value;
-        }
-        self.write_hint
+    /// Use only when this metadata is the backing store, not a stat snapshot.
+    pub(crate) fn rw_hint(&self, set: Option<u8>) -> u8 {
+        atomic_rw_hint(&self.write_hint.0, set)
     }
 
     pub fn new(file_type: FileType, mode: InodeMode) -> Self {
         Metadata {
-            write_hint: 0,
+            write_hint: Default::default(),
             dev_id: 0,
             inode_id: generate_inode_id(),
             size: 0,

@@ -122,6 +122,26 @@ TEST(FcntlSpecialHint, SocketAndProcFileKeepIndependentHints) {
   close(proc);
 }
 
+TEST(FcntlSpecialHint, DeviceOpensShareTheInodeNotTheConnection) {
+  for (const char* path : {"/dev/null", "/dev/fuse"}) {
+    int a = open(path, O_RDWR | O_NONBLOCK);
+    if (a < 0 && errno == ENOENT && std::string(path) == "/dev/fuse") continue;
+    ASSERT_GE(a, 0) << path;
+    int b = open(path, O_RDWR | O_NONBLOCK);
+    ASSERT_GE(b, 0) << path;
+    uint64_t saved = UINT64_MAX;
+    ASSERT_EQ(0, fcntl(a, F_GET_RW_HINT, &saved)) << path;
+    uint64_t value = saved == RWH_WRITE_LIFE_SHORT ? RWH_WRITE_LIFE_LONG : RWH_WRITE_LIFE_SHORT;
+    EXPECT_EQ(0, fcntl(a, F_SET_RW_HINT, &value)) << path;
+    uint64_t readback = UINT64_MAX;
+    EXPECT_EQ(0, fcntl(b, F_GET_RW_HINT, &readback)) << path;
+    EXPECT_EQ(0, fcntl(a, F_SET_RW_HINT, &saved)) << path;
+    EXPECT_EQ(value, readback) << path;
+    close(a);
+    close(b);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {

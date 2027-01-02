@@ -42,7 +42,7 @@ impl<F: FileOps> ProcFile<F> {
     ) -> Arc<Self> {
         let common = {
             let metadata = Metadata {
-                write_hint: 0,
+                write_hint: Default::default(),
                 dev_id: 0,
                 inode_id: generate_inode_id(),
                 size: 0,

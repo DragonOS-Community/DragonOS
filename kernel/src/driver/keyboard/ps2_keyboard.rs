@@ -77,7 +77,7 @@ impl LockedPS2KeyBoardInode {
             parent: Weak::default(),
             fs: Weak::default(),
             metadata: Metadata {
-                write_hint: 0,
+                write_hint: Default::default(),
                 dev_id: 1,
                 inode_id: generate_inode_id(),
                 size: 0,
@@ -121,6 +121,10 @@ fn ps2_keyboard_register() {
 }
 
 impl IndexNode for LockedPS2KeyBoardInode {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        Some(self.0.read().metadata.rw_hint(set))
+    }
+
     fn read_at(
         &self,
         _offset: usize,

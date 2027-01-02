@@ -104,6 +104,12 @@ impl Debug for LoopControlDevice {
 }
 
 impl IndexNode for LoopControlDevice {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        // This device has a single global inode and synthesizes stat metadata.
+        static HINT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+        Some(crate::filesystem::vfs::atomic_rw_hint(&HINT, set))
+    }
+
     fn configure_open_file(&self, _data: &FilePrivateData, behavior: &mut OpenFileBehavior) {
         // Linux loop_ctl_fops has no read/write method and its
         // nonseekable_open clears positional access after generic open setup.
@@ -142,7 +148,7 @@ impl IndexNode for LoopControlDevice {
     /// - 包含设备类型、权限、设备号等信息
     fn metadata(&self) -> Result<Metadata, SystemError> {
         let metadata = Metadata {
-            write_hint: 0,
+            write_hint: Default::default(),
             dev_id: 0,
             inode_id: InodeId::new(0),
             size: 0,

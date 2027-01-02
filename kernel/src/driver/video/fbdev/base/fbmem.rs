@@ -404,6 +404,10 @@ impl DeviceINode for FbDevice {
 }
 
 impl IndexNode for FbDevice {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        Some(self.inner.lock().devfs_metadata.rw_hint(set))
+    }
+
     fn open(
         &self,
         _data: MutexGuard<FilePrivateData>,

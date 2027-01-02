@@ -348,6 +348,10 @@ impl PollableInode for TtyDevice {
 }
 
 impl IndexNode for TtyDevice {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        Some(self.inner.read().metadata.rw_hint(set))
+    }
+
     fn open(
         &self,
         mut data: MutexGuard<FilePrivateData>,

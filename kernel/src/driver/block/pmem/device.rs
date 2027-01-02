@@ -136,7 +136,7 @@ impl PmemBlockDevice {
                 parent: RwLock::new(Weak::default()),
                 fs: RwLock::new(Weak::default()),
                 metadata: Metadata {
-                    write_hint: 0,
+                    write_hint: Default::default(),
                     dev_id: 0,
                     inode_id: InodeId::new(0),
                     size: (usable_size.min(i64::MAX as usize)) as i64,
@@ -276,6 +276,10 @@ impl PmemBlockDevice {
 }
 
 impl IndexNode for PmemBlockDevice {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        Some(self.metadata.rw_hint(set))
+    }
+
     fn fs(&self) -> Arc<dyn crate::filesystem::vfs::FileSystem> {
         self.fs
             .read()

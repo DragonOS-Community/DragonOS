@@ -937,6 +937,10 @@ impl KObject for MMC {
 }
 
 impl IndexNode for MMC {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        Some(self.metadata.rw_hint(set))
+    }
+
     fn fs(&self) -> Arc<dyn crate::filesystem::vfs::FileSystem> {
         todo!()
     }

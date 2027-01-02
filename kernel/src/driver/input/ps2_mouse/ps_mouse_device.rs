@@ -623,6 +623,10 @@ impl DeviceINode for Ps2MouseDevice {
 }
 
 impl IndexNode for Ps2MouseDevice {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        Some(self.inner.lock_irqsave().devfs_metadata.rw_hint(set))
+    }
+
     fn open(
         &self,
         _data: MutexGuard<FilePrivateData>,

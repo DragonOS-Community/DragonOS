@@ -45,7 +45,7 @@ impl MqueueFs {
                 self_ref: weak_root.clone(),
                 fs: Mutex::new(weak_fs.clone()),
                 metadata: Metadata {
-                    write_hint: 0,
+                    write_hint: Default::default(),
                     dev_id: 0,
                     inode_id: generate_inode_id(),
                     size: 0,
@@ -122,6 +122,10 @@ impl MountableFileSystem for MqueueFs {
 register_mountable_fs!(MqueueFs, MQUEUEFSMAKER, "mqueue");
 
 impl IndexNode for MqueueRootInode {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        Some(self.metadata.rw_hint(set))
+    }
+
     fn read_at(
         &self,
         _offset: usize,

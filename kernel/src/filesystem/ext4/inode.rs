@@ -7850,7 +7850,7 @@ impl LockedExt4Inode {
             DeviceNumber::default()
         };
         vfs::Metadata {
-            write_hint: 0,
+            write_hint: Default::default(),
             inode_id: vfs_inode_id,
             size: cached_size.unwrap_or(attr.size) as i64,
             blk_size: another_ext4::BLOCK_SIZE,

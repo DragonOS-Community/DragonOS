@@ -164,7 +164,7 @@ impl RouteEntry {
             .map_or(RouterPreference::Medium, |learned| learned.preference)
     }
 
-    pub(super) fn is_live_at(self, now_us: i64) -> bool {
+    pub(crate) fn is_live_at(self, now_us: i64) -> bool {
         self.expires_at_us()
             .is_none_or(|deadline| deadline > now_us)
     }

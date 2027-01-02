@@ -113,6 +113,58 @@ TEST(ProcNetRoute, MainTableRecordsMatchLinuxAndSupportSmallReadsAndSeeks) {
     EXPECT_EQ(EACCES, errno);
 }
 
+TEST(ProcNetRoute, Ipv6RejectRoutesKeepSourceFlagsAndNamespaceAcrossPages) {
+    constexpr char path[] = "/proc/net/ipv6_route";
+    ASSERT_EQ(0, unshare(CLONE_NEWNET)) << ErrnoString(errno);
+    FdGuard nl(OpenRouteSocket());
+    ASSERT_GE(nl.Get(), 0);
+    const uint32_t lo = if_nametoindex("lo");
+    ASSERT_NE(0u, lo);
+    uint32_t seq = 0;
+    ASSERT_EQ(0, RenameLink(nl.Get(), lo, "ipv6route012345", ++seq));
+    ASSERT_EQ(0, SetLinkUp(nl.Get(), lo, true, ++seq));
+
+    auto mutate = [&](uint16_t type, uint16_t flags, unsigned subnet) {
+        char dst[INET6_ADDRSTRLEN];
+        std::snprintf(dst, sizeof(dst), "2001:db8:%x::", subnet);
+        return SendIpv6RouteRequest(nl.Get(), type, flags, dst, 64, 0, RT_SCOPE_UNIVERSE,
+                                    ++seq, nullptr, 0, nullptr, Ipv6SourcePrefix{"fd12:3456::", 32},
+                                    RTN_UNREACHABLE, RT_TABLE_MAIN, RTPROT_STATIC, 37);
+    };
+    // Force a second seq page with maximum-length interface names.
+    for (unsigned subnet = 1; subnet <= 28; ++subnet) {
+        ASSERT_EQ(0, mutate(RTM_NEWROUTE, kAdd, subnet));
+    }
+    FdGuard file(open(path, O_RDONLY));
+    ASSERT_GE(file.Get(), 0) << ErrnoString(errno);
+    const auto data = ReadAll(file.Get(), 4096);
+    ASSERT_GT(data.size(), 4105u);
+    for (unsigned subnet = 1; subnet <= 28; ++subnet) {
+        char prefix[128];
+        std::snprintf(prefix, sizeof(prefix),
+                      "20010db8%04x00000000000000000000 40 fd123456000000000000000000000000 20 "
+                      "00000000000000000000000000000000 00000025 ", subnet);
+        const auto pos = data.find(prefix);
+        ASSERT_NE(std::string::npos, pos);
+        // Skip the dynamic reference count.
+        constexpr char suffix[] = " 00000000 00200200 ipv6route012345\n";
+        ASSERT_LE(pos + std::strlen(prefix) + 8, data.size());
+        EXPECT_EQ(0, data.compare(pos + std::strlen(prefix) + 8, sizeof(suffix) - 1, suffix));
+    }
+    ASSERT_EQ(4105, lseek(file.Get(), 4105, SEEK_SET));
+    EXPECT_EQ(data.substr(4105), ReadAll(file.Get(), 11));
+    ASSERT_EQ(0, mutate(RTM_DELROUTE, NLM_F_REQUEST | NLM_F_ACK, 1));
+    nl.Reset();
+    ASSERT_EQ(0, unshare(CLONE_NEWNET)) << ErrnoString(errno);
+    ASSERT_EQ(0, lseek(file.Get(), 0, SEEK_SET));
+    const auto old_data = ReadAll(file.Get(), 17);
+    EXPECT_EQ(std::string::npos, old_data.find("20010db80001"));
+    EXPECT_NE(std::string::npos, old_data.find("20010db80002"));
+    FdGuard current(open(path, O_RDONLY));
+    ASSERT_GE(current.Get(), 0);
+    EXPECT_EQ(std::string::npos, ReadAll(current.Get(), 512).find("20010db80002"));
+}
+
 TEST(ProcNetRoute, OpenFileRetainsNamespaceAcrossUnshare) {
     ASSERT_EQ(0, unshare(CLONE_NEWNET)) << ErrnoString(errno);
     FdGuard nl(OpenRouteSocket());

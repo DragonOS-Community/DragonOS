@@ -408,24 +408,6 @@ impl FibTable {
         Ok(entries)
     }
 
-    pub(super) fn snapshot_ipv6_routes(
-        &self,
-        now_us: i64,
-    ) -> Result<Vec<super::Ipv6ProcRoute>, SystemError> {
-        let visible = self.entries.iter().enumerate().filter(|(_, entry)| {
-            matches!(entry.destination, IpCidr::Ipv6(_)) && entry.is_live_at(now_us)
-        });
-        let mut entries = Vec::new();
-        entries
-            .try_reserve_exact(visible.clone().count())
-            .map_err(|_| SystemError::ENOMEM)?;
-        entries.extend(visible.map(|(index, entry)| super::Ipv6ProcRoute {
-            entry: *entry,
-            order: self.index.order_key(index),
-        }));
-        Ok(entries)
-    }
-
     pub(super) fn projection_for_iface(
         &self,
         ifindex: u32,

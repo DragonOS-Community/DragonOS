@@ -5,7 +5,7 @@ use crate::arch::syscall::nr::SYS_IOCTL;
 use crate::filesystem::vfs::fasync::{set_file_fasync, FAsyncHandlerPolicy};
 use crate::filesystem::vfs::file::File;
 use crate::filesystem::vfs::file::FileFlags;
-use crate::filesystem::vfs::{FileType, InodeMode};
+use crate::filesystem::vfs::FileType;
 use crate::syscall::table::FormattedSyscallParam;
 use crate::syscall::table::Syscall;
 use system_error::SystemError;
@@ -69,12 +69,9 @@ impl Syscall for SysIoctlHandle {
         }
 
         if cmd == FIONREAD && file.file_type() == FileType::File {
-            let metadata = file.metadata()?;
-            // Anonymous descriptors such as inotify have their own FIONREAD.
-            let mode = file.inode_ref().stat_mode(&metadata);
-            if mode & InodeMode::S_IFMT == InodeMode::S_IFREG {
+            if let Some(size) = file.inode_ref().regular_file_size()? {
                 // Linux returns the low 32 bits even when positioned past EOF.
-                let remaining = (metadata.size as i32).wrapping_sub(file.pos() as i32);
+                let remaining = (size as i32).wrapping_sub(file.pos() as i32);
                 let mut out =
                     UserBufferWriter::new(data as *mut i32, core::mem::size_of::<i32>(), true)?;
                 out.copy_one_to_user(&remaining, 0)?;

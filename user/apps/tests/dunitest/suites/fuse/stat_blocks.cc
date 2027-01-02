@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include "fuse_gtest_common.h"
+#include <sys/ioctl.h>
 #include <atomic>
 #include <thread>
 #include <string>
@@ -80,6 +81,11 @@ protected:
                     entry.nodeid = id; entry.generation = 1; entry.attr = attr(id);
                     result = fuse_write_reply(fd_, header.unique, 0, &entry, sizeof(entry));
                 }
+            } else if (header.opcode == FUSE_OPEN) {
+                fuse_open_out out {};
+                result = fuse_write_reply(fd_, header.unique, 0, &out, sizeof(out));
+            } else if (header.opcode == FUSE_RELEASE || header.opcode == FUSE_FLUSH) {
+                result = fuse_write_reply(fd_, header.unique, 0, nullptr, 0);
             } else if (header.opcode == FUSE_GETATTR) {
                 if (header.nodeid == 2) allocated_getattrs_.fetch_add(1);
                 fuse_attr_out out {}; out.attr = attr(header.nodeid);
@@ -123,6 +129,16 @@ protected:
 TEST_F(FuseBlocks, DaemonBlocksAre512SectorsIndependentOfSizeAndBlksize) {
     ASSERT_NO_FATAL_FAILURE(check("allocated", 37, 1));
     ASSERT_NO_FATAL_FAILURE(check("sparse", 0, 1024 * 1024));
+}
+TEST_F(FuseBlocks, FionreadUsesResidentSizeEvenWithZeroAttributeTtl) {
+    int fd = open((root_ + "/allocated").c_str(), O_RDONLY);
+    ASSERT_GE(fd, 0) << strerror(errno);
+    const unsigned before = allocated_getattrs_.load();
+    int remaining = -1;
+    EXPECT_EQ(0, ioctl(fd, FIONREAD, &remaining)) << strerror(errno);
+    EXPECT_EQ(1, remaining);
+    EXPECT_EQ(before, allocated_getattrs_.load());
+    EXPECT_EQ(0, close(fd));
 }
 TEST_F(FuseBlocks, LastCloseOfUnlockedPathDoesNotRefreshAttributes) {
     int fd = open((root_ + "/allocated").c_str(), O_PATH);

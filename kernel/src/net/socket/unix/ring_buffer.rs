@@ -53,8 +53,6 @@ pub struct RingBuffer<T: Pod> {
     /// Producer has performed SHUT_WR (consumer reads return EOF once drained).
     send_shutdown: AtomicBool,
 
-    /// Shared by peer resets and errors deferred after a partial batch.
-    pub(super) pending_error: crate::net::socket::common::PendingError,
     /// Record (per-write) queue associated with this byte stream.
     ///
     /// Linux semantics (as exercised by gVisor): unix stream control messages
@@ -99,7 +97,6 @@ impl<T: Pod> RingBuffer<T> {
             tail: AtomicUsize::new(0),
             recv_shutdown: AtomicBool::new(false),
             send_shutdown: AtomicBool::new(false),
-            pending_error: Default::default(),
             scm_queue: Mutex::new(VecDeque::new()),
         }
     }
@@ -550,10 +547,6 @@ impl<T: Pod, R: Deref<Target = RingBuffer<T>>> Producer<T, R> {
     pub fn resize(&self, new_capacity: usize) -> Result<(), SystemError> {
         self.ring_buffer.resize(new_capacity)
     }
-
-    pub fn set_connreset_pending(&self) {
-        self.ring_buffer.pending_error.set(SystemError::ECONNRESET);
-    }
 }
 
 #[inherit_methods(from = "self.ring_buffer")]
@@ -568,13 +561,6 @@ impl<T: Pod, R: Deref<Target = RingBuffer<T>>> Producer<T, R> {
 }
 
 impl<T: Pod, R: Deref<Target = RingBuffer<T>>> Consumer<T, R> {
-    pub(super) fn shared_ring(&self) -> R
-    where
-        R: Clone,
-    {
-        self.ring_buffer.clone()
-    }
-
     pub fn pop(&mut self) -> Option<T> {
         let rb = &self.ring_buffer;
 

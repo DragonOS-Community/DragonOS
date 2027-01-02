@@ -3,7 +3,7 @@ use crate::filesystem::vfs::{file::File, InodeMode};
 use crate::libs::mutex::Mutex;
 use crate::libs::rwsem::RwSem;
 use crate::libs::wait_queue::WaitQueue;
-use crate::net::socket::common::{ShutdownBit, ShutdownState};
+use crate::net::socket::common::{PendingError, ShutdownBit, ShutdownState};
 use crate::net::socket::endpoint::Endpoint;
 use crate::net::socket::recv_buffer::{ReceiveAttempt, RecvBuffer};
 use crate::net::socket::unix::ring_buffer::{RbConsumer, RbProducer, RingBuffer};
@@ -176,9 +176,6 @@ impl Init {
 pub struct Connected {
     addr: Option<UnixBinding>,
     peer_addr: Option<UnixEndpointBound>,
-    // Keep the shared error accessible without taking the receive mutex
-    // during a send. The reader can hold that mutex across user copies.
-    rx_ring: Arc<RingBuffer<u8>>,
     reader: Mutex<RbConsumer<u8>>,
     writer: Mutex<RbProducer<u8>>,
     /// `SEND_SHUTDOWN` latched on this endpoint while it had no peer.
@@ -205,7 +202,6 @@ impl Connected {
         let this = Connected {
             addr,
             peer_addr: peer_addr.clone(),
-            rx_ring: this_reader.shared_ring(),
             reader: Mutex::new(this_reader),
             writer: Mutex::new(this_writer),
             local_send_shutdown: AtomicBool::new(false),
@@ -213,7 +209,6 @@ impl Connected {
         let peer = Connected {
             addr: peer_addr.map(UnixBinding::borrowed),
             peer_addr: local_addr,
-            rx_ring: peer_reader.shared_ring(),
             reader: Mutex::new(peer_reader),
             writer: Mutex::new(peer_writer),
             local_send_shutdown: AtomicBool::new(false),
@@ -280,28 +275,11 @@ impl Connected {
         self.reader.lock().capacity()
     }
 
-    pub(super) fn set_connreset_to_peer(&self) {
-        self.writer.lock().set_connreset_pending();
-    }
-
-    pub(super) fn take_pending_error(&self) -> Option<SystemError> {
-        self.rx_ring.pending_error.take()
-    }
-
-    pub(super) fn check_stream_send_error(&self) -> Result<(), SystemError> {
-        if self.rx_ring.pending_error.is_pending() {
-            if self.send_closed(&self.writer.lock()) {
-                return Err(SystemError::EPIPE);
-            }
-            if let Some(error) = self.take_pending_error() {
-                return Err(error);
-            }
+    pub(super) fn check_stream_send_error(&self, error: &PendingError) -> Result<(), SystemError> {
+        if self.send_closed(&self.writer.lock()) {
+            return Err(SystemError::EPIPE);
         }
-        Ok(())
-    }
-
-    pub(super) fn set_pending_error(&self, error: SystemError) {
-        self.rx_ring.pending_error.set(error);
+        error.take().map_or(Ok(()), Err)
     }
 
     /// Snapshot send readiness under one writer lock. `closed` is reported
@@ -315,6 +293,7 @@ impl Connected {
 
     pub(super) fn try_send(
         &self,
+        pending_error: &PendingError,
         buf: &[u8],
         is_seqpacket: bool,
         sndbuf_limit: usize,
@@ -336,7 +315,7 @@ impl Connected {
         }
 
         // A hard error can arrive while a sender waits for space.
-        if let Some(error) = self.take_pending_error() {
+        if let Some(error) = pending_error.take() {
             return Err(error);
         }
         let queued = guard.len();
@@ -376,13 +355,14 @@ impl Connected {
 
     pub(super) fn try_recv_stream(
         &self,
+        pending_error: &PendingError,
         buf: &mut [u8],
         peek: bool,
     ) -> Result<StreamReadOutcome<usize>, SystemError> {
         let mut guard = self.reader.lock();
         let available = guard.len();
         if available == 0 {
-            if let Some(error) = self.take_pending_error() {
+            if let Some(error) = pending_error.take() {
                 return Err(error);
             }
             return if guard.is_read_shutdown() {
@@ -409,6 +389,7 @@ impl Connected {
     /// after the protected copy succeeds.
     pub fn try_recv_to_user(
         &self,
+        pending_error: &PendingError,
         out: &mut crate::syscall::user_buffer::UserBuffer<'_>,
         is_seqpacket: bool,
         flags: crate::net::socket::PMSG,
@@ -459,7 +440,7 @@ impl Connected {
 
         let available = guard.len();
         if available == 0 {
-            if let Some(error) = self.take_pending_error() {
+            if let Some(error) = pending_error.take() {
                 return Err(error);
             }
             if guard.is_read_shutdown() {
@@ -679,9 +660,9 @@ impl Connected {
         }
     }
 
-    pub(super) fn recv_interrupted(&self) -> bool {
+    pub(super) fn recv_closed(&self) -> bool {
         let reader = self.reader.lock();
-        reader.is_read_shutdown() || self.rx_ring.pending_error.is_pending()
+        reader.is_read_shutdown()
     }
 
     #[allow(dead_code)]
@@ -705,6 +686,7 @@ impl Connected {
 
     pub(super) fn try_recv_stream_recvmsg_meta(
         &self,
+        pending_error: &PendingError,
         out: &mut crate::syscall::user_buffer::UserBuffer<'_>,
         peek: bool,
         want_creds: bool,
@@ -713,7 +695,7 @@ impl Connected {
 
         let avail_len = guard.len();
         if avail_len == 0 {
-            if let Some(error) = self.take_pending_error() {
+            if let Some(error) = pending_error.take() {
                 return Err(error);
             }
             if guard.is_read_shutdown() {
@@ -757,9 +739,6 @@ impl Connected {
         let mut events = EPollEventType::empty();
 
         let reader = self.reader.lock();
-        if self.rx_ring.pending_error.is_pending() {
-            events |= EPollEventType::EPOLLERR;
-        }
 
         let has_data = !reader.is_empty();
         let recv_shutdown = reader.is_read_shutdown();

@@ -1,12 +1,12 @@
 //! FAT's local-calendar disk format. POSIX ctime is the modification time,
 //! not the independent creation timestamp stored in the directory entry.
-use crate::time::{syscall::SYS_TIMEZONE, Instant, PosixTimeSpec};
+use crate::time::{syscall::sys_timezone, Instant, PosixTimeSpec};
 
 const DAY: i64 = 86400;
 const EPOCH: i64 = 315532800; // 1980-01-01 00:00:00, before the timezone offset.
 
 fn offset() -> i64 {
-    i64::from(SYS_TIMEZONE.tz_minuteswest) * 60
+    i64::from(sys_timezone().tz_minuteswest) * 60
 }
 
 fn leap(year: i64) -> bool {

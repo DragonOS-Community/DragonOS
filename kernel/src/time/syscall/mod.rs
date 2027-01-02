@@ -1,4 +1,5 @@
 use core::ffi::{c_int, c_long, c_longlong};
+use core::sync::atomic::{AtomicU64, Ordering};
 use system_error::SystemError;
 
 use crate::syscall::Syscall;
@@ -14,6 +15,7 @@ mod sys_getitimer;
 mod sys_gettimeofday;
 mod sys_nanosleep;
 mod sys_setitimer;
+mod sys_settimeofday;
 #[cfg(target_arch = "x86_64")]
 mod sys_time;
 mod sys_timer_create;
@@ -103,11 +105,27 @@ pub struct PosixTimeZone {
     pub tz_dsttime: c_int,
 }
 
-/// 系统时区 暂时写定为东八区
-pub const SYS_TIMEZONE: PosixTimeZone = PosixTimeZone {
+const fn pack_timezone(tz: PosixTimeZone) -> u64 {
+    (tz.tz_minuteswest as u32 as u64) | ((tz.tz_dsttime as u32 as u64) << 32)
+}
+
+/// 系统时区（默认东八区，可通过 `settimeofday` 更新）
+static SYS_TZ: AtomicU64 = AtomicU64::new(pack_timezone(PosixTimeZone {
     tz_minuteswest: -480,
     tz_dsttime: 0,
-};
+}));
+
+pub fn sys_timezone() -> PosixTimeZone {
+    let packed = SYS_TZ.load(Ordering::Acquire);
+    PosixTimeZone {
+        tz_minuteswest: packed as u32 as c_int,
+        tz_dsttime: (packed >> 32) as u32 as c_int,
+    }
+}
+
+pub fn set_sys_timezone(tz: PosixTimeZone) {
+    SYS_TZ.store(pack_timezone(tz), Ordering::Release);
+}
 
 /// CPU clock ID bit masks (matching Linux's include/linux/posix-timers.h)
 pub(crate) const CPUCLOCK_PERTHREAD_MASK: u32 = 4;

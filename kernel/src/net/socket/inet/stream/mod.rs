@@ -43,6 +43,12 @@ mod stream_core;
 
 pub use stream_core::TcpSocket;
 
+enum TcpPayload<'a> {
+    Bytes(&'a [u8]),
+    User(&'a crate::syscall::user_access::UserBufferReader<'a>, usize),
+    Vectors(&'a crate::syscall::iov::IoVecs),
+}
+
 impl TcpSocket {
     fn listener_options(&self) -> crate::net::tcp_listener::TcpListenerOptions {
         crate::net::tcp_listener::TcpListenerOptions {
@@ -170,90 +176,101 @@ impl TcpSocket {
         }
     }
 
-    fn send_with_progress(
-        &self,
-        buffer: &[u8],
-        flags: PMSG,
-        report_error: bool,
-        timeout: &mut SocketTimeout,
-    ) -> Result<usize, SystemError> {
-        if buffer.is_empty() {
-            // Linux 语义：write(fd, "", 0) / send(fd, ..., 0) 直接返回 0。
+    // A readiness notification is only a hint. Return the observed hard
+    // error separately so the caller can preserve it after a partial write.
+    fn wait_for_write(&self, timeout: &mut SocketTimeout) -> Result<bool, SystemError> {
+        let mut hard_error = false;
+        timeout.wait_io(&self.wait_queue, || {
+            let events = self.check_io_event();
+            hard_error = self.stream_error_ready(events);
+            hard_error || events.intersects(EP::EPOLLOUT | EP::EPOLLHUP)
+        })?;
+        Ok(hard_error)
+    }
+
+    // A write owns one timeout and one progress counter, even when it
+    // stages multiple user pages. Only a zero-progress write may take an error.
+    fn send_stream(&self, source: TcpPayload<'_>, flags: PMSG) -> Result<usize, SystemError> {
+        let len = match source {
+            TcpPayload::Bytes(data) => data.len(),
+            TcpPayload::Vectors(iovs) => iovs.total_len(),
+            TcpPayload::User(_, len) => len,
+        };
+        if len == 0 {
             return Ok(0);
         }
-
-        // Enqueueing data does not create a local readiness edge. The
-        // transport arms write recovery under its lock and publishes new
-        // events on poll. Replaying the current mask here wakes readers
-        // again for unread bytes on every successful send.
-        if self.is_nonblock() || flags.contains(PMSG::DONTWAIT) {
-            let mut ret = self.try_send(buffer, flags, report_error);
-            // Drain pending ACKs before reporting a full loopback send buffer,
-            // so the caller does not immediately see a stale POLLOUT transition.
-            if ret == Err(SystemError::EAGAIN_OR_EWOULDBLOCK) {
-                if let Some(stack) = self.stack_poll_snapshot() {
-                    poll_util::poll_stack_batch(stack.as_ref());
-                    if report_error {
-                        self.prepare_user_send(buffer.len(), None)?;
+        self.prepare_user_send(len, None)?;
+        let mut scratch = Vec::new();
+        let data = match source {
+            TcpPayload::Bytes(data) => data,
+            TcpPayload::Vectors(iovs) => {
+                scratch = iovs.gather()?;
+                &scratch[..]
+            }
+            TcpPayload::User(reader, _) => {
+                let size = len.min(crate::arch::MMArch::PAGE_SIZE);
+                scratch.try_reserve(size).map_err(|_| SystemError::ENOMEM)?;
+                scratch.resize(size, 0);
+                reader.copy_from_user(&mut scratch, 0)?;
+                &scratch[..]
+            }
+        };
+        let nonblock = self.is_nonblock() || flags.contains(PMSG::DONTWAIT);
+        let mut timeout = SocketTimeout::new(if nonblock { None } else { self.send_timeout() });
+        let mut sent = 0;
+        let mut chunk = data;
+        loop {
+            while !chunk.is_empty() {
+                let mut result = self.try_send(chunk, flags, sent == 0);
+                if result == Err(SystemError::EAGAIN_OR_EWOULDBLOCK) {
+                    // Drain loopback ACKs before returning a stale EAGAIN.
+                    if let Some(stack) = self.stack_poll_snapshot() {
+                        poll_util::poll_stack_batch(stack.as_ref());
+                        if nonblock {
+                            if sent == 0 {
+                                self.prepare_user_send(chunk.len(), None)?;
+                            }
+                            result = self.try_send(chunk, flags, sent == 0);
+                        }
                     }
-                    ret = self.try_send(buffer, flags, report_error);
+                    if !nonblock {
+                        match self.wait_for_write(&mut timeout) {
+                            Ok(false) => continue,
+                            Ok(true) if sent == 0 => {
+                                self.prepare_user_send(chunk.len(), None)?;
+                                continue;
+                            }
+                            Err(e) if sent == 0 => return Err(e),
+                            _ => return Ok(sent),
+                        }
+                    }
+                }
+                match result {
+                    Ok(0) if sent == 0 => return Err(SystemError::EAGAIN_OR_EWOULDBLOCK),
+                    Ok(0) => return Ok(sent),
+                    Ok(n) => {
+                        sent += n;
+                        chunk = &chunk[n..];
+                        if nonblock && !chunk.is_empty() {
+                            return Ok(sent);
+                        }
+                    }
+                    Err(e) if sent == 0 => return Err(e),
+                    Err(_) => return Ok(sent),
                 }
             }
-            return ret;
-        }
-
-        // Linux 语义（tcp_sendmsg）：阻塞发送会尽量持续发送直到：
-        // 1) 请求数据全部写入；或
-        // 2) 在尚未写入任何字节前遇到错误（返回错误）；或
-        // 3) 已写入部分数据后遇到错误/中断（返回短写）。
-        let mut total_sent = 0usize;
-
-        while total_sent < buffer.len() {
-            match self.try_send(
-                &buffer[total_sent..],
-                flags,
-                report_error && total_sent == 0,
-            ) {
-                Ok(n) => {
-                    if n == 0 {
-                        if total_sent > 0 {
-                            break;
-                        }
-                        return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
-                    }
-                    total_sent += n;
-                    continue;
-                }
-                Err(SystemError::EAGAIN_OR_EWOULDBLOCK) => {
-                    // loopback 场景需要把协议栈推进到“真正可写/不可写”的稳定状态，避免丢唤醒。
-                    if let Some(iface) = self.stack_poll_snapshot() {
-                        poll_util::poll_stack_batch(iface.as_ref());
-                    }
-
-                    let wait_ret = timeout.wait_io(&self.wait_queue, || {
-                        self.check_io_event()
-                            .intersects(EP::EPOLLOUT | EP::EPOLLHUP | EP::EPOLLERR)
-                    });
-                    if let Err(e) = wait_ret {
-                        if total_sent > 0 {
-                            break;
-                        }
-                        return Err(e);
-                    }
-                    if report_error && total_sent == 0 {
-                        self.prepare_user_send(buffer.len(), None)?;
-                    }
-                }
-                Err(e) => {
-                    if total_sent > 0 {
-                        break;
-                    }
-                    return Err(e);
-                }
+            let TcpPayload::User(reader, _) = source else {
+                return Ok(sent);
+            };
+            if sent == len {
+                return Ok(sent);
             }
+            let want = scratch.len().min(len - sent);
+            if reader.copy_from_user(&mut scratch[..want], sent).is_err() {
+                return Ok(sent);
+            }
+            chunk = &scratch[..want];
         }
-
-        Ok(total_sent)
     }
 
     /// Keep on-wire IPv4 addresses internally, and preserve AF_INET6 at the
@@ -456,9 +473,7 @@ impl Socket for TcpSocket {
     }
 
     fn send(&self, buffer: &[u8], flags: PMSG) -> Result<usize, SystemError> {
-        let mut timeout = SocketTimeout::new(self.send_timeout());
-        self.prepare_user_send(buffer.len(), None)?;
-        self.send_with_progress(buffer, flags, true, &mut timeout)
+        self.send_stream(TcpPayload::Bytes(buffer), flags)
     }
 
     fn send_buffer_size(&self) -> usize {
@@ -639,10 +654,7 @@ impl Socket for TcpSocket {
         flags: PMSG,
     ) -> Result<usize, SystemError> {
         // TCP: msg_name 作为目的地址被忽略，等价于 send(2)。
-        self.prepare_user_send(msg.iovs.total_len(), None)?;
-        let data = msg.iovs.gather()?;
-        let mut timeout = SocketTimeout::new(self.send_timeout());
-        self.send_with_progress(&data, flags, true, &mut timeout)
+        self.send_stream(TcpPayload::Vectors(msg.iovs), flags)
     }
 
     fn send_to(
@@ -662,37 +674,7 @@ impl Socket for TcpSocket {
         flags: PMSG,
         _address: Option<Endpoint>,
     ) -> Result<usize, SystemError> {
-        const STREAM_SEND_CHUNK: usize = crate::arch::MMArch::PAGE_SIZE;
-        if len == 0 {
-            return Ok(0);
-        }
-        let mut timeout = SocketTimeout::new(self.send_timeout());
-        self.prepare_user_send(len, None)?;
-        // Retain bounded user-memory staging while carrying progress across
-        // chunks: an error following an earlier chunk must remain pending.
-        let scratch_len = core::cmp::min(STREAM_SEND_CHUNK, len);
-        let mut scratch = Vec::new();
-        scratch
-            .try_reserve(scratch_len)
-            .map_err(|_| SystemError::ENOMEM)?;
-        scratch.resize(scratch_len, 0);
-        let mut total = 0;
-        while total < len {
-            let want = core::cmp::min(scratch.len(), len - total);
-            if let Err(error) = reader.copy_from_user(&mut scratch[..want], total) {
-                return if total == 0 { Err(error) } else { Ok(total) };
-            }
-            match self.send_with_progress(&scratch[..want], flags, total == 0, &mut timeout) {
-                Ok(sent) => {
-                    total += sent;
-                    if sent < want {
-                        break;
-                    }
-                }
-                Err(error) => return if total == 0 { Err(error) } else { Ok(total) },
-            }
-        }
-        Ok(total)
+        self.send_stream(TcpPayload::User(reader, len), flags)
     }
 
     fn epoll_items(&self) -> &EPollItems {

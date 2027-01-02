@@ -134,17 +134,19 @@ impl TcpSocket {
         }
     }
 
-    /// Normal receive must not wake repeatedly for an extended error queue:
-    /// MSG_ERRQUEUE owns that queue, while transport errors still wake recv.
-    pub(super) fn recv_wait_ready(&self) -> bool {
-        let events = self.check_io_event();
-        if events.intersects(EP::EPOLLIN | EP::EPOLLHUP | EP::EPOLLRDHUP) {
-            return true;
-        }
+    // EPOLLERR also describes the extended error queue. Only a pending
+    // transport error can stop ordinary stream I/O.
+    pub(super) fn stream_error_ready(&self, events: EP) -> bool {
         events.contains(EP::EPOLLERR)
             && self.inner.read().as_ref().is_some_and(|inner| {
                 inner.with_socket(|socket| socket.pending_error().is_some()) == Some(true)
             })
+    }
+
+    pub(super) fn recv_wait_ready(&self) -> bool {
+        let events = self.check_io_event();
+        events.intersects(EP::EPOLLIN | EP::EPOLLHUP | EP::EPOLLRDHUP)
+            || self.stream_error_ready(events)
     }
 
     #[inline]

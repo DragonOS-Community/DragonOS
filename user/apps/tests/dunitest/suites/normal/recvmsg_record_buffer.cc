@@ -264,6 +264,13 @@ TEST_P(RecvmsgRecordBuffer, DeferredBatchErrorIsSharedAndConsumedOnce) {
     pollfd ready{fd, 0, 0};
     EXPECT_EQ(1, poll(&ready, 1, 0));
     EXPECT_NE(0, ready.revents & POLLERR);
+    if (GetParam() == 3) {
+        // A malformed destination never reaches UDP payload admission.
+        sockaddr_un wrong{};
+        wrong.sun_family = AF_UNIX;
+        EXPECT_EQ(-1, sendto(fd, "x", 1, 0, reinterpret_cast<sockaddr*>(&wrong), sizeof(wrong)));
+        EXPECT_EQ(EINVAL, errno);
+    }
     int alias = dup(fd);
     ASSERT_GE(alias, 0);
     int error = -1;
@@ -495,6 +502,21 @@ TEST(ReceiveBatch, DeferredBatchErrorFollowsStreamData) {
     EXPECT_EQ(EAGAIN, errno);
     close(pair[0]);
     close(pair[1]);
+}
+
+TEST_P(RecvmsgRecordBuffer, WritevFaultDoesNotPublishRecordPrefix) {
+    ASSERT_EQ(0, mprotect(memory_, sysconf(_SC_PAGESIZE), PROT_NONE));
+    char bytes[] = "ab";
+    iovec parts[] = {{bytes, 1}, {memory_, 1}};
+    EXPECT_EQ(-1, writev(descriptors_[0], parts, 2));
+    EXPECT_EQ(EFAULT, errno);
+    parts[1].iov_base = bytes + 1;
+    ASSERT_EQ(2, writev(descriptors_[0], parts, 2));
+    pollfd ready{descriptors_[1], POLLIN, 0};
+    ASSERT_EQ(1, poll(&ready, 1, 2000));
+    char record[2]{};
+    ASSERT_EQ(2, recv(descriptors_[1], record, sizeof(record), MSG_DONTWAIT));
+    EXPECT_EQ(0, memcmp(bytes, record, sizeof(record)));
 }
 
 TEST_P(RecvmsgRecordBuffer, ScalarPeekAndVectoredReadShareOneRecord) {

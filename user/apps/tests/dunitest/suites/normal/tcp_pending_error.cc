@@ -109,20 +109,25 @@ class TcpPendingError : public ::testing::TestWithParam<int> {
         EXPECT_EQ(kReady | POLLHUP | (pending ? POLLERR : 0), pfd.revents);
     }
 
+    void DeferReceiveError() {
+        ASSERT_EQ(1, send(server_.Get(), "x", 1, 0));
+        ASSERT_NO_FATAL_FAILURE(WaitFor(POLLIN, POLLIN));
+        char byte;
+        iovec part{&byte, 1};
+        mmsghdr batch[2]{};
+        batch[0].msg_hdr.msg_iov = &part;
+        batch[0].msg_hdr.msg_iovlen = 1;
+        batch[1].msg_hdr.msg_iovlen = 1025;
+        ASSERT_EQ(1, recvmmsg(client_.Get(), batch, 2, MSG_DONTWAIT, nullptr));
+    }
+
     Fd client_;
     Fd server_;
 };
 
 TEST_P(TcpPendingError, DeferredBatchErrorDoesNotCloseConnection) {
-    ASSERT_EQ(1, send(server_.Get(), "x", 1, 0));
-    ASSERT_NO_FATAL_FAILURE(WaitFor(POLLIN, POLLIN));
+    ASSERT_NO_FATAL_FAILURE(DeferReceiveError());
     char byte;
-    iovec part{&byte, 1};
-    mmsghdr batch[2]{};
-    batch[0].msg_hdr.msg_iov = &part;
-    batch[0].msg_hdr.msg_iovlen = 1;
-    batch[1].msg_hdr.msg_iovlen = 1025;
-    ASSERT_EQ(1, recvmmsg(client_.Get(), batch, 2, MSG_DONTWAIT, nullptr));
     pollfd ready{client_.Get(), 0, 0};
     EXPECT_EQ(1, poll(&ready, 1, 0));
     EXPECT_NE(0, ready.revents & POLLERR);
@@ -221,6 +226,36 @@ TEST_P(TcpPendingError, CorkCannotQueueDataAfterResetWasConsumed) {
     EXPECT_EQ(EPIPE, errno);
     ASSERT_NO_FATAL_FAILURE(ExpectError(0));
     ASSERT_NO_FATAL_FAILURE(ExpectResetPoll(false));
+}
+
+TEST_P(TcpPendingError, DeferredBatchErrorEndsPartialBlockingSend) {
+    int size = 4096;
+    ASSERT_EQ(0, setsockopt(client_.Get(), SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)));
+    ASSERT_EQ(0, setsockopt(server_.Get(), SOL_SOCKET, SO_RCVBUF, &size, sizeof(size)));
+    int done[2];
+    ASSERT_EQ(0, pipe(done));
+    std::vector<char> payload(1024 * 1024, 'x');
+    ssize_t sent = -1;
+    std::thread sender([&] {
+        sent = send(client_.Get(), payload.data(), payload.size(), MSG_NOSIGNAL);
+        close(done[1]);
+    });
+    // Observe progress without draining the receive window. Subsequent
+    // inbound traffic wakes the writer even if saving the error did not.
+    pollfd incoming{server_.Get(), POLLIN, 0};
+    EXPECT_EQ(1, poll(&incoming, 1, 2000));
+    DeferReceiveError();
+    EXPECT_EQ(1, send(server_.Get(), "y", 1, MSG_NOSIGNAL));
+    pollfd finished{done[0], POLLIN, 0};
+    int result = poll(&finished, 1, 2000);
+    if (result != 1) shutdown(client_.Get(), SHUT_WR);
+    sender.join();
+    close(done[0]);
+    ASSERT_EQ(1, result);
+    EXPECT_GT(sent, 0);
+    EXPECT_LT(sent, static_cast<ssize_t>(payload.size()));
+    ExpectError(EMSGSIZE);
+    ExpectError(0);
 }
 
 TEST_P(TcpPendingError, PartialBlockingSendPreservesReset) {

@@ -23,7 +23,6 @@ use crate::net::socket::{AddressFamily, Socket, SocketInodeMetadata, PMSG, PSO, 
 use crate::net::socket::{IpOption, PIPV6};
 use crate::process::namespace::net_namespace::NetNamespace;
 use crate::process::ProcessManager;
-use crate::time::{Duration, Instant};
 use crate::{libs::rwsem::RwSem, net::socket::endpoint::Endpoint};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -1408,39 +1407,6 @@ impl UdpSocket {
             source,
             destination,
         ))
-    }
-
-    pub fn try_send(
-        &self,
-        buf: &[u8],
-        to: Option<crate::net::socket::endpoint::InetEndpoint>,
-    ) -> Result<usize, SystemError> {
-        self.take_socket_error()?;
-        let scope_oif = to.and_then(|endpoint| endpoint.scope_oif());
-        let to = to.map(|endpoint| endpoint.wire());
-        // Validate the supplied family before mapped-v4 normalization. Only
-        // AF_INET6 sockets may use an IPv6 sockaddr, including mapped addresses.
-        if self.ip_version == IpVersion::Ipv4
-            && to.is_some_and(|destination| matches!(destination.addr, Ipv6(_)))
-        {
-            return Err(SystemError::EAFNOSUPPORT);
-        }
-        if to.is_some_and(|destination| destination.port == 0) {
-            return Err(SystemError::EINVAL);
-        }
-        let to = to.map(Self::normalize_unspecified_dest);
-        let destination = to
-            .or_else(|| {
-                self.inner.read().as_ref().and_then(|inner| match inner {
-                    UdpInner::Bound(bound) => bound.remote_endpoint().ok(),
-                    _ => None,
-                })
-            })
-            .ok_or(SystemError::EDESTADDRREQ)?;
-        match Self::normalize_unspecified_dest(destination).addr {
-            Ipv4(_) => self.try_send_ipv4_prepared(buf, to),
-            Ipv6(_) => self.try_send_ipv6_prepared(buf, to, scope_oif),
-        }
     }
 
     /// Snapshot only socket state under the placement lock. Both the nft

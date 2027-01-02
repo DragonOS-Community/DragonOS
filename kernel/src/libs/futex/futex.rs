@@ -2017,23 +2017,10 @@ impl RobustListHead {
             return Err(SystemError::EINVAL);
         }
 
-        let user_buffer_reader = UserBufferReader::new(
-            head_uaddr.as_ptr::<PosixRobustListHead>(),
-            mem::size_of::<PosixRobustListHead>(),
-            true,
-        )?;
-        // 使用异常表保护读取，避免用户地址缺页/无效导致内核崩溃
-        let robust_list_head = user_buffer_reader
-            .buffer_protected(0)?
-            .read_one::<PosixRobustListHead>(0)?;
-        let robust_list_head = RobustListHead {
-            posix: robust_list_head,
-            uaddr: head_uaddr,
-        };
-        // 向内核注册robust list
-        ProcessManager::current_pcb().set_robust_list(Some(robust_list_head));
-
-        return Ok(0);
+        // Registration publishes a pointer, not a snapshot of the list.
+        // A null pointer unregisters it. Exit and exec read the latest head.
+        ProcessManager::current_pcb().set_robust_list_addr(head_uaddr.data());
+        Ok(0)
     }
 
     /// # 获取robust list head到用户空间
@@ -2072,7 +2059,7 @@ impl RobustListHead {
             return Err(SystemError::EPERM);
         }
 
-        // 将len(即sizeof(PosixRobustListHead))拷贝到用户空间len_ptr
+        let head_uaddr = pcb.robust_list_addr();
         let mut user_writer = UserBufferWriter::new(
             len_ptr_uaddr.as_ptr::<usize>(),
             core::mem::size_of::<usize>(),
@@ -2082,14 +2069,6 @@ impl RobustListHead {
         user_writer
             .buffer_protected(0)?
             .write_one::<usize>(0, &mem::size_of::<PosixRobustListHead>())?;
-
-        // 获取当前线程的robust list head
-        let robust_list_head_opt = *pcb.get_robust_list();
-
-        // 将robust list head的用户空间地址拷贝到用户空间head_ptr
-        // 注意: head_ptr_uaddr是二级指针,我们要写入的是robust_list_head.uaddr(一级指针)
-        // 如果没有设置robust list，则写入0（NULL）
-        let head_uaddr = robust_list_head_opt.map(|rh| rh.uaddr.data()).unwrap_or(0);
 
         let mut user_writer = UserBufferWriter::new(
             head_ptr_uaddr.as_ptr::<usize>(),
@@ -2105,20 +2084,13 @@ impl RobustListHead {
     }
 
     pub fn cleanup_robust_list(pcb: &Arc<ProcessControlBlock>) {
-        let Some(head) = pcb.take_robust_list() else {
+        let uaddr = pcb.take_robust_list_addr();
+        if uaddr.is_null() {
             return;
-        };
-        Self::cleanup_robust_list_head(pcb, head);
-    }
+        }
 
-    pub(crate) fn cleanup_robust_list_head(
-        pcb: &Arc<ProcessControlBlock>,
-        head_info: RobustListHead,
-    ) {
-        // 重新从用户空间读取 robust list head 的最新内容
-        // 因为用户态可能在锁定 mutex 后已经更新了链表
         let user_buffer_reader = match UserBufferReader::new(
-            head_info.uaddr.as_ptr::<PosixRobustListHead>(),
+            uaddr.as_ptr::<PosixRobustListHead>(),
             core::mem::size_of::<PosixRobustListHead>(),
             true,
         ) {
@@ -2140,7 +2112,7 @@ impl RobustListHead {
 
         let head = RobustListHead {
             posix: posix_head,
-            uaddr: head_info.uaddr,
+            uaddr,
         };
 
         let pid = pcb.task_pid_vnr().data() as u32;

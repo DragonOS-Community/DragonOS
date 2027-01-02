@@ -38,12 +38,7 @@ impl Syscall for SysSetRobustListHandle {
         let head = Self::head(args);
         let len = Self::len(args);
 
-        // 判断用户空间地址的合法性
-        access_ok(head, core::mem::size_of::<u32>())?;
-
-        let result = crate::libs::futex::futex::RobustListHead::set_robust_list(head, len);
-
-        result
+        crate::libs::futex::futex::RobustListHead::set_robust_list(head, len)
     }
 
     /// Formats the syscall parameters for display/debug purposes

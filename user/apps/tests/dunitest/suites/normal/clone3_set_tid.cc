@@ -160,6 +160,47 @@ void RequestedPid() {
 
 }  // namespace
 
+TEST(Clone3SetTid, IndependentPidfdAndParentTidOutputs) {
+    int pidfd = -1;
+    pid_t tid = -1;
+    constexpr uint64_t flags = CLONE_PIDFD | CLONE_PARENT_SETTID;
+    long child = CloneWithTids(nullptr, 0, flags, reinterpret_cast<uintptr_t>(&pidfd), &tid);
+    if (child == 0) _exit(0);
+    ASSERT_GT(child, 0) << strerror(errno);
+    Reap(child);
+    EXPECT_EQ(child, tid);
+    EXPECT_EQ(FD_CLOEXEC, fcntl(pidfd, F_GETFD));
+    EXPECT_EQ(0, close(pidfd));
+
+    child = CloneWithTids(nullptr, 0, flags, reinterpret_cast<uintptr_t>(&tid), &tid);
+    if (child == 0) _exit(0);
+    const int error = errno;
+    if (child > 0) Reap(child);
+    EXPECT_EQ(-1, child);
+    EXPECT_EQ(EINVAL, error);
+}
+
+TEST(Clone3SetTid, ExtensionsMustBeZero) {
+    struct {
+        clone_args args;
+        uint64_t extension;
+    } request = {};
+    request.args.exit_signal = SIGCHLD;
+    for (uint64_t value : {0ULL, 1ULL}) {
+        request.extension = value;
+        long child = syscall(SYS_clone3, &request, sizeof(request));
+        if (child == 0) _exit(0);
+        const int error = errno;
+        if (child > 0) Reap(child);
+        if (value == 0) {
+            EXPECT_GT(child, 0);
+        } else {
+            EXPECT_EQ(-1, child);
+            EXPECT_EQ(E2BIG, error);
+        }
+    }
+}
+
 TEST(Clone3SetTid, RequestedPidIsVisibleToParentAndChild) {
     InPidNamespace(RequestedPid);
 }

@@ -75,6 +75,18 @@ TEST_F(MessageBatch, IncompleteDatagramIsNotPublished) {
     EXPECT_EQ(EAGAIN, errno);
 }
 
+TEST_F(MessageBatch, CmsgCloexecIsReportedAlongsideTruncation) {
+    ASSERT_EQ(2, send(pair_[0], "ab", 2, 0));
+    char data = 0;
+    iovec iov{&data, 1};
+    mmsghdr entry{};
+    entry.msg_hdr.msg_iov = &iov;
+    entry.msg_hdr.msg_iovlen = 1;
+    entry.msg_hdr.msg_flags = MSG_OOB;
+    ASSERT_EQ(1, recvmmsg(pair_[1], &entry, 1, MSG_DONTWAIT | MSG_CMSG_CLOEXEC, nullptr));
+    EXPECT_EQ(MSG_TRUNC | MSG_CMSG_CLOEXEC, entry.msg_hdr.msg_flags);
+}
+
 TEST_F(MessageBatch, LaterHeaderFaultKeepsTheSentPrefix) {
     ASSERT_NO_FATAL_FAILURE(GuardSecondEntry(0));
     char data = 'a';

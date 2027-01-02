@@ -5,7 +5,7 @@ use crate::arch::interrupt::TrapFrame;
 use crate::arch::syscall::nr::SYS_RECVMSG;
 use crate::filesystem::vfs::iov::IoVecs;
 use crate::net::posix::MsgHdr;
-use crate::net::socket::Socket;
+use crate::net::socket::{Socket, PMSG};
 use crate::syscall::table::{FormattedSyscallParam, Syscall};
 use crate::syscall::user_access::UserBufferWriter;
 use alloc::string::ToString;
@@ -124,7 +124,12 @@ pub(super) fn do_recvmsg_with_sock(
     let pmsg_flags = sock.receive_flags(flags);
     // Every socket implements recv_msg. Repeating a protocol ENOSYS through
     // recv would lose its message flags and could perform a second receive.
+    // The input msghdr does not supply result flags. Protocols report
+    // truncation and other receive events, while the syscall retains CLOEXEC.
+    kmsg.msg_flags = 0;
     let recv_size = socket.recv_msg(&mut kmsg, pmsg_flags, &iovs, deadline)?;
+
+    kmsg.msg_flags |= (flags & PMSG::CMSG_CLOEXEC.bits()) as i32;
 
     // Copy out only the result fields that Linux updates.
     let mut writer =

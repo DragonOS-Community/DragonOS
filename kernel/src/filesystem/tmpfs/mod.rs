@@ -13,6 +13,7 @@ use crate::libs::rwsem::RwSem;
 use crate::mm::allocator::page_frame::FrameAllocator;
 use crate::mm::fault::PageFaultHandler;
 use crate::mm::page::Page;
+use crate::process::cred::{capable, CAPFlags};
 use crate::process::namespace::user_namespace::{
     make_kgid, make_kuid, map_id_up, UserNamespace, INIT_USER_NAMESPACE,
 };
@@ -822,6 +823,7 @@ pub struct Tmpfs {
     root_uid: usize,
     root_gid: usize,
     owner_user_ns: Arc<UserNamespace>,
+    noswap: bool,
 }
 
 #[derive(Debug)]
@@ -982,6 +984,7 @@ pub struct TmpfsMountData {
     size_bytes: Option<u64>,
     uid: Option<usize>,
     gid: Option<usize>,
+    noswap: bool,
 }
 
 impl TmpfsMountData {
@@ -992,6 +995,21 @@ impl TmpfsMountData {
         value: Option<&str>,
         owner: Option<&UserNamespace>,
     ) -> Result<(), SystemError> {
+        if key == "noswap" {
+            if value.is_some() {
+                return Err(SystemError::EINVAL);
+            }
+            let owner_is_init = match owner {
+                Some(owner) => core::ptr::eq(owner, Arc::as_ptr(&INIT_USER_NAMESPACE)),
+                None => Arc::ptr_eq(&ProcessManager::current_user_ns(), &INIT_USER_NAMESPACE),
+            };
+            if !owner_is_init || !capable(CAPFlags::CAP_SYS_ADMIN) {
+                return Err(SystemError::EINVAL);
+            }
+            self.noswap = true;
+            return Ok(());
+        }
+
         let value = value.ok_or(SystemError::EINVAL)?;
         let value = if matches!(key, "uid" | "gid") {
             // kstrtouint permits one final newline, not surrounding spaces.
@@ -1100,8 +1118,10 @@ impl TmpfsMountData {
 
         if let Some(raw) = raw {
             for opt in raw.split(',').filter(|s| !s.is_empty()) {
-                let (key, value) = opt.split_once('=').ok_or(SystemError::EINVAL)?;
-                parsed.parse_parameter(key, Some(value), owner)?;
+                match opt.split_once('=') {
+                    Some((key, value)) => parsed.parse_parameter(key, Some(value), owner)?,
+                    None => parsed.parse_parameter(opt, None, owner)?,
+                }
             }
         }
 
@@ -1231,6 +1251,10 @@ impl FileSystem for Tmpfs {
         }
         if self.root_gid != 0 {
             write!(out, "{}gid={}", separator, self.root_gid).map_err(|_| SystemError::EINVAL)?;
+            separator = ",";
+        }
+        if self.noswap {
+            write!(out, "{}noswap", separator).map_err(|_| SystemError::EINVAL)?;
         }
         Ok(())
     }
@@ -1262,6 +1286,10 @@ impl FileSystem for Tmpfs {
         let owner = request.oldapi.then_some(self.owner_user_ns.as_ref());
         let parsed = TmpfsMountData::parse(request.raw_data, owner)?;
 
+        if parsed.noswap && !self.noswap {
+            return Err(SystemError::EINVAL);
+        }
+
         if let Some(new_limit) = parsed.size_bytes {
             let mut limit = self.size_limit.write();
             let current = self.current_size.load(Ordering::Acquire);
@@ -1279,7 +1307,12 @@ impl FileSystem for Tmpfs {
         key: &str,
         value: Option<&str>,
     ) -> Result<(), SystemError> {
-        TmpfsMountData::default().parse_parameter(key, value, Some(&self.owner_user_ns))
+        let mut parsed = TmpfsMountData::default();
+        parsed.parse_parameter(key, value, Some(&self.owner_user_ns))?;
+        if parsed.noswap && !self.noswap {
+            return Err(SystemError::EINVAL);
+        }
+        Ok(())
     }
 }
 
@@ -1327,6 +1360,7 @@ impl Tmpfs {
             mount_data.uid.unwrap_or(uid),
             mount_data.gid.unwrap_or(gid),
             owner,
+            mount_data.noswap,
         )
     }
 
@@ -1337,6 +1371,7 @@ impl Tmpfs {
         uid: usize,
         gid: usize,
         owner: Arc<UserNamespace>,
+        noswap: bool,
     ) -> Arc<Self> {
         let mut sb = SuperBlock::new(
             Magic::TMPFS_MAGIC,
@@ -1363,6 +1398,7 @@ impl Tmpfs {
             root_uid: uid,
             root_gid: gid,
             owner_user_ns: owner,
+            noswap,
         });
 
         let mut root_guard: MutexGuard<TmpfsInode> = result.root_inode.0.lock();
@@ -1385,6 +1421,7 @@ impl Tmpfs {
             0,
             0,
             INIT_USER_NAMESPACE.clone(),
+            false,
         )
     }
 
@@ -1598,13 +1635,22 @@ impl MountableFileSystem for Tmpfs {
         context: &FsCreationContext,
     ) -> Result<Option<Arc<dyn FileSystemMakerData>>, crate::mm::allocation::MemoryAllocationError>
     {
-        let parsed = match &context.fsconfig_prepared {
+        let mut parsed = match &context.fsconfig_prepared {
             Some(data) => data
                 .downcast_ref::<TmpfsMountData>()
                 .ok_or(SystemError::EINVAL)?
                 .clone(),
             None => TmpfsMountData::parse(raw_data, Some(&context.cred.user_ns))?,
         };
+        if context.fsconfig_prepared.is_some() {
+            if let Some(raw) = raw_data {
+                for opt in raw.split(',').filter(|s| !s.is_empty()) {
+                    if !opt.contains('=') {
+                        parsed.parse_parameter(opt, None, Some(&context.cred.user_ns))?;
+                    }
+                }
+            }
+        }
         Ok(Some(Arc::new(parsed)))
     }
 

@@ -1,7 +1,7 @@
 use super::*;
 use crate::libs::resource_wait::ResourceMutex;
 use crate::process::ProcessControlBlock;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8};
+use core::sync::atomic::{AtomicBool, AtomicU8};
 
 #[cfg(target_arch = "x86_64")]
 struct MremapExecFallbacks {
@@ -109,8 +109,9 @@ pub struct AddressSpaceData {
     /// Dumpability is an address-space property, matching Linux `mm_struct`.
     /// Threads sharing an mm must never observe different ptrace access state.
     dumpable: AtomicU8,
-    /// Per-mm `membarrier(2)` registration bitmask, matching Linux `mm_struct::membarrier_state`.
-    membarrier_state: AtomicU32,
+    /// Completed REGISTER commands, shared by all users of this mm.
+    #[cfg(target_arch = "x86_64")]
+    membarrier_state: AtomicU8,
     /// User namespace which owns this mm for ptrace capability checks.
     /// Exec may monotonically promote it before publishing the new image.
     /// This is a cold permission-check path, so a narrow lock is simpler and
@@ -659,7 +660,8 @@ impl AddressSpace {
                 publication_sequence: 0,
             }),
             dumpable: AtomicU8::new(dumpable),
-            membarrier_state: AtomicU32::new(0),
+            #[cfg(target_arch = "x86_64")]
+            membarrier_state: AtomicU8::new(0),
             user_ns: SpinLock::new(user_ns),
             exec_enforce_nondump: AtomicBool::new(false),
             inner: RwSem::new_resource(inner),
@@ -849,14 +851,16 @@ impl AddressSpace {
         self.dumpable.store(value, Ordering::Release);
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[inline]
-    pub fn membarrier_state(&self) -> u32 {
+    pub(crate) fn membarrier_state(&self) -> u8 {
         self.membarrier_state.load(Ordering::Acquire)
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[inline]
-    pub fn register_membarrier_state(&self, bits: u32) -> u32 {
-        self.membarrier_state.fetch_or(bits, Ordering::SeqCst)
+    pub(crate) fn register_membarrier_state(&self, bits: u8) {
+        self.membarrier_state.fetch_or(bits, Ordering::SeqCst);
     }
 
     #[inline]
@@ -2923,6 +2927,12 @@ impl AddressSpace {
                 self.dumpable(),
                 &creator,
             )?;
+            // Linux dup_mm copies completed registrations. Exec starts with
+            // an empty mm and CLONE_VM keeps using the parent's atomic.
+            #[cfg(target_arch = "x86_64")]
+            child
+                .membarrier_state
+                .store(self.membarrier_state(), Ordering::Relaxed);
             let child_data_account = child.memory_account();
             let mut guard = self.write();
             if let Some(region) = guard.mappings.first_reservation_region() {

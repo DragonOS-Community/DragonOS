@@ -1,4 +1,5 @@
 use alloc::sync::Arc;
+use core::sync::atomic::{fence, AtomicBool, Ordering};
 use log::error;
 use system_error::SystemError;
 use x86::apic::ApicId;
@@ -16,14 +17,20 @@ use crate::{
         irqdesc::{irq_desc_manager, IrqFlow, IrqHandler},
         HardwareIrqNumber, IrqNumber,
     },
-    smp::cpu::ProcessorId,
+    libs::mutex::Mutex,
+    mm::percpu::PerCpu,
+    process::preempt::PreemptGuard,
+    smp::{
+        core::smp_get_processor_id,
+        cpu::{smp_cpu_manager, ProcessorId},
+    },
 };
 
 pub const IPI_NUM_KICK_CPU: IrqNumber = IrqNumber::new(200);
 pub const IPI_NUM_FLUSH_TLB: IrqNumber = IrqNumber::new(201);
 pub const IPI_NUM_STOP_CPU: IrqNumber = IrqNumber::new(202);
 pub const IPI_NUM_LOADED_VMCS_CLEAR: IrqNumber = IrqNumber::new(203);
-pub const IPI_NUM_MEMBARRIER: IrqNumber = IrqNumber::new(204);
+const IPI_NUM_MEMBARRIER: IrqNumber = IrqNumber::new(204);
 pub const IPI_NUM_CLOCKEVENT: IrqNumber = IrqNumber::new(205);
 const IPI_NUM_RESCHEDULE: IrqNumber = IrqNumber::new(206);
 
@@ -138,6 +145,42 @@ impl From<ArchIpiTarget> for x86::apic::DestinationShorthand {
             ArchIpiTarget::Other => x86::apic::DestinationShorthand::AllExcludingSelf,
         }
     }
+}
+
+// One broadcast at a time, so each target has at most one outstanding IPI.
+// The interrupt handler never needs the sender's mutex.
+static MEMBARRIER_IPI_LOCK: Mutex<()> = Mutex::new(());
+static MEMBARRIER_PENDING: [AtomicBool; PerCpu::MAX_CPU_NUM as usize] =
+    [const { AtomicBool::new(false) }; PerCpu::MAX_CPU_NUM as usize];
+
+/// Order the caller's accesses against every CPU that can run userspace.
+/// Keep IRQs enabled while acquiring the sleeping mutex and awaiting replies.
+pub(crate) fn membarrier_sync() {
+    let manager = smp_cpu_manager();
+    if manager.present_cpus_count() <= 1 {
+        fence(Ordering::SeqCst);
+        return;
+    }
+
+    let _serialize = MEMBARRIER_IPI_LOCK.lock();
+    let _preempt = PreemptGuard::new();
+    // Syscall entry and return do not themselves provide full barriers.
+    fence(Ordering::SeqCst);
+    let mut targets = manager.online_cpus();
+    targets.set(smp_get_processor_id(), false);
+    let vector = HardwareIrqNumber::new(IPI_NUM_MEMBARRIER.data());
+    for cpu in targets.iter_cpu() {
+        MEMBARRIER_PENDING[cpu.data() as usize].store(true, Ordering::Release);
+        send_ipi(IpiKind::SpecVector(vector), IpiTarget::Specified(cpu));
+    }
+    for cpu in targets.iter_cpu() {
+        let pending = &MEMBARRIER_PENDING[cpu.data() as usize];
+        // An online CPU can only leave via irreversible local shutdown.
+        while pending.load(Ordering::Acquire) && manager.is_online_cpu(cpu) {
+            core::hint::spin_loop();
+        }
+    }
+    fence(Ordering::SeqCst);
 }
 
 /// Notify the target of a reschedule request already published under its rq lock.
@@ -301,7 +344,9 @@ pub(crate) fn dispatch_ipi(irq: IrqNumber, context: &IrqContext) {
             CurrentApic.send_eoi();
         }
         IPI_NUM_MEMBARRIER => {
-            crate::sched::syscall::sys_membarrier::handle_membarrier_ipi();
+            // A locked exchange is both a full x86 memory barrier and
+            // the acknowledgement of the sender's published request.
+            MEMBARRIER_PENDING[context.cpu().data() as usize].swap(false, Ordering::SeqCst);
             CurrentApic.send_eoi();
         }
         IPI_NUM_CLOCKEVENT => {

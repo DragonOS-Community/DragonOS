@@ -12,6 +12,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #include <time.h>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -847,6 +848,96 @@ TEST_F(SchedAffinityFixture, TimerWakeupsAndForkBurstCompleteOnBusyCpuPair) {
         ASSERT_EQ(0, result) << "busy CPU worker exited before all timer wakeups";
     }
 }
+
+#ifdef __x86_64__
+namespace {
+
+constexpr int kGlobal = 1;
+constexpr int kGlobalExpedited = 1 << 1;
+constexpr int kRegisterGlobal = 1 << 2;
+constexpr int kPrivate = 1 << 3;
+constexpr int kRegisterPrivate = 1 << 4;
+constexpr int kGetRegistrations = 1 << 9;
+
+long Membarrier(int command, int flags = 0) {
+    return syscall(SYS_membarrier, command, flags, 0);
+}
+
+}  // namespace
+
+TEST_F(SchedAffinityFixture, MembarrierRegistrationAndOrdering) {
+    constexpr int commands = kGlobal | kGlobalExpedited | kRegisterGlobal |
+                             kPrivate | kRegisterPrivate | kGetRegistrations;
+    const long supported = Membarrier(0);
+    ASSERT_GE(supported, 0) << strerror(errno);
+    ASSERT_EQ(commands, supported & commands);
+    EXPECT_EQ(-1, Membarrier(0, 1));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(-1, Membarrier(kPrivate | kGlobal));
+    EXPECT_EQ(EINVAL, errno);
+    ASSERT_EQ(0, Membarrier(kGetRegistrations));
+    EXPECT_EQ(-1, Membarrier(kPrivate));
+    EXPECT_EQ(EPERM, errno);
+    ASSERT_EQ(0, Membarrier(kRegisterPrivate));
+    EXPECT_EQ(0, Membarrier(kRegisterPrivate));
+
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        const bool inherited = Membarrier(kGetRegistrations) == kRegisterPrivate &&
+                               Membarrier(kPrivate) == 0;
+        _exit(inherited && Membarrier(kRegisterGlobal) == 0 ? 0 : 1);
+    }
+    int status = 0;
+    ASSERT_EQ(child, waitpid(child, &status, 0));
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(0, WEXITSTATUS(status));
+    EXPECT_EQ(kRegisterPrivate, Membarrier(kGetRegistrations));
+    EXPECT_EQ(0, Membarrier(kGlobal));
+    EXPECT_EQ(0, Membarrier(kGlobalExpedited));
+
+    const int first = FirstCpu(original_);
+    const int second = NextCpu(original_, first);
+    if (second < 0) return;
+    ASSERT_EQ(0, SetOneCpu(0, first));
+
+    // Only the caller issues a hardware barrier. A compiler barrier on
+    // the peer must suffice to forbid both loads observing zero.
+    constexpr int rounds = 256;
+    std::atomic<int> start{0}, done{0}, x{0}, y{0};
+    int observed = 0;
+    std::thread peer([&] {
+        EXPECT_EQ(0, SetOneCpu(0, second));
+        EXPECT_EQ(0, Membarrier(kRegisterGlobal));
+        for (int i = 0; i < 32; ++i) EXPECT_EQ(0, Membarrier(kPrivate));
+        for (int i = 1; i <= rounds; ++i) {
+            if (!WaitUntil(start, i, 100000)) return;
+            y.store(1, std::memory_order_relaxed);
+            std::atomic_signal_fence(std::memory_order_seq_cst);
+            observed = x.load(std::memory_order_relaxed);
+            done.store(i, std::memory_order_release);
+        }
+    });
+    // Exercise competing senders before testing ordering in one direction.
+    for (int i = 0; i < 32; ++i) EXPECT_EQ(0, Membarrier(kPrivate));
+    int completed = 0;
+    for (int i = 1; i <= rounds; ++i) {
+        x.store(0, std::memory_order_relaxed);
+        y.store(0, std::memory_order_relaxed);
+        start.store(i, std::memory_order_release);
+        x.store(1, std::memory_order_relaxed);
+        const long result = Membarrier(kPrivate);
+        const int local = y.load(std::memory_order_relaxed);
+        EXPECT_EQ(0, result);
+        if (!WaitUntil(done, i, 100000)) break;
+        EXPECT_TRUE(local || observed);
+        ++completed;
+    }
+    peer.join();
+    EXPECT_EQ(rounds, completed);
+    EXPECT_EQ(kRegisterPrivate | kRegisterGlobal, Membarrier(kGetRegistrations));
+}
+#endif
 
 int main(int argc, char** argv) {
     ::testing::InitGoogleTest(&argc, argv);

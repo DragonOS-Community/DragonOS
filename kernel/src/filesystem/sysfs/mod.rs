@@ -11,12 +11,17 @@ use super::{
 use crate::libs::mutex::Mutex;
 use crate::{
     driver::base::kobject::KObject,
-    filesystem::vfs::{mount::MountFlags, FSMAKER},
+    filesystem::vfs::{
+        mount::{MountFlags, SuperBlockState},
+        FSMAKER,
+    },
     libs::{casting::DowncastArc, once::Once},
     process::{
         cred::{cap_capable, CAPFlags},
         namespace::{
-            net_namespace::INIT_NET_NAMESPACE, user_namespace::UserNamespace, NamespaceOps,
+            net_namespace::{NetNamespace, INIT_NET_NAMESPACE},
+            user_namespace::UserNamespace,
+            NamespaceOps,
         },
         ProcessManager,
     },
@@ -56,7 +61,8 @@ pub fn sysfs_init() -> Result<(), SystemError> {
         // lifetime rules as subsequent mounts in the initial net namespace.
         unsafe { SYSFS_INSTANCE = Some(Arc::new(SysFS::new())) };
         let root_inode = ProcessManager::current_mntns().root_inode();
-        let fs = Arc::new(SysfsView::new(&INIT_NET_NAMESPACE).expect("boot sysfs view"));
+        let fs =
+            SysfsView::for_net(&INIT_NET_NAMESPACE, MountFlags::empty()).expect("boot sysfs view");
         // sysfs 挂载
         root_inode
             .mkdir("sys", InodeMode::from_bits_truncate(0o755))
@@ -215,26 +221,6 @@ bitflags! {
     }
 }
 
-// A kernfs node can be visible on several sysfs superblocks. Store only
-// nonzero hints, scoped to the lifetime of a network namespace's mounts.
-#[derive(Debug)]
-pub(crate) struct SysfsHints(Mutex<HashMap<usize, (Weak<dyn IndexNode>, u8)>>);
-
-impl SysfsHints {
-    fn for_net(
-        net: &crate::process::namespace::net_namespace::NetNamespace,
-    ) -> Result<Arc<Self>, SystemError> {
-        let mut slot = net.sysfs_hints.lock();
-        if let Some(view) = slot.upgrade() {
-            return Ok(view);
-        }
-        let view =
-            Arc::try_new(Self(Mutex::new(HashMap::new()))).map_err(|_| SystemError::ENOMEM)?;
-        *slot = Arc::downgrade(&view);
-        Ok(view)
-    }
-}
-
 #[derive(Debug)]
 pub struct SysFS {
     root_inode: Arc<KernFSInode>,
@@ -261,22 +247,38 @@ impl SysFS {
 
 use linkme::distributed_slice;
 
-#[derive(Debug, Clone)]
-struct SysfsView {
+// One live superblock per network namespace, as in kernfs_get_tree.
+// The permanent kernfs nodes carry no mount-specific state.
+#[derive(Debug)]
+pub(crate) struct SysfsView {
     netns_tag: KernFSNamespaceTag,
-    hints: Arc<SysfsHints>,
-    owner_user_ns: Arc<UserNamespace>,
+    superblock: Arc<SuperBlockState>,
+    hints: Mutex<HashMap<usize, (Weak<dyn IndexNode>, u8)>>,
 }
 
 impl SysfsView {
-    fn new(
-        netns: &crate::process::namespace::net_namespace::NetNamespace,
-    ) -> Result<Self, SystemError> {
-        Ok(Self {
-            netns_tag: KernFSNamespaceTag::new(netns.ns_common().nsid.data()),
-            hints: SysfsHints::for_net(netns)?,
-            owner_user_ns: netns.user_ns().clone(),
+    fn for_net(net: &NetNamespace, flags: MountFlags) -> Result<Arc<Self>, SystemError> {
+        let mut slot = net.sysfs_view.lock();
+        if let Some(view) = slot.upgrade() {
+            // A lazy unmount can retain the old Arc for deferred cleanup.
+            // VFS active references decide whether a view can be reused.
+            if !view.superblock.shutdown_started() {
+                return Ok(view);
+            }
+        }
+        let superblock = Arc::try_new(SuperBlockState::new_with_owner(
+            flags,
+            net.user_ns().clone(),
+        ))
+        .map_err(|_| SystemError::ENOMEM)?;
+        let view = Arc::try_new(Self {
+            netns_tag: KernFSNamespaceTag::new(net.ns_common().nsid.data()),
+            superblock,
+            hints: Mutex::new(HashMap::new()),
         })
+        .map_err(|_| SystemError::ENOMEM)?;
+        *slot = Arc::downgrade(&view);
+        Ok(view)
     }
 }
 
@@ -292,7 +294,11 @@ impl FileSystem for SysfsView {
     }
 
     fn mount_owner_user_ns(&self) -> Option<Arc<UserNamespace>> {
-        Some(self.owner_user_ns.clone())
+        Some(self.superblock.owner_user_ns().clone())
+    }
+
+    fn shared_mount_superblock_state(&self, _flags: MountFlags) -> Option<Arc<SuperBlockState>> {
+        Some(self.superblock.clone())
     }
 
     fn rw_hint_in_view(
@@ -302,7 +308,7 @@ impl FileSystem for SysfsView {
     ) -> Result<Option<u8>, SystemError> {
         // A weak reference prevents address reuse without pinning the node.
         let key = Arc::as_ptr(inode) as *const () as usize;
-        let mut hints = self.hints.0.lock();
+        let mut hints = self.hints.lock();
         match set {
             None => return Ok(Some(hints.get(&key).map_or(0, |entry| entry.1))),
             Some(0) => {
@@ -411,20 +417,29 @@ impl MountableFileSystem for SysfsView {
         if !cap_capable(&context.cred, netns.user_ns(), CAPFlags::CAP_SYS_ADMIN) {
             return Err(SystemError::EPERM.into());
         }
-        Ok(Some(Arc::new(Self::new(netns)?)))
+        Ok(Some(Arc::new(SysfsMountData(netns.clone()))))
     }
 
     fn make_fs(
         data: Option<&dyn FileSystemMakerData>,
     ) -> Result<Arc<dyn FileSystem + 'static>, SystemError> {
+        Self::make_fs_with_flags(data, MountFlags::empty())
+    }
+
+    fn make_fs_with_flags(
+        data: Option<&dyn FileSystemMakerData>,
+        flags: MountFlags,
+    ) -> Result<Arc<dyn FileSystem>, SystemError> {
         let data = data
-            .and_then(|data| data.as_any().downcast_ref::<Self>())
+            .and_then(|data| data.as_any().downcast_ref::<SysfsMountData>())
             .ok_or(SystemError::EINVAL)?;
-        Ok(Arc::new(data.clone()))
+        Ok(Self::for_net(&data.0, flags)?)
     }
 }
 
-impl FileSystemMakerData for SysfsView {
+struct SysfsMountData(Arc<NetNamespace>);
+
+impl FileSystemMakerData for SysfsMountData {
     fn as_any(&self) -> &dyn Any {
         self
     }

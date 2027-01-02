@@ -171,8 +171,13 @@ static bool CheckMountHints(const char* type, int flag) {
   if (fcntl(c, F_SET_RW_HINT, &hint) || get(d) != hint ||
       get(a) != RWH_WRITE_LIFE_LONG || get(b) != RWH_WRITE_LIFE_LONG) return false;
   close(c);
+  if (umount("/tmp/c") || umount2("/tmp/d", MNT_DETACH)) return false;
+  // The detached descriptor keeps the old superblock active until close.
+  int pinned = open_root("/tmp/pinned");
+  if (get(pinned) != hint || get(d) != hint) return false;
   close(d);
-  if (umount("/tmp/d") || umount("/tmp/c")) return false;
+  close(pinned);
+  if (umount("/tmp/pinned")) return false;
   // Linux pins an internal mqueue mount for the IPC namespace.
   return get(open_root("/tmp/e")) == (flag == CLONE_NEWIPC ? hint : 0);
 }

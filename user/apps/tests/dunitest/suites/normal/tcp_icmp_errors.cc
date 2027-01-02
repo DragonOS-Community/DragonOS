@@ -286,16 +286,36 @@ void CheckSynErrorQueue(int family, bool enabled, int scalar_mode) {
         ASSERT_EQ(poll(&event, 1, 0), 1);
         EXPECT_EQ((event.revents & POLLERR) != 0, expected);
     };
-    if (scalar_mode == 7) {
+    if (scalar_mode == 7 || scalar_mode == 8) {
+        const bool retry = scalar_mode == 8;
+        if (retry) {
+            auto* addr = reinterpret_cast<sockaddr*>(&address);
+            ASSERT_EQ(-1, connect(client.get(), addr, AddressLength(family)));
+            ASSERT_EQ(ECONNABORTED, errno);
+            ASSERT_EQ(-1, connect(client.get(), addr, AddressLength(family)));
+            ASSERT_EQ(EINPROGRESS, errno);
+        }
         ASSERT_TRUE(queued);
         mmsghdr batch[2]{};
         batch[0].msg_hdr = message;
         batch[1].msg_hdr.msg_iovlen = 1025;
         ASSERT_EQ(1, recvmmsg(client.get(), batch, 2, MSG_ERRQUEUE | MSG_DONTWAIT, nullptr));
-        check_error(true);
+        pollfd event{client.get(), POLLOUT, 0};
+        ASSERT_EQ(1, poll(&event, 1, 0));
+        EXPECT_NE(0, event.revents & POLLERR);
         ASSERT_EQ(0, getsockopt(client.get(), SOL_SOCKET, SO_ERROR, &pending, &length));
         EXPECT_EQ(EMSGSIZE, pending);
-        check_error(false);
+        if (retry) {
+            // Consuming a local receive error must leave the retry in progress.
+            EXPECT_EQ(0, poll(&event, 1, 0));
+            Fd first(accept(listener.get(), nullptr, nullptr));
+            ASSERT_GE(first.get(), 0);
+            ASSERT_EQ(1, poll(&event, 1, 5000));
+            EXPECT_EQ(0, event.revents & (POLLERR | POLLHUP));
+            EXPECT_EQ(1, send(client.get(), "x", 1, MSG_NOSIGNAL));
+        } else {
+            check_error(false);
+        }
         return;
     }
     sockaddr_storage error_destination{};
@@ -414,6 +434,10 @@ void CheckSynErrorQueue(int family, bool enabled, int scalar_mode) {
 
 TEST(TcpErrorQueue, DeferredBatchErrorAfterFailedConnect) {
     CheckSynErrorQueue(AF_INET, true, 7);
+}
+
+TEST(TcpErrorQueue, LocalBatchErrorDoesNotFailReconnect) {
+    CheckSynErrorQueue(AF_INET, true, 8);
 }
 
 TEST_P(TcpIcmpErrors, SynErrorCompletesConnectAndPreservesQuotedTcpHeader) {

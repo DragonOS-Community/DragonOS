@@ -892,9 +892,13 @@ impl Connecting {
             return false;
         }
         let state = socket.state();
-        let reset_state = socket.pending_error().map(|error| error.state);
+        // A deferred receive error describes the syscall, not the handshake.
+        // Its saved state can also predate a successful retransmission.
+        let transport_failure = socket
+            .pending_error()
+            .filter(|error| !matches!(error.reason, tcp::ErrorReason::Local(_)));
         let completed = matches!(
-            reset_state.unwrap_or(state),
+            transport_failure.map_or(state, |error| error.state),
             tcp::State::Established
                 | tcp::State::CloseWait
                 | tcp::State::FinWait1
@@ -905,7 +909,7 @@ impl Connecting {
         );
         if completed {
             *result = ConnectResult::Connected;
-        } else if let Some(error) = socket.pending_error() {
+        } else if let Some(error) = transport_failure {
             *result = ConnectResult::failed(transport_error(error));
             return true;
         } else if !socket.is_open() {
@@ -962,7 +966,11 @@ impl Connecting {
                         events |= EPollEventType::EPOLLERR;
                     }
                 }
-                ConnectResult::Connecting => {}
+                ConnectResult::Connecting => {
+                    if socket.pending_error().is_some() {
+                        events |= EPollEventType::EPOLLERR;
+                    }
+                }
             }
             // A local readiness query may discover the failure before the
             // poller. Only a broadcast claims the terminal notification.
@@ -2028,8 +2036,11 @@ impl Inner {
                 }
             }
         }
-        let stream = matches!(result.as_deref(), None | Some(ConnectResult::Connected));
-        if stream && socket.pending_error().is_some() {
+        // A failed handshake owns its error. Otherwise the transport slot
+        // remains consumable even while the handshake is still pending.
+        if !matches!(result.as_deref(), Some(ConnectResult::Failed { .. }))
+            && socket.pending_error().is_some()
+        {
             return sockets
                 .get_mut::<tcp::Socket>(handle)
                 .take_error()

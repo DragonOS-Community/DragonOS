@@ -17,8 +17,9 @@ use crate::{
     process::{
         cred::{capable, ns_capable, CAPFlags, Cred, Kgid, Kuid},
         namespace::{ipc_namespace::IpcNamespace, user_namespace::UserNamespace},
+        pid::{Pid, PidType},
         resource::RLimitID,
-        ProcessManager, RawPid,
+        ProcessManager,
     },
     time::PosixTimeSpec,
 };
@@ -766,16 +767,13 @@ impl ShmManager {
         let shm_atime = kernel_shm.shm_atim.tv_sec;
         let shm_dtime = kernel_shm.shm_dtim.tv_sec;
         let shm_ctime = kernel_shm.shm_ctim.tv_sec;
-        let shm_cpid = kernel_shm
-            .shm_cprid
-            .data()
-            .to_u32()
-            .ok_or(SystemError::EOVERFLOW)?;
-        let shm_lpid = kernel_shm
-            .shm_lprid
-            .data()
-            .to_u32()
-            .ok_or(SystemError::EOVERFLOW)?;
+        let pid_ns = ProcessManager::current_pidns();
+        let visible_pid = |pid: &Option<Arc<Pid>>| {
+            pid.as_ref()
+                .map_or(0, |pid| pid.pid_nr_ns(&pid_ns).data())
+                .to_u32()
+                .ok_or(SystemError::EOVERFLOW)
+        };
         let shm_map_count = kernel_shm.map_count();
         let shm_id_ds = PosixShmIdDs {
             shm_perm,
@@ -783,8 +781,8 @@ impl ShmManager {
             shm_atime,
             shm_dtime,
             shm_ctime,
-            shm_cpid,
-            shm_lpid,
+            shm_cpid: visible_pid(&kernel_shm.creator_tgid)?,
+            shm_lpid: visible_pid(&kernel_shm.last_tgid)?,
             shm_map_count,
             _unused1: 0,
             _unused2: 0,
@@ -970,10 +968,9 @@ pub struct KernelShm {
     shm_dtim: PosixTimeSpec,
     /// 最后一次更改信息的时间
     shm_ctim: PosixTimeSpec,
-    /// 创建者进程id
-    shm_cprid: RawPid,
-    /// 最后操作者进程id (这里的操作者是指最后一次 attach 或 detach 操作的进程，创建共享内存段的进程不算操作者)
-    shm_lprid: RawPid,
+    // Keep process identities so each reader sees PIDs in its own namespace.
+    creator_tgid: Option<Arc<Pid>>,
+    last_tgid: Option<Arc<Pid>>,
     /// SysV SHM_LOCK memlock accounting token.
     memlock_token: Option<SysVShmMemlockToken>,
 }
@@ -985,7 +982,6 @@ impl KernelShm {
         shm_size: usize,
         numpages: usize,
     ) -> Self {
-        let shm_cprid = ProcessManager::current_pid();
         KernelShm {
             kern_ipc_perm,
             backing_inode_id: backing.inode_id(),
@@ -997,8 +993,8 @@ impl KernelShm {
             shm_atim: PosixTimeSpec::new(0, 0),
             shm_dtim: PosixTimeSpec::new(0, 0),
             shm_ctim: PosixTimeSpec::now(),
-            shm_cprid,
-            shm_lprid: RawPid::new(0), // 初始值为0，表示尚未有进程对这个共享内存段执行 attach 或 detach 操作，对齐 Linux 行为
+            creator_tgid: ProcessManager::current_pcb().task_pid_ptr(PidType::TGID),
+            last_tgid: None,
             memlock_token: None,
         }
     }
@@ -1011,18 +1007,14 @@ impl KernelShm {
     pub fn update_atim(&mut self) {
         // 更新最后一次 attach 时间
         self.shm_atim = PosixTimeSpec::now();
-
-        // 更新最后操作当前共享内存的进程ID
-        self.shm_lprid = ProcessManager::current_pid();
+        self.last_tgid = ProcessManager::current_pcb().task_pid_ptr(PidType::TGID);
     }
 
     /// 更新最后 detach 时间
     pub fn update_dtim(&mut self) {
         // 更新最后一次 detach 时间
         self.shm_dtim = PosixTimeSpec::now();
-
-        // 更新最后操作当前共享内存的进程ID
-        self.shm_lprid = ProcessManager::current_pid();
+        self.last_tgid = ProcessManager::current_pcb().task_pid_ptr(PidType::TGID);
     }
 
     /// 更新最后一次修改信息的时间

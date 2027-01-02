@@ -1,4 +1,5 @@
 use crate::mm::allocator::heap::{self, AllocationCharge};
+use crate::net::socket::common::PendingError;
 use crate::net::socket::inet::common::SocketDeviceBinding;
 use alloc::sync::Arc;
 use core::num::NonZeroU32;
@@ -1993,7 +1994,7 @@ pub enum Inner {
 
 impl Inner {
     /// Match the owner used by take_error and readiness after a failed handshake.
-    pub(super) fn set_hard_error(&mut self, error: SystemError) {
+    pub(super) fn set_hard_error(&self, error: SystemError, disconnected: &PendingError) {
         let store = |socket: &mut tcp::Socket<'static>| {
             socket.set_local_error((-error.to_posix_errno()) as u16);
         };
@@ -2007,19 +2008,25 @@ impl Inner {
                     store(socket);
                 }
             });
+        } else if let Self::Established(stream) = self {
+            stream.with_mut(store);
         } else {
-            self.with_data_socket_mut(store);
+            disconnected.set(error);
         }
     }
 
     /// Consume a hard error first. Only SO_ERROR can consume a soft error.
     /// Keep the transport locked across both checks. A mutable borrow marks
     /// the slot due for output, so avoid it on an empty read.
-    pub(super) fn take_error(&self, include_soft: bool) -> Option<SystemError> {
+    pub(super) fn take_error(
+        &self,
+        include_soft: bool,
+        disconnected: &PendingError,
+    ) -> Option<SystemError> {
         let (bound, handshake) = match self {
             Self::Connecting(conn) => (&conn.inner, Some(&conn.result)),
             Self::Established(stream) => (&stream.inner, None),
-            _ => return None,
+            _ => return disconnected.take(),
         };
         let mut sockets = bound.stack().sockets().lock();
         let handle = bound.handle();

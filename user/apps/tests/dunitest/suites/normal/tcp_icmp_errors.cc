@@ -286,14 +286,16 @@ void CheckSynErrorQueue(int family, bool enabled, int scalar_mode) {
         ASSERT_EQ(poll(&event, 1, 0), 1);
         EXPECT_EQ((event.revents & POLLERR) != 0, expected);
     };
-    if (scalar_mode == 7 || scalar_mode == 8) {
+    if (scalar_mode >= 7) {
         const bool retry = scalar_mode == 8;
-        if (retry) {
+        if (scalar_mode >= 8) {
             auto* addr = reinterpret_cast<sockaddr*>(&address);
             ASSERT_EQ(-1, connect(client.get(), addr, AddressLength(family)));
             ASSERT_EQ(ECONNABORTED, errno);
-            ASSERT_EQ(-1, connect(client.get(), addr, AddressLength(family)));
-            ASSERT_EQ(EINPROGRESS, errno);
+            if (retry) {
+                ASSERT_EQ(-1, connect(client.get(), addr, AddressLength(family)));
+                ASSERT_EQ(EINPROGRESS, errno);
+            }
         }
         ASSERT_TRUE(queued);
         mmsghdr batch[2]{};
@@ -438,6 +440,10 @@ TEST(TcpErrorQueue, DeferredBatchErrorAfterFailedConnect) {
 
 TEST(TcpErrorQueue, LocalBatchErrorDoesNotFailReconnect) {
     CheckSynErrorQueue(AF_INET, true, 8);
+}
+
+TEST(TcpErrorQueue, DeferredBatchErrorAfterConnectRollback) {
+    CheckSynErrorQueue(AF_INET, true, 9);
 }
 
 TEST_P(TcpIcmpErrors, SynErrorCompletesConnectAndPreservesQuotedTcpHeader) {

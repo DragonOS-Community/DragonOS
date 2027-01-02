@@ -294,12 +294,15 @@ impl Socket for TcpSocket {
     }
 
     fn take_hard_error(&self) -> Option<SystemError> {
-        self.inner.read().as_ref()?.take_error(false)
+        self.inner
+            .read()
+            .as_ref()?
+            .take_error(false, &self.disconnected_error)
     }
 
     fn set_hard_error(&self, error: SystemError) {
-        if let Some(inner) = self.inner.write().as_mut() {
-            inner.set_hard_error(error);
+        if let Some(inner) = self.inner.read().as_ref() {
+            inner.set_hard_error(error, &self.disconnected_error);
         }
     }
 

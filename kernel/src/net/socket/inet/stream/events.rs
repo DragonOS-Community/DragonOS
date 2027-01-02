@@ -58,6 +58,13 @@ impl TcpSocket {
         events
     }
 
+    fn publish_disconnected_events(&self, mut events: EP) {
+        if self.disconnected_error.is_pending() {
+            events |= EP::EPOLLERR;
+        }
+        self.publish_events(events);
+    }
+
     fn refresh_events(&self, broadcast: bool) -> Refresh {
         self.retry_cork_flush();
 
@@ -107,14 +114,13 @@ impl TcpSocket {
                 }
                 // A poll snapshot can outlive a failed attempt. The initial
                 // HUP is a level, not a new event on unrelated traffic.
-                self.publish_events(events);
+                self.publish_disconnected_events(events);
                 Refresh::plain(TcpPoll::WaitersOnly)
             }
             Some(inner::Inner::Closed(_)) => {
-                // No transport remains. Only the queue can still report an error.
                 let mut events = EP::from_bits_truncate(self.do_poll() as u32);
                 events.remove(EP::EPOLLERR);
-                self.publish_events(events | EP::EPOLLHUP);
+                self.publish_disconnected_events(events | EP::EPOLLHUP);
                 Refresh::plain(TcpPoll::Notify)
             }
             // Promotion or listener maintenance dropped the original read

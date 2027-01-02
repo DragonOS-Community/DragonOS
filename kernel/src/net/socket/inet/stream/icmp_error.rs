@@ -64,7 +64,10 @@ fn abort_passive_request(feedback: &IcmpErrorFeedback) -> bool {
 
 impl TcpSocket {
     pub(super) fn take_socket_option_error(&self) -> Option<SystemError> {
-        self.inner.read().as_ref()?.take_error(true)
+        self.inner
+            .read()
+            .as_ref()?
+            .take_error(true, &self.disconnected_error)
     }
 
     pub(super) fn set_recv_error_policy(&self, version: IpVersion, enabled: bool) {

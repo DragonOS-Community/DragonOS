@@ -3976,6 +3976,14 @@ impl IndexNode for LockedExt4Inode {
         ))
     }
 
+    fn regular_file_size(&self) -> Result<Option<i64>, SystemError> {
+        // The open file already established the type. The VFS inode owns
+        // the logical EOF independently of the lower inode table cache.
+        let _operation = self.begin_operation()?;
+        let size = self.inner.lock().cached_file_size.ok_or(SystemError::EIO)?;
+        Ok(Some(size as i64))
+    }
+
     fn cached_identity(&self) -> Option<vfs::InodeIdentity> {
         let _operation = self.lifecycle.try_begin_operation().ok()?;
         let inode = self.inner.try_lock().ok()?;

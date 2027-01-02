@@ -2688,6 +2688,10 @@ impl IndexNode for LockedFATInode {
         return self;
     }
 
+    fn regular_file_size(&self) -> Result<Option<i64>, SystemError> {
+        Ok(Some(self.0.lock().metadata.size))
+    }
+
     fn metadata(&self) -> Result<Metadata, SystemError> {
         self.0.lock().metadata_with_allocated_blocks()
     }

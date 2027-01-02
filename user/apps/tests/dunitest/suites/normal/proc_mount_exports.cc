@@ -229,6 +229,33 @@ bool can_use_mount_namespaces() {
 
 }  // namespace
 
+TEST(ProcMountExports, FilesystemsListsRegisteredTypesAndRewinds) {
+    int fd = open("/proc/filesystems", O_RDONLY);
+    ASSERT_GE(fd, 0) << strerror(errno);
+    char prefix[3] = {};
+    EXPECT_EQ(3, read(fd, prefix, sizeof(prefix)));
+    const std::string tail = read_all_from_fd(fd);
+    EXPECT_EQ(0, lseek(fd, 0, SEEK_SET));
+    const std::string content = read_all_from_fd(fd);
+    close(fd);
+    EXPECT_EQ(std::string(prefix, sizeof(prefix)) + tail, content);
+
+    // Host Linux may load block filesystem drivers on demand.
+    const bool dragonos = running_on_dragonos();
+    const std::string lines = "\n" + content;
+    for (const char* entry : {"nodev\tproc", "nodev\ttmpfs", "nodev\tdebugfs",
+                              "\text4", "\tvfat"}) {
+        const std::string name = strchr(entry, '\t');
+        if (!dragonos && name != "\tproc" && lines.find(name + "\n") == std::string::npos) {
+            continue;
+        }
+        const std::string line = std::string("\n") + entry + "\n";
+        const auto pos = lines.find(line);
+        ASSERT_NE(std::string::npos, pos) << entry;
+        EXPECT_EQ(std::string::npos, lines.find(line, pos + 1)) << entry;
+    }
+}
+
 TEST(ProcMountExports, ProcRootReportsLinuxInodeNumber) {
     struct stat path_stat = {};
     struct stat fd_stat = {};

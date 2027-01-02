@@ -4024,6 +4024,9 @@ impl DowncastArc for dyn FileSystem {
 
 /// # 可以被挂载的文件系统应该实现的trait
 pub trait MountableFileSystem: FileSystem {
+    /// Equivalent to Linux FS_REQUIRES_DEV; set to true for block-device-backed
+    /// filesystems so `/proc/filesystems` omits the `nodev` prefix.
+    const REQUIRES_DEV: bool = false;
     /// Equivalent to Linux FS_USERNS_MOUNT; opt in only after auditing the
     /// filesystem's superblock ownership and user-namespace invariants.
     const SUPPORTS_USERNS_MOUNT: bool = false;
@@ -4214,6 +4217,7 @@ macro_rules! register_mountable_fs {
                     fsconfig_legacy_options:
                         <$fs as MountableFileSystem>::SUPPORTS_FSCONFIG_LEGACY_OPTIONS,
                     userns_mount: <$fs as MountableFileSystem>::SUPPORTS_USERNS_MOUNT,
+                    requires_dev: <$fs as MountableFileSystem>::REQUIRES_DEV,
                 },
             );
     };
@@ -4260,6 +4264,7 @@ pub struct FsconfigParameterOps {
 pub struct FileSystemMakerCapabilities {
     pub fsconfig_legacy_options: bool,
     pub userns_mount: bool,
+    pub requires_dev: bool,
 }
 
 pub struct FileSystemMaker {
@@ -4294,6 +4299,14 @@ impl FileSystemMaker {
             fsconfig,
             capabilities,
         }
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    pub fn requires_dev(&self) -> bool {
+        self.capabilities.requires_dev
     }
 
     pub fn supports_fsconfig_legacy_options(&self) -> bool {

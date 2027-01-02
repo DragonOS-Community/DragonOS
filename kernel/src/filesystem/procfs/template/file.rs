@@ -42,6 +42,7 @@ impl<F: FileOps> ProcFile<F> {
     ) -> Arc<Self> {
         let common = {
             let metadata = Metadata {
+                write_hint: 0,
                 dev_id: 0,
                 inode_id: generate_inode_id(),
                 size: 0,
@@ -345,6 +346,8 @@ impl<F: FileOps + 'static> IndexNode for ProcFile<F> {
         behavior.data_file_write_checks = false;
         self.inner.configure_open_file(data, behavior);
     }
+
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8>;
 
     fn fs(&self) -> Arc<dyn FileSystem>;
     fn as_any_ref(&self) -> &dyn core::any::Any {

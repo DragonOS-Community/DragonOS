@@ -17,7 +17,7 @@ use crate::{
     syscall::user_buffer::UserBuffer,
 };
 use alloc::vec::Vec;
-use core::{mem::size_of, sync::atomic::Ordering};
+use core::mem::size_of;
 use log::warn;
 use num_traits::FromPrimitive;
 use system_error::SystemError;
@@ -393,7 +393,7 @@ impl SysFcntlHandle {
                 }
                 let mut buf = UserBuffer::new_protected(arg as *mut u64, size_of::<u64>(), true)?;
                 if cmd == FcntlCommand::GetRwHint {
-                    let hint = file.write_hint().map_or(0, |v| v.load(Ordering::Relaxed));
+                    let hint = file.rw_hint(None).unwrap_or(0);
                     buf.write_one(0, &u64::from(hint))?;
                 } else {
                     let hint = buf.read_one::<u64>(0)?;
@@ -401,9 +401,7 @@ impl SysFcntlHandle {
                     if hint > 5 {
                         return Err(SystemError::EINVAL);
                     }
-                    if let Some(slot) = file.write_hint() {
-                        slot.store(hint as u8, Ordering::Relaxed);
-                    } else if hint != 0 {
+                    if file.rw_hint(Some(hint as u8)).is_none() && hint != 0 {
                         return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
                     }
                 }

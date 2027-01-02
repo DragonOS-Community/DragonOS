@@ -142,6 +142,7 @@ impl IndexNode for LoopControlDevice {
     /// - 包含设备类型、权限、设备号等信息
     fn metadata(&self) -> Result<Metadata, SystemError> {
         let metadata = Metadata {
+            write_hint: 0,
             dev_id: 0,
             inode_id: InodeId::new(0),
             size: 0,

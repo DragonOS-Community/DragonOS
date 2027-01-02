@@ -48,6 +48,15 @@ pub(super) struct Common {
 }
 
 impl Common {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        if let Some(value) = set {
+            self.metadata.write().write_hint = value;
+            Some(value)
+        } else {
+            Some(self.metadata.read().write_hint)
+        }
+    }
+
     /// 创建一个新的 Common 实例
     pub fn new(metadata: Metadata, fs: Weak<dyn FileSystem>, _is_volatile: bool) -> Self {
         Self {

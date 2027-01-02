@@ -1302,6 +1302,7 @@ impl IndexNode for LoopDevice {
 
         let file_metadata = backing_file.inode().metadata()?;
         let metadata = Metadata {
+            write_hint: 0,
             dev_id: 0,
             inode_id: InodeId::new(0),
             size: file_size as i64,

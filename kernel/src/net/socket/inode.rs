@@ -114,6 +114,10 @@ fn current_socket_owner() -> (usize, usize) {
 }
 
 impl<T: Socket + 'static> IndexNode for T {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        Some(self.inode_metadata().metadata.lock().rw_hint(set))
+    }
+
     fn fsnotify_watch_count(&self) -> Option<&core::sync::atomic::AtomicUsize> {
         Some(Socket::fsnotify_watch_counter(self))
     }

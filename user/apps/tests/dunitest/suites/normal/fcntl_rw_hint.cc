@@ -5,6 +5,8 @@
 #include <cstdlib>
 #include <fcntl.h>
 #include <string>
+#include <sys/eventfd.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 namespace {
@@ -81,6 +83,43 @@ TEST(FcntlPipeHint, SharedByBothEnds) {
   EXPECT_EQ(RWH_WRITE_LIFE_LONG, hint);
   close(ends[0]);
   close(ends[1]);
+}
+
+TEST(FcntlSpecialHint, SharesAnonymousInodeAcrossEventfds) {
+  int a = eventfd(0, 0);
+  int b = eventfd(0, 0);
+  ASSERT_GE(a, 0);
+  ASSERT_GE(b, 0);
+  uint64_t saved = 0;
+  ASSERT_EQ(0, fcntl(a, F_GET_RW_HINT, &saved));
+  uint64_t value = saved == RWH_WRITE_LIFE_SHORT ? RWH_WRITE_LIFE_LONG : RWH_WRITE_LIFE_SHORT;
+  EXPECT_EQ(0, fcntl(a, F_SET_RW_HINT, &value));
+  uint64_t readback = UINT64_MAX;
+  EXPECT_EQ(0, fcntl(b, F_GET_RW_HINT, &readback));
+  EXPECT_EQ(0, fcntl(a, F_SET_RW_HINT, &saved));
+  EXPECT_EQ(value, readback);
+  close(a);
+  close(b);
+}
+
+TEST(FcntlSpecialHint, SocketAndProcFileKeepIndependentHints) {
+  int sock = socket(AF_UNIX, SOCK_DGRAM, 0);
+  int proc = open("/proc/self/status", O_RDONLY);
+  ASSERT_GE(sock, 0);
+  ASSERT_GE(proc, 0);
+  uint64_t value = RWH_WRITE_LIFE_SHORT;
+  EXPECT_EQ(0, fcntl(sock, F_SET_RW_HINT, &value));
+  value = RWH_WRITE_LIFE_LONG;
+  EXPECT_EQ(0, fcntl(proc, F_SET_RW_HINT, &value));
+  value = UINT64_MAX;
+  EXPECT_EQ(0, fcntl(sock, F_GET_RW_HINT, &value));
+  EXPECT_EQ(RWH_WRITE_LIFE_SHORT, value);
+  EXPECT_EQ(0, fcntl(proc, F_GET_RW_HINT, &value));
+  EXPECT_EQ(RWH_WRITE_LIFE_LONG, value);
+  value = 0;
+  EXPECT_EQ(0, fcntl(proc, F_SET_RW_HINT, &value));
+  close(sock);
+  close(proc);
 }
 
 }  // namespace

@@ -288,6 +288,10 @@ impl PollableInode for SignalFdInode {
 }
 
 impl IndexNode for SignalFdInode {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        Some(crate::filesystem::anon_inode::rw_hint(set))
+    }
+
     fn configure_open_file(&self, _data: &FilePrivateData, behavior: &mut OpenFileBehavior) {
         behavior.mode.remove(FileMode::FMODE_CAN_WRITE);
     }

@@ -136,6 +136,7 @@ impl PmemBlockDevice {
                 parent: RwLock::new(Weak::default()),
                 fs: RwLock::new(Weak::default()),
                 metadata: Metadata {
+                    write_hint: 0,
                     dev_id: 0,
                     inode_id: InodeId::new(0),
                     size: (usable_size.min(i64::MAX as usize)) as i64,

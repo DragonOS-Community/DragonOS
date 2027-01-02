@@ -45,6 +45,7 @@ impl MqueueFs {
                 self_ref: weak_root.clone(),
                 fs: Mutex::new(weak_fs.clone()),
                 metadata: Metadata {
+                    write_hint: 0,
                     dev_id: 0,
                     inode_id: generate_inode_id(),
                     size: 0,

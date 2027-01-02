@@ -421,6 +421,15 @@ pub struct SharedInodeState {
     revision: AtomicUsize,
 }
 
+pub(crate) fn atomic_rw_hint(slot: &AtomicU8, set: Option<u8>) -> u8 {
+    if let Some(value) = set {
+        slot.store(value, Ordering::Relaxed);
+        value
+    } else {
+        slot.load(Ordering::Relaxed)
+    }
+}
+
 impl SharedInodeState {
     const UNKNOWN: u8 = 0;
     const LINKED: u8 = 1;
@@ -1677,8 +1686,9 @@ pub trait IndexNode: Any + Sync + Send + Debug + CastFromSync {
     }
 
     /// In-memory write lifetime shared by all opens of this inode.
-    fn write_hint(&self) -> Option<&AtomicU8> {
-        self.shared_inode_state().map(|state| &state.write_hint)
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        self.shared_inode_state()
+            .map(|state| atomic_rw_hint(&state.write_hint, set))
     }
 
     /// Stable state shared by every alias of this canonical inode.
@@ -3504,6 +3514,10 @@ pub struct Metadata {
     /// 文件类型
     pub file_type: FileType,
 
+    /// Volatile hint for pseudo inodes whose metadata is their canonical state.
+    #[builder(default)]
+    pub(crate) write_hint: u8,
+
     /// 权限
     pub mode: InodeMode,
 
@@ -3526,6 +3540,7 @@ pub struct Metadata {
 impl Default for Metadata {
     fn default() -> Self {
         return Self {
+            write_hint: 0,
             dev_id: 0,
             inode_id: InodeId::new(0),
             size: 0,
@@ -4214,8 +4229,17 @@ pub struct FsInfo {
 }
 
 impl Metadata {
+    /// Use only when this locked metadata is the backing store, not a stat snapshot.
+    pub(crate) fn rw_hint(&mut self, set: Option<u8>) -> u8 {
+        if let Some(value) = set {
+            self.write_hint = value;
+        }
+        self.write_hint
+    }
+
     pub fn new(file_type: FileType, mode: InodeMode) -> Self {
         Metadata {
+            write_hint: 0,
             dev_id: 0,
             inode_id: generate_inode_id(),
             size: 0,

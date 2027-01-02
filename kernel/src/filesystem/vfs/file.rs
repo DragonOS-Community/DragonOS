@@ -3649,9 +3649,9 @@ impl File {
         self.inode.as_ref()
     }
 
-    pub(crate) fn write_hint(&self) -> Option<&core::sync::atomic::AtomicU8> {
+    pub(crate) fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
         let inode = self.fsnotify_path_inode.as_ref().unwrap_or(&self.inode);
-        canonical_inode_ref(inode).write_hint()
+        canonical_inode_ref(inode).rw_hint(set)
     }
 
     /// Inode selected by the pathname that opened this file. Special-file I/O

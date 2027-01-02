@@ -17,7 +17,7 @@ use crate::{
 
 use super::{
     clocksource::{Clocksource, ClocksourceData, ClocksourceFlags, ClocksourceMask, HZ},
-    syscall::PosixTimeval,
+    syscall::{set_sys_timezone, PosixTimeZone, PosixTimeval},
     NSEC_PER_SEC,
 };
 
@@ -230,6 +230,7 @@ pub struct TimekeeperData {
     boottime_offset_ns: u64,
     clock_was_set_seq: u64,
     clocksource_generation: u64,
+    timezone_set: bool,
     // Global jiffy progress, independent of per-CPU clockevent capability.
     next_jiffy_ns: Option<u64>,
 }
@@ -243,6 +244,7 @@ impl TimekeeperData {
             boottime_offset_ns: 0,
             clock_was_set_seq: 0,
             clocksource_generation: 0,
+            timezone_set: false,
             next_jiffy_ns: None,
         }
     }
@@ -792,8 +794,49 @@ pub fn do_gettimeofday() -> PosixTimeval {
 }
 
 pub fn do_settimeofday64(time: PosixTimeSpec) -> Result<(), SystemError> {
-    let requested = validate_settimeofday(time)?;
-    timekeeper().update(|tk| settimeofday_locked(tk, requested))?;
+    settimeofday_with_timezone(Some(time), None)
+}
+
+pub(super) fn settimeofday_with_timezone(
+    time: Option<PosixTimeSpec>,
+    tz: Option<PosixTimeZone>,
+) -> Result<(), SystemError> {
+    let requested = time.map(validate_settimeofday).transpose()?;
+    if requested.is_none() && tz.is_none() {
+        return Ok(());
+    }
+
+    let notify = timekeeper().update(|tk| -> Result<bool, SystemError> {
+        if let Some(tz) = tz {
+            // Linux commits the timezone even if setting the wall clock fails.
+            set_sys_timezone(tz);
+            let first = !tk.timezone_set;
+            tk.timezone_set = true;
+            if first && requested.is_none() && tz.tz_minuteswest != 0 {
+                // A first timezone-only call identifies a local-time RTC.
+                // Apply the offset once, without racing a concurrent clock set.
+                tk.forward();
+                let offset = tk.realtime_offset_ns
+                    + i128::from(tz.tz_minuteswest) * 60 * i128::from(NSEC_PER_SEC);
+                let mono = tk.mono.as_ref().expect("timekeeper not initialized");
+                let adjusted = i128::from(mono.base_ns) + offset;
+                // timekeeping_warp_clock ignores an invalid offset.
+                if validate_settimeofday(ns_to_timespec(adjusted)).is_ok() {
+                    let _ = set_realtime_offset_locked(tk, offset);
+                }
+                return Ok(true);
+            }
+        }
+        if let Some(requested) = requested {
+            settimeofday_locked(tk, requested)?;
+            return Ok(true);
+        }
+        Ok(false)
+    })?;
+    if !notify {
+        return Ok(());
+    }
+
     // timerfd may read the timekeeper while rebasing its monotonic backend;
     // never call into it while holding the timekeeper write lock.
     crate::filesystem::timerfd::timerfd_clock_was_set();
@@ -827,13 +870,20 @@ fn settimeofday_locked(tk: &mut TimekeeperData, requested: i128) -> Result<(), S
     let realtime_offset = requested
         .checked_sub(monotonic)
         .ok_or(SystemError::EOVERFLOW)?;
+    set_realtime_offset_locked(tk, realtime_offset)
+}
+
+fn set_realtime_offset_locked(
+    tk: &mut TimekeeperData,
+    realtime_offset: i128,
+) -> Result<(), SystemError> {
     // Linux rejects only wall-clock values earlier than CLOCK_MONOTONIC.
     // CLOCK_BOOTTIME may legitimately be ahead after suspend.
     if realtime_offset < 0 {
         return Err(SystemError::EINVAL);
     }
     // Prove all derived public values are representable before publishing the
-    // offset.  `requested` was already bounded by validate_settimeofday().
+    // offset. The target was already bounded by validate_settimeofday().
     let _boot_epoch = realtime_offset
         .checked_sub(tk.boottime_offset_ns as i128)
         .ok_or(SystemError::EOVERFLOW)?;

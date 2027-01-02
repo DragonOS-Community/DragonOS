@@ -227,6 +227,7 @@ normal/proc_uptime
 normal/slab_memory_accounting
 normal/procfs_task_semantics
 normal/timeval_abi
+normal/clock_settime
 normal/posix_timer_relative
 normal/cpu_clock_target
 normal/cpu_clock_sleep

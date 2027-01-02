@@ -1,12 +1,12 @@
 //! FAT's local-calendar disk format. POSIX ctime is the modification time,
 //! not the independent creation timestamp stored in the directory entry.
-use crate::time::{syscall::SYS_TIMEZONE, Instant, PosixTimeSpec};
+use crate::time::{syscall::sys_timezone, Instant, PosixTimeSpec};
 
 const DAY: i64 = 86400;
 const EPOCH: i64 = 315532800; // 1980-01-01 00:00:00, before the timezone offset.
 
 fn offset() -> i64 {
-    i64::from(SYS_TIMEZONE.tz_minuteswest) * 60
+    i64::from(sys_timezone().tz_minuteswest) * 60
 }
 
 fn leap(year: i64) -> bool {
@@ -20,9 +20,9 @@ fn month_days(year: i64, month: usize) -> i64 {
 
 /// notify_change()/current_time() first apply the filesystem's supported
 /// range before FAT's own precision rules (Linux fs/attr.c and fs/inode.c).
-fn clamp(mut time: PosixTimeSpec) -> PosixTimeSpec {
-    let minimum = EPOCH + offset();
-    let maximum = Instant::mktime64(2107, 12, 31, 23, 59, 58).secs() + offset();
+fn clamp(mut time: PosixTimeSpec, offset: i64) -> PosixTimeSpec {
+    let minimum = EPOCH + offset;
+    let maximum = Instant::mktime64(2107, 12, 31, 23, 59, 58).secs() + offset;
     time.tv_sec = time.tv_sec.clamp(minimum, maximum);
     if time.tv_sec == minimum || time.tv_sec == maximum {
         time.tv_nsec = 0;
@@ -31,19 +31,20 @@ fn clamp(mut time: PosixTimeSpec) -> PosixTimeSpec {
 }
 
 pub(super) fn truncate_creation(time: PosixTimeSpec) -> PosixTimeSpec {
-    let mut time = clamp(time);
+    let mut time = clamp(time, offset());
     time.tv_nsec -= time.tv_nsec % 10_000_000;
     time
 }
 
 pub(super) fn truncate_mtime(time: PosixTimeSpec) -> PosixTimeSpec {
-    PosixTimeSpec::new(clamp(time).tv_sec & !1, 0)
+    PosixTimeSpec::new(clamp(time, offset()).tv_sec & !1, 0)
 }
 
 pub(super) fn truncate_atime(time: PosixTimeSpec) -> PosixTimeSpec {
     // Apply the VFS range first, then fat_truncate_atime's local day boundary.
-    let local = i128::from(clamp(time).tv_sec) - i128::from(offset());
-    let seconds = local - local % i128::from(DAY) + i128::from(offset());
+    let offset = offset();
+    let local = i128::from(clamp(time, offset).tv_sec) - i128::from(offset);
+    let seconds = local - local % i128::from(DAY) + i128::from(offset);
     PosixTimeSpec::new(
         seconds.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
         0,

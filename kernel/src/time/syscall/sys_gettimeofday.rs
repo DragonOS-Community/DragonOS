@@ -2,7 +2,7 @@ use crate::arch::interrupt::TrapFrame;
 use crate::arch::syscall::nr::SYS_GETTIMEOFDAY;
 use crate::syscall::table::{FormattedSyscallParam, Syscall};
 use crate::syscall::user_access::UserBufferWriter;
-use crate::time::syscall::{PosixTimeZone, PosixTimeval, SYS_TIMEZONE};
+use crate::time::syscall::{sys_timezone, PosixTimeZone, PosixTimeval};
 use crate::time::timekeeping::do_gettimeofday;
 use alloc::vec::Vec;
 use system_error::SystemError;
@@ -28,7 +28,6 @@ impl Syscall for SysGettimeofday {
         let tv = Self::timeval_ptr(args);
         let timezone = Self::timezone_ptr(args);
 
-        // TODO; 处理时区信息
         let posix_time = do_gettimeofday();
 
         // 如果 tv 不为空，使用 buffer_protected 来保护用户空间访问
@@ -49,7 +48,8 @@ impl Syscall for SysGettimeofday {
                 frame.is_from_user(),
             )?;
 
-            tz_buf.buffer_protected(0)?.write_one(0, &SYS_TIMEZONE)?;
+            let tz = sys_timezone();
+            tz_buf.buffer_protected(0)?.write_one(0, &tz)?;
         }
 
         return Ok(0);

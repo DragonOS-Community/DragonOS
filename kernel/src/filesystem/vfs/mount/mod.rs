@@ -2125,7 +2125,10 @@ impl MountFS {
             // sget_fc checks ownership, while device-specific factories (for
             // example ext4/get_tree_bdev) validate incompatible SB options.
             // A new entry's read-only attribute is independent of this SB.
-            if !Arc::ptr_eq(state.owner_user_ns(), &owner_user_ns) {
+            if !Arc::ptr_eq(
+                state.owner_user_ns(),
+                inner.mount_context_user_ns(&owner_user_ns),
+            ) {
                 return Err(SystemError::EBUSY);
             }
             return Ok(state);

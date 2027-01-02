@@ -25,7 +25,7 @@ impl SuperBlockActiveGuard {
         let Some(state) = fs.shared_mount_superblock_state(flags) else {
             return Ok(None);
         };
-        if !Arc::ptr_eq(state.owner_user_ns(), owner) {
+        if !Arc::ptr_eq(state.owner_user_ns(), fs.mount_context_user_ns(owner)) {
             return Err(SystemError::EBUSY);
         }
         if !state.try_add_external_pin() {

@@ -3758,6 +3758,15 @@ pub trait FileSystem: Any + Sync + Send + Debug {
         None
     }
 
+    /// Namespace used to match an existing superblock. Namespace-backed
+    /// filesystems may select it from the captured mount context.
+    fn mount_context_user_ns<'a>(
+        &'a self,
+        caller: &'a Arc<crate::process::namespace::user_namespace::UserNamespace>,
+    ) -> &'a Arc<crate::process::namespace::user_namespace::UserNamespace> {
+        caller
+    }
+
     /// Optional owner for a newly created VFS superblock. Bind mounts and
     /// mount-namespace copies reuse the existing superblock state.
     fn mount_owner_user_ns(

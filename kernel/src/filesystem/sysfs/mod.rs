@@ -293,6 +293,15 @@ impl FileSystem for SysfsView {
         return sysfs_instance().root_inode.clone();
     }
 
+    // Like sysfs_init_fs_context(), use the captured network namespace's
+    // owner even when the mounting task lives in an ancestor user namespace.
+    fn mount_context_user_ns<'a>(
+        &'a self,
+        _caller: &'a Arc<UserNamespace>,
+    ) -> &'a Arc<UserNamespace> {
+        self.superblock.owner_user_ns()
+    }
+
     fn mount_owner_user_ns(&self) -> Option<Arc<UserNamespace>> {
         Some(self.superblock.owner_user_ns().clone())
     }

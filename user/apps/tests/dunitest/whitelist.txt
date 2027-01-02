@@ -18,6 +18,7 @@ normal/file_owner_notifications
 normal/tcp_urgent
 normal/loop_logical_block_size
 normal/block_soft_size
+normal/get_mempolicy
 normal/getrandom_bit_distribution
 normal/ext4_xattr
 normal/ext4_inode_identity

@@ -999,12 +999,13 @@ impl TmpfsMountData {
             if value.is_some() {
                 return Err(SystemError::EINVAL);
             }
-            let owner_is_init = match owner {
-                Some(owner) => core::ptr::eq(owner, Arc::as_ptr(&INIT_USER_NAMESPACE)),
-                None => Arc::ptr_eq(&ProcessManager::current_user_ns(), &INIT_USER_NAMESPACE),
-            };
-            if !owner_is_init || !capable(CAPFlags::CAP_SYS_ADMIN) {
-                return Err(SystemError::EINVAL);
+            // Reconfiguration via fsconfig already checked the flag at SET.
+            if let Some(owner) = owner {
+                if !core::ptr::eq(owner, Arc::as_ptr(&INIT_USER_NAMESPACE))
+                    || !capable(CAPFlags::CAP_SYS_ADMIN)
+                {
+                    return Err(SystemError::EINVAL);
+                }
             }
             self.noswap = true;
             return Ok(());
@@ -1048,7 +1049,7 @@ impl TmpfsMountData {
                 }
             }
             "size" => {
-                let bytes = Self::parse_size(value, Tmpfs::total_ram_bytes())?;
+                let bytes = Self::parse_size(value)?;
                 self.size_bytes = Some(
                     bytes
                         .checked_add(MMArch::PAGE_SIZE as u64 - 1)
@@ -1061,33 +1062,45 @@ impl TmpfsMountData {
         Ok(())
     }
 
-    fn parse_size(value: &str, total_ram_bytes: u64) -> Result<u64, SystemError> {
-        if let Some(percent_str) = value.strip_suffix('%') {
-            let percent = percent_str
-                .parse::<u64>()
-                .map_err(|_| SystemError::EINVAL)?;
-            let bytes = (total_ram_bytes as u128)
-                .checked_mul(percent as u128)
-                .ok_or(SystemError::EINVAL)?
-                / 100;
-            return u64::try_from(bytes).map_err(|_| SystemError::EINVAL);
-        }
-
-        let lower = value.to_lowercase();
-        let (number, multiplier) = if let Some(s) = lower.strip_suffix('g') {
-            (s, 1u64 << 30)
-        } else if let Some(s) = lower.strip_suffix('m') {
-            (s, 1u64 << 20)
-        } else if let Some(s) = lower.strip_suffix('k') {
-            (s, 1u64 << 10)
-        } else {
-            (lower.as_str(), 1u64)
+    fn parse_size(value: &str) -> Result<u64, SystemError> {
+        // shmem_parse_one() applies memparse before the optional percent sign.
+        let number = value.strip_suffix('%').unwrap_or(value);
+        let shift = match number.as_bytes().last().map(u8::to_ascii_lowercase) {
+            Some(b'k') => 10,
+            Some(b'm') => 20,
+            Some(b'g') => 30,
+            Some(b't') => 40,
+            Some(b'p') => 50,
+            Some(b'e') if !number.starts_with("0x") && !number.starts_with("0X") => 60,
+            _ => 0,
         };
-        number
-            .parse::<u64>()
+        let digits = if shift == 0 {
+            number
+        } else {
+            &number[..number.len() - 1]
+        };
+        let (digits, radix) = if let Some(hex) = digits
+            .strip_prefix("0x")
+            .or_else(|| digits.strip_prefix("0X"))
+        {
+            (hex, 16)
+        } else if digits.starts_with('0') {
+            (digits, 8)
+        } else {
+            (digits, 10)
+        };
+        if !digits.chars().all(|c| c.is_digit(radix)) {
+            return Err(SystemError::EINVAL);
+        }
+        let size = u64::from_str_radix(digits, radix)
             .map_err(|_| SystemError::EINVAL)?
-            .checked_mul(multiplier)
-            .ok_or(SystemError::EINVAL)
+            .checked_mul(1u64 << shift)
+            .ok_or(SystemError::EINVAL)?;
+        if number == value {
+            return Ok(size);
+        }
+        let bytes = u128::from(Tmpfs::total_ram_bytes()) * u128::from(size) / 100;
+        u64::try_from(bytes).map_err(|_| SystemError::EINVAL)
     }
 
     /// Linux fsparam_u32 uses base 0, unlike Rust's decimal parse().
@@ -1293,10 +1306,10 @@ impl FileSystem for Tmpfs {
         if let Some(new_limit) = parsed.size_bytes {
             let mut limit = self.size_limit.write();
             let current = self.current_size.load(Ordering::Acquire);
-            if new_limit < current {
+            if new_limit != 0 && (limit.is_none() || new_limit < current) {
                 return Err(SystemError::EINVAL);
             }
-            *limit = Some(new_limit);
+            *limit = (new_limit != 0).then_some(new_limit);
         }
 
         Ok(request.sb_flags & request.sb_flags_mask)
@@ -1307,12 +1320,7 @@ impl FileSystem for Tmpfs {
         key: &str,
         value: Option<&str>,
     ) -> Result<(), SystemError> {
-        let mut parsed = TmpfsMountData::default();
-        parsed.parse_parameter(key, value, Some(&self.owner_user_ns))?;
-        if parsed.noswap && !self.noswap {
-            return Err(SystemError::EINVAL);
-        }
-        Ok(())
+        TmpfsMountData::default().parse_parameter(key, value, Some(&self.owner_user_ns))
     }
 }
 
@@ -1352,7 +1360,8 @@ impl Tmpfs {
         // 这样 busybox df -h（默认过滤 f_blocks==0）就能显示 /tmp。
         let size_limit = mount_data
             .size_bytes
-            .or_else(|| Some(Self::default_size_bytes() as u64));
+            .or_else(|| Some(Self::default_size_bytes() as u64))
+            .filter(|&bytes| bytes != 0);
         Self::new_with_size_limit(
             mount_data.mode.unwrap_or_else(Self::default_root_mode),
             size_limit,
@@ -1379,12 +1388,6 @@ impl Tmpfs {
             TMPFS_MAX_NAMELEN as u64,
         );
         sb.frsize = TMPFS_BLOCK_SIZE;
-        if let Some(size) = size_limit {
-            let blocks = size / TMPFS_BLOCK_SIZE;
-            sb.blocks = blocks;
-            sb.bfree = blocks;
-            sb.bavail = blocks;
-        }
 
         let root: Arc<LockedTmpfsInode> = Arc::new(LockedTmpfsInode::new(TmpfsInode::new()));
 
@@ -1608,13 +1611,9 @@ impl MountableFileSystem for Tmpfs {
     const SUPPORTS_USERNS_MOUNT: bool = true;
     const SUPPORTS_FSCONFIG_LEGACY_OPTIONS: bool = true;
 
-    fn validate_fsconfig_parameter(key: &str, value: Option<&str>) -> Result<(), SystemError> {
-        TmpfsMountData::default().parse_parameter(key, value, None)
-    }
-
-    fn prepare_fsconfig_string(
+    fn prepare_fsconfig_parameter(
         key: &str,
-        value: &str,
+        value: Option<&str>,
         previous: Option<&FsconfigPreparedData>,
         owner: &UserNamespace,
     ) -> Result<Option<FsconfigPreparedData>, crate::mm::allocation::MemoryAllocationError> {
@@ -1625,7 +1624,7 @@ impl MountableFileSystem for Tmpfs {
                 .clone(),
             None => TmpfsMountData::default(),
         };
-        parsed.parse_parameter(key, Some(value), Some(owner))?;
+        parsed.parse_parameter(key, value, Some(owner))?;
         Ok(Some(Arc::new(parsed)))
     }
 
@@ -1635,22 +1634,13 @@ impl MountableFileSystem for Tmpfs {
         context: &FsCreationContext,
     ) -> Result<Option<Arc<dyn FileSystemMakerData>>, crate::mm::allocation::MemoryAllocationError>
     {
-        let mut parsed = match &context.fsconfig_prepared {
+        let parsed = match &context.fsconfig_prepared {
             Some(data) => data
                 .downcast_ref::<TmpfsMountData>()
                 .ok_or(SystemError::EINVAL)?
                 .clone(),
             None => TmpfsMountData::parse(raw_data, Some(&context.cred.user_ns))?,
         };
-        if context.fsconfig_prepared.is_some() {
-            if let Some(raw) = raw_data {
-                for opt in raw.split(',').filter(|s| !s.is_empty()) {
-                    if !opt.contains('=') {
-                        parsed.parse_parameter(opt, None, Some(&context.cred.user_ns))?;
-                    }
-                }
-            }
-        }
         Ok(Some(Arc::new(parsed)))
     }
 

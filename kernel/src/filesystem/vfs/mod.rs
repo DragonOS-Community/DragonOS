@@ -4031,18 +4031,12 @@ pub trait MountableFileSystem: FileSystem {
     /// options may accept fsconfig's flag/string parameter stream.
     const SUPPORTS_FSCONFIG_LEGACY_OPTIONS: bool = false;
 
-    /// Validate one creation parameter without retaining resources or changing
-    /// filesystem state. Makers without incremental parsers validate at CREATE.
-    fn validate_fsconfig_parameter(_key: &str, _value: Option<&str>) -> Result<(), SystemError> {
-        Ok(())
-    }
-
-    /// Let a filesystem pin resources named by an fsconfig string parameter
+    /// Let a filesystem retain typed options or pin resources named by fsconfig
     /// when the parameter is supplied, not later at CREATE. The default
     /// retains the previous state for filesystems without pathname options.
-    fn prepare_fsconfig_string(
+    fn prepare_fsconfig_parameter(
         _key: &str,
-        _value: &str,
+        _value: Option<&str>,
         previous: Option<&FsconfigPreparedData>,
         _owner: &crate::process::namespace::user_namespace::UserNamespace,
     ) -> Result<Option<FsconfigPreparedData>, crate::mm::allocation::MemoryAllocationError> {
@@ -4109,23 +4103,18 @@ pub trait MountableFileSystem: FileSystem {
 macro_rules! register_mountable_fs {
     ($fs:ident, $maker_name:ident, $fs_name:literal) => {
         impl $fs {
-            fn validate_fsconfig_parameter_bridge(
+            fn prepare_fsconfig_parameter_bridge(
                 key: &str,
                 value: Option<&str>,
-            ) -> Result<(), SystemError> {
-                <$fs as MountableFileSystem>::validate_fsconfig_parameter(key, value)
-            }
-
-            fn prepare_fsconfig_string_bridge(
-                key: &str,
-                value: &str,
                 previous: Option<&$crate::filesystem::vfs::FsconfigPreparedData>,
                 owner: &$crate::process::namespace::user_namespace::UserNamespace,
             ) -> Result<
                 Option<$crate::filesystem::vfs::FsconfigPreparedData>,
                 $crate::mm::allocation::MemoryAllocationError,
             > {
-                <$fs as MountableFileSystem>::prepare_fsconfig_string(key, value, previous, owner)
+                <$fs as MountableFileSystem>::prepare_fsconfig_parameter(
+                    key, value, previous, owner,
+                )
             }
 
             fn make_fs_legacy_bridge(
@@ -4197,19 +4186,7 @@ macro_rules! register_mountable_fs {
                         Option<Arc<dyn FileSystemMakerData + 'static>>,
                         $crate::mm::allocation::MemoryAllocationError,
                     >),
-                $crate::filesystem::vfs::FsconfigParameterOps {
-                    prepare_string: &($fs::prepare_fsconfig_string_bridge
-                        as fn(
-                            &str,
-                            &str,
-                            Option<&$crate::filesystem::vfs::FsconfigPreparedData>,
-                            &$crate::process::namespace::user_namespace::UserNamespace,
-                        ) -> Result<
-                            Option<$crate::filesystem::vfs::FsconfigPreparedData>,
-                            $crate::mm::allocation::MemoryAllocationError,
-                        >),
-                    validate: $fs::validate_fsconfig_parameter_bridge,
-                },
+                $fs::prepare_fsconfig_parameter_bridge,
                 $crate::filesystem::vfs::FileSystemMakerCapabilities {
                     fsconfig_legacy_options:
                         <$fs as MountableFileSystem>::SUPPORTS_FSCONFIG_LEGACY_OPTIONS,
@@ -4249,13 +4226,6 @@ impl Metadata {
         }
     }
 }
-/// Incremental parameter handling has two distinct stages: pure validation
-/// first, then optional resource retention for string parameters.
-pub struct FsconfigParameterOps {
-    pub prepare_string: &'static FsconfigStringPreparer,
-    pub validate: fn(&str, Option<&str>) -> Result<(), SystemError>,
-}
-
 /// Independent, audited capabilities of a registered filesystem maker.
 pub struct FileSystemMakerCapabilities {
     pub fsconfig_legacy_options: bool,
@@ -4271,7 +4241,7 @@ pub struct FileSystemMaker {
     builder: &'static MountDataBuilder,
     legacy_maker: &'static LegacyFSMakerFunction,
     legacy_builder: &'static LegacyMountDataBuilder,
-    fsconfig: FsconfigParameterOps,
+    fsconfig: FsconfigParameterPreparer,
     capabilities: FileSystemMakerCapabilities,
 }
 
@@ -4282,7 +4252,7 @@ impl FileSystemMaker {
         builder: &'static MountDataBuilder,
         legacy_maker: &'static LegacyFSMakerFunction,
         legacy_builder: &'static LegacyMountDataBuilder,
-        fsconfig: FsconfigParameterOps,
+        fsconfig: FsconfigParameterPreparer,
         capabilities: FileSystemMakerCapabilities,
     ) -> FileSystemMaker {
         FileSystemMaker {
@@ -4313,22 +4283,14 @@ impl FileSystemMaker {
         }
     }
 
-    pub fn validate_fsconfig_parameter(
+    pub fn prepare_fsconfig_parameter(
         &self,
         key: &str,
         value: Option<&str>,
-    ) -> Result<(), SystemError> {
-        (self.fsconfig.validate)(key, value)
-    }
-
-    pub fn prepare_fsconfig_string(
-        &self,
-        key: &str,
-        value: &str,
         previous: Option<&FsconfigPreparedData>,
         owner: &crate::process::namespace::user_namespace::UserNamespace,
     ) -> Result<Option<FsconfigPreparedData>, crate::mm::allocation::MemoryAllocationError> {
-        (self.fsconfig.prepare_string)(key, value, previous, owner)
+        (self.fsconfig)(key, value, previous, owner)
     }
 
     pub fn build(
@@ -4381,10 +4343,10 @@ pub trait FileSystemMakerData: Send + Sync {
 
 /// Filesystem-owned, immutable state prepared at fsconfig parameter time.
 pub type FsconfigPreparedData = Arc<dyn Any + Send + Sync>;
-pub type FsconfigStringPreparer =
+pub type FsconfigParameterPreparer =
     fn(
         key: &str,
-        value: &str,
+        value: Option<&str>,
         previous: Option<&FsconfigPreparedData>,
         owner: &crate::process::namespace::user_namespace::UserNamespace,
     ) -> Result<Option<FsconfigPreparedData>, crate::mm::allocation::MemoryAllocationError>;

@@ -12,6 +12,7 @@
 #include <sys/fsuid.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
 #include <sys/socket.h>
 #include <sys/wait.h>
@@ -51,6 +52,49 @@ public:
 private:
     int fd_;
 };
+
+TEST_F(TmpfsIdentityTest, PercentLimitAndNoswapRemount) {
+    for (const char* option : {"size=10%%", "noswap=1", "size=-1%"}) {
+        ASSERT_EQ(-1, mount("tmpfs", path_.c_str(), "tmpfs", 0, option));
+        EXPECT_EQ(EINVAL, errno);
+    }
+    ASSERT_EQ(0, mount("tmpfs", path_.c_str(), "tmpfs", 0, "size=10%,noswap"));
+    struct statfs first {}, second {};
+    ASSERT_EQ(0, statfs(path_.c_str(), &first));
+    ASSERT_GT(first.f_blocks, 0u);
+    ASSERT_EQ(0, mount(nullptr, path_.c_str(), nullptr, MS_REMOUNT, "size=20%,noswap"));
+    ASSERT_EQ(0, statfs(path_.c_str(), &second));
+    EXPECT_GE(second.f_blocks, 2 * first.f_blocks - 1);
+    EXPECT_LE(second.f_blocks, 2 * first.f_blocks);
+    ASSERT_EQ(0, umount(path_.c_str()));
+    ASSERT_EQ(0, mount("tmpfs", path_.c_str(), "tmpfs", 0, "size=0%"));
+    ScopedFd fd(open((path_ + "/data").c_str(), O_CREAT | O_RDWR, 0600));
+    ASSERT_GE(fd.get(), 0);
+    EXPECT_EQ(1, write(fd.get(), "x", 1));
+    EXPECT_EQ(-1, mount(nullptr, path_.c_str(), nullptr, MS_REMOUNT, "noswap"));
+    EXPECT_EQ(EINVAL, errno);
+    EXPECT_EQ(-1, mount(nullptr, path_.c_str(), nullptr, MS_REMOUNT, "size=1m"));
+    EXPECT_EQ(EINVAL, errno);
+}
+
+TEST_F(TmpfsIdentityTest, FsconfigRetainsNoswapAndSizeInEitherOrder) {
+    for (bool flag_first : {true, false}) {
+        ScopedFd fs(syscall(SYS_fsopen, "tmpfs", 0));
+        ASSERT_GE(fs.get(), 0);
+        if (flag_first)
+            ASSERT_EQ(0, syscall(SYS_fsconfig, fs.get(), 0, "noswap", nullptr, 0));
+        ASSERT_EQ(0, syscall(SYS_fsconfig, fs.get(), 1, "size", "10%", 0));
+        if (!flag_first)
+            ASSERT_EQ(0, syscall(SYS_fsconfig, fs.get(), 0, "noswap", nullptr, 0));
+        ASSERT_EQ(0, syscall(SYS_fsconfig, fs.get(), 6, nullptr, nullptr, 0));
+        ScopedFd tree(syscall(SYS_fsmount, fs.get(), 0, 0));
+        ASSERT_GE(tree.get(), 0);
+        ASSERT_EQ(0, syscall(SYS_move_mount, tree.get(), "", AT_FDCWD, path_.c_str(),
+                             MOVE_MOUNT_F_EMPTY_PATH));
+        ASSERT_EQ(0, mount(nullptr, path_.c_str(), nullptr, MS_REMOUNT, "noswap"));
+        ASSERT_EQ(0, umount2(path_.c_str(), MNT_DETACH));
+    }
+}
 
 TEST_F(TmpfsIdentityTest, RamfsRemovedDirectoryFdRejectsNamespaceMutations) {
     ASSERT_EQ(0, mount("ramfs", path_.c_str(), "ramfs", 0, nullptr));

@@ -115,10 +115,7 @@ fn ancestor_root_owns(mut namespace: Arc<UserNamespace>, root: u32) -> bool {
     }
 }
 
-fn for_view(
-    context: &InodeOpContext,
-    mut value: CapabilityValue,
-) -> Result<CapabilityValue, SystemError> {
+fn projected_root(context: &InodeOpContext, value: &CapabilityValue) -> Result<u32, SystemError> {
     let raw = make_kuid(&context.fs_userns, value.root())
         .map_err(|_| SystemError::EOVERFLOW)?
         .data();
@@ -127,6 +124,14 @@ fn for_view(
         None => super::idmap::identity_id(raw),
     }
     .ok_or(SystemError::EOVERFLOW)? as u32;
+    Ok(root)
+}
+
+fn for_view(
+    context: &InodeOpContext,
+    mut value: CapabilityValue,
+) -> Result<CapabilityValue, SystemError> {
+    let root = projected_root(context, &value)?;
     let cred = context.cred.as_ref().ok_or(SystemError::EPERM)?;
     let local = map_id_up(&cred.user_ns.inner.lock().uid_map, root);
     match local {
@@ -137,11 +142,7 @@ fn for_view(
     Ok(value)
 }
 
-pub(super) fn get(
-    inode: &dyn IndexNode,
-    context: &InodeOpContext,
-    output: &mut [u8],
-) -> Result<usize, SystemError> {
+fn read_value(inode: &dyn IndexNode) -> Result<CapabilityValue, SystemError> {
     let mut raw = [0u8; 24];
     let len = inode.getxattr(NAME, &mut raw).map_err(|error| {
         if error == SystemError::ERANGE {
@@ -153,7 +154,15 @@ pub(super) fn get(
     if len > raw.len() {
         return Err(SystemError::EINVAL);
     }
-    let value = for_view(context, CapabilityValue::decode(&raw[..len])?)?;
+    CapabilityValue::decode(&raw[..len])
+}
+
+pub(super) fn get(
+    inode: &dyn IndexNode,
+    context: &InodeOpContext,
+    output: &mut [u8],
+) -> Result<usize, SystemError> {
+    let value = for_view(context, read_value(inode)?)?;
     if !output.is_empty() {
         if output.len() < value.len {
             return Err(SystemError::ERANGE);
@@ -161,4 +170,57 @@ pub(super) fn get(
         output[..value.len].copy_from_slice(value.bytes());
     }
     Ok(value.len)
+}
+
+/// Capabilities as seen from the executable's mount and current user namespace.
+pub(crate) struct ExecFileCaps {
+    pub permitted: CAPFlags,
+    pub inheritable: CAPFlags,
+    pub effective: bool,
+}
+
+impl super::MountFSInode {
+    pub(crate) fn may_suid(&self, ns: &Arc<UserNamespace>) -> bool {
+        !self
+            .mount_fs
+            .mount_flags()
+            .contains(super::MountFlags::NOSUID)
+            && self.mount_fs.namespace().is_some_and(|mnt| {
+                Arc::ptr_eq(&mnt, &crate::process::ProcessManager::current_mntns())
+            })
+            && self
+                .mount_fs
+                .super_block_state
+                .owner_user_ns()
+                .is_ancestor_of(ns)
+    }
+
+    pub(crate) fn exec_file_caps(
+        &self,
+        ns: &Arc<UserNamespace>,
+    ) -> Result<Option<ExecFileCaps>, SystemError> {
+        // The user-facing xattr revision describes how root is displayed,
+        // not which namespace owns the capability. Check the projected
+        // kernel ID against every ancestor before interpreting the masks.
+        let value = match read_value(self.dentry.inode.as_ref()) {
+            Ok(value) => value,
+            Err(SystemError::ENODATA | SystemError::EOPNOTSUPP_OR_ENOTSUP) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let root = match projected_root(&self.op_context(), &value) {
+            Ok(root) => root,
+            Err(SystemError::EOVERFLOW) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !ancestor_root_owns(ns.clone(), root) {
+            return Ok(None);
+        }
+        let data = value.bytes();
+        let word = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap()) as u64;
+        Ok(Some(ExecFileCaps {
+            effective: data[0] & EFFECTIVE as u8 != 0,
+            permitted: CAPFlags::from_bits_truncate(word(4) | (word(12) << 32)),
+            inheritable: CAPFlags::from_bits_truncate(word(8) | (word(16) << 32)),
+        }))
+    }
 }

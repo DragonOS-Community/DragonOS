@@ -4,7 +4,7 @@ use num_traits::FromPrimitive;
 use alloc::vec::Vec;
 use system_error::SystemError;
 
-use crate::process::cred::{CAPFlags, Cred, CAP_LAST_CAP};
+use crate::process::cred::{CAPFlags, Cred, SecureBits, CAP_LAST_CAP};
 
 use crate::{
     arch::{interrupt::TrapFrame, ipc::signal::Signal, syscall::nr::SYS_PRCTL, MMArch},
@@ -34,6 +34,11 @@ fn capability_from_index(idx: usize) -> Result<CAPFlags, SystemError> {
     CAPFlags::from_bits(cap_bit).ok_or(SystemError::EINVAL)
 }
 
+const PR_CAP_AMBIENT_IS_SET: usize = 1;
+const PR_CAP_AMBIENT_RAISE: usize = 2;
+const PR_CAP_AMBIENT_LOWER: usize = 3;
+const PR_CAP_AMBIENT_CLEAR_ALL: usize = 4;
+
 #[derive(Debug, Clone, Copy, PartialEq, FromPrimitive)]
 #[repr(usize)]
 enum PrctlOption {
@@ -49,6 +54,8 @@ enum PrctlOption {
     SetSeccomp = 22,
     CapBsetRead = 23,
     CapBsetDrop = 24,
+    GetSecurebits = 27,
+    SetSecurebits = 28,
 
     SetMm = 35,
 
@@ -57,6 +64,8 @@ enum PrctlOption {
 
     SetNoNewPrivs = 38,
     GetNoNewPrivs = 39,
+
+    CapAmbient = 47,
 }
 
 impl TryFrom<usize> for PrctlOption {
@@ -236,6 +245,11 @@ impl Syscall for SysPrctl {
                 current.commit_cred(new_cred)?;
                 Ok(0)
             }
+            PrctlOption::GetSecurebits => Ok(current.securebits().bits() as usize),
+            PrctlOption::SetSecurebits => {
+                current.set_securebits(arg2)?;
+                Ok(0)
+            }
 
             PrctlOption::GetSeccomp => {
                 let mode = current.seccomp_mode();
@@ -263,6 +277,73 @@ impl Syscall for SysPrctl {
                 Ok(0)
             }
             PrctlOption::GetNoNewPrivs => Ok(current.no_new_privs()),
+
+            PrctlOption::CapAmbient => {
+                let arg3 = args[2];
+                let arg4 = args[3];
+                let arg5 = args[4];
+                if arg4 != 0 || arg5 != 0 {
+                    return Err(SystemError::EINVAL);
+                }
+                match arg2 {
+                    PR_CAP_AMBIENT_CLEAR_ALL => {
+                        if arg3 != 0 {
+                            return Err(SystemError::EINVAL);
+                        }
+                        current.assert_no_credential_override();
+                        let old_cred = current.objective_cred();
+                        if !old_cred.cap_ambient.is_empty() {
+                            let mut new_cred = (*old_cred).clone();
+                            new_cred.cap_ambient = CAPFlags::CAP_EMPTY_SET;
+                            current.commit_cred(Cred::try_new_arc(new_cred)?)?;
+                        }
+                        Ok(0)
+                    }
+                    PR_CAP_AMBIENT_IS_SET => {
+                        let cap_flag = capability_from_index(arg3)?;
+                        let cred = ProcessManager::current_cred();
+                        Ok(if cred.cap_ambient.contains(cap_flag) {
+                            1
+                        } else {
+                            0
+                        })
+                    }
+                    PR_CAP_AMBIENT_LOWER => {
+                        let cap_flag = capability_from_index(arg3)?;
+                        current.assert_no_credential_override();
+                        let old_cred = current.objective_cred();
+                        if old_cred.cap_ambient.contains(cap_flag) {
+                            let mut new_cred = (*old_cred).clone();
+                            new_cred.cap_ambient.remove(cap_flag);
+                            current.commit_cred(Cred::try_new_arc(new_cred)?)?;
+                        }
+                        Ok(0)
+                    }
+                    PR_CAP_AMBIENT_RAISE => {
+                        let cap_flag = capability_from_index(arg3)?;
+                        current.assert_no_credential_override();
+                        let old_cred = current.objective_cred();
+                        if old_cred
+                            .securebits
+                            .contains(SecureBits::SECBIT_NO_CAP_AMBIENT_RAISE)
+                        {
+                            return Err(SystemError::EPERM);
+                        }
+                        if !old_cred.cap_permitted.contains(cap_flag)
+                            || !old_cred.cap_inheritable.contains(cap_flag)
+                        {
+                            return Err(SystemError::EPERM);
+                        }
+                        if !old_cred.cap_ambient.contains(cap_flag) {
+                            let mut new_cred = (*old_cred).clone();
+                            new_cred.cap_ambient.insert(cap_flag);
+                            current.commit_cred(Cred::try_new_arc(new_cred)?)?;
+                        }
+                        Ok(0)
+                    }
+                    _ => Err(SystemError::EINVAL),
+                }
+            }
         }
     }
 

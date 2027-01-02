@@ -80,13 +80,13 @@ fn run_selftests() -> Result<String, SystemError> {
 
     // Only private credential copies change; no formal publication or UID change.
     let mut first_value = (*objective).clone();
-    first_value.keepcaps = !objective.keepcaps;
+    first_value.set_keepcaps_unchecked(!objective.keepcaps());
     let first = Cred::try_new_arc(first_value)?;
     let second = Cred::try_new_arc((*objective).clone())?;
 
     let objective_window = ProcessManager::with_current_credentials(first.clone(), || {
         Arc::ptr_eq(&ProcessManager::current_cred(), &first)
-            && ProcessManager::current_cred().keepcaps == first.keepcaps
+            && ProcessManager::current_cred().keepcaps() == first.keepcaps()
             && Arc::ptr_eq(&pcb.objective_cred(), &objective)
     }) && Arc::ptr_eq(&ProcessManager::current_cred(), &objective);
 
@@ -183,7 +183,7 @@ fn task_isolation(first: &Arc<Cred>, objective: &Arc<Cred>) -> Result<bool, Syst
             let pcb = ProcessManager::current_pcb();
             let original = pcb.objective_cred();
             let mut value = (*original).clone();
-            value.keepcaps = !original.keepcaps;
+            value.set_keepcaps_unchecked(!original.keepcaps());
             let temporary = Cred::try_new_arc(value)?;
             let isolated = !Arc::ptr_eq(&pcb, &owner_worker)
                 && Arc::ptr_eq(&ProcessManager::current_cred(), &original)

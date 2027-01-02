@@ -2,7 +2,7 @@
 //!
 //! 提供用于 setuid/setgid 相关系统调用的通用辅助函数，消除代码冗余
 
-use crate::process::cred::{CAPFlags, Cred};
+use crate::process::cred::{CAPFlags, Cred, SecureBits};
 use crate::process::namespace::user_namespace::{make_kgid, make_kuid, UserNamespace};
 use system_error::SystemError;
 
@@ -144,12 +144,19 @@ pub struct UidTransition {
 /// # 参数
 /// - `new_cred`: 新的凭证（将被修改）
 /// - `uids`: UID 变更前后上下文
-/// - `keepcaps`: 是否保留 permitted capabilities
-pub fn handle_uid_capabilities(new_cred: &mut Cred, uids: UidTransition, keepcaps: bool) {
+pub fn handle_uid_capabilities(new_cred: &mut Cred, uids: UidTransition) {
+    if new_cred
+        .securebits
+        .contains(SecureBits::SECBIT_NO_SETUID_FIXUP)
+    {
+        return;
+    }
+
     let Ok(root_uid) = make_kuid(&new_cred.user_ns, 0) else {
         return;
     };
     let root_uid = root_uid.data();
+    let keepcaps = new_cred.keepcaps();
     let old_has_root =
         uids.old_ruid == root_uid || uids.old_euid == root_uid || uids.old_suid == root_uid;
     let new_has_root =
@@ -180,6 +187,13 @@ pub fn handle_uid_capabilities(new_cred: &mut Cred, uids: UidTransition, keepcap
 /// Linux `LSM_SETID_FS`: only filesystem-related effective capabilities
 /// track fsuid==namespace-root; unrelated effective capabilities are retained.
 pub fn handle_fsuid_capabilities(new_cred: &mut Cred, old_fsuid: usize) {
+    if new_cred
+        .securebits
+        .contains(SecureBits::SECBIT_NO_SETUID_FIXUP)
+    {
+        return;
+    }
+
     let Ok(root_uid) = make_kuid(&new_cred.user_ns, 0) else {
         return;
     };

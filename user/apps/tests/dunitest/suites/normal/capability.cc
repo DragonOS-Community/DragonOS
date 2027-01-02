@@ -1,6 +1,10 @@
 #include <gtest/gtest.h>
 
 #include <errno.h>
+#include <linux/securebits.h>
+#include <pthread.h>
+#include <sys/ptrace.h>
+#include <vector>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sched.h>
@@ -496,7 +500,157 @@ TEST(PrctlKeepCaps, SuccessfulExecClearsKeepCaps) {
     EXPECT_EQ(0, WEXITSTATUS(status));
 }
 
+namespace {
+
+constexpr int kChown = 0;
+constexpr uint64_t kChownBit = 1ULL << kChown;
+constexpr uint64_t kKillBit = 1ULL << 5;
+
+int check_exec_caps(const char* scenario) {
+    cap_user_data_t caps[2] = {};
+    if (capget_errno(_LINUX_CAPABILITY_VERSION_3, 0, caps) != 0) return 20;
+    const int bits = prctl(PR_GET_SECUREBITS, 0, 0, 0, 0);
+    if (bits < 0 || (bits & SECBIT_KEEP_CAPS) || !(bits & SECBIT_KEEP_CAPS_LOCKED)) return 21;
+    const int ambient = prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, kChown, 0, 0);
+    const auto permitted = cap_permitted_u64(caps);
+    const auto effective = cap_effective_u64(caps);
+    if (strcmp(scenario, "bounding") == 0) {
+        return ((permitted | effective) & kChownBit) == 0 && ambient == 0 ? 0 : 22;
+    }
+    if (strcmp(scenario, "nnp") == 0) {
+        if (prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 1) return 23;
+        return permitted == kKillBit && effective == kKillBit && ambient == 0 ? 0 : 24;
+    }
+    const bool nonroot = strcmp(scenario, "nonroot") == 0;
+    if (geteuid() != (nonroot ? 1000u : 0u)) return 25;
+    if (!nonroot && !(bits & SECBIT_NOROOT)) return 26;
+    const bool raised = strcmp(scenario, "cleared") != 0;
+    if (ambient != static_cast<int>(raised)) return 27;
+    if (cap_inheritable_u64(caps) != kChownBit) return 28;
+    const uint64_t expected = raised ? kChownBit : 0;
+    return permitted == expected && effective == expected ? 0 : 29;
+}
+
+void run_exec_caps(const char* scenario) {
+    const pid_t child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        const bool bounding = strcmp(scenario, "bounding") == 0;
+        const bool nnp = strcmp(scenario, "nnp") == 0;
+        const bool nonroot = strcmp(scenario, "nonroot") == 0;
+        int bits = SECBIT_KEEP_CAPS | SECBIT_KEEP_CAPS_LOCKED;
+        if (nonroot) bits |= SECBIT_NO_SETUID_FIXUP;
+        else if (!bounding && !nnp) bits |= SECBIT_NOROOT;
+        if (prctl(PR_SET_SECUREBITS, bits, 0, 0, 0) != 0) _exit(1);
+        if (prctl(PR_SET_KEEPCAPS, 0, 0, 0, 0) != -1 || errno != EPERM) _exit(2);
+        if (prctl(PR_SET_SECUREBITS, bits & ~SECBIT_KEEP_CAPS_LOCKED, 0, 0, 0) != -1 ||
+            errno != EPERM) _exit(3);
+        if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0) != 0) _exit(4);
+        if (bounding && prctl(PR_CAPBSET_DROP, kChown, 0, 0, 0) != 0) _exit(5);
+        if (nnp && prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) _exit(6);
+        if (nonroot && setuid(1000) != 0) _exit(7);
+
+        // The new image must derive its effective set, not reuse the old one.
+        cap_user_data_t caps[2];
+        const uint64_t retained = nnp ? kKillBit : kChownBit | kKillBit;
+        fill_caps_v3(0, retained, (nnp || bounding) ? 0 : kChownBit, caps);
+        if (capset_errno(_LINUX_CAPABILITY_VERSION_3, 0, caps) != 0) _exit(8);
+        if (nnp || bounding) {
+            if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, kChown, 0, 0) != -1 ||
+                errno != EPERM) _exit(9);
+        } else {
+            if (prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, kChown, 0, 0) != 0) _exit(10);
+            if (strcmp(scenario, "cleared") == 0 &&
+                prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_LOWER, kChown, 0, 0) != 0) _exit(11);
+        }
+        const int before = prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, kChown, 0, 0);
+        execl("/does-not-exist-ambient", "missing", nullptr);
+        if (errno != ENOENT || prctl(PR_GET_SECUREBITS, 0, 0, 0, 0) != bits ||
+            prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, kChown, 0, 0) != before) _exit(12);
+        if (capget_errno(_LINUX_CAPABILITY_VERSION_3, 0, caps) != 0 ||
+            cap_permitted_u64(caps) != retained || cap_effective_u64(caps) != 0) _exit(13);
+        execl("/proc/self/exe", "capability_test", "--check-exec-caps", scenario, nullptr);
+        _exit(14);
+    }
+    int status = 0;
+    ASSERT_EQ(waitpid(child, &status, 0), child);
+    ASSERT_TRUE(WIFEXITED(status)) << status;
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
+TEST(PrctlSecurebits, OrdinaryExecUsesAmbientAndHonorsRestrictions) {
+    if (getuid() != 0 || geteuid() != 0) GTEST_SKIP() << "requires root";
+    const int original = prctl(PR_GET_SECUREBITS, 0, 0, 0, 0);
+    ASSERT_GE(original, 0);
+    for (const auto* scenario : {"nonroot", "noroot", "cleared", "nnp", "bounding"}) {
+        SCOPED_TRACE(scenario);
+        run_exec_caps(scenario);
+        EXPECT_EQ(prctl(PR_GET_SECUREBITS, 0, 0, 0, 0), original);
+    }
+}
+
+int exec_with_empty_caps(void* arg) {
+    const auto* scenario = static_cast<const char*>(arg);
+    cap_user_data_t caps[2] = {};
+    if (capset_errno(_LINUX_CAPABILITY_VERSION_3, 0, caps) != 0) _exit(31);
+    if (!strcmp(scenario, "traced") && ptrace(PTRACE_TRACEME, 0, nullptr, nullptr)) _exit(32);
+    if (!strcmp(scenario, "sibling")) {
+        pthread_t thread;
+        if (pthread_create(&thread, nullptr, [](void*) -> void* {
+            for (;;) pause();
+        }, nullptr)) _exit(33);
+    }
+    execl("/proc/self/exe", "capability_test", "--check-exec-context", scenario, nullptr);
+    _exit(34);
+}
+
+TEST(PrctlSecurebits, ExecDistinguishesExternalFsUsersAndTracerCredentials) {
+    if (getuid() != 0 || geteuid() != 0 || prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0) != 0 ||
+        prctl(PR_GET_SECUREBITS, 0, 0, 0, 0) != 0 ||
+        prctl(PR_CAPBSET_READ, kChown, 0, 0, 0) != 1) GTEST_SKIP() << "requires ordinary root";
+    std::vector<char> stack(256 * 1024);
+    for (const auto* scenario : {"private", "external", "sibling", "traced"}) {
+        SCOPED_TRACE(scenario);
+        const int flags = SIGCHLD | (!strcmp(scenario, "external") ? CLONE_FS : 0);
+        const pid_t child = clone(exec_with_empty_caps, stack.data() + stack.size(), flags,
+                                  const_cast<char*>(scenario));
+        ASSERT_GT(child, 0);
+        int status = 0;
+        ASSERT_EQ(child, waitpid(child, &status, 0));
+        if (WIFSTOPPED(status)) {
+            EXPECT_EQ(SIGTRAP, WSTOPSIG(status));
+            ASSERT_EQ(0, ptrace(PTRACE_CONT, child, nullptr, nullptr));
+            ASSERT_EQ(child, waitpid(child, &status, 0));
+        }
+        EXPECT_EQ(0, status);
+    }
+}
+
+TEST(PrctlSecurebits, AmbientRejectsInvalidArguments) {
+    for (int operation : {PR_CAP_AMBIENT_IS_SET, PR_CAP_AMBIENT_RAISE,
+                          PR_CAP_AMBIENT_LOWER, PR_CAP_AMBIENT_CLEAR_ALL}) {
+        EXPECT_EQ(prctl(PR_CAP_AMBIENT, operation, 0, 1, 0), -1);
+        EXPECT_EQ(errno, EINVAL);
+    }
+    EXPECT_EQ(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 1, 0, 0), -1);
+    EXPECT_EQ(errno, EINVAL);
+    EXPECT_EQ(prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_IS_SET, 64, 0, 0), -1);
+    EXPECT_EQ(errno, EINVAL);
+}
+
+}  // namespace
+
 int main(int argc, char** argv) {
+    if (argc == 3 && !strcmp(argv[1], "--check-exec-context")) {
+        cap_user_data_t caps[2] = {};
+        if (capget_errno(_LINUX_CAPABILITY_VERSION_3, 0, caps)) return 35;
+        const bool restricted = !strcmp(argv[2], "external") || !strcmp(argv[2], "traced");
+        if (restricted) return (cap_effective_u64(caps) | cap_permitted_u64(caps)) == 0 ? 0 : 36;
+        return (cap_effective_u64(caps) & cap_permitted_u64(caps) & kChownBit) ? 0 : 37;
+    }
+    if (argc == 3 && strcmp(argv[1], "--check-exec-caps") == 0) {
+        return check_exec_caps(argv[2]);
+    }
     if (argc == 2 && strcmp(argv[1], "--check-keepcaps-exec") == 0) {
         return prctl(PR_GET_KEEPCAPS) == 0 ? 0 : 1;
     }

@@ -37,7 +37,10 @@ use crate::{
         wait_queue::WaitQueue,
     },
     process::{
-        cred::{cred_cap_issubset, Cred, INIT_CRED, SUID_DUMPABLE, SUID_DUMP_DISABLE},
+        cred::{
+            cred_cap_issubset, CAPFlags, Cred, SecureBits, INIT_CRED, SUID_DUMPABLE,
+            SUID_DUMP_DISABLE,
+        },
         kthread::WorkerPrivate,
         namespace::{ipc_namespace::IpcNamespace, nsproxy::NsProxy, pid_namespace::PidNamespace},
         pid::{Pid, PidLink, PidType},
@@ -1317,7 +1320,7 @@ impl ProcessControlBlock {
             self,
             Arc::as_ptr(&ProcessManager::current_pcb())
         ));
-        ProcessManager::current_cred().keepcaps
+        ProcessManager::current_cred().keepcaps()
     }
 
     #[inline(always)]
@@ -1327,9 +1330,58 @@ impl ProcessControlBlock {
             Arc::as_ptr(&ProcessManager::current_pcb())
         ));
         self.assert_no_credential_override();
-        let mut cred = (*self.objective_cred()).clone();
-        cred.keepcaps = value;
-        self.commit_cred(Cred::new_arc(cred))
+        let old_cred = self.objective_cred();
+        if old_cred
+            .securebits
+            .contains(SecureBits::SECBIT_KEEP_CAPS_LOCKED)
+        {
+            return Err(SystemError::EPERM);
+        }
+        let mut cred = (*old_cred).clone();
+        cred.set_keepcaps_unchecked(value);
+        self.commit_cred(Cred::try_new_arc(cred)?)
+    }
+
+    #[inline(always)]
+    pub fn securebits(&self) -> SecureBits {
+        assert!(core::ptr::eq(
+            self,
+            Arc::as_ptr(&ProcessManager::current_pcb())
+        ));
+        ProcessManager::current_cred().securebits
+    }
+
+    /// Update per-credential securebits following Linux `security/commoncap.c` (`PR_SET_SECUREBITS`).
+    pub fn set_securebits(&self, raw_bits: usize) -> Result<(), SystemError> {
+        assert!(core::ptr::eq(
+            self,
+            Arc::as_ptr(&ProcessManager::current_pcb())
+        ));
+        self.assert_no_credential_override();
+        let old_cred = self.objective_cred();
+        let valid_mask =
+            (SecureBits::SECURE_ALL_BITS | SecureBits::SECURE_ALL_LOCKS).bits() as usize;
+        if (raw_bits & !valid_mask) != 0 {
+            return Err(SystemError::EPERM);
+        }
+        let new_bits = SecureBits::from_bits_truncate(raw_bits as u32);
+        let old_bits = old_cred.securebits;
+        let old_locks = old_bits & SecureBits::SECURE_ALL_LOCKS;
+        if ((old_locks.bits() >> 1) & (old_bits.bits() ^ new_bits.bits())) != 0 {
+            return Err(SystemError::EPERM);
+        }
+        if (old_locks.bits() & !new_bits.bits()) != 0 {
+            return Err(SystemError::EPERM);
+        }
+        if !old_cred.has_capability(CAPFlags::CAP_SETPCAP) {
+            return Err(SystemError::EPERM);
+        }
+        if new_bits == old_bits {
+            return Ok(());
+        }
+        let mut cred = (*old_cred).clone();
+        cred.securebits = new_bits;
+        self.commit_cred(Cred::try_new_arc(cred)?)
     }
 
     #[inline(always)]
@@ -1438,6 +1490,15 @@ impl ProcessControlBlock {
     #[inline(always)]
     pub fn fs_struct_is_shared(&self) -> bool {
         self.fs_struct().task_users() > 1
+    }
+
+    // Only the fork owner can access this unpublished slot.
+    pub(super) fn install_fork_fs(
+        &self,
+        attachment: FsAttachment,
+        _refs: &super::FsRefsReadGuard,
+    ) -> Option<FsAttachment> {
+        self.fs.write().replace(attachment)
     }
 
     pub(crate) fn set_fs_struct(
@@ -1600,6 +1661,18 @@ impl ProcessControlBlock {
         // publishes a dumpability downgrade before readers can observe the new
         // credentials; exec uses the write side of this same lock.
         let _exec_guard = self.exec_update_read();
+        self.commit_cred_locked(new, None);
+        Ok(())
+    }
+
+    /// The caller holds exec_update_lock for reading or, during successful
+    /// exec, for writing. Never acquire the read side recursively from exec.
+    pub(super) fn commit_cred_locked(
+        &self,
+        new: Arc<Cred>,
+        retire: Option<PreparedRcuArcRetire<Cred>>,
+    ) {
+        self.assert_no_credential_override();
         let active_mm = self.basic().user_vm();
         if new.thread_keyring.is_some() {
             new.sync_thread_keyring_owner(&self.objective_cred());
@@ -1607,8 +1680,13 @@ impl ProcessControlBlock {
         let _task_guard = self.task_lock.lock_irqsave();
         let old = self.objective_cred();
         self.commit_cred_side_effects(&old, &new, active_mm.as_ref());
-        self.cred.store_deferred(new);
-        Ok(())
+        if let Some(retire) = retire {
+            let retirement = self.cred.swap_prepared(new, retire);
+            drop(_task_guard);
+            retirement.enqueue();
+        } else {
+            self.cred.store_deferred(new);
+        }
     }
 
     /// Queue a child-requested session handoff.  A later request replaces the

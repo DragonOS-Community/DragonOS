@@ -20,6 +20,7 @@ use crate::filesystem::{
 pub(super) struct ExecCredentials {
     pub next: Arc<Cred>,
     pub secure: bool,
+    pub old_ids_differ: bool,
     pub retire: Option<crate::rcu::PreparedRcuArcRetire<Cred>>,
 }
 
@@ -95,7 +96,7 @@ impl ExecCredentials {
                     }
                 }
             }
-            file_caps = mount.exec_file_caps()?;
+            file_caps = mount.exec_file_caps(ns)?;
         }
 
         let mut permitted = CAPFlags::empty();
@@ -156,6 +157,7 @@ impl ExecCredentials {
             || old.egid != egid
             || old.sgid != egid
             || old.fsgid != egid;
+        let old_ids_differ = old.uid != old.euid || old.gid != old.egid;
         let (next, retire) = if changed {
             // Cred::clone would copy supplementary groups infallibly. Both
             // this copy and the RCU callback must fail before de_thread.
@@ -197,6 +199,7 @@ impl ExecCredentials {
             Self {
                 next,
                 secure,
+                old_ids_differ,
                 retire,
             },
             guard,

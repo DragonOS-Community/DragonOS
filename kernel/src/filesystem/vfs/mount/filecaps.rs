@@ -115,10 +115,7 @@ fn ancestor_root_owns(mut namespace: Arc<UserNamespace>, root: u32) -> bool {
     }
 }
 
-fn for_view(
-    context: &InodeOpContext,
-    mut value: CapabilityValue,
-) -> Result<CapabilityValue, SystemError> {
+fn projected_root(context: &InodeOpContext, value: &CapabilityValue) -> Result<u32, SystemError> {
     let raw = make_kuid(&context.fs_userns, value.root())
         .map_err(|_| SystemError::EOVERFLOW)?
         .data();
@@ -127,6 +124,14 @@ fn for_view(
         None => super::idmap::identity_id(raw),
     }
     .ok_or(SystemError::EOVERFLOW)? as u32;
+    Ok(root)
+}
+
+fn for_view(
+    context: &InodeOpContext,
+    mut value: CapabilityValue,
+) -> Result<CapabilityValue, SystemError> {
+    let root = projected_root(context, &value)?;
     let cred = context.cred.as_ref().ok_or(SystemError::EPERM)?;
     let local = map_id_up(&cred.user_ns.inner.lock().uid_map, root);
     match local {
@@ -137,11 +142,7 @@ fn for_view(
     Ok(value)
 }
 
-pub(super) fn get(
-    inode: &dyn IndexNode,
-    context: &InodeOpContext,
-    output: &mut [u8],
-) -> Result<usize, SystemError> {
+fn read_value(inode: &dyn IndexNode) -> Result<CapabilityValue, SystemError> {
     let mut raw = [0u8; 24];
     let len = inode.getxattr(NAME, &mut raw).map_err(|error| {
         if error == SystemError::ERANGE {
@@ -153,7 +154,15 @@ pub(super) fn get(
     if len > raw.len() {
         return Err(SystemError::EINVAL);
     }
-    let value = for_view(context, CapabilityValue::decode(&raw[..len])?)?;
+    CapabilityValue::decode(&raw[..len])
+}
+
+pub(super) fn get(
+    inode: &dyn IndexNode,
+    context: &InodeOpContext,
+    output: &mut [u8],
+) -> Result<usize, SystemError> {
+    let value = for_view(context, read_value(inode)?)?;
     if !output.is_empty() {
         if output.len() < value.len {
             return Err(SystemError::ERANGE);
@@ -186,19 +195,27 @@ impl super::MountFSInode {
                 .is_ancestor_of(ns)
     }
 
-    pub(crate) fn exec_file_caps(&self) -> Result<Option<ExecFileCaps>, SystemError> {
-        // Only a revision-2 view represents a root applicable to this
-        // namespace. A visible nonzero revision-3 root belongs to another view.
-        let mut data = [0u8; 24];
-        match self.getxattr(NAME, &mut data) {
-            Ok(20) => {}
-            Ok(24)
-            | Err(
-                SystemError::ENODATA | SystemError::EOPNOTSUPP_OR_ENOTSUP | SystemError::EOVERFLOW,
-            ) => return Ok(None),
-            Ok(_) => return Err(SystemError::EINVAL),
+    pub(crate) fn exec_file_caps(
+        &self,
+        ns: &Arc<UserNamespace>,
+    ) -> Result<Option<ExecFileCaps>, SystemError> {
+        // The user-facing xattr revision describes how root is displayed,
+        // not which namespace owns the capability. Check the projected
+        // kernel ID against every ancestor before interpreting the masks.
+        let value = match read_value(self.dentry.inode.as_ref()) {
+            Ok(value) => value,
+            Err(SystemError::ENODATA | SystemError::EOPNOTSUPP_OR_ENOTSUP) => return Ok(None),
             Err(error) => return Err(error),
+        };
+        let root = match projected_root(&self.op_context(), &value) {
+            Ok(root) => root,
+            Err(SystemError::EOVERFLOW) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !ancestor_root_owns(ns.clone(), root) {
+            return Ok(None);
         }
+        let data = value.bytes();
         let word = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap()) as u64;
         Ok(Some(ExecFileCaps {
             effective: data[0] & EFFECTIVE as u8 != 0,

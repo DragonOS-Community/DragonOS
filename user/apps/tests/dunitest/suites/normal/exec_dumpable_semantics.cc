@@ -17,6 +17,11 @@
 #include <unistd.h>
 
 #include <gtest/gtest.h>
+#include <sched.h>
+#include <sys/xattr.h>
+
+#include "cap_common.h"
+#include "loop_ext4_test_support.h"
 
 namespace {
 
@@ -243,7 +248,58 @@ TEST(ExecCredentials, SetIdAndNoNewPrivsPublishConsistentIdentity) {
     unlink(path);
 }
 
+TEST(ExecCredentials, FileCapabilitiesUseAncestorRootAndIndependentDumpPolicy) {
+    if (geteuid() != 0) GTEST_SKIP() << "requires root";
+    dunitest::LoopExt4 disk;
+    ASSERT_NO_FATAL_FAILURE(disk.SetUp());
+    ASSERT_NO_FATAL_FAILURE(disk.Mount());
+    ASSERT_EQ(0, chmod(disk.mount_point().c_str(), 0755));
+    const std::string path = disk.mount_point() + "/receiver";
+    const int fd = open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY, 0755);
+    ASSERT_GE(fd, 0);
+    // Root-owned revision 2, CAP_CHOWN permitted and effective. Both
+    // callers already hold this permitted bit and forbid any new privilege.
+    const uint32_t caps[] = {0x02000001, 1, 0, 0, 0};
+    const bool ready = copy_self_to(fd) && fchmod(fd, 0755) == 0 &&
+        fsetxattr(fd, "security.capability", caps, sizeof(caps), 0) == 0;
+    close(fd);
+    ASSERT_TRUE(ready) << strerror(errno);
+
+    for (bool nested : {false, true}) {
+        SCOPED_TRACE(nested);
+        const pid_t child = fork();
+        ASSERT_GE(child, 0);
+        if (child == 0) {
+            if (nested) {
+                if (unshare(CLONE_NEWUSER)) _exit(20);
+                int map = open("/proc/self/uid_map", O_WRONLY);
+                constexpr char mapping[] = "1000 0 1\n";
+                if (map < 0 || !write_exact(map, mapping, sizeof(mapping) - 1)) _exit(21);
+                close(map);
+            } else if (prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0) || setuid(kTestId)) {
+                _exit(22);
+            }
+            cap_user_data_t data[2] = {};
+            data[0].permitted = 1;
+            if (capset_errno(_LINUX_CAPABILITY_VERSION_3, 0, data)) _exit(23);
+            if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) _exit(24);
+            execl(path.c_str(), path.c_str(), "--file-credentials", nullptr);
+            _exit(25);
+        }
+        int status = 0;
+        ASSERT_EQ(child, waitpid(child, &status, 0));
+        EXPECT_EQ(0, status);
+    }
+}
+
 int main(int argc, char** argv) {
+    if (argc == 2 && !strcmp(argv[1], "--file-credentials")) {
+        cap_user_data_t data[2] = {};
+        if (capget_errno(_LINUX_CAPABILITY_VERSION_3, 0, data)) return 26;
+        if (cap_permitted_u64(data) != 1 || cap_effective_u64(data) != 1) return 27;
+        if (geteuid() != kTestId || getauxval(AT_SECURE) != 1) return 28;
+        return prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) == 1 ? 0 : 29;
+    }
     if (argc == 2 && (!strcmp(argv[1], "--unchanged") || !strcmp(argv[1], "--set-id"))) {
         const bool changed = !strcmp(argv[1], "--set-id");
         const unsigned id = changed ? kTestId : 0;

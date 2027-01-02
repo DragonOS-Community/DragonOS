@@ -286,7 +286,7 @@ fn do_execve_internal(
             }
             // Match begin_new_exec: establish dumpability from the old
             // identity, then let commit_creds tighten it on a capability gain.
-            let dump = if address_space.exec_enforces_nondump() || secure {
+            let dump = if address_space.exec_enforces_nondump() || credentials.old_ids_differ {
                 SUID_DUMPABLE.load(Ordering::SeqCst) as u8
             } else {
                 SUID_DUMP_USER as u8

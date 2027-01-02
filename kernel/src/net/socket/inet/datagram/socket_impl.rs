@@ -54,11 +54,19 @@ impl UdpSocket {
         flags: PMSG,
         payload: impl FnOnce() -> Result<B, SystemError>,
     ) -> Result<usize, SystemError> {
-        let (mut remote, mut family) = self.admit_datagram(address)?;
+        let target = self.admit_datagram(address)?;
         let data = payload()?;
-        let buf = data.as_ref();
-        let nonblock = self.is_nonblock() || flags.contains(PMSG::DONTWAIT);
-        let mut timeout = SocketTimeout::new(if nonblock { None } else { self.send_timeout() });
+        self.send_admitted(data.as_ref(), address, flags, target)
+    }
+
+    fn send_admitted(
+        &self,
+        buf: &[u8],
+        address: Option<&Endpoint>,
+        flags: PMSG,
+        (mut remote, mut family): (Option<InetEndpoint>, IpVersion),
+    ) -> Result<usize, SystemError> {
+        let mut timeout = None;
         loop {
             let to = remote.map(|endpoint| Self::normalize_unspecified_dest(endpoint.wire()));
             let result = match family {
@@ -69,10 +77,16 @@ impl UdpSocket {
                     remote.and_then(|endpoint| endpoint.scope_oif()),
                 ),
             };
-            if result != Err(SystemError::EAGAIN_OR_EWOULDBLOCK) || nonblock {
+            if result != Err(SystemError::EAGAIN_OR_EWOULDBLOCK) {
                 return result;
             }
-            timeout.wait_io(&self.wait_queue, || self.can_send_to(remote, buf.len()))?;
+            // Successful sends need neither a wait budget nor a flag lookup.
+            if timeout.is_none() && (flags.contains(PMSG::DONTWAIT) || self.is_nonblock()) {
+                return result;
+            }
+            timeout
+                .get_or_insert_with(|| SocketTimeout::new(self.send_timeout()))
+                .wait_io(&self.wait_queue, || self.can_send_to(remote, buf.len()))?;
             (remote, family) = self.admit_datagram(address)?;
         }
     }

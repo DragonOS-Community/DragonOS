@@ -240,40 +240,54 @@ void CheckSynErrorQueue(int family, bool enabled, int scalar_mode) {
     ASSERT_EQ(listen(listener.get(), 0), 0);
     ASSERT_EQ(connect(blocker.get(), reinterpret_cast<sockaddr*>(&address), length), 0);
     SetErrorOption(client.get(), family, enabled);
-    ASSERT_EQ(connect(client.get(), reinterpret_cast<sockaddr*>(&address), length), -1);
-    ASSERT_EQ(errno, EINPROGRESS);
-    pollfd progress{client.get(), POLLOUT, 0};
-    ASSERT_EQ(poll(&progress, 1, 20), 0) << "backlog did not hold SYN_SENT";
-    auto source = Loopback(family); length = AddressLength(family);
-    ASSERT_EQ(getsockname(client.get(), reinterpret_cast<sockaddr*>(&source), &length), 0);
-    const auto quote = CaptureTcp(capture.get(), family, Port(source), Port(address), true);
-    ASSERT_FALSE(quote.empty()) << "real outstanding SYN";
     Fd ep(scalar_mode == 0 ? epoll_create1(EPOLL_CLOEXEC) : -1);
     epoll_event edge{};
-    if (scalar_mode == 0) {
-        ASSERT_GE(ep.get(), 0);
-        edge.events = EPOLLERR | EPOLLET;
-        ASSERT_EQ(epoll_ctl(ep.get(), EPOLL_CTL_ADD, client.get(), &edge), 0);
-    }
-    InjectError(family, quote, family == AF_INET ? 3 : 1, family == AF_INET ? 3 : 4);
-    if (scalar_mode == 0) {
-        ASSERT_EQ(epoll_wait(ep.get(), &edge, 1, 1000), 1);
-        EXPECT_NE(edge.events & EPOLLERR, 0u);
-    }
-    progress = {client.get(), POLLOUT, 0};
-    ASSERT_EQ(poll(&progress, 1, 1000), 1);
-    EXPECT_NE(progress.revents & POLLERR, 0);
-    EXPECT_NE(progress.revents & POLLHUP, 0);
     auto expect_no_peer = [&] {
         sockaddr_storage peer{}; socklen_t size = sizeof(peer);
         ASSERT_EQ(getpeername(client.get(), reinterpret_cast<sockaddr*>(&peer), &size), -1);
         ASSERT_EQ(errno, ENOTCONN);
     };
-    ASSERT_NO_FATAL_FAILURE(expect_no_peer());
-    int pending = 0; length = sizeof(pending);
-    ASSERT_EQ(getsockopt(client.get(), SOL_SOCKET, SO_ERROR, &pending, &length), 0);
-    EXPECT_EQ(pending, ECONNREFUSED);
-    ASSERT_NO_FATAL_FAILURE(expect_no_peer());
+    auto source = Loopback(family);
+    int pending = 0;
+    auto fail_connect = [&](bool queued) {
+        length = AddressLength(family);
+        ASSERT_EQ(connect(client.get(), reinterpret_cast<sockaddr*>(&address), length), -1);
+        ASSERT_EQ(errno, EINPROGRESS);
+        pollfd progress{client.get(), POLLOUT, 0};
+        ASSERT_EQ(poll(&progress, 1, 20), queued ? 1 : 0);
+        ASSERT_EQ(progress.revents, queued ? POLLERR : 0) << "backlog did not hold SYN_SENT";
+        length = AddressLength(family);
+        ASSERT_EQ(getsockname(client.get(), reinterpret_cast<sockaddr*>(&source), &length), 0);
+        const auto quote = CaptureTcp(capture.get(), family, Port(source), Port(address), true);
+        ASSERT_FALSE(quote.empty()) << "real outstanding SYN";
+        if (scalar_mode == 0) {
+            ASSERT_GE(ep.get(), 0);
+            edge.events = EPOLLERR | EPOLLET;
+            ASSERT_EQ(epoll_ctl(ep.get(), EPOLL_CTL_ADD, client.get(), &edge), 0);
+        }
+        InjectError(family, quote, family == AF_INET ? 3 : 1, family == AF_INET ? 3 : 4);
+        if (scalar_mode == 0) {
+            ASSERT_EQ(epoll_wait(ep.get(), &edge, 1, 1000), 1);
+            EXPECT_NE(edge.events & EPOLLERR, 0u);
+        }
+        progress = {client.get(), POLLOUT, 0};
+        // An earlier extended error keeps POLLERR asserted while the
+        // second handshake is pending. Wait for the new hangup itself.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        do {
+            ASSERT_EQ(poll(&progress, 1, 1000), 1);
+            if (progress.revents & POLLHUP) break;
+            std::this_thread::yield();
+        } while (std::chrono::steady_clock::now() < deadline);
+        EXPECT_NE(progress.revents & POLLERR, 0);
+        ASSERT_NE(progress.revents & POLLHUP, 0);
+        ASSERT_NO_FATAL_FAILURE(expect_no_peer());
+        length = sizeof(pending);
+        ASSERT_EQ(getsockopt(client.get(), SOL_SOCKET, SO_ERROR, &pending, &length), 0);
+        EXPECT_EQ(pending, ECONNREFUSED);
+        ASSERT_NO_FATAL_FAILURE(expect_no_peer());
+    };
+    ASSERT_NO_FATAL_FAILURE(fail_connect(false));
     std::array<char, 256> payload{}, control{};
     iovec iov{payload.data(), payload.size()}; msghdr message{};
     message.msg_iov = &iov; message.msg_iovlen = 1;
@@ -292,6 +306,12 @@ void CheckSynErrorQueue(int family, bool enabled, int scalar_mode) {
             auto* addr = reinterpret_cast<sockaddr*>(&address);
             ASSERT_EQ(-1, connect(client.get(), addr, AddressLength(family)));
             ASSERT_EQ(ECONNABORTED, errno);
+            if (scalar_mode == 12) {
+                // Preserve both extended errors across the two rollbacks.
+                ASSERT_NO_FATAL_FAILURE(fail_connect(true));
+                ASSERT_EQ(-1, connect(client.get(), addr, AddressLength(family)));
+                ASSERT_EQ(ECONNABORTED, errno);
+            }
             if (retry) {
                 ASSERT_EQ(-1, connect(client.get(), addr, AddressLength(family)));
                 ASSERT_EQ(EINPROGRESS, errno);
@@ -305,6 +325,13 @@ void CheckSynErrorQueue(int family, bool enabled, int scalar_mode) {
         pollfd event{client.get(), POLLOUT, 0};
         ASSERT_EQ(1, poll(&event, 1, 0));
         EXPECT_NE(0, event.revents & POLLERR);
+        if (scalar_mode == 12) {
+            ASSERT_GE(recvmsg(client.get(), &message, MSG_ERRQUEUE | MSG_DONTWAIT), 0);
+            check_error(false);
+            ASSERT_EQ(0, getsockopt(client.get(), SOL_SOCKET, SO_ERROR, &pending, &length));
+            EXPECT_EQ(0, pending);
+            return;
+        }
         const bool read_error = scalar_mode == 10 || scalar_mode == 11;
         if (read_error) {
             char byte;
@@ -438,6 +465,10 @@ void CheckSynErrorQueue(int family, bool enabled, int scalar_mode) {
     ASSERT_EQ(getsockopt(client.get(), SOL_SOCKET, SO_ERROR, &pending, &length), 0);
     EXPECT_EQ(pending, 0);
     ASSERT_NO_FATAL_FAILURE(expect_no_peer());
+}
+
+TEST(TcpErrorQueue, DeferredBatchErrorClearsOnFinalDequeueAfterRollback) {
+    CheckSynErrorQueue(AF_INET, true, 12);
 }
 
 TEST(TcpErrorQueue, DeferredBatchErrorAfterFailedConnect) {

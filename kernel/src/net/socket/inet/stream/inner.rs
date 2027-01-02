@@ -1013,16 +1013,12 @@ impl Connecting {
     /// handshake's transferred error. No second error owner is introduced.
     pub(super) fn consume_error_queue<R>(
         &self,
-        mut consume: impl FnMut(Option<SystemError>) -> Option<(Option<SystemError>, R)>,
+        consume: impl Fn() -> Option<(Option<SystemError>, R)>,
     ) -> Option<R> {
         self.with_mut(|socket| {
             let mut result = self.result.write();
             Self::refresh_result(socket, &mut result);
-            let previous = match &*result {
-                ConnectResult::Failed { error, .. } => error.clone(),
-                _ => socket.pending_error().map(transport_error),
-            };
-            let (next, value) = consume(previous)?;
+            let (next, value) = consume()?;
             socket.take_error();
             match &mut *result {
                 ConnectResult::Failed { error, .. } => *error = next,

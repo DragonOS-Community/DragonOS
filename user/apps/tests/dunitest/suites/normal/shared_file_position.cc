@@ -11,6 +11,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/eventfd.h>
 #include <sys/syscall.h>
@@ -158,6 +159,18 @@ class SharedFilePosition : public ::testing::Test {
     int fd = -1;
     std::array<int, kThreads> copies{{-1, -1, -1, -1}};
 };
+
+TEST_F(SharedFilePosition, FionreadUsesTheSharedOffsetWithoutMovingIt) {
+    ASSERT_EQ(3, write(fd, "abc", 3));
+    ASSERT_EQ(1, lseek(copies[0], 1, SEEK_SET));
+    int available = 0;
+    ASSERT_EQ(0, ioctl(fd, FIONREAD, &available));
+    EXPECT_EQ(2, available);
+    ASSERT_EQ(0, ftruncate(fd, 0));
+    ASSERT_EQ(0, ioctl(copies[1], FIONREAD, &available));
+    EXPECT_EQ(-1, available);
+    EXPECT_EQ(1, lseek(fd, 0, SEEK_CUR));
+}
 
 TEST_F(SharedFilePosition, ConcurrentReadCallsAreContiguousAndDisjoint) {
     CheckConcurrentReads(0);

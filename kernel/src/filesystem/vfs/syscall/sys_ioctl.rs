@@ -5,6 +5,7 @@ use crate::arch::syscall::nr::SYS_IOCTL;
 use crate::filesystem::vfs::fasync::{set_file_fasync, FAsyncHandlerPolicy};
 use crate::filesystem::vfs::file::File;
 use crate::filesystem::vfs::file::FileFlags;
+use crate::filesystem::vfs::{FileType, InodeMode};
 use crate::syscall::table::FormattedSyscallParam;
 use crate::syscall::table::Syscall;
 use system_error::SystemError;
@@ -17,6 +18,7 @@ use crate::process::ProcessManager;
 use crate::syscall::user_access::{UserBufferReader, UserBufferWriter};
 
 // 通用文件描述符ioctl命令常量
+const FIONREAD: u32 = 0x541b;
 const FIONBIO: u32 = 0x5421; // Set/clear non-blocking i/o
 const FIONCLEX: u32 = 0x5450; // Clear close-on-exec flag
 const FIOCLEX: u32 = 0x5451; // Set close-on-exec flag
@@ -64,6 +66,20 @@ impl Syscall for SysIoctlHandle {
         // 检查文件是否以 O_PATH 打开，如果是则返回 EBADF
         if file.flags().contains(FileFlags::O_PATH) {
             return Err(SystemError::EBADF);
+        }
+
+        if cmd == FIONREAD && file.file_type() == FileType::File {
+            let metadata = file.metadata()?;
+            // Anonymous descriptors such as inotify have their own FIONREAD.
+            let mode = file.inode_ref().stat_mode(&metadata);
+            if mode & InodeMode::S_IFMT == InodeMode::S_IFREG {
+                // Linux returns the low 32 bits even when positioned past EOF.
+                let remaining = (metadata.size as i32).wrapping_sub(file.pos() as i32);
+                let mut out =
+                    UserBufferWriter::new(data as *mut i32, core::mem::size_of::<i32>(), true)?;
+                out.copy_one_to_user(&remaining, 0)?;
+                return Ok(0);
+            }
         }
 
         // 处理通用文件描述符ioctl命令

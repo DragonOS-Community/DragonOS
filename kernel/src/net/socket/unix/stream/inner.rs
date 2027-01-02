@@ -335,12 +335,9 @@ impl Connected {
             return Err(SystemError::EPIPE);
         }
 
-        // Stream shutdown wins over a pending error. SEQPACKET checked
-        // its error before record admission, including zero-length sends.
-        if !is_seqpacket {
-            if let Some(error) = self.take_pending_error() {
-                return Err(error);
-            }
+        // A hard error can arrive while a sender waits for space.
+        if let Some(error) = self.take_pending_error() {
+            return Err(error);
         }
         let queued = guard.len();
         let start = guard.tail();

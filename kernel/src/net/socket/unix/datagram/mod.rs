@@ -1094,18 +1094,6 @@ impl Socket for UnixDatagramSocket {
         mut msg: crate::net::socket::SendMessage<'_>,
         _flags: socket::PMSG,
     ) -> Result<usize, SystemError> {
-        // Resolve destination.
-        let connected_send = msg.destination.is_none();
-        let target_addr = if let Some(endpoint) = msg.destination.take() {
-            let unix_endpoint = UnixEndpoint::try_from(endpoint)?;
-            unix_endpoint.connect_in(&self.netns, UnixSocketType::Datagram)?
-        } else {
-            self.inner
-                .lock()
-                .peer_endpoint()
-                .ok_or(SystemError::ENOTCONN)?
-        };
-
         // Parse SCM_RIGHTS / SCM_CREDENTIALS from msg_control.
         let mut rights_files: Vec<Arc<File>> = Vec::new();
         let mut force_creds = false;
@@ -1159,8 +1147,32 @@ impl Socket for UnixDatagramSocket {
             }
         }
 
-        self.prepare_user_send(msg.iovs.total_len(), None)?;
-        let buf = msg.gather_record()?;
+        // Linux validates the address or connected peer before admitting
+        // the record, but looks up an explicit destination after the copy.
+        let destination = msg.destination.take();
+        let connected_send = destination.is_none();
+        let gather = || {
+            self.prepare_user_send(msg.iovs.total_len(), None)?;
+            msg.gather_record()
+        };
+        let (target_addr, buf) = if let Some(endpoint) = destination {
+            let address = UnixEndpoint::try_from(endpoint)?;
+            if matches!(address, UnixEndpoint::Unnamed) {
+                return Err(SystemError::EINVAL);
+            }
+            let buf = gather()?;
+            (
+                address.connect_in(&self.netns, UnixSocketType::Datagram)?,
+                buf,
+            )
+        } else {
+            let peer = self
+                .inner
+                .lock()
+                .peer_endpoint()
+                .ok_or(SystemError::ENOTCONN)?;
+            (peer, gather()?)
+        };
         let nonblock = self.is_nonblocking() || _flags.contains(PMSG::DONTWAIT);
         if nonblock {
             let result = Self::convert_enobufs_to_eagain(self.try_send_to_with_rights(

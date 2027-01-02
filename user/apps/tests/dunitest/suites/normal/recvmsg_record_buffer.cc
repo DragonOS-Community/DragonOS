@@ -10,6 +10,7 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 #include <chrono>
 #include <unistd.h>
 
@@ -281,6 +282,58 @@ TEST_F(MessageBatch, DeferredBatchErrorPrecedesCountButNotErrorQueue) {
     EXPECT_EQ(-1, recvmmsg(pair_[1], nullptr, 0, 0, nullptr));
     EXPECT_EQ(EMSGSIZE, errno);
     EXPECT_EQ(0, recvmmsg(pair_[1], nullptr, 0, 0, nullptr));
+}
+
+TEST_F(MessageBatch, DeferredBatchErrorPrecedesUnixDestinationLookup) {
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    memcpy(address.sun_path + 1, "batch-unbound", 13);
+    char byte = 'x';
+    iovec part{&byte, 1};
+    msghdr msg{};
+    msg.msg_name = &address;
+    msg.msg_namelen = sizeof(address);
+    msg.msg_iov = &part;
+    msg.msg_iovlen = 1;
+    ASSERT_NO_FATAL_FAILURE(DeferBatchError(pair_[0], pair_[1]));
+    EXPECT_EQ(-1, sendmsg(pair_[1], &msg, 0));
+    EXPECT_EQ(EMSGSIZE, errno);
+    EXPECT_EQ(1, send(pair_[1], &byte, 1, 0));
+}
+
+TEST(ReceiveBatch, DeferredBatchErrorStopsBlockedSeqpacketSend) {
+    int pair[2];
+    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair));
+    timeval timeout{2, 0};
+    ASSERT_EQ(0, setsockopt(pair[1], SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)));
+    char record[1024]{};
+    int queued = 0;
+    while (send(pair[1], record, sizeof(record), MSG_DONTWAIT) == sizeof(record)) {
+        ++queued;
+    }
+    ASSERT_EQ(EAGAIN, errno);
+    ASSERT_GT(queued, 0);
+
+    std::atomic<bool> started{false};
+    int result = 0;
+    std::thread writer([&] {
+        started.store(true);
+        if (send(pair[1], record, sizeof(record), 0) < 0) result = errno;
+    });
+    while (!started.load()) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    DeferBatchError(pair[0], pair[1]);
+    char drain[1024];
+    for (int i = 0; i < queued; ++i) {
+        EXPECT_EQ(sizeof(drain), recv(pair[0], drain, sizeof(drain), MSG_DONTWAIT));
+    }
+    writer.join();
+    EXPECT_EQ(EMSGSIZE, result);
+    EXPECT_EQ(-1, recv(pair[0], drain, sizeof(drain), MSG_DONTWAIT));
+    EXPECT_EQ(EAGAIN, errno);
+    EXPECT_EQ(1, send(pair[1], "y", 1, MSG_DONTWAIT));
+    close(pair[0]);
+    close(pair[1]);
 }
 
 TEST(ReceiveBatch, DeferredBatchErrorStopsUnixSendOnce) {

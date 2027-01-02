@@ -362,10 +362,12 @@ impl Connected {
         let mut guard = self.reader.lock();
         let available = guard.len();
         if available == 0 {
+            // Acquire shutdown before checking for a reset published before EOF.
+            let closed = guard.is_read_shutdown();
             if let Some(error) = pending_error.take() {
                 return Err(error);
             }
-            return if guard.is_read_shutdown() {
+            return if closed {
                 Ok(StreamReadOutcome::Eof)
             } else {
                 Err(SystemError::EAGAIN_OR_EWOULDBLOCK)
@@ -440,10 +442,11 @@ impl Connected {
 
         let available = guard.len();
         if available == 0 {
+            let closed = guard.is_read_shutdown();
             if let Some(error) = pending_error.take() {
                 return Err(error);
             }
-            if guard.is_read_shutdown() {
+            if closed {
                 return Ok(0);
             }
             return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);
@@ -695,10 +698,11 @@ impl Connected {
 
         let avail_len = guard.len();
         if avail_len == 0 {
+            let closed = guard.is_read_shutdown();
             if let Some(error) = pending_error.take() {
                 return Err(error);
             }
-            if guard.is_read_shutdown() {
+            if closed {
                 return Ok(StreamReadOutcome::Eof);
             }
             return Err(SystemError::EAGAIN_OR_EWOULDBLOCK);

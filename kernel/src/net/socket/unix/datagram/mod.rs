@@ -390,10 +390,31 @@ impl UnixDatagramSocket {
         requested.saturating_mul(2)
     }
 
-    fn send_buffer_available(&self, len: usize) -> bool {
+    fn admit_record(&self, len: usize, check_peer: bool) -> Result<(), SystemError> {
+        if len > Self::MAX_MSG_SIZE || len > self.sndbuf.load(Ordering::Relaxed) {
+            return Err(SystemError::EMSGSIZE);
+        }
+        // Linux 6.6 checks the connected peer before consuming an error.
+        // sendmsg already validated its peer. Avoid a second lookup unless
+        // an unnamed send has an error to consume.
+        if check_peer {
+            if !self.pending_error.is_pending() {
+                return Ok(());
+            }
+            if self.inner.lock().peer_addr.is_none() {
+                return Err(SystemError::ENOTCONN);
+            }
+        }
+        if let Some(error) = self.pending_error.take() {
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn can_retry_send(&self, len: usize) -> bool {
         let sndbuf = self.sndbuf.load(Ordering::Relaxed);
         let used = self.snd_used.load(Ordering::Relaxed);
-        used.saturating_add(len) <= sndbuf
+        used.saturating_add(len) <= sndbuf || self.pending_error.is_pending()
     }
 
     fn try_account_send_buffer(&self, len: usize) -> Result<(), SystemError> {
@@ -1076,7 +1097,7 @@ impl Socket for UnixDatagramSocket {
                 Ok(len) => return Ok(len),
                 Err(SystemError::ENOBUFS) => {
                     self.wait_queue.wait_event_interruptible_timeout(
-                        || self.send_buffer_available(buffer.len()),
+                        || self.can_retry_send(buffer.len()),
                         self.send_timeout(),
                     )?;
                 }
@@ -1152,7 +1173,7 @@ impl Socket for UnixDatagramSocket {
         let destination = msg.destination.take();
         let connected_send = destination.is_none();
         let gather = || {
-            self.prepare_user_send(msg.iovs.total_len(), None)?;
+            self.admit_record(msg.iovs.total_len(), false)?;
             msg.gather_record()
         };
         let (target_addr, buf) = if let Some(endpoint) = destination {
@@ -1197,7 +1218,7 @@ impl Socket for UnixDatagramSocket {
                 Ok(len) => return Ok(len),
                 Err(SystemError::ENOBUFS) => {
                     self.wait_queue.wait_event_interruptible_timeout(
-                        || self.send_buffer_available(buf.len()),
+                        || self.can_retry_send(buf.len()),
                         self.send_timeout(),
                     )?;
                 }
@@ -1229,7 +1250,7 @@ impl Socket for UnixDatagramSocket {
                 Ok(len) => return Ok(len),
                 Err(SystemError::ENOBUFS) => {
                     self.wait_queue.wait_event_interruptible_timeout(
-                        || self.send_buffer_available(buffer.len()),
+                        || self.can_retry_send(buffer.len()),
                         self.send_timeout(),
                     )?;
                 }
@@ -1238,18 +1259,8 @@ impl Socket for UnixDatagramSocket {
         }
     }
 
-    fn prepare_user_send(
-        &self,
-        len: usize,
-        _address: Option<&Endpoint>,
-    ) -> Result<(), SystemError> {
-        if len > Self::MAX_MSG_SIZE || len > self.sndbuf.load(Ordering::Relaxed) {
-            return Err(SystemError::EMSGSIZE);
-        }
-        if let Some(error) = self.pending_error.take() {
-            return Err(error);
-        }
-        Ok(())
+    fn prepare_user_send(&self, len: usize, address: Option<&Endpoint>) -> Result<(), SystemError> {
+        self.admit_record(len, address.is_none())
     }
 
     fn send_buffer_size(&self) -> usize {

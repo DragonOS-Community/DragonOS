@@ -301,39 +301,72 @@ TEST_F(MessageBatch, DeferredBatchErrorPrecedesUnixDestinationLookup) {
     EXPECT_EQ(1, send(pair_[1], &byte, 1, 0));
 }
 
-TEST(ReceiveBatch, DeferredBatchErrorStopsBlockedSeqpacketSend) {
-    int pair[2];
-    ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair));
-    timeval timeout{2, 0};
-    ASSERT_EQ(0, setsockopt(pair[1], SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)));
-    char record[1024]{};
-    int queued = 0;
-    while (send(pair[1], record, sizeof(record), MSG_DONTWAIT) == sizeof(record)) {
-        ++queued;
+// Linux 6.6 checks the connected peer before allocating a datagram.
+TEST(ReceiveBatch, DeferredBatchErrorSurvivesMissingUnixPeer) {
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    memcpy(address.sun_path + 1, "batch-peer", 10);
+    int sender = socket(AF_UNIX, SOCK_DGRAM, 0);
+    int receiver = socket(AF_UNIX, SOCK_DGRAM, 0);
+    auto* target = reinterpret_cast<sockaddr*>(&address);
+    ASSERT_EQ(0, bind(receiver, target, sizeof(address)));
+    ASSERT_EQ(0, connect(sender, target, sizeof(address)));
+    char byte = 'x';
+    iovec part{&byte, 1};
+    msghdr msg{};
+    msg.msg_iov = &part;
+    msg.msg_iovlen = 1;
+    for (bool vectored : {false, true}) {
+        ASSERT_NO_FATAL_FAILURE(DeferBatchError(sender, receiver));
+        EXPECT_EQ(-1, vectored ? sendmsg(receiver, &msg, 0) : send(receiver, &byte, 1, 0));
+        EXPECT_EQ(ENOTCONN, errno);
+        EXPECT_EQ(-1, recvmmsg(receiver, nullptr, 0, 0, nullptr));
+        EXPECT_EQ(EMSGSIZE, errno);
     }
-    ASSERT_EQ(EAGAIN, errno);
-    ASSERT_GT(queued, 0);
+    close(sender);
+    close(receiver);
+}
 
-    std::atomic<bool> started{false};
-    int result = 0;
-    std::thread writer([&] {
-        started.store(true);
-        if (send(pair[1], record, sizeof(record), 0) < 0) result = errno;
-    });
-    while (!started.load()) std::this_thread::yield();
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    DeferBatchError(pair[0], pair[1]);
-    char drain[1024];
-    for (int i = 0; i < queued; ++i) {
-        EXPECT_EQ(sizeof(drain), recv(pair[0], drain, sizeof(drain), MSG_DONTWAIT));
+TEST(ReceiveBatch, DeferredBatchErrorStopsBlockedUnixSend) {
+    for (int type : {SOCK_STREAM, SOCK_SEQPACKET, SOCK_DGRAM}) {
+        SCOPED_TRACE(type);
+        int pair[2];
+        ASSERT_EQ(0, socketpair(AF_UNIX, type, 0, pair));
+        int size = 8192;
+        ASSERT_EQ(0, setsockopt(pair[1], SOL_SOCKET, SO_SNDBUF, &size, sizeof(size)));
+        timeval timeout{2, 0};
+        ASSERT_EQ(0, setsockopt(pair[1], SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)));
+        char record[1024]{};
+        int queued = 0;
+        while (send(pair[1], record, sizeof(record), MSG_DONTWAIT) == sizeof(record)) {
+            ++queued;
+        }
+        ASSERT_EQ(EAGAIN, errno);
+        ASSERT_GT(queued, 0);
+
+        std::atomic<bool> started{false};
+        int result = 0;
+        std::thread writer([&] {
+            started.store(true);
+            if (send(pair[1], record, sizeof(record), 0) < 0) result = errno;
+        });
+        while (!started.load()) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        DeferBatchError(pair[0], pair[1]);
+        // Wake the sender with inbound data without freeing outbound space.
+        EXPECT_EQ(1, send(pair[0], "z", 1, MSG_DONTWAIT));
+        writer.join();
+        EXPECT_EQ(EMSGSIZE, result);
+        char drain[1024];
+        for (int i = 0; i < queued; ++i) {
+            EXPECT_EQ(sizeof(drain), recv(pair[0], drain, sizeof(drain), MSG_DONTWAIT));
+        }
+        EXPECT_EQ(-1, recv(pair[0], drain, sizeof(drain), MSG_DONTWAIT));
+        EXPECT_EQ(EAGAIN, errno);
+        EXPECT_EQ(1, send(pair[1], "y", 1, MSG_DONTWAIT));
+        close(pair[0]);
+        close(pair[1]);
     }
-    writer.join();
-    EXPECT_EQ(EMSGSIZE, result);
-    EXPECT_EQ(-1, recv(pair[0], drain, sizeof(drain), MSG_DONTWAIT));
-    EXPECT_EQ(EAGAIN, errno);
-    EXPECT_EQ(1, send(pair[1], "y", 1, MSG_DONTWAIT));
-    close(pair[0]);
-    close(pair[1]);
 }
 
 TEST(ReceiveBatch, DeferredBatchErrorStopsUnixSendOnce) {

@@ -593,6 +593,9 @@ impl UnixStreamSocket {
                         .map(|d| d.duration_since(Instant::now()).unwrap_or(Duration::ZERO));
                     self.wait_queue.wait_event_interruptible_timeout(
                         || {
+                            if self.pending_error.is_pending() {
+                                return true;
+                            }
                             self.map_inner(true, |inner| match inner {
                                 Inner::Connected(connected) => {
                                     let sndbuf = self.sndbuf.load(Ordering::Relaxed);

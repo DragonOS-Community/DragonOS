@@ -50,10 +50,10 @@ impl IpcNamespace {
         let sem = SemManager::try_new()?;
         Arc::try_new(Self {
             ns_common: NsCommon::new(level, NamespaceType::Ipc),
-            user_ns,
+            user_ns: user_ns.clone(),
             shm: Mutex::new(shm),
             sem: SpinLock::new(sem),
-            mqueue_root: Arc::try_new(MqueueRootState::default())
+            mqueue_root: Arc::try_new(MqueueRootState::new(user_ns))
                 .map_err(|_| SystemError::ENOMEM)?,
         })
         .map_err(|_| SystemError::ENOMEM)

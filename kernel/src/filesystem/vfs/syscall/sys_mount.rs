@@ -12,7 +12,7 @@ use crate::{
         mount_api::reconfigure::prepare_reconfigure_locked,
         produce_fs_in_context,
         utils::{user_path_at, user_path_start},
-        FileType, FsCreationContext, FsReconfigureRequest, IndexNode, MountFS, MAX_PATHLEN,
+        FileType, FsReconfigureRequest, IndexNode, MountFS, MAX_PATHLEN,
         VFS_MAX_FOLLOW_SYMLINK_TIMES,
     },
     libs::casting::DowncastArc,
@@ -485,11 +485,9 @@ fn do_new_mount(
 ) -> Result<Arc<MountFS>, SystemError> {
     let fs_type_str = filesystemtype.ok_or(SystemError::EINVAL)?;
     let creation_flags = superblock_flags | mount_flags;
-    let creation = FsCreationContext::current();
-    if !filesystem_maker(&fs_type_str)
-        .ok_or(SystemError::ENODEV)?
-        .mount_capable(&creation.cred.user_ns)
-    {
+    let maker = filesystem_maker(&fs_type_str).ok_or(SystemError::ENODEV)?;
+    let creation = maker.creation_context();
+    if !maker.mount_capable(&creation.cred.user_ns) {
         return Err(SystemError::EPERM);
     }
     loop {

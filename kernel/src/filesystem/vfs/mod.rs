@@ -4067,6 +4067,9 @@ pub trait MountableFileSystem: FileSystem {
     /// Equivalent to Linux FS_USERNS_MOUNT; opt in only after auditing the
     /// filesystem's superblock ownership and user-namespace invariants.
     const SUPPORTS_USERNS_MOUNT: bool = false;
+
+    /// Only IPC-scoped mounts need to retain the queue root across fsopen.
+    const CAPTURE_MQUEUE_ROOT: bool = false;
     /// Only makers that reject unknown and malformed individual legacy
     /// options may accept fsconfig's flag/string parameter stream.
     const SUPPORTS_FSCONFIG_LEGACY_OPTIONS: bool = false;
@@ -4232,6 +4235,7 @@ macro_rules! register_mountable_fs {
                         <$fs as MountableFileSystem>::SUPPORTS_FSCONFIG_LEGACY_OPTIONS,
                     userns_mount: <$fs as MountableFileSystem>::SUPPORTS_USERNS_MOUNT,
                     requires_dev: <$fs as MountableFileSystem>::REQUIRES_DEV,
+                    capture_mqueue_root: <$fs as MountableFileSystem>::CAPTURE_MQUEUE_ROOT,
                 },
             );
     };
@@ -4281,6 +4285,7 @@ pub struct FileSystemMakerCapabilities {
     pub fsconfig_legacy_options: bool,
     pub userns_mount: bool,
     pub requires_dev: bool,
+    pub capture_mqueue_root: bool,
 }
 
 pub struct FileSystemMaker {
@@ -4323,6 +4328,14 @@ impl FileSystemMaker {
 
     pub fn requires_dev(&self) -> bool {
         self.capabilities.requires_dev
+    }
+
+    pub(crate) fn creation_context(&self) -> FsCreationContext {
+        let mut context = FsCreationContext::current();
+        if self.capabilities.capture_mqueue_root {
+            context.mqueue_root = Some(ProcessManager::current_ipcns().mqueue_root.clone());
+        }
+        context
     }
 
     pub fn supports_fsconfig_legacy_options(&self) -> bool {
@@ -4378,7 +4391,7 @@ pub struct FsCreationContext {
     pub pid_ns: Arc<crate::process::namespace::pid_namespace::PidNamespace>,
     pub net_ns: Arc<crate::process::namespace::net_namespace::NetNamespace>,
     // Capture mqueue identity at fsopen without pinning unrelated SysV resources.
-    pub(crate) mqueue_root: Arc<crate::filesystem::mqueue::MqueueRootState>,
+    pub(crate) mqueue_root: Option<Arc<crate::filesystem::mqueue::MqueueRootState>>,
     pub mnt_ns: Arc<crate::process::namespace::mnt::MntNamespace>,
     pub cgroup_ns: Arc<crate::process::namespace::cgroup_namespace::CgroupNamespace>,
     pub fsconfig_prepared: Option<FsconfigPreparedData>,
@@ -4391,7 +4404,7 @@ impl FsCreationContext {
             cred: ProcessManager::current_cred(),
             pid_ns: pcb.active_pid_ns(),
             net_ns: ProcessManager::current_netns(),
-            mqueue_root: pcb.nsproxy().ipc_ns.mqueue_root.clone(),
+            mqueue_root: None,
             mnt_ns: ProcessManager::current_mntns(),
             cgroup_ns: pcb.nsproxy().cgroup_ns.clone(),
             fsconfig_prepared: None,

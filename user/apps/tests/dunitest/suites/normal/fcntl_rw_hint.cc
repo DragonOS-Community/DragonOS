@@ -10,6 +10,7 @@
 #include <string>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -185,10 +186,25 @@ static bool CheckMountHints(const char* type, int flag) {
   };
   int a = open_root("/tmp/a");
   int b = open_root("/tmp/b");
+  struct stat first = {}, second = {};
+  if (fstat(a, &first) || fstat(b, &second) ||
+      first.st_dev != second.st_dev || first.st_ino != second.st_ino) return false;
   uint64_t hint = RWH_WRITE_LIFE_LONG;
-  if (fcntl(a, F_SET_RW_HINT, &hint) || get(b) != hint || unshare(flag)) return false;
+  if (fcntl(a, F_SET_RW_HINT, &hint) || get(b) != hint) return false;
+  // fsopen captures the original namespace even if creation happens later.
+  int context = syscall(SYS_fsopen, type, 0);
+  if (context < 0 || unshare(flag)) return false;
+  if (syscall(SYS_fsconfig, context, FSCONFIG_CMD_CREATE, nullptr, nullptr, 0)) return false;
+  int tree = syscall(SYS_fsmount, context, 0, 0);
+  struct stat captured = {};
+  if (fstat(tree, &captured) || captured.st_dev != first.st_dev ||
+      captured.st_ino != first.st_ino) return false;
+  close(tree);
+  close(context);
   int c = open_root("/tmp/c");
   int d = open_root("/tmp/d");
+  struct stat current = {};
+  if (fstat(c, &current) || current.st_dev == first.st_dev) return false;
   if (get(c) != 0 || get(d) != 0) return false;
   hint = RWH_WRITE_LIFE_MEDIUM;
   if (fcntl(c, F_SET_RW_HINT, &hint) || get(d) != hint ||
@@ -202,7 +218,11 @@ static bool CheckMountHints(const char* type, int flag) {
   close(pinned);
   if (umount("/tmp/pinned")) return false;
   // Linux pins an internal mqueue mount for the IPC namespace.
-  return get(open_root("/tmp/e")) == (flag == CLONE_NEWIPC ? hint : 0);
+  int reopened = open_root("/tmp/e");
+  if (flag == CLONE_NEWNET) return get(reopened) == 0;
+  struct stat after = {};
+  return !fstat(reopened, &after) && after.st_dev == current.st_dev &&
+         after.st_ino == current.st_ino && get(reopened) == hint;
 }
 
 TEST(FcntlSpecialHint, MountsShareHintsWithinTheirNamespace) {

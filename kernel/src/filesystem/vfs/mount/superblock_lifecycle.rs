@@ -17,6 +17,10 @@ pub(crate) struct SuperBlockActiveGuard {
 }
 
 impl SuperBlockActiveGuard {
+    pub(crate) fn filesystem(&self) -> Arc<dyn FileSystem> {
+        self.fs.clone()
+    }
+
     pub(crate) fn acquire_shared(
         fs: &Arc<dyn FileSystem>,
         flags: MountFlags,

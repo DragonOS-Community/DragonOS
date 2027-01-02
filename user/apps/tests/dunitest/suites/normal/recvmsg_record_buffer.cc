@@ -417,6 +417,12 @@ TEST(ReceiveBatch, DeferredBatchErrorPrecedesUnixPayloadCopy) {
         EXPECT_EQ(EMSGSIZE, errno);
         EXPECT_EQ(-1, sendmsg(pair[1], &msg, MSG_NOSIGNAL));
         EXPECT_EQ(EFAULT, errno);
+        iovec parts[] = {{page, 1}, {page, 1}};
+        DeferBatchError(pair[0], pair[1]);
+        EXPECT_EQ(-1, writev(pair[1], parts, 2));
+        EXPECT_EQ(EMSGSIZE, errno);
+        EXPECT_EQ(-1, writev(pair[1], parts, 2));
+        EXPECT_EQ(EFAULT, errno);
         close(pair[0]);
         close(pair[1]);
     }

@@ -187,7 +187,8 @@ impl<T: Socket + 'static> IndexNode for T {
     ) -> Result<Option<usize>, crate::mm::allocation::MemoryAllocationError> {
         drop(data);
         let Some(address) = source.as_contiguous_address() else {
-            // A vector retains the existing single-record kernel fallback.
+            // Admit the record before the VFS fallback copies vector payloads.
+            self.prepare_user_send(len, None)?;
             return Ok(None);
         };
         let reader = UserBufferReader::new(address.data() as *const u8, source.len(), true)?;

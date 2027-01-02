@@ -240,9 +240,15 @@ TEST(ProcMountExports, FilesystemsListsRegisteredTypesAndRewinds) {
     close(fd);
     EXPECT_EQ(std::string(prefix, sizeof(prefix)) + tail, content);
 
+    // Host Linux may load block filesystem drivers on demand.
+    const bool dragonos = running_on_dragonos();
     const std::string lines = "\n" + content;
     for (const char* entry : {"nodev\tproc", "nodev\ttmpfs", "nodev\tdebugfs",
                               "\text4", "\tvfat"}) {
+        const std::string name = strchr(entry, '\t');
+        if (!dragonos && name != "\tproc" && lines.find(name + "\n") == std::string::npos) {
+            continue;
+        }
         const std::string line = std::string("\n") + entry + "\n";
         const auto pos = lines.find(line);
         ASSERT_NE(std::string::npos, pos) << entry;

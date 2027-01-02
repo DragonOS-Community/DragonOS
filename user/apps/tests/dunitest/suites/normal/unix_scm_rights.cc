@@ -157,6 +157,7 @@ void ReceiveRights(int type, size_t capacity, int expected, bool cloexec,
     ASSERT_EQ(recvmsg(sockets[1], &msg, MSG_DONTWAIT | (cloexec ? MSG_CMSG_CLOEXEC : 0)),
               static_cast<ssize_t>(sizeof(kPayload))) << std::strerror(errno);
     EXPECT_EQ(std::memcmp(payload, kPayload, sizeof(payload)), 0);
+    EXPECT_EQ((msg.msg_flags & MSG_CMSG_CLOEXEC) != 0, cloexec);
     EXPECT_EQ((msg.msg_flags & MSG_CTRUNC) != 0, expected < kSentFds);
     const size_t credentials_used = passcred ? CMSG_SPACE(sizeof(ucred)) : 0;
     const size_t rights_used = expected && !header_fault

@@ -84,6 +84,23 @@ bitflags! {
     }
 }
 
+bitflags! {
+    /// Linux `<uapi/linux/securebits.h>` per-credential security flags.
+    pub struct SecureBits: u32 {
+        const SECBIT_NOROOT = 1 << 0;
+        const SECBIT_NOROOT_LOCKED = 1 << 1;
+        const SECBIT_NO_SETUID_FIXUP = 1 << 2;
+        const SECBIT_NO_SETUID_FIXUP_LOCKED = 1 << 3;
+        const SECBIT_KEEP_CAPS = 1 << 4;
+        const SECBIT_KEEP_CAPS_LOCKED = 1 << 5;
+        const SECBIT_NO_CAP_AMBIENT_RAISE = 1 << 6;
+        const SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED = 1 << 7;
+
+        const SECURE_ALL_BITS = (1 << 0) | (1 << 2) | (1 << 4) | (1 << 6);
+        const SECURE_ALL_LOCKS = (1 << 1) | (1 << 3) | (1 << 5) | (1 << 7);
+    }
+}
+
 pub enum CredFsCmp {
     Equal,
     Less,
@@ -121,8 +138,8 @@ pub struct Cred {
     pub cap_bset: CAPFlags,
     /// Ambient capability set
     pub cap_ambient: CAPFlags,
-    /// Linux SECURE_KEEP_CAPS (a credential property, cleared by userns and exec).
-    pub keepcaps: bool,
+    /// Linux per-credential securebits (includes `SECBIT_KEEP_CAPS`, reset on userns).
+    pub securebits: SecureBits,
     pub user_ns: Arc<UserNamespace>,
     /// Credentials own the task's keyring references.  Links in a keyring
     /// remain shared across credential copies, as in Linux.
@@ -153,7 +170,7 @@ impl Cred {
             cap_effective: init_caps,
             cap_bset: init_caps,
             cap_ambient: CAPFlags::CAP_EMPTY_SET,
-            keepcaps: false,
+            securebits: SecureBits::empty(),
             user_ns: INIT_USER_NAMESPACE.clone(),
             thread_keyring: None,
             process_keyring: None,
@@ -205,14 +222,24 @@ impl Cred {
     /// Prepare before exec's last fallible operation.  The successful commit
     /// then only publishes an already allocated credential.
     pub fn prepare_exec_keyrings(&self) -> Result<Option<Arc<Self>>, SystemError> {
-        if !self.keepcaps && self.thread_keyring.is_none() && self.process_keyring.is_none() {
+        if !self.keepcaps() && self.thread_keyring.is_none() && self.process_keyring.is_none() {
             return Ok(None);
         }
         let mut next = self.clone();
-        next.keepcaps = false;
+        next.securebits.remove(SecureBits::SECBIT_KEEP_CAPS);
         next.thread_keyring = None;
         next.process_keyring = None;
         Ok(Some(Self::try_new_arc(next)?))
+    }
+
+    #[inline]
+    pub fn keepcaps(&self) -> bool {
+        self.securebits.contains(SecureBits::SECBIT_KEEP_CAPS)
+    }
+
+    #[inline]
+    pub fn set_keepcaps_unchecked(&mut self, value: bool) {
+        self.securebits.set(SecureBits::SECBIT_KEEP_CAPS, value);
     }
 
     /// Linux commit_creds() updates the permission owner of an existing
@@ -408,7 +435,7 @@ pub fn ns_capable_setid(ns: &Arc<UserNamespace>, cap: CAPFlags) -> bool {
 /// - uid/gid/euid/egid/fsuid/fsgid **不改变**
 /// - user_ns 指向新的 namespace
 pub fn set_cred_user_ns(cred: &mut Cred, user_ns: Arc<UserNamespace>) {
-    cred.keepcaps = false;
+    cred.securebits = SecureBits::empty();
     cred.cap_inheritable = CAPFlags::CAP_EMPTY_SET;
     cred.cap_permitted = CAPFlags::CAP_FULL_SET;
     cred.cap_effective = CAPFlags::CAP_FULL_SET;

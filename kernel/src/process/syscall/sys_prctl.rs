@@ -49,6 +49,8 @@ enum PrctlOption {
     SetSeccomp = 22,
     CapBsetRead = 23,
     CapBsetDrop = 24,
+    GetSecurebits = 27,
+    SetSecurebits = 28,
 
     SetMm = 35,
 
@@ -234,6 +236,11 @@ impl Syscall for SysPrctl {
                 let new_cred = Cred::new_arc(new_cred);
 
                 current.commit_cred(new_cred)?;
+                Ok(0)
+            }
+            PrctlOption::GetSecurebits => Ok(current.securebits().bits() as usize),
+            PrctlOption::SetSecurebits => {
+                current.set_securebits(arg2)?;
                 Ok(0)
             }
 

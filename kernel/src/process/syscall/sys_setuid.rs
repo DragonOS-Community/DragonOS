@@ -50,7 +50,6 @@ impl Syscall for SysSetUid {
         let new_ruid = new_cred.uid.data();
         let new_euid = new_cred.euid.data();
         let new_suid = new_cred.suid.data();
-        let keepcaps = pcb.keepcaps();
         id_utils::handle_uid_capabilities(
             &mut new_cred,
             id_utils::UidTransition {
@@ -61,7 +60,6 @@ impl Syscall for SysSetUid {
                 new_euid,
                 new_suid,
             },
-            keepcaps,
         );
 
         pcb.commit_cred(Cred::new_arc(new_cred))?;

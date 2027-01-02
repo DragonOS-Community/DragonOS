@@ -89,7 +89,6 @@ impl Syscall for SysSetResUid {
                 new_euid,
                 new_suid,
             },
-            pcb.keepcaps(),
         );
 
         // fsuid 跟随 euid

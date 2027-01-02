@@ -1030,21 +1030,7 @@ impl TmpfsMountData {
                 }
             }
             "size" => {
-                let lower = value.to_lowercase();
-                let (number, multiplier) = if let Some(s) = lower.strip_suffix('g') {
-                    (s, 1u64 << 30)
-                } else if let Some(s) = lower.strip_suffix('m') {
-                    (s, 1u64 << 20)
-                } else if let Some(s) = lower.strip_suffix('k') {
-                    (s, 1u64 << 10)
-                } else {
-                    (lower.as_str(), 1u64)
-                };
-                let bytes = number
-                    .parse::<u64>()
-                    .map_err(|_| SystemError::EINVAL)?
-                    .checked_mul(multiplier)
-                    .ok_or(SystemError::EINVAL)?;
+                let bytes = Self::parse_size(value, Tmpfs::total_ram_bytes())?;
                 self.size_bytes = Some(
                     bytes
                         .checked_add(MMArch::PAGE_SIZE as u64 - 1)
@@ -1055,6 +1041,35 @@ impl TmpfsMountData {
             _ => return Err(SystemError::EINVAL),
         }
         Ok(())
+    }
+
+    fn parse_size(value: &str, total_ram_bytes: u64) -> Result<u64, SystemError> {
+        if let Some(percent_str) = value.strip_suffix('%') {
+            let percent = percent_str
+                .parse::<u64>()
+                .map_err(|_| SystemError::EINVAL)?;
+            let bytes = (total_ram_bytes as u128)
+                .checked_mul(percent as u128)
+                .ok_or(SystemError::EINVAL)?
+                / 100;
+            return u64::try_from(bytes).map_err(|_| SystemError::EINVAL);
+        }
+
+        let lower = value.to_lowercase();
+        let (number, multiplier) = if let Some(s) = lower.strip_suffix('g') {
+            (s, 1u64 << 30)
+        } else if let Some(s) = lower.strip_suffix('m') {
+            (s, 1u64 << 20)
+        } else if let Some(s) = lower.strip_suffix('k') {
+            (s, 1u64 << 10)
+        } else {
+            (lower.as_str(), 1u64)
+        };
+        number
+            .parse::<u64>()
+            .map_err(|_| SystemError::EINVAL)?
+            .checked_mul(multiplier)
+            .ok_or(SystemError::EINVAL)
     }
 
     /// Linux fsparam_u32 uses base 0, unlike Rust's decimal parse().
@@ -1273,9 +1288,14 @@ impl Tmpfs {
         InodeMode::S_IRWXUGO | InodeMode::S_ISVTX
     }
     #[inline]
-    fn default_size_bytes() -> usize {
+    fn total_ram_bytes() -> u64 {
         // 与 /proc/meminfo 一致：从帧分配器获取物理内存总量。
-        let total = unsafe { LockedFrameAllocator.usage() }.total().bytes();
+        unsafe { LockedFrameAllocator.usage() }.total().bytes() as u64
+    }
+
+    #[inline]
+    fn default_size_bytes() -> usize {
+        let total = Self::total_ram_bytes() as usize;
         let half = total / 2;
         half.clamp(TMPFS_DEFAULT_MIN_SIZE_BYTES, TMPFS_DEFAULT_MAX_SIZE_BYTES)
     }

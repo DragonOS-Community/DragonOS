@@ -172,13 +172,11 @@ pub fn open_fs_context(fs_name: &str, cloexec: bool) -> Result<i32, SystemError>
     if !ns_capable(mnt_ns.user_ns(), CAPFlags::CAP_SYS_ADMIN) {
         return Err(SystemError::EPERM);
     }
-    if filesystem_maker(fs_name).is_none() {
-        return Err(SystemError::ENODEV);
-    }
+    let maker = filesystem_maker(fs_name).ok_or(SystemError::ENODEV)?;
 
     let context = Arc::try_new(FsContext {
         fs_type: String::from(fs_name),
-        creation: FsCreationContext::current(),
+        creation: maker.creation_context(),
         state: Mutex::new(FsContextState::new(Phase::CreateParams)),
     })
     .map_err(|_| SystemError::ENOMEM)?;
@@ -617,6 +615,10 @@ impl FsContextInode {
 }
 
 impl IndexNode for FsContextInode {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        Some(crate::filesystem::anon_inode::rw_hint(set))
+    }
+
     fn configure_open_file(&self, _data: &FilePrivateData, behavior: &mut OpenFileBehavior) {
         behavior.mode.remove(FileMode::FMODE_CAN_WRITE);
     }

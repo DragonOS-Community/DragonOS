@@ -408,18 +408,29 @@ pub enum LinkRemovalOutcome {
     LastLink,
 }
 
-/// Canonical-inode coordinator for namespace operations which change link
-/// state. It is deliberately independent from fsnotify mark admission: a
+/// State owned by a canonical inode and shared across all its aliases.
+/// Link mutation is deliberately independent from fsnotify mark admission: a
 /// filesystem may wait for a userspace daemon while holding this lock, while
 /// adding a watch must remain able to proceed.
 #[derive(Debug)]
-pub struct LinkMutationCoordinator {
+pub struct SharedInodeState {
     lock: Mutex<()>,
     known_state: AtomicU8,
+    // Advisory only. No other data is published with the hint.
+    write_hint: AtomicU8,
     revision: AtomicUsize,
 }
 
-impl LinkMutationCoordinator {
+pub(crate) fn atomic_rw_hint(slot: &AtomicU8, set: Option<u8>) -> u8 {
+    if let Some(value) = set {
+        slot.store(value, Ordering::Relaxed);
+        value
+    } else {
+        slot.load(Ordering::Relaxed)
+    }
+}
+
+impl SharedInodeState {
     const UNKNOWN: u8 = 0;
     const LINKED: u8 = 1;
     const ZERO_LINKS: u8 = 2;
@@ -428,6 +439,7 @@ impl LinkMutationCoordinator {
         Self {
             lock: Mutex::new(()),
             known_state: AtomicU8::new(Self::UNKNOWN),
+            write_hint: AtomicU8::new(0),
             revision: AtomicUsize::new(0),
         }
     }
@@ -1673,12 +1685,12 @@ pub trait IndexNode: Any + Sync + Send + Debug + CastFromSync {
         0
     }
 
-    /// Stable coordinator shared by every alias of this canonical inode.
+    /// Stable state shared by every alias of this canonical inode.
     ///
     /// Any filesystem which can create hard links, relink a zero-link inode,
     /// or report `StillLinked` from unlink/rename must override this method.
     /// Single-edge pseudo filesystems may keep the default.
-    fn link_mutation_coordinator(&self) -> Option<&LinkMutationCoordinator> {
+    fn shared_inode_state(&self) -> Option<&SharedInodeState> {
         None
     }
 
@@ -2756,6 +2768,12 @@ pub trait IndexNode: Any + Sync + Send + Debug + CastFromSync {
     ) -> Option<Result<usize, SystemError>> {
         None
     }
+
+    /// In-memory write lifetime shared by all opens of this inode.
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        self.shared_inode_state()
+            .map(|state| atomic_rw_hint(&state.write_hint, set))
+    }
 }
 
 /// Lifetime of a filesystem's pre-MAP_FIXED mmap reservation.  Dropping it
@@ -3496,6 +3514,10 @@ pub struct Metadata {
     /// 文件类型
     pub file_type: FileType,
 
+    /// Volatile hint for pseudo inodes whose metadata is their canonical state.
+    #[builder(default)]
+    pub(crate) write_hint: u8,
+
     /// 权限
     pub mode: InodeMode,
 
@@ -3518,6 +3540,7 @@ pub struct Metadata {
 impl Default for Metadata {
     fn default() -> Self {
         return Self {
+            write_hint: 0,
             dev_id: 0,
             inode_id: InodeId::new(0),
             size: 0,
@@ -3735,6 +3758,15 @@ pub trait FileSystem: Any + Sync + Send + Debug {
         None
     }
 
+    /// Namespace used to match an existing superblock. Namespace-backed
+    /// filesystems may select it from the captured mount context.
+    fn mount_context_user_ns<'a>(
+        &'a self,
+        caller: &'a Arc<crate::process::namespace::user_namespace::UserNamespace>,
+    ) -> &'a Arc<crate::process::namespace::user_namespace::UserNamespace> {
+        caller
+    }
+
     /// Optional owner for a newly created VFS superblock. Bind mounts and
     /// mount-namespace copies reuse the existing superblock state.
     fn mount_owner_user_ns(
@@ -3745,6 +3777,14 @@ pub trait FileSystem: Any + Sync + Send + Debug {
 
     /// Per-filesystem mount view hooks. Pseudo filesystems may override these
     /// without teaching generic inodes about mount policy.
+    fn rw_hint_in_view(
+        &self,
+        inode: &Arc<dyn IndexNode>,
+        set: Option<u8>,
+    ) -> Result<Option<u8>, SystemError> {
+        Ok(inode.rw_hint(set))
+    }
+
     fn find_in_view(
         &self,
         inode: &Arc<dyn IndexNode>,
@@ -4027,6 +4067,9 @@ pub trait MountableFileSystem: FileSystem {
     /// Equivalent to Linux FS_USERNS_MOUNT; opt in only after auditing the
     /// filesystem's superblock ownership and user-namespace invariants.
     const SUPPORTS_USERNS_MOUNT: bool = false;
+
+    /// Only IPC-scoped mounts need to retain the queue root across fsopen.
+    const CAPTURE_MQUEUE_ROOT: bool = false;
     /// Only makers that reject unknown and malformed individual legacy
     /// options may accept fsconfig's flag/string parameter stream.
     const SUPPORTS_FSCONFIG_LEGACY_OPTIONS: bool = false;
@@ -4192,6 +4235,7 @@ macro_rules! register_mountable_fs {
                         <$fs as MountableFileSystem>::SUPPORTS_FSCONFIG_LEGACY_OPTIONS,
                     userns_mount: <$fs as MountableFileSystem>::SUPPORTS_USERNS_MOUNT,
                     requires_dev: <$fs as MountableFileSystem>::REQUIRES_DEV,
+                    capture_mqueue_root: <$fs as MountableFileSystem>::CAPTURE_MQUEUE_ROOT,
                 },
             );
     };
@@ -4206,8 +4250,17 @@ pub struct FsInfo {
 }
 
 impl Metadata {
+    /// Use only when this metadata is the backing store, not a stat snapshot.
+    pub(crate) fn rw_hint(&mut self, set: Option<u8>) -> u8 {
+        if let Some(value) = set {
+            self.write_hint = value;
+        }
+        self.write_hint
+    }
+
     pub fn new(file_type: FileType, mode: InodeMode) -> Self {
         Metadata {
+            write_hint: 0,
             dev_id: 0,
             inode_id: generate_inode_id(),
             size: 0,
@@ -4232,6 +4285,7 @@ pub struct FileSystemMakerCapabilities {
     pub fsconfig_legacy_options: bool,
     pub userns_mount: bool,
     pub requires_dev: bool,
+    pub capture_mqueue_root: bool,
 }
 
 pub struct FileSystemMaker {
@@ -4274,6 +4328,14 @@ impl FileSystemMaker {
 
     pub fn requires_dev(&self) -> bool {
         self.capabilities.requires_dev
+    }
+
+    pub(crate) fn creation_context(&self) -> FsCreationContext {
+        let mut context = FsCreationContext::current();
+        if self.capabilities.capture_mqueue_root {
+            context.mqueue_root = Some(ProcessManager::current_ipcns().mqueue_root.clone());
+        }
+        context
     }
 
     pub fn supports_fsconfig_legacy_options(&self) -> bool {
@@ -4328,6 +4390,8 @@ pub struct FsCreationContext {
     pub cred: Arc<crate::process::Cred>,
     pub pid_ns: Arc<crate::process::namespace::pid_namespace::PidNamespace>,
     pub net_ns: Arc<crate::process::namespace::net_namespace::NetNamespace>,
+    // Capture mqueue identity at fsopen without pinning unrelated SysV resources.
+    pub(crate) mqueue_root: Option<Arc<crate::filesystem::mqueue::MqueueRootState>>,
     pub mnt_ns: Arc<crate::process::namespace::mnt::MntNamespace>,
     pub cgroup_ns: Arc<crate::process::namespace::cgroup_namespace::CgroupNamespace>,
     pub fsconfig_prepared: Option<FsconfigPreparedData>,
@@ -4340,6 +4404,7 @@ impl FsCreationContext {
             cred: ProcessManager::current_cred(),
             pid_ns: pcb.active_pid_ns(),
             net_ns: ProcessManager::current_netns(),
+            mqueue_root: None,
             mnt_ns: ProcessManager::current_mntns(),
             cgroup_ns: pcb.nsproxy().cgroup_ns.clone(),
             fsconfig_prepared: None,

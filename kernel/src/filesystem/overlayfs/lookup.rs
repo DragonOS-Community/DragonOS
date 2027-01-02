@@ -390,7 +390,7 @@ fn same_inode(left: &Arc<dyn IndexNode>, right: &Arc<dyn IndexNode>) -> Result<b
 #[cfg(test)]
 mod dot_lookup_tests {
     use super::*;
-    use crate::filesystem::vfs::LinkMutationCoordinator;
+    use crate::filesystem::vfs::SharedInodeState;
 
     #[test]
     fn dot_keeps_object_identity_without_resolving_an_old_path() {
@@ -399,8 +399,7 @@ mod dot_lookup_tests {
             FileType::Dir,
             None,
             Vec::new(),
-            None,
-            Arc::new(LinkMutationCoordinator::new()),
+            super::super::inode::OverlayIdentity::Inode(Arc::new(SharedInodeState::new())),
             None,
         );
         let weak = Arc::downgrade(&inode);

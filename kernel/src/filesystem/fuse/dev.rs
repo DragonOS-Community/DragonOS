@@ -46,6 +46,7 @@ impl LockedFuseDevInode {
             fs: Weak::default(),
             parent: Weak::default(),
             metadata: Metadata {
+                write_hint: 0,
                 dev_id: 1,
                 inode_id: generate_inode_id(),
                 size: 0,
@@ -115,6 +116,10 @@ impl PollableInode for LockedFuseDevInode {
 }
 
 impl IndexNode for LockedFuseDevInode {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        Some(self.0.lock().metadata.rw_hint(set))
+    }
+
     fn is_stream(&self) -> bool {
         true
     }

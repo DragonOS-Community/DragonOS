@@ -79,6 +79,12 @@ pub(crate) fn socket_super_block() -> SuperBlock {
 struct SockFsRoot;
 
 impl IndexNode for SockFsRoot {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        // This device has a single global inode and synthesizes stat metadata.
+        static HINT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+        Some(crate::filesystem::vfs::atomic_rw_hint(&HINT, set))
+    }
+
     fn read_at(
         &self,
         _offset: usize,

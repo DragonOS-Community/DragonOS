@@ -1,6 +1,7 @@
 use alloc::sync::Arc;
 use system_error::SystemError;
 
+use crate::filesystem::mqueue::MqueueRootState;
 use crate::ipc::sem::SemManager;
 use crate::ipc::shm::ShmManager;
 use crate::libs::{mutex::Mutex, spinlock::SpinLock};
@@ -24,6 +25,9 @@ pub struct IpcNamespace {
     pub shm: Mutex<ShmManager>,
     /// SysV semaphore manager
     pub sem: SpinLock<SemManager>,
+    // The mqueue root survives unmounts, but an open directory should not
+    // keep the namespace's shared memory and semaphore managers alive.
+    pub(crate) mqueue_root: Arc<MqueueRootState>,
 }
 
 impl NamespaceOps for IpcNamespace {
@@ -46,9 +50,11 @@ impl IpcNamespace {
         let sem = SemManager::try_new()?;
         Arc::try_new(Self {
             ns_common: NsCommon::new(level, NamespaceType::Ipc),
-            user_ns,
+            user_ns: user_ns.clone(),
             shm: Mutex::new(shm),
             sem: SpinLock::new(sem),
+            mqueue_root: Arc::try_new(MqueueRootState::new(user_ns))
+                .map_err(|_| SystemError::ENOMEM)?,
         })
         .map_err(|_| SystemError::ENOMEM)
     }

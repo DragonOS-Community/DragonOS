@@ -248,6 +248,7 @@ fn get_next_netns_counter() -> usize {
 pub struct NetNamespace {
     ns_common: NsCommon,
     self_ref: Weak<NetNamespace>,
+    pub(crate) sysfs_view: Mutex<Weak<crate::filesystem::sysfs::SysfsView>>,
     _user_ns: Arc<UserNamespace>,
     router: Arc<Router>,
     /// # 轮询线程控制器
@@ -1649,6 +1650,7 @@ impl NetNamespace {
         let netns = Arc::new_cyclic(|self_ref| Self {
             ns_common: ns_common.clone(),
             self_ref: self_ref.clone(),
+            sysfs_view: Mutex::new(Weak::new()),
             _user_ns: crate::process::namespace::user_namespace::INIT_USER_NAMESPACE.clone(),
             router,
             poller: NetnsPoller::new(self_ref.clone()),
@@ -1720,6 +1722,7 @@ impl NetNamespace {
         let netns = Arc::new_cyclic(|self_ref| Self {
             ns_common: ns_common.clone(),
             self_ref: self_ref.clone(),
+            sysfs_view: Mutex::new(Weak::new()),
             _user_ns: user_ns,
             router,
             poller: NetnsPoller::new(self_ref.clone()),

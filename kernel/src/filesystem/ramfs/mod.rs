@@ -32,8 +32,8 @@ use system_error::SystemError;
 
 use super::vfs::{
     file::FilePrivateData, utils::DName, FileSystem, FsInfo, FsReconfigureRequest, IndexNode,
-    InodeFlags, InodeId, InodeMode, LinkMutationCoordinator, LinkRemovalOutcome, Metadata,
-    MetadataUpdate, RenameOutcome, SetMetadataMask, SpecialNodeData,
+    InodeFlags, InodeId, InodeMode, LinkRemovalOutcome, Metadata, MetadataUpdate, RenameOutcome,
+    SetMetadataMask, SharedInodeState, SpecialNodeData,
 };
 
 use linkme::distributed_slice;
@@ -192,6 +192,7 @@ fn ramfs_insert_whiteout(dir: &mut RamFSInode, name: &DName) -> Result<(), Syste
             children: BTreeMap::new(),
             page_cache: None,
             metadata: Metadata {
+                write_hint: 0,
                 dev_id: 0,
                 inode_id: generate_inode_id(),
                 size: 0,
@@ -213,7 +214,7 @@ fn ramfs_insert_whiteout(dir: &mut RamFSInode, name: &DName) -> Result<(), Syste
             special_node: None,
             name: name.clone(),
         }),
-        LinkMutationCoordinator::new(),
+        SharedInodeState::new(),
         RwSem::new(()),
     ));
     whiteout.0.lock().self_ref = Arc::downgrade(&whiteout);
@@ -223,7 +224,7 @@ fn ramfs_insert_whiteout(dir: &mut RamFSInode, name: &DName) -> Result<(), Syste
 
 /// @brief 内存文件系统的Inode结构体
 #[derive(Debug)]
-pub struct LockedRamFSInode(pub Mutex<RamFSInode>, LinkMutationCoordinator, RwSem<()>);
+pub struct LockedRamFSInode(pub Mutex<RamFSInode>, SharedInodeState, RwSem<()>);
 
 /// @brief 内存文件系统结构体
 #[derive(Debug)]
@@ -308,6 +309,7 @@ impl RamFSInode {
             children: BTreeMap::new(),
             page_cache: None,
             metadata: Metadata {
+                write_hint: 0,
                 dev_id: 0,
                 inode_id: generate_inode_id(),
                 size: 0,
@@ -454,7 +456,7 @@ impl RamFS {
         // 初始化root inode
         let root: Arc<LockedRamFSInode> = Arc::new(LockedRamFSInode(
             Mutex::new(RamFSInode::new()),
-            LinkMutationCoordinator::new(),
+            SharedInodeState::new(),
             RwSem::new(()),
         ));
 
@@ -615,6 +617,7 @@ impl LockedRamFSInode {
                 children: BTreeMap::new(),
                 page_cache: None,
                 metadata: Metadata {
+                    write_hint: 0,
                     dev_id: 0,
                     inode_id: generate_inode_id(),
                     size: 0,
@@ -636,7 +639,7 @@ impl LockedRamFSInode {
                 special_node: None,
                 name: name.clone(),
             }),
-            LinkMutationCoordinator::new(),
+            SharedInodeState::new(),
             RwSem::new(()),
         ))
         .map_err(|_| SystemError::ENOMEM)?;
@@ -681,7 +684,7 @@ impl LockedRamFSInode {
 }
 
 impl IndexNode for LockedRamFSInode {
-    fn link_mutation_coordinator(&self) -> Option<&LinkMutationCoordinator> {
+    fn shared_inode_state(&self) -> Option<&SharedInodeState> {
         Some(&self.1)
     }
 
@@ -1638,6 +1641,7 @@ impl IndexNode for LockedRamFSInode {
                 children: BTreeMap::new(),
                 page_cache: None,
                 metadata: Metadata {
+                    write_hint: 0,
                     dev_id: 0,
                     inode_id: generate_inode_id(),
                     size: 0,
@@ -1659,7 +1663,7 @@ impl IndexNode for LockedRamFSInode {
                 special_node: None,
                 name: filename.clone(),
             }),
-            LinkMutationCoordinator::new(),
+            SharedInodeState::new(),
             RwSem::new(()),
         ));
 

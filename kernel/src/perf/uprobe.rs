@@ -221,6 +221,10 @@ impl UprobePerfCallBack {
 }
 
 impl IndexNode for UprobePerfEvent {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        Some(crate::filesystem::anon_inode::rw_hint(set))
+    }
+
     fn read_at(
         &self,
         _offset: usize,

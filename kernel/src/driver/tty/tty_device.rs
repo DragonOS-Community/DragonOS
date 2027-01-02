@@ -33,9 +33,11 @@ use crate::{
         vfs::{
             fasync::FAsyncItem,
             file::{File, FileFlags},
+            merge_metadata_masked,
             read_buffer::{ReadScratch, MAX_CHUNK},
             utils::DName,
-            FilePrivateData, FileType, IndexNode, InodeMode, Metadata, PollableInode, UserReadMode,
+            FilePrivateData, FileType, IndexNode, InodeMode, Metadata, PollableInode,
+            SetMetadataMask, UserReadMode,
         },
     },
     init::initcall::INITCALL_DEVICE,
@@ -348,6 +350,10 @@ impl PollableInode for TtyDevice {
 }
 
 impl IndexNode for TtyDevice {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        Some(self.inner.write().metadata.rw_hint(set))
+    }
+
     fn open(
         &self,
         mut data: MutexGuard<FilePrivateData>,
@@ -585,9 +591,22 @@ impl IndexNode for TtyDevice {
         &self,
         metadata: &Metadata,
     ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
+        // devpts initializes the device number and block size through this setter.
         let mut guard = self.inner_write();
-        guard.metadata = metadata.clone();
+        guard.metadata = Metadata {
+            write_hint: guard.metadata.write_hint,
+            ..metadata.clone()
+        };
+        Ok(())
+    }
 
+    fn set_metadata_masked(
+        &self,
+        metadata: &Metadata,
+        mask: SetMetadataMask,
+    ) -> Result<(), crate::mm::allocation::MemoryAllocationError> {
+        // Attribute snapshots may predate an independent F_SET_RW_HINT.
+        merge_metadata_masked(&mut self.inner_write().metadata, metadata, mask);
         Ok(())
     }
 
@@ -983,4 +1002,32 @@ pub fn tty_init() -> Result<(), SystemError> {
 
     tty_flush_thread_init();
     return vty_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_attributes_do_not_reset_write_hint() {
+        let tty = TtyDevice::new(
+            "tty".into(),
+            IdTable::new(
+                "tty".into(),
+                Some(DeviceNumber::new(Major::TTYAUX_MAJOR, 0)),
+            ),
+            TtyType::Tty,
+        );
+        let mut snapshot = tty.metadata().unwrap();
+        snapshot.mode = InodeMode::S_IFCHR | InodeMode::S_IRUSR;
+        tty.rw_hint(Some(3));
+        tty.set_metadata_masked(&snapshot, SetMetadataMask::MODE)
+            .unwrap();
+        assert_eq!(tty.rw_hint(None), Some(3));
+        assert_eq!(tty.metadata().unwrap().mode, snapshot.mode);
+        snapshot.raw_dev = DeviceNumber::new(Major::UNIX98_PTY_SLAVE_MAJOR, 1);
+        tty.set_metadata(&snapshot).unwrap();
+        assert_eq!(tty.metadata().unwrap().raw_dev, snapshot.raw_dev);
+        assert_eq!(tty.rw_hint(None), Some(3));
+    }
 }

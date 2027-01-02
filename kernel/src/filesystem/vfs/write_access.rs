@@ -49,7 +49,7 @@ impl InodeWriteGuard {
             inode = mounted.underlying_inode();
         }
         let retention = InodeRetentionGuard::new(inode.clone(), InodeRetentionKind::Operation)?;
-        let key = match inode.link_mutation_coordinator() {
+        let key = match inode.shared_inode_state() {
             Some(coordinator) => InodeIdentity::Coordinator(coordinator as *const _ as usize),
             None => InodeIdentity::SingleInode(Arc::as_ptr(&inode) as *const () as usize),
         };

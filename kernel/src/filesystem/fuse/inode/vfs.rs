@@ -15,8 +15,8 @@ use crate::{
             syscall::RenameFlags,
             utils::DName,
             DirectoryEntry, FilePrivateData, FileSystem, FileType, IndexNode, InodeIdentity,
-            InodeMode, LinkMutationCoordinator, LinkRemovalOutcome, Metadata, OpenFileBehavior,
-            RenameOutcome, SetMetadataMask, XattrMutation, XattrWriteCheck,
+            InodeMode, LinkRemovalOutcome, Metadata, OpenFileBehavior, RenameOutcome,
+            SetMetadataMask, SharedInodeState, XattrMutation, XattrWriteCheck,
         },
     },
     libs::{casting::DowncastArc, mutex::MutexGuard},
@@ -466,8 +466,8 @@ impl FuseNode {
 }
 
 impl IndexNode for FuseNode {
-    fn link_mutation_coordinator(&self) -> Option<&LinkMutationCoordinator> {
-        Some(&self.link_mutation_coordinator)
+    fn shared_inode_state(&self) -> Option<&SharedInodeState> {
+        Some(&self.shared_inode_state)
     }
 
     fn inode_generation(&self) -> u64 {

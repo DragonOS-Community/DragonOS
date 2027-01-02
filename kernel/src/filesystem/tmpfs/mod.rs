@@ -49,9 +49,9 @@ use super::vfs::{
     posix_acl::{self, PosixAcl},
     utils::DName,
     FileSystem, FsCreationContext, FsInfo, FsReconfigureRequest, FsconfigPreparedData, IndexNode,
-    InodeFlags, InodeId, InodeMode, LinkMutationCoordinator, LinkRemovalOutcome, Metadata,
-    MetadataUpdate, OpenFileBehavior, PostWriteSyncPolicy, RenameOutcome, SetMetadataMask,
-    SpecialNodeData, XattrMutation, XattrWriteCheck,
+    InodeFlags, InodeId, InodeMode, LinkRemovalOutcome, Metadata, MetadataUpdate, OpenFileBehavior,
+    PostWriteSyncPolicy, RenameOutcome, SetMetadataMask, SharedInodeState, SpecialNodeData,
+    XattrMutation, XattrWriteCheck,
 };
 
 use linkme::distributed_slice;
@@ -384,6 +384,7 @@ fn tmpfs_prepare_whiteout(
         acl,
         page_cache: None,
         metadata: Metadata {
+            write_hint: 0,
             dev_id: 0,
             inode_id: generate_inode_id(),
             size: 0,
@@ -416,7 +417,7 @@ fn tmpfs_prepare_whiteout(
 pub struct LockedTmpfsInode(
     pub Mutex<TmpfsInode>,
     RwSem<()>,
-    LinkMutationCoordinator,
+    SharedInodeState,
     Option<Mutex<MemfdSeals>>,
     Option<Vec<u8>>,
 );
@@ -717,7 +718,7 @@ impl LockedTmpfsInode {
         Self(
             Mutex::new(inode),
             RwSem::new(()),
-            LinkMutationCoordinator::new(),
+            SharedInodeState::new(),
             seals,
             name,
         )
@@ -953,6 +954,7 @@ impl TmpfsInode {
             acl: TmpfsAcl::default(),
             page_cache: None,
             metadata: Metadata {
+                write_hint: 0,
                 dev_id: 0,
                 inode_id: generate_inode_id(),
                 size: 0,
@@ -1509,6 +1511,7 @@ impl Tmpfs {
                 acl: TmpfsAcl::default(),
                 page_cache: None,
                 metadata: Metadata {
+                    write_hint: 0,
                     dev_id: 0,
                     inode_id,
                     size: size as i64,
@@ -1835,7 +1838,7 @@ impl LockedTmpfsInode {
 }
 
 impl IndexNode for LockedTmpfsInode {
-    fn link_mutation_coordinator(&self) -> Option<&LinkMutationCoordinator> {
+    fn shared_inode_state(&self) -> Option<&SharedInodeState> {
         Some(&self.2)
     }
 
@@ -2701,6 +2704,7 @@ impl IndexNode for LockedTmpfsInode {
             acl,
             page_cache: None,
             metadata: Metadata {
+                write_hint: 0,
                 dev_id: 0,
                 inode_id: generate_inode_id(),
                 size: target.len() as i64,
@@ -2817,6 +2821,7 @@ impl IndexNode for LockedTmpfsInode {
             acl,
             page_cache: None,
             metadata: Metadata {
+                write_hint: 0,
                 dev_id: 0,
                 inode_id: generate_inode_id(),
                 size: 0,
@@ -2900,6 +2905,7 @@ impl IndexNode for LockedTmpfsInode {
             acl,
             page_cache: None,
             metadata: Metadata {
+                write_hint: 0,
                 dev_id: 0,
                 inode_id,
                 size: 0,
@@ -3219,6 +3225,7 @@ impl IndexNode for LockedTmpfsInode {
             acl,
             page_cache: None,
             metadata: Metadata {
+                write_hint: 0,
                 dev_id: 0,
                 inode_id: generate_inode_id(),
                 size: 0,

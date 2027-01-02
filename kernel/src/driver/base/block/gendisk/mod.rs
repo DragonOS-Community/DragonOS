@@ -55,6 +55,7 @@ pub struct GenDisk {
 
     parent: RwLock<Weak<LockedDevFSInode>>,
     fs: RwLock<Weak<DevFS>>,
+    hint: core::sync::atomic::AtomicU8,
     metadata: Metadata,
     /// 对应/dev/下的设备名
     name: DName,
@@ -126,6 +127,7 @@ impl GenDisk {
             device_num,
             parent: RwLock::new(Weak::default()),
             fs: RwLock::new(Weak::default()),
+            hint: core::sync::atomic::AtomicU8::new(0),
             metadata: Metadata::new(
                 crate::filesystem::vfs::FileType::BlockDevice,
                 ptr.devfs_mode(),
@@ -389,6 +391,10 @@ impl GenDisk {
 }
 
 impl IndexNode for GenDisk {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        Some(crate::filesystem::vfs::atomic_rw_hint(&self.hint, set))
+    }
+
     fn write_primary_with_privilege_stage(
         &self,
         offset: usize,

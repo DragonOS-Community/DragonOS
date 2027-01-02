@@ -33,6 +33,7 @@ impl LockedFullInode {
             parent: Weak::default(),
             fs: Weak::default(),
             metadata: Metadata {
+                write_hint: 0,
                 dev_id: 1,
                 inode_id: generate_inode_id(),
                 size: 0,
@@ -91,6 +92,10 @@ impl IndexNode for LockedFullInode {
 
     fn close(&self, _data: MutexGuard<FilePrivateData>) -> Result<(), SystemError> {
         return Ok(());
+    }
+
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        Some(self.0.lock().metadata.rw_hint(set))
     }
 
     fn metadata(&self) -> Result<Metadata, SystemError> {

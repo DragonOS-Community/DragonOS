@@ -28,6 +28,7 @@ impl LockedPipeInode {
         let time = PosixTimeSpec::now();
         Self {
             metadata: SpinLock::new(Metadata {
+                write_hint: 0,
                 dev_id: 0,
                 inode_id: generate_inode_id(),
                 size: 0,
@@ -136,6 +137,10 @@ impl LockedPipeInode {
 }
 
 impl IndexNode for LockedPipeInode {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        Some(self.metadata.lock().rw_hint(set))
+    }
+
     fn fsnotify_watch_count(&self) -> Option<&AtomicUsize> {
         Some(&self.watches)
     }

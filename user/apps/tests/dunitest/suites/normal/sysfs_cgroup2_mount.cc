@@ -6,7 +6,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/mount.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -288,6 +290,46 @@ void expect_root_p1_visibility(int detail_fd) {
 }
 
 }  // namespace
+
+TEST(SysfsCgroup2Mount, AncestorCanMountSysfsForChildNetworkNamespace) {
+    run_in_child("ancestor sysfs mount", [](int detail_fd) {
+        make_private_mount_namespace(detail_fd);
+        int sync[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sync)) child_fail(detail_fd, "socketpair");
+        pid_t pid = fork();
+        if (pid < 0) child_fail(detail_fd, "fork");
+        if (!pid) {
+            close(sync[0]);
+            if (unshare(CLONE_NEWUSER | CLONE_NEWNET)) child_fail(detail_fd, "unshare");
+            char ready = 1;
+            if (write(sync[1], &ready, 1) != 1) child_fail(detail_fd, "notify");
+            // Keep the namespace alive until the parent has opened it.
+            _exit(read(sync[1], &ready, 1) == 0 ? 0 : 1);
+        }
+
+        close(sync[1]);
+        char ready;
+        if (read(sync[0], &ready, 1) != 1) child_fail(detail_fd, "wait for netns");
+        std::string path = "/proc/" + std::to_string(pid) + "/ns/net";
+        int net = open(path.c_str(), O_RDONLY);
+        close(sync[0]);
+        int status;
+        if (waitpid(pid, &status, 0) != pid || status != 0) child_fail(detail_fd, "waitpid");
+        if (net < 0 || setns(net, CLONE_NEWNET)) child_fail(detail_fd, "join netns");
+        close(net);
+
+        // Retain the ancestor user namespace for both mount APIs.
+        mount_sysfs_on_sys(detail_fd);
+        int fs = syscall(SYS_fsopen, "sysfs", 0);
+        if (fs < 0) child_fail(detail_fd, "fsopen");
+        if (syscall(SYS_fsconfig, fs, FSCONFIG_CMD_CREATE, nullptr, nullptr, 0))
+            child_fail(detail_fd, "fsconfig");
+        int tree = syscall(SYS_fsmount, fs, 0, 0);
+        if (tree < 0) child_fail(detail_fd, "fsmount");
+        close(tree);
+        close(fs);
+    });
+}
 
 TEST(SysfsCgroup2Mount, SysfsRemountPreservesKernelMountPoint) {
     run_in_child("SysfsRemountPreservesKernelMountPoint", [](int detail_fd) {

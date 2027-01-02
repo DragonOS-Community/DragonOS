@@ -3805,6 +3805,38 @@ void check_copy_up_directory_identity(bool through_descendant) {
     EXPECT_EQ(0, close(dirfd));
 }
 
+TEST(OverlayFsSemantics, RenamedUpperDirectoryKeepsWriteHintAcrossLayers) {
+    if (geteuid() != 0) {
+        GTEST_SKIP() << "requires mount privileges";
+    }
+    const auto env = make_overlay_env("overlay_dir_hint");
+    ScopedCustomMount cleanup(env.root, "");
+    ASSERT_NO_FATAL_FAILURE(prepare_overlay_env(env));
+    ScopedCustomMount lower("", env.lower);
+    ASSERT_EQ(0, mount("tmpfs", env.lower.c_str(), "tmpfs", 0, nullptr));
+    lower.mounted = true;
+    const auto options =
+        "lowerdir=" + env.lower + ",upperdir=" + env.upper + ",workdir=" + env.work;
+    ScopedCustomMount merged("", env.merged);
+    ASSERT_EQ(0, mount("overlay", env.merged.c_str(), "overlay", 0, options.c_str()));
+    merged.mounted = true;
+    const auto before = join_path(env.merged, "before");
+    const auto after = join_path(env.merged, "after");
+    ASSERT_EQ(0, mkdir(before.c_str(), 0755));
+    int original = open(before.c_str(), O_RDONLY | O_DIRECTORY);
+    ASSERT_GE(original, 0);
+    uint64_t hint = RWH_WRITE_LIFE_LONG;
+    EXPECT_EQ(0, fcntl(original, F_SET_RW_HINT, &hint));
+    EXPECT_EQ(0, rename(before.c_str(), after.c_str()));
+    int reopened = open(after.c_str(), O_RDONLY | O_DIRECTORY);
+    EXPECT_GE(reopened, 0);
+    hint = 0;
+    EXPECT_EQ(0, fcntl(reopened, F_GET_RW_HINT, &hint));
+    EXPECT_EQ(RWH_WRITE_LIFE_LONG, hint);
+    EXPECT_EQ(0, close(reopened));
+    EXPECT_EQ(0, close(original));
+}
+
 TEST(OverlayFsSemantics, OpenDirectoryKeepsIdentityAcrossCopyUpAndLookupEviction) {
     check_copy_up_directory_identity(false);
 }

@@ -38,6 +38,7 @@ impl<S: SymOps + 'static> ProcSym<S> {
     ) -> Arc<Self> {
         let common = {
             let metadata = Metadata {
+                write_hint: 0,
                 dev_id: 0,
                 inode_id: generate_inode_id(),
                 size: 0,
@@ -141,6 +142,8 @@ pub trait SymOps: Sync + Send + Sized + Debug {
 /// 使用 inherit_methods 宏从 common 继承通用方法
 #[inherit_methods(from = "self.common")]
 impl<S: SymOps + 'static> IndexNode for ProcSym<S> {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8>;
+
     fn fs(&self) -> Arc<dyn FileSystem>;
     fn as_any_ref(&self) -> &dyn core::any::Any {
         self

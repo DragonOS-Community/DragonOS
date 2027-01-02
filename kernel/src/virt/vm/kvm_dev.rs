@@ -54,6 +54,7 @@ impl LockedKvmInode {
             fs: Weak::default(),
             parent: Weak::default(),
             metadata: Metadata {
+                write_hint: 0,
                 dev_id: 1,
                 inode_id: generate_inode_id(),
                 size: 0,
@@ -117,6 +118,10 @@ impl DeviceINode for LockedKvmInode {
 }
 
 impl IndexNode for LockedKvmInode {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        Some(self.inner.lock().metadata.rw_hint(set))
+    }
+
     fn open(
         &self,
         _data: crate::libs::mutex::MutexGuard<crate::filesystem::vfs::FilePrivateData>,
@@ -222,6 +227,7 @@ impl KvmInstance {
         Arc::new(Self {
             kvm: vm,
             metadata: Metadata {
+                write_hint: 0,
                 dev_id: 1,
                 inode_id: generate_inode_id(),
                 size: 0,
@@ -244,6 +250,10 @@ impl KvmInstance {
 }
 
 impl IndexNode for KvmInstance {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        Some(crate::filesystem::anon_inode::rw_hint(set))
+    }
+
     fn open(
         &self,
         _data: MutexGuard<crate::filesystem::vfs::FilePrivateData>,
@@ -369,6 +379,7 @@ impl KvmVcpuDev {
         Arc::new(Self {
             vcpu,
             metadata: Metadata {
+                write_hint: 0,
                 dev_id: 1,
                 inode_id: generate_inode_id(),
                 size: 0,
@@ -391,6 +402,10 @@ impl KvmVcpuDev {
 }
 
 impl IndexNode for KvmVcpuDev {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        Some(crate::filesystem::anon_inode::rw_hint(set))
+    }
+
     fn open(
         &self,
         _data: MutexGuard<crate::filesystem::vfs::FilePrivateData>,

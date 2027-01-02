@@ -65,13 +65,10 @@ pub enum FcntlCommand {
     /// Get seals
     GetSeals = F_LINUX_SPECIFIC_BASE + 10,
 
-    /**
-     * Set/Get write life time hints. {GET,SET}_RW_HINT operate on the
-     * underlying inode, while {GET,SET}_FILE_RW_HINT operate only on
-     * the specific file.
-     */
+    // Linux 6.6 stores the hint on the inode.
     GetRwHint = F_LINUX_SPECIFIC_BASE + 11,
     SetRwHint = F_LINUX_SPECIFIC_BASE + 12,
+    // These command numbers remain in the UAPI but are no longer handled.
     GetFileRwHint = F_LINUX_SPECIFIC_BASE + 13,
     SetFileRwHint = F_LINUX_SPECIFIC_BASE + 14,
 }

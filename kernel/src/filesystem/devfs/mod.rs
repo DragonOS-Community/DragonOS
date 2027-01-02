@@ -487,6 +487,7 @@ impl DevFSInode {
             children: BTreeMap::new(),
             kernel_managed: false,
             metadata: Metadata {
+                write_hint: 0,
                 dev_id: 1,
                 inode_id: generate_inode_id(),
                 size: 0,
@@ -744,6 +745,7 @@ impl LockedDevFSInode {
             children: BTreeMap::new(),
             kernel_managed,
             metadata: Metadata {
+                write_hint: 0,
                 dev_id: 0,
                 inode_id: generate_inode_id(),
                 size: initial_data.len() as i64,
@@ -968,6 +970,10 @@ impl IndexNode for LockedDevFSInode {
         );
 
         return Ok(keys);
+    }
+
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        Some(self.0.lock().metadata.rw_hint(set))
     }
 
     fn metadata(&self) -> Result<Metadata, SystemError> {

@@ -105,6 +105,10 @@ impl FileSystem for AnonInodeFs {
 struct AnonInodeRoot;
 
 impl IndexNode for AnonInodeRoot {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        Some(crate::filesystem::anon_inode::rw_hint(set))
+    }
+
     fn read_at(
         &self,
         _offset: usize,
@@ -160,4 +164,11 @@ pub fn anon_inode_path(name: &str) -> String {
     // Linux passes the provider's raw dentry name. Some names deliberately
     // include brackets, while inotify and BPF names do not.
     alloc::format!("anon_inode:{name}")
+}
+
+// All descriptors reporting ANON_INODE_ID share one inode, as in Linux.
+pub(crate) fn rw_hint(set: Option<u8>) -> u8 {
+    use core::sync::atomic::AtomicU8;
+    static HINT: AtomicU8 = AtomicU8::new(0);
+    crate::filesystem::vfs::atomic_rw_hint(&HINT, set)
 }

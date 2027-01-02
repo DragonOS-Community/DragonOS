@@ -205,6 +205,7 @@ impl Ps2MouseDevice {
                     file_type: FileType::CharDevice, // 文件夹，block设备，char设备
                     mode: InodeMode::from_bits_truncate(0o644),
                     flags: InodeFlags::empty(),
+                    write_hint: 0,
                     nlinks: 1,
                     uid: 0,
                     gid: 0,
@@ -623,6 +624,10 @@ impl DeviceINode for Ps2MouseDevice {
 }
 
 impl IndexNode for Ps2MouseDevice {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        Some(self.inner.lock_irqsave().devfs_metadata.rw_hint(set))
+    }
+
     fn open(
         &self,
         _data: MutexGuard<FilePrivateData>,

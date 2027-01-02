@@ -80,6 +80,7 @@ impl Cgroup2Inode {
                 parent: Weak::new(),
                 permissions,
                 metadata: Metadata {
+                    write_hint: 0,
                     size: 0,
                     mode: InodeMode::from_bits_truncate(0o755),
                     uid: 0,
@@ -222,6 +223,7 @@ impl Cgroup2Inode {
                 parent: Weak::new(),
                 permissions,
                 metadata: Metadata {
+                    write_hint: 0,
                     // Like kernfs cgroup files, generated text has zero logical inode size.
                     size: 0,
                     mode: InodeMode::from_bits_truncate(mode as u32),
@@ -971,6 +973,17 @@ impl IndexNode for Cgroup2Inode {
 
     fn regular_file_size(&self) -> Result<Option<i64>, SystemError> {
         Ok(Some(self.inner.lock().metadata.size))
+    }
+
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        let inner = self.inner.lock();
+        if let Some(value) = set {
+            inner.permissions.write().write_hint = value;
+            Some(value)
+        } else {
+            let value = inner.permissions.read().write_hint;
+            Some(value)
+        }
     }
 
     fn metadata(&self) -> Result<Metadata, SystemError> {

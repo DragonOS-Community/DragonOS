@@ -242,6 +242,10 @@ impl BpfPerfEvent {
 }
 
 impl IndexNode for BpfPerfEvent {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        Some(crate::filesystem::anon_inode::rw_hint(set))
+    }
+
     fn mmap(&self, start: usize, len: usize, offset: usize) -> Result<()> {
         self.do_mmap(start, len, offset)
     }

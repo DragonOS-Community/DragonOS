@@ -629,6 +629,7 @@ impl MountableFileSystem for FuseFS {
         let super_block = SuperBlock::new(Magic::FUSE_MAGIC, 4096, 255);
 
         let root_md = Metadata {
+            write_hint: 0,
             dev_id: 0,
             inode_id: InodeId::new(FUSE_ROOT_ID as usize),
             size: 0,

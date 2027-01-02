@@ -50,6 +50,7 @@ impl LockedRandomInode {
             dname: DName::from(name),
             blocking: name == "random",
             metadata: Metadata {
+                write_hint: 0,
                 dev_id: 1,
                 inode_id: generate_inode_id(),
                 size: 0,
@@ -101,6 +102,10 @@ impl IndexNode for LockedRandomInode {
 
     fn close(&self, _data: MutexGuard<FilePrivateData>) -> Result<(), SystemError> {
         Ok(())
+    }
+
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        Some(self.0.lock().metadata.rw_hint(set))
     }
 
     fn metadata(&self) -> Result<Metadata, SystemError> {

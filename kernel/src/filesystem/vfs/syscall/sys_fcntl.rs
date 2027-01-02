@@ -14,6 +14,7 @@ use crate::{
     process::ProcessManager,
     syscall::table::{FormattedSyscallParam, Syscall},
     syscall::user_access::{UserBufferReader, UserBufferWriter},
+    syscall::user_buffer::UserBuffer,
 };
 use alloc::vec::Vec;
 use core::mem::size_of;
@@ -372,6 +373,39 @@ impl SysFcntlHandle {
                 return crate::filesystem::vfs::file::File::recover_io(|| {
                     pipe_inode.set_pipe_size(arg)
                 });
+            }
+            FcntlCommand::GetRwHint
+            | FcntlCommand::SetRwHint
+            | FcntlCommand::GetFileRwHint
+            | FcntlCommand::SetFileRwHint => {
+                let file = ProcessManager::current_pcb()
+                    .fd_table()
+                    .get_file_by_fd(fd)
+                    .ok_or(SystemError::EBADF)?;
+                if file.flags().contains(FileFlags::O_PATH) {
+                    return Err(SystemError::EBADF);
+                }
+                if matches!(
+                    cmd,
+                    FcntlCommand::GetFileRwHint | FcntlCommand::SetFileRwHint
+                ) {
+                    return Err(SystemError::EINVAL);
+                }
+                let mut buf = UserBuffer::new_protected(arg as *mut u64, size_of::<u64>(), true)?;
+                if cmd == FcntlCommand::GetRwHint {
+                    let hint = file.rw_hint(None)?.unwrap_or(0);
+                    buf.write_one(0, &u64::from(hint))?;
+                } else {
+                    let hint = buf.read_one::<u64>(0)?;
+                    // RWH_WRITE_LIFE_NOT_SET through RWH_WRITE_LIFE_EXTREME.
+                    if hint > 5 {
+                        return Err(SystemError::EINVAL);
+                    }
+                    if file.rw_hint(Some(hint as u8))?.is_none() && hint != 0 {
+                        return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
+                    }
+                }
+                Ok(0)
             }
             FcntlCommand::GetSeals | FcntlCommand::AddSeals => {
                 let binding = ProcessManager::current_pcb().fd_table();

@@ -1856,7 +1856,7 @@ impl Ext4FileSystem {
                 size_lock: RwSem::new(()),
                 size_change_lock: RwSem::new(()),
                 namespace_lock: RwSem::new(0),
-                link_mutation_coordinator: vfs::LinkMutationCoordinator::new(),
+                shared_inode_state: vfs::SharedInodeState::new(),
                 lifecycle: Ext4InodeLifecycle::new(),
                 retention: vfs::InodeRetentionState::new(),
                 pending_reclaim: SpinLock::new(None),

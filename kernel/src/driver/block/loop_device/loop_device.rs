@@ -137,6 +137,7 @@ enum LoopQuiesceOwner {
 
 /// Loop 设备内部状态
 pub struct LoopDeviceInner {
+    write_hint: u8,
     pub device_number: DeviceNumber,
     state: LoopState,
     pub backing_file: Option<Arc<File>>,
@@ -279,6 +280,7 @@ impl LoopDevice {
             id,
             minor,
             inner: SpinLock::new(LoopDeviceInner {
+                write_hint: 0,
                 backing_file: None,
                 file_size: 0,
                 device_number: DeviceNumber::new(Major::LOOP_MAJOR, minor),
@@ -1232,6 +1234,14 @@ impl KObject for LoopDevice {
 }
 
 impl IndexNode for LoopDevice {
+    fn rw_hint(&self, set: Option<u8>) -> Option<u8> {
+        let mut inner = self.inner();
+        if let Some(value) = set {
+            inner.write_hint = value;
+        }
+        Some(inner.write_hint)
+    }
+
     fn fs(&self) -> Arc<dyn crate::filesystem::vfs::FileSystem> {
         // 设备通常通过 DevFS 的包装 inode 访问；这里返回其所在的文件系统。
         // 优先使用 devfs 注册时注入的 Weak<DevFS>，避免在正常路径上做路径查找。
@@ -1302,6 +1312,7 @@ impl IndexNode for LoopDevice {
 
         let file_metadata = backing_file.inode().metadata()?;
         let metadata = Metadata {
+            write_hint: 0,
             dev_id: 0,
             inode_id: InodeId::new(0),
             size: file_size as i64,

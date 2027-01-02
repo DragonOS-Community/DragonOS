@@ -408,18 +408,20 @@ pub enum LinkRemovalOutcome {
     LastLink,
 }
 
-/// Canonical-inode coordinator for namespace operations which change link
-/// state. It is deliberately independent from fsnotify mark admission: a
+/// State owned by a canonical inode and shared across all its aliases.
+/// Link mutation is deliberately independent from fsnotify mark admission: a
 /// filesystem may wait for a userspace daemon while holding this lock, while
 /// adding a watch must remain able to proceed.
 #[derive(Debug)]
-pub struct LinkMutationCoordinator {
+pub struct SharedInodeState {
     lock: Mutex<()>,
     known_state: AtomicU8,
+    // Advisory only. No other data is published with the hint.
+    write_hint: AtomicU8,
     revision: AtomicUsize,
 }
 
-impl LinkMutationCoordinator {
+impl SharedInodeState {
     const UNKNOWN: u8 = 0;
     const LINKED: u8 = 1;
     const ZERO_LINKS: u8 = 2;
@@ -428,6 +430,7 @@ impl LinkMutationCoordinator {
         Self {
             lock: Mutex::new(()),
             known_state: AtomicU8::new(Self::UNKNOWN),
+            write_hint: AtomicU8::new(0),
             revision: AtomicUsize::new(0),
         }
     }
@@ -1673,12 +1676,17 @@ pub trait IndexNode: Any + Sync + Send + Debug + CastFromSync {
         0
     }
 
-    /// Stable coordinator shared by every alias of this canonical inode.
+    /// In-memory write lifetime shared by all opens of this inode.
+    fn write_hint(&self) -> Option<&AtomicU8> {
+        self.shared_inode_state().map(|state| &state.write_hint)
+    }
+
+    /// Stable state shared by every alias of this canonical inode.
     ///
     /// Any filesystem which can create hard links, relink a zero-link inode,
     /// or report `StillLinked` from unlink/rename must override this method.
     /// Single-edge pseudo filesystems may keep the default.
-    fn link_mutation_coordinator(&self) -> Option<&LinkMutationCoordinator> {
+    fn shared_inode_state(&self) -> Option<&SharedInodeState> {
         None
     }
 

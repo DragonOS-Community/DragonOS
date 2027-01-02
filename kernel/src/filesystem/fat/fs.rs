@@ -53,8 +53,8 @@ use crate::{
     filesystem::vfs::{
         file::{FileFlags, FilePrivateData},
         vcore::generate_inode_id,
-        FileSystem, FileType, IndexNode, InodeFlags, InodeId, InodeMode, LinkMutationCoordinator,
-        LinkRemovalOutcome, Metadata, RenameOutcome, SetMetadataMask,
+        FileSystem, FileType, IndexNode, InodeFlags, InodeId, InodeMode, LinkRemovalOutcome,
+        Metadata, RenameOutcome, SetMetadataMask, SharedInodeState,
     },
     libs::{
         mutex::{Mutex, MutexGuard},
@@ -174,7 +174,7 @@ pub struct FATFileSystem {
 pub struct LockedFATInode(
     Mutex<FATInode>,
     RwSem<()>,
-    LinkMutationCoordinator,
+    SharedInodeState,
     FATInodeLifetime,
 );
 
@@ -508,7 +508,7 @@ impl LockedFATInode {
                 page_cache: None,
             }),
             RwSem::new(()),
-            LinkMutationCoordinator::new(),
+            SharedInodeState::new(),
             FATInodeLifetime::default(),
         ));
 
@@ -1231,7 +1231,7 @@ impl FATFileSystem {
                 page_cache: None,
             }),
             RwSem::new(()),
-            LinkMutationCoordinator::new(),
+            SharedInodeState::new(),
             FATInodeLifetime::default(),
         ));
 
@@ -2392,7 +2392,7 @@ impl IndexNode for LockedFATInode {
         self.schedule_reclaim();
     }
 
-    fn link_mutation_coordinator(&self) -> Option<&LinkMutationCoordinator> {
+    fn shared_inode_state(&self) -> Option<&SharedInodeState> {
         Some(&self.2)
     }
 

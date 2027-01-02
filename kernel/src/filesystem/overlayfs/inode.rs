@@ -13,8 +13,8 @@ use crate::filesystem::vfs::syscall::RenameFlags;
 use crate::filesystem::vfs::utils::DName;
 use crate::filesystem::vfs::{
     self, inode_lifecycle::InodeRetentionGuard, DirectoryEntry, FileSystem, FileType, IndexNode,
-    InodeId, InodeRetentionKind, LinkMutationCoordinator, Metadata, OpenFileBehavior,
-    PostWriteSyncPolicy, SetMetadataMask,
+    InodeId, InodeRetentionKind, Metadata, OpenFileBehavior, PostWriteSyncPolicy, SetMetadataMask,
+    SharedInodeState,
 };
 use crate::libs::casting::DowncastArc;
 use crate::libs::{
@@ -84,7 +84,7 @@ pub struct OvlInode {
     pub(super) backing_retentions: Mutex<Vec<InodeRetentionGuard>>,
     origin: Mutex<OriginState>,
     pub(super) content_privilege_lock: Mutex<()>,
-    link_mutation_coordinator: Arc<LinkMutationCoordinator>,
+    shared_inode_state: Arc<SharedInodeState>,
     /// Lazy overlay-visible link fact. Lookup records only the already-known
     /// identity/count seed; the shared heap object is created on the first
     /// lower-origin link-count mutation.
@@ -352,7 +352,7 @@ impl OvlInode {
         upper: Option<Arc<dyn IndexNode>>,
         lower_inodes: Vec<Arc<dyn IndexNode>>,
         directory: Option<DirectoryInfo>,
-        link_mutation_coordinator: Arc<LinkMutationCoordinator>,
+        shared_inode_state: Arc<SharedInodeState>,
         fifo: Option<Arc<crate::ipc::pipe::LockedPipeInode>>,
     ) -> Arc<Self> {
         let backing_retentions = upper
@@ -372,7 +372,7 @@ impl OvlInode {
             backing_retentions: Mutex::new(backing_retentions),
             origin: Mutex::new(OriginState::Unchecked),
             content_privilege_lock: Mutex::new(()),
-            link_mutation_coordinator,
+            shared_inode_state,
             link_state: Mutex::new(OvlLinkStateSlot::Unseeded),
             directory,
             oe: Arc::new(OvlEntry::new()),
@@ -660,8 +660,8 @@ impl OvlInode {
 }
 
 impl IndexNode for OvlInode {
-    fn link_mutation_coordinator(&self) -> Option<&LinkMutationCoordinator> {
-        Some(self.link_mutation_coordinator.as_ref())
+    fn shared_inode_state(&self) -> Option<&SharedInodeState> {
+        Some(self.shared_inode_state.as_ref())
     }
 
     fn configure_open_file(&self, _data: &FilePrivateData, behavior: &mut OpenFileBehavior) {

@@ -4,7 +4,7 @@ use super::*;
 use alloc::{string::String, sync::Arc};
 use core::{
     any::Any,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
 };
 use system_error::SystemError;
 
@@ -20,6 +20,7 @@ pub struct LockedPipeInode {
     metadata_transaction: Mutex<()>,
     active: Mutex<Option<Active>>,
     fifo: AtomicBool,
+    write_hint: AtomicU8,
     watches: AtomicUsize,
 }
 
@@ -48,6 +49,7 @@ impl LockedPipeInode {
             active: Mutex::new(None),
             metadata_transaction: Mutex::new(()),
             fifo: AtomicBool::new(fifo),
+            write_hint: AtomicU8::new(0),
             watches: AtomicUsize::new(0),
         }
     }
@@ -136,6 +138,10 @@ impl LockedPipeInode {
 }
 
 impl IndexNode for LockedPipeInode {
+    fn write_hint(&self) -> Option<&AtomicU8> {
+        Some(&self.write_hint)
+    }
+
     fn fsnotify_watch_count(&self) -> Option<&AtomicUsize> {
         Some(&self.watches)
     }

@@ -95,7 +95,7 @@ fn as_mount(inode: &dyn IndexNode) -> Option<&MountFSInode> {
     (inode as &dyn core::any::Any).downcast_ref::<MountFSInode>()
 }
 
-fn canonical_inode_for_file_lock(mut inode: &Arc<dyn IndexNode>) -> &Arc<dyn IndexNode> {
+fn canonical_inode_ref(mut inode: &Arc<dyn IndexNode>) -> &Arc<dyn IndexNode> {
     while let Some(mounted) = as_mount(inode.as_ref()) {
         inode = mounted.underlying_inode_ref();
     }
@@ -1656,7 +1656,7 @@ impl File {
         // Mounts can project a different device number. POSIX locks use the
         // underlying identity even when the mapped identity differs.
         let mapped_file_identity = (metadata.dev_id, metadata.inode_id);
-        let canonical_inode = canonical_inode_for_file_lock(&inode);
+        let canonical_inode = canonical_inode_ref(&inode);
         let posix_lock_key = if Arc::ptr_eq(canonical_inode, &inode) {
             mapped_file_identity
         } else if let Some(id) = (!cache_only)
@@ -3647,6 +3647,11 @@ impl File {
     #[inline]
     pub(crate) fn inode_ref(&self) -> &dyn IndexNode {
         self.inode.as_ref()
+    }
+
+    pub(crate) fn write_hint(&self) -> Option<&core::sync::atomic::AtomicU8> {
+        let inode = self.fsnotify_path_inode.as_ref().unwrap_or(&self.inode);
+        canonical_inode_ref(inode).write_hint()
     }
 
     /// Inode selected by the pathname that opened this file. Special-file I/O

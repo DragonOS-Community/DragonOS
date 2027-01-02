@@ -20,7 +20,7 @@ use crate::{
         page_cache::PageCache,
         vfs::{
             lookup_names::LookupNames, FileType, InodeFlags, InodeId, InodeMode,
-            LinkMutationCoordinator, LinkRemovalOutcome, Metadata,
+            LinkRemovalOutcome, Metadata, SharedInodeState,
         },
     },
     libs::{
@@ -347,7 +347,7 @@ pub struct FuseNode {
     /// copy each userspace chunk before entering mapping exclusion, while
     /// retaining this gate across the complete operation.
     setattr_lock: Mutex<()>,
-    link_mutation_coordinator: LinkMutationCoordinator,
+    shared_inode_state: SharedInodeState,
     /// Version chain produced while short READ replies from one metadata
     /// snapshot monotonically converge on the lowest observed EOF.
     short_read_source_attr_version: AtomicU64,
@@ -463,7 +463,7 @@ impl FuseNode {
             cached_metadata_deadline_ticks: AtomicU64::new(if has_cached { u64::MAX } else { 0 }),
             attr_version: AtomicU64::new(initial_attr_epoch),
             setattr_lock: Mutex::new(()),
-            link_mutation_coordinator: LinkMutationCoordinator::new(),
+            shared_inode_state: SharedInodeState::new(),
             short_read_source_attr_version: AtomicU64::new(0),
             short_read_chain_attr_version: AtomicU64::new(0),
             pending_short_read_eof: AtomicU64::new(u64::MAX),

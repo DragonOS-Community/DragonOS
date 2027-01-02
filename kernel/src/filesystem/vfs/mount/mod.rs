@@ -1349,7 +1349,7 @@ impl SuperBlockState {
         // hard-link name. Prefer the canonical inode's mutation fact. Before
         // the first mutation, validate the cold metadata sample against its
         // revision without taking the coordinator across filesystem/FUSE I/O.
-        let coordinator = dentry.inode.link_mutation_coordinator();
+        let coordinator = dentry.inode.shared_inode_state();
         let fallback_epoch =
             self.fsnotify_link_epoch(dentry.registry_child, dentry.registry_generation);
         let object = loop {
@@ -4622,7 +4622,7 @@ impl MountFSInode {
                 .super_block_state
                 .fsnotify_object_state(child_inode, child_generation),
         };
-        let coordinator = inner.link_mutation_coordinator();
+        let coordinator = inner.shared_inode_state();
         let _link_mutation = coordinator.map(|coordinator| coordinator.lock());
         let outcome =
             self.dentry
@@ -4744,7 +4744,7 @@ impl MountFSInode {
                 .super_block_state
                 .fsnotify_object_state(child_inode, child_generation),
         };
-        let coordinator = inner.link_mutation_coordinator();
+        let coordinator = inner.shared_inode_state();
         let _link_mutation = coordinator.map(|coordinator| coordinator.lock());
         self.dentry
             .inode
@@ -4838,7 +4838,7 @@ impl MountFSInode {
                 .super_block_state
                 .existing_dentry_fsnotify_state(&inode.dentry)
         });
-        let coordinator = other_inner.link_mutation_coordinator();
+        let coordinator = other_inner.shared_inode_state();
         let _link_mutation = coordinator.map(|coordinator| coordinator.lock());
         let source_metadata = other.metadata()?;
         if source_metadata.uid == u32::MAX as usize || source_metadata.gid == u32::MAX as usize {
@@ -5073,7 +5073,7 @@ impl MountFSInode {
                 };
                 let coordinator = target_child_inode
                     .as_ref()
-                    .and_then(|inode| inode.link_mutation_coordinator());
+                    .and_then(|inode| inode.shared_inode_state());
                 let _link_mutation = coordinator.map(|coordinator| coordinator.lock());
                 let operation = self.op_context();
                 let outcome = self.dentry.inode.move_to_with_inode_context(
@@ -5832,7 +5832,7 @@ impl MountFSInode {
         // for this delete lock. Reconcile that fact before publishing a new
         // mark so an old committed epoch cannot immediately retire a watch on
         // an inode which has already been relinked.
-        if let Some(coordinator) = self.dentry.inode.link_mutation_coordinator() {
+        if let Some(coordinator) = self.dentry.inode.shared_inode_state() {
             let (revision, zero_links) = coordinator.snapshot();
             match zero_links {
                 Some(true) => {

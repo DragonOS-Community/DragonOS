@@ -10,8 +10,8 @@ use crate::filesystem::vfs::{
     utils::{user_resolved_start_at, ResolvedPath},
     vcore::generate_inode_id,
     FileSystem, FileSystemMakerData, FileType, FsCreationContext, FsInfo, FsReconfigureRequest,
-    FsconfigPreparedData, IndexNode, InodeId, LinkMutationCoordinator, MountableFileSystem,
-    SuperBlock, VFS_MAX_FOLLOW_SYMLINK_TIMES,
+    FsconfigPreparedData, IndexNode, InodeId, MountableFileSystem, SharedInodeState, SuperBlock,
+    VFS_MAX_FOLLOW_SYMLINK_TIMES,
 };
 use crate::libs::{casting::DowncastArc, mutex::Mutex};
 use crate::process::{Cred, ProcessManager};
@@ -223,7 +223,7 @@ struct OvlInodeCache {
 /// Keeping FIFO identity here also survives copy-up and hardlink aliases.
 #[derive(Debug)]
 struct OvlInodeOwners {
-    coordinator: Weak<LinkMutationCoordinator>,
+    coordinator: Weak<SharedInodeState>,
     fifo: Weak<crate::ipc::pipe::LockedPipeInode>,
 }
 
@@ -250,7 +250,7 @@ impl OvlLinkStateCache {
         file_type: FileType,
     ) -> Result<
         (
-            Arc<LinkMutationCoordinator>,
+            Arc<SharedInodeState>,
             Option<Arc<crate::ipc::pipe::LockedPipeInode>>,
         ),
         SystemError,
@@ -277,8 +277,7 @@ impl OvlLinkStateCache {
         self.inode_owners
             .try_reserve(1)
             .map_err(|_| SystemError::ENOMEM)?;
-        let coordinator =
-            Arc::try_new(LinkMutationCoordinator::new()).map_err(|_| SystemError::ENOMEM)?;
+        let coordinator = Arc::try_new(SharedInodeState::new()).map_err(|_| SystemError::ENOMEM)?;
         self.inode_owners.insert(
             identity,
             OvlInodeOwners {
@@ -766,8 +765,7 @@ impl OverlayFS {
                         .lock()
                         .intern_inode_owners(identity, file_type)?,
                     _ => (
-                        Arc::try_new(LinkMutationCoordinator::new())
-                            .map_err(|_| SystemError::ENOMEM)?,
+                        Arc::try_new(SharedInodeState::new()).map_err(|_| SystemError::ENOMEM)?,
                         None,
                     ),
                 };
@@ -1228,8 +1226,7 @@ impl MountableFileSystem for OverlayFS {
                         Some(inode.clone()),
                         Vec::new(),
                         None,
-                        Arc::try_new(LinkMutationCoordinator::new())
-                            .map_err(|_| SystemError::ENOMEM)?,
+                        Arc::try_new(SharedInodeState::new()).map_err(|_| SystemError::ENOMEM)?,
                         None,
                     ),
                     index: 0,
@@ -1285,8 +1282,7 @@ impl MountableFileSystem for OverlayFS {
                         None,
                         vec![lower.inode.clone()],
                         None,
-                        Arc::try_new(LinkMutationCoordinator::new())
-                            .map_err(|_| SystemError::ENOMEM)?,
+                        Arc::try_new(SharedInodeState::new()).map_err(|_| SystemError::ENOMEM)?,
                         None,
                     ),
                     index: (i + 1) as u32,
@@ -1374,7 +1370,7 @@ impl MountableFileSystem for OverlayFS {
                 inode_id: (!samefs).then(generate_inode_id),
                 state: root_state,
             }),
-            Arc::try_new(LinkMutationCoordinator::new()).map_err(|_| SystemError::ENOMEM)?,
+            Arc::try_new(SharedInodeState::new()).map_err(|_| SystemError::ENOMEM)?,
             None,
         );
 

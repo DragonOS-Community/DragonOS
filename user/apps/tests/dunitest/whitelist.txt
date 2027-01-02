@@ -31,6 +31,7 @@ normal/fat_table_durability
 normal/fallocate_semantics
 normal/syncfs_semantics
 normal/fcntl_lock
+normal/fcntl_rw_hint
 normal/fcntl_signal
 normal/epoll_timeout_budget
 normal/epoll_ctl_wait_concurrency

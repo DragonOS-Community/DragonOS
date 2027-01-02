@@ -14,9 +14,10 @@ use crate::{
     process::ProcessManager,
     syscall::table::{FormattedSyscallParam, Syscall},
     syscall::user_access::{UserBufferReader, UserBufferWriter},
+    syscall::user_buffer::UserBuffer,
 };
 use alloc::vec::Vec;
-use core::mem::size_of;
+use core::{mem::size_of, sync::atomic::Ordering};
 use log::warn;
 use num_traits::FromPrimitive;
 use system_error::SystemError;
@@ -372,6 +373,41 @@ impl SysFcntlHandle {
                 return crate::filesystem::vfs::file::File::recover_io(|| {
                     pipe_inode.set_pipe_size(arg)
                 });
+            }
+            FcntlCommand::GetRwHint
+            | FcntlCommand::SetRwHint
+            | FcntlCommand::GetFileRwHint
+            | FcntlCommand::SetFileRwHint => {
+                let file = ProcessManager::current_pcb()
+                    .fd_table()
+                    .get_file_by_fd(fd)
+                    .ok_or(SystemError::EBADF)?;
+                if file.flags().contains(FileFlags::O_PATH) {
+                    return Err(SystemError::EBADF);
+                }
+                if matches!(
+                    cmd,
+                    FcntlCommand::GetFileRwHint | FcntlCommand::SetFileRwHint
+                ) {
+                    return Err(SystemError::EINVAL);
+                }
+                let mut buf = UserBuffer::new_protected(arg as *mut u64, size_of::<u64>(), true)?;
+                if cmd == FcntlCommand::GetRwHint {
+                    let hint = file.write_hint().map_or(0, |v| v.load(Ordering::Relaxed));
+                    buf.write_one(0, &u64::from(hint))?;
+                } else {
+                    let hint = buf.read_one::<u64>(0)?;
+                    // RWH_WRITE_LIFE_NOT_SET through RWH_WRITE_LIFE_EXTREME.
+                    if hint > 5 {
+                        return Err(SystemError::EINVAL);
+                    }
+                    if let Some(slot) = file.write_hint() {
+                        slot.store(hint as u8, Ordering::Relaxed);
+                    } else if hint != 0 {
+                        return Err(SystemError::EOPNOTSUPP_OR_ENOTSUP);
+                    }
+                }
+                Ok(0)
             }
             FcntlCommand::GetSeals | FcntlCommand::AddSeals => {
                 let binding = ProcessManager::current_pcb().fd_table();

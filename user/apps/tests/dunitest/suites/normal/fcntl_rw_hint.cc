@@ -1,0 +1,91 @@
+#include <gtest/gtest.h>
+
+#include <cerrno>
+#include <cstdint>
+#include <cstdlib>
+#include <fcntl.h>
+#include <string>
+#include <unistd.h>
+
+namespace {
+
+class WriteLifetimeHint : public testing::Test {
+ protected:
+  void SetUp() override {
+    fd = mkstemp(path);
+    ASSERT_GE(fd, 0);
+  }
+
+  void TearDown() override {
+    if (other >= 0) close(other);
+    if (fd >= 0) {
+      close(fd);
+      unlink(path);
+    }
+  }
+
+  void ExpectHint(int file, uint64_t expected) {
+    uint64_t hint = UINT64_MAX;
+    ASSERT_EQ(0, fcntl(file, F_GET_RW_HINT, &hint));
+    EXPECT_EQ(expected, hint);
+  }
+
+  char path[sizeof("/tmp/dunitest_hint_XXXXXX")] = "/tmp/dunitest_hint_XXXXXX";
+  int fd = -1;
+  int other = -1;
+};
+
+TEST_F(WriteLifetimeHint, SharesAcrossIndependentOpensAndClears) {
+  const std::string alias = std::string(path) + ".alias";
+  ASSERT_EQ(0, link(path, alias.c_str()));
+  other = open(alias.c_str(), O_RDONLY);
+  ASSERT_EQ(0, unlink(alias.c_str()));
+  ASSERT_GE(other, 0);
+  ExpectHint(fd, 0);
+  uint64_t hint = RWH_WRITE_LIFE_EXTREME;
+  ASSERT_EQ(0, fcntl(other, F_SET_RW_HINT, &hint));
+  ExpectHint(fd, hint);
+  hint = RWH_WRITE_LIFE_NOT_SET;
+  ASSERT_EQ(0, fcntl(fd, F_SET_RW_HINT, &hint));
+  ExpectHint(other, 0);
+}
+
+TEST_F(WriteLifetimeHint, RejectsInvalidValuesWithoutChangingState) {
+  uint64_t hint = RWH_WRITE_LIFE_SHORT;
+  ASSERT_EQ(0, fcntl(fd, F_SET_RW_HINT, &hint));
+  for (uint64_t invalid : {6ULL, (1ULL << 32) + RWH_WRITE_LIFE_SHORT}) {
+    EXPECT_EQ(-1, fcntl(fd, F_SET_RW_HINT, &invalid));
+    EXPECT_EQ(EINVAL, errno);
+  }
+  ExpectHint(fd, hint);
+}
+
+TEST_F(WriteLifetimeHint, ChecksDescriptorBeforeCommandAndBuffer) {
+  other = open(path, O_PATH);
+  ASSERT_GE(other, 0);
+  for (int cmd : {F_GET_RW_HINT, F_SET_RW_HINT, F_GET_FILE_RW_HINT, F_SET_FILE_RW_HINT}) {
+    EXPECT_EQ(-1, fcntl(other, cmd, nullptr));
+    EXPECT_EQ(EBADF, errno);
+    EXPECT_EQ(-1, fcntl(fd, cmd, nullptr));
+    EXPECT_EQ(cmd == F_GET_RW_HINT || cmd == F_SET_RW_HINT ? EFAULT : EINVAL, errno);
+  }
+}
+
+TEST(FcntlPipeHint, SharedByBothEnds) {
+  int ends[2];
+  ASSERT_EQ(0, pipe(ends));
+  uint64_t hint = RWH_WRITE_LIFE_LONG;
+  EXPECT_EQ(0, fcntl(ends[1], F_SET_RW_HINT, &hint));
+  hint = 0;
+  EXPECT_EQ(0, fcntl(ends[0], F_GET_RW_HINT, &hint));
+  EXPECT_EQ(RWH_WRITE_LIFE_LONG, hint);
+  close(ends[0]);
+  close(ends[1]);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  testing::InitGoogleTest(&argc, argv);
+  return RUN_ALL_TESTS();
+}

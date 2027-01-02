@@ -24,8 +24,8 @@ use crate::{
         },
         vfs::{
             self, syscall::RenameFlags, utils::DName, vcore::generate_inode_id, FilePrivateData,
-            IndexNode, InodeFlags, InodeId, InodeMode, InodeRetentionState,
-            LinkMutationCoordinator, SetMetadataMask, SpecialNodeData, XattrFlags,
+            IndexNode, InodeFlags, InodeId, InodeMode, InodeRetentionState, SetMetadataMask,
+            SharedInodeState, SpecialNodeData, XattrFlags,
         },
     },
     ipc::pipe::LockedPipeInode,
@@ -1289,7 +1289,7 @@ pub struct LockedExt4Inode {
     /// Concurrent writers share the read side, xattr setters take it exclusively.
     pub(super) write_capability_absent: AtomicBool,
     pub(super) namespace_lock: RwSem<u64>,
-    pub(super) link_mutation_coordinator: LinkMutationCoordinator,
+    pub(super) shared_inode_state: SharedInodeState,
     pub(super) lifecycle: Arc<Ext4InodeLifecycle>,
     pub(super) retention: InodeRetentionState,
     pub(super) pending_reclaim: SpinLock<Option<another_ext4::InodeReclaimHandle>>,
@@ -2979,8 +2979,8 @@ impl IndexNode for LockedExt4Inode {
         }
     }
 
-    fn link_mutation_coordinator(&self) -> Option<&LinkMutationCoordinator> {
-        Some(&self.link_mutation_coordinator)
+    fn shared_inode_state(&self) -> Option<&SharedInodeState> {
+        Some(&self.shared_inode_state)
     }
 
     fn append_lock_fs(&self) -> Option<Arc<dyn vfs::FileSystem>> {
@@ -7742,7 +7742,7 @@ impl LockedExt4Inode {
             size_change_lock: RwSem::new(()),
             write_capability_absent: AtomicBool::new(false),
             namespace_lock: RwSem::new(0),
-            link_mutation_coordinator: LinkMutationCoordinator::new(),
+            shared_inode_state: SharedInodeState::new(),
             lifecycle,
             retention: InodeRetentionState::new(),
             pending_reclaim: SpinLock::new(None),

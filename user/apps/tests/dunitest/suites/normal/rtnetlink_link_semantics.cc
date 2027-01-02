@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -28,6 +29,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 
 namespace {
 
@@ -1550,6 +1552,53 @@ TEST(SysfsUevent, UntaggedEventsReachOnlyInitialUserNamespaceOwnedNetworks) {
         GTEST_SKIP() << "host cannot create the required network namespaces or write sysfs";
     }
     EXPECT_EQ(result, 0);
+}
+
+TEST(SysfsUevent, NetworkReplaySurvivesConcurrentListenerClose) {
+    FdGuard net(open("/sys/class/net/lo/uevent", O_WRONLY | O_CLOEXEC));
+    if (net.Get() < 0 && !IsDragonOS() && (errno == EROFS || errno == EACCES || errno == EPERM)) {
+        GTEST_SKIP() << "host does not allow sysfs event writes";
+    }
+    ASSERT_GE(net.Get(), 0) << strerror(errno);
+    FdGuard listener(OpenUeventSocket());
+    ASSERT_GE(listener.Get(), 0) << strerror(errno);
+
+    // Closing a socket after the multicast snapshot must not fail the write
+    // or prevent delivery to a listener that remains bound.
+    std::atomic<bool> started{false};
+    int bind_error = 0;
+    std::thread churn([&] {
+        for (int i = 0; i < 512; ++i) {
+            FdGuard transient(OpenUeventSocket());
+            started.store(true);
+            if (transient.Get() < 0) {
+                bind_error = errno;
+                break;
+            }
+        }
+    });
+    while (!started.load()) sched_yield();
+    constexpr char event[] = "change b3ac78d7-2ea2-43da-b392-75c675812cfd\n";
+    for (int i = 0; i < 128; ++i) {
+        const ssize_t written = write(net.Get(), event, sizeof(event) - 1);
+        if (written != sizeof(event) - 1) {
+            ADD_FAILURE() << "write returned " << written << ": " << strerror(errno);
+            break;
+        }
+        std::array<unsigned char, 4096> buf {};
+        bool received = false;
+        for (int j = 0; j < 64 && !received; ++j) {
+            const ssize_t n = recv(listener.Get(), buf.data(), buf.size(), MSG_DONTWAIT);
+            if (n <= 0) break;
+            received = UeventHasField(buf.data(), n, "SYNTH_UUID=b3ac78d7-2ea2-43da-b392-75c675812cfd");
+        }
+        if (!received) {
+            ADD_FAILURE() << "missing event at iteration " << i;
+            break;
+        }
+    }
+    churn.join();
+    EXPECT_EQ(bind_error, 0);
 }
 
 TEST(SysfsUevent, SyntheticEventsValidateArgumentsAndPreserveIdentity) {

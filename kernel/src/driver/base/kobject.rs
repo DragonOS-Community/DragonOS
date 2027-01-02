@@ -229,8 +229,9 @@ impl dyn KObject {
             return NetlinkKobjectUeventProtocol::broadcast_untagged(message);
         };
         match NetlinkKobjectUeventProtocol::multicast(GroupIdSet::new(1), message, netns) {
-            // Overrun is reported to the listener. No listeners is also a success.
-            Err(SystemError::ENOBUFS | SystemError::ESRCH) => Ok(()),
+            // A listener can close after the multicast snapshot. Like an
+            // overrun or an empty group, this does not fail the broadcast.
+            Err(SystemError::ENOBUFS | SystemError::ESRCH | SystemError::ECONNREFUSED) => Ok(()),
             result => result,
         }
     }

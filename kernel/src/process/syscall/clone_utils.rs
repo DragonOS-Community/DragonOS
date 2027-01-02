@@ -8,7 +8,9 @@ use crate::process::fork::{CloneFlags, KernelCloneArgs, MAX_PID_NS_LEVEL};
 use crate::process::pid::PidType;
 use crate::process::ProcessManager;
 use crate::sched::completion::Completion;
-use crate::syscall::user_access::{write_one_to_user_protected, UserBufferReader};
+use crate::syscall::user_access::{
+    check_zero_extension, write_one_to_user_protected, UserBufferReader,
+};
 use alloc::sync::Arc;
 use system_error::SystemError;
 
@@ -64,8 +66,9 @@ pub fn do_clone(
     let flags = clone_args.flags;
     let parent_tid = clone_args.parent_tid;
 
-    if flags.contains(CloneFlags::CLONE_PIDFD)
-        && flags.intersects(CloneFlags::CLONE_PARENT_SETTID | CloneFlags::CLONE_THREAD)
+    // Legacy clone shares this slot. clone3 provides two independent outputs.
+    if flags.contains(CloneFlags::CLONE_PIDFD | CloneFlags::CLONE_PARENT_SETTID)
+        && clone_args.pidfd == parent_tid
     {
         return Err(SystemError::EINVAL);
     }
@@ -164,6 +167,7 @@ impl KernelCloneArgs {
 
         // 仅根据用户提供的size从用户态读取，避免越界读取
         let bufreader = UserBufferReader::new(uargs_ptr as *const u8, size, true)?;
+        check_zero_extension(uargs_ptr, size, core::mem::size_of::<PosixCloneArgs>())?;
 
         // 默认零初始化整个结构体，然后仅覆盖前size字节，保证未提供部分为0
         let mut args: PosixCloneArgs = unsafe { core::mem::MaybeUninit::zeroed().assume_init() };

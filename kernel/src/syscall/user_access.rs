@@ -37,6 +37,32 @@ fn checked_user_range(buffer_len: usize, offset: usize, len: usize) -> Result<()
     Ok(())
 }
 
+/// Match Linux check_zeroed_user's aligned-word access and early termination.
+/// This matters when a nonzero extension precedes an inaccessible later page.
+pub(crate) fn check_zero_extension(
+    ptr: usize,
+    size: usize,
+    known: usize,
+) -> Result<(), SystemError> {
+    if size <= known {
+        return Ok(());
+    }
+    let start = ptr.checked_add(known).ok_or(SystemError::EFAULT)?;
+    let end = ptr.checked_add(size).ok_or(SystemError::EFAULT)?;
+    let mut word = start & !7;
+    while word < end {
+        let buffer = UserBuffer::new_protected(word as *mut u8, 8, true)?;
+        let bytes: [u8; 8] = buffer.read_one(0)?;
+        let first = start.saturating_sub(word);
+        let last = core::cmp::min(end - word, 8);
+        if bytes[first..last].iter().any(|byte| *byte != 0) {
+            return Err(SystemError::E2BIG);
+        }
+        word = word.checked_add(8).ok_or(SystemError::EFAULT)?;
+    }
+    Ok(())
+}
+
 fn check_user_access_range(addr: VirtAddr, len: usize, write: bool) -> Result<(), SystemError> {
     if MMArch::PAGE_FAULT_ENABLED {
         return access_ok(addr, len).map_err(|_| SystemError::EFAULT);

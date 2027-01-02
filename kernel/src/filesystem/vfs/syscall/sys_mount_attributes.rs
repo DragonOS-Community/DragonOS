@@ -25,7 +25,7 @@ use crate::{
     },
     syscall::{
         table::{FormattedSyscallParam, Syscall},
-        user_access::vfs_check_and_clone_cstr,
+        user_access::{check_zero_extension, vfs_check_and_clone_cstr},
         user_buffer::UserBuffer,
     },
 };
@@ -131,30 +131,6 @@ fn decode(
     ))
 }
 
-/// Match Linux check_zeroed_user's aligned-word access and early termination.
-/// This matters when a nonzero extension precedes an inaccessible later page.
-fn check_extension(ptr: usize, size: usize) -> Result<(), SystemError> {
-    if size == core::mem::size_of::<MountAttr>() {
-        return Ok(());
-    }
-    let start = ptr
-        .checked_add(core::mem::size_of::<MountAttr>())
-        .ok_or(SystemError::EFAULT)?;
-    let end = ptr.checked_add(size).ok_or(SystemError::EFAULT)?;
-    let mut word = start & !7;
-    while word < end {
-        let buffer = UserBuffer::new_protected(word as *mut u8, 8, true)?;
-        let bytes: [u8; 8] = buffer.read_one(0)?;
-        let first = start.saturating_sub(word);
-        let last = core::cmp::min(end - word, 8);
-        if bytes[first..last].iter().any(|byte| *byte != 0) {
-            return Err(SystemError::E2BIG);
-        }
-        word = word.checked_add(8).ok_or(SystemError::EFAULT)?;
-    }
-    Ok(())
-}
-
 pub struct SysMountSetattr;
 impl Syscall for SysMountSetattr {
     fn num_args(&self) -> usize {
@@ -179,7 +155,7 @@ impl Syscall for SysMountSetattr {
         let buffer = UserBuffer::new_protected(args[3] as *mut u8, size, true)?;
         // Linux copy_struct_from_user checks the extension before copying the
         // known fields, including error precedence when both ranges are bad.
-        check_extension(args[3], size)?;
+        check_zero_extension(args[3], size, core::mem::size_of::<MountAttr>())?;
         let attr: MountAttr = buffer.read_one(0)?;
         if attr.set == 0 && attr.clear == 0 && attr.propagation == 0 {
             return Ok(0);

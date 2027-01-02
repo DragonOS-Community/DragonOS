@@ -72,6 +72,25 @@ private:
     std::thread worker_;
 };
 
+TEST(FutexRegistration, RobustListCanBeCleared) {
+    robust_list_head* saved = nullptr;
+    size_t size = 0;
+    ASSERT_EQ(0, syscall(SYS_get_robust_list, 0, &saved, &size));
+    ASSERT_EQ(sizeof(robust_list_head), size);
+
+    robust_list_head head = {};
+    head.list.next = &head.list;
+    ASSERT_EQ(0, syscall(SYS_set_robust_list, &head, size));
+    robust_list_head* observed = nullptr;
+    EXPECT_EQ(0, syscall(SYS_get_robust_list, 0, &observed, &size));
+    EXPECT_EQ(&head, observed);
+    EXPECT_EQ(0, syscall(SYS_set_robust_list, nullptr, sizeof(head)));
+    EXPECT_EQ(0, syscall(SYS_get_robust_list, 0, &observed, &size));
+    EXPECT_EQ(nullptr, observed);
+    EXPECT_EQ(sizeof(head), size);
+    EXPECT_EQ(0, syscall(SYS_set_robust_list, saved, sizeof(head)));
+}
+
 TEST(FutexRegistration, FailedWaitHasLinuxErrors) {
     int words[512] = {};
     const timespec zero = {0, 0};

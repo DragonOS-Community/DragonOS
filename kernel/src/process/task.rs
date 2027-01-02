@@ -30,7 +30,6 @@ use crate::{
         signal::RestartBlock,
     },
     libs::{
-        futex::futex::RobustListHead,
         mutex::{Mutex, MutexGuard},
         rwlock::{RwLock, RwLockReadGuard, RwLockUpgradableGuard, RwLockWriteGuard},
         rwsem::RwSem,
@@ -309,8 +308,8 @@ pub struct ProcessControlBlockData {
     /// Leader-owned RSS peak (in pages) retained from detached address spaces.
     pub(super) historical_maxrss_pages: AtomicUsize,
 
-    /// Process robust lock list.
-    pub(super) robust_list: RwLock<Option<RobustListHead>>,
+    /// Userspace owns the list. Only the address is shared with observers.
+    robust_list: AtomicUsize,
 
     /// rseq (Restartable Sequences) state.
     pub(super) rseq_state: rseq::RseqState,
@@ -1026,7 +1025,7 @@ impl ProcessControlBlock {
                 exited_thread_group_cputime_ns: SpinLock::new(Default::default()),
                 exited_thread_group_rusage: SpinLock::new(RUsage::default()),
                 historical_maxrss_pages: AtomicUsize::new(0),
-                robust_list: RwLock::new(None),
+                robust_list: AtomicUsize::new(0),
                 rseq_state: rseq::RseqState::new(),
                 cred: RcuArcSlot::new(cred),
                 credential_override: SpinLock::new(None),
@@ -2099,18 +2098,18 @@ impl ProcessControlBlock {
     }
 
     #[inline(always)]
-    pub fn get_robust_list(&self) -> RwLockReadGuard<'_, Option<RobustListHead>> {
-        return self.robust_list.read_irqsave();
+    pub(crate) fn robust_list_addr(&self) -> usize {
+        self.robust_list.load(Ordering::Relaxed)
     }
 
     #[inline(always)]
-    pub fn set_robust_list(&self, new_robust_list: Option<RobustListHead>) {
-        *self.robust_list.write_irqsave() = new_robust_list;
+    pub(crate) fn set_robust_list_addr(&self, addr: usize) {
+        self.robust_list.store(addr, Ordering::Relaxed);
     }
 
     #[inline(always)]
-    pub fn take_robust_list(&self) -> Option<RobustListHead> {
-        self.robust_list.write_irqsave().take()
+    pub(crate) fn take_robust_list_addr(&self) -> crate::mm::VirtAddr {
+        crate::mm::VirtAddr::new(self.robust_list.swap(0, Ordering::Relaxed))
     }
 
     #[inline(always)]

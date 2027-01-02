@@ -38,11 +38,10 @@ use system_error::SystemError;
 use crate::net::socket::unix::{nobody_ucred, write_peercred_option, SocketCred, UCred};
 use crate::process::namespace::net_namespace::NetNamespace;
 use crate::process::ProcessManager;
-use crate::syscall::user_access::UserBufferReader;
 use crate::time::{Duration, Instant};
 
 // Use common ancillary message types from parent module
-use super::{cmsg_align, CmsgBuffer, Cmsghdr, MSG_CTRUNC, SCM_CREDENTIALS, SCM_RIGHTS, SOL_SOCKET};
+use super::{cmsg_align, CmsgBuffer, Cmsghdr, MSG_CTRUNC, SCM_CREDENTIALS, SOL_SOCKET};
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -1453,61 +1452,7 @@ impl Socket for UnixStreamSocket {
             self.prepare_user_send(msg.iovs.total_len(), msg.destination.as_ref())?;
         }
 
-        // Parse SCM_RIGHTS / SCM_CREDENTIALS from msg_control (if present).
-        let mut rights_files: alloc::vec::Vec<
-            alloc::sync::Arc<crate::filesystem::vfs::file::File>,
-        > = alloc::vec::Vec::new();
-        let mut force_creds = false;
-
-        if msg.msg_control != 0 && msg.msg_controllen != 0 {
-            if msg.msg_controllen < core::mem::size_of::<Cmsghdr>() {
-                return Err(SystemError::EINVAL);
-            }
-
-            let reader =
-                UserBufferReader::new(msg.msg_control as *const u8, msg.msg_controllen, true)?;
-            let mut off = 0usize;
-            while off + core::mem::size_of::<Cmsghdr>() <= msg.msg_controllen {
-                let hdr = reader.read_one_from_user::<Cmsghdr>(off)?;
-                if hdr.cmsg_len < core::mem::size_of::<Cmsghdr>() {
-                    return Err(SystemError::EINVAL);
-                }
-                if off + hdr.cmsg_len > msg.msg_controllen {
-                    return Err(SystemError::EINVAL);
-                }
-
-                if hdr.cmsg_level == SOL_SOCKET && hdr.cmsg_type == SCM_RIGHTS {
-                    let data_off = off + core::mem::size_of::<Cmsghdr>();
-                    let data_len = hdr.cmsg_len - core::mem::size_of::<Cmsghdr>();
-                    if !data_len.is_multiple_of(core::mem::size_of::<i32>()) {
-                        return Err(SystemError::EINVAL);
-                    }
-
-                    let fd_count = data_len / core::mem::size_of::<i32>();
-                    if fd_count != 0 {
-                        let mut fds: alloc::vec::Vec<i32> = alloc::vec![0; fd_count];
-                        reader.copy_from_user::<i32>(&mut fds, data_off)?;
-
-                        let fd_table_binding = ProcessManager::current_pcb().fd_table();
-                        let fd_table = fd_table_binding.read();
-                        for fd in fds {
-                            let file = fd_table.get_file_by_fd(fd).ok_or(SystemError::EBADF)?;
-                            rights_files.push(file);
-                        }
-                    }
-                }
-
-                if hdr.cmsg_level == SOL_SOCKET && hdr.cmsg_type == SCM_CREDENTIALS {
-                    let want = core::mem::size_of::<Cmsghdr>() + core::mem::size_of::<UCred>();
-                    if hdr.cmsg_len != want {
-                        return Err(SystemError::EINVAL);
-                    }
-                    force_creds = true;
-                }
-
-                off += cmsg_align(hdr.cmsg_len);
-            }
-        }
+        let (rights_files, force_creds) = super::utils::parse_send_control(msg.control)?;
 
         let buf = if self.is_seqpacket {
             msg.gather_record()?

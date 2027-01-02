@@ -111,15 +111,42 @@ pub(super) fn sendmsg_with_sock(
     }
 
     let iovs = IoVecs::from_user(msg.msg_iov, msg.msg_iovlen)?;
-    let sent = socket.send_msg(
-        socket::SendMessage {
-            iovs: &iovs,
-            destination,
-            msg_control: msg.msg_control,
-            msg_controllen: msg.msg_controllen,
-        },
-        pmsg,
-    )?;
+    let send = |control| {
+        socket.send_msg(
+            socket::SendMessage {
+                iovs: &iovs,
+                destination,
+                control,
+            },
+            pmsg,
+        )
+    };
+    let sent = if msg.msg_controllen == 0 {
+        send(&[])?
+    } else {
+        // Linux ____sys_sendmsg imports ancillary data before calling the
+        // protocol. Keep common controls inline and cap larger allocations
+        // at the Linux 6.6 default optmem_max for a single message.
+        const INLINE: usize = size_of::<socket::unix::utils::Cmsghdr>() + 20;
+        const OPTMEM_MAX: usize = size_of::<usize>() * (2 * crate::syscall::iov::IOV_MAX + 512);
+        let len = msg.msg_controllen;
+        if len >= OPTMEM_MAX {
+            return Err(SystemError::ENOBUFS);
+        }
+        let mut inline = [0u8; INLINE];
+        let mut heap = Vec::new();
+        let control = if len <= INLINE {
+            &mut inline[..len]
+        } else {
+            heap.try_reserve_exact(len)
+                .map_err(|_| SystemError::ENOBUFS)?;
+            heap.resize(len, 0u8);
+            heap.as_mut_slice()
+        };
+        let reader = UserBufferReader::new(msg.msg_control as *const u8, len, from_user)?;
+        reader.copy_from_user(control, 0)?;
+        send(control)?
+    };
     Ok((sent, sent < iovs.total_len()))
 }
 

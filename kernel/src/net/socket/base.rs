@@ -40,8 +40,7 @@ pub struct SocketMmapLayout {
 pub struct SendMessage<'a> {
     pub iovs: &'a crate::syscall::iov::IoVecs,
     pub destination: Option<Endpoint>,
-    pub msg_control: usize,
-    pub msg_controllen: usize,
+    pub control: &'a [u8],
 }
 
 impl SendMessage<'_> {

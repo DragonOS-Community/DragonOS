@@ -230,6 +230,37 @@ void ReceiveRights(int type, size_t capacity, int expected, bool cloexec,
     close(sockets[1]);
 }
 
+TEST(UnixDatagramRights, ControlSnapshotHonorsDescriptorLimit) {
+    InChild([] {
+        int pair[2];
+        ASSERT_EQ(0, socketpair(AF_UNIX, SOCK_DGRAM, 0, pair));
+        const int fd = open("/dev/null", O_RDONLY);
+        ASSERT_GE(fd, 0);
+        constexpr size_t limit = 253;
+        alignas(cmsghdr) char control[CMSG_SPACE((limit + 1) * sizeof(int))]{};
+        char data = 'x';
+        iovec part{&data, 1};
+        msghdr msg{};
+        msg.msg_iov = &part;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control;
+        msg.msg_controllen = sizeof(control);
+        auto* hdr = CMSG_FIRSTHDR(&msg);
+        hdr->cmsg_level = SOL_SOCKET;
+        hdr->cmsg_type = SCM_RIGHTS;
+        hdr->cmsg_len = CMSG_LEN((limit + 1) * sizeof(int));
+        for (size_t i = 0; i <= limit; ++i)
+            std::memcpy(CMSG_DATA(hdr) + i * sizeof(fd), &fd, sizeof(fd));
+        EXPECT_EQ(-1, sendmsg(pair[0], &msg, MSG_DONTWAIT));
+        EXPECT_EQ(EINVAL, errno);
+        hdr->cmsg_len = CMSG_LEN(limit * sizeof(int));
+        ASSERT_EQ(1, sendmsg(pair[0], &msg, MSG_DONTWAIT));
+        ASSERT_EQ(1, recv(pair[1], &data, 1, MSG_DONTWAIT));
+        EXPECT_EQ(-1, recv(pair[1], &data, 1, MSG_DONTWAIT));
+        EXPECT_EQ(EAGAIN, errno);
+    });
+}
+
 TEST(UnixDatagramRights, BlockedSendPreservesRecordAndDescriptors) {
     InChild([] { ReceiveRights(SOCK_DGRAM, CMSG_SPACE(kSentFds * sizeof(int)), kSentFds,
                               false, -1, -1, false, false, true); });

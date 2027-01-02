@@ -193,8 +193,7 @@ impl<T: Socket + 'static> IndexNode for T {
                 let msg = super::SendMessage {
                     iovs,
                     destination: None,
-                    msg_control: 0,
-                    msg_controllen: 0,
+                    control: &[],
                 };
                 return self
                     .send_msg(msg, super::PMSG::empty())

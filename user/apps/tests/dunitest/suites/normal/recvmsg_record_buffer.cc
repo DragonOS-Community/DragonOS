@@ -437,6 +437,24 @@ TEST(ReceiveBatch, DeferredBatchErrorStopsUnixSendOnce) {
 }
 
 void CheckDeferredSendError(int sender, int receiver, void* page) {
+    // Control data belongs to message import, before protocol admission.
+    char byte = 'x';
+    iovec valid{&byte, 1};
+    msghdr control{};
+    control.msg_iov = &valid;
+    control.msg_iovlen = 1;
+    control.msg_control = page;
+    DeferBatchError(sender, receiver);
+    for (size_t size : {sizeof(cmsghdr), size_t{128}}) {
+        control.msg_controllen = size;
+        EXPECT_EQ(-1, sendmsg(receiver, &control, MSG_NOSIGNAL));
+        EXPECT_EQ(EFAULT, errno);
+    }
+    int error = 0;
+    socklen_t length = sizeof(error);
+    ASSERT_EQ(0, getsockopt(receiver, SOL_SOCKET, SO_ERROR, &error, &length));
+    EXPECT_EQ(EMSGSIZE, error);
+
     iovec part{page, 1};
     msghdr msg{};
     msg.msg_iov = &part;

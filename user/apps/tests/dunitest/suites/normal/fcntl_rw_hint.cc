@@ -3,6 +3,8 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <sys/mman.h>
 #include <fcntl.h>
 #include <sched.h>
 #include <string>
@@ -64,6 +66,27 @@ TEST_F(WriteLifetimeHint, RejectsInvalidValuesWithoutChangingState) {
     EXPECT_EQ(EINVAL, errno);
   }
   ExpectHint(fd, hint);
+}
+
+TEST_F(WriteLifetimeHint, CopiesTheFullHintInTheRequestedDirection) {
+  const size_t page = getpagesize();
+  auto *mem = static_cast<char *>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE,
+                                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+  ASSERT_NE(MAP_FAILED, mem);
+  char *arg = mem + page - sizeof(uint32_t);
+  uint64_t hint = RWH_WRITE_LIFE_LONG;
+  memcpy(arg, &hint, sizeof(hint));
+  EXPECT_EQ(0, mprotect(mem + page, page, PROT_READ));
+  EXPECT_EQ(0, fcntl(fd, F_SET_RW_HINT, arg));
+  EXPECT_EQ(-1, fcntl(fd, F_GET_RW_HINT, arg));
+  EXPECT_EQ(EFAULT, errno);
+
+  EXPECT_EQ(0, mprotect(mem + page, page, PROT_NONE));
+  memset(arg, 0, sizeof(uint32_t));
+  EXPECT_EQ(-1, fcntl(fd, F_SET_RW_HINT, arg));
+  EXPECT_EQ(EFAULT, errno);
+  ExpectHint(fd, hint);
+  EXPECT_EQ(0, munmap(mem, 2 * page));
 }
 
 TEST_F(WriteLifetimeHint, ChecksDescriptorBeforeCommandAndBuffer) {
